@@ -3,11 +3,13 @@ package sts
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +29,7 @@ type CallerIdentity struct {
 	SessionPolicy   *iam.PolicyDoc
 	ExpiresAt       time.Time
 	IsRoot          bool
+	Inactive        bool
 }
 
 type Service struct {
@@ -119,12 +122,33 @@ func (s *Service) RegisterAccessKey(ctx context.Context, sessionID, accountID, p
 	return s.storeIdentity(ctx, id)
 }
 
+// SetAccessKeyStatus toggles whether an access key is active for Gateway authentication.
+func (s *Service) SetAccessKeyStatus(ctx context.Context, sessionID, accessKeyID string, active bool) {
+	s.mu.Lock()
+	if id, ok := s.vault[accessKeyID]; ok && id.SessionID == sessionID {
+		id.Inactive = !active
+	}
+	s.mu.Unlock()
+}
+
+// DeleteAccessKey removes an access key from the STS vault and SQLite.
+func (s *Service) DeleteAccessKey(ctx context.Context, sessionID, accessKeyID string) {
+	s.mu.Lock()
+	if id, ok := s.vault[accessKeyID]; ok && id.SessionID == sessionID {
+		delete(s.vault, accessKeyID)
+	}
+	s.mu.Unlock()
+	if s.db != nil {
+		_, _ = s.db.DB().ExecContext(ctx, `DELETE FROM sts_sessions WHERE session_id=? AND access_key_id=?`, sessionID, accessKeyID)
+	}
+}
+
 // ResolveAccessKey returns the active CallerIdentity if it exists and has not expired.
 func (s *Service) ResolveAccessKey(accessKeyID string) (*CallerIdentity, bool) {
 	s.mu.RLock()
 	id, ok := s.vault[accessKeyID]
 	s.mu.RUnlock()
-	if !ok {
+	if !ok || id.Inactive {
 		return nil, false
 	}
 	if !id.ExpiresAt.IsZero() && time.Now().UTC().After(id.ExpiresAt) {
@@ -265,6 +289,192 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 		writeSTSXML(w, http.StatusOK, fmt.Sprintf(
 			`<GetSessionTokenResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetSessionTokenResult><Credentials><AccessKeyId>%s</AccessKeyId><SecretAccessKey>%s</SecretAccessKey><SessionToken>%s</SessionToken><Expiration>%s</Expiration></Credentials></GetSessionTokenResult></GetSessionTokenResponse>`,
 			xmlEsc(id.AccessKeyID), xmlEsc(id.SecretAccessKey), xmlEsc(id.SessionToken), id.ExpiresAt.Format(time.RFC3339),
+		))
+		return true
+
+	case "DecodeAuthorizationMessage":
+		encoded := strings.TrimSpace(r.Form.Get("EncodedMessage"))
+		if encoded == "" {
+			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidAuthorizationMessageException</Code><Message>EncodedMessage is required</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
+		}
+		raw, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil || !json.Valid(raw) {
+			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidAuthorizationMessageException</Code><Message>Invalid encoded authorization message</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
+		}
+		writeSTSXML(w, http.StatusOK, fmt.Sprintf(
+			`<DecodeAuthorizationMessageResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><DecodeAuthorizationMessageResult><DecodedMessage>%s</DecodedMessage></DecodeAuthorizationMessageResult></DecodeAuthorizationMessageResponse>`,
+			xmlEsc(string(raw)),
+		))
+		return true
+
+	case "AssumeRoleWithWebIdentity":
+		roleARN := r.Form.Get("RoleArn")
+		token := r.Form.Get("WebIdentityToken")
+		sessName := r.Form.Get("RoleSessionName")
+		if sessName == "" {
+			sessName = "web-identity-session"
+		}
+		dur, _ := strconv.Atoi(r.Form.Get("DurationSeconds"))
+		if dur <= 0 {
+			dur = 3600
+		} else if dur > 43200 {
+			dur = 43200
+		}
+		parts := strings.Split(token, ".")
+		if len(parts) < 2 {
+			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>WebIdentityToken must be a JWT</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
+		}
+		payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil {
+			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>Invalid JWT payload encoding</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
+		}
+		var claims struct {
+			Iss string `json:"iss"`
+			Sub string `json:"sub"`
+			Aud any    `json:"aud"`
+			Exp int64  `json:"exp"`
+		}
+		if err := json.Unmarshal(payloadBytes, &claims); err != nil || claims.Iss == "" {
+			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>Invalid JWT claims (iss required)</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
+		}
+		if claims.Exp > 0 && time.Now().UTC().Unix() > claims.Exp {
+			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>ExpiredTokenException</Code><Message>WebIdentityToken has expired</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
+		}
+		role, err := s.iamStore.GetPrincipal(r.Context(), caller.SessionID, roleARN)
+		if err != nil || role == nil {
+			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>role not found</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
+		}
+		u, err := url.Parse(claims.Iss)
+		if err != nil || u.Host == "" {
+			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>invalid issuer URL</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
+		}
+		hostPath := u.Host + strings.TrimRight(u.Path, "/")
+		oidcARN := fmt.Sprintf("arn:aws:iam::%s:oidc-provider/%s", role.AccountID, hostPath)
+		oidcP, _ := s.iamStore.GetPrincipal(r.Context(), caller.SessionID, oidcARN)
+		if oidcP == nil {
+			writeSTSXML(w, http.StatusForbidden, fmt.Sprintf(`<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>OIDC provider %s not registered in account %s</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`, xmlEsc(oidcARN), xmlEsc(role.AccountID)))
+			return true
+		}
+		audStr := ""
+		var auds []string
+		switch v := claims.Aud.(type) {
+		case string:
+			if v != "" {
+				audStr = v
+				auds = []string{v}
+			}
+		case []any:
+			for _, it := range v {
+				if sVal, ok := it.(string); ok && sVal != "" {
+					if audStr == "" {
+						audStr = sVal
+					}
+					auds = append(auds, sVal)
+				}
+			}
+		}
+		if oidcP.OIDC != nil && len(oidcP.OIDC.ClientIDList) > 0 {
+			matched := false
+			for _, a := range auds {
+				for _, cid := range oidcP.OIDC.ClientIDList {
+					if a == cid {
+						audStr = a
+						matched = true
+						break
+					}
+				}
+				if matched {
+					break
+				}
+			}
+			if !matched {
+				writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>Token audience does not match any registered client ID for this OIDC provider</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+				return true
+			}
+		}
+		ctxMap := map[string]string{
+			hostPath + ":sub": claims.Sub,
+			hostPath + ":aud": audStr,
+		}
+		if !iam.EvaluateTrustPolicy(role.TrustPolicy, oidcARN, "sts:AssumeRoleWithWebIdentity", ctxMap) {
+			writeSTSXML(w, http.StatusForbidden, fmt.Sprintf(`<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>Not authorized to perform sts:AssumeRoleWithWebIdentity for %s</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`, xmlEsc(roleARN)))
+			return true
+		}
+		var sessPol *iam.PolicyDoc
+		if polStr := r.Form.Get("Policy"); polStr != "" {
+			var p iam.PolicyDoc
+			if err := json.Unmarshal([]byte(polStr), &p); err != nil {
+				writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>MalformedPolicyDocument</Code><Message>`+xmlEsc(err.Error())+`</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+				return true
+			}
+			sessPol = &p
+		}
+		assumedARN := fmt.Sprintf("arn:aws:sts::%s:assumed-role/%s/%s", role.AccountID, role.Name, sessName)
+		id := &CallerIdentity{
+			SessionID:       caller.SessionID,
+			AccountID:       role.AccountID,
+			PrincipalARN:    assumedARN,
+			AccessKeyID:     randKey("ASIA", 8),
+			SecretAccessKey: randKey("", 20),
+			SessionToken:    randKey("FwoG", 28),
+			SessionPolicy:   sessPol,
+			ExpiresAt:       time.Now().UTC().Add(time.Duration(dur) * time.Second),
+		}
+		_ = s.storeIdentity(r.Context(), id)
+		writeSTSXML(w, http.StatusOK, fmt.Sprintf(
+			`<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>%s</AccessKeyId><SecretAccessKey>%s</SecretAccessKey><SessionToken>%s</SessionToken><Expiration>%s</Expiration></Credentials><SubjectFromWebIdentityToken>%s</SubjectFromWebIdentityToken><AssumedRoleUser><AssumedRoleId>%s</AssumedRoleId><Arn>%s</Arn></AssumedRoleUser><Provider>%s</Provider><Audience>%s</Audience></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`,
+			xmlEsc(id.AccessKeyID), xmlEsc(id.SecretAccessKey), xmlEsc(id.SessionToken), id.ExpiresAt.Format(time.RFC3339),
+			xmlEsc(claims.Sub), xmlEsc(id.AccessKeyID), xmlEsc(id.PrincipalARN), xmlEsc(oidcARN), xmlEsc(audStr),
+		))
+		return true
+
+	case "GetFederationToken":
+		name := strings.TrimSpace(r.Form.Get("Name"))
+		if name == "" {
+			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>ValidationError</Code><Message>Name is required</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
+		}
+		dur, _ := strconv.Atoi(r.Form.Get("DurationSeconds"))
+		if dur <= 0 {
+			dur = 43200
+		} else if dur < 900 {
+			dur = 900
+		} else if dur > 129600 {
+			dur = 129600
+		}
+		var sessPol *iam.PolicyDoc
+		if polStr := r.Form.Get("Policy"); polStr != "" {
+			var p iam.PolicyDoc
+			if err := json.Unmarshal([]byte(polStr), &p); err != nil {
+				writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>MalformedPolicyDocument</Code><Message>`+xmlEsc(err.Error())+`</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+				return true
+			}
+			sessPol = &p
+		}
+		fedARN := fmt.Sprintf("arn:aws:sts::%s:federated-user/%s", caller.AccountID, name)
+		id := &CallerIdentity{
+			SessionID:       caller.SessionID,
+			AccountID:       caller.AccountID,
+			PrincipalARN:    fedARN,
+			AccessKeyID:     randKey("ASIA", 8),
+			SecretAccessKey: randKey("", 20),
+			SessionToken:    randKey("FwoG", 24),
+			SessionPolicy:   sessPol,
+			ExpiresAt:       time.Now().UTC().Add(time.Duration(dur) * time.Second),
+		}
+		_ = s.storeIdentity(r.Context(), id)
+		writeSTSXML(w, http.StatusOK, fmt.Sprintf(
+			`<GetFederationTokenResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetFederationTokenResult><Credentials><AccessKeyId>%s</AccessKeyId><SecretAccessKey>%s</SecretAccessKey><SessionToken>%s</SessionToken><Expiration>%s</Expiration></Credentials><FederatedUser><FederatedUserId>%s:%s</FederatedUserId><Arn>%s</Arn></FederatedUser></GetFederationTokenResult></GetFederationTokenResponse>`,
+			xmlEsc(id.AccessKeyID), xmlEsc(id.SecretAccessKey), xmlEsc(id.SessionToken), id.ExpiresAt.Format(time.RFC3339),
+			xmlEsc(caller.AccountID), xmlEsc(name), xmlEsc(fedARN),
 		))
 		return true
 	}

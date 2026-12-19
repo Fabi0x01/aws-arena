@@ -556,3 +556,61 @@ func TestClassifyEKSAndVerifyPresignedSTSURL(t *testing.T) {
 	_ = amzDate
 	_ = dateStamp
 }
+
+func TestWriteServiceProtocolErrorAndUnsignedWebIdentity(t *testing.T) {
+	// 1. Protocol error envelopes match AWS CLI v2 parsers.
+	cases := []struct {
+		service, protocol, code, wantSub, wantCT string
+	}{
+		{"ec2", "query", "UnauthorizedOperation", "<Response><Errors><Error><Code>UnauthorizedOperation</Code>", "application/xml"},
+		{"iam", "query", "AccessDenied", "<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code>", "application/xml"},
+		{"s3", "rest-xml", "AccessDenied", "<Error><Code>AccessDenied</Code>", "application/xml"},
+		{"controltower", "rest-json", "AccessDeniedException", `"__type":"AccessDeniedException"`, "application/json"},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		writeServiceProtocolError(rec, tc.service, tc.protocol, http.StatusForbidden, tc.code, "denied <msg>")
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), tc.wantSub) || !strings.Contains(rec.Header().Get("Content-Type"), tc.wantCT) {
+			t.Fatalf("writeServiceProtocolError(%s,%s) = code=%d ct=%q body=%s", tc.service, tc.protocol, rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+		}
+		if tc.protocol == "rest-json" && rec.Header().Get("X-Amzn-Errortype") != tc.code {
+			t.Fatalf("expected X-Amzn-Errortype=%s, got %q", tc.code, rec.Header().Get("X-Amzn-Errortype"))
+		}
+	}
+
+	// 2. Unsigned sts:AssumeRoleWithWebIdentity is dispatched through STS (not blocked by SigV4).
+	gw, _, sess, _, iamStore, _ := setupTestGateway(t)
+	ctx := context.Background()
+	oidcARN, err := iamStore.CreateOIDCProvider(ctx, sess.ID, "111111111111", "https://token.actions.githubusercontent.com", []string{"sts.amazonaws.com"}, []string{"aa"})
+	if err != nil {
+		t.Fatalf("CreateOIDCProvider: %v", err)
+	}
+	roleARN, err := iamStore.CreateRole(ctx, sess.ID, "111111111111", "WebIdRole", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"Federated": oidcARN},
+			Action:    iam.StringOrSlice{"sts:AssumeRoleWithWebIdentity"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateRole: %v", err)
+	}
+	jwt := "eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwic3ViIjoicmVwbyIsImF1ZCI6InN0cy5hbWF6b25hd3MuY29tIn0.sig"
+	form := url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleARN}, "RoleSessionName": {"gh"}, "WebIdentityToken": {jwt}}.Encode()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "assumed-role/WebIdRole/gh") {
+		t.Fatalf("unsigned AssumeRoleWithWebIdentity POST failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// GET query string form also bypasses SigV4.
+	getReq := httptest.NewRequest(http.MethodGet, "/?"+form, nil)
+	getRec := httptest.NewRecorder()
+	gw.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), "assumed-role/WebIdRole/gh") {
+		t.Fatalf("unsigned AssumeRoleWithWebIdentity GET failed: %d %s", getRec.Code, getRec.Body.String())
+	}
+}

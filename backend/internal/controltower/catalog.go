@@ -1,13 +1,20 @@
 package controltower
 
 const (
-	ControlRegionDeny          = "arn:aws:controltower:us-east-1::control/AWS-GR_REGION_DENY"
-	ControlDisallowDeleteVPC   = "arn:aws:controltower:us-east-1::control/AWS-GR_DISALLOW_DELETE_VPC"
-	ControlDisallowPublicS3    = "arn:aws:controltower:us-east-1::control/AWS-GR_DISALLOW_PUBLIC_S3_POLICY"
-	ControlDisallowRootAccess  = "arn:aws:controltower:us-east-1::control/AWS-GR_DISALLOW_ROOT_ACCESS"
-	ControlDetectPublicSGSSH   = "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_PUBLIC_SG_SSH"
-	ControlDetectUnencryptEBS  = "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_UNENCRYPTED_EBS"
-	ControlDetectMissingS3VPCE = "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_MISSING_S3_VPCE"
+	ControlRegionDeny              = "arn:aws:controltower:us-east-1::control/AWS-GR_REGION_DENY"
+	ControlDisallowDeleteVPC       = "arn:aws:controltower:us-east-1::control/AWS-GR_DISALLOW_DELETE_VPC"
+	ControlDisallowPublicS3        = "arn:aws:controltower:us-east-1::control/AWS-GR_DISALLOW_PUBLIC_S3_POLICY"
+	ControlDisallowRootAccess      = "arn:aws:controltower:us-east-1::control/AWS-GR_DISALLOW_ROOT_ACCESS"
+	ControlDisallowIAMUserCreation = "arn:aws:controltower:us-east-1::control/AWS-GR_DISALLOW_IAM_USER_CREATION"
+	ControlDisallowDeleteTrail     = "arn:aws:controltower:us-east-1::control/AWS-GR_DISALLOW_DELETE_CLOUDTRAIL"
+	ControlDisallowIGW             = "arn:aws:controltower:us-east-1::control/AWS-GR_DISALLOW_INTERNET_GATEWAY"
+	ControlDetectPublicSGSSH       = "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_PUBLIC_SG_SSH"
+	ControlDetectPublicSGRDP       = "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_PUBLIC_SG_RDP"
+	ControlDetectUnencryptEBS      = "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_UNENCRYPTED_EBS"
+	ControlDetectMissingS3VPCE     = "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_MISSING_S3_VPCE"
+	ControlDetectIMDSv1            = "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_EC2_IMDSV1"
+	ControlDetectVPCNoFlowLogs     = "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_VPC_NO_FLOW_LOGS"
+	ControlDetectIAMAdminNoBound   = "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_IAM_ADMIN_NO_BOUNDARY"
 )
 
 func BuiltInCatalog() []ControlDefinition {
@@ -45,11 +52,42 @@ func BuiltInCatalog() []ControlDefinition {
 			SCPDocument: `{"Version":"2012-10-17","Statement":[{"Sid":"GRDisallowRoot","Effect":"Deny","Action":"*","Resource":"*","Condition":{"StringLike":{"aws:PrincipalArn":"arn:aws:iam::*:root"}}}]}`,
 		},
 		{
+			Identifier:  ControlDisallowIAMUserCreation,
+			Name:        "Disallow IAM User & Access Key Creation",
+			Behavior:    "PREVENTIVE",
+			Severity:    "HIGH",
+			Description: "Prevents member accounts from creating static IAM users or long-lived access keys.",
+			SCPDocument: `{"Version":"2012-10-17","Statement":[{"Sid":"GRDisallowIAMUsers","Effect":"Deny","Action":["iam:CreateUser","iam:CreateAccessKey"],"Resource":"*"}]}`,
+		},
+		{
+			Identifier:  ControlDisallowDeleteTrail,
+			Name:        "Disallow CloudTrail Tampering",
+			Behavior:    "PREVENTIVE",
+			Severity:    "HIGH",
+			Description: "Prevents member accounts from stopping, deleting, or updating CloudTrail audit trails.",
+			SCPDocument: `{"Version":"2012-10-17","Statement":[{"Sid":"GRDisallowTrailTamper","Effect":"Deny","Action":["cloudtrail:DeleteTrail","cloudtrail:StopLogging","cloudtrail:UpdateTrail"],"Resource":"*"}]}`,
+		},
+		{
+			Identifier:  ControlDisallowIGW,
+			Name:        "Disallow Internet Gateway Creation",
+			Behavior:    "PREVENTIVE",
+			Severity:    "MEDIUM",
+			Description: "Prevents member accounts from creating or attaching new Internet Gateways.",
+			SCPDocument: `{"Version":"2012-10-17","Statement":[{"Sid":"GRDisallowIGW","Effect":"Deny","Action":["ec2:CreateInternetGateway","ec2:AttachInternetGateway"],"Resource":"*"}]}`,
+		},
+		{
 			Identifier:  ControlDetectPublicSGSSH,
 			Name:        "Detect Unrestricted SSH (TCP/22)",
 			Behavior:    "DETECTIVE",
 			Severity:    "HIGH",
 			Description: "Flags any Security Group allowing inbound TCP port 22 from 0.0.0.0/0.",
+		},
+		{
+			Identifier:  ControlDetectPublicSGRDP,
+			Name:        "Detect Unrestricted RDP (TCP/3389)",
+			Behavior:    "DETECTIVE",
+			Severity:    "HIGH",
+			Description: "Flags any Security Group allowing inbound TCP port 3389 from 0.0.0.0/0.",
 		},
 		{
 			Identifier:  ControlDetectUnencryptEBS,
@@ -64,6 +102,27 @@ func BuiltInCatalog() []ControlDefinition {
 			Behavior:    "DETECTIVE",
 			Severity:    "MEDIUM",
 			Description: "Flags any VPC in governed accounts lacking an available S3 Gateway VPC Endpoint.",
+		},
+		{
+			Identifier:  ControlDetectIMDSv1,
+			Name:        "Detect EC2 Instances Allowing IMDSv1",
+			Behavior:    "DETECTIVE",
+			Severity:    "HIGH",
+			Description: "Flags running EC2 instances where IMDSv2 HttpTokens is not set to required.",
+		},
+		{
+			Identifier:  ControlDetectVPCNoFlowLogs,
+			Name:        "Detect VPCs Missing Active Flow Logs",
+			Behavior:    "DETECTIVE",
+			Severity:    "MEDIUM",
+			Description: "Flags any VPC in governed accounts without an ACTIVE VPC Flow Log.",
+		},
+		{
+			Identifier:  ControlDetectIAMAdminNoBound,
+			Name:        "Detect IAM Wildcard Admin Without Boundary",
+			Behavior:    "DETECTIVE",
+			Severity:    "HIGH",
+			Description: "Flags IAM users or roles granting wildcard (*) inline permissions without a Permissions Boundary.",
 		},
 	}
 }

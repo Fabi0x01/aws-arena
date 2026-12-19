@@ -376,6 +376,29 @@ func matchPrincipal(raw any, principalARN, accountID string) bool {
 		if svcP, ok := p["Service"]; ok && matchPrincipalValue(svcP, principalARN, accountID) {
 			return true
 		}
+		if fedP, ok := p["Federated"]; ok && matchFederatedPrincipal(fedP, principalARN) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchFederatedPrincipal(raw any, principalARN string) bool {
+	switch v := raw.(type) {
+	case string:
+		return v == "*" || v == principalARN
+	case []any:
+		for _, item := range v {
+			if matchFederatedPrincipal(item, principalARN) {
+				return true
+			}
+		}
+	case []string:
+		for _, item := range v {
+			if item == "*" || item == principalARN {
+				return true
+			}
+		}
 	}
 	return false
 }

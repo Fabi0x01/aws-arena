@@ -32,6 +32,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
 	"golang.org/x/sync/errgroup"
@@ -99,6 +100,7 @@ type Deps struct {
 	EKS           *eks.Service
 	Edge          *edge.Bridge
 	Terminal      *terminal.Handler
+	SSM           *ssm.Service
 	DefaultCaller func(sessionID string) *sts.CallerIdentity
 }
 
@@ -424,6 +426,7 @@ func (h *Handler) routes() {
 		groups, _ := h.deps.IAMStore.ListPrincipalsByAccount(r.Context(), sess.ID, acct, "group")
 		roles, _ := h.deps.IAMStore.ListPrincipalsByAccount(r.Context(), sess.ID, acct, "role")
 		profiles, _ := h.deps.IAMStore.ListPrincipalsByAccount(r.Context(), sess.ID, acct, "instance-profile")
+		oidcs, _ := h.deps.IAMStore.ListPrincipalsByAccount(r.Context(), sess.ID, acct, "oidc-provider")
 		policies, _ := h.deps.IAMStore.ListPoliciesByAccount(r.Context(), sess.ID, acct)
 		if users == nil {
 			users = []iam.Principal{}
@@ -437,6 +440,9 @@ func (h *Handler) routes() {
 		if profiles == nil {
 			profiles = []iam.Principal{}
 		}
+		if oidcs == nil {
+			oidcs = []iam.Principal{}
+		}
 		if policies == nil {
 			policies = []iam.ManagedPolicy{}
 		}
@@ -445,8 +451,149 @@ func (h *Handler) routes() {
 			"groups":            groups,
 			"roles":             roles,
 			"instance_profiles": profiles,
+			"oidc_providers":    oidcs,
 			"policies":          policies,
+			"account_summary":   h.deps.IAMStore.AccountSummary(r.Context(), sess.ID, acct),
 		})
+	})
+
+	h.mux.HandleFunc("GET /api/console/iam/policy/detail", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		polARN := r.URL.Query().Get("arn")
+		pol, _ := h.deps.IAMStore.GetPolicy(r.Context(), sess.ID, polARN)
+		if pol == nil || pol.AccountID != acct {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "policy not found"})
+			return
+		}
+		vers, _ := h.deps.IAMStore.ListPolicyVersions(r.Context(), sess.ID, polARN)
+		users, groups, roles, _ := h.deps.IAMStore.ListEntitiesForPolicy(r.Context(), sess.ID, acct, polARN)
+		if vers == nil {
+			vers = []iam.PolicyVersion{}
+		}
+		if users == nil {
+			users = []iam.Principal{}
+		}
+		if groups == nil {
+			groups = []iam.Principal{}
+		}
+		if roles == nil {
+			roles = []iam.Principal{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"policy":   pol,
+			"versions": vers,
+			"entities": map[string]any{"users": users, "groups": groups, "roles": roles},
+		})
+	})
+
+	h.mux.HandleFunc("GET /api/console/secrets/detail", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		secID := r.URL.Query().Get("secretId")
+		if secID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "secretId is required"})
+			return
+		}
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
+		reg := h.resolveRegion(r, sess)
+		payload, _ := json.Marshal(map[string]string{"SecretId": secID})
+		callSM := func(op string) (int, map[string]any, string) {
+			hdrs := map[string]string{"X-Amz-Target": "secretsmanager." + op, "Content-Type": "application/x-amz-json-1.1"}
+			c, b := h.callGateway(r.Context(), caller, reg, "secretsmanager", http.MethodPost, "/", hdrs, payload)
+			var m map[string]any
+			if c < 400 {
+				_ = json.Unmarshal([]byte(b), &m)
+			}
+			return c, m, b
+		}
+		dCode, desc, dRaw := callSM("DescribeSecret")
+		if dCode >= 400 {
+			writeJSON(w, dCode, map[string]string{"error": dRaw})
+			return
+		}
+		_, vers, _ := callSM("ListSecretVersionIds")
+		pCode, pol, pRaw := callSM("GetResourcePolicy")
+		polStr := ""
+		polErr := ""
+		if pCode < 400 && pol != nil {
+			polStr, _ = pol["ResourcePolicy"].(string)
+		} else if pCode >= 400 && !strings.Contains(pRaw, "ResourceNotFound") && pCode != http.StatusNotFound {
+			polErr = pRaw
+		}
+		var versList any = []any{}
+		if vers != nil && vers["Versions"] != nil {
+			versList = vers["Versions"]
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"description":     desc,
+			"versions":        versList,
+			"resource_policy": polStr,
+			"policy_error":    polErr,
+		})
+	})
+
+	h.mux.HandleFunc("GET /api/console/ssm/parameter/history", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		name := r.URL.Query().Get("name")
+		if name == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+			return
+		}
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
+		reg := h.resolveRegion(r, sess)
+		hPayload, _ := json.Marshal(map[string]any{"Name": name, "WithDecryption": true})
+		hHdrs := map[string]string{"X-Amz-Target": "AmazonSSM.GetParameterHistory", "Content-Type": "application/x-amz-json-1.1"}
+		hCode, hBody := h.callGateway(r.Context(), caller, reg, "ssm", http.MethodPost, "/", hHdrs, hPayload)
+		if hCode >= 400 && hCode != http.StatusNotFound {
+			writeJSON(w, hCode, map[string]string{"error": hBody})
+			return
+		}
+		var hist map[string]any
+		if hCode < 400 {
+			_ = json.Unmarshal([]byte(hBody), &hist)
+		}
+		tPayload, _ := json.Marshal(map[string]string{"ResourceType": "Parameter", "ResourceId": name})
+		tHdrs := map[string]string{"X-Amz-Target": "AmazonSSM.ListTagsForResource", "Content-Type": "application/x-amz-json-1.1"}
+		tCode, tBody := h.callGateway(r.Context(), caller, reg, "ssm", http.MethodPost, "/", tHdrs, tPayload)
+		var tags map[string]any
+		if tCode < 400 {
+			_ = json.Unmarshal([]byte(tBody), &tags)
+		}
+		var paramsList any = []any{}
+		if hist != nil && hist["Parameters"] != nil {
+			paramsList = hist["Parameters"]
+		}
+		var tagList any = []any{}
+		if tags != nil && tags["TagList"] != nil {
+			tagList = tags["TagList"]
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"parameters": paramsList,
+			"tags":       tagList,
+		})
+	})
+
+	h.mux.HandleFunc("GET /api/console/ssm/commands", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
+		if h.deps.SSM == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"commands": []any{}})
+			return
+		}
+		cmds, _ := h.deps.SSM.ListCommands(r.Context(), sess.ID, acct, reg)
+		if cmds == nil {
+			cmds = []ssm.Command{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"commands": cmds})
 	})
 
 	h.mux.HandleFunc("GET /api/console/vpc/overview", func(w http.ResponseWriter, r *http.Request) {

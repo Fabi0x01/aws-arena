@@ -15,9 +15,11 @@ import (
 )
 
 type Service struct {
-	store     *Store
-	eval      *Evaluator
-	onNewKey  func(ctx context.Context, sessionID, accountID, principalARN, accessKeyID, secretAccessKey string)
+	store       *Store
+	eval        *Evaluator
+	onNewKey    func(ctx context.Context, sessionID, accountID, principalARN, accessKeyID, secretAccessKey string)
+	onKeyStatus func(ctx context.Context, sessionID, accessKeyID string, active bool)
+	onKeyDelete func(ctx context.Context, sessionID, accessKeyID string)
 }
 
 func NewService(store *Store, eval *Evaluator) *Service {
@@ -26,6 +28,14 @@ func NewService(store *Store, eval *Evaluator) *Service {
 
 func (s *Service) SetAccessKeyHook(fn func(ctx context.Context, sessionID, accountID, principalARN, accessKeyID, secretAccessKey string)) {
 	s.onNewKey = fn
+}
+
+func (s *Service) SetAccessKeyStatusHook(fn func(ctx context.Context, sessionID, accessKeyID string, active bool)) {
+	s.onKeyStatus = fn
+}
+
+func (s *Service) SetAccessKeyDeleteHook(fn func(ctx context.Context, sessionID, accessKeyID string)) {
+	s.onKeyDelete = fn
 }
 
 func writeXML(w http.ResponseWriter, status int, body string) {
@@ -305,11 +315,12 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 
 	case "ListRoleTags":
 		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
-		if p, _ := s.store.GetPrincipal(ctx, sid, rARN); p == nil || p.AccountID != accountID {
+		p, _ := s.store.GetPrincipal(ctx, sid, rARN)
+		if p == nil || p.AccountID != accountID {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Role not found")
 			return true
 		}
-		writeXML(w, http.StatusOK, `<ListRoleTagsResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ListRoleTagsResult><Tags/><IsTruncated>false</IsTruncated></ListRoleTagsResult></ListRoleTagsResponse>`)
+		writeXML(w, http.StatusOK, fmt.Sprintf(`<ListRoleTagsResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ListRoleTagsResult>%s<IsTruncated>false</IsTruncated></ListRoleTagsResult></ListRoleTagsResponse>`, formatIAMTags(p.Tags)))
 		return true
 
 	case "ListInstanceProfilesForRole":
@@ -396,26 +407,38 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found")
 			return true
 		}
+		defVer := "v1"
+		if vers, _ := s.store.ListPolicyVersions(ctx, sid, polARN); len(vers) > 0 {
+			for _, v := range vers {
+				if v.IsDefault {
+					defVer = v.VersionID
+					break
+				}
+			}
+		}
 		attCount := s.countPolicyAttachments(ctx, sid, accountID, pol.ARN)
 		now := time.Now().UTC().Format(time.RFC3339)
-		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetPolicyResult><Policy><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>/</Path><DefaultVersionId>v1</DefaultVersionId><AttachmentCount>%d</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate><Tags/></Policy></GetPolicyResult></GetPolicyResponse>`, xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), attCount, now, now))
+		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetPolicyResult><Policy><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>/</Path><DefaultVersionId>%s</DefaultVersionId><AttachmentCount>%d</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate><Tags/></Policy></GetPolicyResult></GetPolicyResponse>`, xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), defVer, attCount, now, now))
 		return true
 
 	case "GetPolicyVersion":
 		polARN := r.Form.Get("PolicyArn")
 		verID := r.Form.Get("VersionId")
-		if verID != "" && verID != "v1" {
-			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy version not found: "+verID)
-			return true
-		}
 		pol, _ := s.store.GetPolicy(ctx, sid, polARN)
 		if pol == nil || pol.AccountID != accountID {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found")
 			return true
 		}
-		docJSON, _ := json.Marshal(pol.Document)
-		now := time.Now().UTC().Format(time.RFC3339)
-		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetPolicyVersionResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetPolicyVersionResult><PolicyVersion><Document>%s</Document><VersionId>v1</VersionId><IsDefaultVersion>true</IsDefaultVersion><CreateDate>%s</CreateDate></PolicyVersion></GetPolicyVersionResult></GetPolicyVersionResponse>`, xmlEscape(url.QueryEscape(string(docJSON))), now))
+		if verID == "" {
+			verID = "v1"
+		}
+		pv, _ := s.store.GetPolicyVersion(ctx, sid, polARN, verID)
+		if pv == nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy version not found: "+verID)
+			return true
+		}
+		docJSON, _ := json.Marshal(pv.Document)
+		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetPolicyVersionResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetPolicyVersionResult><PolicyVersion><Document>%s</Document><VersionId>%s</VersionId><IsDefaultVersion>%t</IsDefaultVersion><CreateDate>%s</CreateDate></PolicyVersion></GetPolicyVersionResult></GetPolicyVersionResponse>`, xmlEscape(url.QueryEscape(string(docJSON))), pv.VersionID, pv.IsDefault, pv.CreatedAt))
 		return true
 
 	case "ListPolicies":
@@ -424,7 +447,16 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		now := time.Now().UTC().Format(time.RFC3339)
 		var items strings.Builder
 		for _, pol := range pols {
-			fmt.Fprintf(&items, `<member><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>/</Path><DefaultVersionId>v1</DefaultVersionId><AttachmentCount>%d</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate></member>`, xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), attCounts[pol.ARN], now, now)
+			defVer := "v1"
+			if vers, _ := s.store.ListPolicyVersions(ctx, sid, pol.ARN); len(vers) > 0 {
+				for _, v := range vers {
+					if v.IsDefault {
+						defVer = v.VersionID
+						break
+					}
+				}
+			}
+			fmt.Fprintf(&items, `<member><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>/</Path><DefaultVersionId>%s</DefaultVersionId><AttachmentCount>%d</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate></member>`, xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), defVer, attCounts[pol.ARN], now, now)
 		}
 		writeXML(w, http.StatusOK, fmt.Sprintf(`<ListPoliciesResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ListPoliciesResult><Policies>%s</Policies><IsTruncated>false</IsTruncated></ListPoliciesResult></ListPoliciesResponse>`, items.String()))
 		return true
@@ -436,8 +468,12 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found")
 			return true
 		}
-		now := time.Now().UTC().Format(time.RFC3339)
-		writeXML(w, http.StatusOK, fmt.Sprintf(`<ListPolicyVersionsResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ListPolicyVersionsResult><Versions><member><VersionId>v1</VersionId><IsDefaultVersion>true</IsDefaultVersion><CreateDate>%s</CreateDate></member></Versions><IsTruncated>false</IsTruncated></ListPolicyVersionsResult></ListPolicyVersionsResponse>`, now))
+		vers, _ := s.store.ListPolicyVersions(ctx, sid, polARN)
+		var items strings.Builder
+		for _, v := range vers {
+			fmt.Fprintf(&items, `<member><VersionId>%s</VersionId><IsDefaultVersion>%t</IsDefaultVersion><CreateDate>%s</CreateDate></member>`, v.VersionID, v.IsDefault, v.CreatedAt)
+		}
+		writeXML(w, http.StatusOK, fmt.Sprintf(`<ListPolicyVersionsResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ListPolicyVersionsResult><Versions>%s</Versions><IsTruncated>false</IsTruncated></ListPolicyVersionsResult></ListPolicyVersionsResponse>`, items.String()))
 		return true
 
 	case "DeletePolicy":
@@ -450,6 +486,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
 		}
+		s.store.deletePolicyVersions(ctx, sid, polARN)
 		s.eval.Invalidate(sid)
 		writeXML(w, http.StatusOK, `<DeletePolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
@@ -630,10 +667,24 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 
 	case "CreateAccessKey":
 		userName := r.Form.Get("UserName")
+		if userName == "" {
+			if idx := strings.LastIndex(principalARN, ":user/"); idx >= 0 {
+				userName = principalARN[idx+len(":user/"):]
+			}
+		}
+		uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, userName)
+		if userName != "" {
+			if u, _ := s.store.GetPrincipal(ctx, sid, uARN); u == nil {
+				writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "User not found: "+userName)
+				return true
+			}
+		}
 		ak := randToken("AKIA", 8)
 		sk := randToken("", 20)
+		if userName != "" {
+			_ = s.store.RecordAccessKey(ctx, sid, uARN, ak)
+		}
 		if s.onNewKey != nil && userName != "" {
-			uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, userName)
 			s.onNewKey(ctx, sid, accountID, uARN, ak, sk)
 		}
 		writeXML(w, http.StatusOK, fmt.Sprintf(`<CreateAccessKeyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><CreateAccessKeyResult><AccessKey><UserName>%s</UserName><AccessKeyId>%s</AccessKeyId><SecretAccessKey>%s</SecretAccessKey><Status>Active</Status></AccessKey></CreateAccessKeyResult></CreateAccessKeyResponse>`, xmlEscape(userName), ak, sk))
@@ -671,7 +722,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 	}
 
-	return false
+	return s.serveM8Query(w, r, sid, accountID, principalARN, action)
 }
 
 func (s *Service) policyAttachmentCounts(ctx context.Context, sid, accountID string) map[string]int {

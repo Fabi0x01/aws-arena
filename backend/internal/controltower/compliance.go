@@ -3,6 +3,7 @@ package controltower
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
@@ -29,18 +30,26 @@ func (s *Service) EvaluateCompliance(ctx context.Context, sessionID string) ([]C
 		for _, a := range accts {
 			switch ec.ControlIdentifier {
 			case ControlDetectPublicSGSSH:
-				findings = append(findings, s.checkPublicSSH(ctx, sessionID, a.ID, ec.TargetOUID, def)...)
+				findings = append(findings, s.checkPublicPort(ctx, sessionID, a.ID, ec.TargetOUID, def, 22, "SSH")...)
+			case ControlDetectPublicSGRDP:
+				findings = append(findings, s.checkPublicPort(ctx, sessionID, a.ID, ec.TargetOUID, def, 3389, "RDP")...)
 			case ControlDetectUnencryptEBS:
 				findings = append(findings, s.checkUnencryptedEBS(ctx, sessionID, a.ID, ec.TargetOUID, def)...)
 			case ControlDetectMissingS3VPCE:
 				findings = append(findings, s.checkMissingS3VPCE(ctx, sessionID, a.ID, ec.TargetOUID, def)...)
+			case ControlDetectIMDSv1:
+				findings = append(findings, s.checkIMDSv1(ctx, sessionID, a.ID, ec.TargetOUID, def)...)
+			case ControlDetectVPCNoFlowLogs:
+				findings = append(findings, s.checkVPCNoFlowLogs(ctx, sessionID, a.ID, ec.TargetOUID, def)...)
+			case ControlDetectIAMAdminNoBound:
+				findings = append(findings, s.checkIAMAdminNoBoundary(ctx, sessionID, a.ID, ec.TargetOUID, def)...)
 			}
 		}
 	}
 	return findings, nil
 }
 
-func (s *Service) checkPublicSSH(ctx context.Context, sid, accountID, ouID string, def ControlDefinition) []ComplianceFinding {
+func (s *Service) checkPublicPort(ctx context.Context, sid, accountID, ouID string, def ControlDefinition, port int, label string) []ComplianceFinding {
 	if s.ec2Store == nil {
 		return nil
 	}
@@ -50,23 +59,112 @@ func (s *Service) checkPublicSSH(ctx context.Context, sid, accountID, ouID strin
 		bad := false
 		for _, r := range g.Ingress {
 			proto := strings.ToLower(r.Protocol)
-			openSSH := (proto == "tcp" || proto == "6" || proto == "-1") &&
-				((r.FromPort == 0 && r.ToPort == 0) || (r.FromPort <= 22 && r.ToPort >= 22)) &&
+			openPort := (proto == "tcp" || proto == "6" || proto == "-1") &&
+				((r.FromPort == 0 && r.ToPort == 0) || (r.FromPort <= port && r.ToPort >= port)) &&
 				r.CidrIP == "0.0.0.0/0"
-			if openSSH {
+			if openPort {
 				bad = true
 				break
 			}
 		}
 		status := "COMPLIANT"
-		msg := "no unrestricted SSH ingress"
+		msg := fmt.Sprintf("no unrestricted %s ingress", label)
 		if bad {
 			status = "NON_COMPLIANT"
-			msg = "Security Group allows inbound TCP/22 from 0.0.0.0/0"
+			msg = fmt.Sprintf("Security Group allows inbound TCP/%d from 0.0.0.0/0", port)
 		}
 		out = append(out, ComplianceFinding{
 			ControlIdentifier: def.Identifier, ControlName: def.Name, TargetOUID: ouID,
 			AccountID: accountID, ResourceID: g.ID, Status: status, Message: msg,
+		})
+	}
+	return out
+}
+
+func (s *Service) checkIMDSv1(ctx context.Context, sid, accountID, ouID string, def ControlDefinition) []ComplianceFinding {
+	if s.ec2Store == nil {
+		return nil
+	}
+	insts, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](ctx, s.ec2Store, sid, accountID, "instance")
+	var out []ComplianceFinding
+	for _, inst := range insts {
+		if inst.State == "terminated" {
+			continue
+		}
+		status := "COMPLIANT"
+		msg := "IMDSv2 required"
+		if inst.HttpTokens != "required" {
+			status = "NON_COMPLIANT"
+			msg = fmt.Sprintf("EC2 instance allows IMDSv1 (HttpTokens=%q)", inst.HttpTokens)
+		}
+		out = append(out, ComplianceFinding{
+			ControlIdentifier: def.Identifier, ControlName: def.Name, TargetOUID: ouID,
+			AccountID: accountID, ResourceID: inst.ID, Status: status, Message: msg,
+		})
+	}
+	return out
+}
+
+func (s *Service) checkVPCNoFlowLogs(ctx context.Context, sid, accountID, ouID string, def ControlDefinition) []ComplianceFinding {
+	if s.ec2Store == nil {
+		return nil
+	}
+	vpcs, _ := ec2cp.ListTypedByAccount[ec2cp.VPC](ctx, s.ec2Store, sid, accountID, "vpc")
+	fls, _ := ec2cp.ListTypedByAccount[ec2cp.FlowLog](ctx, s.ec2Store, sid, accountID, "flowlog")
+	var out []ComplianceFinding
+	for _, v := range vpcs {
+		hasActive := false
+		for _, fl := range fls {
+			if fl.ResourceID == v.ID && fl.Status == "ACTIVE" {
+				hasActive = true
+				break
+			}
+		}
+		status := "COMPLIANT"
+		msg := "active VPC Flow Log attached"
+		if !hasActive {
+			status = "NON_COMPLIANT"
+			msg = "VPC has no ACTIVE Flow Log"
+		}
+		out = append(out, ComplianceFinding{
+			ControlIdentifier: def.Identifier, ControlName: def.Name, TargetOUID: ouID,
+			AccountID: accountID, ResourceID: v.ID, Status: status, Message: msg,
+		})
+	}
+	return out
+}
+
+func (s *Service) checkIAMAdminNoBoundary(ctx context.Context, sid, accountID, ouID string, def ControlDefinition) []ComplianceFinding {
+	if s.iamStore == nil {
+		return nil
+	}
+	princs, _ := s.iamStore.ListPrincipalsByAccount(ctx, sid, accountID, "")
+	var out []ComplianceFinding
+	for _, p := range princs {
+		if p.Kind != "user" && p.Kind != "role" {
+			continue
+		}
+		hasWildcard := false
+		for _, doc := range p.InlinePolicies {
+			for _, st := range doc.Statement {
+				if st.Effect == "Allow" && slices.Contains(st.Action, "*") && slices.Contains(st.Resource, "*") {
+					hasWildcard = true
+					break
+				}
+			}
+		}
+		if !hasWildcard {
+			continue
+		}
+		status := "COMPLIANT"
+		msg := "permissions boundary set"
+		if p.PermissionsBoundary == "" {
+			status = "NON_COMPLIANT"
+			msg = fmt.Sprintf("IAM %s grants wildcard Allow without a Permissions Boundary", p.Kind)
+		}
+		out = append(out, ComplianceFinding{
+			ControlIdentifier: def.Identifier, ControlName: def.Name, TargetOUID: ouID,
+			AccountID: accountID, ResourceID: p.ARN, Status: status, Message: msg,
 		})
 	}
 	return out

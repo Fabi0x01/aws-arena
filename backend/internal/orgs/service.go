@@ -665,7 +665,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		writeOrgsJSON(w, http.StatusOK, map[string]any{"Parents": parents})
 		return true
 	}
-	return false
+	return s.serveM8Op(w, ctx, sid, acct, p.Operation, body, str)
 }
 
 func writeOrgsJSON(w http.ResponseWriter, status int, payload any) {

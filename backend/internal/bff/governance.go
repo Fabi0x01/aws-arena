@@ -62,13 +62,23 @@ func (h *Handler) registerGovernanceRoutes() {
 		if atts == nil {
 			atts = []orgs.Attachment{}
 		}
+		delegated, _ := st.ListDelegatedAdmins(ctx, sess.ID, "")
+		tagsMap, _ := st.ListAllTags(ctx, sess.ID)
+		if delegated == nil {
+			delegated = []orgs.DelegatedAdministrator{}
+		}
+		if tagsMap == nil {
+			tagsMap = map[string][]orgs.Tag{}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"organization": org,
-			"roots":        roots,
-			"ous":          ouList,
-			"accounts":     acctList,
-			"policies":     pols,
-			"attachments":  atts,
+			"organization":     org,
+			"roots":            roots,
+			"ous":              ouList,
+			"accounts":         acctList,
+			"policies":         pols,
+			"attachments":      atts,
+			"delegated_admins": delegated,
+			"tags":             tagsMap,
 		})
 	})
 

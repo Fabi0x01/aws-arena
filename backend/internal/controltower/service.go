@@ -15,6 +15,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
@@ -29,11 +30,16 @@ type Service struct {
 	db       *db.Store
 	orgs     *orgs.Service
 	ec2Store *ec2cp.Store
+	iamStore *iam.Store
 	onWarm   func(ctx context.Context, sessionID, accountID, region string)
 }
 
 func NewService(d *db.Store, orgsSvc *orgs.Service, ec2Store *ec2cp.Store) *Service {
 	return &Service{db: d, orgs: orgsSvc, ec2Store: ec2Store}
+}
+
+func (s *Service) SetIAMStore(st *iam.Store) {
+	s.iamStore = st
 }
 
 func (s *Service) SetAccountWarmHook(fn func(ctx context.Context, sessionID, accountID, region string)) {
@@ -473,6 +479,66 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			findings = []ComplianceFinding{}
 		}
 		writeCTJSON(w, http.StatusOK, map[string]any{"findings": findings})
+		return true
+
+	case "UpdateLandingZone":
+		org, err := s.orgs.Store().GetOrganization(ctx, sid)
+		if err != nil || org == nil || org.MasterAccountID != acct {
+			writeErr(http.StatusForbidden, "AccessDeniedException", orgs.ErrMgmtAccountOnly.Error())
+			return true
+		}
+		lz, _ := s.GetLandingZone(ctx, sid)
+		if lz == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", ErrLZNotFound.Error())
+			return true
+		}
+		if v := str("version"); v != "" {
+			lz.Version = v
+		}
+		lz.Status = "ACTIVE"
+		if raw, err := json.Marshal(lz); err == nil {
+			_, _ = s.db.DB().ExecContext(ctx,
+				`UPDATE ct_state SET data_json=?, updated_at=? WHERE session_id=? AND kind='landing_zone' AND id='default'`,
+				string(raw), time.Now().UTC().Format(time.RFC3339), sid)
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": "op-" + randID(6), "landingZone": lz})
+		return true
+
+	case "ResetLandingZone":
+		org, err := s.orgs.Store().GetOrganization(ctx, sid)
+		if err != nil || org == nil || org.MasterAccountID != acct {
+			writeErr(http.StatusForbidden, "AccessDeniedException", orgs.ErrMgmtAccountOnly.Error())
+			return true
+		}
+		lz, _ := s.GetLandingZone(ctx, sid)
+		if lz == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", ErrLZNotFound.Error())
+			return true
+		}
+		lz.Status = "ACTIVE"
+		if raw, err := json.Marshal(lz); err == nil {
+			_, _ = s.db.DB().ExecContext(ctx,
+				`UPDATE ct_state SET data_json=?, updated_at=? WHERE session_id=? AND kind='landing_zone' AND id='default'`,
+				string(raw), time.Now().UTC().Format(time.RFC3339), sid)
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": "op-" + randID(6)})
+		return true
+
+	case "UpdateEnabledControl":
+		org, err := s.orgs.Store().GetOrganization(ctx, sid)
+		if err != nil || org == nil || org.MasterAccountID != acct {
+			writeErr(http.StatusForbidden, "AccessDeniedException", orgs.ErrMgmtAccountOnly.Error())
+			return true
+		}
+		ecARN := str("enabledControlIdentifier")
+		list, _ := s.ListEnabledControls(ctx, sid)
+		for _, ec := range list {
+			if ec.Arn == ecARN {
+				writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": "op-" + randID(6)})
+				return true
+			}
+		}
+		writeErr(http.StatusNotFound, "ResourceNotFoundException", "enabled control not found")
 		return true
 	}
 	return false

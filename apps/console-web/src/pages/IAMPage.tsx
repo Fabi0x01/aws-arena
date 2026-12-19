@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
@@ -19,9 +21,16 @@ import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { apiGet } from "../api";
 import { awsQuery, extractXmlBlocks, extractXmlFirst, prettyJson } from "../awsClient";
+import { OIDCProvidersView, STSDecoderView, VisualPolicyBuilder, type OIDCPrincipal } from "../components/IAMExtras";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+
+interface IAMAccessKey {
+  access_key_id: string;
+  status: string;
+  created_at: string;
+}
 
 interface IAMPrincipal {
   arn: string;
@@ -34,6 +43,21 @@ interface IAMPrincipal {
   permissions_boundary?: string;
   groups?: string[];
   roles?: string[];
+  access_keys?: IAMAccessKey[];
+  tags?: Record<string, string>;
+}
+
+interface PolicyVersionItem {
+  version_id: string;
+  document: unknown;
+  is_default: boolean;
+  created_at: string;
+}
+
+interface PolicyDetailResp {
+  policy?: IAMPolicy;
+  versions: PolicyVersionItem[];
+  entities: { users: IAMPrincipal[]; groups: IAMPrincipal[]; roles: IAMPrincipal[] };
 }
 
 interface IAMPolicy {
@@ -48,7 +72,9 @@ interface IAMOverview {
   groups: IAMPrincipal[];
   roles: IAMPrincipal[];
   instance_profiles: IAMPrincipal[];
+  oidc_providers?: OIDCPrincipal[];
   policies: IAMPolicy[];
+  account_summary?: Record<string, number>;
 }
 
 const TRUST_PRESETS: Record<string, string> = {
@@ -92,13 +118,18 @@ export function IAMPage() {
   const [createdKey, setCreatedKey] = useState<{ user: string; ak: string; sk: string } | null>(null);
 
   // Inline policy modal / editor
-  const [inlineModal, setInlineModal] = useState<{ kind: "user" | "role"; name: string } | null>(null);
+  const [inlineModal, setInlineModal] = useState<{ kind: "user" | "role" | "group"; name: string } | null>(null);
   const [inlineName, setInlineName] = useState("inline-policy");
   const [inlineDoc, setInlineDoc] = useState(DEFAULT_POLICY_DOC);
 
   // Attach managed policy modal
-  const [attachModal, setAttachModal] = useState<{ kind: "user" | "role"; name: string } | null>(null);
+  const [attachModal, setAttachModal] = useState<{ kind: "user" | "role" | "group"; name: string } | null>(null);
   const [attachPolicyArn, setAttachPolicyArn] = useState("");
+
+  // Tag & Policy Version state
+  const [tagKey, setTagKey] = useState("");
+  const [tagVal, setTagVal] = useState("");
+  const [polVerModal, setPolVerModal] = useState<{ policyArn: string; doc: string; setDefault: boolean } | null>(null);
 
   // Trust policy modal
   const [trustModal, setTrustModal] = useState<{ roleName: string; doc: string } | null>(null);
@@ -123,6 +154,12 @@ export function IAMPage() {
   const roles = data?.roles ?? [];
   const profiles = data?.instance_profiles ?? [];
   const policies = data?.policies ?? [];
+
+  const polDetailQ = useQuery({
+    queryKey: ["iam-policy-detail", selectedArn],
+    queryFn: () => apiGet<PolicyDetailResp>(`/api/console/iam/policy/detail?arn=${encodeURIComponent(selectedArn!)}`),
+    enabled: view === "policies" && Boolean(selectedArn && selectedArn.includes(":policy/")),
+  });
 
   const usersCol = useResourceCollection({
     items: users,
@@ -149,6 +186,7 @@ export function IAMPage() {
 
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["iam"] });
+    qc.invalidateQueries({ queryKey: ["iam-policy-detail"] });
     qc.invalidateQueries({ queryKey: ["home-counts"] });
   };
 
@@ -168,6 +206,8 @@ export function IAMPage() {
   // Clear selection when switching sub-views
   useEffect(() => {
     setSelectedArn(null);
+    setTagKey("");
+    setTagVal("");
     clearSplitPanel();
     usersCol.setFilteringText("");
     groupsCol.setFilteringText("");
@@ -175,6 +215,11 @@ export function IAMPage() {
     policiesCol.setFilteringText("");
     profilesCol.setFilteringText("");
   }, [view, clearSplitPanel]);
+
+  useEffect(() => {
+    setTagKey("");
+    setTagVal("");
+  }, [selectedArn]);
 
   // Populate bottom SplitPanel for selected resource
   useEffect(() => {
@@ -295,6 +340,40 @@ export function IAMPage() {
                   </SpaceBetween>
                 ),
               },
+              {
+                id: "tags",
+                label: `Tags (${Object.keys(r.tags || {}).length})`,
+                content: (
+                  <SpaceBetween size="s">
+                    <SpaceBetween direction="horizontal" size="xs">
+                      <Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} placeholder="Key" />
+                      <Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} placeholder="Value" />
+                      <Button
+                        disabled={!tagKey.trim() || busy}
+                        onClick={() =>
+                          runAction("Tagged role", async () => {
+                            await awsQuery("iam", "TagRole", { RoleName: r.name, "Tags.member.1.Key": tagKey.trim(), "Tags.member.1.Value": tagVal });
+                            setTagKey("");
+                            setTagVal("");
+                          })
+                        }
+                      >
+                        Add tag
+                      </Button>
+                    </SpaceBetween>
+                    <Table
+                      variant="embedded"
+                      items={Object.entries(r.tags || {}).map(([k, v]) => ({ k, v }))}
+                      columnDefinitions={[
+                        { id: "k", header: "Key", cell: (t) => <span className="aws-mono">{t.k}</span> },
+                        { id: "v", header: "Value", cell: (t) => t.v },
+                        { id: "rm", header: "Action", cell: (t) => <Button variant="inline-link" onClick={() => runAction("Removed tag", () => awsQuery("iam", "UntagRole", { RoleName: r.name, "TagKeys.member.1": t.k }))}>Remove</Button> },
+                      ]}
+                      empty={<Box>No tags.</Box>}
+                    />
+                  </SpaceBetween>
+                ),
+              },
             ]}
           />
         ),
@@ -396,7 +475,7 @@ export function IAMPage() {
                 id: "creds",
                 label: "Security credentials",
                 content: (
-                  <SpaceBetween size="s">
+                  <SpaceBetween size="m">
                     <Box>ARN: <span className="aws-mono">{u.arn}</span></Box>
                     <Button
                       variant="primary"
@@ -409,6 +488,7 @@ export function IAMPage() {
                             sk: extractXmlFirst(xml, "SecretAccessKey"),
                           });
                           notifySuccess(`Created access key for ${u.name}`);
+                          refresh();
                         } catch (e) {
                           notifyError("CreateAccessKey failed", e instanceof Error ? e.message : String(e));
                         }
@@ -416,6 +496,82 @@ export function IAMPage() {
                     >
                       Create access key
                     </Button>
+                    <Table
+                      variant="embedded"
+                      items={u.access_keys ?? []}
+                      columnDefinitions={[
+                        { id: "ak", header: "Access key ID", cell: (k) => <span className="aws-mono">{k.access_key_id}</span> },
+                        { id: "st", header: "Status", cell: (k) => <Badge color={k.status === "Active" ? "green" : "grey"}>{k.status}</Badge> },
+                        { id: "dt", header: "Created", cell: (k) => k.created_at || "—" },
+                        {
+                          id: "act",
+                          header: "Actions",
+                          cell: (k) => (
+                            <SpaceBetween direction="horizontal" size="xs">
+                              <Button
+                                variant="inline-link"
+                                onClick={() =>
+                                  runAction(k.status === "Active" ? "Deactivated access key" : "Activated access key", () =>
+                                    awsQuery("iam", "UpdateAccessKey", {
+                                      UserName: u.name,
+                                      AccessKeyId: k.access_key_id,
+                                      Status: k.status === "Active" ? "Inactive" : "Active",
+                                    }),
+                                  )
+                                }
+                              >
+                                {k.status === "Active" ? "Deactivate" : "Activate"}
+                              </Button>
+                              <Button
+                                variant="inline-link"
+                                onClick={() =>
+                                  runAction("Deleted access key", () =>
+                                    awsQuery("iam", "DeleteAccessKey", { UserName: u.name, AccessKeyId: k.access_key_id }),
+                                  )
+                                }
+                              >
+                                Delete
+                              </Button>
+                            </SpaceBetween>
+                          ),
+                        },
+                      ]}
+                      empty={<Box>No access keys for this user.</Box>}
+                    />
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "tags",
+                label: `Tags (${Object.keys(u.tags || {}).length})`,
+                content: (
+                  <SpaceBetween size="s">
+                    <SpaceBetween direction="horizontal" size="xs">
+                      <Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} placeholder="Key" />
+                      <Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} placeholder="Value" />
+                      <Button
+                        disabled={!tagKey.trim() || busy}
+                        onClick={() =>
+                          runAction("Tagged user", async () => {
+                            await awsQuery("iam", "TagUser", { UserName: u.name, "Tags.member.1.Key": tagKey.trim(), "Tags.member.1.Value": tagVal });
+                            setTagKey("");
+                            setTagVal("");
+                          })
+                        }
+                      >
+                        Add tag
+                      </Button>
+                    </SpaceBetween>
+                    <Table
+                      variant="embedded"
+                      items={Object.entries(u.tags || {}).map(([k, v]) => ({ k, v }))}
+                      columnDefinitions={[
+                        { id: "k", header: "Key", cell: (t) => <span className="aws-mono">{t.k}</span> },
+                        { id: "v", header: "Value", cell: (t) => t.v },
+                        { id: "rm", header: "Action", cell: (t) => <Button variant="inline-link" onClick={() => runAction("Removed tag", () => awsQuery("iam", "UntagUser", { UserName: u.name, "TagKeys.member.1": t.k }))}>Remove</Button> },
+                      ]}
+                      empty={<Box>No tags.</Box>}
+                    />
                   </SpaceBetween>
                 ),
               },
@@ -426,13 +582,86 @@ export function IAMPage() {
     } else if (view === "policies") {
       const p = policies.find((x) => x.arn === selectedArn);
       if (!p) { clearSplitPanel(); return; }
+      const versions = polDetailQ.data?.versions ?? [];
+      const entities = polDetailQ.data?.entities ?? { users: [], groups: [], roles: [] };
+      const entityCount = entities.users.length + entities.groups.length + entities.roles.length;
       setSplitPanel({
         header: `Policy: ${p.name}`,
         content: (
-          <SpaceBetween size="s">
-            <Box>ARN: <span className="aws-mono">{p.arn}</span></Box>
-            <pre className="aws-mono" style={{ margin: 0, fontSize: 12, overflowX: "auto" }}>{prettyJson(p.document)}</pre>
-          </SpaceBetween>
+          <Tabs
+            tabs={[
+              {
+                id: "doc",
+                label: "Permissions",
+                content: (
+                  <SpaceBetween size="s">
+                    <Box>ARN: <span className="aws-mono">{p.arn}</span></Box>
+                    <pre className="aws-mono" style={{ margin: 0, fontSize: 12, overflowX: "auto" }}>{prettyJson(p.document)}</pre>
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "versions",
+                label: `Policy versions (${versions.length})`,
+                content: (
+                  <SpaceBetween size="s">
+                    <Button
+                      variant="primary"
+                      onClick={() => setPolVerModal({ policyArn: p.arn, doc: prettyJson(p.document), setDefault: true })}
+                    >
+                      Create new version
+                    </Button>
+                    <Table
+                      variant="embedded"
+                      items={versions}
+                      columnDefinitions={[
+                        { id: "vid", header: "Version", cell: (v) => <SpaceBetween direction="horizontal" size="xs"><span className="aws-mono">{v.version_id}</span>{v.is_default && <Badge color="green">Default</Badge>}</SpaceBetween> },
+                        { id: "dt", header: "Created", cell: (v) => v.created_at || "—" },
+                        {
+                          id: "act",
+                          header: "Actions",
+                          cell: (v) => (
+                            <SpaceBetween direction="horizontal" size="xs">
+                              <Button
+                                disabled={v.is_default || busy}
+                                onClick={() => runAction(`Set ${v.version_id} as default`, () => awsQuery("iam", "SetDefaultPolicyVersion", { PolicyArn: p.arn, VersionId: v.version_id }))}
+                              >
+                                Set default
+                              </Button>
+                              <Button
+                                disabled={v.is_default || busy}
+                                onClick={() => runAction(`Deleted ${v.version_id}`, () => awsQuery("iam", "DeletePolicyVersion", { PolicyArn: p.arn, VersionId: v.version_id }))}
+                              >
+                                Delete
+                              </Button>
+                            </SpaceBetween>
+                          ),
+                        },
+                      ]}
+                      empty={<Box>Loading versions...</Box>}
+                    />
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "entities",
+                label: `Entities attached (${entityCount})`,
+                content: (
+                  <SpaceBetween size="s">
+                    {entityCount === 0 ? (
+                      <Box color="text-body-secondary">Not attached to any users, groups, or roles.</Box>
+                    ) : (
+                      <>
+                        {entities.users.length > 0 && <Box><strong>Users:</strong> {entities.users.map((x) => x.name).join(", ")}</Box>}
+                        {entities.groups.length > 0 && <Box><strong>Groups:</strong> {entities.groups.map((x) => x.name).join(", ")}</Box>}
+                        {entities.roles.length > 0 && <Box><strong>Roles:</strong> {entities.roles.map((x) => x.name).join(", ")}</Box>}
+                      </>
+                    )}
+                  </SpaceBetween>
+                ),
+              },
+            ]}
+          />
         ),
       });
     } else if (view === "instance-profiles") {
@@ -472,28 +701,83 @@ export function IAMPage() {
       setSplitPanel({
         header: `Group: ${g.name}`,
         content: (
-          <SpaceBetween size="s">
-            <Box>Members ({members.length}):</Box>
-            {members.map((m) => (
-              <div key={m.arn} style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span>{m.name}</span>
-                <Button
-                  onClick={() =>
-                    runAction("Removed user from group", () =>
-                      awsQuery("iam", "RemoveUserFromGroup", { UserName: m.name, GroupName: g.name }),
-                    )
-                  }
-                >
-                  Remove
-                </Button>
-              </div>
-            ))}
-          </SpaceBetween>
+          <Tabs
+            tabs={[
+              {
+                id: "users",
+                label: `Users (${members.length})`,
+                content: (
+                  <SpaceBetween size="s">
+                    {members.length === 0 && <Box color="text-body-secondary">No users in this group.</Box>}
+                    {members.map((m) => (
+                      <div key={m.arn} style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <span>{m.name}</span>
+                        <Button
+                          onClick={() =>
+                            runAction("Removed user from group", () =>
+                              awsQuery("iam", "RemoveUserFromGroup", { UserName: m.name, GroupName: g.name }),
+                            )
+                          }
+                        >
+                          Remove
+                        </Button>
+                      </div>
+                    ))}
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "perms",
+                label: "Permissions",
+                content: (
+                  <SpaceBetween size="m">
+                    <SpaceBetween direction="horizontal" size="xs">
+                      <Button onClick={() => { setAttachPolicyArn(policies[0]?.arn || ""); setAttachModal({ kind: "group", name: g.name }); }}>
+                        Attach managed policy
+                      </Button>
+                      <Button onClick={() => { setInlineName("inline-policy"); setInlineDoc(DEFAULT_POLICY_DOC); setInlineModal({ kind: "group", name: g.name }); }}>
+                        Add inline policy
+                      </Button>
+                    </SpaceBetween>
+                    <Header variant="h3">Attached managed policies ({g.attached_policies?.length || 0})</Header>
+                    {(g.attached_policies || []).map((pArn) => (
+                      <div key={pArn} style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <span className="aws-mono">{pArn}</span>
+                        <Button onClick={() => runAction("Detached group policy", () => awsQuery("iam", "DetachGroupPolicy", { GroupName: g.name, PolicyArn: pArn }))}>
+                          Detach
+                        </Button>
+                      </div>
+                    ))}
+                    <Header variant="h3">Inline policies ({Object.keys(g.inline_policies || {}).length})</Header>
+                    {Object.entries(g.inline_policies || {}).map(([pName, doc]) => (
+                      <Container
+                        key={pName}
+                        header={
+                          <Header
+                            variant="h3"
+                            actions={
+                              <Button onClick={() => runAction("Deleted group inline policy", () => awsQuery("iam", "DeleteGroupPolicy", { GroupName: g.name, PolicyName: pName }))}>
+                                Delete
+                              </Button>
+                            }
+                          >
+                            {pName}
+                          </Header>
+                        }
+                      >
+                        <pre className="aws-mono" style={{ margin: 0, fontSize: 12 }}>{prettyJson(doc)}</pre>
+                      </Container>
+                    ))}
+                  </SpaceBetween>
+                ),
+              },
+            ]}
+          />
         ),
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedArn, view, data]);
+  }, [selectedArn, view, data, polDetailQ.data, tagKey, tagVal, busy]);
 
   const handleCreateSubmit = async () => {
     const name = formName.trim();
@@ -560,15 +844,27 @@ export function IAMPage() {
               <div><Box variant="awsui-key-label">Policies</Box><Link fontSize="heading-xl" onFollow={() => navigate("iam", "policies")}>{policies.length}</Link></div>
               <div><Box variant="awsui-key-label">Instance profiles</Box><Link fontSize="heading-xl" onFollow={() => navigate("iam", "instance-profiles")}>{profiles.length}</Link></div>
             </ColumnLayout>
+            {data?.account_summary && (
+              <Box margin={{ top: "m" }} variant="small" color="text-body-secondary">
+                Access keys present: <strong>{data.account_summary.AccountAccessKeysPresent ?? 0}</strong> · OIDC providers: <strong>{data.account_summary.Providers ?? 0}</strong> · Attached policies: <strong>{data.account_summary.AttachedPoliciesPerUser ?? 0}</strong>
+              </Box>
+            )}
           </Container>
-          <Container header={<Header variant="h2">Access reports</Header>}>
+          <Container header={<Header variant="h2">Access reports &amp; builder</Header>}>
             <SpaceBetween size="s">
               <Box>Test identity policies, inline policies, permissions boundaries, and SCPs with the interactive simulator.</Box>
-              <Button variant="primary" onClick={() => navigate("iam", "simulator")}>Open Policy Simulator</Button>
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button variant="primary" onClick={() => navigate("iam", "simulator")}>Open Policy Simulator</Button>
+                <Button onClick={() => navigate("iam", "oidc")}>Manage OIDC Providers</Button>
+                <Button onClick={() => navigate("iam", "sts")}>Open STS Decoder</Button>
+              </SpaceBetween>
             </SpaceBetween>
           </Container>
         </>
       )}
+
+      {view === "oidc" && <OIDCProvidersView providers={data?.oidc_providers ?? []} />}
+      {view === "sts" && <STSDecoderView />}
 
       {view === "users" && (
         <Table
@@ -872,9 +1168,14 @@ export function IAMPage() {
             </>
           )}
           {createKind === "policy" && (
-            <FormField label="Policy document JSON">
-              <Textarea rows={10} className="aws-code-editor" value={formDoc} onChange={({ detail }) => setFormDoc(detail.value)} />
-            </FormField>
+            <>
+              <FormField label="Visual Policy Builder (optional)">
+                <VisualPolicyBuilder onApply={(doc) => setFormDoc(doc)} />
+              </FormField>
+              <FormField label="Policy document JSON">
+                <Textarea rows={10} className="aws-code-editor" value={formDoc} onChange={({ detail }) => setFormDoc(detail.value)} />
+              </FormField>
+            </>
           )}
         </SpaceBetween>
       </Modal>
@@ -912,6 +1213,8 @@ export function IAMPage() {
                     JSON.parse(inlineDoc);
                     if (inlineModal.kind === "user") {
                       await awsQuery("iam", "PutUserPolicy", { UserName: inlineModal.name, PolicyName: inlineName, PolicyDocument: inlineDoc });
+                    } else if (inlineModal.kind === "group") {
+                      await awsQuery("iam", "PutGroupPolicy", { GroupName: inlineModal.name, PolicyName: inlineName, PolicyDocument: inlineDoc });
                     } else {
                       await awsQuery("iam", "PutRolePolicy", { RoleName: inlineModal.name, PolicyName: inlineName, PolicyDocument: inlineDoc });
                     }
@@ -927,7 +1230,10 @@ export function IAMPage() {
       >
         <SpaceBetween size="m">
           <FormField label="Policy name"><Input value={inlineName} onChange={({ detail }) => setInlineName(detail.value)} /></FormField>
-          <FormField label="Policy JSON"><Textarea rows={10} className="aws-code-editor" value={inlineDoc} onChange={({ detail }) => setInlineDoc(detail.value)} /></FormField>
+          <FormField label="Visual Policy Builder (optional)">
+            <VisualPolicyBuilder onApply={(doc) => setInlineDoc(doc)} />
+          </FormField>
+        <FormField label="Policy JSON"><Textarea rows={10} className="aws-code-editor" value={inlineDoc} onChange={({ detail }) => setInlineDoc(detail.value)} /></FormField>
         </SpaceBetween>
       </Modal>
 
@@ -947,6 +1253,8 @@ export function IAMPage() {
                   await runAction("Attached managed policy", async () => {
                     if (attachModal.kind === "user") {
                       await awsQuery("iam", "AttachUserPolicy", { UserName: attachModal.name, PolicyArn: attachPolicyArn });
+                    } else if (attachModal.kind === "group") {
+                      await awsQuery("iam", "AttachGroupPolicy", { GroupName: attachModal.name, PolicyArn: attachPolicyArn });
                     } else {
                       await awsQuery("iam", "AttachRolePolicy", { RoleName: attachModal.name, PolicyArn: attachPolicyArn });
                     }
@@ -1109,6 +1417,57 @@ export function IAMPage() {
             options={roles.map((r) => ({ value: r.name, label: r.name }))}
           />
         </FormField>
+      </Modal>
+      {/* Create Policy Version Modal */}
+      <Modal
+        visible={polVerModal !== null}
+        onDismiss={() => setPolVerModal(null)}
+        header="Create policy version"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setPolVerModal(null)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={async () => {
+                  if (!polVerModal) return;
+                  await runAction("Created policy version", async () => {
+                    JSON.parse(polVerModal.doc);
+                    await awsQuery("iam", "CreatePolicyVersion", {
+                      PolicyArn: polVerModal.policyArn,
+                      PolicyDocument: polVerModal.doc,
+                      SetAsDefault: polVerModal.setDefault ? "true" : "false",
+                    });
+                    setPolVerModal(null);
+                  });
+                }}
+              >
+                Create version
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Visual Policy Builder (optional)">
+            <VisualPolicyBuilder onApply={(doc) => setPolVerModal((prev) => (prev ? { ...prev, doc } : null))} />
+          </FormField>
+          <FormField label="Policy document JSON">
+            <Textarea
+              rows={10}
+              className="aws-code-editor"
+              value={polVerModal?.doc || ""}
+              onChange={({ detail }) => setPolVerModal((prev) => (prev ? { ...prev, doc: detail.value } : null))}
+            />
+          </FormField>
+          <Checkbox
+            checked={polVerModal?.setDefault ?? true}
+            onChange={({ detail }) => setPolVerModal((prev) => (prev ? { ...prev, setDefault: detail.checked } : null))}
+          >
+            Set as default version
+          </Checkbox>
+        </SpaceBetween>
       </Modal>
     </SpaceBetween>
   );

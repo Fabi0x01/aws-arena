@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
+import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Container from "@cloudscape-design/components/container";
@@ -19,6 +20,7 @@ import {
   setupLandingZone,
   toggleCTControl,
 } from "../api";
+import { awsRest } from "../awsClient";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -28,9 +30,12 @@ export function ControlTowerPage() {
   const { route, navigate } = useConsole();
   const q = useQuery({ queryKey: ["controltower"], queryFn: fetchCTOverview });
   const activeView = route.view || "dashboard";
+  const [behaviorFilter, setBehaviorFilter] = useState("ALL");
+  const filteredCatalog = (q.data?.catalog ?? []).filter((c) => behaviorFilter === "ALL" || c.behavior === behaviorFilter);
   const ctrlCol = useResourceCollection({
-    items: q.data?.catalog ?? [],
+    items: filteredCatalog,
     filterText: (c) => `${c.identifier} ${c.name} ${c.behavior} ${c.severity}`,
+    resetKey: behaviorFilter,
   });
   const findingCol = useResourceCollection({
     items: q.data?.findings ?? [],
@@ -110,6 +115,15 @@ export function ControlTowerPage() {
                 <Button variant={activeView === "findings" ? "primary" : "normal"} onClick={() => navigate("controltower", "findings")}>
                   Findings
                 </Button>
+                <Button onClick={() => run(() => awsRest("controltower", "UpdateLandingZone", "POST", "/update-landing-zone", { body: { landingZoneIdentifier: lz.arn, version: "3.3" }, parseJson: true }))}>
+                  Update LZ
+                </Button>
+                <Button onClick={() => run(() => awsRest("controltower", "ResetLandingZone", "POST", "/reset-landing-zone", { body: { landingZoneIdentifier: lz.arn }, parseJson: true }))}>
+                  Reset LZ
+                </Button>
+                <Button onClick={() => run(() => awsRest("controltower", "DeleteLandingZone", "POST", "/delete-landing-zone", { body: { landingZoneIdentifier: lz.arn }, parseJson: true }))}>
+                  Delete LZ
+                </Button>
                 <Button variant="primary" onClick={() => setFactoryOpen(true)}>Provision Account</Button>
               </SpaceBetween>
             }
@@ -134,15 +148,27 @@ export function ControlTowerPage() {
 
       {(activeView === "dashboard" || activeView === "controls") && (
       <Table
+        wrapLines
         header={
           <Header
             counter={`(${ctrlCol.filteredItems.length}/${data.catalog.length})`}
             actions={
-              <Select
-                options={ouOptions}
-                selectedOption={ouOptions.find((o) => o.value === selectedOU) ?? null}
-                onChange={({ detail }) => setTargetOU(detail.selectedOption.value || "")}
-              />
+              <SpaceBetween direction="horizontal" size="xs">
+                <Select
+                  selectedOption={{ value: behaviorFilter, label: behaviorFilter === "ALL" ? "All behaviors" : behaviorFilter }}
+                  onChange={({ detail }) => setBehaviorFilter(detail.selectedOption.value || "ALL")}
+                  options={[
+                    { value: "ALL", label: "All behaviors" },
+                    { value: "PREVENTIVE", label: "PREVENTIVE" },
+                    { value: "DETECTIVE", label: "DETECTIVE" },
+                  ]}
+                />
+                <Select
+                  options={ouOptions}
+                  selectedOption={ouOptions.find((o) => o.value === selectedOU) ?? null}
+                  onChange={({ detail }) => setTargetOU(detail.selectedOption.value || "")}
+                />
+              </SpaceBetween>
             }
           >
             Guardrails
@@ -154,11 +180,12 @@ export function ControlTowerPage() {
         items={ctrlCol.pageItems}
         columnDefinitions={[
           { id: "name", header: "Control", cell: (c) => <ResourceLabel type="guardrail" name={c.name} subtext={c.identifier} /> },
-          { id: "behavior", header: "Behavior", cell: (c) => c.behavior },
-          { id: "severity", header: "Severity", cell: (c) => c.severity },
+          { id: "behavior", header: "Behavior", width: 130, cell: (c) => <Badge color={c.behavior === "PREVENTIVE" ? "blue" : "grey"}>{c.behavior}</Badge> },
+          { id: "severity", header: "Severity", width: 100, cell: (c) => <Badge color={c.severity === "HIGH" ? "red" : "blue"}>{c.severity}</Badge> },
           {
             id: "status",
-            header: `Status on ${selectedOU}`,
+            header: "Status",
+            width: 110,
             cell: (c) => {
               const on = data.enabled_controls.some(
                 (ec) => ec.controlIdentifier === c.identifier && ec.target_ou_id === selectedOU
@@ -169,6 +196,7 @@ export function ControlTowerPage() {
           {
             id: "actions",
             header: "Action",
+            width: 110,
             cell: (c) => {
               const on = data.enabled_controls.some(
                 (ec) => ec.controlIdentifier === c.identifier && ec.target_ou_id === selectedOU

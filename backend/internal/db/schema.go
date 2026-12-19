@@ -214,4 +214,40 @@ CREATE TABLE IF NOT EXISTS custom_scenarios (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS iam_policy_versions (
+    session_id TEXT NOT NULL,
+    policy_arn TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    document_json TEXT NOT NULL,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, policy_arn, version_id)
+);
+
+CREATE TABLE IF NOT EXISTS org_tags (
+    session_id TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (session_id, resource_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS org_delegated_admins (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    service_principal TEXT NOT NULL,
+    enabled_date TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, service_principal)
+);
+
+CREATE TABLE IF NOT EXISTS ssm_commands (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    command_id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, command_id)
+);
 `

@@ -19,6 +19,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
@@ -789,5 +790,119 @@ func TestM7BFFEndpoints(t *testing.T) {
 	pRec := do(http.MethodPost, "/api/console/proxy", `{"service":"s3","action":"PutBucketCors","method":"PUT","path":"/my-bkt?cors","headers":{"Content-Type":"application/xml"},"body":"<CORSConfiguration/>"}`)
 	if pRec.Code != 200 || !sawContentMD5 {
 		t.Fatalf("expected proxy to compute Content-MD5 for S3 PUT ?cors, code=%d sawMD5=%v body=%s", pRec.Code, sawContentMD5, pRec.Body.String())
+	}
+}
+
+func TestM8BFFEndpoints(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "bff-m8.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	ec2Store := ec2cp.NewStore(d)
+	ctx := context.Background()
+
+	sess, _ := sm.StartSession(ctx, arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1", "us-west-2"}})
+	_, _ = iamStore.CreateRole(ctx, sess.ID, "111111111111", "ArenaAdmin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, sess.StartingPrincipalARN, "Admin", iam.PolicyDoc{
+		Version: "2012-10-17", Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	polARN, err := iamStore.CreatePolicy(ctx, sess.ID, "111111111111", "M8Pol", iam.PolicyDoc{
+		Version: "2012-10-17", Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"s3:GetObject"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	if err != nil {
+		t.Fatalf("CreatePolicy: %v", err)
+	}
+	_, _ = iamStore.CreatePolicyVersion(ctx, sess.ID, polARN, iam.PolicyDoc{
+		Version: "2012-10-17", Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"s3:*"}, Resource: iam.StringOrSlice{"*"}}},
+	}, true)
+	_, _ = iamStore.CreateOIDCProvider(ctx, sess.ID, "111111111111", "https://token.actions.githubusercontent.com", []string{"sts.amazonaws.com"}, []string{"aa"})
+	_, _ = iamStore.CreateUser(ctx, sess.ID, "111111111111", "alice")
+	_ = iamStore.AttachManagedPolicy(ctx, sess.ID, "arn:aws:iam::111111111111:user/alice", polARN)
+	eval.Invalidate(sess.ID)
+
+	caller, _ := stsSvc.SeedPrincipal(ctx, sess.ID, "111111111111", sess.StartingPrincipalARN, false)
+	ssmSvc := ssm.NewService(d, fake, ec2Store, nil)
+	extra := map[string]gateway.ServiceHandler{
+		"secretsmanager": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+			switch p.Operation {
+			case "DescribeSecret":
+				_, _ = w.Write([]byte(`{"ARN":"arn:sm:db","Name":"db","Description":"prod"}`))
+			case "ListSecretVersionIds":
+				_, _ = w.Write([]byte(`{}`))
+			case "GetResourcePolicy":
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"__type":"ResourceNotFoundException","message":"no policy"}`))
+			}
+			return true
+		}),
+		"ssm": bffHandlerFunc(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, c *sts.CallerIdentity) bool {
+			if ssmSvc.HandleAWS(w, r, p, c) {
+				return true
+			}
+			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+			if p.Operation == "GetParameterHistory" {
+				_, _ = w.Write([]byte(`{"Parameters":[{"Name":"/m8/k","Value":"v2","Version":2}]}`))
+				return true
+			}
+			if p.Operation == "ListTagsForResource" {
+				_, _ = w.Write([]byte(`{}`))
+				return true
+			}
+			return false
+		}),
+	}
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, extra)
+	h := New(Deps{
+		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store, SSM: ssmSvc, Gateway: gw,
+		DefaultCaller: func(string) *sts.CallerIdentity { return caller },
+	})
+	do := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = sess.ID + ".console.localhost:8080"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := do("/api/console/iam/overview"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"oidc_providers"`) || !strings.Contains(rec.Body.String(), `"account_summary"`) {
+		t.Fatalf("unexpected iam/overview: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do("/api/console/iam/policy/detail?arn=" + polARN); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"v2"`) || !strings.Contains(rec.Body.String(), `"alice"`) {
+		t.Fatalf("unexpected iam/policy/detail: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do("/api/console/secrets/detail?secretId=db&region=us-east-1"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"versions":[]`) || !strings.Contains(rec.Body.String(), `"policy_error":""`) {
+		t.Fatalf("unexpected secrets/detail: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do("/api/console/ssm/parameter/history?name=/m8/k&region=us-east-1"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"v2"`) || !strings.Contains(rec.Body.String(), `"tags":[]`) {
+		t.Fatalf("unexpected ssm/parameter/history: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do("/api/console/ssm/commands?region=us-east-1"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"commands":[]`) {
+		t.Fatalf("unexpected ssm/commands: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify Control Tower M8 REST-JSON paths parse to expected operations.
+	for path, wantOp := range map[string]string{
+		"/update-landing-zone":    "UpdateLandingZone",
+		"/reset-landing-zone":     "ResetLandingZone",
+		"/update-enabled-control": "UpdateEnabledControl",
+	} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIA1234/20261219/us-east-1/controltower/aws4_request, SignedHeaders=host, Signature=deadbeef")
+		p, err := gateway.ClassifyRequest(req, []byte(`{}`))
+		if err != nil || p.Operation != wantOp {
+			t.Fatalf("ClassifyRequest(%s) = op=%q err=%v; want %s", path, p.Operation, err, wantOp)
+		}
 	}
 }
