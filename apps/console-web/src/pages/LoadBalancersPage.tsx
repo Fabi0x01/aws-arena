@@ -24,7 +24,9 @@ import {
 } from "../api";
 import { awsQuery } from "../awsClient";
 import type { CapabilityManifest } from "../capabilities";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
 export function LoadBalancersPage({
@@ -39,15 +41,23 @@ export function LoadBalancersPage({
   const qc = useQueryClient();
   const view = embeddedView || (route.view === "target-groups" ? "target-groups" : "load-balancers");
 
-  const elbQ = useQuery({ queryKey: ["elbv2"], queryFn: fetchELBv2Overview });
+  const elbQ = useQuery({ queryKey: ["elbv2", activeRegion], queryFn: () => fetchELBv2Overview(activeRegion) });
   const vpcQ = useVPCOverview();
   const instQ = useQuery({
-    queryKey: ["ec2-instances"],
-    queryFn: () => apiGet<{ instances: Array<{ id: string; state: string; private_ip: string }> }>("/api/console/ec2/instances"),
+    queryKey: ["ec2-instances", activeRegion],
+    queryFn: () => apiGet<{ instances: Array<{ id: string; state: string; private_ip: string }> }>(`/api/console/ec2/instances?region=${encodeURIComponent(activeRegion)}`),
   });
 
   const lbs = elbQ.data?.load_balancers ?? [];
   const tgs = elbQ.data?.target_groups ?? [];
+  const lbCol = useResourceCollection({
+    items: lbs,
+    filterText: (lb) => `${lb.name} ${lb.dns_name} ${lb.type} ${lb.scheme} ${lb.state}`,
+  });
+  const tgCol = useResourceCollection({
+    items: tgs,
+    filterText: (tg) => `${tg.name} ${tg.protocol} ${tg.port} ${tg.vpc_id}`,
+  });
   const listeners = elbQ.data?.listeners ?? [];
   const rules = elbQ.data?.rules ?? [];
   const vpcs = vpcQ.data?.vpcs ?? [];
@@ -108,7 +118,7 @@ export function LoadBalancersPage({
   useEffect(() => {
     setSelectedArn(null);
     clearSplitPanel();
-  }, [view, clearSplitPanel]);
+  }, [view, activeRegion, clearSplitPanel]);
 
   useEffect(() => {
     if (!selectedArn) {
@@ -266,13 +276,13 @@ export function LoadBalancersPage({
           header={
             <Header
               variant="h1"
-              counter={`(${lbs.length})`}
+              counter={`(${lbCol.filteredItems.length}/${lbs.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => elbQ.refetch()} />
                   <Button
                     disabled={!selectedArn}
-                    onClick={() => selectedArn && run("Deleted load balancer", () => awsQuery("elasticloadbalancing", "DeleteLoadBalancer", { LoadBalancerArn: selectedArn }))}
+                    onClick={() => selectedArn && run("Deleted load balancer", () => awsQuery("elasticloadbalancing", "DeleteLoadBalancer", { LoadBalancerArn: selectedArn }, activeRegion))}
                   >
                     Delete
                   </Button>
@@ -282,12 +292,15 @@ export function LoadBalancersPage({
                 </SpaceBetween>
               }
             >
-              Load Balancers
+              <span className="aws-page-title-wrap"><ServiceIcon id="elbv2" size="md" /><span>Load Balancers</span></span>
             </Header>
           }
-          items={lbs}
+          filter={lbCol.filterControl("Filter load balancers")}
+          pagination={lbCol.paginationControl()}
+          preferences={lbCol.preferencesControl()}
+          items={lbCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Name", cell: (lb) => <Link onFollow={() => setSelectedArn(lb.arn)}>{lb.name}</Link> },
+            { id: "name", header: "Name", cell: (lb) => <ResourceLabel type="alb"><Link onFollow={() => setSelectedArn(lb.arn)}>{lb.name}</Link></ResourceLabel> },
             { id: "dns", header: "DNS name", cell: (lb) => <a href={`http://${lb.dns_name}:8080`} target="_blank" rel="noreferrer">{lb.dns_name}</a> },
             { id: "type", header: "Type", cell: (lb) => lb.type },
             { id: "scheme", header: "Scheme", cell: (lb) => lb.scheme },
@@ -305,13 +318,13 @@ export function LoadBalancersPage({
           header={
             <Header
               variant="h1"
-              counter={`(${tgs.length})`}
+              counter={`(${tgCol.filteredItems.length}/${tgs.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => elbQ.refetch()} />
                   <Button
                     disabled={!selectedArn}
-                    onClick={() => selectedArn && run("Deleted target group", () => awsQuery("elasticloadbalancing", "DeleteTargetGroup", { TargetGroupArn: selectedArn }))}
+                    onClick={() => selectedArn && run("Deleted target group", () => awsQuery("elasticloadbalancing", "DeleteTargetGroup", { TargetGroupArn: selectedArn }, activeRegion))}
                   >
                     Delete
                   </Button>
@@ -321,12 +334,15 @@ export function LoadBalancersPage({
                 </SpaceBetween>
               }
             >
-              Target Groups
+              <span className="aws-page-title-wrap"><ServiceIcon id="elbv2" size="md" /><span>Target Groups</span></span>
             </Header>
           }
-          items={tgs}
+          filter={tgCol.filterControl("Filter target groups")}
+          pagination={tgCol.paginationControl()}
+          preferences={tgCol.preferencesControl()}
+          items={tgCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Name", cell: (t) => <Link onFollow={() => setSelectedArn(t.arn)}>{t.name}</Link> },
+            { id: "name", header: "Name", cell: (t) => <ResourceLabel type="target-group"><Link onFollow={() => setSelectedArn(t.arn)}>{t.name}</Link></ResourceLabel> },
             { id: "proto", header: "Protocol", cell: (t) => t.protocol },
             { id: "port", header: "Port", cell: (t) => t.port },
             { id: "vpc", header: "VPC ID", cell: (t) => <span className="aws-mono">{t.vpc_id}</span> },

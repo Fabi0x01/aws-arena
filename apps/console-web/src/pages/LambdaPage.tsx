@@ -17,7 +17,6 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
-import TextFilter from "@cloudscape-design/components/text-filter";
 import Textarea from "@cloudscape-design/components/textarea";
 import {
   apiGet,
@@ -29,7 +28,9 @@ import {
 } from "../api";
 import { awsRest, prettyJson } from "../awsClient";
 import type { CapabilityManifest } from "../capabilities";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
 const STARTER_PY = `def handler(event, context):\n    return {"statusCode": 200, "body": f"Hello {event.get('name', 'AWS Arena')}!"}\n`;
@@ -60,7 +61,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   const view = route.view || "functions";
   const activeFnName = route.resourceId;
 
-  const listQ = useQuery({ queryKey: ["lambda"], queryFn: fetchLambdaFunctions });
+  const listQ = useQuery({ queryKey: ["lambda", activeRegion], queryFn: () => fetchLambdaFunctions(activeRegion) });
   const iamQ = useQuery({
     queryKey: ["iam"],
     queryFn: () => apiGet<{ roles?: Array<{ arn: string; name: string }> }>("/api/console/iam/overview"),
@@ -69,11 +70,20 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
 
   const functions = listQ.data?.functions ?? [];
   const esms = listQ.data?.event_sources ?? [];
+  const esmCol = useResourceCollection({
+    items: esms,
+    filterText: (e) => `${e.FunctionName} ${e.EventSourceArn} ${e.State}`,
+    resetKey: activeRegion,
+  });
+  const fnCol = useResourceCollection({
+    items: functions,
+    filterText: (f) => `${f.FunctionName} ${f.Runtime} ${f.State || ""}`,
+    resetKey: activeRegion,
+  });
   const roles = iamQ.data?.roles ?? [];
   const subnets = vpcQ.data?.subnets ?? [];
   const sgs = vpcQ.data?.security_groups ?? [];
 
-  const [filter, setFilter] = useState("");
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -87,21 +97,21 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
 
   // Detail state
   const detailQ = useQuery({
-    queryKey: ["lambda-detail", activeFnName],
-    queryFn: () => apiGet<LambdaDetailResp>(`/api/console/lambda/functions/${encodeURIComponent(activeFnName!)}/detail`),
+    queryKey: ["lambda-detail", activeRegion, activeFnName],
+    queryFn: () => apiGet<LambdaDetailResp>(`/api/console/lambda/functions/${encodeURIComponent(activeFnName!)}/detail?region=${encodeURIComponent(activeRegion)}`),
     enabled: Boolean(activeFnName),
   });
   const logsQ = useQuery({
-    queryKey: ["lambda-logs", activeFnName],
+    queryKey: ["lambda-logs", activeRegion, activeFnName],
     queryFn: async () => {
       const lg = `/aws/lambda/${activeFnName}`;
       const streamsResp = await apiGet<{ logStreams?: Array<{ logStreamName?: string }> }>(
-        `/api/console/logs/streams?logGroupName=${encodeURIComponent(lg)}`,
+        `/api/console/logs/streams?logGroupName=${encodeURIComponent(lg)}&region=${encodeURIComponent(activeRegion)}`,
       );
       const stream = streamsResp.logStreams?.[0]?.logStreamName;
       if (!stream) return { logGroup: lg, stream: "", events: [] as Array<{ timestamp?: number; message?: string }> };
       const evResp = await apiGet<{ events?: Array<{ timestamp?: number; message?: string }> }>(
-        `/api/console/logs/events?logGroupName=${encodeURIComponent(lg)}&logStreamName=${encodeURIComponent(stream)}`,
+        `/api/console/logs/events?logGroupName=${encodeURIComponent(lg)}&logStreamName=${encodeURIComponent(stream)}&region=${encodeURIComponent(activeRegion)}`,
       );
       return { logGroup: lg, stream, events: evResp.events ?? [] };
     },
@@ -164,7 +174,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
       await fn();
       notifySuccess(label);
       qc.invalidateQueries({ queryKey: ["lambda"] });
-      qc.invalidateQueries({ queryKey: ["lambda-detail", activeFnName] });
+      qc.invalidateQueries({ queryKey: ["lambda-detail", activeRegion, activeFnName] });
       qc.invalidateQueries({ queryKey: ["home-counts"] });
     } catch (e) {
       notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
@@ -188,7 +198,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
             </SpaceBetween>
           }
         >
-          {activeFnName}
+          <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>{activeFnName}</span></span>
         </Header>
 
         {/* AWS-style Function overview */}
@@ -220,7 +230,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                           loading={busy}
                           onClick={() =>
                             run("Deployed updated code", () =>
-                              apiPost(`/api/console/lambda/functions/${encodeURIComponent(activeFnName)}/code`, {
+                              apiPost(`/api/console/lambda/functions/${encodeURIComponent(activeFnName)}/code?region=${encodeURIComponent(activeRegion)}`, {
                                 code_text: codeDraft,
                                 filename: activeFilename || undefined,
                                 runtime: cfg?.Runtime || fn?.Runtime || "python3.12",
@@ -255,7 +265,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                           onClick={async () => {
                             setBusy(true);
                             try {
-                              const res = await invokeLambdaFunction(activeFnName, testPayload);
+                              const res = await invokeLambdaFunction(activeFnName, testPayload, activeRegion);
                               setTestResult({ status: res.status_code, body: res.payload });
                               notifySuccess(`Invoked ${activeFnName} (HTTP ${res.status_code})`);
                               logsQ.refetch();
@@ -487,7 +497,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
       {view === "dashboard" && (
         <>
           <Header variant="h1" actions={<Button variant="primary" onClick={() => { setFnRole(roles[0]?.arn || ""); setCreateOpen(true); }}>Create function</Button>}>
-            Lambda Dashboard
+            <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Lambda Dashboard</span></span>
           </Header>
           <Container>
             <ColumnLayout columns={2} variant="text-grid">
@@ -501,10 +511,13 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
       {view === "event-sources" ? (
         <Table
           loading={listQ.isLoading}
-          header={<Header variant="h1" counter={`(${esms.length})`}>Event source mappings</Header>}
-          items={esms}
+          header={<Header variant="h1" counter={`(${esmCol.filteredItems.length}/${esms.length})`}><span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Event source mappings</span></span></Header>}
+          filter={esmCol.filterControl("Filter event source mappings")}
+          pagination={esmCol.paginationControl()}
+          preferences={esmCol.preferencesControl()}
+          items={esmCol.pageItems}
           columnDefinitions={[
-            { id: "fn", header: "Function", cell: (e) => <Link onFollow={() => navigate("lambda", "functions", e.FunctionName)}>{e.FunctionName}</Link> },
+            { id: "fn", header: "Function", cell: (e) => <ResourceLabel type="event-source"><Link onFollow={() => navigate("lambda", "functions", e.FunctionName)}>{e.FunctionName}</Link></ResourceLabel> },
             { id: "src", header: "Event source ARN", cell: (e) => <span className="aws-mono">{e.EventSourceArn}</span> },
             { id: "batch", header: "Batch size", cell: (e) => e.BatchSize },
             { id: "st", header: "State", cell: (e) => <StatusIndicator type="success">{e.State}</StatusIndicator> },
@@ -518,17 +531,19 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
           selectedItems={functions.filter((f) => f.FunctionName === selectedName)}
           onSelectionChange={({ detail }) => setSelectedName(detail.selectedItems[0]?.FunctionName || null)}
           trackBy="FunctionName"
-          filter={<TextFilter filteringText={filter} onChange={({ detail }) => setFilter(detail.filteringText)} filteringPlaceholder="Find functions" />}
+          filter={fnCol.filterControl("Find functions")}
+          pagination={fnCol.paginationControl()}
+          preferences={fnCol.preferencesControl()}
           header={
             <Header
               variant="h1"
-              counter={`(${functions.length})`}
+              counter={`(${fnCol.filteredItems.length}/${functions.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => listQ.refetch()} />
                   <Button
                     disabled={!selectedName}
-                    onClick={() => selectedName && run(`Deleted ${selectedName}`, () => deleteLambdaFunction(selectedName))}
+                    onClick={() => selectedName && run(`Deleted ${selectedName}`, () => deleteLambdaFunction(selectedName, activeRegion))}
                   >
                     Delete
                   </Button>
@@ -538,24 +553,26 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                 </SpaceBetween>
               }
             >
-              Functions
+              <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Functions</span></span>
             </Header>
           }
-          items={functions.filter((f) => f.FunctionName.toLowerCase().includes(filter.toLowerCase()))}
+          items={fnCol.pageItems}
           columnDefinitions={[
             {
               id: "name",
               header: "Function name",
               cell: (f) => (
-                <Link
-                  href={`#lambda/functions/${encodeURIComponent(f.FunctionName)}`}
-                  onFollow={(e) => {
-                    e.preventDefault();
-                    navigate("lambda", "functions", f.FunctionName);
-                  }}
-                >
-                  {f.FunctionName}
-                </Link>
+                <ResourceLabel type="function">
+                  <Link
+                    href={`#lambda/functions/${encodeURIComponent(f.FunctionName)}`}
+                    onFollow={(e) => {
+                      e.preventDefault();
+                      navigate("lambda", "functions", f.FunctionName);
+                    }}
+                  >
+                    {f.FunctionName}
+                  </Link>
+                </ResourceLabel>
               ),
             },
             { id: "rt", header: "Runtime", cell: (f) => f.Runtime },
@@ -580,13 +597,16 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                 loading={busy}
                 onClick={() =>
                   run(`Created Lambda ${fnName}`, async () => {
-                    await createLambdaFunction({
-                      function_name: fnName.trim(),
-                      runtime: fnRuntime,
-                      handler: fnHandler.trim(),
-                      role: fnRole.trim(),
-                      code_text: fnCode,
-                    });
+                    await createLambdaFunction(
+                      {
+                        function_name: fnName.trim(),
+                        runtime: fnRuntime,
+                        handler: fnHandler.trim(),
+                        role: fnRole.trim(),
+                        code_text: fnCode,
+                      },
+                      activeRegion,
+                    );
                     setCreateOpen(false);
                     navigate("lambda", "functions", fnName.trim());
                   })

@@ -13,14 +13,20 @@ import Table from "@cloudscape-design/components/table";
 import Textarea from "@cloudscape-design/components/textarea";
 import { fetchDataOverview } from "../api";
 import { awsJson, base64ToUtf8, utf8ToBase64 } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function KinesisPage() {
   const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["data"], queryFn: fetchDataOverview });
+  const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const streams = q.data?.streams ?? [];
+  const col = useResourceCollection({
+    items: streams.map((name) => ({ name })),
+    filterText: (s) => s.name,
+  });
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -119,7 +125,7 @@ export function KinesisPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${streams.length})`}
+            counter={`(${col.filteredItems.length}/${streams.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -128,11 +134,14 @@ export function KinesisPage() {
               </SpaceBetween>
             }
           >
-            Data streams
+            <span className="aws-page-title-wrap"><ServiceIcon id="kinesis" size="md" /><span>Data streams</span></span>
           </Header>
         }
-        items={streams.map((name) => ({ name }))}
-        columnDefinitions={[{ id: "name", header: "Stream name", cell: (s) => <Link onFollow={() => setSelectedName(s.name)}>{s.name}</Link> }]}
+        filter={col.filterControl("Filter streams")}
+        pagination={col.paginationControl()}
+        preferences={col.preferencesControl()}
+        items={col.pageItems}
+        columnDefinitions={[{ id: "name", header: "Stream name", cell: (s) => <ResourceLabel type="stream"><Link onFollow={() => setSelectedName(s.name)}>{s.name}</Link></ResourceLabel> }]}
         empty={<Box textAlign="center">No Kinesis streams yet.</Box>}
       />
 

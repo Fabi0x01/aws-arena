@@ -41,7 +41,7 @@ func TestBFFMultiAccountGovernanceAndSwitchBack(t *testing.T) {
 	orgsStore := orgs.NewStore(d)
 	orgsSvc := orgs.NewService(orgsStore, eval)
 	ctSvc := controltower.NewService(d, orgsSvc, ec2Store)
-	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1"}})
+	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1", "us-west-2"}})
 	caller, _ := stsSvc.SeedPrincipal(context.Background(), sess.ID, "111111111111", sess.StartingPrincipalARN, false)
 
 	h := New(Deps{
@@ -94,7 +94,7 @@ func TestBFFProxyRequiresActionAndValidatesPath(t *testing.T) {
 	eval := iam.NewEvaluator(iamStore)
 	iamSvc := iam.NewService(iamStore, eval)
 	stsSvc := sts.NewService(d, iamStore, eval)
-	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1"}})
+	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1", "us-west-2"}})
 	caller, _ := stsSvc.SeedPrincipal(context.Background(), sess.ID, "111111111111", sess.StartingPrincipalARN, false)
 	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, nil)
 	h := New(Deps{Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2cp.NewStore(d), Gateway: gw, DefaultCaller: func(string) *sts.CallerIdentity { return caller }})
@@ -385,10 +385,12 @@ func TestBFFEnrichedOverviewsAndProxyAliases(t *testing.T) {
 	eval := iam.NewEvaluator(iamStore)
 	stsSvc := sts.NewService(d, iamStore, eval)
 	ec2Store := ec2cp.NewStore(d)
-	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1"}})
+	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1", "us-west-2"}})
 	caller, _ := stsSvc.SeedPrincipal(context.Background(), sess.ID, "111111111111", sess.StartingPrincipalARN, false)
+	iamSvc := iam.NewService(iamStore, eval)
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, nil)
 	h := New(Deps{
-		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store,
+		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store, Gateway: gw,
 		DefaultCaller: func(string) *sts.CallerIdentity { return caller },
 	})
 	ctx := context.Background()
@@ -441,5 +443,127 @@ func TestBFFEnrichedOverviewsAndProxyAliases(t *testing.T) {
 	blks := parseXMLBlocks("<Contents><Key>a&amp;b.txt</Key></Contents>", "Contents", []string{"Key"})
 	if len(blks) != 1 || blks[0]["Key"] != "a&b.txt" {
 		t.Fatalf("expected HTML-unescaped XML key a&b.txt, got %+v", blks)
+	}
+}
+
+func TestBFFMultiRegionAndSearch(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "bff-m6.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	ec2Store := ec2cp.NewStore(d)
+	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1", "us-west-2"}})
+	caller, _ := stsSvc.SeedPrincipal(context.Background(), sess.ID, "111111111111", sess.StartingPrincipalARN, false)
+	_, _ = iamStore.CreateRole(context.Background(), sess.ID, "111111111111", "SearchMeRole", iam.PolicyDoc{})
+	_, _ = iamStore.CreateRole(context.Background(), sess.ID, "222222222222", "OtherAcctRole", iam.PolicyDoc{})
+
+	_ = ec2Store.Put(context.Background(), sess.ID, "111111111111", "us-east-1", "vpc", "vpc-east1", ec2cp.VPC{
+		ID: "vpc-east1", AccountID: "111111111111", Region: "us-east-1", CidrBlock: "10.1.0.0/16", State: "available", Tags: map[string]string{"Name": "EastVPC"},
+	})
+	_ = ec2Store.Put(context.Background(), sess.ID, "111111111111", "us-west-2", "vpc", "vpc-west2", ec2cp.VPC{
+		ID: "vpc-west2", AccountID: "111111111111", Region: "us-west-2", CidrBlock: "10.2.0.0/16", State: "available", Tags: map[string]string{"Name": "WestVPC"},
+	})
+	_ = ec2Store.Put(context.Background(), sess.ID, "222222222222", "us-east-1", "vpc", "vpc-other", ec2cp.VPC{
+		ID: "vpc-other", AccountID: "222222222222", Region: "us-east-1", CidrBlock: "10.9.0.0/16", State: "available", Tags: map[string]string{"Name": "EastOther"},
+	})
+
+	iamSvc := iam.NewService(iamStore, eval)
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, nil)
+	h := New(Deps{
+		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store, Gateway: gw,
+		DefaultCaller: func(string) *sts.CallerIdentity { return caller },
+	})
+
+	// resolveRegion rejects invalid, overly long, or undeclared regions, and accepts declared session regions.
+	if got := h.resolveRegion(httptest.NewRequest(http.MethodGet, "/?region=../evil", nil), sess); got != "us-east-1" {
+		t.Fatalf("expected invalid region fallback to us-east-1, got %s", got)
+	}
+	if got := h.resolveRegion(httptest.NewRequest(http.MethodGet, "/?region=us-east-1-"+strings.Repeat("a", 40), nil), sess); got != "us-east-1" {
+		t.Fatalf("expected overlong region fallback to us-east-1, got %s", got)
+	}
+	if got := h.resolveRegion(httptest.NewRequest(http.MethodGet, "/?region=eu-west-1", nil), sess); got != "us-east-1" {
+		t.Fatalf("expected undeclared region eu-west-1 fallback to us-east-1, got %s", got)
+	}
+	if got := h.resolveRegion(httptest.NewRequest(http.MethodGet, "/?region=us-west-2", nil), sess); got != "us-west-2" {
+		t.Fatalf("expected declared region us-west-2, got %s", got)
+	}
+
+	// Overlong search query must return 400.
+	longReq := httptest.NewRequest(http.MethodGet, "/api/console/search?q="+strings.Repeat("a", 260), nil)
+	longReq.Host = sess.ID + ".console.localhost:8080"
+	longRec := httptest.NewRecorder()
+	h.ServeHTTP(longRec, longReq)
+	if longRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for overlong search query, got %d", longRec.Code)
+	}
+
+	// Peering connections and empty-VPC NAT gateways must not leak across regions.
+	_ = ec2Store.Put(context.Background(), sess.ID, "111111111111", "us-east-1", "nat", "nat-novpc", ec2cp.NatGateway{
+		ID: "nat-novpc", VpcID: "", State: "available",
+	})
+	_ = ec2Store.Put(context.Background(), sess.ID, "111111111111", "us-east-1", "peering", "pcx-east1", ec2cp.VpcPeering{
+		ID: "pcx-east1", RequesterVpcID: "vpc-east1", AccepterVpcID: "vpc-east9", Status: "active",
+	})
+
+	// VPC overview filters strictly by region.
+	reqEast := httptest.NewRequest(http.MethodGet, "/api/console/vpc/overview?region=us-east-1", nil)
+	reqEast.Host = sess.ID + ".console.localhost:8080"
+	recEast := httptest.NewRecorder()
+	h.ServeHTTP(recEast, reqEast)
+	if !strings.Contains(recEast.Body.String(), "vpc-east1") || strings.Contains(recEast.Body.String(), "vpc-west2") || strings.Contains(recEast.Body.String(), "vpc-other") || !strings.Contains(recEast.Body.String(), "pcx-east1") || strings.Contains(recEast.Body.String(), "nat-novpc") {
+		t.Fatalf("unexpected us-east-1 vpc overview: %s", recEast.Body.String())
+	}
+
+	reqWest := httptest.NewRequest(http.MethodGet, "/api/console/vpc/overview?region=us-west-2", nil)
+	reqWest.Host = sess.ID + ".console.localhost:8080"
+	recWest := httptest.NewRecorder()
+	h.ServeHTTP(recWest, reqWest)
+	if !strings.Contains(recWest.Body.String(), "vpc-west2") || strings.Contains(recWest.Body.String(), "vpc-east1") || strings.Contains(recWest.Body.String(), "pcx-east1") || strings.Contains(recWest.Body.String(), "nat-novpc") {
+		t.Fatalf("unexpected us-west-2 vpc overview: %s", recWest.Body.String())
+	}
+
+	// Explicit undeclared region on /api/console/proxy must return 400 InvalidRegion.
+	badProxyReq := httptest.NewRequest(http.MethodPost, "/api/console/proxy", strings.NewReader(`{"service":"ec2","action":"DescribeVpcs","region":"eu-west-1","path":"/"}`))
+	badProxyReq.Host = sess.ID + ".console.localhost:8080"
+	badProxyRec := httptest.NewRecorder()
+	h.ServeHTTP(badProxyRec, badProxyReq)
+	if badProxyRec.Code != http.StatusBadRequest || !strings.Contains(badProxyRec.Body.String(), "InvalidRegion") {
+		t.Fatalf("expected 400 InvalidRegion for undeclared proxy region, got %d: %s", badProxyRec.Code, badProxyRec.Body.String())
+	}
+
+	// Search returns active-account regional VPC + global IAM role, never other accounts.
+	sReq := httptest.NewRequest(http.MethodGet, "/api/console/search?q=east&region=us-east-1", nil)
+	sReq.Host = sess.ID + ".console.localhost:8080"
+	sRec := httptest.NewRecorder()
+	h.ServeHTTP(sRec, sReq)
+	if !strings.Contains(sRec.Body.String(), "vpc-east1") || strings.Contains(sRec.Body.String(), "vpc-other") || strings.Contains(sRec.Body.String(), "vpc-west2") {
+		t.Fatalf("unexpected search response for 'east': %s", sRec.Body.String())
+	}
+
+	rReq := httptest.NewRequest(http.MethodGet, "/api/console/search?q=role&region=us-west-2", nil)
+	rReq.Host = sess.ID + ".console.localhost:8080"
+	rRec := httptest.NewRecorder()
+	h.ServeHTTP(rRec, rReq)
+	if !strings.Contains(rRec.Body.String(), "SearchMeRole") || strings.Contains(rRec.Body.String(), "OtherAcctRole") {
+		t.Fatalf("unexpected search response for 'role': %s", rRec.Body.String())
+	}
+
+	// Empty query returns empty list.
+	eReq := httptest.NewRequest(http.MethodGet, "/api/console/search?q=", nil)
+	eReq.Host = sess.ID + ".console.localhost:8080"
+	eRec := httptest.NewRecorder()
+	h.ServeHTTP(eRec, eReq)
+	if !strings.Contains(eRec.Body.String(), `"items":[]`) {
+		t.Fatalf("expected empty items for empty query, got %s", eRec.Body.String())
 	}
 }

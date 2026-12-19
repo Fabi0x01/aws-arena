@@ -12,7 +12,9 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import { apiGet, fetchOpsOverview, type AuditEventRecord } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function CloudTrailPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
@@ -30,13 +32,22 @@ export function CloudTrailPage() {
   const [busy, setBusy] = useState(false);
 
   const opsQ = useQuery({
-    queryKey: ["ops", svcFilter, actFilter],
-    queryFn: () => fetchOpsOverview(svcFilter, actFilter),
+    queryKey: ["ops", activeRegion, svcFilter, actFilter],
+    queryFn: () => fetchOpsOverview(svcFilter, actFilter, activeRegion),
   });
   const trailsQ = useQuery({
-    queryKey: ["cloudtrail-trails"],
-    queryFn: () => apiGet<{ trailList?: Array<{ Name?: string; S3BucketName?: string; TrailARN?: string }> }>("/api/console/cloudtrail/trails"),
+    queryKey: ["cloudtrail-trails", activeRegion],
+    queryFn: () => apiGet<{ trailList?: Array<{ Name?: string; S3BucketName?: string; TrailARN?: string }> }>(`/api/console/cloudtrail/trails?region=${encodeURIComponent(activeRegion)}`),
     enabled: view === "trails",
+  });
+  const trailCol = useResourceCollection({
+    items: trailsQ.data?.trailList ?? [],
+    filterText: (t) => `${t.Name || ""} ${t.S3BucketName || ""} ${t.TrailARN || ""}`,
+  });
+  const eventCol = useResourceCollection({
+    items: opsQ.data?.audit_events ?? [],
+    filterText: (e) => `${e.service} ${e.action} ${e.principal_arn} ${e.error_code || ""} ${e.source_ip || ""}`,
+    initialPageSize: 25,
   });
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
@@ -75,7 +86,7 @@ export function CloudTrailPage() {
           header={
             <Header
               variant="h1"
-              counter={`(${trails.length})`}
+              counter={`(${trailCol.filteredItems.length}/${trails.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button disabled={!selectedTrail} onClick={() => selectedTrail && run("Started logging", () => awsJson("cloudtrail", "CloudTrail_20131101", "StartLogging", { Name: selectedTrail }, "1.1", activeRegion))}>Start logging</Button>
@@ -85,12 +96,15 @@ export function CloudTrailPage() {
                 </SpaceBetween>
               }
             >
-              Trails
+              <span className="aws-page-title-wrap"><ServiceIcon id="cloudtrail" size="md" /><span>Trails</span></span>
             </Header>
           }
-          items={trails}
+          filter={trailCol.filterControl("Filter trails")}
+          pagination={trailCol.paginationControl()}
+          preferences={trailCol.preferencesControl()}
+          items={trailCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Trail name", cell: (t) => t.Name || "—" },
+            { id: "name", header: "Trail name", cell: (t) => <ResourceLabel type="trail" name={t.Name || "—"} /> },
             { id: "bucket", header: "S3 bucket", cell: (t) => t.S3BucketName || "—" },
             { id: "arn", header: "ARN", cell: (t) => <span className="aws-mono">{t.TrailARN || "—"}</span> },
           ]}
@@ -123,7 +137,7 @@ export function CloudTrailPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${events.length})`}
+            counter={`(${eventCol.filteredItems.length}/${events.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Input value={svcFilter} onChange={({ detail }) => setSvcFilter(detail.value)} placeholder="Service (e.g. s3)" />
@@ -132,13 +146,16 @@ export function CloudTrailPage() {
               </SpaceBetween>
             }
           >
-            Event history
+            <span className="aws-page-title-wrap"><ServiceIcon id="cloudtrail" size="md" /><span>Event history</span></span>
           </Header>
         }
-        items={events}
+        filter={eventCol.filterControl("Filter events")}
+        pagination={eventCol.paginationControl()}
+        preferences={eventCol.preferencesControl()}
+        items={eventCol.pageItems}
         columnDefinitions={[
           { id: "time", header: "Event time", cell: (e) => e.timestamp },
-          { id: "act", header: "Event name", cell: (e) => <Link onFollow={() => setSelectedEvent(e)}>{e.action}</Link> },
+          { id: "act", header: "Event name", cell: (e) => <ResourceLabel type="trail"><Link onFollow={() => setSelectedEvent(e)}>{e.action}</Link></ResourceLabel> },
           { id: "svc", header: "Event source", cell: (e) => e.service },
           { id: "prin", header: "User name / Principal", cell: (e) => <span className="aws-mono">{e.principal_arn}</span> },
           { id: "res", header: "Outcome", cell: (e) => <StatusIndicator type={e.allowed ? "success" : "error"}>{e.allowed ? "Allowed" : e.error_code || "Denied"}</StatusIndicator> },

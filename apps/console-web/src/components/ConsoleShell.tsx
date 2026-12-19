@@ -7,6 +7,7 @@ import SplitPanel from "@cloudscape-design/components/split-panel";
 import type { CapabilityManifest } from "../capabilities";
 import type { SessionInfo } from "../api";
 import { useConsole } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 import { findService } from "../serviceCatalog";
 import { AwsTopHeader } from "./AwsTopHeader";
 import { CloudShellDrawer } from "./CloudShellDrawer";
@@ -112,18 +113,23 @@ export function ConsoleShell({
         onNavigationChange={({ detail }) => setNavOpen(detail.open)}
         navigation={
           currentService ? (
-            <SideNavigation
-              header={{
-                href: `#${currentService.id}/${currentService.defaultView}`,
-                text: currentService.name,
-              }}
-              activeHref={`#${currentService.id}/${route.view}`}
-              onFollow={(e) => {
-                e.preventDefault();
-                navigate(e.detail.href.replace(/^#/, ""));
-              }}
-              items={currentService.sidebar}
-            />
+            <div className="aws-sidenav-wrap">
+              <div className="aws-sidenav-service-banner">
+                <ServiceIcon id={currentService.id} size="sm" />
+                <div>
+                  <div className="aws-sidenav-service-title">{currentService.name}</div>
+                  <div className="aws-sidenav-service-cat">{currentService.category}</div>
+                </div>
+              </div>
+              <SideNavigation
+                activeHref={`#${currentService.id}/${route.view}`}
+                onFollow={(e) => {
+                  e.preventDefault();
+                  navigate(e.detail.href.replace(/^#/, ""));
+                }}
+                items={currentService.sidebar}
+              />
+            </div>
           ) : undefined
         }
         breadcrumbs={

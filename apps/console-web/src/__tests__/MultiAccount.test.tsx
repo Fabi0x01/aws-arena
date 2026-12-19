@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { ConsoleProvider } from "../context/ConsoleContext";
 import { OrganizationsPage } from "../pages/OrganizationsPage";
 import { ControlTowerPage } from "../pages/ControlTowerPage";
 import * as api from "../api";
@@ -32,24 +33,31 @@ vi.mock("../api", async (importOriginal) => {
 
 describe("Multi-account governance pages", () => {
   it("renders Organizations OUs, member accounts, and SCPs", async () => {
+    window.location.hash = "#organizations/accounts";
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
-      <QueryClientProvider client={qc}>
-        <OrganizationsPage />
-      </QueryClientProvider>
+      <ConsoleProvider regions={["us-east-1"]}>
+        <QueryClientProvider client={qc}>
+          <OrganizationsPage />
+        </QueryClientProvider>
+      </ConsoleProvider>
     );
     expect(await screen.findByText("o-abc123")).toBeInTheDocument();
     expect(screen.getByText("Production")).toBeInTheDocument();
     expect(screen.getByText("Workload")).toBeInTheDocument();
-    expect(screen.getByText("FullAWSAccess")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Policies (SCPs)" }));
+    expect(await screen.findByText("FullAWSAccess")).toBeInTheDocument();
   });
 
   it("keeps Organizations modal open and shows error when createOU fails", async () => {
+    window.location.hash = "#organizations/accounts";
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
-      <QueryClientProvider client={qc}>
-        <OrganizationsPage />
-      </QueryClientProvider>
+      <ConsoleProvider regions={["us-east-1"]}>
+        <QueryClientProvider client={qc}>
+          <OrganizationsPage />
+        </QueryClientProvider>
+      </ConsoleProvider>
     );
     expect(await screen.findByText("o-abc123")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Create OU" }));
@@ -62,14 +70,17 @@ describe("Multi-account governance pages", () => {
   });
 
   it("shows error state with Retry instead of setup CTA when query fails", async () => {
+    window.location.hash = "#organizations/accounts";
     vi.mocked(api.fetchOrgsOverview).mockRejectedValueOnce(new Error("boom-orgs"));
     vi.mocked(api.fetchCTOverview).mockRejectedValueOnce(new Error("boom-ct"));
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
-      <QueryClientProvider client={qc}>
-        <OrganizationsPage />
-        <ControlTowerPage />
-      </QueryClientProvider>
+      <ConsoleProvider regions={["us-east-1"]}>
+        <QueryClientProvider client={qc}>
+          <OrganizationsPage />
+          <ControlTowerPage />
+        </QueryClientProvider>
+      </ConsoleProvider>
     );
     expect(await screen.findByText("boom-orgs")).toBeInTheDocument();
     expect(await screen.findByText("boom-ct")).toBeInTheDocument();
@@ -78,11 +89,14 @@ describe("Multi-account governance pages", () => {
   });
 
   it("renders Control Tower guardrails and compliance findings", async () => {
+    window.location.hash = "#controltower/dashboard";
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
-      <QueryClientProvider client={qc}>
-        <ControlTowerPage />
-      </QueryClientProvider>
+      <ConsoleProvider regions={["us-east-1"]}>
+        <QueryClientProvider client={qc}>
+          <ControlTowerPage />
+        </QueryClientProvider>
+      </ConsoleProvider>
     );
     expect(await screen.findByText("Control Tower Landing Zone")).toBeInTheDocument();
     expect(screen.getByText("NON_COMPLIANT")).toBeInTheDocument();

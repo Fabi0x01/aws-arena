@@ -55,14 +55,13 @@ func (h *Handler) registerM3Routes() {
 			writeJSON(w, http.StatusOK, map[string]any{"functions": []any{}, "event_sources": []any{}})
 			return
 		}
-		fns, _ := h.deps.Lambda.Store().ListFunctions(r.Context(), sess.ID, acct, sess.Regions[0])
+		reg := h.resolveRegion(r, sess)
+		fns, _ := h.deps.Lambda.Store().ListFunctions(r.Context(), sess.ID, acct, reg)
 		if fns == nil {
 			fns = []lambda.FunctionConfig{}
 		}
 		esms, _ := h.deps.Lambda.Store().ListEventSources(r.Context(), sess.ID, acct)
-		if esms == nil {
-			esms = []lambda.EventSourceMapping{}
-		}
+		esms = filterRegionSlice(esms, reg, func(x lambda.EventSourceMapping) string { return x.Region })
 		writeJSON(w, http.StatusOK, map[string]any{"functions": fns, "event_sources": esms})
 	})
 
@@ -126,7 +125,7 @@ func (h *Handler) registerM3Routes() {
 			}
 		}
 		raw, _ := json.Marshal(payload)
-		code, respBody := h.callGateway(r.Context(), caller, sess.Regions[0], "lambda", http.MethodPost, "/2015-03-31/functions",
+		code, respBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "lambda", http.MethodPost, "/2015-03-31/functions",
 			map[string]string{"Content-Type": "application/json"}, raw)
 		if code >= 400 {
 			writeJSON(w, code, map[string]string{"error": respBody})
@@ -152,7 +151,7 @@ func (h *Handler) registerM3Routes() {
 		if strings.TrimSpace(req.Payload) == "" {
 			req.Payload = "{}"
 		}
-		code, respBody := h.callGateway(r.Context(), caller, sess.Regions[0], "lambda", http.MethodPost,
+		code, respBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "lambda", http.MethodPost,
 			"/2015-03-31/functions/"+url.PathEscape(name)+"/invocations",
 			map[string]string{"Content-Type": "application/json", "X-Amz-Log-Type": "Tail"},
 			[]byte(req.Payload))
@@ -174,7 +173,7 @@ func (h *Handler) registerM3Routes() {
 			return
 		}
 		name := r.PathValue("name")
-		code, respBody := h.callGateway(r.Context(), caller, sess.Regions[0], "lambda", http.MethodDelete,
+		code, respBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "lambda", http.MethodDelete,
 			"/2015-03-31/functions/"+url.PathEscape(name), nil, nil)
 		if code >= 400 {
 			writeJSON(w, code, map[string]string{"error": respBody})
@@ -192,7 +191,7 @@ func (h *Handler) registerM3Routes() {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
 			return
 		}
-		code, respBody := h.callGateway(r.Context(), caller, sess.Regions[0], "lambda", http.MethodGet,
+		code, respBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "lambda", http.MethodGet,
 			"/2015-03-31/functions/"+url.PathEscape(name), nil, nil)
 		if code >= 400 {
 			writeJSON(w, code, map[string]string{"error": respBody})
@@ -200,7 +199,7 @@ func (h *Handler) registerM3Routes() {
 		}
 		var detail map[string]any
 		_ = json.Unmarshal([]byte(respBody), &detail)
-		pCode, pBody := h.callGateway(r.Context(), caller, sess.Regions[0], "lambda", http.MethodGet,
+		pCode, pBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "lambda", http.MethodGet,
 			"/2015-03-31/functions/"+url.PathEscape(name)+"/policy", nil, nil)
 		var policyStr string
 		if pCode < 400 {
@@ -213,7 +212,7 @@ func (h *Handler) registerM3Routes() {
 		}
 		codeFiles := map[string]string{}
 		if h.deps.Lambda != nil {
-			if _, zipBytes, err := h.deps.Lambda.Store().GetFunction(r.Context(), sess.ID, acct, sess.Regions[0], name); err == nil && len(zipBytes) > 0 {
+			if _, zipBytes, err := h.deps.Lambda.Store().GetFunction(r.Context(), sess.ID, acct, h.resolveRegion(r, sess), name); err == nil && len(zipBytes) > 0 {
 				if zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes))); err == nil {
 					const maxTotalBytes = 2 * 1024 * 1024
 					const maxFiles = 50
@@ -285,7 +284,7 @@ func (h *Handler) registerM3Routes() {
 			zipB64 = z
 		}
 		raw, _ := json.Marshal(map[string]string{"ZipFile": zipB64})
-		code, respBody := h.callGateway(r.Context(), caller, sess.Regions[0], "lambda", http.MethodPut,
+		code, respBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "lambda", http.MethodPut,
 			"/2015-03-31/functions/"+url.PathEscape(name)+"/code",
 			map[string]string{"Content-Type": "application/json"}, raw)
 		if code >= 400 {
@@ -301,6 +300,7 @@ func (h *Handler) registerM3Routes() {
 	h.mux.HandleFunc("GET /api/console/elbv2/overview", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
 		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
 		if h.deps.ELBv2 == nil {
 			writeJSON(w, http.StatusOK, map[string]any{"load_balancers": []any{}, "target_groups": []any{}, "listeners": []any{}, "rules": []any{}})
 			return
@@ -309,6 +309,10 @@ func (h *Handler) registerM3Routes() {
 		tgs, _ := elbv2.ListByAccount[elbv2.TargetGroup](r.Context(), h.deps.ELBv2.Store(), sess.ID, acct, "tg")
 		listeners, _ := elbv2.ListByAccount[elbv2.Listener](r.Context(), h.deps.ELBv2.Store(), sess.ID, acct, "listener")
 		rules, _ := elbv2.ListByAccount[elbv2.Rule](r.Context(), h.deps.ELBv2.Store(), sess.ID, acct, "rule")
+		lbs = filterRegionSlice(lbs, reg, func(x elbv2.LoadBalancer) string { return x.Region })
+		tgs = filterRegionSlice(tgs, reg, func(x elbv2.TargetGroup) string { return x.Region })
+		listeners = filterRegionSlice(listeners, reg, func(x elbv2.Listener) string { return x.Region })
+		rules = filterRegionSlice(rules, reg, func(x elbv2.Rule) string { return x.Region })
 		type tgView struct {
 			elbv2.TargetGroup
 			Health []elbv2.TargetHealthDesc `json:"health"`
@@ -367,7 +371,7 @@ func (h *Handler) registerM3Routes() {
 		for i, sg := range req.SecurityGroupIDs {
 			form.Set("SecurityGroups.member."+itoa(i+1), sg)
 		}
-		code, respBody := h.callGateway(r.Context(), caller, sess.Regions[0], "elasticloadbalancing", http.MethodPost, "/",
+		code, respBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "elasticloadbalancing", http.MethodPost, "/",
 			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(form.Encode()))
 		if code >= 400 {
 			writeJSON(w, code, map[string]string{"error": respBody})
@@ -392,7 +396,7 @@ func (h *Handler) registerM3Routes() {
 			writeJSON(w, http.StatusOK, out)
 			return
 		}
-		reg := sess.Regions[0]
+		reg := h.resolveRegion(r, sess)
 
 		if code, body := h.callGateway(r.Context(), caller, reg, "apigateway", http.MethodGet, "/restapis", nil, nil); code < 400 {
 			var parsed struct {
@@ -434,7 +438,7 @@ func (h *Handler) registerM3Routes() {
 			errs["cognito-idp"] = body
 		}
 
-		if code, body := h.callGateway(r.Context(), caller, reg, "cloudfront", http.MethodGet, "/2020-05-31/distribution", nil, nil); code < 400 {
+		if code, body := h.callGateway(r.Context(), caller, primaryRegion(sess), "cloudfront", http.MethodGet, "/2020-05-31/distribution", nil, nil); code < 400 {
 			out["distributions_xml"] = body
 			out["distributions"] = parseDistributionSummaries(body)
 		} else {
@@ -461,16 +465,16 @@ func (h *Handler) registerM3Routes() {
 			"tcp_proxies":    []any{},
 			"errors":         errs,
 		}
+		reg := h.resolveRegion(r, sess)
 		if h.deps.TCPProxies != nil {
 			if proxies, err := h.deps.TCPProxies.List(r.Context(), sess.ID, acct); err == nil && proxies != nil {
-				out["tcp_proxies"] = proxies
+				out["tcp_proxies"] = filterRegionSlice(proxies, reg, func(x elbv2.TCPProxyRecord) string { return x.Region })
 			}
 		}
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusOK, out)
 			return
 		}
-		reg := sess.Regions[0]
 
 		if code, body := h.callGateway(r.Context(), caller, reg, "dynamodb", http.MethodPost, "/",
 			map[string]string{"X-Amz-Target": "DynamoDB_20120810.ListTables", "Content-Type": "application/x-amz-json-1.0"}, []byte("{}")); code < 400 {
@@ -558,7 +562,7 @@ func (h *Handler) registerM3Routes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		rec, err := h.deps.TCPProxies.Attach(r.Context(), sess.ID, acct, sess.Regions[0], req.Kind, req.ResourceID, req.SubnetID, req.SecurityGroupIDs, req.ListenPort, req.UpstreamAddr, req.HostPort)
+		rec, err := h.deps.TCPProxies.Attach(r.Context(), sess.ID, acct, h.resolveRegion(r, sess), req.Kind, req.ResourceID, req.SubnetID, req.SecurityGroupIDs, req.ListenPort, req.UpstreamAddr, req.HostPort)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
@@ -604,7 +608,9 @@ func (h *Handler) registerM3Routes() {
 			SSMReady  bool   `json:"ssm_ready"`
 			SSMReason string `json:"ssm_reason"`
 		}
+		reg := h.resolveRegion(r, sess)
 		insts, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](r.Context(), h.deps.EC2Store, sess.ID, acct, "instance")
+		insts = filterRegionSlice(insts, reg, func(x ec2cp.Instance) string { return x.Region })
 		instViews := make([]instView, 0, len(insts))
 		for _, inst := range insts {
 			ready := false
@@ -640,7 +646,6 @@ func (h *Handler) registerM3Routes() {
 			writeJSON(w, http.StatusOK, out)
 			return
 		}
-		reg := sess.Regions[0]
 
 		if code, body := h.callGateway(r.Context(), caller, reg, "secretsmanager", http.MethodPost, "/",
 			map[string]string{"X-Amz-Target": "secretsmanager.ListSecrets", "Content-Type": "application/x-amz-json-1.1"}, []byte("{}")); code < 400 {

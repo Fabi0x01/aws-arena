@@ -13,14 +13,20 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import { fetchEdgeOverview } from "../api";
 import { awsRest, escapeXml } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function CloudFrontPage() {
   const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["edge"], queryFn: fetchEdgeOverview });
+  const q = useQuery({ queryKey: ["edge", activeRegion], queryFn: () => fetchEdgeOverview(activeRegion) });
   const dists = q.data?.distributions ?? [];
+  const col = useResourceCollection({
+    items: dists,
+    filterText: (d) => `${d.Id || ""} ${d.DomainName || ""} ${d.Status || ""} ${d.Comment || ""}`,
+  });
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -103,7 +109,7 @@ export function CloudFrontPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${dists.length})`}
+            counter={`(${col.filteredItems.length}/${dists.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -117,12 +123,15 @@ export function CloudFrontPage() {
               </SpaceBetween>
             }
           >
-            Distributions
+            <span className="aws-page-title-wrap"><ServiceIcon id="cloudfront" size="md" /><span>Distributions</span></span>
           </Header>
         }
-        items={dists}
+        filter={col.filterControl("Filter distributions")}
+        pagination={col.paginationControl()}
+        preferences={col.preferencesControl()}
+        items={col.pageItems}
         columnDefinitions={[
-          { id: "id", header: "ID", cell: (d) => <Link onFollow={() => setSelectedId(d.Id || null)}>{d.Id}</Link> },
+          { id: "id", header: "ID", cell: (d) => <ResourceLabel type="distribution"><Link onFollow={() => setSelectedId(d.Id || null)}>{d.Id}</Link></ResourceLabel> },
           { id: "dom", header: "Domain name", cell: (d) => d.DomainName ? <a href={`http://${d.DomainName}:8080`} target="_blank" rel="noreferrer">{d.DomainName}</a> : "—" },
           { id: "st", header: "Status", cell: (d) => <StatusIndicator type="success">{d.Status || "Deployed"}</StatusIndicator> },
           { id: "cmt", header: "Comment", cell: (d) => d.Comment || "—" },

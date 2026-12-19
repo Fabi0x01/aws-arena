@@ -13,7 +13,8 @@ vi.mock("../api", async (importOriginal) => {
   return {
     ...actual,
     apiGet: vi.fn(async (url: string) => {
-      if (url === "/api/console/iam/overview") {
+      const path = url.split("?")[0];
+      if (path === "/api/console/iam/overview") {
         return {
           users: [{ arn: "arn:aws:iam::111111111111:user/alice", account_id: "111111111111", kind: "user", name: "alice" }],
           groups: [],
@@ -22,7 +23,7 @@ vi.mock("../api", async (importOriginal) => {
           policies: [],
         };
       }
-      if (url === "/api/console/vpc/overview") {
+      if (path === "/api/console/vpc/overview") {
         return {
           vpcs: [{ id: "vpc-123", cidr_block: "10.0.0.0/16", state: "available" }],
           subnets: [{ id: "subnet-123", vpc_id: "vpc-123", cidr_block: "10.0.1.0/24", availability_zone: "us-east-1a" }],
@@ -36,14 +37,14 @@ vi.mock("../api", async (importOriginal) => {
           vpc_endpoints: [{ id: "vpce-123", vpc_id: "vpc-123", service_name: "com.amazonaws.us-east-1.s3", type: "Gateway", state: "available" }],
         };
       }
-      if (url === "/api/console/ec2/instances") {
+      if (path === "/api/console/ec2/instances") {
         return { instances: [{ id: "i-abc", instance_type: "t3.micro", state: "running", private_ip: "10.0.1.10", subnet_id: "subnet-123" }] };
       }
-      if (url === "/api/console/ec2/volumes") return { volumes: [], snapshots: [] };
-      if (url === "/api/console/s3/buckets") return { xml: "<ListAllMyBucketsResult><Buckets><Bucket><Name>arena-data</Name></Bucket></Buckets></ListAllMyBucketsResult>" };
+      if (path === "/api/console/ec2/volumes") return { volumes: [], snapshots: [] };
+      if (path === "/api/console/s3/buckets") return { xml: "<ListAllMyBucketsResult><Buckets><Bucket><Name>arena-data</Name></Bucket></Buckets></ListAllMyBucketsResult>" };
       if (url.includes("/objects")) return { objects: [{ Key: "hello.txt", Size: "5", LastModified: "2026-12-19" }] };
       if (url.includes("/policy")) return { policy: null };
-      if (url === "/api/console/kms/keys") return { Keys: [{ KeyId: "key-1", KeyArn: "arn:aws:kms:us-east-1:111111111111:key/key-1" }] };
+      if (path === "/api/console/kms/keys") return { Keys: [{ KeyId: "key-1", KeyArn: "arn:aws:kms:us-east-1:111111111111:key/key-1" }] };
       return {};
     }),
   };

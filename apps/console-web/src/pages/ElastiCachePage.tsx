@@ -12,15 +12,21 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import { fetchDataOverview } from "../api";
 import { awsQuery } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 import { TCPProxySection } from "./RDSPage";
 
 export function ElastiCachePage() {
   const { route, activeRegion } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["data"], queryFn: fetchDataOverview });
+  const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const clusters = q.data?.cache_clusters ?? [];
+  const col = useResourceCollection({
+    items: clusters,
+    filterText: (c) => `${c.CacheClusterId || ""} ${c.Engine || ""} ${c.CacheClusterStatus || ""}`,
+  });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [clusterId, setClusterId] = useState("");
@@ -47,7 +53,7 @@ export function ElastiCachePage() {
         header={
           <Header
             variant="h1"
-            counter={`(${clusters.length})`}
+            counter={`(${col.filteredItems.length}/${clusters.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -56,12 +62,15 @@ export function ElastiCachePage() {
               </SpaceBetween>
             }
           >
-            Caches (Redis / Valkey)
+            <span className="aws-page-title-wrap"><ServiceIcon id="elasticache" size="md" /><span>Caches (Redis / Valkey)</span></span>
           </Header>
         }
-        items={clusters}
+        filter={col.filterControl("Filter caches")}
+        pagination={col.paginationControl()}
+        preferences={col.preferencesControl()}
+        items={col.pageItems}
         columnDefinitions={[
-          { id: "id", header: "Cluster ID", cell: (c) => c.CacheClusterId || "—" },
+          { id: "id", header: "Cluster ID", cell: (c) => <ResourceLabel type="cache-cluster" name={c.CacheClusterId || "—"} /> },
           { id: "eng", header: "Engine", cell: (c) => c.Engine || "—" },
           { id: "st", header: "Status", cell: (c) => <StatusIndicator type="success">{c.CacheClusterStatus || "available"}</StatusIndicator> },
           { id: "ep", header: "Endpoint", cell: (c) => c.Address ? `${c.Address}:${c.Port || ""}` : "—" },

@@ -14,14 +14,20 @@ import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { fetchDataOverview } from "../api";
 import { awsQuery } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function SNSPage() {
   const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["data"], queryFn: fetchDataOverview });
+  const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const topics = q.data?.topics ?? [];
+  const col = useResourceCollection({
+    items: topics.map((arn) => ({ arn })),
+    filterText: (t) => t.arn,
+  });
 
   const [selectedArn, setSelectedArn] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -118,7 +124,7 @@ export function SNSPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${topics.length})`}
+            counter={`(${col.filteredItems.length}/${topics.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -127,12 +133,15 @@ export function SNSPage() {
               </SpaceBetween>
             }
           >
-            Topics
+            <span className="aws-page-title-wrap"><ServiceIcon id="sns" size="md" /><span>Topics</span></span>
           </Header>
         }
-        items={topics.map((arn) => ({ arn }))}
+        filter={col.filterControl("Filter topics")}
+        pagination={col.paginationControl()}
+        preferences={col.preferencesControl()}
+        items={col.pageItems}
         columnDefinitions={[
-          { id: "name", header: "Name", cell: (t) => <Link onFollow={() => setSelectedArn(t.arn)}>{t.arn.split(":").pop()}</Link> },
+          { id: "name", header: "Name", cell: (t) => <ResourceLabel type="topic"><Link onFollow={() => setSelectedArn(t.arn)}>{t.arn.split(":").pop()}</Link></ResourceLabel> },
           { id: "arn", header: "ARN", cell: (t) => <span className="aws-mono">{t.arn}</span> },
         ]}
         empty={<Box textAlign="center">No SNS topics yet.</Box>}

@@ -284,7 +284,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct {
+		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "No cluster found for name: "+segs[1])
 			return true
 		}
@@ -306,7 +306,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct {
+		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "No cluster found for name: "+segs[1])
 			return true
 		}
@@ -342,7 +342,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct {
+		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "No cluster found for name: "+segs[1])
 			return true
 		}
