@@ -156,6 +156,7 @@ export const SERVICE_CATALOG: ServiceDef[] = [
       { type: "link", text: "Dashboard", href: "#dynamodb/dashboard" },
       { type: "link", text: "Tables", href: "#dynamodb/tables" },
       { type: "link", text: "Explore items", href: "#dynamodb/explore" },
+      { type: "link", text: "Backups", href: "#dynamodb/backups" },
     ],
   },
   {
@@ -170,6 +171,8 @@ export const SERVICE_CATALOG: ServiceDef[] = [
     requiredServices: ["rds"],
     sidebar: [
       { type: "link", text: "Databases", href: "#rds/databases" },
+      { type: "link", text: "Snapshots", href: "#rds/snapshots" },
+      { type: "link", text: "Subnet & parameter groups", href: "#rds/groups" },
       { type: "link", text: "VPC TCP Proxies", href: "#rds/proxies" },
     ],
   },
@@ -185,6 +188,8 @@ export const SERVICE_CATALOG: ServiceDef[] = [
     requiredServices: ["elasticache"],
     sidebar: [
       { type: "link", text: "Caches", href: "#elasticache/clusters" },
+      { type: "link", text: "Replication groups", href: "#elasticache/replication-groups" },
+      { type: "link", text: "Snapshots", href: "#elasticache/snapshots" },
       { type: "link", text: "VPC TCP Proxies", href: "#elasticache/proxies" },
     ],
   },
@@ -345,7 +350,7 @@ export const SERVICE_CATALOG: ServiceDef[] = [
   },
   {
     id: "sqs",
-    name: "Simple Queue Service (SQS)",
+    name: "Amazon SQS",
     shortName: "SQS",
     code: "SQS",
     category: "Application Integration",
@@ -357,7 +362,7 @@ export const SERVICE_CATALOG: ServiceDef[] = [
   },
   {
     id: "sns",
-    name: "Simple Notification Service (SNS)",
+    name: "Amazon SNS",
     shortName: "SNS",
     code: "SNS",
     category: "Application Integration",
@@ -380,6 +385,7 @@ export const SERVICE_CATALOG: ServiceDef[] = [
     sidebar: [
       { type: "link", text: "Event buses", href: "#eventbridge/buses" },
       { type: "link", text: "Rules", href: "#eventbridge/rules" },
+      { type: "link", text: "Schedules", href: "#eventbridge/schedules" },
     ],
   },
   {
@@ -404,7 +410,10 @@ export const SERVICE_CATALOG: ServiceDef[] = [
     description: "Real-time data streaming",
     defaultView: "streams",
     requiredServices: ["kinesis"],
-    sidebar: [{ type: "link", text: "Data streams", href: "#kinesis/streams" }],
+    sidebar: [
+      { type: "link", text: "Data streams", href: "#kinesis/streams" },
+      { type: "link", text: "Firehose delivery streams", href: "#kinesis/firehose" },
+    ],
   },
   {
     id: "organizations",
@@ -591,6 +600,13 @@ export const FEATURE_SEARCH_INDEX: FeatureSearchItem[] = [
   { serviceId: "apigateway", view: "rest", title: "API Gateway > REST APIs (v1)", keywords: "rest api stage deployment" },
   { serviceId: "apigateway", view: "http", title: "API Gateway > HTTP APIs (v2)", keywords: "http api route integration" },
   { serviceId: "dynamodb", view: "explore", title: "DynamoDB > Explore items", keywords: "dynamodb scan query putitem" },
+  { serviceId: "dynamodb", view: "backups", title: "DynamoDB > Backups", keywords: "dynamodb backup pitr restore" },
+  { serviceId: "eventbridge", view: "schedules", title: "EventBridge > Schedules", keywords: "scheduler cron rate schedule group" },
+  { serviceId: "kinesis", view: "firehose", title: "Kinesis > Firehose delivery streams", keywords: "firehose delivery stream s3" },
+  { serviceId: "rds", view: "snapshots", title: "RDS > Snapshots", keywords: "rds snapshot backup" },
+  { serviceId: "rds", view: "groups", title: "RDS > Subnet & parameter groups", keywords: "rds parameter group subnet group" },
+  { serviceId: "elasticache", view: "replication-groups", title: "ElastiCache > Replication groups", keywords: "redis replication group cluster" },
+  { serviceId: "elasticache", view: "snapshots", title: "ElastiCache > Snapshots", keywords: "redis snapshot backup" },
   { serviceId: "rds", view: "proxies", title: "RDS > VPC TCP Proxies", keywords: "rds postgres mysql host port proxy" },
   { serviceId: "elasticache", view: "proxies", title: "ElastiCache > VPC TCP Proxies", keywords: "redis valkey cache host port proxy" },
   { serviceId: "ecr", view: "repositories", title: "ECR > Repositories", keywords: "ecr container registry docker image push pull policy" },

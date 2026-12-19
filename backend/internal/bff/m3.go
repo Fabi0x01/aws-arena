@@ -759,17 +759,43 @@ func itoa(n int) string {
 	return string(buf[i:])
 }
 
+func findOpenTag(s, tag string) (start, end int) {
+	needle := "<" + tag
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], needle)
+		if idx < 0 {
+			return -1, -1
+		}
+		abs := offset + idx
+		after := abs + len(needle)
+		if after < len(s) {
+			ch := s[after]
+			if ch == '>' {
+				return abs, after + 1
+			}
+			if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+				gt := strings.IndexByte(s[after:], '>')
+				if gt < 0 {
+					return -1, -1
+				}
+				return abs, after + gt + 1
+			}
+		}
+		offset = after
+	}
+}
+
 func extractAllXMLValues(xmlBody, tag string) []string {
-	open := "<" + tag + ">"
 	closeTag := "</" + tag + ">"
 	out := make([]string, 0)
 	rem := xmlBody
 	for {
-		i := strings.Index(rem, open)
-		if i < 0 {
+		_, contentStart := findOpenTag(rem, tag)
+		if contentStart < 0 {
 			break
 		}
-		rem = rem[i+len(open):]
+		rem = rem[contentStart:]
 		j := strings.Index(rem, closeTag)
 		if j < 0 {
 			break
@@ -781,16 +807,15 @@ func extractAllXMLValues(xmlBody, tag string) []string {
 }
 
 func parseXMLBlocks(xmlBody, blockTag string, fields []string) []map[string]string {
-	open := "<" + blockTag + ">"
 	closeTag := "</" + blockTag + ">"
 	out := make([]map[string]string, 0)
 	rem := xmlBody
 	for {
-		i := strings.Index(rem, open)
-		if i < 0 {
+		_, contentStart := findOpenTag(rem, blockTag)
+		if contentStart < 0 {
 			break
 		}
-		rem = rem[i+len(open):]
+		rem = rem[contentStart:]
 		j := strings.Index(rem, closeTag)
 		if j < 0 {
 			break

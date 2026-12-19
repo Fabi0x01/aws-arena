@@ -2,9 +2,11 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import Select from "@cloudscape-design/components/select";
@@ -12,7 +14,7 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
-import { fetchDataOverview } from "../api";
+import { fetchDataOverview, fetchSNSTopicDetail } from "../api";
 import { awsQuery } from "../awsClient";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
@@ -25,8 +27,9 @@ export function SNSPage() {
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const topics = q.data?.topics ?? [];
   const col = useResourceCollection({
-    items: topics.map((arn) => ({ arn })),
-    filterText: (t) => t.arn,
+    items: topics.map((arn) => ({ arn, name: arn.split(":").pop() || arn })),
+    filterText: (t) => `${t.name} ${t.arn}`,
+    resetKey: activeRegion,
   });
 
   const [selectedArn, setSelectedArn] = useState<string | null>(null);
@@ -34,10 +37,24 @@ export function SNSPage() {
   const [topicName, setTopicName] = useState("");
   const [subProto, setSubProto] = useState("sqs");
   const [subEndpoint, setSubEndpoint] = useState("");
-  const [pubSubject, setPubSubject] = useState("");
-  const [pubMsg, setPubMsg] = useState("Hello SNS");
-  const [policyDraft, setPolicyDraft] = useState("");
+  const [filterSubArn, setFilterSubArn] = useState("");
+  const [filterPolicy, setFilterPolicy] = useState('{"type":["order"]}');
+  const [pubMsg, setPubMsg] = useState("hello from SNS");
+  const [tagKey, setTagKey] = useState("");
+  const [tagVal, setTagVal] = useState("");
   const [busy, setBusy] = useState(false);
+
+  const detailQ = useQuery({
+    queryKey: ["sns-detail", activeRegion, selectedArn],
+    queryFn: () => fetchSNSTopicDetail(selectedArn!, activeRegion),
+    enabled: Boolean(selectedArn) && topics.includes(selectedArn!),
+  });
+
+  useEffect(() => {
+    setSelectedArn(null);
+    setFilterSubArn("");
+    clearSplitPanel();
+  }, [activeRegion, clearSplitPanel]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -45,6 +62,7 @@ export function SNSPage() {
       await fn();
       notifySuccess(label);
       qc.invalidateQueries({ queryKey: ["data"] });
+      qc.invalidateQueries({ queryKey: ["sns-detail"] });
     } catch (e) {
       notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
     } finally {
@@ -53,56 +71,123 @@ export function SNSPage() {
   };
 
   useEffect(() => {
-    setPolicyDraft("");
-  }, [selectedArn]);
-
-  useEffect(() => {
     if (!selectedArn || !topics.includes(selectedArn)) {
       clearSplitPanel();
       return;
     }
+    const name = selectedArn.split(":").pop() || selectedArn;
+    const detail = detailQ.data;
+    const attrs = detail?.attributes ?? {};
+    const subs = detail?.subscriptions ?? [];
+    const tags = detail?.tags ?? [];
+
     setSplitPanel({
-      header: `Topic: ${selectedArn.split(":").pop()}`,
+      header: `Topic: ${name}`,
       content: (
         <Tabs
           tabs={[
             {
-              id: "pub",
-              label: "Publish message",
+              id: "overview",
+              label: "Overview",
+              content: (
+                <KeyValuePairs
+                  columns={2}
+                  items={[
+                    { label: "ARN", value: <span className="aws-mono">{selectedArn}</span> },
+                    { label: "Display name", value: attrs.DisplayName || "—" },
+                    { label: "Subscriptions confirmed", value: attrs.SubscriptionsConfirmed ?? String(subs.length) },
+                  ]}
+                />
+              ),
+            },
+            {
+              id: "subs",
+              label: `Subscriptions (${subs.length})`,
               content: (
                 <SpaceBetween size="m">
-                  <FormField label="Subject (optional)"><Input value={pubSubject} onChange={({ detail }) => setPubSubject(detail.value)} /></FormField>
-                  <FormField label="Message"><Textarea rows={4} value={pubMsg} onChange={({ detail }) => setPubMsg(detail.value)} /></FormField>
-                  <Button variant="primary" loading={busy} onClick={() => run("Published message", () => awsQuery("sns", "Publish", { TopicArn: selectedArn, Subject: pubSubject, Message: pubMsg }, activeRegion))}>
-                    Publish
+                  <ColumnLayout columns={3}>
+                    <FormField label="Protocol">
+                      <Select selectedOption={{ value: subProto, label: subProto }} onChange={({ detail: d }) => setSubProto(d.selectedOption.value || "sqs")} options={[{ value: "sqs", label: "sqs" }, { value: "email", label: "email" }, { value: "http", label: "http" }]} />
+                    </FormField>
+                    <FormField label="Endpoint"><Input value={subEndpoint} onChange={({ detail: d }) => setSubEndpoint(d.value)} placeholder="SQS ARN / URL" /></FormField>
+                    <FormField label="Action">
+                      <Button disabled={!subEndpoint.trim()} onClick={() => run("Subscribed endpoint", () => awsQuery("sns", "Subscribe", { TopicArn: selectedArn, Protocol: subProto, Endpoint: subEndpoint.trim() }, activeRegion))}>
+                        Subscribe
+                      </Button>
+                    </FormField>
+                  </ColumnLayout>
+                  <Table
+                    variant="embedded"
+                    items={subs}
+                    columnDefinitions={[
+                      { id: "proto", header: "Protocol", cell: (s) => s.Protocol || "—" },
+                      { id: "ep", header: "Endpoint", cell: (s) => <span className="aws-mono">{s.Endpoint || "—"}</span> },
+                      {
+                        id: "act",
+                        header: "Actions",
+                        cell: (s) => (
+                          <SpaceBetween direction="horizontal" size="xs">
+                            <Button variant="inline-link" onClick={() => setFilterSubArn(s.SubscriptionArn || "")}>Filter</Button>
+                            {s.SubscriptionArn && s.SubscriptionArn !== "PendingConfirmation" && (
+                              <Button variant="inline-link" onClick={() => run("Unsubscribed", () => awsQuery("sns", "Unsubscribe", { SubscriptionArn: s.SubscriptionArn }, activeRegion))}>
+                                Unsubscribe
+                              </Button>
+                            )}
+                          </SpaceBetween>
+                        ),
+                      },
+                    ]}
+                    empty={<Box textAlign="center">No subscriptions yet.</Box>}
+                  />
+                  {filterSubArn && (
+                    <SpaceBetween size="xs">
+                      <FormField label={`FilterPolicy JSON for ${filterSubArn.split(":").pop()}`}>
+                        <Textarea rows={3} className="aws-code-editor" value={filterPolicy} onChange={({ detail: d }) => setFilterPolicy(d.value)} />
+                      </FormField>
+                      <Button onClick={() => run("Updated filter policy", () => awsQuery("sns", "SetSubscriptionAttributes", { SubscriptionArn: filterSubArn, AttributeName: "FilterPolicy", AttributeValue: filterPolicy }, activeRegion))}>
+                        Save FilterPolicy
+                      </Button>
+                    </SpaceBetween>
+                  )}
+                </SpaceBetween>
+              ),
+            },
+            {
+              id: "publish",
+              label: "Publish",
+              content: (
+                <SpaceBetween size="m">
+                  <FormField label="Message"><Textarea rows={4} value={pubMsg} onChange={({ detail: d }) => setPubMsg(d.value)} /></FormField>
+                  <Button variant="primary" loading={busy} onClick={() => run("Published message", () => awsQuery("sns", "Publish", { TopicArn: selectedArn, Message: pubMsg }, activeRegion))}>
+                    Publish message
                   </Button>
                 </SpaceBetween>
               ),
             },
             {
-              id: "sub",
-              label: "Subscribe",
+              id: "tags",
+              label: `Tags (${tags.length})`,
               content: (
                 <SpaceBetween size="m">
-                  <FormField label="Protocol">
-                    <Select selectedOption={{ value: subProto, label: subProto }} onChange={({ detail }) => setSubProto(detail.selectedOption.value || "sqs")} options={[{ value: "sqs", label: "SQS" }, { value: "lambda", label: "Lambda" }, { value: "http", label: "HTTP" }]} />
-                  </FormField>
-                  <FormField label="Endpoint ARN or URL"><Input value={subEndpoint} onChange={({ detail }) => setSubEndpoint(detail.value)} /></FormField>
-                  <Button variant="primary" loading={busy} onClick={() => run("Subscribed endpoint", () => awsQuery("sns", "Subscribe", { TopicArn: selectedArn, Protocol: subProto, Endpoint: subEndpoint.trim() }, activeRegion))}>
-                    Create subscription
-                  </Button>
-                </SpaceBetween>
-              ),
-            },
-            {
-              id: "pol",
-              label: "Access policy",
-              content: (
-                <SpaceBetween size="s">
-                  <Textarea rows={8} className="aws-code-editor" value={policyDraft} onChange={({ detail }) => setPolicyDraft(detail.value)} placeholder='{"Version":"2012-10-17","Statement":[...]}' />
-                  <Button variant="primary" loading={busy} onClick={() => run("Saved topic policy", async () => { JSON.parse(policyDraft); await awsQuery("sns", "SetTopicAttributes", { TopicArn: selectedArn, AttributeName: "Policy", AttributeValue: policyDraft }, activeRegion); })}>
-                    Save access policy
-                  </Button>
+                  <ColumnLayout columns={3}>
+                    <FormField label="Key"><Input value={tagKey} onChange={({ detail: d }) => setTagKey(d.value)} /></FormField>
+                    <FormField label="Value"><Input value={tagVal} onChange={({ detail: d }) => setTagVal(d.value)} /></FormField>
+                    <FormField label="Action">
+                      <Button disabled={!tagKey.trim()} onClick={() => run("Tagged topic", async () => { await awsQuery("sns", "TagResource", { ResourceArn: selectedArn, "Tags.member.1.Key": tagKey.trim(), "Tags.member.1.Value": tagVal }, activeRegion); setTagKey(""); setTagVal(""); })}>
+                        Add tag
+                      </Button>
+                    </FormField>
+                  </ColumnLayout>
+                  <Table
+                    variant="embedded"
+                    items={tags}
+                    columnDefinitions={[
+                      { id: "k", header: "Key", cell: (t) => <span className="aws-mono">{t.Key}</span> },
+                      { id: "v", header: "Value", cell: (t) => t.Value },
+                      { id: "rm", header: "Action", cell: (t) => <Button variant="inline-link" onClick={() => run("Removed tag", () => awsQuery("sns", "UntagResource", { ResourceArn: selectedArn, "TagKeys.member.1": t.Key }, activeRegion))}>Remove</Button> },
+                    ]}
+                    empty={<Box textAlign="center">No tags.</Box>}
+                  />
                 </SpaceBetween>
               ),
             },
@@ -111,14 +196,14 @@ export function SNSPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedArn, topics, pubSubject, pubMsg, subProto, subEndpoint, policyDraft, busy, activeRegion]);
+  }, [selectedArn, topics, detailQ.data, subProto, subEndpoint, filterSubArn, filterPolicy, pubMsg, tagKey, tagVal, busy, activeRegion]);
 
   return (
     <SpaceBetween size="l">
       <Table
         loading={q.isLoading}
         selectionType="single"
-        selectedItems={topics.filter((a) => a === selectedArn).map((arn) => ({ arn }))}
+        selectedItems={topics.filter((a) => a === selectedArn).map((arn) => ({ arn, name: arn.split(":").pop() || arn }))}
         onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
         trackBy="arn"
         header={
@@ -128,7 +213,7 @@ export function SNSPage() {
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button disabled={!selectedArn} onClick={() => selectedArn && run("Deleted topic", () => awsQuery("sns", "DeleteTopic", { TopicArn: selectedArn }, activeRegion))}>Delete</Button>
+                <Button disabled={!selectedArn} onClick={() => selectedArn && run("Deleted topic", async () => { await awsQuery("sns", "DeleteTopic", { TopicArn: selectedArn }, activeRegion); setSelectedArn(null); })}>Delete</Button>
                 <Button variant="primary" onClick={() => { setTopicName(""); setCreateOpen(true); }}>Create topic</Button>
               </SpaceBetween>
             }
@@ -141,7 +226,7 @@ export function SNSPage() {
         preferences={col.preferencesControl()}
         items={col.pageItems}
         columnDefinitions={[
-          { id: "name", header: "Name", cell: (t) => <ResourceLabel type="topic"><Link onFollow={() => setSelectedArn(t.arn)}>{t.arn.split(":").pop()}</Link></ResourceLabel> },
+          { id: "name", header: "Name", cell: (t) => <ResourceLabel type="topic"><Link onFollow={() => setSelectedArn(t.arn)}>{t.name}</Link></ResourceLabel> },
           { id: "arn", header: "ARN", cell: (t) => <span className="aws-mono">{t.arn}</span> },
         ]}
         empty={<Box textAlign="center">No SNS topics yet.</Box>}
@@ -150,10 +235,17 @@ export function SNSPage() {
       <Modal
         visible={createOpen}
         onDismiss={() => setCreateOpen(false)}
-        header="Create topic"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setCreateOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created topic", async () => { await awsQuery("sns", "CreateTopic", { Name: topicName.trim() }, activeRegion); setCreateOpen(false); })}>Create topic</Button></SpaceBetween></Box>}
+        header="Create SNS topic"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
+              <Button variant="primary" loading={busy} onClick={() => run("Created topic", async () => { await awsQuery("sns", "CreateTopic", { Name: topicName.trim() }, activeRegion); setCreateOpen(false); })}>Create topic</Button>
+            </SpaceBetween>
+          </Box>
+        }
       >
-        <FormField label="Topic name"><Input value={topicName} onChange={({ detail }) => setTopicName(detail.value)} placeholder="alerts-topic" /></FormField>
+        <FormField label="Topic name"><Input value={topicName} onChange={({ detail }) => setTopicName(detail.value)} placeholder="orders-topic" /></FormField>
       </Modal>
     </SpaceBetween>
   );

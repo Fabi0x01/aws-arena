@@ -474,6 +474,20 @@ services:
       - { name: DeleteItem, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: Query, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: Scan, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateItem, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateTable, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: BatchWriteItem, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: BatchGetItem, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateTimeToLive, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeTimeToLive, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateContinuousBackups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeContinuousBackups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateBackup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListBackups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteBackup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsOfResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: sqs
     display_name: SQS
@@ -489,6 +503,11 @@ services:
       - { name: DeleteMessage, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: SetQueueAttributes, tier: emulator-native-dataplane, verified: true, check_types: [iam_simulate_call] }
       - { name: GetQueueAttributes, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PurgeQueue, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ChangeMessageVisibility, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagQueue, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagQueue, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListQueueTags, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: sns
     display_name: SNS
@@ -503,6 +522,13 @@ services:
       - { name: SetTopicAttributes, tier: emulator-native-dataplane, verified: true, check_types: [iam_simulate_call] }
       - { name: GetTopicAttributes, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListSubscriptionsByTopic, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: Unsubscribe, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListSubscriptions, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: SetSubscriptionAttributes, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetSubscriptionAttributes, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: events
     display_name: EventBridge
@@ -515,6 +541,33 @@ services:
       - { name: PutTargets, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: PutEvents, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateEventBus, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteEventBus, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTargetsByRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RemoveTargets, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: EnableRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DisableRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+
+  - id: scheduler
+    display_name: EventBridge Scheduler
+    protocol: rest-json
+    tier: emulator-native-dataplane
+    operations:
+      - { name: CreateSchedule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetSchedule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateSchedule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteSchedule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListSchedules, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateScheduleGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetScheduleGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteScheduleGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListScheduleGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: states
     display_name: Step Functions
@@ -527,6 +580,13 @@ services:
       - { name: DescribeExecution, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListExecutions, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteStateMachine, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeStateMachine, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateStateMachine, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StopExecution, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetExecutionHistory, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: kinesis
     display_name: Kinesis
@@ -540,6 +600,25 @@ services:
       - { name: GetShardIterator, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: GetRecords, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteStream, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutRecords, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateShardCount, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: SplitShard, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: MergeShards, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: AddTagsToStream, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RemoveTagsFromStream, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForStream, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+
+  - id: firehose
+    display_name: Kinesis Data Firehose
+    protocol: json-1.1
+    tier: emulator-native-dataplane
+    operations:
+      - { name: CreateDeliveryStream, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDeliveryStream, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListDeliveryStreams, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDeliveryStream, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutRecord, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutRecordBatch, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: apigateway
     display_name: API Gateway
@@ -675,6 +754,17 @@ services:
       - { name: CreateDBInstance, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DescribeDBInstances, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteDBInstance, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyDBInstance, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RebootDBInstance, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBSnapshot, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBSnapshots, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBSnapshot, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBSubnetGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBSubnetGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBSubnetGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBParameterGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBParameterGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBParameterGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: elasticache
     display_name: ElastiCache
@@ -684,6 +774,16 @@ services:
       - { name: CreateCacheCluster, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DescribeCacheClusters, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteCacheCluster, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyCacheCluster, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateReplicationGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeReplicationGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteReplicationGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateSnapshot, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeSnapshots, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteSnapshot, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateCacheSubnetGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCacheSubnetGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCacheSubnetGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: secretsmanager
     display_name: Secrets Manager

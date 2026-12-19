@@ -631,3 +631,109 @@ export const fetchCloudFrontDetail = (id: string) =>
   apiGet<CloudFrontDetail>(`/api/console/cloudfront/distributions/${encodeURIComponent(id)}/detail`);
 export const fetchCognitoPoolDetail = (id: string, region?: string) =>
   apiGet<CognitoPoolDetail>(withRegion(`/api/console/cognito/pools/${encodeURIComponent(id)}/detail`, region));
+
+// --- Milestone 10 ---
+export interface DynamoDBTableDetail {
+  table: {
+    TableName?: string;
+    TableArn?: string;
+    TableStatus?: string;
+    ItemCount?: number;
+    KeySchema?: Array<{ AttributeName: string; KeyType: string }>;
+    GlobalSecondaryIndexes?: Array<{ IndexName: string; IndexStatus?: string; KeySchema?: Array<{ AttributeName: string; KeyType: string }> }>;
+  };
+  ttl?: { TimeToLiveStatus?: string; AttributeName?: string } | null;
+  pitr?: { ContinuousBackupsStatus?: string; PointInTimeRecoveryDescription?: { PointInTimeRecoveryStatus?: string } } | null;
+  backups: Array<{ BackupArn?: string; BackupName?: string; BackupStatus?: string; TableName?: string; BackupCreationDateTime?: number }>;
+  tags: Array<{ Key: string; Value: string }>;
+  errors?: Record<string, string>;
+}
+
+export interface SQSQueueDetail {
+  url: string;
+  attributes: Record<string, string>;
+  tags: Record<string, string>;
+  errors?: Record<string, string>;
+}
+
+export interface SNSTopicDetail {
+  arn: string;
+  attributes: Record<string, string>;
+  subscriptions: Array<Record<string, string>>;
+  tags: Array<Record<string, string>>;
+  errors?: Record<string, string>;
+}
+
+export interface SchedulerOverview {
+  groups: Array<{ Name?: string; Arn?: string; State?: string }>;
+  schedules: Array<{ Name?: string; GroupName?: string; Arn?: string; State?: string; ScheduleExpression?: string; Target?: { Arn?: string } }>;
+  errors?: Record<string, string>;
+}
+
+export interface StateMachineDetail {
+  state_machine: { stateMachineArn?: string; name?: string; definition?: string; roleArn?: string; status?: string; type?: string };
+  executions: Array<{ executionArn?: string; name?: string; status?: string; startDate?: number; stopDate?: number }>;
+  tags: Array<{ key: string; value: string }>;
+  errors?: Record<string, string>;
+}
+
+export interface ExecutionHistoryResp {
+  execution: { executionArn?: string; status?: string; input?: string; output?: string; error?: string; cause?: string };
+  events: Array<{ id?: number; type?: string; timestamp?: number; stateEnteredEventDetails?: { name?: string }; stateExitedEventDetails?: { name?: string } }>;
+  errors?: Record<string, string>;
+}
+
+export interface KinesisStreamDetail {
+  stream: {
+    StreamName?: string;
+    StreamARN?: string;
+    StreamStatus?: string;
+    Shards?: Array<{ ShardId: string; HashKeyRange?: { StartingHashKey?: string; EndingHashKey?: string } }>;
+  };
+  tags: Array<{ Key: string; Value: string }>;
+  errors?: Record<string, string>;
+}
+
+export interface FirehoseOverview {
+  stream_names: string[];
+  streams: Array<{ DeliveryStreamName?: string; DeliveryStreamARN?: string; DeliveryStreamStatus?: string; DeliveryStreamType?: string }>;
+}
+
+export interface RDSExtras {
+  snapshots: Array<Record<string, string>>;
+  subnet_groups: Array<Record<string, string>>;
+  parameter_groups: Array<Record<string, string>>;
+  errors?: Record<string, string>;
+}
+
+export interface ElastiCacheExtras {
+  replication_groups: Array<Record<string, string>>;
+  snapshots: Array<Record<string, string>>;
+  subnet_groups: Array<Record<string, string>>;
+  errors?: Record<string, string>;
+}
+
+export const fetchDynamoDBTableDetail = (name: string, region?: string) =>
+  apiGet<DynamoDBTableDetail>(withRegion(`/api/console/dynamodb/tables/${encodeURIComponent(name)}/detail`, region));
+export const fetchSQSQueueDetail = (url: string, region?: string) =>
+  apiGet<SQSQueueDetail>(withRegion(`/api/console/sqs/queues/detail?url=${encodeURIComponent(url)}`, region));
+export const fetchSNSTopicDetail = (arn: string, region?: string) =>
+  apiGet<SNSTopicDetail>(withRegion(`/api/console/sns/topics/detail?arn=${encodeURIComponent(arn)}`, region));
+export const fetchEventRuleTargets = (ruleName: string, bus = "", region?: string) =>
+  apiGet<{ targets: Array<{ Id?: string; Arn?: string }> }>(
+    withRegion(`/api/console/events/rules/${encodeURIComponent(ruleName)}/targets${bus ? `?bus=${encodeURIComponent(bus)}` : ""}`, region),
+  );
+export const fetchSchedulerOverview = (region?: string) =>
+  apiGet<SchedulerOverview>(withRegion("/api/console/scheduler/overview", region));
+export const fetchStateMachineDetail = (arn: string, region?: string) =>
+  apiGet<StateMachineDetail>(withRegion(`/api/console/states/machines/detail?arn=${encodeURIComponent(arn)}`, region));
+export const fetchExecutionHistory = (arn: string, region?: string) =>
+  apiGet<ExecutionHistoryResp>(withRegion(`/api/console/states/executions/history?arn=${encodeURIComponent(arn)}`, region));
+export const fetchKinesisStreamDetail = (name: string, region?: string) =>
+  apiGet<KinesisStreamDetail>(withRegion(`/api/console/kinesis/streams/${encodeURIComponent(name)}/detail`, region));
+export const fetchFirehoseOverview = (region?: string) =>
+  apiGet<FirehoseOverview>(withRegion("/api/console/firehose/overview", region));
+export const fetchRDSExtras = (region?: string) =>
+  apiGet<RDSExtras>(withRegion("/api/console/rds/extras", region));
+export const fetchElastiCacheExtras = (region?: string) =>
+  apiGet<ElastiCacheExtras>(withRegion("/api/console/elasticache/extras", region));

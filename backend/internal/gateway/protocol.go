@@ -47,9 +47,19 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		}
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
-			for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "StreamArn", "stateMachineArn"} {
+			for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "StreamArn", "stateMachineArn", "executionArn"} {
 				if v, ok := payload[key].(string); ok && v != "" {
 					p.ResourceARNs = append(p.ResourceARNs, v)
+				}
+			}
+			if dn, ok := payload["DeliveryStreamName"].(string); ok && dn != "" && svc == "firehose" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:firehose:"+region+":*:deliverystream/"+dn)
+			}
+			if bn, ok := payload["EventBusName"].(string); ok && bn != "" && svc == "events" {
+				if strings.HasPrefix(bn, "arn:") {
+					p.ResourceARNs = append(p.ResourceARNs, bn)
+				} else {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:event-bus/"+bn)
 				}
 			}
 			if qURL, ok := payload["QueueUrl"].(string); ok && qURL != "" {
@@ -217,6 +227,11 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	if svc == "eks" {
 		p.Protocol = "rest-json"
 		classifyEKS(r, p)
+		return p, nil
+	}
+	if svc == "scheduler" {
+		p.Protocol = "rest-json"
+		classifyScheduler(r, p)
 		return p, nil
 	}
 
@@ -853,6 +868,67 @@ func classifyEKS(r *http.Request, p *ParsedRequest) {
 		p.Operation = m
 	}
 	p.Action = "eks:" + p.Operation
+	if len(p.ResourceARNs) == 0 {
+		p.ResourceARNs = []string{"*"}
+	}
+}
+
+func classifyScheduler(r *http.Request, p *ParsedRequest) {
+	escaped := strings.Trim(r.URL.EscapedPath(), "/")
+	var segs []string
+	if escaped != "" {
+		rawSegs := strings.Split(escaped, "/")
+		segs = make([]string, len(rawSegs))
+		for i, s := range rawSegs {
+			if unesc, err := url.PathUnescape(s); err == nil {
+				segs[i] = unesc
+			} else {
+				segs[i] = s
+			}
+		}
+	}
+	m := r.Method
+	switch {
+	case len(segs) == 1 && segs[0] == "schedules":
+		p.Operation = "ListSchedules"
+	case len(segs) == 2 && segs[0] == "schedules":
+		switch m {
+		case http.MethodPost:
+			p.Operation = "CreateSchedule"
+		case http.MethodPut:
+			p.Operation = "UpdateSchedule"
+		case http.MethodDelete:
+			p.Operation = "DeleteSchedule"
+		default:
+			p.Operation = "GetSchedule"
+		}
+	case len(segs) == 1 && segs[0] == "schedule-groups":
+		p.Operation = "ListScheduleGroups"
+	case len(segs) == 2 && segs[0] == "schedule-groups":
+		switch m {
+		case http.MethodPost:
+			p.Operation = "CreateScheduleGroup"
+		case http.MethodDelete:
+			p.Operation = "DeleteScheduleGroup"
+		default:
+			p.Operation = "GetScheduleGroup"
+		}
+	case len(segs) == 2 && segs[0] == "tags":
+		if segs[1] != "" {
+			p.ResourceARNs = []string{segs[1]}
+		}
+		switch m {
+		case http.MethodPost:
+			p.Operation = "TagResource"
+		case http.MethodDelete:
+			p.Operation = "UntagResource"
+		default:
+			p.Operation = "ListTagsForResource"
+		}
+	default:
+		p.Operation = m
+	}
+	p.Action = "scheduler:" + p.Operation
 	if len(p.ResourceARNs) == 0 {
 		p.ResourceARNs = []string{"*"}
 	}

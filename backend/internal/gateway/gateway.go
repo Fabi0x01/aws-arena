@@ -107,6 +107,9 @@ func (g *Gateway) emulatorClient(containerID string, caPEM []byte) *http.Client 
 		},
 	}
 	g.clientMu.Lock()
+	if g.clients == nil {
+		g.clients = map[string]*http.Client{}
+	}
 	g.clients[containerID] = c
 	g.clientMu.Unlock()
 	return c
@@ -585,6 +588,7 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 		writeProtocolError(w, p.Protocol, http.StatusBadGateway, "EmulatorUnavailable", "managed aws-emulator instance not running")
 		return
 	}
+	g.syncExecutionRolesToEmulator(r.Context(), inst, p, sid, accountID, body)
 	skipRewrite := isS3ObjectDataOp(p)
 	normBody := body
 	if !skipRewrite {
