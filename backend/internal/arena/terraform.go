@@ -14,40 +14,163 @@ import (
 )
 
 var (
-	tfProvisionerRe = regexp.MustCompile(`(?is)\bprovisioner\s+"(local-exec|remote-exec|file)"`)
-	tfDangerousDSRe = regexp.MustCompile(`(?is)\bdata\s+"(external|local_file|local_sensitive_file|local_command|http)"`)
-	tfProviderRe    = regexp.MustCompile(`(?is)\bprovider\s+"([^"]+)"`)
-	tfResourceExtRe = regexp.MustCompile(`(?is)\bresource\s+"(null_resource|local_file|local_sensitive_file|external_[^"]*)"`)
-	tfReqProvRe     = regexp.MustCompile(`(?is)\brequired_providers\b`)
-	tfSourceRe      = regexp.MustCompile(`(?is)\bsource\s*=\s*"([^"]+)"`)
+	tfTopBlockRe   = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_-]*)(?:\s+"([^"]*)")?(?:\s+"([^"]*)")?\s*\{$`)
+	tfResDataRe    = regexp.MustCompile(`(?is)\b(resource|data)\s+"([^"]+)"`)
+	tfAnyForbidRe  = regexp.MustCompile(`(?is)\b(module|provider|provisioner|backend|cloud)\s*(?:\{|")`)
+	tfDangerousFn  = regexp.MustCompile(`(?i)\b(file|filebase64|filebase64sha256|filebase64sha512|fileexists|fileset|filemd5|filesha1|filesha256|filesha512|templatefile|template_dir|abspath|pathexpand)\s*\(`)
+	tfTerraformBlk = regexp.MustCompile(`(?is)\bterraform\s*\{`)
+	tfHeredocStart = regexp.MustCompile(`^<<-?([A-Za-z_][A-Za-z0-9_]*)\r?\n`)
 )
 
-// ValidateTerraformHCL rejects arbitrary host execution, external data sources,
-// non-AWS providers, and local file manipulation inside scenario Terraform configs.
+// stripHCLCommentsAndHeredocs removes #..., //... and /*...*/ comments outside strings
+// and replaces heredoc bodies with empty quoted strings so braces/quotes inside heredocs
+// cannot desync top-level block parsing. Returns an error on unclosed heredocs.
+func stripHCLCommentsAndHeredocs(src string) (string, error) {
+	var b strings.Builder
+	b.Grow(len(src))
+	inStr := false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if inStr {
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(src) {
+				i++
+				b.WriteByte(src[i])
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '<' && i+1 < len(src) && src[i+1] == '<' {
+			if m := tfHeredocStart.FindStringSubmatch(src[i:]); len(m) == 2 {
+				marker := m[1]
+				pos := i + len(m[0])
+				closed := false
+				for pos < len(src) {
+					endLine := strings.IndexByte(src[pos:], '\n')
+					var line string
+					var next int
+					if endLine < 0 {
+						line = src[pos:]
+						next = len(src)
+					} else {
+						line = src[pos : pos+endLine]
+						next = pos + endLine + 1
+					}
+					if strings.TrimSpace(strings.TrimSuffix(line, "\r")) == marker {
+						i = next - 1
+						closed = true
+						b.WriteString(`""` + "\n")
+						break
+					}
+					pos = next
+				}
+				if !closed {
+					return "", fmt.Errorf("unclosed HCL heredoc marker %q", marker)
+				}
+				continue
+			}
+		}
+		if c == '"' {
+			inStr = true
+			b.WriteByte(c)
+			continue
+		}
+		if c == '#' || (c == '/' && i+1 < len(src) && src[i+1] == '/') {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			if i < len(src) {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(src) && src[i+1] == '*' {
+			i += 2
+			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+				i++
+			}
+			i++
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String(), nil
+}
+
+// ValidateTerraformHCL enforces a strict allowlist for scenario Terraform HCL:
+// only variable, locals, output, and aws_* resource/data blocks are allowed.
+// Rejects modules, custom providers, terraform/backend/cloud blocks, provisioners,
+// and filesystem/template functions.
 func ValidateTerraformHCL(hcl string) error {
 	if strings.TrimSpace(hcl) == "" {
 		return fmt.Errorf("terraform_hcl is empty")
 	}
-	if m := tfProvisionerRe.FindStringSubmatch(hcl); len(m) >= 2 {
-		return fmt.Errorf("forbidden Terraform provisioner %q", m[1])
+	stripped, err := stripHCLCommentsAndHeredocs(hcl)
+	if err != nil {
+		return err
 	}
-	if m := tfDangerousDSRe.FindStringSubmatch(hcl); len(m) >= 2 {
-		return fmt.Errorf("forbidden Terraform data source %q", m[1])
+	if tfTerraformBlk.MatchString(stripped) {
+		return fmt.Errorf("forbidden terraform configuration block (managed automatically by AWS Arena)")
 	}
-	if m := tfResourceExtRe.FindStringSubmatch(hcl); len(m) >= 2 {
-		return fmt.Errorf("forbidden Terraform resource type %q", m[1])
+	if m := tfAnyForbidRe.FindStringSubmatch(stripped); len(m) >= 2 {
+		return fmt.Errorf("forbidden Terraform keyword %q", strings.ToLower(m[1]))
 	}
-	for _, m := range tfProviderRe.FindAllStringSubmatch(hcl, -1) {
-		if len(m) >= 2 && !strings.EqualFold(m[1], "aws") {
-			return fmt.Errorf("forbidden Terraform provider %q (only aws is allowed)", m[1])
+	if m := tfDangerousFn.FindStringSubmatch(stripped); len(m) >= 2 {
+		return fmt.Errorf("forbidden Terraform filesystem function %q", strings.ToLower(m[1]))
+	}
+	for _, m := range tfResDataRe.FindAllStringSubmatch(stripped, -1) {
+		if len(m) >= 3 && !strings.HasPrefix(m[2], "aws_") {
+			return fmt.Errorf("forbidden Terraform %s type %q (only aws_* allowed)", strings.ToLower(m[1]), m[2])
 		}
 	}
-	if tfReqProvRe.MatchString(hcl) {
-		for _, m := range tfSourceRe.FindAllStringSubmatch(hcl, -1) {
-			if len(m) >= 2 && !strings.EqualFold(m[1], "hashicorp/aws") {
-				return fmt.Errorf("forbidden required_providers source %q (only hashicorp/aws is allowed)", m[1])
+	// Walk top-level blocks (brace depth 0) using blockStart so multiline headers cannot bypass allowlist.
+	depth := 0
+	inStr := false
+	blockStart := 0
+	for i := 0; i < len(stripped); i++ {
+		c := stripped[i]
+		if inStr {
+			if c == '\\' && i+1 < len(stripped) {
+				i++
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			continue
+		}
+		if c == '{' {
+			if depth == 0 {
+				rawHeader := strings.Join(strings.Fields(stripped[blockStart:i+1]), " ")
+				m := tfTopBlockRe.FindStringSubmatch(rawHeader)
+				if len(m) < 2 {
+					return fmt.Errorf("invalid or disallowed top-level Terraform block header %q", rawHeader)
+				}
+				kind := m[1]
+				lbl1 := m[2]
+				switch kind {
+				case "variable", "locals", "output":
+				case "resource", "data":
+					if !strings.HasPrefix(lbl1, "aws_") {
+						return fmt.Errorf("forbidden Terraform %s type %q (only aws_* allowed)", kind, lbl1)
+					}
+				default:
+					return fmt.Errorf("forbidden top-level Terraform block %q", kind)
+				}
+			}
+			depth++
+		} else if c == '}' && depth > 0 {
+			depth--
+			if depth == 0 {
+				blockStart = i + 1
 			}
 		}
+	}
+	if depth != 0 {
+		return fmt.Errorf("unbalanced braces in Terraform HCL")
 	}
 	return nil
 }
@@ -118,8 +241,8 @@ provider "aws" {
 		gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw)
 }
 
-// RunTerraformSetup validates HCL, runs init + apply against gatewayURL in a temp dir,
-// and returns flattened string outputs for CheckSpec {{var}} substitution.
+// RunTerraformSetup validates HCL, runs init + apply against gatewayURL in a temp dir
+// with a scrubbed environment, and returns flattened string outputs for CheckSpec substitution.
 func RunTerraformSetup(ctx context.Context, hcl, gatewayURL, region, accessKey, secretKey string) (map[string]string, error) {
 	if err := ValidateTerraformHCL(hcl); err != nil {
 		return nil, err
@@ -141,12 +264,23 @@ func RunTerraformSetup(ctx context.Context, hcl, gatewayURL, region, accessKey, 
 		return nil, err
 	}
 
+	safeEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + dir,
+		"TMPDIR=" + dir,
+		"TF_IN_AUTOMATION=1",
+		"CHECKPOINT_DISABLE=1",
+	}
+	if cache := os.Getenv("TF_PLUGIN_CACHE_DIR"); cache != "" {
+		safeEnv = append(safeEnv, "TF_PLUGIN_CACHE_DIR="+cache)
+	}
+
 	run := func(timeout time.Duration, args ...string) (string, error) {
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		cmd := exec.CommandContext(cctx, bin, args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "TF_IN_AUTOMATION=1", "CHECKPOINT_DISABLE=1")
+		cmd.Env = safeEnv
 		var outBuf, errBuf bytes.Buffer
 		cmd.Stdout = &outBuf
 		cmd.Stderr = &errBuf
@@ -160,7 +294,11 @@ func RunTerraformSetup(ctx context.Context, hcl, gatewayURL, region, accessKey, 
 		return outBuf.String(), nil
 	}
 
-	if _, err := run(2*time.Minute, "init", "-input=false", "-no-color"); err != nil {
+	initArgs := []string{"init", "-backend=false", "-get=false", "-input=false", "-no-color"}
+	if pluginDir := strings.TrimSpace(os.Getenv("ARENA_TF_PLUGIN_DIR")); pluginDir != "" {
+		initArgs = append(initArgs, "-plugin-dir="+pluginDir)
+	}
+	if _, err := run(2*time.Minute, initArgs...); err != nil {
 		return nil, err
 	}
 	if _, err := run(3*time.Minute, "apply", "-auto-approve", "-input=false", "-no-color"); err != nil {
@@ -168,13 +306,16 @@ func RunTerraformSetup(ctx context.Context, hcl, gatewayURL, region, accessKey, 
 	}
 	outJSON, err := run(30*time.Second, "output", "-json")
 	if err != nil {
+		return nil, fmt.Errorf("terraform output failed: %w", err)
+	}
+	if strings.TrimSpace(outJSON) == "" {
 		return map[string]string{}, nil
 	}
 	var parsed map[string]struct {
 		Value any `json:"value"`
 	}
 	if err := json.Unmarshal([]byte(outJSON), &parsed); err != nil {
-		return map[string]string{}, nil
+		return nil, fmt.Errorf("parse terraform output JSON: %w", err)
 	}
 	vars := make(map[string]string, len(parsed))
 	for k, v := range parsed {

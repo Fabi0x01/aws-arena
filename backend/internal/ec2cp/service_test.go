@@ -491,7 +491,26 @@ func TestEC2TerraformCompatAndFilters(t *testing.T) {
 		t.Fatalf("expected only ecs-web-sg in filtered DescribeSecurityGroups, got %s", dsg)
 	}
 	rules := callEC2(t, svc, caller, url.Values{"Action": {"DescribeSecurityGroupRules"}, "Filter.1.Name": {"group-id"}, "Filter.1.Value.1": {sg1}}).Body.String()
-	if !strings.Contains(rules, "<securityGroupRuleId>sgr-") || !strings.Contains(rules, "<cidrIpv4>0.0.0.0/0</cidrIpv4>") {
+	if !strings.Contains(rules, "<securityGroupRuleId>sgr-") || !strings.Contains(rules, "<cidrIpv4>0.0.0.0/0</cidrIpv4>") || !strings.Contains(rules, "<groupOwnerId>111111111111</groupOwnerId>") {
 		t.Fatalf("unexpected DescribeSecurityGroupRules output: %s", rules)
+	}
+	rulesByOwner := callEC2(t, svc, caller, url.Values{"Action": {"DescribeSecurityGroupRules"}, "Filter.1.Name": {"group-owner-id"}, "Filter.1.Value.1": {"999999999999"}}).Body.String()
+	if strings.Contains(rulesByOwner, "<securityGroupRuleId>") {
+		t.Fatalf("expected group-owner-id filter to exclude rules, got %s", rulesByOwner)
+	}
+	byCidrBlock := callEC2(t, svc, caller, url.Values{"Action": {"DescribeVpcs"}, "Filter.1.Name": {"cidr-block"}, "Filter.1.Value.1": {"10.50.0.0/16"}, "Filter.2.Name": {"is-default"}, "Filter.2.Value.1": {"false"}}).Body.String()
+	if !strings.Contains(byCidrBlock, vpc1) || strings.Contains(byCidrBlock, vpc2) {
+		t.Fatalf("unexpected DescribeVpcs cidr-block/is-default filter output: %s", byCidrBlock)
+	}
+	sub := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateSubnet"}, "VpcId": {vpc1}, "CidrBlock": {"10.50.1.0/24"}}).Body.String(), "subnetId")
+	subByCidr := callEC2(t, svc, caller, url.Values{"Action": {"DescribeSubnets"}, "Filter.1.Name": {"cidr-block"}, "Filter.1.Value.1": {"10.50.1.0/24"}}).Body.String()
+	if !strings.Contains(subByCidr, sub) {
+		t.Fatalf("expected DescribeSubnets cidr-block filter to return %s, got %s", sub, subByCidr)
+	}
+	nacl := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateNetworkAcl"}, "VpcId": {vpc1}}).Body.String(), "networkAclId")
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"ReplaceNetworkAclAssociation"}, "NetworkAclId": {nacl}, "SubnetId": {sub}})
+	naclBySub := callEC2(t, svc, caller, url.Values{"Action": {"DescribeNetworkAcls"}, "Filter.1.Name": {"association.subnet-id"}, "Filter.1.Value.1": {sub}}).Body.String()
+	if !strings.Contains(naclBySub, nacl) {
+		t.Fatalf("expected DescribeNetworkAcls association.subnet-id filter to return %s, got %s", nacl, naclBySub)
 	}
 }

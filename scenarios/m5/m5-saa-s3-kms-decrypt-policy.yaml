@@ -1,5 +1,5 @@
 id: m5-saa-s3-kms-decrypt-policy
-title: S3 Bucket Policy Blocks Encrypted Object Reads
+title: S3 Bucket Policy Explicit Deny Blocks Object Reads
 domain: Security
 difficulty: medium
 cert_tracks: [SAA-C03, SCS-C02]

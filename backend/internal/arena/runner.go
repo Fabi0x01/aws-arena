@@ -26,7 +26,11 @@ func RunStepsWithVars(ctx context.Context, steps []ActionStep, initial map[strin
 		cp.Account = substituteStr(st.Account, vars)
 		cp.Params = substituteMap(st.Params, vars)
 		cp.TargetInstance = substituteStr(st.TargetInstance, vars)
-		cp.Command = substituteStr(st.Command, vars)
+		if st.Type == "ec2.exec" {
+			cp.Command = substituteShellStr(st.Command, vars)
+		} else {
+			cp.Command = substituteStr(st.Command, vars)
+		}
 
 		out, err := exec(ctx, cp)
 		if err != nil {
@@ -72,6 +76,17 @@ func substituteAny(v any, vars map[string]string) any {
 func substituteStr(s string, vars map[string]string) string {
 	for k, v := range vars {
 		s = strings.ReplaceAll(s, "{{"+k+"}}", v)
+	}
+	return s
+}
+
+func shellSingleQuote(v string) string {
+	return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"
+}
+
+func substituteShellStr(s string, vars map[string]string) string {
+	for k, v := range vars {
+		s = strings.ReplaceAll(s, "{{"+k+"}}", shellSingleQuote(v))
 	}
 	return s
 }

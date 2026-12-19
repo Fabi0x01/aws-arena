@@ -48,13 +48,17 @@ export default function App() {
   const [diffFilter, setDiffFilter] = useState("All");
   const [statusFilter, setStatusFilter] = useState("All");
 
-  const reloadScenarios = async () => {
+  const reloadScenarios = async (silent = false): Promise<ScenarioSummary[]> => {
     try {
       const data = await listScenariosWithProgress();
       setScenarios(data.scenarios);
       setSolvedIds(data.solved_ids);
-    } catch {
-      // keep existing state on transient error
+      return data.scenarios;
+    } catch (e) {
+      if (!silent) {
+        setErrMsg(`Failed to load scenarios: ${String(e)}`);
+      }
+      return scenarios;
     }
   };
 
@@ -113,7 +117,12 @@ export default function App() {
       const data = await startSession(scenarioId, airGapped, true);
       setSession(data.session);
       setCliEnv(data.cli_env ?? "");
-      setActiveScenario(scenarios.find((s) => s.id === scenarioId));
+      let found = scenarios.find((s) => s.id === scenarioId);
+      if (!found && scenarioId) {
+        const refreshed = await reloadScenarios(true);
+        found = refreshed.find((s) => s.id === scenarioId);
+      }
+      setActiveScenario(found);
     } catch (e) {
       setErrMsg(String(e));
     } finally {
@@ -178,6 +187,7 @@ export default function App() {
 
         {session ? (
           <ActiveSessionView
+            key={session.id}
             session={session}
             scenario={activeScenario}
             cliEnv={cliEnv}
@@ -246,19 +256,22 @@ export default function App() {
                             placeholder="Search title, service, track..."
                           />
                           <Select
-                            selectedOption={{ label: `Domain: ${domainFilter}`, value: domainFilter }}
+                            selectedOption={{ label: domainFilter, value: domainFilter }}
                             onChange={({ detail }) => setDomainFilter(detail.selectedOption.value || "All")}
                             options={domains.map((d) => ({ label: d, value: d }))}
+                            ariaLabel="Domain filter"
                           />
                           <Select
-                            selectedOption={{ label: `Difficulty: ${diffFilter}`, value: diffFilter }}
+                            selectedOption={{ label: diffFilter, value: diffFilter }}
                             onChange={({ detail }) => setDiffFilter(detail.selectedOption.value || "All")}
                             options={["All", "easy", "medium", "hard"].map((d) => ({ label: d, value: d }))}
+                            ariaLabel="Difficulty filter"
                           />
                           <Select
-                            selectedOption={{ label: `Status: ${statusFilter}`, value: statusFilter }}
+                            selectedOption={{ label: statusFilter, value: statusFilter }}
                             onChange={({ detail }) => setStatusFilter(detail.selectedOption.value || "All")}
                             options={["All", "Solved", "Unsolved"].map((s) => ({ label: s, value: s }))}
+                            ariaLabel="Status filter"
                           />
                         </SpaceBetween>
                       </SpaceBetween>
@@ -288,7 +301,9 @@ export default function App() {
                 label: "AI Scenario Studio",
                 content: (
                   <AIStudioPanel
-                    onSaved={reloadScenarios}
+                    onSaved={async () => {
+                      await reloadScenarios();
+                    }}
                     onLaunch={async (id) => {
                       setActiveTab("bank");
                       await handleStart(id);

@@ -376,7 +376,7 @@ func main() {
 
 	runner := &arena.Runner{
 		Exec: buildActionExecutor(gw, stsSvc, seedCaller, sm, ec2Store, docker),
-		Deps: buildCheckDeps(sm, ec2Store, iamStore, eval, gw, orgsStore, ctSvc, lambdaSvc, elbv2Svc, ctTrailSvc, ecrSvc, ecsSvc, eksSvc, termHandler, seedCaller),
+		Deps: buildCheckDeps(sm, ec2Store, iamStore, eval, gw, stsSvc, orgsStore, ctSvc, lambdaSvc, elbv2Svc, ctTrailSvc, ecrSvc, ecsSvc, eksSvc, termHandler, seedCaller),
 		OnSessionStarted: func(sess *arena.Session) string {
 			ecsSvc.SetAirGapped(sess.AirGapped)
 			ecsSvc.StartSession(sess.ID)
@@ -595,9 +595,23 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 			return nil, fmt.Errorf("no active session")
 		}
 		if step.Type == "ec2.exec" {
+			caller := getCaller(sess.ID)
+			targetAcct := step.Account
+			if targetAcct == "" && caller != nil {
+				targetAcct = caller.AccountID
+			}
 			var inst ec2cp.Instance
 			if ok, _ := ec2Store.Get(ctx, sess.ID, "instance", step.TargetInstance, &inst); !ok || inst.ContainerID == "" {
 				return nil, fmt.Errorf("instance container not found: %s", step.TargetInstance)
+			}
+			if targetAcct != "" && inst.AccountID != "" && inst.AccountID != targetAcct {
+				return nil, fmt.Errorf("instance %s belongs to account %s, not %s", step.TargetInstance, inst.AccountID, targetAcct)
+			}
+			if inst.AccountID == "" && targetAcct != "" && caller != nil && targetAcct != caller.AccountID {
+				return nil, fmt.Errorf("instance %s does not belong to target account %s", step.TargetInstance, targetAcct)
+			}
+			if inst.State != "running" {
+				return nil, fmt.Errorf("instance %s is not running (state=%s)", step.TargetInstance, inst.State)
 			}
 			stdout, stderr, code, err := docker.Exec(ctx, inst.ContainerID, []string{"sh", "-c", step.Command})
 			if err != nil || code != 0 {
@@ -625,8 +639,10 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 		var body []byte
 		switch step.Service {
 		case "s3":
-			bucket := fmt.Sprint(step.Params["Bucket"])
+			bucket := url.PathEscape(fmt.Sprint(step.Params["Bucket"]))
 			switch step.Action {
+			case "CreateBucket":
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket, http.NoBody)
 			case "PutBucketPolicy":
 				body = []byte(fmt.Sprint(step.Params["Policy"]))
 				req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket+"?policy=", bytes.NewReader(body))
@@ -634,7 +650,7 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 			case "DeleteBucketPolicy":
 				req, _ = http.NewRequestWithContext(ctx, http.MethodDelete, "/"+bucket+"?policy=", http.NoBody)
 			default:
-				req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket, http.NoBody)
+				return nil, fmt.Errorf("unsupported s3 action %q", step.Action)
 			}
 		case "apigateway":
 			params := make(map[string]any, len(step.Params))
@@ -678,6 +694,8 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 				apiID := fmt.Sprint(params["restApiId"])
 				delete(params, "restApiId")
 				path = "/restapis/" + url.PathEscape(apiID) + "/deployments"
+			default:
+				return nil, fmt.Errorf("unsupported apigateway action %q", step.Action)
 			}
 			if params != nil {
 				b, _ := json.Marshal(params)
@@ -982,40 +1000,79 @@ func effectiveSubnetNACL(acls []ec2cp.NetworkAcl, vpcID, subnetID string) (ec2cp
 	return ec2cp.NetworkAcl{}, false
 }
 
-func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, orgsStore *orgs.Store, ctSvc *controltower.Service, lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, ctTrailSvc *cloudtrail.Service, ecrSvc *ecr.Service, ecsSvc *ecs.Service, eksSvc *eks.Service, termHandler *terminal.Handler, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {
+func paramStr(params map[string]any, key string) string {
+	v, ok := params[key]
+	if !ok || v == nil {
+		return ""
+	}
+	s := fmt.Sprint(v)
+	if s == "<nil>" {
+		return ""
+	}
+	return s
+}
+
+func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, stsSvc *sts.Service, orgsStore *orgs.Store, ctSvc *controltower.Service, lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, ctTrailSvc *cloudtrail.Service, ecrSvc *ecr.Service, ecsSvc *ecs.Service, eksSvc *eks.Service, termHandler *terminal.Handler, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {
+	doGatewayCheckCall := func(ctx context.Context, sess *arena.Session, acctID, svc, method, path string, hdrs map[string]string, body []byte) (int, string, error) {
+		caller := getCaller(sess.ID)
+		if caller == nil {
+			return 0, "", fmt.Errorf("no caller")
+		}
+		if acctID != "" && acctID != caller.AccountID {
+			roleARN := fmt.Sprintf("arn:aws:iam::%s:role/OrganizationAccountAccessRole", acctID)
+			assumed, err := stsSvc.AssumeRoleInternal(ctx, caller, roleARN, "arena-check", "", "", 900)
+			if err != nil {
+				return 0, "", fmt.Errorf("assume %s: %w", roleARN, err)
+			}
+			caller = assumed
+		}
+		req, err := http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
+		if err != nil {
+			return 0, "", err
+		}
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		if caller.SessionToken != "" || strings.HasPrefix(caller.AccessKeyID, "ASIA") {
+			req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+		}
+		gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, sess.Regions[0], svc, time.Now().UTC())
+		rr := httptest.NewRecorder()
+		gw.ServeHTTP(rr, req)
+		return rr.Code, rr.Body.String(), nil
+	}
 	return arena.CheckDeps{
 		AssertResource: func(ctx context.Context, spec arena.CheckSpec) (bool, string) {
 			sess := sm.Active()
 			if sess == nil {
 				return false, "no active session"
 			}
-			kind := fmt.Sprint(spec.Params["kind"])
-			expect := fmt.Sprint(spec.Params["expect"])
-			acctID := fmt.Sprint(spec.Params["account_id"])
-			if acctID == "" || acctID == "<nil>" {
+			kind := paramStr(spec.Params, "kind")
+			expect := paramStr(spec.Params, "expect")
+			acctID := paramStr(spec.Params, "account_id")
+			if acctID == "" {
 				acctID = sess.AccountID
 			}
 			switch kind {
 			case "sg":
-				targetID := fmt.Sprint(spec.Params["id"])
-				if targetID == "<nil>" {
-					targetID = ""
-				}
-				wantProto := strings.ToLower(fmt.Sprint(spec.Params["protocol"]))
-				if wantProto == "" || wantProto == "<nil>" {
+				targetID := paramStr(spec.Params, "id")
+				wantProto := strings.ToLower(paramStr(spec.Params, "protocol"))
+				if wantProto == "" {
 					wantProto = "tcp"
 				}
-				wantPort := 80
-				if expect != "ingress_tcp_80" {
-					wantPort = 0
-					if p, err := strconv.Atoi(fmt.Sprint(spec.Params["port"])); err == nil && p > 0 {
+				wantPort := 0
+				if expect == "ingress_tcp_80" {
+					wantProto = "tcp"
+					wantPort = 80
+				} else if rawP := paramStr(spec.Params, "port"); rawP != "" {
+					if p, err := strconv.Atoi(rawP); err == nil && p > 0 {
 						wantPort = p
 					}
 				}
-				wantSourceSG := fmt.Sprint(spec.Params["source_sg_id"])
-				if wantSourceSG == "<nil>" {
-					wantSourceSG = ""
+				if wantPort <= 0 && wantProto != "-1" && wantProto != "all" {
+					return false, "sg check requires positive port (or expect=ingress_tcp_80 or protocol=-1)"
 				}
+				wantSourceSG := paramStr(spec.Params, "source_sg_id")
 				sgs, _ := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, ec2Store, sess.ID, acctID, "sg")
 				for _, g := range sgs {
 					if targetID != "" && g.ID != targetID {
@@ -1064,18 +1121,12 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				}
 				return false, "no VPC peering connection in status " + wantStatus
 			case "route":
-				vpcID := fmt.Sprint(spec.Params["vpc_id"])
-				rtbID := fmt.Sprint(spec.Params["route_table_id"])
-				dst := fmt.Sprint(spec.Params["destination_cidr"])
-				tgtPrefix := fmt.Sprint(spec.Params["target_prefix"])
-				if vpcID == "<nil>" {
-					vpcID = ""
-				}
-				if rtbID == "<nil>" {
-					rtbID = ""
-				}
-				if tgtPrefix == "<nil>" {
-					tgtPrefix = ""
+				vpcID := paramStr(spec.Params, "vpc_id")
+				rtbID := paramStr(spec.Params, "route_table_id")
+				dst := paramStr(spec.Params, "destination_cidr")
+				tgtPrefix := paramStr(spec.Params, "target_prefix")
+				if dst == "" && tgtPrefix == "" {
+					return false, "route check requires destination_cidr or target_prefix"
 				}
 				rtbs, _ := ec2cp.ListTypedByAccount[ec2cp.RouteTable](ctx, ec2Store, sess.ID, acctID, "rtb")
 				for _, rt := range rtbs {
@@ -1086,7 +1137,7 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 						continue
 					}
 					for _, r := range rt.Routes {
-						if dst != "" && dst != "<nil>" && r.DestinationCidrBlock != dst {
+						if dst != "" && r.DestinationCidrBlock != dst && r.DestinationPrefixList != dst {
 							continue
 						}
 						target := r.GatewayID
@@ -1152,108 +1203,262 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				}
 				return false, "no matching ALB listener rule found"
 			case "org_account_ou":
-				acctName := fmt.Sprint(spec.Params["account_name"])
-				ouName := fmt.Sprint(spec.Params["parent_ou_name"])
-				if acctName == "<nil>" {
-					acctName = ""
+				acctName := paramStr(spec.Params, "account_name")
+				ouName := paramStr(spec.Params, "parent_ou_name")
+				if acctName == "" && ouName == "" {
+					return false, "org_account_ou check requires account_name or parent_ou_name"
 				}
-				if ouName == "<nil>" {
-					ouName = ""
+				ous, err := orgsStore.ListOUs(ctx, sess.ID, "")
+				if err != nil {
+					return false, fmt.Sprintf("list OUs failed: %v", err)
 				}
-				ous, _ := orgsStore.ListOUs(ctx, sess.ID, "")
 				for _, ou := range ous {
 					if ouName != "" && ou.Name != ouName {
 						continue
 					}
-					accts, _ := orgsStore.ListAccountsForParent(ctx, sess.ID, ou.ID)
+					accts, err := orgsStore.ListAccountsForParent(ctx, sess.ID, ou.ID)
+					if err != nil {
+						return false, fmt.Sprintf("list accounts for OU %s failed: %v", ou.ID, err)
+					}
 					for _, a := range accts {
-						if acctName == "" || a.Name == acctName {
+						if a.Status == "ACTIVE" && (acctName == "" || a.Name == acctName) {
 							return true, fmt.Sprintf("account %s in OU %s (%s)", a.Name, ou.Name, ou.ID)
 						}
 					}
 				}
-				return false, fmt.Sprintf("account %s not found in OU %s", acctName, ouName)
-			case "ssm_parameter", "log_group", "s3_bucket", "dynamodb_table", "sqs_queue", "sns_subscription", "kinesis_stream", "cognito_client":
-				caller := getCaller(sess.ID)
-				if caller == nil {
-					return false, "no caller"
-				}
-				name := fmt.Sprint(spec.Params["name"])
-				if name == "<nil>" {
-					name = ""
-				}
-				doGW := func(svc, method, path string, hdrs map[string]string, body []byte) (int, string) {
-					req, _ := http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
-					for k, v := range hdrs {
-						req.Header.Set(k, v)
-					}
-					gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, sess.Regions[0], svc, time.Now().UTC())
-					rr := httptest.NewRecorder()
-					gw.ServeHTTP(rr, req)
-					return rr.Code, rr.Body.String()
-				}
+				return false, fmt.Sprintf("ACTIVE account %s not found in OU %s", acctName, ouName)
+			case "ssm_parameter", "log_group", "s3_bucket", "dynamodb_table", "sqs_queue", "sns_subscription", "kinesis_stream", "cognito_client", "lambda_policy":
+				name := paramStr(spec.Params, "name")
 				switch kind {
 				case "ssm_parameter":
+					if name == "" {
+						return false, "ssm_parameter check requires name"
+					}
 					b, _ := json.Marshal(map[string]string{"Name": name})
-					code, resp := doGW("ssm", http.MethodPost, "/", map[string]string{"X-Amz-Target": "AmazonSSM.GetParameter", "Content-Type": "application/x-amz-json-1.1"}, b)
-					if code == 200 && strings.Contains(resp, `"Parameter"`) {
+					code, resp, err := doGatewayCheckCall(ctx, sess, acctID, "ssm", http.MethodPost, "/", map[string]string{"X-Amz-Target": "AmazonSSM.GetParameter", "Content-Type": "application/x-amz-json-1.1"}, b)
+					if err != nil {
+						return false, err.Error()
+					}
+					var out struct {
+						Parameter struct {
+							Name string `json:"Name"`
+						} `json:"Parameter"`
+					}
+					if code == 200 && json.Unmarshal([]byte(resp), &out) == nil && out.Parameter.Name == name {
 						return true, "SSM parameter exists: " + name
 					}
 					return false, fmt.Sprintf("SSM parameter %s returned HTTP %d", name, code)
 				case "log_group":
+					if name == "" {
+						return false, "log_group check requires name"
+					}
 					b, _ := json.Marshal(map[string]string{"logGroupNamePrefix": name})
-					code, resp := doGW("logs", http.MethodPost, "/", map[string]string{"X-Amz-Target": "Logs_20140328.DescribeLogGroups", "Content-Type": "application/x-amz-json-1.1"}, b)
-					if code == 200 && strings.Contains(resp, `"`+name+`"`) {
-						return true, "log group exists: " + name
+					code, resp, err := doGatewayCheckCall(ctx, sess, acctID, "logs", http.MethodPost, "/", map[string]string{"X-Amz-Target": "Logs_20140328.DescribeLogGroups", "Content-Type": "application/x-amz-json-1.1"}, b)
+					if err != nil {
+						return false, err.Error()
+					}
+					var out struct {
+						LogGroups []struct {
+							LogGroupName string `json:"logGroupName"`
+						} `json:"logGroups"`
+					}
+					if code == 200 && json.Unmarshal([]byte(resp), &out) == nil {
+						for _, g := range out.LogGroups {
+							if g.LogGroupName == name {
+								return true, "log group exists: " + name
+							}
+						}
 					}
 					return false, "log group not found: " + name
 				case "s3_bucket":
-					code, _ := doGW("s3", http.MethodHead, "/"+name, nil, nil)
+					if name == "" {
+						return false, "s3_bucket check requires name"
+					}
+					code, _, err := doGatewayCheckCall(ctx, sess, acctID, "s3", http.MethodHead, "/"+url.PathEscape(name), nil, nil)
+					if err != nil {
+						return false, err.Error()
+					}
 					if code == 200 {
 						return true, "S3 bucket exists: " + name
 					}
 					return false, fmt.Sprintf("S3 bucket %s returned HTTP %d", name, code)
 				case "dynamodb_table":
+					if name == "" {
+						return false, "dynamodb_table check requires name"
+					}
 					b, _ := json.Marshal(map[string]string{"TableName": name})
-					code, resp := doGW("dynamodb", http.MethodPost, "/", map[string]string{"X-Amz-Target": "DynamoDB_20120810.DescribeTable", "Content-Type": "application/x-amz-json-1.0"}, b)
-					if code == 200 && strings.Contains(resp, name) {
+					code, resp, err := doGatewayCheckCall(ctx, sess, acctID, "dynamodb", http.MethodPost, "/", map[string]string{"X-Amz-Target": "DynamoDB_20120810.DescribeTable", "Content-Type": "application/x-amz-json-1.0"}, b)
+					if err != nil {
+						return false, err.Error()
+					}
+					var out struct {
+						Table struct {
+							TableName string `json:"TableName"`
+						} `json:"Table"`
+					}
+					if code == 200 && json.Unmarshal([]byte(resp), &out) == nil && out.Table.TableName == name {
 						return true, "DynamoDB table exists: " + name
 					}
 					return false, "DynamoDB table not found: " + name
 				case "sqs_queue":
+					if name == "" {
+						return false, "sqs_queue check requires name"
+					}
 					b, _ := json.Marshal(map[string]string{"QueueName": name})
-					code, resp := doGW("sqs", http.MethodPost, "/", map[string]string{"X-Amz-Target": "AmazonSQS.GetQueueUrl", "Content-Type": "application/x-amz-json-1.0"}, b)
-					if code == 200 && strings.Contains(resp, "QueueUrl") {
+					code, resp, err := doGatewayCheckCall(ctx, sess, acctID, "sqs", http.MethodPost, "/", map[string]string{"X-Amz-Target": "AmazonSQS.GetQueueUrl", "Content-Type": "application/x-amz-json-1.0"}, b)
+					if err != nil {
+						return false, err.Error()
+					}
+					var out struct {
+						QueueUrl string `json:"QueueUrl"`
+					}
+					if code == 200 && json.Unmarshal([]byte(resp), &out) == nil && out.QueueUrl != "" {
 						return true, "SQS queue exists: " + name
 					}
 					return false, "SQS queue not found: " + name
 				case "sns_subscription":
-					topicARN := fmt.Sprint(spec.Params["topic_arn"])
-					wantProto := fmt.Sprint(spec.Params["protocol"])
-					if wantProto == "<nil>" {
-						wantProto = ""
+					topicARN := paramStr(spec.Params, "topic_arn")
+					if topicARN == "" {
+						return false, "sns_subscription check requires topic_arn"
 					}
+					wantProto := paramStr(spec.Params, "protocol")
 					form := url.Values{"Action": {"ListSubscriptionsByTopic"}, "TopicArn": {topicARN}}.Encode()
-					code, resp := doGW("sns", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(form))
-					if code == 200 && strings.Contains(resp, "<SubscriptionArn>") && (wantProto == "" || strings.Contains(resp, "<Protocol>"+wantProto+"</Protocol>")) {
-						return true, "SNS subscription found on " + topicARN
+					code, resp, err := doGatewayCheckCall(ctx, sess, acctID, "sns", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(form))
+					if err != nil {
+						return false, err.Error()
 					}
-					return false, "no matching SNS subscription on " + topicARN
+					var out struct {
+						Members []struct {
+							SubscriptionArn string `xml:"SubscriptionArn"`
+							Protocol        string `xml:"Protocol"`
+						} `xml:"ListSubscriptionsByTopicResult>Subscriptions>member"`
+					}
+					if code == 200 && xml.Unmarshal([]byte(resp), &out) == nil {
+						for _, m := range out.Members {
+							if m.SubscriptionArn != "" && m.SubscriptionArn != "PendingConfirmation" && (wantProto == "" || m.Protocol == wantProto) {
+								return true, fmt.Sprintf("confirmed SNS subscription (%s) on %s", m.Protocol, topicARN)
+							}
+						}
+					}
+					return false, "no matching confirmed SNS subscription on " + topicARN
 				case "kinesis_stream":
+					if name == "" {
+						return false, "kinesis_stream check requires name"
+					}
 					b, _ := json.Marshal(map[string]string{"StreamName": name})
-					code, resp := doGW("kinesis", http.MethodPost, "/", map[string]string{"X-Amz-Target": "Kinesis_20131202.DescribeStream", "Content-Type": "application/x-amz-json-1.1"}, b)
-					if code == 200 && strings.Contains(resp, name) {
+					code, resp, err := doGatewayCheckCall(ctx, sess, acctID, "kinesis", http.MethodPost, "/", map[string]string{"X-Amz-Target": "Kinesis_20131202.DescribeStream", "Content-Type": "application/x-amz-json-1.1"}, b)
+					if err != nil {
+						return false, err.Error()
+					}
+					var out struct {
+						StreamDescription struct {
+							StreamName string `json:"StreamName"`
+						} `json:"StreamDescription"`
+					}
+					if code == 200 && json.Unmarshal([]byte(resp), &out) == nil && out.StreamDescription.StreamName == name {
 						return true, "Kinesis stream exists: " + name
 					}
 					return false, "Kinesis stream not found: " + name
 				case "cognito_client":
-					poolID := fmt.Sprint(spec.Params["user_pool_id"])
-					b, _ := json.Marshal(map[string]any{"UserPoolId": poolID, "MaxResults": 10})
-					code, resp := doGW("cognito-idp", http.MethodPost, "/", map[string]string{"X-Amz-Target": "AWSCognitoIdentityProviderService.ListUserPoolClients", "Content-Type": "application/x-amz-json-1.1"}, b)
-					if code == 200 && strings.Contains(resp, `"ClientId"`) {
-						return true, "Cognito app client exists in pool " + poolID
+					poolID := paramStr(spec.Params, "user_pool_id")
+					if poolID == "" {
+						return false, "cognito_client check requires user_pool_id"
 					}
-					return false, "no Cognito app client in pool " + poolID
+					wantClientName := paramStr(spec.Params, "client_name")
+					b, _ := json.Marshal(map[string]any{"UserPoolId": poolID, "MaxResults": 60})
+					code, resp, err := doGatewayCheckCall(ctx, sess, acctID, "cognito-idp", http.MethodPost, "/", map[string]string{"X-Amz-Target": "AWSCognitoIdentityProviderService.ListUserPoolClients", "Content-Type": "application/x-amz-json-1.1"}, b)
+					if err != nil {
+						return false, err.Error()
+					}
+					var out struct {
+						UserPoolClients []struct {
+							ClientId   string `json:"ClientId"`
+							ClientName string `json:"ClientName"`
+						} `json:"UserPoolClients"`
+					}
+					if code == 200 && json.Unmarshal([]byte(resp), &out) == nil {
+						for _, c := range out.UserPoolClients {
+							if c.ClientId != "" && (wantClientName == "" || c.ClientName == wantClientName) {
+								return true, "Cognito app client exists in pool " + poolID
+							}
+						}
+					}
+					return false, "no matching Cognito app client in pool " + poolID
+				case "lambda_policy":
+					fnName := paramStr(spec.Params, "function_name")
+					if fnName == "" {
+						return false, "lambda_policy check requires function_name"
+					}
+					wantPrincipal := strings.ToLower(paramStr(spec.Params, "principal"))
+					wantAction := strings.ToLower(paramStr(spec.Params, "action"))
+					code, resp, err := doGatewayCheckCall(ctx, sess, acctID, "lambda", http.MethodGet, "/2015-03-31/functions/"+url.PathEscape(fnName)+"/policy", nil, nil)
+					if err != nil {
+						return false, err.Error()
+					}
+					if code != 200 {
+						return false, fmt.Sprintf("lambda %s has no resource policy (HTTP %d)", fnName, code)
+					}
+					var outer struct {
+						Policy string `json:"Policy"`
+					}
+					if json.Unmarshal([]byte(resp), &outer) != nil || strings.TrimSpace(outer.Policy) == "" {
+						return false, "lambda resource policy missing Policy JSON"
+					}
+					var pol struct {
+						Statement []struct {
+							Effect    string `json:"Effect"`
+							Principal any    `json:"Principal"`
+							Action    any    `json:"Action"`
+						} `json:"Statement"`
+					}
+					if json.Unmarshal([]byte(outer.Policy), &pol) != nil {
+						return false, "lambda resource policy invalid JSON"
+					}
+					matchesVal := func(v any, want string) bool {
+						if want == "" {
+							return true
+						}
+						switch x := v.(type) {
+						case string:
+							lx := strings.ToLower(x)
+							return lx == want || lx == "*"
+						case []any:
+							for _, item := range x {
+								if s, ok := item.(string); ok {
+									ls := strings.ToLower(s)
+									if ls == want || ls == "*" {
+										return true
+									}
+								}
+							}
+						case map[string]any:
+							for _, mv := range x {
+								switch s := mv.(type) {
+								case string:
+									ls := strings.ToLower(s)
+									if ls == want || ls == "*" {
+										return true
+									}
+								case []any:
+									for _, item := range s {
+										if is, ok := item.(string); ok {
+											ls := strings.ToLower(is)
+											if ls == want || ls == "*" {
+												return true
+											}
+										}
+									}
+								}
+							}
+						}
+						return false
+					}
+					for _, st := range pol.Statement {
+						if strings.EqualFold(st.Effect, "Allow") && matchesVal(st.Principal, wantPrincipal) && matchesVal(st.Action, wantAction) {
+							return true, fmt.Sprintf("lambda %s policy allows %s %s", fnName, wantPrincipal, wantAction)
+						}
+					}
+					return false, fmt.Sprintf("lambda %s policy lacks Allow for principal=%q action=%q", fnName, wantPrincipal, wantAction)
 				}
 			case "nacl":
 				targetID := fmt.Sprint(spec.Params["id"])
@@ -1393,22 +1598,19 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				}
 				return false, "no matching CloudTrail audit event found"
 			case "secret":
-				name := fmt.Sprint(spec.Params["name"])
-				caller := getCaller(sess.ID)
-				if caller == nil {
-					return false, "no caller"
+				name := paramStr(spec.Params, "name")
+				if name == "" {
+					return false, "secret check requires name"
 				}
 				raw, _ := json.Marshal(map[string]string{"SecretId": name})
-				req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(raw))
-				req.Header.Set("X-Amz-Target", "secretsmanager.DescribeSecret")
-				req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-				gateway.SignRequestV4(req, raw, caller.AccessKeyID, caller.SecretAccessKey, sess.Regions[0], "secretsmanager", time.Now().UTC())
-				rr := httptest.NewRecorder()
-				gw.ServeHTTP(rr, req)
-				if rr.Code == http.StatusOK {
+				code, _, err := doGatewayCheckCall(ctx, sess, acctID, "secretsmanager", http.MethodPost, "/", map[string]string{"X-Amz-Target": "secretsmanager.DescribeSecret", "Content-Type": "application/x-amz-json-1.1"}, raw)
+				if err != nil {
+					return false, err.Error()
+				}
+				if code == http.StatusOK {
 					return true, "secret exists: " + name
 				}
-				return false, fmt.Sprintf("secret %s returned HTTP %d", name, rr.Code)
+				return false, fmt.Sprintf("secret %s returned HTTP %d", name, code)
 			case "ecr:repository":
 				repo := fmt.Sprint(spec.Params["name"])
 				if _, ok, _ := ecrSvc.Store().GetRepo(ctx, sess.ID, acctID, sess.Regions[0], repo); ok {
@@ -1613,41 +1815,37 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			if sess == nil {
 				return false, "no active session"
 			}
-			caller := getCaller(sess.ID)
-			if caller == nil {
-				return false, "no caller"
+			acctID := paramStr(spec.Params, "account_id")
+			if acctID == "" {
+				acctID = sess.AccountID
 			}
-			keyID := fmt.Sprint(spec.Params["key_id"])
+			keyID := paramStr(spec.Params, "key_id")
 			encBody, _ := json.Marshal(map[string]string{"KeyId": keyID, "Plaintext": base64.StdEncoding.EncodeToString([]byte("arena"))})
-			encReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(encBody))
-			encReq.Header.Set("X-Amz-Target", "TrentService.Encrypt")
-			encReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
-			gateway.SignRequestV4(encReq, encBody, caller.AccessKeyID, caller.SecretAccessKey, sess.Regions[0], "kms", time.Now().UTC())
-			encRec := httptest.NewRecorder()
-			gw.ServeHTTP(encRec, encReq)
-			if encRec.Code != http.StatusOK {
-				return false, fmt.Sprintf("Encrypt HTTP %d", encRec.Code)
+			encCode, encResp, err := doGatewayCheckCall(ctx, sess, acctID, "kms", http.MethodPost, "/", map[string]string{"X-Amz-Target": "TrentService.Encrypt", "Content-Type": "application/x-amz-json-1.1"}, encBody)
+			if err != nil {
+				return false, err.Error()
+			}
+			if encCode != http.StatusOK {
+				return false, fmt.Sprintf("Encrypt HTTP %d", encCode)
 			}
 			var encOut struct {
 				CiphertextBlob string `json:"CiphertextBlob"`
 			}
-			if err := json.Unmarshal(encRec.Body.Bytes(), &encOut); err != nil || encOut.CiphertextBlob == "" {
+			if err := json.Unmarshal([]byte(encResp), &encOut); err != nil || encOut.CiphertextBlob == "" {
 				return false, "Encrypt missing CiphertextBlob"
 			}
 			decBody, _ := json.Marshal(map[string]string{"CiphertextBlob": encOut.CiphertextBlob})
-			decReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(decBody))
-			decReq.Header.Set("X-Amz-Target", "TrentService.Decrypt")
-			decReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
-			gateway.SignRequestV4(decReq, decBody, caller.AccessKeyID, caller.SecretAccessKey, sess.Regions[0], "kms", time.Now().UTC())
-			decRec := httptest.NewRecorder()
-			gw.ServeHTTP(decRec, decReq)
-			if decRec.Code != http.StatusOK {
-				return false, fmt.Sprintf("Decrypt HTTP %d", decRec.Code)
+			decCode, decResp, err := doGatewayCheckCall(ctx, sess, acctID, "kms", http.MethodPost, "/", map[string]string{"X-Amz-Target": "TrentService.Decrypt", "Content-Type": "application/x-amz-json-1.1"}, decBody)
+			if err != nil {
+				return false, err.Error()
+			}
+			if decCode != http.StatusOK {
+				return false, fmt.Sprintf("Decrypt HTTP %d", decCode)
 			}
 			var decOut struct {
 				Plaintext string `json:"Plaintext"`
 			}
-			if err := json.Unmarshal(decRec.Body.Bytes(), &decOut); err != nil {
+			if err := json.Unmarshal([]byte(decResp), &decOut); err != nil {
 				return false, "Decrypt bad JSON"
 			}
 			raw, err := base64.StdEncoding.DecodeString(decOut.Plaintext)

@@ -57,7 +57,15 @@ if [ "$MODE" = "stop" ]; then
   echo "[aws-arena] Stopping active session and aws-arena-core..."
   curl -fsS -X DELETE "http://127.0.0.1:8080/api/arena/sessions/current" >/dev/null 2>&1 || true
   docker rm -f aws-arena-core >/dev/null 2>&1 || true
-  echo "[aws-arena] Stopped."
+  ctrs=$(docker ps -aq --filter label=aws-arena.session | wc -l | tr -d ' ')
+  nets=$(docker network ls -q --filter label=aws-arena.session | wc -l | tr -d ' ')
+  vols=$(docker volume ls -q --filter label=aws-arena.session | wc -l | tr -d ' ')
+  kinds=$(kind get clusters 2>/dev/null | grep -c '^arena-' || true)
+  echo "[aws-arena] Stopped (remaining: containers=$ctrs networks=$nets volumes=$vols kind_clusters=$kinds)."
+  if [ "$ctrs" != "0" ] || [ "$nets" != "0" ] || [ "$vols" != "0" ] || [ "$kinds" != "0" ]; then
+    echo "[aws-arena] WARN: leftover session resources detected." >&2
+    exit 1
+  fi
   exit 0
 fi
 
@@ -82,9 +90,9 @@ fi
 check_bin aws && echo "  [OK] AWS CLI: $(aws --version 2>&1)" || true
 check_bin kubectl && echo "  [INFO] kubectl available for EKS labs" || echo "  [OPTIONAL] kubectl not installed (needed only for host EKS CLI labs)"
 if command -v tofu >/dev/null 2>&1; then
-  echo "  [OK] OpenTofu: $(tofu version | head -n1)"
+  echo "  [OK] OpenTofu: $(tofu version 2>/dev/null | sed -n '1p')"
 elif command -v terraform >/dev/null 2>&1; then
-  echo "  [OK] Terraform: $(terraform version | head -n1)"
+  echo "  [OK] Terraform: $(terraform version 2>/dev/null | sed -n '1p')"
 else
   echo "  [OPTIONAL] tofu/terraform not installed (needed only for Terraform setup driver)"
 fi
@@ -114,7 +122,7 @@ docker build -t aws-arena/ec2-al2023:local -f "$ROOT/runtime/ec2-al2023/Dockerfi
 docker build -t aws-arena/ec2-ubuntu:local -f "$ROOT/runtime/ec2-ubuntu/Dockerfile" "$ROOT/runtime"
 docker build -t aws-arena/lambda-runtime:local "$ROOT/runtime/lambda-runtime"
 docker build -t aws-arena/core:local "$ROOT"
-docker image inspect kindest/node:v1.32.2 >/dev/null 2>&1 || docker pull kindest/node:v1.32.2
+docker image inspect kindest/node:v1.32.2 >/dev/null 2>&1 || docker pull kindest/node:v1.32.2 || echo "  [WARN] Could not pull kindest/node:v1.32.2 (EKS labs require it)"
 
 docker network inspect aws-arena-mgmt >/dev/null 2>&1 || docker network create aws-arena-mgmt >/dev/null
 mkdir -p "$ROOT/data"

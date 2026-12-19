@@ -173,6 +173,12 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			if fv, ok := filters["cidr"]; ok && !slices.Contains(fv, v.CidrBlock) {
 				continue
 			}
+			if fv, ok := filters["cidr-block"]; ok && !slices.Contains(fv, v.CidrBlock) {
+				continue
+			}
+			if fv, ok := filters["is-default"]; ok && !slices.Contains(fv, "false") {
+				continue
+			}
 			if fv, ok := filters["state"]; ok && !slices.Contains(fv, v.State) {
 				continue
 			}
@@ -278,6 +284,12 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 				continue
 			}
 			if fv, ok := filters["vpc-id"]; ok && !slices.Contains(fv, sub.VpcID) {
+				continue
+			}
+			if fv, ok := filters["cidr-block"]; ok && !slices.Contains(fv, sub.CidrBlock) {
+				continue
+			}
+			if fv, ok := filters["cidr"]; ok && !slices.Contains(fv, sub.CidrBlock) {
 				continue
 			}
 			if fv, ok := filters["availability-zone"]; ok && !slices.Contains(fv, sub.AvailabilityZone) {
@@ -393,7 +405,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 			att := ""
 			if g.VpcID != "" {
-				att = fmt.Sprintf(`<item><vpcId>%s</vpcId><state>available</state></item>`, g.VpcID)
+				att = fmt.Sprintf(`<item><vpcId>%s</vpcId><state>available</state></item>`, xmlEsc(g.VpcID))
 			}
 			owner := g.AccountID
 			if owner == "" {
@@ -685,7 +697,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 				fmt.Fprintf(&assocs, `<item><routeTableAssociationId>rtbassoc-%s-main</routeTableAssociationId><routeTableId>%s</routeTableId><main>true</main></item>`, rt.ID, rt.ID)
 			}
 			for _, sub := range rt.SubnetIDs {
-				fmt.Fprintf(&assocs, `<item><routeTableAssociationId>rtbassoc-%s-%s</routeTableAssociationId><routeTableId>%s</routeTableId><subnetId>%s</subnetId><main>false</main></item>`, rt.ID, sub, rt.ID, sub)
+				fmt.Fprintf(&assocs, `<item><routeTableAssociationId>rtbassoc-%s-%s</routeTableAssociationId><routeTableId>%s</routeTableId><subnetId>%s</subnetId><main>false</main></item>`, xmlEsc(rt.ID), xmlEsc(sub), xmlEsc(rt.ID), xmlEsc(sub))
 			}
 			owner := rt.AccountID
 			if owner == "" {
@@ -830,30 +842,47 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeSecurityGroupRules":
 		sgs, _ := ListTypedByAccount[SecurityGroup](ctx, s.store, sid, acct, "sg")
+		ids := parseListParams(f, "SecurityGroupRuleId")
 		filters := parseFilters(f)
 		var items strings.Builder
-		emitRule := func(g SecurityGroup, isEgress bool, idx int, rl SGRule) {
+		emitRule := func(g SecurityGroup, owner string, isEgress bool, idx int, rl SGRule) {
 			rid := fmt.Sprintf("sgr-%s-%d-%t", strings.TrimPrefix(g.ID, "sg-"), idx, isEgress)
+			if len(ids) > 0 && !slices.Contains(ids, rid) {
+				return
+			}
+			if fv, ok := filters["security-group-rule-id"]; ok && !slices.Contains(fv, rid) {
+				return
+			}
 			cidrTag := ""
 			if rl.CidrIP != "" {
 				cidrTag = fmt.Sprintf("<cidrIpv4>%s</cidrIpv4>", xmlEsc(rl.CidrIP))
 			}
 			refTag := ""
 			if rl.SourceSecurityGroupID != "" {
-				refTag = fmt.Sprintf("<referencedGroupInfo><groupId>%s</groupId><userId>%s</userId></referencedGroupInfo>", xmlEsc(rl.SourceSecurityGroupID), xmlEsc(g.AccountID))
+				refTag = fmt.Sprintf("<referencedGroupInfo><groupId>%s</groupId><userId>%s</userId></referencedGroupInfo>", xmlEsc(rl.SourceSecurityGroupID), xmlEsc(owner))
 			}
 			fmt.Fprintf(&items, `<item><securityGroupRuleId>%s</securityGroupRuleId><groupId>%s</groupId><groupOwnerId>%s</groupOwnerId><isEgress>%t</isEgress><ipProtocol>%s</ipProtocol><fromPort>%d</fromPort><toPort>%d</toPort>%s%s</item>`,
-				xmlEsc(rid), g.ID, xmlEsc(g.AccountID), isEgress, xmlEsc(rl.Protocol), rl.FromPort, rl.ToPort, cidrTag, refTag)
+				xmlEsc(rid), xmlEsc(g.ID), xmlEsc(owner), isEgress, xmlEsc(rl.Protocol), rl.FromPort, rl.ToPort, cidrTag, refTag)
 		}
 		for _, g := range sgs {
+			owner := g.AccountID
+			if owner == "" {
+				owner = acct
+			}
 			if fv, ok := filters["group-id"]; ok && !slices.Contains(fv, g.ID) {
 				continue
 			}
+			if fv, ok := filters["group-owner-id"]; ok && !slices.Contains(fv, owner) {
+				continue
+			}
+			if !matchTagFilter(filters, g.Tags) {
+				continue
+			}
 			for i, rl := range g.Ingress {
-				emitRule(g, false, i, rl)
+				emitRule(g, owner, false, i, rl)
 			}
 			for i, rl := range g.Egress {
-				emitRule(g, true, i, rl)
+				emitRule(g, owner, true, i, rl)
 			}
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSecurityGroupRulesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><securityGroupRuleSet>%s</securityGroupRuleSet></DescribeSecurityGroupRulesResponse>`, items.String()))
@@ -1099,6 +1128,18 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 			if fv, ok := filters["default"]; ok && !slices.Contains(fv, strconv.FormatBool(a.IsDefault)) {
 				continue
+			}
+			if fv, ok := filters["association.subnet-id"]; ok {
+				matched := false
+				for _, subID := range a.SubnetIDs {
+					if slices.Contains(fv, subID) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
 			}
 			if !matchTagFilter(filters, a.Tags) {
 				continue

@@ -1,9 +1,14 @@
 package arena
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -119,5 +124,66 @@ services:
 	rep4 := ProveOutScenario(context.Background(), sm, runner, reg, env)
 	if rep4.Passed || rep4.Error != ErrSessionActive.Error() {
 		t.Fatalf("expected ErrSessionActive conflict, got %+v", rep4)
+	}
+
+	// StopSessionIfID must not tear down a different active session.
+	activeID := sm.Active().ID
+	if err := sm.StopSessionIfID(context.Background(), "s-other-id"); err != nil {
+		t.Fatalf("StopSessionIfID mismatch err: %v", err)
+	}
+	if sm.Active() == nil || sm.Active().ID != activeID {
+		t.Fatalf("expected active session %s untouched", activeID)
+	}
+	if err := sm.StopSessionIfID(context.Background(), activeID); err != nil {
+		t.Fatalf("StopSessionIfID match err: %v", err)
+	}
+	if sm.Active() != nil {
+		t.Fatalf("expected active session %s stopped", activeID)
+	}
+}
+
+func TestProveOutCacheAndSaveTrust(t *testing.T) {
+	yamlLF := "id: cache-lab\ntitle: Cache Lab\ndomain: Networking\ndifficulty: easy\nbriefing: Fix it\nsetup_steps:\n  - id: s1\n    type: aws.call\n    service: ec2\n    action: CreateVpc\nsolution_steps:\n  - id: f1\n    type: aws.call\n    service: ec2\n    action: AuthorizeSecurityGroupIngress\nchecks:\n  - id: c1\n    label: ok\n    type: aws_resource_assert\n    params: { kind: sg }\n"
+	yamlCRLF := "id: cache-lab\r\ntitle: Cache Lab\r\ndomain: Networking\r\ndifficulty: easy\r\nbriefing: Fix it\r\nsetup_steps:\r\n  - id: s1\r\n    type: aws.call\r\n    service: ec2\n    action: CreateVpc\r\nsolution_steps:\r\n  - id: f1\r\n    type: aws.call\r\n    service: ec2\r\n    action: AuthorizeSecurityGroupIngress\r\nchecks:\r\n  - id: c1\r\n    label: ok\r\n    type: aws_resource_assert\r\n    params: { kind: sg }\r\n"
+
+	recordProveOutCache(yamlLF, ProveOutReport{ScenarioID: "cache-lab", Passed: true, DurationMS: 42})
+	if got, ok := lookupProveOutCache(yamlCRLF); !ok || !got.Passed {
+		t.Fatalf("expected CRLF-normalized cache hit, got ok=%v rep=%+v", ok, got)
+	}
+	if _, ok := lookupProveOutCache(yamlLF + "# modified\n"); ok {
+		t.Fatalf("expected modified YAML to miss prove-out cache")
+	}
+
+	sm, d := newTestSM(t)
+	cs := NewCustomScenarioStore(d)
+	reg := loadTestRegistry(t, `version: 1
+services:
+  - id: ec2
+    display_name: EC2
+    protocol: query
+    tier: go-authoritative
+    operations:
+      - { name: CreateVpc, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AuthorizeSecurityGroupIngress, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+`)
+	h := NewAPIHandlerWithOptions(sm, nil, nil, APIOptions{Registry: reg, CustomStore: cs})
+
+	unprovenYAML := strings.ReplaceAll(yamlLF, "cache-lab", "forged-lab")
+	body, _ := json.Marshal(map[string]any{
+		"yaml_text":       unprovenYAML,
+		"source":          "ai-studio",
+		"proveout_report": map[string]any{"scenario_id": "forged-lab", "passed": true},
+	})
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/arena/studio/scenarios", bytes.NewReader(body)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("save expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+	list, err := cs.List(context.Background())
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list custom scenarios: len=%d err=%v", len(list), err)
+	}
+	if list[0].ProveOutStatus == "passed" {
+		t.Fatalf("expected tampered client proveout_report ignored, got status=%q", list[0].ProveOutStatus)
 	}
 }

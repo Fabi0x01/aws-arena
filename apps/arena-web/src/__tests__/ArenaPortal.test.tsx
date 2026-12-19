@@ -83,7 +83,7 @@ describe("ArenaPortal", () => {
         "http://s-abc123.console.localhost:8080",
       );
     });
-    expect(screen.getAllByText(/AWS_ENDPOINT_URL=http:\/\/127\.0\.0\.1:4566/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/AWS_ENDPOINT_URL=http:\/\/127\.0\.0\.1:4566/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /reveal hint/i }));
     await waitFor(() => {

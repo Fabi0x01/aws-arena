@@ -34,10 +34,72 @@ func TestStudioBaseURLSSRFValidation(t *testing.T) {
 		"http://127.0.0.1:4566/v1",
 		"http://localhost:8080/v1",
 		"http://127.0.0.1:4568/",
+		"http://2852039166/latest/meta-data",
+		"http://0xa9fea9fe/latest/meta-data",
+		"http://0251.0376.0251.0376/latest/meta-data",
+		"http://metadata.google.internal./computeMetadata/v1",
+		"http://[fd00:ec2::254]/latest/meta-data",
+		"http://10.0.0.1/v1",
+		"https://api.example.com:5000/v2",
+		"https://user:pass@api.example.com/v1",
+		"https://api.example.com/v1?foo=bar",
+		"https://api.example.com/v1#frag",
 	} {
 		if err := ValidateLLMBaseURL(bad); err == nil {
 			t.Fatalf("expected base_url %q rejected", bad)
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGeminiHeaderKeyAndSanitizedErrorsAndRedirectBlock(t *testing.T) {
+	secret := "AIza-SUPER-SECRET-TEST-KEY"
+	var gotKeyHeader string
+	var gotRawQuery string
+	p := &httpLLMProvider{
+		kind:   "gemini",
+		apiKey: secret,
+		client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				gotKeyHeader = r.Header.Get("x-goog-api-key")
+				gotRawQuery = r.URL.RawQuery
+				return nil, &http.ProtocolError{ErrorString: "transport boom " + secret}
+			}),
+		},
+	}
+	_, err := p.Generate(context.Background(), "sys", "usr")
+	if err == nil {
+		t.Fatalf("expected error")
+	}
+	if gotKeyHeader != secret || gotRawQuery != "" {
+		t.Fatalf("expected Gemini key in x-goog-api-key header with empty query, got header=%q query=%q", gotKeyHeader, gotRawQuery)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("sanitized error leaked API key: %v", err)
+	}
+
+	// openai-compatible requires explicit base_url.
+	if _, err := NewLLMProvider(StudioGenerateRequest{Provider: "openai-compatible"}); err == nil {
+		t.Fatalf("expected openai-compatible without base_url rejected")
+	}
+
+	// Redirect responses (307) must be rejected instead of followed.
+	redirClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusTemporaryRedirect,
+				Header:     http.Header{"Location": {"http://169.254.169.254/latest/meta-data"}},
+				Body:       http.NoBody,
+			}, nil
+		}),
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	req, _ := http.NewRequest(http.MethodPost, "https://api.example.com/v1/chat/completions", nil)
+	if _, err := doLLMRequest(redirClient, req, func(b []byte) (string, error) { return string(b), nil }); err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("expected redirect rejected, got %v", err)
 	}
 }
 

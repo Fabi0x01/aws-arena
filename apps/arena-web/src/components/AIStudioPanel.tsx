@@ -65,10 +65,11 @@ export function AIStudioPanel({ onSaved, onLaunch }: AIStudioPanelProps) {
   const [proveOut, setProveOut] = useState<ProveOutReport | null>(null);
   const [savedId, setSavedId] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<"generate" | "proveout" | "save" | null>(null);
+  const busy = busyAction !== null;
 
   const handleGenerate = async () => {
-    setBusy(true);
+    setBusyAction("generate");
     setStatusMsg(null);
     setProveOut(null);
     setSavedId(null);
@@ -93,12 +94,12 @@ export function AIStudioPanel({ onSaved, onLaunch }: AIStudioPanelProps) {
     } catch (e) {
       setStatusMsg({ type: "error", text: String(e) });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleProveOut = async () => {
-    setBusy(true);
+    setBusyAction("proveout");
     setStatusMsg(null);
     try {
       const rep = await proveOutScenario(yamlText);
@@ -111,12 +112,12 @@ export function AIStudioPanel({ onSaved, onLaunch }: AIStudioPanelProps) {
     } catch (e) {
       setStatusMsg({ type: "error", text: String(e) });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleSave = async () => {
-    setBusy(true);
+    setBusyAction("save");
     setStatusMsg(null);
     try {
       const saved = await saveCustomScenario(yamlText, "ai-studio", proveOut ?? undefined);
@@ -126,7 +127,7 @@ export function AIStudioPanel({ onSaved, onLaunch }: AIStudioPanelProps) {
     } catch (e) {
       setStatusMsg({ type: "error", text: String(e) });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -157,14 +158,17 @@ export function AIStudioPanel({ onSaved, onLaunch }: AIStudioPanelProps) {
           <FormField label="Provider">
             <Select
               selectedOption={provider}
-              onChange={({ detail }) => setProvider({ label: detail.selectedOption.label ?? "", value: detail.selectedOption.value ?? "offline-template" })}
+              onChange={({ detail }) => {
+                setProvider({ label: detail.selectedOption.label ?? "", value: detail.selectedOption.value ?? "offline-template" });
+                setApiKey("");
+              }}
               options={PROVIDERS}
             />
           </FormField>
           {provider.value !== "offline-template" && (
             <SpaceBetween size="s">
               <FormField label={needsKey ? "API Key" : "API Key (optional)"}>
-                <Input type="password" value={apiKey} onChange={({ detail }) => setApiKey(detail.value)} placeholder="sk-..." />
+                <Input type="password" autoComplete="off" value={apiKey} onChange={({ detail }) => setApiKey(detail.value)} placeholder="sk-..." />
               </FormField>
               <FormField label="Model (optional)">
                 <Input value={model} onChange={({ detail }) => setModel(detail.value)} placeholder="gemini-2.5-flash / gpt-4o-mini" />
@@ -208,7 +212,7 @@ export function AIStudioPanel({ onSaved, onLaunch }: AIStudioPanelProps) {
               placeholder="Example: Private subnet needs DynamoDB Gateway VPCE attached to its route table"
             />
           </FormField>
-          <Button variant="primary" loading={busy} onClick={handleGenerate}>
+          <Button variant="primary" loading={busyAction === "generate"} disabled={busy && busyAction !== "generate"} onClick={handleGenerate}>
             Generate Scenario
           </Button>
         </SpaceBetween>
@@ -222,10 +226,10 @@ export function AIStudioPanel({ onSaved, onLaunch }: AIStudioPanelProps) {
             variant="h2"
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button disabled={!yamlText.trim()} loading={busy} onClick={handleProveOut}>
+                <Button disabled={!yamlText.trim() || (busy && busyAction !== "proveout")} loading={busyAction === "proveout"} onClick={handleProveOut}>
                   Run Live Prove-Out
                 </Button>
-                <Button disabled={!yamlText.trim()} loading={busy} onClick={handleSave}>
+                <Button disabled={!yamlText.trim() || (busy && busyAction !== "save")} loading={busyAction === "save"} onClick={handleSave}>
                   Save to Bank
                 </Button>
                 {savedId && (
@@ -243,7 +247,11 @@ export function AIStudioPanel({ onSaved, onLaunch }: AIStudioPanelProps) {
         <Textarea
           rows={14}
           value={yamlText}
-          onChange={({ detail }) => setYamlText(detail.value)}
+          onChange={({ detail }) => {
+            setYamlText(detail.value);
+            setProveOut(null);
+            setSavedId(null);
+          }}
           placeholder="Generated ScenarioEnvelope YAML will appear here, or paste your own YAML..."
         />
       </Container>

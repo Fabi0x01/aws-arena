@@ -11,7 +11,8 @@ AWS Arena is designed **strictly for local single-user study and troubleshooting
   - EC2 and ECS task containers run unprivileged (`--cap-drop ALL`, no Docker socket).
   - Air-gapped session toggle detaches internet egress bridges from VPC routers.
   - BYOK LLM API keys in AI Scenario Studio are never persisted or logged.
-  - Terraform scenario setup validates HCL to block `local-exec`/`remote-exec`/`file` provisioners, `external`/`http` data sources, and non-AWS providers.
+  - Terraform scenario setup validates HCL via a strict allowlist (only `variable`, `locals`, `output`, and `aws_*` `resource`/`data` blocks), rejects modules, providers, `terraform`/`backend`/`cloud` blocks, provisioners, and filesystem/template functions, and runs with a scrubbed environment (`-backend=false -get=false`).
+  - Scenario `ec2.exec` steps execute shell commands inside the active session's unprivileged EC2 containers (never on the host, with account and running-state verification and POSIX escaping of `{{var}}` values). Review untrusted custom YAML before importing or running Live Prove-Out.
   - EKS TokenReview webhooks authenticate with per-cluster secrets and return IAM exec-plugin kubeconfigs (never static admin certs/keys).
 
 ## Reporting a Vulnerability

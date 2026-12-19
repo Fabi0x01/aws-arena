@@ -32,10 +32,21 @@ export function ActiveSessionView({
   onRevealHint,
 }: ActiveSessionViewProps) {
   const [hints, setHints] = useState<string[]>([]);
+  const [revealingHint, setRevealingHint] = useState(false);
+  const [hintErr, setHintErr] = useState<string | null>(null);
 
   const revealNext = async () => {
-    const h = await onRevealHint(hints.length);
-    if (h) setHints((prev) => [...prev, h]);
+    if (revealingHint) return;
+    setRevealingHint(true);
+    setHintErr(null);
+    try {
+      const h = await onRevealHint(hints.length);
+      if (h) setHints((prev) => [...prev, h]);
+    } catch (e) {
+      setHintErr(String(e));
+    } finally {
+      setRevealingHint(false);
+    }
   };
 
   return (
@@ -90,7 +101,7 @@ export function ActiveSessionView({
                   copyButtonText="Copy CLI env"
                   copySuccessText="Copied"
                   copyErrorText="Copy failed"
-                  variant="inline"
+                  variant="button"
                 />
               </SpaceBetween>
               <pre style={{ background: "#0f1b2a", color: "#e6edf3", padding: 12, borderRadius: 4, overflowX: "auto", margin: 0 }}>
@@ -98,8 +109,13 @@ export function ActiveSessionView({
               </pre>
             </SpaceBetween>
           </Box>
+          {hintErr && (
+            <Alert type="error" dismissible onDismiss={() => setHintErr(null)}>
+              {hintErr}
+            </Alert>
+          )}
           {scenario && scenario.hints && hints.length < scenario.hints.length && (
-            <Button onClick={revealNext}>Reveal Hint ({hints.length + 1}/{scenario.hints.length})</Button>
+            <Button loading={revealingHint} onClick={revealNext}>Reveal Hint ({hints.length + 1}/{scenario.hints.length})</Button>
           )}
           {hints.map((h, i) => (
             <Alert key={i} type="warning" header={`Hint ${i + 1}`}>

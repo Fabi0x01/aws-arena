@@ -83,7 +83,7 @@ echo "  [OK] m1-broken-nacl-sg-web: FAIL -> CLI fix -> PASS"
 start_scenario "m1-private-s3-vpce"
 assert_check "m1-private-s3-vpce" "False"
 VPC_ID="$(aws --endpoint-url http://127.0.0.1:4566 ec2 describe-vpcs --query "Vpcs[0].VpcId" --output text)"
-RTB_ID="$(aws --endpoint-url http://127.0.0.1:4566 ec2 describe-route-tables --query "RouteTables[?Associations].RouteTableId | [0]" --output text)"
+RTB_ID="$(aws --endpoint-url http://127.0.0.1:4566 ec2 describe-route-tables --query "RouteTables[?Associations[?SubnetId]].RouteTableId | [0]" --output text)"
 aws --endpoint-url http://127.0.0.1:4566 ec2 create-vpc-endpoint \
   --vpc-id "$VPC_ID" \
   --service-name com.amazonaws.us-east-1.s3 \

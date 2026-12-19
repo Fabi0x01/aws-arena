@@ -154,13 +154,35 @@ func ValidateScenarioEnvelope(env ScenarioEnvelope, reg *registry.Registry) []st
 		errs = append(errs, "checks must be non-empty")
 	}
 	for _, st := range env.SetupSteps {
-		if st.Type == "aws.call" && reg != nil && !reg.IsSupported(st.Service, st.Action) {
-			errs = append(errs, fmt.Sprintf("setup step %s uses unsupported operation %s:%s", st.ID, st.Service, st.Action))
+		if strings.TrimSpace(st.ID) == "" {
+			errs = append(errs, "setup step missing id")
+		}
+		if st.Type == "aws.call" {
+			if reg != nil && !reg.IsSupported(st.Service, st.Action) {
+				errs = append(errs, fmt.Sprintf("setup step %s uses unsupported operation %s:%s", st.ID, st.Service, st.Action))
+			}
+		} else if st.Type == "ec2.exec" {
+			if strings.TrimSpace(st.TargetInstance) == "" || strings.TrimSpace(st.Command) == "" {
+				errs = append(errs, fmt.Sprintf("setup step %s ec2.exec requires target_instance and command", st.ID))
+			}
+		} else {
+			errs = append(errs, fmt.Sprintf("setup step %s uses unsupported type %q", st.ID, st.Type))
 		}
 	}
 	for _, st := range env.SolutionSteps {
-		if st.Type == "aws.call" && reg != nil && !reg.IsSupported(st.Service, st.Action) {
-			errs = append(errs, fmt.Sprintf("solution step %s uses unsupported operation %s:%s", st.ID, st.Service, st.Action))
+		if strings.TrimSpace(st.ID) == "" {
+			errs = append(errs, "solution step missing id")
+		}
+		if st.Type == "aws.call" {
+			if reg != nil && !reg.IsSupported(st.Service, st.Action) {
+				errs = append(errs, fmt.Sprintf("solution step %s uses unsupported operation %s:%s", st.ID, st.Service, st.Action))
+			}
+		} else if st.Type == "ec2.exec" {
+			if strings.TrimSpace(st.TargetInstance) == "" || strings.TrimSpace(st.Command) == "" {
+				errs = append(errs, fmt.Sprintf("solution step %s ec2.exec requires target_instance and command", st.ID))
+			}
+		} else {
+			errs = append(errs, fmt.Sprintf("solution step %s uses unsupported type %q", st.ID, st.Type))
 		}
 	}
 	for _, ck := range env.Checks {
@@ -199,6 +221,9 @@ func LoadScenarios(dir string, reg *registry.Registry) ([]ScenarioEnvelope, erro
 		}
 		if err := validateSteps(env.ID, env.SolutionSteps, reg); err != nil {
 			return err
+		}
+		if errs := ValidateScenarioEnvelope(env, reg); len(errs) > 0 {
+			return fmt.Errorf("scenario %s failed validation: %s", env.ID, strings.Join(errs, "; "))
 		}
 		out = append(out, env)
 		return nil

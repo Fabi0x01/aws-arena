@@ -185,10 +185,10 @@ func TestIAMTerraformCompatReadOperations(t *testing.T) {
 		{url.Values{"Action": {"GetRolePolicy"}, "RoleName": {"tf-role"}, "PolicyName": {"inl"}}, "<PolicyName>inl</PolicyName>"},
 		{url.Values{"Action": {"ListAttachedRolePolicies"}, "RoleName": {"tf-role"}}, "<PolicyName>tf-pol</PolicyName>"},
 		{url.Values{"Action": {"ListRoleTags"}, "RoleName": {"tf-role"}}, "<Tags/>"},
-		{url.Values{"Action": {"ListInstanceProfilesForRole"}, "RoleName": {"tf-role"}}, "<InstanceProfileName>tf-prof</InstanceProfileName>"},
-		{url.Values{"Action": {"GetPolicy"}, "PolicyArn": {polARN}}, "<PolicyName>tf-pol</PolicyName>"},
+		{url.Values{"Action": {"ListInstanceProfilesForRole"}, "RoleName": {"tf-role"}}, "<RoleName>tf-role</RoleName>"},
+		{url.Values{"Action": {"GetPolicy"}, "PolicyArn": {polARN}}, "<AttachmentCount>1</AttachmentCount>"},
 		{url.Values{"Action": {"GetPolicyVersion"}, "PolicyArn": {polARN}, "VersionId": {"v1"}}, "<IsDefaultVersion>true</IsDefaultVersion>"},
-		{url.Values{"Action": {"ListPolicies"}}, "<PolicyName>tf-pol</PolicyName>"},
+		{url.Values{"Action": {"ListPolicies"}}, "<AttachmentCount>1</AttachmentCount>"},
 		{url.Values{"Action": {"ListPolicyVersions"}, "PolicyArn": {polARN}}, "<VersionId>v1</VersionId>"},
 		{url.Values{"Action": {"GetInstanceProfile"}, "InstanceProfileName": {"tf-prof"}}, "<RoleName>tf-role</RoleName>"},
 		{url.Values{"Action": {"ListInstanceProfiles"}}, "<InstanceProfileName>tf-prof</InstanceProfileName>"},
@@ -196,6 +196,18 @@ func TestIAMTerraformCompatReadOperations(t *testing.T) {
 		rec := call(tc.form)
 		if rec.Code != 200 || !strings.Contains(rec.Body.String(), tc.want) {
 			t.Fatalf("%s expected 200 containing %q, got %d: %s", tc.form.Get("Action"), tc.want, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Regression checks: missing roles return 404 NoSuchEntity; unknown policy version returns 404.
+	for _, form := range []url.Values{
+		{"Action": {"ListRoleTags"}, "RoleName": {"no-such-role"}},
+		{"Action": {"ListInstanceProfilesForRole"}, "RoleName": {"no-such-role"}},
+		{"Action": {"GetPolicyVersion"}, "PolicyArn": {polARN}, "VersionId": {"v99"}},
+	} {
+		rec := call(form)
+		if rec.Code != 404 {
+			t.Fatalf("%s expected 404, got %d: %s", form.Get("Action"), rec.Code, rec.Body.String())
 		}
 	}
 }

@@ -29,26 +29,31 @@ START_JSON=$(curl -fsS -X POST -H 'Content-Type: application/json' \
   -d '{"account_id":"111111111111","air_gapped":false,"regions":["us-east-1"]}' \
   "$PORTAL/api/arena/sessions")
 CLI_ENV=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_env"])' <<<"$START_JSON")
-eval "$CLI_ENV"
+while IFS= read -r line; do
+  case "$line" in
+    export\ AWS_*=*)
+      kv="${line#export }"
+      k="${kv%%=*}"
+      v="${kv#*=}"
+      v="${v#\"}" ; v="${v%\"}"
+      v="${v#\'}" ; v="${v%\'}"
+      export "$k=$v"
+      ;;
+  esac
+done <<<"$CLI_ENV"
 
 cp "$ROOT/docs/terraform-example/main.tf" "$WORKDIR/main.tf"
-export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-/tmp/arena-tf-plugin-cache}"
+export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/aws-arena-tf-plugins}"
 mkdir -p "$TF_PLUGIN_CACHE_DIR"
 export TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1
+export TF_VAR_endpoint_url="$GW"
+export TF_VAR_access_key="$AWS_ACCESS_KEY_ID"
+export TF_VAR_secret_key="$AWS_SECRET_ACCESS_KEY"
 
 echo "[verify-terraform] init -> apply -> plan (0 drift) -> destroy..."
 (cd "$WORKDIR" && "$TF_BIN" init -input=false -no-color >/dev/null)
-(cd "$WORKDIR" && "$TF_BIN" apply -auto-approve -input=false -no-color \
-  -var="endpoint_url=$GW" \
-  -var="access_key=$AWS_ACCESS_KEY_ID" \
-  -var="secret_key=$AWS_SECRET_ACCESS_KEY" >/dev/null)
-(cd "$WORKDIR" && "$TF_BIN" plan -detailed-exitcode -input=false -no-color \
-  -var="endpoint_url=$GW" \
-  -var="access_key=$AWS_ACCESS_KEY_ID" \
-  -var="secret_key=$AWS_SECRET_ACCESS_KEY" >/dev/null)
-(cd "$WORKDIR" && "$TF_BIN" destroy -auto-approve -input=false -no-color \
-  -var="endpoint_url=$GW" \
-  -var="access_key=$AWS_ACCESS_KEY_ID" \
-  -var="secret_key=$AWS_SECRET_ACCESS_KEY" >/dev/null)
+(cd "$WORKDIR" && "$TF_BIN" apply -auto-approve -input=false -no-color >/dev/null)
+(cd "$WORKDIR" && "$TF_BIN" plan -detailed-exitcode -input=false -no-color >/dev/null)
+(cd "$WORKDIR" && "$TF_BIN" destroy -auto-approve -input=false -no-color >/dev/null)
 
 echo "[verify-terraform] PASS: init/apply/plan(0 drift)/destroy succeeded with $TF_BIN!"

@@ -2,8 +2,11 @@ package arena
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
@@ -24,7 +27,46 @@ type ProveOutReport struct {
 	DurationMS       int64         `json:"duration_ms"`
 }
 
-var proveOutMu sync.Mutex
+var (
+	proveOutMu      sync.Mutex
+	proveOutActive  atomic.Bool
+	proveOutCacheMu sync.RWMutex
+	proveOutCache   = map[string]ProveOutReport{}
+)
+
+// IsProveOutRunning reports whether a Live Prove-Out session currently holds the lock.
+func IsProveOutRunning() bool {
+	return proveOutActive.Load()
+}
+
+func hashYAMLText(yamlText string) string {
+	norm := strings.ReplaceAll(yamlText, "\r\n", "\n")
+	sum := sha256.Sum256([]byte(strings.TrimSpace(norm)))
+	return hex.EncodeToString(sum[:])
+}
+
+func recordProveOutCache(yamlText string, rep ProveOutReport) {
+	if strings.TrimSpace(yamlText) == "" {
+		return
+	}
+	proveOutCacheMu.Lock()
+	defer proveOutCacheMu.Unlock()
+	if len(proveOutCache) > 200 {
+		clear(proveOutCache)
+	}
+	proveOutCache[hashYAMLText(yamlText)] = rep
+}
+
+func lookupProveOutCache(yamlText string) (*ProveOutReport, bool) {
+	proveOutCacheMu.RLock()
+	defer proveOutCacheMu.RUnlock()
+	rep, ok := proveOutCache[hashYAMLText(yamlText)]
+	if !ok {
+		return nil, false
+	}
+	cp := rep
+	return &cp, true
+}
 
 func allChecksPassed(results []CheckResult) bool {
 	if len(results) == 0 {
@@ -85,7 +127,11 @@ func ProveOutScenario(ctx context.Context, sm *SessionManager, runner *Runner, r
 		rep.Error = ErrSessionActive.Error()
 		return rep
 	}
-	defer proveOutMu.Unlock()
+	proveOutActive.Store(true)
+	defer func() {
+		proveOutActive.Store(false)
+		proveOutMu.Unlock()
+	}()
 
 	if sm.Active() != nil {
 		rep.Error = ErrSessionActive.Error()
@@ -104,8 +150,12 @@ func ProveOutScenario(ctx context.Context, sm *SessionManager, runner *Runner, r
 		return rep
 	}
 	defer func() {
-		_ = sm.StopSession(context.Background())
-		runner.SetVars(nil)
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		_ = sm.StopSessionIfID(cleanCtx, sess.ID)
+		if cur := sm.Active(); cur == nil || cur.ID == sess.ID {
+			runner.SetVars(nil)
+		}
 	}()
 
 	cliEnv := ""

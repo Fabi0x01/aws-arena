@@ -1,6 +1,7 @@
 package arena
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 )
@@ -154,6 +156,10 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 				}
 			}
 		}
+		if IsProveOutRunning() {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "cannot start session while Live Prove-Out is running"})
+			return
+		}
 		sess, err := sm.StartSession(r.Context(), req)
 		if errors.Is(err, ErrSessionActive) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
@@ -179,7 +185,9 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 			runner.SetVars(vars)
 			if runErr != nil {
 				log.Printf("scenario %s setup error: %v", req.ScenarioID, runErr)
-				_ = sm.StopSession(r.Context())
+				cleanCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer cancel()
+				_ = sm.StopSessionIfID(cleanCtx, sess.ID)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": runErr.Error()})
 				return
 			}
@@ -305,6 +313,7 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 			return
 		}
 		rep := ProveOutScenario(r.Context(), sm, runner, opts.Registry, env)
+		recordProveOutCache(req.YAMLText, rep)
 		status := http.StatusOK
 		if rep.Error == ErrSessionActive.Error() {
 			status = http.StatusConflict
@@ -343,7 +352,12 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": strings.Join(errs, "; "), "validation_errors": errs})
 			return
 		}
-		if err := opts.CustomStore.Save(r.Context(), src, req.YAMLText, env, req.ProveOut); err != nil {
+		// Never blindly trust client-supplied proveout_report; bind only to server-verified SHA-256 of yaml_text.
+		var serverRep *ProveOutReport
+		if cached, ok := lookupProveOutCache(req.YAMLText); ok {
+			serverRep = cached
+		}
+		if err := opts.CustomStore.Save(r.Context(), src, req.YAMLText, env, serverRep); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}

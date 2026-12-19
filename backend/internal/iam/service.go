@@ -304,13 +304,25 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "ListRoleTags":
+		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		if p, _ := s.store.GetPrincipal(ctx, sid, rARN); p == nil || p.AccountID != accountID {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Role not found")
+			return true
+		}
 		writeXML(w, http.StatusOK, `<ListRoleTagsResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ListRoleTagsResult><Tags/><IsTruncated>false</IsTruncated></ListRoleTagsResult></ListRoleTagsResponse>`)
 		return true
 
 	case "ListInstanceProfilesForRole":
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		roleName := r.Form.Get("RoleName")
+		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, roleName)
+		roleP, _ := s.store.GetPrincipal(ctx, sid, rARN)
+		if roleP == nil || roleP.AccountID != accountID {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Role not found")
+			return true
+		}
 		profs, _ := s.store.ListPrincipalsByAccount(ctx, sid, accountID, "instance-profile")
 		var items strings.Builder
+		now := time.Now().UTC().Format(time.RFC3339)
 		for _, ip := range profs {
 			matched := false
 			for _, roleRef := range ip.Roles {
@@ -322,7 +334,9 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 			if !matched {
 				continue
 			}
-			fmt.Fprintf(&items, `<member><InstanceProfileName>%s</InstanceProfileName><Arn>%s</Arn><InstanceProfileId>AIPA%s</InstanceProfileId><Path>/</Path><CreateDate>%s</CreateDate><Roles/></member>`, xmlEscape(ip.Name), xmlEscape(ip.ARN), stableID(ip.ARN), time.Now().UTC().Format(time.RFC3339))
+			rolesXML := fmt.Sprintf(`<Roles><member><RoleName>%s</RoleName><Arn>%s</Arn><Path>/</Path><RoleId>AROA%s</RoleId><CreateDate>%s</CreateDate></member></Roles>`,
+				xmlEscape(roleP.Name), xmlEscape(roleP.ARN), stableID(roleP.ARN), now)
+			fmt.Fprintf(&items, `<member><InstanceProfileName>%s</InstanceProfileName><Arn>%s</Arn><InstanceProfileId>AIPA%s</InstanceProfileId><Path>/</Path><CreateDate>%s</CreateDate>%s</member>`, xmlEscape(ip.Name), xmlEscape(ip.ARN), stableID(ip.ARN), now, rolesXML)
 		}
 		writeXML(w, http.StatusOK, fmt.Sprintf(`<ListInstanceProfilesForRoleResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ListInstanceProfilesForRoleResult><InstanceProfiles>%s</InstanceProfiles><IsTruncated>false</IsTruncated></ListInstanceProfilesForRoleResult></ListInstanceProfilesForRoleResponse>`, items.String()))
 		return true
@@ -382,12 +396,18 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found")
 			return true
 		}
+		attCount := s.countPolicyAttachments(ctx, sid, accountID, pol.ARN)
 		now := time.Now().UTC().Format(time.RFC3339)
-		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetPolicyResult><Policy><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>/</Path><DefaultVersionId>v1</DefaultVersionId><AttachmentCount>0</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate><Tags/></Policy></GetPolicyResult></GetPolicyResponse>`, xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), now, now))
+		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetPolicyResult><Policy><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>/</Path><DefaultVersionId>v1</DefaultVersionId><AttachmentCount>%d</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate><Tags/></Policy></GetPolicyResult></GetPolicyResponse>`, xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), attCount, now, now))
 		return true
 
 	case "GetPolicyVersion":
 		polARN := r.Form.Get("PolicyArn")
+		verID := r.Form.Get("VersionId")
+		if verID != "" && verID != "v1" {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy version not found: "+verID)
+			return true
+		}
 		pol, _ := s.store.GetPolicy(ctx, sid, polARN)
 		if pol == nil || pol.AccountID != accountID {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found")
@@ -400,10 +420,11 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 
 	case "ListPolicies":
 		pols, _ := s.store.ListPoliciesByAccount(ctx, sid, accountID)
+		attCounts := s.policyAttachmentCounts(ctx, sid, accountID)
 		now := time.Now().UTC().Format(time.RFC3339)
 		var items strings.Builder
 		for _, pol := range pols {
-			fmt.Fprintf(&items, `<member><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>/</Path><DefaultVersionId>v1</DefaultVersionId><AttachmentCount>0</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate></member>`, xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), now, now)
+			fmt.Fprintf(&items, `<member><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>/</Path><DefaultVersionId>v1</DefaultVersionId><AttachmentCount>%d</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate></member>`, xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), attCounts[pol.ARN], now, now)
 		}
 		writeXML(w, http.StatusOK, fmt.Sprintf(`<ListPoliciesResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ListPoliciesResult><Policies>%s</Policies><IsTruncated>false</IsTruncated></ListPoliciesResult></ListPoliciesResponse>`, items.String()))
 		return true
@@ -651,6 +672,23 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 	}
 
 	return false
+}
+
+func (s *Service) policyAttachmentCounts(ctx context.Context, sid, accountID string) map[string]int {
+	counts := make(map[string]int)
+	for _, kind := range []string{"user", "role", "group"} {
+		princs, _ := s.store.ListPrincipalsByAccount(ctx, sid, accountID, kind)
+		for _, p := range princs {
+			for _, arn := range p.AttachedPolicies {
+				counts[arn]++
+			}
+		}
+	}
+	return counts
+}
+
+func (s *Service) countPolicyAttachments(ctx context.Context, sid, accountID, policyARN string) int {
+	return s.policyAttachmentCounts(ctx, sid, accountID)[policyARN]
 }
 
 func stableID(s string) string {

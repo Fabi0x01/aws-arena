@@ -11,9 +11,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
@@ -148,15 +151,15 @@ func (s *CustomScenarioStore) Delete(ctx context.Context, id string) error {
 }
 
 type StudioGenerateRequest struct {
-	Provider      string   `json:"provider"` // offline-template | gemini | openai | anthropic | openai-compatible
-	APIKey        string   `json:"api_key,omitempty"`
-	Model         string   `json:"model,omitempty"`
-	BaseURL       string   `json:"base_url,omitempty"`
-	Prompt        string   `json:"prompt"`
-	Domain        string   `json:"domain,omitempty"`
-	Difficulty    string   `json:"difficulty,omitempty"`
-	CertTracks    []string `json:"cert_tracks,omitempty"`
-	AutoProveOut  bool     `json:"auto_prove_out,omitempty"`
+	Provider     string   `json:"provider"` // offline-template | gemini | openai | anthropic | openai-compatible
+	APIKey       string   `json:"api_key,omitempty"`
+	Model        string   `json:"model,omitempty"`
+	BaseURL      string   `json:"base_url,omitempty"`
+	Prompt       string   `json:"prompt"`
+	Domain       string   `json:"domain,omitempty"`
+	Difficulty   string   `json:"difficulty,omitempty"`
+	CertTracks   []string `json:"cert_tracks,omitempty"`
+	AutoProveOut bool     `json:"auto_prove_out,omitempty"`
 }
 
 type StudioGenerateResponse struct {
@@ -171,23 +174,80 @@ type LLMProvider interface {
 	Generate(ctx context.Context, systemPrompt, userPrompt string) (string, error)
 }
 
+var (
+	nonCanonicalIPRe = regexp.MustCompile(`^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}$`)
+	imdsIPv6         = netip.MustParseAddr("fd00:ec2::254")
+)
+
+func isBlockedLLMIP(addr netip.Addr) bool {
+	a := addr.Unmap()
+	return a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsUnspecified() || a.IsLoopback() || a.IsPrivate() || a == imdsIPv6
+}
+
 func ValidateLLMBaseURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("invalid base_url: must be http(s) URL")
 	}
-	host := u.Hostname()
-	port := u.Port()
-	if host == "169.254.169.254" || strings.EqualFold(host, "metadata.google.internal") {
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("base_url must not contain userinfo, query parameters, or fragments")
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return fmt.Errorf("invalid base_url host")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
 		return fmt.Errorf("forbidden base_url host %q", host)
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLinkLocalUnicast() {
-		return fmt.Errorf("forbidden link-local base_url %q", host)
-	}
-	if port == "4566" || port == "4568" || port == "4569" || port == "8080" {
+	port := u.Port()
+	if port == "4566" || port == "4568" || port == "4569" || port == "5000" || port == "8080" {
 		return fmt.Errorf("forbidden base_url port %s (control-plane port)", port)
 	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isBlockedLLMIP(addr) {
+			return fmt.Errorf("forbidden base_url IP %q", host)
+		}
+	} else if nonCanonicalIPRe.MatchString(host) {
+		return fmt.Errorf("non-canonical numeric base_url host %q is forbidden", host)
+	}
 	return nil
+}
+
+func newSafeHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("failed resolving LLM host %s", host)
+			}
+			for _, ip := range ips {
+				if isBlockedLLMIP(ip) {
+					return nil, fmt.Errorf("blocked resolved LLM IP %s", ip.String())
+				}
+			}
+			var lastErr error
+			for _, ip := range ips {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
+		},
+	}
+	return &http.Client{
+		Timeout:   60 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func BuildStudioSystemPrompt(reg *registry.Registry) string {
@@ -209,17 +269,22 @@ func BuildStudioSystemPrompt(reg *registry.Registry) string {
 	return b.String()
 }
 
+var fencedBlockRe = regexp.MustCompile("(?s)```(?:yaml|yml)?\\s*\\n(.*?)\\n```")
+
 func stripYAMLCodeFences(s string) string {
 	s = strings.TrimSpace(s)
-	if strings.HasPrefix(s, "```") {
-		if idx := strings.IndexByte(s, '\n'); idx >= 0 {
-			s = s[idx+1:]
-		}
-		if end := strings.LastIndex(s, "```"); end >= 0 {
-			s = s[:end]
-		}
+	if m := fencedBlockRe.FindStringSubmatch(s); len(m) >= 2 {
+		return strings.TrimSpace(m[1])
 	}
-	return strings.TrimSpace(s)
+	return s
+}
+
+func truncateRunes(s string, max int) string {
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:max])
 }
 
 func generateOfflineTemplate(req StudioGenerateRequest) string {
@@ -235,10 +300,7 @@ func generateOfflineTemplate(req StudioGenerateRequest) string {
 	if len(tracks) == 0 {
 		tracks = []string{"SAA-C03"}
 	}
-	title := strings.TrimSpace(req.Prompt)
-	if len(title) > 72 {
-		title = title[:72]
-	}
+	title := truncateRunes(strings.TrimSpace(req.Prompt), 72)
 	if title == "" {
 		title = "Generated Troubleshooting Lab"
 	}
@@ -343,13 +405,17 @@ func (p *httpLLMProvider) Generate(ctx context.Context, systemPrompt, userPrompt
 		if model == "" {
 			model = "gemini-2.5-flash"
 		}
-		endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", url.PathEscape(model), url.QueryEscape(p.apiKey))
+		endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", url.PathEscape(model))
 		body, _ := json.Marshal(map[string]any{
 			"systemInstruction": map[string]any{"parts": []map[string]string{{"text": systemPrompt}}},
 			"contents":          []map[string]any{{"role": "user", "parts": []map[string]string{{"text": userPrompt}}}},
 		})
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return "", fmt.Errorf("build Gemini request failed")
+		}
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-goog-api-key", p.apiKey)
 		return doLLMRequest(p.client, req, func(raw []byte) (string, error) {
 			var out struct {
 				Candidates []struct {
@@ -374,7 +440,10 @@ func (p *httpLLMProvider) Generate(ctx context.Context, systemPrompt, userPrompt
 			"system":     systemPrompt,
 			"messages":   []map[string]string{{"role": "user", "content": userPrompt}},
 		})
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.anthropic.com/v1/messages", bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.anthropic.com/v1/messages", bytes.NewReader(body))
+		if err != nil {
+			return "", fmt.Errorf("build Anthropic request failed")
+		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("x-api-key", p.apiKey)
 		req.Header.Set("anthropic-version", "2023-06-01")
@@ -389,7 +458,10 @@ func (p *httpLLMProvider) Generate(ctx context.Context, systemPrompt, userPrompt
 		})
 	default: // openai | openai-compatible
 		base := "https://api.openai.com/v1"
-		if p.kind == "openai-compatible" && strings.TrimSpace(p.baseURL) != "" {
+		if p.kind == "openai-compatible" {
+			if strings.TrimSpace(p.baseURL) == "" {
+				return "", fmt.Errorf("base_url is required for openai-compatible provider")
+			}
 			if err := ValidateLLMBaseURL(p.baseURL); err != nil {
 				return "", err
 			}
@@ -406,7 +478,10 @@ func (p *httpLLMProvider) Generate(ctx context.Context, systemPrompt, userPrompt
 				{"role": "user", "content": userPrompt},
 			},
 		})
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/chat/completions", bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/chat/completions", bytes.NewReader(body))
+		if err != nil {
+			return "", fmt.Errorf("build LLM request failed")
+		}
 		req.Header.Set("Content-Type", "application/json")
 		if p.apiKey != "" {
 			req.Header.Set("Authorization", "Bearer "+p.apiKey)
@@ -427,16 +502,19 @@ func (p *httpLLMProvider) Generate(ctx context.Context, systemPrompt, userPrompt
 
 func doLLMRequest(client *http.Client, req *http.Request, parse func([]byte) (string, error)) (string, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
+		client = newSafeHTTPClient()
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("LLM provider transport error (check URL, network, and API key)")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return "", fmt.Errorf("LLM provider returned disallowed redirect HTTP %d", resp.StatusCode)
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed reading LLM provider response")
 	}
 	if resp.StatusCode >= 400 {
 		return "", fmt.Errorf("LLM provider returned HTTP %d", resp.StatusCode)
@@ -445,17 +523,21 @@ func doLLMRequest(client *http.Client, req *http.Request, parse func([]byte) (st
 }
 
 func NewLLMProvider(req StudioGenerateRequest) (LLMProvider, error) {
-	switch strings.ToLower(strings.TrimSpace(req.Provider)) {
+	kind := strings.ToLower(strings.TrimSpace(req.Provider))
+	switch kind {
 	case "", "offline-template":
 		return &offlineProvider{req: req}, nil
 	case "gemini", "openai", "anthropic", "openai-compatible":
-		if req.Provider == "openai-compatible" && req.BaseURL != "" {
+		if kind == "openai-compatible" {
+			if strings.TrimSpace(req.BaseURL) == "" {
+				return nil, fmt.Errorf("base_url is required for openai-compatible provider")
+			}
 			if err := ValidateLLMBaseURL(req.BaseURL); err != nil {
 				return nil, err
 			}
 		}
 		return &httpLLMProvider{
-			kind:    strings.ToLower(strings.TrimSpace(req.Provider)),
+			kind:    kind,
 			apiKey:  req.APIKey,
 			model:   req.Model,
 			baseURL: req.BaseURL,
@@ -471,12 +553,21 @@ func (o *offlineProvider) Generate(_ context.Context, _, _ string) (string, erro
 	return generateOfflineTemplate(o.req), nil
 }
 
+func formatCheckSummary(checks []CheckResult) string {
+	var parts []string
+	for _, c := range checks {
+		parts = append(parts, fmt.Sprintf("%s=%s(%s)", c.ID, c.Status, truncateRunes(c.Evidence, 80)))
+	}
+	return truncateRunes(strings.Join(parts, "; "), 500)
+}
+
 // GenerateAndValidateScenario runs the LLM provider with up to 2 auto-repair retries
 // when static validation or Live Prove-Out fails.
 func GenerateAndValidateScenario(ctx context.Context, provider LLMProvider, reg *registry.Registry, sm *SessionManager, runner *Runner, req StudioGenerateRequest) (StudioGenerateResponse, error) {
 	sys := BuildStudioSystemPrompt(reg)
-	user := fmt.Sprintf("Domain: %s\nDifficulty: %s\nCert tracks: %s\nGoal: %s\n",
+	baseUser := fmt.Sprintf("Domain: %s\nDifficulty: %s\nCert tracks: %s\nGoal: %s\n",
 		req.Domain, req.Difficulty, strings.Join(req.CertTracks, ", "), req.Prompt)
+	user := baseUser
 
 	var out StudioGenerateResponse
 	for attempt := 1; attempt <= 3; attempt++ {
@@ -490,21 +581,28 @@ func GenerateAndValidateScenario(ctx context.Context, provider LLMProvider, reg 
 		env, err := ParseScenarioYAML([]byte(cleaned), "ai-studio")
 		if err != nil {
 			out.Errors = []string{err.Error()}
-			user += "\nPrevious YAML failed to parse: " + err.Error() + "\nReturn corrected YAML only.\n"
+			user = baseUser + "\nPrevious YAML failed to parse: " + truncateRunes(err.Error(), 300) + "\nReturn corrected YAML only.\n"
 			continue
 		}
 		errs := ValidateScenarioEnvelope(env, reg)
 		out.Envelope = env
 		out.Errors = errs
 		if len(errs) > 0 {
-			user += "\nPrevious YAML failed validation: " + strings.Join(errs, "; ") + "\nReturn corrected YAML only.\n"
+			user = baseUser + "\nPrevious YAML failed validation: " + truncateRunes(strings.Join(errs, "; "), 500) + "\nReturn corrected YAML only.\n"
 			continue
 		}
 		if req.AutoProveOut && sm != nil && runner != nil {
 			rep := ProveOutScenario(ctx, sm, runner, reg, env)
+			recordProveOutCache(cleaned, rep)
 			out.ProveOut = &rep
 			if !rep.Passed && rep.Error != ErrSessionActive.Error() {
-				user += "\nPrevious YAML failed Live Prove-Out: " + rep.Error + "\nReturn corrected YAML only.\n"
+				diag := rep.Error
+				if len(rep.FinalChecks) > 0 {
+					diag += " | final: " + formatCheckSummary(rep.FinalChecks)
+				} else if len(rep.InitialChecks) > 0 {
+					diag += " | initial: " + formatCheckSummary(rep.InitialChecks)
+				}
+				user = baseUser + "\nPrevious YAML failed Live Prove-Out: " + truncateRunes(diag, 600) + "\nReturn corrected YAML only.\n"
 				continue
 			}
 		}

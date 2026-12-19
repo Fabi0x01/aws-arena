@@ -66,6 +66,14 @@ checks:
       principal_arn: arn:aws:iam::111111111111:role/ApiGwInvokerRole
       action: lambda:InvokeFunction
       resource: arn:aws:lambda:us-east-1:111111111111:function:hello-api
+  - id: resource_policy
+    label: Lambda hello-api resource policy allows apigateway.amazonaws.com invoke
+    type: aws_resource_assert
+    params:
+      kind: lambda_policy
+      function_name: hello-api
+      principal: apigateway.amazonaws.com
+      action: lambda:InvokeFunction
   - id: invoke_ok
     label: Lambda hello-api executes and returns hello-apigw
     type: lambda_invoke_assert

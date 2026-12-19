@@ -4,8 +4,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PORTAL="http://127.0.0.1:8080"
 
+AI_ID=""
 cleanup() {
   curl -fsS -X DELETE "$PORTAL/api/arena/sessions/current" >/dev/null 2>&1 || true
+  if [ -n "$AI_ID" ]; then
+    curl -fsS -X DELETE "$PORTAL/api/arena/studio/scenarios/$AI_ID" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
@@ -26,12 +30,18 @@ assert_zero_leaks() {
 echo "[verify-m5] Building and starting aws-arena-core..."
 "$ROOT/setup.sh" --yes
 
+READY=0
 for i in $(seq 1 30); do
   if curl -fsS "$PORTAL/api/arena/scenarios" >/dev/null 2>&1; then
+    READY=1
     break
   fi
   sleep 1
 done
+if [ "$READY" -ne 1 ]; then
+  echo "FAIL: aws-arena-core did not become ready within 30s" >&2
+  exit 1
+fi
 
 SCEN_COUNT=$(curl -fsS "$PORTAL/api/arena/scenarios" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d["scenarios"]))')
 echo "[verify-m5] Loaded scenarios: $SCEN_COUNT"
@@ -62,11 +72,13 @@ PROV=$(curl -fsS -X POST -H 'Content-Type: application/json' -d "$AI_YAML" "$POR
 python3 -c 'import json,sys; r=json.load(sys.stdin); assert r.get("passed") is True, r' <<<"$PROV"
 SAVE_PAYLOAD=$(python3 -c 'import json,sys; g=json.load(sys.stdin); print(json.dumps({"yaml_text": g["yaml_text"], "source": "ai-studio"}))' <<<"$GEN")
 curl -fsS -X POST -H 'Content-Type: application/json' -d "$SAVE_PAYLOAD" "$PORTAL/api/arena/studio/scenarios" >/dev/null
-curl -fsS -X POST -H 'Content-Type: application/json' -d "{\"scenario_id\":\"$AI_ID\"}" "$PORTAL/api/arena/sessions" >/dev/null
+START_PAYLOAD=$(python3 -c 'import json,sys; print(json.dumps({"scenario_id": sys.argv[1]}))' "$AI_ID")
+curl -fsS -X POST -H 'Content-Type: application/json' -d "$START_PAYLOAD" "$PORTAL/api/arena/sessions" >/dev/null
 CHK=$(curl -fsS -X POST "$PORTAL/api/arena/sessions/current/check")
 python3 -c 'import json,sys; assert json.load(sys.stdin)["all_passed"] is False' <<<"$CHK"
 curl -fsS -X DELETE "$PORTAL/api/arena/sessions/current" >/dev/null
 curl -fsS -X DELETE "$PORTAL/api/arena/studio/scenarios/$AI_ID" >/dev/null
+AI_ID=""
 echo "[verify-m5] AI Studio lifecycle OK ($AI_ID)!"
 assert_zero_leaks "after-ai-studio"
 
