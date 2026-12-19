@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -341,6 +342,8 @@ func (s *Service) ReconcileServicesOnce(ctx context.Context, sid string) {
 			for i := sv.DesiredCount; i < len(running); i++ {
 				_ = s.stopTaskInternal(ctx, sid, &running[i], "Scaling activity initiated by deployment")
 			}
+			appendServiceEvent(&sv, fmt.Sprintf("(service %s) stopped %d running task(s) to match desiredCount %d.", sv.ServiceName, len(running)-sv.DesiredCount, sv.DesiredCount))
+			_ = s.store.Put(ctx, sid, sv.AccountID, sv.Region, "service", sv.ServiceArn, sv)
 		} else if len(running) < sv.DesiredCount {
 			cl, ok, _ := s.resolveCluster(ctx, sid, sv.AccountID, sv.Region, sv.ClusterArn)
 			if !ok {
@@ -351,14 +354,21 @@ func (s *Service) ReconcileServicesOnce(ctx context.Context, sid string) {
 				continue
 			}
 			need := sv.DesiredCount - len(running)
+			started := 0
 			for i := 0; i < need; i++ {
 				if !s.allowRestart(sid + "|" + sv.ServiceArn) {
 					break
 				}
-				if _, err := s.launchTask(ctx, sid, sv.AccountID, sv.Region, cl, td, sv.NetworkConfiguration, sv.ServiceName, sv.LoadBalancers, "service:"+sv.ServiceName); err != nil {
+				if _, err := s.launchTask(ctx, sid, sv.AccountID, sv.Region, cl, td, sv.NetworkConfiguration, sv.ServiceName, sv.LoadBalancers, "service:"+sv.ServiceName, sv.EnableExecuteCommand); err != nil {
+					appendServiceEvent(&sv, fmt.Sprintf("(service %s) failed to start task: %v", sv.ServiceName, err))
 					break
 				}
+				started++
 			}
+			if started > 0 {
+				appendServiceEvent(&sv, fmt.Sprintf("(service %s) has started %d task(s).", sv.ServiceName, started))
+			}
+			_ = s.store.Put(ctx, sid, sv.AccountID, sv.Region, "service", sv.ServiceArn, sv)
 		}
 	}
 }
@@ -785,6 +795,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			LaunchType           string               `json:"launchType"`
 			NetworkConfiguration NetworkConfiguration `json:"networkConfiguration"`
 			LoadBalancers        []LoadBalancerConfig `json:"loadBalancers"`
+			EnableExecuteCommand bool                 `json:"enableExecuteCommand"`
+			Tags                 []Tag                `json:"tags"`
 		}
 		if err := json.Unmarshal(p.RawBody, &req); err != nil {
 			writeECSError(w, http.StatusBadRequest, "ClientException", err.Error())
@@ -823,17 +835,27 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			Status:               "ACTIVE",
 			NetworkConfiguration: req.NetworkConfiguration,
 			LoadBalancers:        req.LoadBalancers,
+			EnableExecuteCommand: req.EnableExecuteCommand,
+			Tags:                 req.Tags,
 			CreatedAt:            float64(time.Now().UTC().Unix()),
 			AccountID:            acct,
 			Region:               reg,
 		}
+		appendServiceEvent(&sv, fmt.Sprintf("(service %s) created with desiredCount=%d.", sv.ServiceName, sv.DesiredCount))
 		if err := s.store.Put(ctx, sid, acct, reg, "service", arn, sv); err != nil {
 			writeECSError(w, http.StatusInternalServerError, "ServerException", err.Error())
 			return true
 		}
 		// Immediately launch initial desired tasks so callers observe startup promptly.
+		started := 0
 		for i := 0; i < sv.DesiredCount; i++ {
-			_, _ = s.launchTask(ctx, sid, acct, reg, cl, td, sv.NetworkConfiguration, sv.ServiceName, sv.LoadBalancers, "service:"+sv.ServiceName)
+			if _, err := s.launchTask(ctx, sid, acct, reg, cl, td, sv.NetworkConfiguration, sv.ServiceName, sv.LoadBalancers, "service:"+sv.ServiceName, sv.EnableExecuteCommand); err == nil {
+				started++
+			}
+		}
+		if started > 0 {
+			appendServiceEvent(&sv, fmt.Sprintf("(service %s) has started %d task(s).", sv.ServiceName, started))
+			_ = s.store.Put(ctx, sid, acct, reg, "service", arn, sv)
 		}
 		s.enrichServiceCounts(ctx, sid, acct, &sv)
 		s.nudge(sid)
@@ -842,10 +864,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "UpdateService":
 		var req struct {
-			Cluster        string `json:"cluster"`
-			Service        string `json:"service"`
-			DesiredCount   *int   `json:"desiredCount"`
-			TaskDefinition string `json:"taskDefinition"`
+			Cluster              string `json:"cluster"`
+			Service              string `json:"service"`
+			DesiredCount         *int   `json:"desiredCount"`
+			TaskDefinition       string `json:"taskDefinition"`
+			EnableExecuteCommand *bool  `json:"enableExecuteCommand"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
@@ -875,6 +898,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				sv.TaskDefinition = td.TaskDefinitionArn
 			}
 		}
+		if req.EnableExecuteCommand != nil {
+			sv.EnableExecuteCommand = *req.EnableExecuteCommand
+		}
+		appendServiceEvent(&sv, fmt.Sprintf("(service %s) updated (desiredCount=%d, taskDefinition=%s).", sv.ServiceName, sv.DesiredCount, sv.TaskDefinition))
 		_ = s.store.Put(ctx, sid, acct, reg, "service", sv.ServiceArn, sv)
 		s.ReconcileServicesOnce(ctx, sid)
 		s.enrichServiceCounts(ctx, sid, acct, &sv)
@@ -976,6 +1003,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			Count                int                  `json:"count"`
 			Group                string               `json:"group"`
 			NetworkConfiguration NetworkConfiguration `json:"networkConfiguration"`
+			EnableExecuteCommand bool                 `json:"enableExecuteCommand"`
+			Tags                 []Tag                `json:"tags"`
 		}
 		if err := json.Unmarshal(p.RawBody, &req); err != nil {
 			writeECSError(w, http.StatusBadRequest, "ClientException", err.Error())
@@ -1002,10 +1031,14 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		tasks := make([]Task, 0, count)
 		failures := make([]map[string]string, 0)
 		for i := 0; i < count; i++ {
-			t, err := s.launchTask(ctx, sid, acct, reg, cl, td, req.NetworkConfiguration, "", nil, req.Group)
+			t, err := s.launchTask(ctx, sid, acct, reg, cl, td, req.NetworkConfiguration, "", nil, req.Group, req.EnableExecuteCommand)
 			if err != nil {
 				failures = append(failures, map[string]string{"reason": err.Error()})
 				continue
+			}
+			if len(req.Tags) > 0 {
+				t.Tags = req.Tags
+				_ = s.store.PutTask(ctx, sid, t)
 			}
 			tasks = append(tasks, t)
 		}
@@ -1090,8 +1123,257 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		writeECSJSON(w, http.StatusOK, map[string]any{"taskArns": arns})
 		return true
+
+	case "ListTaskDefinitionFamilies":
+		var req struct {
+			FamilyPrefix string `json:"familyPrefix"`
+			Status       string `json:"status"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		all, _ := ListTyped[TaskDefinition](ctx, s.store, sid, acct, "taskdef")
+		seen := map[string]bool{}
+		families := make([]string, 0)
+		wantStatus := strings.ToUpper(strings.TrimSpace(req.Status))
+		for _, td := range all {
+			if td.Region != reg {
+				continue
+			}
+			if wantStatus != "" && wantStatus != "ALL" && td.Status != wantStatus {
+				continue
+			}
+			if req.FamilyPrefix != "" && !strings.HasPrefix(td.Family, req.FamilyPrefix) {
+				continue
+			}
+			if !seen[td.Family] {
+				seen[td.Family] = true
+				families = append(families, td.Family)
+			}
+		}
+		sort.Strings(families)
+		writeECSJSON(w, http.StatusOK, map[string]any{"families": families})
+		return true
+
+	case "TagResource":
+		var req struct {
+			ResourceArn string `json:"resourceArn"`
+			Tags        []Tag  `json:"tags"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECSError(w, http.StatusBadRequest, "ClientException", err.Error())
+			return true
+		}
+		if err := s.updateResourceTags(ctx, sid, acct, reg, req.ResourceArn, req.Tags, nil); err != nil {
+			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "UntagResource":
+		var req struct {
+			ResourceArn string   `json:"resourceArn"`
+			TagKeys     []string `json:"tagKeys"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECSError(w, http.StatusBadRequest, "ClientException", err.Error())
+			return true
+		}
+		if err := s.updateResourceTags(ctx, sid, acct, reg, req.ResourceArn, nil, req.TagKeys); err != nil {
+			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "ListTagsForResource":
+		var req struct {
+			ResourceArn string `json:"resourceArn"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		tags, err := s.getResourceTags(ctx, sid, acct, reg, req.ResourceArn)
+		if err != nil {
+			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{"tags": tags})
+		return true
+
+	case "ExecuteCommand":
+		var req struct {
+			Cluster     string `json:"cluster"`
+			Container   string `json:"container"`
+			Command     string `json:"command"`
+			Interactive bool   `json:"interactive"`
+			Task        string `json:"task"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECSError(w, http.StatusBadRequest, "ClientException", err.Error())
+			return true
+		}
+		task, err := s.ResolveTaskForExec(ctx, sid, acct, req.Task)
+		if err != nil {
+			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		if task.Region != reg {
+			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "Task not found in region "+reg)
+			return true
+		}
+		if !task.EnableExecuteCommand {
+			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "The execute command failed because execute command was not enabled when the task was run or the execute command agent isn't running.")
+			return true
+		}
+		if task.LastStatus != "RUNNING" || len(task.ContainerIDs) == 0 {
+			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "Task is not running")
+			return true
+		}
+		if strings.TrimSpace(req.Command) == "" {
+			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "command is required")
+			return true
+		}
+		execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		stdout, stderr, _, execErr := s.docker.Exec(execCtx, task.ContainerIDs[0], []string{"sh", "-c", req.Command})
+		cancel()
+		output := stdout + stderr
+		if execErr != nil && output == "" {
+			output = execErr.Error()
+		}
+		cArn := ""
+		cName := req.Container
+		if len(task.Containers) > 0 {
+			cArn = task.Containers[0].ContainerArn
+			if cName == "" {
+				cName = task.Containers[0].Name
+			}
+		}
+		sessID := "ecs-exec-" + randHex(6)
+		writeECSJSON(w, http.StatusOK, map[string]any{
+			"clusterArn":    task.ClusterArn,
+			"containerArn":  cArn,
+			"containerName": cName,
+			"interactive":   req.Interactive,
+			"taskArn":       task.TaskArn,
+			"session": map[string]string{
+				"sessionId":  sessID,
+				"streamUrl":  "wss://console.localhost:8080/ws/terminal/ecs/" + task.TaskArn[strings.LastIndex(task.TaskArn, "/")+1:],
+				"tokenValue": randHex(12),
+			},
+			"output": output,
+		})
+		return true
 	}
 	return false
+}
+
+func appendServiceEvent(sv *ServiceDef, msg string) {
+	ev := ServiceEvent{
+		ID:        "evt-" + randHex(6),
+		CreatedAt: float64(time.Now().UTC().Unix()),
+		Message:   msg,
+	}
+	sv.Events = append([]ServiceEvent{ev}, sv.Events...)
+	if len(sv.Events) > 50 {
+		sv.Events = sv.Events[:50]
+	}
+}
+
+func (s *Service) ResolveTaskForExec(ctx context.Context, sid, acct, taskIDOrARN string) (*Task, error) {
+	tasks, err := s.store.ListTasks(ctx, sid, acct)
+	if err != nil {
+		return nil, err
+	}
+	for i := range tasks {
+		t := &tasks[i]
+		if t.TaskArn == taskIDOrARN || strings.HasSuffix(t.TaskArn, "/"+taskIDOrARN) {
+			return t, nil
+		}
+	}
+	return nil, fmt.Errorf("task not found: %s", taskIDOrARN)
+}
+
+func mergeTags(existing []Tag, add []Tag, removeKeys []string) []Tag {
+	m := map[string]string{}
+	for _, t := range existing {
+		m[t.Key] = t.Value
+	}
+	for _, t := range add {
+		if t.Key != "" {
+			m[t.Key] = t.Value
+		}
+	}
+	for _, k := range removeKeys {
+		delete(m, k)
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]Tag, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, Tag{Key: k, Value: m[k]})
+	}
+	return out
+}
+
+func (s *Service) updateResourceTags(ctx context.Context, sid, acct, reg, arn string, add []Tag, removeKeys []string) error {
+	var cl Cluster
+	if ok, _ := s.store.Get(ctx, sid, "cluster", arn, &cl); ok && cl.AccountID == acct && cl.Region == reg {
+		cl.Tags = mergeTags(cl.Tags, add, removeKeys)
+		return s.store.Put(ctx, sid, acct, reg, "cluster", arn, cl)
+	}
+	var sv ServiceDef
+	if ok, _ := s.store.Get(ctx, sid, "service", arn, &sv); ok && sv.AccountID == acct && sv.Region == reg {
+		sv.Tags = mergeTags(sv.Tags, add, removeKeys)
+		return s.store.Put(ctx, sid, acct, reg, "service", arn, sv)
+	}
+	var td TaskDefinition
+	if ok, _ := s.store.Get(ctx, sid, "taskdef", arn, &td); ok && td.AccountID == acct && td.Region == reg {
+		td.Tags = mergeTags(td.Tags, add, removeKeys)
+		return s.store.Put(ctx, sid, acct, reg, "taskdef", arn, td)
+	}
+	tasks, _ := s.store.ListTasks(ctx, sid, acct)
+	for _, t := range tasks {
+		if t.TaskArn == arn && t.Region == reg {
+			t.Tags = mergeTags(t.Tags, add, removeKeys)
+			return s.store.PutTask(ctx, sid, t)
+		}
+	}
+	return fmt.Errorf("resource not found: %s", arn)
+}
+
+func (s *Service) getResourceTags(ctx context.Context, sid, acct, reg, arn string) ([]Tag, error) {
+	var cl Cluster
+	if ok, _ := s.store.Get(ctx, sid, "cluster", arn, &cl); ok && cl.AccountID == acct && cl.Region == reg {
+		if cl.Tags == nil {
+			return []Tag{}, nil
+		}
+		return cl.Tags, nil
+	}
+	var sv ServiceDef
+	if ok, _ := s.store.Get(ctx, sid, "service", arn, &sv); ok && sv.AccountID == acct && sv.Region == reg {
+		if sv.Tags == nil {
+			return []Tag{}, nil
+		}
+		return sv.Tags, nil
+	}
+	var td TaskDefinition
+	if ok, _ := s.store.Get(ctx, sid, "taskdef", arn, &td); ok && td.AccountID == acct && td.Region == reg {
+		if td.Tags == nil {
+			return []Tag{}, nil
+		}
+		return td.Tags, nil
+	}
+	tasks, _ := s.store.ListTasks(ctx, sid, acct)
+	for _, t := range tasks {
+		if t.TaskArn == arn && t.Region == reg {
+			if t.Tags == nil {
+				return []Tag{}, nil
+			}
+			return t.Tags, nil
+		}
+	}
+	return nil, fmt.Errorf("resource not found: %s", arn)
 }
 
 func writeECSJSON(w http.ResponseWriter, status int, payload any) {

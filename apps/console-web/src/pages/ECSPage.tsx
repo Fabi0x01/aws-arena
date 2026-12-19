@@ -2,10 +2,13 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import Checkbox from "@cloudscape-design/components/checkbox";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
@@ -34,7 +37,11 @@ function statusType(st: string): "success" | "pending" | "stopped" | "info" {
   return "info";
 }
 
-export function ECSPage() {
+export function ECSPage({
+  onOpenShell,
+}: {
+  onOpenShell?: (target: { path: string; title: string }) => void;
+} = {}) {
   const qc = useQueryClient();
   const { route, activeRegion, notifySuccess, notifyError } = useConsole();
   const view = route.view || "clusters";
@@ -44,27 +51,44 @@ export function ECSPage() {
     queryFn: () => fetchECSOverview(activeRegion),
     refetchInterval: 4000,
   });
+
+  const [familyFilter, setFamilyFilter] = useState("ALL");
+  const allTaskDefs = data?.task_definitions ?? [];
+  const filteredByFam = familyFilter === "ALL" ? allTaskDefs : allTaskDefs.filter((td) => td.family === familyFilter);
+  const families = data?.families ?? Array.from(new Set(allTaskDefs.map((td) => td.family))).sort();
+
   const tdCol = useResourceCollection({
-    items: data?.task_definitions ?? [],
+    items: filteredByFam,
     filterText: (td) => `${td.family}:${td.revision} ${td.status} ${td.containerDefinitions?.[0]?.image ?? ""}`,
+    resetKey: `${activeRegion}:${familyFilter}`,
   });
   const clusterCol = useResourceCollection({
     items: data?.clusters ?? [],
     filterText: (c) => `${c.clusterName} ${c.status}`,
+    resetKey: activeRegion,
   });
 
-  const [selCluster, setSelCluster] = useState<ECSCluster[]>([]);
+  const [selClusterArn, setSelClusterArn] = useState<string | null>(null);
+  const [selServiceArn, setSelServiceArn] = useState<string | null>(null);
   useEffect(() => {
-    setSelCluster([]);
+    setSelClusterArn(null);
+    setSelServiceArn(null);
+    setFamilyFilter("ALL");
   }, [activeRegion]);
+
   const [createClusterOpen, setCreateClusterOpen] = useState(false);
   const [clusterName, setClusterName] = useState("");
 
+  // Visual Task Definition Builder state
   const [regTdOpen, setRegTdOpen] = useState(false);
   const [tdFamily, setTdFamily] = useState("");
+  const [tdCpu, setTdCpu] = useState("256");
+  const [tdMemory, setTdMemory] = useState("512");
   const [tdContainerName, setTdContainerName] = useState("app");
   const [tdImage, setTdImage] = useState("nginx:1.25-alpine");
   const [tdPort, setTdPort] = useState("80");
+  const [tdEnvRows, setTdEnvRows] = useState<Array<{ name: string; value: string }>>([]);
+  const [tdSecretRows, setTdSecretRows] = useState<Array<{ name: string; valueFrom: string }>>([]);
   const [tdExecRole, setTdExecRole] = useState("");
   const [tdTaskRole, setTdTaskRole] = useState("");
   const [tdLogGroup, setTdLogGroup] = useState("");
@@ -77,8 +101,12 @@ export function ECSPage() {
   const [svcSGs, setSvcSGs] = useState("");
   const [svcTgArn, setSvcTgArn] = useState("");
   const [svcPort, setSvcPort] = useState("80");
+  const [svcExecEnabled, setSvcExecEnabled] = useState(false);
 
   const [runTaskOpen, setRunTaskOpen] = useState(false);
+  const [taskExecEnabled, setTaskExecEnabled] = useState(false);
+  const [tagKey, setTagKey] = useState("");
+  const [tagVal, setTagVal] = useState("");
   const [logsModal, setLogsModal] = useState<{ open: boolean; title: string; logs: string }>({
     open: false,
     title: "",
@@ -87,10 +115,10 @@ export function ECSPage() {
   const [busy, setBusy] = useState(false);
 
   const clusters = data?.clusters ?? [];
-  const taskDefs = data?.task_definitions ?? [];
-  const activeTaskDefs = taskDefs.filter((td) => td.status === "ACTIVE");
-  const activeCluster = selCluster[0] ?? null;
+  const activeTaskDefs = allTaskDefs.filter((td) => td.status === "ACTIVE");
+  const activeCluster: ECSCluster | null = selClusterArn ? clusters.find((c) => c.clusterArn === selClusterArn) ?? null : null;
   const clusterServices = (data?.services ?? []).filter((s) => !activeCluster || s.clusterArn === activeCluster.clusterArn);
+  const activeService: ECSServiceDef | null = selServiceArn ? clusterServices.find((s) => s.serviceArn === selServiceArn) ?? null : null;
   const clusterTasks = (data?.tasks ?? []).filter((t) => !activeCluster || t.clusterArn === activeCluster.clusterArn);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["ecs-overview"] });
@@ -115,7 +143,7 @@ export function ECSPage() {
     try {
       await awsJson("ecs", TARGET, "DeleteCluster", { cluster: activeCluster.clusterName }, "1.1", activeRegion);
       notifySuccess(`Deleted cluster ${activeCluster.clusterName}`);
-      setSelCluster([]);
+      setSelClusterArn(null);
       await refresh();
     } catch (e) {
       notifyError("DeleteCluster failed", String(e));
@@ -130,6 +158,10 @@ export function ECSPage() {
         image: tdImage.trim(),
         portMappings: tdPort ? [{ containerPort: Number(tdPort) || 80 }] : [],
       };
+      const envClean = tdEnvRows.filter((r) => r.name.trim());
+      if (envClean.length > 0) cd.environment = envClean;
+      const secClean = tdSecretRows.filter((r) => r.name.trim() && r.valueFrom.trim());
+      if (secClean.length > 0) cd.secrets = secClean;
       if (tdLogGroup.trim()) {
         cd.logConfiguration = {
           logDriver: "awslogs",
@@ -144,6 +176,8 @@ export function ECSPage() {
           family: tdFamily.trim(),
           networkMode: "awsvpc",
           requiresCompatibilities: ["FARGATE"],
+          cpu: tdCpu,
+          memory: tdMemory,
           executionRoleArn: tdExecRole.trim() || undefined,
           taskRoleArn: tdTaskRole.trim() || undefined,
           containerDefinitions: [cd],
@@ -153,6 +187,8 @@ export function ECSPage() {
       );
       notifySuccess(`Registered task definition ${tdFamily.trim()}`);
       setTdFamily("");
+      setTdEnvRows([]);
+      setTdSecretRows([]);
       setRegTdOpen(false);
       await refresh();
     } catch (e) {
@@ -189,6 +225,7 @@ export function ECSPage() {
           serviceName: svcName.trim(),
           taskDefinition: chosenTdArn,
           desiredCount: Number(svcDesired) || 0,
+          enableExecuteCommand: svcExecEnabled,
           networkConfiguration: netCfg,
           loadBalancers,
         },
@@ -235,6 +272,7 @@ export function ECSPage() {
         "1.1",
         activeRegion,
       );
+      if (selServiceArn === sv.serviceArn) setSelServiceArn(null);
       notifySuccess(`Deleted service ${sv.serviceName}`);
       await refresh();
     } catch (e) {
@@ -262,6 +300,7 @@ export function ECSPage() {
           cluster: activeCluster.clusterName,
           taskDefinition: svcTd || activeTaskDefs[0]?.taskDefinitionArn,
           count: 1,
+          enableExecuteCommand: taskExecEnabled,
           networkConfiguration: netCfg,
         },
         "1.1",
@@ -305,9 +344,14 @@ export function ECSPage() {
           header={
             <Header
               variant="h1"
-              counter={`(${tdCol.filteredItems.length}/${taskDefs.length})`}
+              counter={`(${tdCol.filteredItems.length}/${allTaskDefs.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
+                  <Select
+                    selectedOption={{ value: familyFilter, label: familyFilter === "ALL" ? "All families" : `Family: ${familyFilter}` }}
+                    onChange={({ detail }) => setFamilyFilter(detail.selectedOption.value || "ALL")}
+                    options={[{ value: "ALL", label: "All families" }, ...families.map((f) => ({ value: f, label: f }))]}
+                  />
                   <Button iconName="refresh" onClick={() => refetch()} />
                   <Button variant="primary" onClick={() => setRegTdOpen(true)}>
                     Register task definition
@@ -326,6 +370,7 @@ export function ECSPage() {
           columnDefinitions={[
             { id: "family", header: "Family:Revision", cell: (td) => <ResourceLabel type="task" name={`${td.family}:${td.revision}`} /> },
             { id: "status", header: "Status", cell: (td) => <StatusIndicator type={statusType(td.status)}>{td.status}</StatusIndicator> },
+            { id: "cpu", header: "CPU / Mem", cell: (td) => `${td.cpu || "—"} / ${td.memory || "—"}` },
             { id: "image", header: "Primary image", cell: (td) => td.containerDefinitions?.[0]?.image ?? "-" },
             { id: "exec", header: "Execution role", cell: (td) => td.executionRoleArn?.split("/").pop() || "-" },
             { id: "task", header: "Task role", cell: (td) => td.taskRoleArn?.split("/").pop() || "-" },
@@ -357,7 +402,7 @@ export function ECSPage() {
         <Modal
           visible={regTdOpen}
           onDismiss={() => setRegTdOpen(false)}
-          header="Register task definition"
+          header="Task definition builder"
           size="large"
           footer={
             <Box float="right">
@@ -371,24 +416,68 @@ export function ECSPage() {
           }
         >
           <SpaceBetween size="m">
-            <FormField label="Family">
-              <Input value={tdFamily} onChange={({ detail }) => setTdFamily(detail.value)} placeholder="web-app" />
+            <ColumnLayout columns={3}>
+              <FormField label="Family">
+                <Input value={tdFamily} onChange={({ detail }) => setTdFamily(detail.value)} placeholder="web-app" />
+              </FormField>
+              <FormField label="CPU units">
+                <Select
+                  selectedOption={{ value: tdCpu, label: tdCpu }}
+                  onChange={({ detail }) => setTdCpu(detail.selectedOption.value || "256")}
+                  options={["256", "512", "1024", "2048"].map((v) => ({ value: v, label: v }))}
+                />
+              </FormField>
+              <FormField label="Memory (MiB)">
+                <Select
+                  selectedOption={{ value: tdMemory, label: tdMemory }}
+                  onChange={({ detail }) => setTdMemory(detail.selectedOption.value || "512")}
+                  options={["512", "1024", "2048", "4096"].map((v) => ({ value: v, label: v }))}
+                />
+              </FormField>
+            </ColumnLayout>
+            <ColumnLayout columns={3}>
+              <FormField label="Container name">
+                <Input value={tdContainerName} onChange={({ detail }) => setTdContainerName(detail.value)} />
+              </FormField>
+              <FormField label="Image URI">
+                <Input value={tdImage} onChange={({ detail }) => setTdImage(detail.value)} />
+              </FormField>
+              <FormField label="Container port">
+                <Input value={tdPort} onChange={({ detail }) => setTdPort(detail.value)} />
+              </FormField>
+            </ColumnLayout>
+            <FormField label="Environment variables">
+              <SpaceBetween size="xs">
+                {tdEnvRows.map((row, idx) => (
+                  <ColumnLayout key={idx} columns={3}>
+                    <Input value={row.name} placeholder="KEY" onChange={({ detail }) => setTdEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, name: detail.value } : r)))} />
+                    <Input value={row.value} placeholder="value" onChange={({ detail }) => setTdEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, value: detail.value } : r)))} />
+                    <Button onClick={() => setTdEnvRows((prev) => prev.filter((_, i) => i !== idx))}>Remove</Button>
+                  </ColumnLayout>
+                ))}
+                <Button onClick={() => setTdEnvRows((prev) => [...prev, { name: "", value: "" }])}>Add env var</Button>
+              </SpaceBetween>
             </FormField>
-            <FormField label="Container name">
-              <Input value={tdContainerName} onChange={({ detail }) => setTdContainerName(detail.value)} />
+            <FormField label="Secrets (Secrets Manager / SSM ARN)">
+              <SpaceBetween size="xs">
+                {tdSecretRows.map((row, idx) => (
+                  <ColumnLayout key={idx} columns={3}>
+                    <Input value={row.name} placeholder="DB_PASS" onChange={({ detail }) => setTdSecretRows((prev) => prev.map((r, i) => (i === idx ? { ...r, name: detail.value } : r)))} />
+                    <Input value={row.valueFrom} placeholder="arn:aws:secretsmanager:..." onChange={({ detail }) => setTdSecretRows((prev) => prev.map((r, i) => (i === idx ? { ...r, valueFrom: detail.value } : r)))} />
+                    <Button onClick={() => setTdSecretRows((prev) => prev.filter((_, i) => i !== idx))}>Remove</Button>
+                  </ColumnLayout>
+                ))}
+                <Button onClick={() => setTdSecretRows((prev) => [...prev, { name: "", valueFrom: "" }])}>Add secret</Button>
+              </SpaceBetween>
             </FormField>
-            <FormField label="Image URI">
-              <Input value={tdImage} onChange={({ detail }) => setTdImage(detail.value)} />
-            </FormField>
-            <FormField label="Container port">
-              <Input value={tdPort} onChange={({ detail }) => setTdPort(detail.value)} />
-            </FormField>
-            <FormField label="Execution role ARN (optional, required for private ECR)">
-              <Input value={tdExecRole} onChange={({ detail }) => setTdExecRole(detail.value)} />
-            </FormField>
-            <FormField label="Task role ARN (optional)">
-              <Input value={tdTaskRole} onChange={({ detail }) => setTdTaskRole(detail.value)} />
-            </FormField>
+            <ColumnLayout columns={2}>
+              <FormField label="Execution role ARN (optional)">
+                <Input value={tdExecRole} onChange={({ detail }) => setTdExecRole(detail.value)} />
+              </FormField>
+              <FormField label="Task role ARN (optional)">
+                <Input value={tdTaskRole} onChange={({ detail }) => setTdTaskRole(detail.value)} />
+              </FormField>
+            </ColumnLayout>
             <FormField label="CloudWatch Logs group (optional)">
               <Input value={tdLogGroup} onChange={({ detail }) => setTdLogGroup(detail.value)} placeholder="/ecs/web-app" />
             </FormField>
@@ -427,10 +516,14 @@ export function ECSPage() {
         preferences={clusterCol.preferencesControl()}
         items={clusterCol.pageItems}
         selectionType="single"
-        selectedItems={selCluster}
-        onSelectionChange={({ detail }) => setSelCluster(detail.selectedItems)}
+        selectedItems={activeCluster ? [activeCluster] : []}
+        onSelectionChange={({ detail }) => {
+          setSelClusterArn(detail.selectedItems[0]?.clusterArn || null);
+          setSelServiceArn(null);
+        }}
+        trackBy="clusterArn"
         columnDefinitions={[
-          { id: "name", header: "Cluster name", cell: (c) => <ResourceLabel type="cluster" name={c.clusterName} /> },
+          { id: "name", header: "Cluster name", cell: (c) => <ResourceLabel type="cluster"><Link onFollow={() => { setSelClusterArn(c.clusterArn); setSelServiceArn(null); }}>{c.clusterName}</Link></ResourceLabel> },
           { id: "status", header: "Status", cell: (c) => <StatusIndicator type={statusType(c.status)}>{c.status}</StatusIndicator> },
           { id: "svcs", header: "Services", cell: (c) => c.activeServicesCount },
           { id: "run", header: "Running tasks", cell: (c) => c.runningTasksCount },
@@ -447,40 +540,59 @@ export function ECSPage() {
                 id: "services",
                 label: `Services (${clusterServices.length})`,
                 content: (
-                  <Table<ECSServiceDef>
-                    header={
-                      <Header
-                        actions={
-                          <Button variant="primary" onClick={() => setCreateSvcOpen(true)}>
-                            Create service
-                          </Button>
-                        }
-                      >
-                        Services
-                      </Header>
-                    }
-                    items={clusterServices}
-                    columnDefinitions={[
-                      { id: "name", header: "Service", cell: (s) => s.serviceName },
-                      { id: "status", header: "Status", cell: (s) => <StatusIndicator type={statusType(s.status)}>{s.status}</StatusIndicator> },
-                      { id: "tasks", header: "Tasks (run/desired)", cell: (s) => `${s.runningCount} / ${s.desiredCount}` },
-                      { id: "td", header: "Task definition", cell: (s) => s.taskDefinition.split("/").pop() },
-                      {
-                        id: "act",
-                        header: "Actions",
-                        cell: (s) => (
-                          <SpaceBetween direction="horizontal" size="xs">
-                            <Button onClick={() => handleUpdateService(s, s.desiredCount + 1)}>+1</Button>
-                            <Button disabled={s.desiredCount <= 0} onClick={() => handleUpdateService(s, Math.max(0, s.desiredCount - 1))}>
-                              -1
+                  <SpaceBetween size="m">
+                    <Table<ECSServiceDef>
+                      selectionType="single"
+                      selectedItems={activeService ? [activeService] : []}
+                      onSelectionChange={({ detail }) => setSelServiceArn(detail.selectedItems[0]?.serviceArn || null)}
+                      trackBy="serviceArn"
+                      header={
+                        <Header
+                          actions={
+                            <Button variant="primary" onClick={() => setCreateSvcOpen(true)}>
+                              Create service
                             </Button>
-                            <Button onClick={() => handleDeleteService(s)}>Delete</Button>
-                          </SpaceBetween>
-                        ),
-                      },
-                    ]}
-                    empty={<Box color="text-body-secondary">No services in this cluster.</Box>}
-                  />
+                          }
+                        >
+                          Services
+                        </Header>
+                      }
+                      items={clusterServices}
+                      columnDefinitions={[
+                        { id: "name", header: "Service", cell: (s) => s.serviceName },
+                        { id: "status", header: "Status", cell: (s) => <StatusIndicator type={statusType(s.status)}>{s.status}</StatusIndicator> },
+                        { id: "tasks", header: "Tasks (run/desired)", cell: (s) => `${s.runningCount} / ${s.desiredCount}` },
+                        { id: "exec", header: "ECS Exec", cell: (s) => s.enableExecuteCommand ? "Enabled" : "Disabled" },
+                        { id: "td", header: "Task definition", cell: (s) => s.taskDefinition.split("/").pop() },
+                        {
+                          id: "act",
+                          header: "Actions",
+                          cell: (s) => (
+                            <SpaceBetween direction="horizontal" size="xs">
+                              <Button onClick={() => handleUpdateService(s, s.desiredCount + 1)}>+1</Button>
+                              <Button disabled={s.desiredCount <= 0} onClick={() => handleUpdateService(s, Math.max(0, s.desiredCount - 1))}>
+                                -1
+                              </Button>
+                              <Button onClick={() => handleDeleteService(s)}>Delete</Button>
+                            </SpaceBetween>
+                          ),
+                        },
+                      ]}
+                      empty={<Box color="text-body-secondary">No services in this cluster.</Box>}
+                    />
+                    {activeService && (
+                      <Table
+                        variant="embedded"
+                        header={<Header variant="h3">Events for {activeService.serviceName}</Header>}
+                        items={activeService.events ?? []}
+                        columnDefinitions={[
+                          { id: "ts", header: "Timestamp", cell: (ev) => ev.createdAt ? new Date(ev.createdAt * 1000).toLocaleString() : "—" },
+                          { id: "msg", header: "Message", cell: (ev) => ev.message },
+                        ]}
+                        empty={<Box color="text-body-secondary">No service events yet.</Box>}
+                      />
+                    )}
+                  </SpaceBetween>
                 ),
               },
               {
@@ -503,21 +615,91 @@ export function ECSPage() {
                     columnDefinitions={[
                       { id: "id", header: "Task ID", cell: (t) => <span className="aws-mono">{t.taskArn.split("/").pop()?.slice(0, 12)}</span> },
                       { id: "status", header: "Last status", cell: (t) => <StatusIndicator type={statusType(t.lastStatus)}>{t.lastStatus}</StatusIndicator> },
+                      { id: "exec", header: "Exec", cell: (t) => t.enableExecuteCommand ? "Enabled" : "Off" },
                       { id: "ip", header: "Private IP", cell: (t) => t.privateIp || "-" },
                       { id: "reason", header: "Stopped reason", cell: (t) => t.stoppedReason || "-" },
                       {
                         id: "act",
                         header: "Actions",
-                        cell: (t) => (
-                          <SpaceBetween direction="horizontal" size="xs">
-                            <Button onClick={() => openLogs(t)}>Logs</Button>
-                            {t.lastStatus !== "STOPPED" && <Button onClick={() => handleStopTask(t)}>Stop</Button>}
-                          </SpaceBetween>
-                        ),
+                        cell: (t) => {
+                          const shortId = t.taskArn.split("/").pop() || t.taskArn;
+                          return (
+                            <SpaceBetween direction="horizontal" size="xs">
+                              <Button onClick={() => openLogs(t)}>Logs</Button>
+                              {onOpenShell && t.lastStatus === "RUNNING" && (
+                                <Button
+                                  disabled={!t.enableExecuteCommand}
+                                  onClick={() => onOpenShell({ path: `/ws/terminal/ecs/${shortId}`, title: `ECS Exec: ${shortId.slice(0, 12)}` })}
+                                >
+                                  Exec shell
+                                </Button>
+                              )}
+                              {t.lastStatus !== "STOPPED" && <Button onClick={() => handleStopTask(t)}>Stop</Button>}
+                            </SpaceBetween>
+                          );
+                        },
                       },
                     ]}
                     empty={<Box color="text-body-secondary">No tasks in this cluster.</Box>}
                   />
+                ),
+              },
+              {
+                id: "tags",
+                label: `Tags (${activeCluster.tags?.length ?? 0})`,
+                content: (
+                  <SpaceBetween size="m">
+                    <ColumnLayout columns={3}>
+                      <Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} placeholder="Key" />
+                      <Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} placeholder="Value" />
+                      <Button
+                        disabled={!tagKey.trim()}
+                        loading={busy}
+                        onClick={async () => {
+                          try {
+                            await awsJson("ecs", TARGET, "TagResource", { resourceArn: activeCluster.clusterArn, tags: [{ key: tagKey.trim(), value: tagVal }] }, "1.1", activeRegion);
+                            setTagKey("");
+                            setTagVal("");
+                            notifySuccess("Added cluster tag");
+                            await refresh();
+                          } catch (e) {
+                            notifyError("TagResource failed", String(e));
+                          }
+                        }}
+                      >
+                        Add tag
+                      </Button>
+                    </ColumnLayout>
+                    <Table
+                      variant="embedded"
+                      items={activeCluster.tags ?? []}
+                      columnDefinitions={[
+                        { id: "k", header: "Key", cell: (t) => t.key },
+                        { id: "v", header: "Value", cell: (t) => t.value },
+                        {
+                          id: "rm",
+                          header: "Action",
+                          cell: (t) => (
+                            <Button
+                              variant="inline-link"
+                              onClick={async () => {
+                                try {
+                                  await awsJson("ecs", TARGET, "UntagResource", { resourceArn: activeCluster.clusterArn, tagKeys: [t.key] }, "1.1", activeRegion);
+                                  notifySuccess("Removed tag");
+                                  await refresh();
+                                } catch (e) {
+                                  notifyError("UntagResource failed", String(e));
+                                }
+                              }}
+                            >
+                              Remove
+                            </Button>
+                          ),
+                        },
+                      ]}
+                      empty={<Box color="text-body-secondary">No tags.</Box>}
+                    />
+                  </SpaceBetween>
                 ),
               },
             ]}
@@ -575,6 +757,9 @@ export function ECSPage() {
           <FormField label="Desired count">
             <Input value={svcDesired} onChange={({ detail }) => setSvcDesired(detail.value)} />
           </FormField>
+          <Checkbox checked={svcExecEnabled} onChange={({ detail }) => setSvcExecEnabled(detail.checked)}>
+            Enable execute command (ECS Exec browser shell)
+          </Checkbox>
           <FormField label="Subnet IDs (comma-separated)">
             <Input value={svcSubnets} onChange={({ detail }) => setSvcSubnets(detail.value)} placeholder="subnet-..." />
           </FormField>
@@ -613,6 +798,9 @@ export function ECSPage() {
               options={activeTaskDefs.map((td) => ({ label: `${td.family}:${td.revision}`, value: td.taskDefinitionArn }))}
             />
           </FormField>
+          <Checkbox checked={taskExecEnabled} onChange={({ detail }) => setTaskExecEnabled(detail.checked)}>
+            Enable execute command (ECS Exec browser shell)
+          </Checkbox>
           <FormField label="Subnet IDs (comma-separated)">
             <Input value={svcSubnets} onChange={({ detail }) => setSvcSubnets(detail.value)} placeholder="subnet-..." />
           </FormField>

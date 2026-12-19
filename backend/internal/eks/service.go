@@ -16,6 +16,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
@@ -30,6 +31,7 @@ type Service struct {
 	docker        dockerctl.Client
 	ec2Store      *ec2cp.Store
 	stsSvc        *sts.Service
+	eval          *iam.Evaluator
 	activeSession func() string
 	mu            sync.RWMutex
 	stopped       map[string]bool
@@ -39,6 +41,12 @@ func (s *Service) SetActiveSessionFunc(fn func() string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.activeSession = fn
+}
+
+func (s *Service) SetIAM(eval *iam.Evaluator) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.eval = eval
 }
 
 func (s *Service) isStopped(sid string) bool {
@@ -220,6 +228,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			vpcCfg.ClusterSecurityGroupId = vpcCfg.SecurityGroupIds[0]
 		}
 		now := float64(time.Now().UTC().Unix())
+		oidcID := strings.ToUpper(randHex(16))
 		cl := Cluster{
 			Name:                 req.Name,
 			Arn:                  fmt.Sprintf("arn:aws:eks:%s:%s:cluster/%s", reg, acct, req.Name),
@@ -230,6 +239,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			ResourcesVpcConfig:   vpcCfg,
 			Status:               "ACTIVE",
 			CertificateAuthority: CertificateAuthority{Data: created.CAData},
+			Identity:             ClusterIdentity{OIDC: OIDCIdentity{Issuer: fmt.Sprintf("https://oidc.eks.%s.amazonaws.com/id/%s", reg, oidcID)}},
 			AccessConfig:         AccessConfig{AuthenticationMode: authMode, BootstrapClusterCreatorAdminPermissions: &bootstrap},
 			AccountID:            acct,
 			Region:               reg,
@@ -329,6 +339,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		for _, ap := range aps {
 			if ap.ClusterName == cl.Name {
 				_ = s.store.Delete(ctx, sid, "access_policy", accessPolicyID(cl.Name, ap.PrincipalArn, ap.PolicyArn))
+			}
+		}
+		addons, _ := ListTyped[Addon](ctx, s.store, sid, acct, "addon")
+		for _, ad := range addons {
+			if ad.ClusterName == cl.Name {
+				_ = s.store.Delete(ctx, sid, "addon", cl.Name+"/"+ad.AddonName)
 			}
 		}
 		_ = s.store.Delete(ctx, sid, "cluster", cl.Name)
@@ -633,8 +649,402 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		s.syncClusterRBAC(ctx, sid, acct, cl.Name, cl.InternalKubeconfig)
 		writeEKSJSON(w, http.StatusOK, map[string]any{})
 		return true
+
+	case "UpdateClusterVersion":
+		var req struct {
+			Version string `json:"version"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil || strings.TrimSpace(req.Version) == "" {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "version is required")
+			return true
+		}
+		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
+		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
+			return true
+		}
+		cl.Version = strings.TrimSpace(req.Version)
+		if err := s.store.PutCluster(ctx, sid, cl); err != nil {
+			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		now := float64(time.Now().UTC().Unix())
+		writeEKSJSON(w, http.StatusOK, map[string]any{
+			"update": map[string]any{
+				"id":        "upd-" + randHex(8),
+				"status":    "Successful",
+				"type":      "VersionUpdate",
+				"createdAt": now,
+				"params":    []map[string]string{{"type": "Version", "value": cl.Version}},
+			},
+		})
+		return true
+
+	case "UpdateClusterConfig":
+		var req struct {
+			ResourcesVpcConfig *struct {
+				EndpointPublicAccess  *bool `json:"endpointPublicAccess"`
+				EndpointPrivateAccess *bool `json:"endpointPrivateAccess"`
+			} `json:"resourcesVpcConfig"`
+			AccessConfig *struct {
+				AuthenticationMode string `json:"authenticationMode"`
+			} `json:"accessConfig"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
+		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
+			return true
+		}
+		if req.ResourcesVpcConfig != nil {
+			if req.ResourcesVpcConfig.EndpointPublicAccess != nil {
+				cl.ResourcesVpcConfig.EndpointPublicAccess = *req.ResourcesVpcConfig.EndpointPublicAccess
+			}
+			if req.ResourcesVpcConfig.EndpointPrivateAccess != nil {
+				cl.ResourcesVpcConfig.EndpointPrivateAccess = *req.ResourcesVpcConfig.EndpointPrivateAccess
+			}
+		}
+		if req.AccessConfig != nil && req.AccessConfig.AuthenticationMode != "" {
+			cl.AccessConfig.AuthenticationMode = req.AccessConfig.AuthenticationMode
+		}
+		if err := s.store.PutCluster(ctx, sid, cl); err != nil {
+			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		now := float64(time.Now().UTC().Unix())
+		writeEKSJSON(w, http.StatusOK, map[string]any{
+			"update": map[string]any{
+				"id":        "upd-" + randHex(8),
+				"status":    "Successful",
+				"type":      "EndpointAccessUpdate",
+				"createdAt": now,
+				"params":    []map[string]string{},
+			},
+		})
+		return true
+
+	case "UpdateNodegroupConfig":
+		var req struct {
+			ScalingConfig *ScalingConfig `json:"scalingConfig"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		var ng Nodegroup
+		id := nodegroupID(segs[1], segs[3])
+		if ok, _ := s.store.Get(ctx, sid, "nodegroup", id, &ng); !ok || ng.AccountID != acct || (p.Region != "" && ng.Region != "" && ng.Region != p.Region) {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "nodegroup not found")
+			return true
+		}
+		if req.ScalingConfig != nil {
+			sc := *req.ScalingConfig
+			if sc.MinSize < 0 || sc.MaxSize < sc.MinSize || sc.DesiredSize < sc.MinSize || sc.DesiredSize > sc.MaxSize {
+				writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "invalid scalingConfig: require 0 <= minSize <= desiredSize <= maxSize")
+				return true
+			}
+			ng.ScalingConfig = sc
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "nodegroup", id, ng)
+		now := float64(time.Now().UTC().Unix())
+		writeEKSJSON(w, http.StatusOK, map[string]any{
+			"update": map[string]any{"id": "upd-" + randHex(8), "status": "Successful", "type": "ConfigUpdate", "createdAt": now, "params": []map[string]string{}},
+		})
+		return true
+
+	case "UpdateNodegroupVersion":
+		var req struct {
+			Version string `json:"version"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		var ng Nodegroup
+		id := nodegroupID(segs[1], segs[3])
+		if ok, _ := s.store.Get(ctx, sid, "nodegroup", id, &ng); !ok || ng.AccountID != acct || (p.Region != "" && ng.Region != "" && ng.Region != p.Region) {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "nodegroup not found")
+			return true
+		}
+		if strings.TrimSpace(req.Version) != "" {
+			ng.Version = strings.TrimSpace(req.Version)
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "nodegroup", id, ng)
+		now := float64(time.Now().UTC().Unix())
+		writeEKSJSON(w, http.StatusOK, map[string]any{
+			"update": map[string]any{"id": "upd-" + randHex(8), "status": "Successful", "type": "VersionUpdate", "createdAt": now, "params": []map[string]string{}},
+		})
+		return true
+
+	case "CreateAddon":
+		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
+		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
+			return true
+		}
+		var req struct {
+			AddonName             string            `json:"addonName"`
+			AddonVersion          string            `json:"addonVersion"`
+			ServiceAccountRoleArn string            `json:"serviceAccountRoleArn"`
+			ConfigurationValues   string            `json:"configurationValues"`
+			Tags                  map[string]string `json:"tags"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil || strings.TrimSpace(req.AddonName) == "" {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "addonName is required")
+			return true
+		}
+		if req.ServiceAccountRoleArn != "" && s.eval != nil {
+			dec := s.eval.Evaluate(ctx, sid, iam.EvalRequest{
+				AccountID: acct, PrincipalARN: caller.PrincipalARN, Action: "iam:PassRole", Resource: req.ServiceAccountRoleArn,
+			})
+			if !dec.Allowed {
+				writeEKSError(w, http.StatusForbidden, "AccessDeniedException", "iam:PassRole denied: "+dec.Reason)
+				return true
+			}
+		}
+		ver := strings.TrimSpace(req.AddonVersion)
+		if ver == "" {
+			switch req.AddonName {
+			case "vpc-cni":
+				ver = "v1.18.3-eksbuild.2"
+			case "coredns":
+				ver = "v1.11.3-eksbuild.1"
+			case "kube-proxy":
+				ver = "v1.31.2-eksbuild.2"
+			case "aws-ebs-csi-driver":
+				ver = "v1.36.0-eksbuild.1"
+			default:
+				ver = "v1.0.0-eksbuild.1"
+			}
+		}
+		now := float64(time.Now().UTC().Unix())
+		addon := Addon{
+			AddonName:             req.AddonName,
+			ClusterName:           cl.Name,
+			AddonVersion:          ver,
+			Status:                "ACTIVE",
+			AddonArn:              fmt.Sprintf("arn:aws:eks:%s:%s:addon/%s/%s/%s", reg, acct, cl.Name, req.AddonName, randHex(6)),
+			ServiceAccountRoleArn: req.ServiceAccountRoleArn,
+			ConfigurationValues:   req.ConfigurationValues,
+			Tags:                  req.Tags,
+			CreatedAt:             now,
+			ModifiedAt:            now,
+			AccountID:             acct,
+			Region:                reg,
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "addon", cl.Name+"/"+req.AddonName, addon)
+		writeEKSJSON(w, http.StatusOK, map[string]any{"addon": addon})
+		return true
+
+	case "ListAddons":
+		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
+		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
+			return true
+		}
+		all, _ := ListTyped[Addon](ctx, s.store, sid, acct, "addon")
+		names := make([]string, 0)
+		for _, a := range all {
+			if a.ClusterName == cl.Name {
+				names = append(names, a.AddonName)
+			}
+		}
+		writeEKSJSON(w, http.StatusOK, map[string]any{"addons": names})
+		return true
+
+	case "DescribeAddon":
+		var addon Addon
+		if ok, _ := s.store.Get(ctx, sid, "addon", segs[1]+"/"+segs[3], &addon); !ok || addon.AccountID != acct || (p.Region != "" && addon.Region != "" && addon.Region != p.Region) {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "addon not found")
+			return true
+		}
+		writeEKSJSON(w, http.StatusOK, map[string]any{"addon": addon})
+		return true
+
+	case "UpdateAddon":
+		var addon Addon
+		id := segs[1] + "/" + segs[3]
+		if ok, _ := s.store.Get(ctx, sid, "addon", id, &addon); !ok || addon.AccountID != acct || (p.Region != "" && addon.Region != "" && addon.Region != p.Region) {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "addon not found")
+			return true
+		}
+		var req struct {
+			AddonVersion          string `json:"addonVersion"`
+			ServiceAccountRoleArn string `json:"serviceAccountRoleArn"`
+			ConfigurationValues   string `json:"configurationValues"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		if req.ServiceAccountRoleArn != "" && s.eval != nil {
+			dec := s.eval.Evaluate(ctx, sid, iam.EvalRequest{
+				AccountID: acct, PrincipalARN: caller.PrincipalARN, Action: "iam:PassRole", Resource: req.ServiceAccountRoleArn,
+			})
+			if !dec.Allowed {
+				writeEKSError(w, http.StatusForbidden, "AccessDeniedException", "iam:PassRole denied: "+dec.Reason)
+				return true
+			}
+		}
+		if req.AddonVersion != "" {
+			addon.AddonVersion = req.AddonVersion
+		}
+		if req.ServiceAccountRoleArn != "" {
+			addon.ServiceAccountRoleArn = req.ServiceAccountRoleArn
+		}
+		if req.ConfigurationValues != "" {
+			addon.ConfigurationValues = req.ConfigurationValues
+		}
+		addon.ModifiedAt = float64(time.Now().UTC().Unix())
+		_ = s.store.Put(ctx, sid, acct, reg, "addon", id, addon)
+		writeEKSJSON(w, http.StatusOK, map[string]any{
+			"update": map[string]any{"id": "upd-" + randHex(8), "status": "Successful", "type": "AddonUpdate", "createdAt": addon.ModifiedAt, "params": []map[string]string{}},
+		})
+		return true
+
+	case "DeleteAddon":
+		var addon Addon
+		id := segs[1] + "/" + segs[3]
+		if ok, _ := s.store.Get(ctx, sid, "addon", id, &addon); !ok || addon.AccountID != acct || (p.Region != "" && addon.Region != "" && addon.Region != p.Region) {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "addon not found")
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "addon", id)
+		addon.Status = "DELETING"
+		writeEKSJSON(w, http.StatusOK, map[string]any{"addon": addon})
+		return true
+
+	case "TagResource":
+		if len(segs) < 2 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "resourceArn required")
+			return true
+		}
+		var req struct {
+			Tags map[string]string `json:"tags"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		if err := s.updateTags(ctx, sid, acct, reg, segs[1], req.Tags, nil); err != nil {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", err.Error())
+			return true
+		}
+		writeEKSJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "UntagResource":
+		if len(segs) < 2 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "resourceArn required")
+			return true
+		}
+		keys := r.URL.Query()["tagKeys"]
+		if err := s.updateTags(ctx, sid, acct, reg, segs[1], nil, keys); err != nil {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", err.Error())
+			return true
+		}
+		writeEKSJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "ListTagsForResource":
+		if len(segs) < 2 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "resourceArn required")
+			return true
+		}
+		tags, err := s.getTags(ctx, sid, acct, reg, segs[1])
+		if err != nil {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", err.Error())
+			return true
+		}
+		writeEKSJSON(w, http.StatusOK, map[string]any{"tags": tags})
+		return true
 	}
 	return false
+}
+
+func (s *Service) updateTags(ctx context.Context, sid, acct, reg, arn string, add map[string]string, remove []string) error {
+	apply := func(cur map[string]string) map[string]string {
+		if cur == nil {
+			cur = map[string]string{}
+		}
+		for k, v := range add {
+			cur[k] = v
+		}
+		for _, k := range remove {
+			delete(cur, k)
+		}
+		return cur
+	}
+	clusters, _ := s.store.ListClusters(ctx, sid, acct)
+	for _, cl := range clusters {
+		if cl.Arn == arn && cl.Region == reg {
+			cl.Tags = apply(cl.Tags)
+			return s.store.PutCluster(ctx, sid, cl)
+		}
+	}
+	ngs, _ := ListTyped[Nodegroup](ctx, s.store, sid, acct, "nodegroup")
+	for _, ng := range ngs {
+		if ng.NodegroupArn == arn && ng.Region == reg {
+			ng.Tags = apply(ng.Tags)
+			return s.store.Put(ctx, sid, acct, reg, "nodegroup", nodegroupID(ng.ClusterName, ng.NodegroupName), ng)
+		}
+	}
+	addons, _ := ListTyped[Addon](ctx, s.store, sid, acct, "addon")
+	for _, a := range addons {
+		if a.AddonArn == arn && a.Region == reg {
+			a.Tags = apply(a.Tags)
+			return s.store.Put(ctx, sid, acct, reg, "addon", a.ClusterName+"/"+a.AddonName, a)
+		}
+	}
+	return fmt.Errorf("resource not found: %s", arn)
+}
+
+func (s *Service) getTags(ctx context.Context, sid, acct, reg, arn string) (map[string]string, error) {
+	clusters, _ := s.store.ListClusters(ctx, sid, acct)
+	for _, cl := range clusters {
+		if cl.Arn == arn && cl.Region == reg {
+			if cl.Tags == nil {
+				return map[string]string{}, nil
+			}
+			return cl.Tags, nil
+		}
+	}
+	ngs, _ := ListTyped[Nodegroup](ctx, s.store, sid, acct, "nodegroup")
+	for _, ng := range ngs {
+		if ng.NodegroupArn == arn && ng.Region == reg {
+			if ng.Tags == nil {
+				return map[string]string{}, nil
+			}
+			return ng.Tags, nil
+		}
+	}
+	addons, _ := ListTyped[Addon](ctx, s.store, sid, acct, "addon")
+	for _, a := range addons {
+		if a.AddonArn == arn && a.Region == reg {
+			if a.Tags == nil {
+				return map[string]string{}, nil
+			}
+			return a.Tags, nil
+		}
+	}
+	return nil, fmt.Errorf("resource not found: %s", arn)
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func (s *Service) GetPodLogs(ctx context.Context, sid, acct, clusterName, namespace, pod string, tail int) (string, error) {
+	cl, ok, err := s.store.GetCluster(ctx, sid, clusterName)
+	if err != nil {
+		return "", err
+	}
+	if !ok || cl.AccountID != acct {
+		return "", fmt.Errorf("cluster not found: %s", clusterName)
+	}
+	if s.driver == nil {
+		return "", fmt.Errorf("EKS driver unavailable")
+	}
+	return s.driver.GetPodLogs(ctx, cl.InternalKubeconfig, namespace, pod, tail)
 }
 
 // GetClusterKubeconfig returns an IAM exec-plugin kubeconfig (never static admin client cert/key)

@@ -148,6 +148,9 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 				if rn, ok := payload["repositoryName"].(string); ok && rn != "" {
 					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ecr:"+region+":*:repository/"+rn)
 				}
+				if ra, ok := payload["resourceArn"].(string); ok && ra != "" {
+					p.ResourceARNs = append(p.ResourceARNs, ra)
+				}
 			}
 			if svc == "ecs" {
 				if cl, ok := payload["cluster"].(string); ok && cl != "" {
@@ -166,6 +169,12 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 				}
 				if td, ok := payload["taskDefinition"].(string); ok && td != "" && strings.HasPrefix(td, "arn:") {
 					p.ResourceARNs = append(p.ResourceARNs, td)
+				}
+				if tk, ok := payload["task"].(string); ok && tk != "" && strings.HasPrefix(tk, "arn:") {
+					p.ResourceARNs = append(p.ResourceARNs, tk)
+				}
+				if ra, ok := payload["resourceArn"].(string); ok && ra != "" {
+					p.ResourceARNs = append(p.ResourceARNs, ra)
 				}
 			}
 		}
@@ -920,6 +929,49 @@ func classifyEKS(r *http.Request, p *ParsedRequest) {
 		if m == http.MethodDelete {
 			p.Operation = "DisassociateAccessPolicy"
 		} else {
+			p.Operation = m
+		}
+	case len(segs) == 3 && segs[0] == "clusters" && segs[2] == "updates" && m == http.MethodPost:
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:cluster/" + segs[1]}
+		p.Operation = "UpdateClusterVersion"
+	case len(segs) == 3 && segs[0] == "clusters" && segs[2] == "update-config" && m == http.MethodPost:
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:cluster/" + segs[1]}
+		p.Operation = "UpdateClusterConfig"
+	case len(segs) == 5 && segs[0] == "clusters" && segs[2] == "node-groups" && segs[4] == "update-config" && m == http.MethodPost:
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:nodegroup/" + segs[1] + "/" + segs[3]}
+		p.Operation = "UpdateNodegroupConfig"
+	case len(segs) == 5 && segs[0] == "clusters" && segs[2] == "node-groups" && segs[4] == "update-version" && m == http.MethodPost:
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:nodegroup/" + segs[1] + "/" + segs[3]}
+		p.Operation = "UpdateNodegroupVersion"
+	case len(segs) == 3 && segs[0] == "clusters" && segs[2] == "addons":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:cluster/" + segs[1]}
+		if m == http.MethodPost {
+			p.Operation = "CreateAddon"
+		} else {
+			p.Operation = "ListAddons"
+		}
+	case len(segs) == 4 && segs[0] == "clusters" && segs[2] == "addons":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:addon/" + segs[1] + "/" + segs[3] + "/*"}
+		if m == http.MethodDelete {
+			p.Operation = "DeleteAddon"
+		} else {
+			p.Operation = "DescribeAddon"
+		}
+	case len(segs) == 5 && segs[0] == "clusters" && segs[2] == "addons" && segs[4] == "update" && m == http.MethodPost:
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:addon/" + segs[1] + "/" + segs[3] + "/*"}
+		p.Operation = "UpdateAddon"
+	case len(segs) == 2 && segs[0] == "tags":
+		if segs[1] != "" {
+			p.ResourceARNs = []string{segs[1]}
+		}
+		switch m {
+		case http.MethodPost:
+			p.Operation = "TagResource"
+		case http.MethodDelete:
+			p.Operation = "UntagResource"
+		case http.MethodGet:
+			p.Operation = "ListTagsForResource"
+		default:
 			p.Operation = m
 		}
 	default:

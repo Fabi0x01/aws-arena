@@ -466,6 +466,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeECRError(w, http.StatusInternalServerError, "ServerException", err.Error())
 			return true
 		}
+		if repo.ImageScanningConfiguration.ScanOnPush {
+			_, _ = s.runImageScan(ctx, sid, acct, reg, req.RepositoryName, digest, req.ImageTag)
+		}
 		writeECRJSON(w, http.StatusOK, map[string]any{
 			"image": map[string]any{
 				"registryId":             acct,
@@ -639,8 +642,318 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			"policyText":     prev,
 		})
 		return true
+
+	case "PutLifecyclePolicy":
+		var req struct {
+			RepositoryName      string `json:"repositoryName"`
+			LifecyclePolicyText string `json:"lifecyclePolicyText"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		repo, ok, _ := s.store.GetRepo(ctx, sid, acct, reg, req.RepositoryName)
+		if !ok {
+			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.RepositoryName)
+			return true
+		}
+		var doc struct {
+			Rules []any `json:"rules"`
+		}
+		if err := json.Unmarshal([]byte(req.LifecyclePolicyText), &doc); err != nil || len(doc.Rules) == 0 {
+			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", "lifecyclePolicyText must be valid JSON with a non-empty rules array")
+			return true
+		}
+		repo.LifecyclePolicyText = req.LifecyclePolicyText
+		if err := s.store.PutRepo(ctx, sid, repo); err != nil {
+			writeECRError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		writeECRJSON(w, http.StatusOK, map[string]any{
+			"registryId":          acct,
+			"repositoryName":      req.RepositoryName,
+			"lifecyclePolicyText": req.LifecyclePolicyText,
+		})
+		return true
+
+	case "GetLifecyclePolicy":
+		var req struct {
+			RepositoryName string `json:"repositoryName"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		repo, ok, _ := s.store.GetRepo(ctx, sid, acct, reg, req.RepositoryName)
+		if !ok {
+			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.RepositoryName)
+			return true
+		}
+		if strings.TrimSpace(repo.LifecyclePolicyText) == "" {
+			writeECRError(w, http.StatusBadRequest, "LifecyclePolicyNotFoundException", "Lifecycle policy does not exist for the repository with name '"+req.RepositoryName+"'")
+			return true
+		}
+		writeECRJSON(w, http.StatusOK, map[string]any{
+			"registryId":          acct,
+			"repositoryName":      req.RepositoryName,
+			"lifecyclePolicyText": repo.LifecyclePolicyText,
+			"lastEvaluatedAt":     float64(time.Now().UTC().Unix()),
+		})
+		return true
+
+	case "DeleteLifecyclePolicy":
+		var req struct {
+			RepositoryName string `json:"repositoryName"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		repo, ok, _ := s.store.GetRepo(ctx, sid, acct, reg, req.RepositoryName)
+		if !ok {
+			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.RepositoryName)
+			return true
+		}
+		prev := repo.LifecyclePolicyText
+		repo.LifecyclePolicyText = ""
+		if err := s.store.PutRepo(ctx, sid, repo); err != nil {
+			writeECRError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		writeECRJSON(w, http.StatusOK, map[string]any{
+			"registryId":          acct,
+			"repositoryName":      req.RepositoryName,
+			"lifecyclePolicyText": prev,
+		})
+		return true
+
+	case "PutImageTagMutability":
+		var req struct {
+			RepositoryName     string `json:"repositoryName"`
+			ImageTagMutability string `json:"imageTagMutability"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		mut := strings.ToUpper(strings.TrimSpace(req.ImageTagMutability))
+		if mut != "MUTABLE" && mut != "IMMUTABLE" {
+			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", "imageTagMutability must be MUTABLE or IMMUTABLE")
+			return true
+		}
+		repo, ok, _ := s.store.GetRepo(ctx, sid, acct, reg, req.RepositoryName)
+		if !ok {
+			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.RepositoryName)
+			return true
+		}
+		repo.ImageTagMutability = mut
+		if err := s.store.PutRepo(ctx, sid, repo); err != nil {
+			writeECRError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		writeECRJSON(w, http.StatusOK, map[string]any{
+			"registryId":         acct,
+			"repositoryName":     req.RepositoryName,
+			"imageTagMutability": mut,
+		})
+		return true
+
+	case "PutImageScanningConfiguration":
+		var req struct {
+			RepositoryName             string              `json:"repositoryName"`
+			ImageScanningConfiguration ImageScanningConfig `json:"imageScanningConfiguration"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		repo, ok, _ := s.store.GetRepo(ctx, sid, acct, reg, req.RepositoryName)
+		if !ok {
+			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.RepositoryName)
+			return true
+		}
+		repo.ImageScanningConfiguration = req.ImageScanningConfiguration
+		if err := s.store.PutRepo(ctx, sid, repo); err != nil {
+			writeECRError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		writeECRJSON(w, http.StatusOK, map[string]any{
+			"registryId":                 acct,
+			"repositoryName":             req.RepositoryName,
+			"imageScanningConfiguration": req.ImageScanningConfiguration,
+		})
+		return true
+
+	case "StartImageScan":
+		var req struct {
+			RepositoryName string          `json:"repositoryName"`
+			ImageId        ImageIdentifier `json:"imageId"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		if _, ok, _ := s.store.GetRepo(ctx, sid, acct, reg, req.RepositoryName); !ok {
+			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.RepositoryName)
+			return true
+		}
+		digest, found := s.resolveImageDigest(ctx, sid, acct, reg, req.RepositoryName, req.ImageId)
+		if !found {
+			writeECRError(w, http.StatusBadRequest, "ImageNotFoundException", "Requested image not found")
+			return true
+		}
+		st, err := s.runImageScan(ctx, sid, acct, reg, req.RepositoryName, digest, req.ImageId.ImageTag)
+		if err != nil {
+			writeECRError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		writeECRJSON(w, http.StatusOK, map[string]any{
+			"registryId":      acct,
+			"repositoryName":  req.RepositoryName,
+			"imageId":         ImageIdentifier{ImageDigest: digest, ImageTag: req.ImageId.ImageTag},
+			"imageScanStatus": st,
+		})
+		return true
+
+	case "DescribeImageScanFindings":
+		var req struct {
+			RepositoryName string          `json:"repositoryName"`
+			ImageId        ImageIdentifier `json:"imageId"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		if _, ok, _ := s.store.GetRepo(ctx, sid, acct, reg, req.RepositoryName); !ok {
+			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.RepositoryName)
+			return true
+		}
+		digest, found := s.resolveImageDigest(ctx, sid, acct, reg, req.RepositoryName, req.ImageId)
+		if !found {
+			writeECRError(w, http.StatusBadRequest, "ImageNotFoundException", "Requested image not found")
+			return true
+		}
+		st, fn, _, err := s.store.GetImageScan(ctx, sid, acct, reg, req.RepositoryName, digest)
+		if err != nil {
+			writeECRError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		if st == nil || fn == nil {
+			writeECRError(w, http.StatusBadRequest, "ScanNotFoundException", "Image scan does not exist for the requested image")
+			return true
+		}
+		writeECRJSON(w, http.StatusOK, map[string]any{
+			"registryId":        acct,
+			"repositoryName":    req.RepositoryName,
+			"imageId":           ImageIdentifier{ImageDigest: digest, ImageTag: req.ImageId.ImageTag},
+			"imageScanStatus":   st,
+			"imageScanFindings": fn,
+		})
+		return true
+
+	case "TagResource":
+		var req struct {
+			ResourceArn string `json:"resourceArn"`
+			Tags        []Tag  `json:"tags"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		repo, ok, _ := s.store.GetRepoByARN(ctx, sid, acct, reg, req.ResourceArn)
+		if !ok {
+			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.ResourceArn)
+			return true
+		}
+		if repo.Tags == nil {
+			repo.Tags = map[string]string{}
+		}
+		for _, t := range req.Tags {
+			if t.Key != "" {
+				repo.Tags[t.Key] = t.Value
+			}
+		}
+		if err := s.store.PutRepo(ctx, sid, repo); err != nil {
+			writeECRError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		writeECRJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "UntagResource":
+		var req struct {
+			ResourceArn string   `json:"resourceArn"`
+			TagKeys     []string `json:"tagKeys"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
+			return true
+		}
+		repo, ok, _ := s.store.GetRepoByARN(ctx, sid, acct, reg, req.ResourceArn)
+		if !ok {
+			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.ResourceArn)
+			return true
+		}
+		for _, k := range req.TagKeys {
+			delete(repo.Tags, k)
+		}
+		if err := s.store.PutRepo(ctx, sid, repo); err != nil {
+			writeECRError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		writeECRJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "ListTagsForResource":
+		var req struct {
+			ResourceArn string `json:"resourceArn"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		repo, ok, _ := s.store.GetRepoByARN(ctx, sid, acct, reg, req.ResourceArn)
+		if !ok {
+			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.ResourceArn)
+			return true
+		}
+		tags := make([]Tag, 0, len(repo.Tags))
+		for k, v := range repo.Tags {
+			tags = append(tags, Tag{Key: k, Value: v})
+		}
+		writeECRJSON(w, http.StatusOK, map[string]any{"tags": tags})
+		return true
 	}
 	return false
+}
+
+func (s *Service) resolveImageDigest(ctx context.Context, sid, acct, reg, repoName string, id ImageIdentifier) (string, bool) {
+	if id.ImageDigest != "" {
+		if _, found, _ := s.store.LookupImageByDigest(ctx, sid, acct, reg, repoName, id.ImageDigest); found {
+			return id.ImageDigest, true
+		}
+		return "", false
+	}
+	if id.ImageTag != "" {
+		d, _, found, _ := s.store.LookupImageDigestByTag(ctx, sid, acct, reg, repoName, id.ImageTag)
+		return d, found
+	}
+	return "", false
+}
+
+func (s *Service) runImageScan(ctx context.Context, sid, acct, reg, repoName, digest, tag string) (ImageScanStatus, error) {
+	now := float64(time.Now().UTC().Unix())
+	status := ImageScanStatus{Status: "COMPLETE", Description: "The scan was completed successfully."}
+	findings := ImageScanFindings{
+		ImageScanCompletedAt:         now,
+		VulnerabilitySourceUpdatedAt: now,
+		Findings:                     []ImageScanFinding{},
+		FindingSeverityCounts:        map[string]int{},
+	}
+	tagLower := strings.ToLower(tag)
+	if strings.Contains(tagLower, "vuln") || strings.Contains(tagLower, "legacy") {
+		findings.Findings = []ImageScanFinding{
+			{Name: "CVE-2024-0001", Severity: "MEDIUM", Description: "Outdated base library detected in local arena scan.", Uri: "https://nvd.nist.gov/vuln/detail/CVE-2024-0001"},
+			{Name: "CVE-2024-0002", Severity: "LOW", Description: "Informational package hardening notice.", Uri: "https://nvd.nist.gov/vuln/detail/CVE-2024-0002"},
+		}
+		findings.FindingSeverityCounts["MEDIUM"] = 1
+		findings.FindingSeverityCounts["LOW"] = 1
+	}
+	if err := s.store.UpdateImageScan(ctx, sid, acct, reg, repoName, digest, status, findings); err != nil {
+		return status, err
+	}
+	return status, nil
 }
 
 func (s *Service) GetRepositoryPolicyText(ctx context.Context, sid, repoARN string) string {

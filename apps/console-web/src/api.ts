@@ -212,6 +212,7 @@ export interface ECRRepository {
   repositoryUri: string;
   createdAt: number;
   imageTagMutability: string;
+  imageScanningConfiguration?: { scanOnPush: boolean };
 }
 
 export interface ECRImage {
@@ -222,6 +223,11 @@ export interface ECRImage {
   imageSizeInBytes: number;
   imagePushedAt: number;
   imageManifestMediaType?: string;
+  imageScanStatus?: { status: string; description?: string };
+  imageScanFindingsSummary?: {
+    imageScanCompletedAt: number;
+    findingSeverityCounts?: Record<string, number>;
+  };
 }
 
 export interface ECROverview {
@@ -229,6 +235,13 @@ export interface ECROverview {
   repositories: ECRRepository[];
   images: Record<string, ECRImage[]>;
   policies: Record<string, string>;
+  lifecycle_policies?: Record<string, string>;
+  tags?: Record<string, Record<string, string>>;
+}
+
+export interface ECSTag {
+  key: string;
+  value: string;
 }
 
 export interface ECSCluster {
@@ -238,6 +251,7 @@ export interface ECSCluster {
   runningTasksCount: number;
   pendingTasksCount: number;
   activeServicesCount: number;
+  tags?: ECSTag[];
 }
 
 export interface ECSTaskDef {
@@ -253,9 +267,17 @@ export interface ECSTaskDef {
   containerDefinitions: Array<{
     name: string;
     image: string;
+    environment?: Array<{ name: string; value: string }>;
+    secrets?: Array<{ name: string; valueFrom: string }>;
     portMappings?: Array<{ containerPort: number }>;
     logConfiguration?: { logDriver: string; options?: Record<string, string> };
   }>;
+}
+
+export interface ECSServiceEvent {
+  id: string;
+  createdAt: number;
+  message: string;
 }
 
 export interface ECSServiceDef {
@@ -268,6 +290,9 @@ export interface ECSServiceDef {
   pendingCount: number;
   launchType: string;
   status: string;
+  enableExecuteCommand?: boolean;
+  events?: ECSServiceEvent[];
+  tags?: ECSTag[];
   loadBalancers?: Array<{ targetGroupArn?: string; containerName?: string; containerPort?: number }>;
 }
 
@@ -279,6 +304,8 @@ export interface ECSTask {
   desiredStatus: string;
   stoppedReason?: string;
   privateIp?: string;
+  enableExecuteCommand?: boolean;
+  tags?: ECSTag[];
   createdAt: number;
   containers?: Array<{ name: string; image: string; lastStatus: string }>;
 }
@@ -288,6 +315,7 @@ export interface ECSOverview {
   services: ECSServiceDef[];
   tasks: ECSTask[];
   task_definitions: ECSTaskDef[];
+  families?: string[];
 }
 
 export interface EKSCluster {
@@ -297,9 +325,17 @@ export interface EKSCluster {
   endpoint: string;
   roleArn: string;
   status: string;
-  resourcesVpcConfig?: { vpcId?: string; subnetIds?: string[]; securityGroupIds?: string[] };
+  resourcesVpcConfig?: {
+    vpcId?: string;
+    subnetIds?: string[];
+    securityGroupIds?: string[];
+    endpointPublicAccess?: boolean;
+    endpointPrivateAccess?: boolean;
+  };
   accessConfig?: { authenticationMode?: string; bootstrapClusterCreatorAdminPermissions?: boolean };
   certificateAuthority?: { data?: string };
+  identity?: { oidc?: { issuer?: string } };
+  tags?: Record<string, string>;
 }
 
 export interface EKSNodegroup {
@@ -310,6 +346,19 @@ export interface EKSNodegroup {
   status: string;
   nodeRole: string;
   scalingConfig?: { minSize: number; maxSize: number; desiredSize: number };
+  tags?: Record<string, string>;
+}
+
+export interface EKSAddon {
+  addonName: string;
+  clusterName: string;
+  addonVersion: string;
+  status: string;
+  addonArn: string;
+  serviceAccountRoleArn?: string;
+  createdAt: number;
+  modifiedAt: number;
+  tags?: Record<string, string>;
 }
 
 export interface EKSAccessEntry {
@@ -332,6 +381,7 @@ export interface EKSOverview {
   nodegroups: EKSNodegroup[];
   access_entries: EKSAccessEntry[];
   policies: EKSPolicyAssoc[];
+  addons?: EKSAddon[];
 }
 
 export interface EKSWorkloads {
@@ -352,6 +402,10 @@ export const fetchEKSKubeconfig = (name: string, region?: string) =>
   );
 export const fetchEKSWorkloads = (name: string, region?: string) =>
   apiGet<EKSWorkloads>(withRegion(`/api/console/eks/clusters/${encodeURIComponent(name)}/workloads`, region));
+export const fetchEKSPodLogs = (cluster: string, namespace: string, pod: string, tail = 200, region?: string) =>
+  apiGet<{ logs: string; tail: number }>(
+    withRegion(`/api/console/eks/clusters/${encodeURIComponent(cluster)}/pods/${encodeURIComponent(namespace)}/${encodeURIComponent(pod)}/logs?tail=${tail}`, region),
+  );
 
 // --- Milestone 3 ---
 export interface LambdaFunction {

@@ -13,6 +13,14 @@ type CertificateAuthority struct {
 	Data string `json:"data"`
 }
 
+type OIDCIdentity struct {
+	Issuer string `json:"issuer"`
+}
+
+type ClusterIdentity struct {
+	OIDC OIDCIdentity `json:"oidc"`
+}
+
 type AccessConfig struct {
 	AuthenticationMode                      string `json:"authenticationMode,omitempty"`
 	BootstrapClusterCreatorAdminPermissions *bool  `json:"bootstrapClusterCreatorAdminPermissions,omitempty"`
@@ -28,7 +36,9 @@ type Cluster struct {
 	ResourcesVpcConfig   ResourcesVpcConfig   `json:"resourcesVpcConfig"`
 	Status               string               `json:"status"`
 	CertificateAuthority CertificateAuthority `json:"certificateAuthority"`
+	Identity             ClusterIdentity      `json:"identity"`
 	AccessConfig         AccessConfig         `json:"accessConfig"`
+	Tags                 map[string]string    `json:"tags,omitempty"`
 	// Internal fields excluded from AWS API JSON responses.
 	AccountID          string   `json:"-"`
 	Region             string   `json:"-"`
@@ -94,8 +104,9 @@ type Nodegroup struct {
 	ScalingConfig ScalingConfig `json:"scalingConfig"`
 	InstanceTypes []string      `json:"instanceTypes,omitempty"`
 	Subnets       []string      `json:"subnets,omitempty"`
-	NodeRole      string        `json:"nodeRole"`
-	CreatedAt     float64       `json:"createdAt"`
+	NodeRole      string            `json:"nodeRole"`
+	Tags          map[string]string `json:"tags,omitempty"`
+	CreatedAt     float64           `json:"createdAt"`
 	AccountID     string        `json:"-"`
 	Region        string        `json:"-"`
 }
@@ -155,6 +166,21 @@ type K8sServiceSummary struct {
 	Type      string `json:"type"`
 	ClusterIP string `json:"cluster_ip"`
 	Ports     string `json:"ports"`
+}
+
+type Addon struct {
+	AddonName             string            `json:"addonName"`
+	ClusterName           string            `json:"clusterName"`
+	AddonVersion          string            `json:"addonVersion"`
+	Status                string            `json:"status"`
+	AddonArn              string            `json:"addonArn"`
+	ServiceAccountRoleArn string            `json:"serviceAccountRoleArn,omitempty"`
+	ConfigurationValues   string            `json:"configurationValues,omitempty"`
+	Tags                  map[string]string `json:"tags,omitempty"`
+	CreatedAt             float64           `json:"createdAt"`
+	ModifiedAt            float64           `json:"modifiedAt"`
+	AccountID             string            `json:"-"`
+	Region                string            `json:"-"`
 }
 
 type WorkloadsSnapshot struct {

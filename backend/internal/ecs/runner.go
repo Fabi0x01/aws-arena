@@ -189,7 +189,7 @@ func computeAllowRouterPorts(sgs []ec2cp.SecurityGroup, sgIDs []string) []int {
 	return out
 }
 
-func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster Cluster, td TaskDefinition, netCfg NetworkConfiguration, svcName string, lbs []LoadBalancerConfig, group string) (Task, error) {
+func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster Cluster, td TaskDefinition, netCfg NetworkConfiguration, svcName string, lbs []LoadBalancerConfig, group string, enableExec bool) (Task, error) {
 	if s.isStopped(sid) {
 		return Task{}, fmt.Errorf("session %s stopped", sid)
 	}
@@ -203,8 +203,9 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		Group:             group,
 		LaunchType:        "FARGATE",
 		LastStatus:        "PROVISIONING",
-		DesiredStatus:     "RUNNING",
-		CreatedAt:         now,
+		DesiredStatus:        "RUNNING",
+		EnableExecuteCommand: enableExec,
+		CreatedAt:            now,
 		AccountID:         acct,
 		Region:            reg,
 		ServiceName:       svcName,

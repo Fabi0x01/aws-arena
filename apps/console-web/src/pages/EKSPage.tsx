@@ -3,12 +3,14 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Checkbox from "@cloudscape-design/components/checkbox";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
+import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
@@ -18,7 +20,9 @@ import Tabs from "@cloudscape-design/components/tabs";
 import {
   fetchEKSKubeconfig,
   fetchEKSOverview,
+  fetchEKSPodLogs,
   fetchEKSWorkloads,
+  type EKSAddon,
   type EKSAccessEntry,
   type EKSCluster,
   type EKSNodegroup,
@@ -35,6 +39,13 @@ const EKS_POLICIES = [
   { label: "AmazonEKSViewPolicy", value: "arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy" },
 ];
 
+const MANAGED_ADDONS = [
+  { label: "vpc-cni", value: "vpc-cni" },
+  { label: "coredns", value: "coredns" },
+  { label: "kube-proxy", value: "kube-proxy" },
+  { label: "aws-ebs-csi-driver", value: "aws-ebs-csi-driver" },
+];
+
 export function EKSPage() {
   const qc = useQueryClient();
   const { activeRegion, notifySuccess, notifyError } = useConsole();
@@ -45,13 +56,15 @@ export function EKSPage() {
   const clusterCol = useResourceCollection({
     items: data?.clusters ?? [],
     filterText: (c) => `${c.name} ${c.version} ${c.status}`,
+    resetKey: activeRegion,
   });
 
-  const [selected, setSelected] = useState<EKSCluster[]>([]);
+  const [selectedName, setSelectedName] = useState<string | null>(null);
   useEffect(() => {
-    setSelected([]);
+    setSelectedName(null);
   }, [activeRegion]);
-  const activeCluster = selected[0] ?? null;
+  const clusters = data?.clusters ?? [];
+  const activeCluster: EKSCluster | null = selectedName ? clusters.find((c) => c.name === selectedName) ?? null : null;
 
   const workloadsQ = useQuery({
     queryKey: ["eks-workloads", activeRegion, activeCluster?.name],
@@ -67,9 +80,24 @@ export function EKSPage() {
   const [sgs, setSGs] = useState("");
   const [bootstrapAdmin, setBootstrapAdmin] = useState(true);
 
+  const [updClusterOpen, setUpdClusterOpen] = useState(false);
+  const [updVersion, setUpdVersion] = useState("1.32");
+  const [updPubAccess, setUpdPubAccess] = useState(true);
+  const [updPrivAccess, setUpdPrivAccess] = useState(false);
+
   const [ngOpen, setNgOpen] = useState(false);
   const [ngName, setNgName] = useState("ng-1");
   const [ngRole, setNgRole] = useState("");
+
+  const [editNg, setEditNg] = useState<EKSNodegroup | null>(null);
+  const [ngMin, setNgMin] = useState("1");
+  const [ngDes, setNgDes] = useState("1");
+  const [ngMax, setNgMax] = useState("2");
+  const [ngVer, setNgVer] = useState("1.32");
+
+  const [addonOpen, setAddonOpen] = useState(false);
+  const [addonName, setAddonName] = useState("coredns");
+  const [addonVersion, setAddonVersion] = useState("");
 
   const [aeOpen, setAeOpen] = useState(false);
   const [aePrincipal, setAePrincipal] = useState("");
@@ -78,14 +106,39 @@ export function EKSPage() {
   const [polOpen, setPolOpen] = useState(false);
   const [polPrincipal, setPolPrincipal] = useState("");
   const [polArn, setPolArn] = useState(EKS_POLICIES[0].value);
+
+  const [tagKey, setTagKey] = useState("");
+  const [tagVal, setTagVal] = useState("");
+
+  const [podLogsModal, setPodLogsModal] = useState<{ open: boolean; ns: string; pod: string; tail: string; logs: string; loading: boolean }>({
+    open: false,
+    ns: "",
+    pod: "",
+    tail: "200",
+    logs: "",
+    loading: false,
+  });
+
   const [busy, setBusy] = useState(false);
 
-  const clusters = data?.clusters ?? [];
   const nodegroups = (data?.nodegroups ?? []).filter((n) => !activeCluster || n.clusterName === activeCluster.name);
+  const addons = (data?.addons ?? []).filter((a) => !activeCluster || a.clusterName === activeCluster.name);
   const entries = (data?.access_entries ?? []).filter((e) => !activeCluster || e.clusterName === activeCluster.name);
   const policies = (data?.policies ?? []).filter((p) => !activeCluster || p.clusterName === activeCluster.name);
+  const clusterTags = Object.entries(activeCluster?.tags ?? {});
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["eks-overview"] });
+
+  const loadPodLogs = async (ns: string, pod: string, tailStr: string) => {
+    if (!activeCluster) return;
+    setPodLogsModal({ open: true, ns, pod, tail: tailStr, logs: "", loading: true });
+    try {
+      const res = await fetchEKSPodLogs(activeCluster.name, ns, pod, Number(tailStr) || 200, activeRegion);
+      setPodLogsModal({ open: true, ns, pod, tail: tailStr, logs: res.logs || "(no logs yet)", loading: false });
+    } catch (e) {
+      setPodLogsModal({ open: true, ns, pod, tail: tailStr, logs: String(e), loading: false });
+    }
+  };
 
   const handleCreateCluster = async () => {
     setBusy(true);
@@ -120,7 +173,7 @@ export function EKSPage() {
     try {
       await awsRest("eks", "DeleteCluster", "DELETE", `/clusters/${encodeURIComponent(activeCluster.name)}`, { region: activeRegion });
       notifySuccess(`Deleted EKS cluster ${activeCluster.name}`);
-      setSelected([]);
+      setSelectedName(null);
       await refresh();
     } catch (e) {
       notifyError("DeleteCluster failed", String(e));
@@ -244,10 +297,11 @@ export function EKSPage() {
         preferences={clusterCol.preferencesControl()}
         items={clusterCol.pageItems}
         selectionType="single"
-        selectedItems={selected}
-        onSelectionChange={({ detail }) => setSelected(detail.selectedItems)}
+        selectedItems={activeCluster ? [activeCluster] : []}
+        onSelectionChange={({ detail }) => setSelectedName(detail.selectedItems[0]?.name || null)}
+        trackBy="name"
         columnDefinitions={[
-          { id: "name", header: "Cluster name", cell: (c) => <ResourceLabel type="nodegroup" name={c.name} /> },
+          { id: "name", header: "Cluster name", cell: (c) => <ResourceLabel type="nodegroup"><Link onFollow={() => setSelectedName(c.name)}>{c.name}</Link></ResourceLabel> },
           { id: "ver", header: "Kubernetes version", cell: (c) => c.version },
           {
             id: "status",
@@ -276,11 +330,31 @@ export function EKSPage() {
                         { label: "Endpoint", value: <span className="aws-mono">{activeCluster.endpoint}</span> },
                         { label: "IAM Role", value: <span className="aws-mono">{activeCluster.roleArn}</span> },
                         { label: "Subnets", value: activeCluster.resourcesVpcConfig?.subnetIds?.join(", ") || "-" },
+                        {
+                          label: "OIDC provider URL",
+                          value: activeCluster.identity?.oidc?.issuer ? (
+                            <CopyToClipboard textToCopy={activeCluster.identity.oidc.issuer} copyButtonText={activeCluster.identity.oidc.issuer} copySuccessText="Copied OIDC URL" copyErrorText="Failed" variant="inline" />
+                          ) : "—",
+                        },
+                        {
+                          label: "Endpoint access",
+                          value: `Public: ${activeCluster.resourcesVpcConfig?.endpointPublicAccess !== false ? "Yes" : "No"} / Private: ${activeCluster.resourcesVpcConfig?.endpointPrivateAccess ? "Yes" : "No"}`,
+                        },
                       ]}
                     />
                     <SpaceBetween direction="horizontal" size="xs">
                       <CopyToClipboard textToCopy={updateCmd} copyButtonText="Copy update-kubeconfig" copySuccessText="Copied" copyErrorText="Failed" />
                       <Button onClick={handleDownloadKubeconfig}>Download kubeconfig</Button>
+                      <Button
+                        onClick={() => {
+                          setUpdVersion(activeCluster.version || "1.32");
+                          setUpdPubAccess(activeCluster.resourcesVpcConfig?.endpointPublicAccess !== false);
+                          setUpdPrivAccess(Boolean(activeCluster.resourcesVpcConfig?.endpointPrivateAccess));
+                          setUpdClusterOpen(true);
+                        }}
+                      >
+                        Update cluster
+                      </Button>
                     </SpaceBetween>
                   </SpaceBetween>
                 ),
@@ -294,29 +368,78 @@ export function EKSPage() {
                     items={nodegroups}
                     columnDefinitions={[
                       { id: "name", header: "Name", cell: (n) => n.nodegroupName },
+                      { id: "ver", header: "Version", cell: (n) => n.version || activeCluster.version },
                       { id: "status", header: "Status", cell: (n) => <StatusIndicator type="success">{n.status}</StatusIndicator> },
                       { id: "scale", header: "Desired / Min / Max", cell: (n) => `${n.scalingConfig?.desiredSize ?? 1} / ${n.scalingConfig?.minSize ?? 1} / ${n.scalingConfig?.maxSize ?? 2}` },
                       {
                         id: "act",
-                        header: "Action",
+                        header: "Actions",
                         cell: (n) => (
-                          <Button
-                            onClick={async () => {
-                              try {
-                                await awsRest("eks", "DeleteNodegroup", "DELETE", `/clusters/${encodeURIComponent(activeCluster.name)}/node-groups/${encodeURIComponent(n.nodegroupName)}`, { region: activeRegion });
-                                notifySuccess(`Deleted node group ${n.nodegroupName}`);
-                                await refresh();
-                              } catch (err) {
-                                notifyError("DeleteNodegroup failed", String(err));
-                              }
-                            }}
-                          >
-                            Delete
-                          </Button>
+                          <SpaceBetween direction="horizontal" size="xs">
+                            <Button
+                              onClick={() => {
+                                setEditNg(n);
+                                setNgMin(String(n.scalingConfig?.minSize ?? 1));
+                                setNgDes(String(n.scalingConfig?.desiredSize ?? 1));
+                                setNgMax(String(n.scalingConfig?.maxSize ?? 2));
+                                setNgVer(n.version || activeCluster.version || "1.32");
+                              }}
+                            >
+                              Edit
+                            </Button>
+                            <Button
+                              onClick={async () => {
+                                try {
+                                  await awsRest("eks", "DeleteNodegroup", "DELETE", `/clusters/${encodeURIComponent(activeCluster.name)}/node-groups/${encodeURIComponent(n.nodegroupName)}`, { region: activeRegion });
+                                  notifySuccess(`Deleted node group ${n.nodegroupName}`);
+                                  await refresh();
+                                } catch (err) {
+                                  notifyError("DeleteNodegroup failed", String(err));
+                                }
+                              }}
+                            >
+                              Delete
+                            </Button>
+                          </SpaceBetween>
                         ),
                       },
                     ]}
                     empty={<Box color="text-body-secondary">No node groups attached.</Box>}
+                  />
+                ),
+              },
+              {
+                id: "addons",
+                label: `Add-ons (${addons.length})`,
+                content: (
+                  <Table<EKSAddon>
+                    header={<Header actions={<Button variant="primary" onClick={() => { setAddonName("coredns"); setAddonVersion(""); setAddonOpen(true); }}>Install add-on</Button>}>Managed add-ons</Header>}
+                    items={addons}
+                    columnDefinitions={[
+                      { id: "name", header: "Add-on", cell: (a) => a.addonName },
+                      { id: "ver", header: "Version", cell: (a) => a.addonVersion },
+                      { id: "st", header: "Status", cell: (a) => <StatusIndicator type="success">{a.status}</StatusIndicator> },
+                      {
+                        id: "act",
+                        header: "Actions",
+                        cell: (a) => (
+                          <Button
+                            onClick={async () => {
+                              try {
+                                await awsRest("eks", "DeleteAddon", "DELETE", `/clusters/${encodeURIComponent(activeCluster.name)}/addons/${encodeURIComponent(a.addonName)}`, { region: activeRegion });
+                                notifySuccess(`Removed add-on ${a.addonName}`);
+                                await refresh();
+                              } catch (err) {
+                                notifyError("DeleteAddon failed", String(err));
+                              }
+                            }}
+                          >
+                            Remove
+                          </Button>
+                        ),
+                      },
+                    ]}
+                    empty={<Box color="text-body-secondary">No managed add-ons installed.</Box>}
                   />
                 ),
               },
@@ -332,11 +455,37 @@ export function EKSPage() {
                       {
                         id: "pols",
                         header: "Policies",
-                        cell: (e) =>
-                          policies
-                            .filter((p) => p.principalArn === e.principalArn)
-                            .map((p) => p.policyArn.split("/").pop())
-                            .join(", ") || "-",
+                        cell: (e) => {
+                          const assigned = policies.filter((p) => p.principalArn === e.principalArn);
+                          if (assigned.length === 0) return "-";
+                          return (
+                            <SpaceBetween direction="horizontal" size="xs">
+                              {assigned.map((p) => (
+                                <Button
+                                  key={p.policyArn}
+                                  variant="inline-link"
+                                  onClick={async () => {
+                                    try {
+                                      await awsRest(
+                                        "eks",
+                                        "DisassociateAccessPolicy",
+                                        "DELETE",
+                                        `/clusters/${encodeURIComponent(activeCluster.name)}/access-entries/${encodeURIComponent(e.principalArn)}/access-policies/${encodeURIComponent(p.policyArn)}`,
+                                        { region: activeRegion },
+                                      );
+                                      notifySuccess(`Disassociated ${p.policyArn.split("/").pop()}`);
+                                      await refresh();
+                                    } catch (err) {
+                                      notifyError("DisassociateAccessPolicy failed", String(err));
+                                    }
+                                  }}
+                                >
+                                  Disassociate {p.policyArn.split("/").pop()}
+                                </Button>
+                              ))}
+                            </SpaceBetween>
+                          );
+                        },
                       },
                       {
                         id: "act",
@@ -399,6 +548,15 @@ export function EKSPage() {
                         { id: "n", header: "Name", cell: (x) => x.name },
                         { id: "s", header: "Status", cell: (x) => x.status },
                         { id: "r", header: "Ready", cell: (x) => x.ready },
+                        {
+                          id: "logs",
+                          header: "Logs",
+                          cell: (x) => (
+                            <Button variant="inline-link" onClick={() => loadPodLogs(x.namespace, x.name, "200")}>
+                              View logs
+                            </Button>
+                          ),
+                        },
                       ]}
                       empty={<Box color="text-body-secondary">No pods reported.</Box>}
                     />
@@ -413,6 +571,67 @@ export function EKSPage() {
                         { id: "p", header: "Ports", cell: (x) => x.ports },
                       ]}
                       empty={<Box color="text-body-secondary">No services reported.</Box>}
+                    />
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "tags",
+                label: `Tags (${clusterTags.length})`,
+                content: (
+                  <SpaceBetween size="m">
+                    <ColumnLayout columns={3}>
+                      <Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} placeholder="Key" />
+                      <Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} placeholder="Value" />
+                      <Button
+                        disabled={!tagKey.trim()}
+                        loading={busy}
+                        onClick={async () => {
+                          try {
+                            await awsRest("eks", "TagResource", "POST", `/tags/${encodeURIComponent(activeCluster.arn)}`, {
+                              body: { tags: { [tagKey.trim()]: tagVal } },
+                              region: activeRegion,
+                            });
+                            setTagKey("");
+                            setTagVal("");
+                            notifySuccess("Added cluster tag");
+                            await refresh();
+                          } catch (err) {
+                            notifyError("TagResource failed", String(err));
+                          }
+                        }}
+                      >
+                        Add tag
+                      </Button>
+                    </ColumnLayout>
+                    <Table
+                      variant="embedded"
+                      items={clusterTags.map(([k, v]) => ({ key: k, value: v }))}
+                      columnDefinitions={[
+                        { id: "k", header: "Key", cell: (t) => t.key },
+                        { id: "v", header: "Value", cell: (t) => t.value },
+                        {
+                          id: "rm",
+                          header: "Action",
+                          cell: (t) => (
+                            <Button
+                              variant="inline-link"
+                              onClick={async () => {
+                                try {
+                                  await awsRest("eks", "UntagResource", "DELETE", `/tags/${encodeURIComponent(activeCluster.arn)}?tagKeys=${encodeURIComponent(t.key)}`, { region: activeRegion });
+                                  notifySuccess("Removed tag");
+                                  await refresh();
+                                } catch (err) {
+                                  notifyError("UntagResource failed", String(err));
+                                }
+                              }}
+                            >
+                              Remove
+                            </Button>
+                          ),
+                        },
+                      ]}
+                      empty={<Box color="text-body-secondary">No tags.</Box>}
                     />
                   </SpaceBetween>
                 ),
@@ -438,24 +657,62 @@ export function EKSPage() {
         }
       >
         <SpaceBetween size="m">
-          <FormField label="Cluster name">
-            <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="demo-eks" />
-          </FormField>
-          <FormField label="Kubernetes version">
-            <Input value={version} onChange={({ detail }) => setVersion(detail.value)} />
-          </FormField>
-          <FormField label="Cluster IAM Role ARN">
-            <Input value={roleArn} onChange={({ detail }) => setRoleArn(detail.value)} placeholder="arn:aws:iam::111111111111:role/ArenaAdmin" />
-          </FormField>
-          <FormField label="Subnet IDs (comma-separated, optional)">
-            <Input value={subnets} onChange={({ detail }) => setSubnets(detail.value)} />
-          </FormField>
-          <FormField label="Security Group IDs (comma-separated, optional)">
-            <Input value={sgs} onChange={({ detail }) => setSGs(detail.value)} />
-          </FormField>
+          <FormField label="Cluster name"><Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="demo-eks" /></FormField>
+          <FormField label="Kubernetes version"><Input value={version} onChange={({ detail }) => setVersion(detail.value)} /></FormField>
+          <FormField label="Cluster IAM Role ARN"><Input value={roleArn} onChange={({ detail }) => setRoleArn(detail.value)} placeholder="arn:aws:iam::111111111111:role/ArenaAdmin" /></FormField>
+          <FormField label="Subnet IDs (comma-separated, optional)"><Input value={subnets} onChange={({ detail }) => setSubnets(detail.value)} /></FormField>
+          <FormField label="Security Group IDs (comma-separated, optional)"><Input value={sgs} onChange={({ detail }) => setSGs(detail.value)} /></FormField>
           <Checkbox checked={bootstrapAdmin} onChange={({ detail }) => setBootstrapAdmin(detail.checked)}>
             Bootstrap cluster creator with AmazonEKSClusterAdminPolicy
           </Checkbox>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={updClusterOpen}
+        onDismiss={() => setUpdClusterOpen(false)}
+        header="Update cluster"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setUpdClusterOpen(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={async () => {
+                  if (!activeCluster) return;
+                  setBusy(true);
+                  try {
+                    if (updVersion.trim() && updVersion.trim() !== activeCluster.version) {
+                      await awsRest("eks", "UpdateClusterVersion", "POST", `/clusters/${encodeURIComponent(activeCluster.name)}/updates`, {
+                        body: { version: updVersion.trim() },
+                        region: activeRegion,
+                      });
+                    }
+                    await awsRest("eks", "UpdateClusterConfig", "POST", `/clusters/${encodeURIComponent(activeCluster.name)}/update-config`, {
+                      body: { resourcesVpcConfig: { endpointPublicAccess: updPubAccess, endpointPrivateAccess: updPrivAccess } },
+                      region: activeRegion,
+                    });
+                    notifySuccess("Updated cluster configuration");
+                    setUpdClusterOpen(false);
+                    await refresh();
+                  } catch (err) {
+                    notifyError("Update cluster failed", String(err));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Save changes
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Kubernetes version"><Input value={updVersion} onChange={({ detail }) => setUpdVersion(detail.value)} /></FormField>
+          <Checkbox checked={updPubAccess} onChange={({ detail }) => setUpdPubAccess(detail.checked)}>Endpoint public access</Checkbox>
+          <Checkbox checked={updPrivAccess} onChange={({ detail }) => setUpdPrivAccess(detail.checked)}>Endpoint private access</Checkbox>
         </SpaceBetween>
       </Modal>
 
@@ -467,19 +724,108 @@ export function EKSPage() {
           <Box float="right">
             <SpaceBetween direction="horizontal" size="xs">
               <Button onClick={() => setNgOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} onClick={handleAddNodegroup}>
-                Add
+              <Button variant="primary" loading={busy} onClick={handleAddNodegroup}>Add</Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Node group name"><Input value={ngName} onChange={({ detail }) => setNgName(detail.value)} /></FormField>
+          <FormField label="Node IAM Role ARN (defaults to cluster role)"><Input value={ngRole} onChange={({ detail }) => setNgRole(detail.value)} /></FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={Boolean(editNg)}
+        onDismiss={() => setEditNg(null)}
+        header={`Edit node group: ${editNg?.nodegroupName ?? ""}`}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setEditNg(null)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={async () => {
+                  if (!activeCluster || !editNg) return;
+                  setBusy(true);
+                  try {
+                    await awsRest("eks", "UpdateNodegroupConfig", "POST", `/clusters/${encodeURIComponent(activeCluster.name)}/node-groups/${encodeURIComponent(editNg.nodegroupName)}/update-config`, {
+                      body: { scalingConfig: { minSize: Number(ngMin), desiredSize: Number(ngDes), maxSize: Number(ngMax) } },
+                      region: activeRegion,
+                    });
+                    if (ngVer.trim() && ngVer.trim() !== editNg.version) {
+                      await awsRest("eks", "UpdateNodegroupVersion", "POST", `/clusters/${encodeURIComponent(activeCluster.name)}/node-groups/${encodeURIComponent(editNg.nodegroupName)}/update-version`, {
+                        body: { version: ngVer.trim() },
+                        region: activeRegion,
+                      });
+                    }
+                    notifySuccess(`Updated node group ${editNg.nodegroupName}`);
+                    setEditNg(null);
+                    await refresh();
+                  } catch (err) {
+                    notifyError("Update node group failed", String(err));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Save
               </Button>
             </SpaceBetween>
           </Box>
         }
       >
         <SpaceBetween size="m">
-          <FormField label="Node group name">
-            <Input value={ngName} onChange={({ detail }) => setNgName(detail.value)} />
+          <ColumnLayout columns={3}>
+            <FormField label="Min"><Input value={ngMin} onChange={({ detail }) => setNgMin(detail.value)} /></FormField>
+            <FormField label="Desired"><Input value={ngDes} onChange={({ detail }) => setNgDes(detail.value)} /></FormField>
+            <FormField label="Max"><Input value={ngMax} onChange={({ detail }) => setNgMax(detail.value)} /></FormField>
+          </ColumnLayout>
+          <FormField label="Version"><Input value={ngVer} onChange={({ detail }) => setNgVer(detail.value)} /></FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={addonOpen}
+        onDismiss={() => setAddonOpen(false)}
+        header="Install managed add-on"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setAddonOpen(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={async () => {
+                  if (!activeCluster) return;
+                  setBusy(true);
+                  try {
+                    const body: Record<string, string> = { addonName };
+                    if (addonVersion.trim()) body.addonVersion = addonVersion.trim();
+                    await awsRest("eks", "CreateAddon", "POST", `/clusters/${encodeURIComponent(activeCluster.name)}/addons`, { body, region: activeRegion });
+                    notifySuccess(`Installed add-on ${addonName}`);
+                    setAddonOpen(false);
+                    await refresh();
+                  } catch (err) {
+                    notifyError("CreateAddon failed", String(err));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Install
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Add-on">
+            <Select selectedOption={{ value: addonName, label: addonName }} onChange={({ detail }) => setAddonName(detail.selectedOption.value || "coredns")} options={MANAGED_ADDONS} />
           </FormField>
-          <FormField label="Node IAM Role ARN (defaults to cluster role)">
-            <Input value={ngRole} onChange={({ detail }) => setNgRole(detail.value)} />
+          <FormField label="Version (optional)">
+            <Input value={addonVersion} onChange={({ detail }) => setAddonVersion(detail.value)} placeholder="defaults to latest" />
           </FormField>
         </SpaceBetween>
       </Modal>
@@ -492,20 +838,14 @@ export function EKSPage() {
           <Box float="right">
             <SpaceBetween direction="horizontal" size="xs">
               <Button onClick={() => setAeOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} disabled={!aePrincipal.trim()} onClick={handleCreateAccessEntry}>
-                Create
-              </Button>
+              <Button variant="primary" loading={busy} disabled={!aePrincipal.trim()} onClick={handleCreateAccessEntry}>Create</Button>
             </SpaceBetween>
           </Box>
         }
       >
         <SpaceBetween size="m">
-          <FormField label="Principal ARN">
-            <Input value={aePrincipal} onChange={({ detail }) => setAePrincipal(detail.value)} placeholder="arn:aws:iam::111111111111:role/EksOperator" />
-          </FormField>
-          <FormField label="Kubernetes groups (comma-separated, optional)">
-            <Input value={aeGroups} onChange={({ detail }) => setAeGroups(detail.value)} />
-          </FormField>
+          <FormField label="Principal ARN"><Input value={aePrincipal} onChange={({ detail }) => setAePrincipal(detail.value)} placeholder="arn:aws:iam::111111111111:role/EksOperator" /></FormField>
+          <FormField label="Kubernetes groups (comma-separated, optional)"><Input value={aeGroups} onChange={({ detail }) => setAeGroups(detail.value)} /></FormField>
         </SpaceBetween>
       </Modal>
 
@@ -517,20 +857,40 @@ export function EKSPage() {
           <Box float="right">
             <SpaceBetween direction="horizontal" size="xs">
               <Button onClick={() => setPolOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} onClick={handleAssociatePolicy}>
-                Associate
-              </Button>
+              <Button variant="primary" loading={busy} onClick={handleAssociatePolicy}>Associate</Button>
             </SpaceBetween>
           </Box>
         }
       >
         <FormField label="Access policy">
-          <Select
-            selectedOption={EKS_POLICIES.find((p) => p.value === polArn) ?? EKS_POLICIES[0]}
-            onChange={({ detail }) => setPolArn(detail.selectedOption.value || EKS_POLICIES[0].value)}
-            options={EKS_POLICIES}
-          />
+          <Select selectedOption={EKS_POLICIES.find((p) => p.value === polArn) ?? EKS_POLICIES[0]} onChange={({ detail }) => setPolArn(detail.selectedOption.value || EKS_POLICIES[0].value)} options={EKS_POLICIES} />
         </FormField>
+      </Modal>
+
+      <Modal
+        visible={podLogsModal.open}
+        onDismiss={() => setPodLogsModal((prev) => ({ ...prev, open: false }))}
+        header={`Pod logs: ${podLogsModal.ns}/${podLogsModal.pod}`}
+        size="large"
+      >
+        <SpaceBetween size="m">
+          <SpaceBetween direction="horizontal" size="xs">
+            <Select
+              selectedOption={{ value: podLogsModal.tail, label: `Last ${podLogsModal.tail} lines` }}
+              onChange={({ detail }) => loadPodLogs(podLogsModal.ns, podLogsModal.pod, detail.selectedOption.value || "200")}
+              options={["50", "200", "500", "1000"].map((v) => ({ value: v, label: `Last ${v} lines` }))}
+            />
+            <Button iconName="refresh" loading={podLogsModal.loading} onClick={() => loadPodLogs(podLogsModal.ns, podLogsModal.pod, podLogsModal.tail)}>
+              Refresh
+            </Button>
+          </SpaceBetween>
+          <pre
+            className="aws-mono"
+            style={{ margin: 0, padding: 12, maxHeight: 420, overflow: "auto", background: "rgba(15,20,26,0.06)", borderRadius: 6, whiteSpace: "pre-wrap" }}
+          >
+            {podLogsModal.loading ? "Loading logs..." : podLogsModal.logs}
+          </pre>
+        </SpaceBetween>
       </Modal>
     </SpaceBetween>
   );

@@ -514,6 +514,9 @@ func (h *registryHandler) handleManifest(w http.ResponseWriter, r *http.Request,
 			writeOCIError(w, http.StatusInternalServerError, "UNKNOWN", err.Error())
 			return
 		}
+		if repo.ImageScanningConfiguration.ScanOnPush {
+			_, _ = h.svc.runImageScan(ctx, sid, repo.AccountID, repo.Region, repo.RepositoryName, digest, tag)
+		}
 		w.Header().Set("Location", fmt.Sprintf("/v2/%s/%s/manifests/%s", repo.AccountID, repo.RepositoryName, digest))
 		w.Header().Set("Docker-Content-Digest", digest)
 		w.WriteHeader(http.StatusCreated)
