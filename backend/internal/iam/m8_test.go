@@ -123,5 +123,53 @@ func TestM8IAMParityOps(t *testing.T) {
 	if r := callIAM(t, svc, sid, acct, prin, url.Values{"Action": {"GetOpenIDConnectProvider"}, "OpenIDConnectProviderArn": {oARN}}); !strings.Contains(r.Body.String(), "sts.amazonaws.com") {
 		t.Fatalf("unexpected GetOpenIDConnectProvider: %s", r.Body.String())
 	}
-	_ = callIAM(t, svc, sid, acct, prin, url.Values{"Action": {"DeleteOpenIDConnectProvider"}, "OpenIDConnectProviderArn": {oARN}})
+	// DeleteOpenIDConnectProvider must reject non-OIDC principals (e.g. role ARN).
+	ctx := context.Background()
+	roleARN, _ := st.CreateRole(ctx, sid, acct, "ProtectedRole", PolicyDoc{})
+	if r := callIAM(t, svc, sid, acct, prin, url.Values{"Action": {"DeleteOpenIDConnectProvider"}, "OpenIDConnectProviderArn": {roleARN}}); r.Code != 404 {
+		t.Fatalf("expected 404 deleting role via DeleteOpenIDConnectProvider, got %d %s", r.Code, r.Body.String())
+	}
+	if p, _ := st.GetPrincipal(ctx, sid, roleARN); p == nil {
+		t.Fatalf("ProtectedRole was wrongly deleted")
+	}
+	if r := callIAM(t, svc, sid, acct, prin, url.Values{"Action": {"DeleteOpenIDConnectProvider"}, "OpenIDConnectProviderArn": {oARN}}); r.Code != 200 {
+		t.Fatalf("expected 200 deleting OIDC provider, got %d", r.Code)
+	}
+
+	// Cross-account AttachGroupPolicy must be rejected.
+	otherPol, _ := st.CreatePolicy(ctx, sid, "222222222222", "OtherAcctPol", PolicyDoc{Statement: []Statement{{Effect: "Allow", Action: StringOrSlice{"*"}, Resource: StringOrSlice{"*"}}}})
+	if r := callIAM(t, svc, sid, acct, prin, url.Values{"Action": {"AttachGroupPolicy"}, "GroupName": {"devs"}, "PolicyArn": {otherPol}}); r.Code != 404 {
+		t.Fatalf("expected 404 cross-account AttachGroupPolicy, got %d %s", r.Code, r.Body.String())
+	}
+
+	// CreatePolicy duplicate must return 409 EntityAlreadyExists.
+	if _, err := st.CreatePolicy(ctx, sid, acct, "CustomPol", PolicyDoc{}); err == nil || !strings.Contains(err.Error(), "EntityAlreadyExists") {
+		t.Fatalf("expected EntityAlreadyExists on duplicate CreatePolicy, got %v", err)
+	}
+	// Policy versions max-5 quota: v2 exists; add v3, v4, v5, v6 (4 more -> 5 total), then 6th must return 409 LimitExceeded.
+	for i := 0; i < 4; i++ {
+		if r := callIAM(t, svc, sid, acct, prin, url.Values{"Action": {"CreatePolicyVersion"}, "PolicyArn": {polARN}, "PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"*"}]}`}}); r.Code != 200 {
+			t.Fatalf("expected policy version #%d 200, got %d %s", i+3, r.Code, r.Body.String())
+		}
+	}
+	if r := callIAM(t, svc, sid, acct, prin, url.Values{"Action": {"CreatePolicyVersion"}, "PolicyArn": {polARN}, "PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"*"}]}`}}); r.Code != 409 {
+		t.Fatalf("expected 409 LimitExceeded on 6th policy version, got %d %s", r.Code, r.Body.String())
+	}
+
+	// CreateAccessKey 2-key quota + DeleteUser revokes active keys.
+	var deletedKeys []string
+	svc.SetAccessKeyDeleteHook(func(_ context.Context, _ string, ak string) { deletedKeys = append(deletedKeys, ak) })
+	if r := callIAM(t, svc, sid, acct, prin, url.Values{"Action": {"CreateAccessKey"}, "UserName": {"alice"}}); r.Code != 200 {
+		t.Fatalf("expected 1st key 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callIAM(t, svc, sid, acct, prin, url.Values{"Action": {"CreateAccessKey"}, "UserName": {"alice"}}); r.Code != 200 {
+		t.Fatalf("expected 2nd key 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callIAM(t, svc, sid, acct, prin, url.Values{"Action": {"CreateAccessKey"}, "UserName": {"alice"}}); r.Code != 409 {
+		t.Fatalf("expected 3rd key 409 LimitExceeded, got %d %s", r.Code, r.Body.String())
+	}
+	_ = callIAM(t, svc, sid, acct, prin, url.Values{"Action": {"DeleteUser"}, "UserName": {"alice"}})
+	if len(deletedKeys) != 2 {
+		t.Fatalf("expected DeleteUser to invoke key delete hook for 2 keys, got %v", deletedKeys)
+	}
 }

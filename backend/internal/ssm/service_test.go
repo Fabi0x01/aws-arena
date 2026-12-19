@@ -77,4 +77,20 @@ func TestSSMRunCommandAndFallthrough(t *testing.T) {
 	if westRec.Code != 400 {
 		t.Fatalf("expected 400 cross-region GetCommandInvocation, got %d", westRec.Code)
 	}
+
+	// Duplicate InstanceIds must be deduplicated into a single invocation.
+	dupRaw, _ := json.Marshal(map[string]any{
+		"DocumentName": "AWS-RunShellScript",
+		"InstanceIds":  []string{"i-ssm1", "i-ssm1"},
+		"Parameters":   map[string]any{"commands": []string{"echo once"}},
+	})
+	dupRec := httptest.NewRecorder()
+	svc.HandleAWS(dupRec, httptest.NewRequest(http.MethodPost, "/", nil), &gateway.ParsedRequest{Service: "ssm", Operation: "SendCommand", Region: "us-east-1", RawBody: dupRaw}, caller)
+	var dupOut struct {
+		Command Command `json:"Command"`
+	}
+	_ = json.Unmarshal(dupRec.Body.Bytes(), &dupOut)
+	if len(dupOut.Command.CommandInvocations) != 1 {
+		t.Fatalf("expected 1 deduplicated invocation, got %d", len(dupOut.Command.CommandInvocations))
+	}
 }

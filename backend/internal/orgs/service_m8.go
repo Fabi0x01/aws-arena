@@ -186,7 +186,10 @@ func (s *Service) serveM8Op(w http.ResponseWriter, ctx context.Context, sid, acc
 			return true
 		}
 		ou.Name = name
-		_ = s.store.putEntity(ctx, sid, "ou", ou.ID, ou.ParentID, ou)
+		if err := s.store.putEntity(ctx, sid, "ou", ou.ID, ou.ParentID, ou); err != nil {
+			writeOrgsJSON(w, http.StatusInternalServerError, map[string]string{"__type": "ServiceException", "message": err.Error()})
+			return true
+		}
 		writeOrgsJSON(w, http.StatusOK, map[string]any{"OrganizationalUnit": ou})
 		return true
 
@@ -210,8 +213,16 @@ func (s *Service) serveM8Op(w http.ResponseWriter, ctx context.Context, sid, acc
 			writeOrgsErr(w, ErrEntityNotFound)
 			return true
 		}
+		if a.Status == "SUSPENDED" {
+			writeOrgsJSON(w, http.StatusBadRequest, map[string]string{"__type": "AccountAlreadyClosedException", "message": "account is already closed"})
+			return true
+		}
 		a.Status = "SUSPENDED"
-		_ = s.store.putEntity(ctx, sid, "account", a.ID, a.ParentID, a)
+		if err := s.store.putEntity(ctx, sid, "account", a.ID, a.ParentID, a); err != nil {
+			writeOrgsJSON(w, http.StatusInternalServerError, map[string]string{"__type": "ServiceException", "message": err.Error()})
+			return true
+		}
+		_, _ = s.store.db.DB().ExecContext(ctx, `DELETE FROM org_delegated_admins WHERE session_id=? AND account_id=?`, sid, a.ID)
 		writeOrgsJSON(w, http.StatusOK, map[string]any{})
 		return true
 
@@ -225,7 +236,11 @@ func (s *Service) serveM8Op(w http.ResponseWriter, ctx context.Context, sid, acc
 			writeOrgsErr(w, ErrEntityNotFound)
 			return true
 		}
-		pt := str("PolicyType")
+		pt := strings.TrimSpace(str("PolicyType"))
+		if pt == "" {
+			writeOrgsErr(w, ErrInvalidParameters)
+			return true
+		}
 		kept := make([]PolicyType, 0, len(root.PolicyTypes))
 		for _, cur := range root.PolicyTypes {
 			if cur.Type != pt {
@@ -233,7 +248,10 @@ func (s *Service) serveM8Op(w http.ResponseWriter, ctx context.Context, sid, acc
 			}
 		}
 		root.PolicyTypes = kept
-		_ = s.store.putEntity(ctx, sid, "root", root.ID, "", root)
+		if err := s.store.putEntity(ctx, sid, "root", root.ID, "", root); err != nil {
+			writeOrgsJSON(w, http.StatusInternalServerError, map[string]string{"__type": "ServiceException", "message": err.Error()})
+			return true
+		}
 		s.invalidate(sid)
 		writeOrgsJSON(w, http.StatusOK, map[string]any{"Root": root})
 		return true
@@ -260,7 +278,10 @@ func (s *Service) serveM8Op(w http.ResponseWriter, ctx context.Context, sid, acc
 				}
 			}
 		}
-		_ = s.store.SetTags(ctx, sid, resID, tags)
+		if err := s.store.SetTags(ctx, sid, resID, tags); err != nil {
+			writeOrgsJSON(w, http.StatusInternalServerError, map[string]string{"__type": "ServiceException", "message": err.Error()})
+			return true
+		}
 		writeOrgsJSON(w, http.StatusOK, map[string]any{})
 		return true
 
@@ -282,7 +303,10 @@ func (s *Service) serveM8Op(w http.ResponseWriter, ctx context.Context, sid, acc
 				}
 			}
 		}
-		_ = s.store.RemoveTags(ctx, sid, resID, keys)
+		if err := s.store.RemoveTags(ctx, sid, resID, keys); err != nil {
+			writeOrgsJSON(w, http.StatusInternalServerError, map[string]string{"__type": "ServiceException", "message": err.Error()})
+			return true
+		}
 		writeOrgsJSON(w, http.StatusOK, map[string]any{})
 		return true
 
@@ -312,11 +336,19 @@ func (s *Service) serveM8Op(w http.ResponseWriter, ctx context.Context, sid, acc
 			writeOrgsJSON(w, http.StatusBadRequest, map[string]string{"__type": "ConstraintViolationException", "message": "cannot register management account as delegated admin"})
 			return true
 		}
-		if a, _ := s.store.GetAccount(ctx, sid, daAcct); a == nil {
+		a, _ := s.store.GetAccount(ctx, sid, daAcct)
+		if a == nil {
 			writeOrgsErr(w, ErrEntityNotFound)
 			return true
 		}
-		_ = s.store.RegisterDelegatedAdmin(ctx, sid, daAcct, sp)
+		if a.Status == "SUSPENDED" {
+			writeOrgsJSON(w, http.StatusBadRequest, map[string]string{"__type": "ConstraintViolationException", "message": "cannot register a suspended account as delegated admin"})
+			return true
+		}
+		if err := s.store.RegisterDelegatedAdmin(ctx, sid, daAcct, sp); err != nil {
+			writeOrgsJSON(w, http.StatusInternalServerError, map[string]string{"__type": "ServiceException", "message": err.Error()})
+			return true
+		}
 		writeOrgsJSON(w, http.StatusOK, map[string]any{})
 		return true
 
@@ -330,7 +362,10 @@ func (s *Service) serveM8Op(w http.ResponseWriter, ctx context.Context, sid, acc
 			writeOrgsErr(w, err)
 			return true
 		}
-		_ = s.store.DeregisterDelegatedAdmin(ctx, sid, str("AccountId"), str("ServicePrincipal"))
+		if err := s.store.DeregisterDelegatedAdmin(ctx, sid, str("AccountId"), str("ServicePrincipal")); err != nil {
+			writeOrgsJSON(w, http.StatusInternalServerError, map[string]string{"__type": "ServiceException", "message": err.Error()})
+			return true
+		}
 		writeOrgsJSON(w, http.StatusOK, map[string]any{})
 		return true
 	}

@@ -46,6 +46,7 @@ export function ControlTowerPage() {
   const [factoryOpen, setFactoryOpen] = useState(false);
   const [acctName, setAcctName] = useState("");
   const [acctEmail, setAcctEmail] = useState("");
+  const [confirmDeleteLZ, setConfirmDeleteLZ] = useState(false);
 
   const refresh = async () => {
     await qc.invalidateQueries({ queryKey: ["controltower"] });
@@ -121,7 +122,7 @@ export function ControlTowerPage() {
                 <Button onClick={() => run(() => awsRest("controltower", "ResetLandingZone", "POST", "/reset-landing-zone", { body: { landingZoneIdentifier: lz.arn }, parseJson: true }))}>
                   Reset LZ
                 </Button>
-                <Button onClick={() => run(() => awsRest("controltower", "DeleteLandingZone", "POST", "/delete-landing-zone", { body: { landingZoneIdentifier: lz.arn }, parseJson: true }))}>
+                <Button onClick={() => setConfirmDeleteLZ(true)}>
                   Delete LZ
                 </Button>
                 <Button variant="primary" onClick={() => setFactoryOpen(true)}>Provision Account</Button>
@@ -275,6 +276,30 @@ export function ControlTowerPage() {
             />
           </FormField>
         </SpaceBetween>
+      </Modal>
+      <Modal
+        visible={confirmDeleteLZ}
+        onDismiss={() => setConfirmDeleteLZ(false)}
+        header="Delete Landing Zone"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setConfirmDeleteLZ(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                onClick={async () => {
+                  if (await run(() => awsRest("controltower", "DeleteLandingZone", "POST", "/delete-landing-zone", { body: { landingZoneIdentifier: lz.arn }, parseJson: true }))) {
+                    setConfirmDeleteLZ(false);
+                  }
+                }}
+              >
+                Delete
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <Box>Are you sure you want to delete the Control Tower Landing Zone? All enabled controls will be disabled.</Box>
       </Modal>
     </SpaceBetween>
   );

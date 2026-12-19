@@ -78,7 +78,7 @@ func (s *Service) saveCommand(ctx context.Context, sid string, c Command) error 
 		`INSERT INTO ssm_commands (session_id, account_id, region, command_id, data_json, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(session_id, command_id) DO UPDATE SET data_json=excluded.data_json`,
-		sid, c.AccountID, c.Region, c.CommandID, string(raw), time.Now().UTC().Format(time.RFC3339),
+		sid, c.AccountID, c.Region, c.CommandID, string(raw), time.Now().UTC().Format(time.RFC3339Nano),
 	)
 	return err
 }
@@ -159,9 +159,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		var instIDs []string
+		seenInst := map[string]bool{}
 		if arr, ok := body["InstanceIds"].([]any); ok {
 			for _, it := range arr {
-				if id, ok := it.(string); ok && id != "" {
+				if id, ok := it.(string); ok && id != "" && !seenInst[id] {
+					seenInst[id] = true
 					instIDs = append(instIDs, id)
 				}
 			}
@@ -190,7 +192,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		for _, id := range instIDs {
 			var inst ec2cp.Instance
 			found, err := s.ec2Store.Get(ctx, sid, "instance", id, &inst)
-			if err != nil || !found || inst.AccountID != acct || (reg != "" && inst.Region != "" && inst.Region != reg) {
+			if err != nil || !found || inst.AccountID != acct || (reg != "" && inst.Region != reg) {
 				writeSSMJSON(w, http.StatusBadRequest, map[string]string{"__type": "InvalidInstanceId", "message": "instance not found: " + id})
 				return true
 			}
@@ -220,7 +222,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 					continue
 				}
 			}
-			if inst.ContainerID == "" || s.docker == nil {
+			if inst.State != "running" || inst.ContainerID == "" || s.docker == nil {
 				inv.Status = "Failed"
 				inv.ResponseCode = 1
 				inv.StandardErrorContent = "instance container is not running"
@@ -258,7 +260,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			RequestedDateTime:  float64(time.Now().UTC().Unix()),
 			CommandInvocations: invs,
 		}
-		_ = s.saveCommand(ctx, sid, c)
+		if err := s.saveCommand(ctx, sid, c); err != nil {
+			writeSSMJSON(w, http.StatusInternalServerError, map[string]string{"__type": "InternalServerError", "message": err.Error()})
+			return true
+		}
 		writeSSMJSON(w, http.StatusOK, map[string]any{"Command": c})
 		return true
 

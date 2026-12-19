@@ -492,14 +492,26 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", ErrLZNotFound.Error())
 			return true
 		}
+		lzID := str("landingZoneIdentifier")
+		if lzID != "" && lzID != lz.Arn {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", ErrLZNotFound.Error())
+			return true
+		}
 		if v := str("version"); v != "" {
 			lz.Version = v
 		}
 		lz.Status = "ACTIVE"
-		if raw, err := json.Marshal(lz); err == nil {
-			_, _ = s.db.DB().ExecContext(ctx,
-				`UPDATE ct_state SET data_json=?, updated_at=? WHERE session_id=? AND kind='landing_zone' AND id='default'`,
-				string(raw), time.Now().UTC().Format(time.RFC3339), sid)
+		lz.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		raw, err := json.Marshal(lz)
+		if err != nil {
+			writeErr(http.StatusInternalServerError, "InternalServerException", err.Error())
+			return true
+		}
+		if _, err := s.db.DB().ExecContext(ctx,
+			`UPDATE ct_state SET data_json=?, updated_at=? WHERE session_id=? AND kind='landing_zone' AND id='default'`,
+			string(raw), lz.UpdatedAt, sid); err != nil {
+			writeErr(http.StatusInternalServerError, "InternalServerException", err.Error())
+			return true
 		}
 		writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": "op-" + randID(6), "landingZone": lz})
 		return true
@@ -515,11 +527,23 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", ErrLZNotFound.Error())
 			return true
 		}
+		lzID := str("landingZoneIdentifier")
+		if lzID != "" && lzID != lz.Arn {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", ErrLZNotFound.Error())
+			return true
+		}
 		lz.Status = "ACTIVE"
-		if raw, err := json.Marshal(lz); err == nil {
-			_, _ = s.db.DB().ExecContext(ctx,
-				`UPDATE ct_state SET data_json=?, updated_at=? WHERE session_id=? AND kind='landing_zone' AND id='default'`,
-				string(raw), time.Now().UTC().Format(time.RFC3339), sid)
+		lz.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		raw, err := json.Marshal(lz)
+		if err != nil {
+			writeErr(http.StatusInternalServerError, "InternalServerException", err.Error())
+			return true
+		}
+		if _, err := s.db.DB().ExecContext(ctx,
+			`UPDATE ct_state SET data_json=?, updated_at=? WHERE session_id=? AND kind='landing_zone' AND id='default'`,
+			string(raw), lz.UpdatedAt, sid); err != nil {
+			writeErr(http.StatusInternalServerError, "InternalServerException", err.Error())
+			return true
 		}
 		writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": "op-" + randID(6)})
 		return true

@@ -154,23 +154,6 @@ func (s *Store) GetPolicyVersion(ctx context.Context, sessionID, policyARN, vers
 }
 
 func (s *Store) CreatePolicyVersion(ctx context.Context, sessionID, policyARN string, doc PolicyDoc, setAsDefault bool) (*PolicyVersion, error) {
-	existing, err := s.ListPolicyVersions(ctx, sessionID, policyARN)
-	if err != nil {
-		return nil, err
-	}
-	if len(existing) == 0 {
-		return nil, fmt.Errorf("NoSuchEntity: policy not found: %s", policyARN)
-	}
-	if len(existing) >= 5 {
-		return nil, fmt.Errorf("LimitExceeded: cannot exceed quota for PolicyVersionsPerPolicy (5)")
-	}
-	maxN := 1
-	for _, v := range existing {
-		if n, err := strconv.Atoi(strings.TrimPrefix(v.VersionID, "v")); err == nil && n > maxN {
-			maxN = n
-		}
-	}
-	newVID := fmt.Sprintf("v%d", maxN+1)
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return nil, err
@@ -180,6 +163,46 @@ func (s *Store) CreatePolicyVersion(ctx context.Context, sessionID, policyARN st
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	var polDoc string
+	if err := tx.QueryRowContext(ctx, `SELECT document_json FROM iam_policies WHERE session_id=? AND arn=?`, sessionID, policyARN).Scan(&polDoc); err != nil {
+		return nil, fmt.Errorf("NoSuchEntity: policy not found: %s", policyARN)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT version_id FROM iam_policy_versions WHERE session_id=? AND policy_arn=?`, sessionID, policyARN)
+	if err != nil {
+		return nil, err
+	}
+	var vids []string
+	for rows.Next() {
+		var vid string
+		if err := rows.Scan(&vid); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		vids = append(vids, vid)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(vids) == 0 {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR IGNORE INTO iam_policy_versions (session_id, policy_arn, version_id, document_json, is_default, created_at)
+			 VALUES (?, ?, 'v1', ?, 1, ?)`, sessionID, policyARN, polDoc, nowStr()); err != nil {
+			return nil, err
+		}
+		vids = []string{"v1"}
+	}
+	if len(vids) >= 5 {
+		return nil, fmt.Errorf("LimitExceeded: cannot exceed quota for PolicyVersionsPerPolicy (5)")
+	}
+	maxN := 1
+	for _, vid := range vids {
+		if n, err := strconv.Atoi(strings.TrimPrefix(vid, "v")); err == nil && n > maxN {
+			maxN = n
+		}
+	}
+	newVID := fmt.Sprintf("v%d", maxN+1)
 	isDef := 0
 	if setAsDefault {
 		isDef = 1
@@ -194,7 +217,7 @@ func (s *Store) CreatePolicyVersion(ctx context.Context, sessionID, policyARN st
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO iam_policy_versions (session_id, policy_arn, version_id, document_json, is_default, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?)`, sessionID, policyARN, newVID, string(raw), isDef, created); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("Conflict: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -203,15 +226,7 @@ func (s *Store) CreatePolicyVersion(ctx context.Context, sessionID, policyARN st
 }
 
 func (s *Store) SetDefaultPolicyVersion(ctx context.Context, sessionID, policyARN, versionID string) error {
-	v, err := s.GetPolicyVersion(ctx, sessionID, policyARN, versionID)
-	if err != nil {
-		return err
-	}
-	if v == nil {
-		return fmt.Errorf("NoSuchEntity: policy version %s not found", versionID)
-	}
-	raw, err := json.Marshal(v.Document)
-	if err != nil {
+	if _, err := s.ensureV1PolicyVersion(ctx, sessionID, policyARN); err != nil {
 		return err
 	}
 	tx, err := s.db.DB().BeginTx(ctx, nil)
@@ -219,31 +234,54 @@ func (s *Store) SetDefaultPolicyVersion(ctx context.Context, sessionID, policyAR
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var raw string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT document_json FROM iam_policy_versions WHERE session_id=? AND policy_arn=? AND version_id=?`,
+		sessionID, policyARN, versionID).Scan(&raw); err != nil {
+		return fmt.Errorf("NoSuchEntity: policy version %s not found", versionID)
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE iam_policy_versions SET is_default=0 WHERE session_id=? AND policy_arn=?`, sessionID, policyARN); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE iam_policy_versions SET is_default=1 WHERE session_id=? AND policy_arn=? AND version_id=?`, sessionID, policyARN, versionID); err != nil {
+	res, err := tx.ExecContext(ctx, `UPDATE iam_policy_versions SET is_default=1 WHERE session_id=? AND policy_arn=? AND version_id=?`, sessionID, policyARN, versionID)
+	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE iam_policies SET document_json=? WHERE session_id=? AND arn=?`, string(raw), sessionID, policyARN); err != nil {
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("NoSuchEntity: policy version %s not found", versionID)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE iam_policies SET document_json=? WHERE session_id=? AND arn=?`, raw, sessionID, policyARN); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 func (s *Store) DeletePolicyVersion(ctx context.Context, sessionID, policyARN, versionID string) error {
-	v, err := s.GetPolicyVersion(ctx, sessionID, policyARN, versionID)
+	if _, err := s.ensureV1PolicyVersion(ctx, sessionID, policyARN); err != nil {
+		return err
+	}
+	tx, err := s.db.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if v == nil {
+	defer func() { _ = tx.Rollback() }()
+	var isDef int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT is_default FROM iam_policy_versions WHERE session_id=? AND policy_arn=? AND version_id=?`,
+		sessionID, policyARN, versionID).Scan(&isDef); err != nil {
 		return fmt.Errorf("NoSuchEntity: policy version %s not found", versionID)
 	}
-	if v.IsDefault {
+	if isDef == 1 {
 		return fmt.Errorf("DeleteConflict: cannot delete the default policy version %s", versionID)
 	}
-	_, err = s.db.DB().ExecContext(ctx, `DELETE FROM iam_policy_versions WHERE session_id=? AND policy_arn=? AND version_id=?`, sessionID, policyARN, versionID)
-	return err
+	res, err := tx.ExecContext(ctx, `DELETE FROM iam_policy_versions WHERE session_id=? AND policy_arn=? AND version_id=? AND is_default=0`, sessionID, policyARN, versionID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("DeleteConflict: cannot delete the default policy version %s", versionID)
+	}
+	return tx.Commit()
 }
 
 func (s *Store) ListEntitiesForPolicy(ctx context.Context, sessionID, accountID, policyARN string) (users, groups, roles []Principal, err error) {

@@ -292,6 +292,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				AccountID:           caller.AccountID,
 				ManagementAccountID: mgmtAcct,
 				PrincipalARN:        caller.PrincipalARN,
+				ParentPrincipalARN:  caller.ParentPrincipalARN,
 				Action:              parsed.Action,
 				Resource:            resARN,
 				Context:             parsed.Context,

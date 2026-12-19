@@ -267,13 +267,19 @@ func (s *Store) CreatePolicy(ctx context.Context, sessionID, accountID, name str
 	if err != nil {
 		return "", err
 	}
-	_, err = s.db.DB().ExecContext(ctx,
+	res, err := s.db.DB().ExecContext(ctx,
 		`INSERT INTO iam_policies (session_id, account_id, arn, name, document_json, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(session_id, arn) DO UPDATE SET document_json=excluded.document_json`,
+		 ON CONFLICT(session_id, arn) DO NOTHING`,
 		sessionID, accountID, arn, name, string(raw), nowStr(),
 	)
-	return arn, err
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", fmt.Errorf("EntityAlreadyExists: A policy called %s already exists", name)
+	}
+	return arn, nil
 }
 
 func (s *Store) GetPolicy(ctx context.Context, sessionID, arn string) (*ManagedPolicy, error) {

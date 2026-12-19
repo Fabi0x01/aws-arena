@@ -66,4 +66,19 @@ func TestM8ControlTower14GuardrailsAndDetectiveChecks(t *testing.T) {
 			t.Fatalf("expected NON_COMPLIANT finding for %s, got %+v", cid, findings)
 		}
 	}
+
+	// Managed wildcard policy without boundary must also trigger DETECT_IAM_ADMIN_NO_BOUNDARY.
+	polARN, _ := ist.CreatePolicy(ctx, sid, a.ID, "FullAdmin", iam.PolicyDoc{Statement: []iam.Statement{{Effect: "allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}}})
+	uARN, _ := ist.CreateUser(ctx, sid, a.ID, "managed-admin")
+	_ = ist.AttachManagedPolicy(ctx, sid, uARN, polARN)
+	findings2, _ := svc.EvaluateCompliance(ctx, sid)
+	sawManaged := false
+	for _, f := range findings2 {
+		if f.ControlIdentifier == ControlDetectIAMAdminNoBound && f.ResourceID == uARN && f.Status == "NON_COMPLIANT" {
+			sawManaged = true
+		}
+	}
+	if !sawManaged {
+		t.Fatalf("expected NON_COMPLIANT finding for managed-admin user %s, got %+v", uARN, findings2)
+	}
 }

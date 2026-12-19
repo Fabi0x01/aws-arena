@@ -9,8 +9,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -596,7 +598,7 @@ func TestWriteServiceProtocolErrorAndUnsignedWebIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRole: %v", err)
 	}
-	jwt := "eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwic3ViIjoicmVwbyIsImF1ZCI6InN0cy5hbWF6b25hd3MuY29tIn0.sig"
+	jwt := "eyJhbGciOiJub25lIn0." + base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"iss":"https://token.actions.githubusercontent.com","sub":"repo","aud":"sts.amazonaws.com","exp":%d}`, time.Now().UTC().Add(time.Hour).Unix()))) + ".sig"
 	form := url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleARN}, "RoleSessionName": {"gh"}, "WebIdentityToken": {jwt}}.Encode()
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

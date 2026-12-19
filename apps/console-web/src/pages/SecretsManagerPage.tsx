@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Badge from "@cloudscape-design/components/badge";
@@ -59,6 +59,8 @@ export function SecretsManagerPage() {
   const [newDesc, setNewDesc] = useState("");
   const [newVal, setNewVal] = useState('{"password":"change-me"}');
   const [busy, setBusy] = useState(false);
+  const activeSelRef = useRef<string>("");
+  const seededKeyRef = useRef<string>("");
 
   const detailQ = useQuery({
     queryKey: ["secret-detail", activeRegion, selectedName],
@@ -88,19 +90,23 @@ export function SecretsManagerPage() {
   }, [activeRegion]);
 
   useEffect(() => {
+    activeSelRef.current = `${activeRegion}:${selectedName || ""}`;
     setRevealed(null);
     setEditVal("");
     setEditDesc("");
     setPolicyDraft("");
     setTagKey("");
     setTagVal("");
-  }, [selectedName]);
+    seededKeyRef.current = "";
+  }, [selectedName, activeRegion]);
 
   useEffect(() => {
-    if (!detailQ.data) return;
+    const curKey = `${activeRegion}:${selectedName || ""}`;
+    if (!detailQ.data || !selectedName || seededKeyRef.current === curKey) return;
+    seededKeyRef.current = curKey;
     setEditDesc(detailQ.data.description?.Description || "");
     setPolicyDraft(detailQ.data.resource_policy ? prettyJson(detailQ.data.resource_policy) : "");
-  }, [detailQ.data]);
+  }, [detailQ.data, selectedName, activeRegion]);
 
   useEffect(() => {
     if (!selectedName || !secrets.some((s) => s.Name === selectedName)) {
@@ -121,6 +127,11 @@ export function SecretsManagerPage() {
               label: "Overview & Value",
               content: (
                 <SpaceBetween size="m">
+                  {detailQ.isError && (
+                    <Alert type="error" header="Failed to load secret details">
+                      {detailQ.error instanceof Error ? detailQ.error.message : String(detailQ.error)}
+                    </Alert>
+                  )}
                   <KeyValuePairs
                     columns={2}
                     items={[
@@ -139,13 +150,16 @@ export function SecretsManagerPage() {
                       variant="primary"
                       loading={busy}
                       onClick={async () => {
+                        const reqKey = `${activeRegion}:${selectedName}`;
                         setBusy(true);
                         try {
                           const res = await apiGet<{ SecretString?: string }>(`/api/console/secrets/value?secretId=${encodeURIComponent(selectedName)}&region=${encodeURIComponent(activeRegion)}`);
+                          if (activeSelRef.current !== reqKey) return;
                           const val = res.SecretString ?? "";
                           setRevealed(val);
                           setEditVal(val);
                         } catch (e) {
+                          if (activeSelRef.current !== reqKey) return;
                           notifyError("GetSecretValue failed", e instanceof Error ? e.message : String(e));
                         } finally {
                           setBusy(false);
@@ -248,7 +262,7 @@ export function SecretsManagerPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedName, secrets, detailQ.data, revealed, editVal, editDesc, policyDraft, tagKey, tagVal, busy, activeRegion]);
+  }, [selectedName, secrets, detailQ.data, detailQ.isError, detailQ.error, revealed, editVal, editDesc, policyDraft, tagKey, tagVal, busy, activeRegion]);
 
   return (
     <SpaceBetween size="l">

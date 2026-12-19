@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Container from "@cloudscape-design/components/container";
@@ -73,6 +74,7 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
   const [scriptText, setScriptText] = useState("uname -a\nuptime");
   const [cmdComment, setCmdComment] = useState("");
   const [busy, setBusy] = useState(false);
+  const activeParamRef = useRef<string>("");
 
   const histQ = useQuery({
     queryKey: ["ssm-param-hist", activeRegion, selectedParam],
@@ -119,7 +121,11 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
   }, [activeRegion]);
 
   useEffect(() => {
-    if (view !== "parameter-store" || !selectedParam) {
+    activeParamRef.current = `${activeRegion}:${selectedParam || ""}`;
+  }, [activeRegion, selectedParam]);
+
+  useEffect(() => {
+    if (view !== "parameter-store" || !selectedParam || !filteredParams.some((p) => p.Name === selectedParam)) {
       clearSplitPanel();
       return;
     }
@@ -135,14 +141,22 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
               label: "Value",
               content: (
                 <SpaceBetween size="s">
+                  {histQ.isError && (
+                    <Alert type="error" header="Failed to load parameter details">
+                      {histQ.error instanceof Error ? histQ.error.message : String(histQ.error)}
+                    </Alert>
+                  )}
                   <Button
                     variant="primary"
                     loading={busy}
                     onClick={async () => {
+                      const reqKey = `${activeRegion}:${selectedParam}`;
                       try {
                         const res = await awsJson<{ Parameter?: { Value?: string } }>("ssm", "AmazonSSM", "GetParameter", { Name: selectedParam, WithDecryption: true }, "1.1", activeRegion);
+                        if (activeParamRef.current !== reqKey) return;
                         setRevealedVal(res.Parameter?.Value ?? "");
                       } catch (e) {
+                        if (activeParamRef.current !== reqKey) return;
                         notifyError("GetParameter failed", e instanceof Error ? e.message : String(e));
                       }
                     }}
@@ -203,7 +217,7 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, selectedParam, histQ.data, revealedVal, pTagKey, pTagVal, busy, activeRegion]);
+  }, [view, selectedParam, filteredParams, histQ.data, histQ.isError, histQ.error, revealedVal, pTagKey, pTagVal, busy, activeRegion]);
 
   if (view === "run-command") {
     const insts = q.data?.instances ?? [];
@@ -252,6 +266,11 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
           </SpaceBetween>
         </Container>
 
+        {cmdsQ.isError && (
+          <Alert type="error" header="Failed to load command history">
+            {cmdsQ.error instanceof Error ? cmdsQ.error.message : String(cmdsQ.error)}
+          </Alert>
+        )}
         <Table
           loading={cmdsQ.isLoading}
           header={<Header variant="h2">Command history ({commands.length})</Header>}
@@ -264,8 +283,8 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
               id: "out",
               header: "Output",
               cell: (c) =>
-                (c.CommandInvocations ?? []).map((inv) => (
-                  <pre key={inv.InstanceId} className="aws-mono" style={{ margin: 0, fontSize: 11, whiteSpace: "pre-wrap" }}>
+                (c.CommandInvocations ?? []).map((inv, idx) => (
+                  <pre key={`${inv.InstanceId}-${idx}`} className="aws-mono" style={{ margin: 0, fontSize: 11, whiteSpace: "pre-wrap" }}>
                     [{inv.InstanceId} rc={inv.ResponseCode} {inv.ExecutionElapsedTime}] {inv.StandardOutputContent}{inv.StandardErrorContent}
                   </pre>
                 )),
@@ -296,7 +315,7 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
                     <Input value={pathPrefix} onChange={({ detail }) => setPathPrefix(detail.value)} placeholder="Path prefix (e.g. /app/prod)" />
                   </div>
                   <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button disabled={!selectedParam} onClick={() => selectedParam && run("Deleted parameter", () => awsJson("ssm", "AmazonSSM", "DeleteParameter", { Name: selectedParam }, "1.1", activeRegion))}>Delete</Button>
+                  <Button disabled={!selectedParam} onClick={() => selectedParam && run("Deleted parameter", async () => { await awsJson("ssm", "AmazonSSM", "DeleteParameter", { Name: selectedParam }, "1.1", activeRegion); setSelectedParam(null); setRevealedVal(null); })}>Delete</Button>
                   <Button variant="primary" onClick={() => setCreateOpen(true)}>Create parameter</Button>
                 </SpaceBetween>
               }

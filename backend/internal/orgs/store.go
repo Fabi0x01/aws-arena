@@ -388,6 +388,18 @@ func (s *Store) ResolveSCPChain(ctx context.Context, sessionID, accountID string
 	if accountID == org.MasterAccountID {
 		return org.MasterAccountID, nil, nil
 	}
+	if root, _ := s.GetRoot(ctx, sessionID); root != nil {
+		scpEnabled := false
+		for _, pt := range root.PolicyTypes {
+			if pt.Type == "SERVICE_CONTROL_POLICY" && pt.Status == "ENABLED" {
+				scpEnabled = true
+				break
+			}
+		}
+		if !scpEnabled {
+			return org.MasterAccountID, nil, nil
+		}
+	}
 	acct, err := s.GetAccount(ctx, sessionID, accountID)
 	if err != nil || acct == nil {
 		return org.MasterAccountID, nil, err

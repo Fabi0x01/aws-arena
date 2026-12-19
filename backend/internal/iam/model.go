@@ -113,6 +113,7 @@ type EvalRequest struct {
 	AccountID           string
 	ManagementAccountID string
 	PrincipalARN        string
+	ParentPrincipalARN  string
 	Action              string
 	Resource            string
 	Context             map[string]string

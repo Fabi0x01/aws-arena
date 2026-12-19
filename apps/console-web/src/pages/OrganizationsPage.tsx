@@ -66,6 +66,7 @@ export function OrganizationsPage() {
   const [daSvc, setDaSvc] = useState("guardduty.amazonaws.com");
   const [tagRes, setTagRes] = useState<{ id: string; key: string; val: string } | null>(null);
   const [editScp, setEditScp] = useState<{ id: string; name: string; description: string; content: string } | null>(null);
+  const [confirmAction, setConfirmAction] = useState<{ title: string; message: string; fn: () => Promise<unknown> } | null>(null);
 
   const refresh = async () => {
     await qc.invalidateQueries({ queryKey: ["organizations"] });
@@ -122,9 +123,20 @@ export function OrganizationsPage() {
     ...data.accounts.map((a) => ({ label: `Account: ${a.name} (${a.id})`, value: a.id })),
   ];
 
+  const anyModalOpen =
+    ouOpen ||
+    acctOpen ||
+    scpOpen ||
+    Boolean(moveAcct) ||
+    Boolean(attachPolicy) ||
+    renameOU !== null ||
+    tagRes !== null ||
+    editScp !== null ||
+    confirmAction !== null;
+
   return (
     <SpaceBetween size="l">
-      {err && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
+      {err && !anyModalOpen && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
       <Container
         header={
           <Header
@@ -200,7 +212,7 @@ export function OrganizationsPage() {
                   Tag
                 </Button>
                 {a.id !== data.organization?.MasterAccountId && a.status !== "SUSPENDED" && (
-                  <Button onClick={() => run(() => awsJson("organizations", "AWSOrganizationsV20161128", "CloseAccount", { AccountId: a.id }, "1.1"))}>
+                  <Button onClick={() => setConfirmAction({ title: `Close account ${a.id}`, message: `Are you sure you want to close account ${a.name} (${a.id})? Its status will become SUSPENDED.`, fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "CloseAccount", { AccountId: a.id }, "1.1") })}>
                     Close
                   </Button>
                 )}
@@ -229,7 +241,7 @@ export function OrganizationsPage() {
               <SpaceBetween direction="horizontal" size="xs">
                 <Button onClick={() => setRenameOU({ id: o.id, name: o.name })}>Rename</Button>
                 <Button onClick={() => setTagRes({ id: o.id, key: "", val: "" })}>Tag</Button>
-                <Button onClick={() => run(() => awsJson("organizations", "AWSOrganizationsV20161128", "DeleteOrganizationalUnit", { OrganizationalUnitId: o.id }, "1.1"))}>Delete</Button>
+                <Button onClick={() => setConfirmAction({ title: `Delete OU ${o.name}`, message: `Are you sure you want to delete organizational unit ${o.name} (${o.id})?`, fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "DeleteOrganizationalUnit", { OrganizationalUnitId: o.id }, "1.1") })}>Delete</Button>
               </SpaceBetween>
             ),
           },
@@ -319,7 +331,10 @@ export function OrganizationsPage() {
         header={`Rename OU: ${renameOU?.id || ""}`}
         footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setRenameOU(null)}>Cancel</Button><Button variant="primary" disabled={!renameOU?.name.trim()} onClick={async () => { if (renameOU && await run(() => awsJson("organizations", "AWSOrganizationsV20161128", "UpdateOrganizationalUnit", { OrganizationalUnitId: renameOU.id, Name: renameOU.name.trim() }, "1.1"))) setRenameOU(null); }}>Save</Button></SpaceBetween></Box>}
       >
-        <FormField label="New OU name"><Input value={renameOU?.name || ""} onChange={({ detail }) => setRenameOU((x) => x ? { ...x, name: detail.value } : null)} /></FormField>
+        <SpaceBetween size="m">
+          {err && renameOU !== null && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
+          <FormField label="New OU name"><Input value={renameOU?.name || ""} onChange={({ detail }) => setRenameOU((x) => x ? { ...x, name: detail.value } : null)} /></FormField>
+        </SpaceBetween>
       </Modal>
 
       <Modal
@@ -329,6 +344,7 @@ export function OrganizationsPage() {
         footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setTagRes(null)}>Close</Button><Button variant="primary" disabled={!tagRes?.key.trim()} onClick={async () => { if (tagRes && await run(() => awsJson("organizations", "AWSOrganizationsV20161128", "TagResource", { ResourceId: tagRes.id, Tags: [{ Key: tagRes.key.trim(), Value: tagRes.val }] }, "1.1"))) setTagRes((t) => t ? { ...t, key: "", val: "" } : null); }}>Save tag</Button></SpaceBetween></Box>}
       >
         <SpaceBetween size="m">
+          {err && tagRes !== null && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
           <Table
             variant="embedded"
             items={tagRes ? (data.tags?.[tagRes.id] ?? []) : []}
@@ -351,6 +367,7 @@ export function OrganizationsPage() {
         footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setEditScp(null)}>Cancel</Button><Button variant="primary" disabled={!editScp?.name.trim()} onClick={async () => { if (editScp && await run(async () => { JSON.parse(editScp.content); await awsJson("organizations", "AWSOrganizationsV20161128", "UpdatePolicy", { PolicyId: editScp.id, Name: editScp.name.trim(), Description: editScp.description, Content: editScp.content }, "1.1"); })) setEditScp(null); }}>Save changes</Button></SpaceBetween></Box>}
       >
         <SpaceBetween size="m">
+          {err && editScp !== null && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
           <FormField label="Policy Name"><Input value={editScp?.name || ""} onChange={({ detail }) => setEditScp((p) => p ? { ...p, name: detail.value } : null)} /></FormField>
           <FormField label="Description"><Input value={editScp?.description || ""} onChange={({ detail }) => setEditScp((p) => p ? { ...p, description: detail.value } : null)} /></FormField>
           <FormField label="JSON Policy Document"><Textarea rows={8} className="aws-code-editor" value={editScp?.content || ""} onChange={({ detail }) => setEditScp((p) => p ? { ...p, content: detail.value } : null)} /></FormField>
@@ -396,7 +413,7 @@ export function OrganizationsPage() {
                     <Button onClick={() => setEditScp({ id: p.PolicySummary.Id, name: p.PolicySummary.Name, description: p.PolicySummary.Description || "", content: p.Content || "{}" })}>
                       Edit
                     </Button>
-                    <Button onClick={() => run(() => awsJson("organizations", "AWSOrganizationsV20161128", "DeletePolicy", { PolicyId: p.PolicySummary.Id }, "1.1"))}>
+                    <Button onClick={() => setConfirmAction({ title: `Delete SCP ${p.PolicySummary.Name}`, message: `Are you sure you want to delete SCP ${p.PolicySummary.Name} (${p.PolicySummary.Id})?`, fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "DeletePolicy", { PolicyId: p.PolicySummary.Id }, "1.1") })}>
                       Delete
                     </Button>
                   </>
@@ -429,9 +446,12 @@ export function OrganizationsPage() {
           </SpaceBetween>
         }
       >
-        <FormField label="OU Name">
-          <Input value={ouName} onChange={({ detail }) => setOuName(detail.value)} placeholder="Production" />
-        </FormField>
+        <SpaceBetween size="m">
+          {err && ouOpen && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
+          <FormField label="OU Name">
+            <Input value={ouName} onChange={({ detail }) => setOuName(detail.value)} placeholder="Production" />
+          </FormField>
+        </SpaceBetween>
       </Modal>
 
       <Modal
@@ -562,6 +582,33 @@ export function OrganizationsPage() {
             onChange={({ detail }) => setAttachTarget(detail.selectedOption.value || "")}
           />
         </FormField>
+      </Modal>
+      <Modal
+        visible={confirmAction !== null}
+        onDismiss={() => setConfirmAction(null)}
+        header={confirmAction?.title || "Confirm action"}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setConfirmAction(null)}>Cancel</Button>
+              <Button
+                variant="primary"
+                onClick={async () => {
+                  if (confirmAction && await run(confirmAction.fn)) {
+                    setConfirmAction(null);
+                  }
+                }}
+              >
+                Confirm
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="s">
+          {err && confirmAction !== null && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
+          <Box>{confirmAction?.message}</Box>
+        </SpaceBetween>
       </Modal>
     </SpaceBetween>
   );

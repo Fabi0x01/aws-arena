@@ -638,7 +638,15 @@ export function IAMPage() {
                           ),
                         },
                       ]}
-                      empty={<Box>Loading versions...</Box>}
+                      empty={
+                        <Box>
+                          {polDetailQ.isError
+                            ? `Failed to load versions: ${polDetailQ.error instanceof Error ? polDetailQ.error.message : String(polDetailQ.error)}`
+                            : polDetailQ.isLoading
+                              ? "Loading versions..."
+                              : "No policy versions found."}
+                        </Box>
+                      }
                     />
                   </SpaceBetween>
                 ),
@@ -777,7 +785,7 @@ export function IAMPage() {
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedArn, view, data, polDetailQ.data, tagKey, tagVal, busy]);
+  }, [selectedArn, view, data, polDetailQ.data, polDetailQ.isLoading, polDetailQ.isError, polDetailQ.error, tagKey, tagVal, busy]);
 
   const handleCreateSubmit = async () => {
     const name = formName.trim();

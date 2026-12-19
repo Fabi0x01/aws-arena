@@ -101,6 +101,11 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 
 	case "DeleteUser":
 		arn := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, r.Form.Get("UserName"))
+		if u, _ := s.store.GetPrincipal(ctx, sid, arn); u != nil && s.onKeyDelete != nil {
+			for _, k := range u.AccessKeys {
+				s.onKeyDelete(ctx, sid, k.AccessKeyID)
+			}
+		}
 		_ = s.store.DeletePrincipal(ctx, sid, arn)
 		s.eval.Invalidate(sid)
 		writeXML(w, http.StatusOK, `<DeleteUserResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
@@ -255,7 +260,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		}
 		trustJSON, _ := json.Marshal(p.TrustPolicy)
 		now := time.Now().UTC().Format(time.RFC3339)
-		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetRoleResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetRoleResult><Role><RoleName>%s</RoleName><Arn>%s</Arn><RoleId>AROA%s</RoleId><Path>/</Path><CreateDate>%s</CreateDate><MaxSessionDuration>3600</MaxSessionDuration><AssumeRolePolicyDocument>%s</AssumeRolePolicyDocument><Tags/></Role></GetRoleResult></GetRoleResponse>`, xmlEscape(p.Name), xmlEscape(p.ARN), stableID(p.ARN), now, xmlEscape(url.QueryEscape(string(trustJSON)))))
+		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetRoleResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetRoleResult><Role><RoleName>%s</RoleName><Arn>%s</Arn><RoleId>AROA%s</RoleId><Path>/</Path><CreateDate>%s</CreateDate><MaxSessionDuration>3600</MaxSessionDuration><AssumeRolePolicyDocument>%s</AssumeRolePolicyDocument>%s</Role></GetRoleResult></GetRoleResponse>`, xmlEscape(p.Name), xmlEscape(p.ARN), stableID(p.ARN), now, xmlEscape(url.QueryEscape(string(trustJSON))), formatIAMTags(p.Tags)))
 		return true
 
 	case "ListRolePolicies":
@@ -493,7 +498,16 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 
 	case "AttachUserPolicy":
 		uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, r.Form.Get("UserName"))
-		if err := s.store.AttachManagedPolicy(ctx, sid, uARN, r.Form.Get("PolicyArn")); err != nil {
+		polARN := r.Form.Get("PolicyArn")
+		if extractARNAccount(polARN) != accountID {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
+			return true
+		}
+		if pol, _ := s.store.GetPolicy(ctx, sid, polARN); pol == nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
+			return true
+		}
+		if err := s.store.AttachManagedPolicy(ctx, sid, uARN, polARN); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
 		}
@@ -513,7 +527,16 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 
 	case "AttachRolePolicy":
 		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
-		if err := s.store.AttachManagedPolicy(ctx, sid, rARN, r.Form.Get("PolicyArn")); err != nil {
+		polARN := r.Form.Get("PolicyArn")
+		if extractARNAccount(polARN) != accountID {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
+			return true
+		}
+		if pol, _ := s.store.GetPolicy(ctx, sid, polARN); pol == nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
+			return true
+		}
+		if err := s.store.AttachManagedPolicy(ctx, sid, rARN, polARN); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
 		}
@@ -583,7 +606,16 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 
 	case "PutRolePermissionsBoundary":
 		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
-		if err := s.store.SetPermissionsBoundary(ctx, sid, rARN, r.Form.Get("PermissionsBoundary")); err != nil {
+		bARN := r.Form.Get("PermissionsBoundary")
+		if extractARNAccount(bARN) != accountID {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+bARN)
+			return true
+		}
+		if pol, _ := s.store.GetPolicy(ctx, sid, bARN); pol == nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+bARN)
+			return true
+		}
+		if err := s.store.SetPermissionsBoundary(ctx, sid, rARN, bARN); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
 		}
@@ -672,19 +704,27 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 				userName = principalARN[idx+len(":user/"):]
 			}
 		}
+		if userName == "" {
+			writeIAMError(w, http.StatusBadRequest, "ValidationError", "UserName is required when caller is not an IAM user")
+			return true
+		}
 		uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, userName)
-		if userName != "" {
-			if u, _ := s.store.GetPrincipal(ctx, sid, uARN); u == nil {
-				writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "User not found: "+userName)
-				return true
-			}
+		u, _ := s.store.GetPrincipal(ctx, sid, uARN)
+		if u == nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "User not found: "+userName)
+			return true
+		}
+		if len(u.AccessKeys) >= 2 {
+			writeIAMError(w, http.StatusConflict, "LimitExceeded", "Cannot exceed quota for AccessKeysPerUser: 2")
+			return true
 		}
 		ak := randToken("AKIA", 8)
 		sk := randToken("", 20)
-		if userName != "" {
-			_ = s.store.RecordAccessKey(ctx, sid, uARN, ak)
+		if err := s.store.RecordAccessKey(ctx, sid, uARN, ak); err != nil {
+			writeIAMError(w, http.StatusInternalServerError, "ServiceFailure", err.Error())
+			return true
 		}
-		if s.onNewKey != nil && userName != "" {
+		if s.onNewKey != nil {
 			s.onNewKey(ctx, sid, accountID, uARN, ak, sk)
 		}
 		writeXML(w, http.StatusOK, fmt.Sprintf(`<CreateAccessKeyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><CreateAccessKeyResult><AccessKey><UserName>%s</UserName><AccessKeyId>%s</AccessKeyId><SecretAccessKey>%s</SecretAccessKey><Status>Active</Status></AccessKey></CreateAccessKeyResult></CreateAccessKeyResponse>`, xmlEscape(userName), ak, sk))

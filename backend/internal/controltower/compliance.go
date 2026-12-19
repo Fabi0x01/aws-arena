@@ -139,6 +139,34 @@ func (s *Service) checkIAMAdminNoBoundary(ctx context.Context, sid, accountID, o
 		return nil
 	}
 	princs, _ := s.iamStore.ListPrincipalsByAccount(ctx, sid, accountID, "")
+	pols, _ := s.iamStore.ListPoliciesByAccount(ctx, sid, accountID)
+	polMap := make(map[string]bool, len(pols))
+	for _, pol := range pols {
+		for _, st := range pol.Document.Statement {
+			if strings.EqualFold(st.Effect, "Allow") && slices.Contains(st.Action, "*") && slices.Contains(st.Resource, "*") {
+				polMap[pol.ARN] = true
+				break
+			}
+		}
+	}
+	groupWild := map[string]bool{}
+	for _, g := range princs {
+		if g.Kind != "group" {
+			continue
+		}
+		for _, doc := range g.InlinePolicies {
+			for _, st := range doc.Statement {
+				if strings.EqualFold(st.Effect, "Allow") && slices.Contains(st.Action, "*") && slices.Contains(st.Resource, "*") {
+					groupWild[g.ARN] = true
+				}
+			}
+		}
+		for _, pa := range g.AttachedPolicies {
+			if polMap[pa] {
+				groupWild[g.ARN] = true
+			}
+		}
+	}
 	var out []ComplianceFinding
 	for _, p := range princs {
 		if p.Kind != "user" && p.Kind != "role" {
@@ -147,7 +175,23 @@ func (s *Service) checkIAMAdminNoBoundary(ctx context.Context, sid, accountID, o
 		hasWildcard := false
 		for _, doc := range p.InlinePolicies {
 			for _, st := range doc.Statement {
-				if st.Effect == "Allow" && slices.Contains(st.Action, "*") && slices.Contains(st.Resource, "*") {
+				if strings.EqualFold(st.Effect, "Allow") && slices.Contains(st.Action, "*") && slices.Contains(st.Resource, "*") {
+					hasWildcard = true
+					break
+				}
+			}
+		}
+		if !hasWildcard {
+			for _, pa := range p.AttachedPolicies {
+				if polMap[pa] {
+					hasWildcard = true
+					break
+				}
+			}
+		}
+		if !hasWildcard {
+			for _, ga := range p.Groups {
+				if groupWild[ga] {
 					hasWildcard = true
 					break
 				}

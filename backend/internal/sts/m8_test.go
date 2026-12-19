@@ -120,4 +120,62 @@ func TestM8STSOpsAndAccessKeyLifecycle(t *testing.T) {
 	if fedRec.Code != 200 || !strings.Contains(fedRec.Body.String(), "federated-user/cli-user") {
 		t.Fatalf("GetFederationToken failed: %d %s", fedRec.Code, fedRec.Body.String())
 	}
+
+	// Cross-account DecodeAuthorizationMessage must be rejected.
+	crossEnc := base64.StdEncoding.EncodeToString([]byte(`{"allowed":false,"account":"999999999999","action":"s3:GetObject"}`))
+	cReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(url.Values{"Action": {"DecodeAuthorizationMessage"}, "EncodedMessage": {crossEnc}}.Encode()))
+	cReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	cRec := httptest.NewRecorder()
+	svc.ServeQuery(cRec, cReq, caller)
+	if cRec.Code != 403 {
+		t.Fatalf("expected 403 for cross-account DecodeAuthorizationMessage, got %d %s", cRec.Code, cRec.Body.String())
+	}
+
+	// Principal.AWS: "*" trust policy MUST NOT be assumable via AssumeRoleWithWebIdentity.
+	awsWildRole, _ := ist.CreateRole(ctx, sid, acct, "AWSWild", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"AWS": "*"},
+			Action:    iam.StringOrSlice{"*"},
+		}},
+	})
+	awReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {awsWildRole}, "RoleSessionName": {"x"}, "WebIdentityToken": {validJWT}}.Encode()))
+	awReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	awRec := httptest.NewRecorder()
+	svc.ServeQuery(awRec, awReq, caller)
+	if awRec.Code != 403 {
+		t.Fatalf("expected 403 when WebIdentity hits Principal.AWS wildcard, got %d %s", awRec.Code, awRec.Body.String())
+	}
+
+	// 2-part JWT and missing exp must be rejected.
+	twoPartReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleARN}, "RoleSessionName": {"x"}, "WebIdentityToken": {hdr + ".e30"}}.Encode()))
+	twoPartReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	twoPartRec := httptest.NewRecorder()
+	svc.ServeQuery(twoPartRec, twoPartReq, caller)
+	if twoPartRec.Code != 400 {
+		t.Fatalf("expected 400 for 2-part JWT, got %d %s", twoPartRec.Code, twoPartRec.Body.String())
+	}
+	noExpJWT := hdr + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://token.actions.githubusercontent.com","aud":"sts.amazonaws.com"}`)) + ".sig"
+	neReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleARN}, "RoleSessionName": {"x"}, "WebIdentityToken": {noExpJWT}}.Encode()))
+	neReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	neRec := httptest.NewRecorder()
+	svc.ServeQuery(neRec, neReq, caller)
+	if neRec.Code != 403 {
+		t.Fatalf("expected 403 for JWT missing exp, got %d %s", neRec.Code, neRec.Body.String())
+	}
+
+	// Concurrent ResolveAccessKey + SetAccessKeyStatus must be race-free.
+	_ = svc.RegisterAccessKey(ctx, sid, acct, "arn:aws:iam::111111111111:user/race", "AKIARACE1", "SECRACE")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			svc.SetAccessKeyStatus(ctx, sid, "AKIARACE1", i%2 == 0)
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		_, _ = svc.ResolveAccessKey("AKIARACE1")
+	}
+	<-done
 }

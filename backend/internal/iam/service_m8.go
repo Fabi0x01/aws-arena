@@ -80,6 +80,14 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 	case "AttachGroupPolicy":
 		gARN := fmt.Sprintf("arn:aws:iam::%s:group/%s", accountID, f.Get("GroupName"))
 		polARN := f.Get("PolicyArn")
+		if extractARNAccount(polARN) != accountID {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
+			return true
+		}
+		if pol, _ := s.store.GetPolicy(ctx, sid, polARN); pol == nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
+			return true
+		}
 		if err := s.store.AttachManagedPolicy(ctx, sid, gARN, polARN); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
@@ -297,6 +305,9 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 			if strings.HasPrefix(err.Error(), "LimitExceeded") {
 				code = "LimitExceeded"
 				status = http.StatusConflict
+			} else if strings.HasPrefix(err.Error(), "Conflict") {
+				code = "EntityAlreadyExists"
+				status = http.StatusConflict
 			}
 			writeIAMError(w, status, code, err.Error())
 			return true
@@ -305,7 +316,7 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 			s.eval.Invalidate(sid)
 		}
 		writeXML(w, http.StatusOK, fmt.Sprintf(`<CreatePolicyVersionResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><CreatePolicyVersionResult><PolicyVersion><VersionId>%s</VersionId><IsDefaultVersion>%t</IsDefaultVersion><CreateDate>%s</CreateDate></PolicyVersion></CreatePolicyVersionResult></CreatePolicyVersionResponse>`,
-			v.VersionID, v.IsDefault, v.CreatedAt))
+			xmlEscape(v.VersionID), v.IsDefault, xmlEscape(v.CreatedAt)))
 		return true
 
 	case "SetDefaultPolicyVersion":
@@ -427,11 +438,17 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 
 	case "DeleteOpenIDConnectProvider":
 		arn := f.Get("OpenIDConnectProviderArn")
-		if extractARNAccount(arn) != accountID {
+		if extractARNAccount(arn) != accountID || !strings.Contains(arn, ":oidc-provider/") {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "OIDC provider not found: "+arn)
+			return true
+		}
+		p, _ := s.store.GetPrincipal(ctx, sid, arn)
+		if p == nil || p.Kind != "oidc-provider" {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "OIDC provider not found: "+arn)
 			return true
 		}
 		_ = s.store.DeletePrincipal(ctx, sid, arn)
+		s.eval.Invalidate(sid)
 		writeXML(w, http.StatusOK, `<DeleteOpenIDConnectProviderResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 	}

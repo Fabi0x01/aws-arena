@@ -20,10 +20,11 @@ import (
 )
 
 type CallerIdentity struct {
-	SessionID       string
-	AccountID       string
-	PrincipalARN    string
-	AccessKeyID     string
+	SessionID          string
+	AccountID          string
+	PrincipalARN       string
+	ParentPrincipalARN string
+	AccessKeyID        string
 	SecretAccessKey string
 	SessionToken    string
 	SessionPolicy   *iam.PolicyDoc
@@ -146,8 +147,8 @@ func (s *Service) DeleteAccessKey(ctx context.Context, sessionID, accessKeyID st
 // ResolveAccessKey returns the active CallerIdentity if it exists and has not expired.
 func (s *Service) ResolveAccessKey(accessKeyID string) (*CallerIdentity, bool) {
 	s.mu.RLock()
+	defer s.mu.RUnlock()
 	id, ok := s.vault[accessKeyID]
-	s.mu.RUnlock()
 	if !ok || id.Inactive {
 		return nil, false
 	}
@@ -303,6 +304,13 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidAuthorizationMessageException</Code><Message>Invalid encoded authorization message</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
 			return true
 		}
+		var decMap map[string]any
+		if json.Unmarshal(raw, &decMap) == nil {
+			if msgAcct, ok := decMap["account"].(string); ok && msgAcct != "" && caller.AccountID != "" && msgAcct != caller.AccountID {
+				writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidAuthorizationMessageException</Code><Message>Encoded authorization message belongs to another account</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+				return true
+			}
+		}
 		writeSTSXML(w, http.StatusOK, fmt.Sprintf(
 			`<DecodeAuthorizationMessageResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><DecodeAuthorizationMessageResult><DecodedMessage>%s</DecodedMessage></DecodeAuthorizationMessageResult></DecodeAuthorizationMessageResponse>`,
 			xmlEsc(string(raw)),
@@ -323,8 +331,8 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 			dur = 43200
 		}
 		parts := strings.Split(token, ".")
-		if len(parts) < 2 {
-			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>WebIdentityToken must be a JWT</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+		if len(parts) != 3 || parts[2] == "" {
+			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>WebIdentityToken must be a 3-part JWT</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
 			return true
 		}
 		payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
@@ -342,8 +350,8 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>Invalid JWT claims (iss required)</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
 			return true
 		}
-		if claims.Exp > 0 && time.Now().UTC().Unix() > claims.Exp {
-			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>ExpiredTokenException</Code><Message>WebIdentityToken has expired</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+		if claims.Exp <= 0 || time.Now().UTC().Unix() > claims.Exp {
+			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>ExpiredTokenException</Code><Message>WebIdentityToken has expired or is missing exp</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
 			return true
 		}
 		role, err := s.iamStore.GetPrincipal(r.Context(), caller.SessionID, roleARN)
@@ -352,15 +360,19 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 			return true
 		}
 		u, err := url.Parse(claims.Iss)
-		if err != nil || u.Host == "" {
+		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>invalid issuer URL</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
 			return true
 		}
 		hostPath := u.Host + strings.TrimRight(u.Path, "/")
 		oidcARN := fmt.Sprintf("arn:aws:iam::%s:oidc-provider/%s", role.AccountID, hostPath)
 		oidcP, _ := s.iamStore.GetPrincipal(r.Context(), caller.SessionID, oidcARN)
-		if oidcP == nil {
+		if oidcP == nil || oidcP.OIDC == nil {
 			writeSTSXML(w, http.StatusForbidden, fmt.Sprintf(`<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>OIDC provider %s not registered in account %s</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`, xmlEsc(oidcARN), xmlEsc(role.AccountID)))
+			return true
+		}
+		if regURL, rErr := url.Parse(oidcP.OIDC.URL); rErr != nil || !strings.EqualFold(regURL.Scheme, u.Scheme) {
+			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>Token issuer scheme does not match registered OIDC provider</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
 			return true
 		}
 		audStr := ""
@@ -381,30 +393,32 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 				}
 			}
 		}
-		if oidcP.OIDC != nil && len(oidcP.OIDC.ClientIDList) > 0 {
-			matched := false
-			for _, a := range auds {
-				for _, cid := range oidcP.OIDC.ClientIDList {
-					if a == cid {
-						audStr = a
-						matched = true
-						break
-					}
-				}
-				if matched {
+		if len(oidcP.OIDC.ClientIDList) == 0 {
+			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>OIDC provider has no registered client IDs</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
+		}
+		matched := false
+		for _, a := range auds {
+			for _, cid := range oidcP.OIDC.ClientIDList {
+				if a == cid {
+					audStr = a
+					matched = true
 					break
 				}
 			}
-			if !matched {
-				writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>Token audience does not match any registered client ID for this OIDC provider</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
-				return true
+			if matched {
+				break
 			}
+		}
+		if !matched {
+			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>Token audience does not match any registered client ID for this OIDC provider</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
 		}
 		ctxMap := map[string]string{
 			hostPath + ":sub": claims.Sub,
 			hostPath + ":aud": audStr,
 		}
-		if !iam.EvaluateTrustPolicy(role.TrustPolicy, oidcARN, "sts:AssumeRoleWithWebIdentity", ctxMap) {
+		if !iam.EvaluateFederatedTrustPolicy(role.TrustPolicy, oidcARN, "sts:AssumeRoleWithWebIdentity", ctxMap) {
 			writeSTSXML(w, http.StatusForbidden, fmt.Sprintf(`<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>Not authorized to perform sts:AssumeRoleWithWebIdentity for %s</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`, xmlEsc(roleARN)))
 			return true
 		}
@@ -459,12 +473,17 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 			}
 			sessPol = &p
 		}
+		parentARN := caller.PrincipalARN
+		if caller.ParentPrincipalARN != "" {
+			parentARN = caller.ParentPrincipalARN
+		}
 		fedARN := fmt.Sprintf("arn:aws:sts::%s:federated-user/%s", caller.AccountID, name)
 		id := &CallerIdentity{
-			SessionID:       caller.SessionID,
-			AccountID:       caller.AccountID,
-			PrincipalARN:    fedARN,
-			AccessKeyID:     randKey("ASIA", 8),
+			SessionID:          caller.SessionID,
+			AccountID:          caller.AccountID,
+			PrincipalARN:       fedARN,
+			ParentPrincipalARN: parentARN,
+			AccessKeyID:        randKey("ASIA", 8),
 			SecretAccessKey: randKey("", 20),
 			SessionToken:    randKey("FwoG", 24),
 			SessionPolicy:   sessPol,

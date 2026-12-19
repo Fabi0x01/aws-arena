@@ -515,7 +515,11 @@ func (h *Handler) routes() {
 			writeJSON(w, dCode, map[string]string{"error": dRaw})
 			return
 		}
-		_, vers, _ := callSM("ListSecretVersionIds")
+		vCode, vers, vRaw := callSM("ListSecretVersionIds")
+		if vCode >= 400 && vCode != http.StatusNotFound {
+			writeJSON(w, vCode, map[string]string{"error": vRaw})
+			return
+		}
 		pCode, pol, pRaw := callSM("GetResourcePolicy")
 		polStr := ""
 		polErr := ""
@@ -549,7 +553,8 @@ func (h *Handler) routes() {
 			return
 		}
 		reg := h.resolveRegion(r, sess)
-		hPayload, _ := json.Marshal(map[string]any{"Name": name, "WithDecryption": true})
+		decrypt := strings.EqualFold(r.URL.Query().Get("decrypt"), "true")
+		hPayload, _ := json.Marshal(map[string]any{"Name": name, "WithDecryption": decrypt})
 		hHdrs := map[string]string{"X-Amz-Target": "AmazonSSM.GetParameterHistory", "Content-Type": "application/x-amz-json-1.1"}
 		hCode, hBody := h.callGateway(r.Context(), caller, reg, "ssm", http.MethodPost, "/", hHdrs, hPayload)
 		if hCode >= 400 && hCode != http.StatusNotFound {
@@ -583,17 +588,26 @@ func (h *Handler) routes() {
 
 	h.mux.HandleFunc("GET /api/console/ssm/commands", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := h.activeAccountID(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
 		reg := h.resolveRegion(r, sess)
-		if h.deps.SSM == nil {
+		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusOK, map[string]any{"commands": []any{}})
 			return
 		}
-		cmds, _ := h.deps.SSM.ListCommands(r.Context(), sess.ID, acct, reg)
-		if cmds == nil {
-			cmds = []ssm.Command{}
+		hdrs := map[string]string{"X-Amz-Target": "AmazonSSM.ListCommands", "Content-Type": "application/x-amz-json-1.1"}
+		code, body := h.callGateway(r.Context(), caller, reg, "ssm", http.MethodPost, "/", hdrs, []byte(`{}`))
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": body})
+			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"commands": cmds})
+		var parsed struct {
+			Commands []ssm.Command `json:"Commands"`
+		}
+		_ = json.Unmarshal([]byte(body), &parsed)
+		if parsed.Commands == nil {
+			parsed.Commands = []ssm.Command{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"commands": parsed.Commands})
 	})
 
 	h.mux.HandleFunc("GET /api/console/vpc/overview", func(w http.ResponseWriter, r *http.Request) {

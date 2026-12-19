@@ -85,4 +85,18 @@ func TestM8OrgsParityOps(t *testing.T) {
 	if a, _ := st.GetAccount(context.Background(), "s-o8", memID); a.Status != "SUSPENDED" {
 		t.Fatalf("expected SUSPENDED account, got %+v", a)
 	}
+	// Registering a SUSPENDED account as delegated admin must fail.
+	if r := callOrgsM8(t, svc, caller, "RegisterDelegatedAdministrator", map[string]any{"AccountId": memID, "ServicePrincipal": "guardduty.amazonaws.com"}); r.Code != 400 {
+		t.Fatalf("expected 400 registering suspended delegated admin, got %d %s", r.Code, r.Body.String())
+	}
+	// DisablePolicyType / EnablePolicyType round-trip.
+	if r := callOrgsM8(t, svc, caller, "DisablePolicyType", map[string]any{"RootId": roots[0].ID, "PolicyType": "SERVICE_CONTROL_POLICY"}); r.Code != 200 {
+		t.Fatalf("DisablePolicyType failed: %d %s", r.Code, r.Body.String())
+	}
+	if _, lvls, _ := st.ResolveSCPChain(context.Background(), "s-o8", memID); lvls != nil {
+		t.Fatalf("expected nil SCP chain when SERVICE_CONTROL_POLICY is disabled, got %+v", lvls)
+	}
+	if r := callOrgsM8(t, svc, caller, "EnablePolicyType", map[string]any{"RootId": roots[0].ID, "PolicyType": "SERVICE_CONTROL_POLICY"}); r.Code != 200 || !strings.Contains(r.Body.String(), "SERVICE_CONTROL_POLICY") {
+		t.Fatalf("EnablePolicyType failed: %d %s", r.Code, r.Body.String())
+	}
 }
