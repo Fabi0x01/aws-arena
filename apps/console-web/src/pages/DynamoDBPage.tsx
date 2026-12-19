@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -7,20 +7,23 @@ import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
+import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
+import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
-import { fetchDataOverview } from "../api";
+import { fetchDataOverview, fetchDynamoDBTableDetail } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function DynamoDBPage() {
-  const { route, navigate, activeRegion } = useConsole();
+  const { route, navigate, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view || "tables";
@@ -29,6 +32,7 @@ export function DynamoDBPage() {
   const tblCol = useResourceCollection({
     items: tables.map((name) => ({ name })),
     filterText: (t) => t.name,
+    resetKey: activeRegion,
   });
 
   const [selectedTable, setSelectedTable] = useState<string | null>(null);
@@ -36,12 +40,71 @@ export function DynamoDBPage() {
   const [tblName, setTblName] = useState("");
   const [pkName, setPkName] = useState("pk");
   const [pkType, setPkType] = useState("S");
+  const [skName, setSkName] = useState("");
+  const [gsiName, setGsiName] = useState("");
+  const [gsiPk, setGsiPk] = useState("");
 
-  // Explore items state
+  // Explore / items state
   const [exploreTable, setExploreTable] = useState("");
   const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
   const [itemJson, setItemJson] = useState('{"pk":{"S":"item-1"},"data":{"S":"hello"}}');
+  const [keyJson, setKeyJson] = useState('{"pk":{"S":"item-1"}}');
+  const [updateExpr, setUpdateExpr] = useState("SET #d = :v");
+  const [updateNames, setUpdateNames] = useState('{"#d":"data"}');
+  const [updateVals, setUpdateVals] = useState('{":v":{"S":"updated"}}');
+  const [queryExpr, setQueryExpr] = useState("pk = :p");
+  const [queryVals, setQueryVals] = useState('{":p":{"S":"item-1"}}');
+
+  // TTL / Backups / Tags state
+  const [ttlAttr, setTtlAttr] = useState("ttl");
+  const [backupName, setBackupName] = useState("");
+  const [tagKey, setTagKey] = useState("");
+  const [tagVal, setTagVal] = useState("");
   const [busy, setBusy] = useState(false);
+
+  const detailQ = useQuery({
+    queryKey: ["ddb-detail", activeRegion, selectedTable],
+    queryFn: () => fetchDynamoDBTableDetail(selectedTable!, activeRegion),
+    enabled: view === "tables" && Boolean(selectedTable) && tables.includes(selectedTable!),
+  });
+
+  const backupsQ = useQuery({
+    queryKey: ["ddb-backups", activeRegion],
+    queryFn: () => awsJson<{ BackupSummaries?: Array<{ BackupArn?: string; BackupName?: string; TableName?: string; BackupStatus?: string }> }>("dynamodb", "DynamoDB_20120810", "ListBackups", {}, "1.0", activeRegion),
+    enabled: view === "backups",
+  });
+
+  const [hydratedTable, setHydratedTable] = useState<string | null>(null);
+  useEffect(() => {
+    setSelectedTable(null);
+    setExploreTable("");
+    setItems([]);
+    setHydratedTable(null);
+    clearSplitPanel();
+  }, [activeRegion, clearSplitPanel]);
+
+  useEffect(() => {
+    if (view !== "tables") {
+      setSelectedTable(null);
+      clearSplitPanel();
+    }
+    if (view !== "explore") {
+      setItems([]);
+    }
+  }, [view, clearSplitPanel]);
+
+  useEffect(() => {
+    setItems([]);
+    setHydratedTable(null);
+  }, [selectedTable]);
+
+  useEffect(() => {
+    if (!selectedTable || !detailQ.data || hydratedTable === selectedTable) return;
+    if (detailQ.data.ttl?.AttributeName) {
+      setTtlAttr(detailQ.data.ttl.AttributeName);
+    }
+    setHydratedTable(selectedTable);
+  }, [selectedTable, detailQ.data, hydratedTable]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -49,6 +112,8 @@ export function DynamoDBPage() {
       await fn();
       notifySuccess(label);
       qc.invalidateQueries({ queryKey: ["data"] });
+      qc.invalidateQueries({ queryKey: ["ddb-detail"] });
+      qc.invalidateQueries({ queryKey: ["ddb-backups"] });
     } catch (e) {
       notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
     } finally {
@@ -56,19 +121,17 @@ export function DynamoDBPage() {
     }
   };
 
+  const doScan = async (name: string) => {
+    const res = await awsJson<{ Items?: Array<Record<string, unknown>> }>("dynamodb", "DynamoDB_20120810", "Scan", { TableName: name }, "1.0", activeRegion);
+    setItems(res.Items ?? []);
+    return res.Items?.length ?? 0;
+  };
+
   const scanTable = async (name: string) => {
     setBusy(true);
     try {
-      const res = await awsJson<{ Items?: Array<Record<string, unknown>> }>(
-        "dynamodb",
-        "DynamoDB_20120810",
-        "Scan",
-        { TableName: name },
-        "1.0",
-        activeRegion,
-      );
-      setItems(res.Items ?? []);
-      notifySuccess(`Scanned ${res.Items?.length ?? 0} item(s) from ${name}`);
+      const count = await doScan(name);
+      notifySuccess(`Scanned ${count} item(s) from ${name}`);
     } catch (e) {
       notifyError("Scan failed", e instanceof Error ? e.message : String(e));
     } finally {
@@ -76,11 +139,195 @@ export function DynamoDBPage() {
     }
   };
 
+  useEffect(() => {
+    if (view !== "tables" || !selectedTable || !tables.includes(selectedTable)) {
+      clearSplitPanel();
+      return;
+    }
+    const detail = detailQ.data;
+    const tbl = detail?.table;
+    const gsis = tbl?.GlobalSecondaryIndexes ?? [];
+    const backups = detail?.backups ?? [];
+    const tags = detail?.tags ?? [];
+    const tableArn = tbl?.TableArn || "";
+    const ttlStatus = detail?.ttl?.TimeToLiveStatus || "DISABLED";
+    const pitrStatus = detail?.pitr?.PointInTimeRecoveryDescription?.PointInTimeRecoveryStatus || "DISABLED";
+
+    setSplitPanel({
+      header: `Table: ${selectedTable}`,
+      content: (
+        <Tabs
+          tabs={[
+            {
+              id: "overview",
+              label: "Overview & GSIs",
+              content: (
+                <SpaceBetween size="m">
+                  <KeyValuePairs
+                    columns={3}
+                    items={[
+                      { label: "Status", value: <StatusIndicator type="success">{tbl?.TableStatus || "ACTIVE"}</StatusIndicator> },
+                      { label: "Items", value: tbl?.ItemCount ?? 0 },
+                      { label: "ARN", value: <span className="aws-mono">{tableArn || "—"}</span> },
+                      { label: "TTL", value: ttlStatus },
+                      { label: "PITR", value: pitrStatus },
+                    ]}
+                  />
+                  <Table
+                    variant="embedded"
+                    items={gsis}
+                    columnDefinitions={[
+                      { id: "name", header: "GSI name", cell: (g) => g.IndexName },
+                      { id: "st", header: "Status", cell: (g) => g.IndexStatus || "ACTIVE" },
+                      { id: "keys", header: "Key schema", cell: (g) => (g.KeySchema || []).map((k) => `${k.AttributeName} (${k.KeyType})`).join(", ") },
+                    ]}
+                    empty={<Box textAlign="center">No global secondary indexes.</Box>}
+                  />
+                </SpaceBetween>
+              ),
+            },
+            {
+              id: "items",
+              label: "Items",
+              content: (
+                <SpaceBetween size="m">
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Button variant="primary" loading={busy} onClick={() => scanTable(selectedTable)}>Scan table</Button>
+                    <Button loading={busy} onClick={() => run("Queried table", async () => {
+                      const vals = queryVals.trim() ? (JSON.parse(queryVals) as Record<string, unknown>) : {};
+                      const payload: Record<string, unknown> = { TableName: selectedTable, KeyConditionExpression: queryExpr };
+                      if (Object.keys(vals).length > 0) payload.ExpressionAttributeValues = vals;
+                      const res = await awsJson<{ Items?: Array<Record<string, unknown>> }>("dynamodb", "DynamoDB_20120810", "Query", payload, "1.0", activeRegion);
+                      setItems(res.Items ?? []);
+                    })}>Query</Button>
+                  </SpaceBetween>
+                  <ColumnLayout columns={2}>
+                    <FormField label="KeyConditionExpression"><Input value={queryExpr} onChange={({ detail: d }) => setQueryExpr(d.value)} /></FormField>
+                    <FormField label="ExpressionAttributeValues JSON"><Input value={queryVals} onChange={({ detail: d }) => setQueryVals(d.value)} /></FormField>
+                  </ColumnLayout>
+                  <ColumnLayout columns={2}>
+                    <FormField label="PutItem JSON"><Textarea rows={3} className="aws-code-editor" value={itemJson} onChange={({ detail: d }) => setItemJson(d.value)} /></FormField>
+                    <FormField label="Key JSON (Update / Delete)"><Textarea rows={3} className="aws-code-editor" value={keyJson} onChange={({ detail: d }) => setKeyJson(d.value)} /></FormField>
+                  </ColumnLayout>
+                  <ColumnLayout columns={3}>
+                    <FormField label="UpdateExpression"><Input value={updateExpr} onChange={({ detail: d }) => setUpdateExpr(d.value)} /></FormField>
+                    <FormField label="Names JSON"><Input value={updateNames} onChange={({ detail: d }) => setUpdateNames(d.value)} /></FormField>
+                    <FormField label="Values JSON"><Input value={updateVals} onChange={({ detail: d }) => setUpdateVals(d.value)} /></FormField>
+                  </ColumnLayout>
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Button onClick={() => run("Put item", async () => { await awsJson("dynamodb", "DynamoDB_20120810", "PutItem", { TableName: selectedTable, Item: JSON.parse(itemJson) }, "1.0", activeRegion); await doScan(selectedTable); })}>Put item</Button>
+                    <Button onClick={() => run("Updated item", async () => {
+                      const names = updateNames.trim() ? (JSON.parse(updateNames) as Record<string, string>) : {};
+                      const vals = updateVals.trim() ? (JSON.parse(updateVals) as Record<string, unknown>) : {};
+                      const payload: Record<string, unknown> = { TableName: selectedTable, Key: JSON.parse(keyJson), UpdateExpression: updateExpr };
+                      if (Object.keys(names).length > 0) payload.ExpressionAttributeNames = names;
+                      if (Object.keys(vals).length > 0) payload.ExpressionAttributeValues = vals;
+                      await awsJson("dynamodb", "DynamoDB_20120810", "UpdateItem", payload, "1.0", activeRegion);
+                      await doScan(selectedTable);
+                    })}>Update item</Button>
+                    <Button onClick={() => run("Deleted item", async () => { await awsJson("dynamodb", "DynamoDB_20120810", "DeleteItem", { TableName: selectedTable, Key: JSON.parse(keyJson) }, "1.0", activeRegion); await doScan(selectedTable); })}>Delete item</Button>
+                  </SpaceBetween>
+                  <Table
+                    variant="embedded"
+                    items={items}
+                    columnDefinitions={[{ id: "raw", header: "Item JSON", cell: (it) => <pre className="aws-mono" style={{ margin: 0, fontSize: 11 }}>{prettyJson(it)}</pre> }]}
+                    empty={<Box textAlign="center">Run Scan or Query to view items.</Box>}
+                  />
+                </SpaceBetween>
+              ),
+            },
+            {
+              id: "ttl",
+              label: `TTL & Backups (${backups.length})`,
+              content: (
+                <SpaceBetween size="m">
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Input value={ttlAttr} onChange={({ detail: d }) => setTtlAttr(d.value)} placeholder="ttl" />
+                    <Button onClick={() => run("Updated TTL", () => awsJson("dynamodb", "DynamoDB_20120810", "UpdateTimeToLive", { TableName: selectedTable, TimeToLiveSpecification: { Enabled: ttlStatus !== "ENABLED", AttributeName: ttlAttr } }, "1.0", activeRegion))}>
+                      {ttlStatus === "ENABLED" ? "Disable TTL" : "Enable TTL"}
+                    </Button>
+                    <Button onClick={() => run("Toggled PITR", () => awsJson("dynamodb", "DynamoDB_20120810", "UpdateContinuousBackups", { TableName: selectedTable, PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: pitrStatus !== "ENABLED" } }, "1.0", activeRegion))}>
+                      {pitrStatus === "ENABLED" ? "Disable PITR" : "Enable PITR"}
+                    </Button>
+                  </SpaceBetween>
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Input value={backupName} onChange={({ detail: d }) => setBackupName(d.value)} placeholder="manual-backup" />
+                    <Button variant="primary" disabled={!backupName.trim()} onClick={() => run("Created backup", async () => { await awsJson("dynamodb", "DynamoDB_20120810", "CreateBackup", { TableName: selectedTable, BackupName: backupName.trim() }, "1.0", activeRegion); setBackupName(""); })}>
+                      Create backup
+                    </Button>
+                  </SpaceBetween>
+                  <Table
+                    variant="embedded"
+                    items={backups}
+                    columnDefinitions={[
+                      { id: "name", header: "Backup name", cell: (b) => b.BackupName || "—" },
+                      { id: "st", header: "Status", cell: (b) => b.BackupStatus || "AVAILABLE" },
+                      { id: "act", header: "Action", cell: (b) => b.BackupArn && <Button variant="inline-link" onClick={() => run("Deleted backup", () => awsJson("dynamodb", "DynamoDB_20120810", "DeleteBackup", { BackupArn: b.BackupArn }, "1.0", activeRegion))}>Delete</Button> },
+                    ]}
+                    empty={<Box textAlign="center">No backups for this table.</Box>}
+                  />
+                </SpaceBetween>
+              ),
+            },
+            {
+              id: "tags",
+              label: `Tags (${tags.length})`,
+              content: (
+                <SpaceBetween size="m">
+                  <ColumnLayout columns={3}>
+                    <FormField label="Key"><Input value={tagKey} onChange={({ detail: d }) => setTagKey(d.value)} /></FormField>
+                    <FormField label="Value"><Input value={tagVal} onChange={({ detail: d }) => setTagVal(d.value)} /></FormField>
+                    <FormField label="Action">
+                      <Button disabled={!tagKey.trim() || !tableArn} onClick={() => run("Tagged table", async () => { await awsJson("dynamodb", "DynamoDB_20120810", "TagResource", { ResourceArn: tableArn, Tags: [{ Key: tagKey.trim(), Value: tagVal }] }, "1.0", activeRegion); setTagKey(""); setTagVal(""); })}>
+                        Add tag
+                      </Button>
+                    </FormField>
+                  </ColumnLayout>
+                  <Table
+                    variant="embedded"
+                    items={tags}
+                    columnDefinitions={[
+                      { id: "k", header: "Key", cell: (t) => <span className="aws-mono">{t.Key}</span> },
+                      { id: "v", header: "Value", cell: (t) => t.Value },
+                      { id: "rm", header: "Action", cell: (t) => <Button variant="inline-link" onClick={() => run("Removed tag", () => awsJson("dynamodb", "DynamoDB_20120810", "UntagResource", { ResourceArn: tableArn, TagKeys: [t.Key] }, "1.0", activeRegion))}>Remove</Button> },
+                    ]}
+                    empty={<Box textAlign="center">No tags.</Box>}
+                  />
+                </SpaceBetween>
+              ),
+            },
+          ]}
+        />
+      ),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, selectedTable, tables, detailQ.data, items, itemJson, keyJson, updateExpr, updateNames, updateVals, queryExpr, queryVals, ttlAttr, backupName, tagKey, tagVal, busy, activeRegion]);
+
+  if (view === "backups") {
+    const allBackups = backupsQ.data?.BackupSummaries ?? [];
+    return (
+      <SpaceBetween size="l">
+        <Table
+          loading={backupsQ.isLoading}
+          items={allBackups}
+          header={<Header variant="h1" counter={`(${allBackups.length})`} actions={<Button iconName="refresh" onClick={() => backupsQ.refetch()} />}><span className="aws-page-title-wrap"><ServiceIcon id="dynamodb" size="md" /><span>Backups</span></span></Header>}
+          columnDefinitions={[
+            { id: "name", header: "Backup name", cell: (b) => b.BackupName || "—" },
+            { id: "tbl", header: "Table", cell: (b) => b.TableName || "—" },
+            { id: "st", header: "Status", cell: (b) => <StatusIndicator type="success">{b.BackupStatus || "AVAILABLE"}</StatusIndicator> },
+            { id: "act", header: "Action", cell: (b) => b.BackupArn && <Button variant="inline-link" onClick={() => run("Deleted backup", () => awsJson("dynamodb", "DynamoDB_20120810", "DeleteBackup", { BackupArn: b.BackupArn }, "1.0", activeRegion))}>Delete</Button> },
+          ]}
+          empty={<Box textAlign="center">No DynamoDB backups yet.</Box>}
+        />
+      </SpaceBetween>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {view === "dashboard" && (
         <>
-          <Header variant="h1">DynamoDB Dashboard</Header>
+          <Header variant="h1"><span className="aws-page-title-wrap"><ServiceIcon id="dynamodb" size="md" /><span>DynamoDB Dashboard</span></span></Header>
           <Container>
             <ColumnLayout columns={2}>
               <div><Box variant="awsui-key-label">Tables</Box><Link fontSize="heading-xl" onFollow={() => navigate("dynamodb", "tables")}>{tables.length}</Link></div>
@@ -96,42 +343,23 @@ export function DynamoDBPage() {
           <Container>
             <SpaceBetween size="m">
               <SpaceBetween direction="horizontal" size="xs">
-                <Select
-                  selectedOption={exploreTable ? { value: exploreTable, label: exploreTable } : null}
-                  onChange={({ detail }) => setExploreTable(detail.selectedOption.value || "")}
-                  options={tables.map((t) => ({ value: t, label: t }))}
-                  placeholder="Select table"
-                />
-                <Button variant="primary" disabled={!exploreTable} loading={busy} onClick={() => scanTable(exploreTable)}>
-                  Scan table
-                </Button>
+                <Select selectedOption={exploreTable ? { value: exploreTable, label: exploreTable } : null} onChange={({ detail }) => setExploreTable(detail.selectedOption.value || "")} options={tables.map((t) => ({ value: t, label: t }))} placeholder="Select table" />
+                <Button variant="primary" disabled={!exploreTable} loading={busy} onClick={() => scanTable(exploreTable)}>Scan table</Button>
               </SpaceBetween>
               <FormField label="PutItem JSON (DynamoDB AttributeValue format)">
                 <Textarea rows={4} className="aws-code-editor" value={itemJson} onChange={({ detail }) => setItemJson(detail.value)} />
               </FormField>
-              <Button
-                disabled={!exploreTable}
-                loading={busy}
-                onClick={() =>
-                  run("Put item", async () => {
-                    const parsed = JSON.parse(itemJson);
-                    await awsJson("dynamodb", "DynamoDB_20120810", "PutItem", { TableName: exploreTable, Item: parsed }, "1.0", activeRegion);
-                    await scanTable(exploreTable);
-                  })
-                }
-              >
-                Create item (PutItem)
+              <Button disabled={!exploreTable} loading={busy} onClick={() => run("Put item", async () => { await awsJson("dynamodb", "DynamoDB_20120810", "PutItem", { TableName: exploreTable, Item: JSON.parse(itemJson) }, "1.0", activeRegion); await doScan(exploreTable); })}>
+                Put item
               </Button>
+              <Table
+                variant="embedded"
+                items={items}
+                columnDefinitions={[{ id: "raw", header: "Item JSON", cell: (it) => <pre className="aws-mono" style={{ margin: 0, fontSize: 12 }}>{prettyJson(it)}</pre> }]}
+                empty={<Box textAlign="center">Scan a table to inspect items.</Box>}
+              />
             </SpaceBetween>
           </Container>
-          <Table
-            header={<Header variant="h2" counter={`(${items.length})`}>Items</Header>}
-            items={items}
-            columnDefinitions={[
-              { id: "json", header: "Item JSON", cell: (it) => <pre className="aws-mono" style={{ margin: 0, fontSize: 11 }}>{prettyJson(it)}</pre> },
-            ]}
-            empty={<Box textAlign="center">Select a table and click Scan table.</Box>}
-          />
         </SpaceBetween>
       ) : (
         <Table
@@ -147,10 +375,8 @@ export function DynamoDBPage() {
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button disabled={!selectedTable} onClick={() => selectedTable && run("Deleted table", () => awsJson("dynamodb", "DynamoDB_20120810", "DeleteTable", { TableName: selectedTable }, "1.0", activeRegion))}>
-                    Delete
-                  </Button>
-                  <Button variant="primary" onClick={() => { setTblName(""); setCreateOpen(true); }}>Create table</Button>
+                  <Button disabled={!selectedTable} onClick={() => selectedTable && run(`Deleted table ${selectedTable}`, async () => { await awsJson("dynamodb", "DynamoDB_20120810", "DeleteTable", { TableName: selectedTable }, "1.0", activeRegion); setSelectedTable(null); })}>Delete</Button>
+                  <Button variant="primary" onClick={() => { setTblName(""); setSkName(""); setGsiName(""); setGsiPk(""); setCreateOpen(true); }}>Create table</Button>
                 </SpaceBetween>
               }
             >
@@ -162,22 +388,8 @@ export function DynamoDBPage() {
           preferences={tblCol.preferencesControl()}
           items={tblCol.pageItems}
           columnDefinitions={[
-            {
-              id: "name",
-              header: "Table name",
-              cell: (t) => (
-                <ResourceLabel type="table">
-                  <Link
-                    onFollow={() => {
-                      setExploreTable(t.name);
-                      navigate("dynamodb", "explore");
-                    }}
-                  >
-                    {t.name}
-                  </Link>
-                </ResourceLabel>
-              ),
-            },
+            { id: "name", header: "Name", cell: (t) => <ResourceLabel type="table"><Link onFollow={() => setSelectedTable(t.name)}>{t.name}</Link></ResourceLabel> },
+            { id: "explore", header: "Actions", cell: (t) => <Button variant="inline-link" onClick={() => { setExploreTable(t.name); navigate("dynamodb", "explore"); }}>Explore items</Button> },
           ]}
           empty={<Box textAlign="center">No DynamoDB tables yet.</Box>}
         />
@@ -196,19 +408,29 @@ export function DynamoDBPage() {
                 loading={busy}
                 onClick={() =>
                   run("Created table", async () => {
-                    await awsJson(
-                      "dynamodb",
-                      "DynamoDB_20120810",
-                      "CreateTable",
-                      {
-                        TableName: tblName.trim(),
-                        AttributeDefinitions: [{ AttributeName: pkName.trim(), AttributeType: pkType }],
-                        KeySchema: [{ AttributeName: pkName.trim(), KeyType: "HASH" }],
-                        BillingMode: "PAY_PER_REQUEST",
-                      },
-                      "1.0",
-                      activeRegion,
-                    );
+                    const attrDefs = [{ AttributeName: pkName.trim(), AttributeType: pkType }];
+                    const keySchema = [{ AttributeName: pkName.trim(), KeyType: "HASH" }];
+                    if (skName.trim()) {
+                      attrDefs.push({ AttributeName: skName.trim(), AttributeType: "S" });
+                      keySchema.push({ AttributeName: skName.trim(), KeyType: "RANGE" });
+                    }
+                    const payload: Record<string, unknown> = {
+                      TableName: tblName.trim(),
+                      BillingMode: "PAY_PER_REQUEST",
+                      AttributeDefinitions: attrDefs,
+                      KeySchema: keySchema,
+                    };
+                    if (gsiName.trim() && gsiPk.trim()) {
+                      if (!attrDefs.some((a) => a.AttributeName === gsiPk.trim())) {
+                        attrDefs.push({ AttributeName: gsiPk.trim(), AttributeType: "S" });
+                      }
+                      payload.GlobalSecondaryIndexes = [{
+                        IndexName: gsiName.trim(),
+                        KeySchema: [{ AttributeName: gsiPk.trim(), KeyType: "HASH" }],
+                        Projection: { ProjectionType: "ALL" },
+                      }];
+                    }
+                    await awsJson("dynamodb", "DynamoDB_20120810", "CreateTable", payload, "1.0", activeRegion);
                     setCreateOpen(false);
                   })
                 }
@@ -224,6 +446,11 @@ export function DynamoDBPage() {
           <ColumnLayout columns={2}>
             <FormField label="Partition key"><Input value={pkName} onChange={({ detail }) => setPkName(detail.value)} /></FormField>
             <FormField label="Type"><Select selectedOption={{ value: pkType, label: pkType }} onChange={({ detail }) => setPkType(detail.selectedOption.value || "S")} options={[{ value: "S", label: "String (S)" }, { value: "N", label: "Number (N)" }]} /></FormField>
+          </ColumnLayout>
+          <FormField label="Sort key (optional)"><Input value={skName} onChange={({ detail }) => setSkName(detail.value)} placeholder="sk" /></FormField>
+          <ColumnLayout columns={2}>
+            <FormField label="GSI name (optional)"><Input value={gsiName} onChange={({ detail }) => setGsiName(detail.value)} placeholder="gsi1" /></FormField>
+            <FormField label="GSI partition key"><Input value={gsiPk} onChange={({ detail }) => setGsiPk(detail.value)} placeholder="status" /></FormField>
           </ColumnLayout>
         </SpaceBetween>
       </Modal>

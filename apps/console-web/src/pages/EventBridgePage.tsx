@@ -1,41 +1,64 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
+import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
+import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Textarea from "@cloudscape-design/components/textarea";
-import { fetchDataOverview } from "../api";
-import { awsJson } from "../awsClient";
+import { fetchDataOverview, fetchEventRuleTargets, fetchSchedulerOverview } from "../api";
+import { awsJson, awsRest } from "../awsClient";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function EventBridgePage() {
-  const { route, activeRegion } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const view = route.view === "rules" ? "rules" : "buses";
+  const view = route.view === "rules" ? "rules" : route.view === "schedules" ? "schedules" : "buses";
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
+  const [activeBus, setActiveBus] = useState("default");
   const rulesQ = useQuery({
-    queryKey: ["eventbridge-rules", activeRegion],
-    queryFn: () => awsJson<{ Rules?: Array<{ Name?: string; State?: string; EventPattern?: string; ScheduleExpression?: string }> }>("events", "AWSEvents", "ListRules", {}, "1.1", activeRegion),
+    queryKey: ["eventbridge-rules", activeRegion, activeBus],
+    queryFn: () => awsJson<{ Rules?: Array<{ Name?: string; State?: string; EventPattern?: string; ScheduleExpression?: string }> }>("events", "AWSEvents", "ListRules", { EventBusName: activeBus }, "1.1", activeRegion),
     enabled: view === "rules",
   });
+  const rules = rulesQ.data?.Rules ?? [];
   const rulesCol = useResourceCollection({
-    items: rulesQ.data?.Rules ?? [],
+    items: rules,
     filterText: (r) => `${r.Name || ""} ${r.State || ""} ${r.EventPattern || ""} ${r.ScheduleExpression || ""}`,
+    resetKey: `${activeRegion}:${activeBus}`,
   });
   const busesCol = useResourceCollection({
     items: q.data?.buses ?? [],
     filterText: (b) => `${b.Name || ""} ${b.Arn || ""}`,
+    resetKey: activeRegion,
   });
 
+  const [selectedRule, setSelectedRule] = useState<string | null>(null);
+  const targetsQ = useQuery({
+    queryKey: ["eventbridge-targets", activeRegion, activeBus, selectedRule],
+    queryFn: () => fetchEventRuleTargets(selectedRule!, activeBus, activeRegion),
+    enabled: view === "rules" && Boolean(selectedRule) && rules.some((r) => r.Name === selectedRule),
+  });
+  const schedQ = useQuery({
+    queryKey: ["scheduler-overview", activeRegion],
+    queryFn: () => fetchSchedulerOverview(activeRegion),
+    enabled: view === "schedules",
+  });
+
+  // Forms
+  const [busOpen, setBusOpen] = useState(false);
+  const [newBusName, setNewBusName] = useState("");
   const [evBus, setEvBus] = useState("default");
   const [evSource, setEvSource] = useState("arena.app");
   const [evType, setEvType] = useState("OrderCreated");
@@ -44,7 +67,26 @@ export function EventBridgePage() {
   const [ruleOpen, setRuleOpen] = useState(false);
   const [ruleName, setRuleName] = useState("");
   const [rulePattern, setRulePattern] = useState('{"source":["arena.app"]}');
+  const [targetId, setTargetId] = useState("t1");
+  const [targetArn, setTargetArn] = useState("");
+
+  const [grpName, setGrpName] = useState("");
+  const [schedOpen, setSchedOpen] = useState(false);
+  const [schedName, setSchedName] = useState("");
+  const [schedGroup, setSchedGroup] = useState("default");
+  const [schedExpr, setSchedExpr] = useState("rate(5 minutes)");
+  const [schedTargetArn, setSchedTargetArn] = useState("");
+  const [schedRoleArn, setSchedRoleArn] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setActiveBus("default");
+  }, [activeRegion]);
+
+  useEffect(() => {
+    setSelectedRule(null);
+    clearSplitPanel();
+  }, [view, activeRegion, activeBus, clearSplitPanel]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -52,6 +94,8 @@ export function EventBridgePage() {
       await fn();
       notifySuccess(label);
       qc.invalidateQueries({ queryKey: ["eventbridge-rules"] });
+      qc.invalidateQueries({ queryKey: ["eventbridge-targets"] });
+      qc.invalidateQueries({ queryKey: ["scheduler-overview"] });
       qc.invalidateQueries({ queryKey: ["data"] });
     } catch (e) {
       notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
@@ -60,18 +104,122 @@ export function EventBridgePage() {
     }
   };
 
+  useEffect(() => {
+    if (view !== "rules" || !selectedRule || !rules.some((r) => r.Name === selectedRule)) {
+      clearSplitPanel();
+      return;
+    }
+    const targets = targetsQ.data?.targets ?? [];
+    setSplitPanel({
+      header: `Rule: ${selectedRule} (${activeBus})`,
+      content: (
+        <SpaceBetween size="m">
+          <ColumnLayout columns={3}>
+            <FormField label="Target ID"><Input value={targetId} onChange={({ detail }) => setTargetId(detail.value)} /></FormField>
+            <FormField label="Target ARN"><Input value={targetArn} onChange={({ detail }) => setTargetArn(detail.value)} placeholder="arn:aws:sqs:..." /></FormField>
+            <FormField label="Action">
+              <Button variant="primary" disabled={!targetId.trim() || !targetArn.trim()} onClick={() => run("Added target", () => awsJson("events", "AWSEvents", "PutTargets", { Rule: selectedRule, EventBusName: activeBus, Targets: [{ Id: targetId.trim(), Arn: targetArn.trim() }] }, "1.1", activeRegion))}>
+                Add target
+              </Button>
+            </FormField>
+          </ColumnLayout>
+          <Table
+            variant="embedded"
+            items={targets}
+            columnDefinitions={[
+              { id: "id", header: "ID", cell: (t) => <span className="aws-mono">{t.Id}</span> },
+              { id: "arn", header: "Target ARN", cell: (t) => <span className="aws-mono">{t.Arn}</span> },
+              { id: "act", header: "Action", cell: (t) => t.Id && <Button variant="inline-link" onClick={() => run("Removed target", () => awsJson("events", "AWSEvents", "RemoveTargets", { Rule: selectedRule, EventBusName: activeBus, Ids: [t.Id] }, "1.1", activeRegion))}>Remove</Button> },
+            ]}
+            empty={<Box textAlign="center">No targets attached.</Box>}
+          />
+        </SpaceBetween>
+      ),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, selectedRule, rules, activeBus, targetsQ.data, targetId, targetArn, activeRegion]);
+
+  if (view === "schedules") {
+    const groups = schedQ.data?.groups ?? [];
+    const schedules = schedQ.data?.schedules ?? [];
+    return (
+      <SpaceBetween size="l">
+        <Header variant="h1" actions={<Button variant="primary" onClick={() => { setSchedName(""); setSchedGroup("default"); setSchedOpen(true); }}>Create schedule</Button>}>
+          <span className="aws-page-title-wrap"><ServiceIcon id="eventbridge" size="md" /><span>EventBridge Scheduler</span></span>
+        </Header>
+        <Container
+          header={
+            <Header variant="h2" counter={`(${groups.length})`} actions={<SpaceBetween direction="horizontal" size="xs"><Input value={grpName} onChange={({ detail }) => setGrpName(detail.value)} placeholder="ops-group" /><Button disabled={!grpName.trim()} onClick={() => run("Created schedule group", async () => { await awsRest("scheduler", "CreateScheduleGroup", "POST", `/schedule-groups/${encodeURIComponent(grpName.trim())}`, { region: activeRegion, body: {} }); setGrpName(""); })}>Create group</Button></SpaceBetween>}>
+              Schedule groups
+            </Header>
+          }
+        >
+          <Table
+            loading={schedQ.isLoading}
+            items={groups}
+            columnDefinitions={[
+              { id: "name", header: "Name", cell: (g) => g.Name || "—" },
+              { id: "st", header: "State", cell: (g) => <StatusIndicator type="success">{g.State || "ACTIVE"}</StatusIndicator> },
+              { id: "arn", header: "ARN", cell: (g) => <span className="aws-mono">{g.Arn || "—"}</span> },
+              { id: "act", header: "Action", cell: (g) => g.Name && g.Name !== "default" ? <Button variant="inline-link" onClick={() => run("Deleted group", () => awsRest("scheduler", "DeleteScheduleGroup", "DELETE", `/schedule-groups/${encodeURIComponent(g.Name!)}`, { region: activeRegion }))}>Delete</Button> : "—" },
+            ]}
+            empty={<Box textAlign="center">No schedule groups.</Box>}
+          />
+        </Container>
+        <Container header={<Header variant="h2" counter={`(${schedules.length})`}>Schedules</Header>}>
+          <Table
+            items={schedules}
+            columnDefinitions={[
+              { id: "name", header: "Name", cell: (s) => s.Name || "—" },
+              { id: "grp", header: "Group", cell: (s) => s.GroupName || "default" },
+              { id: "expr", header: "Expression", cell: (s) => <span className="aws-mono">{s.ScheduleExpression || "—"}</span> },
+              { id: "st", header: "State", cell: (s) => s.State || "ENABLED" },
+              { id: "act", header: "Action", cell: (s) => s.Name && <Button variant="inline-link" onClick={() => run("Deleted schedule", () => { const qs = s.GroupName && s.GroupName !== "default" ? `?groupName=${encodeURIComponent(s.GroupName)}` : ""; return awsRest("scheduler", "DeleteSchedule", "DELETE", `/schedules/${encodeURIComponent(s.Name!)}${qs}`, { region: activeRegion }); })}>Delete</Button> },
+            ]}
+            empty={<Box textAlign="center">No schedules yet.</Box>}
+          />
+        </Container>
+        <Modal
+          visible={schedOpen}
+          onDismiss={() => setSchedOpen(false)}
+          header="Create schedule"
+          footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setSchedOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!schedName.trim() || !schedTargetArn.trim() || !schedRoleArn.trim()} onClick={() => run("Created schedule", async () => { const payload: Record<string, unknown> = { ScheduleExpression: schedExpr.trim(), FlexibleTimeWindow: { Mode: "OFF" }, Target: { Arn: schedTargetArn.trim(), RoleArn: schedRoleArn.trim() } }; if (schedGroup && schedGroup !== "default") payload.GroupName = schedGroup; await awsRest("scheduler", "CreateSchedule", "POST", `/schedules/${encodeURIComponent(schedName.trim())}`, { region: activeRegion, body: payload }); setSchedOpen(false); })}>Create</Button></SpaceBetween></Box>}
+        >
+          <SpaceBetween size="m">
+            <FormField label="Schedule name"><Input value={schedName} onChange={({ detail }) => setSchedName(detail.value)} placeholder="nightly-job" /></FormField>
+            <FormField label="Schedule group">
+              <Select
+                selectedOption={{ value: schedGroup, label: schedGroup }}
+                onChange={({ detail }) => setSchedGroup(detail.selectedOption.value || "default")}
+                options={(groups.length > 0 ? groups : [{ Name: "default" }]).map((g) => ({ value: g.Name || "default", label: g.Name || "default" }))}
+              />
+            </FormField>
+            <FormField label="Schedule expression"><Input value={schedExpr} onChange={({ detail }) => setSchedExpr(detail.value)} placeholder="rate(5 minutes)" /></FormField>
+            <FormField label="Target ARN"><Input value={schedTargetArn} onChange={({ detail }) => setSchedTargetArn(detail.value)} placeholder="arn:aws:sqs:..." /></FormField>
+            <FormField label="Execution Role ARN"><Input value={schedRoleArn} onChange={({ detail }) => setSchedRoleArn(detail.value)} placeholder="arn:aws:iam::..." /></FormField>
+          </SpaceBetween>
+        </Modal>
+      </SpaceBetween>
+    );
+  }
+
   if (view === "rules") {
-    const rules = rulesQ.data?.Rules ?? [];
+    const buses = q.data?.buses ?? [{ Name: "default" }];
     return (
       <SpaceBetween size="l">
         <Table
           loading={rulesQ.isLoading}
+          selectionType="single"
+          selectedItems={rules.filter((r) => r.Name === selectedRule)}
+          onSelectionChange={({ detail }) => setSelectedRule(detail.selectedItems[0]?.Name || null)}
+          trackBy="Name"
           header={
             <Header
               variant="h1"
               counter={`(${rulesCol.filteredItems.length}/${rules.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
+                  <Select selectedOption={{ value: activeBus, label: `Bus: ${activeBus}` }} onChange={({ detail }) => setActiveBus(detail.selectedOption.value || "default")} options={buses.map((b) => ({ value: b.Name || "default", label: b.Name || "default" }))} />
                   <Button iconName="refresh" onClick={() => rulesQ.refetch()} />
                   <Button variant="primary" onClick={() => { setRuleName(""); setRuleOpen(true); }}>Create rule</Button>
                 </SpaceBetween>
@@ -85,26 +233,31 @@ export function EventBridgePage() {
           preferences={rulesCol.preferencesControl()}
           items={rulesCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Name", cell: (r) => <ResourceLabel type="rule" name={r.Name || "—"} /> },
+            { id: "name", header: "Name", cell: (r) => <ResourceLabel type="rule"><Link onFollow={() => setSelectedRule(r.Name || null)}>{r.Name || "—"}</Link></ResourceLabel> },
             { id: "st", header: "State", cell: (r) => r.State || "ENABLED" },
             { id: "pat", header: "Pattern / Schedule", cell: (r) => <span className="aws-mono">{r.EventPattern || r.ScheduleExpression || "—"}</span> },
             {
               id: "del",
-              header: "Action",
+              header: "Actions",
               cell: (r) => r.Name ? (
-                <Button variant="inline-link" onClick={() => run(`Deleted rule ${r.Name}`, () => awsJson("events", "AWSEvents", "DeleteRule", { Name: r.Name }, "1.1", activeRegion))}>
-                  Delete
-                </Button>
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button variant="inline-link" onClick={() => run(r.State === "DISABLED" ? "Enabled rule" : "Disabled rule", () => awsJson("events", "AWSEvents", r.State === "DISABLED" ? "EnableRule" : "DisableRule", { Name: r.Name, EventBusName: activeBus }, "1.1", activeRegion))}>
+                    {r.State === "DISABLED" ? "Enable" : "Disable"}
+                  </Button>
+                  <Button variant="inline-link" onClick={() => run(`Deleted rule ${r.Name}`, async () => { await awsJson("events", "AWSEvents", "DeleteRule", { Name: r.Name, EventBusName: activeBus }, "1.1", activeRegion); if (selectedRule === r.Name) setSelectedRule(null); })}>
+                    Delete
+                  </Button>
+                </SpaceBetween>
               ) : null,
             },
           ]}
-          empty={<Box textAlign="center">No EventBridge rules yet.</Box>}
+          empty={<Box textAlign="center">No EventBridge rules on bus {activeBus}.</Box>}
         />
         <Modal
           visible={ruleOpen}
           onDismiss={() => setRuleOpen(false)}
           header="Create EventBridge rule"
-          footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setRuleOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created rule", async () => { JSON.parse(rulePattern); await awsJson("events", "AWSEvents", "PutRule", { Name: ruleName.trim(), EventPattern: rulePattern, State: "ENABLED" }, "1.1", activeRegion); setRuleOpen(false); })}>Create rule</Button></SpaceBetween></Box>}
+          footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setRuleOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created rule", async () => { JSON.parse(rulePattern); await awsJson("events", "AWSEvents", "PutRule", { Name: ruleName.trim(), EventBusName: activeBus, EventPattern: rulePattern, State: "ENABLED" }, "1.1", activeRegion); setRuleOpen(false); })}>Create rule</Button></SpaceBetween></Box>}
         >
           <SpaceBetween size="m">
             <FormField label="Rule name"><Input value={ruleName} onChange={({ detail }) => setRuleName(detail.value)} placeholder="order-events" /></FormField>
@@ -119,7 +272,15 @@ export function EventBridgePage() {
     <SpaceBetween size="l">
       <Table
         loading={q.isLoading}
-        header={<Header variant="h1" counter={`(${busesCol.filteredItems.length}/${(q.data?.buses ?? []).length})`}><span className="aws-page-title-wrap"><ServiceIcon id="eventbridge" size="md" /><span>Event buses</span></span></Header>}
+        header={
+          <Header
+            variant="h1"
+            counter={`(${busesCol.filteredItems.length}/${(q.data?.buses ?? []).length})`}
+            actions={<Button variant="primary" onClick={() => { setNewBusName(""); setBusOpen(true); }}>Create event bus</Button>}
+          >
+            <span className="aws-page-title-wrap"><ServiceIcon id="eventbridge" size="md" /><span>Event buses</span></span>
+          </Header>
+        }
         filter={busesCol.filterControl("Filter event buses")}
         pagination={busesCol.paginationControl()}
         preferences={busesCol.preferencesControl()}
@@ -127,6 +288,7 @@ export function EventBridgePage() {
         columnDefinitions={[
           { id: "name", header: "Name", cell: (b) => <ResourceLabel type="event-bus" name={b.Name || "default"} /> },
           { id: "arn", header: "ARN", cell: (b) => <span className="aws-mono">{b.Arn || "—"}</span> },
+          { id: "act", header: "Action", cell: (b) => b.Name && b.Name !== "default" ? <Button variant="inline-link" onClick={() => run(`Deleted bus ${b.Name}`, () => awsJson("events", "AWSEvents", "DeleteEventBus", { Name: b.Name }, "1.1", activeRegion))}>Delete</Button> : "—" },
         ]}
         empty={<Box textAlign="center">No event buses loaded.</Box>}
       />
@@ -136,22 +298,19 @@ export function EventBridgePage() {
           <FormField label="Source"><Input value={evSource} onChange={({ detail }) => setEvSource(detail.value)} /></FormField>
           <FormField label="Detail type"><Input value={evType} onChange={({ detail }) => setEvType(detail.value)} /></FormField>
           <FormField label="Detail JSON"><Textarea rows={4} className="aws-code-editor" value={evDetail} onChange={({ detail }) => setEvDetail(detail.value)} /></FormField>
-          <Button
-            variant="primary"
-            loading={busy}
-            onClick={() =>
-              run("Published event to EventBridge", async () => {
-                JSON.parse(evDetail);
-                await awsJson("events", "AWSEvents", "PutEvents", {
-                  Entries: [{ EventBusName: evBus, Source: evSource, DetailType: evType, Detail: evDetail }],
-                }, "1.1", activeRegion);
-              })
-            }
-          >
+          <Button variant="primary" loading={busy} onClick={() => run("Published event to EventBridge", async () => { JSON.parse(evDetail); await awsJson("events", "AWSEvents", "PutEvents", { Entries: [{ EventBusName: evBus, Source: evSource, DetailType: evType, Detail: evDetail }] }, "1.1", activeRegion); })}>
             Send event
           </Button>
         </SpaceBetween>
       </Container>
+      <Modal
+        visible={busOpen}
+        onDismiss={() => setBusOpen(false)}
+        header="Create custom event bus"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setBusOpen(false)}>Cancel</Button><Button variant="primary" disabled={!newBusName.trim()} onClick={() => run("Created event bus", async () => { await awsJson("events", "AWSEvents", "CreateEventBus", { Name: newBusName.trim() }, "1.1", activeRegion); setBusOpen(false); })}>Create</Button></SpaceBetween></Box>}
+      >
+        <FormField label="Bus name"><Input value={newBusName} onChange={({ detail }) => setNewBusName(detail.value)} placeholder="orders-bus" /></FormField>
+      </Modal>
     </SpaceBetween>
   );
 }

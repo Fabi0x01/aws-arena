@@ -881,6 +881,7 @@ func (h *Handler) routes() {
 	h.registerM3Routes()
 	h.registerM4Routes()
 	h.registerM9Routes()
+	h.registerM10Routes()
 
 	h.mux.HandleFunc("GET /api/console/s3/buckets", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
@@ -1529,18 +1530,16 @@ func stampSessionToken(req *http.Request, caller *sts.CallerIdentity) {
 }
 
 func extractXMLValue(xmlBody, tag string) string {
-	open := "<" + tag + ">"
-	closeTag := "</" + tag + ">"
-	start := strings.Index(xmlBody, open)
-	if start < 0 {
+	_, contentStart := findOpenTag(xmlBody, tag)
+	if contentStart < 0 {
 		return ""
 	}
-	start += len(open)
-	end := strings.Index(xmlBody[start:], closeTag)
+	closeTag := "</" + tag + ">"
+	end := strings.Index(xmlBody[contentStart:], closeTag)
 	if end < 0 {
 		return ""
 	}
-	return xmlBody[start : start+end]
+	return xmlBody[contentStart : contentStart+end]
 }
 
 func (h *Handler) callGateway(ctx context.Context, caller *sts.CallerIdentity, region, service, method, path string, headers map[string]string, body []byte) (int, string) {

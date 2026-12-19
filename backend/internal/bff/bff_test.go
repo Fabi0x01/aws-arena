@@ -1027,3 +1027,180 @@ func TestM9BFFEndpoints(t *testing.T) {
 		t.Fatalf("cognito/detail failed: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestM10BFFEndpoints(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "bff_m10.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	reg, err := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	sess, err := sm.StartSession(context.Background(), arena.StartSessionRequest{
+		AccountID: "111111111111", Regions: []string{"us-east-1"}, StartingPrincipalARN: "arn:aws:iam::111111111111:root",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	caller, _ := stsSvc.SeedPrincipal(context.Background(), sess.ID, sess.AccountID, sess.StartingPrincipalARN, true)
+	extra := map[string]gateway.ServiceHandler{
+		"dynamodb": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+			switch p.Operation {
+			case "DescribeTable":
+				_, _ = w.Write([]byte(`{"Table":{"TableName":"t1","TableArn":"arn:aws:dynamodb:us-east-1:111111111111:table/t1"}}`))
+			case "DescribeTimeToLive":
+				_, _ = w.Write([]byte(`{"TimeToLiveDescription":{"TimeToLiveStatus":"ENABLED"}}`))
+			case "DescribeContinuousBackups":
+				_, _ = w.Write([]byte(`{"ContinuousBackupsDescription":{"ContinuousBackupsStatus":"ENABLED"}}`))
+			case "ListBackups":
+				_, _ = w.Write([]byte(`{"BackupSummaries":[{"BackupName":"b1"}]}`))
+			case "ListTagsOfResource":
+				_, _ = w.Write([]byte(`{"Tags":[{"Key":"env","Value":"m10"}]}`))
+			}
+			return true
+		}),
+		"sqs": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+			if p.Operation == "GetQueueAttributes" {
+				_, _ = w.Write([]byte(`{"Attributes":{"QueueArn":"arn:aws:sqs:us-east-1:111111111111:q1"}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"Tags":{"tier":"core"}}`))
+			}
+			return true
+		}),
+		"sns": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "text/xml")
+			switch p.Operation {
+			case "GetTopicAttributes":
+				_, _ = w.Write([]byte(`<Response><Attributes><entry><key>DisplayName</key><value>orders</value></entry></Attributes></Response>`))
+			case "ListSubscriptionsByTopic":
+				_, _ = w.Write([]byte(`<Response><Subscriptions><memberExtra><Protocol>bad</Protocol></memberExtra><member xmlns="http://sns.amazonaws.com/doc/2010-03-31/"><Protocol>sqs</Protocol><SubscriptionArn>sub1</SubscriptionArn></member></Subscriptions></Response>`))
+			default:
+				_, _ = w.Write([]byte(`<Response><Tags><member xmlns="http://sns.amazonaws.com/doc/2010-03-31/"><Key>env</Key><Value>m10</Value></member></Tags></Response>`))
+			}
+			return true
+		}),
+		"events": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			_, _ = w.Write([]byte(`{"Targets":[{"Id":"t1","Arn":"arn:aws:sqs:us-east-1:111111111111:q1"}]}`))
+			return true
+		}),
+		"scheduler": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			if p.Operation == "ListScheduleGroups" {
+				_, _ = w.Write([]byte(`{"ScheduleGroups":[{"Name":"default"}]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"Schedules":[{"Name":"nightly"}]}`))
+			}
+			return true
+		}),
+		"states": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			switch p.Operation {
+			case "DescribeStateMachine":
+				_, _ = w.Write([]byte(`{"name":"sm1","definition":"{\"StartAt\":\"A\",\"States\":{\"A\":{\"Type\":\"Pass\",\"End\":true}}}"}`))
+			case "ListExecutions":
+				_, _ = w.Write([]byte(`{"executions":[{"executionArn":"ex1","status":"SUCCEEDED"}]}`))
+			case "ListTagsForResource":
+				_, _ = w.Write([]byte(`{"tags":[{"key":"env","value":"m10"}]}`))
+			case "DescribeExecution":
+				_, _ = w.Write([]byte(`{"executionArn":"ex1","status":"SUCCEEDED"}`))
+			case "GetExecutionHistory":
+				_, _ = w.Write([]byte(`{"events":[{"id":1,"type":"ExecutionStarted"}]}`))
+			}
+			return true
+		}),
+		"kinesis": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			if p.Operation == "DescribeStream" {
+				_, _ = w.Write([]byte(`{"StreamDescription":{"StreamName":"ks1","Shards":[{"ShardId":"shardId-0"}]}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"Tags":[{"Key":"env","Value":"m10"}]}`))
+			}
+			return true
+		}),
+		"firehose": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			if p.Operation == "ListDeliveryStreams" {
+				_, _ = w.Write([]byte(`{"DeliveryStreamNames":["fh1"]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"DeliveryStreamDescription":{"DeliveryStreamName":"fh1","DeliveryStreamStatus":"ACTIVE"}}`))
+			}
+			return true
+		}),
+		"rds": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "text/xml")
+			switch p.Operation {
+			case "DescribeDBSnapshots":
+				_, _ = w.Write([]byte(`<R><DBSnapshot><DBSnapshotIdentifier>snap1</DBSnapshotIdentifier></DBSnapshot></R>`))
+			case "DescribeDBSubnetGroups":
+				_, _ = w.Write([]byte(`<R><DBSubnetGroup><DBSubnetGroupName>sng1</DBSubnetGroupName></DBSubnetGroup></R>`))
+			default:
+				_, _ = w.Write([]byte(`<R><DBParameterGroup><DBParameterGroupName>pg1</DBParameterGroupName></DBParameterGroup></R>`))
+			}
+			return true
+		}),
+		"elasticache": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "text/xml")
+			switch p.Operation {
+			case "DescribeReplicationGroups":
+				_, _ = w.Write([]byte(`<DescribeReplicationGroupsResponse><DescribeReplicationGroupsResult><ReplicationGroupsList><ReplicationGroup><ReplicationGroupId>rg1</ReplicationGroupId><Description>desc</Description><Status>available</Status><NodeGroups><NodeGroup><PrimaryEndpoint><Address>rg1.local</Address><Port>6379</Port></PrimaryEndpoint></NodeGroup></NodeGroups></ReplicationGroup></ReplicationGroupsList></DescribeReplicationGroupsResult></DescribeReplicationGroupsResponse>`))
+			case "DescribeSnapshots":
+				_, _ = w.Write([]byte(`<R><Snapshot><SnapshotName>esnap1</SnapshotName></Snapshot></R>`))
+			default:
+				_, _ = w.Write([]byte(`<R><CacheSubnetGroup><CacheSubnetGroupName>csng1</CacheSubnetGroupName></CacheSubnetGroup></R>`))
+			}
+			return true
+		}),
+	}
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, extra)
+	h := New(Deps{Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, Gateway: gw, DefaultCaller: func(string) *sts.CallerIdentity { return caller }})
+	do := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = sess.ID + ".console.localhost:8080"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	checks := []struct {
+		path string
+		want string
+	}{
+		{"/api/console/dynamodb/tables/t1/detail", `"b1"`},
+		{"/api/console/sqs/queues/detail?url=http://localhost/q1", `"tier":"core"`},
+		{"/api/console/sns/topics/detail?arn=arn:aws:sns:us-east-1:111111111111:t1", `"sub1"`},
+		{"/api/console/sns/topics/detail?arn=arn:aws:sns:us-east-1:111111111111:t1", `"Value":"m10"`},
+		{"/api/console/events/rules/r1/targets?bus=default", `"t1"`},
+		{"/api/console/scheduler/overview", `"nightly"`},
+		{"/api/console/states/machines/detail?arn=arn:aws:states:us-east-1:111111111111:stateMachine:sm1", `"ex1"`},
+		{"/api/console/states/executions/history?arn=ex1", `"ExecutionStarted"`},
+		{"/api/console/kinesis/streams/ks1/detail", `"shardId-0"`},
+		{"/api/console/firehose/overview", `"fh1"`},
+		{"/api/console/firehose/overview", `"truncated":false`},
+		{"/api/console/firehose/overview", `"errors":{}`},
+		{"/api/console/rds/extras", `"snap1"`},
+		{"/api/console/elasticache/extras", `"PrimaryEndpoint":"rg1.local:6379"`},
+	}
+	for _, tc := range checks {
+		rec := do(tc.path)
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("GET %s -> %d %s (want %s)", tc.path, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
+}
+
+func TestXMLHelpersHandleAttributesAndSelfClosing(t *testing.T) {
+	sample := `<Response><Subscriptions><member attr="x"/><member xmlns="http://sns.amazonaws.com/doc/2010-03-31/"><Protocol xmlns="ns">sqs</Protocol><SubscriptionArn>sub-ok</SubscriptionArn></member></Subscriptions></Response>`
+	blocks := parseXMLBlocks(sample, "member", []string{"Protocol", "SubscriptionArn"})
+	if len(blocks) != 1 || blocks[0]["Protocol"] != "sqs" || blocks[0]["SubscriptionArn"] != "sub-ok" {
+		t.Fatalf("unexpected parseXMLBlocks result: %+v", blocks)
+	}
+}

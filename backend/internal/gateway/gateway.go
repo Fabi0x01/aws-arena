@@ -107,6 +107,9 @@ func (g *Gateway) emulatorClient(containerID string, caPEM []byte) *http.Client 
 		},
 	}
 	g.clientMu.Lock()
+	if g.clients == nil {
+		g.clients = map[string]*http.Client{}
+	}
 	g.clients[containerID] = c
 	g.clientMu.Unlock()
 	return c
@@ -332,6 +335,40 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				})
 				errMsg := fmt.Sprintf("%s. Encoded authorization failure message: %s", dec.Reason, base64.StdEncoding.EncodeToString(encPayload))
 				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, errMsg)
+				return
+			}
+		}
+		// Enforce iam:PassRole for execution roles referenced by scheduler/firehose/states/events.
+		for _, roleARN := range extractExecutionRoleARNs(parsed, body) {
+			passCtx := map[string]string{}
+			for k, v := range parsed.Context {
+				passCtx[k] = v
+			}
+			passCtx["iam:PassedToService"] = parsed.Service + ".amazonaws.com"
+			dec := g.eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
+				AccountID:           caller.AccountID,
+				ManagementAccountID: mgmtAcct,
+				PrincipalARN:        caller.PrincipalARN,
+				ParentPrincipalARN:  caller.ParentPrincipalARN,
+				Action:              "iam:PassRole",
+				Resource:            roleARN,
+				Context:             passCtx,
+				SourceVpce:          sourceVpce,
+				ViaVPCE:             sourceVpce != "",
+				SessionPolicy:       caller.SessionPolicy,
+				SCPLevels:           scpLevels,
+			})
+			if !dec.Allowed {
+				errCode := "AccessDenied"
+				if parsed.Protocol == "json-1.1" {
+					errCode = "AccessDeniedException"
+				}
+				recordAudit(r.Context(), g.store, AuditEvent{
+					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+					Service: parsed.Service, Action: "iam:PassRole", PrincipalARN: caller.PrincipalARN,
+					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+				})
+				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "iam:PassRole denied for "+roleARN+": "+dec.Reason)
 				return
 			}
 		}
@@ -585,6 +622,7 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 		writeProtocolError(w, p.Protocol, http.StatusBadGateway, "EmulatorUnavailable", "managed aws-emulator instance not running")
 		return
 	}
+	g.syncExecutionRolesToEmulator(r.Context(), inst, p, sid, accountID, body)
 	skipRewrite := isS3ObjectDataOp(p)
 	normBody := body
 	if !skipRewrite {
