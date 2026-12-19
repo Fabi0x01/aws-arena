@@ -11,6 +11,8 @@ import { VPCPage } from "./pages/VPCPage";
 import { EC2Page } from "./pages/EC2Page";
 import { S3Page } from "./pages/S3Page";
 import { KMSPage } from "./pages/KMSPage";
+import { OrganizationsPage } from "./pages/OrganizationsPage";
+import { ControlTowerPage } from "./pages/ControlTowerPage";
 
 export default function App() {
   const [page, setPage] = useState("home");
@@ -46,6 +48,8 @@ export default function App() {
   if (page === "ec2") body = <EC2Page onConnect={(id) => setShellTarget({ path: `/ws/terminal/ec2/${id}`, title: `EC2 Instance Connect: ${id}` })} />;
   if (page === "s3") body = <S3Page />;
   if (page === "kms") body = <KMSPage />;
+  if (page === "organizations") body = <OrganizationsPage />;
+  if (page === "controltower") body = <ControlTowerPage />;
 
   return (
     <ConsoleShell

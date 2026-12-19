@@ -6,14 +6,16 @@ import FormField from "@cloudscape-design/components/form-field";
 import Input from "@cloudscape-design/components/input";
 import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
+import type { AccountOption } from "../api";
 
 interface SwitchRoleModalProps {
   visible: boolean;
+  accounts?: AccountOption[];
   onDismiss: () => void;
   onSwitched: (principalARN: string) => void;
 }
 
-export function SwitchRoleModal({ visible, onDismiss, onSwitched }: SwitchRoleModalProps) {
+export function SwitchRoleModal({ visible, accounts = [], onDismiss, onSwitched }: SwitchRoleModalProps) {
   const [roleArn, setRoleArn] = useState("");
   const [sessionName, setSessionName] = useState("console-user");
   const [externalId, setExternalId] = useState("");
@@ -67,6 +69,20 @@ export function SwitchRoleModal({ visible, onDismiss, onSwitched }: SwitchRoleMo
     >
       <SpaceBetween size="m">
         {error && <Alert type="error">{error}</Alert>}
+        {accounts.length > 0 && (
+          <FormField label="Quick-fill member account">
+            <SpaceBetween direction="horizontal" size="xs">
+              {accounts.map((a) => (
+                <Button
+                  key={a.id}
+                  onClick={() => setRoleArn(`arn:aws:iam::${a.id}:role/${a.role}`)}
+                >
+                  {a.name} ({a.id})
+                </Button>
+              ))}
+            </SpaceBetween>
+          </FormField>
+        )}
         <FormField label="Role ARN">
           <Input value={roleArn} onChange={({ detail }) => setRoleArn(detail.value)} placeholder="arn:aws:iam::111111111111:role/ReadRole" />
         </FormField>
