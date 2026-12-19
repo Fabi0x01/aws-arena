@@ -96,6 +96,37 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		return p, nil
 	}
 
+	if svc == "controltower" {
+		p.Protocol = "rest-json"
+		switch r.URL.Path {
+		case "/create-landing-zone":
+			p.Operation = "CreateLandingZone"
+		case "/get-landing-zone":
+			p.Operation = "GetLandingZone"
+		case "/list-landing-zones":
+			p.Operation = "ListLandingZones"
+		case "/delete-landing-zone":
+			p.Operation = "DeleteLandingZone"
+		case "/enable-control":
+			p.Operation = "EnableControl"
+		case "/disable-control":
+			p.Operation = "DisableControl"
+		case "/list-enabled-controls":
+			p.Operation = "ListEnabledControls"
+		case "/get-enabled-control":
+			p.Operation = "GetEnabledControl"
+		case "/provision-account":
+			p.Operation = "ProvisionAccount"
+		case "/list-compliance-findings":
+			p.Operation = "ListComplianceFindings"
+		default:
+			p.Operation = r.Method
+		}
+		p.Action = svc + ":" + p.Operation
+		p.ResourceARNs = []string{"*"}
+		return p, nil
+	}
+
 	p.Protocol = "rest-json"
 	p.Operation = r.Method
 	p.Action = svc + ":" + r.Method

@@ -217,6 +217,64 @@ func TestNormalizeAccountIDSkipsBinaryContentTypes(t *testing.T) {
 	}
 }
 
+func TestGatewayEnforcesSCPLevelsAndLazyMemberEmulator(t *testing.T) {
+	gw, _, sess, mgmtCaller, iamStore, eval := setupTestGateway(t)
+	ctx := context.Background()
+
+	memberAcct := "222222222222"
+	memberARN := "arn:aws:iam::" + memberAcct + ":role/Admin"
+	_, _ = iamStore.CreateRole(ctx, sess.ID, memberAcct, "Admin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, memberARN, "All", iam.PolicyDoc{
+		Version: "2012-10-17", Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
+	memberCaller, _ := gw.stsSvc.SeedPrincipal(ctx, sess.ID, memberAcct, memberARN, false)
+
+	denyPut := iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Deny", Action: iam.StringOrSlice{"s3:PutObject"}, Resource: iam.StringOrSlice{"*"}}},
+	}
+	allowAll := iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	}
+	gw.SetSCPLookup(func(_ context.Context, _, acctID string) (string, [][]iam.PolicyDoc) {
+		if acctID == memberAcct {
+			return "111111111111", [][]iam.PolicyDoc{{allowAll, denyPut}}
+		}
+		return "111111111111", nil
+	})
+	gw.SetAccountValidator(func(_ context.Context, _, acctID string) bool {
+		return acctID == memberAcct
+	})
+
+	// Member account s3:PutObject blocked by SCP.
+	mReq := httptest.NewRequest(http.MethodPut, "/b/k", strings.NewReader("x"))
+	SignRequestV4(mReq, []byte("x"), memberCaller.AccessKeyID, memberCaller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	mRec := httptest.NewRecorder()
+	gw.ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusForbidden {
+		t.Fatalf("expected member s3:PutObject blocked by SCP, got %d: %s", mRec.Code, mRec.Body.String())
+	}
+
+	// Management account bypasses SCP (dispatched to mock S3 handler).
+	var mgmtHit bool
+	gw.RegisterService("s3", handlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *ParsedRequest, c *sts.CallerIdentity) bool {
+		if c.AccountID == "111111111111" {
+			mgmtHit = true
+		}
+		w.WriteHeader(http.StatusOK)
+		return true
+	}))
+	pReq := httptest.NewRequest(http.MethodPut, "/b/k", strings.NewReader("x"))
+	SignRequestV4(pReq, []byte("x"), mgmtCaller.AccessKeyID, mgmtCaller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	pRec := httptest.NewRecorder()
+	gw.ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusOK || !mgmtHit {
+		t.Fatalf("expected mgmt account allowed, got code=%d hit=%v", pRec.Code, mgmtHit)
+	}
+}
+
 func TestProxyPreservesHeadContentLengthAndSetsGetContentLength(t *testing.T) {
 	gw, _, sess, caller, _, _ := setupTestGateway(t)
 

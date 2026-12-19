@@ -31,8 +31,8 @@ difficulty: easy
 setup_steps:
   - id: s1
     type: aws.call
-    service: organizations
-    action: CreateAccount
+    service: lambda
+    action: CreateFunction
 `
 	if err := os.WriteFile(filepath.Join(badDir, "bad.yaml"), []byte(badYAML), 0o644); err != nil {
 		t.Fatal(err)

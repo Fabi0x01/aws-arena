@@ -2,6 +2,7 @@ package arena
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,6 +15,7 @@ import (
 type ActionStep struct {
 	ID             string            `yaml:"id" json:"id"`
 	Type           string            `yaml:"type" json:"type"` // aws.call | ec2.exec
+	Account        string            `yaml:"account,omitempty" json:"account,omitempty"`
 	Service        string            `yaml:"service,omitempty" json:"service,omitempty"`
 	Action         string            `yaml:"action,omitempty" json:"action,omitempty"`
 	Params         map[string]any    `yaml:"params,omitempty" json:"params,omitempty"`
@@ -45,37 +47,40 @@ type ScenarioEnvelope struct {
 	Checks            []CheckSpec  `yaml:"checks" json:"checks"`
 }
 
-// LoadScenarios reads all *.yaml scenario files in dir and validates every aws.call
-// step against the compiled Capability Registry.
+// LoadScenarios recursively reads all *.yaml/*.yml scenario files under dir and validates
+// every aws.call step against the compiled Capability Registry.
 func LoadScenarios(dir string, reg *registry.Registry) ([]ScenarioEnvelope, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("read scenarios dir %s: %w", dir, err)
-	}
 	var out []ScenarioEnvelope
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
-		name := ent.Name()
+		if d.IsDir() {
+			return nil
+		}
+		name := d.Name()
 		if !strings.HasSuffix(name, ".yaml") && !strings.HasSuffix(name, ".yml") {
-			continue
+			return nil
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, name))
+		raw, err := os.ReadFile(path)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var env ScenarioEnvelope
 		if err := yaml.Unmarshal(raw, &env); err != nil {
-			return nil, fmt.Errorf("parse %s: %w", name, err)
+			return fmt.Errorf("parse %s: %w", name, err)
 		}
 		if err := validateSteps(env.ID, env.SetupSteps, reg); err != nil {
-			return nil, err
+			return err
 		}
 		if err := validateSteps(env.ID, env.SolutionSteps, reg); err != nil {
-			return nil, err
+			return err
 		}
 		out = append(out, env)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read scenarios dir %s: %w", dir, err)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil

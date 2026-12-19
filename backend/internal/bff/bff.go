@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
+	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
+	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"golang.org/x/sync/errgroup"
@@ -30,6 +32,8 @@ type Deps struct {
 	STS           *sts.Service
 	EC2Store      *ec2cp.Store
 	Gateway       *gateway.Gateway
+	Orgs          *orgs.Service
+	ControlTower  *controltower.Service
 	DefaultCaller func(sessionID string) *sts.CallerIdentity
 }
 
@@ -59,11 +63,13 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /api/console/session", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
 		caller := h.resolveCaller(r, sess.ID)
+		activeAcct := sess.AccountID
 		principalARN := sess.StartingPrincipalARN
 		accessKey := ""
 		secretKey := ""
 		expiresAt := ""
 		if caller != nil {
+			activeAcct = caller.AccountID
 			principalARN = caller.PrincipalARN
 			accessKey = caller.AccessKeyID
 			secretKey = caller.SecretAccessKey
@@ -71,19 +77,59 @@ func (h *Handler) routes() {
 				expiresAt = caller.ExpiresAt.Format(time.RFC3339)
 			}
 		}
+		type accountOption struct {
+			ID       string `json:"id"`
+			Name     string `json:"name"`
+			Email    string `json:"email"`
+			Role     string `json:"role"`
+			ParentID string `json:"parent_id,omitempty"`
+		}
+		accounts := []accountOption{{
+			ID: sess.AccountID, Name: "Management", Email: fmt.Sprintf("mgmt+%s@arena.local", sess.AccountID), Role: "ArenaAdmin",
+		}}
+		if h.deps.Orgs != nil {
+			if list, err := h.deps.Orgs.Store().ListAllAccounts(r.Context(), sess.ID); err == nil && len(list) > 0 {
+				accounts = make([]accountOption, 0, len(list))
+				for _, a := range list {
+					roleName := "OrganizationAccountAccessRole"
+					if a.ID == sess.AccountID {
+						roleName = "ArenaAdmin"
+					}
+					accounts = append(accounts, accountOption{
+						ID: a.ID, Name: a.Name, Email: a.Email, Role: roleName, ParentID: a.ParentID,
+					})
+				}
+			}
+		}
 		cliEnv := fmt.Sprintf(
 			"export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s",
 			sess.GatewayURL, sess.Regions[0], accessKey, secretKey,
 		)
+		if caller != nil && strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
+			cliEnv += " AWS_SESSION_TOKEN=" + caller.SessionToken
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"session_id":    sess.ID,
-			"account_id":    sess.AccountID,
-			"regions":       sess.Regions,
-			"air_gapped":    sess.AirGapped,
-			"principal_arn": principalARN,
-			"expires_at":    expiresAt,
-			"cli_env":       cliEnv,
+			"session_id":            sess.ID,
+			"account_id":            activeAcct,
+			"management_account_id": sess.AccountID,
+			"accounts":              accounts,
+			"regions":               sess.Regions,
+			"air_gapped":            sess.AirGapped,
+			"principal_arn":         principalARN,
+			"expires_at":            expiresAt,
+			"cli_env":               cliEnv,
 		})
+	})
+
+	h.mux.HandleFunc("POST /api/console/switch-back", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{
+			Name:     consoleCookieName,
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			MaxAge:   -1,
+		})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "reset"})
 	})
 
 	h.mux.HandleFunc("POST /api/console/switch-role", func(w http.ResponseWriter, r *http.Request) {
@@ -125,34 +171,38 @@ func (h *Handler) routes() {
 
 	h.mux.HandleFunc("GET /api/console/home", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		acct := sess.AccountID
+		if c := h.resolveCaller(r, sess.ID); c != nil {
+			acct = c.AccountID
+		}
 		ctx := r.Context()
 		var mu sync.Mutex
 		counts := map[string]int{"iam": 0, "vpc": 0, "ec2": 0, "ebs": 0, "s3": 0, "kms": 0}
 		g, gctx := errgroup.WithContext(ctx)
 
 		g.Go(func() error {
-			ps, _ := h.deps.IAMStore.ListPrincipals(gctx, sess.ID, "")
+			ps, _ := h.deps.IAMStore.ListPrincipalsByAccount(gctx, sess.ID, acct, "")
 			mu.Lock()
 			counts["iam"] = len(ps)
 			mu.Unlock()
 			return nil
 		})
 		g.Go(func() error {
-			vpcs, _ := ec2cp.ListTyped[ec2cp.VPC](gctx, h.deps.EC2Store, sess.ID, "vpc")
+			vpcs, _ := ec2cp.ListTypedByAccount[ec2cp.VPC](gctx, h.deps.EC2Store, sess.ID, acct, "vpc")
 			mu.Lock()
 			counts["vpc"] = len(vpcs)
 			mu.Unlock()
 			return nil
 		})
 		g.Go(func() error {
-			insts, _ := ec2cp.ListTyped[ec2cp.Instance](gctx, h.deps.EC2Store, sess.ID, "instance")
+			insts, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](gctx, h.deps.EC2Store, sess.ID, acct, "instance")
 			mu.Lock()
 			counts["ec2"] = len(insts)
 			mu.Unlock()
 			return nil
 		})
 		g.Go(func() error {
-			vols, _ := ec2cp.ListTyped[ec2cp.Volume](gctx, h.deps.EC2Store, sess.ID, "volume")
+			vols, _ := ec2cp.ListTypedByAccount[ec2cp.Volume](gctx, h.deps.EC2Store, sess.ID, acct, "volume")
 			mu.Lock()
 			counts["ebs"] = len(vols)
 			mu.Unlock()
@@ -194,20 +244,22 @@ func (h *Handler) routes() {
 
 	h.mux.HandleFunc("GET /api/console/iam/overview", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		users, _ := h.deps.IAMStore.ListPrincipals(r.Context(), sess.ID, "user")
-		roles, _ := h.deps.IAMStore.ListPrincipals(r.Context(), sess.ID, "role")
-		policies, _ := h.deps.IAMStore.ListPolicies(r.Context(), sess.ID)
+		acct := h.activeAccountID(r, sess)
+		users, _ := h.deps.IAMStore.ListPrincipalsByAccount(r.Context(), sess.ID, acct, "user")
+		roles, _ := h.deps.IAMStore.ListPrincipalsByAccount(r.Context(), sess.ID, acct, "role")
+		policies, _ := h.deps.IAMStore.ListPoliciesByAccount(r.Context(), sess.ID, acct)
 		writeJSON(w, http.StatusOK, map[string]any{"users": users, "roles": roles, "policies": policies})
 	})
 
 	h.mux.HandleFunc("GET /api/console/vpc/overview", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		vpcs, _ := ec2cp.ListTyped[ec2cp.VPC](r.Context(), h.deps.EC2Store, sess.ID, "vpc")
-		subnets, _ := ec2cp.ListTyped[ec2cp.Subnet](r.Context(), h.deps.EC2Store, sess.ID, "subnet")
-		rtbs, _ := ec2cp.ListTyped[ec2cp.RouteTable](r.Context(), h.deps.EC2Store, sess.ID, "rtb")
-		sgs, _ := ec2cp.ListTyped[ec2cp.SecurityGroup](r.Context(), h.deps.EC2Store, sess.ID, "sg")
-		acls, _ := ec2cp.ListTyped[ec2cp.NetworkAcl](r.Context(), h.deps.EC2Store, sess.ID, "nacl")
-		vpces, _ := ec2cp.ListTyped[ec2cp.VpcEndpoint](r.Context(), h.deps.EC2Store, sess.ID, "vpce")
+		acct := h.activeAccountID(r, sess)
+		vpcs, _ := ec2cp.ListTypedByAccount[ec2cp.VPC](r.Context(), h.deps.EC2Store, sess.ID, acct, "vpc")
+		subnets, _ := ec2cp.ListTypedByAccount[ec2cp.Subnet](r.Context(), h.deps.EC2Store, sess.ID, acct, "subnet")
+		rtbs, _ := ec2cp.ListTypedByAccount[ec2cp.RouteTable](r.Context(), h.deps.EC2Store, sess.ID, acct, "rtb")
+		sgs, _ := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](r.Context(), h.deps.EC2Store, sess.ID, acct, "sg")
+		acls, _ := ec2cp.ListTypedByAccount[ec2cp.NetworkAcl](r.Context(), h.deps.EC2Store, sess.ID, acct, "nacl")
+		vpces, _ := ec2cp.ListTypedByAccount[ec2cp.VpcEndpoint](r.Context(), h.deps.EC2Store, sess.ID, acct, "vpce")
 		writeJSON(w, http.StatusOK, map[string]any{
 			"vpcs": vpcs, "subnets": subnets, "route_tables": rtbs,
 			"security_groups": sgs, "network_acls": acls, "vpc_endpoints": vpces,
@@ -216,16 +268,20 @@ func (h *Handler) routes() {
 
 	h.mux.HandleFunc("GET /api/console/ec2/instances", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		insts, _ := ec2cp.ListTyped[ec2cp.Instance](r.Context(), h.deps.EC2Store, sess.ID, "instance")
+		acct := h.activeAccountID(r, sess)
+		insts, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](r.Context(), h.deps.EC2Store, sess.ID, acct, "instance")
 		writeJSON(w, http.StatusOK, map[string]any{"instances": insts})
 	})
 
 	h.mux.HandleFunc("GET /api/console/ec2/volumes", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		vols, _ := ec2cp.ListTyped[ec2cp.Volume](r.Context(), h.deps.EC2Store, sess.ID, "volume")
-		snaps, _ := ec2cp.ListTyped[ec2cp.Snapshot](r.Context(), h.deps.EC2Store, sess.ID, "snapshot")
+		acct := h.activeAccountID(r, sess)
+		vols, _ := ec2cp.ListTypedByAccount[ec2cp.Volume](r.Context(), h.deps.EC2Store, sess.ID, acct, "volume")
+		snaps, _ := ec2cp.ListTypedByAccount[ec2cp.Snapshot](r.Context(), h.deps.EC2Store, sess.ID, acct, "snapshot")
 		writeJSON(w, http.StatusOK, map[string]any{"volumes": vols, "snapshots": snaps})
 	})
+
+	h.registerGovernanceRoutes()
 
 	h.mux.HandleFunc("GET /api/console/s3/buckets", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()

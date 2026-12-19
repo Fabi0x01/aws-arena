@@ -10,15 +10,73 @@ import (
 	"testing"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
+	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
+	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
+
+func TestBFFMultiAccountGovernanceAndSwitchBack(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "bff-m2.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	ec2Store := ec2cp.NewStore(d)
+	orgsStore := orgs.NewStore(d)
+	orgsSvc := orgs.NewService(orgsStore, eval)
+	ctSvc := controltower.NewService(d, orgsSvc, ec2Store)
+	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1"}})
+	caller, _ := stsSvc.SeedPrincipal(context.Background(), sess.ID, "111111111111", sess.StartingPrincipalARN, false)
+
+	h := New(Deps{
+		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store,
+		Orgs: orgsSvc, ControlTower: ctSvc,
+		DefaultCaller: func(string) *sts.CallerIdentity { return caller },
+	})
+
+	// Setup Landing Zone via BFF.
+	lzReq := httptest.NewRequest(http.MethodPost, "/api/console/controltower/landing-zone", nil)
+	lzReq.Host = sess.ID + ".console.localhost:8080"
+	lzRec := httptest.NewRecorder()
+	h.ServeHTTP(lzRec, lzReq)
+	if lzRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 landing zone, got %d: %s", lzRec.Code, lzRec.Body.String())
+	}
+
+	// Organizations overview includes core accounts & OUs.
+	orgReq := httptest.NewRequest(http.MethodGet, "/api/console/organizations/overview", nil)
+	orgReq.Host = sess.ID + ".console.localhost:8080"
+	orgRec := httptest.NewRecorder()
+	h.ServeHTTP(orgRec, orgReq)
+	if orgRec.Code != http.StatusOK || !strings.Contains(orgRec.Body.String(), "Security") || !strings.Contains(orgRec.Body.String(), "Log Archive") {
+		t.Fatalf("expected Security OU & Log Archive in org overview, got %d: %s", orgRec.Code, orgRec.Body.String())
+	}
+
+	// Switch-back clears cookie.
+	sbReq := httptest.NewRequest(http.MethodPost, "/api/console/switch-back", nil)
+	sbReq.Host = sess.ID + ".console.localhost:8080"
+	sbRec := httptest.NewRecorder()
+	h.ServeHTTP(sbRec, sbReq)
+	if sbRec.Code != http.StatusOK || len(sbRec.Result().Cookies()) == 0 {
+		t.Fatalf("expected switch-back 200 clearing cookie, got %d", sbRec.Code)
+	}
+}
 
 func TestBFFProxyRequiresActionAndValidatesPath(t *testing.T) {
 	d, err := db.Open(filepath.Join(t.TempDir(), "bffp.db"))
@@ -51,7 +109,7 @@ func TestBFFProxyRequiresActionAndValidatesPath(t *testing.T) {
 	}
 
 	// Unsupported action must return 501.
-	req2 := httptest.NewRequest(http.MethodPost, "/api/console/proxy", strings.NewReader(`{"service":"organizations","action":"CreateAccount","path":"/"}`))
+	req2 := httptest.NewRequest(http.MethodPost, "/api/console/proxy", strings.NewReader(`{"service":"lambda","action":"CreateFunction","path":"/"}`))
 	req2.Host = sess.ID + ".console.localhost:8080"
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, req2)

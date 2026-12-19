@@ -22,6 +22,7 @@ import (
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bff"
+	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/doctor"
@@ -30,6 +31,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/imds"
+	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
@@ -92,6 +94,12 @@ func main() {
 	stsSvc := sts.NewService(store, iamStore, eval)
 	ec2Store := ec2cp.NewStore(store)
 	ec2Svc := ec2cp.NewService(ec2Store, iamStore, eval, docker.HostBridgeCIDRs)
+	orgsStore := orgs.NewStore(store)
+	orgsSvc := orgs.NewService(orgsStore, eval)
+	ctSvc := controltower.NewService(store, orgsSvc, ec2Store)
+	ctSvc.SetAccountWarmHook(func(wctx context.Context, sid, acctID, region string) {
+		_, _ = emu.Ensure(wctx, sid, acctID, region)
+	})
 
 	rec := reconciler.New(docker, ec2Store, reconciler.Config{
 		RouterImage:         envOr("ARENA_ROUTER_IMAGE", "aws-arena/vpc-router:local"),
@@ -117,17 +125,59 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	orgsSvc.SetAccountCreatedHook(func(hctx context.Context, sid, mgmtAcct, newAcct, roleName string) error {
+		roleARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", newAcct, roleName)
+		trust := iam.PolicyDoc{
+			Version: "2012-10-17",
+			Statement: []iam.Statement{{
+				Effect: "Allow",
+				Principal: map[string]any{
+					"AWS": []string{
+						fmt.Sprintf("arn:aws:iam::%s:root", mgmtAcct),
+						fmt.Sprintf("arn:aws:iam::%s:role/ArenaAdmin", mgmtAcct),
+					},
+				},
+				Action: iam.StringOrSlice{"sts:AssumeRole"},
+			}},
+		}
+		if _, err := iamStore.CreateRole(hctx, sid, newAcct, roleName, trust); err != nil {
+			return err
+		}
+		if err := iamStore.PutInlinePolicy(hctx, sid, roleARN, "AdministratorAccess", iam.PolicyDoc{
+			Version:   "2012-10-17",
+			Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+		}); err != nil {
+			return err
+		}
+		eval.Invalidate(sid)
+		return nil
+	})
 	if n, err := sm.SweepOrphans(ctx); err == nil && n > 0 {
 		log.Printf("swept %d orphan session Docker resources", n)
 	}
 	rec.Start(ctx, ec2Svc.Events())
 
-	gw := gateway.New(gateway.Config{TrustInternalVPCE: false}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, map[string]gateway.ServiceHandler{
-		"ec2": ec2Svc,
-	})
-	internalGW := gateway.New(gateway.Config{TrustInternalVPCE: true}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, map[string]gateway.ServiceHandler{
-		"ec2": ec2Svc,
-	})
+	services := map[string]gateway.ServiceHandler{
+		"ec2":           ec2Svc,
+		"organizations": orgsSvc,
+		"controltower":  ctSvc,
+	}
+	scpLookup := func(sctx context.Context, sid, acctID string) (string, [][]iam.PolicyDoc) {
+		mgmt, levels, err := orgsStore.ResolveSCPChain(sctx, sid, acctID)
+		if err != nil {
+			return "", nil
+		}
+		return mgmt, levels
+	}
+	acctValidator := func(vctx context.Context, sid, acctID string) bool {
+		return orgsStore.AccountExists(vctx, sid, acctID)
+	}
+	gw := gateway.New(gateway.Config{TrustInternalVPCE: false}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
+	gw.SetSCPLookup(scpLookup)
+	gw.SetAccountValidator(acctValidator)
+	internalGW := gateway.New(gateway.Config{TrustInternalVPCE: true}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
+	internalGW.SetSCPLookup(scpLookup)
+	internalGW.SetAccountValidator(acctValidator)
 
 	seedCaller := func(sid string) *sts.CallerIdentity {
 		defaultCallersMu.RLock()
@@ -163,9 +213,9 @@ func main() {
 		return id
 	}
 
-	scenDir := envOr("ARENA_SCENARIOS_DIR", "/app/scenarios/m1")
+	scenDir := envOr("ARENA_SCENARIOS_DIR", "/app/scenarios")
 	if _, err := os.Stat(scenDir); err != nil {
-		scenDir = filepath.Join("..", "scenarios", "m1")
+		scenDir = filepath.Join("..", "scenarios")
 	}
 	scens, err := arena.LoadScenarios(scenDir, reg)
 	if err != nil {
@@ -173,8 +223,8 @@ func main() {
 	}
 
 	runner := &arena.Runner{
-		Exec: buildActionExecutor(gw, seedCaller, sm, ec2Store, docker),
-		Deps: buildCheckDeps(sm, ec2Store, iamStore, eval, gw, seedCaller),
+		Exec: buildActionExecutor(gw, stsSvc, seedCaller, sm, ec2Store, docker),
+		Deps: buildCheckDeps(sm, ec2Store, iamStore, eval, gw, orgsStore, ctSvc, seedCaller),
 		OnSessionStarted: func(sess *arena.Session) string {
 			id := seedCaller(sess.ID)
 			if id == nil {
@@ -192,6 +242,8 @@ func main() {
 		STS:           stsSvc,
 		EC2Store:      ec2Store,
 		Gateway:       gw,
+		Orgs:          orgsSvc,
+		ControlTower:  ctSvc,
 		DefaultCaller: seedCaller,
 	})
 	termHandler := terminal.NewHandler(docker, ec2Store, sm)
@@ -294,7 +346,34 @@ func newSPAHandler(dir string) http.HandlerFunc {
 	}
 }
 
-func buildActionExecutor(gw *gateway.Gateway, getCaller func(string) *sts.CallerIdentity, sm *arena.SessionManager, _ *ec2cp.Store, _ dockerctl.Client) arena.ActionExecutor {
+func controlTowerPath(action string) string {
+	switch action {
+	case "CreateLandingZone":
+		return "/create-landing-zone"
+	case "GetLandingZone":
+		return "/get-landing-zone"
+	case "ListLandingZones":
+		return "/list-landing-zones"
+	case "DeleteLandingZone":
+		return "/delete-landing-zone"
+	case "EnableControl":
+		return "/enable-control"
+	case "DisableControl":
+		return "/disable-control"
+	case "ListEnabledControls":
+		return "/list-enabled-controls"
+	case "GetEnabledControl":
+		return "/get-enabled-control"
+	case "ProvisionAccount":
+		return "/provision-account"
+	case "ListComplianceFindings":
+		return "/list-compliance-findings"
+	default:
+		return "/" + strings.ToLower(action)
+	}
+}
+
+func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller func(string) *sts.CallerIdentity, sm *arena.SessionManager, _ *ec2cp.Store, _ dockerctl.Client) arena.ActionExecutor {
 	return func(ctx context.Context, step arena.ActionStep) (map[string]any, error) {
 		sess := sm.Active()
 		if sess == nil {
@@ -303,6 +382,14 @@ func buildActionExecutor(gw *gateway.Gateway, getCaller func(string) *sts.Caller
 		caller := getCaller(sess.ID)
 		if caller == nil {
 			return nil, fmt.Errorf("no caller credentials")
+		}
+		if step.Account != "" && step.Account != caller.AccountID {
+			roleARN := fmt.Sprintf("arn:aws:iam::%s:role/OrganizationAccountAccessRole", step.Account)
+			assumed, err := stsSvc.AssumeRoleInternal(ctx, caller, roleARN, "arena-setup", "", "", 3600)
+			if err != nil {
+				return nil, fmt.Errorf("assume %s: %w", roleARN, err)
+			}
+			caller = assumed
 		}
 		reg := sess.Regions[0]
 		out := map[string]any{}
@@ -319,6 +406,17 @@ func buildActionExecutor(gw *gateway.Gateway, getCaller func(string) *sts.Caller
 			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
 			req.Header.Set("X-Amz-Target", "TrentService."+step.Action)
 			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		case "organizations":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("X-Amz-Target", "AWSOrganizationsV20161128."+step.Action)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		case "controltower":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, controlTowerPath(step.Action), bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
 		default:
 			vals := url.Values{"Action": {step.Action}}
 			for k, v := range step.Params {
@@ -327,6 +425,9 @@ func buildActionExecutor(gw *gateway.Gateway, getCaller func(string) *sts.Caller
 			body = []byte(vals.Encode())
 			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
+			req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
 		}
 		gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, reg, step.Service, time.Now().UTC())
 		rec := httptest.NewRecorder()
@@ -353,6 +454,12 @@ func extractJSONFields(data []byte, out map[string]any) bool {
 			switch x := v.(type) {
 			case map[string]any:
 				walk(x)
+			case []any:
+				if len(x) > 0 {
+					if fm, ok := x[0].(map[string]any); ok {
+						walk(fm)
+					}
+				}
 			case string:
 				if x != "" {
 					if _, exists := out[k]; !exists {
@@ -429,7 +536,7 @@ func effectiveSubnetNACL(acls []ec2cp.NetworkAcl, vpcID, subnetID string) (ec2cp
 	return ec2cp.NetworkAcl{}, false
 }
 
-func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {
+func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, orgsStore *orgs.Store, ctSvc *controltower.Service, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {
 	return arena.CheckDeps{
 		AssertResource: func(ctx context.Context, spec arena.CheckSpec) (bool, string) {
 			sess := sm.Active()
@@ -488,6 +595,49 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 					return true, "VPCE " + v.ID + " active for " + svc
 				}
 				return false, "no active VPCE for " + svc
+			case "org_account":
+				name := fmt.Sprint(spec.Params["name"])
+				accts, _ := orgsStore.ListAllAccounts(ctx, sess.ID)
+				for _, a := range accts {
+					if a.Name == name && a.Status == "ACTIVE" {
+						return true, "account " + a.ID + " (" + a.Name + ") active"
+					}
+				}
+				return false, "org account not found: " + name
+			case "org_scp":
+				name := fmt.Sprint(spec.Params["name"])
+				pols, _ := orgsStore.ListPolicies(ctx, sess.ID, "SERVICE_CONTROL_POLICY")
+				for _, p := range pols {
+					if p.PolicySummary.Name == name {
+						return true, "SCP " + p.PolicySummary.ID + " exists"
+					}
+				}
+				return false, "SCP not found: " + name
+			case "ct_control":
+				cid := fmt.Sprint(spec.Params["control_id"])
+				enabled, _ := ctSvc.ListEnabledControls(ctx, sess.ID)
+				for _, ec := range enabled {
+					if ec.ControlIdentifier == cid {
+						return true, "control enabled on " + ec.TargetOUID
+					}
+				}
+				return false, "control not enabled: " + cid
+			case "ct_compliance":
+				cid := fmt.Sprint(spec.Params["control_id"])
+				if cid == "<nil>" {
+					cid = ""
+				}
+				findings, _ := ctSvc.EvaluateCompliance(ctx, sess.ID)
+				nonCompliant := 0
+				for _, f := range findings {
+					if (cid == "" || f.ControlIdentifier == cid) && f.Status == "NON_COMPLIANT" {
+						nonCompliant++
+					}
+				}
+				if nonCompliant == 0 {
+					return true, "all governed resources COMPLIANT"
+				}
+				return false, fmt.Sprintf("%d NON_COMPLIANT finding(s)", nonCompliant)
 			}
 			return false, "unrecognized resource assertion"
 		},
@@ -495,6 +645,10 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			sess := sm.Active()
 			if sess == nil {
 				return false, "no active session"
+			}
+			acctID := fmt.Sprint(spec.Params["account_id"])
+			if acctID == "" || acctID == "<nil>" {
+				acctID = sess.AccountID
 			}
 			prin := fmt.Sprint(spec.Params["principal_arn"])
 			if prin == "" || prin == "<nil>" {
@@ -519,13 +673,18 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 					return false, "no active VPC endpoint for service " + svcPrefix
 				}
 			}
+			mgmtAcct, scpLevels, _ := orgsStore.ResolveSCPChain(ctx, sess.ID, acctID)
+			if mgmtAcct != "" {
+				eval.SetManagementAccountID(mgmtAcct)
+			}
 			dec := eval.Evaluate(ctx, sess.ID, iam.EvalRequest{
-				AccountID:    sess.AccountID,
+				AccountID:    acctID,
 				PrincipalARN: prin,
 				Action:       action,
 				Resource:     fmt.Sprint(spec.Params["resource"]),
 				SourceVpce:   sourceVpce,
 				ViaVPCE:      viaVPCE,
+				SCPLevels:    scpLevels,
 			})
 			return dec.Allowed, dec.MatchedSource + ": " + dec.Reason
 		},

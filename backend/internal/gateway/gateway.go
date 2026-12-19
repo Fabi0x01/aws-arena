@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -40,9 +41,11 @@ type Gateway struct {
 	iamSvc     *iam.Service
 	iamStore   *iam.Store
 	eval       *iam.Evaluator
-	emu        *emulator.Manager
-	store      *db.Store
-	vpceLookup func(vpceID string) *iam.PolicyDoc
+	emu              *emulator.Manager
+	store            *db.Store
+	vpceLookup       func(vpceID string) *iam.PolicyDoc
+	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc)
+	accountValidator func(ctx context.Context, sessionID, accountID string) bool
 
 	mu       sync.RWMutex
 	handlers map[string]ServiceHandler
@@ -115,6 +118,18 @@ func (g *Gateway) SetVPCEPolicyLookup(fn func(vpceID string) *iam.PolicyDoc) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.vpceLookup = fn
+}
+
+func (g *Gateway) SetSCPLookup(fn func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.scpLookup = fn
+}
+
+func (g *Gateway) SetAccountValidator(fn func(ctx context.Context, sessionID, accountID string) bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.accountValidator = fn
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -198,9 +213,20 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// IAM evaluation (Skip only for sts:GetCallerIdentity and sts:AssumeRole which checks Trust Policy).
-	skipIAM := parsed.Service == "sts" && (parsed.Operation == "GetCallerIdentity" || parsed.Operation == "AssumeRole")
+	// IAM + SCP evaluation (skip only for sts:GetCallerIdentity).
+	skipIAM := parsed.Service == "sts" && parsed.Operation == "GetCallerIdentity"
 	if !skipIAM {
+		g.mu.RLock()
+		scpFn := g.scpLookup
+		g.mu.RUnlock()
+		var scpLevels [][]iam.PolicyDoc
+		if scpFn != nil {
+			mgmtAcct, levels := scpFn(r.Context(), sess.ID, caller.AccountID)
+			if mgmtAcct != "" {
+				g.eval.SetManagementAccountID(mgmtAcct)
+			}
+			scpLevels = levels
+		}
 		for _, resARN := range parsed.ResourceARNs {
 			dec := g.eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
 				AccountID:     caller.AccountID,
@@ -211,6 +237,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				SourceVpce:    sourceVpce,
 				ViaVPCE:       sourceVpce != "",
 				SessionPolicy: caller.SessionPolicy,
+				SCPLevels:     scpLevels,
 			})
 			if !dec.Allowed {
 				errCode := "AccessDenied"
@@ -371,6 +398,24 @@ func isS3ObjectDataOp(p *ParsedRequest) bool {
 
 func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *ParsedRequest, sid, accountID string, body []byte, isChunked bool) {
 	inst, ok := g.emu.Get(sid, accountID, p.Region)
+	if !ok {
+		g.mu.RLock()
+		valFn := g.accountValidator
+		g.mu.RUnlock()
+		allowed := accountID == ""
+		if !allowed {
+			if sess := g.sm.Active(); sess != nil && sess.ID == sid && accountID == sess.AccountID {
+				allowed = true
+			} else if valFn != nil && valFn(r.Context(), sid, accountID) {
+				allowed = true
+			}
+		}
+		if allowed {
+			var err error
+			inst, err = g.emu.Ensure(r.Context(), sid, accountID, p.Region)
+			ok = err == nil && inst != nil
+		}
+	}
 	if !ok {
 		writeProtocolError(w, p.Protocol, http.StatusBadGateway, "EmulatorUnavailable", "managed aws-emulator instance not running")
 		return
