@@ -1,6 +1,7 @@
 package bff
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"sort"
@@ -167,10 +168,32 @@ func (h *Handler) registerM4Routes() {
 			return
 		}
 		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
 		id := r.PathValue("id")
 		if h.deps.ECS == nil {
 			writeJSON(w, http.StatusOK, map[string]string{"logs": ""})
 			return
+		}
+		t, err := h.deps.ECS.ResolveTaskForExec(r.Context(), sess.ID, acct, id)
+		if err != nil || (reg != "" && t.Region != "" && t.Region != reg) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "task not found"})
+			return
+		}
+		if h.deps.Gateway != nil {
+			caller := h.resolveCaller(r, sess.ID)
+			if caller == nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
+				return
+			}
+			body, _ := json.Marshal(map[string]any{"cluster": t.ClusterArn, "tasks": []string{t.TaskArn}})
+			hdrs := map[string]string{
+				"Content-Type": "application/x-amz-json-1.1",
+				"X-Amz-Target": "AmazonEC2ContainerServiceV20141113.DescribeTasks",
+			}
+			if code, respBody := h.callGateway(r.Context(), caller, reg, "ecs", http.MethodPost, "/", hdrs, body); code >= 400 {
+				writeJSON(w, code, map[string]string{"error": respBody})
+				return
+			}
 		}
 		logs, err := h.deps.ECS.GetTaskLogs(r.Context(), sess.ID, acct, id, 200)
 		if err != nil {
@@ -324,13 +347,13 @@ func (h *Handler) registerM4Routes() {
 		if tail > 1000 {
 			tail = 1000
 		}
+		reg := h.resolveRegion(r, sess)
 		if h.deps.Gateway != nil {
 			caller := h.resolveCaller(r, sess.ID)
 			if caller == nil {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
 				return
 			}
-			reg := h.resolveRegion(r, sess)
 			if code, body := h.callGateway(r.Context(), caller, reg, "eks", http.MethodGet, "/clusters/"+url.PathEscape(name), nil, nil); code >= 400 {
 				writeJSON(w, code, map[string]string{"error": body})
 				return
@@ -340,10 +363,11 @@ func (h *Handler) registerM4Routes() {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "EKS unavailable"})
 			return
 		}
-		logs, err := h.deps.EKS.GetPodLogs(r.Context(), sess.ID, acct, name, ns, pod, tail)
+		logs, err := h.deps.EKS.GetPodLogsInRegion(r.Context(), sess.ID, acct, reg, name, ns, pod, tail)
 		if err != nil {
 			status := http.StatusBadRequest
-			if strings.Contains(err.Error(), "not found") {
+			errLow := strings.ToLower(err.Error())
+			if strings.Contains(errLow, "not found") || strings.Contains(errLow, "notfound") {
 				status = http.StatusNotFound
 			}
 			writeJSON(w, status, map[string]string{"error": err.Error()})

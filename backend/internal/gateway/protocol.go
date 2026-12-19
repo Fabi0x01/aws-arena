@@ -945,16 +945,18 @@ func classifyEKS(r *http.Request, p *ParsedRequest) {
 		p.Operation = "UpdateNodegroupVersion"
 	case len(segs) == 3 && segs[0] == "clusters" && segs[2] == "addons":
 		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:cluster/" + segs[1]}
-		if m == http.MethodPost {
+		switch m {
+		case http.MethodPost:
 			p.Operation = "CreateAddon"
-		} else {
+		case http.MethodGet:
 			p.Operation = "ListAddons"
 		}
 	case len(segs) == 4 && segs[0] == "clusters" && segs[2] == "addons":
 		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:addon/" + segs[1] + "/" + segs[3] + "/*"}
-		if m == http.MethodDelete {
+		switch m {
+		case http.MethodDelete:
 			p.Operation = "DeleteAddon"
-		} else {
+		case http.MethodGet:
 			p.Operation = "DescribeAddon"
 		}
 	case len(segs) == 5 && segs[0] == "clusters" && segs[2] == "addons" && segs[4] == "update" && m == http.MethodPost:

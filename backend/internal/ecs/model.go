@@ -29,6 +29,11 @@ type KeyValuePair struct {
 	Value string `json:"value"`
 }
 
+type Secret struct {
+	Name      string `json:"name"`
+	ValueFrom string `json:"valueFrom"`
+}
+
 type PortMapping struct {
 	ContainerPort int    `json:"containerPort"`
 	HostPort      int    `json:"hostPort,omitempty"`
@@ -49,7 +54,7 @@ type ContainerDefinition struct {
 	Command          []string          `json:"command,omitempty"`
 	EntryPoint       []string          `json:"entryPoint,omitempty"`
 	Environment      []KeyValuePair    `json:"environment,omitempty"`
-	Secrets          []KeyValuePair    `json:"secrets,omitempty"`
+	Secrets          []Secret          `json:"secrets,omitempty"`
 	PortMappings     []PortMapping     `json:"portMappings,omitempty"`
 	LogConfiguration *LogConfiguration `json:"logConfiguration,omitempty"`
 }

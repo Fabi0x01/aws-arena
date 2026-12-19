@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 )
 
 func TestM11EKSUpdatesAddonsTagsOIDCAndPodLogs(t *testing.T) {
@@ -121,5 +122,60 @@ func TestM11EKSUpdatesAddonsTagsOIDCAndPodLogs(t *testing.T) {
 	}
 	if _, err := svc.GetPodLogs(ctx, admin.SessionID, admin.AccountID, "m11-eks", "kube-system;id", "coredns-1", 50); err == nil {
 		t.Fatalf("expected injection namespace rejected")
+	}
+
+	// Remediation: cross-region GetPodLogsInRegion rejected.
+	if _, err := svc.GetPodLogsInRegion(ctx, admin.SessionID, admin.AccountID, "us-west-2", "m11-eks", "kube-system", "coredns-1", 50); err == nil {
+		t.Fatalf("expected cross-region pod logs rejected")
+	}
+
+	// Remediation: partial UpdateNodegroupConfig preserves min/max bounds.
+	if rec := call(http.MethodPost, "/clusters/m11-eks/node-groups/ng1/update-config", map[string]any{
+		"scalingConfig": map[string]int{"desiredSize": 2},
+	}); rec.Code != 200 {
+		t.Fatalf("expected partial UpdateNodegroupConfig to succeed, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Remediation: invalid addonName rejected, duplicate addon returns 409, PassRole enforces cross-account & SCP & PassedToService.
+	if rec := call(http.MethodPost, "/clusters/m11-eks/addons", map[string]any{"addonName": "bad/name"}); rec.Code != 400 {
+		t.Fatalf("expected 400 for addonName containing '/', got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodPost, "/clusters/m11-eks/addons", map[string]any{"addonName": "vpc-cni"}); rec.Code != 200 {
+		t.Fatalf("CreateAddon vpc-cni: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodPost, "/clusters/m11-eks/addons", map[string]any{"addonName": "vpc-cni"}); rec.Code != 409 {
+		t.Fatalf("expected 409 duplicate addon, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodPost, "/clusters/m11-eks/addons", map[string]any{
+		"addonName":             "kube-proxy",
+		"serviceAccountRoleArn": "arn:aws:iam::999999999999:role/CrossAcct",
+	}); rec.Code != 400 {
+		t.Fatalf("expected 400 for cross-account serviceAccountRoleArn, got %d %s", rec.Code, rec.Body.String())
+	}
+	// SCP deny on iam:PassRole must block addon role passing.
+	svc.SetSCPLookup(func(_ context.Context, _, _ string) (string, [][]iam.PolicyDoc, error) {
+		return "999999999999", [][]iam.PolicyDoc{{{
+			Version:   "2012-10-17",
+			Statement: []iam.Statement{{Effect: "Deny", Action: iam.StringOrSlice{"iam:PassRole"}, Resource: iam.StringOrSlice{"*"}}},
+		}}}, nil
+	})
+	// Ensure evaluator is set so SCP check runs.
+	if svc.eval == nil {
+		t.Fatalf("expected evaluator configured")
+	}
+	if rec := call(http.MethodPost, "/clusters/m11-eks/addons", map[string]any{
+		"addonName":             "kube-proxy",
+		"serviceAccountRoleArn": "arn:aws:iam::111111111111:role/AddonRole",
+	}); rec.Code != 403 {
+		t.Fatalf("expected 403 when SCP denies iam:PassRole, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Reset SCP lookup and verify DeleteCluster cascades addons.
+	svc.SetSCPLookup(nil)
+	if rec := call(http.MethodDelete, "/clusters/m11-eks", nil); rec.Code != 200 {
+		t.Fatalf("DeleteCluster: %d %s", rec.Code, rec.Body.String())
+	}
+	addonsLeft, _ := ListTyped[Addon](ctx, svc.Store(), admin.SessionID, admin.AccountID, "addon")
+	if len(addonsLeft) != 0 {
+		t.Fatalf("expected addons cascade-deleted, got %+v", addonsLeft)
 	}
 }

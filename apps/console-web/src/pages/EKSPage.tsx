@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Checkbox from "@cloudscape-design/components/checkbox";
@@ -60,8 +61,20 @@ export function EKSPage() {
   });
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
+  const podLogsReqRef = useRef(0);
   useEffect(() => {
     setSelectedName(null);
+    setCreateOpen(false);
+    setUpdClusterOpen(false);
+    setNgOpen(false);
+    setEditNg(null);
+    setAddonOpen(false);
+    setAeOpen(false);
+    setPolOpen(false);
+    setTagKey("");
+    setTagVal("");
+    podLogsReqRef.current += 1;
+    setPodLogsModal({ open: false, ns: "", pod: "", tail: "200", logs: "", loading: false });
   }, [activeRegion]);
   const clusters = data?.clusters ?? [];
   const activeCluster: EKSCluster | null = selectedName ? clusters.find((c) => c.name === selectedName) ?? null : null;
@@ -131,11 +144,16 @@ export function EKSPage() {
 
   const loadPodLogs = async (ns: string, pod: string, tailStr: string) => {
     if (!activeCluster) return;
+    const reqId = ++podLogsReqRef.current;
+    const clusterName = activeCluster.name;
+    const region = activeRegion;
     setPodLogsModal({ open: true, ns, pod, tail: tailStr, logs: "", loading: true });
     try {
-      const res = await fetchEKSPodLogs(activeCluster.name, ns, pod, Number(tailStr) || 200, activeRegion);
+      const res = await fetchEKSPodLogs(clusterName, ns, pod, Number(tailStr) || 200, region);
+      if (podLogsReqRef.current !== reqId) return;
       setPodLogsModal({ open: true, ns, pod, tail: tailStr, logs: res.logs || "(no logs yet)", loading: false });
     } catch (e) {
+      if (podLogsReqRef.current !== reqId) return;
       setPodLogsModal({ open: true, ns, pod, tail: tailStr, logs: String(e), loading: false });
     }
   };
@@ -333,7 +351,9 @@ export function EKSPage() {
                         {
                           label: "OIDC provider URL",
                           value: activeCluster.identity?.oidc?.issuer ? (
-                            <CopyToClipboard textToCopy={activeCluster.identity.oidc.issuer} copyButtonText={activeCluster.identity.oidc.issuer} copySuccessText="Copied OIDC URL" copyErrorText="Failed" variant="inline" />
+                            <span style={{ overflowWrap: "anywhere" }}>
+                              <CopyToClipboard textToCopy={activeCluster.identity.oidc.issuer} copyButtonText={activeCluster.identity.oidc.issuer} copySuccessText="Copied OIDC URL" copyErrorText="Failed" variant="inline" />
+                            </span>
                           ) : "—",
                         },
                         {
@@ -388,13 +408,17 @@ export function EKSPage() {
                               Edit
                             </Button>
                             <Button
+                              disabled={busy}
                               onClick={async () => {
+                                setBusy(true);
                                 try {
                                   await awsRest("eks", "DeleteNodegroup", "DELETE", `/clusters/${encodeURIComponent(activeCluster.name)}/node-groups/${encodeURIComponent(n.nodegroupName)}`, { region: activeRegion });
                                   notifySuccess(`Deleted node group ${n.nodegroupName}`);
                                   await refresh();
                                 } catch (err) {
                                   notifyError("DeleteNodegroup failed", String(err));
+                                } finally {
+                                  setBusy(false);
                                 }
                               }}
                             >
@@ -424,13 +448,17 @@ export function EKSPage() {
                         header: "Actions",
                         cell: (a) => (
                           <Button
+                            disabled={busy}
                             onClick={async () => {
+                              setBusy(true);
                               try {
                                 await awsRest("eks", "DeleteAddon", "DELETE", `/clusters/${encodeURIComponent(activeCluster.name)}/addons/${encodeURIComponent(a.addonName)}`, { region: activeRegion });
                                 notifySuccess(`Removed add-on ${a.addonName}`);
                                 await refresh();
                               } catch (err) {
                                 notifyError("DeleteAddon failed", String(err));
+                              } finally {
+                                setBusy(false);
                               }
                             }}
                           >
@@ -464,7 +492,9 @@ export function EKSPage() {
                                 <Button
                                   key={p.policyArn}
                                   variant="inline-link"
+                                  disabled={busy}
                                   onClick={async () => {
+                                    setBusy(true);
                                     try {
                                       await awsRest(
                                         "eks",
@@ -477,6 +507,8 @@ export function EKSPage() {
                                       await refresh();
                                     } catch (err) {
                                       notifyError("DisassociateAccessPolicy failed", String(err));
+                                    } finally {
+                                      setBusy(false);
                                     }
                                   }}
                                 >
@@ -501,13 +533,17 @@ export function EKSPage() {
                               Associate policy
                             </Button>
                             <Button
+                              disabled={busy}
                               onClick={async () => {
+                                setBusy(true);
                                 try {
                                   await awsRest("eks", "DeleteAccessEntry", "DELETE", `/clusters/${encodeURIComponent(activeCluster.name)}/access-entries/${encodeURIComponent(e.principalArn)}`, { region: activeRegion });
                                   notifySuccess(`Deleted access entry ${e.principalArn.split("/").pop() || e.principalArn}`);
                                   await refresh();
                                 } catch (err) {
                                   notifyError("DeleteAccessEntry failed", String(err));
+                                } finally {
+                                  setBusy(false);
                                 }
                               }}
                             >
@@ -529,6 +565,11 @@ export function EKSPage() {
                     <Button iconName="refresh" loading={workloadsQ.isFetching} onClick={() => workloadsQ.refetch()}>
                       Refresh workloads
                     </Button>
+                    {workloadsQ.isError && (
+                      <Alert type="error" header="Failed to load Kubernetes workloads">
+                        {String(workloadsQ.error)}
+                      </Alert>
+                    )}
                     <Table
                       header={<Header variant="h3">Nodes</Header>}
                       items={workloadsQ.data?.nodes ?? []}
@@ -581,12 +622,13 @@ export function EKSPage() {
                 content: (
                   <SpaceBetween size="m">
                     <ColumnLayout columns={3}>
-                      <Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} placeholder="Key" />
-                      <Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} placeholder="Value" />
+                      <Input ariaLabel="Tag key" value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} placeholder="Key" />
+                      <Input ariaLabel="Tag value" value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} placeholder="Value" />
                       <Button
-                        disabled={!tagKey.trim()}
+                        disabled={!tagKey.trim() || busy}
                         loading={busy}
                         onClick={async () => {
+                          setBusy(true);
                           try {
                             await awsRest("eks", "TagResource", "POST", `/tags/${encodeURIComponent(activeCluster.arn)}`, {
                               body: { tags: { [tagKey.trim()]: tagVal } },
@@ -598,6 +640,8 @@ export function EKSPage() {
                             await refresh();
                           } catch (err) {
                             notifyError("TagResource failed", String(err));
+                          } finally {
+                            setBusy(false);
                           }
                         }}
                       >
@@ -616,13 +660,17 @@ export function EKSPage() {
                           cell: (t) => (
                             <Button
                               variant="inline-link"
+                              disabled={busy}
                               onClick={async () => {
+                                setBusy(true);
                                 try {
                                   await awsRest("eks", "UntagResource", "DELETE", `/tags/${encodeURIComponent(activeCluster.arn)}?tagKeys=${encodeURIComponent(t.key)}`, { region: activeRegion });
                                   notifySuccess("Removed tag");
                                   await refresh();
                                 } catch (err) {
                                   notifyError("UntagResource failed", String(err));
+                                } finally {
+                                  setBusy(false);
                                 }
                               }}
                             >
@@ -695,10 +743,10 @@ export function EKSPage() {
                     });
                     notifySuccess("Updated cluster configuration");
                     setUpdClusterOpen(false);
-                    await refresh();
                   } catch (err) {
                     notifyError("Update cluster failed", String(err));
                   } finally {
+                    await refresh();
                     setBusy(false);
                   }
                 }}
@@ -748,13 +796,24 @@ export function EKSPage() {
                 loading={busy}
                 onClick={async () => {
                   if (!activeCluster || !editNg) return;
+                  const minN = Number(ngMin.trim());
+                  const desN = Number(ngDes.trim());
+                  const maxN = Number(ngMax.trim());
+                  if (
+                    ngMin.trim() === "" || ngDes.trim() === "" || ngMax.trim() === "" ||
+                    !Number.isInteger(minN) || !Number.isInteger(desN) || !Number.isInteger(maxN) ||
+                    minN < 0 || maxN < minN || desN < minN || desN > maxN
+                  ) {
+                    notifyError("Invalid scaling config", "Require integers with 0 <= minSize <= desiredSize <= maxSize.");
+                    return;
+                  }
                   setBusy(true);
                   try {
                     await awsRest("eks", "UpdateNodegroupConfig", "POST", `/clusters/${encodeURIComponent(activeCluster.name)}/node-groups/${encodeURIComponent(editNg.nodegroupName)}/update-config`, {
-                      body: { scalingConfig: { minSize: Number(ngMin), desiredSize: Number(ngDes), maxSize: Number(ngMax) } },
+                      body: { scalingConfig: { minSize: minN, desiredSize: desN, maxSize: maxN } },
                       region: activeRegion,
                     });
-                    if (ngVer.trim() && ngVer.trim() !== editNg.version) {
+                    if (ngVer.trim() && ngVer.trim() !== (editNg.version ?? "")) {
                       await awsRest("eks", "UpdateNodegroupVersion", "POST", `/clusters/${encodeURIComponent(activeCluster.name)}/node-groups/${encodeURIComponent(editNg.nodegroupName)}/update-version`, {
                         body: { version: ngVer.trim() },
                         region: activeRegion,
@@ -762,10 +821,10 @@ export function EKSPage() {
                     }
                     notifySuccess(`Updated node group ${editNg.nodegroupName}`);
                     setEditNg(null);
-                    await refresh();
                   } catch (err) {
                     notifyError("Update node group failed", String(err));
                   } finally {
+                    await refresh();
                     setBusy(false);
                   }
                 }}
@@ -869,13 +928,14 @@ export function EKSPage() {
 
       <Modal
         visible={podLogsModal.open}
-        onDismiss={() => setPodLogsModal((prev) => ({ ...prev, open: false }))}
+        onDismiss={() => { podLogsReqRef.current += 1; setPodLogsModal((prev) => ({ ...prev, open: false })); }}
         header={`Pod logs: ${podLogsModal.ns}/${podLogsModal.pod}`}
         size="large"
       >
         <SpaceBetween size="m">
           <SpaceBetween direction="horizontal" size="xs">
             <Select
+              ariaLabel="Pod log tail lines"
               selectedOption={{ value: podLogsModal.tail, label: `Last ${podLogsModal.tail} lines` }}
               onChange={({ detail }) => loadPodLogs(podLogsModal.ns, podLogsModal.pod, detail.selectedOption.value || "200")}
               options={["50", "200", "500", "1000"].map((v) => ({ value: v, label: `Last ${v} lines` }))}

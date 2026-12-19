@@ -329,20 +329,30 @@ func (h *Handler) ServeECSExec(w http.ResponseWriter, r *http.Request, taskID st
 	var caller *sts.CallerIdentity
 	if h.callerResolver != nil {
 		caller = h.callerResolver(r, sess.ID)
+		if caller == nil {
+			http.Error(w, "no active caller identity", http.StatusUnauthorized)
+			return
+		}
 	} else if h.defaultCaller != nil {
 		caller = h.defaultCaller(sess.ID)
 	}
 	acct := sess.AccountID
 	prinARN := sess.StartingPrincipalARN
 	parentARN := ""
+	var sessPolicy *iam.PolicyDoc
 	if caller != nil {
 		acct = caller.AccountID
 		prinARN = caller.PrincipalARN
 		parentARN = caller.ParentPrincipalARN
+		sessPolicy = caller.SessionPolicy
 	}
 	task, err := h.ecsSvc.ResolveTaskForExec(r.Context(), sess.ID, acct, taskID)
 	if err != nil {
 		http.Error(w, "task not found", http.StatusNotFound)
+		return
+	}
+	if qReg := strings.TrimSpace(r.URL.Query().Get("region")); qReg != "" && task.Region != "" && task.Region != qReg {
+		http.Error(w, "task not found in region "+qReg, http.StatusNotFound)
 		return
 	}
 	if !task.EnableExecuteCommand {
@@ -352,6 +362,21 @@ func (h *Handler) ServeECSExec(w http.ResponseWriter, r *http.Request, taskID st
 	if task.LastStatus != "RUNNING" || len(task.ContainerIDs) == 0 {
 		http.Error(w, "task is not running", http.StatusBadRequest)
 		return
+	}
+	targetIdx := 0
+	if qContainer := strings.TrimSpace(r.URL.Query().Get("container")); qContainer != "" {
+		foundIdx := -1
+		for i, c := range task.Containers {
+			if c.Name == qContainer {
+				foundIdx = i
+				break
+			}
+		}
+		if foundIdx < 0 || foundIdx >= len(task.ContainerIDs) {
+			http.Error(w, "container not found in task", http.StatusBadRequest)
+			return
+		}
+		targetIdx = foundIdx
 	}
 	if h.eval != nil {
 		var mgmt string
@@ -369,8 +394,10 @@ func (h *Handler) ServeECSExec(w http.ResponseWriter, r *http.Request, taskID st
 			ManagementAccountID: mgmt,
 			PrincipalARN:        prinARN,
 			ParentPrincipalARN:  parentARN,
+			SessionPolicy:       sessPolicy,
 			Action:              "ecs:ExecuteCommand",
 			Resource:            task.TaskArn,
+			Context:             map[string]string{"aws:RequestedRegion": task.Region},
 			SCPLevels:           levels,
 		})
 		if !dec.Allowed {
@@ -398,7 +425,7 @@ func (h *Handler) ServeECSExec(w http.ResponseWriter, r *http.Request, taskID st
 			continue
 		}
 		execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		stdout, stderr, _, execErr := h.docker.Exec(execCtx, task.ContainerIDs[0], []string{"sh", "-c", cmd})
+		stdout, stderr, _, execErr := h.docker.Exec(execCtx, task.ContainerIDs[targetIdx], []string{"sh", "-c", cmd})
 		cancel()
 		out := stdout + stderr
 		if execErr != nil {

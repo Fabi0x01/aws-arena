@@ -10,10 +10,16 @@ import (
 	"testing"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
 func TestM11ECSFamiliesEventsTagsAndExecuteCommand(t *testing.T) {
-	svc, fake, _, _, _, _, caller := setupECS(t)
+	svc, fake, _, _, iamStore, _, caller := setupECS(t)
+	_ = iamStore.PutInlinePolicy(context.Background(), caller.SessionID, caller.PrincipalARN, "AllowECSExec", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"ecs:ExecuteCommand"}, Resource: iam.StringOrSlice{"*"}}},
+	})
 	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
 		if len(cmd) >= 3 && cmd[0] == "sh" && cmd[1] == "-c" {
 			return "exec-ok:" + cmd[2], "", 0, nil
@@ -106,5 +112,42 @@ func TestM11ECSFamiliesEventsTagsAndExecuteCommand(t *testing.T) {
 	exRec := call("ExecuteCommand", map[string]any{"cluster": "m11-cl", "task": onOut.Tasks[0].TaskArn, "command": "echo hi"})
 	if exRec.Code != 200 || !strings.Contains(exRec.Body.String(), "exec-ok:echo hi") {
 		t.Fatalf("ExecuteCommand failed: %d %s", exRec.Code, exRec.Body.String())
+	}
+	if !strings.Contains(exRec.Body.String(), "ws://"+caller.SessionID+".console.localhost:8080/ws/terminal/ecs/") {
+		t.Fatalf("expected ws://<sid>.console.localhost:8080 streamUrl, got %s", exRec.Body.String())
+	}
+
+	// Remediation: secrets valueFrom round-trip persisted.
+	tdRec := call("DescribeTaskDefinition", map[string]any{"taskDefinition": "web-fam"})
+	if !strings.Contains(tdRec.Body.String(), `"valueFrom":"arn:aws:secretsmanager:us-east-1:111111111111:secret:db"`) {
+		t.Fatalf("expected secret valueFrom persisted, got %s", tdRec.Body.String())
+	}
+
+	// Remediation: ExecuteCommand cluster mismatch rejected.
+	call("CreateCluster", map[string]any{"clusterName": "m11-other"})
+	if rec := call("ExecuteCommand", map[string]any{"cluster": "m11-other", "task": onOut.Tasks[0].TaskArn[strings.LastIndex(onOut.Tasks[0].TaskArn, "/")+1:], "command": "id"}); rec.Code != 400 {
+		t.Fatalf("expected 400 on cluster mismatch, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Remediation: ExecuteCommand enforces task-ARN IAM deny even when called with bare task ID.
+	shortTask := onOut.Tasks[0].TaskArn[strings.LastIndex(onOut.Tasks[0].TaskArn, "/")+1:]
+	restricted := &sts.CallerIdentity{
+		SessionID:    caller.SessionID,
+		AccountID:    caller.AccountID,
+		PrincipalARN: "arn:aws:iam::111111111111:user/dev",
+		SessionPolicy: &iam.PolicyDoc{
+			Version:   "2012-10-17",
+			Statement: []iam.Statement{{Effect: "Deny", Action: iam.StringOrSlice{"ecs:ExecuteCommand"}, Resource: iam.StringOrSlice{onOut.Tasks[0].TaskArn}}},
+		},
+	}
+	raw, _ := json.Marshal(map[string]any{"cluster": "m11-cl", "task": shortTask, "command": "id"})
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(raw))
+	rec := httptest.NewRecorder()
+	p := &gateway.ParsedRequest{Service: "ecs", Operation: "ExecuteCommand", Region: "us-east-1", RawBody: raw}
+	if !svc.HandleAWS(rec, req, p, restricted) || rec.Code != 403 {
+		t.Fatalf("expected 403 for bare task ID denied by session policy, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Remediation: ExecuteCommand unknown container rejected.
+	if rec := call("ExecuteCommand", map[string]any{"cluster": "m11-cl", "task": onOut.Tasks[0].TaskArn, "container": "nope", "command": "id"}); rec.Code != 400 {
+		t.Fatalf("expected 400 for unknown container, got %d %s", rec.Code, rec.Body.String())
 	}
 }

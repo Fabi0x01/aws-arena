@@ -393,8 +393,8 @@ export interface EKSWorkloads {
 export const fetchECROverview = (region?: string) =>
   apiGet<ECROverview>(withRegion("/api/console/ecr/overview", region));
 export const fetchECSOverview = (region?: string) => apiGet<ECSOverview>(withRegion("/api/console/ecs/overview", region));
-export const fetchECSTaskLogs = (taskId: string) =>
-  apiGet<{ logs: string }>(`/api/console/ecs/tasks/${encodeURIComponent(taskId)}/logs`);
+export const fetchECSTaskLogs = (taskId: string, region?: string) =>
+  apiGet<{ logs: string }>(withRegion(`/api/console/ecs/tasks/${encodeURIComponent(taskId)}/logs`, region));
 export const fetchEKSOverview = (region?: string) => apiGet<EKSOverview>(withRegion("/api/console/eks/overview", region));
 export const fetchEKSKubeconfig = (name: string, region?: string) =>
   apiGet<{ kubeconfig_yaml: string; endpoint: string; update_kubeconfig_cmd: string }>(

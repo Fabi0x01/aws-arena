@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -227,6 +228,26 @@ func (s *Store) ListImageIdentifiers(ctx context.Context, sid, acct, reg, repoNa
 	return out, rows.Err()
 }
 
+func (s *Store) ListTagsForDigest(ctx context.Context, sid, acct, reg, repoName, digest string) ([]string, error) {
+	rows, err := s.db.DB().QueryContext(ctx, `
+		SELECT tag FROM ecr_images
+		WHERE session_id=? AND account_id=? AND region=? AND repo_name=? AND digest=? AND tag<>''
+		ORDER BY tag ASC`, sid, acct, reg, repoName, digest)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tags []string
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			return nil, err
+		}
+		tags = append(tags, t)
+	}
+	return tags, rows.Err()
+}
+
 func (s *Store) ListImagesGrouped(ctx context.Context, sid, acct, reg, repoName string) ([]ImageRecord, error) {
 	rows, err := s.db.DB().QueryContext(ctx, `
 		SELECT digest, tag, media_type, size_bytes, data_json FROM ecr_images
@@ -244,11 +265,11 @@ func (s *Store) ListImagesGrouped(ctx context.Context, sid, acct, reg, repoName 
 		if err := rows.Scan(&d, &t, &mt, &sz, &raw); err != nil {
 			return nil, err
 		}
+		var pr persistedImageRecord
+		_ = json.Unmarshal([]byte(raw), &pr)
+		parsed := pr.toImageRecord()
 		rec, exists := byDigest[d]
 		if !exists {
-			var pr persistedImageRecord
-			_ = json.Unmarshal([]byte(raw), &pr)
-			parsed := pr.toImageRecord()
 			parsed.RegistryId = acct
 			parsed.RepositoryName = repoName
 			parsed.ImageDigest = d
@@ -257,6 +278,10 @@ func (s *Store) ListImagesGrouped(ctx context.Context, sid, acct, reg, repoName 
 			parsed.ImageTags = nil
 			rec = &parsed
 			byDigest[d] = rec
+		} else if rec.ImageScanStatus == nil && parsed.ImageScanStatus != nil {
+			rec.ImageScanStatus = parsed.ImageScanStatus
+			rec.ImageScanFindingsSummary = parsed.ImageScanFindingsSummary
+			rec.ScanFindings = parsed.ScanFindings
 		}
 		if t != "" {
 			rec.ImageTags = append(rec.ImageTags, t)
@@ -338,7 +363,9 @@ func (s *Store) UpdateImageScan(ctx context.Context, sid, acct, reg, repoName, d
 	}
 	for _, it := range items {
 		var pr persistedImageRecord
-		_ = json.Unmarshal([]byte(it.raw), &pr)
+		if err := json.Unmarshal([]byte(it.raw), &pr); err != nil {
+			return fmt.Errorf("corrupt image record for %s@%s: %w", repoName, digest, err)
+		}
 		rec := pr.toImageRecord()
 		stCopy := status
 		fnCopy := findings
@@ -364,6 +391,7 @@ func (s *Store) GetImageScan(ctx context.Context, sid, acct, reg, repoName, dige
 	err := s.db.DB().QueryRowContext(ctx, `
 		SELECT data_json FROM ecr_images
 		WHERE session_id=? AND account_id=? AND region=? AND repo_name=? AND digest=?
+		ORDER BY CASE WHEN data_json LIKE '%"imageScanStatus":%' THEN 0 ELSE 1 END, pushed_at DESC
 		LIMIT 1`, sid, acct, reg, repoName, digest).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, false, nil

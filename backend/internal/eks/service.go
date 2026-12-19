@@ -25,6 +25,8 @@ var (
 	k8sNSRe       = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
 )
 
+type SCPLookupFunc func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
+
 type Service struct {
 	store         *Store
 	driver        ClusterDriver
@@ -32,6 +34,7 @@ type Service struct {
 	ec2Store      *ec2cp.Store
 	stsSvc        *sts.Service
 	eval          *iam.Evaluator
+	scpLookup     SCPLookupFunc
 	activeSession func() string
 	mu            sync.RWMutex
 	stopped       map[string]bool
@@ -47,6 +50,67 @@ func (s *Service) SetIAM(eval *iam.Evaluator) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.eval = eval
+}
+
+func (s *Service) SetSCPLookup(fn SCPLookupFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.scpLookup = fn
+}
+
+func (s *Service) checkPassRole(ctx context.Context, sid, acct, reg string, caller *sts.CallerIdentity, roleARN string) (int, string, string) {
+	if !roleBelongsToAccount(roleARN, acct) {
+		return http.StatusBadRequest, "InvalidParameterException", "serviceAccountRoleArn must belong to account " + acct
+	}
+	s.mu.RLock()
+	eval := s.eval
+	scpFn := s.scpLookup
+	s.mu.RUnlock()
+	if eval == nil {
+		return 0, "", ""
+	}
+	if caller == nil {
+		return http.StatusForbidden, "AccessDeniedException", "iam:PassRole denied: missing caller identity"
+	}
+	var mgmt string
+	var levels [][]iam.PolicyDoc
+	if scpFn != nil {
+		var err error
+		mgmt, levels, err = scpFn(ctx, sid, acct)
+		if err != nil {
+			return http.StatusInternalServerError, "ServerException", "failed resolving SCP chain"
+		}
+	}
+	dec := eval.Evaluate(ctx, sid, iam.EvalRequest{
+		AccountID:           acct,
+		ManagementAccountID: mgmt,
+		PrincipalARN:        caller.PrincipalARN,
+		ParentPrincipalARN:  caller.ParentPrincipalARN,
+		SessionPolicy:       caller.SessionPolicy,
+		Action:              "iam:PassRole",
+		Resource:            roleARN,
+		Context: map[string]string{
+			"aws:RequestedRegion": reg,
+			"iam:PassedToService": "eks.amazonaws.com",
+		},
+		SCPLevels: levels,
+	})
+	if !dec.Allowed {
+		return http.StatusForbidden, "AccessDeniedException", "iam:PassRole denied: " + dec.Reason
+	}
+	return 0, "", ""
+}
+
+func validAddonName(name string) bool {
+	if name == "" || len(name) > 100 || strings.Contains(name, "/") {
+		return false
+	}
+	for _, r := range name {
+		if r <= 32 || r == 127 {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) isStopped(sid string) bool {
@@ -651,6 +715,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "UpdateClusterVersion":
+		if len(segs) < 2 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
+			return true
+		}
 		var req struct {
 			Version string `json:"version"`
 		}
@@ -681,6 +749,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "UpdateClusterConfig":
+		if len(segs) < 2 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
+			return true
+		}
 		var req struct {
 			ResourcesVpcConfig *struct {
 				EndpointPublicAccess  *bool `json:"endpointPublicAccess"`
@@ -727,8 +799,16 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "UpdateNodegroupConfig":
+		if len(segs) < 4 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster and nodegroup name required")
+			return true
+		}
 		var req struct {
-			ScalingConfig *ScalingConfig `json:"scalingConfig"`
+			ScalingConfig *struct {
+				MinSize     *int `json:"minSize"`
+				MaxSize     *int `json:"maxSize"`
+				DesiredSize *int `json:"desiredSize"`
+			} `json:"scalingConfig"`
 		}
 		if err := json.Unmarshal(p.RawBody, &req); err != nil {
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
@@ -741,14 +821,26 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		if req.ScalingConfig != nil {
-			sc := *req.ScalingConfig
+			sc := ng.ScalingConfig
+			if req.ScalingConfig.MinSize != nil {
+				sc.MinSize = *req.ScalingConfig.MinSize
+			}
+			if req.ScalingConfig.MaxSize != nil {
+				sc.MaxSize = *req.ScalingConfig.MaxSize
+			}
+			if req.ScalingConfig.DesiredSize != nil {
+				sc.DesiredSize = *req.ScalingConfig.DesiredSize
+			}
 			if sc.MinSize < 0 || sc.MaxSize < sc.MinSize || sc.DesiredSize < sc.MinSize || sc.DesiredSize > sc.MaxSize {
 				writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "invalid scalingConfig: require 0 <= minSize <= desiredSize <= maxSize")
 				return true
 			}
 			ng.ScalingConfig = sc
 		}
-		_ = s.store.Put(ctx, sid, acct, reg, "nodegroup", id, ng)
+		if err := s.store.Put(ctx, sid, acct, reg, "nodegroup", id, ng); err != nil {
+			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
 		now := float64(time.Now().UTC().Unix())
 		writeEKSJSON(w, http.StatusOK, map[string]any{
 			"update": map[string]any{"id": "upd-" + randHex(8), "status": "Successful", "type": "ConfigUpdate", "createdAt": now, "params": []map[string]string{}},
@@ -756,6 +848,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "UpdateNodegroupVersion":
+		if len(segs) < 4 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster and nodegroup name required")
+			return true
+		}
 		var req struct {
 			Version string `json:"version"`
 		}
@@ -769,7 +865,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if strings.TrimSpace(req.Version) != "" {
 			ng.Version = strings.TrimSpace(req.Version)
 		}
-		_ = s.store.Put(ctx, sid, acct, reg, "nodegroup", id, ng)
+		if err := s.store.Put(ctx, sid, acct, reg, "nodegroup", id, ng); err != nil {
+			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
 		now := float64(time.Now().UTC().Unix())
 		writeEKSJSON(w, http.StatusOK, map[string]any{
 			"update": map[string]any{"id": "upd-" + randHex(8), "status": "Successful", "type": "VersionUpdate", "createdAt": now, "params": []map[string]string{}},
@@ -777,6 +876,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "CreateAddon":
+		if len(segs) < 2 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
+			return true
+		}
 		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
 		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
@@ -789,16 +892,19 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			ConfigurationValues   string            `json:"configurationValues"`
 			Tags                  map[string]string `json:"tags"`
 		}
-		if err := json.Unmarshal(p.RawBody, &req); err != nil || strings.TrimSpace(req.AddonName) == "" {
-			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "addonName is required")
+		if err := json.Unmarshal(p.RawBody, &req); err != nil || !validAddonName(req.AddonName) {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "valid addonName is required (no '/', whitespace, or control chars)")
 			return true
 		}
-		if req.ServiceAccountRoleArn != "" && s.eval != nil {
-			dec := s.eval.Evaluate(ctx, sid, iam.EvalRequest{
-				AccountID: acct, PrincipalARN: caller.PrincipalARN, Action: "iam:PassRole", Resource: req.ServiceAccountRoleArn,
-			})
-			if !dec.Allowed {
-				writeEKSError(w, http.StatusForbidden, "AccessDeniedException", "iam:PassRole denied: "+dec.Reason)
+		addonKey := cl.Name + "/" + req.AddonName
+		var existing Addon
+		if exists, _ := s.store.Get(ctx, sid, "addon", addonKey, &existing); exists {
+			writeEKSError(w, http.StatusConflict, "ResourceInUseException", "Addon already exists: "+req.AddonName)
+			return true
+		}
+		if req.ServiceAccountRoleArn != "" {
+			if status, code, msg := s.checkPassRole(ctx, sid, acct, reg, caller, req.ServiceAccountRoleArn); status != 0 {
+				writeEKSError(w, status, code, msg)
 				return true
 			}
 		}
@@ -832,11 +938,18 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			AccountID:             acct,
 			Region:                reg,
 		}
-		_ = s.store.Put(ctx, sid, acct, reg, "addon", cl.Name+"/"+req.AddonName, addon)
+		if err := s.store.Put(ctx, sid, acct, reg, "addon", addonKey, addon); err != nil {
+			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
 		writeEKSJSON(w, http.StatusOK, map[string]any{"addon": addon})
 		return true
 
 	case "ListAddons":
+		if len(segs) < 2 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
+			return true
+		}
 		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
 		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
@@ -853,6 +966,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DescribeAddon":
+		if len(segs) < 4 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster and addon name required")
+			return true
+		}
 		var addon Addon
 		if ok, _ := s.store.Get(ctx, sid, "addon", segs[1]+"/"+segs[3], &addon); !ok || addon.AccountID != acct || (p.Region != "" && addon.Region != "" && addon.Region != p.Region) {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "addon not found")
@@ -862,6 +979,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "UpdateAddon":
+		if len(segs) < 4 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster and addon name required")
+			return true
+		}
 		var addon Addon
 		id := segs[1] + "/" + segs[3]
 		if ok, _ := s.store.Get(ctx, sid, "addon", id, &addon); !ok || addon.AccountID != acct || (p.Region != "" && addon.Region != "" && addon.Region != p.Region) {
@@ -874,12 +995,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			ConfigurationValues   string `json:"configurationValues"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
-		if req.ServiceAccountRoleArn != "" && s.eval != nil {
-			dec := s.eval.Evaluate(ctx, sid, iam.EvalRequest{
-				AccountID: acct, PrincipalARN: caller.PrincipalARN, Action: "iam:PassRole", Resource: req.ServiceAccountRoleArn,
-			})
-			if !dec.Allowed {
-				writeEKSError(w, http.StatusForbidden, "AccessDeniedException", "iam:PassRole denied: "+dec.Reason)
+		if req.ServiceAccountRoleArn != "" {
+			if status, code, msg := s.checkPassRole(ctx, sid, acct, reg, caller, req.ServiceAccountRoleArn); status != 0 {
+				writeEKSError(w, status, code, msg)
 				return true
 			}
 		}
@@ -893,20 +1011,30 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			addon.ConfigurationValues = req.ConfigurationValues
 		}
 		addon.ModifiedAt = float64(time.Now().UTC().Unix())
-		_ = s.store.Put(ctx, sid, acct, reg, "addon", id, addon)
+		if err := s.store.Put(ctx, sid, acct, reg, "addon", id, addon); err != nil {
+			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
 		writeEKSJSON(w, http.StatusOK, map[string]any{
 			"update": map[string]any{"id": "upd-" + randHex(8), "status": "Successful", "type": "AddonUpdate", "createdAt": addon.ModifiedAt, "params": []map[string]string{}},
 		})
 		return true
 
 	case "DeleteAddon":
+		if len(segs) < 4 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster and addon name required")
+			return true
+		}
 		var addon Addon
 		id := segs[1] + "/" + segs[3]
 		if ok, _ := s.store.Get(ctx, sid, "addon", id, &addon); !ok || addon.AccountID != acct || (p.Region != "" && addon.Region != "" && addon.Region != p.Region) {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "addon not found")
 			return true
 		}
-		_ = s.store.Delete(ctx, sid, "addon", id)
+		if err := s.store.Delete(ctx, sid, "addon", id); err != nil {
+			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
 		addon.Status = "DELETING"
 		writeEKSJSON(w, http.StatusOK, map[string]any{"addon": addon})
 		return true
@@ -1034,11 +1162,15 @@ func randHex(n int) string {
 }
 
 func (s *Service) GetPodLogs(ctx context.Context, sid, acct, clusterName, namespace, pod string, tail int) (string, error) {
+	return s.GetPodLogsInRegion(ctx, sid, acct, "", clusterName, namespace, pod, tail)
+}
+
+func (s *Service) GetPodLogsInRegion(ctx context.Context, sid, acct, reg, clusterName, namespace, pod string, tail int) (string, error) {
 	cl, ok, err := s.store.GetCluster(ctx, sid, clusterName)
 	if err != nil {
 		return "", err
 	}
-	if !ok || cl.AccountID != acct {
+	if !ok || cl.AccountID != acct || (reg != "" && cl.Region != "" && cl.Region != reg) {
 		return "", fmt.Errorf("cluster not found: %s", clusterName)
 	}
 	if s.driver == nil {

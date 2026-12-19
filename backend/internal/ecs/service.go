@@ -314,6 +314,10 @@ func (s *Service) ReconcileServicesOnce(ctx context.Context, sid string) {
 	lk := s.sessionRecLock(sid)
 	lk.Lock()
 	defer lk.Unlock()
+	s.reconcileServicesLocked(ctx, sid)
+}
+
+func (s *Service) reconcileServicesLocked(ctx context.Context, sid string) {
 	if s.isStopped(sid) || ctx.Err() != nil {
 		return
 	}
@@ -342,8 +346,11 @@ func (s *Service) ReconcileServicesOnce(ctx context.Context, sid string) {
 			for i := sv.DesiredCount; i < len(running); i++ {
 				_ = s.stopTaskInternal(ctx, sid, &running[i], "Scaling activity initiated by deployment")
 			}
-			appendServiceEvent(&sv, fmt.Sprintf("(service %s) stopped %d running task(s) to match desiredCount %d.", sv.ServiceName, len(running)-sv.DesiredCount, sv.DesiredCount))
-			_ = s.store.Put(ctx, sid, sv.AccountID, sv.Region, "service", sv.ServiceArn, sv)
+			var fresh ServiceDef
+			if ok, _ := s.store.Get(ctx, sid, "service", sv.ServiceArn, &fresh); ok && fresh.Status == "ACTIVE" {
+				appendServiceEvent(&fresh, fmt.Sprintf("(service %s) stopped %d running task(s) to match desiredCount %d.", fresh.ServiceName, len(running)-fresh.DesiredCount, fresh.DesiredCount))
+				_ = s.store.Put(ctx, sid, fresh.AccountID, fresh.Region, "service", fresh.ServiceArn, fresh)
+			}
 		} else if len(running) < sv.DesiredCount {
 			cl, ok, _ := s.resolveCluster(ctx, sid, sv.AccountID, sv.Region, sv.ClusterArn)
 			if !ok {
@@ -355,20 +362,32 @@ func (s *Service) ReconcileServicesOnce(ctx context.Context, sid string) {
 			}
 			need := sv.DesiredCount - len(running)
 			started := 0
+			var failMsg string
 			for i := 0; i < need; i++ {
 				if !s.allowRestart(sid + "|" + sv.ServiceArn) {
 					break
 				}
 				if _, err := s.launchTask(ctx, sid, sv.AccountID, sv.Region, cl, td, sv.NetworkConfiguration, sv.ServiceName, sv.LoadBalancers, "service:"+sv.ServiceName, sv.EnableExecuteCommand); err != nil {
-					appendServiceEvent(&sv, fmt.Sprintf("(service %s) failed to start task: %v", sv.ServiceName, err))
+					failMsg = fmt.Sprintf("(service %s) failed to start task: %v", sv.ServiceName, err)
 					break
 				}
 				started++
 			}
-			if started > 0 {
-				appendServiceEvent(&sv, fmt.Sprintf("(service %s) has started %d task(s).", sv.ServiceName, started))
+			if started > 0 || failMsg != "" {
+				var fresh ServiceDef
+				if ok, _ := s.store.Get(ctx, sid, "service", sv.ServiceArn, &fresh); ok && fresh.Status == "ACTIVE" {
+					if failMsg != "" {
+						// Deduplicate repeated identical failure messages within the latest event to avoid churning out history.
+						if len(fresh.Events) == 0 || fresh.Events[0].Message != failMsg {
+							appendServiceEvent(&fresh, failMsg)
+							_ = s.store.Put(ctx, sid, fresh.AccountID, fresh.Region, "service", fresh.ServiceArn, fresh)
+						}
+					} else if started > 0 {
+						appendServiceEvent(&fresh, fmt.Sprintf("(service %s) has started %d task(s).", fresh.ServiceName, started))
+						_ = s.store.Put(ctx, sid, fresh.AccountID, fresh.Region, "service", fresh.ServiceArn, fresh)
+					}
+				}
 			}
-			_ = s.store.Put(ctx, sid, sv.AccountID, sv.Region, "service", sv.ServiceArn, sv)
 		}
 	}
 }
@@ -836,7 +855,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			NetworkConfiguration: req.NetworkConfiguration,
 			LoadBalancers:        req.LoadBalancers,
 			EnableExecuteCommand: req.EnableExecuteCommand,
-			Tags:                 req.Tags,
+			Tags:                 mergeTags(nil, req.Tags, nil),
 			CreatedAt:            float64(time.Now().UTC().Unix()),
 			AccountID:            acct,
 			Region:               reg,
@@ -880,14 +899,18 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if !strings.HasPrefix(arn, "arn:") {
 			arn = fmt.Sprintf("arn:aws:ecs:%s:%s:service/%s/%s", reg, acct, cl.ClusterName, req.Service)
 		}
+		lk := s.sessionRecLock(sid)
+		lk.Lock()
 		var sv ServiceDef
 		ok, _ = s.store.Get(ctx, sid, "service", arn, &sv)
 		if !ok || sv.AccountID != acct {
+			lk.Unlock()
 			writeECSError(w, http.StatusBadRequest, "ServiceNotFoundException", "Service not found.")
 			return true
 		}
 		if req.DesiredCount != nil {
 			if *req.DesiredCount < 0 || *req.DesiredCount > 10 {
+				lk.Unlock()
 				writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "desiredCount must be between 0 and 10")
 				return true
 			}
@@ -903,7 +926,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		appendServiceEvent(&sv, fmt.Sprintf("(service %s) updated (desiredCount=%d, taskDefinition=%s).", sv.ServiceName, sv.DesiredCount, sv.TaskDefinition))
 		_ = s.store.Put(ctx, sid, acct, reg, "service", sv.ServiceArn, sv)
-		s.ReconcileServicesOnce(ctx, sid)
+		s.reconcileServicesLocked(ctx, sid)
+		lk.Unlock()
 		s.enrichServiceCounts(ctx, sid, acct, &sv)
 		writeECSJSON(w, http.StatusOK, map[string]any{"service": sv})
 		return true
@@ -974,13 +998,17 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if !strings.HasPrefix(arn, "arn:") {
 			arn = fmt.Sprintf("arn:aws:ecs:%s:%s:service/%s/%s", reg, acct, cl.ClusterName, req.Service)
 		}
+		lk := s.sessionRecLock(sid)
+		lk.Lock()
 		var sv ServiceDef
 		found, _ := s.store.Get(ctx, sid, "service", arn, &sv)
 		if !found || sv.AccountID != acct {
+			lk.Unlock()
 			writeECSError(w, http.StatusBadRequest, "ServiceNotFoundException", "Service not found.")
 			return true
 		}
 		if sv.DesiredCount > 0 && !req.Force {
+			lk.Unlock()
 			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "Service cannot be deleted unless scaled to 0 or force=true")
 			return true
 		}
@@ -993,6 +1021,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		sv.Status = "INACTIVE"
 		sv.DesiredCount = 0
 		_ = s.store.Delete(ctx, sid, "service", arn)
+		lk.Unlock()
 		writeECSJSON(w, http.StatusOK, map[string]any{"service": sv})
 		return true
 
@@ -1219,6 +1248,41 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "Task not found in region "+reg)
 			return true
 		}
+		if req.Cluster != "" {
+			cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
+			if !ok || task.ClusterArn != cl.ClusterArn {
+				writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "Task does not belong to specified cluster")
+				return true
+			}
+		}
+		// Re-evaluate ecs:ExecuteCommand against the resolved task ARN so bare task IDs cannot bypass task-ARN-scoped IAM/SCP policies.
+		if s.eval != nil && caller != nil {
+			var mgmt string
+			var levels [][]iam.PolicyDoc
+			if scpFn := s.getSCPLookup(); scpFn != nil {
+				var scpErr error
+				mgmt, levels, scpErr = scpFn(ctx, sid, acct)
+				if scpErr != nil {
+					writeECSError(w, http.StatusInternalServerError, "ServerException", "failed resolving SCP chain")
+					return true
+				}
+			}
+			dec := s.eval.Evaluate(ctx, sid, iam.EvalRequest{
+				AccountID:           acct,
+				ManagementAccountID: mgmt,
+				PrincipalARN:        caller.PrincipalARN,
+				ParentPrincipalARN:  caller.ParentPrincipalARN,
+				SessionPolicy:       caller.SessionPolicy,
+				Action:              "ecs:ExecuteCommand",
+				Resource:            task.TaskArn,
+				Context:             map[string]string{"aws:RequestedRegion": reg},
+				SCPLevels:           levels,
+			})
+			if !dec.Allowed {
+				writeECSError(w, http.StatusForbidden, "AccessDeniedException", "ecs:ExecuteCommand denied: "+dec.Reason)
+				return true
+			}
+		}
 		if !task.EnableExecuteCommand {
 			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "The execute command failed because execute command was not enabled when the task was run or the execute command agent isn't running.")
 			return true
@@ -1227,25 +1291,49 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "Task is not running")
 			return true
 		}
+		if s.docker == nil {
+			writeECSError(w, http.StatusServiceUnavailable, "ServerException", "Docker runtime unavailable")
+			return true
+		}
 		if strings.TrimSpace(req.Command) == "" {
 			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "command is required")
 			return true
 		}
+		targetIdx := 0
+		if req.Container != "" {
+			foundIdx := -1
+			for i, c := range task.Containers {
+				if c.Name == req.Container {
+					foundIdx = i
+					break
+				}
+			}
+			if foundIdx < 0 || foundIdx >= len(task.ContainerIDs) {
+				writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "Container not found in task: "+req.Container)
+				return true
+			}
+			targetIdx = foundIdx
+		}
 		execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		stdout, stderr, _, execErr := s.docker.Exec(execCtx, task.ContainerIDs[0], []string{"sh", "-c", req.Command})
+		stdout, stderr, _, execErr := s.docker.Exec(execCtx, task.ContainerIDs[targetIdx], []string{"sh", "-c", req.Command})
 		cancel()
 		output := stdout + stderr
 		if execErr != nil && output == "" {
 			output = execErr.Error()
 		}
+		const maxExecOutput = 256 * 1024
+		if len(output) > maxExecOutput {
+			output = output[:maxExecOutput]
+		}
 		cArn := ""
 		cName := req.Container
-		if len(task.Containers) > 0 {
-			cArn = task.Containers[0].ContainerArn
+		if targetIdx < len(task.Containers) {
+			cArn = task.Containers[targetIdx].ContainerArn
 			if cName == "" {
-				cName = task.Containers[0].Name
+				cName = task.Containers[targetIdx].Name
 			}
 		}
+		shortID := task.TaskArn[strings.LastIndex(task.TaskArn, "/")+1:]
 		sessID := "ecs-exec-" + randHex(6)
 		writeECSJSON(w, http.StatusOK, map[string]any{
 			"clusterArn":    task.ClusterArn,
@@ -1255,7 +1343,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			"taskArn":       task.TaskArn,
 			"session": map[string]string{
 				"sessionId":  sessID,
-				"streamUrl":  "wss://console.localhost:8080/ws/terminal/ecs/" + task.TaskArn[strings.LastIndex(task.TaskArn, "/")+1:],
+				"streamUrl":  fmt.Sprintf("ws://%s.console.localhost:8080/ws/terminal/ecs/%s", sid, shortID),
 				"tokenValue": randHex(12),
 			},
 			"output": output,

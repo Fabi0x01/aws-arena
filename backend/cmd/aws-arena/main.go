@@ -261,6 +261,7 @@ func main() {
 	}
 	ecrSvc.SetSCPLookup(scpLookup)
 	ecsSvc.SetSCPLookup(scpLookup)
+	eksSvc.SetSCPLookup(scpLookup)
 	acctValidator := func(vctx context.Context, sid, acctID string) bool {
 		return orgsStore.AccountExists(vctx, sid, acctID)
 	}

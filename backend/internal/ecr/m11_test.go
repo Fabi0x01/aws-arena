@@ -99,4 +99,41 @@ func TestM11ECRLifecycleMutabilityScanningAndTags(t *testing.T) {
 	if rec := call("ListTagsForResource", map[string]any{"resourceArn": arn}); rec.Code != 200 || strings.Contains(rec.Body.String(), `"m11"`) {
 		t.Fatalf("expected tag removed, got %d %s", rec.Code, rec.Body.String())
 	}
+
+	// Remediation: lifecycle policy rejects [null] rule objects and omits fake lastEvaluatedAt.
+	if rec := call("PutLifecyclePolicy", map[string]any{"repositoryName": "m11/app", "lifecyclePolicyText": `{"rules":[null]}`}); rec.Code != 400 {
+		t.Fatalf("expected 400 for [null] lifecycle rule, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call("GetLifecyclePolicy", map[string]any{"repositoryName": "m11/app"}); rec.Code == 200 && strings.Contains(rec.Body.String(), "lastEvaluatedAt") {
+		t.Fatalf("expected lastEvaluatedAt omitted when never evaluated, got %s", rec.Body.String())
+	}
+
+	// Remediation: digest-only StartImageScan preserves CVE findings from vuln-* tag and multi-tag lookup is deterministic.
+	var vulnOut struct {
+		Image struct {
+			ImageId ImageIdentifier `json:"imageId"`
+		} `json:"image"`
+	}
+	m3 := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"digest":"sha256:ccc","size":14},"layers":[]}`
+	putV := call("PutImage", map[string]any{"repositoryName": "m11/app", "imageTag": "vuln-digest", "imageManifest": m3})
+	if putV.Code != 200 {
+		t.Fatalf("PutImage vuln-digest: %d %s", putV.Code, putV.Body.String())
+	}
+	_ = json.Unmarshal(putV.Body.Bytes(), &vulnOut)
+	if rec := call("StartImageScan", map[string]any{"repositoryName": "m11/app", "imageId": map[string]any{"imageDigest": vulnOut.Image.ImageId.ImageDigest}}); rec.Code != 200 {
+		t.Fatalf("StartImageScan by digest: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call("DescribeImageScanFindings", map[string]any{"repositoryName": "m11/app", "imageId": map[string]any{"imageDigest": vulnOut.Image.ImageId.ImageDigest}}); rec.Code != 200 || !strings.Contains(rec.Body.String(), "CVE-2024-0001") {
+		t.Fatalf("expected digest-only scan to preserve CVE-2024-0001, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Tag order determinism.
+	_ = call("TagResource", map[string]any{"resourceArn": arn, "tags": []Tag{{Key: "z", Value: "1"}, {Key: "a", Value: "2"}}})
+	tagsRec := call("ListTagsForResource", map[string]any{"resourceArn": arn})
+	var tagsOut struct {
+		Tags []Tag `json:"tags"`
+	}
+	_ = json.Unmarshal(tagsRec.Body.Bytes(), &tagsOut)
+	if len(tagsOut.Tags) != 2 || tagsOut.Tags[0].Key != "a" || tagsOut.Tags[1].Key != "z" {
+		t.Fatalf("expected sorted tags [a, z], got %+v", tagsOut.Tags)
+	}
 }

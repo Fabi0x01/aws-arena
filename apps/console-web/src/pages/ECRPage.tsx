@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Checkbox from "@cloudscape-design/components/checkbox";
@@ -57,7 +58,7 @@ function fmtBytes(n: number): string {
 
 export function ECRPage() {
   const qc = useQueryClient();
-  const { activeRegion, notifySuccess, notifyError, setSplitPanel, clearSplitPanel } = useConsole();
+  const { activeRegion, notifySuccess, notifyError, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { data, isLoading, refetch } = useQuery({
     queryKey: ["ecr-overview", activeRegion],
     queryFn: () => fetchECROverview(activeRegion),
@@ -67,6 +68,9 @@ export function ECRPage() {
   const [selectedDigest, setSelectedDigest] = useState<string | null>(null);
   const [scanFindings, setScanFindings] = useState<ScanFinding[]>([]);
   const [scanStatus, setScanStatus] = useState<string>("");
+  const [scanError, setScanError] = useState<string>("");
+  const lastSplitDigestRef = useRef<string | null>(null);
+  const selectedDigestRef = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [pushOpen, setPushOpen] = useState(false);
@@ -94,11 +98,16 @@ export function ECRPage() {
   const activeLifecycle = activeRepo ? data?.lifecycle_policies?.[activeRepo.repositoryName] ?? "" : "";
   const activeTags = activeRepo ? Object.entries(data?.tags?.[activeRepo.repositoryName] ?? {}) : [];
   const activeImage = activeRepo && selectedDigest ? activeImages.find((i) => i.imageDigest === selectedDigest) ?? null : null;
+  selectedDigestRef.current = activeImage?.imageDigest ?? null;
 
   useEffect(() => {
     setSelectedName(null);
     setSelectedDigest(null);
     setHydratedRepo(null);
+    setTagKey("");
+    setTagVal("");
+    setScanError("");
+    lastSplitDigestRef.current = null;
     clearSplitPanel();
   }, [activeRegion, clearSplitPanel]);
 
@@ -120,6 +129,10 @@ export function ECRPage() {
       setPolicyDraft(activePolicy);
       setLifecycleDraft(activeLifecycle || SAMPLE_LIFECYCLE);
       setSelectedDigest(null);
+      setTagKey("");
+      setTagVal("");
+      setScanError("");
+      lastSplitDigestRef.current = null;
       setHydratedRepo(activeRepo.repositoryName);
     }
   }, [activeRepo, activePolicy, activeLifecycle, hydratedRepo]);
@@ -128,11 +141,14 @@ export function ECRPage() {
     if (!activeImage || !activeRepo) {
       setScanFindings([]);
       setScanStatus("");
+      setScanError("");
+      lastSplitDigestRef.current = null;
       clearSplitPanel();
       return;
     }
     let cancelled = false;
     setScanStatus(activeImage.imageScanStatus?.status || "");
+    setScanError("");
     if (activeImage.imageScanStatus?.status === "COMPLETE") {
       awsJson<{ imageScanFindings?: { findings?: ScanFinding[] } }>(
         "ecr",
@@ -143,10 +159,16 @@ export function ECRPage() {
         activeRegion,
       )
         .then((res) => {
-          if (!cancelled) setScanFindings(res.imageScanFindings?.findings ?? []);
+          if (!cancelled) {
+            setScanFindings(res.imageScanFindings?.findings ?? []);
+            setScanError("");
+          }
         })
-        .catch(() => {
-          if (!cancelled) setScanFindings([]);
+        .catch((err) => {
+          if (!cancelled) {
+            setScanFindings([]);
+            setScanError(String(err));
+          }
         });
     } else {
       setScanFindings([]);
@@ -154,7 +176,7 @@ export function ECRPage() {
     return () => {
       cancelled = true;
     };
-  }, [activeImage?.imageDigest, activeRepo?.repositoryName, activeRegion, clearSplitPanel]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeImage?.imageDigest, activeImage?.imageScanStatus?.status, activeRepo?.repositoryName, activeRegion, clearSplitPanel]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["ecr-overview"] });
 
@@ -173,47 +195,59 @@ export function ECRPage() {
 
   useEffect(() => {
     if (!activeRepo || !activeImage) {
+      lastSplitDigestRef.current = null;
       clearSplitPanel();
       return;
     }
+    const isNewImage = lastSplitDigestRef.current !== activeImage.imageDigest;
+    lastSplitDigestRef.current = activeImage.imageDigest;
+    const desiredOpen = isNewImage ? true : splitPanelOpen;
     const counts = activeImage.imageScanFindingsSummary?.findingSeverityCounts ?? {};
     const countsStr = Object.keys(counts).length > 0
       ? Object.entries(counts).map(([k, v]) => `${k}: ${v}`).join(", ")
       : "No vulnerabilities";
     setSplitPanel({
+      open: desiredOpen,
       header: `Image: ${activeImage.imageTags?.join(", ") || activeImage.imageDigest.slice(0, 19)}`,
       content: (
         <SpaceBetween size="m">
           <KeyValuePairs
             columns={2}
             items={[
-              { label: "Digest", value: <span className="aws-mono">{activeImage.imageDigest}</span> },
+              { label: "Digest", value: <span className="aws-mono" style={{ overflowWrap: "anywhere" }}>{activeImage.imageDigest}</span> },
               { label: "Size", value: fmtBytes(activeImage.imageSizeInBytes) },
-              { label: "Media type", value: <span className="aws-mono">{activeImage.imageManifestMediaType || "—"}</span> },
-              { label: "Scan status", value: <StatusIndicator type={scanStatus === "COMPLETE" ? "success" : "info"}>{scanStatus || "Not scanned"}</StatusIndicator> },
+              { label: "Media type", value: <span className="aws-mono" style={{ overflowWrap: "anywhere" }}>{activeImage.imageManifestMediaType || "—"}</span> },
+              { label: "Scan status", value: <StatusIndicator type={scanError ? "error" : scanStatus === "COMPLETE" ? "success" : "info"}>{scanError ? "ERROR" : scanStatus || "Not scanned"}</StatusIndicator> },
               { label: "Findings summary", value: countsStr },
             ]}
           />
+          {scanError && <Alert type="error" header="Failed to load scan findings">{scanError}</Alert>}
           <Button
             variant="primary"
             loading={busy}
-            onClick={() =>
-              run("Image scan completed", async () => {
-                const id: Record<string, string> = { imageDigest: activeImage.imageDigest };
-                if (activeImage.imageTags?.[0]) id.imageTag = activeImage.imageTags[0];
-                await awsJson("ecr", TARGET, "StartImageScan", { repositoryName: activeRepo.repositoryName, imageId: id }, "1.1", activeRegion);
+            onClick={() => {
+              const targetDigest = activeImage.imageDigest;
+              const targetRepo = activeRepo.repositoryName;
+              const targetRegion = activeRegion;
+              const id: Record<string, string> = { imageDigest: targetDigest };
+              if (activeImage.imageTags?.[0]) id.imageTag = activeImage.imageTags[0];
+              void run("Image scan completed", async () => {
+                await awsJson("ecr", TARGET, "StartImageScan", { repositoryName: targetRepo, imageId: id }, "1.1", targetRegion);
                 const desc = await awsJson<{ imageScanFindings?: { findings?: ScanFinding[] }; imageScanStatus?: { status: string } }>(
                   "ecr",
                   TARGET,
                   "DescribeImageScanFindings",
-                  { repositoryName: activeRepo.repositoryName, imageId: id },
+                  { repositoryName: targetRepo, imageId: id },
                   "1.1",
-                  activeRegion,
+                  targetRegion,
                 );
-                setScanStatus(desc.imageScanStatus?.status || "COMPLETE");
-                setScanFindings(desc.imageScanFindings?.findings ?? []);
-              })
-            }
+                if (selectedDigestRef.current === targetDigest) {
+                  setScanError("");
+                  setScanStatus(desc.imageScanStatus?.status || "COMPLETE");
+                  setScanFindings(desc.imageScanFindings?.findings ?? []);
+                }
+              });
+            }}
           >
             Start scan
           </Button>
@@ -225,13 +259,13 @@ export function ECRPage() {
               { id: "sev", header: "Severity", cell: (f) => <StatusIndicator type={f.severity === "HIGH" || f.severity === "CRITICAL" ? "error" : "warning"}>{f.severity}</StatusIndicator> },
               { id: "desc", header: "Description", cell: (f) => f.description },
             ]}
-            empty={<Box color="text-body-secondary">No vulnerabilities found.</Box>}
+            empty={<Box color="text-body-secondary">{scanError ? "Unavailable due to scan error." : "No vulnerabilities found."}</Box>}
           />
         </SpaceBetween>
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeRepo, activeImage, scanStatus, scanFindings, busy, activeRegion]);
+  }, [activeRepo, activeImage, scanStatus, scanFindings, scanError, busy, activeRegion, splitPanelOpen]);
 
   const pushCommands = activeRepo
     ? [
@@ -259,7 +293,7 @@ export function ECRPage() {
                 <Button disabled={!activeRepo} onClick={() => setDeleteOpen(true)}>
                   Delete
                 </Button>
-                <Button variant="primary" onClick={() => { setRepoName(""); setScanOnPushCreate(false); setCreateOpen(true); }}>
+                <Button variant="primary" onClick={() => { setRepoName(""); setMutability("MUTABLE"); setScanOnPushCreate(false); setCreateOpen(true); }}>
                   Create repository
                 </Button>
               </SpaceBetween>
@@ -344,6 +378,7 @@ export function ECRPage() {
                         header: "Action",
                         cell: (i) => (
                           <Button
+                            disabled={busy}
                             onClick={() =>
                               run("Deleted image", async () => {
                                 await awsJson("ecr", TARGET, "BatchDeleteImage", { repositoryName: activeRepo.repositoryName, imageIds: [{ imageDigest: i.imageDigest }] }, "1.1", activeRegion);
@@ -453,6 +488,7 @@ export function ECRPage() {
                   <SpaceBetween size="m">
                     <Toggle
                       checked={activeRepo.imageTagMutability === "IMMUTABLE"}
+                      disabled={busy}
                       onChange={({ detail }) =>
                         run("Updated tag mutability", () =>
                           awsJson(
@@ -470,6 +506,7 @@ export function ECRPage() {
                     </Toggle>
                     <Toggle
                       checked={Boolean(activeRepo.imageScanningConfiguration?.scanOnPush)}
+                      disabled={busy}
                       onChange={({ detail }) =>
                         run("Updated scan configuration", () =>
                           awsJson(
@@ -494,8 +531,8 @@ export function ECRPage() {
                 content: (
                   <SpaceBetween size="m">
                     <ColumnLayout columns={3}>
-                      <Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} placeholder="Key" />
-                      <Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} placeholder="Value" />
+                      <Input ariaLabel="Tag key" value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} placeholder="Key" />
+                      <Input ariaLabel="Tag value" value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} placeholder="Value" />
                       <Button
                         disabled={!tagKey.trim()}
                         loading={busy}
@@ -522,6 +559,7 @@ export function ECRPage() {
                           cell: (t) => (
                             <Button
                               variant="inline-link"
+                              disabled={busy}
                               onClick={() =>
                                 run("Removed tag", () =>
                                   awsJson("ecr", TARGET, "UntagResource", { resourceArn: activeRepo.repositoryArn, tagKeys: [t.key] }, "1.1", activeRegion),

@@ -8,10 +8,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -449,6 +451,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		s.tagMu.Lock()
 		defer s.tagMu.Unlock()
+		repo, ok, _ = s.store.GetRepo(ctx, sid, acct, reg, req.RepositoryName)
+		if !ok {
+			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.RepositoryName)
+			return true
+		}
 		if req.ImageTag != "" && repo.ImageTagMutability == "IMMUTABLE" {
 			if existing, _, exists, _ := s.store.LookupImageDigestByTag(ctx, sid, acct, reg, req.RepositoryName, req.ImageTag); exists && existing != digest {
 				writeECRError(w, http.StatusBadRequest, "ImageTagAlreadyExistsException", "The image tag '"+req.ImageTag+"' already exists in the '"+req.RepositoryName+"' repository and cannot be overwritten because the repository is immutable.")
@@ -467,7 +474,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		if repo.ImageScanningConfiguration.ScanOnPush {
-			_, _ = s.runImageScan(ctx, sid, acct, reg, req.RepositoryName, digest, req.ImageTag)
+			if _, err := s.runImageScan(ctx, sid, acct, reg, req.RepositoryName, digest, req.ImageTag); err != nil {
+				log.Printf("ecr scan-on-push failed for %s:%s: %v", req.RepositoryName, req.ImageTag, err)
+			}
 		}
 		writeECRJSON(w, http.StatusOK, map[string]any{
 			"image": map[string]any{
@@ -658,11 +667,17 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		var doc struct {
-			Rules []any `json:"rules"`
+			Rules []map[string]any `json:"rules"`
 		}
 		if err := json.Unmarshal([]byte(req.LifecyclePolicyText), &doc); err != nil || len(doc.Rules) == 0 {
-			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", "lifecyclePolicyText must be valid JSON with a non-empty rules array")
+			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", "lifecyclePolicyText must be valid JSON with a non-empty array of rule objects")
 			return true
+		}
+		for i, r := range doc.Rules {
+			if r == nil {
+				writeECRError(w, http.StatusBadRequest, "InvalidParameterException", fmt.Sprintf("lifecyclePolicyText rule[%d] must be an object", i))
+				return true
+			}
 		}
 		repo.LifecyclePolicyText = req.LifecyclePolicyText
 		if err := s.store.PutRepo(ctx, sid, repo); err != nil {
@@ -694,7 +709,6 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			"registryId":          acct,
 			"repositoryName":      req.RepositoryName,
 			"lifecyclePolicyText": repo.LifecyclePolicyText,
-			"lastEvaluatedAt":     float64(time.Now().UTC().Unix()),
 		})
 		return true
 
@@ -735,6 +749,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", "imageTagMutability must be MUTABLE or IMMUTABLE")
 			return true
 		}
+		s.tagMu.Lock()
+		defer s.tagMu.Unlock()
 		repo, ok, _ := s.store.GetRepo(ctx, sid, acct, reg, req.RepositoryName)
 		if !ok {
 			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.RepositoryName)
@@ -796,7 +812,13 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeECRError(w, http.StatusBadRequest, "ImageNotFoundException", "Requested image not found")
 			return true
 		}
-		st, err := s.runImageScan(ctx, sid, acct, reg, req.RepositoryName, digest, req.ImageId.ImageTag)
+		scanTag := req.ImageId.ImageTag
+		if scanTag == "" {
+			if tags, err := s.store.ListTagsForDigest(ctx, sid, acct, reg, req.RepositoryName, digest); err == nil && len(tags) > 0 {
+				scanTag = strings.Join(tags, ",")
+			}
+		}
+		st, err := s.runImageScan(ctx, sid, acct, reg, req.RepositoryName, digest, scanTag)
 		if err != nil {
 			writeECRError(w, http.StatusInternalServerError, "ServerException", err.Error())
 			return true
@@ -912,6 +934,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		for k, v := range repo.Tags {
 			tags = append(tags, Tag{Key: k, Value: v})
 		}
+		sort.Slice(tags, func(i, j int) bool { return tags[i].Key < tags[j].Key })
 		writeECRJSON(w, http.StatusOK, map[string]any{"tags": tags})
 		return true
 	}

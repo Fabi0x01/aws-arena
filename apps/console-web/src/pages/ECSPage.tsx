@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -74,6 +74,15 @@ export function ECSPage({
     setSelClusterArn(null);
     setSelServiceArn(null);
     setFamilyFilter("ALL");
+    setCreateSvcOpen(false);
+    setRunTaskOpen(false);
+    setRegTdOpen(false);
+    setSvcTd("");
+    setTaskTd("");
+    setTagKey("");
+    setTagVal("");
+    logsReqRef.current += 1;
+    setLogsModal({ open: false, title: "", logs: "", loading: false });
   }, [activeRegion]);
 
   const [createClusterOpen, setCreateClusterOpen] = useState(false);
@@ -104,15 +113,58 @@ export function ECSPage({
   const [svcExecEnabled, setSvcExecEnabled] = useState(false);
 
   const [runTaskOpen, setRunTaskOpen] = useState(false);
+  const [taskTd, setTaskTd] = useState("");
+  const [taskSubnets, setTaskSubnets] = useState("");
+  const [taskSGs, setTaskSGs] = useState("");
   const [taskExecEnabled, setTaskExecEnabled] = useState(false);
   const [tagKey, setTagKey] = useState("");
   const [tagVal, setTagVal] = useState("");
-  const [logsModal, setLogsModal] = useState<{ open: boolean; title: string; logs: string }>({
+  const logsReqRef = useRef(0);
+  const [logsModal, setLogsModal] = useState<{ open: boolean; title: string; logs: string; loading: boolean }>({
     open: false,
     title: "",
     logs: "",
+    loading: false,
   });
   const [busy, setBusy] = useState(false);
+
+  const resetTdModal = () => {
+    setTdFamily("");
+    setTdCpu("256");
+    setTdMemory("512");
+    setTdContainerName("app");
+    setTdImage("nginx:1.25-alpine");
+    setTdPort("80");
+    setTdEnvRows([]);
+    setTdSecretRows([]);
+    setTdExecRole("");
+    setTdTaskRole("");
+    setTdLogGroup("");
+  };
+
+  const resetSvcModal = () => {
+    setSvcName("");
+    setSvcTd("");
+    setSvcDesired("1");
+    setSvcSubnets("");
+    setSvcSGs("");
+    setSvcTgArn("");
+    setSvcPort("80");
+    setSvcExecEnabled(false);
+  };
+
+  const resetRunTaskModal = () => {
+    setTaskTd("");
+    setTaskSubnets("");
+    setTaskSGs("");
+    setTaskExecEnabled(false);
+  };
+
+  const tdOption = (arn: string) => {
+    if (!arn) return null;
+    const td = activeTaskDefs.find((x) => x.taskDefinitionArn === arn);
+    return td ? { label: `${td.family}:${td.revision}`, value: td.taskDefinitionArn } : null;
+  };
 
   const clusters = data?.clusters ?? [];
   const activeTaskDefs = allTaskDefs.filter((td) => td.status === "ACTIVE");
@@ -186,9 +238,7 @@ export function ECSPage({
         activeRegion,
       );
       notifySuccess(`Registered task definition ${tdFamily.trim()}`);
-      setTdFamily("");
-      setTdEnvRows([]);
-      setTdSecretRows([]);
+      resetTdModal();
       setRegTdOpen(false);
       await refresh();
     } catch (e) {
@@ -200,6 +250,12 @@ export function ECSPage({
 
   const handleCreateService = async () => {
     if (!activeCluster) return;
+    const desiredTrim = svcDesired.trim();
+    const desiredNum = desiredTrim === "" ? NaN : Number(desiredTrim);
+    if (!Number.isInteger(desiredNum) || desiredNum < 0 || desiredNum > 10) {
+      notifyError("Invalid desired count", "Desired count must be an integer between 0 and 10.");
+      return;
+    }
     setBusy(true);
     try {
       const netCfg = svcSubnets.trim()
@@ -224,7 +280,7 @@ export function ECSPage({
           cluster: activeCluster.clusterName,
           serviceName: svcName.trim(),
           taskDefinition: chosenTdArn,
-          desiredCount: Number(svcDesired) || 0,
+          desiredCount: desiredNum,
           enableExecuteCommand: svcExecEnabled,
           networkConfiguration: netCfg,
           loadBalancers,
@@ -233,7 +289,7 @@ export function ECSPage({
         activeRegion,
       );
       notifySuccess(`Created service ${svcName.trim()}`);
-      setSvcName("");
+      resetSvcModal();
       setCreateSvcOpen(false);
       await refresh();
     } catch (e) {
@@ -284,11 +340,11 @@ export function ECSPage({
     if (!activeCluster) return;
     setBusy(true);
     try {
-      const netCfg = svcSubnets.trim()
+      const netCfg = taskSubnets.trim()
         ? {
             awsvpcConfiguration: {
-              subnets: svcSubnets.split(",").map((s) => s.trim()).filter(Boolean),
-              securityGroups: svcSGs.split(",").map((s) => s.trim()).filter(Boolean),
+              subnets: taskSubnets.split(",").map((s) => s.trim()).filter(Boolean),
+              securityGroups: taskSGs.split(",").map((s) => s.trim()).filter(Boolean),
             },
           }
         : undefined;
@@ -298,7 +354,7 @@ export function ECSPage({
         "RunTask",
         {
           cluster: activeCluster.clusterName,
-          taskDefinition: svcTd || activeTaskDefs[0]?.taskDefinitionArn,
+          taskDefinition: taskTd || activeTaskDefs[0]?.taskDefinitionArn,
           count: 1,
           enableExecuteCommand: taskExecEnabled,
           networkConfiguration: netCfg,
@@ -307,6 +363,7 @@ export function ECSPage({
         activeRegion,
       );
       notifySuccess("Launched ECS task");
+      resetRunTaskModal();
       setRunTaskOpen(false);
       await refresh();
     } catch (e) {
@@ -329,11 +386,15 @@ export function ECSPage({
 
   const openLogs = async (t: ECSTask) => {
     const shortId = t.taskArn.split("/").pop() || t.taskArn;
+    const reqId = ++logsReqRef.current;
+    setLogsModal({ open: true, title: `Logs: ${shortId}`, logs: "", loading: true });
     try {
-      const res = await fetchECSTaskLogs(shortId);
-      setLogsModal({ open: true, title: `Logs: ${shortId}`, logs: res.logs || "(no log output yet)" });
+      const res = await fetchECSTaskLogs(shortId, activeRegion);
+      if (logsReqRef.current !== reqId) return;
+      setLogsModal({ open: true, title: `Logs: ${shortId}`, logs: res.logs || "(no log output yet)", loading: false });
     } catch (e) {
-      setLogsModal({ open: true, title: `Logs: ${shortId}`, logs: String(e) });
+      if (logsReqRef.current !== reqId) return;
+      setLogsModal({ open: true, title: `Logs: ${shortId}`, logs: String(e), loading: false });
     }
   };
 
@@ -348,12 +409,13 @@ export function ECSPage({
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Select
+                    ariaLabel="Filter by task definition family"
                     selectedOption={{ value: familyFilter, label: familyFilter === "ALL" ? "All families" : `Family: ${familyFilter}` }}
                     onChange={({ detail }) => setFamilyFilter(detail.selectedOption.value || "ALL")}
                     options={[{ value: "ALL", label: "All families" }, ...families.map((f) => ({ value: f, label: f }))]}
                   />
                   <Button iconName="refresh" onClick={() => refetch()} />
-                  <Button variant="primary" onClick={() => setRegTdOpen(true)}>
+                  <Button variant="primary" onClick={() => { resetTdModal(); setRegTdOpen(true); }}>
                     Register task definition
                   </Button>
                 </SpaceBetween>
@@ -401,13 +463,13 @@ export function ECSPage({
 
         <Modal
           visible={regTdOpen}
-          onDismiss={() => setRegTdOpen(false)}
+          onDismiss={() => { resetTdModal(); setRegTdOpen(false); }}
           header="Task definition builder"
           size="large"
           footer={
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
-                <Button onClick={() => setRegTdOpen(false)}>Cancel</Button>
+                <Button onClick={() => { resetTdModal(); setRegTdOpen(false); }}>Cancel</Button>
                 <Button variant="primary" loading={busy} disabled={!tdFamily.trim() || !tdImage.trim()} onClick={handleRegisterTaskDef}>
                   Register
                 </Button>
@@ -450,8 +512,8 @@ export function ECSPage({
               <SpaceBetween size="xs">
                 {tdEnvRows.map((row, idx) => (
                   <ColumnLayout key={idx} columns={3}>
-                    <Input value={row.name} placeholder="KEY" onChange={({ detail }) => setTdEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, name: detail.value } : r)))} />
-                    <Input value={row.value} placeholder="value" onChange={({ detail }) => setTdEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, value: detail.value } : r)))} />
+                    <Input ariaLabel={`Environment variable name ${idx + 1}`} value={row.name} placeholder="KEY" onChange={({ detail }) => setTdEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, name: detail.value } : r)))} />
+                    <Input ariaLabel={`Environment variable value ${idx + 1}`} value={row.value} placeholder="value" onChange={({ detail }) => setTdEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, value: detail.value } : r)))} />
                     <Button onClick={() => setTdEnvRows((prev) => prev.filter((_, i) => i !== idx))}>Remove</Button>
                   </ColumnLayout>
                 ))}
@@ -462,8 +524,8 @@ export function ECSPage({
               <SpaceBetween size="xs">
                 {tdSecretRows.map((row, idx) => (
                   <ColumnLayout key={idx} columns={3}>
-                    <Input value={row.name} placeholder="DB_PASS" onChange={({ detail }) => setTdSecretRows((prev) => prev.map((r, i) => (i === idx ? { ...r, name: detail.value } : r)))} />
-                    <Input value={row.valueFrom} placeholder="arn:aws:secretsmanager:..." onChange={({ detail }) => setTdSecretRows((prev) => prev.map((r, i) => (i === idx ? { ...r, valueFrom: detail.value } : r)))} />
+                    <Input ariaLabel={`Secret name ${idx + 1}`} value={row.name} placeholder="DB_PASS" onChange={({ detail }) => setTdSecretRows((prev) => prev.map((r, i) => (i === idx ? { ...r, name: detail.value } : r)))} />
+                    <Input ariaLabel={`Secret valueFrom ${idx + 1}`} value={row.valueFrom} placeholder="arn:aws:secretsmanager:..." onChange={({ detail }) => setTdSecretRows((prev) => prev.map((r, i) => (i === idx ? { ...r, valueFrom: detail.value } : r)))} />
                     <Button onClick={() => setTdSecretRows((prev) => prev.filter((_, i) => i !== idx))}>Remove</Button>
                   </ColumnLayout>
                 ))}
@@ -559,7 +621,7 @@ export function ECSPage({
                       }
                       items={clusterServices}
                       columnDefinitions={[
-                        { id: "name", header: "Service", cell: (s) => s.serviceName },
+                        { id: "name", header: "Service", cell: (s) => <Link onFollow={() => setSelServiceArn(s.serviceArn)}>{s.serviceName}</Link> },
                         { id: "status", header: "Status", cell: (s) => <StatusIndicator type={statusType(s.status)}>{s.status}</StatusIndicator> },
                         { id: "tasks", header: "Tasks (run/desired)", cell: (s) => `${s.runningCount} / ${s.desiredCount}` },
                         { id: "exec", header: "ECS Exec", cell: (s) => s.enableExecuteCommand ? "Enabled" : "Disabled" },
@@ -650,12 +712,13 @@ export function ECSPage({
                 content: (
                   <SpaceBetween size="m">
                     <ColumnLayout columns={3}>
-                      <Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} placeholder="Key" />
-                      <Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} placeholder="Value" />
+                      <Input ariaLabel="Tag key" value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} placeholder="Key" />
+                      <Input ariaLabel="Tag value" value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} placeholder="Value" />
                       <Button
-                        disabled={!tagKey.trim()}
+                        disabled={!tagKey.trim() || busy}
                         loading={busy}
                         onClick={async () => {
+                          setBusy(true);
                           try {
                             await awsJson("ecs", TARGET, "TagResource", { resourceArn: activeCluster.clusterArn, tags: [{ key: tagKey.trim(), value: tagVal }] }, "1.1", activeRegion);
                             setTagKey("");
@@ -664,6 +727,8 @@ export function ECSPage({
                             await refresh();
                           } catch (e) {
                             notifyError("TagResource failed", String(e));
+                          } finally {
+                            setBusy(false);
                           }
                         }}
                       >
@@ -682,13 +747,17 @@ export function ECSPage({
                           cell: (t) => (
                             <Button
                               variant="inline-link"
+                              disabled={busy}
                               onClick={async () => {
+                                setBusy(true);
                                 try {
                                   await awsJson("ecs", TARGET, "UntagResource", { resourceArn: activeCluster.clusterArn, tagKeys: [t.key] }, "1.1", activeRegion);
                                   notifySuccess("Removed tag");
                                   await refresh();
                                 } catch (e) {
                                   notifyError("UntagResource failed", String(e));
+                                } finally {
+                                  setBusy(false);
                                 }
                               }}
                             >
@@ -729,14 +798,14 @@ export function ECSPage({
 
       <Modal
         visible={createSvcOpen}
-        onDismiss={() => setCreateSvcOpen(false)}
+        onDismiss={() => { resetSvcModal(); setCreateSvcOpen(false); }}
         header="Create service"
         size="large"
         footer={
           <Box float="right">
             <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateSvcOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} disabled={!svcName.trim()} onClick={handleCreateService}>
+              <Button onClick={() => { resetSvcModal(); setCreateSvcOpen(false); }}>Cancel</Button>
+              <Button variant="primary" loading={busy} disabled={!svcName.trim() || activeTaskDefs.length === 0} onClick={handleCreateService}>
                 Create service
               </Button>
             </SpaceBetween>
@@ -749,7 +818,7 @@ export function ECSPage({
           </FormField>
           <FormField label="Task definition">
             <Select
-              selectedOption={svcTd ? { label: svcTd, value: svcTd } : null}
+              selectedOption={tdOption(svcTd || activeTaskDefs[0]?.taskDefinitionArn || "")}
               onChange={({ detail }) => setSvcTd(detail.selectedOption.value || "")}
               options={activeTaskDefs.map((td) => ({ label: `${td.family}:${td.revision}`, value: td.taskDefinitionArn }))}
             />
@@ -777,13 +846,13 @@ export function ECSPage({
 
       <Modal
         visible={runTaskOpen}
-        onDismiss={() => setRunTaskOpen(false)}
+        onDismiss={() => { resetRunTaskModal(); setRunTaskOpen(false); }}
         header="Run task"
         footer={
           <Box float="right">
             <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setRunTaskOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} onClick={handleRunTask}>
+              <Button onClick={() => { resetRunTaskModal(); setRunTaskOpen(false); }}>Cancel</Button>
+              <Button variant="primary" loading={busy} disabled={activeTaskDefs.length === 0} onClick={handleRunTask}>
                 Run task
               </Button>
             </SpaceBetween>
@@ -793,8 +862,8 @@ export function ECSPage({
         <SpaceBetween size="m">
           <FormField label="Task definition">
             <Select
-              selectedOption={svcTd ? { label: svcTd, value: svcTd } : null}
-              onChange={({ detail }) => setSvcTd(detail.selectedOption.value || "")}
+              selectedOption={tdOption(taskTd || activeTaskDefs[0]?.taskDefinitionArn || "")}
+              onChange={({ detail }) => setTaskTd(detail.selectedOption.value || "")}
               options={activeTaskDefs.map((td) => ({ label: `${td.family}:${td.revision}`, value: td.taskDefinitionArn }))}
             />
           </FormField>
@@ -802,17 +871,17 @@ export function ECSPage({
             Enable execute command (ECS Exec browser shell)
           </Checkbox>
           <FormField label="Subnet IDs (comma-separated)">
-            <Input value={svcSubnets} onChange={({ detail }) => setSvcSubnets(detail.value)} placeholder="subnet-..." />
+            <Input value={taskSubnets} onChange={({ detail }) => setTaskSubnets(detail.value)} placeholder="subnet-..." />
           </FormField>
           <FormField label="Security Group IDs (comma-separated)">
-            <Input value={svcSGs} onChange={({ detail }) => setSvcSGs(detail.value)} placeholder="sg-..." />
+            <Input value={taskSGs} onChange={({ detail }) => setTaskSGs(detail.value)} placeholder="sg-..." />
           </FormField>
         </SpaceBetween>
       </Modal>
 
       <Modal
         visible={logsModal.open}
-        onDismiss={() => setLogsModal({ open: false, title: "", logs: "" })}
+        onDismiss={() => { logsReqRef.current += 1; setLogsModal({ open: false, title: "", logs: "", loading: false }); }}
         header={logsModal.title}
         size="large"
       >
@@ -820,7 +889,7 @@ export function ECSPage({
           className="aws-mono"
           style={{ margin: 0, padding: 12, maxHeight: 420, overflow: "auto", background: "rgba(15,20,26,0.06)", borderRadius: 6, whiteSpace: "pre-wrap" }}
         >
-          {logsModal.logs}
+          {logsModal.loading ? "Loading logs..." : logsModal.logs}
         </pre>
       </Modal>
     </SpaceBetween>

@@ -109,4 +109,59 @@ func TestServeECSExecGuards(t *testing.T) {
 	if rr2.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 when IAM denies ecs:ExecuteCommand, got %d %s", rr2.Code, rr2.Body.String())
 	}
+
+	// Remediation: callerResolver returning nil must return 401 (never fail open).
+	h.SetCallerResolver(func(_ *http.Request, _ string) *sts.CallerIdentity { return nil })
+	req3 := httptest.NewRequest(http.MethodGet, "/ws/terminal/ecs/t-enabled", nil)
+	req3.Host = sess.ID + ".console.localhost:8080"
+	req3.Header.Set("Origin", "http://"+sess.ID+".console.localhost:8080")
+	rr3 := httptest.NewRecorder()
+	h.ServeECSExec(rr3, req3, "t-enabled")
+	if rr3.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when callerResolver returns nil, got %d %s", rr3.Code, rr3.Body.String())
+	}
+
+	// Remediation: wrong ?region= -> 404, unknown ?container= -> 400, SessionPolicy deny -> 403.
+	h.SetCallerResolver(func(_ *http.Request, _ string) *sts.CallerIdentity {
+		return &sts.CallerIdentity{
+			SessionID:    sess.ID,
+			AccountID:    "111111111111",
+			PrincipalARN: "arn:aws:iam::111111111111:role/ArenaAdmin",
+		}
+	})
+	reqReg := httptest.NewRequest(http.MethodGet, "/ws/terminal/ecs/t-enabled?region=us-west-2", nil)
+	reqReg.Host = sess.ID + ".console.localhost:8080"
+	reqReg.Header.Set("Origin", "http://"+sess.ID+".console.localhost:8080")
+	rrReg := httptest.NewRecorder()
+	h.ServeECSExec(rrReg, reqReg, "t-enabled")
+	if rrReg.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for wrong region, got %d %s", rrReg.Code, rrReg.Body.String())
+	}
+	reqCtr := httptest.NewRequest(http.MethodGet, "/ws/terminal/ecs/t-enabled?container=missing", nil)
+	reqCtr.Host = sess.ID + ".console.localhost:8080"
+	reqCtr.Header.Set("Origin", "http://"+sess.ID+".console.localhost:8080")
+	rrCtr := httptest.NewRecorder()
+	h.ServeECSExec(rrCtr, reqCtr, "t-enabled")
+	if rrCtr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown container, got %d %s", rrCtr.Code, rrCtr.Body.String())
+	}
+	h.SetCallerResolver(func(_ *http.Request, _ string) *sts.CallerIdentity {
+		return &sts.CallerIdentity{
+			SessionID:    sess.ID,
+			AccountID:    "111111111111",
+			PrincipalARN: "arn:aws:iam::111111111111:user/dev",
+			SessionPolicy: &iam.PolicyDoc{
+				Version:   "2012-10-17",
+				Statement: []iam.Statement{{Effect: "Deny", Action: iam.StringOrSlice{"ecs:ExecuteCommand"}, Resource: iam.StringOrSlice{"*"}}},
+			},
+		}
+	})
+	reqPol := httptest.NewRequest(http.MethodGet, "/ws/terminal/ecs/t-enabled", nil)
+	reqPol.Host = sess.ID + ".console.localhost:8080"
+	reqPol.Header.Set("Origin", "http://"+sess.ID+".console.localhost:8080")
+	rrPol := httptest.NewRecorder()
+	h.ServeECSExec(rrPol, reqPol, "t-enabled")
+	if rrPol.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when SessionPolicy denies ecs:ExecuteCommand, got %d %s", rrPol.Code, rrPol.Body.String())
+	}
 }

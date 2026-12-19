@@ -756,6 +756,36 @@ func (f *FakeDriver) GetPodLogs(_ context.Context, _, namespace, pod string, tai
 	return fmt.Sprintf("[fake-logs %s/%s tail=%d]\nready\n", namespace, pod, tailLines), nil
 }
 
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.max <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return len(p), nil
+	}
+	overflow := len(b.buf) + len(p) - b.max
+	if overflow > 0 {
+		b.buf = append(b.buf[:0], b.buf[overflow:]...)
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
 func (d *KindDriver) GetPodLogs(ctx context.Context, internalKubeconfig, namespace, pod string, tailLines int) (string, error) {
 	if len(namespace) > 253 || len(pod) > 253 || !k8sNameRe.MatchString(namespace) || !k8sNameRe.MatchString(pod) {
 		return "", fmt.Errorf("invalid namespace or pod name")
@@ -768,21 +798,32 @@ func (d *KindDriver) GetPodLogs(ctx context.Context, internalKubeconfig, namespa
 	}
 	tmp, err := os.CreateTemp("", "eks-kc-logs-*.yaml")
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed preparing kubeconfig")
 	}
 	defer os.Remove(tmp.Name())
 	_, _ = tmp.WriteString(internalKubeconfig)
 	_ = tmp.Close()
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "kubectl", "--kubeconfig", tmp.Name(), "logs", "-n", namespace, pod, fmt.Sprintf("--tail=%d", tailLines))
-	out, err := cmd.CombinedOutput()
-	const maxBytes = 256 * 1024
-	if len(out) > maxBytes {
-		out = out[len(out)-maxBytes:]
+	bin := d.kubectlBin
+	if bin == "" {
+		bin = "kubectl"
 	}
+	cmd := exec.CommandContext(cctx, bin, "--kubeconfig", tmp.Name(), "logs", "-n", namespace, pod, fmt.Sprintf("--tail=%d", tailLines))
+	tb := &tailBuffer{max: 256 * 1024}
+	cmd.Stdout = tb
+	cmd.Stderr = tb
+	err = cmd.Run()
+	out := tb.String()
 	if err != nil {
-		return string(out), fmt.Errorf("kubectl logs failed: %w", err)
+		detail := strings.TrimSpace(out)
+		if len(detail) > 512 {
+			detail = detail[len(detail)-512:]
+		}
+		if detail != "" {
+			return out, fmt.Errorf("kubectl logs failed: %s", detail)
+		}
+		return out, fmt.Errorf("kubectl logs failed: %w", err)
 	}
-	return string(out), nil
+	return out, nil
 }
