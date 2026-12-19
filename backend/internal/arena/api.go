@@ -31,10 +31,14 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 			cp := s
 			sc = &cp
 		}
+		cliEnv := fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, sess.Regions[0])
+		if runner != nil && runner.OnSessionStarted != nil {
+			cliEnv = runner.OnSessionStarted(sess)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"session": sess,
+			"session":  sess,
 			"scenario": sc,
-			"cli_env": fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, sess.Regions[0]),
+			"cli_env":  cliEnv,
 		})
 	})
 
@@ -66,6 +70,10 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		cliEnv := fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, sess.Regions[0])
+		if runner != nil && runner.OnSessionStarted != nil {
+			cliEnv = runner.OnSessionStarted(sess)
+		}
 		if req.ScenarioID != "" && runner != nil && runner.Exec != nil {
 			if sc, ok := byID[req.ScenarioID]; ok && len(sc.SetupSteps) > 0 {
 				if vars, runErr := RunSteps(r.Context(), sc.SetupSteps, runner.Exec); runErr == nil {
@@ -75,7 +83,7 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"session": sess,
-			"cli_env": fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, sess.Regions[0]),
+			"cli_env": cliEnv,
 		})
 	})
 

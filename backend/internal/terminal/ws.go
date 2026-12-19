@@ -62,6 +62,24 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close(websocket.StatusNormalClosure, "bye")
 
 	ctx := r.Context()
+	csName := "aws-arena-cloudshell-" + sess.ID
+	_, _ = h.docker.RunContainer(ctx, dockerctl.ContainerSpec{
+		Name:        csName,
+		Image:       "aws-arena/ec2-al2023:local",
+		Network:     "aws-arena-mgmt",
+		CapDrop:     []string{"ALL"},
+		SecurityOpt: []string{"no-new-privileges"},
+		PidsLimit:   256,
+		Env: []string{
+			"AWS_ENDPOINT_URL=http://aws-arena-core:4566",
+			"AWS_DEFAULT_REGION=" + sess.Regions[0],
+		},
+		Labels: map[string]string{
+			"aws-arena.session": sess.ID,
+			"aws-arena.role":    "cloudshell",
+		},
+	})
+
 	welcome := "AWS Arena CloudShell — session " + sess.ID + " (" + sess.Regions[0] + ")\r\n$ "
 	_ = conn.Write(ctx, websocket.MessageText, []byte(welcome))
 	for {
@@ -74,8 +92,14 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 			_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n$ "))
 			continue
 		}
-		reply := "cloudshell: command queued (" + line + ")\r\n$ "
-		_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n"+reply))
+		execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		stdout, stderr, _, execErr := h.docker.Exec(execCtx, csName, []string{"bash", "-c", line})
+		cancel()
+		out := stdout + stderr
+		if execErr != nil {
+			out += "\r\nerror: " + execErr.Error()
+		}
+		_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n"+out+"\r\n$ "))
 	}
 }
 

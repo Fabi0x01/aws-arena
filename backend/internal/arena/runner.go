@@ -68,7 +68,8 @@ func substituteStr(s string, vars map[string]string) string {
 
 // Runner coordinates setup execution and check evaluation for the active Arena session.
 type Runner struct {
-	Exec  ActionExecutor
-	Deps  CheckDeps
-	Vars  map[string]string
+	Exec             ActionExecutor
+	Deps             CheckDeps
+	Vars             map[string]string
+	OnSessionStarted func(sess *Session) string
 }
