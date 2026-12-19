@@ -24,6 +24,7 @@ import {
   createLambdaFunction,
   deleteLambdaFunction,
   fetchLambdaFunctions,
+  fetchLambdaLayers,
   invokeLambdaFunction,
 } from "../api";
 import { awsRest, prettyJson } from "../awsClient";
@@ -31,6 +32,7 @@ import type { CapabilityManifest } from "../capabilities";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+import { buildSingleFileZipBase64 } from "../zipUtil";
 import { useVPCOverview } from "./VPCPage";
 
 const STARTER_PY = `def handler(event, context):\n    return {"statusCode": 200, "body": f"Hello {event.get('name', 'AWS Arena')}!"}\n`;
@@ -48,10 +50,17 @@ interface LambdaDetailResp {
       MemorySize?: number;
       Environment?: { Variables?: Record<string, string> };
       VpcConfig?: { SubnetIds?: string[]; SecurityGroupIds?: string[] };
+      ReservedConcurrentExecutions?: number;
+      Layers?: Array<{ Arn: string; CodeSize?: number }>;
     };
   };
   policy?: string;
   code_files?: Record<string, string>;
+  versions?: Array<{ Version: string; Description?: string; LastModified?: string; CodeSize?: number }>;
+  aliases?: Array<{ AliasArn?: string; Name: string; FunctionVersion: string; Description?: string }>;
+  function_url?: { FunctionUrl: string; AuthType: string; UrlId?: string; Cors?: { AllowOrigins?: string[]; AllowMethods?: string[] } } | null;
+  concurrency?: { ReservedConcurrentExecutions?: number } | null;
+  tags?: Record<string, string>;
 }
 
 export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManifest }) {
@@ -62,6 +71,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   const activeFnName = route.resourceId;
 
   const listQ = useQuery({ queryKey: ["lambda", activeRegion], queryFn: () => fetchLambdaFunctions(activeRegion) });
+  const layersQ = useQuery({ queryKey: ["lambda-layers", activeRegion], queryFn: () => fetchLambdaLayers(activeRegion) });
   const iamQ = useQuery({
     queryKey: ["iam"],
     queryFn: () => apiGet<{ roles?: Array<{ arn: string; name: string }> }>("/api/console/iam/overview"),
@@ -139,17 +149,60 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   const [esmArn, setEsmArn] = useState("");
   const [esmBatch, setEsmBatch] = useState("10");
 
+  // M9 state: Versions, Aliases, URL, Concurrency, Layers, Tags, Qualifier
+  const [testQualifier, setTestQualifier] = useState("$LATEST");
+  const [verDesc, setVerDesc] = useState("");
+  const [aliasName, setAliasName] = useState("");
+  const [aliasVer, setAliasVer] = useState("1");
+  const [aliasDesc, setAliasDesc] = useState("");
+  const [urlAuth, setUrlAuth] = useState("NONE");
+  const [urlOrigins, setUrlOrigins] = useState("*");
+  const [urlMethods, setUrlMethods] = useState("GET,POST");
+  const [concVal, setConcVal] = useState("");
+  const [cfgLayersText, setCfgLayersText] = useState("");
+  const [tagKey, setTagKey] = useState("");
+  const [tagVal, setTagVal] = useState("");
+
+  // Layers view modal state
+  const [layerOpen, setLayerOpen] = useState(false);
+  const [layerName, setLayerName] = useState("");
+  const [layerDesc, setLayerDesc] = useState("");
+  const [layerRuntime, setLayerRuntime] = useState("python3.12");
+  const [layerContent, setLayerContent] = useState("# helper module\ndef greet():\n    return 'hello'\n");
+  const [selectedLayer, setSelectedLayer] = useState<string | null>(null);
+  const layerVersQ = useQuery({
+    queryKey: ["lambda-layer-versions", activeRegion, selectedLayer],
+    queryFn: () => awsRest<{ LayerVersions?: Array<{ Version: number; LayerVersionArn: string; Description?: string; CompatibleRuntimes?: string[] }> }>("lambda", "ListLayerVersions", "GET", `/2018-10-31/layers/${encodeURIComponent(selectedLayer!)}/versions`, { region: activeRegion, parseJson: true }),
+    enabled: view === "layers" && Boolean(selectedLayer),
+  });
+
+  useEffect(() => {
+    setSelectedLayer(null);
+  }, [activeRegion]);
+
   useEffect(() => {
     setCodeDraft("");
     setActiveFilename("");
     setTestResult(null);
+    setTestQualifier("$LATEST");
     setCfgHandler("index.handler");
     setCfgTimeout("3");
     setCfgMem("128");
     setCfgEnvJson("{}");
     setCfgSubs([]);
     setCfgSgs([]);
-  }, [activeFnName]);
+    setCfgLayersText("");
+    setConcVal("");
+    setUrlAuth("NONE");
+    setUrlOrigins("*");
+    setUrlMethods("GET,POST");
+    setVerDesc("");
+    setAliasName("");
+    setAliasVer("1");
+    setAliasDesc("");
+    setTagKey("");
+    setTagVal("");
+  }, [activeFnName, activeRegion]);
 
   useEffect(() => {
     const cfg = detailQ.data?.detail?.Configuration;
@@ -160,6 +213,13 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
     setCfgEnvJson(prettyJson(cfg.Environment?.Variables || {}));
     setCfgSubs(cfg.VpcConfig?.SubnetIds || []);
     setCfgSgs(cfg.VpcConfig?.SecurityGroupIds || []);
+    setCfgLayersText((cfg.Layers || []).map((l) => l.Arn).join("\n"));
+    setConcVal(detailQ.data?.concurrency?.ReservedConcurrentExecutions !== undefined ? String(detailQ.data.concurrency.ReservedConcurrentExecutions) : "");
+    if (detailQ.data?.function_url) {
+      setUrlAuth(detailQ.data.function_url.AuthType || "NONE");
+      setUrlOrigins((detailQ.data.function_url.Cors?.AllowOrigins || ["*"]).join(","));
+      setUrlMethods((detailQ.data.function_url.Cors?.AllowMethods || ["GET", "POST"]).join(","));
+    }
     const files = detailQ.data?.code_files || {};
     const firstEntry = Object.entries(files)[0];
     if (firstEntry) {
@@ -174,6 +234,8 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
       await fn();
       notifySuccess(label);
       qc.invalidateQueries({ queryKey: ["lambda"] });
+      qc.invalidateQueries({ queryKey: ["lambda-layers"] });
+      qc.invalidateQueries({ queryKey: ["lambda-layer-versions"] });
       qc.invalidateQueries({ queryKey: ["lambda-detail", activeRegion, activeFnName] });
       qc.invalidateQueries({ queryKey: ["home-counts"] });
     } catch (e) {
@@ -187,6 +249,23 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
     const fn = functions.find((f) => f.FunctionName === activeFnName);
     const fnEsms = esms.filter((e) => e.FunctionName === activeFnName);
     const cfg = detailQ.data?.detail?.Configuration;
+    const versions = detailQ.data?.versions ?? [];
+    const aliases = detailQ.data?.aliases ?? [];
+    const fnUrl = detailQ.data?.function_url ?? null;
+    const fnTags = detailQ.data?.tags ?? {};
+    const policyStatements: Array<{ Sid?: string; Principal?: unknown; Action?: unknown }> = (() => {
+      try {
+        const parsed = detailQ.data?.policy ? JSON.parse(detailQ.data.policy) : null;
+        return Array.isArray(parsed?.Statement) ? parsed.Statement : [];
+      } catch {
+        return [];
+      }
+    })();
+    const qualifierOptions = [
+      { value: "$LATEST", label: "$LATEST" },
+      ...versions.filter((v) => v.Version !== "$LATEST").map((v) => ({ value: v.Version, label: `v${v.Version}` })),
+      ...aliases.map((a) => ({ value: a.Name, label: `alias:${a.Name} (-> ${a.FunctionVersion})` })),
+    ];
     return (
       <SpaceBetween size="l">
         <Header
@@ -265,7 +344,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                           onClick={async () => {
                             setBusy(true);
                             try {
-                              const res = await invokeLambdaFunction(activeFnName, testPayload, activeRegion);
+                              const res = await invokeLambdaFunction(activeFnName, testPayload, activeRegion, testQualifier === "$LATEST" ? undefined : testQualifier);
                               setTestResult({ status: res.status_code, body: res.payload });
                               notifySuccess(`Invoked ${activeFnName} (HTTP ${res.status_code})`);
                               logsQ.refetch();
@@ -285,6 +364,9 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                   }
                 >
                   <SpaceBetween size="m">
+                    <FormField label="Qualifier (version or alias)">
+                      <Select selectedOption={{ value: testQualifier, label: testQualifier }} onChange={({ detail }) => setTestQualifier(detail.selectedOption.value || "$LATEST")} options={qualifierOptions} />
+                    </FormField>
                     <FormField label="Event JSON">
                       <Textarea rows={6} className="aws-code-editor" value={testPayload} onChange={({ detail }) => setTestPayload(detail.value)} />
                     </FormField>
@@ -322,6 +404,77 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                       ]}
                     />
                   )}
+                </Container>
+              ),
+            },
+            {
+              id: "versions",
+              label: `Versions (${versions.length})`,
+              content: (
+                <Container header={<Header variant="h2">Published versions</Header>}>
+                  <SpaceBetween size="m">
+                    <SpaceBetween direction="horizontal" size="xs">
+                      <Input value={verDesc} onChange={({ detail }) => setVerDesc(detail.value)} placeholder="Version description" />
+                      <Button variant="primary" loading={busy} onClick={() => run("Published new version", async () => { await awsRest("lambda", "PublishVersion", "POST", `/2015-03-31/functions/${encodeURIComponent(activeFnName)}/versions`, { region: activeRegion, body: { Description: verDesc } }); setVerDesc(""); })}>
+                        Publish new version
+                      </Button>
+                    </SpaceBetween>
+                    <Table
+                      variant="embedded"
+                      items={versions}
+                      columnDefinitions={[
+                        { id: "v", header: "Version", cell: (v) => <span className="aws-mono">{v.Version}</span> },
+                        { id: "desc", header: "Description", cell: (v) => v.Description || "—" },
+                        { id: "sz", header: "Code size", cell: (v) => `${v.CodeSize ?? 0} B` },
+                        { id: "lm", header: "Last modified", cell: (v) => v.LastModified || "—" },
+                      ]}
+                      empty={<Box textAlign="center">No versions published.</Box>}
+                    />
+                  </SpaceBetween>
+                </Container>
+              ),
+            },
+            {
+              id: "aliases",
+              label: `Aliases (${aliases.length})`,
+              content: (
+                <Container header={<Header variant="h2">Aliases</Header>}>
+                  <SpaceBetween size="m">
+                    <ColumnLayout columns={4}>
+                      <FormField label="Name"><Input value={aliasName} onChange={({ detail }) => setAliasName(detail.value)} placeholder="prod" /></FormField>
+                      <FormField label="Version"><Input value={aliasVer} onChange={({ detail }) => setAliasVer(detail.value)} placeholder="1" /></FormField>
+                      <FormField label="Description"><Input value={aliasDesc} onChange={({ detail }) => setAliasDesc(detail.value)} /></FormField>
+                      <FormField label="Action">
+                        <Button variant="primary" disabled={!aliasName.trim()} onClick={() => run("Created alias", async () => { await awsRest("lambda", "CreateAlias", "POST", `/2015-03-31/functions/${encodeURIComponent(activeFnName)}/aliases`, { region: activeRegion, body: { Name: aliasName.trim(), FunctionVersion: aliasVer.trim() || "$LATEST", Description: aliasDesc } }); setAliasName(""); setAliasDesc(""); })}>
+                          Create alias
+                        </Button>
+                      </FormField>
+                    </ColumnLayout>
+                    <Table
+                      variant="embedded"
+                      items={aliases}
+                      columnDefinitions={[
+                        { id: "name", header: "Name", cell: (a) => <span className="aws-mono">{a.Name}</span> },
+                        { id: "ver", header: "Target version", cell: (a) => a.FunctionVersion },
+                        { id: "desc", header: "Description", cell: (a) => a.Description || "—" },
+                        {
+                          id: "act",
+                          header: "Actions",
+                          cell: (a) => (
+                            <SpaceBetween direction="horizontal" size="xs">
+                              <Button variant="inline-link" onClick={() => run(`Updated alias ${a.Name}`, () => awsRest("lambda", "UpdateAlias", "PUT", `/2015-03-31/functions/${encodeURIComponent(activeFnName)}/aliases/${encodeURIComponent(a.Name)}`, { region: activeRegion, body: { FunctionVersion: aliasVer.trim() || "$LATEST" } }))}>
+                                Point to v{aliasVer || "$LATEST"}
+                              </Button>
+                              <Button variant="inline-link" onClick={() => run(`Deleted alias ${a.Name}`, () => awsRest("lambda", "DeleteAlias", "DELETE", `/2015-03-31/functions/${encodeURIComponent(activeFnName)}/aliases/${encodeURIComponent(a.Name)}`, { region: activeRegion }))}>
+                                Delete
+                              </Button>
+                            </SpaceBetween>
+                          ),
+                        },
+                      ]}
+                      empty={<Box textAlign="center">No aliases configured.</Box>}
+                    />
+                  </SpaceBetween>
                 </Container>
               ),
             },
@@ -398,10 +551,175 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                         <SpaceBetween size="m">
                           <Box>Execution role: <span className="aws-mono">{cfg?.Role || fn?.Role}</span></Box>
                           <Header variant="h3" actions={<Button onClick={() => setPermOpen(true)}>Add permission</Button>}>Resource-based policy</Header>
+                          {policyStatements.length > 0 && (
+                            <Table
+                              variant="embedded"
+                              items={policyStatements}
+                              columnDefinitions={[
+                                { id: "sid", header: "Statement ID", cell: (s) => <span className="aws-mono">{s.Sid || "—"}</span> },
+                                { id: "prin", header: "Principal", cell: (s) => <span className="aws-mono">{typeof s.Principal === "string" ? s.Principal : JSON.stringify(s.Principal)}</span> },
+                                { id: "act", header: "Action", cell: (s) => <span className="aws-mono">{String(s.Action || "")}</span> },
+                                {
+                                  id: "del",
+                                  header: "Remove",
+                                  cell: (s) => s.Sid && (
+                                    <Button variant="inline-link" onClick={() => run(`Removed permission ${s.Sid}`, () => awsRest("lambda", "RemovePermission", "DELETE", `/2015-03-31/functions/${encodeURIComponent(activeFnName)}/policy/${encodeURIComponent(s.Sid!)}`, { region: activeRegion }))}>
+                                      Remove
+                                    </Button>
+                                  ),
+                                },
+                              ]}
+                            />
+                          )}
                           <pre className="aws-mono" style={{ margin: 0, fontSize: 12, overflowX: "auto" }}>
                             {detailQ.data?.policy ? prettyJson(detailQ.data.policy) : "No resource-based policy statements."}
                           </pre>
                         </SpaceBetween>
+                      ),
+                    },
+                    {
+                      id: "fn-url",
+                      label: "Function URL",
+                      content: (
+                        <Container>
+                          <SpaceBetween size="m">
+                            {fnUrl && (
+                              <KeyValuePairs columns={2} items={[
+                                { label: "Function URL", value: <a href={fnUrl.FunctionUrl} target="_blank" rel="noreferrer">{fnUrl.FunctionUrl}</a> },
+                                { label: "Auth type", value: fnUrl.AuthType },
+                              ]} />
+                            )}
+                            <ColumnLayout columns={3}>
+                              <FormField label="Auth type">
+                                <Select selectedOption={{ value: urlAuth, label: urlAuth }} onChange={({ detail }) => setUrlAuth(detail.selectedOption.value || "NONE")} options={[{ value: "NONE", label: "NONE" }, { value: "AWS_IAM", label: "AWS_IAM" }]} />
+                              </FormField>
+                              <FormField label="CORS AllowOrigins"><Input value={urlOrigins} onChange={({ detail }) => setUrlOrigins(detail.value)} /></FormField>
+                              <FormField label="CORS AllowMethods"><Input value={urlMethods} onChange={({ detail }) => setUrlMethods(detail.value)} /></FormField>
+                            </ColumnLayout>
+                            <SpaceBetween direction="horizontal" size="xs">
+                              <Button
+                                variant="primary"
+                                loading={busy}
+                                onClick={() =>
+                                  run(fnUrl ? "Updated function URL" : "Created function URL", () =>
+                                    awsRest("lambda", fnUrl ? "UpdateFunctionUrlConfig" : "CreateFunctionUrlConfig", fnUrl ? "PUT" : "POST", `/2021-10-31/functions/${encodeURIComponent(activeFnName)}/url`, {
+                                      region: activeRegion,
+                                      body: {
+                                        AuthType: urlAuth,
+                                        Cors: {
+                                          AllowOrigins: urlOrigins.split(",").map((s) => s.trim()).filter(Boolean),
+                                          AllowMethods: urlMethods.split(",").map((s) => s.trim()).filter(Boolean),
+                                        },
+                                      },
+                                    }),
+                                  )
+                                }
+                              >
+                                {fnUrl ? "Update function URL" : "Create function URL"}
+                              </Button>
+                              {fnUrl && (
+                                <Button onClick={() => run("Deleted function URL", () => awsRest("lambda", "DeleteFunctionUrlConfig", "DELETE", `/2021-10-31/functions/${encodeURIComponent(activeFnName)}/url`, { region: activeRegion }))}>
+                                  Delete function URL
+                                </Button>
+                              )}
+                            </SpaceBetween>
+                          </SpaceBetween>
+                        </Container>
+                      ),
+                    },
+                    {
+                      id: "concurrency",
+                      label: "Concurrency",
+                      content: (
+                        <Container>
+                          <SpaceBetween size="m">
+                            <FormField label="Reserved concurrent executions" description="Set 0 to throttle invocations (returns HTTP 429).">
+                              <Input value={concVal} onChange={({ detail }) => setConcVal(detail.value)} placeholder="Unreserved" />
+                            </FormField>
+                            <SpaceBetween direction="horizontal" size="xs">
+                              <Button variant="primary" loading={busy} onClick={() => run("Saved concurrency", () => awsRest("lambda", "PutFunctionConcurrency", "PUT", `/2017-10-31/functions/${encodeURIComponent(activeFnName)}/concurrency`, { region: activeRegion, body: { ReservedConcurrentExecutions: Number(concVal || 0) } }))}>
+                                Save concurrency
+                              </Button>
+                              <Button onClick={() => run("Removed concurrency limit", () => awsRest("lambda", "DeleteFunctionConcurrency", "DELETE", `/2017-10-31/functions/${encodeURIComponent(activeFnName)}/concurrency`, { region: activeRegion }))}>
+                                Use unreserved
+                              </Button>
+                            </SpaceBetween>
+                          </SpaceBetween>
+                        </Container>
+                      ),
+                    },
+                    {
+                      id: "layers",
+                      label: "Layers",
+                      content: (
+                        <Container>
+                          <SpaceBetween size="m">
+                            <FormField label="Layer version ARNs (one per line)">
+                              <Textarea rows={4} className="aws-code-editor" value={cfgLayersText} onChange={({ detail }) => setCfgLayersText(detail.value)} />
+                            </FormField>
+                            <Button
+                              variant="primary"
+                              loading={busy}
+                              onClick={() =>
+                                run("Updated function layers", () =>
+                                  awsRest("lambda", "UpdateFunctionConfiguration", "PUT", `/2015-03-31/functions/${encodeURIComponent(activeFnName)}/configuration`, {
+                                    region: activeRegion,
+                                    body: { Layers: cfgLayersText.split("\n").map((s) => s.trim()).filter(Boolean) },
+                                  }),
+                                )
+                              }
+                            >
+                              Save layers
+                            </Button>
+                          </SpaceBetween>
+                        </Container>
+                      ),
+                    },
+                    {
+                      id: "tags",
+                      label: `Tags (${Object.keys(fnTags).length})`,
+                      content: (
+                        <Container>
+                          <SpaceBetween size="m">
+                            <ColumnLayout columns={3}>
+                              <FormField label="Key"><Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} placeholder="env" /></FormField>
+                              <FormField label="Value"><Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} placeholder="prod" /></FormField>
+                              <FormField label="Action">
+                                <Button
+                                  disabled={!tagKey.trim() || !(cfg?.FunctionArn || fn?.FunctionArn)}
+                                  onClick={() =>
+                                    run("Tagged function", async () => {
+                                      const arn = cfg?.FunctionArn || fn?.FunctionArn || "";
+                                      await awsRest("lambda", "TagResource", "POST", `/2017-03-31/tags/${encodeURIComponent(arn)}`, { region: activeRegion, body: { Tags: { [tagKey.trim()]: tagVal } } });
+                                      setTagKey("");
+                                      setTagVal("");
+                                    })
+                                  }
+                                >
+                                  Add tag
+                                </Button>
+                              </FormField>
+                            </ColumnLayout>
+                            <Table
+                              variant="embedded"
+                              items={Object.entries(fnTags).map(([k, v]) => ({ key: k, value: v }))}
+                              columnDefinitions={[
+                                { id: "k", header: "Key", cell: (t) => <span className="aws-mono">{t.key}</span> },
+                                { id: "v", header: "Value", cell: (t) => t.value },
+                                {
+                                  id: "rm",
+                                  header: "Action",
+                                  cell: (t) => (
+                                    <Button variant="inline-link" onClick={() => { const arn = cfg?.FunctionArn || fn?.FunctionArn || ""; run("Removed tag", () => awsRest("lambda", "UntagResource", "DELETE", `/2017-03-31/tags/${encodeURIComponent(arn)}?tagKeys=${encodeURIComponent(t.key)}`, { region: activeRegion })); }}>
+                                      Remove
+                                    </Button>
+                                  ),
+                                },
+                              ]}
+                              empty={<Box textAlign="center">No tags.</Box>}
+                            />
+                          </SpaceBetween>
+                        </Container>
                       ),
                     },
                     {
@@ -484,7 +802,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
           footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setEsmOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created event source mapping", async () => { await awsRest("lambda", "CreateEventSourceMapping", "POST", "/2015-03-31/event-source-mappings", { region: activeRegion, body: { FunctionName: esmFn || activeFnName, EventSourceArn: esmArn.trim(), BatchSize: Number(esmBatch || 10) } }); setEsmOpen(false); })}>Create</Button></SpaceBetween></Box>}
         >
           <SpaceBetween size="m">
-            <FormField label="Event source ARN (SQS / Kinesis)"><Input value={esmArn} onChange={({ detail }) => setEsmArn(detail.value)} placeholder="arn:aws:sqs:us-east-1:111111111111:my-queue" /></FormField>
+            <FormField label="Event source ARN (SQS / Kinesis / DynamoDB Streams)"><Input value={esmArn} onChange={({ detail }) => setEsmArn(detail.value)} placeholder="arn:aws:sqs:us-east-1:111111111111:my-queue" /></FormField>
             <FormField label="Batch size"><Input value={esmBatch} onChange={({ detail }) => setEsmBatch(detail.value)} /></FormField>
           </SpaceBetween>
         </Modal>
@@ -508,7 +826,77 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
         </>
       )}
 
-      {view === "event-sources" ? (
+      {view === "layers" ? (
+        <SpaceBetween size="l">
+          <Table
+            loading={layersQ.isLoading}
+            items={layersQ.data?.layers ?? []}
+            selectionType="single"
+            selectedItems={(layersQ.data?.layers ?? []).filter((l) => l.LayerName === selectedLayer)}
+            onSelectionChange={({ detail }) => setSelectedLayer(detail.selectedItems[0]?.LayerName || null)}
+            trackBy="LayerName"
+            header={
+              <Header
+                variant="h1"
+                counter={`(${(layersQ.data?.layers ?? []).length})`}
+                actions={
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Button iconName="refresh" onClick={() => layersQ.refetch()} />
+                    <Button variant="primary" onClick={() => { setLayerName(""); setLayerDesc(""); setLayerOpen(true); }}>Create layer</Button>
+                  </SpaceBetween>
+                }
+              >
+                <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Layers</span></span>
+              </Header>
+            }
+            columnDefinitions={[
+              { id: "name", header: "Layer name", cell: (l) => <Link onFollow={() => setSelectedLayer(l.LayerName)}>{l.LayerName}</Link> },
+              { id: "ver", header: "Latest version", cell: (l) => l.LatestMatchingVersion?.Version ?? "—" },
+              { id: "arn", header: "Version ARN", cell: (l) => <span className="aws-mono" style={{ wordBreak: "break-all" }}>{l.LatestMatchingVersion?.LayerVersionArn || l.LayerArn}</span> },
+              { id: "rt", header: "Runtimes", cell: (l) => (l.LatestMatchingVersion?.CompatibleRuntimes || []).join(", ") || "—" },
+            ]}
+            empty={<Box textAlign="center">No Lambda layers yet.</Box>}
+          />
+          {selectedLayer && (
+            <Container header={<Header variant="h2">Versions for {selectedLayer}</Header>}>
+              <Table
+                variant="embedded"
+                items={layerVersQ.data?.LayerVersions ?? []}
+                columnDefinitions={[
+                  { id: "v", header: "Version", cell: (lv) => lv.Version },
+                  { id: "arn", header: "ARN", cell: (lv) => <span className="aws-mono">{lv.LayerVersionArn}</span> },
+                  { id: "desc", header: "Description", cell: (lv) => lv.Description || "—" },
+                  {
+                    id: "act",
+                    header: "Action",
+                    cell: (lv) => (
+                      <Button variant="inline-link" onClick={() => run(`Deleted ${selectedLayer}:${lv.Version}`, () => awsRest("lambda", "DeleteLayerVersion", "DELETE", `/2018-10-31/layers/${encodeURIComponent(selectedLayer)}/versions/${lv.Version}`, { region: activeRegion }))}>
+                        Delete
+                      </Button>
+                    ),
+                  },
+                ]}
+                empty={<Box textAlign="center">No versions.</Box>}
+              />
+            </Container>
+          )}
+          <Modal
+            visible={layerOpen}
+            onDismiss={() => setLayerOpen(false)}
+            header="Create layer version"
+            footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setLayerOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!layerName.trim()} onClick={() => run(`Published layer ${layerName}`, async () => { const z = buildSingleFileZipBase64(layerRuntime.startsWith("node") ? "nodejs/helper.js" : "python/helper.py", layerContent); await awsRest("lambda", "PublishLayerVersion", "POST", `/2018-10-31/layers/${encodeURIComponent(layerName.trim())}/versions`, { region: activeRegion, body: { Description: layerDesc, CompatibleRuntimes: [layerRuntime], Content: { ZipFile: z } } }); setLayerOpen(false); })}>Publish</Button></SpaceBetween></Box>}
+          >
+            <SpaceBetween size="m">
+              <FormField label="Layer name"><Input value={layerName} onChange={({ detail }) => setLayerName(detail.value)} placeholder="shared-utils" /></FormField>
+              <FormField label="Description"><Input value={layerDesc} onChange={({ detail }) => setLayerDesc(detail.value)} /></FormField>
+              <FormField label="Compatible runtime">
+                <Select selectedOption={{ value: layerRuntime, label: layerRuntime }} onChange={({ detail }) => setLayerRuntime(detail.selectedOption.value || "python3.12")} options={[{ value: "python3.12", label: "python3.12" }, { value: "nodejs20.x", label: "nodejs20.x" }]} />
+              </FormField>
+              <FormField label="Layer code"><Textarea rows={6} className="aws-code-editor" value={layerContent} onChange={({ detail }) => setLayerContent(detail.value)} /></FormField>
+            </SpaceBetween>
+          </Modal>
+        </SpaceBetween>
+      ) : view === "event-sources" ? (
         <Table
           loading={listQ.isLoading}
           header={<Header variant="h1" counter={`(${esmCol.filteredItems.length}/${esms.length})`}><span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Event source mappings</span></span></Header>}

@@ -39,7 +39,10 @@ func roleBelongsToAccount(roleARN, acct string) bool {
 
 func eventSourceBelongsToAccount(arn, acct string) bool {
 	parts := strings.Split(arn, ":")
-	return len(parts) >= 6 && parts[0] == "arn" && (parts[2] == "sqs" || parts[2] == "kinesis") && parts[4] == acct
+	if len(parts) < 6 || parts[0] != "arn" || parts[4] != acct {
+		return false
+	}
+	return parts[2] == "sqs" || parts[2] == "kinesis" || parts[2] == "dynamodb"
 }
 
 func (s *Service) Store() *Store        { return s.store }
@@ -129,6 +132,15 @@ func (s *Service) CreateFunction(ctx context.Context, sid, acct, reg string, req
 		}
 	}
 
+	var layerRefs []LayerRef
+	if rawLayers, ok := req["Layers"].([]any); ok {
+		for _, x := range rawLayers {
+			if arn := strings.TrimSpace(fmt.Sprint(x)); arn != "" {
+				layerRefs = append(layerRefs, LayerRef{Arn: arn})
+			}
+		}
+	}
+
 	timeout := 30
 	if t, ok := req["Timeout"].(float64); ok && t > 0 {
 		timeout = min(int(t), 900)
@@ -160,6 +172,7 @@ func (s *Service) CreateFunction(ctx context.Context, sid, acct, reg string, req
 		LastModified: time.Now().UTC().Format(time.RFC3339),
 		Environment:  envCfg,
 		VpcConfig:    vpcCfg,
+		Layers:       layerRefs,
 	}
 	if err := s.store.PutFunction(ctx, sid, acct, reg, fn, zipBytes); err != nil {
 		return nil, err
@@ -168,12 +181,23 @@ func (s *Service) CreateFunction(ctx context.Context, sid, acct, reg string, req
 }
 
 func (s *Service) Invoke(ctx context.Context, sid, acct, reg, name string, payload []byte, invType, logType string) (*InvokeResult, error) {
-	fn, zipBytes, err := s.store.GetFunction(ctx, sid, acct, reg, name)
+	return s.InvokeQualified(ctx, sid, acct, reg, name, "", payload, invType, logType)
+}
+
+func (s *Service) InvokeQualified(ctx context.Context, sid, acct, reg, name, qualifier string, payload []byte, invType, logType string) (*InvokeResult, error) {
+	fn, zipBytes, err := s.resolveQualifiedFunction(ctx, sid, acct, reg, name, qualifier)
 	if err != nil {
 		return nil, err
 	}
 	if fn == nil {
 		return nil, fmt.Errorf("ResourceNotFoundException: function not found: %s", name)
+	}
+	// Check live function's reserved concurrency (even when invoking a published version/alias).
+	if liveFn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name); liveFn != nil && liveFn.ReservedConcurrentExecutions != nil && *liveFn.ReservedConcurrentExecutions == 0 {
+		return nil, fmt.Errorf("TooManyRequestsException: Rate Exceeded (ReservedConcurrentExecutions=0)")
+	}
+	if fn.ReservedConcurrentExecutions != nil && *fn.ReservedConcurrentExecutions == 0 {
+		return nil, fmt.Errorf("TooManyRequestsException: Rate Exceeded (ReservedConcurrentExecutions=0)")
 	}
 	if invType == "DryRun" {
 		return &InvokeResult{StatusCode: http.StatusNoContent}, nil
@@ -237,6 +261,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return name
 	}
 
+	if s.handleM9Op(w, r, p, sid, acct, reg, writeJSON, writeErr) {
+		return true
+	}
+
 	switch p.Operation {
 	case "CreateFunction":
 		var req map[string]any
@@ -268,7 +296,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "GetFunction":
 		name := fnNameFromPath()
-		fn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name)
+		fn, _, _ := s.resolveQualifiedFunction(ctx, sid, acct, reg, name, r.URL.Query().Get("Qualifier"))
 		if fn == nil {
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+name)
 			return true
@@ -395,6 +423,15 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			}
 			fn.VpcConfig = newVPC
 		}
+		if rawLayers, ok := req["Layers"].([]any); ok {
+			layerRefs := make([]LayerRef, 0, len(rawLayers))
+			for _, x := range rawLayers {
+				if arn := strings.TrimSpace(fmt.Sprint(x)); arn != "" {
+					layerRefs = append(layerRefs, LayerRef{Arn: arn})
+				}
+			}
+			fn.Layers = layerRefs
+		}
 		fn.LastModified = time.Now().UTC().Format(time.RFC3339)
 		_ = s.store.PutFunction(ctx, sid, acct, reg, *fn, zipBytes)
 		if s.pool != nil {
@@ -410,6 +447,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+name)
 			return true
 		}
+		s.store.deleteFunctionChildren(ctx, sid, acct, reg, name, fn.FunctionArn)
 		_ = s.store.DeleteFunction(ctx, sid, acct, reg, name)
 		if s.pool != nil {
 			s.pool.InvalidateFunction(ctx, sid, acct, reg, name)
@@ -430,13 +468,16 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			invType = "RequestResponse"
 		}
 		logType := r.Header.Get("X-Amz-Log-Type")
-		res, err := s.Invoke(ctx, sid, acct, reg, name, p.RawBody, invType, logType)
+		res, err := s.InvokeQualified(ctx, sid, acct, reg, name, r.URL.Query().Get("Qualifier"), p.RawBody, invType, logType)
 		if err != nil {
 			code := http.StatusInternalServerError
 			errType := "ServiceException"
 			if strings.Contains(err.Error(), "ResourceNotFoundException") {
 				code = http.StatusNotFound
 				errType = "ResourceNotFoundException"
+			} else if strings.Contains(err.Error(), "TooManyRequestsException") {
+				code = http.StatusTooManyRequests
+				errType = "TooManyRequestsException"
 			}
 			writeErr(code, errType, err.Error())
 			return true

@@ -305,6 +305,114 @@ func main() {
 	}
 
 	edgeBridge = edge.NewBridge(lambdaSvc, elbv2Svc, gw, seedCaller, sm)
+	edgeBridge.SetAuth(stsSvc, eval)
+	edgeBridge.SetSCPLookup(scpLookup)
+	edgeBridge.SetALBProxy(func(pctx context.Context, routerName, targetIP string, port int, method, reqURI string) (int, string, []byte, error) {
+		stdout, stderr, code, err := docker.Exec(pctx, routerName, []string{
+			"curl", "-sS", "-m", "5", "-X", method,
+			"-w", "\n__ARENA_META__:%{http_code}|%{content_type}",
+			fmt.Sprintf("http://%s:%d%s", targetIP, port, reqURI),
+		})
+		if err != nil || code != 0 {
+			return http.StatusBadGateway, "text/plain", []byte("upstream unreachable via VPC: " + stderr), nil
+		}
+		status := http.StatusOK
+		ct := "text/plain"
+		body := stdout
+		if idx := strings.LastIndex(stdout, "\n__ARENA_META__:"); idx >= 0 {
+			meta := strings.TrimSpace(stdout[idx+len("\n__ARENA_META__:"):])
+			body = stdout[:idx]
+			if scStr, ctVal, ok := strings.Cut(meta, "|"); ok {
+				if sc, convErr := strconv.Atoi(scStr); convErr == nil && sc >= 100 && sc <= 599 {
+					status = sc
+				}
+				if ctVal != "" {
+					ct = ctVal
+				}
+			}
+		}
+		return status, ct, []byte(body), nil
+	})
+	edgePostHook := func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int) {
+		if status >= 400 {
+			return
+		}
+		switch service {
+		case "cloudfront":
+			segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+			if len(segs) < 3 || segs[1] != "distribution" {
+				return
+			}
+			distID := segs[2]
+			if op == "DeleteDistribution" {
+				edgeBridge.RemoveCFOrigin(sessID, distID)
+				edgeBridge.Invalidate(sessID, distID, "/")
+				return
+			}
+			if op != "CreateInvalidation" {
+				return
+			}
+			for _, prefix := range parseInvalidationPaths(reqBody) {
+				edgeBridge.Invalidate(sessID, distID, prefix)
+			}
+		case "apigateway":
+			segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+			if op == "DeleteRestApi" && len(segs) >= 2 && segs[0] == "restapis" {
+				edgeBridge.RemoveAPIGWRoute(sessID, segs[1])
+				return
+			}
+			if op == "DeleteApi" && len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
+				edgeBridge.RemoveAPIGWRoute(sessID, segs[2])
+				return
+			}
+			if op == "PutIntegration" {
+				if len(segs) < 2 || segs[0] != "restapis" {
+					return
+				}
+				var req struct {
+					URI string `json:"uri"`
+				}
+				if json.Unmarshal(reqBody, &req) == nil {
+					if fn := extractLambdaNameFromURI(req.URI); fn != "" {
+						edgeBridge.RegisterAPIGWRoute(sessID, segs[1], acctID, region, fn)
+					}
+				}
+			} else if op == "CreateIntegration" {
+				if len(segs) < 3 || segs[0] != "v2" || segs[1] != "apis" {
+					return
+				}
+				var req struct {
+					IntegrationUri string `json:"integrationUri"`
+				}
+				if json.Unmarshal(reqBody, &req) == nil {
+					if fn := extractLambdaNameFromURI(req.IntegrationUri); fn != "" {
+						edgeBridge.RegisterAPIGWRoute(sessID, segs[2], acctID, region, fn)
+					}
+				}
+			}
+		case "apigatewayv2":
+			segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+			if op == "DeleteApi" && len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
+				edgeBridge.RemoveAPIGWRoute(sessID, segs[2])
+				return
+			}
+			if op == "CreateIntegration" {
+				if len(segs) < 3 || segs[0] != "v2" || segs[1] != "apis" {
+					return
+				}
+				var req struct {
+					IntegrationUri string `json:"integrationUri"`
+				}
+				if json.Unmarshal(reqBody, &req) == nil {
+					if fn := extractLambdaNameFromURI(req.IntegrationUri); fn != "" {
+						edgeBridge.RegisterAPIGWRoute(sessID, segs[2], acctID, region, fn)
+					}
+				}
+			}
+		}
+	}
+	gw.SetPostResponseHook(edgePostHook)
+	internalGW.SetPostResponseHook(edgePostHook)
 	lambdaPoller = lambda.NewPoller(lambdaSvc, gw, stsSvc)
 	shipCWLogs := func(lctx context.Context, sid, acct, reg, logGroup, streamName, message string) {
 		caller := seedCaller(sid)
@@ -491,6 +599,8 @@ func main() {
 				return
 			}
 			_, _ = w.Write([]byte(stdout))
+		case strings.HasSuffix(host, ".lambda-url.ingress.localhost"):
+			edgeBridge.ServeLambdaURL(w, r)
 		case strings.HasSuffix(host, ".apigw.ingress.localhost"):
 			edgeBridge.ServeAPIGW(w, r)
 		case strings.HasSuffix(host, ".cf.ingress.localhost"):
@@ -541,6 +651,40 @@ func main() {
 	}()
 	log.Printf("AWS Arena Portal & Console router listening on :8080")
 	log.Fatal(http.ListenAndServe(":8080", hostRouter))
+}
+
+func parseInvalidationPaths(reqBody []byte) []string {
+	var inv struct {
+		Paths struct {
+			Items []string `xml:"Items>Path"`
+		} `xml:"Paths"`
+	}
+	if xml.Unmarshal(reqBody, &inv) != nil {
+		return nil
+	}
+	out := make([]string, 0, len(inv.Paths.Items))
+	for _, p := range inv.Paths.Items {
+		prefix := strings.TrimSuffix(strings.TrimSpace(p), "*")
+		if prefix == "" {
+			prefix = "/"
+		}
+		out = append(out, prefix)
+	}
+	return out
+}
+
+func extractLambdaNameFromURI(uri string) string {
+	idx := strings.Index(uri, ":function:")
+	if idx < 0 {
+		return ""
+	}
+	rest := uri[idx+len(":function:"):]
+	for _, sep := range []string{"/", ":"} {
+		if j := strings.Index(rest, sep); j >= 0 {
+			rest = rest[:j]
+		}
+	}
+	return strings.TrimSpace(rest)
 }
 
 func newSPAHandler(dir string) http.HandlerFunc {

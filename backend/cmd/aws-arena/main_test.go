@@ -43,3 +43,15 @@ func TestNewSPAHandlerBlocksPathTraversal(t *testing.T) {
 		t.Fatalf("expected SPA fallback for /services/vpc, got %d: %q", okRec.Code, okRec.Body.String())
 	}
 }
+
+func TestParseInvalidationPathsAndExtractLambdaName(t *testing.T) {
+	xmlBody := []byte(`<?xml version="1.0" encoding="UTF-8"?><InvalidationBatch xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><Paths><Quantity>2</Quantity><Items><Path>/*</Path><Path>/assets/*</Path></Items></Paths><CallerReference>ref-1</CallerReference></InvalidationBatch>`)
+	got := parseInvalidationPaths(xmlBody)
+	if len(got) != 2 || got[0] != "/" || got[1] != "/assets/" {
+		t.Fatalf("parseInvalidationPaths() = %#v; want []string{\"/\", \"/assets/\"}", got)
+	}
+	uri := "arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:111111111111:function:hello-fn/invocations"
+	if fn := extractLambdaNameFromURI(uri); fn != "hello-fn" {
+		t.Fatalf("extractLambdaNameFromURI() = %q; want hello-fn", fn)
+	}
+}

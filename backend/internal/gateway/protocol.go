@@ -47,7 +47,7 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		}
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
-			for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "stateMachineArn"} {
+			for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "StreamArn", "stateMachineArn"} {
 				if v, ok := payload[key].(string); ok && v != "" {
 					p.ResourceARNs = append(p.ResourceARNs, v)
 				}
@@ -228,7 +228,10 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 }
 
 func classifyLambda(r *http.Request, p *ParsedRequest) {
-	path := r.URL.Path
+	path := strings.TrimSuffix(r.URL.EscapedPath(), "/")
+	if path == "" {
+		path = "/"
+	}
 	m := r.Method
 	switch {
 	case strings.HasPrefix(path, "/2015-03-31/event-source-mappings"):
@@ -297,10 +300,158 @@ func classifyLambda(r *http.Request, p *ParsedRequest) {
 			p.Operation = "GetPolicy"
 		case sub == "policy" && m == http.MethodDelete:
 			p.Operation = "RemovePermission"
+		case sub == "versions" && m == http.MethodPost:
+			p.Operation = "PublishVersion"
+		case sub == "versions" && m == http.MethodGet:
+			p.Operation = "ListVersionsByFunction"
+		case sub == "aliases" && len(segs) == 2:
+			switch m {
+			case http.MethodPost:
+				p.Operation = "CreateAlias"
+			case http.MethodGet:
+				p.Operation = "ListAliases"
+			default:
+				p.Operation = m
+			}
+		case sub == "aliases" && len(segs) >= 3:
+			switch m {
+			case http.MethodGet:
+				p.Operation = "GetAlias"
+			case http.MethodPut:
+				p.Operation = "UpdateAlias"
+			case http.MethodDelete:
+				p.Operation = "DeleteAlias"
+			default:
+				p.Operation = m
+			}
+		case sub == "url":
+			switch m {
+			case http.MethodPost:
+				p.Operation = "CreateFunctionUrlConfig"
+			case http.MethodGet:
+				p.Operation = "GetFunctionUrlConfig"
+			case http.MethodPut:
+				p.Operation = "UpdateFunctionUrlConfig"
+			case http.MethodDelete:
+				p.Operation = "DeleteFunctionUrlConfig"
+			default:
+				p.Operation = m
+			}
+		case sub == "urls" && m == http.MethodGet:
+			p.Operation = "ListFunctionUrlConfigs"
+		case sub == "concurrency":
+			switch m {
+			case http.MethodPut:
+				p.Operation = "PutFunctionConcurrency"
+			case http.MethodGet:
+				p.Operation = "GetFunctionConcurrency"
+			case http.MethodDelete:
+				p.Operation = "DeleteFunctionConcurrency"
+			default:
+				p.Operation = m
+			}
 		case m == http.MethodGet:
 			p.Operation = "GetFunction"
 		case m == http.MethodDelete:
 			p.Operation = "DeleteFunction"
+		default:
+			p.Operation = m
+		}
+	case strings.HasPrefix(path, "/2021-10-31/functions/"):
+		rest := strings.TrimPrefix(path, "/2021-10-31/functions/")
+		segs := strings.Split(rest, "/")
+		fnName := segs[0]
+		if unesc, err := url.PathUnescape(fnName); err == nil {
+			fnName = unesc
+		}
+		if fnName != "" {
+			p.ResourceARNs = []string{fnName}
+		}
+		sub := ""
+		if len(segs) >= 2 {
+			sub = segs[1]
+		}
+		switch {
+		case sub == "url":
+			switch m {
+			case http.MethodPost:
+				p.Operation = "CreateFunctionUrlConfig"
+			case http.MethodGet:
+				p.Operation = "GetFunctionUrlConfig"
+			case http.MethodPut:
+				p.Operation = "UpdateFunctionUrlConfig"
+			case http.MethodDelete:
+				p.Operation = "DeleteFunctionUrlConfig"
+			default:
+				p.Operation = m
+			}
+		case sub == "urls" && m == http.MethodGet:
+			p.Operation = "ListFunctionUrlConfigs"
+		default:
+			p.Operation = m
+		}
+	case strings.HasPrefix(path, "/2017-10-31/functions/"):
+		rest := strings.TrimPrefix(path, "/2017-10-31/functions/")
+		segs := strings.Split(rest, "/")
+		fnName := segs[0]
+		if unesc, err := url.PathUnescape(fnName); err == nil {
+			fnName = unesc
+		}
+		if fnName != "" {
+			p.ResourceARNs = []string{fnName}
+		}
+		if len(segs) >= 2 && segs[1] == "concurrency" {
+			switch m {
+			case http.MethodPut:
+				p.Operation = "PutFunctionConcurrency"
+			case http.MethodGet:
+				p.Operation = "GetFunctionConcurrency"
+			case http.MethodDelete:
+				p.Operation = "DeleteFunctionConcurrency"
+			default:
+				p.Operation = m
+			}
+		} else {
+			p.Operation = m
+		}
+	case path == "/2018-10-31/layers" || path == "/2018-10-31/layers/":
+		p.Operation = "ListLayers"
+		p.ResourceARNs = []string{"*"}
+	case strings.HasPrefix(path, "/2018-10-31/layers/"):
+		rest := strings.TrimPrefix(path, "/2018-10-31/layers/")
+		segs := strings.Split(rest, "/")
+		switch {
+		case len(segs) == 2 && segs[1] == "versions":
+			if m == http.MethodPost {
+				p.Operation = "PublishLayerVersion"
+			} else {
+				p.Operation = "ListLayerVersions"
+			}
+		case len(segs) >= 3 && segs[1] == "versions":
+			if m == http.MethodDelete {
+				p.Operation = "DeleteLayerVersion"
+			} else {
+				p.Operation = "GetLayerVersion"
+			}
+		default:
+			p.Operation = m
+		}
+		p.ResourceARNs = []string{"*"}
+	case strings.HasPrefix(r.URL.EscapedPath(), "/2017-03-31/tags/"):
+		rawARN := strings.TrimPrefix(r.URL.EscapedPath(), "/2017-03-31/tags/")
+		if unesc, err := url.PathUnescape(rawARN); err == nil {
+			rawARN = unesc
+		}
+		if rawARN != "" {
+			p.ResourceARNs = []string{rawARN}
+		}
+		switch m {
+		case http.MethodPost:
+			p.Operation = "TagResource"
+		case http.MethodDelete:
+			p.Operation = "UntagResource"
+		case http.MethodGet:
+			p.Operation = "ListTags"
 		default:
 			p.Operation = m
 		}
@@ -316,6 +467,7 @@ func classifyLambda(r *http.Request, p *ParsedRequest) {
 func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
 	path := r.URL.Path
 	m := r.Method
+	segs := strings.Split(strings.Trim(path, "/"), "/")
 	switch {
 	case path == "/restapis":
 		if m == http.MethodPost {
@@ -323,35 +475,136 @@ func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
 		} else {
 			p.Operation = "GetRestApis"
 		}
-	case strings.Contains(path, "/deployments"):
+	case path == "/apikeys" || path == "/apikeys/":
+		if m == http.MethodPost {
+			p.Operation = "CreateApiKey"
+		} else {
+			p.Operation = "GetApiKeys"
+		}
+	case strings.HasPrefix(path, "/apikeys/"):
+		switch m {
+		case http.MethodDelete:
+			p.Operation = "DeleteApiKey"
+		case http.MethodPatch:
+			p.Operation = "UpdateApiKey"
+		default:
+			p.Operation = "GetApiKey"
+		}
+	case path == "/usageplans" || path == "/usageplans/":
+		if m == http.MethodPost {
+			p.Operation = "CreateUsagePlan"
+		} else {
+			p.Operation = "GetUsagePlans"
+		}
+	case strings.HasPrefix(path, "/usageplans/"):
+		switch {
+		case strings.Contains(path, "/keys") && m == http.MethodPost:
+			p.Operation = "CreateUsagePlanKey"
+		case strings.Contains(path, "/keys") && m == http.MethodDelete:
+			p.Operation = "DeleteUsagePlanKey"
+		case strings.Contains(path, "/keys"):
+			p.Operation = "GetUsagePlanKeys"
+		case m == http.MethodDelete:
+			p.Operation = "DeleteUsagePlan"
+		case m == http.MethodPatch:
+			p.Operation = "UpdateUsagePlan"
+		default:
+			p.Operation = "GetUsagePlan"
+		}
+	case len(segs) == 2 && segs[0] == "restapis":
+		if m == http.MethodDelete {
+			p.Operation = "DeleteRestApi"
+		} else if m == http.MethodPatch {
+			p.Operation = "UpdateRestApi"
+		} else {
+			p.Operation = "GetRestApi"
+		}
+	case len(segs) >= 3 && segs[0] == "restapis" && segs[2] == "stages":
+		switch m {
+		case http.MethodPost:
+			p.Operation = "CreateStage"
+		case http.MethodDelete:
+			p.Operation = "DeleteStage"
+		case http.MethodPatch:
+			p.Operation = "UpdateStage"
+		default:
+			if len(segs) >= 4 {
+				p.Operation = "GetStage"
+			} else {
+				p.Operation = "GetStages"
+			}
+		}
+	case len(segs) >= 3 && segs[0] == "restapis" && segs[2] == "authorizers":
+		switch m {
+		case http.MethodPost:
+			p.Operation = "CreateAuthorizer"
+		case http.MethodDelete:
+			p.Operation = "DeleteAuthorizer"
+		case http.MethodPatch:
+			p.Operation = "UpdateAuthorizer"
+		default:
+			if len(segs) >= 4 {
+				p.Operation = "GetAuthorizer"
+			} else {
+				p.Operation = "GetAuthorizers"
+			}
+		}
+	case len(segs) >= 3 && segs[0] == "restapis" && segs[2] == "deployments":
 		if m == http.MethodPost {
 			p.Operation = "CreateDeployment"
+		} else if m == http.MethodDelete {
+			p.Operation = "DeleteDeployment"
+		} else if len(segs) >= 4 {
+			p.Operation = "GetDeployment"
 		} else {
 			p.Operation = "GetDeployments"
 		}
-	case strings.Contains(path, "/integration"):
-		if m == http.MethodPut {
+	case len(segs) >= 8 && segs[0] == "restapis" && segs[2] == "resources" && segs[4] == "methods" && segs[6] == "integration" && segs[7] == "responses":
+		switch m {
+		case http.MethodPut:
+			p.Operation = "PutIntegrationResponse"
+		case http.MethodDelete:
+			p.Operation = "DeleteIntegrationResponse"
+		default:
+			p.Operation = "GetIntegrationResponse"
+		}
+	case len(segs) >= 7 && segs[0] == "restapis" && segs[2] == "resources" && segs[4] == "methods" && segs[6] == "integration":
+		switch m {
+		case http.MethodPut:
 			p.Operation = "PutIntegration"
-		} else {
+		case http.MethodDelete:
+			p.Operation = "DeleteIntegration"
+		default:
 			p.Operation = "GetIntegration"
 		}
-	case strings.Contains(path, "/methods/"):
-		if m == http.MethodPut {
+	case len(segs) >= 8 && segs[0] == "restapis" && segs[2] == "resources" && segs[4] == "methods" && segs[6] == "responses":
+		switch m {
+		case http.MethodPut:
+			p.Operation = "PutMethodResponse"
+		case http.MethodDelete:
+			p.Operation = "DeleteMethodResponse"
+		default:
+			p.Operation = "GetMethodResponse"
+		}
+	case len(segs) == 6 && segs[0] == "restapis" && segs[2] == "resources" && segs[4] == "methods":
+		switch m {
+		case http.MethodPut:
 			p.Operation = "PutMethod"
-		} else {
+		case http.MethodPost:
+			p.Operation = "TestInvokeMethod"
+		case http.MethodDelete:
+			p.Operation = "DeleteMethod"
+		default:
 			p.Operation = "GetMethod"
 		}
-	case strings.Contains(path, "/resources"):
-		if m == http.MethodPost {
+	case len(segs) >= 3 && segs[0] == "restapis" && segs[2] == "resources":
+		switch m {
+		case http.MethodPost:
 			p.Operation = "CreateResource"
-		} else {
+		case http.MethodDelete:
+			p.Operation = "DeleteResource"
+		default:
 			p.Operation = "GetResources"
-		}
-	case strings.HasPrefix(path, "/restapis/"):
-		if m == http.MethodDelete {
-			p.Operation = "DeleteRestApi"
-		} else {
-			p.Operation = "GetRestApi"
 		}
 	default:
 		p.Operation = m
@@ -361,7 +614,8 @@ func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
 }
 
 func classifyAPIGatewayV2(r *http.Request, p *ParsedRequest) {
-	path := r.URL.Path
+	path := strings.TrimSuffix(r.URL.Path, "/")
+	segs := strings.Split(strings.Trim(path, "/"), "/")
 	m := r.Method
 	switch {
 	case path == "/v2/apis":
@@ -370,29 +624,91 @@ func classifyAPIGatewayV2(r *http.Request, p *ParsedRequest) {
 		} else {
 			p.Operation = "GetApis"
 		}
-	case strings.Contains(path, "/routes"):
-		if m == http.MethodPost {
-			p.Operation = "CreateRoute"
-		} else {
-			p.Operation = "GetRoutes"
-		}
-	case strings.Contains(path, "/integrations"):
-		if m == http.MethodPost {
-			p.Operation = "CreateIntegration"
-		} else {
-			p.Operation = "GetIntegrations"
-		}
-	case strings.Contains(path, "/stages"):
-		if m == http.MethodPost {
-			p.Operation = "CreateStage"
-		} else {
-			p.Operation = "GetStages"
-		}
-	case strings.HasPrefix(path, "/v2/apis/"):
-		if m == http.MethodDelete {
+	case len(segs) == 3 && segs[0] == "v2" && segs[1] == "apis":
+		switch m {
+		case http.MethodDelete:
 			p.Operation = "DeleteApi"
-		} else {
+		case http.MethodPatch:
+			p.Operation = "UpdateApi"
+		default:
 			p.Operation = "GetApi"
+		}
+	case len(segs) >= 4 && segs[0] == "v2" && segs[1] == "apis" && segs[3] == "routes":
+		if len(segs) >= 6 && segs[5] == "routeresponses" {
+			p.Operation = m
+			break
+		}
+		switch m {
+		case http.MethodPost:
+			p.Operation = "CreateRoute"
+		case http.MethodPatch:
+			p.Operation = "UpdateRoute"
+		case http.MethodDelete:
+			p.Operation = "DeleteRoute"
+		default:
+			if len(segs) >= 5 {
+				p.Operation = "GetRoute"
+			} else {
+				p.Operation = "GetRoutes"
+			}
+		}
+	case len(segs) >= 4 && segs[0] == "v2" && segs[1] == "apis" && segs[3] == "integrations":
+		switch m {
+		case http.MethodPost:
+			p.Operation = "CreateIntegration"
+		case http.MethodPatch:
+			p.Operation = "UpdateIntegration"
+		case http.MethodDelete:
+			p.Operation = "DeleteIntegration"
+		default:
+			if len(segs) >= 5 {
+				p.Operation = "GetIntegration"
+			} else {
+				p.Operation = "GetIntegrations"
+			}
+		}
+	case len(segs) >= 4 && segs[0] == "v2" && segs[1] == "apis" && segs[3] == "stages":
+		switch m {
+		case http.MethodPost:
+			p.Operation = "CreateStage"
+		case http.MethodPatch:
+			p.Operation = "UpdateStage"
+		case http.MethodDelete:
+			p.Operation = "DeleteStage"
+		default:
+			if len(segs) >= 5 {
+				p.Operation = "GetStage"
+			} else {
+				p.Operation = "GetStages"
+			}
+		}
+	case len(segs) >= 4 && segs[0] == "v2" && segs[1] == "apis" && segs[3] == "authorizers":
+		switch m {
+		case http.MethodPost:
+			p.Operation = "CreateAuthorizer"
+		case http.MethodPatch:
+			p.Operation = "UpdateAuthorizer"
+		case http.MethodDelete:
+			p.Operation = "DeleteAuthorizer"
+		default:
+			if len(segs) >= 5 {
+				p.Operation = "GetAuthorizer"
+			} else {
+				p.Operation = "GetAuthorizers"
+			}
+		}
+	case len(segs) >= 4 && segs[0] == "v2" && segs[1] == "apis" && segs[3] == "deployments":
+		switch m {
+		case http.MethodPost:
+			p.Operation = "CreateDeployment"
+		case http.MethodDelete:
+			p.Operation = "DeleteDeployment"
+		default:
+			if len(segs) >= 5 {
+				p.Operation = "GetDeployment"
+			} else {
+				p.Operation = "GetDeployments"
+			}
 		}
 	default:
 		p.Operation = m
@@ -405,6 +721,21 @@ func classifyCloudFront(r *http.Request, p *ParsedRequest) {
 	path := r.URL.Path
 	m := r.Method
 	switch {
+	case path == "/2020-05-31/origin-access-control" || path == "/2020-05-31/origin-access-control/":
+		if m == http.MethodPost {
+			p.Operation = "CreateOriginAccessControl"
+		} else {
+			p.Operation = "ListOriginAccessControls"
+		}
+	case strings.HasPrefix(path, "/2020-05-31/origin-access-control/"):
+		switch m {
+		case http.MethodDelete:
+			p.Operation = "DeleteOriginAccessControl"
+		case http.MethodPut:
+			p.Operation = "UpdateOriginAccessControl"
+		default:
+			p.Operation = "GetOriginAccessControl"
+		}
 	case path == "/2020-05-31/distribution":
 		if m == http.MethodPost {
 			p.Operation = "CreateDistribution"
@@ -412,11 +743,24 @@ func classifyCloudFront(r *http.Request, p *ParsedRequest) {
 			p.Operation = "ListDistributions"
 		}
 	case strings.HasPrefix(path, "/2020-05-31/distribution/"):
-		if m == http.MethodDelete {
+		switch {
+		case strings.HasSuffix(path, "/config"):
+			if m == http.MethodPut {
+				p.Operation = "UpdateDistribution"
+			} else {
+				p.Operation = "GetDistributionConfig"
+			}
+		case strings.Contains(path, "/invalidation"):
+			if m == http.MethodPost {
+				p.Operation = "CreateInvalidation"
+			} else if strings.HasSuffix(path, "/invalidation") || strings.HasSuffix(path, "/invalidation/") {
+				p.Operation = "ListInvalidations"
+			} else {
+				p.Operation = "GetInvalidation"
+			}
+		case m == http.MethodDelete:
 			p.Operation = "DeleteDistribution"
-		} else if m == http.MethodPost && strings.Contains(path, "/invalidation") {
-			p.Operation = "CreateInvalidation"
-		} else {
+		default:
 			p.Operation = "GetDistribution"
 		}
 	default:

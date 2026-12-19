@@ -880,6 +880,7 @@ func (h *Handler) routes() {
 	h.registerGovernanceRoutes()
 	h.registerM3Routes()
 	h.registerM4Routes()
+	h.registerM9Routes()
 
 	h.mux.HandleFunc("GET /api/console/s3/buckets", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
@@ -1543,9 +1544,14 @@ func extractXMLValue(xmlBody, tag string) string {
 }
 
 func (h *Handler) callGateway(ctx context.Context, caller *sts.CallerIdentity, region, service, method, path string, headers map[string]string, body []byte) (int, string) {
+	code, _, respBody := h.callGatewayWithHeaders(ctx, caller, region, service, method, path, headers, body)
+	return code, respBody
+}
+
+func (h *Handler) callGatewayWithHeaders(ctx context.Context, caller *sts.CallerIdentity, region, service, method, path string, headers map[string]string, body []byte) (int, http.Header, string) {
 	req, err := http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
 	if err != nil {
-		return http.StatusInternalServerError, ""
+		return http.StatusInternalServerError, http.Header{}, ""
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -1554,7 +1560,7 @@ func (h *Handler) callGateway(ctx context.Context, caller *sts.CallerIdentity, r
 	gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, region, service, time.Now().UTC())
 	rec := httptest.NewRecorder()
 	h.deps.Gateway.ServeHTTP(rec, req)
-	return rec.Code, rec.Body.String()
+	return rec.Code, rec.Header(), rec.Body.String()
 }
 
 func mapSigV4Service(svc string) string {

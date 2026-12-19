@@ -3,6 +3,7 @@ package lambda
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,7 @@ type Poller struct {
 	mu        sync.Mutex
 	cancels   map[string]context.CancelFunc
 	credCache map[string]*sts.CallerIdentity
+	shardIter map[string]string
 }
 
 func NewPoller(svc *Service, gw *gateway.Gateway, stsSvc *sts.Service) *Poller {
@@ -33,6 +35,7 @@ func NewPoller(svc *Service, gw *gateway.Gateway, stsSvc *sts.Service) *Poller {
 		stsSvc:    stsSvc,
 		cancels:   make(map[string]context.CancelFunc),
 		credCache: make(map[string]*sts.CallerIdentity),
+		shardIter: make(map[string]string),
 	}
 }
 
@@ -70,6 +73,11 @@ func (p *Poller) StopSession(sessionID string) {
 	for k := range p.credCache {
 		if strings.HasPrefix(k, prefix) {
 			delete(p.credCache, k)
+		}
+	}
+	for k := range p.shardIter {
+		if strings.HasPrefix(k, prefix) {
+			delete(p.shardIter, k)
 		}
 	}
 	p.mu.Unlock()
@@ -126,6 +134,10 @@ func (p *Poller) PollOnce(ctx context.Context, sessionID string) {
 		}
 		if strings.Contains(esm.EventSourceArn, ":sqs:") {
 			p.pollSQS(ctx, sessionID, *fn, zipBytes, esm, creds)
+		} else if strings.Contains(esm.EventSourceArn, ":kinesis:") {
+			p.pollKinesis(ctx, sessionID, *fn, zipBytes, esm, creds)
+		} else if strings.Contains(esm.EventSourceArn, ":dynamodb:") && strings.Contains(esm.EventSourceArn, "/stream/") {
+			p.pollDynamoDBStream(ctx, sessionID, *fn, zipBytes, esm, creds)
 		}
 	}
 }
@@ -199,5 +211,206 @@ func (p *Poller) pollSQS(ctx context.Context, sid string, fn FunctionConfig, zip
 		dReq.Header.Set("X-Amz-Security-Token", creds.SessionToken)
 		gateway.SignRequestV4(dReq, delBody, creds.AccessKeyID, creds.SecretAccessKey, fn.Region, "sqs", time.Now().UTC())
 		p.gw.ServeHTTP(httptest.NewRecorder(), dReq)
+	}
+}
+
+func (p *Poller) signedJSONCall(ctx context.Context, creds *sts.CallerIdentity, region, service, target, ver string, payload any) (int, []byte) {
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+	if err != nil {
+		return 0, nil
+	}
+	req.Header.Set("X-Amz-Target", target)
+	req.Header.Set("Content-Type", "application/x-amz-json-"+ver)
+	req.Header.Set("X-Amz-Security-Token", creds.SessionToken)
+	gateway.SignRequestV4(req, body, creds.AccessKeyID, creds.SecretAccessKey, region, service, time.Now().UTC())
+	rec := httptest.NewRecorder()
+	p.gw.ServeHTTP(rec, req)
+	return rec.Code, rec.Body.Bytes()
+}
+
+func (p *Poller) pollKinesis(ctx context.Context, sid string, fn FunctionConfig, zipBytes []byte, esm EventSourceMapping, creds *sts.CallerIdentity) {
+	parts := strings.Split(esm.EventSourceArn, ":stream/")
+	if len(parts) < 2 {
+		return
+	}
+	streamName := parts[1]
+	iterKey := sid + "|" + esm.UUID
+	p.mu.Lock()
+	iter := p.shardIter[iterKey]
+	p.mu.Unlock()
+	if iter == "" {
+		code, body := p.signedJSONCall(ctx, creds, fn.Region, "kinesis", "Kinesis_20131202.DescribeStream", "1.1", map[string]any{"StreamName": streamName})
+		if code != http.StatusOK {
+			return
+		}
+		var ds struct {
+			StreamDescription struct {
+				Shards []struct {
+					ShardId string `json:"ShardId"`
+				} `json:"Shards"`
+			} `json:"StreamDescription"`
+		}
+		if json.Unmarshal(body, &ds) != nil || len(ds.StreamDescription.Shards) == 0 {
+			return
+		}
+		code, body = p.signedJSONCall(ctx, creds, fn.Region, "kinesis", "Kinesis_20131202.GetShardIterator", "1.1", map[string]any{
+			"StreamName":        streamName,
+			"ShardId":           ds.StreamDescription.Shards[0].ShardId,
+			"ShardIteratorType": "TRIM_HORIZON",
+		})
+		if code != http.StatusOK {
+			return
+		}
+		var gi struct {
+			ShardIterator string `json:"ShardIterator"`
+		}
+		if json.Unmarshal(body, &gi) != nil || gi.ShardIterator == "" {
+			return
+		}
+		iter = gi.ShardIterator
+	}
+	limit := esm.BatchSize
+	if limit <= 0 {
+		limit = 10
+	}
+	code, body := p.signedJSONCall(ctx, creds, fn.Region, "kinesis", "Kinesis_20131202.GetRecords", "1.1", map[string]any{"ShardIterator": iter, "Limit": limit})
+	if code != http.StatusOK {
+		p.mu.Lock()
+		delete(p.shardIter, iterKey)
+		p.mu.Unlock()
+		return
+	}
+	var gr struct {
+		NextShardIterator string `json:"NextShardIterator"`
+		Records           []struct {
+			SequenceNumber string `json:"SequenceNumber"`
+			PartitionKey   string `json:"PartitionKey"`
+			Data           string `json:"Data"`
+		} `json:"Records"`
+	}
+	if json.Unmarshal(body, &gr) != nil {
+		return
+	}
+	advance := func() {
+		if gr.NextShardIterator == "" || ctx.Err() != nil {
+			return
+		}
+		p.mu.Lock()
+		if _, active := p.cancels[sid]; active {
+			p.shardIter[iterKey] = gr.NextShardIterator
+		}
+		p.mu.Unlock()
+	}
+	if len(gr.Records) == 0 {
+		advance()
+		return
+	}
+	records := make([]map[string]any, 0, len(gr.Records))
+	for _, r := range gr.Records {
+		records = append(records, map[string]any{
+			"eventSource":    "aws:kinesis",
+			"eventSourceARN": esm.EventSourceArn,
+			"awsRegion":      fn.Region,
+			"kinesis": map[string]any{
+				"sequenceNumber": r.SequenceNumber,
+				"partitionKey":   r.PartitionKey,
+				"data":           r.Data,
+			},
+		})
+	}
+	eventBytes, _ := json.Marshal(map[string]any{"Records": records})
+	res, err := p.svc.pool.Invoke(ctx, sid, fn, zipBytes, eventBytes)
+	if err == nil && res.FunctionError == "" {
+		advance()
+	}
+	if err == nil && p.svc.logSink != nil && res.LogTail != "" {
+		logMsg := res.LogTail
+		if decoded, decErr := base64.StdEncoding.DecodeString(res.LogTail); decErr == nil {
+			logMsg = string(decoded)
+		}
+		go p.svc.logSink(context.Background(), sid, fn.AccountID, fn.Region, "/aws/lambda/"+fn.FunctionName, logMsg)
+	}
+}
+
+func (p *Poller) pollDynamoDBStream(ctx context.Context, sid string, fn FunctionConfig, zipBytes []byte, esm EventSourceMapping, creds *sts.CallerIdentity) {
+	iterKey := sid + "|" + esm.UUID
+	p.mu.Lock()
+	iter := p.shardIter[iterKey]
+	p.mu.Unlock()
+	if iter == "" {
+		code, body := p.signedJSONCall(ctx, creds, fn.Region, "dynamodbstreams", "DynamoDBStreams_20120810.DescribeStream", "1.0", map[string]any{"StreamArn": esm.EventSourceArn})
+		if code != http.StatusOK {
+			return
+		}
+		var ds struct {
+			StreamDescription struct {
+				Shards []struct {
+					ShardId string `json:"ShardId"`
+				} `json:"Shards"`
+			} `json:"StreamDescription"`
+		}
+		if json.Unmarshal(body, &ds) != nil || len(ds.StreamDescription.Shards) == 0 {
+			return
+		}
+		code, body = p.signedJSONCall(ctx, creds, fn.Region, "dynamodbstreams", "DynamoDBStreams_20120810.GetShardIterator", "1.0", map[string]any{
+			"StreamArn":         esm.EventSourceArn,
+			"ShardId":           ds.StreamDescription.Shards[0].ShardId,
+			"ShardIteratorType": "TRIM_HORIZON",
+		})
+		if code != http.StatusOK {
+			return
+		}
+		var gi struct {
+			ShardIterator string `json:"ShardIterator"`
+		}
+		if json.Unmarshal(body, &gi) != nil || gi.ShardIterator == "" {
+			return
+		}
+		iter = gi.ShardIterator
+	}
+	limit := esm.BatchSize
+	if limit <= 0 {
+		limit = 10
+	}
+	code, body := p.signedJSONCall(ctx, creds, fn.Region, "dynamodbstreams", "DynamoDBStreams_20120810.GetRecords", "1.0", map[string]any{"ShardIterator": iter, "Limit": limit})
+	if code != http.StatusOK {
+		p.mu.Lock()
+		delete(p.shardIter, iterKey)
+		p.mu.Unlock()
+		return
+	}
+	var gr struct {
+		NextShardIterator string           `json:"NextShardIterator"`
+		Records           []map[string]any `json:"Records"`
+	}
+	if json.Unmarshal(body, &gr) != nil {
+		return
+	}
+	advance := func() {
+		if gr.NextShardIterator == "" || ctx.Err() != nil {
+			return
+		}
+		p.mu.Lock()
+		if _, active := p.cancels[sid]; active {
+			p.shardIter[iterKey] = gr.NextShardIterator
+		}
+		p.mu.Unlock()
+	}
+	if len(gr.Records) == 0 {
+		advance()
+		return
+	}
+	eventBytes, _ := json.Marshal(map[string]any{"Records": gr.Records})
+	res, err := p.svc.pool.Invoke(ctx, sid, fn, zipBytes, eventBytes)
+	if err == nil && res.FunctionError == "" {
+		advance()
+	}
+	if err == nil && p.svc.logSink != nil && res.LogTail != "" {
+		logMsg := res.LogTail
+		if decoded, decErr := base64.StdEncoding.DecodeString(res.LogTail); decErr == nil {
+			logMsg = string(decoded)
+		}
+		go p.svc.logSink(context.Background(), sid, fn.AccountID, fn.Region, "/aws/lambda/"+fn.FunctionName, logMsg)
 	}
 }
