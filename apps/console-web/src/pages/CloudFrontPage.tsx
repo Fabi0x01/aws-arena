@@ -12,7 +12,7 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import { fetchEdgeOverview } from "../api";
-import { awsRest } from "../awsClient";
+import { awsRest, escapeXml } from "../awsClient";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 
 export function CloudFrontPage() {
@@ -48,7 +48,10 @@ export function CloudFrontPage() {
       return;
     }
     const d = dists.find((x) => x.Id === selectedId);
-    if (!d?.Id) return;
+    if (!d?.Id) {
+      clearSplitPanel();
+      return;
+    }
     setSplitPanel({
       header: `Distribution: ${d.Id}`,
       content: (
@@ -71,7 +74,7 @@ export function CloudFrontPage() {
               loading={busy}
               onClick={() =>
                 run("Created invalidation", () => {
-                  const xml = `<?xml version="1.0" encoding="UTF-8"?><InvalidationBatch xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><Paths><Quantity>1</Quantity><Items><Path>${invPath}</Path></Items></Paths><CallerReference>inv-${Date.now()}</CallerReference></InvalidationBatch>`;
+                  const xml = `<?xml version="1.0" encoding="UTF-8"?><InvalidationBatch xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><Paths><Quantity>1</Quantity><Items><Path>${escapeXml(invPath)}</Path></Items></Paths><CallerReference>inv-${Date.now()}</CallerReference></InvalidationBatch>`;
                   return awsRest("cloudfront", "CreateInvalidation", "POST", `/2020-05-31/distribution/${encodeURIComponent(d.Id!)}/invalidation`, {
                     region: activeRegion,
                     body: xml,
@@ -87,7 +90,7 @@ export function CloudFrontPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, q.data, invPath, busy]);
+  }, [selectedId, q.data, invPath, busy, activeRegion]);
 
   return (
     <SpaceBetween size="l">
@@ -141,7 +144,7 @@ export function CloudFrontPage() {
                 onClick={() =>
                   run("Created CloudFront distribution", async () => {
                     const ref = `cf-${Date.now()}`;
-                    const xml = `<?xml version="1.0" encoding="UTF-8"?><DistributionConfig xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><CallerReference>${ref}</CallerReference><Comment>${comment}</Comment><Enabled>true</Enabled><DefaultCacheBehavior><TargetOriginId>origin-1</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy><ForwardedValues><QueryString>false</QueryString><Cookies><Forward>none</Forward></Cookies></ForwardedValues><TrustedSigners><Enabled>false</Enabled><Quantity>0</Quantity></TrustedSigners><MinTTL>0</MinTTL></DefaultCacheBehavior><Origins><Quantity>1</Quantity><Items><Origin><Id>origin-1</Id><DomainName>${originDomain.trim()}</DomainName><CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin></Items></Origins></DistributionConfig>`;
+                    const xml = `<?xml version="1.0" encoding="UTF-8"?><DistributionConfig xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><CallerReference>${ref}</CallerReference><Comment>${escapeXml(comment)}</Comment><Enabled>true</Enabled><DefaultCacheBehavior><TargetOriginId>origin-1</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy><ForwardedValues><QueryString>false</QueryString><Cookies><Forward>none</Forward></Cookies></ForwardedValues><TrustedSigners><Enabled>false</Enabled><Quantity>0</Quantity></TrustedSigners><MinTTL>0</MinTTL></DefaultCacheBehavior><Origins><Quantity>1</Quantity><Items><Origin><Id>origin-1</Id><DomainName>${escapeXml(originDomain.trim())}</DomainName><CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin></Items></Origins></DistributionConfig>`;
                     await awsRest("cloudfront", "CreateDistribution", "POST", "/2020-05-31/distribution", {
                       region: activeRegion,
                       body: xml,

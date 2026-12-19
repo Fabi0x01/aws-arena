@@ -43,7 +43,7 @@ function ConsoleRouter({
   manifest: CapabilityManifest;
   onRoleChanged: () => void;
 }) {
-  const { route } = useConsole();
+  const { route, clearSplitPanel } = useConsole();
   const [shellTarget, setShellTarget] = useState<{ path: string; title: string } | null>(null);
 
   let body = <HomePage session={session} />;
@@ -135,7 +135,10 @@ function ConsoleRouter({
     <ConsoleShell
       session={session}
       manifest={manifest}
-      onRoleChanged={onRoleChanged}
+      onRoleChanged={() => {
+        clearSplitPanel();
+        onRoleChanged();
+      }}
       shellTarget={shellTarget}
       onOpenShell={setShellTarget}
     >

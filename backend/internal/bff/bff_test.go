@@ -432,4 +432,14 @@ func TestBFFEnrichedOverviewsAndProxyAliases(t *testing.T) {
 	if got := mapSigV4Service("vpce"); got != "ec2" {
 		t.Fatalf("expected vpce->ec2, got %s", got)
 	}
+	if _, err := escapeS3Key("../other-bucket/secret"); err == nil {
+		t.Fatalf("expected escapeS3Key to reject .. path traversal")
+	}
+	if vals := extractAllXMLValues("<ListTopicsResult/>", "TopicArn"); vals == nil {
+		t.Fatalf("expected non-nil empty slice from extractAllXMLValues")
+	}
+	blks := parseXMLBlocks("<Contents><Key>a&amp;b.txt</Key></Contents>", "Contents", []string{"Key"})
+	if len(blks) != 1 || blks[0]["Key"] != "a&b.txt" {
+		t.Fatalf("expected HTML-unescaped XML key a&b.txt, got %+v", blks)
+	}
 }

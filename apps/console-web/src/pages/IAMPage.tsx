@@ -159,7 +159,7 @@ export function IAMPage() {
     }
     if (view === "roles") {
       const r = roles.find((x) => x.arn === selectedArn);
-      if (!r) return;
+      if (!r) { clearSplitPanel(); return; }
       setSplitPanel({
         header: `Role: ${r.name}`,
         content: (
@@ -276,7 +276,7 @@ export function IAMPage() {
       });
     } else if (view === "users") {
       const u = users.find((x) => x.arn === selectedArn);
-      if (!u) return;
+      if (!u) { clearSplitPanel(); return; }
       setSplitPanel({
         header: `User: ${u.name}`,
         content: (
@@ -400,7 +400,7 @@ export function IAMPage() {
       });
     } else if (view === "policies") {
       const p = policies.find((x) => x.arn === selectedArn);
-      if (!p) return;
+      if (!p) { clearSplitPanel(); return; }
       setSplitPanel({
         header: `Policy: ${p.name}`,
         content: (
@@ -412,7 +412,7 @@ export function IAMPage() {
       });
     } else if (view === "instance-profiles") {
       const ip = profiles.find((x) => x.arn === selectedArn);
-      if (!ip) return;
+      if (!ip) { clearSplitPanel(); return; }
       setSplitPanel({
         header: `Instance profile: ${ip.name}`,
         content: (
@@ -442,7 +442,7 @@ export function IAMPage() {
       });
     } else if (view === "groups") {
       const g = groups.find((x) => x.arn === selectedArn);
-      if (!g) return;
+      if (!g) { clearSplitPanel(); return; }
       const members = users.filter((u) => (u.groups || []).includes(g.arn));
       setSplitPanel({
         header: `Group: ${g.name}`,
@@ -981,8 +981,9 @@ export function IAMPage() {
               <Button onClick={() => setBoundaryModal(null)}>Cancel</Button>
               <Button
                 variant="primary"
+                disabled={!boundaryModal?.arn}
                 onClick={async () => {
-                  if (!boundaryModal) return;
+                  if (!boundaryModal || !boundaryModal.arn) return;
                   await runAction("Updated permissions boundary", async () => {
                     await awsQuery("iam", "PutRolePermissionsBoundary", { RoleName: boundaryModal.roleName, PermissionsBoundary: boundaryModal.arn });
                     setBoundaryModal(null);

@@ -38,7 +38,13 @@ export function SecretsManagerPage() {
   };
 
   useEffect(() => {
+    setRevealed(null);
+    setEditVal("");
+  }, [selectedName]);
+
+  useEffect(() => {
     if (!selectedName) { clearSplitPanel(); return; }
+    if (!secrets.some((s) => s.Name === selectedName)) { clearSplitPanel(); return; }
     setSplitPanel({
       header: `Secret: ${selectedName}`,
       content: (
@@ -50,7 +56,7 @@ export function SecretsManagerPage() {
               onClick={async () => {
                 setBusy(true);
                 try {
-                  const res = await apiGet<{ SecretString?: string }>(`/api/console/secrets/${encodeURIComponent(selectedName)}/value`);
+                  const res = await apiGet<{ SecretString?: string }>(`/api/console/secrets/value?secretId=${encodeURIComponent(selectedName)}`);
                   const val = res.SecretString ?? "";
                   setRevealed(val);
                   setEditVal(val);
@@ -85,7 +91,7 @@ export function SecretsManagerPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedName, revealed, editVal, busy]);
+  }, [selectedName, secrets, revealed, editVal, busy, activeRegion]);
 
   return (
     <SpaceBetween size="l">

@@ -13,14 +13,18 @@ func NormalizeAccountID(body []byte, contentType, fromID, toID string) []byte {
 		return body
 	}
 	ct := strings.ToLower(contentType)
-	if ct != "" && !strings.Contains(ct, "xml") && !strings.Contains(ct, "json") && !strings.Contains(ct, "x-www-form-urlencoded") {
+	if !strings.Contains(ct, "xml") && !strings.Contains(ct, "json") && !strings.Contains(ct, "x-www-form-urlencoded") {
 		return body
 	}
 	if !bytes.Contains(body, []byte(fromID)) {
 		return body
 	}
 	escaped := regexp.QuoteMeta(fromID)
-	// Match account ID only when framed by ARN colons (raw or URL-encoded %3A), XML tags, JSON quotes, or delimiters.
-	re := regexp.MustCompile(`(?i)(^|[:">,\s=]|%3a)` + escaped + `($|[:<",\s/&]|%3a)`)
-	return re.ReplaceAll(body, []byte("${1}"+toID+"${2}"))
+	// Match account ID framed by raw or URL-encoded delimiters (%3A, %2F, %2C, %22); run twice so adjacent IDs both rewrite.
+	re := regexp.MustCompile(`(?i)(^|[:">,\s=]|%3a|%2f|%2c|%22)` + escaped + `($|[:<",\s/&]|%3a|%2f|%2c|%22)`)
+	out := re.ReplaceAll(body, []byte("${1}"+toID+"${2}"))
+	if bytes.Contains(out, []byte(fromID)) {
+		out = re.ReplaceAll(out, []byte("${1}"+toID+"${2}"))
+	}
+	return out
 }

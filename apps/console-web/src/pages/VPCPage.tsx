@@ -438,7 +438,7 @@ export function VPCPage() {
   const [routeModal, setRouteModal] = useState<{ rtbId: string } | null>(null);
   const [routeDst, setRouteDst] = useState("0.0.0.0/0");
   const [routeTarget, setRouteTarget] = useState("");
-  const [assocSubModal, setAssocSubModal] = useState<{ kind: "rtb" | "nacl"; id: string } | null>(null);
+  const [assocSubModal, setAssocSubModal] = useState<{ kind: "rtb" | "nacl"; id: string; vpcId: string } | null>(null);
   const [assocSubId, setAssocSubId] = useState("");
 
   // NACL entry modal
@@ -519,7 +519,7 @@ export function VPCPage() {
                 label: `Subnet associations (${rt.subnet_ids?.length || 0})`,
                 content: (
                   <SpaceBetween size="s">
-                    <Button onClick={() => { setAssocSubId(subnets.filter((s) => s.vpc_id === rt.vpc_id)[0]?.id || ""); setAssocSubModal({ kind: "rtb", id: rt.id }); }}>
+                    <Button onClick={() => { setAssocSubId(subnets.filter((s) => s.vpc_id === rt.vpc_id)[0]?.id || ""); setAssocSubModal({ kind: "rtb", id: rt.id, vpcId: rt.vpc_id }); }}>
                       Associate subnet
                     </Button>
                     {(rt.subnet_ids ?? []).map((sid) => (
@@ -631,7 +631,7 @@ export function VPCPage() {
                 label: `Subnet associations (${acl.subnet_ids?.length || 0})`,
                 content: (
                   <SpaceBetween size="s">
-                    <Button onClick={() => { setAssocSubId(subnets.filter((s) => s.vpc_id === acl.vpc_id)[0]?.id || ""); setAssocSubModal({ kind: "nacl", id: acl.id }); }}>
+                    <Button onClick={() => { setAssocSubId(subnets.filter((s) => s.vpc_id === acl.vpc_id)[0]?.id || ""); setAssocSubModal({ kind: "nacl", id: acl.id, vpcId: acl.vpc_id }); }}>
                       Associate subnet
                     </Button>
                     {(acl.subnet_ids ?? []).map((sid) => <Box key={sid}><span className="aws-mono">{sid}</span></Box>)}
@@ -1055,7 +1055,7 @@ export function VPCPage() {
         header="Create NAT gateway"
         footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created NAT gateway", async () => { await awsQuery("ec2", "CreateNatGateway", { SubnetId: natSubnet }); setModal(null); })}>Create</Button></SpaceBetween></Box>}
       >
-        <FormField label="Subnet"><Select selectedOption={natSubnet ? { value: natSubnet, label: natSubnet } : null} onChange={({ detail }) => setNatSubnet(detail.selectedOption.value || "")} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} /></FormField>
+        <FormField label="Subnet"><Select selectedOption={natSubnet ? { value: natSubnet, label: natSubnet } : null} onChange={({ detail }) => setNatSubnet(detail.selectedOption.value || "")} options={subnets.filter((s) => !assocSubModal?.vpcId || s.vpc_id === assocSubModal.vpcId).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} /></FormField>
       </Modal>
 
       <Modal
@@ -1114,7 +1114,7 @@ export function VPCPage() {
         visible={routeModal !== null}
         onDismiss={() => setRouteModal(null)}
         header="Add / Replace route"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setRouteModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => routeModal && run("Saved route", async () => { const params: Record<string, string> = { RouteTableId: routeModal.rtbId, DestinationCidrBlock: routeDst.trim() }; if (routeTarget.startsWith("nat-")) params.NatGatewayId = routeTarget; else if (routeTarget.startsWith("pcx-")) params.VpcPeeringConnectionId = routeTarget; else params.GatewayId = routeTarget; await awsQuery("ec2", "CreateRoute", params); setRouteModal(null); })}>Save route</Button></SpaceBetween></Box>}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setRouteModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => routeModal && run("Saved route", async () => { const params: Record<string, string> = { RouteTableId: routeModal.rtbId, DestinationCidrBlock: routeDst.trim() }; if (routeTarget.startsWith("nat-")) params.NatGatewayId = routeTarget; else if (routeTarget.startsWith("pcx-")) params.VpcPeeringConnectionId = routeTarget; else if (routeTarget.startsWith("vpce-")) params.VpcEndpointId = routeTarget; else params.GatewayId = routeTarget; await awsQuery("ec2", "CreateRoute", params); setRouteModal(null); })}>Save route</Button></SpaceBetween></Box>}
       >
         <SpaceBetween size="m">
           <FormField label="Destination CIDR"><Input value={routeDst} onChange={({ detail }) => setRouteDst(detail.value)} /></FormField>
@@ -1130,7 +1130,7 @@ export function VPCPage() {
         header="Associate subnet"
         footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setAssocSubModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => assocSubModal && run("Associated subnet", async () => { if (assocSubModal.kind === "rtb") { await awsQuery("ec2", "AssociateRouteTable", { RouteTableId: assocSubModal.id, SubnetId: assocSubId }); } else { await awsQuery("ec2", "ReplaceNetworkAclAssociation", { NetworkAclId: assocSubModal.id, SubnetId: assocSubId }); } setAssocSubModal(null); })}>Associate</Button></SpaceBetween></Box>}
       >
-        <FormField label="Subnet"><Select selectedOption={assocSubId ? { value: assocSubId, label: assocSubId } : null} onChange={({ detail }) => setAssocSubId(detail.selectedOption.value || "")} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} /></FormField>
+        <FormField label="Subnet"><Select selectedOption={assocSubId ? { value: assocSubId, label: assocSubId } : null} onChange={({ detail }) => setAssocSubId(detail.selectedOption.value || "")} options={subnets.filter((s) => !assocSubModal?.vpcId || s.vpc_id === assocSubModal.vpcId).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} /></FormField>
       </Modal>
 
       <Modal

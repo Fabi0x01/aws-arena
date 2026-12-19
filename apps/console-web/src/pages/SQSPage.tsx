@@ -50,7 +50,12 @@ export function SQSPage() {
   };
 
   useEffect(() => {
-    if (!selectedUrl) {
+    setMessages([]);
+    setPolicyDraft("");
+  }, [selectedUrl]);
+
+  useEffect(() => {
+    if (!selectedUrl || !queues.includes(selectedUrl)) {
       clearSplitPanel();
       return;
     }
@@ -144,7 +149,7 @@ export function SQSPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedUrl, msgBody, messages, policyDraft, busy]);
+  }, [selectedUrl, queues, msgBody, messages, policyDraft, busy, activeRegion]);
 
   return (
     <SpaceBetween size="l">

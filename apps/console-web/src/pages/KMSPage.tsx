@@ -47,13 +47,21 @@ export function KMSPage() {
   });
   const detailQ = useQuery({
     queryKey: ["kms-key", selectedKeyId],
-    queryFn: () => apiGet<KMSKeyDetail>(`/api/console/kms/keys/${encodeURIComponent(selectedKeyId!)}`),
+    queryFn: () => apiGet<KMSKeyDetail>(`/api/console/kms/key?keyId=${encodeURIComponent(selectedKeyId!)}`),
     enabled: Boolean(selectedKeyId),
   });
 
   useEffect(() => {
+    setPolicyDraft("");
+    setCiphertext("");
+    setDecrypted("");
+  }, [selectedKeyId]);
+
+  useEffect(() => {
     if (detailQ.data?.policy) {
       setPolicyDraft(prettyJson(detailQ.data.policy));
+    } else if (detailQ.data) {
+      setPolicyDraft("");
     }
   }, [detailQ.data]);
 
@@ -190,7 +198,7 @@ export function KMSPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedKeyId, detailQ.data, policyDraft, plaintext, ciphertext, decrypted, busy]);
+  }, [selectedKeyId, detailQ.data, policyDraft, plaintext, ciphertext, decrypted, busy, activeRegion]);
 
   const keys = keysQ.data?.Keys ?? [];
   return (

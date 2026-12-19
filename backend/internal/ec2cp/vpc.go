@@ -313,6 +313,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			GatewayID:              f.Get("GatewayId"),
 			NatGatewayID:           f.Get("NatGatewayId"),
 			VpcPeeringConnectionID: f.Get("VpcPeeringConnectionId"),
+			VpcEndpointID:          f.Get("VpcEndpointId"),
 		}
 		replaced := false
 		for i := range rtb.Routes {
@@ -403,11 +404,22 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			writeEC2Error(w, http.StatusBadRequest, "InvalidAssociationID.NotFound", "route table association not found: "+assocID)
 			return true
 		}
+		if subID == "" {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidAssociationID.NotFound", "route table association not found: "+assocID)
+			return true
+		}
+		removed := false
 		filtered := make([]string, 0, len(rtb.SubnetIDs))
 		for _, x := range rtb.SubnetIDs {
-			if x != subID {
-				filtered = append(filtered, x)
+			if x == subID {
+				removed = true
+				continue
 			}
+			filtered = append(filtered, x)
+		}
+		if !removed {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidAssociationID.NotFound", "route table association not found: "+assocID)
+			return true
 		}
 		rtb.SubnetIDs = filtered
 		_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
@@ -445,7 +457,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 			var assocs strings.Builder
 			for _, sub := range rt.SubnetIDs {
-				fmt.Fprintf(&assocs, `<item><subnetId>%s</subnetId></item>`, sub)
+				fmt.Fprintf(&assocs, `<item><routeTableAssociationId>rtbassoc-%s-%s</routeTableAssociationId><routeTableId>%s</routeTableId><subnetId>%s</subnetId></item>`, rt.ID, sub, rt.ID, sub)
 			}
 			fmt.Fprintf(&items, `<item><routeTableId>%s</routeTableId><vpcId>%s</vpcId><routeSet>%s</routeSet><associationSet>%s</associationSet></item>`, rt.ID, rt.VpcID, routes.String(), assocs.String())
 		}
@@ -479,7 +491,11 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			return true
 		}
 		pcx.Status = "active"
-		_ = s.store.Put(ctx, sid, acct, reg, "peering", pcx.ID, pcx)
+		ownerAcct := pcx.AccountID
+		if ownerAcct == "" {
+			ownerAcct = reqV.AccountID
+		}
+		_ = s.store.Put(ctx, sid, ownerAcct, reg, "peering", pcx.ID, pcx)
 		s.emit(sid, "peering", pcx.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AcceptVpcPeeringConnectionResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnection><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><status><code>active</code></status></vpcPeeringConnection></AcceptVpcPeeringConnectionResponse>`, pcx.ID))
 		return true
@@ -496,7 +512,14 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteVpcPeeringConnection":
 		id := f.Get("VpcPeeringConnectionId")
 		var pcx VpcPeering
-		if ok, _ := s.store.Get(ctx, sid, "peering", id, &pcx); !ok || !ownsAccount(pcx.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "peering", id, &pcx); !ok {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcPeeringConnectionID.NotFound", "peering connection not found: "+id)
+			return true
+		}
+		var reqV, accV VPC
+		_, _ = s.store.Get(ctx, sid, "vpc", pcx.RequesterVpcID, &reqV)
+		_, _ = s.store.Get(ctx, sid, "vpc", pcx.AccepterVpcID, &accV)
+		if !ownsAccount(pcx.AccountID, acct) && !ownsAccount(reqV.AccountID, acct) && !ownsAccount(accV.AccountID, acct) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcPeeringConnectionID.NotFound", "peering connection not found: "+id)
 			return true
 		}

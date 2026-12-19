@@ -21,7 +21,7 @@ export function EventBridgePage() {
   const view = route.view === "rules" ? "rules" : "buses";
   const q = useQuery({ queryKey: ["data"], queryFn: fetchDataOverview });
   const rulesQ = useQuery({
-    queryKey: ["eventbridge-rules"],
+    queryKey: ["eventbridge-rules", activeRegion],
     queryFn: () => awsJson<{ Rules?: Array<{ Name?: string; State?: string; EventPattern?: string; ScheduleExpression?: string }> }>("events", "AWSEvents", "ListRules", {}, "1.1", activeRegion),
     enabled: view === "rules",
   });

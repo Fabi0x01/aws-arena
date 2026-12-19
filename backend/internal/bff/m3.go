@@ -6,10 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
@@ -213,7 +215,14 @@ func (h *Handler) registerM3Routes() {
 		if h.deps.Lambda != nil {
 			if _, zipBytes, err := h.deps.Lambda.Store().GetFunction(r.Context(), sess.ID, acct, sess.Regions[0], name); err == nil && len(zipBytes) > 0 {
 				if zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes))); err == nil {
+					const maxTotalBytes = 2 * 1024 * 1024
+					const maxFiles = 50
+					totalBytes := 0
+					fileCount := 0
 					for _, zf := range zr.File {
+						if fileCount >= maxFiles || totalBytes >= maxTotalBytes {
+							break
+						}
 						if zf.FileInfo().IsDir() || zf.UncompressedSize64 > 256*1024 {
 							continue
 						}
@@ -221,8 +230,17 @@ func (h *Handler) registerM3Routes() {
 						if err != nil {
 							continue
 						}
-						data, _ := io.ReadAll(io.LimitReader(rc, 256*1024))
+						remaining := maxTotalBytes - totalBytes
+						if remaining > 256*1024 {
+							remaining = 256 * 1024
+						}
+						data, _ := io.ReadAll(io.LimitReader(rc, int64(remaining)))
 						_ = rc.Close()
+						if !utf8.Valid(data) {
+							continue
+						}
+						totalBytes += len(data)
+						fileCount++
 						codeFiles[zf.Name] = string(data)
 					}
 				}
@@ -678,7 +696,7 @@ func itoa(n int) string {
 func extractAllXMLValues(xmlBody, tag string) []string {
 	open := "<" + tag + ">"
 	closeTag := "</" + tag + ">"
-	var out []string
+	out := make([]string, 0)
 	rem := xmlBody
 	for {
 		i := strings.Index(rem, open)
@@ -690,7 +708,7 @@ func extractAllXMLValues(xmlBody, tag string) []string {
 		if j < 0 {
 			break
 		}
-		out = append(out, rem[:j])
+		out = append(out, html.UnescapeString(rem[:j]))
 		rem = rem[j+len(closeTag):]
 	}
 	return out
@@ -716,7 +734,7 @@ func parseXMLBlocks(xmlBody, blockTag string, fields []string) []map[string]stri
 		item := map[string]string{}
 		for _, f := range fields {
 			if v := extractXMLValue(block, f); v != "" {
-				item[f] = v
+				item[f] = html.UnescapeString(v)
 			}
 		}
 		if len(item) > 0 {

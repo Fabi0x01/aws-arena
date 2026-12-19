@@ -387,6 +387,13 @@ func TestEC2DeleteAndDisassociateOperations(t *testing.T) {
 	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DeleteRouteTable"}, "RouteTableId": {rtbID}}); rec.Code < 400 {
 		t.Fatalf("expected associated RTB delete rejected, got %d", rec.Code)
 	}
+	descRTB := callEC2(t, svc, caller, url.Values{"Action": {"DescribeRouteTables"}}).Body.String()
+	if !strings.Contains(descRTB, "<routeTableAssociationId>"+assocID+"</routeTableAssociationId>") {
+		t.Fatalf("expected DescribeRouteTables to emit routeTableAssociationId %s, got: %s", assocID, descRTB)
+	}
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DisassociateRouteTable"}, "AssociationId": {"rtbassoc-" + rtbID + "-subnet-missing"}}); rec.Code < 400 {
+		t.Fatalf("expected bogus DisassociateRouteTable rejected, got %d", rec.Code)
+	}
 	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DisassociateRouteTable"}, "AssociationId": {assocID}}); rec.Code != 200 {
 		t.Fatalf("expected disassociate 200, got %d %s", rec.Code, rec.Body.String())
 	}

@@ -39,4 +39,19 @@ func TestNormalizeAccountIDURLEncoded(t *testing.T) {
 	if got != want {
 		t.Fatalf("expected %q, got %q", want, got)
 	}
+	qIn := []byte("QueueUrl=https%3A%2F%2Fsqs.us-east-1.amazonaws.com%2F111111111111%2Fmyq")
+	qGot := string(NormalizeAccountID(qIn, "application/x-www-form-urlencoded", "111111111111", "000000000000"))
+	qWant := "QueueUrl=https%3A%2F%2Fsqs.us-east-1.amazonaws.com%2F000000000000%2Fmyq"
+	if qGot != qWant {
+		t.Fatalf("expected %q, got %q", qWant, qGot)
+	}
+	adjIn := []byte(`{"ids":["111111111111","111111111111"],"csv":"111111111111,111111111111"}`)
+	adjGot := string(NormalizeAccountID(adjIn, "application/json", "111111111111", "000000000000"))
+	if strings.Contains(adjGot, "111111111111") {
+		t.Fatalf("expected all adjacent account IDs rewritten, got %q", adjGot)
+	}
+	binIn := []byte("bin111111111111data")
+	if gotBin := string(NormalizeAccountID(binIn, "", "111111111111", "000000000000")); gotBin != string(binIn) {
+		t.Fatalf("expected empty contentType untouched, got %q", gotBin)
+	}
 }

@@ -237,6 +237,20 @@ func (s *Store) SetPermissionsBoundary(ctx context.Context, sessionID, principal
 }
 
 func (s *Store) DeletePolicy(ctx context.Context, sessionID, accountID, policyARN string) error {
+	principals, err := s.ListPrincipalsByAccount(ctx, sessionID, accountID, "")
+	if err != nil {
+		return err
+	}
+	for _, p := range principals {
+		if p.PermissionsBoundary == policyARN {
+			return fmt.Errorf("DeleteConflict: cannot delete policy %s while used as permissions boundary for %s", policyARN, p.ARN)
+		}
+		for _, a := range p.AttachedPolicies {
+			if a == policyARN {
+				return fmt.Errorf("DeleteConflict: cannot delete policy %s while attached to %s", policyARN, p.ARN)
+			}
+		}
+	}
 	res, err := s.db.DB().ExecContext(ctx, `DELETE FROM iam_policies WHERE session_id=? AND account_id=? AND arn=?`, sessionID, accountID, policyARN)
 	if err != nil {
 		return err

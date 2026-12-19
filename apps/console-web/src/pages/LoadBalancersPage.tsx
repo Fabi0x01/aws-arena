@@ -34,7 +34,7 @@ export function LoadBalancersPage({
   manifest?: CapabilityManifest;
   embeddedView?: "load-balancers" | "target-groups";
 }) {
-  const { route, setSplitPanel, clearSplitPanel } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = embeddedView || (route.view === "target-groups" ? "target-groups" : "load-balancers");
@@ -117,7 +117,7 @@ export function LoadBalancersPage({
     }
     if (view === "load-balancers") {
       const lb = lbs.find((x) => x.arn === selectedArn);
-      if (!lb) return;
+      if (!lb) { clearSplitPanel(); return; }
       const lbListeners = listeners.filter((l) => l.load_balancer_arn === lb.arn);
       setSplitPanel({
         header: `Load balancer: ${lb.name}`,
@@ -200,7 +200,7 @@ export function LoadBalancersPage({
       });
     } else {
       const tg = tgs.find((x) => x.arn === selectedArn);
-      if (!tg) return;
+      if (!tg) { clearSplitPanel(); return; }
       setSplitPanel({
         header: `Target group: ${tg.name}`,
         content: (
@@ -252,7 +252,7 @@ export function LoadBalancersPage({
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedArn, view, elbQ.data]);
+  }, [selectedArn, view, elbQ.data, instQ.data, activeRegion]);
 
   return (
     <SpaceBetween size="l">

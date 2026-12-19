@@ -47,7 +47,11 @@ export function SNSPage() {
   };
 
   useEffect(() => {
-    if (!selectedArn) {
+    setPolicyDraft("");
+  }, [selectedArn]);
+
+  useEffect(() => {
+    if (!selectedArn || !topics.includes(selectedArn)) {
       clearSplitPanel();
       return;
     }
@@ -101,7 +105,7 @@ export function SNSPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedArn, pubSubject, pubMsg, subProto, subEndpoint, policyDraft, busy]);
+  }, [selectedArn, topics, pubSubject, pubMsg, subProto, subEndpoint, policyDraft, busy, activeRegion]);
 
   return (
     <SpaceBetween size="l">

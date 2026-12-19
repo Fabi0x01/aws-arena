@@ -111,6 +111,9 @@ func TestIAMDeleteAndDetachOperations(t *testing.T) {
 		t.Fatalf("DeleteRolePolicy failed: %d", rec.Code)
 	}
 	_ = call(url.Values{"Action": {"PutRolePermissionsBoundary"}, "RoleName": {"app-role"}, "PermissionsBoundary": {polARN}})
+	if rec := call(url.Values{"Action": {"DeletePolicy"}, "PolicyArn": {polARN}}); rec.Code != 409 {
+		t.Fatalf("expected 409 DeleteConflict when deleting boundary policy, got %d %s", rec.Code, rec.Body.String())
+	}
 	if rec := call(url.Values{"Action": {"DeleteRolePermissionsBoundary"}, "RoleName": {"app-role"}}); rec.Code != 200 {
 		t.Fatalf("DeleteRolePermissionsBoundary failed: %d", rec.Code)
 	}

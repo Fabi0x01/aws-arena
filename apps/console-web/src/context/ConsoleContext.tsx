@@ -58,13 +58,21 @@ const LEGACY_ALIASES: Record<string, ConsoleRoute> = {
   ops: { service: "cloudtrail", view: "events" },
 };
 
+function safeDecode(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
 export function parseHashRoute(rawHash: string): ConsoleRoute {
   const cleaned = rawHash.replace(/^#\/?/, "").trim();
   if (!cleaned || cleaned === "home") {
     return { service: "home", view: "home" };
   }
   const parts = cleaned.split("/").filter(Boolean);
-  const first = decodeURIComponent(parts[0]);
+  const first = safeDecode(parts[0]);
   if (LEGACY_ALIASES[first]) {
     return LEGACY_ALIASES[first];
   }
@@ -72,8 +80,8 @@ export function parseHashRoute(rawHash: string): ConsoleRoute {
   if (!svc) {
     return { service: "home", view: "home" };
   }
-  const view = parts[1] ? decodeURIComponent(parts[1]) : svc.defaultView;
-  const resourceId = parts[2] ? decodeURIComponent(parts.slice(2).join("/")) : undefined;
+  const view = parts[1] ? safeDecode(parts[1]) : svc.defaultView;
+  const resourceId = parts[2] ? safeDecode(parts.slice(2).join("/")) : undefined;
   return { service: svc.id, view, resourceId };
 }
 

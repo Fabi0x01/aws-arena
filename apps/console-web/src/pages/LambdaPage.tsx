@@ -110,6 +110,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   });
 
   const [codeDraft, setCodeDraft] = useState("");
+  const [activeFilename, setActiveFilename] = useState("");
   const [testPayload, setTestPayload] = useState('{"name":"Fabio"}');
   const [testResult, setTestResult] = useState<{ status: number; body: string } | null>(null);
   const [cfgHandler, setCfgHandler] = useState("index.handler");
@@ -129,6 +130,18 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   const [esmBatch, setEsmBatch] = useState("10");
 
   useEffect(() => {
+    setCodeDraft("");
+    setActiveFilename("");
+    setTestResult(null);
+    setCfgHandler("index.handler");
+    setCfgTimeout("3");
+    setCfgMem("128");
+    setCfgEnvJson("{}");
+    setCfgSubs([]);
+    setCfgSgs([]);
+  }, [activeFnName]);
+
+  useEffect(() => {
     const cfg = detailQ.data?.detail?.Configuration;
     if (!cfg) return;
     setCfgHandler(cfg.Handler || "index.handler");
@@ -138,8 +151,11 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
     setCfgSubs(cfg.VpcConfig?.SubnetIds || []);
     setCfgSgs(cfg.VpcConfig?.SecurityGroupIds || []);
     const files = detailQ.data?.code_files || {};
-    const firstFile = Object.values(files)[0];
-    if (firstFile !== undefined) setCodeDraft(firstFile);
+    const firstEntry = Object.entries(files)[0];
+    if (firstEntry) {
+      setActiveFilename(firstEntry[0]);
+      setCodeDraft(firstEntry[1]);
+    }
   }, [detailQ.data]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
@@ -206,6 +222,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                             run("Deployed updated code", () =>
                               apiPost(`/api/console/lambda/functions/${encodeURIComponent(activeFnName)}/code`, {
                                 code_text: codeDraft,
+                                filename: activeFilename || undefined,
                                 runtime: cfg?.Runtime || fn?.Runtime || "python3.12",
                               }),
                             )

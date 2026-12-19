@@ -58,7 +58,7 @@ export function APIGatewayPage() {
     }
     if (view === "rest") {
       const api = restApis.find((a) => a.id === selectedId);
-      if (!api?.id) return;
+      if (!api?.id) { clearSplitPanel(); return; }
       setSplitPanel({
         header: `REST API: ${api.name || api.id}`,
         content: (
@@ -75,7 +75,7 @@ export function APIGatewayPage() {
       });
     } else {
       const api = httpApis.find((a) => a.apiId === selectedId);
-      if (!api?.apiId) return;
+      if (!api?.apiId) { clearSplitPanel(); return; }
       setSplitPanel({
         header: `HTTP API: ${api.name || api.apiId}`,
         content: (
@@ -95,7 +95,7 @@ export function APIGatewayPage() {
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, view, q.data, stageName, routeKey]);
+  }, [selectedId, view, q.data, stageName, routeKey, activeRegion]);
 
   return (
     <SpaceBetween size="l">

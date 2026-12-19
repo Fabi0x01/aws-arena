@@ -224,6 +224,10 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 	case "DeletePolicy":
 		polARN := r.Form.Get("PolicyArn")
 		if err := s.store.DeletePolicy(ctx, sid, accountID, polARN); err != nil {
+			if strings.HasPrefix(err.Error(), "DeleteConflict:") {
+				writeIAMError(w, http.StatusConflict, "DeleteConflict", strings.TrimPrefix(err.Error(), "DeleteConflict: "))
+				return true
+			}
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
 		}

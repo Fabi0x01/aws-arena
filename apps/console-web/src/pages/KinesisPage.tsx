@@ -45,7 +45,11 @@ export function KinesisPage() {
   };
 
   useEffect(() => {
-    if (!selectedName) {
+    setRecords([]);
+  }, [selectedName]);
+
+  useEffect(() => {
+    if (!selectedName || !streams.includes(selectedName)) {
       clearSplitPanel();
       return;
     }
@@ -102,7 +106,7 @@ export function KinesisPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedName, partKey, recData, records, busy]);
+  }, [selectedName, streams, partKey, recData, records, busy, activeRegion]);
 
   return (
     <SpaceBetween size="l">

@@ -56,12 +56,16 @@ export function StepFunctionsPage() {
   };
 
   useEffect(() => {
+    setLastExec(null);
+  }, [selectedArn]);
+
+  useEffect(() => {
     if (!selectedArn) {
       clearSplitPanel();
       return;
     }
     const sm = machines.find((m) => m.stateMachineArn === selectedArn);
-    if (!sm) return;
+    if (!sm) { clearSplitPanel(); return; }
     setSplitPanel({
       header: `State machine: ${sm.name}`,
       content: (
@@ -106,7 +110,7 @@ export function StepFunctionsPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedArn, q.data, execInput, lastExec, busy]);
+  }, [selectedArn, q.data, execInput, lastExec, busy, activeRegion]);
 
   return (
     <SpaceBetween size="l">

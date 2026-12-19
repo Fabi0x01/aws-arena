@@ -42,12 +42,16 @@ export function CognitoPage() {
   };
 
   useEffect(() => {
+    setClients([]);
+  }, [selectedId]);
+
+  useEffect(() => {
     if (!selectedId) {
       clearSplitPanel();
       return;
     }
     const pool = pools.find((p) => p.Id === selectedId);
-    if (!pool?.Id) return;
+    if (!pool?.Id) { clearSplitPanel(); return; }
     setSplitPanel({
       header: `User pool: ${pool.Name || pool.Id}`,
       content: (
@@ -88,7 +92,7 @@ export function CognitoPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, q.data, clientName, clients]);
+  }, [selectedId, q.data, clientName, clients, activeRegion]);
 
   return (
     <SpaceBetween size="l">

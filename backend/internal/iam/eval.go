@@ -252,6 +252,9 @@ func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDo
 		if d, ok := snap.policies[p.PermissionsBoundary]; ok {
 			b := d
 			boundary = &b
+		} else {
+			// Fail closed if a referenced permissions boundary policy is missing.
+			boundary = &PolicyDoc{}
 		}
 	}
 	cp := p

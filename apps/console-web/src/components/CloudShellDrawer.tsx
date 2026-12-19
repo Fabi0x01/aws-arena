@@ -13,6 +13,7 @@ interface CloudShellDrawerProps {
 
 export function CloudShellDrawer({ open, targetPath, title, onClose }: CloudShellDrawerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<Terminal | null>(null);
   const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
@@ -20,9 +21,10 @@ export function CloudShellDrawer({ open, targetPath, title, onClose }: CloudShel
     const term = new Terminal({
       cursorBlink: true,
       fontSize: 13,
-      rows: expanded ? 22 : 12,
+      rows: 12,
       theme: { background: "#0f141a", foreground: "#e9ebed" },
     });
+    termRef.current = term;
     term.open(containerRef.current);
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -57,8 +59,15 @@ export function CloudShellDrawer({ open, targetPath, title, onClose }: CloudShel
     return () => {
       ws.close();
       term.dispose();
+      termRef.current = null;
     };
-  }, [open, targetPath, expanded]);
+  }, [open, targetPath]);
+
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.resize(termRef.current.cols || 80, expanded ? 22 : 12);
+    }
+  }, [expanded]);
 
   if (!open) return null;
   return (
