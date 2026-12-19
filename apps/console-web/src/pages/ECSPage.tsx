@@ -75,6 +75,7 @@ export function ECSPage() {
 
   const clusters = data?.clusters ?? [];
   const taskDefs = data?.task_definitions ?? [];
+  const activeTaskDefs = taskDefs.filter((td) => td.status === "ACTIVE");
   const activeCluster = selCluster[0] ?? null;
   const clusterServices = (data?.services ?? []).filter((s) => !activeCluster || s.clusterArn === activeCluster.clusterArn);
   const clusterTasks = (data?.tasks ?? []).filter((t) => !activeCluster || t.clusterArn === activeCluster.clusterArn);
@@ -160,8 +161,11 @@ export function ECSPage() {
             },
           }
         : undefined;
+      const chosenTdArn = svcTd || activeTaskDefs[0]?.taskDefinitionArn;
+      const chosenTd = activeTaskDefs.find((td) => td.taskDefinitionArn === chosenTdArn);
+      const containerName = chosenTd?.containerDefinitions?.[0]?.name || "app";
       const loadBalancers = svcTgArn.trim()
-        ? [{ targetGroupArn: svcTgArn.trim(), containerName: "app", containerPort: Number(svcPort) || 80 }]
+        ? [{ targetGroupArn: svcTgArn.trim(), containerName, containerPort: Number(svcPort) || 80 }]
         : undefined;
       await awsJson(
         "ecs",
@@ -170,7 +174,7 @@ export function ECSPage() {
         {
           cluster: activeCluster.clusterName,
           serviceName: svcName.trim(),
-          taskDefinition: svcTd || taskDefs[0]?.taskDefinitionArn,
+          taskDefinition: chosenTdArn,
           desiredCount: Number(svcDesired) || 0,
           networkConfiguration: netCfg,
           loadBalancers,
@@ -243,7 +247,7 @@ export function ECSPage() {
         "RunTask",
         {
           cluster: activeCluster.clusterName,
-          taskDefinition: svcTd || taskDefs[0]?.taskDefinitionArn,
+          taskDefinition: svcTd || activeTaskDefs[0]?.taskDefinitionArn,
           count: 1,
           networkConfiguration: netCfg,
         },
@@ -317,8 +321,13 @@ export function ECSPage() {
                 td.status === "ACTIVE" ? (
                   <Button
                     onClick={async () => {
-                      await awsJson("ecs", TARGET, "DeregisterTaskDefinition", { taskDefinition: td.taskDefinitionArn }, "1.1", activeRegion);
-                      await refresh();
+                      try {
+                        await awsJson("ecs", TARGET, "DeregisterTaskDefinition", { taskDefinition: td.taskDefinitionArn }, "1.1", activeRegion);
+                        notifySuccess(`Deregistered ${td.family}:${td.revision}`);
+                        await refresh();
+                      } catch (e) {
+                        notifyError("DeregisterTaskDefinition failed", String(e));
+                      }
                     }}
                   >
                     Deregister
@@ -541,7 +550,7 @@ export function ECSPage() {
             <Select
               selectedOption={svcTd ? { label: svcTd, value: svcTd } : null}
               onChange={({ detail }) => setSvcTd(detail.selectedOption.value || "")}
-              options={taskDefs.map((td) => ({ label: `${td.family}:${td.revision}`, value: td.taskDefinitionArn }))}
+              options={activeTaskDefs.map((td) => ({ label: `${td.family}:${td.revision}`, value: td.taskDefinitionArn }))}
             />
           </FormField>
           <FormField label="Desired count">
@@ -582,7 +591,7 @@ export function ECSPage() {
             <Select
               selectedOption={svcTd ? { label: svcTd, value: svcTd } : null}
               onChange={({ detail }) => setSvcTd(detail.selectedOption.value || "")}
-              options={taskDefs.map((td) => ({ label: `${td.family}:${td.revision}`, value: td.taskDefinitionArn }))}
+              options={activeTaskDefs.map((td) => ({ label: `${td.family}:${td.revision}`, value: td.taskDefinitionArn }))}
             />
           </FormField>
           <FormField label="Subnet IDs (comma-separated)">

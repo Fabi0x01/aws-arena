@@ -47,6 +47,9 @@ type Service struct {
 	scpLookup      SCPLookupFunc
 	tokensMu       sync.RWMutex
 	tokens         map[string]authTokenEntry
+	uploadMu       sync.Mutex
+	uploadOwners   map[string]string // uuid -> sid|repoAcct|repoName
+	tagMu          sync.Mutex
 	registryServer *registryHandler
 }
 
@@ -64,6 +67,7 @@ func NewService(store *Store, iamStore *iam.Store, eval *iam.Evaluator, dataDir,
 		endpoint:      endpoint,
 		activeSession: activeSession,
 		tokens:        make(map[string]authTokenEntry),
+		uploadOwners:  make(map[string]string),
 	}
 	s.registryServer = &registryHandler{svc: s}
 	return s
@@ -126,10 +130,32 @@ func (s *Service) StopSession(_ context.Context, sid string) error {
 		}
 	}
 	s.tokensMu.Unlock()
-	if sid == "" || strings.ContainsAny(sid, `/\..`) {
+	s.uploadMu.Lock()
+	for k, v := range s.uploadOwners {
+		if strings.HasPrefix(v, sid+"|") {
+			delete(s.uploadOwners, k)
+		}
+	}
+	s.uploadMu.Unlock()
+	if sid == "" || strings.Contains(sid, "..") || strings.ContainsAny(sid, `/\`) {
 		return nil
 	}
 	return os.RemoveAll(filepath.Join(s.dataDir, sid))
+}
+
+func sanitizeManifestMediaType(mt string) string {
+	mt = strings.TrimSpace(strings.Split(mt, ";")[0])
+	switch mt {
+	case "application/vnd.oci.image.manifest.v1+json",
+		"application/vnd.oci.image.index.v1+json",
+		"application/vnd.docker.distribution.manifest.v2+json",
+		"application/vnd.docker.distribution.manifest.list.v2+json",
+		"application/vnd.docker.distribution.manifest.v1+json",
+		"application/vnd.docker.distribution.manifest.v1+prettyjws":
+		return mt
+	default:
+		return "application/vnd.oci.image.manifest.v1+json"
+	}
 }
 
 func validateRepoName(name string) bool {
@@ -212,6 +238,43 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		targetAcct := acct
 		if req.RegistryId != "" {
 			targetAcct = req.RegistryId
+		}
+		if targetAcct != acct {
+			// Cross-account DescribeRepositories requires resource policy allow on target repository ARNs.
+			if s.eval == nil {
+				writeECRError(w, http.StatusForbidden, "AccessDeniedException", "cross-account DescribeRepositories denied")
+				return true
+			}
+			var mgmtAcct string
+			var scpLevels [][]iam.PolicyDoc
+			if scpFn := s.getSCPLookup(); scpFn != nil {
+				var scpErr error
+				mgmtAcct, scpLevels, scpErr = scpFn(ctx, sid, acct)
+				if scpErr != nil {
+					writeECRError(w, http.StatusInternalServerError, "ServerException", "failed resolving SCP chain")
+					return true
+				}
+			}
+			checkRepos := req.RepositoryNames
+			if len(checkRepos) == 0 {
+				writeECRError(w, http.StatusForbidden, "AccessDeniedException", "cross-account DescribeRepositories requires explicit repositoryNames")
+				return true
+			}
+			for _, name := range checkRepos {
+				dec := s.eval.Evaluate(ctx, sid, iam.EvalRequest{
+					AccountID:           targetAcct,
+					ManagementAccountID: mgmtAcct,
+					PrincipalARN:        caller.PrincipalARN,
+					Action:              "ecr:DescribeRepositories",
+					Resource:            repoARN(reg, targetAcct, name),
+					Context:             map[string]string{"aws:RequestedRegion": reg},
+					SCPLevels:           scpLevels,
+				})
+				if !dec.Allowed {
+					writeECRError(w, http.StatusForbidden, "AccessDeniedException", dec.Reason)
+					return true
+				}
+			}
 		}
 		if len(req.RepositoryNames) > 0 {
 			out := make([]Repository, 0, len(req.RepositoryNames))
@@ -384,17 +447,16 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", "imageDigest mismatch")
 			return true
 		}
+		s.tagMu.Lock()
+		defer s.tagMu.Unlock()
 		if req.ImageTag != "" && repo.ImageTagMutability == "IMMUTABLE" {
 			if existing, _, exists, _ := s.store.LookupImageDigestByTag(ctx, sid, acct, reg, req.RepositoryName, req.ImageTag); exists && existing != digest {
 				writeECRError(w, http.StatusBadRequest, "ImageTagAlreadyExistsException", "The image tag '"+req.ImageTag+"' already exists in the '"+req.RepositoryName+"' repository and cannot be overwritten because the repository is immutable.")
 				return true
 			}
 		}
-		mt := req.ImageManifestMediaType
-		if mt == "" {
-			mt = "application/vnd.oci.image.manifest.v1+json"
-		}
-		if err := s.writeManifestFile(sid, digest, mt, raw); err != nil {
+		mt := sanitizeManifestMediaType(req.ImageManifestMediaType)
+		if err := s.writeManifestFile(sid, acct, digest, mt, raw); err != nil {
 			writeECRError(w, http.StatusInternalServerError, "ServerException", err.Error())
 			return true
 		}
@@ -440,7 +502,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				failures = append(failures, map[string]any{"imageId": id, "failureCode": "ImageNotFound", "failureReason": "Requested image not found"})
 				continue
 			}
-			raw, _, err := s.readManifestFile(sid, digest)
+			raw, _, err := s.readManifestFile(sid, acct, digest)
 			if err != nil {
 				failures = append(failures, map[string]any{"imageId": id, "failureCode": "ImageNotFound", "failureReason": err.Error()})
 				continue

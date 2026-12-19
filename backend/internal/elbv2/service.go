@@ -73,6 +73,15 @@ func (s *Service) RegisterIPTarget(ctx context.Context, sid, acct, reg, tgARN, i
 	if err != nil || !ok || !ownsAccount(tg.AccountID, acct) {
 		return fmt.Errorf("target group not found: %s", tgARN)
 	}
+	if tg.TargetType != "ip" {
+		return fmt.Errorf("target group %s has target type %q, expected ip", tgARN, tg.TargetType)
+	}
+	var vpc ec2cp.VPC
+	if vok, _ := s.ec2Store.Get(ctx, sid, "vpc", tg.VpcID, &vpc); vok && vpc.CidrBlock != "" {
+		if pfx, err := netip.ParsePrefix(vpc.CidrBlock); err == nil && !pfx.Contains(addr) {
+			return fmt.Errorf("IP target %s is outside VPC CIDR %s", addr.String(), vpc.CidrBlock)
+		}
+	}
 	if port <= 0 {
 		port = tg.Port
 	}
@@ -296,9 +305,17 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				break
 			}
 			if tg.TargetType == "ip" {
-				if addr, err := netip.ParseAddr(id); err != nil || !addr.Is4() {
+				addr, err := netip.ParseAddr(id)
+				if err != nil || !addr.Is4() {
 					writeELBError(w, http.StatusBadRequest, "InvalidTarget", "invalid IPv4 target: "+id)
 					return true
+				}
+				var vpc ec2cp.VPC
+				if vok, _ := s.ec2Store.Get(ctx, sid, "vpc", tg.VpcID, &vpc); vok && vpc.CidrBlock != "" {
+					if pfx, err := netip.ParsePrefix(vpc.CidrBlock); err == nil && !pfx.Contains(addr) {
+						writeELBError(w, http.StatusBadRequest, "InvalidTarget", fmt.Sprintf("IP target %s is outside VPC CIDR %s", addr.String(), vpc.CidrBlock))
+						return true
+					}
 				}
 			} else {
 				var inst ec2cp.Instance

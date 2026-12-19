@@ -29,6 +29,7 @@ type registryHandler struct {
 
 func (h *registryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	entry, ok := h.authenticate(r)
 	if !ok {
@@ -79,21 +80,41 @@ func (h *registryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	repo, exists, err := h.svc.store.FindRepoByAccountAndName(ctx, entry.SessionID, repoAcct, repoName)
+	repo, exists, err := h.svc.store.FindRepoByAccountAndName(ctx, entry.SessionID, repoAcct, entry.Region, repoName)
 	if err != nil {
 		writeOCIError(w, http.StatusInternalServerError, "UNKNOWN", err.Error())
 		return
 	}
 
-	// Enforce IAM + SCP + ECR Repository Policy on every registry operation.
-	isWrite := r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodPut || r.Method == http.MethodDelete
-	actions := []string{"ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"}
-	if isWrite {
-		if op == "manifest" {
+	// Enforce IAM + SCP + ECR Repository Policy on every registry operation (exact action mapping).
+	var actions []string
+	switch op {
+	case "tags":
+		actions = []string{"ecr:ListImages"}
+	case "manifest":
+		switch r.Method {
+		case http.MethodDelete:
+			actions = []string{"ecr:BatchDeleteImage"}
+		case http.MethodPut:
 			actions = []string{"ecr:PutImage"}
-		} else {
+		default:
+			actions = []string{"ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"}
+		}
+	case "upload":
+		switch r.Method {
+		case http.MethodPost:
+			actions = []string{"ecr:InitiateLayerUpload"}
+		case http.MethodPatch:
+			actions = []string{"ecr:UploadLayerPart"}
+		case http.MethodPut:
+			actions = []string{"ecr:CompleteLayerUpload"}
+		case http.MethodDelete:
+			actions = []string{"ecr:InitiateLayerUpload"}
+		default:
 			actions = []string{"ecr:InitiateLayerUpload"}
 		}
+	default:
+		actions = []string{"ecr:GetDownloadUrlForLayer"}
 	}
 	resRegion := entry.Region
 	if exists && repo.Region != "" {
@@ -113,7 +134,7 @@ func (h *registryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, act := range actions {
 			dec := h.svc.eval.Evaluate(ctx, entry.SessionID, iam.EvalRequest{
-				AccountID:           entry.AccountID,
+				AccountID:           repoAcct,
 				ManagementAccountID: mgmtAcct,
 				PrincipalARN:        entry.PrincipalARN,
 				Action:              act,
@@ -135,9 +156,9 @@ func (h *registryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch op {
 	case "upload":
-		h.handleUpload(w, r, entry.SessionID, repoPath, ref)
+		h.handleUpload(w, r, entry.SessionID, repoAcct, repoName, repoPath, ref)
 	case "blob":
-		h.handleBlob(w, r, entry.SessionID, ref)
+		h.handleBlob(w, r, entry.SessionID, repoAcct, ref)
 	case "manifest":
 		h.handleManifest(w, r, entry.SessionID, repo, ref)
 	case "tags":
@@ -171,47 +192,43 @@ func (h *registryHandler) authenticate(r *http.Request) (authTokenEntry, bool) {
 	return entry, true
 }
 
-func (s *Service) blobPath(sid, digest string) string {
-	return filepath.Join(s.dataDir, sid, "blobs", strings.TrimPrefix(digest, "sha256:"))
+func (s *Service) blobPath(sid, acct, digest string) string {
+	return filepath.Join(s.dataDir, sid, acct, "blobs", strings.TrimPrefix(digest, "sha256:"))
 }
 
-func (s *Service) uploadPath(sid, uuid string) string {
-	return filepath.Join(s.dataDir, sid, "uploads", uuid)
+func (s *Service) uploadPath(sid, acct, uuid string) string {
+	return filepath.Join(s.dataDir, sid, acct, "uploads", uuid)
 }
 
-func (s *Service) manifestPath(sid, digest string) string {
-	return filepath.Join(s.dataDir, sid, "manifests", strings.TrimPrefix(digest, "sha256:"))
+func (s *Service) manifestPath(sid, acct, digest string) string {
+	return filepath.Join(s.dataDir, sid, acct, "manifests", strings.TrimPrefix(digest, "sha256:"))
 }
 
-func (s *Service) writeManifestFile(sid, digest, mediaType string, data []byte) error {
+func (s *Service) writeManifestFile(sid, acct, digest, mediaType string, data []byte) error {
 	if !digestRe.MatchString(digest) {
 		return fmt.Errorf("invalid digest: %s", digest)
 	}
-	p := s.manifestPath(sid, digest)
+	p := s.manifestPath(sid, acct, digest)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
 	if err := os.WriteFile(p, data, 0o644); err != nil {
 		return err
 	}
-	return os.WriteFile(p+".mediatype", []byte(mediaType), 0o644)
+	return os.WriteFile(p+".mediatype", []byte(sanitizeManifestMediaType(mediaType)), 0o644)
 }
 
-func (s *Service) readManifestFile(sid, digest string) ([]byte, string, error) {
+func (s *Service) readManifestFile(sid, acct, digest string) ([]byte, string, error) {
 	if !digestRe.MatchString(digest) {
 		return nil, "", fmt.Errorf("invalid digest: %s", digest)
 	}
-	p := s.manifestPath(sid, digest)
+	p := s.manifestPath(sid, acct, digest)
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		return nil, "", err
 	}
 	mtRaw, _ := os.ReadFile(p + ".mediatype")
-	mt := strings.TrimSpace(string(mtRaw))
-	if mt == "" {
-		mt = "application/vnd.oci.image.manifest.v1+json"
-	}
-	return raw, mt, nil
+	return raw, sanitizeManifestMediaType(string(mtRaw)), nil
 }
 
 func (s *Service) manifestTotalSize(sid string, raw []byte) int64 {
@@ -233,12 +250,16 @@ func (s *Service) manifestTotalSize(sid string, raw []byte) int64 {
 	return total
 }
 
-func (h *registryHandler) handleBlob(w http.ResponseWriter, r *http.Request, sid, digest string) {
+func (h *registryHandler) handleBlob(w http.ResponseWriter, r *http.Request, sid, repoAcct, digest string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeOCIError(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "method not allowed")
+		return
+	}
 	if !digestRe.MatchString(digest) {
 		writeOCIError(w, http.StatusBadRequest, "DIGEST_INVALID", "invalid digest format")
 		return
 	}
-	p := h.svc.blobPath(sid, digest)
+	p := h.svc.blobPath(sid, repoAcct, digest)
 	st, err := os.Stat(p)
 	if err != nil || st.IsDir() {
 		writeOCIError(w, http.StatusNotFound, "BLOB_UNKNOWN", "blob unknown to registry")
@@ -261,7 +282,8 @@ func (h *registryHandler) handleBlob(w http.ResponseWriter, r *http.Request, sid
 	_, _ = io.Copy(w, f)
 }
 
-func (h *registryHandler) handleUpload(w http.ResponseWriter, r *http.Request, sid, repoPath, uuid string) {
+func (h *registryHandler) handleUpload(w http.ResponseWriter, r *http.Request, sid, repoAcct, repoName, repoPath, uuid string) {
+	ownerKey := sid + "|" + repoAcct + "|" + repoName
 	switch r.Method {
 	case http.MethodPost:
 		// Monolithic upload if ?digest= is supplied.
@@ -270,7 +292,7 @@ func (h *registryHandler) handleUpload(w http.ResponseWriter, r *http.Request, s
 				writeOCIError(w, http.StatusBadRequest, "DIGEST_INVALID", "invalid digest")
 				return
 			}
-			if err := h.saveAndVerifyBlob(sid, digest, r.Body); err != nil {
+			if err := h.saveAndVerifyBlob(sid, repoAcct, digest, r.Body); err != nil {
 				writeOCIError(w, http.StatusBadRequest, "DIGEST_INVALID", err.Error())
 				return
 			}
@@ -279,11 +301,11 @@ func (h *registryHandler) handleUpload(w http.ResponseWriter, r *http.Request, s
 			w.WriteHeader(http.StatusCreated)
 			return
 		}
-		// Start chunked upload session.
+		// Start chunked upload session bound to this repository.
 		b := make([]byte, 16)
 		_, _ = rand.Read(b)
 		id := hex.EncodeToString(b)
-		up := h.svc.uploadPath(sid, id)
+		up := h.svc.uploadPath(sid, repoAcct, id)
 		if err := os.MkdirAll(filepath.Dir(up), 0o755); err != nil {
 			writeOCIError(w, http.StatusInternalServerError, "UNKNOWN", err.Error())
 			return
@@ -292,6 +314,9 @@ func (h *registryHandler) handleUpload(w http.ResponseWriter, r *http.Request, s
 			writeOCIError(w, http.StatusInternalServerError, "UNKNOWN", err.Error())
 			return
 		}
+		h.svc.uploadMu.Lock()
+		h.svc.uploadOwners[id] = ownerKey
+		h.svc.uploadMu.Unlock()
 		w.Header().Set("Location", "/v2/"+repoPath+"/blobs/uploads/"+id)
 		w.Header().Set("Docker-Upload-UUID", id)
 		w.Header().Set("Range", "0-0")
@@ -302,17 +327,30 @@ func (h *registryHandler) handleUpload(w http.ResponseWriter, r *http.Request, s
 			writeOCIError(w, http.StatusNotFound, "BLOB_UPLOAD_UNKNOWN", "unknown upload id")
 			return
 		}
-		up := h.svc.uploadPath(sid, uuid)
+		h.svc.uploadMu.Lock()
+		defer h.svc.uploadMu.Unlock()
+		if h.svc.uploadOwners[uuid] != ownerKey {
+			writeOCIError(w, http.StatusNotFound, "BLOB_UPLOAD_UNKNOWN", "upload not found for repository")
+			return
+		}
+		up := h.svc.uploadPath(sid, repoAcct, uuid)
 		f, err := os.OpenFile(up, os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
 			writeOCIError(w, http.StatusNotFound, "BLOB_UPLOAD_UNKNOWN", "upload not found")
 			return
 		}
-		st, _ := f.Stat()
+		st, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			writeOCIError(w, http.StatusInternalServerError, "UNKNOWN", statErr.Error())
+			return
+		}
 		existing := st.Size()
 		n, copyErr := io.Copy(f, io.LimitReader(r.Body, maxBlobBytes-existing+1))
 		_ = f.Close()
 		if copyErr != nil || existing+n > maxBlobBytes {
+			_ = os.Remove(up)
+			delete(h.svc.uploadOwners, uuid)
 			writeOCIError(w, http.StatusRequestEntityTooLarge, "SIZE_INVALID", "blob exceeds 512MB limit")
 			return
 		}
@@ -335,20 +373,34 @@ func (h *registryHandler) handleUpload(w http.ResponseWriter, r *http.Request, s
 			writeOCIError(w, http.StatusBadRequest, "DIGEST_INVALID", "invalid digest")
 			return
 		}
-		up := h.svc.uploadPath(sid, uuid)
+		h.svc.uploadMu.Lock()
+		defer h.svc.uploadMu.Unlock()
+		if h.svc.uploadOwners[uuid] != ownerKey {
+			writeOCIError(w, http.StatusNotFound, "BLOB_UPLOAD_UNKNOWN", "upload not found for repository")
+			return
+		}
+		up := h.svc.uploadPath(sid, repoAcct, uuid)
 		f, err := os.OpenFile(up, os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
 			writeOCIError(w, http.StatusNotFound, "BLOB_UPLOAD_UNKNOWN", "upload not found")
 			return
 		}
-		st, _ := f.Stat()
+		st, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			writeOCIError(w, http.StatusInternalServerError, "UNKNOWN", statErr.Error())
+			return
+		}
 		if _, err := io.Copy(f, io.LimitReader(r.Body, maxBlobBytes-st.Size()+1)); err != nil {
 			_ = f.Close()
 			writeOCIError(w, http.StatusInternalServerError, "UNKNOWN", err.Error())
 			return
 		}
 		_ = f.Close()
-		defer os.Remove(up)
+		defer func() {
+			_ = os.Remove(up)
+			delete(h.svc.uploadOwners, uuid)
+		}()
 
 		checkF, err := os.Open(up)
 		if err != nil {
@@ -367,7 +419,7 @@ func (h *registryHandler) handleUpload(w http.ResponseWriter, r *http.Request, s
 			writeOCIError(w, http.StatusBadRequest, "DIGEST_INVALID", fmt.Sprintf("expected %s, got %s", digest, got))
 			return
 		}
-		dst := h.svc.blobPath(sid, digest)
+		dst := h.svc.blobPath(sid, repoAcct, digest)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			writeOCIError(w, http.StatusInternalServerError, "UNKNOWN", err.Error())
 			return
@@ -380,21 +432,34 @@ func (h *registryHandler) handleUpload(w http.ResponseWriter, r *http.Request, s
 		w.Header().Set("Docker-Content-Digest", digest)
 		w.WriteHeader(http.StatusCreated)
 
+	case http.MethodDelete:
+		if !uploadIDRe.MatchString(uuid) {
+			writeOCIError(w, http.StatusNotFound, "BLOB_UPLOAD_UNKNOWN", "unknown upload id")
+			return
+		}
+		h.svc.uploadMu.Lock()
+		if h.svc.uploadOwners[uuid] == ownerKey {
+			_ = os.Remove(h.svc.uploadPath(sid, repoAcct, uuid))
+			delete(h.svc.uploadOwners, uuid)
+		}
+		h.svc.uploadMu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+
 	default:
 		writeOCIError(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "method not allowed")
 	}
 }
 
-func (h *registryHandler) saveAndVerifyBlob(sid, digest string, r io.Reader) error {
-	dst := h.svc.blobPath(sid, digest)
+func (h *registryHandler) saveAndVerifyBlob(sid, repoAcct, digest string, r io.Reader) error {
+	dst := h.svc.blobPath(sid, repoAcct, digest)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	tmp := dst + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(filepath.Dir(dst), ".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	hasher := sha256.New()
 	_, err = io.Copy(io.MultiWriter(f, hasher), io.LimitReader(r, maxBlobBytes+1))
 	_ = f.Close()
@@ -429,18 +494,17 @@ func (h *registryHandler) handleManifest(w http.ResponseWriter, r *http.Request,
 			}
 		} else {
 			tag = ref
-			if repo.ImageTagMutability == "IMMUTABLE" {
-				if existing, _, exists, _ := h.svc.store.LookupImageDigestByTag(ctx, sid, repo.AccountID, repo.Region, repo.RepositoryName, tag); exists && existing != digest {
-					writeOCIError(w, http.StatusBadRequest, "TAG_IMMUTABLE", "repository image tag is immutable")
-					return
-				}
+		}
+		h.svc.tagMu.Lock()
+		defer h.svc.tagMu.Unlock()
+		if tag != "" && repo.ImageTagMutability == "IMMUTABLE" {
+			if existing, _, exists, _ := h.svc.store.LookupImageDigestByTag(ctx, sid, repo.AccountID, repo.Region, repo.RepositoryName, tag); exists && existing != digest {
+				writeOCIError(w, http.StatusBadRequest, "TAG_IMMUTABLE", "repository image tag is immutable")
+				return
 			}
 		}
-		mt := r.Header.Get("Content-Type")
-		if mt == "" {
-			mt = "application/vnd.oci.image.manifest.v1+json"
-		}
-		if err := h.svc.writeManifestFile(sid, digest, mt, raw); err != nil {
+		mt := sanitizeManifestMediaType(r.Header.Get("Content-Type"))
+		if err := h.svc.writeManifestFile(sid, repo.AccountID, digest, mt, raw); err != nil {
 			writeOCIError(w, http.StatusInternalServerError, "UNKNOWN", err.Error())
 			return
 		}
@@ -467,7 +531,7 @@ func (h *registryHandler) handleManifest(w http.ResponseWriter, r *http.Request,
 			writeOCIError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown: "+ref)
 			return
 		}
-		raw, mt, err := h.svc.readManifestFile(sid, digest)
+		raw, mt, err := h.svc.readManifestFile(sid, repo.AccountID, digest)
 		if err != nil {
 			writeOCIError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", err.Error())
 			return
@@ -502,6 +566,10 @@ func (h *registryHandler) handleManifest(w http.ResponseWriter, r *http.Request,
 }
 
 func (h *registryHandler) handleTagsList(w http.ResponseWriter, r *http.Request, sid, repoPath string, repo Repository) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeOCIError(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "method not allowed")
+		return
+	}
 	ids, err := h.svc.store.ListImageIdentifiers(r.Context(), sid, repo.AccountID, repo.Region, repo.RepositoryName)
 	if err != nil {
 		writeOCIError(w, http.StatusInternalServerError, "UNKNOWN", err.Error())

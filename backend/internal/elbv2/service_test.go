@@ -232,4 +232,21 @@ func TestELBv2IPTargetGroupHealthAndRouting(t *testing.T) {
 	if code2 != 503 {
 		t.Fatalf("expected 503 after DeregisterIPTarget, got %d", code2)
 	}
+
+	// Out-of-VPC IP targets (SSRF) must be rejected by both RegisterTargets and RegisterIPTarget.
+	for _, badIP := range []string{"169.254.169.254", "127.0.0.1"} {
+		if r := call(url.Values{"Action": {"RegisterTargets"}, "TargetGroupArn": {tgARN}, "Targets.member.1.Id": {badIP}}); r.Code != http.StatusBadRequest {
+			t.Fatalf("expected out-of-VPC IP %s rejected by RegisterTargets, got %d %s", badIP, r.Code, r.Body.String())
+		}
+		if err := svc.RegisterIPTarget(ctx, sid, acct, "us-east-1", tgARN, badIP, 8080); err == nil {
+			t.Fatalf("expected out-of-VPC IP %s rejected by RegisterIPTarget", badIP)
+		}
+	}
+
+	// RegisterIPTarget rejects instance-type target groups.
+	instTGRec := call(url.Values{"Action": {"CreateTargetGroup"}, "Name": {"inst-tg"}, "VpcId": {"vpc-1"}, "Port": {"80"}})
+	instTGARN := extractTag(instTGRec.Body.String(), "TargetGroupArn")
+	if err := svc.RegisterIPTarget(ctx, sid, acct, "us-east-1", instTGARN, "10.0.1.42", 80); err == nil {
+		t.Fatalf("expected RegisterIPTarget rejected on instance-type target group")
+	}
 }

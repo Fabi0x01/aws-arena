@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -31,29 +32,41 @@ func roleBelongsToAccount(roleARN, accountID string) bool {
 	return len(parts) >= 6 && parts[0] == "arn" && parts[2] == "iam" && parts[4] == accountID
 }
 
-// parseECRImage checks whether imageRef points at the local AWS Arena ECR registry.
+// parseECRImage checks whether imageRef points at the local AWS Arena ECR registry
+// (including alternate loopback addresses such as 127.0.0.2, [::1], 0.0.0.0, or aws-arena-core).
 func parseECRImage(imageRef, ecrEndpoint string) (repoAcct, repoName string, isECR bool) {
 	ep := strings.TrimPrefix(strings.TrimPrefix(ecrEndpoint, "http://"), "https://")
 	ep = strings.TrimRight(ep, "/")
-	candidates := []string{ep, "127.0.0.1:5000", "localhost:5000"}
-	for _, host := range candidates {
-		if host == "" {
-			continue
+	epPort := "5000"
+	if _, p, err := net.SplitHostPort(ep); err == nil && p != "" {
+		epPort = p
+	}
+	hostPart, rest, hasSlash := strings.Cut(imageRef, "/")
+	if !hasSlash || hostPart == "" {
+		return "", "", false
+	}
+	h, port, err := net.SplitHostPort(hostPart)
+	if err != nil {
+		return "", "", false
+	}
+	matchedHost := hostPart == ep || (port == epPort && (strings.EqualFold(h, "localhost") || strings.EqualFold(h, "aws-arena-core")))
+	if !matchedHost && port == epPort {
+		if ip := net.ParseIP(h); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+			matchedHost = true
 		}
-		prefix := host + "/"
-		if strings.HasPrefix(imageRef, prefix) {
-			rest := strings.TrimPrefix(imageRef, prefix)
-			// Strip digest or tag suffix.
-			if idx := strings.IndexByte(rest, '@'); idx >= 0 {
-				rest = rest[:idx]
-			} else if idx := strings.LastIndexByte(rest, ':'); idx >= 0 {
-				rest = rest[:idx]
-			}
-			acct, repo, ok := strings.Cut(rest, "/")
-			if ok && acct != "" && repo != "" {
-				return acct, repo, true
-			}
-		}
+	}
+	if !matchedHost {
+		return "", "", false
+	}
+	// Strip digest or tag suffix.
+	if idx := strings.IndexByte(rest, '@'); idx >= 0 {
+		rest = rest[:idx]
+	} else if idx := strings.LastIndexByte(rest, ':'); idx >= 0 {
+		rest = rest[:idx]
+	}
+	acct, repo, ok := strings.Cut(rest, "/")
+	if ok && acct != "" && repo != "" {
+		return acct, repo, true
 	}
 	return "", "", false
 }
@@ -115,22 +128,25 @@ func (s *Service) checkVPCReachabilityForECR(ctx context.Context, sid, vpcID, su
 	return fmt.Errorf("CannotPullContainerError: private subnet %s has no route or ECR VPC endpoints (%s & %s)", subnetID, wantAPI, wantDKR)
 }
 
-func (s *Service) evalActions(ctx context.Context, sid, acct, reg, principalARN string, actions []string, resource string) error {
+func (s *Service) evalActions(ctx context.Context, sid, callerAcct, resourceAcct, reg, principalARN string, actions []string, resource string) error {
 	if s.eval == nil || principalARN == "" {
 		return nil
+	}
+	if resourceAcct == "" {
+		resourceAcct = callerAcct
 	}
 	var mgmtAcct string
 	var scpLevels [][]iam.PolicyDoc
 	if fn := s.getSCPLookup(); fn != nil {
 		var err error
-		mgmtAcct, scpLevels, err = fn(ctx, sid, acct)
+		mgmtAcct, scpLevels, err = fn(ctx, sid, callerAcct)
 		if err != nil {
 			return fmt.Errorf("failed resolving SCP chain: %w", err)
 		}
 	}
 	for _, act := range actions {
 		dec := s.eval.Evaluate(ctx, sid, iam.EvalRequest{
-			AccountID:           acct,
+			AccountID:           resourceAcct,
 			ManagementAccountID: mgmtAcct,
 			PrincipalARN:        principalARN,
 			Action:              act,
@@ -143,6 +159,34 @@ func (s *Service) evalActions(ctx context.Context, sid, acct, reg, principalARN 
 		}
 	}
 	return nil
+}
+
+func computeAllowRouterPorts(sgs []ec2cp.SecurityGroup, sgIDs []string) []int {
+	seenPort := map[int]bool{}
+	var out []int
+	for _, g := range sgs {
+		if !containsStr(sgIDs, g.ID) {
+			continue
+		}
+		for _, r := range g.Ingress {
+			p := strings.ToLower(r.Protocol)
+			if p != "tcp" && p != "6" && p != "-1" && p != "all" {
+				continue
+			}
+			if r.CidrIP == "" && r.SourceSecurityGroupID == "" {
+				continue
+			}
+			if r.FromPort > 0 && r.ToPort >= r.FromPort && r.ToPort-r.FromPort <= 16 {
+				for port := r.FromPort; port <= r.ToPort; port++ {
+					if !seenPort[port] {
+						seenPort[port] = true
+						out = append(out, port)
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster Cluster, td TaskDefinition, netCfg NetworkConfiguration, svcName string, lbs []LoadBalancerConfig, group string) (Task, error) {
@@ -199,6 +243,15 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		if routerIP != "" {
 			dns = []string{routerIP}
 		}
+		if s.ec2Store != nil && len(sgIDs) > 0 {
+			for _, sgID := range sgIDs {
+				var sg ec2cp.SecurityGroup
+				ok, _ := s.ec2Store.Get(ctx, sid, "sg", sgID, &sg)
+				if !ok || (sg.AccountID != "" && sg.AccountID != acct) || sg.VpcID != vpcID {
+					return failTask("ResourceInitializationError: security group not found or mismatched VPC: " + sgID)
+				}
+			}
+		}
 		if s.rec != nil && s.rec.RouterForVPC(vpcID) == "" {
 			_ = s.rec.ReconcileNow(ctx, sid)
 		}
@@ -241,8 +294,14 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 				return failTask(err.Error())
 			}
 		}
-		resARN := fmt.Sprintf("arn:aws:ecr:%s:%s:repository/%s", reg, repoAcct, repoName)
-		if err := s.evalActions(ctx, sid, acct, reg, td.ExecutionRoleArn, []string{"ecr:GetAuthorizationToken", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"}, resARN); err != nil {
+		resRegion := reg
+		if s.ecr != nil {
+			if repo, ok, _ := s.ecr.Store().FindRepoByAccountAndName(ctx, sid, repoAcct, reg, repoName); ok && repo.Region != "" {
+				resRegion = repo.Region
+			}
+		}
+		resARN := fmt.Sprintf("arn:aws:ecr:%s:%s:repository/%s", resRegion, repoAcct, repoName)
+		if err := s.evalActions(ctx, sid, acct, repoAcct, resRegion, td.ExecutionRoleArn, []string{"ecr:GetAuthorizationToken", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"}, resARN); err != nil {
 			return failTask("CannotPullContainerError: " + err.Error())
 		}
 		if s.docker != nil && !s.docker.ImageExists(ctx, cd.Image) {
@@ -275,23 +334,27 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 			AccountID:    acct,
 			PrincipalARN: "ecs-tasks.amazonaws.com",
 		}
-		if creds, err := s.stsSvc.AssumeRoleInternal(ctx, svcCaller, td.TaskRoleArn, taskID, "", "", 3600); err == nil && creds != nil {
-			credToken = randHex(16)
-			s.credsMu.Lock()
-			s.taskCreds[credToken] = taskCredEntry{
-				SessionID:  sid,
-				RoleARN:    td.TaskRoleArn,
-				Creds:      creds,
-				Expiration: time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
-			}
-			s.credsMu.Unlock()
-			baseEnv = append(baseEnv,
-				"AWS_ACCESS_KEY_ID="+creds.AccessKeyID,
-				"AWS_SECRET_ACCESS_KEY="+creds.SecretAccessKey,
-				"AWS_SESSION_TOKEN="+creds.SessionToken,
-				"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/internal/ecs/credentials/"+credToken,
-			)
+		creds, err := s.stsSvc.AssumeRoleInternal(ctx, svcCaller, td.TaskRoleArn, taskID, "", "", 3600)
+		if err != nil || creds == nil {
+			return failTask(fmt.Sprintf("ResourceInitializationError: unable to assume taskRoleArn %s: %v", td.TaskRoleArn, err))
 		}
+		credToken = randHex(16)
+		s.credsMu.Lock()
+		s.taskCreds[credToken] = taskCredEntry{
+			SessionID:  sid,
+			RoleARN:    td.TaskRoleArn,
+			Creds:      creds,
+			Expiration: time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+			ExpiresAt:  time.Now().UTC().Add(time.Hour),
+		}
+		s.taskCredToken[taskARN] = credToken
+		s.credsMu.Unlock()
+		baseEnv = append(baseEnv,
+			"AWS_ACCESS_KEY_ID="+creds.AccessKeyID,
+			"AWS_SECRET_ACCESS_KEY="+creds.SecretAccessKey,
+			"AWS_SESSION_TOKEN="+creds.SessionToken,
+			"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/internal/ecs/credentials/"+credToken,
+		)
 	}
 
 	// Determine log configuration permission if awslogs is requested.
@@ -300,11 +363,14 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		if cd.LogConfiguration != nil && cd.LogConfiguration.LogDriver == "awslogs" {
 			grp := cd.LogConfiguration.Options["awslogs-group"]
 			if grp != "" {
+				if td.ExecutionRoleArn == "" {
+					s.dropCredToken(taskARN, credToken)
+					return failTask("ResourceInitializationError: executionRoleArn is required for awslogs log driver")
+				}
 				logRes := fmt.Sprintf("arn:aws:logs:%s:%s:log-group:%s:*", reg, acct, grp)
-				if td.ExecutionRoleArn != "" {
-					if err := s.evalActions(ctx, sid, acct, reg, td.ExecutionRoleArn, []string{"logs:CreateLogStream", "logs:PutLogEvents"}, logRes); err != nil {
-						return failTask("ResourceInitializationError: executionRoleArn denied CloudWatch Logs: " + err.Error())
-					}
+				if err := s.evalActions(ctx, sid, acct, acct, reg, td.ExecutionRoleArn, []string{"logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"}, logRes); err != nil {
+					s.dropCredToken(taskARN, credToken)
+					return failTask("ResourceInitializationError: executionRoleArn denied CloudWatch Logs: " + err.Error())
 				}
 				prefix := cd.LogConfiguration.Options["awslogs-stream-prefix"]
 				if prefix == "" {
@@ -323,22 +389,7 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 	var allowRouterPorts []int
 	if vpcID != "" && s.ec2Store != nil && len(sgIDs) > 0 {
 		sgs, _ := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, s.ec2Store, sid, acct, "sg")
-		seenPort := map[int]bool{}
-		for _, g := range sgs {
-			if !containsStr(sgIDs, g.ID) {
-				continue
-			}
-			for _, r := range g.Ingress {
-				p := strings.ToLower(r.Protocol)
-				if p != "tcp" && p != "6" && p != "-1" && p != "all" {
-					continue
-				}
-				if r.FromPort > 0 && r.ToPort == r.FromPort && !seenPort[r.FromPort] {
-					seenPort[r.FromPort] = true
-					allowRouterPorts = append(allowRouterPorts, r.FromPort)
-				}
-			}
-		}
+		allowRouterPorts = computeAllowRouterPorts(sgs, sgIDs)
 	}
 
 	var primaryCID string
@@ -387,16 +438,19 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		} else {
 			spec.NetworkMode = "container:" + primaryCID
 		}
+		if s.isStopped(sid) {
+			for _, old := range task.ContainerIDs {
+				_ = s.docker.StopRemoveContainer(context.Background(), old)
+			}
+			s.dropCredToken(taskARN, credToken)
+			return Task{}, fmt.Errorf("session %s stopped", sid)
+		}
 		cid, err := s.docker.RunContainer(ctx, spec)
 		if err != nil {
 			for _, old := range task.ContainerIDs {
 				_ = s.docker.StopRemoveContainer(context.Background(), old)
 			}
-			if credToken != "" {
-				s.credsMu.Lock()
-				delete(s.taskCreds, credToken)
-				s.credsMu.Unlock()
-			}
+			s.dropCredToken(taskARN, credToken)
 			return failTask("CannotStartContainerError: " + err.Error())
 		}
 		if i == 0 {
@@ -426,12 +480,20 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		})
 	}
 
+	if s.isStopped(sid) {
+		for _, cid := range task.ContainerIDs {
+			_ = s.docker.StopRemoveContainer(context.Background(), cid)
+		}
+		s.dropCredToken(taskARN, credToken)
+		return Task{}, fmt.Errorf("session %s stopped", sid)
+	}
 	task.LastStatus = "RUNNING"
 	task.StartedAt = float64(time.Now().UTC().Unix())
 	if err := s.store.PutTask(ctx, sid, task); err != nil {
 		for _, cid := range task.ContainerIDs {
 			_ = s.docker.StopRemoveContainer(context.Background(), cid)
 		}
+		s.dropCredToken(taskARN, credToken)
 		return Task{}, err
 	}
 
@@ -460,6 +522,7 @@ func (s *Service) stopTaskInternal(ctx context.Context, sid string, task *Task, 
 		return nil
 	}
 	s.stopLogShipper(task.TaskArn)
+	s.dropCredToken(task.TaskArn, "")
 	for _, cid := range task.ContainerIDs {
 		_ = s.docker.StopRemoveContainer(ctx, cid)
 	}

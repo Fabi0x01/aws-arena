@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
@@ -62,6 +63,11 @@ func setupECS(t *testing.T) (*Service, *dockerctl.FakeClient, *ec2cp.Store, *elb
 	})
 
 	caller := &sts.CallerIdentity{SessionID: sid, AccountID: acct, PrincipalARN: "arn:aws:iam::" + acct + ":role/Admin"}
+	_, _ = iamStore.CreateRole(ctx, sid, acct, "Admin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sid, caller.PrincipalARN, "AllowPassRole", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"iam:PassRole"}, Resource: iam.StringOrSlice{"*"}}},
+	})
 	_, _ = iamStore.CreateRole(ctx, sid, acct, "ExecRole", iam.PolicyDoc{
 		Version:   "2012-10-17",
 		Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"Service": "ecs-tasks.amazonaws.com"}, Action: iam.StringOrSlice{"sts:AssumeRole"}}},
@@ -216,5 +222,116 @@ func TestECSServiceALBLogsAndRoles(t *testing.T) {
 	ctrs, _, _, _ := fake.ListByLabel(ctx, "aws-arena.role", "ecs-task")
 	if len(ctrs) != 0 {
 		t.Fatalf("expected 0 ECS task containers after StopSession, got %v", ctrs)
+	}
+}
+
+func TestECSRemediationSecurityChecks(t *testing.T) {
+	svc, _, ec2Store, _, iamStore, eval, caller := setupECS(t)
+	ctx := context.Background()
+	sid := caller.SessionID
+	acct := caller.AccountID
+
+	// parseECRImage matches alternate loopback and internal DNS names.
+	for _, img := range []string{
+		"127.0.0.1:5000/" + acct + "/app:v1",
+		"127.0.0.2:5000/" + acct + "/app:v1",
+		"[::1]:5000/" + acct + "/app:v1",
+		"0.0.0.0:5000/" + acct + "/app:v1",
+		"aws-arena-core:5000/" + acct + "/app:v1",
+	} {
+		ra, rn, ok := parseECRImage(img, "127.0.0.1:5000")
+		if !ok || ra != acct || rn != "app" {
+			t.Fatalf("parseECRImage(%q) = (%q, %q, %v), want (%q, app, true)", img, ra, rn, ok, acct)
+		}
+	}
+
+	// RegisterTaskDefinition denies caller without iam:PassRole.
+	noPass := &sts.CallerIdentity{SessionID: sid, AccountID: acct, PrincipalARN: "arn:aws:iam::" + acct + ":role/NoPass"}
+	_, _ = iamStore.CreateRole(ctx, sid, acct, "NoPass", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sid, noPass.PrincipalARN, "ECSOnly", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"ecs:*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sid)
+	denied := callECS(svc, noPass, "RegisterTaskDefinition", map[string]any{
+		"family":           "denied-td",
+		"executionRoleArn": "arn:aws:iam::" + acct + ":role/ExecRole",
+		"containerDefinitions": []map[string]any{{
+			"name": "app", "image": "nginx:1.25-alpine",
+		}},
+	})
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("expected RegisterTaskDefinition 403 without iam:PassRole, got %d %s", denied.Code, denied.Body.String())
+	}
+
+	// awslogs requires executionRoleArn.
+	callECS(svc, caller, "CreateCluster", map[string]any{"clusterName": "sec"})
+	callECS(svc, caller, "RegisterTaskDefinition", map[string]any{
+		"family": "logs-no-exec",
+		"containerDefinitions": []map[string]any{{
+			"name": "app", "image": "nginx:1.25-alpine",
+			"logConfiguration": map[string]any{"logDriver": "awslogs", "options": map[string]string{"awslogs-group": "/ecs/sec"}},
+		}},
+	})
+	logsFail := callECS(svc, caller, "RunTask", map[string]any{
+		"cluster": "sec", "taskDefinition": "logs-no-exec",
+		"networkConfiguration": map[string]any{"awsvpcConfiguration": map[string]any{"subnets": []string{"sub-1"}}},
+	})
+	if !strings.Contains(logsFail.Body.String(), "executionRoleArn is required for awslogs") {
+		t.Fatalf("expected awslogs executionRoleArn error, got %s", logsFail.Body.String())
+	}
+
+	// Cross-account ECR pull denied without repo policy on target account.
+	otherAcct := "222222222222"
+	_ = ec2Store.Put(ctx, sid, acct, "us-east-1", "vpce", "vpce-api", ec2cp.VpcEndpoint{ID: "vpce-api", VpcID: "vpc-1", ServiceName: "com.amazonaws.us-east-1.ecr.api", Type: "Interface", State: "available"})
+	_ = ec2Store.Put(ctx, sid, acct, "us-east-1", "vpce", "vpce-dkr", ec2cp.VpcEndpoint{ID: "vpce-dkr", VpcID: "vpc-1", ServiceName: "com.amazonaws.us-east-1.ecr.dkr", Type: "Interface", State: "available"})
+	_ = iamStore.PutInlinePolicy(ctx, sid, "arn:aws:iam::"+acct+":role/ExecRole", "AllowECR", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"ecr:*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sid)
+	callECS(svc, caller, "RegisterTaskDefinition", map[string]any{
+		"family":           "x-acct-ecr",
+		"executionRoleArn": "arn:aws:iam::" + acct + ":role/ExecRole",
+		"containerDefinitions": []map[string]any{{
+			"name": "app", "image": "127.0.0.1:5000/" + otherAcct + "/secret:v1",
+		}},
+	})
+	xFail := callECS(svc, caller, "RunTask", map[string]any{
+		"cluster": "sec", "taskDefinition": "x-acct-ecr",
+		"networkConfiguration": map[string]any{"awsvpcConfiguration": map[string]any{"subnets": []string{"sub-1"}}},
+	})
+	if !strings.Contains(xFail.Body.String(), "AccessDeniedException") {
+		t.Fatalf("expected cross-account ECR pull denied, got %s", xFail.Body.String())
+	}
+
+	// HandleContainerCredentials rejects expired tokens and inactive sessions.
+	svc.credsMu.Lock()
+	svc.taskCreds["tok-exp"] = taskCredEntry{
+		SessionID:  sid,
+		RoleARN:    "arn:aws:iam::" + acct + ":role/TaskRole",
+		Creds:      &sts.CallerIdentity{SessionID: sid, AccountID: acct, AccessKeyID: "ASIAEXP", SecretAccessKey: "SEC", SessionToken: "TOK"},
+		Expiration: "2000-01-01T00:00:00Z",
+		ExpiresAt:  time.Now().UTC().Add(-1 * time.Hour),
+	}
+	svc.taskCreds["tok-ok"] = taskCredEntry{
+		SessionID:  sid,
+		RoleARN:    "arn:aws:iam::" + acct + ":role/TaskRole",
+		Creds:      &sts.CallerIdentity{SessionID: sid, AccountID: acct, AccessKeyID: "ASIAOK", SecretAccessKey: "SEC", SessionToken: "TOK"},
+		Expiration: "2099-01-01T00:00:00Z",
+		ExpiresAt:  time.Now().UTC().Add(1 * time.Hour),
+	}
+	svc.credsMu.Unlock()
+
+	expRR := httptest.NewRecorder()
+	svc.HandleContainerCredentials(expRR, httptest.NewRequest(http.MethodGet, "/internal/ecs/credentials/tok-exp", nil))
+	if expRR.Code != http.StatusNotFound && expRR.Code != http.StatusUnauthorized && expRR.Code != http.StatusForbidden {
+		t.Fatalf("expected expired cred rejected, got %d %s", expRR.Code, expRR.Body.String())
+	}
+	svc.SetActiveSessionFunc(func() string { return "other-session" })
+	inactRR := httptest.NewRecorder()
+	svc.HandleContainerCredentials(inactRR, httptest.NewRequest(http.MethodGet, "/internal/ecs/credentials/tok-ok", nil))
+	if inactRR.Code != http.StatusNotFound && inactRR.Code != http.StatusUnauthorized && inactRR.Code != http.StatusForbidden {
+		t.Fatalf("expected inactive session cred rejected, got %d %s", inactRR.Code, inactRR.Body.String())
 	}
 }

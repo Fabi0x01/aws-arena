@@ -2,6 +2,7 @@ package bff
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/ecr"
@@ -183,6 +184,21 @@ func (h *Handler) registerM4Routes() {
 		sess := h.deps.Sessions.Active()
 		acct := h.activeAccountID(r, sess)
 		name := strings.TrimSpace(r.PathValue("name"))
+		if h.deps.Gateway != nil {
+			caller := h.resolveCaller(r, sess.ID)
+			if caller == nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
+				return
+			}
+			reg := sess.Regions[0]
+			if q := r.URL.Query().Get("region"); q != "" {
+				reg = q
+			}
+			if code, body := h.callGateway(r.Context(), caller, reg, "eks", http.MethodGet, "/clusters/"+url.PathEscape(name), nil, nil); code >= 400 {
+				writeJSON(w, code, map[string]string{"error": body})
+				return
+			}
+		}
 		if h.deps.EKS == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "EKS unavailable"})
 			return
@@ -193,8 +209,8 @@ func (h *Handler) registerM4Routes() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{
-			"kubeconfig_yaml":     kc,
-			"endpoint":            ep,
+			"kubeconfig_yaml":       kc,
+			"endpoint":              ep,
 			"update_kubeconfig_cmd": cmd,
 		})
 	})
@@ -203,6 +219,21 @@ func (h *Handler) registerM4Routes() {
 		sess := h.deps.Sessions.Active()
 		acct := h.activeAccountID(r, sess)
 		name := strings.TrimSpace(r.PathValue("name"))
+		if h.deps.Gateway != nil {
+			caller := h.resolveCaller(r, sess.ID)
+			if caller == nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
+				return
+			}
+			reg := sess.Regions[0]
+			if q := r.URL.Query().Get("region"); q != "" {
+				reg = q
+			}
+			if code, body := h.callGateway(r.Context(), caller, reg, "eks", http.MethodGet, "/clusters/"+url.PathEscape(name), nil, nil); code >= 400 {
+				writeJSON(w, code, map[string]string{"error": body})
+				return
+			}
+		}
 		if h.deps.EKS == nil {
 			writeJSON(w, http.StatusOK, eks.WorkloadsSnapshot{Nodes: []eks.K8sNodeSummary{}, Pods: []eks.K8sPodSummary{}, Services: []eks.K8sServiceSummary{}})
 			return

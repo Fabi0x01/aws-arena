@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,31 +27,36 @@ type taskCredEntry struct {
 	RoleARN    string
 	Creds      *sts.CallerIdentity
 	Expiration string
+	ExpiresAt  time.Time
 }
 
 type Service struct {
-	store    *Store
-	docker   dockerctl.Client
-	ec2Store *ec2cp.Store
-	rec      *reconciler.Reconciler
-	stsSvc   *sts.Service
-	iamStore *iam.Store
-	eval     *iam.Evaluator
-	ecr      *ecr.Service
-	elbv2    *elbv2.Service
+	store         *Store
+	docker        dockerctl.Client
+	ec2Store      *ec2cp.Store
+	rec           *reconciler.Reconciler
+	stsSvc        *sts.Service
+	iamStore      *iam.Store
+	eval          *iam.Evaluator
+	ecr           *ecr.Service
+	elbv2         *elbv2.Service
+	activeSession func() string
 
-	mu         sync.RWMutex
-	stopped    map[string]bool
-	airGapped  bool
-	logSink    LogSinkFunc
-	scpLookup  SCPLookupFunc
-	reconciler map[string]context.CancelFunc
-	nudgeCh    map[string]chan struct{}
-	shippers   map[string]context.CancelFunc
+	mu          sync.RWMutex
+	stopped     map[string]bool
+	airGapped   bool
+	logSink     LogSinkFunc
+	scpLookup   SCPLookupFunc
+	reconciler  map[string]context.CancelFunc
+	nudgeCh     map[string]chan struct{}
+	shippers    map[string]context.CancelFunc
+	recLocks    map[string]*sync.Mutex
 
-	ipMu      sync.Mutex
-	credsMu   sync.RWMutex
-	taskCreds map[string]taskCredEntry
+	tdMu          sync.Mutex
+	ipMu          sync.Mutex
+	credsMu       sync.RWMutex
+	taskCreds     map[string]taskCredEntry
+	taskCredToken map[string]string
 
 	restartMu    sync.Mutex
 	restartTimes map[string][]time.Time
@@ -60,22 +64,53 @@ type Service struct {
 
 func NewService(store *Store, docker dockerctl.Client, ec2Store *ec2cp.Store, rec *reconciler.Reconciler, stsSvc *sts.Service, iamStore *iam.Store, eval *iam.Evaluator, ecrSvc *ecr.Service, elbv2Svc *elbv2.Service) *Service {
 	return &Service{
-		store:        store,
-		docker:       docker,
-		ec2Store:     ec2Store,
-		rec:          rec,
-		stsSvc:       stsSvc,
-		iamStore:     iamStore,
-		eval:         eval,
-		ecr:          ecrSvc,
-		elbv2:        elbv2Svc,
-		stopped:      make(map[string]bool),
-		reconciler:   make(map[string]context.CancelFunc),
-		nudgeCh:      make(map[string]chan struct{}),
-		shippers:     make(map[string]context.CancelFunc),
-		taskCreds:    make(map[string]taskCredEntry),
-		restartTimes: make(map[string][]time.Time),
+		store:         store,
+		docker:        docker,
+		ec2Store:      ec2Store,
+		rec:           rec,
+		stsSvc:        stsSvc,
+		iamStore:      iamStore,
+		eval:          eval,
+		ecr:           ecrSvc,
+		elbv2:         elbv2Svc,
+		stopped:       make(map[string]bool),
+		reconciler:    make(map[string]context.CancelFunc),
+		nudgeCh:       make(map[string]chan struct{}),
+		shippers:      make(map[string]context.CancelFunc),
+		recLocks:      make(map[string]*sync.Mutex),
+		taskCreds:     make(map[string]taskCredEntry),
+		taskCredToken: make(map[string]string),
+		restartTimes:  make(map[string][]time.Time),
 	}
+}
+
+func (s *Service) SetActiveSessionFunc(fn func() string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.activeSession = fn
+}
+
+func (s *Service) sessionRecLock(sid string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lk, ok := s.recLocks[sid]
+	if !ok {
+		lk = &sync.Mutex{}
+		s.recLocks[sid] = lk
+	}
+	return lk
+}
+
+func (s *Service) dropCredToken(taskARN, tok string) {
+	s.credsMu.Lock()
+	defer s.credsMu.Unlock()
+	if tok == "" {
+		tok = s.taskCredToken[taskARN]
+	}
+	if tok != "" {
+		delete(s.taskCreds, tok)
+	}
+	delete(s.taskCredToken, taskARN)
 }
 
 func (s *Service) Store() *Store { return s.store }
@@ -190,6 +225,9 @@ func (s *Service) StopSession(ctx context.Context, sid string) error {
 		}
 	}
 	s.credsMu.Unlock()
+	lk := s.sessionRecLock(sid)
+	lk.Lock()
+	defer lk.Unlock()
 
 	tasks, _ := s.store.ListTasks(ctx, sid, "")
 	var firstErr error
@@ -219,19 +257,26 @@ func (s *Service) startLogShipper(sid string, task Task) {
 			s.mu.Unlock()
 		}()
 		cid := task.ContainerIDs[0]
-		lastLen := 0
+		lastSeen := ""
 		flush := func() {
 			sink := s.getLogSink()
 			if sink == nil {
 				return
 			}
 			raw, err := s.docker.ContainerLogs(ctx, cid, 200)
-			if err != nil || len(raw) <= lastLen {
+			if err != nil || raw == "" {
 				return
 			}
-			chunk := strings.TrimSpace(raw[lastLen:])
-			lastLen = len(raw)
+			chunk := raw
+			if lastSeen != "" {
+				if idx := strings.LastIndex(raw, lastSeen); idx >= 0 {
+					chunk = raw[idx+len(lastSeen):]
+				}
+			}
+			chunk = strings.TrimSpace(chunk)
 			if chunk != "" {
+				lines := strings.Split(chunk, "\n")
+				lastSeen = lines[len(lines)-1]
 				sink(ctx, sid, task.AccountID, task.Region, task.LogGroup, task.LogStream, chunk)
 			}
 		}
@@ -262,6 +307,12 @@ func (s *Service) stopLogShipper(taskARN string) {
 
 // ReconcileServicesOnce reconciles running task counts against DesiredCount for all active services in sid.
 func (s *Service) ReconcileServicesOnce(ctx context.Context, sid string) {
+	if s.isStopped(sid) || ctx.Err() != nil {
+		return
+	}
+	lk := s.sessionRecLock(sid)
+	lk.Lock()
+	defer lk.Unlock()
 	if s.isStopped(sid) || ctx.Err() != nil {
 		return
 	}
@@ -334,11 +385,20 @@ func (s *Service) allowRestart(key string) bool {
 // ResolveIPTarget implements elbv2.IPTargetResolver so ALB/NLB health checks track ECS tasks.
 func (s *Service) ResolveIPTarget(ctx context.Context, sid, acctID, vpcID, ip string) (bool, []string, bool) {
 	tasks, _ := s.store.ListTasks(ctx, sid, acctID)
-	for _, t := range tasks {
+	var fallback *Task
+	for i := range tasks {
+		t := &tasks[i]
 		if t.VpcID == vpcID && t.PrivateIP == ip {
-			running := t.LastStatus == "RUNNING"
-			return running, t.SecurityGroupIDs, true
+			if t.LastStatus == "RUNNING" {
+				return true, t.SecurityGroupIDs, true
+			}
+			if fallback == nil {
+				fallback = t
+			}
 		}
+	}
+	if fallback != nil {
+		return false, fallback.SecurityGroupIDs, true
 	}
 	return false, nil, false
 }
@@ -373,23 +433,7 @@ func (s *Service) ReconcileTaskSecurityGroups(ctx context.Context, sid string) {
 			continue
 		}
 		sgs, _ := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, s.ec2Store, sid, t.AccountID, "sg")
-		var allowRouterPorts []int
-		seenPort := map[int]bool{}
-		for _, g := range sgs {
-			if !containsStr(t.SecurityGroupIDs, g.ID) {
-				continue
-			}
-			for _, r := range g.Ingress {
-				p := strings.ToLower(r.Protocol)
-				if p != "tcp" && p != "6" && p != "-1" && p != "all" {
-					continue
-				}
-				if r.FromPort > 0 && r.ToPort == r.FromPort && !seenPort[r.FromPort] {
-					seenPort[r.FromPort] = true
-					allowRouterPorts = append(allowRouterPorts, r.FromPort)
-				}
-			}
-		}
+		allowRouterPorts := computeAllowRouterPorts(sgs, t.SecurityGroupIDs)
 		_ = s.rec.ApplyECSTaskSecurityGroups(ctx, sid, t.AccountID, t.ContainerIDs[0], sub.RouterIP, t.SecurityGroupIDs, allowRouterPorts)
 	}
 }
@@ -418,9 +462,18 @@ func (s *Service) HandleContainerCredentials(w http.ResponseWriter, r *http.Requ
 	s.credsMu.RLock()
 	entry, ok := s.taskCreds[tok]
 	s.credsMu.RUnlock()
-	if !ok || entry.Creds == nil {
-		http.Error(w, `{"message":"credentials not found"}`, http.StatusNotFound)
+	if !ok || entry.Creds == nil || (!entry.ExpiresAt.IsZero() && time.Now().UTC().After(entry.ExpiresAt)) {
+		http.Error(w, `{"message":"credentials not found or expired"}`, http.StatusNotFound)
 		return
+	}
+	s.mu.RLock()
+	activeFn := s.activeSession
+	s.mu.RUnlock()
+	if activeFn != nil {
+		if active := activeFn(); active == "" || active != entry.SessionID {
+			http.Error(w, `{"message":"session inactive"}`, http.StatusNotFound)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{
@@ -624,6 +677,28 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeECSError(w, http.StatusBadRequest, "ClientException", "family and containerDefinitions are required")
 			return true
 		}
+		if req.ExecutionRoleArn != "" {
+			if !roleBelongsToAccount(req.ExecutionRoleArn, acct) {
+				writeECSError(w, http.StatusBadRequest, "ClientException", "executionRoleArn must belong to account "+acct)
+				return true
+			}
+			if err := s.evalActions(ctx, sid, acct, acct, reg, caller.PrincipalARN, []string{"iam:PassRole"}, req.ExecutionRoleArn); err != nil {
+				writeECSError(w, http.StatusForbidden, "AccessDeniedException", err.Error())
+				return true
+			}
+		}
+		if req.TaskRoleArn != "" {
+			if !roleBelongsToAccount(req.TaskRoleArn, acct) {
+				writeECSError(w, http.StatusBadRequest, "ClientException", "taskRoleArn must belong to account "+acct)
+				return true
+			}
+			if err := s.evalActions(ctx, sid, acct, acct, reg, caller.PrincipalARN, []string{"iam:PassRole"}, req.TaskRoleArn); err != nil {
+				writeECSError(w, http.StatusForbidden, "AccessDeniedException", err.Error())
+				return true
+			}
+		}
+		s.tdMu.Lock()
+		defer s.tdMu.Unlock()
 		existing, _ := ListTyped[TaskDefinition](ctx, s.store, sid, acct, "taskdef")
 		maxRev := 0
 		for _, td := range existing {
@@ -1031,5 +1106,3 @@ func writeECSError(w http.ResponseWriter, status int, code, msg string) {
 		"message": msg,
 	})
 }
-
-var _ = strconv.Itoa

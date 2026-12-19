@@ -247,3 +247,145 @@ func TestECROCIRegistryPushPullPolicyAndStopSession(t *testing.T) {
 		t.Fatalf("expected 401 after StopSession invalidated token, got %d", psr.Code)
 	}
 }
+
+func TestECRRemediationCrossAccountAndSecurity(t *testing.T) {
+	svc, iamStore, eval, caller1, _ := setupECR(t)
+	h := svc.RegistryHandler()
+	ctx := context.Background()
+	sid := caller1.SessionID
+	acct2 := "222222222222"
+	caller2 := &sts.CallerIdentity{SessionID: sid, AccountID: acct2, PrincipalARN: "arn:aws:iam::" + acct2 + ":role/Other"}
+	_, _ = iamStore.CreateRole(ctx, sid, acct2, "Other", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sid, caller2.PrincipalARN, "AllowECR", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"ecr:*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sid)
+
+	callECR(svc, caller1, "CreateRepository", map[string]any{"repositoryName": "priv/app"})
+
+	mintTok := func(c *sts.CallerIdentity) string {
+		res := callECR(svc, c, "GetAuthorizationToken", map[string]any{})
+		var out struct {
+			AuthorizationData []struct {
+				AuthorizationToken string `json:"authorizationToken"`
+			} `json:"authorizationData"`
+		}
+		_ = json.Unmarshal(res.Body.Bytes(), &out)
+		return "Basic " + out.AuthorizationData[0].AuthorizationToken
+	}
+	auth1 := mintTok(caller1)
+	auth2 := mintTok(caller2)
+
+	// Cross-account DescribeRepositories must be denied without repository policy.
+	if dr := callECR(svc, caller2, "DescribeRepositories", map[string]any{"registryId": caller1.AccountID, "repositoryNames": []string{"priv/app"}}); dr.Code != http.StatusForbidden {
+		t.Fatalf("expected cross-account DescribeRepositories denied, got %d %s", dr.Code, dr.Body.String())
+	}
+
+	// Push manifest with malicious Content-Type -> sanitized to OCI media type + nosniff header.
+	manifest := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"size":1},"layers":[]}`
+	putM := httptest.NewRequest(http.MethodPut, "/v2/111111111111/priv/app/manifests/v1", strings.NewReader(manifest))
+	putM.Header.Set("Authorization", auth1)
+	putM.Header.Set("Content-Type", "text/html")
+	pmr := httptest.NewRecorder()
+	h.ServeHTTP(pmr, putM)
+	if pmr.Code != http.StatusCreated {
+		t.Fatalf("PUT manifest failed: %d %s", pmr.Code, pmr.Body.String())
+	}
+	getM := httptest.NewRequest(http.MethodGet, "/v2/111111111111/priv/app/manifests/v1", nil)
+	getM.Header.Set("Authorization", auth1)
+	gmr := httptest.NewRecorder()
+	h.ServeHTTP(gmr, getM)
+	if gmr.Code != http.StatusOK || strings.Contains(gmr.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("expected sanitized Content-Type, got %d %q", gmr.Code, gmr.Header().Get("Content-Type"))
+	}
+	if gmr.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options: nosniff, got %q", gmr.Header().Get("X-Content-Type-Options"))
+	}
+
+	// Cross-account OCI pull & put must be denied without repository policy.
+	xPull := httptest.NewRequest(http.MethodGet, "/v2/111111111111/priv/app/manifests/v1", nil)
+	xPull.Header.Set("Authorization", auth2)
+	xpr := httptest.NewRecorder()
+	h.ServeHTTP(xpr, xPull)
+	if xpr.Code != http.StatusForbidden {
+		t.Fatalf("expected cross-account OCI pull 403, got %d %s", xpr.Code, xpr.Body.String())
+	}
+	xPut := httptest.NewRequest(http.MethodPut, "/v2/111111111111/priv/app/manifests/v2", strings.NewReader(manifest))
+	xPut.Header.Set("Authorization", auth2)
+	xputr := httptest.NewRecorder()
+	h.ServeHTTP(xputr, xPut)
+	if xputr.Code != http.StatusForbidden {
+		t.Fatalf("expected cross-account OCI put 403, got %d %s", xputr.Code, xputr.Body.String())
+	}
+
+	// Grant account 2 BatchGetImage via repo policy -> pull succeeds.
+	allowPol := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::222222222222:root"},"Action":["ecr:BatchGetImage","ecr:GetDownloadUrlForLayer","ecr:DescribeRepositories"],"Resource":"*"}]}`
+	callECR(svc, caller1, "SetRepositoryPolicy", map[string]any{"repositoryName": "priv/app", "policyText": allowPol})
+	xPull2 := httptest.NewRequest(http.MethodGet, "/v2/111111111111/priv/app/manifests/v1", nil)
+	xPull2.Header.Set("Authorization", auth2)
+	xpr2 := httptest.NewRecorder()
+	h.ServeHTTP(xpr2, xPull2)
+	if xpr2.Code != http.StatusOK {
+		t.Fatalf("expected cross-account OCI pull 200 with repo policy, got %d %s", xpr2.Code, xpr2.Body.String())
+	}
+
+	// Cross-account blob & upload UUID isolation.
+	blobData := []byte("acct1-secret-layer")
+	sum := sha256.Sum256(blobData)
+	dig := "sha256:" + hex.EncodeToString(sum[:])
+	postUp := httptest.NewRequest(http.MethodPost, "/v2/111111111111/priv/app/blobs/uploads/", nil)
+	postUp.Header.Set("Authorization", auth1)
+	pr := httptest.NewRecorder()
+	h.ServeHTTP(pr, postUp)
+	loc := pr.Header().Get("Location")
+	callECR(svc, caller2, "CreateRepository", map[string]any{"repositoryName": "priv/app"})
+	upUUID := loc[strings.LastIndex(loc, "/")+1:]
+	hijack := httptest.NewRequest(http.MethodPut, "/v2/222222222222/priv/app/blobs/uploads/"+upUUID+"?digest="+dig, bytes.NewReader(blobData))
+	hijack.Header.Set("Authorization", auth2)
+	hr := httptest.NewRecorder()
+	h.ServeHTTP(hr, hijack)
+	if hr.Code == http.StatusCreated {
+		t.Fatalf("expected cross-account upload UUID hijack rejected, got %d", hr.Code)
+	}
+	mono := httptest.NewRequest(http.MethodPost, "/v2/111111111111/priv/app/blobs/uploads/?digest="+dig, bytes.NewReader(blobData))
+	mono.Header.Set("Authorization", auth1)
+	mr := httptest.NewRecorder()
+	h.ServeHTTP(mr, mono)
+	if mr.Code != http.StatusCreated {
+		t.Fatalf("acct1 upload failed: %d %s", mr.Code, mr.Body.String())
+	}
+	xBlob := httptest.NewRequest(http.MethodGet, "/v2/222222222222/priv/app/blobs/"+dig, nil)
+	xBlob.Header.Set("Authorization", auth2)
+	xbr := httptest.NewRecorder()
+	h.ServeHTTP(xbr, xBlob)
+	if xbr.Code != http.StatusNotFound {
+		t.Fatalf("expected acct1 blob invisible in acct2 repo (404), got %d", xbr.Code)
+	}
+
+	// Unsupported HTTP method on blob endpoint returns 405.
+	badMethod := httptest.NewRequest(http.MethodDelete, "/v2/111111111111/priv/app/blobs/"+dig, nil)
+	badMethod.Header.Set("Authorization", auth1)
+	bmr := httptest.NewRecorder()
+	h.ServeHTTP(bmr, badMethod)
+	if bmr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on DELETE blob, got %d", bmr.Code)
+	}
+
+	// OCI DELETE manifest enforces ecr:BatchDeleteImage.
+	roCaller := &sts.CallerIdentity{SessionID: sid, AccountID: caller1.AccountID, PrincipalARN: "arn:aws:iam::111111111111:role/ReadOnly"}
+	_, _ = iamStore.CreateRole(ctx, sid, caller1.AccountID, "ReadOnly", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sid, roCaller.PrincipalARN, "RO", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"ecr:GetAuthorizationToken", "ecr:BatchGetImage"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sid)
+	roAuth := mintTok(roCaller)
+	delM := httptest.NewRequest(http.MethodDelete, "/v2/111111111111/priv/app/manifests/v1", nil)
+	delM.Header.Set("Authorization", roAuth)
+	dmr := httptest.NewRecorder()
+	h.ServeHTTP(dmr, delM)
+	if dmr.Code != http.StatusForbidden {
+		t.Fatalf("expected OCI DELETE manifest 403 without ecr:BatchDeleteImage, got %d %s", dmr.Code, dmr.Body.String())
+	}
+}

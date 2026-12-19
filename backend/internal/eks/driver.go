@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -26,13 +26,14 @@ import (
 var nonDNSRe = regexp.MustCompile(`[^a-z0-9-]+`)
 
 type CreateKindClusterReq struct {
-	SessionID   string
-	AccountID   string
-	ClusterName string
-	KindName    string
-	NodeImage   string
-	SubnetIDs   []string
-	SGIDs       []string
+	SessionID     string
+	AccountID     string
+	ClusterName   string
+	KindName      string
+	WebhookSecret string
+	NodeImage     string
+	SubnetIDs     []string
+	SGIDs         []string
 }
 
 type CreatedKindCluster struct {
@@ -147,10 +148,17 @@ nodes:
   - role: control-plane
     image: %s
 `, img)
-	cfgPath := filepath.Join(os.TempDir(), "kind-"+req.KindName+".yaml")
-	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+	cfgFile, err := os.CreateTemp("", "kind-"+req.KindName+"-*.yaml")
+	if err != nil {
 		return nil, err
 	}
+	cfgPath := cfgFile.Name()
+	if _, err := cfgFile.WriteString(cfgYAML); err != nil {
+		_ = cfgFile.Close()
+		_ = os.Remove(cfgPath)
+		return nil, err
+	}
+	_ = cfgFile.Close()
 	defer os.Remove(cfgPath)
 
 	if _, err := d.runCmd(ctx, []string{"KIND_EXPERIMENTAL_DOCKER_NETWORK=" + kindNet}, nil,
@@ -158,6 +166,12 @@ nodes:
 		_ = d.DeleteCluster(context.Background(), req.KindName)
 		return nil, err
 	}
+	retOK := false
+	defer func() {
+		if !retOK {
+			_ = d.DeleteCluster(context.Background(), req.KindName)
+		}
+	}()
 
 	hostKC, err := d.runCmd(ctx, nil, nil, d.kindBin, "get", "kubeconfig", "--name", req.KindName)
 	if err != nil {
@@ -174,9 +188,15 @@ nodes:
 
 	cpName := req.KindName + "-control-plane"
 	// Install IAM TokenReview webhook config into /etc/kubernetes/pki (already mounted in kube-apiserver).
-	// Encode session and cluster in the URL path because client-go strips query parameters from server URLs.
-	webhookURL := fmt.Sprintf("%s/internal/eks/authenticate/%s/%s",
-		d.webhookBase, url.PathEscape(req.SessionID), url.PathEscape(req.ClusterName))
+	// Encode session, cluster, and webhook secret in the URL path because client-go strips query parameters.
+	secretSeg := req.WebhookSecret
+	if secretSeg == "" {
+		b := make([]byte, 16)
+		_, _ = rand.Read(b)
+		secretSeg = hex.EncodeToString(b)
+	}
+	webhookURL := fmt.Sprintf("%s/internal/eks/authenticate/%s/%s/%s",
+		d.webhookBase, url.PathEscape(req.SessionID), url.PathEscape(req.ClusterName), url.PathEscape(secretSeg))
 	webhookYAML := fmt.Sprintf(`apiVersion: v1
 kind: Config
 clusters:
@@ -243,6 +263,7 @@ current-context: webhook
 		}
 	}
 
+	retOK = true
 	return &CreatedKindCluster{
 		KindName:           req.KindName,
 		Endpoint:           endpoint,
@@ -311,8 +332,18 @@ func (d *KindDriver) ApplyRBAC(ctx context.Context, internalKubeconfig string, e
 	}
 	defer cleanup()
 
-	var docs []string
-	var mapRoles []string
+	// Prune previously managed bindings first so revoked policies/entries never linger in Kubernetes.
+	_, _ = d.runCmd(ctx, nil, nil, d.kubectlBin, "--kubeconfig", kcPath, "delete", "clusterrolebinding", "-l", "aws-arena.eks/managed=true", "--ignore-not-found")
+	_, _ = d.runCmd(ctx, nil, nil, d.kubectlBin, "--kubeconfig", kcPath, "delete", "rolebinding", "-A", "-l", "aws-arena.eks/managed=true", "--ignore-not-found")
+
+	items := make([]map[string]any, 0)
+	type awsAuthRole struct {
+		RoleARN  string   `yaml:"rolearn"`
+		Username string   `yaml:"username"`
+		Groups   []string `yaml:"groups"`
+	}
+	mapRoles := make([]awsAuthRole, 0)
+
 	for _, ep := range entries {
 		user := ep.Entry.Username
 		if user == "" {
@@ -329,68 +360,85 @@ func (d *KindDriver) ApplyRBAC(ctx context.Context, internalKubeconfig string, e
 			if pol.AccessScope.Type == "namespace" && len(pol.AccessScope.Namespaces) > 0 {
 				for _, ns := range pol.AccessScope.Namespaces {
 					nsSafe := sanitizeDNSLabel(ns)
-					docs = append(docs, fmt.Sprintf(`apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: %s-%s
-  namespace: %s
-  labels:
-    aws-arena.eks/managed: "true"
-subjects:
-  - kind: User
-    name: %s
-    apiGroup: rbac.authorization.k8s.io
-roleRef:
-  kind: ClusterRole
-  name: %s
-  apiGroup: rbac.authorization.k8s.io`, bindingName, nsSafe, ns, user, role))
+					items = append(items, map[string]any{
+						"apiVersion": "rbac.authorization.k8s.io/v1",
+						"kind":       "RoleBinding",
+						"metadata": map[string]any{
+							"name":      bindingName + "-" + nsSafe,
+							"namespace": ns,
+							"labels":    map[string]string{"aws-arena.eks/managed": "true"},
+						},
+						"subjects": []map[string]any{{
+							"kind":     "User",
+							"name":     user,
+							"apiGroup": "rbac.authorization.k8s.io",
+						}},
+						"roleRef": map[string]any{
+							"kind":     "ClusterRole",
+							"name":     role,
+							"apiGroup": "rbac.authorization.k8s.io",
+						},
+					})
 				}
-			} else {
-				docs = append(docs, fmt.Sprintf(`apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: %s
-  labels:
-    aws-arena.eks/managed: "true"
-subjects:
-  - kind: User
-    name: %s
-    apiGroup: rbac.authorization.k8s.io
-roleRef:
-  kind: ClusterRole
-  name: %s
-  apiGroup: rbac.authorization.k8s.io`, bindingName, user, role))
+			} else if pol.AccessScope.Type == "cluster" {
+				items = append(items, map[string]any{
+					"apiVersion": "rbac.authorization.k8s.io/v1",
+					"kind":       "ClusterRoleBinding",
+					"metadata": map[string]any{
+						"name":   bindingName,
+						"labels": map[string]string{"aws-arena.eks/managed": "true"},
+					},
+					"subjects": []map[string]any{{
+						"kind":     "User",
+						"name":     user,
+						"apiGroup": "rbac.authorization.k8s.io",
+					}},
+					"roleRef": map[string]any{
+						"kind":     "ClusterRole",
+						"name":     role,
+						"apiGroup": "rbac.authorization.k8s.io",
+					},
+				})
 				if pol.PolicyArn == "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy" {
 					groups = append(groups, "system:masters")
 				}
 			}
 		}
 		if strings.Contains(ep.Entry.PrincipalArn, ":role/") {
-			grpYAML := "[]"
-			if len(groups) > 0 {
-				var q []string
-				for _, g := range groups {
-					q = append(q, fmt.Sprintf("%q", g))
-				}
-				grpYAML = "[" + strings.Join(q, ", ") + "]"
+			if groups == nil {
+				groups = []string{}
 			}
-			mapRoles = append(mapRoles, fmt.Sprintf("    - rolearn: %s\n      username: %s\n      groups: %s", ep.Entry.PrincipalArn, user, grpYAML))
+			mapRoles = append(mapRoles, awsAuthRole{
+				RoleARN:  ep.Entry.PrincipalArn,
+				Username: user,
+				Groups:   groups,
+			})
 		}
 	}
-	mapRolesBody := "    []"
-	if len(mapRoles) > 0 {
-		mapRolesBody = "\n" + strings.Join(mapRoles, "\n")
-	}
-	docs = append(docs, fmt.Sprintf(`apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: aws-auth
-  namespace: kube-system
-data:
-  mapRoles: |%s`, mapRolesBody))
 
-	manifest := strings.Join(docs, "\n---\n") + "\n"
-	_, err = d.runCmd(ctx, nil, []byte(manifest), d.kubectlBin, "--kubeconfig", kcPath, "apply", "-f", "-")
+	mapRolesYAML, _ := yaml.Marshal(mapRoles)
+	items = append(items, map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      "aws-auth",
+			"namespace": "kube-system",
+		},
+		"data": map[string]string{
+			"mapRoles": string(mapRolesYAML),
+		},
+	})
+
+	// Emit Kubernetes v1.List JSON (eliminates YAML injection completely).
+	payload, err := json.Marshal(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "List",
+		"items":      items,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = d.runCmd(ctx, nil, payload, d.kubectlBin, "--kubeconfig", kcPath, "apply", "-f", "-")
 	return err
 }
 
@@ -552,7 +600,7 @@ func k8sRoleForPolicy(policyARN string) string {
 
 func principalHash(arn string) string {
 	sum := sha256.Sum256([]byte(arn))
-	return hex.EncodeToString(sum[:4])
+	return hex.EncodeToString(sum[:8])
 }
 
 func parseKubeconfigEndpointCA(kcYAML string) (endpoint, caData string, err error) {

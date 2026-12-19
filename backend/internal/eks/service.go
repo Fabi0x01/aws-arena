@@ -2,6 +2,8 @@ package eks
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,16 +19,32 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
-var clusterNameRe = regexp.MustCompile(`^[0-9A-Za-z][A-Za-z0-9-_]{0,99}$`)
+var (
+	clusterNameRe = regexp.MustCompile(`^[0-9A-Za-z][A-Za-z0-9-_]{0,99}$`)
+	k8sNSRe       = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+)
 
 type Service struct {
-	store    *Store
-	driver   ClusterDriver
-	docker   dockerctl.Client
-	ec2Store *ec2cp.Store
-	stsSvc   *sts.Service
-	mu       sync.RWMutex
-	stopped  map[string]bool
+	store         *Store
+	driver        ClusterDriver
+	docker        dockerctl.Client
+	ec2Store      *ec2cp.Store
+	stsSvc        *sts.Service
+	activeSession func() string
+	mu            sync.RWMutex
+	stopped       map[string]bool
+}
+
+func (s *Service) SetActiveSessionFunc(fn func() string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.activeSession = fn
+}
+
+func (s *Service) isStopped(sid string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.stopped[sid]
 }
 
 func NewService(store *Store, driver ClusterDriver, docker dockerctl.Client, ec2Store *ec2cp.Store, stsSvc *sts.Service) *Service {
@@ -92,7 +110,7 @@ func (s *Service) syncClusterRBAC(ctx context.Context, sid, acct, clusterName, i
 		}
 		var matched []AssociatedAccessPolicy
 		for _, p := range policies {
-			if p.ClusterName == clusterName && p.PrincipalArn == e.PrincipalArn {
+			if p.ClusterName == clusterName && canonicalIAMPrincipal(p.PrincipalArn) == canonicalIAMPrincipal(e.PrincipalArn) {
 				matched = append(matched, p)
 			}
 		}
@@ -159,17 +177,30 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if ver == "" {
 			ver = "1.32"
 		}
+		if s.isStopped(sid) {
+			writeEKSError(w, http.StatusServiceUnavailable, "ServerException", "session stopped")
+			return true
+		}
+		sb := make([]byte, 16)
+		_, _ = rand.Read(sb)
+		webhookSecret := hex.EncodeToString(sb)
 		kindName := makeKindClusterName(sid, req.Name)
 		created, err := s.driver.CreateCluster(ctx, CreateKindClusterReq{
-			SessionID:   sid,
-			AccountID:   acct,
-			ClusterName: req.Name,
-			KindName:    kindName,
-			SubnetIDs:   req.ResourcesVpcConfig.SubnetIds,
-			SGIDs:       req.ResourcesVpcConfig.SecurityGroupIds,
+			SessionID:     sid,
+			AccountID:     acct,
+			ClusterName:   req.Name,
+			KindName:      kindName,
+			WebhookSecret: webhookSecret,
+			SubnetIDs:     req.ResourcesVpcConfig.SubnetIds,
+			SGIDs:         req.ResourcesVpcConfig.SecurityGroupIds,
 		})
 		if err != nil {
 			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		if s.isStopped(sid) {
+			_ = s.driver.DeleteCluster(context.Background(), created.KindName)
+			writeEKSError(w, http.StatusServiceUnavailable, "ServerException", "session stopped during cluster creation")
 			return true
 		}
 		bootstrap := true
@@ -203,6 +234,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			AccountID:            acct,
 			Region:               reg,
 			KindClusterName:      created.KindName,
+			WebhookSecret:        webhookSecret,
 			InternalKubeconfig:   created.InternalKubeconfig,
 			HostKubeconfig:       created.HostKubeconfig,
 			NodeContainerIDs:     created.NodeContainerIDs,
@@ -421,6 +453,20 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "principalArn is required")
 			return true
 		}
+		if strings.ContainsAny(req.PrincipalArn, "\r\n\t ") || !strings.HasPrefix(req.PrincipalArn, "arn:aws:") {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "invalid principalArn format")
+			return true
+		}
+		for _, g := range req.KubernetesGroups {
+			if strings.HasPrefix(g, "system:") || strings.HasPrefix(g, "aws:") || strings.HasPrefix(g, "eks:") || strings.ContainsAny(g, "\r\n") {
+				writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "forbidden kubernetesGroups entry: "+g)
+				return true
+			}
+		}
+		if strings.ContainsAny(req.Username, "\r\n") {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "username cannot contain newlines")
+			return true
+		}
 		now := float64(time.Now().UTC().Unix())
 		typ := req.Type
 		if typ == "" {
@@ -518,6 +564,22 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if req.AccessScope.Type == "" {
 			req.AccessScope.Type = "cluster"
 		}
+		if req.AccessScope.Type != "cluster" && req.AccessScope.Type != "namespace" {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "accessScope.type must be cluster or namespace")
+			return true
+		}
+		if req.AccessScope.Type == "namespace" {
+			if len(req.AccessScope.Namespaces) == 0 {
+				writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "accessScope.namespaces is required when type is namespace")
+				return true
+			}
+			for _, ns := range req.AccessScope.Namespaces {
+				if !k8sNSRe.MatchString(ns) {
+					writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "invalid Kubernetes namespace: "+ns)
+					return true
+				}
+			}
+		}
 		now := float64(time.Now().UTC().Unix())
 		pol := AssociatedAccessPolicy{
 			PolicyArn:    req.PolicyArn,
@@ -575,8 +637,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	return false
 }
 
-// GetClusterKubeconfig returns host kubeconfig YAML and aws eks update-kubeconfig command for BFF.
-func (s *Service) GetClusterKubeconfig(ctx context.Context, sid, acct, name string) (hostKC, endpoint, cmd string, err error) {
+// GetClusterKubeconfig returns an IAM exec-plugin kubeconfig (never static admin client cert/key)
+// and aws eks update-kubeconfig command for BFF.
+func (s *Service) GetClusterKubeconfig(ctx context.Context, sid, acct, name string) (execKC, endpoint, cmd string, err error) {
 	cl, ok, err := s.store.GetCluster(ctx, sid, name)
 	if err != nil {
 		return "", "", "", err
@@ -585,7 +648,36 @@ func (s *Service) GetClusterKubeconfig(ctx context.Context, sid, acct, name stri
 		return "", "", "", fmt.Errorf("cluster not found: %s", name)
 	}
 	cmd = fmt.Sprintf("aws --endpoint-url http://127.0.0.1:4566 eks update-kubeconfig --name %s --region %s", cl.Name, cl.Region)
-	return cl.HostKubeconfig, cl.Endpoint, cmd, nil
+	execKC = fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: %s
+  cluster:
+    server: %s
+    certificate-authority-data: %s
+contexts:
+- name: %s
+  context:
+    cluster: %s
+    user: %s
+current-context: %s
+users:
+- name: %s
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      command: aws
+      args:
+      - --region
+      - %s
+      - eks
+      - get-token
+      - --cluster-name
+      - %s
+      - --output
+      - json
+`, cl.Arn, cl.Endpoint, cl.CertificateAuthority.Data, cl.Arn, cl.Arn, cl.Arn, cl.Arn, cl.Arn, cl.Region, cl.Name)
+	return execKC, cl.Endpoint, cmd, nil
 }
 
 // GetClusterWorkloads queries live Kubernetes nodes/pods/services for Console UI.

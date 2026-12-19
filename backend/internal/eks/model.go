@@ -33,6 +33,7 @@ type Cluster struct {
 	AccountID          string   `json:"-"`
 	Region             string   `json:"-"`
 	KindClusterName    string   `json:"-"`
+	WebhookSecret      string   `json:"-"`
 	InternalKubeconfig string   `json:"-"`
 	HostKubeconfig     string   `json:"-"`
 	NodeContainerIDs   []string `json:"-"`
@@ -41,13 +42,14 @@ type Cluster struct {
 
 type persistedCluster struct {
 	Cluster
-	InternalAccountID          string   `json:"_account_id"`
-	InternalRegion             string   `json:"_region"`
-	InternalKindClusterName    string   `json:"_kind_cluster_name"`
-	InternalKubeconfig         string   `json:"_internal_kubeconfig"`
-	InternalHostKubeconfig     string   `json:"_host_kubeconfig"`
-	InternalNodeContainerIDs   []string `json:"_node_container_ids,omitempty"`
-	InternalNodeVPCIPs         []string `json:"_node_vpc_ips,omitempty"`
+	InternalAccountID        string   `json:"_account_id"`
+	InternalRegion           string   `json:"_region"`
+	InternalKindClusterName  string   `json:"_kind_cluster_name"`
+	InternalWebhookSecret    string   `json:"_webhook_secret,omitempty"`
+	InternalKubeconfig       string   `json:"_internal_kubeconfig"`
+	InternalHostKubeconfig   string   `json:"_host_kubeconfig"`
+	InternalNodeContainerIDs []string `json:"_node_container_ids,omitempty"`
+	InternalNodeVPCIPs       []string `json:"_node_vpc_ips,omitempty"`
 }
 
 func (p persistedCluster) toCluster() Cluster {
@@ -55,6 +57,7 @@ func (p persistedCluster) toCluster() Cluster {
 	c.AccountID = p.InternalAccountID
 	c.Region = p.InternalRegion
 	c.KindClusterName = p.InternalKindClusterName
+	c.WebhookSecret = p.InternalWebhookSecret
 	c.InternalKubeconfig = p.InternalKubeconfig
 	c.HostKubeconfig = p.InternalHostKubeconfig
 	c.NodeContainerIDs = p.InternalNodeContainerIDs
@@ -68,6 +71,7 @@ func fromCluster(c Cluster) persistedCluster {
 		InternalAccountID:        c.AccountID,
 		InternalRegion:           c.Region,
 		InternalKindClusterName:  c.KindClusterName,
+		InternalWebhookSecret:    c.WebhookSecret,
 		InternalKubeconfig:       c.InternalKubeconfig,
 		InternalHostKubeconfig:   c.HostKubeconfig,
 		InternalNodeContainerIDs: c.NodeContainerIDs,

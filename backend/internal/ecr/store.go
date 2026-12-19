@@ -58,8 +58,13 @@ func (s *Store) GetRepo(ctx context.Context, sid, acct, reg, name string) (Repos
 	return r, true, nil
 }
 
-// FindRepoByAccountAndName locates a repository in any enabled region for the given account (used by OCI v2).
-func (s *Store) FindRepoByAccountAndName(ctx context.Context, sid, acct, name string) (Repository, bool, error) {
+// FindRepoByAccountAndName locates a repository preferring preferredRegion, falling back cleanly if unique.
+func (s *Store) FindRepoByAccountAndName(ctx context.Context, sid, acct, preferredRegion, name string) (Repository, bool, error) {
+	if preferredRegion != "" {
+		if r, ok, err := s.GetRepo(ctx, sid, acct, preferredRegion, name); err != nil || ok {
+			return r, ok, err
+		}
+	}
 	var raw, reg string
 	err := s.db.DB().QueryRowContext(ctx, `
 		SELECT region, data_json FROM ecr_repositories

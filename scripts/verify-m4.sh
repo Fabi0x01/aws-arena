@@ -209,7 +209,7 @@ S2=$(curl -fsS -X POST -H 'Content-Type: application/json' -d '{"scenario_id":"m
 eval "$(python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_env"])' <<<"$S2")"
 export AWS_ENDPOINT_URL AWS_DEFAULT_REGION AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 run_check_expect "False" 1
-S2_SG=$(aws --endpoint-url "$GW" ec2 describe-security-groups --filters Name=group-name,Values=ecs-web-sg --query 'SecurityGroups[0].GroupId' --output text)
+S2_SG=$(aws --endpoint-url "$GW" ec2 describe-security-groups --query "SecurityGroups[?GroupName=='ecs-web-sg'].GroupId | [0]" --output text)
 aws --endpoint-url "$GW" ec2 authorize-security-group-ingress --group-id "$S2_SG" --protocol tcp --port 80 --cidr 0.0.0.0/0 >/dev/null
 run_check_expect "True" 20
 curl -fsS -X DELETE "$PORTAL/api/arena/sessions/current" >/dev/null

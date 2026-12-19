@@ -120,13 +120,17 @@ func mintEKSToken(cluster string, caller *sts.CallerIdentity) string {
 	return "k8s-aws-v1." + base64.RawURLEncoding.EncodeToString([]byte(rawURL))
 }
 
-func reviewToken(svc *Service, sid, cluster, tok string) (bool, []string) {
+func reviewTokenWithSecret(svc *Service, sid, cluster, secret, tok string) (bool, []string) {
 	body, _ := json.Marshal(map[string]any{
 		"apiVersion": "authentication.k8s.io/v1",
 		"kind":       "TokenReview",
 		"spec":       map[string]string{"token": tok},
 	})
-	req := httptest.NewRequest(http.MethodPost, "/internal/eks/authenticate?session="+sid+"&cluster="+cluster, bytes.NewReader(body))
+	path := "/internal/eks/authenticate/" + url.PathEscape(sid) + "/" + url.PathEscape(cluster)
+	if secret != "" {
+		path += "/" + url.PathEscape(secret)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 	rr := httptest.NewRecorder()
 	svc.HandleTokenReview(rr, req)
 	var out struct {
@@ -139,6 +143,15 @@ func reviewToken(svc *Service, sid, cluster, tok string) (bool, []string) {
 	}
 	_ = json.Unmarshal(rr.Body.Bytes(), &out)
 	return out.Status.Authenticated, out.Status.User.Groups
+}
+
+func reviewToken(svc *Service, sid, cluster, tok string) (bool, []string) {
+	cl, ok, _ := svc.Store().GetCluster(context.Background(), sid, cluster)
+	secret := ""
+	if ok {
+		secret = cl.WebhookSecret
+	}
+	return reviewTokenWithSecret(svc, sid, cluster, secret, tok)
 }
 
 func TestEKSClusterAccessEntriesTokenReviewAndStopSession(t *testing.T) {
@@ -164,12 +177,13 @@ func TestEKSClusterAccessEntriesTokenReviewAndStopSession(t *testing.T) {
 	if !okAdmin || !strings.Contains(strings.Join(grpAdmin, ","), "system:masters") {
 		t.Fatalf("expected creator authenticated as system:masters, got ok=%v groups=%v", okAdmin, grpAdmin)
 	}
+	clRec, _, _ := svc.Store().GetCluster(ctx, admin.SessionID, "demo-eks")
 	pathBody, _ := json.Marshal(map[string]any{
 		"apiVersion": "authentication.k8s.io/v1",
 		"kind":       "TokenReview",
 		"spec":       map[string]string{"token": mintEKSToken("demo-eks", admin)},
 	})
-	pathReq := httptest.NewRequest(http.MethodPost, "/internal/eks/authenticate/"+admin.SessionID+"/demo-eks", bytes.NewReader(pathBody))
+	pathReq := httptest.NewRequest(http.MethodPost, "/internal/eks/authenticate/"+admin.SessionID+"/demo-eks/"+clRec.WebhookSecret, bytes.NewReader(pathBody))
 	pathRR := httptest.NewRecorder()
 	svc.HandleTokenReview(pathRR, pathReq)
 	var pathOut struct {
@@ -253,5 +267,100 @@ func TestEKSClusterAccessEntriesTokenReviewAndStopSession(t *testing.T) {
 	p2 := patchAPIServerManifest(p1)
 	if !strings.Contains(p1, "--authentication-token-webhook-config-file=/etc/kubernetes/pki/arena-webhook.yaml") || !strings.Contains(p1, "--authentication-token-webhook-version=v1") || p1 != p2 {
 		t.Fatalf("unexpected patchAPIServerManifest result:\n%s", p1)
+	}
+}
+
+func TestEKSRemediationSecurityChecks(t *testing.T) {
+	svc, _, _, admin, opCaller := setupEKS(t)
+	ctx := context.Background()
+	acct := admin.AccountID
+
+	cr := callEKS(svc, admin, http.MethodPost, "/clusters", map[string]any{
+		"name":    "sec-eks",
+		"roleArn": "arn:aws:iam::" + acct + ":role/ArenaAdmin",
+		"resourcesVpcConfig": map[string]any{
+			"subnetIds":        []string{"sub-1"},
+			"securityGroupIds": []string{"sg-1"},
+		},
+	})
+	if cr.Code != http.StatusOK {
+		t.Fatalf("CreateCluster failed: %d %s", cr.Code, cr.Body.String())
+	}
+
+	// Wrong or missing webhookSecret must be rejected.
+	if ok, _ := reviewTokenWithSecret(svc, admin.SessionID, "sec-eks", "", mintEKSToken("sec-eks", admin)); ok {
+		t.Fatalf("expected missing webhookSecret rejected")
+	}
+	if ok, _ := reviewTokenWithSecret(svc, admin.SessionID, "sec-eks", "wrong-secret", mintEKSToken("sec-eks", admin)); ok {
+		t.Fatalf("expected wrong webhookSecret rejected")
+	}
+
+	// Inactive session must be rejected.
+	svc.SetActiveSessionFunc(func() string { return "other-session" })
+	if ok, _ := reviewToken(svc, admin.SessionID, "sec-eks", mintEKSToken("sec-eks", admin)); ok {
+		t.Fatalf("expected inactive session rejected")
+	}
+	svc.SetActiveSessionFunc(func() string { return admin.SessionID })
+
+	// CreateAccessEntry rejects system:masters in kubernetesGroups and newlines in username/principalArn.
+	opRoleARN := "arn:aws:iam::" + acct + ":role/EksOperator"
+	if r := callEKS(svc, admin, http.MethodPost, "/clusters/sec-eks/access-entries", map[string]any{
+		"principalArn":     opRoleARN,
+		"kubernetesGroups": []string{"system:masters"},
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected system:masters group rejected, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEKS(svc, admin, http.MethodPost, "/clusters/sec-eks/access-entries", map[string]any{
+		"principalArn": opRoleARN,
+		"username":     "bad\nuser",
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected newline username rejected, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEKS(svc, admin, http.MethodPost, "/clusters/sec-eks/access-entries", map[string]any{
+		"principalArn": opRoleARN + "\ninjected",
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected newline principalArn rejected, got %d %s", r.Code, r.Body.String())
+	}
+
+	// Valid access entry + namespace-scope validation.
+	if r := callEKS(svc, admin, http.MethodPost, "/clusters/sec-eks/access-entries", map[string]any{
+		"principalArn": opRoleARN,
+	}); r.Code != http.StatusOK {
+		t.Fatalf("CreateAccessEntry failed: %d %s", r.Code, r.Body.String())
+	}
+	adminPolARN := "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+	if r := callEKS(svc, admin, http.MethodPost, "/clusters/sec-eks/access-entries/"+url.PathEscape(opRoleARN)+"/access-policies", map[string]any{
+		"policyArn":   adminPolARN,
+		"accessScope": map[string]any{"type": "namespace", "namespaces": []string{}},
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected empty namespaces rejected, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEKS(svc, admin, http.MethodPost, "/clusters/sec-eks/access-entries/"+url.PathEscape(opRoleARN)+"/access-policies", map[string]any{
+		"policyArn":   adminPolARN,
+		"accessScope": map[string]any{"type": "namespace", "namespaces": []string{"BAD_NS!"}},
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected invalid namespace rejected, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEKS(svc, admin, http.MethodPost, "/clusters/sec-eks/access-entries/"+url.PathEscape(opRoleARN)+"/access-policies", map[string]any{
+		"policyArn":   adminPolARN,
+		"accessScope": map[string]any{"type": "namespace", "namespaces": []string{"team-a"}},
+	}); r.Code != http.StatusOK {
+		t.Fatalf("namespace-scoped AssociateAccessPolicy failed: %d %s", r.Code, r.Body.String())
+	}
+	okOp, grpOp := reviewToken(svc, opCaller.SessionID, "sec-eks", mintEKSToken("sec-eks", opCaller))
+	if !okOp || strings.Contains(strings.Join(grpOp, ","), "system:masters") {
+		t.Fatalf("namespace-scoped ClusterAdminPolicy must NOT grant system:masters, got ok=%v groups=%v", okOp, grpOp)
+	}
+
+	// GetClusterKubeconfig returns IAM exec-plugin YAML and never static client key/cert.
+	kc, _, _, err := svc.GetClusterKubeconfig(ctx, admin.SessionID, acct, "sec-eks")
+	if err != nil {
+		t.Fatalf("GetClusterKubeconfig: %v", err)
+	}
+	if !strings.Contains(kc, "get-token") || !strings.Contains(kc, "command: aws") {
+		t.Fatalf("expected exec-plugin kubeconfig, got:\n%s", kc)
+	}
+	if strings.Contains(kc, "client-key-data") || strings.Contains(kc, "client-certificate-data") {
+		t.Fatalf("kubeconfig must not leak static client cert/key:\n%s", kc)
 	}
 }

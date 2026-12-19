@@ -107,11 +107,15 @@ export function ECRPage() {
 
   const handleSavePolicy = async () => {
     if (!activeRepo) return;
+    if (!policyDraft.trim()) {
+      notifyError("SetRepositoryPolicy failed", "Policy JSON is required");
+      return;
+    }
     setBusy(true);
     try {
       await awsJson("ecr", TARGET, "SetRepositoryPolicy", {
         repositoryName: activeRepo.repositoryName,
-        policyText: policyDraft || activePolicy,
+        policyText: policyDraft.trim(),
       }, "1.1", activeRegion);
       notifySuccess("Saved repository policy");
       await refresh();

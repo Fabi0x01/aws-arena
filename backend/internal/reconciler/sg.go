@@ -2,6 +2,8 @@ package reconciler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -329,11 +331,8 @@ func (r *Reconciler) buildContainerSGScript(ctx context.Context, sessionID, acco
 }
 
 func (r *Reconciler) applySGScript(ctx context.Context, sessionID, containerID, script string) error {
-	shortID := containerID
-	if len(shortID) > 12 {
-		shortID = shortID[:12]
-	}
-	helperName := fmt.Sprintf("aws-arena-sg-helper-%s", shortID)
+	sum := sha256.Sum256([]byte(containerID))
+	helperName := "aws-arena-sg-helper-" + hex.EncodeToString(sum[:8])
 	_ = r.docker.StopRemoveContainer(ctx, helperName)
 	id, err := r.docker.RunContainer(ctx, dockerctl.ContainerSpec{
 		Name:        helperName,

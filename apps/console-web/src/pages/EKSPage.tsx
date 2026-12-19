@@ -290,8 +290,13 @@ export function EKSPage() {
                         cell: (n) => (
                           <Button
                             onClick={async () => {
-                              await awsRest("eks", "DeleteNodegroup", "DELETE", `/clusters/${encodeURIComponent(activeCluster.name)}/node-groups/${encodeURIComponent(n.nodegroupName)}`, { region: activeRegion });
-                              await refresh();
+                              try {
+                                await awsRest("eks", "DeleteNodegroup", "DELETE", `/clusters/${encodeURIComponent(activeCluster.name)}/node-groups/${encodeURIComponent(n.nodegroupName)}`, { region: activeRegion });
+                                notifySuccess(`Deleted node group ${n.nodegroupName}`);
+                                await refresh();
+                              } catch (err) {
+                                notifyError("DeleteNodegroup failed", String(err));
+                              }
                             }}
                           >
                             Delete
@@ -336,8 +341,13 @@ export function EKSPage() {
                             </Button>
                             <Button
                               onClick={async () => {
-                                await awsRest("eks", "DeleteAccessEntry", "DELETE", `/clusters/${encodeURIComponent(activeCluster.name)}/access-entries/${encodeURIComponent(e.principalArn)}`, { region: activeRegion });
-                                await refresh();
+                                try {
+                                  await awsRest("eks", "DeleteAccessEntry", "DELETE", `/clusters/${encodeURIComponent(activeCluster.name)}/access-entries/${encodeURIComponent(e.principalArn)}`, { region: activeRegion });
+                                  notifySuccess(`Deleted access entry ${e.principalArn.split("/").pop() || e.principalArn}`);
+                                  await refresh();
+                                } catch (err) {
+                                  notifyError("DeleteAccessEntry failed", String(err));
+                                }
                               }}
                             >
                               Delete

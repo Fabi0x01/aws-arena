@@ -1,6 +1,7 @@
 package eks
 
 import (
+	"crypto/hmac"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -61,6 +62,7 @@ func writeTokenReview(w http.ResponseWriter, apiVersion string, authenticated bo
 func (s *Service) HandleTokenReview(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("session")
 	clusterName := r.PathValue("cluster")
+	hookSecret := r.PathValue("secret")
 	if sid == "" || clusterName == "" {
 		if rest, ok := strings.CutPrefix(r.URL.EscapedPath(), "/internal/eks/authenticate/"); ok && rest != "" {
 			segs := strings.Split(strings.Trim(rest, "/"), "/")
@@ -79,6 +81,13 @@ func (s *Service) HandleTokenReview(w http.ResponseWriter, r *http.Request) {
 						clusterName = segs[1]
 					}
 				}
+				if len(segs) >= 3 && hookSecret == "" {
+					if u, err := url.PathUnescape(segs[2]); err == nil {
+						hookSecret = u
+					} else {
+						hookSecret = segs[2]
+					}
+				}
 			}
 		}
 	}
@@ -89,10 +98,17 @@ func (s *Service) HandleTokenReview(w http.ResponseWriter, r *http.Request) {
 		clusterName = r.URL.Query().Get("cluster")
 	}
 	if sid == "" || clusterName == "" {
-		writeTokenReview(w, "", false, "", nil, "missing session or cluster query parameter")
+		writeTokenReview(w, "", false, "", nil, "missing session or cluster parameter")
 		return
 	}
+	if s.activeSession != nil {
+		if active := s.activeSession(); active == "" || active != sid {
+			writeTokenReview(w, "", false, "", nil, "session inactive")
+			return
+		}
+	}
 	var tr tokenReviewReq
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(&tr); err != nil {
 		writeTokenReview(w, "", false, "", nil, "invalid TokenReview JSON")
 		return
@@ -140,6 +156,10 @@ func (s *Service) HandleTokenReview(w http.ResponseWriter, r *http.Request) {
 		writeTokenReview(w, apiVer, false, "", nil, "cluster not found or account mismatch")
 		return
 	}
+	if cl.WebhookSecret != "" && !hmac.Equal([]byte(hookSecret), []byte(cl.WebhookSecret)) {
+		writeTokenReview(w, apiVer, false, "", nil, "invalid webhook secret")
+		return
+	}
 
 	canonARN := canonicalIAMPrincipal(caller.PrincipalARN)
 	entryID := accessEntryID(clusterName, canonARN)
@@ -163,6 +183,9 @@ func (s *Service) HandleTokenReview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, g := range entry.KubernetesGroups {
+		if strings.HasPrefix(g, "system:") || strings.HasPrefix(g, "aws:") || strings.HasPrefix(g, "eks:") {
+			continue
+		}
 		addGroup(g)
 	}
 
@@ -171,7 +194,7 @@ func (s *Service) HandleTokenReview(w http.ResponseWriter, r *http.Request) {
 		if pol.ClusterName != clusterName || canonicalIAMPrincipal(pol.PrincipalArn) != canonicalIAMPrincipal(entry.PrincipalArn) {
 			continue
 		}
-		if pol.PolicyArn == "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy" && pol.AccessScope.Type != "namespace" {
+		if pol.PolicyArn == "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy" && pol.AccessScope.Type == "cluster" {
 			addGroup("system:masters")
 		}
 	}

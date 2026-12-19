@@ -198,19 +198,22 @@ func main() {
 		eval.Invalidate(sid)
 		return nil
 	})
-	ecrStore := ecr.NewStore(store)
-	ecrSvc = ecr.NewService(ecrStore, iamStore, eval, filepath.Dir(dbPath), envOr("ARENA_ECR_ENDPOINT", "127.0.0.1:5000"), func() string {
+	activeSessionID := func() string {
 		if s := sm.Active(); s != nil {
 			return s.ID
 		}
 		return ""
-	})
+	}
+	ecrStore := ecr.NewStore(store)
+	ecrSvc = ecr.NewService(ecrStore, iamStore, eval, filepath.Dir(dbPath), envOr("ARENA_ECR_ENDPOINT", "127.0.0.1:5000"), activeSessionID)
 	ecsStore := ecs.NewStore(store)
 	ecsSvc = ecs.NewService(ecsStore, docker, ec2Store, rec, stsSvc, iamStore, eval, ecrSvc, elbv2Svc)
+	ecsSvc.SetActiveSessionFunc(activeSessionID)
 	elbv2Svc.SetIPTargetResolver(ecsSvc.ResolveIPTarget)
 	eksStore := eks.NewStore(store)
 	eksDriver := eks.NewKindDriver(docker, ec2Store, rec, envOr("ARENA_EKS_NODE_IMAGE", "kindest/node:v1.32.2"), "http://"+envOr("ARENA_INTERNAL_GW", "aws-arena-core:4568"))
 	eksSvc = eks.NewService(eksStore, eksDriver, docker, ec2Store, stsSvc)
+	eksSvc.SetActiveSessionFunc(activeSessionID)
 	rec.SetExtraSGMembers(func(sctx context.Context, sid, acctID string) map[string][]string {
 		out := map[string][]string{}
 		for k, vs := range ecsSvc.ActiveSGMembers(sctx, sid, acctID) {
@@ -302,9 +305,12 @@ func main() {
 		}
 		if acct != "" && acct != caller.AccountID {
 			roleARN := fmt.Sprintf("arn:aws:iam::%s:role/OrganizationAccountAccessRole", acct)
-			if assumed, err := stsSvc.AssumeRoleInternal(lctx, caller, roleARN, "arena-logs", "", "", 900); err == nil && assumed != nil {
-				caller = assumed
+			assumed, err := stsSvc.AssumeRoleInternal(lctx, caller, roleARN, "arena-logs", "", "", 900)
+			if err != nil || assumed == nil {
+				log.Printf("shipCWLogs: failed assuming %s for session %s: %v", roleARN, sid, err)
+				return
 			}
+			caller = assumed
 		}
 		callLogs := func(op string, body map[string]any) {
 			raw, _ := json.Marshal(body)
@@ -495,6 +501,7 @@ func main() {
 	})
 
 	internalMux := http.NewServeMux()
+	internalMux.HandleFunc("/internal/eks/authenticate/{session}/{cluster}/{secret}", eksSvc.HandleTokenReview)
 	internalMux.HandleFunc("/internal/eks/authenticate/{session}/{cluster}", eksSvc.HandleTokenReview)
 	internalMux.HandleFunc("/internal/eks/authenticate", eksSvc.HandleTokenReview)
 	internalMux.HandleFunc("/internal/ecs/credentials/", ecsSvc.HandleContainerCredentials)
