@@ -1,0 +1,32 @@
+id: m5-soa-cloudwatch-logs-group-audit
+title: Create Missing CloudWatch Log Group for App Audits
+domain: Operations
+difficulty: easy
+cert_tracks: [SOA-C02]
+estimated_minutes: 10
+summary: Provision the /aws/app/orders CloudWatch log group and verify CloudTrail audit event recording.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Compliance requires a CloudWatch Logs group named `/aws/app/orders` before orders processing begins.
+  Create the log group `/aws/app/orders`.
+hints:
+  - Run `logs create-log-group --log-group-name /aws/app/orders`.
+setup_steps:
+  - id: other_lg
+    type: aws.call
+    service: logs
+    action: CreateLogGroup
+    params: { logGroupName: /aws/app/health }
+solution_steps:
+  - id: create_lg
+    type: aws.call
+    service: logs
+    action: CreateLogGroup
+    params: { logGroupName: /aws/app/orders }
+checks:
+  - id: lg_exists
+    label: CloudWatch log group /aws/app/orders exists
+    type: aws_resource_assert
+    params: { kind: log_group, name: /aws/app/orders }

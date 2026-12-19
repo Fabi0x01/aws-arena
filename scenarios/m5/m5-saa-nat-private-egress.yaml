@@ -1,0 +1,78 @@
+id: m5-saa-nat-private-egress
+title: Private Subnet Egress via NAT Gateway
+domain: Networking
+difficulty: medium
+cert_tracks: [SAA-C03, ANS-C01]
+estimated_minutes: 15
+summary: Deploy a NAT Gateway in the public subnet and route private subnet 0.0.0.0/0 traffic through it.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The VPC has a public subnet (`10.103.1.0/24`) attached to an Internet Gateway and an isolated private subnet (`10.103.2.0/24`).
+  Allocate an Elastic IP, launch a NAT Gateway in the public subnet, and add a `0.0.0.0/0` route on the private route table targeting the NAT Gateway.
+hints:
+  - Allocate an EIP with `allocate-address`, then run `create-nat-gateway` in the public subnet.
+  - Add route `0.0.0.0/0` -> `nat-*` on the private route table.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.103.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: pub_sub
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: "10.103.1.0/24" }
+    save: { pub_sub: SubnetId }
+  - id: priv_sub
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: "10.103.2.0/24" }
+    save: { priv_sub: SubnetId }
+  - id: igw
+    type: aws.call
+    service: ec2
+    action: CreateInternetGateway
+    save: { igw_id: InternetGatewayId }
+  - id: attach_igw
+    type: aws.call
+    service: ec2
+    action: AttachInternetGateway
+    params: { VpcId: "{{vpc_id}}", InternetGatewayId: "{{igw_id}}" }
+  - id: priv_rtb
+    type: aws.call
+    service: ec2
+    action: CreateRouteTable
+    params: { VpcId: "{{vpc_id}}" }
+    save: { priv_rtb: RouteTableId }
+  - id: assoc_priv
+    type: aws.call
+    service: ec2
+    action: AssociateRouteTable
+    params: { RouteTableId: "{{priv_rtb}}", SubnetId: "{{priv_sub}}" }
+solution_steps:
+  - id: eip
+    type: aws.call
+    service: ec2
+    action: AllocateAddress
+    save: { alloc_id: AllocationId }
+  - id: nat
+    type: aws.call
+    service: ec2
+    action: CreateNatGateway
+    params: { SubnetId: "{{pub_sub}}", AllocationId: "{{alloc_id}}" }
+    save: { nat_id: NatGatewayId }
+  - id: route
+    type: aws.call
+    service: ec2
+    action: CreateRoute
+    params: { RouteTableId: "{{priv_rtb}}", DestinationCidrBlock: "0.0.0.0/0", NatGatewayId: "{{nat_id}}" }
+checks:
+  - id: nat_route
+    label: Private route table sends 0.0.0.0/0 to NAT Gateway (nat-)
+    type: aws_resource_assert
+    params: { kind: route, route_table_id: "{{priv_rtb}}", destination_cidr: "0.0.0.0/0", target_prefix: "nat-" }

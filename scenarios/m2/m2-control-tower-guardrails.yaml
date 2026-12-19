@@ -2,6 +2,8 @@ id: m2-control-tower-guardrails
 title: Remediate Control Tower Detective Guardrail Findings
 domain: Governance
 difficulty: medium
+cert_tracks: [SAP-C02, SCS-C02]
+estimated_minutes: 20
 summary: Remediate an unrestricted SSH (TCP/22) Security Group flagged by Control Tower inside a governed Sandbox account.
 regions:
   - us-east-1

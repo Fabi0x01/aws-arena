@@ -1,0 +1,83 @@
+id: m5-sap-org-ou-move-scp-quarantine
+title: Quarantine Member Account Under Restricted OU
+domain: Governance
+difficulty: hard
+cert_tracks: [SAP-C02, SCS-C02]
+estimated_minutes: 20
+summary: Create a Quarantine OU, attach a Deny-all EC2 Launch SCP, and move the compromised workload account into Quarantine.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Security flagged member account `CompromisedApp` for immediate isolation.
+  Create an OU named `Quarantine` under the Organization root, create an SCP named `QuarantineDenyEC2` denying `ec2:RunInstances`, attach it to `Quarantine`, and move `CompromisedApp` into the `Quarantine` OU.
+hints:
+  - Use `organizations create-organizational-unit`, `create-policy`, `attach-policy`, and `move-account`.
+  - Verify `CompromisedApp` sits inside the `Quarantine` OU.
+setup_steps:
+  - id: org
+    type: aws.call
+    service: organizations
+    action: CreateOrganization
+    params: { FeatureSet: ALL }
+  - id: root
+    type: aws.call
+    service: organizations
+    action: ListRoots
+    save: { root_id: Id }
+  - id: enable_scp
+    type: aws.call
+    service: organizations
+    action: EnablePolicyType
+    params: { RootId: "{{root_id}}", PolicyType: SERVICE_CONTROL_POLICY }
+  - id: acct
+    type: aws.call
+    service: organizations
+    action: CreateAccount
+    params: { AccountName: CompromisedApp, Email: comp@example.com }
+    save: { acct_id: AccountId }
+solution_steps:
+  - id: ou
+    type: aws.call
+    service: organizations
+    action: CreateOrganizationalUnit
+    params: { ParentId: "{{root_id}}", Name: Quarantine }
+    save: { ou_id: Id }
+  - id: scp
+    type: aws.call
+    service: organizations
+    action: CreatePolicy
+    params:
+      Name: QuarantineDenyEC2
+      Description: Deny EC2 launches in Quarantine OU
+      Type: SERVICE_CONTROL_POLICY
+      Content: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"},{"Effect":"Deny","Action":"ec2:RunInstances","Resource":"*"}]}'
+    save: { scp_id: Id }
+  - id: attach
+    type: aws.call
+    service: organizations
+    action: AttachPolicy
+    params: { PolicyId: "{{scp_id}}", TargetId: "{{ou_id}}" }
+  - id: move
+    type: aws.call
+    service: organizations
+    action: MoveAccount
+    params: { AccountId: "{{acct_id}}", SourceParentId: "{{root_id}}", DestinationParentId: "{{ou_id}}" }
+checks:
+  - id: acct_in_ou
+    label: CompromisedApp account moved into Quarantine OU
+    type: aws_resource_assert
+    params: { kind: org_account_ou, account_name: CompromisedApp, parent_ou_name: Quarantine }
+  - id: scp_exists
+    label: SCP QuarantineDenyEC2 exists
+    type: aws_resource_assert
+    params: { kind: org_scp, name: QuarantineDenyEC2 }
+  - id: deny_ec2
+    label: ec2:RunInstances is denied in CompromisedApp
+    type: iam_simulate_call
+    params:
+      account_id: "{{acct_id}}"
+      principal_arn: "arn:aws:iam::{{acct_id}}:role/OrganizationAccountAccessRole"
+      action: ec2:RunInstances
+      resource: "*"
+      expect_allowed: false

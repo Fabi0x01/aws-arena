@@ -68,3 +68,25 @@ func TestRunStepsSubstitutesVarBindings(t *testing.T) {
 		t.Fatalf("expected account 222222222222 substituted, got %q", seenAccount)
 	}
 }
+
+func TestAllCuratedScenariosValid30(t *testing.T) {
+	reg, err := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
+	if err != nil {
+		t.Fatalf("registry.Load: %v", err)
+	}
+	scens, err := LoadScenarios(filepath.Join("..", "..", "..", "scenarios"), reg)
+	if err != nil {
+		t.Fatalf("LoadScenarios: %v", err)
+	}
+	if len(scens) != 30 {
+		t.Fatalf("expected 30 curated scenarios across m1..m5, got %d", len(scens))
+	}
+	for _, sc := range scens {
+		if errs := ValidateScenarioEnvelope(sc, reg); len(errs) > 0 {
+			t.Fatalf("scenario %s failed validation: %v", sc.ID, errs)
+		}
+		if len(sc.CertTracks) == 0 {
+			t.Fatalf("scenario %s missing cert_tracks", sc.ID)
+		}
+	}
+}

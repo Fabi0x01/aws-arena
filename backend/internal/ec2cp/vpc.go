@@ -3,12 +3,99 @@ package ec2cp
 import (
 	"fmt"
 	"net/http"
+	"net/url"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
+
+func boolPtr(v bool) *bool { return &v }
+
+func parseTagSpecs(f url.Values) map[string]string {
+	tags := map[string]string{}
+	for i := 1; i <= 20; i++ {
+		if f.Get(fmt.Sprintf("TagSpecification.%d.ResourceType", i)) == "" && f.Get(fmt.Sprintf("TagSpecification.%d.Tag.1.Key", i)) == "" {
+			break
+		}
+		for j := 1; j <= 50; j++ {
+			k := f.Get(fmt.Sprintf("TagSpecification.%d.Tag.%d.Key", i, j))
+			if k == "" {
+				break
+			}
+			tags[k] = f.Get(fmt.Sprintf("TagSpecification.%d.Tag.%d.Value", i, j))
+		}
+	}
+	return tags
+}
+
+func formatTagSet(tags map[string]string) string {
+	if len(tags) == 0 {
+		return "<tagSet/>"
+	}
+	keys := make([]string, 0, len(tags))
+	for k := range tags {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString("<tagSet>")
+	for _, k := range keys {
+		fmt.Fprintf(&b, "<item><key>%s</key><value>%s</value></item>", xmlEsc(k), xmlEsc(tags[k]))
+	}
+	b.WriteString("</tagSet>")
+	return b.String()
+}
+
+func parseListParams(f url.Values, prefix string) []string {
+	var out []string
+	for i := 1; i <= 100; i++ {
+		v := f.Get(fmt.Sprintf("%s.%d", prefix, i))
+		if v == "" {
+			break
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func parseFilters(f url.Values) map[string][]string {
+	out := map[string][]string{}
+	for i := 1; i <= 50; i++ {
+		name := f.Get(fmt.Sprintf("Filter.%d.Name", i))
+		if name == "" {
+			break
+		}
+		vals := parseListParams(f, fmt.Sprintf("Filter.%d.Value", i))
+		if len(vals) > 0 {
+			out[name] = append(out[name], vals...)
+		}
+	}
+	return out
+}
+
+func matchTagFilter(filters map[string][]string, tags map[string]string) bool {
+	for k, vals := range filters {
+		if strings.HasPrefix(k, "tag:") {
+			tk := strings.TrimPrefix(k, "tag:")
+			tv, exists := tags[tk]
+			if !exists || !slices.Contains(vals, tv) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func boolVal(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
+}
 
 func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
 	ctx := r.Context()
@@ -37,7 +124,11 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 				}
 			}
 		}
-		v := VPC{ID: newID("vpc"), AccountID: acct, Region: reg, CidrBlock: cidr, State: "available", Tags: map[string]string{}}
+		v := VPC{
+			ID: newID("vpc"), AccountID: acct, Region: reg, CidrBlock: cidr, State: "available",
+			EnableDnsSupport: boolPtr(true), EnableDnsHostnames: boolPtr(true),
+			Tags: parseTagSpecs(f),
+		}
 		_ = s.store.Put(ctx, sid, acct, reg, "vpc", v.ID, v)
 		s.emit(sid, "vpc", v.ID)
 
@@ -64,16 +155,85 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			Egress: []SGRule{{Protocol: "-1", CidrIP: "0.0.0.0/0"}},
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateVpcResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpc><vpcId>%s</vpcId><state>available</state><cidrBlock>%s</cidrBlock><isDefault>false</isDefault></vpc></CreateVpcResponse>`, v.ID, xmlEsc(v.CidrBlock)))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateVpcResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpc><vpcId>%s</vpcId><ownerId>%s</ownerId><state>available</state><cidrBlock>%s</cidrBlock><dhcpOptionsId>dopt-arena</dhcpOptionsId><instanceTenancy>default</instanceTenancy><isDefault>false</isDefault>%s</vpc></CreateVpcResponse>`, v.ID, xmlEsc(acct), xmlEsc(v.CidrBlock), formatTagSet(v.Tags)))
 		return true
 
 	case "DescribeVpcs":
 		vpcs, _ := ListTypedByAccount[VPC](ctx, s.store, sid, acct, "vpc")
+		ids := parseListParams(f, "VpcId")
+		filters := parseFilters(f)
 		var items strings.Builder
 		for _, v := range vpcs {
-			fmt.Fprintf(&items, `<item><vpcId>%s</vpcId><state>%s</state><cidrBlock>%s</cidrBlock></item>`, v.ID, v.State, xmlEsc(v.CidrBlock))
+			if len(ids) > 0 && !slices.Contains(ids, v.ID) {
+				continue
+			}
+			if fv, ok := filters["vpc-id"]; ok && !slices.Contains(fv, v.ID) {
+				continue
+			}
+			if fv, ok := filters["cidr"]; ok && !slices.Contains(fv, v.CidrBlock) {
+				continue
+			}
+			if fv, ok := filters["cidr-block"]; ok && !slices.Contains(fv, v.CidrBlock) {
+				continue
+			}
+			if fv, ok := filters["is-default"]; ok && !slices.Contains(fv, "false") {
+				continue
+			}
+			if fv, ok := filters["state"]; ok && !slices.Contains(fv, v.State) {
+				continue
+			}
+			if !matchTagFilter(filters, v.Tags) {
+				continue
+			}
+			owner := v.AccountID
+			if owner == "" {
+				owner = acct
+			}
+			fmt.Fprintf(&items, `<item><vpcId>%s</vpcId><ownerId>%s</ownerId><state>%s</state><cidrBlock>%s</cidrBlock><dhcpOptionsId>dopt-arena</dhcpOptionsId><instanceTenancy>default</instanceTenancy><isDefault>false</isDefault>%s</item>`, v.ID, xmlEsc(owner), v.State, xmlEsc(v.CidrBlock), formatTagSet(v.Tags))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcSet>%s</vpcSet></DescribeVpcsResponse>`, items.String()))
+		return true
+
+	case "DescribeVpcAttribute":
+		id := f.Get("VpcId")
+		var v VPC
+		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+id)
+			return true
+		}
+		attr := f.Get("Attribute")
+		switch attr {
+		case "enableDnsSupport":
+			writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcAttributeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcId>%s</vpcId><enableDnsSupport><value>%t</value></enableDnsSupport></DescribeVpcAttributeResponse>`, v.ID, boolVal(v.EnableDnsSupport, true)))
+		case "enableDnsHostnames":
+			writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcAttributeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcId>%s</vpcId><enableDnsHostnames><value>%t</value></enableDnsHostnames></DescribeVpcAttributeResponse>`, v.ID, boolVal(v.EnableDnsHostnames, true)))
+		case "enableNetworkAddressUsageMetrics":
+			writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcAttributeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcId>%s</vpcId><enableNetworkAddressUsageMetrics><value>false</value></enableNetworkAddressUsageMetrics></DescribeVpcAttributeResponse>`, v.ID))
+		default:
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", "unsupported vpc attribute: "+attr)
+		}
+		return true
+
+	case "ModifyVpcAttribute":
+		id := f.Get("VpcId")
+		var v VPC
+		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+id)
+			return true
+		}
+		if raw := f.Get("EnableDnsSupport.Value"); raw != "" {
+			v.EnableDnsSupport = boolPtr(raw == "true")
+		}
+		if raw := f.Get("EnableDnsHostnames.Value"); raw != "" {
+			v.EnableDnsHostnames = boolPtr(raw == "true")
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "vpc", v.ID, v)
+		s.emit(sid, "vpc", v.ID)
+		writeEC2XML(w, http.StatusOK, `<ModifyVpcAttributeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></ModifyVpcAttributeResponse>`)
+		return true
+
+	case "DescribeAccountAttributes":
+		writeEC2XML(w, http.StatusOK, `<DescribeAccountAttributesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><accountAttributeSet><item><attributeName>supported-platforms</attributeName><attributeValueSet><item><attributeValue>VPC</attributeValue></item></attributeValueSet></item><item><attributeName>default-vpc</attributeName><attributeValueSet><item><attributeValue>none</attributeValue></item></attributeValueSet></item></accountAttributeSet></DescribeAccountAttributesResponse>`)
 		return true
 
 	case "DeleteVpc":
@@ -105,17 +265,44 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		if az == "" {
 			az = reg + "a"
 		}
-		sub := Subnet{ID: newID("subnet"), VpcID: vpcID, AccountID: acct, Region: reg, CidrBlock: cidr, AvailabilityZone: az, RouterIP: routerIP, DNSIP: dnsIP}
+		sub := Subnet{ID: newID("subnet"), VpcID: vpcID, AccountID: acct, Region: reg, CidrBlock: cidr, AvailabilityZone: az, RouterIP: routerIP, DNSIP: dnsIP, Tags: parseTagSpecs(f)}
 		_ = s.store.Put(ctx, sid, acct, reg, "subnet", sub.ID, sub)
 		s.emit(sid, "subnet", sub.ID)
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateSubnetResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><subnet><subnetId>%s</subnetId><vpcId>%s</vpcId><cidrBlock>%s</cidrBlock><availabilityZone>%s</availabilityZone><state>available</state></subnet></CreateSubnetResponse>`, sub.ID, sub.VpcID, xmlEsc(sub.CidrBlock), xmlEsc(sub.AvailabilityZone)))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateSubnetResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><subnet><subnetId>%s</subnetId><ownerId>%s</ownerId><vpcId>%s</vpcId><cidrBlock>%s</cidrBlock><availabilityZone>%s</availabilityZone><mapPublicIpOnLaunch>%t</mapPublicIpOnLaunch><state>available</state>%s</subnet></CreateSubnetResponse>`, sub.ID, xmlEsc(acct), sub.VpcID, xmlEsc(sub.CidrBlock), xmlEsc(sub.AvailabilityZone), sub.MapPublicIPOnLaunch, formatTagSet(sub.Tags)))
 		return true
 
 	case "DescribeSubnets":
 		subs, _ := ListTypedByAccount[Subnet](ctx, s.store, sid, acct, "subnet")
+		ids := parseListParams(f, "SubnetId")
+		filters := parseFilters(f)
 		var items strings.Builder
 		for _, sub := range subs {
-			fmt.Fprintf(&items, `<item><subnetId>%s</subnetId><vpcId>%s</vpcId><cidrBlock>%s</cidrBlock><availabilityZone>%s</availabilityZone><mapPublicIpOnLaunch>%t</mapPublicIpOnLaunch><state>available</state></item>`, sub.ID, sub.VpcID, xmlEsc(sub.CidrBlock), xmlEsc(sub.AvailabilityZone), sub.MapPublicIPOnLaunch)
+			if len(ids) > 0 && !slices.Contains(ids, sub.ID) {
+				continue
+			}
+			if fv, ok := filters["subnet-id"]; ok && !slices.Contains(fv, sub.ID) {
+				continue
+			}
+			if fv, ok := filters["vpc-id"]; ok && !slices.Contains(fv, sub.VpcID) {
+				continue
+			}
+			if fv, ok := filters["cidr-block"]; ok && !slices.Contains(fv, sub.CidrBlock) {
+				continue
+			}
+			if fv, ok := filters["cidr"]; ok && !slices.Contains(fv, sub.CidrBlock) {
+				continue
+			}
+			if fv, ok := filters["availability-zone"]; ok && !slices.Contains(fv, sub.AvailabilityZone) {
+				continue
+			}
+			if !matchTagFilter(filters, sub.Tags) {
+				continue
+			}
+			owner := sub.AccountID
+			if owner == "" {
+				owner = acct
+			}
+			fmt.Fprintf(&items, `<item><subnetId>%s</subnetId><ownerId>%s</ownerId><vpcId>%s</vpcId><cidrBlock>%s</cidrBlock><availabilityZone>%s</availabilityZone><mapPublicIpOnLaunch>%t</mapPublicIpOnLaunch><state>available</state>%s</item>`, sub.ID, xmlEsc(owner), sub.VpcID, xmlEsc(sub.CidrBlock), xmlEsc(sub.AvailabilityZone), sub.MapPublicIPOnLaunch, formatTagSet(sub.Tags))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSubnetsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><subnetSet>%s</subnetSet></DescribeSubnetsResponse>`, items.String()))
 		return true
@@ -147,10 +334,10 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "CreateInternetGateway":
-		igw := InternetGateway{ID: newID("igw"), AccountID: acct, Region: reg}
+		igw := InternetGateway{ID: newID("igw"), AccountID: acct, Region: reg, Tags: parseTagSpecs(f)}
 		_ = s.store.Put(ctx, sid, acct, reg, "igw", igw.ID, igw)
 		s.emit(sid, "igw", igw.ID)
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateInternetGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><internetGateway><internetGatewayId>%s</internetGatewayId></internetGateway></CreateInternetGatewayResponse>`, igw.ID))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateInternetGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><internetGateway><internetGatewayId>%s</internetGatewayId><ownerId>%s</ownerId>%s</internetGateway></CreateInternetGatewayResponse>`, igw.ID, xmlEsc(acct), formatTagSet(igw.Tags)))
 		return true
 
 	case "AttachInternetGateway":
@@ -200,13 +387,31 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeInternetGateways":
 		igws, _ := ListTypedByAccount[InternetGateway](ctx, s.store, sid, acct, "igw")
+		ids := parseListParams(f, "InternetGatewayId")
+		filters := parseFilters(f)
 		var items strings.Builder
 		for _, g := range igws {
+			if len(ids) > 0 && !slices.Contains(ids, g.ID) {
+				continue
+			}
+			if fv, ok := filters["internet-gateway-id"]; ok && !slices.Contains(fv, g.ID) {
+				continue
+			}
+			if fv, ok := filters["attachment.vpc-id"]; ok && !slices.Contains(fv, g.VpcID) {
+				continue
+			}
+			if !matchTagFilter(filters, g.Tags) {
+				continue
+			}
 			att := ""
 			if g.VpcID != "" {
-				att = fmt.Sprintf(`<item><vpcId>%s</vpcId><state>available</state></item>`, g.VpcID)
+				att = fmt.Sprintf(`<item><vpcId>%s</vpcId><state>available</state></item>`, xmlEsc(g.VpcID))
 			}
-			fmt.Fprintf(&items, `<item><internetGatewayId>%s</internetGatewayId><attachmentSet>%s</attachmentSet></item>`, g.ID, att)
+			owner := g.AccountID
+			if owner == "" {
+				owner = acct
+			}
+			fmt.Fprintf(&items, `<item><internetGatewayId>%s</internetGatewayId><ownerId>%s</ownerId><attachmentSet>%s</attachmentSet>%s</item>`, g.ID, xmlEsc(owner), att, formatTagSet(g.Tags))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeInternetGatewaysResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><internetGatewaySet>%s</internetGatewaySet></DescribeInternetGatewaysResponse>`, items.String()))
 		return true
@@ -288,10 +493,10 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
 			return true
 		}
-		rtb := RouteTable{ID: newID("rtb"), VpcID: vpcID, AccountID: acct, Region: reg, Routes: []Route{{DestinationCidrBlock: v.CidrBlock, GatewayID: "local"}}}
+		rtb := RouteTable{ID: newID("rtb"), VpcID: vpcID, AccountID: acct, Region: reg, Routes: []Route{{DestinationCidrBlock: v.CidrBlock, GatewayID: "local"}}, Tags: parseTagSpecs(f)}
 		_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
 		s.emit(sid, "rtb", rtb.ID)
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateRouteTableResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><routeTable><routeTableId>%s</routeTableId><vpcId>%s</vpcId></routeTable></CreateRouteTableResponse>`, rtb.ID, rtb.VpcID))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateRouteTableResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><routeTable><routeTableId>%s</routeTableId><ownerId>%s</ownerId><vpcId>%s</vpcId>%s</routeTable></CreateRouteTableResponse>`, rtb.ID, xmlEsc(acct), rtb.VpcID, formatTagSet(rtb.Tags)))
 		return true
 
 	case "CreateRoute", "ReplaceRoute":
@@ -449,17 +654,56 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeRouteTables":
 		rtbs, _ := ListTypedByAccount[RouteTable](ctx, s.store, sid, acct, "rtb")
+		ids := parseListParams(f, "RouteTableId")
+		filters := parseFilters(f)
 		var items strings.Builder
 		for _, rt := range rtbs {
+			if len(ids) > 0 && !slices.Contains(ids, rt.ID) {
+				continue
+			}
+			if fv, ok := filters["route-table-id"]; ok && !slices.Contains(fv, rt.ID) {
+				continue
+			}
+			if fv, ok := filters["vpc-id"]; ok && !slices.Contains(fv, rt.VpcID) {
+				continue
+			}
+			if fv, ok := filters["association.main"]; ok {
+				want := strconv.FormatBool(rt.IsMain)
+				if !slices.Contains(fv, want) {
+					continue
+				}
+			}
+			if fv, ok := filters["association.subnet-id"]; ok {
+				hit := false
+				for _, sID := range rt.SubnetIDs {
+					if slices.Contains(fv, sID) {
+						hit = true
+						break
+					}
+				}
+				if !hit {
+					continue
+				}
+			}
+			if !matchTagFilter(filters, rt.Tags) {
+				continue
+			}
 			var routes strings.Builder
 			for _, r := range rt.Routes {
-				fmt.Fprintf(&routes, `<item><destinationCidrBlock>%s</destinationCidrBlock><gatewayId>%s</gatewayId><natGatewayId>%s</natGatewayId><vpcEndpointId>%s</vpcEndpointId><state>active</state></item>`, xmlEsc(r.DestinationCidrBlock), xmlEsc(r.GatewayID), xmlEsc(r.NatGatewayID), xmlEsc(r.VpcEndpointID))
+				fmt.Fprintf(&routes, `<item><destinationCidrBlock>%s</destinationCidrBlock><gatewayId>%s</gatewayId><natGatewayId>%s</natGatewayId><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><vpcEndpointId>%s</vpcEndpointId><state>active</state></item>`, xmlEsc(r.DestinationCidrBlock), xmlEsc(r.GatewayID), xmlEsc(r.NatGatewayID), xmlEsc(r.VpcPeeringConnectionID), xmlEsc(r.VpcEndpointID))
 			}
 			var assocs strings.Builder
-			for _, sub := range rt.SubnetIDs {
-				fmt.Fprintf(&assocs, `<item><routeTableAssociationId>rtbassoc-%s-%s</routeTableAssociationId><routeTableId>%s</routeTableId><subnetId>%s</subnetId></item>`, rt.ID, sub, rt.ID, sub)
+			if rt.IsMain {
+				fmt.Fprintf(&assocs, `<item><routeTableAssociationId>rtbassoc-%s-main</routeTableAssociationId><routeTableId>%s</routeTableId><main>true</main></item>`, rt.ID, rt.ID)
 			}
-			fmt.Fprintf(&items, `<item><routeTableId>%s</routeTableId><vpcId>%s</vpcId><routeSet>%s</routeSet><associationSet>%s</associationSet></item>`, rt.ID, rt.VpcID, routes.String(), assocs.String())
+			for _, sub := range rt.SubnetIDs {
+				fmt.Fprintf(&assocs, `<item><routeTableAssociationId>rtbassoc-%s-%s</routeTableAssociationId><routeTableId>%s</routeTableId><subnetId>%s</subnetId><main>false</main></item>`, xmlEsc(rt.ID), xmlEsc(sub), xmlEsc(rt.ID), xmlEsc(sub))
+			}
+			owner := rt.AccountID
+			if owner == "" {
+				owner = acct
+			}
+			fmt.Fprintf(&items, `<item><routeTableId>%s</routeTableId><ownerId>%s</ownerId><vpcId>%s</vpcId><routeSet>%s</routeSet><associationSet>%s</associationSet>%s</item>`, rt.ID, xmlEsc(owner), rt.VpcID, routes.String(), assocs.String(), formatTagSet(rt.Tags))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeRouteTablesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><routeTableSet>%s</routeTableSet></DescribeRouteTablesResponse>`, items.String()))
 		return true
@@ -539,6 +783,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			ID: newID("sg"), VpcID: vpcID, AccountID: acct, Region: reg,
 			Name: f.Get("GroupName"), Description: f.Get("GroupDescription"),
 			Egress: []SGRule{{Protocol: "-1", CidrIP: "0.0.0.0/0"}},
+			Tags:   parseTagSpecs(f),
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
 		s.emit(sid, "sg", sg.ID)
@@ -547,6 +792,9 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeSecurityGroups":
 		sgs, _ := ListTypedByAccount[SecurityGroup](ctx, s.store, sid, acct, "sg")
+		ids := parseListParams(f, "GroupId")
+		names := parseListParams(f, "GroupName")
+		filters := parseFilters(f)
 		formatRules := func(rules []SGRule) string {
 			var rb strings.Builder
 			for _, rl := range rules {
@@ -555,7 +803,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 					fmt.Fprintf(&ranges, `<item><cidrIp>%s</cidrIp></item>`, xmlEsc(rl.CidrIP))
 				}
 				if rl.SourceSecurityGroupID != "" {
-					fmt.Fprintf(&pairs, `<item><groupId>%s</groupId></item>`, xmlEsc(rl.SourceSecurityGroupID))
+					fmt.Fprintf(&pairs, `<item><groupId>%s</groupId><userId>%s</userId></item>`, xmlEsc(rl.SourceSecurityGroupID), xmlEsc(acct))
 				}
 				fmt.Fprintf(&rb, `<item><ipProtocol>%s</ipProtocol><fromPort>%d</fromPort><toPort>%d</toPort><ipRanges>%s</ipRanges><groups>%s</groups></item>`,
 					xmlEsc(rl.Protocol), rl.FromPort, rl.ToPort, ranges.String(), pairs.String())
@@ -564,10 +812,80 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		}
 		var items strings.Builder
 		for _, g := range sgs {
-			fmt.Fprintf(&items, `<item><groupId>%s</groupId><groupName>%s</groupName><vpcId>%s</vpcId><groupDescription>%s</groupDescription><ipPermissions>%s</ipPermissions><ipPermissionsEgress>%s</ipPermissionsEgress></item>`,
-				g.ID, xmlEsc(g.Name), g.VpcID, xmlEsc(g.Description), formatRules(g.Ingress), formatRules(g.Egress))
+			if len(ids) > 0 && !slices.Contains(ids, g.ID) {
+				continue
+			}
+			if len(names) > 0 && !slices.Contains(names, g.Name) {
+				continue
+			}
+			if fv, ok := filters["group-id"]; ok && !slices.Contains(fv, g.ID) {
+				continue
+			}
+			if fv, ok := filters["group-name"]; ok && !slices.Contains(fv, g.Name) {
+				continue
+			}
+			if fv, ok := filters["vpc-id"]; ok && !slices.Contains(fv, g.VpcID) {
+				continue
+			}
+			if !matchTagFilter(filters, g.Tags) {
+				continue
+			}
+			owner := g.AccountID
+			if owner == "" {
+				owner = acct
+			}
+			fmt.Fprintf(&items, `<item><groupId>%s</groupId><ownerId>%s</ownerId><groupName>%s</groupName><vpcId>%s</vpcId><groupDescription>%s</groupDescription><ipPermissions>%s</ipPermissions><ipPermissionsEgress>%s</ipPermissionsEgress>%s</item>`,
+				g.ID, xmlEsc(owner), xmlEsc(g.Name), g.VpcID, xmlEsc(g.Description), formatRules(g.Ingress), formatRules(g.Egress), formatTagSet(g.Tags))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSecurityGroupsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><securityGroupInfo>%s</securityGroupInfo></DescribeSecurityGroupsResponse>`, items.String()))
+		return true
+
+	case "DescribeSecurityGroupRules":
+		sgs, _ := ListTypedByAccount[SecurityGroup](ctx, s.store, sid, acct, "sg")
+		ids := parseListParams(f, "SecurityGroupRuleId")
+		filters := parseFilters(f)
+		var items strings.Builder
+		emitRule := func(g SecurityGroup, owner string, isEgress bool, idx int, rl SGRule) {
+			rid := fmt.Sprintf("sgr-%s-%d-%t", strings.TrimPrefix(g.ID, "sg-"), idx, isEgress)
+			if len(ids) > 0 && !slices.Contains(ids, rid) {
+				return
+			}
+			if fv, ok := filters["security-group-rule-id"]; ok && !slices.Contains(fv, rid) {
+				return
+			}
+			cidrTag := ""
+			if rl.CidrIP != "" {
+				cidrTag = fmt.Sprintf("<cidrIpv4>%s</cidrIpv4>", xmlEsc(rl.CidrIP))
+			}
+			refTag := ""
+			if rl.SourceSecurityGroupID != "" {
+				refTag = fmt.Sprintf("<referencedGroupInfo><groupId>%s</groupId><userId>%s</userId></referencedGroupInfo>", xmlEsc(rl.SourceSecurityGroupID), xmlEsc(owner))
+			}
+			fmt.Fprintf(&items, `<item><securityGroupRuleId>%s</securityGroupRuleId><groupId>%s</groupId><groupOwnerId>%s</groupOwnerId><isEgress>%t</isEgress><ipProtocol>%s</ipProtocol><fromPort>%d</fromPort><toPort>%d</toPort>%s%s</item>`,
+				xmlEsc(rid), xmlEsc(g.ID), xmlEsc(owner), isEgress, xmlEsc(rl.Protocol), rl.FromPort, rl.ToPort, cidrTag, refTag)
+		}
+		for _, g := range sgs {
+			owner := g.AccountID
+			if owner == "" {
+				owner = acct
+			}
+			if fv, ok := filters["group-id"]; ok && !slices.Contains(fv, g.ID) {
+				continue
+			}
+			if fv, ok := filters["group-owner-id"]; ok && !slices.Contains(fv, owner) {
+				continue
+			}
+			if !matchTagFilter(filters, g.Tags) {
+				continue
+			}
+			for i, rl := range g.Ingress {
+				emitRule(g, owner, false, i, rl)
+			}
+			for i, rl := range g.Egress {
+				emitRule(g, owner, true, i, rl)
+			}
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSecurityGroupRulesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><securityGroupRuleSet>%s</securityGroupRuleSet></DescribeSecurityGroupRulesResponse>`, items.String()))
 		return true
 
 	case "AuthorizeSecurityGroupIngress", "AuthorizeSecurityGroupEgress":
@@ -674,10 +992,11 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 				{RuleNumber: 32767, Protocol: "-1", Action: "deny", Egress: false, CidrBlock: "0.0.0.0/0"},
 				{RuleNumber: 32767, Protocol: "-1", Action: "deny", Egress: true, CidrBlock: "0.0.0.0/0"},
 			},
+			Tags: parseTagSpecs(f),
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "nacl", acl.ID, acl)
 		s.emit(sid, "nacl", acl.ID)
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateNetworkAclResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><networkAcl><networkAclId>%s</networkAclId><vpcId>%s</vpcId></networkAcl></CreateNetworkAclResponse>`, acl.ID, acl.VpcID))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateNetworkAclResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><networkAcl><networkAclId>%s</networkAclId><ownerId>%s</ownerId><vpcId>%s</vpcId>%s</networkAcl></CreateNetworkAclResponse>`, acl.ID, xmlEsc(acct), acl.VpcID, formatTagSet(acl.Tags)))
 		return true
 
 	case "CreateNetworkAclEntry", "ReplaceNetworkAclEntry":
@@ -794,8 +1113,37 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeNetworkAcls":
 		acls, _ := ListTypedByAccount[NetworkAcl](ctx, s.store, sid, acct, "nacl")
+		ids := parseListParams(f, "NetworkAclId")
+		filters := parseFilters(f)
 		var items strings.Builder
 		for _, a := range acls {
+			if len(ids) > 0 && !slices.Contains(ids, a.ID) {
+				continue
+			}
+			if fv, ok := filters["network-acl-id"]; ok && !slices.Contains(fv, a.ID) {
+				continue
+			}
+			if fv, ok := filters["vpc-id"]; ok && !slices.Contains(fv, a.VpcID) {
+				continue
+			}
+			if fv, ok := filters["default"]; ok && !slices.Contains(fv, strconv.FormatBool(a.IsDefault)) {
+				continue
+			}
+			if fv, ok := filters["association.subnet-id"]; ok {
+				matched := false
+				for _, subID := range a.SubnetIDs {
+					if slices.Contains(fv, subID) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+			if !matchTagFilter(filters, a.Tags) {
+				continue
+			}
 			var entries strings.Builder
 			for _, e := range a.Entries {
 				portXML := ""
@@ -809,8 +1157,12 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			for _, subID := range a.SubnetIDs {
 				fmt.Fprintf(&assocs, `<item><networkAclId>%s</networkAclId><subnetId>%s</subnetId></item>`, a.ID, xmlEsc(subID))
 			}
-			fmt.Fprintf(&items, `<item><networkAclId>%s</networkAclId><vpcId>%s</vpcId><default>%t</default><entrySet>%s</entrySet><associationSet>%s</associationSet></item>`,
-				a.ID, a.VpcID, a.IsDefault, entries.String(), assocs.String())
+			owner := a.AccountID
+			if owner == "" {
+				owner = acct
+			}
+			fmt.Fprintf(&items, `<item><networkAclId>%s</networkAclId><ownerId>%s</ownerId><vpcId>%s</vpcId><default>%t</default><entrySet>%s</entrySet><associationSet>%s</associationSet>%s</item>`,
+				a.ID, xmlEsc(owner), a.VpcID, a.IsDefault, entries.String(), assocs.String(), formatTagSet(a.Tags))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeNetworkAclsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><networkAclSet>%s</networkAclSet></DescribeNetworkAclsResponse>`, items.String()))
 		return true

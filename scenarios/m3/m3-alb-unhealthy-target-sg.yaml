@@ -2,6 +2,8 @@ id: m3-alb-unhealthy-target-sg
 title: Fix Unhealthy ALB Target Blocked by Security Group
 domain: Networking & Load Balancing
 difficulty: easy
+cert_tracks: [SAA-C03, SOA-C02]
+estimated_minutes: 15
 summary: An Application Load Balancer target group reports its EC2 target unhealthy because the instance Security Group blocks TCP/80.
 regions:
   - us-east-1

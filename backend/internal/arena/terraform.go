@@ -1,0 +1,325 @@
+package arena
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+var (
+	tfTopBlockRe   = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_-]*)(?:\s+"([^"]*)")?(?:\s+"([^"]*)")?\s*\{$`)
+	tfResDataRe    = regexp.MustCompile(`(?is)\b(resource|data)\s+"([^"]+)"`)
+	tfAnyForbidRe  = regexp.MustCompile(`(?is)\b(module|provider|provisioner|backend|cloud)\s*(?:\{|")`)
+	tfDangerousFn  = regexp.MustCompile(`(?i)\b(file|filebase64|filebase64sha256|filebase64sha512|fileexists|fileset|filemd5|filesha1|filesha256|filesha512|templatefile|template_dir|abspath|pathexpand)\s*\(`)
+	tfTerraformBlk = regexp.MustCompile(`(?is)\bterraform\s*\{`)
+	tfHeredocStart = regexp.MustCompile(`^<<-?([A-Za-z_][A-Za-z0-9_]*)\r?\n`)
+)
+
+// stripHCLCommentsAndHeredocs removes #..., //... and /*...*/ comments outside strings
+// and replaces heredoc bodies with empty quoted strings so braces/quotes inside heredocs
+// cannot desync top-level block parsing. Returns an error on unclosed heredocs.
+func stripHCLCommentsAndHeredocs(src string) (string, error) {
+	var b strings.Builder
+	b.Grow(len(src))
+	inStr := false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if inStr {
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(src) {
+				i++
+				b.WriteByte(src[i])
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '<' && i+1 < len(src) && src[i+1] == '<' {
+			if m := tfHeredocStart.FindStringSubmatch(src[i:]); len(m) == 2 {
+				marker := m[1]
+				pos := i + len(m[0])
+				closed := false
+				for pos < len(src) {
+					endLine := strings.IndexByte(src[pos:], '\n')
+					var line string
+					var next int
+					if endLine < 0 {
+						line = src[pos:]
+						next = len(src)
+					} else {
+						line = src[pos : pos+endLine]
+						next = pos + endLine + 1
+					}
+					if strings.TrimSpace(strings.TrimSuffix(line, "\r")) == marker {
+						i = next - 1
+						closed = true
+						b.WriteString(`""` + "\n")
+						break
+					}
+					pos = next
+				}
+				if !closed {
+					return "", fmt.Errorf("unclosed HCL heredoc marker %q", marker)
+				}
+				continue
+			}
+		}
+		if c == '"' {
+			inStr = true
+			b.WriteByte(c)
+			continue
+		}
+		if c == '#' || (c == '/' && i+1 < len(src) && src[i+1] == '/') {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			if i < len(src) {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(src) && src[i+1] == '*' {
+			i += 2
+			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+				i++
+			}
+			i++
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String(), nil
+}
+
+// ValidateTerraformHCL enforces a strict allowlist for scenario Terraform HCL:
+// only variable, locals, output, and aws_* resource/data blocks are allowed.
+// Rejects modules, custom providers, terraform/backend/cloud blocks, provisioners,
+// and filesystem/template functions.
+func ValidateTerraformHCL(hcl string) error {
+	if strings.TrimSpace(hcl) == "" {
+		return fmt.Errorf("terraform_hcl is empty")
+	}
+	stripped, err := stripHCLCommentsAndHeredocs(hcl)
+	if err != nil {
+		return err
+	}
+	if tfTerraformBlk.MatchString(stripped) {
+		return fmt.Errorf("forbidden terraform configuration block (managed automatically by AWS Arena)")
+	}
+	if m := tfAnyForbidRe.FindStringSubmatch(stripped); len(m) >= 2 {
+		return fmt.Errorf("forbidden Terraform keyword %q", strings.ToLower(m[1]))
+	}
+	if m := tfDangerousFn.FindStringSubmatch(stripped); len(m) >= 2 {
+		return fmt.Errorf("forbidden Terraform filesystem function %q", strings.ToLower(m[1]))
+	}
+	for _, m := range tfResDataRe.FindAllStringSubmatch(stripped, -1) {
+		if len(m) >= 3 && !strings.HasPrefix(m[2], "aws_") {
+			return fmt.Errorf("forbidden Terraform %s type %q (only aws_* allowed)", strings.ToLower(m[1]), m[2])
+		}
+	}
+	// Walk top-level blocks (brace depth 0) using blockStart so multiline headers cannot bypass allowlist.
+	depth := 0
+	inStr := false
+	blockStart := 0
+	for i := 0; i < len(stripped); i++ {
+		c := stripped[i]
+		if inStr {
+			if c == '\\' && i+1 < len(stripped) {
+				i++
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			continue
+		}
+		if c == '{' {
+			if depth == 0 {
+				rawHeader := strings.Join(strings.Fields(stripped[blockStart:i+1]), " ")
+				m := tfTopBlockRe.FindStringSubmatch(rawHeader)
+				if len(m) < 2 {
+					return fmt.Errorf("invalid or disallowed top-level Terraform block header %q", rawHeader)
+				}
+				kind := m[1]
+				lbl1 := m[2]
+				switch kind {
+				case "variable", "locals", "output":
+				case "resource", "data":
+					if !strings.HasPrefix(lbl1, "aws_") {
+						return fmt.Errorf("forbidden Terraform %s type %q (only aws_* allowed)", kind, lbl1)
+					}
+				default:
+					return fmt.Errorf("forbidden top-level Terraform block %q", kind)
+				}
+			}
+			depth++
+		} else if c == '}' && depth > 0 {
+			depth--
+			if depth == 0 {
+				blockStart = i + 1
+			}
+		}
+	}
+	if depth != 0 {
+		return fmt.Errorf("unbalanced braces in Terraform HCL")
+	}
+	return nil
+}
+
+// DetectTerraformBin returns the configured OpenTofu/Terraform binary path or empty string.
+func DetectTerraformBin() string {
+	if env := strings.TrimSpace(os.Getenv("ARENA_TERRAFORM_BIN")); env != "" {
+		if p, err := exec.LookPath(env); err == nil {
+			return p
+		}
+	}
+	for _, name := range []string{"tofu", "terraform"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+func buildArenaProviderTF(gatewayURL, region, accessKey, secretKey string) string {
+	gw := strings.TrimRight(gatewayURL, "/")
+	if gw == "" {
+		gw = "http://127.0.0.1:4566"
+	}
+	if region == "" {
+		region = "us-east-1"
+	}
+	return fmt.Sprintf(`terraform {
+  required_providers {
+    aws = {
+      source = "hashicorp/aws"
+    }
+  }
+}
+
+provider "aws" {
+  region                      = %q
+  access_key                  = %q
+  secret_key                  = %q
+  s3_use_path_style           = true
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+
+  endpoints {
+    ec2            = %q
+    iam            = %q
+    sts            = %q
+    s3             = %q
+    kms            = %q
+    dynamodb       = %q
+    sqs            = %q
+    sns            = %q
+    lambda         = %q
+    elbv2          = %q
+    ecr            = %q
+    ecs            = %q
+    eks            = %q
+    logs           = %q
+    ssm            = %q
+    secretsmanager = %q
+    events         = %q
+    kinesis        = %q
+    apigateway     = %q
+  }
+}
+`, region, accessKey, secretKey,
+		gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw)
+}
+
+// RunTerraformSetup validates HCL, runs init + apply against gatewayURL in a temp dir
+// with a scrubbed environment, and returns flattened string outputs for CheckSpec substitution.
+func RunTerraformSetup(ctx context.Context, hcl, gatewayURL, region, accessKey, secretKey string) (map[string]string, error) {
+	if err := ValidateTerraformHCL(hcl); err != nil {
+		return nil, err
+	}
+	bin := DetectTerraformBin()
+	if bin == "" {
+		return nil, fmt.Errorf("terraform/tofu binary not found in PATH (set ARENA_TERRAFORM_BIN or install tofu/terraform)")
+	}
+	dir, err := os.MkdirTemp("", "aws-arena-tf-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+
+	if err := os.WriteFile(filepath.Join(dir, "arena_provider.tf"), []byte(buildArenaProviderTF(gatewayURL, region, accessKey, secretKey)), 0o600); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.tf"), []byte(hcl), 0o600); err != nil {
+		return nil, err
+	}
+
+	safeEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + dir,
+		"TMPDIR=" + dir,
+		"TF_IN_AUTOMATION=1",
+		"CHECKPOINT_DISABLE=1",
+	}
+	if cache := os.Getenv("TF_PLUGIN_CACHE_DIR"); cache != "" {
+		safeEnv = append(safeEnv, "TF_PLUGIN_CACHE_DIR="+cache)
+	}
+
+	run := func(timeout time.Duration, args ...string) (string, error) {
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		cmd := exec.CommandContext(cctx, bin, args...)
+		cmd.Dir = dir
+		cmd.Env = safeEnv
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			msg := strings.TrimSpace(errBuf.String())
+			if msg == "" {
+				msg = strings.TrimSpace(outBuf.String())
+			}
+			return "", fmt.Errorf("%s %s failed: %w: %s", filepath.Base(bin), strings.Join(args, " "), err, msg)
+		}
+		return outBuf.String(), nil
+	}
+
+	initArgs := []string{"init", "-backend=false", "-get=false", "-input=false", "-no-color"}
+	if pluginDir := strings.TrimSpace(os.Getenv("ARENA_TF_PLUGIN_DIR")); pluginDir != "" {
+		initArgs = append(initArgs, "-plugin-dir="+pluginDir)
+	}
+	if _, err := run(2*time.Minute, initArgs...); err != nil {
+		return nil, err
+	}
+	if _, err := run(3*time.Minute, "apply", "-auto-approve", "-input=false", "-no-color"); err != nil {
+		return nil, err
+	}
+	outJSON, err := run(30*time.Second, "output", "-json")
+	if err != nil {
+		return nil, fmt.Errorf("terraform output failed: %w", err)
+	}
+	if strings.TrimSpace(outJSON) == "" {
+		return map[string]string{}, nil
+	}
+	var parsed map[string]struct {
+		Value any `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(outJSON), &parsed); err != nil {
+		return nil, fmt.Errorf("parse terraform output JSON: %w", err)
+	}
+	vars := make(map[string]string, len(parsed))
+	for k, v := range parsed {
+		vars[k] = fmt.Sprint(v.Value)
+	}
+	return vars, nil
+}

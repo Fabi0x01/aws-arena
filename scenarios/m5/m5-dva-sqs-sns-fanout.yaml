@@ -1,0 +1,46 @@
+id: m5-dva-sqs-sns-fanout
+title: SNS-to-SQS Fan-Out Subscription Missing
+domain: Serverless
+difficulty: easy
+cert_tracks: [DVA-C02]
+estimated_minutes: 10
+summary: Subscribe the orders-billing SQS queue to the orders-events SNS topic to restore fan-out delivery.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The `orders-events` SNS topic publishes order confirmations, and the `orders-billing` SQS queue is waiting to consume them, but the SQS subscription is missing.
+  Create an SNS subscription with protocol `sqs` pointing to the `orders-billing` queue ARN.
+hints:
+  - Get the TopicArn for `orders-events` and the QueueArn for `orders-billing`.
+  - Run `sns subscribe --topic-arn ... --protocol sqs --notification-endpoint ...`.
+setup_steps:
+  - id: topic
+    type: aws.call
+    service: sns
+    action: CreateTopic
+    params: { Name: orders-events }
+    save: { topic_arn: TopicArn }
+  - id: queue
+    type: aws.call
+    service: sqs
+    action: CreateQueue
+    params: { QueueName: orders-billing }
+solution_steps:
+  - id: sub
+    type: aws.call
+    service: sns
+    action: Subscribe
+    params:
+      TopicArn: "{{topic_arn}}"
+      Protocol: sqs
+      Endpoint: arn:aws:sqs:us-east-1:111111111111:orders-billing
+checks:
+  - id: sqs_ok
+    label: SQS queue orders-billing exists
+    type: aws_resource_assert
+    params: { kind: sqs_queue, name: orders-billing }
+  - id: sns_sub_ok
+    label: SNS topic orders-events has an sqs subscription
+    type: aws_resource_assert
+    params: { kind: sns_subscription, topic_arn: "{{topic_arn}}", protocol: sqs }

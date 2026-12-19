@@ -12,13 +12,25 @@ type ActionExecutor func(ctx context.Context, step ActionStep) (map[string]any, 
 
 // RunSteps executes ActionSteps sequentially while substituting {{var}} bindings from prior Save maps.
 func RunSteps(ctx context.Context, steps []ActionStep, exec ActionExecutor) (map[string]string, error) {
-	vars := make(map[string]string)
+	return RunStepsWithVars(ctx, steps, nil, exec)
+}
+
+// RunStepsWithVars executes ActionSteps starting from an initial variable map.
+func RunStepsWithVars(ctx context.Context, steps []ActionStep, initial map[string]string, exec ActionExecutor) (map[string]string, error) {
+	vars := make(map[string]string, len(initial))
+	for k, v := range initial {
+		vars[k] = v
+	}
 	for _, st := range steps {
 		cp := st
 		cp.Account = substituteStr(st.Account, vars)
 		cp.Params = substituteMap(st.Params, vars)
 		cp.TargetInstance = substituteStr(st.TargetInstance, vars)
-		cp.Command = substituteStr(st.Command, vars)
+		if st.Type == "ec2.exec" {
+			cp.Command = substituteShellStr(st.Command, vars)
+		} else {
+			cp.Command = substituteStr(st.Command, vars)
+		}
 
 		out, err := exec(ctx, cp)
 		if err != nil {
@@ -64,6 +76,17 @@ func substituteAny(v any, vars map[string]string) any {
 func substituteStr(s string, vars map[string]string) string {
 	for k, v := range vars {
 		s = strings.ReplaceAll(s, "{{"+k+"}}", v)
+	}
+	return s
+}
+
+func shellSingleQuote(v string) string {
+	return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"
+}
+
+func substituteShellStr(s string, vars map[string]string) string {
+	for k, v := range vars {
+		s = strings.ReplaceAll(s, "{{"+k+"}}", shellSingleQuote(v))
 	}
 	return s
 }

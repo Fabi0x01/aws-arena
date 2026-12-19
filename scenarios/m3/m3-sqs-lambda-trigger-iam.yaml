@@ -2,6 +2,8 @@ id: m3-sqs-lambda-trigger-iam
 title: Grant SQS Consumer Permissions to Lambda Execution Role
 domain: Integration & IAM
 difficulty: easy
+cert_tracks: [DVA-C02, SAA-C03]
+estimated_minutes: 15
 summary: An SQS event-source mapping is wired to a Lambda function, but its execution role lacks sqs:ReceiveMessage and sqs:DeleteMessage permissions.
 regions:
   - us-east-1

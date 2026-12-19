@@ -1,0 +1,61 @@
+id: m5-saa-vpc-peering-blackhole
+title: VPC Peering Pending Acceptance & Missing Return Route
+domain: Networking
+difficulty: medium
+cert_tracks: [SAA-C03, ANS-C01]
+estimated_minutes: 15
+summary: Activate a pending VPC peering connection and add the missing return route so two VPCs can communicate.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  A VPC peering connection between `10.100.0.0/16` (App VPC) and `10.101.0.0/16` (Data VPC) is stuck in `pending-acceptance`, and the App route table lacks a route to `10.101.0.0/16`.
+  Accept the peering connection and add the route pointing to the peering connection ID.
+hints:
+  - List VPC peering connections to find the pending `pcx-*` ID.
+  - Run `accept-vpc-peering-connection`, then `create-route` on the App VPC route table for `10.101.0.0/16`.
+setup_steps:
+  - id: vpc_a
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.100.0.0/16" }
+    save: { vpc_a: VpcId }
+  - id: vpc_b
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.101.0.0/16" }
+    save: { vpc_b: VpcId }
+  - id: rtb_a
+    type: aws.call
+    service: ec2
+    action: CreateRouteTable
+    params: { VpcId: "{{vpc_a}}" }
+    save: { rtb_a: RouteTableId }
+  - id: pcx
+    type: aws.call
+    service: ec2
+    action: CreateVpcPeeringConnection
+    params: { VpcId: "{{vpc_a}}", PeerVpcId: "{{vpc_b}}" }
+    save: { pcx_id: VpcPeeringConnectionId }
+solution_steps:
+  - id: accept
+    type: aws.call
+    service: ec2
+    action: AcceptVpcPeeringConnection
+    params: { VpcPeeringConnectionId: "{{pcx_id}}" }
+  - id: route_ab
+    type: aws.call
+    service: ec2
+    action: CreateRoute
+    params: { RouteTableId: "{{rtb_a}}", DestinationCidrBlock: "10.101.0.0/16", VpcPeeringConnectionId: "{{pcx_id}}" }
+checks:
+  - id: pcx_active
+    label: VPC peering connection is active
+    type: aws_resource_assert
+    params: { kind: vpc_peering, status: active, vpc_id: "{{vpc_a}}" }
+  - id: route_exists
+    label: App VPC route table routes 10.101.0.0/16 to pcx-
+    type: aws_resource_assert
+    params: { kind: route, route_table_id: "{{rtb_a}}", destination_cidr: "10.101.0.0/16", target_prefix: "pcx-" }

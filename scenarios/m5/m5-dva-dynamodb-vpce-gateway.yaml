@@ -1,0 +1,57 @@
+id: m5-dva-dynamodb-vpce-gateway
+title: Private DynamoDB Table Access via Gateway VPC Endpoint
+domain: Serverless
+difficulty: medium
+cert_tracks: [DVA-C02, SAA-C03]
+estimated_minutes: 15
+summary: Create a Gateway VPC Endpoint for DynamoDB attached to the private route table so workloads reach the Orders table privately.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Table `OrdersTable` lives in DynamoDB, and private workloads run in a VPC with no Internet Gateway or NAT Gateway.
+  Create a Gateway VPC Endpoint for `com.amazonaws.us-east-1.dynamodb` associated with the private route table.
+hints:
+  - Inspect the VPC and private route table ID.
+  - Run `ec2 create-vpc-endpoint --vpc-endpoint-type Gateway --service-name com.amazonaws.us-east-1.dynamodb --route-table-ids <rtb-id>`.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.105.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: rtb
+    type: aws.call
+    service: ec2
+    action: CreateRouteTable
+    params: { VpcId: "{{vpc_id}}" }
+    save: { rtb_id: RouteTableId }
+  - id: table
+    type: aws.call
+    service: dynamodb
+    action: CreateTable
+    params:
+      TableName: OrdersTable
+      AttributeDefinitions: [{ AttributeName: pk, AttributeType: S }]
+      KeySchema: [{ AttributeName: pk, KeyType: HASH }]
+      BillingMode: PAY_PER_REQUEST
+solution_steps:
+  - id: vpce
+    type: aws.call
+    service: ec2
+    action: CreateVpcEndpoint
+    params:
+      VpcId: "{{vpc_id}}"
+      ServiceName: com.amazonaws.us-east-1.dynamodb
+      VpcEndpointType: Gateway
+      RouteTableId.1: "{{rtb_id}}"
+checks:
+  - id: ddb_table
+    label: DynamoDB table OrdersTable exists
+    type: aws_resource_assert
+    params: { kind: dynamodb_table, name: OrdersTable }
+  - id: ddb_vpce
+    label: Gateway VPC Endpoint for DynamoDB attached to route table
+    type: aws_resource_assert
+    params: { kind: vpce, service: com.amazonaws.us-east-1.dynamodb, route_table_id: "{{rtb_id}}" }

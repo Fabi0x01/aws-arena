@@ -10,12 +10,14 @@ type ReconcileEvent struct {
 }
 
 type VPC struct {
-	ID        string            `json:"id"`
-	AccountID string            `json:"account_id"`
-	Region    string            `json:"region"`
-	CidrBlock string            `json:"cidr_block"`
-	State     string            `json:"state"`
-	Tags      map[string]string `json:"tags,omitempty"`
+	ID                 string            `json:"id"`
+	AccountID          string            `json:"account_id"`
+	Region             string            `json:"region"`
+	CidrBlock          string            `json:"cidr_block"`
+	State              string            `json:"state"`
+	EnableDnsSupport   *bool             `json:"enable_dns_support,omitempty"`
+	EnableDnsHostnames *bool             `json:"enable_dns_hostnames,omitempty"`
+	Tags               map[string]string `json:"tags,omitempty"`
 }
 
 type Subnet struct {

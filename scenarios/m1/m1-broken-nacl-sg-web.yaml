@@ -2,6 +2,8 @@ id: m1-broken-nacl-sg-web
 title: Broken Public Web Server (Stateless NACL & SG)
 domain: Networking
 difficulty: easy
+cert_tracks: [SAA-C03, SOA-C02, ANS-C01]
+estimated_minutes: 15
 summary: Restore host-ingress HTTP access to a public EC2 web server blocked by its Network ACL and Security Group.
 regions:
   - us-east-1

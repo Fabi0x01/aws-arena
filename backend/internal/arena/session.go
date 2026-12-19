@@ -235,6 +235,19 @@ func (sm *SessionManager) StopSession(ctx context.Context) error {
 	return sm.stopSessionLocked(ctx)
 }
 
+// StopSessionIfID stops the active session only if its ID matches expectedID.
+func (sm *SessionManager) StopSessionIfID(ctx context.Context, expectedID string) error {
+	sm.lifecycleMu.Lock()
+	defer sm.lifecycleMu.Unlock()
+	sm.mu.Lock()
+	if sm.active == nil || sm.active.ID != expectedID {
+		sm.mu.Unlock()
+		return nil
+	}
+	sm.mu.Unlock()
+	return sm.stopSessionLocked(ctx)
+}
+
 func (sm *SessionManager) stopSessionLocked(ctx context.Context) error {
 	sm.mu.Lock()
 	if sm.active == nil {

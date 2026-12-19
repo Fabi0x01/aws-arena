@@ -1,0 +1,50 @@
+id: m5-dva-kinesis-stream-iam
+title: Kinesis Clickstream Producer IAM Access Denied
+domain: Serverless
+difficulty: medium
+cert_tracks: [DVA-C02]
+estimated_minutes: 15
+summary: Create the clickstream Kinesis data stream and grant ClickProducerRole kinesis:PutRecord permissions.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The analytics pipeline expects a Kinesis stream named `clickstream` (1 shard) and role `ClickProducerRole` authorized to call `kinesis:PutRecord`.
+  Create the stream and attach the missing IAM permission.
+hints:
+  - Run `kinesis create-stream --stream-name clickstream --shard-count 1`.
+  - Add an inline policy on `ClickProducerRole` allowing `kinesis:PutRecord`.
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: ClickProducerRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}'
+solution_steps:
+  - id: stream
+    type: aws.call
+    service: kinesis
+    action: CreateStream
+    params: { StreamName: clickstream, ShardCount: 1 }
+  - id: policy
+    type: aws.call
+    service: iam
+    action: PutRolePolicy
+    params:
+      RoleName: ClickProducerRole
+      PolicyName: AllowPutRecord
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kinesis:PutRecord","kinesis:PutRecords"],"Resource":"arn:aws:kinesis:us-east-1:111111111111:stream/clickstream"}]}'
+checks:
+  - id: stream_exists
+    label: Kinesis stream clickstream exists
+    type: aws_resource_assert
+    params: { kind: kinesis_stream, name: clickstream }
+  - id: can_put
+    label: ClickProducerRole is allowed kinesis:PutRecord on clickstream
+    type: iam_simulate_call
+    params:
+      principal_arn: arn:aws:iam::111111111111:role/ClickProducerRole
+      action: kinesis:PutRecord
+      resource: arn:aws:kinesis:us-east-1:111111111111:stream/clickstream
