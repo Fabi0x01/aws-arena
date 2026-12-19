@@ -113,6 +113,8 @@ func (r *Reconciler) reconcileVPCs(
 		vpceScript, hasActiveVPCE := r.buildVPCEScript(v, vpcSubs, rtbs, vpces)
 		if hasActiveVPCE {
 			_ = r.docker.ConnectNetwork(ctx, "aws-arena-mgmt", routerName, "")
+		} else {
+			_ = r.docker.DisconnectNetwork(ctx, "aws-arena-mgmt", routerName)
 		}
 		if vpceScript != "" {
 			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", vpceScript})

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
 	"net/http"
 	"net/url"
 	"strings"
@@ -553,7 +554,7 @@ func (h *Handler) registerM3Routes() {
 		}
 		if code, body := h.callGateway(r.Context(), caller, reg, "monitoring", http.MethodPost, "/",
 			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte("Action=ListMetrics")); code < 400 {
-			out["metrics"] = parseXMLBlocks(body, "member", []string{"Namespace", "MetricName"})
+			out["metrics"] = parseListMetricsXML(body)
 		} else {
 			errs["cloudwatch"] = body
 		}
@@ -622,6 +623,26 @@ func parseXMLBlocks(xmlBody, blockTag string, fields []string) []map[string]stri
 		if len(item) > 0 {
 			out = append(out, item)
 		}
+	}
+	return out
+}
+
+func parseListMetricsXML(xmlBody string) []map[string]string {
+	var parsed struct {
+		Metrics []struct {
+			Namespace  string `xml:"Namespace"`
+			MetricName string `xml:"MetricName"`
+		} `xml:"ListMetricsResult>Metrics>member"`
+	}
+	if err := xml.Unmarshal([]byte(xmlBody), &parsed); err != nil {
+		return []map[string]string{}
+	}
+	out := make([]map[string]string, 0, len(parsed.Metrics))
+	for _, m := range parsed.Metrics {
+		out = append(out, map[string]string{
+			"Namespace":  m.Namespace,
+			"MetricName": m.MetricName,
+		})
 	}
 	return out
 }

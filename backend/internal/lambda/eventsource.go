@@ -14,23 +14,25 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
-// Poller polls enabled SQS/Kinesis event-source mappings using the function's Execution Role
+// Poller polls enabled SQS event-source mappings using the function's Execution Role
 // via the Go Gateway so IAM/SCP permissions are genuinely enforced.
 type Poller struct {
 	svc    *Service
 	gw     *gateway.Gateway
 	stsSvc *sts.Service
 
-	mu      sync.Mutex
-	cancels map[string]context.CancelFunc
+	mu        sync.Mutex
+	cancels   map[string]context.CancelFunc
+	credCache map[string]*sts.CallerIdentity
 }
 
 func NewPoller(svc *Service, gw *gateway.Gateway, stsSvc *sts.Service) *Poller {
 	return &Poller{
-		svc:     svc,
-		gw:      gw,
-		stsSvc:  stsSvc,
-		cancels: make(map[string]context.CancelFunc),
+		svc:       svc,
+		gw:        gw,
+		stsSvc:    stsSvc,
+		cancels:   make(map[string]context.CancelFunc),
+		credCache: make(map[string]*sts.CallerIdentity),
 	}
 }
 
@@ -64,7 +66,36 @@ func (p *Poller) StopSession(sessionID string) {
 		cancel()
 		delete(p.cancels, sessionID)
 	}
+	prefix := sessionID + "|"
+	for k := range p.credCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(p.credCache, k)
+		}
+	}
 	p.mu.Unlock()
+}
+
+func (p *Poller) cachedCreds(ctx context.Context, sessionID string, fn FunctionConfig) (*sts.CallerIdentity, bool) {
+	if !roleBelongsToAccount(fn.Role, fn.AccountID) {
+		return nil, false
+	}
+	key := sessionID + "|" + fn.AccountID + "|" + fn.Role
+	p.mu.Lock()
+	if c, ok := p.credCache[key]; ok && time.Now().Add(60*time.Second).Before(c.ExpiresAt) {
+		p.mu.Unlock()
+		return c, true
+	}
+	p.mu.Unlock()
+
+	svcCaller := &sts.CallerIdentity{SessionID: sessionID, AccountID: fn.AccountID, PrincipalARN: "lambda.amazonaws.com"}
+	creds, err := p.stsSvc.AssumeRoleInternal(ctx, svcCaller, fn.Role, "esm-"+fn.FunctionName, "", "", 900)
+	if err != nil || creds == nil {
+		return nil, false
+	}
+	p.mu.Lock()
+	p.credCache[key] = creds
+	p.mu.Unlock()
+	return creds, true
 }
 
 func (p *Poller) PollOnce(ctx context.Context, sessionID string) {
@@ -89,9 +120,8 @@ func (p *Poller) PollOnce(ctx context.Context, sessionID string) {
 		if err != nil || fn == nil {
 			continue
 		}
-		svcCaller := &sts.CallerIdentity{SessionID: sessionID, AccountID: fn.AccountID, PrincipalARN: "lambda.amazonaws.com"}
-		creds, err := p.stsSvc.AssumeRoleInternal(ctx, svcCaller, fn.Role, "esm-"+fn.FunctionName, "", "", 900)
-		if err != nil || creds == nil {
+		creds, ok := p.cachedCreds(ctx, sessionID, *fn)
+		if !ok {
 			continue
 		}
 		if strings.Contains(esm.EventSourceArn, ":sqs:") {
@@ -152,7 +182,13 @@ func (p *Poller) pollSQS(ctx context.Context, sid string, fn FunctionConfig, zip
 	}
 	eventBytes, _ := json.Marshal(map[string]any{"Records": records})
 	res, err := p.svc.pool.Invoke(ctx, sid, fn, zipBytes, eventBytes)
-	if err != nil || res.FunctionError != "" {
+	if err != nil {
+		return
+	}
+	if p.svc.logSink != nil && res.LogTail != "" {
+		go p.svc.logSink(context.Background(), sid, fn.AccountID, fn.Region, "/aws/lambda/"+fn.FunctionName, res.LogTail)
+	}
+	if res.FunctionError != "" {
 		return
 	}
 	for _, m := range resp.Messages {

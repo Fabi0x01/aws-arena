@@ -76,20 +76,20 @@ export function LoadBalancersPage({ manifest }: { manifest: CapabilityManifest }
         items={q.data?.load_balancers ?? []}
         empty={<Box textAlign="center">No load balancers</Box>}
         columnDefinitions={[
-          { id: "name", header: "Name", cell: (lb) => lb.LoadBalancerName },
-          { id: "type", header: "Type", cell: (lb) => <Badge color="blue">{lb.Type}</Badge> },
-          { id: "scheme", header: "Scheme", cell: (lb) => lb.Scheme },
+          { id: "name", header: "Name", cell: (lb) => lb.name },
+          { id: "type", header: "Type", cell: (lb) => <Badge color="blue">{lb.type}</Badge> },
+          { id: "scheme", header: "Scheme", cell: (lb) => lb.scheme },
           {
             id: "dns",
             header: "Ingress DNS",
             cell: (lb) => (
-              <a href={`http://${lb.DNSName}:8080`} target="_blank" rel="noreferrer">
-                {lb.DNSName}
+              <a href={`http://${lb.dns_name}:8080`} target="_blank" rel="noreferrer">
+                {lb.dns_name}
               </a>
             ),
           },
-          { id: "vpc", header: "VPC", cell: (lb) => lb.VpcId },
-          { id: "state", header: "State", cell: (lb) => <Badge color="green">{lb.State || "active"}</Badge> },
+          { id: "vpc", header: "VPC", cell: (lb) => lb.vpc_id },
+          { id: "state", header: "State", cell: (lb) => <Badge color="green">{lb.state || "active"}</Badge> },
         ]}
       />
 
@@ -98,9 +98,9 @@ export function LoadBalancersPage({ manifest }: { manifest: CapabilityManifest }
         items={q.data?.target_groups ?? []}
         empty={<Box textAlign="center">No target groups</Box>}
         columnDefinitions={[
-          { id: "name", header: "Name", cell: (tg) => tg.TargetGroupName },
-          { id: "proto", header: "Protocol / Port", cell: (tg) => `${tg.Protocol}:${tg.Port}` },
-          { id: "vpc", header: "VPC", cell: (tg) => tg.VpcId },
+          { id: "name", header: "Name", cell: (tg) => tg.name },
+          { id: "proto", header: "Protocol / Port", cell: (tg) => `${tg.protocol}:${tg.port}` },
+          { id: "vpc", header: "VPC", cell: (tg) => tg.vpc_id },
           {
             id: "health",
             header: "Targets & health",
@@ -128,9 +128,9 @@ export function LoadBalancersPage({ manifest }: { manifest: CapabilityManifest }
         items={q.data?.listeners ?? []}
         empty={<Box textAlign="center">No listeners</Box>}
         columnDefinitions={[
-          { id: "arn", header: "Listener ARN", cell: (l) => l.ListenerArn },
-          { id: "lb", header: "Load Balancer", cell: (l) => l.LoadBalancerArn },
-          { id: "port", header: "Port", cell: (l) => `${l.Protocol}:${l.Port}` },
+          { id: "arn", header: "Listener ARN", cell: (l) => l.arn },
+          { id: "lb", header: "Load Balancer", cell: (l) => l.load_balancer_arn },
+          { id: "port", header: "Port", cell: (l) => `${l.protocol}:${l.port}` },
         ]}
       />
 

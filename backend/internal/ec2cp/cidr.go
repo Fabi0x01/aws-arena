@@ -86,20 +86,28 @@ func SubnetReservedIPs(cidr string) (routerIP, dnsIP string, err error) {
 	return routerIP, dnsIP, nil
 }
 
-// AllocateNextIP allocates the next free host IP starting at offset .10.
+// AllocateNextIP allocates the next free host IP starting at offset .10,
+// skipping the highest usable host IP (broadcast - 1) reserved for Docker's bridge gateway.
 func AllocateNextIP(cidr string, used map[string]bool) (string, error) {
 	p, err := netip.ParsePrefix(cidr)
 	if err != nil || !p.Addr().Is4() {
 		return "", fmt.Errorf("invalid IPv4 CIDR: %s", cidr)
 	}
 	masked := p.Masked().Addr().As4()
+	bridgeGW := ""
+	if p.Bits() >= 1 && p.Bits() <= 30 {
+		hostBits := uint32(32 - p.Bits())
+		base := uint32(masked[0])<<24 | uint32(masked[1])<<16 | uint32(masked[2])<<8 | uint32(masked[3])
+		gw := base | ((uint32(1) << hostBits) - 2)
+		bridgeGW = netip.AddrFrom4([4]byte{byte(gw >> 24), byte(gw >> 16), byte(gw >> 8), byte(gw)}).String()
+	}
 	addr := netip.AddrFrom4([4]byte{masked[0], masked[1], masked[2], masked[3] + 10})
 	for i := 0; i < 240; i++ {
 		if !p.Contains(addr) {
 			break
 		}
 		s := addr.String()
-		if !used[s] {
+		if s != bridgeGW && !used[s] {
 			return s, nil
 		}
 		addr = addr.Next()

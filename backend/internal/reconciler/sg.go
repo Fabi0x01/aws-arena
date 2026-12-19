@@ -152,7 +152,7 @@ func (r *Reconciler) reconcileSGs(ctx context.Context, sessionID string, sgs []e
 // ApplySecurityGroupsToContainer applies stateful nftables Security Group rules
 // onto an arbitrary container (e.g. VPC-attached Lambda RIE or RDS/ElastiCache TCP proxy).
 func (r *Reconciler) ApplySecurityGroupsToContainer(ctx context.Context, sessionID, containerID string, sgIDs []string) error {
-	script := r.buildContainerSGScript(ctx, sessionID, sgIDs)
+	script := r.buildContainerSGScript(ctx, sessionID, "", sgIDs)
 	if script == "" || containerID == "" {
 		return nil
 	}
@@ -161,8 +161,8 @@ func (r *Reconciler) ApplySecurityGroupsToContainer(ctx context.Context, session
 
 // ApplyLambdaSecurityGroups applies stateful SG rules and permits vpc-router to reach
 // the Lambda RIE invocation listener on TCP/8080.
-func (r *Reconciler) ApplyLambdaSecurityGroups(ctx context.Context, sessionID, containerID, routerIP string, sgIDs []string) error {
-	script := r.buildContainerSGScript(ctx, sessionID, sgIDs)
+func (r *Reconciler) ApplyLambdaSecurityGroups(ctx context.Context, sessionID, accountID, containerID, routerIP string, sgIDs []string) error {
+	script := r.buildContainerSGScript(ctx, sessionID, accountID, sgIDs)
 	if script == "" || containerID == "" {
 		return nil
 	}
@@ -174,8 +174,8 @@ func (r *Reconciler) ApplyLambdaSecurityGroups(ctx context.Context, sessionID, c
 
 // ApplyTCPProxySecurityGroups applies stateful SG rules and permits outbound socat
 // forwarding to the upstream emulator listener on aws-arena-mgmt.
-func (r *Reconciler) ApplyTCPProxySecurityGroups(ctx context.Context, sessionID, containerID, upstreamIP string, upstreamPort int, sgIDs []string) error {
-	script := r.buildContainerSGScript(ctx, sessionID, sgIDs)
+func (r *Reconciler) ApplyTCPProxySecurityGroups(ctx context.Context, sessionID, accountID, containerID, upstreamIP string, upstreamPort int, sgIDs []string) error {
+	script := r.buildContainerSGScript(ctx, sessionID, accountID, sgIDs)
 	if script == "" || containerID == "" {
 		return nil
 	}
@@ -185,12 +185,19 @@ func (r *Reconciler) ApplyTCPProxySecurityGroups(ctx context.Context, sessionID,
 	return r.applySGScript(ctx, sessionID, containerID, script)
 }
 
-func (r *Reconciler) buildContainerSGScript(ctx context.Context, sessionID string, sgIDs []string) string {
+func (r *Reconciler) buildContainerSGScript(ctx context.Context, sessionID, accountID string, sgIDs []string) string {
 	if r.store == nil {
 		return ""
 	}
-	sgs, _ := ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, r.store, sessionID, "sg")
-	insts, _ := ec2cp.ListTyped[ec2cp.Instance](ctx, r.store, sessionID, "instance")
+	var sgs []ec2cp.SecurityGroup
+	var insts []ec2cp.Instance
+	if accountID != "" {
+		sgs, _ = ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, r.store, sessionID, accountID, "sg")
+		insts, _ = ec2cp.ListTypedByAccount[ec2cp.Instance](ctx, r.store, sessionID, accountID, "instance")
+	} else {
+		sgs, _ = ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, r.store, sessionID, "sg")
+		insts, _ = ec2cp.ListTyped[ec2cp.Instance](ctx, r.store, sessionID, "instance")
+	}
 	sgByID := map[string]ec2cp.SecurityGroup{}
 	for _, sg := range sgs {
 		sgByID[sg.ID] = sg

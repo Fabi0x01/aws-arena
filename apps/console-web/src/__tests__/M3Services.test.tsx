@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { LambdaPage } from "../pages/LambdaPage";
+import { LoadBalancersPage } from "../pages/LoadBalancersPage";
 import { OpsSecurityPage } from "../pages/OpsSecurityPage";
 import { IntegrationDataPage } from "../pages/IntegrationDataPage";
 import type { CapabilityManifest } from "../capabilities";
@@ -143,5 +144,24 @@ describe("M3 Console Pages", () => {
         expect.objectContaining({ method: "POST" })
       )
     );
+  });
+
+  it("LoadBalancersPage renders snake_case BFF JSON fields cleanly", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          load_balancers: [{ arn: "arn:lb", name: "web-alb", dns_name: "web-alb.alb.ingress.localhost", type: "application", scheme: "internet-facing", vpc_id: "vpc-1", state: "active" }],
+          target_groups: [{ arn: "arn:tg", name: "web-tg", protocol: "HTTP", port: 8080, vpc_id: "vpc-1", health: [{ target_id: "i-1", port: 8080, state: "healthy", reason: "", description: "ok" }] }],
+          listeners: [{ arn: "arn:ls", load_balancer_arn: "arn:lb", protocol: "HTTP", port: 80 }],
+          rules: [],
+        }),
+        { status: 200 }
+      )
+    );
+    wrap(<LoadBalancersPage manifest={manifest} />);
+    await waitFor(() => expect(screen.getByText("web-alb")).toBeTruthy());
+    expect(screen.getByText("web-alb.alb.ingress.localhost")).toBeTruthy();
+    expect(screen.getByText("web-tg")).toBeTruthy();
+    expect(screen.getByText("HTTP:8080")).toBeTruthy();
   });
 });

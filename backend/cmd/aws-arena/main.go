@@ -398,7 +398,14 @@ func main() {
 				_, _ = w.Write([]byte(fixedBody))
 				return
 			}
-			stdout, stderr, code, err := docker.Exec(r.Context(), routerName, []string{"curl", "-sS", "-m", "5", fmt.Sprintf("http://%s:%d%s", targetIP, port, r.URL.RequestURI())})
+			if routerName == "" || targetIP == "" {
+				http.Error(w, "load balancer target VPC router not ready", http.StatusBadGateway)
+				return
+			}
+			stdout, stderr, code, err := docker.Exec(r.Context(), routerName, []string{
+				"curl", "-sS", "-m", "5", "-X", r.Method,
+				fmt.Sprintf("http://%s:%d%s", targetIP, port, r.URL.RequestURI()),
+			})
 			if err != nil || code != 0 {
 				http.Error(w, "upstream unreachable via VPC: "+stderr, http.StatusBadGateway)
 				return

@@ -95,16 +95,24 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if typ == "network" {
 			suffix = "nlb"
 		}
+		dnsName := fmt.Sprintf("%s.%s.ingress.localhost", strings.ToLower(name), suffix)
+		existingLBs, _ := ListByAccount[LoadBalancer](ctx, s.store, sid, "", "lb")
+		for _, ex := range existingLBs {
+			if strings.EqualFold(ex.DNSName, dnsName) {
+				writeELBError(w, http.StatusBadRequest, "DuplicateLoadBalancerName", "a load balancer with DNS name "+dnsName+" already exists")
+				return true
+			}
+		}
 		shortID := strings.TrimPrefix(newID("lb"), "lb-")
 		arn := fmt.Sprintf("arn:aws:elasticloadbalancing:%s:%s:loadbalancer/%s/%s/%s", reg, acct, suffix[:3], name, shortID)
 		lb := LoadBalancer{
 			ARN: arn, Name: name, AccountID: acct, Region: reg, Type: typ, Scheme: scheme,
-			DNSName: fmt.Sprintf("%s.%s.ingress.localhost", strings.ToLower(name), suffix),
+			DNSName: dnsName,
 			VpcID: vpcID, SubnetIDs: subIDs, SecurityGroupIDs: sgIDs,
 			State: "active", CreatedTime: time.Now().UTC().Format(time.RFC3339),
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "lb", arn, lb)
-		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateLoadBalancerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateLoadBalancerResult><LoadBalancers><member><LoadBalancerArn>%s</LoadBalancerArn><DNSName>%s</DNSName><LoadBalancerName>%s</LoadBalancerName><Scheme>%s</Scheme><VpcId>%s</VpcId><Type>%s</Type><State><Code>active</Code></State></member></LoadBalancers></CreateLoadBalancerResult></CreateLoadBalancerResponse>`, xmlEsc(lb.ARN), xmlEsc(lb.DNSName), xmlEsc(lb.Name), lb.Scheme, lb.VpcID, lb.Type))
+		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateLoadBalancerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateLoadBalancerResult><LoadBalancers><member><LoadBalancerArn>%s</LoadBalancerArn><DNSName>%s</DNSName><LoadBalancerName>%s</LoadBalancerName><Scheme>%s</Scheme><VpcId>%s</VpcId><Type>%s</Type><State><Code>active</Code></State></member></LoadBalancers></CreateLoadBalancerResult></CreateLoadBalancerResponse>`, xmlEsc(lb.ARN), xmlEsc(lb.DNSName), xmlEsc(lb.Name), xmlEsc(lb.Scheme), xmlEsc(lb.VpcID), xmlEsc(lb.Type)))
 		return true
 
 	case "DescribeLoadBalancers":
@@ -112,7 +120,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		var items strings.Builder
 		for _, lb := range lbs {
 			fmt.Fprintf(&items, `<member><LoadBalancerArn>%s</LoadBalancerArn><DNSName>%s</DNSName><LoadBalancerName>%s</LoadBalancerName><Scheme>%s</Scheme><VpcId>%s</VpcId><Type>%s</Type><State><Code>%s</Code></State></member>`,
-				xmlEsc(lb.ARN), xmlEsc(lb.DNSName), xmlEsc(lb.Name), lb.Scheme, lb.VpcID, lb.Type, lb.State)
+				xmlEsc(lb.ARN), xmlEsc(lb.DNSName), xmlEsc(lb.Name), xmlEsc(lb.Scheme), xmlEsc(lb.VpcID), xmlEsc(lb.Type), xmlEsc(lb.State))
 		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<DescribeLoadBalancersResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DescribeLoadBalancersResult><LoadBalancers>%s</LoadBalancers></DescribeLoadBalancersResult></DescribeLoadBalancersResponse>`, items.String()))
 		return true
@@ -152,6 +160,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if hcPath == "" {
 			hcPath = "/"
 		}
+		if !validHealthCheckPath(hcPath) {
+			writeELBError(w, http.StatusBadRequest, "ValidationError", "invalid HealthCheckPath: must start with / and contain no @ or whitespace")
+			return true
+		}
 		hcPort, _ := strconv.Atoi(f.Get("HealthCheckPort"))
 		if hcPort <= 0 {
 			hcPort = port
@@ -163,7 +175,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			VpcID: vpcID, HealthCheckPath: hcPath, HealthCheckPort: hcPort,
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "tg", arn, tg)
-		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateTargetGroupResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateTargetGroupResult><TargetGroups><member><TargetGroupArn>%s</TargetGroupArn><TargetGroupName>%s</TargetGroupName><Protocol>%s</Protocol><Port>%d</Port><VpcId>%s</VpcId><HealthCheckPath>%s</HealthCheckPath></member></TargetGroups></CreateTargetGroupResult></CreateTargetGroupResponse>`, xmlEsc(tg.ARN), xmlEsc(tg.Name), tg.Protocol, tg.Port, tg.VpcID, xmlEsc(tg.HealthCheckPath)))
+		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateTargetGroupResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateTargetGroupResult><TargetGroups><member><TargetGroupArn>%s</TargetGroupArn><TargetGroupName>%s</TargetGroupName><Protocol>%s</Protocol><Port>%d</Port><VpcId>%s</VpcId><HealthCheckPath>%s</HealthCheckPath></member></TargetGroups></CreateTargetGroupResult></CreateTargetGroupResponse>`, xmlEsc(tg.ARN), xmlEsc(tg.Name), xmlEsc(tg.Protocol), tg.Port, xmlEsc(tg.VpcID), xmlEsc(tg.HealthCheckPath)))
 		return true
 
 	case "DescribeTargetGroups":
@@ -171,7 +183,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		var items strings.Builder
 		for _, tg := range tgs {
 			fmt.Fprintf(&items, `<member><TargetGroupArn>%s</TargetGroupArn><TargetGroupName>%s</TargetGroupName><Protocol>%s</Protocol><Port>%d</Port><VpcId>%s</VpcId><HealthCheckPath>%s</HealthCheckPath></member>`,
-				xmlEsc(tg.ARN), xmlEsc(tg.Name), tg.Protocol, tg.Port, tg.VpcID, xmlEsc(tg.HealthCheckPath))
+				xmlEsc(tg.ARN), xmlEsc(tg.Name), xmlEsc(tg.Protocol), tg.Port, xmlEsc(tg.VpcID), xmlEsc(tg.HealthCheckPath))
 		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<DescribeTargetGroupsResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DescribeTargetGroupsResult><TargetGroups>%s</TargetGroups></DescribeTargetGroupsResult></DescribeTargetGroupsResponse>`, items.String()))
 		return true
@@ -275,9 +287,17 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			if typ == "" {
 				break
 			}
+			tgARN := f.Get(fmt.Sprintf("DefaultActions.member.%d.TargetGroupArn", i))
+			if tgARN != "" {
+				var tg TargetGroup
+				if ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg); !ok || !ownsAccount(tg.AccountID, acct) {
+					writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found or unauthorized")
+					return true
+				}
+			}
 			a := ListenerAction{
 				Type:           typ,
-				TargetGroupARN: f.Get(fmt.Sprintf("DefaultActions.member.%d.TargetGroupArn", i)),
+				TargetGroupARN: tgARN,
 				MessageBody:    f.Get(fmt.Sprintf("DefaultActions.member.%d.FixedResponseConfig.MessageBody", i)),
 			}
 			if sc, err := strconv.Atoi(f.Get(fmt.Sprintf("DefaultActions.member.%d.FixedResponseConfig.StatusCode", i))); err == nil {
@@ -288,7 +308,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		arn := fmt.Sprintf("%s/listener/%s", lbARN, strings.TrimPrefix(newID("ls"), "ls-"))
 		ls := Listener{ARN: arn, LoadBalancerARN: lbARN, AccountID: acct, Region: reg, Protocol: proto, Port: port, DefaultActions: acts}
 		_ = s.store.Put(ctx, sid, acct, reg, "listener", arn, ls)
-		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateListenerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateListenerResult><Listeners><member><ListenerArn>%s</ListenerArn><LoadBalancerArn>%s</LoadBalancerArn><Port>%d</Port><Protocol>%s</Protocol></member></Listeners></CreateListenerResult></CreateListenerResponse>`, xmlEsc(ls.ARN), xmlEsc(ls.LoadBalancerARN), ls.Port, ls.Protocol))
+		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateListenerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateListenerResult><Listeners><member><ListenerArn>%s</ListenerArn><LoadBalancerArn>%s</LoadBalancerArn><Port>%d</Port><Protocol>%s</Protocol></member></Listeners></CreateListenerResult></CreateListenerResponse>`, xmlEsc(ls.ARN), xmlEsc(ls.LoadBalancerARN), ls.Port, xmlEsc(ls.Protocol)))
 		return true
 
 	case "DescribeListeners":
@@ -299,7 +319,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			if lbARN != "" && ls.LoadBalancerARN != lbARN {
 				continue
 			}
-			fmt.Fprintf(&items, `<member><ListenerArn>%s</ListenerArn><LoadBalancerArn>%s</LoadBalancerArn><Port>%d</Port><Protocol>%s</Protocol></member>`, xmlEsc(ls.ARN), xmlEsc(ls.LoadBalancerARN), ls.Port, ls.Protocol)
+			fmt.Fprintf(&items, `<member><ListenerArn>%s</ListenerArn><LoadBalancerArn>%s</LoadBalancerArn><Port>%d</Port><Protocol>%s</Protocol></member>`, xmlEsc(ls.ARN), xmlEsc(ls.LoadBalancerARN), ls.Port, xmlEsc(ls.Protocol))
 		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<DescribeListenersResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DescribeListenersResult><Listeners>%s</Listeners></DescribeListenersResult></DescribeListenersResponse>`, items.String()))
 		return true
@@ -346,11 +366,23 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			if typ == "" {
 				break
 			}
-			acts = append(acts, ListenerAction{
+			tgARN := f.Get(fmt.Sprintf("Actions.member.%d.TargetGroupArn", i))
+			if tgARN != "" {
+				var tg TargetGroup
+				if ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg); !ok || !ownsAccount(tg.AccountID, acct) {
+					writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found or unauthorized")
+					return true
+				}
+			}
+			a := ListenerAction{
 				Type:           typ,
-				TargetGroupARN: f.Get(fmt.Sprintf("Actions.member.%d.TargetGroupArn", i)),
+				TargetGroupARN: tgARN,
 				MessageBody:    f.Get(fmt.Sprintf("Actions.member.%d.FixedResponseConfig.MessageBody", i)),
-			})
+			}
+			if sc, err := strconv.Atoi(f.Get(fmt.Sprintf("Actions.member.%d.FixedResponseConfig.StatusCode", i))); err == nil {
+				a.StatusCode = sc
+			}
+			acts = append(acts, a)
 		}
 		arn := fmt.Sprintf("%s/rule/%s", lsARN, strings.TrimPrefix(newID("rl"), "rl-"))
 		rule := Rule{ARN: arn, ListenerARN: lsARN, AccountID: acct, Region: reg, Priority: prio, Conditions: conds, Actions: acts}

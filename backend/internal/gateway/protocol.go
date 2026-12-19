@@ -108,12 +108,18 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 			if pArn := vals.Get("PolicySourceArn"); pArn != "" {
 				p.ResourceARNs = append(p.ResourceARNs, pArn)
 			}
+			if tArn := vals.Get("TopicArn"); tArn != "" {
+				p.ResourceARNs = append(p.ResourceARNs, tArn)
+			}
 		}
 		if rArn := r.URL.Query().Get("RoleArn"); rArn != "" && len(p.ResourceARNs) == 0 {
 			p.ResourceARNs = append(p.ResourceARNs, rArn)
 		}
 		if pArn := r.URL.Query().Get("PolicySourceArn"); pArn != "" && len(p.ResourceARNs) == 0 {
 			p.ResourceARNs = append(p.ResourceARNs, pArn)
+		}
+		if tArn := r.URL.Query().Get("TopicArn"); tArn != "" && len(p.ResourceARNs) == 0 {
+			p.ResourceARNs = append(p.ResourceARNs, tArn)
 		}
 		p.Operation = op
 		p.Action = svc + ":" + op
@@ -161,7 +167,11 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	}
 	if svc == "apigateway" {
 		p.Protocol = "rest-json"
-		classifyAPIGateway(r, p)
+		if strings.HasPrefix(r.URL.Path, "/v2/") {
+			classifyAPIGatewayV2(r, p)
+		} else {
+			classifyAPIGateway(r, p)
+		}
 		return p, nil
 	}
 	if svc == "apigatewayv2" {

@@ -210,13 +210,13 @@ export interface LambdaOverview {
 }
 
 export interface LoadBalancer {
-  LoadBalancerArn: string;
-  LoadBalancerName: string;
-  DNSName: string;
-  Type: string;
-  Scheme: string;
-  VpcId: string;
-  State: string;
+  arn: string;
+  name: string;
+  dns_name: string;
+  type: string;
+  scheme: string;
+  vpc_id: string;
+  state: string;
 }
 
 export interface TargetHealthDesc {
@@ -228,25 +228,25 @@ export interface TargetHealthDesc {
 }
 
 export interface TargetGroup {
-  TargetGroupArn: string;
-  TargetGroupName: string;
-  Protocol: string;
-  Port: number;
-  VpcId: string;
+  arn: string;
+  name: string;
+  protocol: string;
+  port: number;
+  vpc_id: string;
   health?: TargetHealthDesc[];
 }
 
 export interface ELBListener {
-  ListenerArn: string;
-  LoadBalancerArn: string;
-  Port: number;
-  Protocol: string;
+  arn: string;
+  load_balancer_arn: string;
+  port: number;
+  protocol: string;
 }
 
 export interface ELBRule {
-  RuleArn: string;
-  ListenerArn: string;
-  Priority: number;
+  arn: string;
+  listener_arn: string;
+  priority: number;
 }
 
 export interface ELBv2Overview {

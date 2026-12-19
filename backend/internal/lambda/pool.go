@@ -262,8 +262,8 @@ func (p *Pool) ensure(ctx context.Context, sid string, fn FunctionConfig, zipByt
 		env = append(env, k+"="+v)
 	}
 
-	// Inject temporary STS credentials for the Execution Role (if role exists and trusts lambda.amazonaws.com).
-	if p.stsSvc != nil && fn.Role != "" {
+	// Inject temporary STS credentials for the Execution Role (strictly scoped to fn.AccountID).
+	if p.stsSvc != nil && fn.Role != "" && roleBelongsToAccount(fn.Role, fn.AccountID) {
 		svcCaller := &sts.CallerIdentity{
 			SessionID:    sid,
 			AccountID:    fn.AccountID,
@@ -290,7 +290,15 @@ func (p *Pool) ensure(ctx context.Context, sid string, fn FunctionConfig, zipByt
 		if err != nil || !ok || (sub.AccountID != "" && sub.AccountID != fn.AccountID) {
 			return nil, fmt.Errorf("subnet not found or unauthorized: %s", subID)
 		}
-		allocIP, err := ec2cp.AllocateNextIP(sub.CidrBlock, p.ec2Store.UsedSubnetIPs(ctx, sid, subID))
+		used := p.ec2Store.UsedSubnetIPs(ctx, sid, subID)
+		p.mu.RLock()
+		for _, e := range p.entries {
+			if e.sessionID == sid && e.vpcID == sub.VpcID && e.ip != "" {
+				used[e.ip] = true
+			}
+		}
+		p.mu.RUnlock()
+		allocIP, err := ec2cp.AllocateNextIP(sub.CidrBlock, used)
 		if err != nil {
 			return nil, err
 		}
@@ -355,7 +363,10 @@ func (p *Pool) ensure(ctx context.Context, sid string, fn FunctionConfig, zipByt
 	}
 
 	if vpcID != "" && p.rec != nil && len(fn.VpcConfig.SecurityGroupIds) > 0 {
-		_ = p.rec.ApplyLambdaSecurityGroups(ctx, sid, cid, routerIP, fn.VpcConfig.SecurityGroupIds)
+		if err := p.rec.ApplyLambdaSecurityGroups(ctx, sid, fn.AccountID, cid, routerIP, fn.VpcConfig.SecurityGroupIds); err != nil {
+			_ = p.docker.StopRemoveContainer(context.Background(), cid)
+			return nil, fmt.Errorf("apply lambda security groups: %w", err)
+		}
 	}
 
 	entry := &warmEntry{
@@ -511,9 +522,23 @@ func parseCurlHTTPResponse(raw string) *InvokeResult {
 	}
 }
 
-// InvalidateFunction stops and removes any cached warm container for the named function.
+// InvalidateFunction stops and removes any cached warm container for the named function,
+// draining any in-flight ensure calls for matching keys.
 func (p *Pool) InvalidateFunction(ctx context.Context, sid, acct, reg, name string) {
 	prefix := sid + "|" + acct + "|" + reg + "|" + name + "|"
+	p.startingMu.Lock()
+	var locks []*sync.Mutex
+	for k, lk := range p.starting {
+		if strings.HasPrefix(k, prefix) {
+			locks = append(locks, lk)
+		}
+	}
+	p.startingMu.Unlock()
+	for _, lk := range locks {
+		lk.Lock()
+		defer lk.Unlock()
+	}
+
 	p.mu.Lock()
 	var stale []*warmEntry
 	for k, e := range p.entries {

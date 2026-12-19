@@ -219,7 +219,7 @@ func (c *MobyClient) StopRemoveContainer(ctx context.Context, idOrName string) e
 
 func subnetBridgeGateway(cidr string) string {
 	p, err := netip.ParsePrefix(cidr)
-	if err != nil || !p.Addr().Is4() || p.Bits() >= 31 {
+	if err != nil || !p.Addr().Is4() || p.Bits() < 1 || p.Bits() > 30 {
 		return ""
 	}
 	masked := p.Masked().Addr().As4()

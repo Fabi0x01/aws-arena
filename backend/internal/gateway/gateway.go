@@ -419,6 +419,7 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 	// returning false so the emulator still persists the queue/topic attributes.
 	if p.Service == "sqs" && p.Operation == "SetQueueAttributes" {
 		var polStr, qURL string
+		var hasPol bool
 		if p.Protocol == "json-1.1" {
 			var body struct {
 				QueueUrl   string            `json:"QueueUrl"`
@@ -426,24 +427,30 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			}
 			if json.Unmarshal(p.RawBody, &body) == nil {
 				qURL = body.QueueUrl
-				polStr = body.Attributes["Policy"]
+				polStr, hasPol = body.Attributes["Policy"]
 			}
 		} else if vals, err := url.ParseQuery(string(p.RawBody)); err == nil {
 			qURL = vals.Get("QueueUrl")
 			for i := 1; i <= 10; i++ {
 				if vals.Get(fmt.Sprintf("Attribute.%d.Name", i)) == "Policy" {
 					polStr = vals.Get(fmt.Sprintf("Attribute.%d.Value", i))
+					hasPol = true
 					break
 				}
 			}
 		}
-		if polStr != "" && qURL != "" {
-			var doc iam.PolicyDoc
-			if json.Unmarshal([]byte(polStr), &doc) == nil {
-				qName := qURL[strings.LastIndex(qURL, "/")+1:]
-				arn := fmt.Sprintf("arn:aws:sqs:%s:%s:%s", p.Region, accountID, qName)
-				_ = g.iamStore.SetResourcePolicy(r.Context(), sid, arn, doc)
+		if hasPol && qURL != "" {
+			qName := qURL[strings.LastIndex(qURL, "/")+1:]
+			arn := fmt.Sprintf("arn:aws:sqs:%s:%s:%s", p.Region, accountID, qName)
+			if strings.TrimSpace(polStr) == "" {
+				_ = g.iamStore.DeleteResourcePolicy(r.Context(), sid, arn)
 				g.eval.Invalidate(sid)
+			} else {
+				var doc iam.PolicyDoc
+				if json.Unmarshal([]byte(polStr), &doc) == nil {
+					_ = g.iamStore.SetResourcePolicy(r.Context(), sid, arn, doc)
+					g.eval.Invalidate(sid)
+				}
 			}
 		}
 	}
@@ -451,16 +458,21 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 		if vals, err := url.ParseQuery(string(p.RawBody)); err == nil && vals.Get("AttributeName") == "Policy" {
 			topicARN := vals.Get("TopicArn")
 			polStr := vals.Get("AttributeValue")
-			if topicARN != "" && polStr != "" {
-				var doc iam.PolicyDoc
-				if json.Unmarshal([]byte(polStr), &doc) == nil {
-					parts := strings.Split(topicARN, ":")
-					if len(parts) >= 5 {
-						parts[4] = accountID
-						topicARN = strings.Join(parts, ":")
-					}
-					_ = g.iamStore.SetResourcePolicy(r.Context(), sid, topicARN, doc)
+			if topicARN != "" {
+				parts := strings.Split(topicARN, ":")
+				if len(parts) >= 5 {
+					parts[4] = accountID
+					topicARN = strings.Join(parts, ":")
+				}
+				if strings.TrimSpace(polStr) == "" {
+					_ = g.iamStore.DeleteResourcePolicy(r.Context(), sid, topicARN)
 					g.eval.Invalidate(sid)
+				} else {
+					var doc iam.PolicyDoc
+					if json.Unmarshal([]byte(polStr), &doc) == nil {
+						_ = g.iamStore.SetResourcePolicy(r.Context(), sid, topicARN, doc)
+						g.eval.Invalidate(sid)
+					}
 				}
 			}
 		}

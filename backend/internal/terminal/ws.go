@@ -223,7 +223,7 @@ func (h *Handler) CheckSSMReadiness(ctx context.Context, sid, callerAcct, instan
 	}
 	roleARN := inst.IamInstanceProfileARN
 	if h.iamStore != nil {
-		if prof, err := h.iamStore.GetPrincipal(ctx, sid, inst.IamInstanceProfileARN); err == nil && prof != nil && len(prof.Roles) > 0 {
+		if prof, err := h.iamStore.GetPrincipal(ctx, sid, inst.IamInstanceProfileARN); err == nil && prof != nil && (prof.AccountID == "" || prof.AccountID == inst.AccountID) && len(prof.Roles) > 0 {
 			roleARN = prof.Roles[0]
 		}
 	}
@@ -250,15 +250,24 @@ func (h *Handler) CheckSSMReadiness(ctx context.Context, sid, callerAcct, instan
 
 	// Verify real VPC connectivity: default route to IGW/NAT OR Interface VPCEs for ssm/ssmmessages/ec2messages.
 	rtbs, _ := ec2cp.ListTypedByAccount[ec2cp.RouteTable](ctx, h.ec2Store, sid, inst.AccountID, "rtb")
+	var chosenRTB *ec2cp.RouteTable
+	for i := range rtbs {
+		if rtbs[i].VpcID == inst.VpcID && slices.Contains(rtbs[i].SubnetIDs, inst.SubnetID) {
+			chosenRTB = &rtbs[i]
+			break
+		}
+	}
+	if chosenRTB == nil {
+		for i := range rtbs {
+			if rtbs[i].VpcID == inst.VpcID && rtbs[i].IsMain {
+				chosenRTB = &rtbs[i]
+				break
+			}
+		}
+	}
 	hasEgress := false
-	for _, rtb := range rtbs {
-		if rtb.VpcID != inst.VpcID {
-			continue
-		}
-		if len(rtb.SubnetIDs) > 0 && !slices.Contains(rtb.SubnetIDs, inst.SubnetID) {
-			continue
-		}
-		for _, rt := range rtb.Routes {
+	if chosenRTB != nil {
+		for _, rt := range chosenRTB.Routes {
 			if rt.DestinationCidrBlock == "0.0.0.0/0" && (strings.HasPrefix(rt.GatewayID, "igw-") || strings.HasPrefix(rt.NatGatewayID, "nat-")) {
 				hasEgress = true
 			}

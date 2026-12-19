@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -182,8 +183,14 @@ func invokeBootstrap(ctx context.Context, payload []byte, id, fnARN string) ([]b
 		}
 	})
 
-	srv := &http.Server{Addr: "127.0.0.1:9001", Handler: mux}
-	go func() { _ = srv.ListenAndServe() }()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b, _ := json.Marshal(map[string]string{"errorMessage": err.Error(), "errorType": "Runtime.ExitError"})
+		return b, err.Error(), true
+	}
+	apiAddr := ln.Addr().String()
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
 	defer func() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 		_ = srv.Shutdown(shutCtx)
@@ -196,7 +203,7 @@ func invokeBootstrap(ctx context.Context, payload []byte, id, fnARN string) ([]b
 	cmd.Stdout = &logBuf
 	cmd.Stderr = &logBuf
 	cmd.Env = append(os.Environ(),
-		"AWS_LAMBDA_RUNTIME_API=127.0.0.1:9001",
+		"AWS_LAMBDA_RUNTIME_API="+apiAddr,
 		"ARENA_REQ_ID="+id,
 		"ARENA_FN_ARN="+fnARN,
 	)
@@ -204,17 +211,19 @@ func invokeBootstrap(ctx context.Context, payload []byte, id, fnARN string) ([]b
 		b, _ := json.Marshal(map[string]string{"errorMessage": err.Error(), "errorType": "Runtime.ExitError"})
 		return b, err.Error(), true
 	}
-	defer func() {
+	waitDone := func() {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-	}()
+	}
 
 	select {
 	case <-doneCh:
+		waitDone()
 		mu.Lock()
 		defer mu.Unlock()
 		return respBody, logBuf.String(), isErr
 	case <-ctx.Done():
+		waitDone()
 		b, _ := json.Marshal(map[string]string{"errorMessage": "Task timed out", "errorType": "Timeout"})
 		return b, logBuf.String(), true
 	}

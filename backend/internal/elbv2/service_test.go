@@ -113,6 +113,31 @@ func TestELBv2HealthCheckRoutingIsolationAndTCPProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TCPProxy Attach: %v", err)
 	}
+	// Cross-account TCPProxy Attach must NOT remove Account 1's proxy container.
+	if _, err := svc.TCPProxies().Attach(ctx, sid, acct2, "us-east-1", "rds", "db1", "sub-1", nil, 5432, "172.20.0.5:40103", 0); err == nil {
+		t.Fatalf("expected cross-account TCPProxy Attach rejected")
+	}
+	// SSRF HealthCheckPath and socat comma injection must be rejected.
+	if badTG := call(c1, url.Values{"Action": {"CreateTargetGroup"}, "Name": {"bad-tg"}, "VpcId": {"vpc-1"}, "HealthCheckPath": {"@aws-arena-core:4566/"}}); badTG.Code != http.StatusBadRequest {
+		t.Fatalf("expected invalid HealthCheckPath rejected, got %d", badTG.Code)
+	}
+	if _, err := svc.TCPProxies().Attach(ctx, sid, acct1, "us-east-1", "rds", "db2", "sub-1", nil, 5432, "172.20.0.5:5432,fork", 0); err == nil {
+		t.Fatalf("expected comma-injected upstreamAddr rejected")
+	}
+	if _, err := svc.TCPProxies().Attach(ctx, sid, acct1, "us-east-1", "rds", "db3", "sub-1", nil, 5432, "127.0.0.1:4566", 0); err == nil {
+		t.Fatalf("expected control-plane upstream port rejected")
+	}
+	// Cross-account CreateListener pointing to Account 1 TargetGroup must be rejected.
+	_ = ec2Store.Put(ctx, sid, acct2, "us-east-1", "vpc", "vpc-2", ec2cp.VPC{ID: "vpc-2", AccountID: acct2, Region: "us-east-1", CidrBlock: "10.2.0.0/16"})
+	_ = ec2Store.Put(ctx, sid, acct2, "us-east-1", "subnet", "sub-2", ec2cp.Subnet{ID: "sub-2", VpcID: "vpc-2", AccountID: acct2, Region: "us-east-1", CidrBlock: "10.2.1.0/24"})
+	if dupLB := call(c2, url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"web"}, "Subnets.member.1": {"sub-2"}}); dupLB.Code != http.StatusBadRequest {
+		t.Fatalf("expected cross-account duplicate DNSName rejected, got %d", dupLB.Code)
+	}
+	lb2Rec := call(c2, url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"evil"}, "Subnets.member.1": {"sub-2"}})
+	lb2ARN := extractTag(lb2Rec.Body.String(), "LoadBalancerArn")
+	if evilLs := call(c2, url.Values{"Action": {"CreateListener"}, "LoadBalancerArn": {lb2ARN}, "Port": {"80"}, "DefaultActions.member.1.Type": {"forward"}, "DefaultActions.member.1.TargetGroupArn": {tgARN}}); evilLs.Code != http.StatusBadRequest {
+		t.Fatalf("expected cross-account TargetGroupArn rejected in CreateListener, got %d", evilLs.Code)
+	}
 	if fake.Containers[proxy.ContainerID].Network != "aws-arena-"+sid+"-sub-1" {
 		t.Fatalf("expected TCP proxy attached to aws-arena-%s-sub-1, got %q", sid, fake.Containers[proxy.ContainerID].Network)
 	}

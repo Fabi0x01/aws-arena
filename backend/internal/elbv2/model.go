@@ -85,6 +85,6 @@ type TCPProxyRecord struct {
 	PrivateIP        string   `json:"private_ip"`
 	ListenPort       int      `json:"listen_port"`
 	UpstreamAddr     string   `json:"upstream_addr"`
-	HostPort         int      `json:"host_port,omitempty"`
+	HostPort         int      `json:"host_port"`
 	ContainerID      string   `json:"container_id,omitempty"`
 }

@@ -117,6 +117,25 @@ func TestLambdaCRUDAccountIsolationResourcePolicyAndWarmPoolLifecycle(t *testing
 	if del2 := call(caller2, http.MethodDelete, "/2015-03-31/functions/hello", "DeleteFunction", nil); del2.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 deleting foreign lambda, got %d", del2.Code)
 	}
+	// Cross-account Execution Role MUST be rejected (prevents confused-deputy AssumeRoleInternal).
+	crossRoleRec := call(caller2, http.MethodPost, "/2015-03-31/functions", "CreateFunction", map[string]any{
+		"FunctionName": "evil",
+		"Runtime":      "python3.12",
+		"Role":         roleARN, // owned by acct1
+		"Handler":      "index.handler",
+		"Code":         map[string]any{"ZipFile": zipB64},
+	})
+	if crossRoleRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting cross-account Lambda role, got %d: %s", crossRoleRec.Code, crossRoleRec.Body.String())
+	}
+	// Cross-account EventSourceArn MUST be rejected.
+	crossESM := call(caller1, http.MethodPost, "/2015-03-31/event-source-mappings", "CreateEventSourceMapping", map[string]any{
+		"EventSourceArn": "arn:aws:sqs:us-east-1:222222222222:foreign-jobs",
+		"FunctionName":   "hello",
+	})
+	if crossESM.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting cross-account EventSourceArn, got %d", crossESM.Code)
+	}
 
 	// AddPermission & GetPolicy store in iamStore overlay.
 	addRec := call(caller1, http.MethodPost, "/2015-03-31/functions/hello/policy", "AddPermission", map[string]any{

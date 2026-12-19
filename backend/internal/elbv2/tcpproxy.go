@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
@@ -48,18 +49,48 @@ func (m *TCPProxyManager) Attach(ctx context.Context, sid, acct, reg, kind, resI
 	}
 	m.mu.Unlock()
 
+	if kind != "rds" && kind != "elasticache" {
+		return nil, fmt.Errorf("invalid proxy kind: %s (must be rds or elasticache)", kind)
+	}
 	if listenPort <= 0 || listenPort > 65535 {
 		return nil, fmt.Errorf("invalid listen port: %d", listenPort)
 	}
-	if upstreamAddr == "" {
-		return nil, fmt.Errorf("upstream address required")
+	if hostPort < 0 || hostPort > 65535 {
+		return nil, fmt.Errorf("invalid host port: %d", hostPort)
+	}
+	if strings.Contains(upstreamAddr, ",") || strings.ContainsAny(upstreamAddr, " \t\r\n") {
+		return nil, fmt.Errorf("invalid upstream address: %q", upstreamAddr)
+	}
+	upHost, upPortStr, splitErr := net.SplitHostPort(upstreamAddr)
+	upPort, portErr := strconv.Atoi(upPortStr)
+	if splitErr != nil || portErr != nil || upPort <= 0 || upPort > 65535 {
+		return nil, fmt.Errorf("invalid upstream address (expected ip:port): %q", upstreamAddr)
+	}
+	if _, ipErr := netip.ParseAddr(upHost); ipErr != nil {
+		return nil, fmt.Errorf("upstream host must be an IP address: %q", upHost)
+	}
+	if upHost == "127.0.0.1" && (upPort == 4566 || upPort == 4568 || upPort == 4569) {
+		return nil, fmt.Errorf("upstream control-plane port %d is forbidden", upPort)
 	}
 	var sub ec2cp.Subnet
 	ok, err := m.ec2Store.Get(ctx, sid, "subnet", subnetID, &sub)
 	if err != nil || !ok || !ownsAccount(sub.AccountID, acct) {
 		return nil, fmt.Errorf("subnet not found or unauthorized: %s", subnetID)
 	}
-	ip, err := ec2cp.AllocateNextIP(sub.CidrBlock, m.ec2Store.UsedSubnetIPs(ctx, sid, subnetID))
+	for _, sgID := range sgIDs {
+		var sg ec2cp.SecurityGroup
+		if ok, _ := m.ec2Store.Get(ctx, sid, "sg", sgID, &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+			return nil, fmt.Errorf("security group not found or unauthorized: %s", sgID)
+		}
+	}
+	used := m.ec2Store.UsedSubnetIPs(ctx, sid, subnetID)
+	existingProxies, _ := ListByAccount[TCPProxyRecord](ctx, m.store, sid, "", "tcp_proxy")
+	for _, px := range existingProxies {
+		if px.SubnetID == subnetID && px.PrivateIP != "" {
+			used[px.PrivateIP] = true
+		}
+	}
+	ip, err := ec2cp.AllocateNextIP(sub.CidrBlock, used)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +98,11 @@ func (m *TCPProxyManager) Attach(ctx context.Context, sid, acct, reg, kind, resI
 		return nil, err
 	}
 
-	id := kind + "-" + resID
+	id := acct + "-" + kind + "-" + resID
+	var existing TCPProxyRecord
+	if found, _ := m.store.Get(ctx, sid, "tcp_proxy", id, &existing); found && !ownsAccount(existing.AccountID, acct) {
+		return nil, fmt.Errorf("tcp proxy owned by another account: %s", id)
+	}
 	name := fmt.Sprintf("aws-arena-tcpproxy-%s-%s", sid, id)
 	_ = m.docker.StopRemoveContainer(ctx, name)
 
@@ -115,12 +150,9 @@ func (m *TCPProxyManager) Attach(ctx context.Context, sid, acct, reg, kind, resI
 	m.mu.Unlock()
 
 	if m.rec != nil && len(sgIDs) > 0 {
-		upHost, upPortStr, splitErr := net.SplitHostPort(upstreamAddr)
-		if splitErr == nil {
-			upPort, _ := strconv.Atoi(upPortStr)
-			_ = m.rec.ApplyTCPProxySecurityGroups(ctx, sid, cid, upHost, upPort, sgIDs)
-		} else {
-			_ = m.rec.ApplySecurityGroupsToContainer(ctx, sid, cid, sgIDs)
+		if err := m.rec.ApplyTCPProxySecurityGroups(ctx, sid, acct, cid, upHost, upPort, sgIDs); err != nil {
+			_ = m.docker.StopRemoveContainer(context.Background(), cid)
+			return nil, fmt.Errorf("apply tcp proxy security groups: %w", err)
 		}
 	}
 	rec := TCPProxyRecord{

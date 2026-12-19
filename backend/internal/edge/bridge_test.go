@@ -91,6 +91,30 @@ func TestEdgeAPIGWAndCloudFrontCacheLifecycle(t *testing.T) {
 	if rrAPI.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unregistered lambda target, got %d: %s", rrAPI.Code, rrAPI.Body.String())
 	}
+	// Unregistered API ID MUST fail closed even with X-Arena-Lambda-Function header.
+	reqSpoof := httptest.NewRequest(http.MethodGet, "http://unknown.apigw.ingress.localhost/prod/api-fn", nil)
+	reqSpoof.Host = "unknown.apigw.ingress.localhost:8080"
+	reqSpoof.Header.Set("X-Arena-Lambda-Function", "api-fn")
+	rrSpoof := httptest.NewRecorder()
+	br.ServeAPIGW(rrSpoof, reqSpoof)
+	if rrSpoof.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unregistered APIGW fallback header, got %d", rrSpoof.Code)
+	}
+	// CloudFront path traversal and unknown distribution MUST fail closed.
+	reqTrav := httptest.NewRequest(http.MethodGet, "http://d123.cf.ingress.localhost/../../secret", nil)
+	reqTrav.Host = "d123.cf.ingress.localhost:8080"
+	rrTrav := httptest.NewRecorder()
+	br.ServeCloudFront(rrTrav, reqTrav)
+	if rrTrav.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting CloudFront path traversal, got %d", rrTrav.Code)
+	}
+	reqUnknownDist := httptest.NewRequest(http.MethodGet, "http://unknown.cf.ingress.localhost/index.html", nil)
+	reqUnknownDist.Host = "unknown.cf.ingress.localhost:8080"
+	rrUnknownDist := httptest.NewRecorder()
+	br.ServeCloudFront(rrUnknownDist, reqUnknownDist)
+	if rrUnknownDist.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown CloudFront distribution, got %d", rrUnknownDist.Code)
+	}
 
 	// CloudFront cache: Miss -> Hit -> Invalidate -> Miss.
 	br.RegisterCFOrigin(sess.ID, "d123", CFOrigin{Kind: "http", Target: "static-bucket"})

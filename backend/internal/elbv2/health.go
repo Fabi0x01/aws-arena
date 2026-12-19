@@ -12,6 +12,16 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 )
 
+func validHealthCheckPath(p string) bool {
+	if !strings.HasPrefix(p, "/") {
+		return false
+	}
+	if strings.ContainsAny(p, "@ \t\r\n\\") {
+		return false
+	}
+	return true
+}
+
 func (s *Service) EvaluateTargetHealth(ctx context.Context, sid string, tg TargetGroup) []TargetHealthDesc {
 	out := make([]TargetHealthDesc, 0, len(tg.Targets))
 	sgs, _ := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, s.ec2Store, sid, tg.AccountID, "sg")
@@ -20,9 +30,30 @@ func (s *Service) EvaluateTargetHealth(ctx context.Context, sid string, tg Targe
 		sgByID[g.ID] = g
 	}
 	lbs, _ := ListByAccount[LoadBalancer](ctx, s.store, sid, tg.AccountID, "lb")
+	listeners, _ := ListByAccount[Listener](ctx, s.store, sid, tg.AccountID, "listener")
+	rules, _ := ListByAccount[Rule](ctx, s.store, sid, tg.AccountID, "rule")
+	lbTargetsTG := map[string]bool{}
+	listenerToLB := map[string]string{}
+	for _, ls := range listeners {
+		listenerToLB[ls.ARN] = ls.LoadBalancerARN
+		for _, a := range ls.DefaultActions {
+			if a.TargetGroupARN == tg.ARN {
+				lbTargetsTG[ls.LoadBalancerARN] = true
+			}
+		}
+	}
+	for _, rl := range rules {
+		for _, a := range rl.Actions {
+			if a.TargetGroupARN == tg.ARN {
+				if lbARN, ok := listenerToLB[rl.ListenerARN]; ok {
+					lbTargetsTG[lbARN] = true
+				}
+			}
+		}
+	}
 	var lbSGs []string
 	for _, lb := range lbs {
-		if lb.VpcID == tg.VpcID {
+		if lb.VpcID == tg.VpcID && (lbTargetsTG[lb.ARN] || len(lbTargetsTG) == 0) {
 			lbSGs = append(lbSGs, lb.SecurityGroupIDs...)
 		}
 	}
@@ -57,7 +88,7 @@ func (s *Service) EvaluateTargetHealth(ctx context.Context, sid string, tg Targe
 			if router := s.rec.RouterForVPC(inst.VpcID); router != "" {
 				if addr, err := netip.ParseAddr(inst.PrivateIP); err == nil && addr.Is4() {
 					hp := tg.HealthCheckPath
-					if hp == "" {
+					if hp == "" || !validHealthCheckPath(hp) {
 						hp = "/"
 					}
 					probeURL := fmt.Sprintf("http://%s:%d%s", addr.String(), hcPort, hp)
@@ -191,7 +222,7 @@ func (s *Service) RouteHTTP(ctx context.Context, sid, host, path string) (router
 
 	var tg TargetGroup
 	found, _ := s.store.Get(ctx, sid, "tg", act.TargetGroupARN, &tg)
-	if !found {
+	if !found || !ownsAccount(tg.AccountID, matched.AccountID) {
 		return "", "", 0, 503, "target group not found", true
 	}
 	healths := s.EvaluateTargetHealth(ctx, sid, tg)

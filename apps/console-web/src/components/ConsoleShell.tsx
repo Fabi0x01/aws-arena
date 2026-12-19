@@ -47,7 +47,7 @@ export function ConsoleShell({
     ...services
       .filter((s) => ["iam", "organizations", "controltower", "kms"].includes(s.id))
       .map((s) => ({ type: "link", text: s.display_name, href: `#${s.id}` })),
-    ...(hasAny(["ssm", "secretsmanager", "cloudtrail", "logs", "cloudwatch"])
+    ...(hasAny(["ssm", "secretsmanager", "cloudtrail", "logs", "monitoring"])
       ? [{ type: "link", text: "Ops & Security", href: "#ops" }]
       : []),
   ];

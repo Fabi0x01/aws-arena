@@ -32,6 +32,16 @@ func NewService(store *Store, pool *Pool, iamStore *iam.Store, eval *iam.Evaluat
 	return &Service{store: store, pool: pool, iamStore: iamStore, eval: eval, ec2Store: ec2Store}
 }
 
+func roleBelongsToAccount(roleARN, acct string) bool {
+	parts := strings.Split(roleARN, ":")
+	return len(parts) >= 6 && parts[0] == "arn" && parts[2] == "iam" && parts[4] == acct && strings.HasPrefix(parts[5], "role/")
+}
+
+func eventSourceBelongsToAccount(arn, acct string) bool {
+	parts := strings.Split(arn, ":")
+	return len(parts) >= 6 && parts[0] == "arn" && (parts[2] == "sqs" || parts[2] == "kinesis") && parts[4] == acct
+}
+
 func (s *Service) Store() *Store        { return s.store }
 func (s *Service) Pool() *Pool          { return s.pool }
 func (s *Service) SetLogSink(fn LogSink) { s.logSink = fn }
@@ -47,6 +57,9 @@ func (s *Service) CreateFunction(ctx context.Context, sid, acct, reg string, req
 	role := str("Role")
 	if name == "" || role == "" {
 		return nil, fmt.Errorf("FunctionName and Role are required")
+	}
+	if !roleBelongsToAccount(role, acct) {
+		return nil, fmt.Errorf("InvalidParameterValueException: execution role must belong to account %s", acct)
 	}
 	if existing, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name); existing != nil {
 		return nil, fmt.Errorf("ResourceConflictException: function %s already exists", name)
@@ -118,11 +131,11 @@ func (s *Service) CreateFunction(ctx context.Context, sid, acct, reg string, req
 
 	timeout := 30
 	if t, ok := req["Timeout"].(float64); ok && t > 0 {
-		timeout = int(t)
+		timeout = min(int(t), 900)
 	}
 	mem := 128
 	if m, ok := req["MemorySize"].(float64); ok && m >= 128 {
-		mem = int(m)
+		mem = min(int(m), 3008)
 	}
 	sum := sha256.Sum256(append(zipBytes, []byte(imgURI)...))
 	sha := base64.StdEncoding.EncodeToString(sum[:])
@@ -285,7 +298,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			ImageUri string `json:"ImageUri"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
-		var zipBytes []byte
+		_, existingZip, _ := s.store.GetFunction(ctx, sid, acct, reg, name)
+		zipBytes := existingZip
 		if req.ZipFile != "" {
 			var err error
 			zipBytes, err = base64.StdEncoding.DecodeString(req.ZipFile)
@@ -325,16 +339,20 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			fn.Handler = h
 		}
 		if role, ok := req["Role"].(string); ok && role != "" {
+			if !roleBelongsToAccount(role, acct) {
+				writeErr(http.StatusBadRequest, "InvalidParameterValueException", "execution role must belong to account "+acct)
+				return true
+			}
 			fn.Role = role
 		}
 		if rt, ok := req["Runtime"].(string); ok && rt != "" {
 			fn.Runtime = rt
 		}
 		if t, ok := req["Timeout"].(float64); ok && t > 0 {
-			fn.Timeout = int(t)
+			fn.Timeout = min(int(t), 900)
 		}
 		if m, ok := req["MemorySize"].(float64); ok && m >= 128 {
-			fn.MemorySize = int(m)
+			fn.MemorySize = min(int(m), 3008)
 		}
 		if rawEnv, ok := req["Environment"].(map[string]any); ok {
 			if vars, ok := rawEnv["Variables"].(map[string]any); ok {
@@ -345,17 +363,37 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			}
 		}
 		if rawVPC, ok := req["VpcConfig"].(map[string]any); ok {
-			fn.VpcConfig = VpcConfig{}
+			newVPC := VpcConfig{}
 			if sids, ok := rawVPC["SubnetIds"].([]any); ok {
 				for _, x := range sids {
-					fn.VpcConfig.SubnetIds = append(fn.VpcConfig.SubnetIds, fmt.Sprint(x))
+					subID := fmt.Sprint(x)
+					if s.ec2Store != nil {
+						var sub ec2cp.Subnet
+						found, _ := s.ec2Store.Get(ctx, sid, "subnet", subID, &sub)
+						if !found || (sub.AccountID != "" && sub.AccountID != acct) {
+							writeErr(http.StatusBadRequest, "InvalidSubnetIDException", "subnet not found: "+subID)
+							return true
+						}
+						newVPC.VpcId = sub.VpcID
+					}
+					newVPC.SubnetIds = append(newVPC.SubnetIds, subID)
 				}
 			}
 			if gs, ok := rawVPC["SecurityGroupIds"].([]any); ok {
 				for _, x := range gs {
-					fn.VpcConfig.SecurityGroupIds = append(fn.VpcConfig.SecurityGroupIds, fmt.Sprint(x))
+					sgID := fmt.Sprint(x)
+					if s.ec2Store != nil {
+						var sg ec2cp.SecurityGroup
+						found, _ := s.ec2Store.Get(ctx, sid, "sg", sgID, &sg)
+						if !found || (sg.AccountID != "" && sg.AccountID != acct) {
+							writeErr(http.StatusBadRequest, "InvalidSecurityGroupIDException", "security group not found: "+sgID)
+							return true
+						}
+					}
+					newVPC.SecurityGroupIds = append(newVPC.SecurityGroupIds, sgID)
 				}
 			}
+			fn.VpcConfig = newVPC
 		}
 		fn.LastModified = time.Now().UTC().Format(time.RFC3339)
 		_ = s.store.PutFunction(ctx, sid, acct, reg, *fn, zipBytes)
@@ -513,6 +551,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		if err := json.Unmarshal(p.RawBody, &req); err != nil {
 			writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
+			return true
+		}
+		if !eventSourceBelongsToAccount(req.EventSourceArn, acct) {
+			writeErr(http.StatusBadRequest, "InvalidParameterValueException", "invalid or cross-account EventSourceArn")
 			return true
 		}
 		fnName := req.FunctionName

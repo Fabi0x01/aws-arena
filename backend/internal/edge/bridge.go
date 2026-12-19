@@ -157,20 +157,6 @@ func (b *Bridge) ServeAPIGW(w http.ResponseWriter, r *http.Request) {
 		fnName = route.FunctionName
 	}
 	if fnName == "" {
-		if h := strings.TrimSpace(r.Header.Get("X-Arena-Lambda-Function")); h != "" {
-			fnName = h
-		}
-	}
-	if fnName == "" {
-		// Fallback convention: /<stage>/<fnName>
-		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-		if len(parts) >= 2 && parts[1] != "" {
-			fnName = parts[1]
-		} else if len(parts) == 1 && parts[0] != "" {
-			fnName = parts[0]
-		}
-	}
-	if fnName == "" {
 		http.Error(w, "no Lambda integration configured for API "+apiID, http.StatusNotFound)
 		return
 	}
@@ -264,21 +250,20 @@ func (b *Bridge) ServeCloudFront(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !hasSafeEdgePath(r.URL.EscapedPath()) || !hasSafeEdgePath(r.URL.Path) {
+		http.Error(w, "invalid path", http.StatusBadRequest)
+		return
+	}
 	b.mu.RLock()
 	origin, hasOrigin := b.cfOrigins[sess.ID+"|"+distID]
 	b.mu.RUnlock()
 	if !hasOrigin {
-		if resolved, ok := b.resolveCFOriginFromGateway(r.Context(), sess, distID); ok {
-			origin = resolved
-		} else {
-			// Default fallback: treat distID as an S3 bucket when caller exists on gateway.
-			origin = CFOrigin{
-				AccountID: sess.AccountID,
-				Region:    sess.Regions[0],
-				Kind:      "s3",
-				Target:    distID,
-			}
+		resolved, ok := b.resolveCFOriginFromGateway(r.Context(), sess, distID)
+		if !ok {
+			http.Error(w, "distribution not found", http.StatusNotFound)
+			return
 		}
+		origin = resolved
 	}
 
 	status, ct, body, err := b.fetchOrigin(r.Context(), sess, origin, r.URL.Path)
@@ -304,6 +289,18 @@ func (b *Bridge) ServeCloudFront(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(body)
 	}
+}
+
+func hasSafeEdgePath(raw string) bool {
+	if strings.Contains(raw, "\\") || strings.Contains(strings.ToLower(raw), "%2e%2e") {
+		return false
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *Bridge) resolveCFOriginFromGateway(ctx context.Context, sess *arena.Session, distID string) (CFOrigin, bool) {
