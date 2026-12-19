@@ -1,0 +1,120 @@
+package terminal
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/coder/websocket"
+)
+
+type Handler struct {
+	docker   dockerctl.Client
+	ec2Store *ec2cp.Store
+	sm       *arena.SessionManager
+}
+
+func NewHandler(docker dockerctl.Client, ec2Store *ec2cp.Store, sm *arena.SessionManager) *Handler {
+	return &Handler{docker: docker, ec2Store: ec2Store, sm: sm}
+}
+
+func (h *Handler) validateRequest(w http.ResponseWriter, r *http.Request) (*arena.Session, bool) {
+	sess := h.sm.Active()
+	host := r.Host
+	if idx := strings.IndexByte(host, ':'); idx >= 0 {
+		host = host[:idx]
+	}
+	reqSID := strings.TrimSuffix(host, ".console.localhost")
+	if sess == nil || reqSID == host || reqSID != sess.ID {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusGone)
+		_, _ = w.Write([]byte(`{"error":"session_expired"}`))
+		return nil, false
+	}
+
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		http.Error(w, "missing Origin", http.StatusForbidden)
+		return nil, false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || !strings.EqualFold(u.Host, r.Host) {
+		http.Error(w, "origin mismatch", http.StatusForbidden)
+		return nil, false
+	}
+	return sess, true
+}
+
+func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
+	sess, ok := h.validateRequest(w, r)
+	if !ok {
+		return
+	}
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "bye")
+
+	ctx := r.Context()
+	welcome := "AWS Arena CloudShell — session " + sess.ID + " (" + sess.Regions[0] + ")\r\n$ "
+	_ = conn.Write(ctx, websocket.MessageText, []byte(welcome))
+	for {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		line := strings.TrimSpace(string(data))
+		if line == "" {
+			_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n$ "))
+			continue
+		}
+		reply := "cloudshell: command queued (" + line + ")\r\n$ "
+		_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n"+reply))
+	}
+}
+
+func (h *Handler) ServeEC2(w http.ResponseWriter, r *http.Request, instanceID string) {
+	sess, ok := h.validateRequest(w, r)
+	if !ok {
+		return
+	}
+	var inst ec2cp.Instance
+	found, err := h.ec2Store.Get(r.Context(), sess.ID, "instance", instanceID, &inst)
+	if err != nil || !found || inst.ContainerID == "" {
+		http.Error(w, "instance not running", http.StatusNotFound)
+		return
+	}
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "bye")
+
+	ctx := r.Context()
+	_ = conn.Write(ctx, websocket.MessageText, []byte("Connected to "+instanceID+" ("+inst.PrivateIP+")\r\n$ "))
+	for {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		cmd := strings.TrimSpace(string(data))
+		if cmd == "" {
+			_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n$ "))
+			continue
+		}
+		execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		stdout, stderr, _, execErr := h.docker.Exec(execCtx, inst.ContainerID, []string{"bash", "-c", cmd})
+		cancel()
+		out := stdout + stderr
+		if execErr != nil {
+			out += "\r\nerror: " + execErr.Error()
+		}
+		_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n"+out+"\r\n$ "))
+	}
+}

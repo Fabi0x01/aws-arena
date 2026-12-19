@@ -85,6 +85,10 @@ func (r *Reconciler) ReconcileNow(ctx context.Context, sessionID string) error {
 	if err := r.reconcileVPCs(ctx, sessionID, vpcs, subnets, igws, nats, rtbs, acls, vpces, pcxs); err != nil {
 		return err
 	}
+	for i := range insts {
+		_ = r.ReconcileInstance(ctx, sessionID, insts[i])
+	}
+	insts, _ = ec2cp.ListTyped[ec2cp.Instance](ctx, r.store, sessionID, "instance")
 	r.updateIngressMap(vpcs, insts)
 	_ = r.reconcileSGs(ctx, sessionID, sgs, insts)
 	return nil
