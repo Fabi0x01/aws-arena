@@ -134,10 +134,10 @@ func (r *Reconciler) buildVPCEScript(vpc ec2cp.VPC, vpcSubs []ec2cp.Subnet, rtbs
 		}
 		sort.Strings(ips)
 		for _, ip := range ips {
-			fmt.Fprintf(&b, "pgrep -f \"TCP-LISTEN:4568,bind=%s\" >/dev/null || nohup socat TCP-LISTEN:4568,bind=%s,fork,reuseaddr TCP:%s >/dev/null 2>&1 &\n", ip, ip, r.cfg.GatewayInternalAddr)
+			fmt.Fprintf(&b, "ss -tln | grep -q \"%s:4568\" || setsid socat TCP-LISTEN:4568,bind=%s,fork,reuseaddr TCP:%s </dev/null >/var/log/vpce-socat.log 2>&1 &\n", ip, ip, r.cfg.GatewayInternalAddr)
 		}
 	} else {
-		b.WriteString("pkill -f \"socat TCP-LISTEN:4568\" 2>/dev/null || true\n")
+		b.WriteString("pkill -x socat 2>/dev/null || true\n")
 	}
 	return b.String(), hasActiveVPCE
 }

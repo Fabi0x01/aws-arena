@@ -1,0 +1,101 @@
+id: m3-alb-unhealthy-target-sg
+title: Fix Unhealthy ALB Target Blocked by Security Group
+domain: Networking & Load Balancing
+difficulty: easy
+summary: An Application Load Balancer target group reports its EC2 target unhealthy because the instance Security Group blocks TCP/80.
+regions:
+  - us-east-1
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The ALB `web-m3-alb` forwards traffic to target group `web-m3-tg` containing EC2 instance `i-...` serving HTTP on port 8080.
+  The target is currently reported `unhealthy` (`Target.Timeout`) because `web-m3-sg` has no inbound TCP/8080 rule.
+  Authorize inbound TCP/8080 on `web-m3-sg` so target health turns `healthy`.
+hints:
+  - "Check target health via ELBv2 Console or `aws elbv2 describe-target-health`."
+  - "Authorize TCP/8080 ingress on Security Group `web-m3-sg`."
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.81.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: sub
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: "10.81.1.0/24", MapPublicIpOnLaunch: "true" }
+    save: { sub_id: SubnetId }
+  - id: sg
+    type: aws.call
+    service: ec2
+    action: CreateSecurityGroup
+    params: { VpcId: "{{vpc_id}}", GroupName: "web-m3-sg", GroupDescription: "Restrictive web SG" }
+    save: { sg_id: GroupId }
+  - id: inst
+    type: aws.call
+    service: ec2
+    action: RunInstances
+    params:
+      ImageId: "ami-al2023"
+      InstanceType: "t3.micro"
+      SubnetId: "{{sub_id}}"
+      SecurityGroupId.1: "{{sg_id}}"
+      UserData: "IyEvYmluL2Jhc2gKbm9odXAgcHl0aG9uMyAtbSBodHRwLnNlcnZlciA4MDgwIDwvZGV2L251bGwgPi9kZXYvbnVsbCAyPiYxICYK"
+    save: { inst_id: InstanceId }
+  - id: lb
+    type: aws.call
+    service: elasticloadbalancing
+    action: CreateLoadBalancer
+    params:
+      Name: "web-m3-alb"
+      Type: "application"
+      Scheme: "internet-facing"
+      Subnets.member.1: "{{sub_id}}"
+      SecurityGroups.member.1: "{{sg_id}}"
+    save: { lb_arn: LoadBalancerArn }
+  - id: tg
+    type: aws.call
+    service: elasticloadbalancing
+    action: CreateTargetGroup
+    params:
+      Name: "web-m3-tg"
+      Protocol: "HTTP"
+      Port: "8080"
+      VpcId: "{{vpc_id}}"
+    save: { tg_arn: TargetGroupArn }
+  - id: reg
+    type: aws.call
+    service: elasticloadbalancing
+    action: RegisterTargets
+    params:
+      TargetGroupArn: "{{tg_arn}}"
+      Targets.member.1.Id: "{{inst_id}}"
+      Targets.member.1.Port: "8080"
+  - id: lst
+    type: aws.call
+    service: elasticloadbalancing
+    action: CreateListener
+    params:
+      LoadBalancerArn: "{{lb_arn}}"
+      Protocol: "HTTP"
+      Port: "80"
+      DefaultActions.member.1.Type: "forward"
+      DefaultActions.member.1.TargetGroupArn: "{{tg_arn}}"
+solution_steps:
+  - id: allow_http
+    type: aws.call
+    service: ec2
+    action: AuthorizeSecurityGroupIngress
+    params:
+      GroupId: "{{sg_id}}"
+      IpProtocol: "tcp"
+      FromPort: 8080
+      ToPort: 8080
+      CidrIp: "0.0.0.0/0"
+checks:
+  - id: tg_healthy
+    label: Target group web-m3-tg has a healthy target
+    type: aws_resource_assert
+    params: { kind: alb_target_health, target_group_name: "web-m3-tg" }

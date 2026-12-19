@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"log"
 	"sync"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
@@ -70,7 +71,9 @@ func (r *Reconciler) Start(ctx context.Context, events <-chan ec2cp.ReconcileEve
 				if !ok {
 					return
 				}
-				_ = r.ReconcileNow(ctx, ev.SessionID)
+				if err := r.ReconcileNow(ctx, ev.SessionID); err != nil {
+					log.Printf("reconcile %s: %v", ev.SessionID, err)
+				}
 			}
 		}
 	}()

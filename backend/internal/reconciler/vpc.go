@@ -47,9 +47,6 @@ func (r *Reconciler) reconcileVPCs(
 		}
 
 		routerName := fmt.Sprintf("aws-arena-router-%s-%s", sessionID, v.ID)
-		r.mu.Lock()
-		r.routerByVPC[v.ID] = routerName
-		r.mu.Unlock()
 
 		firstNet := fmt.Sprintf("aws-arena-%s-%s", sessionID, vpcSubs[0].ID)
 		if _, err := r.docker.RunContainer(ctx, dockerctl.ContainerSpec{
@@ -66,6 +63,9 @@ func (r *Reconciler) reconcileVPCs(
 		}); err != nil && !strings.Contains(err.Error(), "already in use") {
 			return err
 		}
+		r.mu.Lock()
+		r.routerByVPC[v.ID] = routerName
+		r.mu.Unlock()
 
 		for _, s := range vpcSubs[1:] {
 			netName := fmt.Sprintf("aws-arena-%s-%s", sessionID, s.ID)

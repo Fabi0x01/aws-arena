@@ -1,0 +1,95 @@
+id: m3-lambda-vpc-vpce-s3
+title: Restore VPC Lambda Access to S3 via Gateway Endpoint
+domain: Serverless & Networking
+difficulty: medium
+summary: A VPC-attached Python Lambda function in an isolated private subnet cannot reach S3 until a Gateway VPC Endpoint is attached to its route table.
+regions:
+  - us-east-1
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The Lambda function `vpc-s3-probe` is attached to an isolated private subnet with no Internet Gateway or NAT Gateway.
+  Its invocation attempts an HTTP request to `AWS_ENDPOINT_URL` (the subnet VPC router endpoint proxy on :4568).
+  Create a Gateway VPC Endpoint for `com.amazonaws.us-east-1.s3` attached to the subnet's route table so the Lambda
+  reaches the Gateway endpoint cleanly.
+hints:
+  - "Inspect the private subnet route table and confirm there is no 0.0.0.0/0 route or VPCE."
+  - "Create a Gateway VPCE for com.amazonaws.us-east-1.s3 attached to the route table."
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.80.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: sub
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: "10.80.1.0/24" }
+    save: { sub_id: SubnetId }
+  - id: rtb
+    type: aws.call
+    service: ec2
+    action: CreateRouteTable
+    params: { VpcId: "{{vpc_id}}" }
+    save: { rtb_id: RouteTableId }
+  - id: assoc
+    type: aws.call
+    service: ec2
+    action: AssociateRouteTable
+    params: { RouteTableId: "{{rtb_id}}", SubnetId: "{{sub_id}}" }
+  - id: bucket
+    type: aws.call
+    service: s3
+    action: CreateBucket
+    params: { Bucket: "m3-private-lambda-data" }
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: "LambdaS3ExecRole"
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: fn
+    type: aws.call
+    service: lambda
+    action: CreateFunction
+    params:
+      FunctionName: "vpc-s3-probe"
+      Runtime: "python3.12"
+      Handler: "index.handler"
+      Role: "{{role_arn}}"
+      SubnetIds: "{{sub_id}}"
+      CodeText: |
+        import os, urllib.request, urllib.error
+        def handler(event, context):
+            ep = os.environ.get("AWS_ENDPOINT_URL", "")
+            try:
+                urllib.request.urlopen(ep, timeout=3).read()
+                return {"reachable": True, "endpoint": ep}
+            except urllib.error.HTTPError as e:
+                # Reaching the Gateway (even 403/400 unsigned) proves L3/L4 VPCE connectivity.
+                return {"reachable": True, "status": e.code, "endpoint": ep}
+            except Exception as e:
+                return {"reachable": False, "error": str(e), "endpoint": ep}
+solution_steps:
+  - id: vpce
+    type: aws.call
+    service: ec2
+    action: CreateVpcEndpoint
+    params:
+      VpcId: "{{vpc_id}}"
+      ServiceName: "com.amazonaws.us-east-1.s3"
+      VpcEndpointType: "Gateway"
+      RouteTableId.1: "{{rtb_id}}"
+checks:
+  - id: vpce_ok
+    label: Gateway VPC Endpoint for S3 active on route table
+    type: aws_resource_assert
+    params: { kind: vpce, service: "com.amazonaws.us-east-1.s3", route_table_id: "{{rtb_id}}" }
+  - id: lambda_reaches_vpce
+    label: VPC-attached Lambda reaches Gateway endpoint via VPCE
+    type: lambda_invoke_assert
+    params: { function_name: "vpc-s3-probe", payload: "{}", expect_contains: '"reachable":true' }

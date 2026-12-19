@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"sort"
@@ -216,6 +217,18 @@ func (c *MobyClient) StopRemoveContainer(ctx context.Context, idOrName string) e
 	return fmt.Errorf("remove container %s (%d): %s", idOrName, code, string(raw))
 }
 
+func subnetBridgeGateway(cidr string) string {
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil || !p.Addr().Is4() || p.Bits() >= 31 {
+		return ""
+	}
+	masked := p.Masked().Addr().As4()
+	hostBits := uint32(32 - p.Bits())
+	base := uint32(masked[0])<<24 | uint32(masked[1])<<16 | uint32(masked[2])<<8 | uint32(masked[3])
+	gw := base | ((uint32(1) << hostBits) - 2) // highest usable host IP (broadcast - 1), avoids .1 router & .2 DNS
+	return netip.AddrFrom4([4]byte{byte(gw >> 24), byte(gw >> 16), byte(gw >> 8), byte(gw)}).String()
+}
+
 func (c *MobyClient) EnsureNetwork(ctx context.Context, name, subnet string, internal bool, labels map[string]string) (string, error) {
 	var existing struct {
 		ID string `json:"Id"`
@@ -230,8 +243,12 @@ func (c *MobyClient) EnsureNetwork(ctx context.Context, name, subnet string, int
 		"Labels":   labels,
 	}
 	if subnet != "" {
+		cfg := map[string]any{"Subnet": subnet}
+		if gw := subnetBridgeGateway(subnet); gw != "" {
+			cfg["Gateway"] = gw
+		}
 		payload["IPAM"] = map[string]any{
-			"Config": []map[string]any{{"Subnet": subnet}},
+			"Config": []map[string]any{cfg},
 		}
 	}
 	var created struct {

@@ -542,7 +542,13 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(resp.Body)
 	if !skipRewrite {
-		respBody = NormalizeAccountID(respBody, resp.Header.Get("Content-Type"), emulatorDefaultAccount, accountID)
+		origLen := len(respBody)
+		rewritten := NormalizeAccountID(respBody, resp.Header.Get("Content-Type"), emulatorDefaultAccount, accountID)
+		if !bytes.Equal(rewritten, respBody) || len(rewritten) != origLen {
+			resp.Header.Del("X-Amz-Crc32")
+			resp.Header.Del("Content-Md5")
+		}
+		respBody = rewritten
 	}
 
 	for k, vals := range resp.Header {

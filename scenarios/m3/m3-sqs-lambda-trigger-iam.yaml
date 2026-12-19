@@ -1,0 +1,74 @@
+id: m3-sqs-lambda-trigger-iam
+title: Grant SQS Consumer Permissions to Lambda Execution Role
+domain: Integration & IAM
+difficulty: easy
+summary: An SQS event-source mapping is wired to a Lambda function, but its execution role lacks sqs:ReceiveMessage and sqs:DeleteMessage permissions.
+regions:
+  - us-east-1
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The Lambda function `sqs-worker` is connected to SQS queue `m3-jobs` via an enabled event-source mapping.
+  However, `SqsWorkerRole` has no IAM policy granting `sqs:ReceiveMessage` or `sqs:DeleteMessage` on the queue.
+  Attach an inline policy to `SqsWorkerRole` allowing those actions on `arn:aws:sqs:us-east-1:111111111111:m3-jobs`.
+hints:
+  - "Use `aws iam put-role-policy --role-name SqsWorkerRole` to grant SQS receive/delete permissions."
+setup_steps:
+  - id: queue
+    type: aws.call
+    service: sqs
+    action: CreateQueue
+    params: { QueueName: "m3-jobs" }
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: "SqsWorkerRole"
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: fn
+    type: aws.call
+    service: lambda
+    action: CreateFunction
+    params:
+      FunctionName: "sqs-worker"
+      Runtime: "python3.12"
+      Handler: "index.handler"
+      Role: "{{role_arn}}"
+      CodeText: |
+        def handler(event, context):
+            return {"processed": len(event.get("Records", [])), "ok": True}
+  - id: esm
+    type: aws.call
+    service: lambda
+    action: CreateEventSourceMapping
+    params:
+      EventSourceArn: "arn:aws:sqs:us-east-1:111111111111:m3-jobs"
+      FunctionName: "sqs-worker"
+      BatchSize: 5
+solution_steps:
+  - id: grant_sqs
+    type: aws.call
+    service: iam
+    action: PutRolePolicy
+    params:
+      RoleName: "SqsWorkerRole"
+      PolicyName: "AllowSQSConsume"
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:ReceiveMessage","sqs:DeleteMessage","sqs:GetQueueAttributes"],"Resource":"arn:aws:sqs:us-east-1:111111111111:m3-jobs"}]}'
+checks:
+  - id: esm_enabled
+    label: SQS event-source mapping enabled for sqs-worker
+    type: aws_resource_assert
+    params: { kind: lambda_event_source, function_name: "sqs-worker" }
+  - id: sqs_iam_ok
+    label: SqsWorkerRole allowed sqs:ReceiveMessage on m3-jobs
+    type: iam_simulate_call
+    params:
+      principal_arn: "arn:aws:iam::111111111111:role/SqsWorkerRole"
+      action: "sqs:ReceiveMessage"
+      resource: "arn:aws:sqs:us-east-1:111111111111:m3-jobs"
+  - id: lambda_ok
+    label: sqs-worker invokes cleanly
+    type: lambda_invoke_assert
+    params: { function_name: "sqs-worker", payload: '{"Records":[{"body":"test"}]}', expect_contains: '"ok":true' }

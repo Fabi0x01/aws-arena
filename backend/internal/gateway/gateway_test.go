@@ -458,6 +458,9 @@ func TestClassifyM3ProtocolsAndSQSResourcePolicyOverlay(t *testing.T) {
 	if pol == nil || len(pol.Statement) != 1 {
 		t.Fatalf("expected mirrored SQS policy in iamStore, got %+v", pol)
 	}
+	if got := NormalizeAccountID([]byte(`{"TableArn":"arn:aws:dynamodb:us-east-1:000000000000:table/orders"}`), "application/x-amz-json-1.0", "000000000000", "111111111111"); !strings.Contains(string(got), "111111111111") {
+		t.Fatalf("expected account ID rewritten in JSON, got %s", string(got))
+	}
 }
 
 type handlerFunc func(http.ResponseWriter, *http.Request, *ParsedRequest, *sts.CallerIdentity) bool
