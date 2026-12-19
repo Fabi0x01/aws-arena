@@ -1,13 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { CapabilityManifest } from "../capabilities";
-import { switchBack, switchRole, type CTOverview, type OpsOverview, type SessionInfo } from "../api";
+import { searchResources, switchBack, switchRole, type CTOverview, type OpsOverview, type SearchResultItem, type SessionInfo } from "../api";
 import { formatAccountId } from "../awsClient";
 import { useConsole } from "../context/ConsoleContext";
+import {
+  BellSvg,
+  ChevronDownSvg,
+  GlobeSvg,
+  ResourceIcon,
+  SearchSvg,
+  SettingsSvg,
+  StarSvg,
+  TerminalSvg,
+} from "../icons/ResourceIcons";
+import { ServiceIcon, type ServiceIconSize } from "../icons/ServiceIcons";
 import {
   availableServices,
   FEATURE_SEARCH_INDEX,
   findService,
+  REGION_LABELS,
   regionDisplayName,
   SERVICE_CATEGORIES,
 } from "../serviceCatalog";
@@ -45,15 +57,8 @@ function ServicesGridIcon() {
   );
 }
 
-export function ServiceTile({ id, size = "md" }: { id: string; size?: "sm" | "md" }) {
-  const svc = findService(id);
-  const bg = svc?.color || "#5f6b7a";
-  const label = svc?.code || id.slice(0, 3).toUpperCase();
-  return (
-    <span className={`aws-svc-tile ${size === "sm" ? "sm" : ""}`} style={{ backgroundColor: bg }}>
-      {label}
-    </span>
-  );
+export function ServiceTile({ id, size = "md" }: { id: string; size?: ServiceIconSize }) {
+  return <ServiceIcon id={id} size={size} />;
 }
 
 export function AwsTopHeader({
@@ -84,7 +89,30 @@ export function AwsTopHeader({
   const [megaFilter, setMegaFilter] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [liveResults, setLiveResults] = useState<SearchResultItem[]>([]);
   const [openPopover, setOpenPopover] = useState<"notif" | "settings" | "region" | "account" | null>(null);
+
+  useEffect(() => {
+    const q = searchTerm.trim();
+    if (!searchOpen || q.length < 2) {
+      setLiveResults([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      searchResources(q, activeRegion)
+        .then((res) => {
+          if (!cancelled) setLiveResults(res.items ?? []);
+        })
+        .catch(() => {
+          if (!cancelled) setLiveResults([]);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchTerm, searchOpen, activeRegion]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
@@ -286,7 +314,7 @@ export function AwsTopHeader({
         {/* Center-left: Unified Search Bar [Alt+S] */}
         <div className="aws-search-wrap">
           <div className="aws-search-input-box">
-            <span aria-hidden="true" style={{ color: "#9ba7b6", fontSize: 13 }}>⌕</span>
+            <span aria-hidden="true" style={{ color: "#9ba7b6", display: "inline-flex" }}><SearchSvg /></span>
             <input
               ref={searchInputRef}
               type="text"
@@ -362,7 +390,34 @@ export function AwsTopHeader({
                   ))}
                 </>
               )}
-              {searchResults.resources.length > 0 && (
+              {liveResults.length > 0 && (
+                <>
+                  <div className="aws-search-group-label">Live resources ({activeRegion})</div>
+                  {liveResults.map((lr) => (
+                    <button
+                      key={`${lr.service}:${lr.resource_type}:${lr.id}`}
+                      type="button"
+                      className="aws-search-result"
+                      onClick={() => {
+                        navigate(lr.service, lr.view);
+                        setSearchOpen(false);
+                        setSearchTerm("");
+                      }}
+                    >
+                      <ResourceIcon type={lr.resource_type} size={18} />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div className="aws-mono" style={{ fontWeight: 600, fontSize: 12 }}>{lr.name}</div>
+                        <div style={{ fontSize: 11, opacity: 0.72 }}>
+                          {lr.service.toUpperCase()}
+                          {lr.id && lr.id !== lr.name ? ` · ${lr.id}` : ""}
+                          {lr.detail ? ` · ${lr.detail}` : ""}
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </>
+              )}
+              {liveResults.length === 0 && searchResults.resources.length > 0 && (
                 <>
                   <div className="aws-search-group-label">Session Resources</div>
                   {searchResults.resources.map((res, idx) => (
@@ -384,7 +439,8 @@ export function AwsTopHeader({
               )}
               {searchResults.services.length === 0 &&
                 searchResults.features.length === 0 &&
-                searchResults.resources.length === 0 && (
+                searchResults.resources.length === 0 &&
+                liveResults.length === 0 && (
                   <div style={{ padding: "12px 14px", fontSize: 12, opacity: 0.75 }}>
                     No matches for &ldquo;{searchTerm}&rdquo;.
                   </div>
@@ -402,7 +458,7 @@ export function AwsTopHeader({
             aria-label="CloudShell"
             onClick={onOpenCloudShell}
           >
-            <span className="aws-mono" style={{ fontWeight: 700 }}>&gt;_</span>
+            <TerminalSvg />
             <span>CloudShell</span>
           </button>
 
@@ -417,7 +473,7 @@ export function AwsTopHeader({
                 setMegaOpen(false);
               }}
             >
-              <span aria-hidden="true">🔔</span>
+              <BellSvg />
               {notifCount > 0 && <span className="aws-badge-dot">{notifCount}</span>}
             </button>
             {openPopover === "notif" && (
@@ -472,7 +528,7 @@ export function AwsTopHeader({
                 setMegaOpen(false);
               }}
             >
-              <span aria-hidden="true">⚙</span>
+              <SettingsSvg />
             </button>
             {openPopover === "settings" && (
               <div className="aws-popover-panel" role="dialog" aria-label="Console Settings">
@@ -528,8 +584,9 @@ export function AwsTopHeader({
                 setMegaOpen(false);
               }}
             >
+              <GlobeSvg />
               <span>{isGlobalView ? "Global" : regionDisplayName(activeRegion).replace(/^United States \((.+)\)$/, "$1")}</span>
-              <span aria-hidden="true" style={{ fontSize: 10 }}>▾</span>
+              <ChevronDownSvg />
             </button>
             {openPopover === "region" && (
               <div className="aws-popover-panel" role="menu" aria-label="Regions">
@@ -558,6 +615,33 @@ export function AwsTopHeader({
                     <span>{r === activeRegion ? "✓" : ""}</span>
                   </button>
                 ))}
+                {Object.keys(REGION_LABELS).some((r) => !session.regions.includes(r)) && (
+                  <>
+                    <div className="aws-popover-sep" />
+                    <div style={{ fontSize: 11, fontWeight: 700, color: "#9ba7b6", marginBottom: 4 }}>
+                      Other AWS regions
+                    </div>
+                    {Object.keys(REGION_LABELS)
+                      .filter((r) => !session.regions.includes(r))
+                      .map((r) => (
+                        <button
+                          key={r}
+                          type="button"
+                          className="aws-popover-item"
+                          disabled
+                          aria-disabled="true"
+                          title="Start a session with this region enabled to use it"
+                          style={{ opacity: 0.45, cursor: "not-allowed" }}
+                        >
+                          <span>
+                            {regionDisplayName(r)}{" "}
+                            <span className="aws-mono" style={{ color: "#9ba7b6" }}>{r}</span>
+                          </span>
+                          <span style={{ fontSize: 10, color: "#9ba7b6" }}>Disabled</span>
+                        </button>
+                      ))}
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -580,7 +664,7 @@ export function AwsTopHeader({
               <span>
                 {roleShort} @ {formatAccountId(session.account_id)}
               </span>
-              <span aria-hidden="true" style={{ fontSize: 10 }}>▾</span>
+              <ChevronDownSvg />
             </button>
             {openPopover === "account" && (
               <div className="aws-popover-panel" role="menu" aria-label="Account details">
@@ -750,7 +834,7 @@ export function AwsTopHeader({
                         title={starred ? "Remove from favorites" : "Add to favorites"}
                         onClick={() => toggleFavorite(s.id)}
                       >
-                        {starred ? "★" : "☆"}
+                        <StarSvg filled={starred} />
                       </button>
                     </div>
                   );

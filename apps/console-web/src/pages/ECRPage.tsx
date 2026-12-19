@@ -17,7 +17,9 @@ import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { fetchECROverview, type ECRImage, type ECRRepository } from "../api";
 import { awsJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 const TARGET = "AmazonEC2ContainerRegistry_V20150921";
 
@@ -47,6 +49,10 @@ export function ECRPage() {
   const [busy, setBusy] = useState(false);
 
   const repos = data?.repositories ?? [];
+  const repoCol = useResourceCollection({
+    items: repos,
+    filterText: (r) => `${r.repositoryName} ${r.repositoryUri} ${r.imageTagMutability}`,
+  });
   const endpoint = data?.registry_endpoint || "127.0.0.1:5000";
   const activeRepo = selected[0] ?? null;
   const activeImages: ECRImage[] = activeRepo ? data?.images?.[activeRepo.repositoryName] ?? [] : [];
@@ -157,7 +163,7 @@ export function ECRPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${repos.length})`}
+            counter={`(${repoCol.filteredItems.length}/${repos.length})`}
             description={`Local OCI v2 container registry at ${endpoint}`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
@@ -174,11 +180,14 @@ export function ECRPage() {
               </SpaceBetween>
             }
           >
-            Repositories
+            <span className="aws-page-title-wrap"><ServiceIcon id="ecr" size="md" /><span>Repositories</span></span>
           </Header>
         }
         loading={isLoading}
-        items={repos}
+        filter={repoCol.filterControl("Filter repositories")}
+        pagination={repoCol.paginationControl()}
+        preferences={repoCol.preferencesControl()}
+        items={repoCol.pageItems}
         selectionType="single"
         selectedItems={selected}
         onSelectionChange={({ detail }) => {
@@ -187,7 +196,7 @@ export function ECRPage() {
           setPolicyDraft(item ? data?.policies?.[item.repositoryName] ?? "" : "");
         }}
         columnDefinitions={[
-          { id: "name", header: "Repository name", cell: (r) => r.repositoryName },
+          { id: "name", header: "Repository name", cell: (r) => <ResourceLabel type="repository" name={r.repositoryName} /> },
           {
             id: "uri",
             header: "URI",

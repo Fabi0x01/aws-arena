@@ -21,7 +21,9 @@ import {
   type ECSTaskDef,
 } from "../api";
 import { awsJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 const TARGET = "AmazonEC2ContainerServiceV20141113";
 
@@ -38,9 +40,17 @@ export function ECSPage() {
   const view = route.view || "clusters";
 
   const { data, isLoading, refetch } = useQuery({
-    queryKey: ["ecs-overview"],
-    queryFn: fetchECSOverview,
+    queryKey: ["ecs-overview", activeRegion],
+    queryFn: () => fetchECSOverview(activeRegion),
     refetchInterval: 4000,
+  });
+  const tdCol = useResourceCollection({
+    items: data?.task_definitions ?? [],
+    filterText: (td) => `${td.family}:${td.revision} ${td.status} ${td.containerDefinitions?.[0]?.image ?? ""}`,
+  });
+  const clusterCol = useResourceCollection({
+    items: data?.clusters ?? [],
+    filterText: (c) => `${c.clusterName} ${c.status}`,
   });
 
   const [selCluster, setSelCluster] = useState<ECSCluster[]>([]);
@@ -292,7 +302,7 @@ export function ECSPage() {
           header={
             <Header
               variant="h1"
-              counter={`(${taskDefs.length})`}
+              counter={`(${tdCol.filteredItems.length}/${taskDefs.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => refetch()} />
@@ -302,13 +312,16 @@ export function ECSPage() {
                 </SpaceBetween>
               }
             >
-              Task definitions
+              <span className="aws-page-title-wrap"><ServiceIcon id="ecs" size="md" /><span>Task definitions</span></span>
             </Header>
           }
           loading={isLoading}
-          items={taskDefs}
+          filter={tdCol.filterControl("Filter task definitions")}
+          pagination={tdCol.paginationControl()}
+          preferences={tdCol.preferencesControl()}
+          items={tdCol.pageItems}
           columnDefinitions={[
-            { id: "family", header: "Family:Revision", cell: (td) => `${td.family}:${td.revision}` },
+            { id: "family", header: "Family:Revision", cell: (td) => <ResourceLabel type="task" name={`${td.family}:${td.revision}`} /> },
             { id: "status", header: "Status", cell: (td) => <StatusIndicator type={statusType(td.status)}>{td.status}</StatusIndicator> },
             { id: "image", header: "Primary image", cell: (td) => td.containerDefinitions?.[0]?.image ?? "-" },
             { id: "exec", header: "Execution role", cell: (td) => td.executionRoleArn?.split("/").pop() || "-" },
@@ -388,7 +401,7 @@ export function ECSPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${clusters.length})`}
+            counter={`(${clusterCol.filteredItems.length}/${clusters.length})`}
             description="Container clusters running real Docker tasks inside your VPC subnets"
             actions={
               <SpaceBetween direction="horizontal" size="xs">
@@ -402,16 +415,19 @@ export function ECSPage() {
               </SpaceBetween>
             }
           >
-            Clusters
+            <span className="aws-page-title-wrap"><ServiceIcon id="ecs" size="md" /><span>Clusters</span></span>
           </Header>
         }
         loading={isLoading}
-        items={clusters}
+        filter={clusterCol.filterControl("Filter clusters")}
+        pagination={clusterCol.paginationControl()}
+        preferences={clusterCol.preferencesControl()}
+        items={clusterCol.pageItems}
         selectionType="single"
         selectedItems={selCluster}
         onSelectionChange={({ detail }) => setSelCluster(detail.selectedItems)}
         columnDefinitions={[
-          { id: "name", header: "Cluster name", cell: (c) => c.clusterName },
+          { id: "name", header: "Cluster name", cell: (c) => <ResourceLabel type="cluster" name={c.clusterName} /> },
           { id: "status", header: "Status", cell: (c) => <StatusIndicator type={statusType(c.status)}>{c.status}</StatusIndicator> },
           { id: "svcs", header: "Services", cell: (c) => c.activeServicesCount },
           { id: "run", header: "Running tasks", cell: (c) => c.runningTasksCount },

@@ -16,11 +16,12 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
-import TextFilter from "@cloudscape-design/components/text-filter";
 import Textarea from "@cloudscape-design/components/textarea";
 import { apiGet } from "../api";
 import { awsQuery, extractXmlBlocks, extractXmlFirst, prettyJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface IAMPrincipal {
   arn: string;
@@ -81,7 +82,6 @@ export function IAMPage() {
     queryFn: () => apiGet<IAMOverview>("/api/console/iam/overview"),
   });
 
-  const [filter, setFilter] = useState("");
   const [selectedArn, setSelectedArn] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -124,6 +124,27 @@ export function IAMPage() {
   const profiles = data?.instance_profiles ?? [];
   const policies = data?.policies ?? [];
 
+  const usersCol = useResourceCollection({
+    items: users,
+    filterText: (u) => `${u.name} ${u.arn}`,
+  });
+  const groupsCol = useResourceCollection({
+    items: groups,
+    filterText: (g) => `${g.name} ${g.arn}`,
+  });
+  const rolesCol = useResourceCollection({
+    items: roles,
+    filterText: (r) => `${r.name} ${r.arn}`,
+  });
+  const policiesCol = useResourceCollection({
+    items: policies,
+    filterText: (p) => `${p.name} ${p.arn}`,
+  });
+  const profilesCol = useResourceCollection({
+    items: profiles,
+    filterText: (p) => `${p.name} ${p.arn} ${(p.roles || []).join(" ")}`,
+  });
+
   const allPrincipals = useMemo(() => [...roles, ...users], [roles, users]);
 
   const refresh = () => {
@@ -148,7 +169,11 @@ export function IAMPage() {
   useEffect(() => {
     setSelectedArn(null);
     clearSplitPanel();
-    setFilter("");
+    usersCol.setFilteringText("");
+    groupsCol.setFilteringText("");
+    rolesCol.setFilteringText("");
+    policiesCol.setFilteringText("");
+    profilesCol.setFilteringText("");
   }, [view, clearSplitPanel]);
 
   // Populate bottom SplitPanel for selected resource
@@ -519,14 +544,13 @@ export function IAMPage() {
     }
   };
 
-  const matchFilter = (txt: string) => txt.toLowerCase().includes(filter.trim().toLowerCase());
 
   return (
     <SpaceBetween size="l">
       {view === "dashboard" && (
         <>
           <Header variant="h1" actions={<Button iconName="refresh" onClick={() => refetch()}>Refresh</Button>}>
-            IAM Dashboard
+            <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>IAM Dashboard</span></span>
           </Header>
           <Container header={<Header variant="h2">IAM resources</Header>}>
             <ColumnLayout columns={5} variant="text-grid">
@@ -553,7 +577,9 @@ export function IAMPage() {
           selectedItems={users.filter((u) => u.arn === selectedArn)}
           onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
           trackBy="arn"
-          filter={<TextFilter filteringText={filter} onChange={({ detail }) => setFilter(detail.filteringText)} filteringPlaceholder="Find users" />}
+          filter={usersCol.filterControl("Find users")}
+          pagination={usersCol.paginationControl()}
+          preferences={usersCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -576,12 +602,12 @@ export function IAMPage() {
                 </SpaceBetween>
               }
             >
-              Users
+              <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Users</span></span>
             </Header>
           }
-          items={users.filter((u) => matchFilter(u.name) || matchFilter(u.arn))}
+          items={usersCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "User name", cell: (u) => <Link onFollow={() => setSelectedArn(u.arn)}>{u.name}</Link> },
+            { id: "name", header: "User name", cell: (u) => <Link onFollow={() => setSelectedArn(u.arn)}><ResourceLabel type="user" name={u.name} /></Link> },
             { id: "groups", header: "Groups", cell: (u) => u.groups?.length || 0 },
             { id: "policies", header: "Policies", cell: (u) => (u.attached_policies?.length || 0) + Object.keys(u.inline_policies || {}).length },
             { id: "arn", header: "ARN", cell: (u) => <span className="aws-mono">{u.arn}</span> },
@@ -597,7 +623,9 @@ export function IAMPage() {
           selectedItems={groups.filter((g) => g.arn === selectedArn)}
           onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
           trackBy="arn"
-          filter={<TextFilter filteringText={filter} onChange={({ detail }) => setFilter(detail.filteringText)} filteringPlaceholder="Find user groups" />}
+          filter={groupsCol.filterControl("Find user groups")}
+          pagination={groupsCol.paginationControl()}
+          preferences={groupsCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -619,12 +647,12 @@ export function IAMPage() {
                 </SpaceBetween>
               }
             >
-              User groups
+              <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>User groups</span></span>
             </Header>
           }
-          items={groups.filter((g) => matchFilter(g.name))}
+          items={groupsCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Group name", cell: (g) => <Link onFollow={() => setSelectedArn(g.arn)}>{g.name}</Link> },
+            { id: "name", header: "Group name", cell: (g) => <Link onFollow={() => setSelectedArn(g.arn)}><ResourceLabel type="group" name={g.name} /></Link> },
             { id: "members", header: "Users", cell: (g) => users.filter((u) => (u.groups || []).includes(g.arn)).length },
             { id: "arn", header: "ARN", cell: (g) => <span className="aws-mono">{g.arn}</span> },
           ]}
@@ -639,7 +667,9 @@ export function IAMPage() {
           selectedItems={roles.filter((r) => r.arn === selectedArn)}
           onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
           trackBy="arn"
-          filter={<TextFilter filteringText={filter} onChange={({ detail }) => setFilter(detail.filteringText)} filteringPlaceholder="Find roles" />}
+          filter={rolesCol.filterControl("Find roles")}
+          pagination={rolesCol.paginationControl()}
+          preferences={rolesCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -661,12 +691,12 @@ export function IAMPage() {
                 </SpaceBetween>
               }
             >
-              Roles
+              <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Roles</span></span>
             </Header>
           }
-          items={roles.filter((r) => matchFilter(r.name) || matchFilter(r.arn))}
+          items={rolesCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Role name", cell: (r) => <Link onFollow={() => setSelectedArn(r.arn)}>{r.name}</Link> },
+            { id: "name", header: "Role name", cell: (r) => <Link onFollow={() => setSelectedArn(r.arn)}><ResourceLabel type="role" name={r.name} /></Link> },
             { id: "boundary", header: "Permissions boundary", cell: (r) => r.permissions_boundary ? r.permissions_boundary.split("/").pop() : "—" },
             { id: "policies", header: "Policies", cell: (r) => (r.attached_policies?.length || 0) + Object.keys(r.inline_policies || {}).length },
             { id: "arn", header: "ARN", cell: (r) => <span className="aws-mono">{r.arn}</span> },
@@ -682,7 +712,9 @@ export function IAMPage() {
           selectedItems={policies.filter((p) => p.arn === selectedArn)}
           onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
           trackBy="arn"
-          filter={<TextFilter filteringText={filter} onChange={({ detail }) => setFilter(detail.filteringText)} filteringPlaceholder="Find policies" />}
+          filter={policiesCol.filterControl("Find policies")}
+          pagination={policiesCol.paginationControl()}
+          preferences={policiesCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -704,12 +736,12 @@ export function IAMPage() {
                 </SpaceBetween>
               }
             >
-              Policies
+              <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Policies</span></span>
             </Header>
           }
-          items={policies.filter((p) => matchFilter(p.name) || matchFilter(p.arn))}
+          items={policiesCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Policy name", cell: (p) => <Link onFollow={() => setSelectedArn(p.arn)}>{p.name}</Link> },
+            { id: "name", header: "Policy name", cell: (p) => <Link onFollow={() => setSelectedArn(p.arn)}><ResourceLabel type="policy" name={p.name} /></Link> },
             { id: "arn", header: "ARN", cell: (p) => <span className="aws-mono">{p.arn}</span> },
           ]}
           empty={<Box textAlign="center">No customer managed policies yet.</Box>}
@@ -723,6 +755,9 @@ export function IAMPage() {
           selectedItems={profiles.filter((p) => p.arn === selectedArn)}
           onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
           trackBy="arn"
+          filter={profilesCol.filterControl("Find instance profiles")}
+          pagination={profilesCol.paginationControl()}
+          preferences={profilesCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -744,12 +779,12 @@ export function IAMPage() {
                 </SpaceBetween>
               }
             >
-              Instance profiles
+              <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Instance profiles</span></span>
             </Header>
           }
-          items={profiles}
+          items={profilesCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Profile name", cell: (p) => <Link onFollow={() => setSelectedArn(p.arn)}>{p.name}</Link> },
+            { id: "name", header: "Profile name", cell: (p) => <Link onFollow={() => setSelectedArn(p.arn)}><ResourceLabel type="instance-profile" name={p.name} /></Link> },
             { id: "roles", header: "Attached roles", cell: (p) => (p.roles || []).map((r) => r.split("/").pop()).join(", ") || "—" },
             { id: "arn", header: "ARN", cell: (p) => <span className="aws-mono">{p.arn}</span> },
           ]}
@@ -760,7 +795,7 @@ export function IAMPage() {
       {view === "simulator" && (
         <SpaceBetween size="l">
           <Header variant="h1" description="Evaluate effective IAM permissions using iam:SimulatePrincipalPolicy">
-            IAM Policy Simulator
+            <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>IAM Policy Simulator</span></span>
           </Header>
           <Container>
             <SpaceBetween size="m">

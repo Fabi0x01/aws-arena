@@ -13,14 +13,24 @@ import Table from "@cloudscape-design/components/table";
 import Textarea from "@cloudscape-design/components/textarea";
 import { fetchOpsOverview } from "../api";
 import { awsJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string; title: string }) => void }) {
   const { route, activeRegion } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "parameter-store" ? "parameter-store" : "session-manager";
-  const q = useQuery({ queryKey: ["ops"], queryFn: () => fetchOpsOverview() });
+  const q = useQuery({ queryKey: ["ops", activeRegion], queryFn: () => fetchOpsOverview("", "", activeRegion) });
+  const paramCol = useResourceCollection({
+    items: q.data?.parameters ?? [],
+    filterText: (p) => `${p.Name || ""} ${p.Type || ""}`,
+  });
+  const instCol = useResourceCollection({
+    items: q.data?.instances ?? [],
+    filterText: (i) => `${i.id} ${i.state} ${i.private_ip} ${i.ssm_reason || ""}`,
+  });
 
   const [selectedParam, setSelectedParam] = useState<string | null>(null);
   const [revealedVal, setRevealedVal] = useState<string | null>(null);
@@ -50,7 +60,7 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
           header={
             <Header
               variant="h1"
-              counter={`(${params.length})`}
+              counter={`(${paramCol.filteredItems.length}/${params.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -74,12 +84,15 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
                 </SpaceBetween>
               }
             >
-              Parameter Store
+              <span className="aws-page-title-wrap"><ServiceIcon id="ssm" size="md" /><span>Parameter Store</span></span>
             </Header>
           }
-          items={params}
+          filter={paramCol.filterControl("Filter parameters")}
+          pagination={paramCol.paginationControl()}
+          preferences={paramCol.preferencesControl()}
+          items={paramCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Name", cell: (p) => <span className="aws-mono">{p.Name}</span> },
+            { id: "name", header: "Name", cell: (p) => <ResourceLabel type="parameter"><span className="aws-mono">{p.Name}</span></ResourceLabel> },
             { id: "type", header: "Type", cell: (p) => p.Type || "String" },
           ]}
           empty={<Box textAlign="center">No parameters yet.</Box>}
@@ -108,10 +121,13 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
   return (
     <Table
       loading={q.isLoading}
-      header={<Header variant="h1" actions={<Button iconName="refresh" onClick={() => q.refetch()}>Refresh</Button>}>Session Manager</Header>}
-      items={q.data?.instances ?? []}
+      header={<Header variant="h1" counter={`(${instCol.filteredItems.length}/${(q.data?.instances ?? []).length})`} actions={<Button iconName="refresh" onClick={() => q.refetch()}>Refresh</Button>}><span className="aws-page-title-wrap"><ServiceIcon id="ssm" size="md" /><span>Session Manager</span></span></Header>}
+      filter={instCol.filterControl("Filter instances")}
+      pagination={instCol.paginationControl()}
+      preferences={instCol.preferencesControl()}
+      items={instCol.pageItems}
       columnDefinitions={[
-        { id: "id", header: "Instance ID", cell: (i) => <span className="aws-mono">{i.id}</span> },
+        { id: "id", header: "Instance ID", cell: (i) => <ResourceLabel type="instance"><span className="aws-mono">{i.id}</span></ResourceLabel> },
         { id: "st", header: "State", cell: (i) => <StatusIndicator type={i.state === "running" ? "success" : "stopped"}>{i.state}</StatusIndicator> },
         { id: "ip", header: "Private IP", cell: (i) => <span className="aws-mono">{i.private_ip}</span> },
         { id: "ssm", header: "SSM Agent Readiness", cell: (i) => <StatusIndicator type={i.ssm_ready ? "success" : "warning"}>{i.ssm_ready ? "Online" : i.ssm_reason}</StatusIndicator> },

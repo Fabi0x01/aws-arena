@@ -12,13 +12,16 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import { attachTCPProxy, fetchDataOverview, setTCPProxyHostPort } from "../api";
 import { awsQuery } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
 export function TCPProxySection({ kind }: { kind: "rds" | "elasticache" }) {
+  const { activeRegion } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["data"], queryFn: fetchDataOverview });
+  const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const vpcQ = useVPCOverview();
   const proxies = (q.data?.tcp_proxies ?? []).filter((p) => p.service_kind === kind);
   const subnets = vpcQ.data?.subnets ?? [];
@@ -123,8 +126,12 @@ export function RDSPage() {
   const { route, activeRegion } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["data"], queryFn: fetchDataOverview });
+  const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const dbs = q.data?.db_instances ?? [];
+  const col = useResourceCollection({
+    items: dbs,
+    filterText: (d) => `${d.DBInstanceIdentifier || ""} ${d.Engine || ""} ${d.DBInstanceStatus || ""}`,
+  });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [dbId, setDbId] = useState("");
@@ -153,7 +160,7 @@ export function RDSPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${dbs.length})`}
+            counter={`(${col.filteredItems.length}/${dbs.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -162,12 +169,15 @@ export function RDSPage() {
               </SpaceBetween>
             }
           >
-            Databases
+            <span className="aws-page-title-wrap"><ServiceIcon id="rds" size="md" /><span>Databases</span></span>
           </Header>
         }
-        items={dbs}
+        filter={col.filterControl("Filter databases")}
+        pagination={col.paginationControl()}
+        preferences={col.preferencesControl()}
+        items={col.pageItems}
         columnDefinitions={[
-          { id: "id", header: "DB identifier", cell: (d) => d.DBInstanceIdentifier || "—" },
+          { id: "id", header: "DB identifier", cell: (d) => <ResourceLabel type="db-instance" name={d.DBInstanceIdentifier || "—"} /> },
           { id: "eng", header: "Engine", cell: (d) => d.Engine || "—" },
           { id: "st", header: "Status", cell: (d) => <StatusIndicator type="success">{d.DBInstanceStatus || "available"}</StatusIndicator> },
           { id: "ep", header: "Endpoint", cell: (d) => d.Address ? `${d.Address}:${d.Port || ""}` : "—" },

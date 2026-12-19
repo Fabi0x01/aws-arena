@@ -13,7 +13,9 @@ import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { fetchDataOverview } from "../api";
 import { awsJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface SQSMsg {
   MessageId?: string;
@@ -25,8 +27,12 @@ export function SQSPage() {
   const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["data"], queryFn: fetchDataOverview });
+  const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const queues = q.data?.queues ?? [];
+  const col = useResourceCollection({
+    items: queues.map((url) => ({ url })),
+    filterText: (x) => x.url,
+  });
 
   const [selectedUrl, setSelectedUrl] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -162,7 +168,7 @@ export function SQSPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${queues.length})`}
+            counter={`(${col.filteredItems.length}/${queues.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -173,12 +179,15 @@ export function SQSPage() {
               </SpaceBetween>
             }
           >
-            Queues
+            <span className="aws-page-title-wrap"><ServiceIcon id="sqs" size="md" /><span>Queues</span></span>
           </Header>
         }
-        items={queues.map((url) => ({ url }))}
+        filter={col.filterControl("Filter queues")}
+        pagination={col.paginationControl()}
+        preferences={col.preferencesControl()}
+        items={col.pageItems}
         columnDefinitions={[
-          { id: "name", header: "Name", cell: (qItem) => <Link onFollow={() => setSelectedUrl(qItem.url)}>{qItem.url.split("/").pop()}</Link> },
+          { id: "name", header: "Name", cell: (qItem) => <ResourceLabel type="queue"><Link onFollow={() => setSelectedUrl(qItem.url)}>{qItem.url.split("/").pop()}</Link></ResourceLabel> },
           { id: "url", header: "URL", cell: (qItem) => <span className="aws-mono">{qItem.url}</span> },
         ]}
         empty={<Box textAlign="center">No SQS queues yet.</Box>}

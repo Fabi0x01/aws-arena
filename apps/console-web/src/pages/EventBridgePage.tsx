@@ -12,18 +12,28 @@ import Table from "@cloudscape-design/components/table";
 import Textarea from "@cloudscape-design/components/textarea";
 import { fetchDataOverview } from "../api";
 import { awsJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function EventBridgePage() {
   const { route, activeRegion } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "rules" ? "rules" : "buses";
-  const q = useQuery({ queryKey: ["data"], queryFn: fetchDataOverview });
+  const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const rulesQ = useQuery({
     queryKey: ["eventbridge-rules", activeRegion],
     queryFn: () => awsJson<{ Rules?: Array<{ Name?: string; State?: string; EventPattern?: string; ScheduleExpression?: string }> }>("events", "AWSEvents", "ListRules", {}, "1.1", activeRegion),
     enabled: view === "rules",
+  });
+  const rulesCol = useResourceCollection({
+    items: rulesQ.data?.Rules ?? [],
+    filterText: (r) => `${r.Name || ""} ${r.State || ""} ${r.EventPattern || ""} ${r.ScheduleExpression || ""}`,
+  });
+  const busesCol = useResourceCollection({
+    items: q.data?.buses ?? [],
+    filterText: (b) => `${b.Name || ""} ${b.Arn || ""}`,
   });
 
   const [evBus, setEvBus] = useState("default");
@@ -59,7 +69,7 @@ export function EventBridgePage() {
           header={
             <Header
               variant="h1"
-              counter={`(${rules.length})`}
+              counter={`(${rulesCol.filteredItems.length}/${rules.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => rulesQ.refetch()} />
@@ -67,12 +77,15 @@ export function EventBridgePage() {
                 </SpaceBetween>
               }
             >
-              Rules
+              <span className="aws-page-title-wrap"><ServiceIcon id="eventbridge" size="md" /><span>Rules</span></span>
             </Header>
           }
-          items={rules}
+          filter={rulesCol.filterControl("Filter rules")}
+          pagination={rulesCol.paginationControl()}
+          preferences={rulesCol.preferencesControl()}
+          items={rulesCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Name", cell: (r) => r.Name || "—" },
+            { id: "name", header: "Name", cell: (r) => <ResourceLabel type="rule" name={r.Name || "—"} /> },
             { id: "st", header: "State", cell: (r) => r.State || "ENABLED" },
             { id: "pat", header: "Pattern / Schedule", cell: (r) => <span className="aws-mono">{r.EventPattern || r.ScheduleExpression || "—"}</span> },
             {
@@ -106,10 +119,13 @@ export function EventBridgePage() {
     <SpaceBetween size="l">
       <Table
         loading={q.isLoading}
-        header={<Header variant="h1">Event buses</Header>}
-        items={q.data?.buses ?? []}
+        header={<Header variant="h1" counter={`(${busesCol.filteredItems.length}/${(q.data?.buses ?? []).length})`}><span className="aws-page-title-wrap"><ServiceIcon id="eventbridge" size="md" /><span>Event buses</span></span></Header>}
+        filter={busesCol.filterControl("Filter event buses")}
+        pagination={busesCol.paginationControl()}
+        preferences={busesCol.preferencesControl()}
+        items={busesCol.pageItems}
         columnDefinitions={[
-          { id: "name", header: "Name", cell: (b) => b.Name || "default" },
+          { id: "name", header: "Name", cell: (b) => <ResourceLabel type="event-bus" name={b.Name || "default"} /> },
           { id: "arn", header: "ARN", cell: (b) => <span className="aws-mono">{b.Arn || "—"}</span> },
         ]}
         empty={<Box textAlign="center">No event buses loaded.</Box>}

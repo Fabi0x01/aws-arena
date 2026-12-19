@@ -29,7 +29,9 @@ import {
 } from "../api";
 import { awsRest, prettyJson } from "../awsClient";
 import type { CapabilityManifest } from "../capabilities";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
 const STARTER_PY = `def handler(event, context):\n    return {"statusCode": 200, "body": f"Hello {event.get('name', 'AWS Arena')}!"}\n`;
@@ -60,7 +62,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   const view = route.view || "functions";
   const activeFnName = route.resourceId;
 
-  const listQ = useQuery({ queryKey: ["lambda"], queryFn: fetchLambdaFunctions });
+  const listQ = useQuery({ queryKey: ["lambda", activeRegion], queryFn: () => fetchLambdaFunctions(activeRegion) });
   const iamQ = useQuery({
     queryKey: ["iam"],
     queryFn: () => apiGet<{ roles?: Array<{ arn: string; name: string }> }>("/api/console/iam/overview"),
@@ -69,6 +71,10 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
 
   const functions = listQ.data?.functions ?? [];
   const esms = listQ.data?.event_sources ?? [];
+  const esmCol = useResourceCollection({
+    items: esms,
+    filterText: (e) => `${e.FunctionName} ${e.EventSourceArn} ${e.State}`,
+  });
   const roles = iamQ.data?.roles ?? [];
   const subnets = vpcQ.data?.subnets ?? [];
   const sgs = vpcQ.data?.security_groups ?? [];
@@ -87,21 +93,21 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
 
   // Detail state
   const detailQ = useQuery({
-    queryKey: ["lambda-detail", activeFnName],
-    queryFn: () => apiGet<LambdaDetailResp>(`/api/console/lambda/functions/${encodeURIComponent(activeFnName!)}/detail`),
+    queryKey: ["lambda-detail", activeRegion, activeFnName],
+    queryFn: () => apiGet<LambdaDetailResp>(`/api/console/lambda/functions/${encodeURIComponent(activeFnName!)}/detail?region=${encodeURIComponent(activeRegion)}`),
     enabled: Boolean(activeFnName),
   });
   const logsQ = useQuery({
-    queryKey: ["lambda-logs", activeFnName],
+    queryKey: ["lambda-logs", activeRegion, activeFnName],
     queryFn: async () => {
       const lg = `/aws/lambda/${activeFnName}`;
       const streamsResp = await apiGet<{ logStreams?: Array<{ logStreamName?: string }> }>(
-        `/api/console/logs/streams?logGroupName=${encodeURIComponent(lg)}`,
+        `/api/console/logs/streams?logGroupName=${encodeURIComponent(lg)}&region=${encodeURIComponent(activeRegion)}`,
       );
       const stream = streamsResp.logStreams?.[0]?.logStreamName;
       if (!stream) return { logGroup: lg, stream: "", events: [] as Array<{ timestamp?: number; message?: string }> };
       const evResp = await apiGet<{ events?: Array<{ timestamp?: number; message?: string }> }>(
-        `/api/console/logs/events?logGroupName=${encodeURIComponent(lg)}&logStreamName=${encodeURIComponent(stream)}`,
+        `/api/console/logs/events?logGroupName=${encodeURIComponent(lg)}&logStreamName=${encodeURIComponent(stream)}&region=${encodeURIComponent(activeRegion)}`,
       );
       return { logGroup: lg, stream, events: evResp.events ?? [] };
     },
@@ -188,7 +194,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
             </SpaceBetween>
           }
         >
-          {activeFnName}
+          <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>{activeFnName}</span></span>
         </Header>
 
         {/* AWS-style Function overview */}
@@ -487,7 +493,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
       {view === "dashboard" && (
         <>
           <Header variant="h1" actions={<Button variant="primary" onClick={() => { setFnRole(roles[0]?.arn || ""); setCreateOpen(true); }}>Create function</Button>}>
-            Lambda Dashboard
+            <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Lambda Dashboard</span></span>
           </Header>
           <Container>
             <ColumnLayout columns={2} variant="text-grid">
@@ -501,10 +507,13 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
       {view === "event-sources" ? (
         <Table
           loading={listQ.isLoading}
-          header={<Header variant="h1" counter={`(${esms.length})`}>Event source mappings</Header>}
-          items={esms}
+          header={<Header variant="h1" counter={`(${esmCol.filteredItems.length}/${esms.length})`}><span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Event source mappings</span></span></Header>}
+          filter={esmCol.filterControl("Filter event source mappings")}
+          pagination={esmCol.paginationControl()}
+          preferences={esmCol.preferencesControl()}
+          items={esmCol.pageItems}
           columnDefinitions={[
-            { id: "fn", header: "Function", cell: (e) => <Link onFollow={() => navigate("lambda", "functions", e.FunctionName)}>{e.FunctionName}</Link> },
+            { id: "fn", header: "Function", cell: (e) => <ResourceLabel type="event-source"><Link onFollow={() => navigate("lambda", "functions", e.FunctionName)}>{e.FunctionName}</Link></ResourceLabel> },
             { id: "src", header: "Event source ARN", cell: (e) => <span className="aws-mono">{e.EventSourceArn}</span> },
             { id: "batch", header: "Batch size", cell: (e) => e.BatchSize },
             { id: "st", header: "State", cell: (e) => <StatusIndicator type="success">{e.State}</StatusIndicator> },
@@ -538,7 +547,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                 </SpaceBetween>
               }
             >
-              Functions
+              <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Functions</span></span>
             </Header>
           }
           items={functions.filter((f) => f.FunctionName.toLowerCase().includes(filter.toLowerCase()))}

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import type { FlashbarProps } from "@cloudscape-design/components/flashbar";
+import { setDefaultAwsRegion } from "../awsClient";
 import { findService } from "../serviceCatalog";
 import {
   initConsoleTheme,
@@ -122,7 +123,11 @@ export function ConsoleProvider({
   children: ReactNode;
 }) {
   const [route, setRoute] = useState<ConsoleRoute>(() => parseHashRoute(window.location.hash));
-  const [activeRegion, setActiveRegion] = useState(regions[0] || "us-east-1");
+  const [activeRegion, setActiveRegionState] = useState(regions[0] || "us-east-1");
+  const setActiveRegion = useCallback((region: string) => {
+    setDefaultAwsRegion(region);
+    setActiveRegionState(region);
+  }, []);
   const [favorites, setFavorites] = useState<string[]>(() => readList(FAV_KEY, DEFAULT_FAVS));
   const [recentlyVisited, setRecentlyVisited] = useState<string[]>(() => readList(RECENT_KEY, ["ec2", "vpc", "iam", "s3"]));
   const [themeState, setThemeState] = useState(() => initConsoleTheme());
@@ -131,10 +136,14 @@ export function ConsoleProvider({
   const [splitPanelOpen, setSplitPanelOpen] = useState(false);
 
   useEffect(() => {
+    setDefaultAwsRegion(activeRegion);
+  }, [activeRegion]);
+
+  useEffect(() => {
     if (regions.length > 0 && !regions.includes(activeRegion)) {
       setActiveRegion(regions[0]);
     }
-  }, [regions, activeRegion]);
+  }, [regions, activeRegion, setActiveRegion]);
 
   useEffect(() => {
     const onHashChange = () => {

@@ -13,14 +13,20 @@ import Table from "@cloudscape-design/components/table";
 import Textarea from "@cloudscape-design/components/textarea";
 import { apiGet, fetchOpsOverview } from "../api";
 import { awsJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function SecretsManagerPage() {
   const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["ops"], queryFn: () => fetchOpsOverview() });
+  const q = useQuery({ queryKey: ["ops", activeRegion], queryFn: () => fetchOpsOverview("", "", activeRegion) });
   const secrets = q.data?.secrets ?? [];
+  const col = useResourceCollection({
+    items: secrets,
+    filterText: (s) => `${s.Name || ""} ${s.ARN || ""}`,
+  });
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [revealed, setRevealed] = useState<string | null>(null);
@@ -56,7 +62,7 @@ export function SecretsManagerPage() {
               onClick={async () => {
                 setBusy(true);
                 try {
-                  const res = await apiGet<{ SecretString?: string }>(`/api/console/secrets/value?secretId=${encodeURIComponent(selectedName)}`);
+                  const res = await apiGet<{ SecretString?: string }>(`/api/console/secrets/value?secretId=${encodeURIComponent(selectedName)}&region=${encodeURIComponent(activeRegion)}`);
                   const val = res.SecretString ?? "";
                   setRevealed(val);
                   setEditVal(val);
@@ -104,7 +110,7 @@ export function SecretsManagerPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${secrets.length})`}
+            counter={`(${col.filteredItems.length}/${secrets.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -113,12 +119,15 @@ export function SecretsManagerPage() {
               </SpaceBetween>
             }
           >
-            Secrets
+            <span className="aws-page-title-wrap"><ServiceIcon id="secretsmanager" size="md" /><span>Secrets</span></span>
           </Header>
         }
-        items={secrets}
+        filter={col.filterControl("Filter secrets")}
+        pagination={col.paginationControl()}
+        preferences={col.preferencesControl()}
+        items={col.pageItems}
         columnDefinitions={[
-          { id: "name", header: "Secret name", cell: (s) => <Link onFollow={() => setSelectedName(s.Name || null)}>{s.Name}</Link> },
+          { id: "name", header: "Secret name", cell: (s) => <ResourceLabel type="secret"><Link onFollow={() => setSelectedName(s.Name || null)}>{s.Name}</Link></ResourceLabel> },
           { id: "arn", header: "ARN", cell: (s) => <span className="aws-mono">{s.ARN || "—"}</span> },
         ]}
         empty={<Box textAlign="center">No secrets yet.</Box>}

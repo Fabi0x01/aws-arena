@@ -15,7 +15,9 @@ import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { apiGet } from "../api";
 import { awsJson, base64ToUtf8, prettyJson, utf8ToBase64 } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface KMSKeySummary {
   KeyId: string;
@@ -42,13 +44,17 @@ export function KMSPage() {
   const [busy, setBusy] = useState(false);
 
   const keysQ = useQuery({
-    queryKey: ["kms-keys"],
-    queryFn: () => apiGet<{ Keys?: KMSKeySummary[] }>("/api/console/kms/keys"),
+    queryKey: ["kms-keys", activeRegion],
+    queryFn: () => apiGet<{ Keys?: KMSKeySummary[] }>(`/api/console/kms/keys?region=${encodeURIComponent(activeRegion)}`),
   });
   const detailQ = useQuery({
-    queryKey: ["kms-key", selectedKeyId],
-    queryFn: () => apiGet<KMSKeyDetail>(`/api/console/kms/key?keyId=${encodeURIComponent(selectedKeyId!)}`),
+    queryKey: ["kms-key", activeRegion, selectedKeyId],
+    queryFn: () => apiGet<KMSKeyDetail>(`/api/console/kms/key?keyId=${encodeURIComponent(selectedKeyId!)}&region=${encodeURIComponent(activeRegion)}`),
     enabled: Boolean(selectedKeyId),
+  });
+  const keysCol = useResourceCollection({
+    items: keysQ.data?.Keys ?? [],
+    filterText: (k) => `${k.KeyId} ${k.KeyArn}`,
   });
 
   useEffect(() => {
@@ -212,7 +218,7 @@ export function KMSPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${keys.length})`}
+            counter={`(${keysCol.filteredItems.length}/${keys.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => keysQ.refetch()} />
@@ -220,12 +226,15 @@ export function KMSPage() {
               </SpaceBetween>
             }
           >
-            Customer managed keys
+            <span className="aws-page-title-wrap"><ServiceIcon id="kms" size="md" /><span>Customer managed keys</span></span>
           </Header>
         }
-        items={keys}
+        filter={keysCol.filterControl("Filter keys")}
+        pagination={keysCol.paginationControl()}
+        preferences={keysCol.preferencesControl()}
+        items={keysCol.pageItems}
         columnDefinitions={[
-          { id: "id", header: "Key ID", cell: (k) => <Link onFollow={() => setSelectedKeyId(k.KeyId)}>{k.KeyId}</Link> },
+          { id: "id", header: "Key ID", cell: (k) => <ResourceLabel type="key"><Link onFollow={() => setSelectedKeyId(k.KeyId)}>{k.KeyId}</Link></ResourceLabel> },
           { id: "arn", header: "ARN", cell: (k) => <span className="aws-mono">{k.KeyArn}</span> },
         ]}
         empty={<Box textAlign="center">No customer managed keys yet.</Box>}

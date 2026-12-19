@@ -19,10 +19,23 @@ import {
   setupLandingZone,
   toggleCTControl,
 } from "../api";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
+import { useConsole } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function ControlTowerPage() {
   const qc = useQueryClient();
+  const { route, navigate } = useConsole();
   const q = useQuery({ queryKey: ["controltower"], queryFn: fetchCTOverview });
+  const activeView = route.view || "dashboard";
+  const ctrlCol = useResourceCollection({
+    items: q.data?.catalog ?? [],
+    filterText: (c) => `${c.identifier} ${c.name} ${c.behavior} ${c.severity}`,
+  });
+  const findingCol = useResourceCollection({
+    items: q.data?.findings ?? [],
+    filterText: (f) => `${f.control_name} ${f.account_id} ${f.resource_id} ${f.status} ${f.message}`,
+  });
   const [err, setErr] = useState("");
   const [targetOU, setTargetOU] = useState("");
   const [factoryOpen, setFactoryOpen] = useState(false);
@@ -86,9 +99,25 @@ export function ControlTowerPage() {
         header={
           <Header
             variant="h1"
-            actions={<Button variant="primary" onClick={() => setFactoryOpen(true)}>Provision Account</Button>}
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button variant={activeView === "dashboard" ? "primary" : "normal"} onClick={() => navigate("controltower", "dashboard")}>
+                  Dashboard
+                </Button>
+                <Button variant={activeView === "controls" ? "primary" : "normal"} onClick={() => navigate("controltower", "controls")}>
+                  Controls
+                </Button>
+                <Button variant={activeView === "findings" ? "primary" : "normal"} onClick={() => navigate("controltower", "findings")}>
+                  Findings
+                </Button>
+                <Button variant="primary" onClick={() => setFactoryOpen(true)}>Provision Account</Button>
+              </SpaceBetween>
+            }
           >
-            Control Tower Landing Zone
+            <span className="aws-page-title-wrap">
+              <ServiceIcon id="controltower" size="md" />
+              <span>Control Tower Landing Zone</span>
+            </span>
           </Header>
         }
       >
@@ -103,9 +132,11 @@ export function ControlTowerPage() {
         />
       </Container>
 
+      {(activeView === "dashboard" || activeView === "controls") && (
       <Table
         header={
           <Header
+            counter={`(${ctrlCol.filteredItems.length}/${data.catalog.length})`}
             actions={
               <Select
                 options={ouOptions}
@@ -114,12 +145,15 @@ export function ControlTowerPage() {
               />
             }
           >
-            Guardrails ({data.catalog.length})
+            Guardrails
           </Header>
         }
-        items={data.catalog}
+        filter={ctrlCol.filterControl("Filter controls")}
+        pagination={ctrlCol.paginationControl()}
+        preferences={ctrlCol.preferencesControl()}
+        items={ctrlCol.pageItems}
         columnDefinitions={[
-          { id: "name", header: "Control", cell: (c) => c.name },
+          { id: "name", header: "Control", cell: (c) => <ResourceLabel type="guardrail" name={c.name} subtext={c.identifier} /> },
           { id: "behavior", header: "Behavior", cell: (c) => c.behavior },
           { id: "severity", header: "Severity", cell: (c) => c.severity },
           {
@@ -148,13 +182,18 @@ export function ControlTowerPage() {
           },
         ]}
       />
+      )}
 
+      {(activeView === "dashboard" || activeView === "findings") && (
       <Table
-        header={<Header>Compliance Findings ({data.findings.length})</Header>}
-        items={data.findings}
+        header={<Header counter={`(${findingCol.filteredItems.length}/${data.findings.length})`}>Compliance Findings</Header>}
+        filter={findingCol.filterControl("Filter findings")}
+        pagination={findingCol.paginationControl()}
+        preferences={findingCol.preferencesControl()}
+        items={findingCol.pageItems}
         empty={<Box textAlign="center">No detective guardrail findings yet.</Box>}
         columnDefinitions={[
-          { id: "control", header: "Control", cell: (f) => f.control_name },
+          { id: "control", header: "Control", cell: (f) => <ResourceLabel type="guardrail" name={f.control_name} /> },
           { id: "account", header: "Account", cell: (f) => f.account_id },
           { id: "resource", header: "Resource", cell: (f) => f.resource_id },
           {
@@ -169,6 +208,7 @@ export function ControlTowerPage() {
           { id: "msg", header: "Detail", cell: (f) => f.message },
         ]}
       />
+      )}
 
       <Modal
         visible={factoryOpen}

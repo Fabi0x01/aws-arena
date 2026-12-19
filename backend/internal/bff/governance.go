@@ -276,7 +276,7 @@ func (h *Handler) registerGovernanceRoutes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		created, err := h.deps.ControlTower.ProvisionAccount(r.Context(), sess.ID, acct, req.Name, req.Email, req.TargetOUID, sess.Regions[0])
+		created, err := h.deps.ControlTower.ProvisionAccount(r.Context(), sess.ID, acct, req.Name, req.Email, req.TargetOUID, h.resolveRegion(r, sess))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return

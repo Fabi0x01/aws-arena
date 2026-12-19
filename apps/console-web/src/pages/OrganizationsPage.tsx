@@ -23,10 +23,27 @@ import {
   setupOrganization,
   updateSCPAttachment,
 } from "../api";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
+import { useConsole } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function OrganizationsPage() {
   const qc = useQueryClient();
+  const { route, navigate } = useConsole();
   const q = useQuery({ queryKey: ["organizations"], queryFn: fetchOrgsOverview });
+  const activeView = route.view === "policies" ? "policies" : "accounts";
+  const acctCol = useResourceCollection({
+    items: q.data?.accounts ?? [],
+    filterText: (a) => `${a.id} ${a.name} ${a.email} ${a.parent_id} ${a.status}`,
+  });
+  const ouCol = useResourceCollection({
+    items: q.data?.ous ?? [],
+    filterText: (o) => `${o.id} ${o.name} ${o.parent_id}`,
+  });
+  const scpCol = useResourceCollection({
+    items: q.data?.policies ?? [],
+    filterText: (p) => `${p.PolicySummary.Id} ${p.PolicySummary.Name} ${p.PolicySummary.Type}`,
+  });
   const [err, setErr] = useState("");
   const [ouOpen, setOuOpen] = useState(false);
   const [ouName, setOuName] = useState("");
@@ -101,7 +118,28 @@ export function OrganizationsPage() {
   return (
     <SpaceBetween size="l">
       {err && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
-      <Container header={<Header variant="h1">AWS Organizations</Header>}>
+      <Container
+        header={
+          <Header
+            variant="h1"
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button variant={activeView === "accounts" ? "primary" : "normal"} onClick={() => navigate("organizations", "accounts")}>
+                  Accounts &amp; OUs
+                </Button>
+                <Button variant={activeView === "policies" ? "primary" : "normal"} onClick={() => navigate("organizations", "policies")}>
+                  Policies (SCPs)
+                </Button>
+              </SpaceBetween>
+            }
+          >
+            <span className="aws-page-title-wrap">
+              <ServiceIcon id="organizations" size="md" />
+              <span>AWS Organizations</span>
+            </span>
+          </Header>
+        }
+      >
         <KeyValuePairs
           columns={3}
           items={[
@@ -112,9 +150,11 @@ export function OrganizationsPage() {
         />
       </Container>
 
+      {activeView === "accounts" && (
       <Table
         header={
           <Header
+            counter={`(${acctCol.filteredItems.length}/${data.accounts.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button onClick={() => setOuOpen(true)}>Create OU</Button>
@@ -122,12 +162,15 @@ export function OrganizationsPage() {
               </SpaceBetween>
             }
           >
-            Accounts ({data.accounts.length})
+            Accounts
           </Header>
         }
-        items={data.accounts}
+        filter={acctCol.filterControl("Filter accounts")}
+        pagination={acctCol.paginationControl()}
+        preferences={acctCol.preferencesControl()}
+        items={acctCol.pageItems}
         columnDefinitions={[
-          { id: "id", header: "Account ID", cell: (a) => a.id },
+          { id: "id", header: "Account ID", cell: (a) => <ResourceLabel type="account" name={a.id} /> },
           { id: "name", header: "Name", cell: (a) => a.name },
           { id: "email", header: "Email", cell: (a) => a.email },
           { id: "parent", header: "Parent", cell: (a) => a.parent_id },
@@ -143,26 +186,39 @@ export function OrganizationsPage() {
           },
         ]}
       />
+      )}
 
+      {activeView === "accounts" && (
       <Table
-        header={<Header>Organizational Units ({data.ous.length})</Header>}
-        items={data.ous}
+        header={<Header counter={`(${ouCol.filteredItems.length}/${data.ous.length})`}>Organizational Units</Header>}
+        filter={ouCol.filterControl("Filter OUs")}
+        pagination={ouCol.paginationControl()}
+        preferences={ouCol.preferencesControl()}
+        items={ouCol.pageItems}
         columnDefinitions={[
-          { id: "id", header: "OU ID", cell: (o) => o.id },
+          { id: "id", header: "OU ID", cell: (o) => <ResourceLabel type="ou" name={o.id} /> },
           { id: "name", header: "Name", cell: (o) => o.name },
           { id: "parent", header: "Parent", cell: (o) => o.parent_id },
         ]}
       />
+      )}
 
+      {activeView === "policies" && (
       <Table
         header={
-          <Header actions={<Button variant="primary" onClick={() => setScpOpen(true)}>Create SCP</Button>}>
-            Service Control Policies ({data.policies.length})
+          <Header
+            counter={`(${scpCol.filteredItems.length}/${data.policies.length})`}
+            actions={<Button variant="primary" onClick={() => setScpOpen(true)}>Create SCP</Button>}
+          >
+            Service Control Policies
           </Header>
         }
-        items={data.policies}
+        filter={scpCol.filterControl("Filter policies")}
+        pagination={scpCol.paginationControl()}
+        preferences={scpCol.preferencesControl()}
+        items={scpCol.pageItems}
         columnDefinitions={[
-          { id: "id", header: "Policy ID", cell: (p) => p.PolicySummary.Id },
+          { id: "id", header: "Policy ID", cell: (p) => <ResourceLabel type="scp" name={p.PolicySummary.Id} /> },
           { id: "name", header: "Name", cell: (p) => p.PolicySummary.Name },
           { id: "managed", header: "Managed", cell: (p) => (p.PolicySummary.AwsManaged ? "AWS" : "Customer") },
           {
@@ -184,6 +240,7 @@ export function OrganizationsPage() {
           },
         ]}
       />
+      )}
 
       <Modal
         visible={ouOpen}

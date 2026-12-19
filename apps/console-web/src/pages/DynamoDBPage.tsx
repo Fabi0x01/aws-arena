@@ -15,15 +15,21 @@ import Table from "@cloudscape-design/components/table";
 import Textarea from "@cloudscape-design/components/textarea";
 import { fetchDataOverview } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function DynamoDBPage() {
   const { route, navigate, activeRegion } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view || "tables";
-  const q = useQuery({ queryKey: ["data"], queryFn: fetchDataOverview });
+  const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const tables = q.data?.tables ?? [];
+  const tblCol = useResourceCollection({
+    items: tables.map((name) => ({ name })),
+    filterText: (t) => t.name,
+  });
 
   const [selectedTable, setSelectedTable] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -137,7 +143,7 @@ export function DynamoDBPage() {
           header={
             <Header
               variant="h1"
-              counter={`(${tables.length})`}
+              counter={`(${tblCol.filteredItems.length}/${tables.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -148,23 +154,28 @@ export function DynamoDBPage() {
                 </SpaceBetween>
               }
             >
-              Tables
+              <span className="aws-page-title-wrap"><ServiceIcon id="dynamodb" size="md" /><span>Tables</span></span>
             </Header>
           }
-          items={tables.map((name) => ({ name }))}
+          filter={tblCol.filterControl("Filter tables")}
+          pagination={tblCol.paginationControl()}
+          preferences={tblCol.preferencesControl()}
+          items={tblCol.pageItems}
           columnDefinitions={[
             {
               id: "name",
               header: "Table name",
               cell: (t) => (
-                <Link
-                  onFollow={() => {
-                    setExploreTable(t.name);
-                    navigate("dynamodb", "explore");
-                  }}
-                >
-                  {t.name}
-                </Link>
+                <ResourceLabel type="table">
+                  <Link
+                    onFollow={() => {
+                      setExploreTable(t.name);
+                      navigate("dynamodb", "explore");
+                    }}
+                  >
+                    {t.name}
+                  </Link>
+                </ResourceLabel>
               ),
             },
           ]}

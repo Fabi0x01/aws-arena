@@ -13,14 +13,16 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import { fetchEdgeOverview } from "../api";
 import { awsRest } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function APIGatewayPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "http" ? "http" : "rest";
-  const q = useQuery({ queryKey: ["edge"], queryFn: fetchEdgeOverview });
+  const q = useQuery({ queryKey: ["edge", activeRegion], queryFn: () => fetchEdgeOverview(activeRegion) });
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -32,6 +34,14 @@ export function APIGatewayPage() {
 
   const restApis = q.data?.rest_apis ?? [];
   const httpApis = q.data?.http_apis ?? [];
+  const restCol = useResourceCollection({
+    items: restApis,
+    filterText: (a) => `${a.name || ""} ${a.id || ""} ${a.description || ""}`,
+  });
+  const httpCol = useResourceCollection({
+    items: httpApis,
+    filterText: (a) => `${a.name || ""} ${a.apiId || ""} ${a.protocolType || ""} ${a.apiEndpoint || ""}`,
+  });
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -109,7 +119,7 @@ export function APIGatewayPage() {
           header={
             <Header
               variant="h1"
-              counter={`(${restApis.length})`}
+              counter={`(${restCol.filteredItems.length}/${restApis.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -118,12 +128,15 @@ export function APIGatewayPage() {
                 </SpaceBetween>
               }
             >
-              REST APIs (v1)
+              <span className="aws-page-title-wrap"><ServiceIcon id="apigateway" size="md" /><span>REST APIs (v1)</span></span>
             </Header>
           }
-          items={restApis}
+          filter={restCol.filterControl("Filter REST APIs")}
+          pagination={restCol.paginationControl()}
+          preferences={restCol.preferencesControl()}
+          items={restCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Name", cell: (a) => <Link onFollow={() => setSelectedId(a.id || null)}>{a.name || a.id}</Link> },
+            { id: "name", header: "Name", cell: (a) => <ResourceLabel type="api"><Link onFollow={() => setSelectedId(a.id || null)}>{a.name || a.id}</Link></ResourceLabel> },
             { id: "id", header: "ID", cell: (a) => <span className="aws-mono">{a.id}</span> },
             { id: "desc", header: "Description", cell: (a) => a.description || "—" },
           ]}
@@ -139,7 +152,7 @@ export function APIGatewayPage() {
           header={
             <Header
               variant="h1"
-              counter={`(${httpApis.length})`}
+              counter={`(${httpCol.filteredItems.length}/${httpApis.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -148,12 +161,15 @@ export function APIGatewayPage() {
                 </SpaceBetween>
               }
             >
-              HTTP APIs (v2)
+              <span className="aws-page-title-wrap"><ServiceIcon id="apigateway" size="md" /><span>HTTP APIs (v2)</span></span>
             </Header>
           }
-          items={httpApis}
+          filter={httpCol.filterControl("Filter HTTP APIs")}
+          pagination={httpCol.paginationControl()}
+          preferences={httpCol.preferencesControl()}
+          items={httpCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Name", cell: (a) => <Link onFollow={() => setSelectedId(a.apiId || null)}>{a.name || a.apiId}</Link> },
+            { id: "name", header: "Name", cell: (a) => <ResourceLabel type="api"><Link onFollow={() => setSelectedId(a.apiId || null)}>{a.name || a.apiId}</Link></ResourceLabel> },
             { id: "id", header: "API ID", cell: (a) => <span className="aws-mono">{a.apiId}</span> },
             { id: "proto", header: "Protocol", cell: (a) => a.protocolType || "HTTP" },
             { id: "ep", header: "Endpoint", cell: (a) => a.apiEndpoint || "—" },

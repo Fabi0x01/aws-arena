@@ -171,7 +171,7 @@ export default function App() {
     });
   }, [qc]);
 
-  const sessQ = useQuery({ queryKey: ["session"], queryFn: fetchSession, retry: false });
+  const sessQ = useQuery({ queryKey: ["session"], queryFn: () => fetchSession(), retry: false });
   const capQ = useQuery({ queryKey: ["capabilities"], queryFn: fetchCapabilities, retry: false });
 
   if (expired || sessQ.error instanceof SessionExpiredError || capQ.error instanceof SessionExpiredError) {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,34 @@ import (
 )
 
 const consoleCookieName = "arena_console_ak"
+
+var awsRegionRe = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
+
+func (h *Handler) resolveRegion(r *http.Request, sess *arena.Session) string {
+	if r != nil {
+		if q := strings.TrimSpace(r.URL.Query().Get("region")); q != "" && awsRegionRe.MatchString(q) {
+			return q
+		}
+	}
+	if sess != nil && len(sess.Regions) > 0 && sess.Regions[0] != "" {
+		return sess.Regions[0]
+	}
+	return "us-east-1"
+}
+
+func inRegion(itemRegion, activeRegion string) bool {
+	return itemRegion == "" || itemRegion == activeRegion
+}
+
+func filterRegionSlice[T any](items []T, reg string, regionOf func(T) string) []T {
+	out := make([]T, 0, len(items))
+	for _, it := range items {
+		if inRegion(regionOf(it), reg) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
 
 type Deps struct {
 	Sessions      *arena.SessionManager
@@ -121,9 +150,10 @@ func (h *Handler) routes() {
 				}
 			}
 		}
+		activeReg := h.resolveRegion(r, sess)
 		cliEnv := fmt.Sprintf(
 			"export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s",
-			sess.GatewayURL, sess.Regions[0], accessKey, secretKey,
+			sess.GatewayURL, activeReg, accessKey, secretKey,
 		)
 		if caller != nil && strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
 			cliEnv += " AWS_SESSION_TOKEN=" + caller.SessionToken
@@ -134,6 +164,7 @@ func (h *Handler) routes() {
 			"management_account_id": sess.AccountID,
 			"accounts":              accounts,
 			"regions":               sess.Regions,
+			"active_region":         activeReg,
 			"air_gapped":            sess.AirGapped,
 			"principal_arn":         principalARN,
 			"expires_at":            expiresAt,
@@ -195,7 +226,7 @@ func (h *Handler) routes() {
 				form.Set("Policy", req.Policy)
 			}
 			hdrs := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
-			code, xmlBody := h.callGateway(r.Context(), caller, sess.Regions[0], "sts", http.MethodPost, "/", hdrs, []byte(form.Encode()))
+			code, xmlBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "sts", http.MethodPost, "/", hdrs, []byte(form.Encode()))
 			if code >= 400 {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": xmlBody})
 				return
@@ -236,10 +267,8 @@ func (h *Handler) routes() {
 
 	h.mux.HandleFunc("GET /api/console/home", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := sess.AccountID
-		if c := h.resolveCaller(r, sess.ID); c != nil {
-			acct = c.AccountID
-		}
+		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
 		ctx := r.Context()
 		var mu sync.Mutex
 		counts := map[string]int{
@@ -257,6 +286,7 @@ func (h *Handler) routes() {
 		})
 		g.Go(func() error {
 			vpcs, _ := ec2cp.ListTypedByAccount[ec2cp.VPC](gctx, h.deps.EC2Store, sess.ID, acct, "vpc")
+			vpcs = filterRegionSlice(vpcs, reg, func(v ec2cp.VPC) string { return v.Region })
 			mu.Lock()
 			counts["vpc"] = len(vpcs)
 			mu.Unlock()
@@ -264,6 +294,7 @@ func (h *Handler) routes() {
 		})
 		g.Go(func() error {
 			insts, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](gctx, h.deps.EC2Store, sess.ID, acct, "instance")
+			insts = filterRegionSlice(insts, reg, func(i ec2cp.Instance) string { return i.Region })
 			mu.Lock()
 			counts["ec2"] = len(insts)
 			mu.Unlock()
@@ -271,6 +302,7 @@ func (h *Handler) routes() {
 		})
 		g.Go(func() error {
 			vols, _ := ec2cp.ListTypedByAccount[ec2cp.Volume](gctx, h.deps.EC2Store, sess.ID, acct, "volume")
+			vols = filterRegionSlice(vols, reg, func(v ec2cp.Volume) string { return v.Region })
 			mu.Lock()
 			counts["ebs"] = len(vols)
 			mu.Unlock()
@@ -280,7 +312,7 @@ func (h *Handler) routes() {
 			if h.deps.Gateway != nil {
 				caller := h.resolveCaller(r, sess.ID)
 				if caller != nil {
-					_, body := h.callGateway(gctx, caller, sess.Regions[0], "s3", http.MethodGet, "/", nil, nil)
+					_, body := h.callGateway(gctx, caller, reg, "s3", http.MethodGet, "/", nil, nil)
 					mu.Lock()
 					counts["s3"] = strings.Count(body, "<Bucket>")
 					mu.Unlock()
@@ -293,7 +325,7 @@ func (h *Handler) routes() {
 				caller := h.resolveCaller(r, sess.ID)
 				if caller != nil {
 					hdrs := map[string]string{"X-Amz-Target": "TrentService.ListKeys", "Content-Type": "application/x-amz-json-1.1"}
-					_, body := h.callGateway(gctx, caller, sess.Regions[0], "kms", http.MethodPost, "/", hdrs, []byte("{}"))
+					_, body := h.callGateway(gctx, caller, reg, "kms", http.MethodPost, "/", hdrs, []byte("{}"))
 					var resp struct {
 						Keys []any `json:"Keys"`
 					}
@@ -308,7 +340,7 @@ func (h *Handler) routes() {
 		})
 		g.Go(func() error {
 			if h.deps.Lambda != nil {
-				fns, _ := h.deps.Lambda.Store().ListFunctions(gctx, sess.ID, acct, sess.Regions[0])
+				fns, _ := h.deps.Lambda.Store().ListFunctions(gctx, sess.ID, acct, reg)
 				mu.Lock()
 				counts["lambda_functions"] = len(fns)
 				mu.Unlock()
@@ -319,6 +351,8 @@ func (h *Handler) routes() {
 			if h.deps.ELBv2 != nil {
 				lbs, _ := elbv2.ListByAccount[elbv2.LoadBalancer](gctx, h.deps.ELBv2.Store(), sess.ID, acct, "lb")
 				tgs, _ := elbv2.ListByAccount[elbv2.TargetGroup](gctx, h.deps.ELBv2.Store(), sess.ID, acct, "tg")
+				lbs = filterRegionSlice(lbs, reg, func(x elbv2.LoadBalancer) string { return x.Region })
+				tgs = filterRegionSlice(tgs, reg, func(x elbv2.TargetGroup) string { return x.Region })
 				mu.Lock()
 				counts["load_balancers"] = len(lbs)
 				counts["target_groups"] = len(tgs)
@@ -337,7 +371,7 @@ func (h *Handler) routes() {
 		})
 		g.Go(func() error {
 			if h.deps.ECR != nil {
-				repos, _ := h.deps.ECR.Store().ListRepos(gctx, sess.ID, acct, sess.Regions[0])
+				repos, _ := h.deps.ECR.Store().ListRepos(gctx, sess.ID, acct, reg)
 				mu.Lock()
 				counts["ecr_repositories"] = len(repos)
 				mu.Unlock()
@@ -348,6 +382,8 @@ func (h *Handler) routes() {
 			if h.deps.ECS != nil {
 				cls, _ := ecs.ListTyped[ecs.Cluster](gctx, h.deps.ECS.Store(), sess.ID, acct, "cluster")
 				svcs, _ := ecs.ListTyped[ecs.ServiceDef](gctx, h.deps.ECS.Store(), sess.ID, acct, "service")
+				cls = filterRegionSlice(cls, reg, func(x ecs.Cluster) string { return x.Region })
+				svcs = filterRegionSlice(svcs, reg, func(x ecs.ServiceDef) string { return x.Region })
 				mu.Lock()
 				counts["ecs_clusters"] = len(cls)
 				counts["ecs_services"] = len(svcs)
@@ -358,6 +394,7 @@ func (h *Handler) routes() {
 		g.Go(func() error {
 			if h.deps.EKS != nil {
 				cls, _ := h.deps.EKS.Store().ListClusters(gctx, sess.ID, acct)
+				cls = filterRegionSlice(cls, reg, func(x eks.Cluster) string { return x.Region })
 				mu.Lock()
 				counts["eks_clusters"] = len(cls)
 				mu.Unlock()
@@ -403,6 +440,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /api/console/vpc/overview", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
 		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
 		vpcs, _ := ec2cp.ListTypedByAccount[ec2cp.VPC](r.Context(), h.deps.EC2Store, sess.ID, acct, "vpc")
 		subnets, _ := ec2cp.ListTypedByAccount[ec2cp.Subnet](r.Context(), h.deps.EC2Store, sess.ID, acct, "subnet")
 		rtbs, _ := ec2cp.ListTypedByAccount[ec2cp.RouteTable](r.Context(), h.deps.EC2Store, sess.ID, acct, "rtb")
@@ -413,37 +451,30 @@ func (h *Handler) routes() {
 		sgs, _ := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](r.Context(), h.deps.EC2Store, sess.ID, acct, "sg")
 		acls, _ := ec2cp.ListTypedByAccount[ec2cp.NetworkAcl](r.Context(), h.deps.EC2Store, sess.ID, acct, "nacl")
 		vpces, _ := ec2cp.ListTypedByAccount[ec2cp.VpcEndpoint](r.Context(), h.deps.EC2Store, sess.ID, acct, "vpce")
-		if vpcs == nil {
-			vpcs = []ec2cp.VPC{}
+		vpcs = filterRegionSlice(vpcs, reg, func(x ec2cp.VPC) string { return x.Region })
+		subnets = filterRegionSlice(subnets, reg, func(x ec2cp.Subnet) string { return x.Region })
+		rtbs = filterRegionSlice(rtbs, reg, func(x ec2cp.RouteTable) string { return x.Region })
+		igws = filterRegionSlice(igws, reg, func(x ec2cp.InternetGateway) string { return x.Region })
+		vpcSet := make(map[string]bool, len(vpcs))
+		for _, v := range vpcs {
+			vpcSet[v.ID] = true
 		}
-		if subnets == nil {
-			subnets = []ec2cp.Subnet{}
+		filteredNats := make([]ec2cp.NatGateway, 0, len(nats))
+		for _, n := range nats {
+			if n.VpcID == "" || vpcSet[n.VpcID] {
+				filteredNats = append(filteredNats, n)
+			}
 		}
-		if rtbs == nil {
-			rtbs = []ec2cp.RouteTable{}
-		}
-		if igws == nil {
-			igws = []ec2cp.InternetGateway{}
-		}
-		if nats == nil {
-			nats = []ec2cp.NatGateway{}
-		}
-		if eips == nil {
-			eips = []ec2cp.ElasticIP{}
-		}
+		nats = filteredNats
+		eips = filterRegionSlice(eips, reg, func(x ec2cp.ElasticIP) string { return x.Region })
+		sgs = filterRegionSlice(sgs, reg, func(x ec2cp.SecurityGroup) string { return x.Region })
+		acls = filterRegionSlice(acls, reg, func(x ec2cp.NetworkAcl) string { return x.Region })
+		vpces = filterRegionSlice(vpces, reg, func(x ec2cp.VpcEndpoint) string { return x.Region })
 		if peerings == nil {
 			peerings = []ec2cp.VpcPeering{}
 		}
-		if sgs == nil {
-			sgs = []ec2cp.SecurityGroup{}
-		}
-		if acls == nil {
-			acls = []ec2cp.NetworkAcl{}
-		}
-		if vpces == nil {
-			vpces = []ec2cp.VpcEndpoint{}
-		}
 		writeJSON(w, http.StatusOK, map[string]any{
+			"region": reg,
 			"vpcs": vpcs, "subnets": subnets, "route_tables": rtbs,
 			"internet_gateways": igws, "nat_gateways": nats, "elastic_ips": eips,
 			"vpc_peerings": peerings, "security_groups": sgs, "network_acls": acls,
@@ -454,16 +485,199 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /api/console/ec2/instances", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
 		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
 		insts, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](r.Context(), h.deps.EC2Store, sess.ID, acct, "instance")
-		writeJSON(w, http.StatusOK, map[string]any{"instances": insts})
+		insts = filterRegionSlice(insts, reg, func(x ec2cp.Instance) string { return x.Region })
+		writeJSON(w, http.StatusOK, map[string]any{"region": reg, "instances": insts})
 	})
 
 	h.mux.HandleFunc("GET /api/console/ec2/volumes", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
 		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
 		vols, _ := ec2cp.ListTypedByAccount[ec2cp.Volume](r.Context(), h.deps.EC2Store, sess.ID, acct, "volume")
 		snaps, _ := ec2cp.ListTypedByAccount[ec2cp.Snapshot](r.Context(), h.deps.EC2Store, sess.ID, acct, "snapshot")
-		writeJSON(w, http.StatusOK, map[string]any{"volumes": vols, "snapshots": snaps})
+		vols = filterRegionSlice(vols, reg, func(x ec2cp.Volume) string { return x.Region })
+		snaps = filterRegionSlice(snaps, reg, func(x ec2cp.Snapshot) string { return x.Region })
+		writeJSON(w, http.StatusOK, map[string]any{"region": reg, "volumes": vols, "snapshots": snaps})
+	})
+
+	h.mux.HandleFunc("GET /api/console/search", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
+		q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+		type searchItem struct {
+			ID           string `json:"id"`
+			Name         string `json:"name"`
+			Service      string `json:"service"`
+			View         string `json:"view"`
+			ResourceType string `json:"resource_type"`
+			Region       string `json:"region"`
+			Detail       string `json:"detail"`
+		}
+		items := make([]searchItem, 0)
+		if q == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"items": items})
+			return
+		}
+		const maxResults = 25
+		match := func(vals ...string) bool {
+			for _, v := range vals {
+				if strings.Contains(strings.ToLower(v), q) {
+					return true
+				}
+			}
+			return false
+		}
+		add := func(it searchItem) {
+			if len(items) < maxResults {
+				items = append(items, it)
+			}
+		}
+		ctx := r.Context()
+		if h.deps.EC2Store != nil {
+			if vpcs, err := ec2cp.ListTypedByAccount[ec2cp.VPC](ctx, h.deps.EC2Store, sess.ID, acct, "vpc"); err == nil {
+				for _, v := range vpcs {
+					if inRegion(v.Region, reg) && match(v.ID, v.CidrBlock, v.Tags["Name"]) {
+						name := v.Tags["Name"]
+						if name == "" {
+							name = v.ID
+						}
+						add(searchItem{ID: v.ID, Name: name, Service: "vpc", View: "vpcs", ResourceType: "vpc", Region: reg, Detail: v.CidrBlock})
+					}
+				}
+			}
+			if subs, err := ec2cp.ListTypedByAccount[ec2cp.Subnet](ctx, h.deps.EC2Store, sess.ID, acct, "subnet"); err == nil {
+				for _, s := range subs {
+					if inRegion(s.Region, reg) && match(s.ID, s.CidrBlock, s.VpcID, s.Tags["Name"]) {
+						name := s.Tags["Name"]
+						if name == "" {
+							name = s.ID
+						}
+						add(searchItem{ID: s.ID, Name: name, Service: "vpc", View: "subnets", ResourceType: "subnet", Region: reg, Detail: s.CidrBlock + " · " + s.VpcID})
+					}
+				}
+			}
+			if sgs, err := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, h.deps.EC2Store, sess.ID, acct, "sg"); err == nil {
+				for _, g := range sgs {
+					if inRegion(g.Region, reg) && match(g.ID, g.Name, g.Description, g.Tags["Name"]) {
+						add(searchItem{ID: g.ID, Name: g.Name, Service: "vpc", View: "security-groups", ResourceType: "sg", Region: reg, Detail: g.ID + " · " + g.VpcID})
+					}
+				}
+			}
+			if insts, err := ec2cp.ListTypedByAccount[ec2cp.Instance](ctx, h.deps.EC2Store, sess.ID, acct, "instance"); err == nil {
+				for _, i := range insts {
+					if inRegion(i.Region, reg) && match(i.ID, i.PrivateIP, i.PublicIP, i.State, i.Tags["Name"]) {
+						name := i.Tags["Name"]
+						if name == "" {
+							name = i.ID
+						}
+						add(searchItem{ID: i.ID, Name: name, Service: "ec2", View: "instances", ResourceType: "instance", Region: reg, Detail: i.State + " · " + i.PrivateIP})
+					}
+				}
+			}
+			if vols, err := ec2cp.ListTypedByAccount[ec2cp.Volume](ctx, h.deps.EC2Store, sess.ID, acct, "volume"); err == nil {
+				for _, v := range vols {
+					if inRegion(v.Region, reg) && match(v.ID, v.State, v.InstanceID, v.Tags["Name"]) {
+						name := v.Tags["Name"]
+						if name == "" {
+							name = v.ID
+						}
+						add(searchItem{ID: v.ID, Name: name, Service: "ec2", View: "volumes", ResourceType: "volume", Region: reg, Detail: fmt.Sprintf("%d GiB · %s", v.SizeGB, v.State)})
+					}
+				}
+			}
+		}
+		if h.deps.IAMStore != nil {
+			if princs, err := h.deps.IAMStore.ListPrincipalsByAccount(ctx, sess.ID, acct, ""); err == nil {
+				for _, p := range princs {
+					if (p.Kind == "user" || p.Kind == "role" || p.Kind == "group") && match(p.Name, p.ARN) {
+						view := p.Kind + "s"
+						add(searchItem{ID: p.ARN, Name: p.Name, Service: "iam", View: view, ResourceType: p.Kind, Region: "global", Detail: "IAM " + p.Kind})
+					}
+				}
+			}
+			if pols, err := h.deps.IAMStore.ListPoliciesByAccount(ctx, sess.ID, acct); err == nil {
+				for _, p := range pols {
+					if match(p.Name, p.ARN) {
+						add(searchItem{ID: p.ARN, Name: p.Name, Service: "iam", View: "policies", ResourceType: "policy", Region: "global", Detail: "Customer managed policy"})
+					}
+				}
+			}
+		}
+		if h.deps.Lambda != nil {
+			if fns, err := h.deps.Lambda.Store().ListFunctions(ctx, sess.ID, acct, reg); err == nil {
+				for _, fn := range fns {
+					if match(fn.FunctionName, fn.Runtime, fn.FunctionArn) {
+						add(searchItem{ID: fn.FunctionName, Name: fn.FunctionName, Service: "lambda", View: "functions", ResourceType: "function", Region: reg, Detail: fn.Runtime})
+					}
+				}
+			}
+		}
+		if h.deps.ELBv2 != nil {
+			if lbs, err := elbv2.ListByAccount[elbv2.LoadBalancer](ctx, h.deps.ELBv2.Store(), sess.ID, acct, "lb"); err == nil {
+				for _, lb := range lbs {
+					if inRegion(lb.Region, reg) && match(lb.Name, lb.DNSName, lb.ARN) {
+						add(searchItem{ID: lb.ARN, Name: lb.Name, Service: "elbv2", View: "load-balancers", ResourceType: "alb", Region: reg, Detail: lb.Type + " · " + lb.Scheme})
+					}
+				}
+			}
+			if tgs, err := elbv2.ListByAccount[elbv2.TargetGroup](ctx, h.deps.ELBv2.Store(), sess.ID, acct, "tg"); err == nil {
+				for _, tg := range tgs {
+					if inRegion(tg.Region, reg) && match(tg.Name, tg.Protocol, tg.ARN) {
+						add(searchItem{ID: tg.ARN, Name: tg.Name, Service: "elbv2", View: "target-groups", ResourceType: "target-group", Region: reg, Detail: fmt.Sprintf("%s:%d", tg.Protocol, tg.Port)})
+					}
+				}
+			}
+		}
+		if h.deps.ECR != nil {
+			if repos, err := h.deps.ECR.Store().ListRepos(ctx, sess.ID, acct, reg); err == nil {
+				for _, repo := range repos {
+					if match(repo.RepositoryName, repo.RepositoryUri) {
+						add(searchItem{ID: repo.RepositoryName, Name: repo.RepositoryName, Service: "ecr", View: "repositories", ResourceType: "repository", Region: reg, Detail: repo.RepositoryUri})
+					}
+				}
+			}
+		}
+		if h.deps.ECS != nil {
+			if cls, err := ecs.ListTyped[ecs.Cluster](ctx, h.deps.ECS.Store(), sess.ID, acct, "cluster"); err == nil {
+				for _, cl := range cls {
+					if inRegion(cl.Region, reg) && match(cl.ClusterName, cl.ClusterArn) {
+						add(searchItem{ID: cl.ClusterArn, Name: cl.ClusterName, Service: "ecs", View: "clusters", ResourceType: "cluster", Region: reg, Detail: cl.Status})
+					}
+				}
+			}
+			if svcs, err := ecs.ListTyped[ecs.ServiceDef](ctx, h.deps.ECS.Store(), sess.ID, acct, "service"); err == nil {
+				for _, sv := range svcs {
+					if inRegion(sv.Region, reg) && match(sv.ServiceName, sv.ServiceArn) {
+						add(searchItem{ID: sv.ServiceArn, Name: sv.ServiceName, Service: "ecs", View: "clusters", ResourceType: "service", Region: reg, Detail: sv.Status})
+					}
+				}
+			}
+		}
+		if h.deps.EKS != nil {
+			if cls, err := h.deps.EKS.Store().ListClusters(ctx, sess.ID, acct); err == nil {
+				for _, cl := range cls {
+					if inRegion(cl.Region, reg) && match(cl.Name, cl.Arn, cl.Version) {
+						add(searchItem{ID: cl.Name, Name: cl.Name, Service: "eks", View: "clusters", ResourceType: "cluster", Region: reg, Detail: "EKS v" + cl.Version})
+					}
+				}
+			}
+		}
+		if h.deps.Gateway != nil && len(items) < maxResults {
+			if caller := h.resolveCaller(r, sess.ID); caller != nil {
+				if code, body := h.callGateway(ctx, caller, reg, "s3", http.MethodGet, "/", nil, nil); code < 400 {
+					for _, b := range parseXMLBlocks(body, "Bucket", []string{"Name"}) {
+						name := b["Name"]
+						if name != "" && match(name) {
+							add(searchItem{ID: name, Name: name, Service: "s3", View: "buckets", ResourceType: "bucket", Region: "global", Detail: "S3 bucket"})
+						}
+					}
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items, "region": reg})
 	})
 
 	h.registerGovernanceRoutes()
@@ -477,7 +691,7 @@ func (h *Handler) routes() {
 			writeJSON(w, http.StatusOK, map[string]any{"xml": ""})
 			return
 		}
-		code, xmlBody := h.callGateway(r.Context(), caller, sess.Regions[0], "s3", http.MethodGet, "/", nil, nil)
+		code, xmlBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "s3", http.MethodGet, "/", nil, nil)
 		if code >= 400 {
 			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(code)
@@ -499,7 +713,7 @@ func (h *Handler) routes() {
 		if pfx := r.URL.Query().Get("prefix"); pfx != "" {
 			path += "&prefix=" + url.QueryEscape(pfx)
 		}
-		code, xmlBody := h.callGateway(r.Context(), caller, sess.Regions[0], "s3", http.MethodGet, path, nil, nil)
+		code, xmlBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "s3", http.MethodGet, path, nil, nil)
 		if code >= 400 {
 			writeJSON(w, code, map[string]string{"error": xmlBody})
 			return
@@ -533,7 +747,7 @@ func (h *Handler) routes() {
 			return
 		}
 		stampSessionToken(req, caller)
-		gateway.SignRequestV4(req, nil, caller.AccessKeyID, caller.SecretAccessKey, sess.Regions[0], "s3", time.Now().UTC())
+		gateway.SignRequestV4(req, nil, caller.AccessKeyID, caller.SecretAccessKey, h.resolveRegion(r, sess), "s3", time.Now().UTC())
 		rec := httptest.NewRecorder()
 		h.deps.Gateway.ServeHTTP(rec, req)
 		ct := rec.Header().Get("Content-Type")
@@ -576,7 +790,7 @@ func (h *Handler) routes() {
 			return
 		}
 		bucket := r.PathValue("bucket")
-		code, body := h.callGateway(r.Context(), caller, sess.Regions[0], "s3", http.MethodGet, "/"+url.PathEscape(bucket)+"?policy", nil, nil)
+		code, body := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "s3", http.MethodGet, "/"+url.PathEscape(bucket)+"?policy", nil, nil)
 		if code == http.StatusNotFound && strings.Contains(body, "NoSuchBucketPolicy") {
 			writeJSON(w, http.StatusOK, map[string]any{"policy": nil})
 			return
@@ -596,7 +810,7 @@ func (h *Handler) routes() {
 			return
 		}
 		hdrs := map[string]string{"X-Amz-Target": "TrentService.ListKeys", "Content-Type": "application/x-amz-json-1.1"}
-		code, body := h.callGateway(r.Context(), caller, sess.Regions[0], "kms", http.MethodPost, "/", hdrs, []byte("{}"))
+		code, body := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "kms", http.MethodPost, "/", hdrs, []byte("{}"))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		_, _ = w.Write([]byte(body))
@@ -615,14 +829,14 @@ func (h *Handler) routes() {
 		}
 		payload, _ := json.Marshal(map[string]string{"KeyId": keyID})
 		descHdrs := map[string]string{"X-Amz-Target": "TrentService.DescribeKey", "Content-Type": "application/x-amz-json-1.1"}
-		dCode, dBody := h.callGateway(r.Context(), caller, sess.Regions[0], "kms", http.MethodPost, "/", descHdrs, payload)
+		dCode, dBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "kms", http.MethodPost, "/", descHdrs, payload)
 		var meta any
 		if dCode < 400 {
 			_ = json.Unmarshal([]byte(dBody), &meta)
 		}
 		polPayload, _ := json.Marshal(map[string]string{"KeyId": keyID, "PolicyName": "default"})
 		polHdrs := map[string]string{"X-Amz-Target": "TrentService.GetKeyPolicy", "Content-Type": "application/x-amz-json-1.1"}
-		pCode, pBody := h.callGateway(r.Context(), caller, sess.Regions[0], "kms", http.MethodPost, "/", polHdrs, polPayload)
+		pCode, pBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "kms", http.MethodPost, "/", polHdrs, polPayload)
 		polStr := ""
 		if pCode < 400 {
 			var pResp struct {
@@ -659,7 +873,7 @@ func (h *Handler) routes() {
 		}
 		payload, _ := json.Marshal(map[string]any{"logGroupName": lg, "orderBy": "LastEventTime", "descending": true, "limit": 50})
 		hdrs := map[string]string{"X-Amz-Target": "Logs_20140328.DescribeLogStreams", "Content-Type": "application/x-amz-json-1.1"}
-		code, body := h.callGateway(r.Context(), caller, sess.Regions[0], "logs", http.MethodPost, "/", hdrs, payload)
+		code, body := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "logs", http.MethodPost, "/", hdrs, payload)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		_, _ = w.Write([]byte(body))
@@ -680,7 +894,7 @@ func (h *Handler) routes() {
 		}
 		payload, _ := json.Marshal(map[string]any{"logGroupName": lg, "logStreamName": ls, "startFromHead": true, "limit": 200})
 		hdrs := map[string]string{"X-Amz-Target": "Logs_20140328.GetLogEvents", "Content-Type": "application/x-amz-json-1.1"}
-		code, body := h.callGateway(r.Context(), caller, sess.Regions[0], "logs", http.MethodPost, "/", hdrs, payload)
+		code, body := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "logs", http.MethodPost, "/", hdrs, payload)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		_, _ = w.Write([]byte(body))
@@ -699,7 +913,7 @@ func (h *Handler) routes() {
 		}
 		payload, _ := json.Marshal(map[string]string{"SecretId": secretID})
 		hdrs := map[string]string{"X-Amz-Target": "secretsmanager.GetSecretValue", "Content-Type": "application/x-amz-json-1.1"}
-		code, body := h.callGateway(r.Context(), caller, sess.Regions[0], "secretsmanager", http.MethodPost, "/", hdrs, payload)
+		code, body := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "secretsmanager", http.MethodPost, "/", hdrs, payload)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		_, _ = w.Write([]byte(body))
@@ -719,7 +933,7 @@ func (h *Handler) routes() {
 			return
 		}
 		hdrs := map[string]string{"X-Amz-Target": "CloudTrail_20131101.DescribeTrails", "Content-Type": "application/x-amz-json-1.1"}
-		code, body := h.callGateway(r.Context(), caller, sess.Regions[0], "cloudtrail", http.MethodPost, "/", hdrs, []byte("{}"))
+		code, body := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "cloudtrail", http.MethodPost, "/", hdrs, []byte("{}"))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		_, _ = w.Write([]byte(body))
@@ -756,8 +970,8 @@ func (h *Handler) routes() {
 			path = "/"
 		}
 		reg := req.Region
-		if reg == "" {
-			reg = sess.Regions[0]
+		if reg == "" || !awsRegionRe.MatchString(reg) {
+			reg = h.resolveRegion(r, sess)
 		}
 		method := req.Method
 		if method == "" {

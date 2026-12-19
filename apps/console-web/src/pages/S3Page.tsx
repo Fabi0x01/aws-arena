@@ -16,7 +16,9 @@ import TextFilter from "@cloudscape-design/components/text-filter";
 import Textarea from "@cloudscape-design/components/textarea";
 import { apiGet } from "../api";
 import { awsRest, escapeS3KeyPath, prettyJson, utf8ToBase64 } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface S3ObjectItem {
   Key: string;
@@ -64,10 +66,14 @@ export function S3Page() {
   const [busy, setBusy] = useState(false);
 
   const bucketsQ = useQuery({
-    queryKey: ["s3-buckets"],
-    queryFn: () => apiGet<{ xml: string }>("/api/console/s3/buckets"),
+    queryKey: ["s3-buckets", activeRegion],
+    queryFn: () => apiGet<{ xml: string }>(`/api/console/s3/buckets?region=${encodeURIComponent(activeRegion)}`),
   });
   const buckets = useMemo(() => parseBuckets(bucketsQ.data?.xml || ""), [bucketsQ.data]);
+  const bucketCol = useResourceCollection({
+    items: buckets.map((name) => ({ name })),
+    filterText: (b) => b.name,
+  });
 
   const objectsQ = useQuery({
     queryKey: ["s3-objects", activeBucket],
@@ -215,7 +221,7 @@ export function S3Page() {
             </SpaceBetween>
           }
         >
-          {activeBucket}
+          <span className="aws-page-title-wrap"><ServiceIcon id="s3" size="md" /><span>{activeBucket}</span></span>
         </Header>
         <Tabs
           tabs={[
@@ -406,24 +412,28 @@ export function S3Page() {
               </SpaceBetween>
             }
           >
-            General purpose buckets
+            <span className="aws-page-title-wrap"><ServiceIcon id="s3" size="md" /><span>General purpose buckets</span></span>
           </Header>
         }
-        items={buckets.filter((b) => b.toLowerCase().includes(filter.trim().toLowerCase())).map((name) => ({ name }))}
+        pagination={bucketCol.paginationControl()}
+        preferences={bucketCol.preferencesControl()}
+        items={buckets.filter((b) => b.toLowerCase().includes(filter.trim().toLowerCase())).map((name) => ({ name })).slice((bucketCol.currentPageIndex - 1) * bucketCol.pageSize, bucketCol.currentPageIndex * bucketCol.pageSize)}
         columnDefinitions={[
           {
             id: "name",
             header: "Name",
             cell: (b) => (
-              <Link
-                href={`#s3/buckets/${encodeURIComponent(b.name)}`}
-                onFollow={(e) => {
-                  e.preventDefault();
-                  navigate("s3", "buckets", b.name);
-                }}
-              >
-                {b.name}
-              </Link>
+              <ResourceLabel type="bucket">
+                <Link
+                  href={`#s3/buckets/${encodeURIComponent(b.name)}`}
+                  onFollow={(e) => {
+                    e.preventDefault();
+                    navigate("s3", "buckets", b.name);
+                  }}
+                >
+                  {b.name}
+                </Link>
+              </ResourceLabel>
             ),
           },
           { id: "region", header: "AWS Region", cell: () => activeRegion },

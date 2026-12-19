@@ -20,10 +20,21 @@ export interface SessionInfo {
   management_account_id?: string;
   accounts?: AccountOption[];
   regions: string[];
+  active_region?: string;
   air_gapped: boolean;
   principal_arn: string;
   expires_at: string;
   cli_env: string;
+}
+
+export interface SearchResultItem {
+  id: string;
+  name: string;
+  service: string;
+  view: string;
+  resource_type: string;
+  region: string;
+  detail: string;
 }
 
 export interface OrgRoot {
@@ -144,9 +155,19 @@ export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
   return data as T;
 }
 
+function withRegion(path: string, region?: string): string {
+  if (!region) return path;
+  const sep = path.includes("?") ? "&" : "?";
+  return `${path}${sep}region=${encodeURIComponent(region)}`;
+}
+
 export const fetchCapabilities = () => apiGet<CapabilityManifest>("/api/console/capabilities");
-export const fetchSession = () => apiGet<SessionInfo>("/api/console/session");
-export const fetchHomeCounts = () => apiGet<Record<string, number>>("/api/console/home");
+export const fetchSession = (region?: string) => apiGet<SessionInfo>(withRegion("/api/console/session", region));
+export const fetchHomeCounts = (region?: string) => apiGet<Record<string, number>>(withRegion("/api/console/home", region));
+export const searchResources = (q: string, region?: string) =>
+  apiGet<{ items: SearchResultItem[]; region: string }>(
+    withRegion(`/api/console/search?q=${encodeURIComponent(q)}`, region),
+  );
 
 export const switchRole = (
   role_arn: string,
@@ -317,17 +338,17 @@ export interface EKSWorkloads {
 }
 
 export const fetchECROverview = (region?: string) =>
-  apiGet<ECROverview>(`/api/console/ecr/overview${region ? `?region=${encodeURIComponent(region)}` : ""}`);
-export const fetchECSOverview = () => apiGet<ECSOverview>("/api/console/ecs/overview");
+  apiGet<ECROverview>(withRegion("/api/console/ecr/overview", region));
+export const fetchECSOverview = (region?: string) => apiGet<ECSOverview>(withRegion("/api/console/ecs/overview", region));
 export const fetchECSTaskLogs = (taskId: string) =>
   apiGet<{ logs: string }>(`/api/console/ecs/tasks/${encodeURIComponent(taskId)}/logs`);
-export const fetchEKSOverview = () => apiGet<EKSOverview>("/api/console/eks/overview");
-export const fetchEKSKubeconfig = (name: string) =>
+export const fetchEKSOverview = (region?: string) => apiGet<EKSOverview>(withRegion("/api/console/eks/overview", region));
+export const fetchEKSKubeconfig = (name: string, region?: string) =>
   apiGet<{ kubeconfig_yaml: string; endpoint: string; update_kubeconfig_cmd: string }>(
-    `/api/console/eks/clusters/${encodeURIComponent(name)}/kubeconfig`,
+    withRegion(`/api/console/eks/clusters/${encodeURIComponent(name)}/kubeconfig`, region),
   );
-export const fetchEKSWorkloads = (name: string) =>
-  apiGet<EKSWorkloads>(`/api/console/eks/clusters/${encodeURIComponent(name)}/workloads`);
+export const fetchEKSWorkloads = (name: string, region?: string) =>
+  apiGet<EKSWorkloads>(withRegion(`/api/console/eks/clusters/${encodeURIComponent(name)}/workloads`, region));
 
 // --- Milestone 3 ---
 export interface LambdaFunction {
@@ -469,7 +490,7 @@ export interface OpsOverview {
   errors?: Record<string, string>;
 }
 
-export const fetchLambdaFunctions = () => apiGet<LambdaOverview>("/api/console/lambda/functions");
+export const fetchLambdaFunctions = (region?: string) => apiGet<LambdaOverview>(withRegion("/api/console/lambda/functions", region));
 export const createLambdaFunction = (body: {
   function_name: string;
   runtime: string;
@@ -484,13 +505,13 @@ export const invokeLambdaFunction = (name: string, payload: string) =>
 export const deleteLambdaFunction = (name: string) =>
   apiPost(`/api/console/lambda/functions/${encodeURIComponent(name)}/delete`);
 
-export const fetchELBv2Overview = () => apiGet<ELBv2Overview>("/api/console/elbv2/overview");
+export const fetchELBv2Overview = (region?: string) => apiGet<ELBv2Overview>(withRegion("/api/console/elbv2/overview", region));
 export const createLoadBalancer = (body: { name: string; type: string; scheme: string; subnet_ids: string[]; security_group_ids: string[] }) =>
   apiPost("/api/console/elbv2/load-balancers", body);
 
-export const fetchEdgeOverview = () => apiGet<EdgeOverview>("/api/console/edge/overview");
+export const fetchEdgeOverview = (region?: string) => apiGet<EdgeOverview>(withRegion("/api/console/edge/overview", region));
 
-export const fetchDataOverview = () => apiGet<DataOverview>("/api/console/data/overview");
+export const fetchDataOverview = (region?: string) => apiGet<DataOverview>(withRegion("/api/console/data/overview", region));
 export const attachTCPProxy = (body: {
   kind: string;
   resource_id: string;
@@ -503,10 +524,11 @@ export const attachTCPProxy = (body: {
 export const setTCPProxyHostPort = (id: string, host_port: number) =>
   apiPost<TCPProxyRecord>("/api/console/data/tcp-proxy/host-port", { id, host_port });
 
-export const fetchOpsOverview = (service = "", action = "") => {
+export const fetchOpsOverview = (service = "", action = "", region?: string) => {
   const qs = new URLSearchParams();
   if (service) qs.set("service", service);
   if (action) qs.set("action", action);
+  if (region) qs.set("region", region);
   const q = qs.toString();
   return apiGet<OpsOverview>(`/api/console/ops/overview${q ? `?${q}` : ""}`);
 };

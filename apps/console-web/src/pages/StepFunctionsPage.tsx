@@ -14,7 +14,9 @@ import Table from "@cloudscape-design/components/table";
 import Textarea from "@cloudscape-design/components/textarea";
 import { apiGet, fetchDataOverview } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 const DEFAULT_ASL = prettyJson({
   StartAt: "Hello",
@@ -25,13 +27,17 @@ export function StepFunctionsPage() {
   const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["data"], queryFn: fetchDataOverview });
+  const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const iamQ = useQuery({
     queryKey: ["iam"],
     queryFn: () => apiGet<{ roles?: Array<{ arn: string; name: string }> }>("/api/console/iam/overview"),
   });
   const machines = q.data?.state_machines ?? [];
   const roles = iamQ.data?.roles ?? [];
+  const col = useResourceCollection({
+    items: machines,
+    filterText: (m) => `${m.name || ""} ${m.stateMachineArn || ""} ${m.status || ""}`,
+  });
 
   const [selectedArn, setSelectedArn] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -123,7 +129,7 @@ export function StepFunctionsPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${machines.length})`}
+            counter={`(${col.filteredItems.length}/${machines.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -132,12 +138,15 @@ export function StepFunctionsPage() {
               </SpaceBetween>
             }
           >
-            State machines
+            <span className="aws-page-title-wrap"><ServiceIcon id="stepfunctions" size="md" /><span>State machines</span></span>
           </Header>
         }
-        items={machines}
+        filter={col.filterControl("Filter state machines")}
+        pagination={col.paginationControl()}
+        preferences={col.preferencesControl()}
+        items={col.pageItems}
         columnDefinitions={[
-          { id: "name", header: "Name", cell: (m) => <Link onFollow={() => setSelectedArn(m.stateMachineArn || null)}>{m.name}</Link> },
+          { id: "name", header: "Name", cell: (m) => <ResourceLabel type="state-machine"><Link onFollow={() => setSelectedArn(m.stateMachineArn || null)}>{m.name}</Link></ResourceLabel> },
           { id: "st", header: "Status", cell: (m) => <StatusIndicator type="success">{m.status || "ACTIVE"}</StatusIndicator> },
           { id: "arn", header: "ARN", cell: (m) => <span className="aws-mono">{m.stateMachineArn}</span> },
         ]}

@@ -13,7 +13,9 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import { apiGet, fetchOpsOverview } from "../api";
 import { awsJson, awsQuery } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function CloudWatchPage() {
   const { route, navigate, activeRegion } = useConsole();
@@ -21,7 +23,15 @@ export function CloudWatchPage() {
   const qc = useQueryClient();
   const view = route.view === "metrics" ? "metrics" : "log-groups";
   const activeGroup = route.resourceId;
-  const q = useQuery({ queryKey: ["ops"], queryFn: () => fetchOpsOverview() });
+  const q = useQuery({ queryKey: ["ops", activeRegion], queryFn: () => fetchOpsOverview("", "", activeRegion) });
+  const metricsCol = useResourceCollection({
+    items: q.data?.metrics ?? [],
+    filterText: (m) => `${m.Namespace || ""} ${m.MetricName || ""}`,
+  });
+  const lgCol = useResourceCollection({
+    items: q.data?.log_groups ?? [],
+    filterText: (g) => g.logGroupName || "",
+  });
 
   const [lgOpen, setLgOpen] = useState(false);
   const [lgName, setLgName] = useState("/aws/app/service");
@@ -34,13 +44,13 @@ export function CloudWatchPage() {
   const [busy, setBusy] = useState(false);
 
   const streamsQ = useQuery({
-    queryKey: ["cw-streams", activeGroup],
-    queryFn: () => apiGet<{ logStreams?: Array<{ logStreamName?: string; lastEventTimestamp?: number }> }>(`/api/console/logs/streams?logGroupName=${encodeURIComponent(activeGroup!)}`),
+    queryKey: ["cw-streams", activeRegion, activeGroup],
+    queryFn: () => apiGet<{ logStreams?: Array<{ logStreamName?: string; lastEventTimestamp?: number }> }>(`/api/console/logs/streams?logGroupName=${encodeURIComponent(activeGroup!)}&region=${encodeURIComponent(activeRegion)}`),
     enabled: Boolean(activeGroup),
   });
   const eventsQ = useQuery({
-    queryKey: ["cw-events", activeGroup, selectedStream],
-    queryFn: () => apiGet<{ events?: Array<{ timestamp?: number; message?: string }> }>(`/api/console/logs/events?logGroupName=${encodeURIComponent(activeGroup!)}&logStreamName=${encodeURIComponent(selectedStream!)}`),
+    queryKey: ["cw-events", activeRegion, activeGroup, selectedStream],
+    queryFn: () => apiGet<{ events?: Array<{ timestamp?: number; message?: string }> }>(`/api/console/logs/events?logGroupName=${encodeURIComponent(activeGroup!)}&logStreamName=${encodeURIComponent(selectedStream!)}&region=${encodeURIComponent(activeRegion)}`),
     enabled: Boolean(activeGroup && selectedStream),
   });
 
@@ -55,7 +65,7 @@ export function CloudWatchPage() {
     const metrics = q.data?.metrics ?? [];
     return (
       <SpaceBetween size="l">
-        <Header variant="h1" actions={<Button iconName="refresh" onClick={() => q.refetch()}>Refresh</Button>}>All metrics</Header>
+        <Header variant="h1" actions={<Button iconName="refresh" onClick={() => q.refetch()}>Refresh</Button>}><span className="aws-page-title-wrap"><ServiceIcon id="cloudwatch" size="md" /><span>All metrics</span></span></Header>
         <Container header={<Header variant="h2">Put metric data</Header>}>
           <SpaceBetween size="s">
             <ColumnLayout columns={3}>
@@ -73,9 +83,13 @@ export function CloudWatchPage() {
           </SpaceBetween>
         </Container>
         <Table
-          items={metrics}
+          header={<Header counter={`(${metricsCol.filteredItems.length}/${metrics.length})`}>Metrics</Header>}
+          filter={metricsCol.filterControl("Filter metrics")}
+          pagination={metricsCol.paginationControl()}
+          preferences={metricsCol.preferencesControl()}
+          items={metricsCol.pageItems}
           columnDefinitions={[
-            { id: "ns", header: "Namespace", cell: (m) => m.Namespace || "—" },
+            { id: "ns", header: "Namespace", cell: (m) => <ResourceLabel type="metric" name={m.Namespace || "—"} /> },
             { id: "mn", header: "Metric name", cell: (m) => m.MetricName || "—" },
           ]}
           empty={<Box textAlign="center">No metrics published yet.</Box>}
@@ -130,7 +144,7 @@ export function CloudWatchPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${groups.length})`}
+            counter={`(${lgCol.filteredItems.length}/${groups.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -139,12 +153,15 @@ export function CloudWatchPage() {
               </SpaceBetween>
             }
           >
-            Log groups
+            <span className="aws-page-title-wrap"><ServiceIcon id="cloudwatch" size="md" /><span>Log groups</span></span>
           </Header>
         }
-        items={groups}
+        filter={lgCol.filterControl("Filter log groups")}
+        pagination={lgCol.paginationControl()}
+        preferences={lgCol.preferencesControl()}
+        items={lgCol.pageItems}
         columnDefinitions={[
-          { id: "name", header: "Log group", cell: (g) => <Link onFollow={() => g.logGroupName && navigate("cloudwatch", "log-groups", g.logGroupName)}>{g.logGroupName}</Link> },
+          { id: "name", header: "Log group", cell: (g) => <ResourceLabel type="log-group"><Link onFollow={() => g.logGroupName && navigate("cloudwatch", "log-groups", g.logGroupName)}>{g.logGroupName}</Link></ResourceLabel> },
           { id: "bytes", header: "Stored bytes", cell: (g) => g.storedBytes ?? 0 },
         ]}
         empty={<Box textAlign="center">No CloudWatch log groups yet.</Box>}

@@ -12,14 +12,20 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import { fetchEdgeOverview } from "../api";
 import { awsJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function CognitoPage() {
   const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["edge"], queryFn: fetchEdgeOverview });
+  const q = useQuery({ queryKey: ["edge", activeRegion], queryFn: () => fetchEdgeOverview(activeRegion) });
   const pools = q.data?.user_pools ?? [];
+  const col = useResourceCollection({
+    items: pools,
+    filterText: (p) => `${p.Name || ""} ${p.Id || ""}`,
+  });
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -105,7 +111,7 @@ export function CognitoPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${pools.length})`}
+            counter={`(${col.filteredItems.length}/${pools.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
@@ -119,12 +125,15 @@ export function CognitoPage() {
               </SpaceBetween>
             }
           >
-            User pools
+            <span className="aws-page-title-wrap"><ServiceIcon id="cognito" size="md" /><span>User pools</span></span>
           </Header>
         }
-        items={pools}
+        filter={col.filterControl("Filter user pools")}
+        pagination={col.paginationControl()}
+        preferences={col.preferencesControl()}
+        items={col.pageItems}
         columnDefinitions={[
-          { id: "name", header: "Pool name", cell: (p) => <Link onFollow={() => setSelectedId(p.Id || null)}>{p.Name || p.Id}</Link> },
+          { id: "name", header: "Pool name", cell: (p) => <ResourceLabel type="user-pool"><Link onFollow={() => setSelectedId(p.Id || null)}>{p.Name || p.Id}</Link></ResourceLabel> },
           { id: "id", header: "Pool ID", cell: (p) => <span className="aws-mono">{p.Id}</span> },
         ]}
         empty={<Box textAlign="center">No Cognito user pools yet.</Box>}

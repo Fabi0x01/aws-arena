@@ -18,13 +18,14 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
-import TextFilter from "@cloudscape-design/components/text-filter";
 import Textarea from "@cloudscape-design/components/textarea";
 import Wizard from "@cloudscape-design/components/wizard";
 import { apiGet } from "../api";
 import { awsQuery, extractXmlFirst, utf8ToBase64 } from "../awsClient";
 import type { CapabilityManifest } from "../capabilities";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 import { ElasticIPsPanel, SecurityGroupsPanel, useVPCOverview } from "./VPCPage";
 import { LoadBalancersPage } from "./LoadBalancersPage";
 
@@ -77,12 +78,12 @@ export function EC2Page({
   const view = route.view || "instances";
 
   const instQ = useQuery({
-    queryKey: ["ec2-instances"],
-    queryFn: () => apiGet<{ instances: EC2Instance[] | null }>("/api/console/ec2/instances"),
+    queryKey: ["ec2-instances", activeRegion],
+    queryFn: () => apiGet<{ instances: EC2Instance[] | null }>(`/api/console/ec2/instances?region=${encodeURIComponent(activeRegion)}`),
   });
   const volQ = useQuery({
-    queryKey: ["ec2-volumes"],
-    queryFn: () => apiGet<{ volumes: EBSVolume[] | null; snapshots: EBSSnapshot[] | null }>("/api/console/ec2/volumes"),
+    queryKey: ["ec2-volumes", activeRegion],
+    queryFn: () => apiGet<{ volumes: EBSVolume[] | null; snapshots: EBSSnapshot[] | null }>(`/api/console/ec2/volumes?region=${encodeURIComponent(activeRegion)}`),
   });
   const vpcQ = useVPCOverview();
   const iamQ = useQuery({
@@ -90,8 +91,8 @@ export function EC2Page({
     queryFn: () => apiGet<{ instance_profiles?: Array<{ arn: string; name: string }> }>("/api/console/iam/overview"),
   });
   const kmsQ = useQuery({
-    queryKey: ["kms-keys"],
-    queryFn: () => apiGet<{ Keys?: Array<{ KeyId: string; KeyArn: string }> }>("/api/console/kms/keys"),
+    queryKey: ["kms-keys", activeRegion],
+    queryFn: () => apiGet<{ Keys?: Array<{ KeyId: string; KeyArn: string }> }>(`/api/console/kms/keys?region=${encodeURIComponent(activeRegion)}`),
   });
 
   const instances = instQ.data?.instances ?? [];
@@ -103,7 +104,19 @@ export function EC2Page({
   const profiles = iamQ.data?.instance_profiles ?? [];
   const kmsKeys = kmsQ.data?.Keys ?? [];
 
-  const [filter, setFilter] = useState("");
+  const instCol = useResourceCollection({
+    items: instances,
+    filterText: (i) => `${i.id} ${i.tags?.Name || ""} ${i.instance_type} ${i.state} ${i.private_ip} ${i.public_ip || ""}`,
+  });
+  const volCol = useResourceCollection({
+    items: volumes,
+    filterText: (v) => `${v.id} ${v.state} ${v.instance_id || ""} ${v.device || ""} ${v.kms_key_id || ""}`,
+  });
+  const snapCol = useResourceCollection({
+    items: snapshots,
+    filterText: (s) => `${s.id} ${s.volume_id} ${s.description || ""} ${s.state}`,
+  });
+
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -456,7 +469,7 @@ export function EC2Page({
       {view === "dashboard" && (
         <>
           <Header variant="h1" actions={<Button variant="primary" onClick={() => navigate("ec2", "launch")}>Launch instance</Button>}>
-            EC2 Dashboard
+            <span className="aws-page-title-wrap"><ServiceIcon id="ec2" size="md" /><span>EC2 Dashboard</span></span>
           </Header>
           <Container header={<Header variant="h2">Resources ({activeRegion})</Header>}>
             <ColumnLayout columns={4} variant="text-grid">
@@ -476,7 +489,9 @@ export function EC2Page({
           selectedItems={selectedInst ? [selectedInst] : []}
           onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
           trackBy="id"
-          filter={<TextFilter filteringText={filter} onChange={({ detail }) => setFilter(detail.filteringText)} filteringPlaceholder="Find instances" />}
+          filter={instCol.filterControl("Find instances")}
+          pagination={instCol.paginationControl()}
+          preferences={instCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -512,10 +527,10 @@ export function EC2Page({
               Instances
             </Header>
           }
-          items={instances.filter((i) => i.id.includes(filter) || (i.tags?.Name || "").toLowerCase().includes(filter.toLowerCase()))}
+          items={instCol.pageItems}
           columnDefinitions={[
             { id: "name", header: "Name", cell: (i) => i.tags?.Name || "—" },
-            { id: "id", header: "Instance ID", cell: (i) => <Link onFollow={() => setSelectedId(i.id)}>{i.id}</Link> },
+            { id: "id", header: "Instance ID", cell: (i) => <Link onFollow={() => setSelectedId(i.id)}><ResourceLabel type="instance" name={<span className="aws-mono">{i.id}</span>} /></Link> },
             { id: "state", header: "Instance state", cell: (i) => <StatusIndicator type={i.state === "running" ? "success" : "stopped"}>{i.state}</StatusIndicator> },
             { id: "type", header: "Type", cell: (i) => i.instance_type },
             { id: "priv", header: "Private IPv4", cell: (i) => <span className="aws-mono">{i.private_ip}</span> },
@@ -539,6 +554,9 @@ export function EC2Page({
           selectedItems={volumes.filter((v) => v.id === selectedId)}
           onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
           trackBy="id"
+          filter={volCol.filterControl("Find volumes")}
+          pagination={volCol.paginationControl()}
+          preferences={volCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -553,12 +571,12 @@ export function EC2Page({
                 </SpaceBetween>
               }
             >
-              Volumes (EBS)
+              <span className="aws-page-title-wrap"><ServiceIcon id="ebs" size="md" /><span>Volumes (EBS)</span></span>
             </Header>
           }
-          items={volumes}
+          items={volCol.pageItems}
           columnDefinitions={[
-            { id: "id", header: "Volume ID", cell: (v) => <span className="aws-mono">{v.id}</span> },
+            { id: "id", header: "Volume ID", cell: (v) => <ResourceLabel type="volume" name={<span className="aws-mono">{v.id}</span>} /> },
             { id: "size", header: "Size (GiB)", cell: (v) => v.size_gb },
             { id: "state", header: "Volume state", cell: (v) => <StatusIndicator type={v.state === "in-use" ? "success" : "info"}>{v.state}</StatusIndicator> },
             { id: "enc", header: "Encryption", cell: (v) => v.encrypted ? `Encrypted (${v.kms_key_id || "default"})` : "Not encrypted" },
@@ -575,6 +593,9 @@ export function EC2Page({
           selectedItems={snapshots.filter((s) => s.id === selectedId)}
           onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
           trackBy="id"
+          filter={snapCol.filterControl("Find snapshots")}
+          pagination={snapCol.paginationControl()}
+          preferences={snapCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -585,12 +606,12 @@ export function EC2Page({
                 </Button>
               }
             >
-              Snapshots
+              <span className="aws-page-title-wrap"><ServiceIcon id="ebs" size="md" /><span>Snapshots</span></span>
             </Header>
           }
-          items={snapshots}
+          items={snapCol.pageItems}
           columnDefinitions={[
-            { id: "id", header: "Snapshot ID", cell: (s) => <span className="aws-mono">{s.id}</span> },
+            { id: "id", header: "Snapshot ID", cell: (s) => <ResourceLabel type="snapshot" name={<span className="aws-mono">{s.id}</span>} /> },
             { id: "vol", header: "Volume ID", cell: (s) => s.volume_id },
             { id: "size", header: "Size (GiB)", cell: (s) => s.size_gb },
             { id: "enc", header: "Encrypted", cell: (s) => s.encrypted ? "Yes" : "No" },

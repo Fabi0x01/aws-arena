@@ -18,11 +18,12 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
-import TextFilter from "@cloudscape-design/components/text-filter";
 import Textarea from "@cloudscape-design/components/textarea";
 import { apiGet } from "../api";
 import { awsQuery, extractXmlFirst, prettyJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 export interface VPCItem { id: string; cidr_block: string; state: string; tags?: Record<string, string> }
 export interface SubnetItem { id: string; vpc_id: string; cidr_block: string; availability_zone: string; map_public_ip_on_launch?: boolean; router_ip?: string; dns_ip?: string; tags?: Record<string, string> }
@@ -52,9 +53,10 @@ export interface VPCOverview {
 }
 
 export function useVPCOverview() {
+  const { activeRegion } = useConsole();
   return useQuery({
-    queryKey: ["vpc"],
-    queryFn: () => apiGet<VPCOverview>("/api/console/vpc/overview"),
+    queryKey: ["vpc", activeRegion],
+    queryFn: () => apiGet<VPCOverview>(`/api/console/vpc/overview?region=${encodeURIComponent(activeRegion)}`),
   });
 }
 
@@ -72,7 +74,10 @@ export function SecurityGroupsPanel() {
   const sgs = data?.security_groups ?? [];
   const vpcs = data?.vpcs ?? [];
 
-  const [filter, setFilter] = useState("");
+  const sgCol = useResourceCollection({
+    items: sgs,
+    filterText: (g) => `${g.id} ${g.name} ${g.vpc_id} ${g.description || ""}`,
+  });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [sgName, setSgName] = useState("");
@@ -188,7 +193,9 @@ export function SecurityGroupsPanel() {
         selectedItems={sgs.filter((g) => g.id === selectedId)}
         onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
         trackBy="id"
-        filter={<TextFilter filteringText={filter} onChange={({ detail }) => setFilter(detail.filteringText)} filteringPlaceholder="Find security groups" />}
+        filter={sgCol.filterControl("Find security groups")}
+        pagination={sgCol.paginationControl()}
+        preferences={sgCol.preferencesControl()}
         header={
           <Header
             variant="h1"
@@ -208,12 +215,12 @@ export function SecurityGroupsPanel() {
               </SpaceBetween>
             }
           >
-            Security groups
+            <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Security groups</span></span>
           </Header>
         }
-        items={sgs.filter((g) => g.id.includes(filter) || g.name.toLowerCase().includes(filter.toLowerCase()))}
+        items={sgCol.pageItems}
         columnDefinitions={[
-          { id: "id", header: "Security group ID", cell: (g) => <Link onFollow={() => setSelectedId(g.id)}>{g.id}</Link> },
+          { id: "id", header: "Security group ID", cell: (g) => <Link onFollow={() => setSelectedId(g.id)}><ResourceLabel type="sg" name={<span className="aws-mono">{g.id}</span>} /></Link> },
           { id: "name", header: "Name", cell: (g) => g.name },
           { id: "vpc", header: "VPC ID", cell: (g) => <span className="aws-mono">{g.vpc_id}</span> },
           { id: "in", header: "Inbound", cell: (g) => g.ingress?.length || 0 },
@@ -336,6 +343,10 @@ export function ElasticIPsPanel() {
   const qc = useQueryClient();
   const { data, isLoading, refetch } = useVPCOverview();
   const eips = data?.elastic_ips ?? [];
+  const eipCol = useResourceCollection({
+    items: eips,
+    filterText: (e) => `${e.allocation_id} ${e.public_ip} ${e.instance_id || ""}`,
+  });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -359,6 +370,9 @@ export function ElasticIPsPanel() {
       selectedItems={eips.filter((e) => e.allocation_id === selectedId)}
       onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.allocation_id || null)}
       trackBy="allocation_id"
+      filter={eipCol.filterControl("Find Elastic IPs")}
+      pagination={eipCol.paginationControl()}
+      preferences={eipCol.preferencesControl()}
       header={
         <Header
           variant="h1"
@@ -379,12 +393,12 @@ export function ElasticIPsPanel() {
             </SpaceBetween>
           }
         >
-          Elastic IPs
+          <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Elastic IPs</span></span>
         </Header>
       }
-      items={eips}
+      items={eipCol.pageItems}
       columnDefinitions={[
-        { id: "alloc", header: "Allocation ID", cell: (e) => <span className="aws-mono">{e.allocation_id}</span> },
+        { id: "alloc", header: "Allocation ID", cell: (e) => <ResourceLabel type="eip" name={<span className="aws-mono">{e.allocation_id}</span>} /> },
         { id: "ip", header: "Public IPv4", cell: (e) => <span className="aws-mono">{e.public_ip}</span> },
         { id: "inst", header: "Instance ID", cell: (e) => e.instance_id || "—" },
       ]}
@@ -409,6 +423,39 @@ export function VPCPage() {
   const sgs = data?.security_groups ?? [];
   const nacls = data?.network_acls ?? [];
   const vpces = data?.vpc_endpoints ?? [];
+
+  const vpcCol = useResourceCollection({
+    items: vpcs,
+    filterText: (v) => `${v.id} ${v.tags?.Name || ""} ${v.cidr_block} ${v.state}`,
+  });
+  const subCol = useResourceCollection({
+    items: subnets,
+    filterText: (s) => `${s.id} ${s.tags?.Name || ""} ${s.vpc_id} ${s.cidr_block} ${s.availability_zone}`,
+  });
+  const rtbCol = useResourceCollection({
+    items: rtbs,
+    filterText: (r) => `${r.id} ${r.tags?.Name || ""} ${r.vpc_id}`,
+  });
+  const igwCol = useResourceCollection({
+    items: igws,
+    filterText: (g) => `${g.id} ${g.vpc_id || ""}`,
+  });
+  const natCol = useResourceCollection({
+    items: nats,
+    filterText: (n) => `${n.id} ${n.vpc_id} ${n.subnet_id} ${n.private_ip} ${n.state}`,
+  });
+  const peerCol = useResourceCollection({
+    items: peerings,
+    filterText: (p) => `${p.id} ${p.requester_vpc_id} ${p.accepter_vpc_id} ${p.status}`,
+  });
+  const vpceCol = useResourceCollection({
+    items: vpces,
+    filterText: (v) => `${v.id} ${v.service_name} ${v.type} ${v.vpc_id} ${v.eni_ip || ""} ${v.state}`,
+  });
+  const naclCol = useResourceCollection({
+    items: nacls,
+    filterText: (a) => `${a.id} ${a.vpc_id}`,
+  });
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -701,7 +748,7 @@ export function VPCPage() {
     <SpaceBetween size="l">
       {view === "dashboard" && (
         <>
-          <Header variant="h1" actions={<Button iconName="refresh" onClick={() => refetch()}>Refresh</Button>}>VPC Dashboard</Header>
+          <Header variant="h1" actions={<Button iconName="refresh" onClick={() => refetch()}>Refresh</Button>}><span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>VPC Dashboard</span></span></Header>
           <Container header={<Header variant="h2">Resources by region ({activeRegion})</Header>}>
             <ColumnLayout columns={4} variant="text-grid">
               <div><Box variant="awsui-key-label">VPCs</Box><Link fontSize="heading-xl" onFollow={() => navigate("vpc", "vpcs")}>{vpcs.length}</Link></div>
@@ -724,6 +771,9 @@ export function VPCPage() {
           selectedItems={vpcs.filter((v) => v.id === selectedId)}
           onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
           trackBy="id"
+          filter={vpcCol.filterControl("Find VPCs")}
+          pagination={vpcCol.paginationControl()}
+          preferences={vpcCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -736,12 +786,12 @@ export function VPCPage() {
                 </SpaceBetween>
               }
             >
-              Your VPCs
+              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Your VPCs</span></span>
             </Header>
           }
-          items={vpcs}
+          items={vpcCol.pageItems}
           columnDefinitions={[
-            { id: "id", header: "VPC ID", cell: (v) => <Link onFollow={() => setSelectedId(v.id)}>{v.id}</Link> },
+            { id: "id", header: "VPC ID", cell: (v) => <Link onFollow={() => setSelectedId(v.id)}><ResourceLabel type="vpc" name={<span className="aws-mono">{v.id}</span>} /></Link> },
             { id: "name", header: "Name", cell: (v) => v.tags?.Name || "—" },
             { id: "cidr", header: "IPv4 CIDR", cell: (v) => <span className="aws-mono">{v.cidr_block}</span> },
             { id: "state", header: "State", cell: (v) => <StatusIndicator type="success">{v.state}</StatusIndicator> },
@@ -757,6 +807,9 @@ export function VPCPage() {
           selectedItems={subnets.filter((s) => s.id === selectedId)}
           onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
           trackBy="id"
+          filter={subCol.filterControl("Find subnets")}
+          pagination={subCol.paginationControl()}
+          preferences={subCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -768,12 +821,12 @@ export function VPCPage() {
                 </SpaceBetween>
               }
             >
-              Subnets
+              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Subnets</span></span>
             </Header>
           }
-          items={subnets}
+          items={subCol.pageItems}
           columnDefinitions={[
-            { id: "id", header: "Subnet ID", cell: (s) => <Link onFollow={() => setSelectedId(s.id)}>{s.id}</Link> },
+            { id: "id", header: "Subnet ID", cell: (s) => <Link onFollow={() => setSelectedId(s.id)}><ResourceLabel type="subnet" name={<span className="aws-mono">{s.id}</span>} /></Link> },
             { id: "vpc", header: "VPC ID", cell: (s) => <span className="aws-mono">{s.vpc_id}</span> },
             { id: "cidr", header: "IPv4 CIDR", cell: (s) => <span className="aws-mono">{s.cidr_block}</span> },
             { id: "az", header: "AZ", cell: (s) => s.availability_zone },
@@ -790,6 +843,9 @@ export function VPCPage() {
           selectedItems={rtbs.filter((r) => r.id === selectedId)}
           onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
           trackBy="id"
+          filter={rtbCol.filterControl("Find route tables")}
+          pagination={rtbCol.paginationControl()}
+          preferences={rtbCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -801,12 +857,12 @@ export function VPCPage() {
                 </SpaceBetween>
               }
             >
-              Route tables
+              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Route tables</span></span>
             </Header>
           }
-          items={rtbs}
+          items={rtbCol.pageItems}
           columnDefinitions={[
-            { id: "id", header: "Route table ID", cell: (r) => <Link onFollow={() => setSelectedId(r.id)}>{r.id}</Link> },
+            { id: "id", header: "Route table ID", cell: (r) => <Link onFollow={() => setSelectedId(r.id)}><ResourceLabel type="route-table" name={<span className="aws-mono">{r.id}</span>} /></Link> },
             { id: "vpc", header: "VPC ID", cell: (r) => <span className="aws-mono">{r.vpc_id}</span> },
             { id: "main", header: "Main", cell: (r) => r.is_main ? "Yes" : "No" },
             { id: "routes", header: "Routes", cell: (r) => r.routes?.length || 0 },
@@ -822,6 +878,9 @@ export function VPCPage() {
           selectedItems={igws.filter((g) => g.id === selectedId)}
           onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
           trackBy="id"
+          filter={igwCol.filterControl("Find internet gateways")}
+          pagination={igwCol.paginationControl()}
+          preferences={igwCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -848,12 +907,12 @@ export function VPCPage() {
                 </SpaceBetween>
               }
             >
-              Internet gateways
+              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Internet gateways</span></span>
             </Header>
           }
-          items={igws}
+          items={igwCol.pageItems}
           columnDefinitions={[
-            { id: "id", header: "Internet gateway ID", cell: (g) => <span className="aws-mono">{g.id}</span> },
+            { id: "id", header: "Internet gateway ID", cell: (g) => <ResourceLabel type="igw" name={<span className="aws-mono">{g.id}</span>} /> },
             { id: "state", header: "State", cell: (g) => <StatusIndicator type={g.vpc_id ? "success" : "stopped"}>{g.vpc_id ? "Attached" : "Detached"}</StatusIndicator> },
             { id: "vpc", header: "VPC ID", cell: (g) => g.vpc_id || "—" },
           ]}
@@ -868,6 +927,9 @@ export function VPCPage() {
           selectedItems={nats.filter((n) => n.id === selectedId)}
           onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
           trackBy="id"
+          filter={natCol.filterControl("Find NAT gateways")}
+          pagination={natCol.paginationControl()}
+          preferences={natCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -879,12 +941,12 @@ export function VPCPage() {
                 </SpaceBetween>
               }
             >
-              NAT gateways
+              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>NAT gateways</span></span>
             </Header>
           }
-          items={nats}
+          items={natCol.pageItems}
           columnDefinitions={[
-            { id: "id", header: "NAT gateway ID", cell: (n) => <span className="aws-mono">{n.id}</span> },
+            { id: "id", header: "NAT gateway ID", cell: (n) => <ResourceLabel type="nat" name={<span className="aws-mono">{n.id}</span>} /> },
             { id: "vpc", header: "VPC ID", cell: (n) => n.vpc_id },
             { id: "sub", header: "Subnet ID", cell: (n) => n.subnet_id },
             { id: "ip", header: "Private IP", cell: (n) => n.private_ip },
@@ -901,6 +963,9 @@ export function VPCPage() {
           selectedItems={peerings.filter((p) => p.id === selectedId)}
           onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
           trackBy="id"
+          filter={peerCol.filterControl("Find peering connections")}
+          pagination={peerCol.paginationControl()}
+          preferences={peerCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -918,12 +983,12 @@ export function VPCPage() {
                 </SpaceBetween>
               }
             >
-              Peering connections
+              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Peering connections</span></span>
             </Header>
           }
-          items={peerings}
+          items={peerCol.pageItems}
           columnDefinitions={[
-            { id: "id", header: "Peering ID", cell: (p) => <span className="aws-mono">{p.id}</span> },
+            { id: "id", header: "Peering ID", cell: (p) => <ResourceLabel type="peering" name={<span className="aws-mono">{p.id}</span>} /> },
             { id: "req", header: "Requester VPC", cell: (p) => p.requester_vpc_id },
             { id: "acc", header: "Accepter VPC", cell: (p) => p.accepter_vpc_id },
             { id: "st", header: "Status", cell: (p) => <StatusIndicator type={p.status === "active" ? "success" : "pending"}>{p.status}</StatusIndicator> },
@@ -939,6 +1004,9 @@ export function VPCPage() {
           selectedItems={vpces.filter((v) => v.id === selectedId)}
           onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
           trackBy="id"
+          filter={vpceCol.filterControl("Find VPC endpoints")}
+          pagination={vpceCol.paginationControl()}
+          preferences={vpceCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -957,12 +1025,12 @@ export function VPCPage() {
                 </SpaceBetween>
               }
             >
-              VPC Endpoints
+              <span className="aws-page-title-wrap"><ServiceIcon id="vpce" size="md" /><span>VPC Endpoints</span></span>
             </Header>
           }
-          items={vpces}
+          items={vpceCol.pageItems}
           columnDefinitions={[
-            { id: "id", header: "Endpoint ID", cell: (v) => <Link onFollow={() => setSelectedId(v.id)}>{v.id}</Link> },
+            { id: "id", header: "Endpoint ID", cell: (v) => <Link onFollow={() => setSelectedId(v.id)}><ResourceLabel type="vpce" name={<span className="aws-mono">{v.id}</span>} /></Link> },
             { id: "svc", header: "Service name", cell: (v) => <span className="aws-mono">{v.service_name}</span> },
             { id: "type", header: "Type", cell: (v) => v.type },
             { id: "vpc", header: "VPC ID", cell: (v) => v.vpc_id },
@@ -980,6 +1048,9 @@ export function VPCPage() {
           selectedItems={nacls.filter((n) => n.id === selectedId)}
           onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
           trackBy="id"
+          filter={naclCol.filterControl("Find network ACLs")}
+          pagination={naclCol.paginationControl()}
+          preferences={naclCol.preferencesControl()}
           header={
             <Header
               variant="h1"
@@ -991,12 +1062,12 @@ export function VPCPage() {
                 </SpaceBetween>
               }
             >
-              Network ACLs (stateless)
+              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Network ACLs (stateless)</span></span>
             </Header>
           }
-          items={nacls}
+          items={naclCol.pageItems}
           columnDefinitions={[
-            { id: "id", header: "ACL ID", cell: (a) => <Link onFollow={() => setSelectedId(a.id)}>{a.id}</Link> },
+            { id: "id", header: "ACL ID", cell: (a) => <Link onFollow={() => setSelectedId(a.id)}><ResourceLabel type="nacl" name={<span className="aws-mono">{a.id}</span>} /></Link> },
             { id: "vpc", header: "VPC ID", cell: (a) => a.vpc_id },
             { id: "def", header: "Default", cell: (a) => a.is_default ? "Yes" : "No" },
             { id: "entries", header: "Rules", cell: (a) => a.entries?.length || 0 },

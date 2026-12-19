@@ -15,10 +15,7 @@ func (h *Handler) registerM4Routes() {
 	h.mux.HandleFunc("GET /api/console/ecr/overview", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
 		acct := h.activeAccountID(r, sess)
-		reg := sess.Regions[0]
-		if q := r.URL.Query().Get("region"); q != "" {
-			reg = q
-		}
+		reg := h.resolveRegion(r, sess)
 		if h.deps.ECR == nil {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"registry_endpoint": "127.0.0.1:5000",
@@ -56,6 +53,7 @@ func (h *Handler) registerM4Routes() {
 	h.mux.HandleFunc("GET /api/console/ecs/overview", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
 		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
 		if h.deps.ECS == nil {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"clusters":         []any{},
@@ -70,6 +68,10 @@ func (h *Handler) registerM4Routes() {
 		services, _ := ecs.ListTyped[ecs.ServiceDef](ctx, h.deps.ECS.Store(), sess.ID, acct, "service")
 		tasks, _ := h.deps.ECS.Store().ListTasks(ctx, sess.ID, acct)
 		taskDefs, _ := ecs.ListTyped[ecs.TaskDefinition](ctx, h.deps.ECS.Store(), sess.ID, acct, "taskdef")
+		clusters = filterRegionSlice(clusters, reg, func(x ecs.Cluster) string { return x.Region })
+		services = filterRegionSlice(services, reg, func(x ecs.ServiceDef) string { return x.Region })
+		tasks = filterRegionSlice(tasks, reg, func(x ecs.Task) string { return x.Region })
+		taskDefs = filterRegionSlice(taskDefs, reg, func(x ecs.TaskDefinition) string { return x.Region })
 		if clusters == nil {
 			clusters = []ecs.Cluster{}
 		}
@@ -146,6 +148,7 @@ func (h *Handler) registerM4Routes() {
 	h.mux.HandleFunc("GET /api/console/eks/overview", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
 		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
 		if h.deps.EKS == nil {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"clusters":       []any{},
@@ -160,6 +163,10 @@ func (h *Handler) registerM4Routes() {
 		nodegroups, _ := eks.ListTyped[eks.Nodegroup](ctx, h.deps.EKS.Store(), sess.ID, acct, "nodegroup")
 		entries, _ := eks.ListTyped[eks.AccessEntry](ctx, h.deps.EKS.Store(), sess.ID, acct, "access_entry")
 		policies, _ := eks.ListTyped[eks.AssociatedAccessPolicy](ctx, h.deps.EKS.Store(), sess.ID, acct, "access_policy")
+		clusters = filterRegionSlice(clusters, reg, func(x eks.Cluster) string { return x.Region })
+		nodegroups = filterRegionSlice(nodegroups, reg, func(x eks.Nodegroup) string { return x.Region })
+		entries = filterRegionSlice(entries, reg, func(x eks.AccessEntry) string { return x.Region })
+		policies = filterRegionSlice(policies, reg, func(x eks.AssociatedAccessPolicy) string { return x.Region })
 		if clusters == nil {
 			clusters = []eks.Cluster{}
 		}
@@ -190,10 +197,7 @@ func (h *Handler) registerM4Routes() {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
 				return
 			}
-			reg := sess.Regions[0]
-			if q := r.URL.Query().Get("region"); q != "" {
-				reg = q
-			}
+			reg := h.resolveRegion(r, sess)
 			if code, body := h.callGateway(r.Context(), caller, reg, "eks", http.MethodGet, "/clusters/"+url.PathEscape(name), nil, nil); code >= 400 {
 				writeJSON(w, code, map[string]string{"error": body})
 				return
@@ -225,10 +229,7 @@ func (h *Handler) registerM4Routes() {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
 				return
 			}
-			reg := sess.Regions[0]
-			if q := r.URL.Query().Get("region"); q != "" {
-				reg = q
-			}
+			reg := h.resolveRegion(r, sess)
 			if code, body := h.callGateway(r.Context(), caller, reg, "eks", http.MethodGet, "/clusters/"+url.PathEscape(name), nil, nil); code >= 400 {
 				writeJSON(w, code, map[string]string{"error": body})
 				return

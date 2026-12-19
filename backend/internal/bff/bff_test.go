@@ -443,3 +443,91 @@ func TestBFFEnrichedOverviewsAndProxyAliases(t *testing.T) {
 		t.Fatalf("expected HTML-unescaped XML key a&b.txt, got %+v", blks)
 	}
 }
+
+func TestBFFMultiRegionAndSearch(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "bff-m6.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	ec2Store := ec2cp.NewStore(d)
+	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1"}})
+	caller, _ := stsSvc.SeedPrincipal(context.Background(), sess.ID, "111111111111", sess.StartingPrincipalARN, false)
+	_, _ = iamStore.CreateRole(context.Background(), sess.ID, "111111111111", "SearchMeRole", iam.PolicyDoc{})
+	_, _ = iamStore.CreateRole(context.Background(), sess.ID, "222222222222", "OtherAcctRole", iam.PolicyDoc{})
+
+	_ = ec2Store.Put(context.Background(), sess.ID, "111111111111", "us-east-1", "vpc", "vpc-east1", ec2cp.VPC{
+		ID: "vpc-east1", AccountID: "111111111111", Region: "us-east-1", CidrBlock: "10.1.0.0/16", State: "available", Tags: map[string]string{"Name": "EastVPC"},
+	})
+	_ = ec2Store.Put(context.Background(), sess.ID, "111111111111", "us-west-2", "vpc", "vpc-west2", ec2cp.VPC{
+		ID: "vpc-west2", AccountID: "111111111111", Region: "us-west-2", CidrBlock: "10.2.0.0/16", State: "available", Tags: map[string]string{"Name": "WestVPC"},
+	})
+	_ = ec2Store.Put(context.Background(), sess.ID, "222222222222", "us-east-1", "vpc", "vpc-other", ec2cp.VPC{
+		ID: "vpc-other", AccountID: "222222222222", Region: "us-east-1", CidrBlock: "10.9.0.0/16", State: "available", Tags: map[string]string{"Name": "EastOther"},
+	})
+
+	h := New(Deps{
+		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store,
+		DefaultCaller: func(string) *sts.CallerIdentity { return caller },
+	})
+
+	// resolveRegion rejects invalid strings and accepts valid AWS regions.
+	if got := h.resolveRegion(httptest.NewRequest(http.MethodGet, "/?region=../evil", nil), sess); got != "us-east-1" {
+		t.Fatalf("expected invalid region fallback to us-east-1, got %s", got)
+	}
+	if got := h.resolveRegion(httptest.NewRequest(http.MethodGet, "/?region=eu-west-1", nil), sess); got != "eu-west-1" {
+		t.Fatalf("expected valid region eu-west-1, got %s", got)
+	}
+
+	// VPC overview filters strictly by region.
+	reqEast := httptest.NewRequest(http.MethodGet, "/api/console/vpc/overview?region=us-east-1", nil)
+	reqEast.Host = sess.ID + ".console.localhost:8080"
+	recEast := httptest.NewRecorder()
+	h.ServeHTTP(recEast, reqEast)
+	if !strings.Contains(recEast.Body.String(), "vpc-east1") || strings.Contains(recEast.Body.String(), "vpc-west2") || strings.Contains(recEast.Body.String(), "vpc-other") {
+		t.Fatalf("unexpected us-east-1 vpc overview: %s", recEast.Body.String())
+	}
+
+	reqWest := httptest.NewRequest(http.MethodGet, "/api/console/vpc/overview?region=us-west-2", nil)
+	reqWest.Host = sess.ID + ".console.localhost:8080"
+	recWest := httptest.NewRecorder()
+	h.ServeHTTP(recWest, reqWest)
+	if !strings.Contains(recWest.Body.String(), "vpc-west2") || strings.Contains(recWest.Body.String(), "vpc-east1") {
+		t.Fatalf("unexpected us-west-2 vpc overview: %s", recWest.Body.String())
+	}
+
+	// Search returns active-account regional VPC + global IAM role, never other accounts.
+	sReq := httptest.NewRequest(http.MethodGet, "/api/console/search?q=east&region=us-east-1", nil)
+	sReq.Host = sess.ID + ".console.localhost:8080"
+	sRec := httptest.NewRecorder()
+	h.ServeHTTP(sRec, sReq)
+	if !strings.Contains(sRec.Body.String(), "vpc-east1") || strings.Contains(sRec.Body.String(), "vpc-other") || strings.Contains(sRec.Body.String(), "vpc-west2") {
+		t.Fatalf("unexpected search response for 'east': %s", sRec.Body.String())
+	}
+
+	rReq := httptest.NewRequest(http.MethodGet, "/api/console/search?q=role&region=us-west-2", nil)
+	rReq.Host = sess.ID + ".console.localhost:8080"
+	rRec := httptest.NewRecorder()
+	h.ServeHTTP(rRec, rReq)
+	if !strings.Contains(rRec.Body.String(), "SearchMeRole") || strings.Contains(rRec.Body.String(), "OtherAcctRole") {
+		t.Fatalf("unexpected search response for 'role': %s", rRec.Body.String())
+	}
+
+	// Empty query returns empty list.
+	eReq := httptest.NewRequest(http.MethodGet, "/api/console/search?q=", nil)
+	eReq.Host = sess.ID + ".console.localhost:8080"
+	eRec := httptest.NewRecorder()
+	h.ServeHTTP(eRec, eReq)
+	if !strings.Contains(eRec.Body.String(), `"items":[]`) {
+		t.Fatalf("expected empty items for empty query, got %s", eRec.Body.String())
+	}
+}

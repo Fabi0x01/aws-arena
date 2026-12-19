@@ -37,12 +37,23 @@ function parseAwsError(status: number, text: string): string {
   return `HTTP ${status}: ${text.slice(0, 280)}`;
 }
 
+let defaultAwsRegion: string | undefined;
+
+export function setDefaultAwsRegion(region: string | undefined): void {
+  defaultAwsRegion = region && region.trim() ? region.trim() : undefined;
+}
+
+export function getDefaultAwsRegion(): string | undefined {
+  return defaultAwsRegion;
+}
+
 export async function awsProxy(req: ProxyRequest): Promise<ProxyResponse> {
+  const payload = !req.region && defaultAwsRegion ? { ...req, region: defaultAwsRegion } : req;
   const res = await fetch("/api/console/proxy", {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(req),
+    body: JSON.stringify(payload),
   });
   if (res.status === 410) throw new SessionExpiredError();
   const text = await res.text();

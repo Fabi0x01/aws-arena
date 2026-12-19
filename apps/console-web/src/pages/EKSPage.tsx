@@ -24,7 +24,9 @@ import {
   type EKSNodegroup,
 } from "../api";
 import { awsRest } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
 
 const EKS_POLICIES = [
   { label: "AmazonEKSClusterAdminPolicy", value: "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy" },
@@ -37,16 +39,20 @@ export function EKSPage() {
   const qc = useQueryClient();
   const { activeRegion, notifySuccess, notifyError } = useConsole();
   const { data, isLoading, refetch } = useQuery({
-    queryKey: ["eks-overview"],
-    queryFn: fetchEKSOverview,
+    queryKey: ["eks-overview", activeRegion],
+    queryFn: () => fetchEKSOverview(activeRegion),
+  });
+  const clusterCol = useResourceCollection({
+    items: data?.clusters ?? [],
+    filterText: (c) => `${c.name} ${c.version} ${c.status}`,
   });
 
   const [selected, setSelected] = useState<EKSCluster[]>([]);
   const activeCluster = selected[0] ?? null;
 
   const workloadsQ = useQuery({
-    queryKey: ["eks-workloads", activeCluster?.name],
-    queryFn: () => fetchEKSWorkloads(activeCluster!.name),
+    queryKey: ["eks-workloads", activeRegion, activeCluster?.name],
+    queryFn: () => fetchEKSWorkloads(activeCluster!.name, activeRegion),
     enabled: Boolean(activeCluster),
   });
 
@@ -212,7 +218,7 @@ export function EKSPage() {
         header={
           <Header
             variant="h1"
-            counter={`(${clusters.length})`}
+            counter={`(${clusterCol.filteredItems.length}/${clusters.length})`}
             description="Kubernetes clusters powered by real kind nodes with IAM TokenReview authentication"
             actions={
               <SpaceBetween direction="horizontal" size="xs">
@@ -226,16 +232,19 @@ export function EKSPage() {
               </SpaceBetween>
             }
           >
-            Clusters
+            <span className="aws-page-title-wrap"><ServiceIcon id="eks" size="md" /><span>Clusters</span></span>
           </Header>
         }
         loading={isLoading}
-        items={clusters}
+        filter={clusterCol.filterControl("Filter clusters")}
+        pagination={clusterCol.paginationControl()}
+        preferences={clusterCol.preferencesControl()}
+        items={clusterCol.pageItems}
         selectionType="single"
         selectedItems={selected}
         onSelectionChange={({ detail }) => setSelected(detail.selectedItems)}
         columnDefinitions={[
-          { id: "name", header: "Cluster name", cell: (c) => c.name },
+          { id: "name", header: "Cluster name", cell: (c) => <ResourceLabel type="nodegroup" name={c.name} /> },
           { id: "ver", header: "Kubernetes version", cell: (c) => c.version },
           {
             id: "status",

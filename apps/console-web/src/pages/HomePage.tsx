@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -7,6 +8,7 @@ import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import ExpandableSection from "@cloudscape-design/components/expandable-section";
 import Grid from "@cloudscape-design/components/grid";
 import Header from "@cloudscape-design/components/header";
+import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
 import SpaceBetween from "@cloudscape-design/components/space-between";
@@ -15,22 +17,23 @@ import { fetchHomeCounts, type SessionInfo } from "../api";
 import { formatAccountId } from "../awsClient";
 import { ServiceTile } from "../components/AwsTopHeader";
 import { useConsole } from "../context/ConsoleContext";
-import { findService, regionDisplayName } from "../serviceCatalog";
+import { ResourceIcon, StarSvg, type ResourceIconType } from "../icons/ResourceIcons";
+import { findService, regionDisplayName, SERVICE_CATALOG } from "../serviceCatalog";
 
-const RESOURCE_TILES = [
-  { key: "ec2", label: "EC2 Instances", service: "ec2", view: "instances" },
-  { key: "ebs", label: "EBS Volumes", service: "ec2", view: "volumes" },
-  { key: "vpc", label: "VPCs", service: "vpc", view: "vpcs" },
-  { key: "s3", label: "S3 Buckets", service: "s3", view: "buckets" },
-  { key: "iam", label: "IAM Principals", service: "iam", view: "users" },
-  { key: "kms", label: "KMS Keys", service: "kms", view: "keys" },
-  { key: "lambda_functions", label: "Lambda Functions", service: "lambda", view: "functions" },
-  { key: "load_balancers", label: "Load Balancers", service: "elbv2", view: "load-balancers" },
-  { key: "target_groups", label: "Target Groups", service: "elbv2", view: "target-groups" },
-  { key: "ecr_repositories", label: "ECR Repositories", service: "ecr", view: "repositories" },
-  { key: "ecs_clusters", label: "ECS Clusters", service: "ecs", view: "clusters" },
-  { key: "eks_clusters", label: "EKS Clusters", service: "eks", view: "clusters" },
-  { key: "audit_events", label: "CloudTrail Events", service: "cloudtrail", view: "events" },
+const RESOURCE_TILES: Array<{ key: string; label: string; service: string; view: string; resType: ResourceIconType }> = [
+  { key: "ec2", label: "EC2 Instances", service: "ec2", view: "instances", resType: "instance" },
+  { key: "ebs", label: "EBS Volumes", service: "ec2", view: "volumes", resType: "volume" },
+  { key: "vpc", label: "VPCs", service: "vpc", view: "vpcs", resType: "vpc" },
+  { key: "s3", label: "S3 Buckets", service: "s3", view: "buckets", resType: "bucket" },
+  { key: "iam", label: "IAM Principals", service: "iam", view: "users", resType: "user" },
+  { key: "kms", label: "KMS Keys", service: "kms", view: "keys", resType: "key" },
+  { key: "lambda_functions", label: "Lambda Functions", service: "lambda", view: "functions", resType: "function" },
+  { key: "load_balancers", label: "Load Balancers", service: "elbv2", view: "load-balancers", resType: "alb" },
+  { key: "target_groups", label: "Target Groups", service: "elbv2", view: "target-groups", resType: "target-group" },
+  { key: "ecr_repositories", label: "ECR Repositories", service: "ecr", view: "repositories", resType: "repository" },
+  { key: "ecs_clusters", label: "ECS Clusters", service: "ecs", view: "clusters", resType: "cluster" },
+  { key: "eks_clusters", label: "EKS Clusters", service: "eks", view: "clusters", resType: "nodegroup" },
+  { key: "audit_events", label: "CloudTrail Events", service: "cloudtrail", view: "events", resType: "trail" },
 ];
 
 const QUICK_SOLUTIONS = [
@@ -43,10 +46,21 @@ const QUICK_SOLUTIONS = [
 ];
 
 export function HomePage({ session }: { session: SessionInfo }) {
-  const { navigate, recentlyVisited, favorites, activeRegion } = useConsole();
+  const { navigate, recentlyVisited, favorites, toggleFavorite, activeRegion } = useConsole();
+  const [svcQuery, setSvcQuery] = useState("");
   const { data: counts, refetch, isFetching } = useQuery({
-    queryKey: ["home-counts"],
-    queryFn: fetchHomeCounts,
+    queryKey: ["home-counts", activeRegion],
+    queryFn: () => fetchHomeCounts(activeRegion),
+  });
+
+  const dirServices = SERVICE_CATALOG.filter((s) => {
+    const q = svcQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      s.name.toLowerCase().includes(q) ||
+      s.category.toLowerCase().includes(q) ||
+      s.description.toLowerCase().includes(q)
+    );
   });
 
   const recentServices = recentlyVisited
@@ -109,7 +123,10 @@ export function HomePage({ session }: { session: SessionInfo }) {
                   className="aws-home-metric"
                   onClick={() => navigate(t.service, t.view)}
                 >
-                  <Box variant="awsui-key-label">{t.label}</Box>
+                  <div className="aws-home-metric-head">
+                    <Box variant="awsui-key-label">{t.label}</Box>
+                    <ResourceIcon type={t.resType} size={17} />
+                  </div>
                   <Box variant="awsui-value-large">{counts?.[t.key] ?? 0}</Box>
                 </button>
               ))}
@@ -233,6 +250,62 @@ export function HomePage({ session }: { session: SessionInfo }) {
           </Container>
         </SpaceBetween>
       </Grid>
+
+      <Container
+        header={
+          <Header
+            variant="h2"
+            counter={`(${dirServices.length}/${SERVICE_CATALOG.length})`}
+            description="Browse all available services and pin shortcuts to the top bar"
+            actions={
+              <Input
+                value={svcQuery}
+                onChange={({ detail }) => setSvcQuery(detail.value)}
+                placeholder="Filter services..."
+              />
+            }
+          >
+            All services
+          </Header>
+        }
+      >
+        <div className="aws-service-dir-grid">
+          {dirServices.map((s) => {
+            const starred = favorites.includes(s.id);
+            return (
+              <div key={s.id} className="aws-service-dir-card">
+                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                  <ServiceTile id={s.id} size="md" />
+                  <div style={{ minWidth: 0 }}>
+                    <div>
+                      <Link
+                        href={`#${s.id}/${s.defaultView}`}
+                        onFollow={(e) => {
+                          e.preventDefault();
+                          navigate(s.id, s.defaultView);
+                        }}
+                      >
+                        <strong>{s.shortName}</strong>
+                      </Link>
+                    </div>
+                    <Box variant="small" color="text-body-secondary">
+                      {s.category}
+                    </Box>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={`aws-star-btn ${starred ? "starred" : ""}`}
+                  aria-label={starred ? `Remove ${s.name} from favorites` : `Add ${s.name} to favorites`}
+                  onClick={() => toggleFavorite(s.id)}
+                >
+                  <StarSvg filled={starred} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </Container>
     </SpaceBetween>
   );
 }
