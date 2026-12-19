@@ -1,0 +1,188 @@
+package ec2cp
+
+import "time"
+
+type ReconcileEvent struct {
+	SessionID  string
+	Kind       string // vpc, subnet, rtb, igw, nat, peering, sg, nacl, vpce, instance, volume
+	ResourceID string
+	Timestamp  time.Time
+}
+
+type VPC struct {
+	ID        string            `json:"id"`
+	AccountID string            `json:"account_id"`
+	Region    string            `json:"region"`
+	CidrBlock string            `json:"cidr_block"`
+	State     string            `json:"state"`
+	Tags      map[string]string `json:"tags,omitempty"`
+}
+
+type Subnet struct {
+	ID                  string            `json:"id"`
+	VpcID               string            `json:"vpc_id"`
+	AccountID           string            `json:"account_id"`
+	Region              string            `json:"region"`
+	CidrBlock           string            `json:"cidr_block"`
+	AvailabilityZone    string            `json:"availability_zone"`
+	MapPublicIPOnLaunch bool              `json:"map_public_ip_on_launch"`
+	RouterIP            string            `json:"router_ip"` // .1
+	DNSIP               string            `json:"dns_ip"`    // .2
+	Tags                map[string]string `json:"tags,omitempty"`
+}
+
+type InternetGateway struct {
+	ID        string            `json:"id"`
+	VpcID     string            `json:"vpc_id"`
+	AccountID string            `json:"account_id"`
+	Region    string            `json:"region"`
+	Tags      map[string]string `json:"tags,omitempty"`
+}
+
+type ElasticIP struct {
+	AllocationID string `json:"allocation_id"`
+	PublicIP     string `json:"public_ip"`
+	AccountID    string `json:"account_id"`
+	Region       string `json:"region"`
+	InstanceID   string `json:"instance_id,omitempty"`
+}
+
+type NatGateway struct {
+	ID           string `json:"id"`
+	VpcID        string `json:"vpc_id"`
+	SubnetID     string `json:"subnet_id"`
+	AllocationID string `json:"allocation_id,omitempty"`
+	PrivateIP    string `json:"private_ip"`
+	State        string `json:"state"`
+}
+
+type Route struct {
+	DestinationCidrBlock   string `json:"destination_cidr_block"`
+	DestinationPrefixList  string `json:"destination_prefix_list,omitempty"`
+	GatewayID              string `json:"gateway_id,omitempty"`
+	NatGatewayID           string `json:"nat_gateway_id,omitempty"`
+	VpcPeeringConnectionID string `json:"vpc_peering_connection_id,omitempty"`
+	VpcEndpointID          string `json:"vpc_endpoint_id,omitempty"`
+}
+
+type RouteTable struct {
+	ID          string            `json:"id"`
+	VpcID       string            `json:"vpc_id"`
+	AccountID   string            `json:"account_id"`
+	Region      string            `json:"region"`
+	Routes      []Route           `json:"routes"`
+	SubnetIDs   []string          `json:"subnet_ids,omitempty"`
+	IsMain      bool              `json:"is_main"`
+	Tags        map[string]string `json:"tags,omitempty"`
+}
+
+type VpcPeering struct {
+	ID             string `json:"id"`
+	RequesterVpcID string `json:"requester_vpc_id"`
+	AccepterVpcID  string `json:"accepter_vpc_id"`
+	Status         string `json:"status"` // pending-acceptance, active
+}
+
+type SGRule struct {
+	Protocol              string `json:"protocol"` // tcp, udp, icmp, -1
+	FromPort              int    `json:"from_port"`
+	ToPort                int    `json:"to_port"`
+	CidrIP                string `json:"cidr_ip,omitempty"`
+	SourceSecurityGroupID string `json:"source_security_group_id,omitempty"`
+}
+
+type SecurityGroup struct {
+	ID          string            `json:"id"`
+	VpcID       string            `json:"vpc_id"`
+	AccountID   string            `json:"account_id"`
+	Region      string            `json:"region"`
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	Ingress     []SGRule          `json:"ingress"`
+	Egress      []SGRule          `json:"egress"`
+	Tags        map[string]string `json:"tags,omitempty"`
+}
+
+type NACLEntry struct {
+	RuleNumber int    `json:"rule_number"`
+	Protocol   string `json:"protocol"` // -1, 6 (tcp), 17 (udp), 1 (icmp)
+	Action     string `json:"action"`   // allow, deny
+	Egress     bool   `json:"egress"`
+	CidrBlock  string `json:"cidr_block"`
+	FromPort   int    `json:"from_port"`
+	ToPort     int    `json:"to_port"`
+}
+
+type NetworkAcl struct {
+	ID        string            `json:"id"`
+	VpcID     string            `json:"vpc_id"`
+	AccountID string            `json:"account_id"`
+	Region    string            `json:"region"`
+	Entries   []NACLEntry       `json:"entries"`
+	SubnetIDs []string          `json:"subnet_ids,omitempty"`
+	IsDefault bool              `json:"is_default"`
+	Tags      map[string]string `json:"tags,omitempty"`
+}
+
+type VpcEndpoint struct {
+	ID                string            `json:"id"`
+	VpcID             string            `json:"vpc_id"`
+	AccountID         string            `json:"account_id"`
+	Region            string            `json:"region"`
+	ServiceName       string            `json:"service_name"` // com.amazonaws.us-east-1.s3 / kms / sts
+	Type              string            `json:"type"`         // Gateway | Interface
+	SubnetIDs         []string          `json:"subnet_ids,omitempty"`
+	RouteTableIDs     []string          `json:"route_table_ids,omitempty"`
+	SecurityGroupIDs  []string          `json:"security_group_ids,omitempty"`
+	PrivateDNSEnabled bool              `json:"private_dns_enabled"`
+	ENIIP             string            `json:"eni_ip,omitempty"`
+	PolicyDocument    string            `json:"policy_document,omitempty"`
+	State             string            `json:"state"`
+	Tags              map[string]string `json:"tags,omitempty"`
+}
+
+type Instance struct {
+	ID                    string            `json:"id"`
+	AccountID             string            `json:"account_id"`
+	Region                string            `json:"region"`
+	VpcID                 string            `json:"vpc_id"`
+	SubnetID              string            `json:"subnet_id"`
+	AvailabilityZone      string            `json:"availability_zone"`
+	ImageID               string            `json:"image_id"`
+	InstanceType          string            `json:"instance_type"`
+	PrivateIP             string            `json:"private_ip"`
+	PublicIP              string            `json:"public_ip,omitempty"`
+	SecurityGroupIDs      []string          `json:"security_group_ids"`
+	IamInstanceProfileARN string            `json:"iam_instance_profile_arn,omitempty"`
+	UserData              string            `json:"user_data,omitempty"` // base64
+	HttpTokens            string            `json:"http_tokens"`         // required | optional
+	State                 string            `json:"state"`               // running, stopped, terminated
+	ContainerID           string            `json:"container_id,omitempty"`
+	Tags                  map[string]string `json:"tags,omitempty"`
+}
+
+type Volume struct {
+	ID               string            `json:"id"`
+	AccountID        string            `json:"account_id"`
+	Region           string            `json:"region"`
+	AvailabilityZone string            `json:"availability_zone"`
+	SizeGB           int               `json:"size_gb"`
+	Encrypted        bool              `json:"encrypted"`
+	KmsKeyID         string            `json:"kms_key_id,omitempty"`
+	State            string            `json:"state"` // available, in-use
+	InstanceID       string            `json:"instance_id,omitempty"`
+	Device           string            `json:"device,omitempty"`
+	Tags             map[string]string `json:"tags,omitempty"`
+}
+
+type Snapshot struct {
+	ID          string `json:"id"`
+	VolumeID    string `json:"volume_id"`
+	AccountID   string `json:"account_id"`
+	Region      string `json:"region"`
+	SizeGB      int    `json:"size_gb"`
+	Encrypted   bool   `json:"encrypted"`
+	KmsKeyID    string `json:"kms_key_id,omitempty"`
+	Description string `json:"description,omitempty"`
+	State       string `json:"state"`
+}

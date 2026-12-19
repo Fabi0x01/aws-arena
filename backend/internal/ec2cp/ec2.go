@@ -1,0 +1,111 @@
+package ec2cp
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+	ctx := r.Context()
+	sid := caller.SessionID
+	acct := caller.AccountID
+	reg := p.Region
+	f := r.Form
+
+	switch p.Operation {
+	case "RunInstances":
+		subID := f.Get("SubnetId")
+		var sub Subnet
+		if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+subID)
+			return true
+		}
+		privIP, err := AllocateNextIP(sub.CidrBlock, s.store.UsedSubnetIPs(ctx, sid, subID))
+		if err != nil {
+			writeEC2Error(w, http.StatusBadRequest, "InsufficientAddressCapacity", err.Error())
+			return true
+		}
+		instType := f.Get("InstanceType")
+		if instType == "" {
+			instType = "t3.micro"
+		}
+		imgID := f.Get("ImageId")
+		if imgID == "" {
+			imgID = "ami-arena-al2023"
+		}
+		tokens := f.Get("MetadataOptions.HttpTokens")
+		if tokens == "" {
+			tokens = "required"
+		}
+		var sgs []string
+		for i := 1; i <= 10; i++ {
+			if sg := f.Get(fmt.Sprintf("SecurityGroupId.%d", i)); sg != "" {
+				sgs = append(sgs, sg)
+			}
+		}
+		pubIP := ""
+		if f.Get("AssociatePublicIpAddress") == "true" || sub.MapPublicIPOnLaunch {
+			existing, _ := ListTyped[Instance](ctx, s.store, sid, "instance")
+			pubIP = fmt.Sprintf("203.0.113.%d", len(existing)+10)
+		}
+		inst := Instance{
+			ID:                    newID("i"),
+			AccountID:             acct,
+			Region:                reg,
+			VpcID:                 sub.VpcID,
+			SubnetID:              subID,
+			AvailabilityZone:      sub.AvailabilityZone,
+			ImageID:               imgID,
+			InstanceType:          instType,
+			PrivateIP:             privIP,
+			PublicIP:              pubIP,
+			SecurityGroupIDs:      sgs,
+			IamInstanceProfileARN: f.Get("IamInstanceProfile.Arn"),
+			UserData:              f.Get("UserData"),
+			HttpTokens:            tokens,
+			State:                 "running",
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "instance", inst.ID, inst)
+		s.emit(sid, "instance", inst.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<RunInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><instancesSet><item><instanceId>%s</instanceId><imageId>%s</imageId><instanceType>%s</instanceType><vpcId>%s</vpcId><subnetId>%s</subnetId><privateIpAddress>%s</privateIpAddress><ipAddress>%s</ipAddress><instanceState><code>16</code><name>running</name></instanceState></item></instancesSet></RunInstancesResponse>`, inst.ID, xmlEsc(inst.ImageID), xmlEsc(inst.InstanceType), inst.VpcID, inst.SubnetID, inst.PrivateIP, inst.PublicIP))
+		return true
+
+	case "DescribeInstances":
+		insts, _ := ListTyped[Instance](ctx, s.store, sid, "instance")
+		var items strings.Builder
+		for _, i := range insts {
+			fmt.Fprintf(&items, `<item><instanceId>%s</instanceId><imageId>%s</imageId><instanceType>%s</instanceType><vpcId>%s</vpcId><subnetId>%s</subnetId><privateIpAddress>%s</privateIpAddress><ipAddress>%s</ipAddress><instanceState><name>%s</name></instanceState></item>`, i.ID, xmlEsc(i.ImageID), xmlEsc(i.InstanceType), i.VpcID, i.SubnetID, i.PrivateIP, i.PublicIP, i.State)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><reservationSet><item><instancesSet>%s</instancesSet></item></reservationSet></DescribeInstancesResponse>`, items.String()))
+		return true
+
+	case "StopInstances", "StartInstances", "TerminateInstances":
+		newState := "stopped"
+		if p.Operation == "StartInstances" {
+			newState = "running"
+		} else if p.Operation == "TerminateInstances" {
+			newState = "terminated"
+		}
+		var items strings.Builder
+		for i := 1; i <= 20; i++ {
+			id := f.Get(fmt.Sprintf("InstanceId.%d", i))
+			if id == "" {
+				break
+			}
+			var inst Instance
+			if ok, _ := s.store.Get(ctx, sid, "instance", id, &inst); ok {
+				inst.State = newState
+				_ = s.store.Put(ctx, sid, acct, reg, "instance", inst.ID, inst)
+				s.emit(sid, "instance", inst.ID)
+			}
+			fmt.Fprintf(&items, `<item><instanceId>%s</instanceId><currentState><name>%s</name></currentState></item>`, id, newState)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<%sResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><instancesSet>%s</instancesSet></%sResponse>`, p.Operation, items.String(), p.Operation))
+		return true
+	}
+	return false
+}

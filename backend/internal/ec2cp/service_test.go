@@ -1,0 +1,183 @@
+package ec2cp
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+func newTestEC2(t *testing.T, hostCIDRs []string) (*Service, *Store, *iam.Store, *iam.Evaluator, *sts.CallerIdentity) {
+	t.Helper()
+	d, err := db.Open(filepath.Join(t.TempDir(), "ec2.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	store := NewStore(d)
+	svc := NewService(store, iamStore, eval, func(context.Context) ([]string, error) {
+		return hostCIDRs, nil
+	})
+	caller := &sts.CallerIdentity{
+		SessionID:    "s-ec2",
+		AccountID:    "111111111111",
+		PrincipalARN: "arn:aws:iam::111111111111:role/Dev",
+	}
+	return svc, store, iamStore, eval, caller
+}
+
+func callEC2(t *testing.T, svc *Service, caller *sts.CallerIdentity, vals url.Values) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(vals.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Arena-Session", caller.SessionID)
+	rec := httptest.NewRecorder()
+	parsed := &gateway.ParsedRequest{Service: "ec2", Operation: vals.Get("Action"), Action: "ec2:" + vals.Get("Action"), Region: "us-east-1"}
+	if !svc.HandleAWS(rec, req, parsed, caller) {
+		t.Fatalf("HandleAWS returned false for %s", vals.Get("Action"))
+	}
+	return rec
+}
+
+func extractXMLTag(body, tag string) string {
+	re := regexp.MustCompile(`<` + tag + `>([^<]+)</` + tag + `>`)
+	m := re.FindStringSubmatch(body)
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
+}
+
+func TestCreateVpcRejectsHostCIDROverlap(t *testing.T) {
+	svc, _, _, _, caller := newTestEC2(t, []string{"172.17.0.0/16"})
+	for _, cidr := range []string{"172.17.0.0/16", "172.17.1.0/24"} {
+		rec := callEC2(t, svc, caller, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {cidr}})
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "<Code>InvalidVpcRange</Code>") {
+			t.Fatalf("expected 400 InvalidVpcRange for %s, got %d: %s", cidr, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestVPCSubnetRouteTableSGAndNACLCRUD(t *testing.T) {
+	svc, _, _, _, caller := newTestEC2(t, []string{"172.17.0.0/16"})
+
+	vpcRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.0.0.0/16"}})
+	vpcID := extractXMLTag(vpcRec.Body.String(), "vpcId")
+	if !strings.HasPrefix(vpcID, "vpc-") {
+		t.Fatalf("expected vpc- prefix, got %s", vpcRec.Body.String())
+	}
+
+	subRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateSubnet"}, "VpcId": {vpcID}, "CidrBlock": {"10.0.1.0/24"}})
+	subID := extractXMLTag(subRec.Body.String(), "subnetId")
+	if !strings.HasPrefix(subID, "subnet-") {
+		t.Fatalf("expected subnet- prefix, got %s", subRec.Body.String())
+	}
+
+	rtbRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateRouteTable"}, "VpcId": {vpcID}})
+	rtbID := extractXMLTag(rtbRec.Body.String(), "routeTableId")
+	if !strings.HasPrefix(rtbID, "rtb-") {
+		t.Fatalf("expected rtb- prefix, got %s", rtbRec.Body.String())
+	}
+
+	sgRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateSecurityGroup"}, "VpcId": {vpcID}, "GroupName": {"web"}, "GroupDescription": {"web sg"}})
+	sgID := extractXMLTag(sgRec.Body.String(), "groupId")
+	if !strings.HasPrefix(sgID, "sg-") {
+		t.Fatalf("expected sg- prefix, got %s", sgRec.Body.String())
+	}
+
+	aclRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateNetworkAcl"}, "VpcId": {vpcID}})
+	aclID := extractXMLTag(aclRec.Body.String(), "networkAclId")
+	if !strings.HasPrefix(aclID, "acl-") {
+		t.Fatalf("expected acl- prefix, got %s", aclRec.Body.String())
+	}
+
+	authRec := callEC2(t, svc, caller, url.Values{
+		"Action":                                     {"AuthorizeSecurityGroupIngress"},
+		"GroupId":                                    {sgID},
+		"IpPermissions.1.IpProtocol":                 {"tcp"},
+		"IpPermissions.1.FromPort":                   {"80"},
+		"IpPermissions.1.ToPort":                     {"80"},
+		"IpPermissions.1.IpRanges.1.CidrIp":          {"0.0.0.0/0"},
+	})
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("AuthorizeSecurityGroupIngress failed: %d %s", authRec.Code, authRec.Body.String())
+	}
+
+	// Drain events and verify kinds emitted.
+	kinds := map[string]bool{}
+	for len(svc.Events()) > 0 {
+		ev := <-svc.Events()
+		kinds[ev.Kind] = true
+	}
+	for _, want := range []string{"vpc", "subnet", "rtb", "sg", "nacl"} {
+		if !kinds[want] {
+			t.Errorf("expected reconcile event kind %q, got %v", want, kinds)
+		}
+	}
+}
+
+func TestCreateVpcEndpointStoresPolicy(t *testing.T) {
+	svc, _, iamStore, _, caller := newTestEC2(t, nil)
+	vpcRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.10.0.0/16"}})
+	vpcID := extractXMLTag(vpcRec.Body.String(), "vpcId")
+
+	pol := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::allowed/*"}]}`
+	rec := callEC2(t, svc, caller, url.Values{
+		"Action":          {"CreateVpcEndpoint"},
+		"VpcId":           {vpcID},
+		"ServiceName":     {"com.amazonaws.us-east-1.s3"},
+		"VpcEndpointType": {"Gateway"},
+		"PolicyDocument":  {pol},
+	})
+	vpceID := extractXMLTag(rec.Body.String(), "vpcEndpointId")
+	if !strings.HasPrefix(vpceID, "vpce-") {
+		t.Fatalf("expected vpce- id, got %s", rec.Body.String())
+	}
+	arn := "arn:aws:ec2:us-east-1:111111111111:vpc-endpoint/" + vpceID
+	doc, err := iamStore.GetResourcePolicy(context.Background(), caller.SessionID, arn)
+	if err != nil || doc == nil || len(doc.Statement) != 1 {
+		t.Fatalf("expected stored VPCE policy at %s, got doc=%+v err=%v", arn, doc, err)
+	}
+
+	// Interface endpoint for KMS.
+	subRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateSubnet"}, "VpcId": {vpcID}, "CidrBlock": {"10.10.1.0/24"}})
+	subID := extractXMLTag(subRec.Body.String(), "subnetId")
+	ifRec := callEC2(t, svc, caller, url.Values{
+		"Action":          {"CreateVpcEndpoint"},
+		"VpcId":           {vpcID},
+		"ServiceName":     {"com.amazonaws.us-east-1.kms"},
+		"VpcEndpointType": {"Interface"},
+		"SubnetId.1":      {subID},
+	})
+	if !strings.Contains(ifRec.Body.String(), "vpce-") {
+		t.Fatalf("expected interface vpce created, got %s", ifRec.Body.String())
+	}
+}
+
+func TestCreateEncryptedEBSVolumeRequiresKMSPermission(t *testing.T) {
+	svc, _, iamStore, eval, caller := newTestEC2(t, nil)
+	_, _ = iamStore.CreateRole(context.Background(), caller.SessionID, caller.AccountID, "Dev", iam.PolicyDoc{})
+	eval.Invalidate(caller.SessionID)
+
+	rec := callEC2(t, svc, caller, url.Values{
+		"Action":           {"CreateVolume"},
+		"AvailabilityZone": {"us-east-1a"},
+		"Size":             {"10"},
+		"Encrypted":        {"true"},
+		"KmsKeyId":         {"arn:aws:kms:us-east-1:111111111111:key/k-1"},
+	})
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "UnauthorizedOperation") {
+		t.Fatalf("expected 403 UnauthorizedOperation without KMS permission, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

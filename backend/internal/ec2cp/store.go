@@ -1,0 +1,123 @@
+package ec2cp
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+)
+
+type Store struct {
+	db *db.Store
+}
+
+func NewStore(d *db.Store) *Store {
+	return &Store{db: d}
+}
+
+func newID(prefix string) string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return prefix + "-" + hex.EncodeToString(b[:])
+}
+
+func (s *Store) Put(ctx context.Context, sessionID, accountID, region, kind, id string, val any) error {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.DB().ExecContext(ctx,
+		`INSERT INTO ec2_resources (session_id, account_id, region, kind, id, data_json, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(session_id, kind, id) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at`,
+		sessionID, accountID, region, kind, id, string(raw), time.Now().UTC().Format(time.RFC3339),
+	)
+	return err
+}
+
+func (s *Store) Get(ctx context.Context, sessionID, kind, id string, out any) (bool, error) {
+	var raw string
+	err := s.db.DB().QueryRowContext(ctx,
+		`SELECT data_json FROM ec2_resources WHERE session_id=? AND kind=? AND id=?`,
+		sessionID, kind, id,
+	).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, json.Unmarshal([]byte(raw), out)
+}
+
+func (s *Store) Delete(ctx context.Context, sessionID, kind, id string) error {
+	_, err := s.db.DB().ExecContext(ctx,
+		`DELETE FROM ec2_resources WHERE session_id=? AND kind=? AND id=?`,
+		sessionID, kind, id,
+	)
+	return err
+}
+
+func (s *Store) ListRaw(ctx context.Context, sessionID, kind string) ([]json.RawMessage, error) {
+	rows, err := s.db.DB().QueryContext(ctx,
+		`SELECT data_json FROM ec2_resources WHERE session_id=? AND kind=?`,
+		sessionID, kind,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []json.RawMessage
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		out = append(out, json.RawMessage(raw))
+	}
+	return out, rows.Err()
+}
+
+func ListTyped[T any](ctx context.Context, s *Store, sessionID, kind string) ([]T, error) {
+	raws, err := s.ListRaw(ctx, sessionID, kind)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]T, 0, len(raws))
+	for _, r := range raws {
+		var v T
+		if err := json.Unmarshal(r, &v); err == nil {
+			out = append(out, v)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) UsedSubnetIPs(ctx context.Context, sessionID, subnetID string) map[string]bool {
+	used := map[string]bool{}
+	insts, _ := ListTyped[Instance](ctx, s, sessionID, "instance")
+	for _, i := range insts {
+		if i.SubnetID == subnetID && i.State != "terminated" && i.PrivateIP != "" {
+			used[i.PrivateIP] = true
+		}
+	}
+	nats, _ := ListTyped[NatGateway](ctx, s, sessionID, "nat")
+	for _, n := range nats {
+		if n.SubnetID == subnetID && n.PrivateIP != "" {
+			used[n.PrivateIP] = true
+		}
+	}
+	vpces, _ := ListTyped[VpcEndpoint](ctx, s, sessionID, "vpce")
+	for _, v := range vpces {
+		for _, sid := range v.SubnetIDs {
+			if sid == subnetID && v.ENIIP != "" {
+				used[v.ENIIP] = true
+			}
+		}
+	}
+	return used
+}

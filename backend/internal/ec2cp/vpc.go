@@ -1,0 +1,499 @@
+package ec2cp
+
+import (
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+	ctx := r.Context()
+	sid := caller.SessionID
+	acct := caller.AccountID
+	reg := p.Region
+	f := r.Form
+
+	switch p.Operation {
+	case "CreateVpc":
+		cidr := f.Get("CidrBlock")
+		if s.hostCIDRs != nil {
+			if bridges, err := s.hostCIDRs(ctx); err == nil {
+				for _, b := range bridges {
+					if Overlaps(cidr, b) {
+						writeEC2Error(w, http.StatusBadRequest, "InvalidVpcRange", fmt.Sprintf("CIDR %s overlaps host Docker network %s", cidr, b))
+						return true
+					}
+				}
+			}
+		}
+		v := VPC{ID: newID("vpc"), AccountID: acct, Region: reg, CidrBlock: cidr, State: "available", Tags: map[string]string{}}
+		_ = s.store.Put(ctx, sid, acct, reg, "vpc", v.ID, v)
+		s.emit(sid, "vpc", v.ID)
+
+		// Default main route table with local route.
+		rtb := RouteTable{
+			ID: newID("rtb"), VpcID: v.ID, AccountID: acct, Region: reg, IsMain: true,
+			Routes: []Route{{DestinationCidrBlock: cidr, GatewayID: "local"}},
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
+		// Default permissive NACL (stateless rules, 100 allow all, 32767 deny all).
+		acl := NetworkAcl{
+			ID: newID("acl"), VpcID: v.ID, AccountID: acct, Region: reg, IsDefault: true,
+			Entries: []NACLEntry{
+				{RuleNumber: 100, Protocol: "-1", Action: "allow", Egress: false, CidrBlock: "0.0.0.0/0"},
+				{RuleNumber: 32767, Protocol: "-1", Action: "deny", Egress: false, CidrBlock: "0.0.0.0/0"},
+				{RuleNumber: 100, Protocol: "-1", Action: "allow", Egress: true, CidrBlock: "0.0.0.0/0"},
+				{RuleNumber: 32767, Protocol: "-1", Action: "deny", Egress: true, CidrBlock: "0.0.0.0/0"},
+			},
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "nacl", acl.ID, acl)
+		// Default SG.
+		sg := SecurityGroup{
+			ID: newID("sg"), VpcID: v.ID, AccountID: acct, Region: reg, Name: "default", Description: "default VPC security group",
+			Egress: []SGRule{{Protocol: "-1", CidrIP: "0.0.0.0/0"}},
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateVpcResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpc><vpcId>%s</vpcId><state>available</state><cidrBlock>%s</cidrBlock><isDefault>false</isDefault></vpc></CreateVpcResponse>`, v.ID, xmlEsc(v.CidrBlock)))
+		return true
+
+	case "DescribeVpcs":
+		vpcs, _ := ListTyped[VPC](ctx, s.store, sid, "vpc")
+		var items strings.Builder
+		for _, v := range vpcs {
+			fmt.Fprintf(&items, `<item><vpcId>%s</vpcId><state>%s</state><cidrBlock>%s</cidrBlock></item>`, v.ID, v.State, xmlEsc(v.CidrBlock))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcSet>%s</vpcSet></DescribeVpcsResponse>`, items.String()))
+		return true
+
+	case "DeleteVpc":
+		id := f.Get("VpcId")
+		_ = s.store.Delete(ctx, sid, "vpc", id)
+		s.emit(sid, "vpc", id)
+		writeEC2XML(w, http.StatusOK, `<DeleteVpcResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteVpcResponse>`)
+		return true
+
+	case "CreateSubnet":
+		cidr := f.Get("CidrBlock")
+		routerIP, dnsIP, err := SubnetReservedIPs(cidr)
+		if err != nil {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidSubnet.Range", err.Error())
+			return true
+		}
+		az := f.Get("AvailabilityZone")
+		if az == "" {
+			az = reg + "a"
+		}
+		sub := Subnet{ID: newID("subnet"), VpcID: f.Get("VpcId"), AccountID: acct, Region: reg, CidrBlock: cidr, AvailabilityZone: az, RouterIP: routerIP, DNSIP: dnsIP}
+		_ = s.store.Put(ctx, sid, acct, reg, "subnet", sub.ID, sub)
+		s.emit(sid, "subnet", sub.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateSubnetResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><subnet><subnetId>%s</subnetId><vpcId>%s</vpcId><cidrBlock>%s</cidrBlock><availabilityZone>%s</availabilityZone><state>available</state></subnet></CreateSubnetResponse>`, sub.ID, sub.VpcID, xmlEsc(sub.CidrBlock), xmlEsc(sub.AvailabilityZone)))
+		return true
+
+	case "DescribeSubnets":
+		subs, _ := ListTyped[Subnet](ctx, s.store, sid, "subnet")
+		var items strings.Builder
+		for _, sub := range subs {
+			fmt.Fprintf(&items, `<item><subnetId>%s</subnetId><vpcId>%s</vpcId><cidrBlock>%s</cidrBlock><availabilityZone>%s</availabilityZone><mapPublicIpOnLaunch>%t</mapPublicIpOnLaunch><state>available</state></item>`, sub.ID, sub.VpcID, xmlEsc(sub.CidrBlock), xmlEsc(sub.AvailabilityZone), sub.MapPublicIPOnLaunch)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSubnetsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><subnetSet>%s</subnetSet></DescribeSubnetsResponse>`, items.String()))
+		return true
+
+	case "ModifySubnetAttribute":
+		var sub Subnet
+		if ok, _ := s.store.Get(ctx, sid, "subnet", f.Get("SubnetId"), &sub); ok {
+			if f.Get("MapPublicIpOnLaunch.Value") != "" {
+				sub.MapPublicIPOnLaunch = f.Get("MapPublicIpOnLaunch.Value") == "true"
+			}
+			_ = s.store.Put(ctx, sid, acct, reg, "subnet", sub.ID, sub)
+			s.emit(sid, "subnet", sub.ID)
+		}
+		writeEC2XML(w, http.StatusOK, `<ModifySubnetAttributeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></ModifySubnetAttributeResponse>`)
+		return true
+
+	case "DeleteSubnet":
+		id := f.Get("SubnetId")
+		_ = s.store.Delete(ctx, sid, "subnet", id)
+		s.emit(sid, "subnet", id)
+		writeEC2XML(w, http.StatusOK, `<DeleteSubnetResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteSubnetResponse>`)
+		return true
+
+	case "CreateInternetGateway":
+		igw := InternetGateway{ID: newID("igw"), AccountID: acct, Region: reg}
+		_ = s.store.Put(ctx, sid, acct, reg, "igw", igw.ID, igw)
+		s.emit(sid, "igw", igw.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateInternetGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><internetGateway><internetGatewayId>%s</internetGatewayId></internetGateway></CreateInternetGatewayResponse>`, igw.ID))
+		return true
+
+	case "AttachInternetGateway":
+		var igw InternetGateway
+		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); ok {
+			igw.VpcID = f.Get("VpcId")
+			_ = s.store.Put(ctx, sid, acct, reg, "igw", igw.ID, igw)
+			s.emit(sid, "igw", igw.ID)
+		}
+		writeEC2XML(w, http.StatusOK, `<AttachInternetGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></AttachInternetGatewayResponse>`)
+		return true
+
+	case "DetachInternetGateway":
+		var igw InternetGateway
+		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); ok {
+			igw.VpcID = ""
+			_ = s.store.Put(ctx, sid, acct, reg, "igw", igw.ID, igw)
+			s.emit(sid, "igw", igw.ID)
+		}
+		writeEC2XML(w, http.StatusOK, `<DetachInternetGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DetachInternetGatewayResponse>`)
+		return true
+
+	case "DescribeInternetGateways":
+		igws, _ := ListTyped[InternetGateway](ctx, s.store, sid, "igw")
+		var items strings.Builder
+		for _, g := range igws {
+			att := ""
+			if g.VpcID != "" {
+				att = fmt.Sprintf(`<item><vpcId>%s</vpcId><state>available</state></item>`, g.VpcID)
+			}
+			fmt.Fprintf(&items, `<item><internetGatewayId>%s</internetGatewayId><attachmentSet>%s</attachmentSet></item>`, g.ID, att)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeInternetGatewaysResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><internetGatewaySet>%s</internetGatewaySet></DescribeInternetGatewaysResponse>`, items.String()))
+		return true
+
+	case "AllocateAddress":
+		eips, _ := ListTyped[ElasticIP](ctx, s.store, sid, "eip")
+		eip := ElasticIP{AllocationID: newID("eipalloc"), PublicIP: fmt.Sprintf("198.51.100.%d", len(eips)+10), AccountID: acct, Region: reg}
+		_ = s.store.Put(ctx, sid, acct, reg, "eip", eip.AllocationID, eip)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AllocateAddressResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><allocationId>%s</allocationId><publicIp>%s</publicIp><domain>vpc</domain></AllocateAddressResponse>`, eip.AllocationID, eip.PublicIP))
+		return true
+
+	case "CreateNatGateway":
+		subID := f.Get("SubnetId")
+		var sub Subnet
+		_, _ = s.store.Get(ctx, sid, "subnet", subID, &sub)
+		privIP, _ := AllocateNextIP(sub.CidrBlock, s.store.UsedSubnetIPs(ctx, sid, subID))
+		nat := NatGateway{ID: newID("nat"), VpcID: sub.VpcID, SubnetID: subID, AllocationID: f.Get("AllocationId"), PrivateIP: privIP, State: "available"}
+		_ = s.store.Put(ctx, sid, acct, reg, "nat", nat.ID, nat)
+		s.emit(sid, "nat", nat.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateNatGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><natGateway><natGatewayId>%s</natGatewayId><vpcId>%s</vpcId><subnetId>%s</subnetId><state>available</state></natGateway></CreateNatGatewayResponse>`, nat.ID, nat.VpcID, nat.SubnetID))
+		return true
+
+	case "DescribeNatGateways":
+		nats, _ := ListTyped[NatGateway](ctx, s.store, sid, "nat")
+		var items strings.Builder
+		for _, n := range nats {
+			fmt.Fprintf(&items, `<item><natGatewayId>%s</natGatewayId><vpcId>%s</vpcId><subnetId>%s</subnetId><state>%s</state></item>`, n.ID, n.VpcID, n.SubnetID, n.State)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeNatGatewaysResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><natGatewaySet>%s</natGatewaySet></DescribeNatGatewaysResponse>`, items.String()))
+		return true
+
+	case "CreateRouteTable":
+		vpcID := f.Get("VpcId")
+		var v VPC
+		_, _ = s.store.Get(ctx, sid, "vpc", vpcID, &v)
+		rtb := RouteTable{ID: newID("rtb"), VpcID: vpcID, AccountID: acct, Region: reg, Routes: []Route{{DestinationCidrBlock: v.CidrBlock, GatewayID: "local"}}}
+		_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
+		s.emit(sid, "rtb", rtb.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateRouteTableResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><routeTable><routeTableId>%s</routeTableId><vpcId>%s</vpcId></routeTable></CreateRouteTableResponse>`, rtb.ID, rtb.VpcID))
+		return true
+
+	case "CreateRoute", "ReplaceRoute":
+		var rtb RouteTable
+		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); ok {
+			nr := Route{
+				DestinationCidrBlock:   f.Get("DestinationCidrBlock"),
+				DestinationPrefixList:  f.Get("DestinationPrefixListId"),
+				GatewayID:              f.Get("GatewayId"),
+				NatGatewayID:           f.Get("NatGatewayId"),
+				VpcPeeringConnectionID: f.Get("VpcPeeringConnectionId"),
+			}
+			replaced := false
+			for i := range rtb.Routes {
+				if rtb.Routes[i].DestinationCidrBlock == nr.DestinationCidrBlock && nr.DestinationCidrBlock != "" {
+					rtb.Routes[i] = nr
+					replaced = true
+				}
+			}
+			if !replaced {
+				rtb.Routes = append(rtb.Routes, nr)
+			}
+			_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
+			s.emit(sid, "rtb", rtb.ID)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<%sResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></%sResponse>`, p.Operation, p.Operation))
+		return true
+
+	case "DeleteRoute":
+		var rtb RouteTable
+		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); ok {
+			dst := f.Get("DestinationCidrBlock")
+			kept := rtb.Routes[:0]
+			for _, rt := range rtb.Routes {
+				if rt.DestinationCidrBlock != dst {
+					kept = append(kept, rt)
+				}
+			}
+			rtb.Routes = kept
+			_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
+			s.emit(sid, "rtb", rtb.ID)
+		}
+		writeEC2XML(w, http.StatusOK, `<DeleteRouteResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteRouteResponse>`)
+		return true
+
+	case "AssociateRouteTable":
+		subID := f.Get("SubnetId")
+		rtbID := f.Get("RouteTableId")
+		rtbs, _ := ListTyped[RouteTable](ctx, s.store, sid, "rtb")
+		for _, rt := range rtbs {
+			changed := false
+			filtered := rt.SubnetIDs[:0]
+			for _, x := range rt.SubnetIDs {
+				if x == subID {
+					changed = true
+					continue
+				}
+				filtered = append(filtered, x)
+			}
+			rt.SubnetIDs = filtered
+			if rt.ID == rtbID {
+				rt.SubnetIDs = append(rt.SubnetIDs, subID)
+				changed = true
+			}
+			if changed {
+				_ = s.store.Put(ctx, sid, acct, reg, "rtb", rt.ID, rt)
+			}
+		}
+		s.emit(sid, "rtb", rtbID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AssociateRouteTableResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><associationId>%s</associationId></AssociateRouteTableResponse>`, newID("rtbassoc")))
+		return true
+
+	case "DescribeRouteTables":
+		rtbs, _ := ListTyped[RouteTable](ctx, s.store, sid, "rtb")
+		var items strings.Builder
+		for _, rt := range rtbs {
+			var routes strings.Builder
+			for _, r := range rt.Routes {
+				fmt.Fprintf(&routes, `<item><destinationCidrBlock>%s</destinationCidrBlock><gatewayId>%s</gatewayId><natGatewayId>%s</natGatewayId><vpcEndpointId>%s</vpcEndpointId><state>active</state></item>`, xmlEsc(r.DestinationCidrBlock), xmlEsc(r.GatewayID), xmlEsc(r.NatGatewayID), xmlEsc(r.VpcEndpointID))
+			}
+			var assocs strings.Builder
+			for _, sub := range rt.SubnetIDs {
+				fmt.Fprintf(&assocs, `<item><subnetId>%s</subnetId></item>`, sub)
+			}
+			fmt.Fprintf(&items, `<item><routeTableId>%s</routeTableId><vpcId>%s</vpcId><routeSet>%s</routeSet><associationSet>%s</associationSet></item>`, rt.ID, rt.VpcID, routes.String(), assocs.String())
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeRouteTablesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><routeTableSet>%s</routeTableSet></DescribeRouteTablesResponse>`, items.String()))
+		return true
+
+	case "CreateVpcPeeringConnection":
+		pcx := VpcPeering{ID: newID("pcx"), RequesterVpcID: f.Get("VpcId"), AccepterVpcID: f.Get("PeerVpcId"), Status: "pending-acceptance"}
+		_ = s.store.Put(ctx, sid, acct, reg, "peering", pcx.ID, pcx)
+		s.emit(sid, "peering", pcx.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateVpcPeeringConnectionResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnection><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><status><code>pending-acceptance</code></status></vpcPeeringConnection></CreateVpcPeeringConnectionResponse>`, pcx.ID))
+		return true
+
+	case "AcceptVpcPeeringConnection":
+		var pcx VpcPeering
+		if ok, _ := s.store.Get(ctx, sid, "peering", f.Get("VpcPeeringConnectionId"), &pcx); ok {
+			pcx.Status = "active"
+			_ = s.store.Put(ctx, sid, acct, reg, "peering", pcx.ID, pcx)
+			s.emit(sid, "peering", pcx.ID)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AcceptVpcPeeringConnectionResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnection><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><status><code>active</code></status></vpcPeeringConnection></AcceptVpcPeeringConnectionResponse>`, pcx.ID))
+		return true
+
+	case "DescribeVpcPeeringConnections":
+		pcxs, _ := ListTyped[VpcPeering](ctx, s.store, sid, "peering")
+		var items strings.Builder
+		for _, x := range pcxs {
+			fmt.Fprintf(&items, `<item><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><status><code>%s</code></status></item>`, x.ID, x.Status)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcPeeringConnectionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnectionSet>%s</vpcPeeringConnectionSet></DescribeVpcPeeringConnectionsResponse>`, items.String()))
+		return true
+
+	case "CreateSecurityGroup":
+		sg := SecurityGroup{
+			ID: newID("sg"), VpcID: f.Get("VpcId"), AccountID: acct, Region: reg,
+			Name: f.Get("GroupName"), Description: f.Get("GroupDescription"),
+			Egress: []SGRule{{Protocol: "-1", CidrIP: "0.0.0.0/0"}},
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
+		s.emit(sid, "sg", sg.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateSecurityGroupResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return><groupId>%s</groupId></CreateSecurityGroupResponse>`, sg.ID))
+		return true
+
+	case "DescribeSecurityGroups":
+		sgs, _ := ListTyped[SecurityGroup](ctx, s.store, sid, "sg")
+		var items strings.Builder
+		for _, g := range sgs {
+			fmt.Fprintf(&items, `<item><groupId>%s</groupId><groupName>%s</groupName><vpcId>%s</vpcId><groupDescription>%s</groupDescription></item>`, g.ID, xmlEsc(g.Name), g.VpcID, xmlEsc(g.Description))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSecurityGroupsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><securityGroupInfo>%s</securityGroupInfo></DescribeSecurityGroupsResponse>`, items.String()))
+		return true
+
+	case "AuthorizeSecurityGroupIngress", "AuthorizeSecurityGroupEgress":
+		var sg SecurityGroup
+		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); ok {
+			rules := parseSGRules(f)
+			if p.Operation == "AuthorizeSecurityGroupIngress" {
+				sg.Ingress = append(sg.Ingress, rules...)
+			} else {
+				sg.Egress = append(sg.Egress, rules...)
+			}
+			_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
+			s.emit(sid, "sg", sg.ID)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<%sResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></%sResponse>`, p.Operation, p.Operation))
+		return true
+
+	case "RevokeSecurityGroupIngress", "RevokeSecurityGroupEgress":
+		var sg SecurityGroup
+		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); ok {
+			toDrop := parseSGRules(f)
+			filter := func(existing []SGRule) []SGRule {
+				var out []SGRule
+				for _, e := range existing {
+					drop := false
+					for _, d := range toDrop {
+						if e == d {
+							drop = true
+						}
+					}
+					if !drop {
+						out = append(out, e)
+					}
+				}
+				return out
+			}
+			if p.Operation == "RevokeSecurityGroupIngress" {
+				sg.Ingress = filter(sg.Ingress)
+			} else {
+				sg.Egress = filter(sg.Egress)
+			}
+			_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
+			s.emit(sid, "sg", sg.ID)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<%sResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></%sResponse>`, p.Operation, p.Operation))
+		return true
+
+	case "CreateNetworkAcl":
+		acl := NetworkAcl{
+			ID: newID("acl"), VpcID: f.Get("VpcId"), AccountID: acct, Region: reg,
+			Entries: []NACLEntry{
+				{RuleNumber: 32767, Protocol: "-1", Action: "deny", Egress: false, CidrBlock: "0.0.0.0/0"},
+				{RuleNumber: 32767, Protocol: "-1", Action: "deny", Egress: true, CidrBlock: "0.0.0.0/0"},
+			},
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "nacl", acl.ID, acl)
+		s.emit(sid, "nacl", acl.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateNetworkAclResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><networkAcl><networkAclId>%s</networkAclId><vpcId>%s</vpcId></networkAcl></CreateNetworkAclResponse>`, acl.ID, acl.VpcID))
+		return true
+
+	case "CreateNetworkAclEntry", "ReplaceNetworkAclEntry":
+		var acl NetworkAcl
+		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); ok {
+			rn, _ := strconv.Atoi(f.Get("RuleNumber"))
+			fp, _ := strconv.Atoi(f.Get("PortRange.From"))
+			tp, _ := strconv.Atoi(f.Get("PortRange.To"))
+			entry := NACLEntry{
+				RuleNumber: rn,
+				Protocol:   f.Get("Protocol"),
+				Action:     strings.ToLower(f.Get("RuleAction")),
+				Egress:     f.Get("Egress") == "true",
+				CidrBlock:  f.Get("CidrBlock"),
+				FromPort:   fp,
+				ToPort:     tp,
+			}
+			replaced := false
+			for i := range acl.Entries {
+				if acl.Entries[i].RuleNumber == entry.RuleNumber && acl.Entries[i].Egress == entry.Egress {
+					acl.Entries[i] = entry
+					replaced = true
+				}
+			}
+			if !replaced {
+				acl.Entries = append(acl.Entries, entry)
+			}
+			_ = s.store.Put(ctx, sid, acct, reg, "nacl", acl.ID, acl)
+			s.emit(sid, "nacl", acl.ID)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<%sResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></%sResponse>`, p.Operation, p.Operation))
+		return true
+
+	case "DeleteNetworkAclEntry":
+		var acl NetworkAcl
+		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); ok {
+			rn, _ := strconv.Atoi(f.Get("RuleNumber"))
+			eg := f.Get("Egress") == "true"
+			kept := acl.Entries[:0]
+			for _, e := range acl.Entries {
+				if !(e.RuleNumber == rn && e.Egress == eg) {
+					kept = append(kept, e)
+				}
+			}
+			acl.Entries = kept
+			_ = s.store.Put(ctx, sid, acct, reg, "nacl", acl.ID, acl)
+			s.emit(sid, "nacl", acl.ID)
+		}
+		writeEC2XML(w, http.StatusOK, `<DeleteNetworkAclEntryResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteNetworkAclEntryResponse>`)
+		return true
+
+	case "ReplaceNetworkAclAssociation":
+		aclID := f.Get("NetworkAclId")
+		subID := f.Get("SubnetId")
+		acls, _ := ListTyped[NetworkAcl](ctx, s.store, sid, "nacl")
+		for _, a := range acls {
+			if a.ID == aclID && subID != "" {
+				a.SubnetIDs = append(a.SubnetIDs, subID)
+				_ = s.store.Put(ctx, sid, acct, reg, "nacl", a.ID, a)
+			}
+		}
+		s.emit(sid, "nacl", aclID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<ReplaceNetworkAclAssociationResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><newAssociationId>%s</newAssociationId></ReplaceNetworkAclAssociationResponse>`, newID("aclassoc")))
+		return true
+
+	case "DescribeNetworkAcls":
+		acls, _ := ListTyped[NetworkAcl](ctx, s.store, sid, "nacl")
+		var items strings.Builder
+		for _, a := range acls {
+			fmt.Fprintf(&items, `<item><networkAclId>%s</networkAclId><vpcId>%s</vpcId><default>%t</default></item>`, a.ID, a.VpcID, a.IsDefault)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeNetworkAclsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><networkAclSet>%s</networkAclSet></DescribeNetworkAclsResponse>`, items.String()))
+		return true
+	}
+	return false
+}
+
+func parseSGRules(f map[string][]string) []SGRule {
+	get := func(k string) string {
+		if vs := f[k]; len(vs) > 0 {
+			return vs[0]
+		}
+		return ""
+	}
+	var out []SGRule
+	for i := 1; i <= 50; i++ {
+		prefix := fmt.Sprintf("IpPermissions.%d.", i)
+		proto := get(prefix + "IpProtocol")
+		if proto == "" {
+			break
+		}
+		fp, _ := strconv.Atoi(get(prefix + "FromPort"))
+		tp, _ := strconv.Atoi(get(prefix + "ToPort"))
+		matched := false
+		for j := 1; j <= 20; j++ {
+			if cidr := get(fmt.Sprintf("%sIpRanges.%d.CidrIp", prefix, j)); cidr != "" {
+				out = append(out, SGRule{Protocol: proto, FromPort: fp, ToPort: tp, CidrIP: cidr})
+				matched = true
+			}
+			if sg := get(fmt.Sprintf("%sGroups.%d.GroupId", prefix, j)); sg != "" {
+				out = append(out, SGRule{Protocol: proto, FromPort: fp, ToPort: tp, SourceSecurityGroupID: sg})
+				matched = true
+			}
+		}
+		if !matched {
+			out = append(out, SGRule{Protocol: proto, FromPort: fp, ToPort: tp})
+		}
+	}
+	return out
+}
