@@ -60,6 +60,7 @@ docker build -t aws-arena/aws-emulator:local "$ROOT/runtime/aws-emulator"
 docker build -t aws-arena/vpc-router:local "$ROOT/runtime/vpc-router"
 docker build -t aws-arena/ec2-al2023:local -f "$ROOT/runtime/ec2-al2023/Dockerfile" "$ROOT/runtime"
 docker build -t aws-arena/ec2-ubuntu:local -f "$ROOT/runtime/ec2-ubuntu/Dockerfile" "$ROOT/runtime"
+docker build -t aws-arena/lambda-runtime:local "$ROOT/runtime/lambda-runtime"
 docker build -t aws-arena/core:local "$ROOT"
 
 docker network inspect aws-arena-mgmt >/dev/null 2>&1 || docker network create aws-arena-mgmt >/dev/null

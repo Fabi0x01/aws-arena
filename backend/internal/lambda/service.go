@@ -1,0 +1,598 @@
+package lambda
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+type LogSink func(ctx context.Context, sessionID, accountID, region, logGroup, message string)
+
+type Service struct {
+	store    *Store
+	pool     *Pool
+	iamStore *iam.Store
+	eval     *iam.Evaluator
+	ec2Store *ec2cp.Store
+	logSink  LogSink
+}
+
+func NewService(store *Store, pool *Pool, iamStore *iam.Store, eval *iam.Evaluator, ec2Store *ec2cp.Store) *Service {
+	return &Service{store: store, pool: pool, iamStore: iamStore, eval: eval, ec2Store: ec2Store}
+}
+
+func (s *Service) Store() *Store        { return s.store }
+func (s *Service) Pool() *Pool          { return s.pool }
+func (s *Service) SetLogSink(fn LogSink) { s.logSink = fn }
+
+func (s *Service) CreateFunction(ctx context.Context, sid, acct, reg string, req map[string]any) (*FunctionConfig, error) {
+	str := func(k string) string {
+		if v, ok := req[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+	name := str("FunctionName")
+	role := str("Role")
+	if name == "" || role == "" {
+		return nil, fmt.Errorf("FunctionName and Role are required")
+	}
+	if existing, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name); existing != nil {
+		return nil, fmt.Errorf("ResourceConflictException: function %s already exists", name)
+	}
+
+	pkgType := str("PackageType")
+	if pkgType == "" {
+		pkgType = "Zip"
+	}
+	var zipBytes []byte
+	var imgURI string
+	if code, ok := req["Code"].(map[string]any); ok {
+		if z, ok := code["ZipFile"].(string); ok && z != "" {
+			var err error
+			zipBytes, err = base64.StdEncoding.DecodeString(z)
+			if err != nil {
+				return nil, fmt.Errorf("invalid base64 ZipFile: %w", err)
+			}
+			// Validate zip immediately so zip-slip/zip-bomb fails at create time.
+			if _, err := zipToTar(zipBytes); err != nil {
+				return nil, fmt.Errorf("InvalidParameterValueException: %w", err)
+			}
+		}
+		if uri, ok := code["ImageUri"].(string); ok {
+			imgURI = uri
+		}
+	}
+
+	var vpcCfg VpcConfig
+	if rawVPC, ok := req["VpcConfig"].(map[string]any); ok {
+		if sids, ok := rawVPC["SubnetIds"].([]any); ok {
+			for _, x := range sids {
+				subID := fmt.Sprint(x)
+				if s.ec2Store != nil {
+					var sub ec2cp.Subnet
+					found, _ := s.ec2Store.Get(ctx, sid, "subnet", subID, &sub)
+					if !found || (sub.AccountID != "" && sub.AccountID != acct) {
+						return nil, fmt.Errorf("InvalidSubnetIDException: subnet not found: %s", subID)
+					}
+					vpcCfg.VpcId = sub.VpcID
+				}
+				vpcCfg.SubnetIds = append(vpcCfg.SubnetIds, subID)
+			}
+		}
+		if gs, ok := rawVPC["SecurityGroupIds"].([]any); ok {
+			for _, x := range gs {
+				sgID := fmt.Sprint(x)
+				if s.ec2Store != nil {
+					var sg ec2cp.SecurityGroup
+					found, _ := s.ec2Store.Get(ctx, sid, "sg", sgID, &sg)
+					if !found || (sg.AccountID != "" && sg.AccountID != acct) {
+						return nil, fmt.Errorf("InvalidSecurityGroupIDException: security group not found: %s", sgID)
+					}
+				}
+				vpcCfg.SecurityGroupIds = append(vpcCfg.SecurityGroupIds, sgID)
+			}
+		}
+	}
+
+	var envCfg Environment
+	if rawEnv, ok := req["Environment"].(map[string]any); ok {
+		if vars, ok := rawEnv["Variables"].(map[string]any); ok {
+			envCfg.Variables = make(map[string]string, len(vars))
+			for k, v := range vars {
+				envCfg.Variables[k] = fmt.Sprint(v)
+			}
+		}
+	}
+
+	timeout := 30
+	if t, ok := req["Timeout"].(float64); ok && t > 0 {
+		timeout = int(t)
+	}
+	mem := 128
+	if m, ok := req["MemorySize"].(float64); ok && m >= 128 {
+		mem = int(m)
+	}
+	sum := sha256.Sum256(append(zipBytes, []byte(imgURI)...))
+	sha := base64.StdEncoding.EncodeToString(sum[:])
+
+	fn := FunctionConfig{
+		FunctionName: name,
+		FunctionArn:  fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", reg, acct, name),
+		AccountID:    acct,
+		Region:       reg,
+		Runtime:      str("Runtime"),
+		Role:         role,
+		Handler:      str("Handler"),
+		Description:  str("Description"),
+		PackageType:  pkgType,
+		ImageUri:     imgURI,
+		Timeout:      timeout,
+		MemorySize:   mem,
+		CodeSize:     int64(len(zipBytes)),
+		CodeSha256:   sha,
+		Version:      "$LATEST",
+		State:        "Active",
+		LastModified: time.Now().UTC().Format(time.RFC3339),
+		Environment:  envCfg,
+		VpcConfig:    vpcCfg,
+	}
+	if err := s.store.PutFunction(ctx, sid, acct, reg, fn, zipBytes); err != nil {
+		return nil, err
+	}
+	return &fn, nil
+}
+
+func (s *Service) Invoke(ctx context.Context, sid, acct, reg, name string, payload []byte, invType, logType string) (*InvokeResult, error) {
+	fn, zipBytes, err := s.store.GetFunction(ctx, sid, acct, reg, name)
+	if err != nil {
+		return nil, err
+	}
+	if fn == nil {
+		return nil, fmt.Errorf("ResourceNotFoundException: function not found: %s", name)
+	}
+	if invType == "DryRun" {
+		return &InvokeResult{StatusCode: http.StatusNoContent}, nil
+	}
+	if invType == "Event" {
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), time.Duration(max(fn.Timeout, 10))*time.Second)
+			defer cancel()
+			res, err := s.pool.Invoke(bgCtx, sid, *fn, zipBytes, payload)
+			if err == nil && s.logSink != nil && res.LogTail != "" {
+				if raw, e := base64.StdEncoding.DecodeString(res.LogTail); e == nil && len(raw) > 0 {
+					s.logSink(bgCtx, sid, acct, reg, "/aws/lambda/"+name, string(raw))
+				}
+			}
+		}()
+		return &InvokeResult{StatusCode: http.StatusAccepted}, nil
+	}
+	res, err := s.pool.Invoke(ctx, sid, *fn, zipBytes, payload)
+	if err != nil {
+		return nil, err
+	}
+	if s.logSink != nil {
+		msg := "REPORT RequestId: arena Status: OK"
+		if res.LogTail != "" {
+			if raw, e := base64.StdEncoding.DecodeString(res.LogTail); e == nil && len(raw) > 0 {
+				msg = string(raw)
+			}
+		}
+		go s.logSink(context.Background(), sid, acct, reg, "/aws/lambda/"+name, msg)
+	}
+	if logType != "Tail" {
+		res.LogTail = ""
+	}
+	return res, nil
+}
+
+func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+	ctx := r.Context()
+	sid := caller.SessionID
+	acct := caller.AccountID
+	reg := p.Region
+
+	writeJSON := func(code int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	writeErr := func(code int, errType, msg string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-amzn-ErrorType", errType)
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]string{"Message": msg, "Type": errType})
+	}
+
+	fnNameFromPath := func() string {
+		rest := strings.TrimPrefix(r.URL.Path, "/2015-03-31/functions/")
+		name := strings.Split(rest, "/")[0]
+		if unesc, err := url.PathUnescape(name); err == nil {
+			name = unesc
+		}
+		return name
+	}
+
+	switch p.Operation {
+	case "CreateFunction":
+		var req map[string]any
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
+			return true
+		}
+		fn, err := s.CreateFunction(ctx, sid, acct, reg, req)
+		if err != nil {
+			code := http.StatusBadRequest
+			errType := "InvalidParameterValueException"
+			if strings.Contains(err.Error(), "ResourceConflictException") {
+				code = http.StatusConflict
+				errType = "ResourceConflictException"
+			}
+			writeErr(code, errType, err.Error())
+			return true
+		}
+		writeJSON(http.StatusCreated, fn)
+		return true
+
+	case "ListFunctions":
+		fns, _ := s.store.ListFunctions(ctx, sid, acct, reg)
+		if fns == nil {
+			fns = []FunctionConfig{}
+		}
+		writeJSON(http.StatusOK, map[string]any{"Functions": fns})
+		return true
+
+	case "GetFunction":
+		name := fnNameFromPath()
+		fn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name)
+		if fn == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+name)
+			return true
+		}
+		writeJSON(http.StatusOK, map[string]any{"Configuration": fn, "Code": map[string]string{"RepositoryType": "S3", "Location": ""}})
+		return true
+
+	case "GetFunctionConfiguration":
+		name := fnNameFromPath()
+		fn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name)
+		if fn == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+name)
+			return true
+		}
+		writeJSON(http.StatusOK, fn)
+		return true
+
+	case "UpdateFunctionCode":
+		name := fnNameFromPath()
+		fn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name)
+		if fn == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+name)
+			return true
+		}
+		var req struct {
+			ZipFile  string `json:"ZipFile"`
+			ImageUri string `json:"ImageUri"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		var zipBytes []byte
+		if req.ZipFile != "" {
+			var err error
+			zipBytes, err = base64.StdEncoding.DecodeString(req.ZipFile)
+			if err != nil {
+				writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
+				return true
+			}
+			if _, err := zipToTar(zipBytes); err != nil {
+				writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
+				return true
+			}
+			fn.CodeSize = int64(len(zipBytes))
+		}
+		if req.ImageUri != "" {
+			fn.ImageUri = req.ImageUri
+		}
+		sum := sha256.Sum256(append(zipBytes, []byte(fn.ImageUri)...))
+		fn.CodeSha256 = base64.StdEncoding.EncodeToString(sum[:])
+		fn.LastModified = time.Now().UTC().Format(time.RFC3339)
+		_ = s.store.PutFunction(ctx, sid, acct, reg, *fn, zipBytes)
+		writeJSON(http.StatusOK, fn)
+		return true
+
+	case "UpdateFunctionConfiguration":
+		name := fnNameFromPath()
+		fn, zipBytes, _ := s.store.GetFunction(ctx, sid, acct, reg, name)
+		if fn == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+name)
+			return true
+		}
+		var req map[string]any
+		_ = json.Unmarshal(p.RawBody, &req)
+		if h, ok := req["Handler"].(string); ok && h != "" {
+			fn.Handler = h
+		}
+		if role, ok := req["Role"].(string); ok && role != "" {
+			fn.Role = role
+		}
+		if rt, ok := req["Runtime"].(string); ok && rt != "" {
+			fn.Runtime = rt
+		}
+		if t, ok := req["Timeout"].(float64); ok && t > 0 {
+			fn.Timeout = int(t)
+		}
+		if m, ok := req["MemorySize"].(float64); ok && m >= 128 {
+			fn.MemorySize = int(m)
+		}
+		if rawEnv, ok := req["Environment"].(map[string]any); ok {
+			if vars, ok := rawEnv["Variables"].(map[string]any); ok {
+				fn.Environment.Variables = map[string]string{}
+				for k, v := range vars {
+					fn.Environment.Variables[k] = fmt.Sprint(v)
+				}
+			}
+		}
+		if rawVPC, ok := req["VpcConfig"].(map[string]any); ok {
+			fn.VpcConfig = VpcConfig{}
+			if sids, ok := rawVPC["SubnetIds"].([]any); ok {
+				for _, x := range sids {
+					fn.VpcConfig.SubnetIds = append(fn.VpcConfig.SubnetIds, fmt.Sprint(x))
+				}
+			}
+			if gs, ok := rawVPC["SecurityGroupIds"].([]any); ok {
+				for _, x := range gs {
+					fn.VpcConfig.SecurityGroupIds = append(fn.VpcConfig.SecurityGroupIds, fmt.Sprint(x))
+				}
+			}
+		}
+		fn.LastModified = time.Now().UTC().Format(time.RFC3339)
+		_ = s.store.PutFunction(ctx, sid, acct, reg, *fn, zipBytes)
+		writeJSON(http.StatusOK, fn)
+		return true
+
+	case "DeleteFunction":
+		name := fnNameFromPath()
+		fn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name)
+		if fn == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+name)
+			return true
+		}
+		_ = s.store.DeleteFunction(ctx, sid, acct, reg, name)
+		if s.iamStore != nil {
+			_ = s.iamStore.DeleteResourcePolicy(ctx, sid, fn.FunctionArn)
+			if s.eval != nil {
+				s.eval.Invalidate(sid)
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return true
+
+	case "Invoke":
+		name := fnNameFromPath()
+		invType := r.Header.Get("X-Amz-Invocation-Type")
+		if invType == "" {
+			invType = "RequestResponse"
+		}
+		logType := r.Header.Get("X-Amz-Log-Type")
+		res, err := s.Invoke(ctx, sid, acct, reg, name, p.RawBody, invType, logType)
+		if err != nil {
+			code := http.StatusInternalServerError
+			errType := "ServiceException"
+			if strings.Contains(err.Error(), "ResourceNotFoundException") {
+				code = http.StatusNotFound
+				errType = "ResourceNotFoundException"
+			}
+			writeErr(code, errType, err.Error())
+			return true
+		}
+		if res.FunctionError != "" {
+			w.Header().Set("X-Amz-Function-Error", res.FunctionError)
+		}
+		if res.LogTail != "" {
+			w.Header().Set("X-Amz-Log-Result", res.LogTail)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(res.StatusCode)
+		_, _ = w.Write(res.Payload)
+		return true
+
+	case "AddPermission":
+		name := fnNameFromPath()
+		fn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name)
+		if fn == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+name)
+			return true
+		}
+		var req struct {
+			StatementId string `json:"StatementId"`
+			Action      string `json:"Action"`
+			Principal   string `json:"Principal"`
+			SourceArn   string `json:"SourceArn"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
+			return true
+		}
+		var doc *iam.PolicyDoc
+		if s.iamStore != nil {
+			doc, _ = s.iamStore.GetResourcePolicy(ctx, sid, fn.FunctionArn)
+		}
+		if doc == nil {
+			doc = &iam.PolicyDoc{Version: "2012-10-17"}
+		}
+		st := iam.Statement{
+			Sid:       req.StatementId,
+			Effect:    "Allow",
+			Principal: map[string]any{"Service": req.Principal},
+			Action:    iam.StringOrSlice{req.Action},
+			Resource:  iam.StringOrSlice{fn.FunctionArn},
+		}
+		if strings.HasPrefix(req.Principal, "arn:") || len(req.Principal) == 12 {
+			st.Principal = map[string]any{"AWS": req.Principal}
+		}
+		doc.Statement = append(doc.Statement, st)
+		if s.iamStore != nil {
+			_ = s.iamStore.SetResourcePolicy(ctx, sid, fn.FunctionArn, *doc)
+			if s.eval != nil {
+				s.eval.Invalidate(sid)
+			}
+		}
+		stJSON, _ := json.Marshal(st)
+		writeJSON(http.StatusCreated, map[string]string{"Statement": string(stJSON)})
+		return true
+
+	case "GetPolicy":
+		name := fnNameFromPath()
+		fn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name)
+		if fn == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+name)
+			return true
+		}
+		var doc *iam.PolicyDoc
+		if s.iamStore != nil {
+			doc, _ = s.iamStore.GetResourcePolicy(ctx, sid, fn.FunctionArn)
+		}
+		if doc == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "The resource you requested does not exist.")
+			return true
+		}
+		raw, _ := json.Marshal(doc)
+		writeJSON(http.StatusOK, map[string]string{"Policy": string(raw)})
+		return true
+
+	case "RemovePermission":
+		name := fnNameFromPath()
+		fn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name)
+		if fn == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+name)
+			return true
+		}
+		sidToDrop := strings.TrimPrefix(r.URL.Path, "/2015-03-31/functions/"+name+"/policy/")
+		if s.iamStore != nil {
+			if doc, _ := s.iamStore.GetResourcePolicy(ctx, sid, fn.FunctionArn); doc != nil {
+				kept := make([]iam.Statement, 0, len(doc.Statement))
+				for _, st := range doc.Statement {
+					if st.Sid != sidToDrop {
+						kept = append(kept, st)
+					}
+				}
+				doc.Statement = kept
+				_ = s.iamStore.SetResourcePolicy(ctx, sid, fn.FunctionArn, *doc)
+				if s.eval != nil {
+					s.eval.Invalidate(sid)
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return true
+
+	case "CreateEventSourceMapping":
+		var req struct {
+			EventSourceArn string `json:"EventSourceArn"`
+			FunctionName   string `json:"FunctionName"`
+			BatchSize      int    `json:"BatchSize"`
+			Enabled        *bool  `json:"Enabled"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
+			return true
+		}
+		fnName := req.FunctionName
+		if idx := strings.LastIndex(fnName, ":function:"); idx >= 0 {
+			fnName = fnName[idx+len(":function:"):]
+		}
+		fn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, fnName)
+		if fn == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+fnName)
+			return true
+		}
+		state := "Enabled"
+		if req.Enabled != nil && !*req.Enabled {
+			state = "Disabled"
+		}
+		bs := req.BatchSize
+		if bs <= 0 {
+			bs = 1
+		}
+		esm := EventSourceMapping{
+			UUID:           "esm-" + shortRand(6),
+			AccountID:      acct,
+			Region:         reg,
+			EventSourceArn: req.EventSourceArn,
+			FunctionArn:    fn.FunctionArn,
+			FunctionName:   fn.FunctionName,
+			BatchSize:      bs,
+			State:          state,
+			LastModified:   time.Now().UTC().Format(time.RFC3339),
+		}
+		_ = s.store.PutEventSource(ctx, sid, acct, esm)
+		writeJSON(http.StatusAccepted, esm)
+		return true
+
+	case "ListEventSourceMappings":
+		list, _ := s.store.ListEventSources(ctx, sid, acct)
+		if list == nil {
+			list = []EventSourceMapping{}
+		}
+		writeJSON(http.StatusOK, map[string]any{"EventSourceMappings": list})
+		return true
+
+	case "GetEventSourceMapping":
+		id := strings.TrimPrefix(r.URL.Path, "/2015-03-31/event-source-mappings/")
+		esm, _ := s.store.GetEventSource(ctx, sid, acct, id)
+		if esm == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "EventSourceMapping not found: "+id)
+			return true
+		}
+		writeJSON(http.StatusOK, esm)
+		return true
+
+	case "UpdateEventSourceMapping":
+		id := strings.TrimPrefix(r.URL.Path, "/2015-03-31/event-source-mappings/")
+		esm, _ := s.store.GetEventSource(ctx, sid, acct, id)
+		if esm == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "EventSourceMapping not found: "+id)
+			return true
+		}
+		var req struct {
+			Enabled   *bool `json:"Enabled"`
+			BatchSize int   `json:"BatchSize"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		if req.Enabled != nil {
+			if *req.Enabled {
+				esm.State = "Enabled"
+			} else {
+				esm.State = "Disabled"
+			}
+		}
+		if req.BatchSize > 0 {
+			esm.BatchSize = req.BatchSize
+		}
+		esm.LastModified = time.Now().UTC().Format(time.RFC3339)
+		_ = s.store.PutEventSource(ctx, sid, acct, *esm)
+		writeJSON(http.StatusOK, esm)
+		return true
+
+	case "DeleteEventSourceMapping":
+		id := strings.TrimPrefix(r.URL.Path, "/2015-03-31/event-source-mappings/")
+		esm, _ := s.store.GetEventSource(ctx, sid, acct, id)
+		if esm == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "EventSourceMapping not found: "+id)
+			return true
+		}
+		_ = s.store.DeleteEventSource(ctx, sid, acct, id)
+		writeJSON(http.StatusOK, esm)
+		return true
+	}
+	return false
+}

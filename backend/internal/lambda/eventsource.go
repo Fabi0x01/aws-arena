@@ -1,0 +1,167 @@
+package lambda
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+// Poller polls enabled SQS/Kinesis event-source mappings using the function's Execution Role
+// via the Go Gateway so IAM/SCP permissions are genuinely enforced.
+type Poller struct {
+	svc    *Service
+	gw     *gateway.Gateway
+	stsSvc *sts.Service
+
+	mu      sync.Mutex
+	cancels map[string]context.CancelFunc
+}
+
+func NewPoller(svc *Service, gw *gateway.Gateway, stsSvc *sts.Service) *Poller {
+	return &Poller{
+		svc:     svc,
+		gw:      gw,
+		stsSvc:  stsSvc,
+		cancels: make(map[string]context.CancelFunc),
+	}
+}
+
+func (p *Poller) StartSession(sessionID string) {
+	p.mu.Lock()
+	if _, ok := p.cancels[sessionID]; ok {
+		p.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	p.cancels[sessionID] = cancel
+	p.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				p.PollOnce(ctx, sessionID)
+			}
+		}
+	}()
+}
+
+func (p *Poller) StopSession(sessionID string) {
+	p.mu.Lock()
+	if cancel, ok := p.cancels[sessionID]; ok {
+		cancel()
+		delete(p.cancels, sessionID)
+	}
+	p.mu.Unlock()
+}
+
+func (p *Poller) PollOnce(ctx context.Context, sessionID string) {
+	if p.svc == nil || p.gw == nil || p.stsSvc == nil {
+		return
+	}
+	esms, err := p.svc.store.ListEventSources(ctx, sessionID, "")
+	if err != nil {
+		return
+	}
+	for _, esm := range esms {
+		if esm.State != "Enabled" {
+			continue
+		}
+		fnName := esm.FunctionName
+		if fnName == "" {
+			if idx := strings.LastIndex(esm.FunctionArn, ":function:"); idx >= 0 {
+				fnName = esm.FunctionArn[idx+len(":function:"):]
+			}
+		}
+		fn, zipBytes, err := p.svc.store.GetFunction(ctx, sessionID, esm.AccountID, esm.Region, fnName)
+		if err != nil || fn == nil {
+			continue
+		}
+		svcCaller := &sts.CallerIdentity{SessionID: sessionID, AccountID: fn.AccountID, PrincipalARN: "lambda.amazonaws.com"}
+		creds, err := p.stsSvc.AssumeRoleInternal(ctx, svcCaller, fn.Role, "esm-"+fn.FunctionName, "", "", 900)
+		if err != nil || creds == nil {
+			continue
+		}
+		if strings.Contains(esm.EventSourceArn, ":sqs:") {
+			p.pollSQS(ctx, sessionID, *fn, zipBytes, esm, creds)
+		}
+	}
+}
+
+func (p *Poller) pollSQS(ctx context.Context, sid string, fn FunctionConfig, zipBytes []byte, esm EventSourceMapping, creds *sts.CallerIdentity) {
+	parts := strings.Split(esm.EventSourceArn, ":")
+	if len(parts) < 6 {
+		return
+	}
+	qName := parts[5]
+	qURL := "http://127.0.0.1:4566/" + fn.AccountID + "/" + qName
+	maxMsgs := esm.BatchSize
+	if maxMsgs <= 0 || maxMsgs > 10 {
+		maxMsgs = 1
+	}
+	body, _ := json.Marshal(map[string]any{
+		"QueueUrl":            qURL,
+		"MaxNumberOfMessages": maxMsgs,
+		"WaitTimeSeconds":     0,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("X-Amz-Target", "AmazonSQS.ReceiveMessage")
+	req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+	req.Header.Set("X-Amz-Security-Token", creds.SessionToken)
+	gateway.SignRequestV4(req, body, creds.AccessKeyID, creds.SecretAccessKey, fn.Region, "sqs", time.Now().UTC())
+	rec := httptest.NewRecorder()
+	p.gw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		return
+	}
+	var resp struct {
+		Messages []struct {
+			MessageId     string `json:"MessageId"`
+			ReceiptHandle string `json:"ReceiptHandle"`
+			Body          string `json:"Body"`
+		} `json:"Messages"`
+	}
+	if json.Unmarshal(rec.Body.Bytes(), &resp) != nil || len(resp.Messages) == 0 {
+		return
+	}
+	records := make([]map[string]any, 0, len(resp.Messages))
+	for _, m := range resp.Messages {
+		records = append(records, map[string]any{
+			"messageId":      m.MessageId,
+			"receiptHandle":  m.ReceiptHandle,
+			"body":           m.Body,
+			"eventSource":    "aws:sqs",
+			"eventSourceARN": esm.EventSourceArn,
+			"awsRegion":      fn.Region,
+		})
+	}
+	eventBytes, _ := json.Marshal(map[string]any{"Records": records})
+	res, err := p.svc.pool.Invoke(ctx, sid, fn, zipBytes, eventBytes)
+	if err != nil || res.FunctionError != "" {
+		return
+	}
+	for _, m := range resp.Messages {
+		delBody, _ := json.Marshal(map[string]string{"QueueUrl": qURL, "ReceiptHandle": m.ReceiptHandle})
+		dReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(delBody))
+		dReq.Header.Set("X-Amz-Target", "AmazonSQS.DeleteMessage")
+		dReq.Header.Set("Content-Type", "application/x-amz-json-1.0")
+		dReq.Header.Set("X-Amz-Security-Token", creds.SessionToken)
+		gateway.SignRequestV4(dReq, delBody, creds.AccessKeyID, creds.SecretAccessKey, fn.Region, "sqs", time.Now().UTC())
+		p.gw.ServeHTTP(httptest.NewRecorder(), dReq)
+	}
+}

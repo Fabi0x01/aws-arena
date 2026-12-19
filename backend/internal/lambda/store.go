@@ -1,0 +1,152 @@
+package lambda
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+)
+
+type Store struct {
+	db *db.Store
+}
+
+func NewStore(d *db.Store) *Store {
+	return &Store{db: d}
+}
+
+func (s *Store) PutFunction(ctx context.Context, sessionID, accountID, region string, fn FunctionConfig, zipBytes []byte) error {
+	raw, err := json.Marshal(fn)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.DB().ExecContext(ctx,
+		`INSERT INTO lambda_functions (session_id, account_id, region, name, data_json, code_zip, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(session_id, account_id, region, name) DO UPDATE SET data_json=excluded.data_json, code_zip=excluded.code_zip, updated_at=excluded.updated_at`,
+		sessionID, accountID, region, fn.FunctionName, string(raw), zipBytes, time.Now().UTC().Format(time.RFC3339),
+	)
+	return err
+}
+
+func (s *Store) GetFunction(ctx context.Context, sessionID, accountID, region, name string) (*FunctionConfig, []byte, error) {
+	var raw string
+	var zipBytes []byte
+	err := s.db.DB().QueryRowContext(ctx,
+		`SELECT data_json, code_zip FROM lambda_functions WHERE session_id=? AND account_id=? AND region=? AND name=?`,
+		sessionID, accountID, region, name,
+	).Scan(&raw, &zipBytes)
+	if err == sql.ErrNoRows {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	var fn FunctionConfig
+	if err := json.Unmarshal([]byte(raw), &fn); err != nil {
+		return nil, nil, err
+	}
+	return &fn, zipBytes, nil
+}
+
+func (s *Store) ListFunctions(ctx context.Context, sessionID, accountID, region string) ([]FunctionConfig, error) {
+	rows, err := s.db.DB().QueryContext(ctx,
+		`SELECT data_json FROM lambda_functions WHERE session_id=? AND account_id=? AND region=? ORDER BY name`,
+		sessionID, accountID, region,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []FunctionConfig{}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var fn FunctionConfig
+		if json.Unmarshal([]byte(raw), &fn) == nil {
+			out = append(out, fn)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteFunction(ctx context.Context, sessionID, accountID, region, name string) error {
+	_, err := s.db.DB().ExecContext(ctx,
+		`DELETE FROM lambda_functions WHERE session_id=? AND account_id=? AND region=? AND name=?`,
+		sessionID, accountID, region, name,
+	)
+	return err
+}
+
+func (s *Store) PutEventSource(ctx context.Context, sessionID, accountID string, esm EventSourceMapping) error {
+	raw, err := json.Marshal(esm)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.DB().ExecContext(ctx,
+		`INSERT INTO lambda_event_sources (session_id, account_id, uuid, data_json, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(session_id, uuid) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at`,
+		sessionID, accountID, esm.UUID, string(raw), time.Now().UTC().Format(time.RFC3339),
+	)
+	return err
+}
+
+func (s *Store) GetEventSource(ctx context.Context, sessionID, accountID, id string) (*EventSourceMapping, error) {
+	var raw string
+	err := s.db.DB().QueryRowContext(ctx,
+		`SELECT data_json FROM lambda_event_sources WHERE session_id=? AND account_id=? AND uuid=?`,
+		sessionID, accountID, id,
+	).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var esm EventSourceMapping
+	if err := json.Unmarshal([]byte(raw), &esm); err != nil {
+		return nil, err
+	}
+	return &esm, nil
+}
+
+func (s *Store) ListEventSources(ctx context.Context, sessionID, accountID string) ([]EventSourceMapping, error) {
+	var rows *sql.Rows
+	var err error
+	if accountID == "" {
+		rows, err = s.db.DB().QueryContext(ctx,
+			`SELECT data_json FROM lambda_event_sources WHERE session_id=? ORDER BY uuid`, sessionID)
+	} else {
+		rows, err = s.db.DB().QueryContext(ctx,
+			`SELECT data_json FROM lambda_event_sources WHERE session_id=? AND account_id=? ORDER BY uuid`, sessionID, accountID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []EventSourceMapping{}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var esm EventSourceMapping
+		if json.Unmarshal([]byte(raw), &esm) == nil {
+			out = append(out, esm)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteEventSource(ctx context.Context, sessionID, accountID, id string) error {
+	_, err := s.db.DB().ExecContext(ctx,
+		`DELETE FROM lambda_event_sources WHERE session_id=? AND account_id=? AND uuid=?`,
+		sessionID, accountID, id,
+	)
+	return err
+}
