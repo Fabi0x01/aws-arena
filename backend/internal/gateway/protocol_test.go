@@ -31,3 +31,12 @@ func TestClassifyS3PathStyleAndKMSJSON11(t *testing.T) {
 		t.Fatalf("unexpected KMS classify: %+v", kp)
 	}
 }
+
+func TestNormalizeAccountIDURLEncoded(t *testing.T) {
+	in := []byte("Action=GetTopicAttributes&TopicArn=arn%3Aaws%3Asns%3Aus-east-1%3A111111111111%3Amy-topic")
+	got := string(NormalizeAccountID(in, "application/x-www-form-urlencoded", "111111111111", "000000000000"))
+	want := "Action=GetTopicAttributes&TopicArn=arn%3Aaws%3Asns%3Aus-east-1%3A000000000000%3Amy-topic"
+	if got != want {
+		t.Fatalf("expected %q, got %q", want, got)
+	}
+}

@@ -83,10 +83,10 @@ export function APIGatewayPage() {
             <KeyValuePairs columns={3} items={[{ label: "API ID", value: api.apiId }, { label: "Protocol", value: api.protocolType || "HTTP" }, { label: "Endpoint", value: api.apiEndpoint || "—" }]} />
             <SpaceBetween direction="horizontal" size="xs">
               <Input value={routeKey} onChange={({ detail }) => setRouteKey(detail.value)} placeholder="GET /items" />
-              <Button onClick={() => run("Created route", () => awsRest("apigateway", "CreateRoute", "POST", `/v2/apis/${encodeURIComponent(api.apiId!)}/routes`, { region: activeRegion, body: { RouteKey: routeKey } }))}>
+              <Button onClick={() => run("Created route", () => awsRest("apigateway", "CreateRoute", "POST", `/v2/apis/${encodeURIComponent(api.apiId!)}/routes`, { region: activeRegion, body: { routeKey } }))}>
                 Add route
               </Button>
-              <Button onClick={() => run("Created stage", () => awsRest("apigateway", "CreateStage", "POST", `/v2/apis/${encodeURIComponent(api.apiId!)}/stages`, { region: activeRegion, body: { StageName: stageName, AutoDeploy: true } }))}>
+              <Button onClick={() => run("Created stage", () => awsRest("apigateway", "CreateStage", "POST", `/v2/apis/${encodeURIComponent(api.apiId!)}/stages`, { region: activeRegion, body: { stageName, autoDeploy: true } }))}>
                 Create stage
               </Button>
             </SpaceBetween>
@@ -166,7 +166,7 @@ export function APIGatewayPage() {
         visible={createOpen}
         onDismiss={() => setCreateOpen(false)}
         header={view === "rest" ? "Create REST API" : "Create HTTP API"}
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setCreateOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run(`Created ${view === "rest" ? "REST" : "HTTP"} API`, async () => { if (view === "rest") { await awsRest("apigateway", "CreateRestApi", "POST", "/restapis", { region: activeRegion, body: { name: name.trim(), description: desc.trim() } }); } else { await awsRest("apigateway", "CreateApi", "POST", "/v2/apis", { region: activeRegion, body: { Name: name.trim(), ProtocolType: "HTTP" } }); } setCreateOpen(false); })}>Create</Button></SpaceBetween></Box>}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setCreateOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run(`Created ${view === "rest" ? "REST" : "HTTP"} API`, async () => { if (view === "rest") { await awsRest("apigateway", "CreateRestApi", "POST", "/restapis", { region: activeRegion, body: { name: name.trim(), description: desc.trim() } }); } else { await awsRest("apigateway", "CreateApi", "POST", "/v2/apis", { region: activeRegion, body: { name: name.trim(), protocolType: "HTTP" } }); } setCreateOpen(false); })}>Create</Button></SpaceBetween></Box>}
       >
         <SpaceBetween size="m">
           <FormField label="API name"><Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="orders-api" /></FormField>

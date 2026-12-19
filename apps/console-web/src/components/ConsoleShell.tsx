@@ -21,7 +21,29 @@ interface ConsoleShellProps {
   children: ReactNode;
 }
 
+const VIEW_LABELS: Record<string, string> = {
+  vpcs: "Your VPCs",
+  igws: "Internet gateways",
+  nats: "NAT gateways",
+  eips: "Elastic IPs",
+  nacls: "Network ACLs",
+  "route-tables": "Route tables",
+  "security-groups": "Security groups",
+  "load-balancers": "Load Balancers",
+  "target-groups": "Target Groups",
+  "instance-profiles": "Instance profiles",
+  "event-sources": "Event source mappings",
+  "log-groups": "Log groups",
+  "session-manager": "Session Manager",
+  "parameter-store": "Parameter Store",
+  "landing-zone": "Landing zone",
+  "user-pools": "User pools",
+  rest: "REST APIs (v1)",
+  http: "HTTP APIs (v2)",
+};
+
 function humanizeView(view: string): string {
+  if (VIEW_LABELS[view]) return VIEW_LABELS[view];
   return view
     .split("-")
     .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : ""))

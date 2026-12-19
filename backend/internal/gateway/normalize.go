@@ -20,7 +20,7 @@ func NormalizeAccountID(body []byte, contentType, fromID, toID string) []byte {
 		return body
 	}
 	escaped := regexp.QuoteMeta(fromID)
-	// Match account ID only when framed by ARN colons, XML tags, JSON quotes, or whitespace/delimiters.
-	re := regexp.MustCompile(`(^|[:">,\s=])` + escaped + `($|[:<",\s/])`)
+	// Match account ID only when framed by ARN colons (raw or URL-encoded %3A), XML tags, JSON quotes, or delimiters.
+	re := regexp.MustCompile(`(?i)(^|[:">,\s=]|%3a)` + escaped + `($|[:<",\s/&]|%3a)`)
 	return re.ReplaceAll(body, []byte("${1}"+toID+"${2}"))
 }

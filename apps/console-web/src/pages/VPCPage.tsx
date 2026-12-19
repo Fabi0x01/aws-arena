@@ -107,14 +107,16 @@ export function SecurityGroupsPanel() {
     const sg = sgs.find((g) => g.id === selectedId);
     if (!sg) return;
 
-    const renderRules = (dir: "ingress" | "egress", rules: SGRuleItem[] = []) => (
+    const renderRules = (dir: "ingress" | "egress", rules: SGRuleItem[] | null | undefined = []) => {
+      const safeRules = Array.isArray(rules) ? rules : [];
+      return (
       <SpaceBetween size="s">
         <Button onClick={() => { setRuleSourceSg(""); setRuleCidr("0.0.0.0/0"); setRuleProto("tcp"); setRulePort("80"); setRuleToPort("80"); setRuleModal({ dir, sgId: sg.id }); }}>
           Add {dir === "ingress" ? "inbound" : "outbound"} rule
         </Button>
         <Table
           variant="embedded"
-          items={rules}
+          items={safeRules}
           columnDefinitions={[
             { id: "proto", header: "Protocol", cell: (r) => r.protocol === "-1" ? "All" : r.protocol.toUpperCase() },
             { id: "port", header: "Port range", cell: (r) => r.protocol === "-1" ? "All" : (r.from_port === r.to_port ? String(r.from_port) : `${r.from_port}-${r.to_port}`) },
@@ -147,15 +149,16 @@ export function SecurityGroupsPanel() {
           empty={<Box textAlign="center">No {dir} rules.</Box>}
         />
       </SpaceBetween>
-    );
+      );
+    };
 
     setSplitPanel({
       header: `Security group: ${sg.name} (${sg.id})`,
       content: (
         <Tabs
           tabs={[
-            { id: "in", label: `Inbound rules (${sg.ingress?.length || 0})`, content: renderRules("ingress", sg.ingress) },
-            { id: "out", label: `Outbound rules (${sg.egress?.length || 0})`, content: renderRules("egress", sg.egress) },
+            { id: "in", label: `Inbound rules (${sg.ingress?.length || 0})`, content: renderRules("ingress", sg.ingress ?? []) },
+            { id: "out", label: `Outbound rules (${sg.egress?.length || 0})`, content: renderRules("egress", sg.egress ?? []) },
             {
               id: "details",
               label: "Details",
@@ -489,7 +492,7 @@ export function VPCPage() {
                     </Button>
                     <Table
                       variant="embedded"
-                      items={rt.routes || []}
+                      items={rt.routes ?? []}
                       columnDefinitions={[
                         { id: "dst", header: "Destination", cell: (r) => <span className="aws-mono">{r.destination_cidr_block || r.destination_prefix_list || "—"}</span> },
                         { id: "tgt", header: "Target", cell: (r) => <span className="aws-mono">{r.gateway_id || r.nat_gateway_id || r.vpc_peering_connection_id || r.vpc_endpoint_id || "—"}</span> },
@@ -519,7 +522,7 @@ export function VPCPage() {
                     <Button onClick={() => { setAssocSubId(subnets.filter((s) => s.vpc_id === rt.vpc_id)[0]?.id || ""); setAssocSubModal({ kind: "rtb", id: rt.id }); }}>
                       Associate subnet
                     </Button>
-                    {(rt.subnet_ids || []).map((sid) => (
+                    {(rt.subnet_ids ?? []).map((sid) => (
                       <div key={sid} style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                         <span className="aws-mono">{sid}</span>
                         <Button
@@ -583,7 +586,7 @@ export function VPCPage() {
       const acl = nacls.find((x) => x.id === selectedId);
       if (!acl) return;
       const renderEntries = (egress: boolean) => {
-        const list = (acl.entries || []).filter((e) => e.egress === egress).sort((a, b) => a.rule_number - b.rule_number);
+        const list = (acl.entries ?? []).filter((e) => e.egress === egress).sort((a, b) => a.rule_number - b.rule_number);
         return (
           <SpaceBetween size="s">
             <Button onClick={() => { setNaclRuleNum("100"); setNaclRuleModal({ aclId: acl.id, egress }); }}>
@@ -631,7 +634,7 @@ export function VPCPage() {
                     <Button onClick={() => { setAssocSubId(subnets.filter((s) => s.vpc_id === acl.vpc_id)[0]?.id || ""); setAssocSubModal({ kind: "nacl", id: acl.id }); }}>
                       Associate subnet
                     </Button>
-                    {(acl.subnet_ids || []).map((sid) => <Box key={sid}><span className="aws-mono">{sid}</span></Box>)}
+                    {(acl.subnet_ids ?? []).map((sid) => <Box key={sid}><span className="aws-mono">{sid}</span></Box>)}
                   </SpaceBetween>
                 ),
               },

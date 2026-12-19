@@ -119,15 +119,17 @@ export function HomePage({ session }: { session: SessionInfo }) {
                 <div key={q.title} style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
                   <ServiceTile id={q.service} />
                   <div>
-                    <Link
-                      href={`#${q.service}/${q.view}`}
-                      onFollow={(e) => {
-                        e.preventDefault();
-                        navigate(q.service, q.view);
-                      }}
-                    >
-                      <strong>{q.title}</strong>
-                    </Link>
+                    <div>
+                      <Link
+                        href={`#${q.service}/${q.view}`}
+                        onFollow={(e) => {
+                          e.preventDefault();
+                          navigate(q.service, q.view);
+                        }}
+                      >
+                        <strong>{q.title}</strong>
+                      </Link>
+                    </div>
                     <Box variant="small" color="text-body-secondary">
                       {q.desc}
                     </Box>

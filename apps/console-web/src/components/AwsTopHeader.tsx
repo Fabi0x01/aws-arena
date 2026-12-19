@@ -528,7 +528,7 @@ export function AwsTopHeader({
                 setMegaOpen(false);
               }}
             >
-              <span>{isGlobalView ? "Global" : regionDisplayName(activeRegion).replace("United States ", "")}</span>
+              <span>{isGlobalView ? "Global" : regionDisplayName(activeRegion).replace(/^United States \((.+)\)$/, "$1")}</span>
               <span aria-hidden="true" style={{ fontSize: 10 }}>▾</span>
             </button>
             {openPopover === "region" && (
@@ -673,7 +673,11 @@ export function AwsTopHeader({
               key={s.id}
               type="button"
               className={`aws-fav-chip ${route.service === s.id ? "active" : ""}`}
-              onClick={() => navigate(s.id, s.defaultView)}
+              onClick={() => {
+                setOpenPopover(null);
+                setMegaOpen(false);
+                navigate(s.id, s.defaultView);
+              }}
             >
               <ServiceTile id={s.id} size="sm" />
               <span>{s.shortName}</span>

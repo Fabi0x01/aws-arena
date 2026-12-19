@@ -76,6 +76,25 @@ describe("Core M1/M2 Service Consoles", () => {
     expect(screen.getByText("com.amazonaws.us-east-1.s3")).toBeInTheDocument();
   });
 
+  it("does not crash when selecting a Security Group with null ingress/egress arrays", async () => {
+    const api = await import("../api");
+    vi.mocked(api.apiGet).mockResolvedValueOnce({
+      vpcs: [{ id: "vpc-null", cidr_block: "10.0.0.0/16", state: "available" }],
+      subnets: [],
+      route_tables: [],
+      internet_gateways: [],
+      nat_gateways: [],
+      elastic_ips: [],
+      vpc_peerings: [],
+      security_groups: [{ id: "sg-null", vpc_id: "vpc-null", name: "default", description: "default", ingress: null, egress: null }],
+      network_acls: [],
+      vpc_endpoints: [],
+    });
+    wrap(<VPCPage />, "#vpc/security-groups");
+    fireEvent.click(await screen.findByText("sg-null"));
+    expect((await screen.findAllByText("default")).length).toBeGreaterThan(0);
+  });
+
   it("renders EC2 Launch Instance Wizard", async () => {
     wrap(<EC2Page onConnect={() => {}} />, "#ec2/launch");
     const matches = await screen.findAllByText(/Name, AMI & instance type/i);

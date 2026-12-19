@@ -721,6 +721,9 @@ func (h *Handler) routes() {
 		rec := httptest.NewRecorder()
 		h.deps.Gateway.ServeHTTP(rec, rawReq)
 		for k, vs := range rec.Header() {
+			if strings.EqualFold(k, "Content-Length") {
+				continue
+			}
 			for _, v := range vs {
 				w.Header().Add(k, v)
 			}
