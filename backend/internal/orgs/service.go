@@ -21,8 +21,10 @@ var (
 	ErrInvalidPolicyDoc  = errors.New("MalformedPolicyDocumentException: invalid SCP JSON document")
 	ErrEntityNotFound    = errors.New("TargetNotFoundException: organization entity not found")
 	ErrAwsManagedPolicy  = errors.New("PolicyChangesNotPermittedException: AWS-managed policy cannot be modified or deleted")
-	ErrOUNotEmpty        = errors.New("OrganizationalUnitNotEmptyException: OU still contains accounts or child OUs")
-	ErrInvalidParameters = errors.New("InvalidInputException: missing required parameter")
+	ErrOUNotEmpty          = errors.New("OrganizationalUnitNotEmptyException: OU still contains accounts or child OUs")
+	ErrInvalidParameters   = errors.New("InvalidInputException: missing required parameter")
+	ErrConstraintViolation = errors.New("ConstraintViolationException: cannot detach the last SCP from a target")
+	ErrPolicyInUse         = errors.New("PolicyInUseException: policy is still attached to one or more targets")
 )
 
 // AccountCreatedHook seeds cross-account roles (e.g. OrganizationAccountAccessRole) when a member account is created.
@@ -328,6 +330,13 @@ func (s *Service) DeletePolicy(ctx context.Context, sessionID, callerAcct, polic
 	if pol.PolicySummary.AwsManaged {
 		return ErrAwsManagedPolicy
 	}
+	targets, err := s.store.ListTargetIDsForPolicy(ctx, sessionID, policyID)
+	if err != nil {
+		return err
+	}
+	if len(targets) > 0 {
+		return ErrPolicyInUse
+	}
 	err = s.store.DeletePolicy(ctx, sessionID, policyID)
 	s.invalidate(sessionID)
 	return err
@@ -354,6 +363,29 @@ func (s *Service) AttachPolicy(ctx context.Context, sessionID, callerAcct, polic
 func (s *Service) DetachPolicy(ctx context.Context, sessionID, callerAcct, policyID, targetID string) error {
 	if _, err := s.requireMgmt(ctx, sessionID, callerAcct); err != nil {
 		return err
+	}
+	pol, err := s.store.GetPolicy(ctx, sessionID, policyID)
+	if err != nil || pol == nil {
+		return ErrEntityNotFound
+	}
+	if pol.PolicySummary.Type == "SERVICE_CONTROL_POLICY" {
+		pids, err := s.store.ListPolicyIDsForTarget(ctx, sessionID, targetID)
+		if err != nil {
+			return err
+		}
+		scpCount := 0
+		attached := false
+		for _, pid := range pids {
+			if pid == policyID {
+				attached = true
+			}
+			if p, err := s.store.GetPolicy(ctx, sessionID, pid); err == nil && p != nil && p.PolicySummary.Type == "SERVICE_CONTROL_POLICY" {
+				scpCount++
+			}
+		}
+		if attached && scpCount <= 1 {
+			return ErrConstraintViolation
+		}
 	}
 	if err := s.store.DetachPolicy(ctx, sessionID, policyID, targetID); err != nil {
 		return err
@@ -397,6 +429,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			errType = "PolicyChangesNotPermittedException"
 		case errors.Is(err, ErrOUNotEmpty):
 			errType = "OrganizationalUnitNotEmptyException"
+		case errors.Is(err, ErrConstraintViolation):
+			errType = "ConstraintViolationException"
+		case errors.Is(err, ErrPolicyInUse):
+			errType = "PolicyInUseException"
 		}
 		msg := err.Error()
 		if _, rest, ok := strings.Cut(msg, ": "); ok {

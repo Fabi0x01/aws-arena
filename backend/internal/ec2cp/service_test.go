@@ -309,3 +309,60 @@ func TestEC2DescribeScopedByAccountID(t *testing.T) {
 		t.Fatalf("account 2 should only see %s, got %s", vpc2, d2)
 	}
 }
+
+func TestEC2CrossAccountMutationIsolationAndUniqueIPs(t *testing.T) {
+	svc, store, _, _, caller1 := newTestEC2(t, nil)
+	caller2 := &sts.CallerIdentity{
+		SessionID:    caller1.SessionID,
+		AccountID:    "222222222222",
+		PrincipalARN: "arn:aws:iam::222222222222:role/Admin",
+	}
+	ctx := context.Background()
+
+	// Account 1 creates VPC, Subnet, SG, Volume, Instance with public IP, EIP.
+	vpc1 := extractXMLTag(callEC2(t, svc, caller1, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.1.0.0/16"}}).Body.String(), "vpcId")
+	sub1 := extractXMLTag(callEC2(t, svc, caller1, url.Values{"Action": {"CreateSubnet"}, "VpcId": {vpc1}, "CidrBlock": {"10.1.1.0/24"}}).Body.String(), "subnetId")
+	sg1 := extractXMLTag(callEC2(t, svc, caller1, url.Values{"Action": {"CreateSecurityGroup"}, "VpcId": {vpc1}, "GroupName": {"a1-sg"}, "GroupDescription": {"d"}}).Body.String(), "groupId")
+	vol1 := extractXMLTag(callEC2(t, svc, caller1, url.Values{"Action": {"CreateVolume"}, "Size": {"8"}, "AvailabilityZone": {"us-east-1a"}}).Body.String(), "volumeId")
+	inst1Rec := callEC2(t, svc, caller1, url.Values{"Action": {"RunInstances"}, "SubnetId": {sub1}, "AssociatePublicIpAddress": {"true"}})
+	inst1 := extractXMLTag(inst1Rec.Body.String(), "instanceId")
+	ip1 := extractXMLTag(inst1Rec.Body.String(), "ipAddress")
+	eip1 := extractXMLTag(callEC2(t, svc, caller1, url.Values{"Action": {"AllocateAddress"}}).Body.String(), "publicIp")
+
+	// Account 2 creates its own VPC & Subnet & Instance & EIP -> Public IP and EIP MUST differ from Account 1.
+	vpc2 := extractXMLTag(callEC2(t, svc, caller2, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.2.0.0/16"}}).Body.String(), "vpcId")
+	sub2 := extractXMLTag(callEC2(t, svc, caller2, url.Values{"Action": {"CreateSubnet"}, "VpcId": {vpc2}, "CidrBlock": {"10.2.1.0/24"}}).Body.String(), "subnetId")
+	inst2Rec := callEC2(t, svc, caller2, url.Values{"Action": {"RunInstances"}, "SubnetId": {sub2}, "AssociatePublicIpAddress": {"true"}})
+	ip2 := extractXMLTag(inst2Rec.Body.String(), "ipAddress")
+	eip2 := extractXMLTag(callEC2(t, svc, caller2, url.Values{"Action": {"AllocateAddress"}}).Body.String(), "publicIp")
+	if ip1 == "" || ip2 == "" || ip1 == ip2 {
+		t.Fatalf("expected distinct session-wide public IPs across accounts, got %q and %q", ip1, ip2)
+	}
+	if eip1 == "" || eip2 == "" || eip1 == eip2 {
+		t.Fatalf("expected distinct session-wide EIPs across accounts, got %q and %q", eip1, eip2)
+	}
+
+	// Account 2 MUST NOT be able to delete/terminate/mutate Account 1's resources.
+	if rec := callEC2(t, svc, caller2, url.Values{"Action": {"DeleteVpc"}, "VpcId": {vpc1}}); rec.Code < 400 {
+		t.Fatalf("expected cross-account DeleteVpc denied, got %d", rec.Code)
+	}
+	if rec := callEC2(t, svc, caller2, url.Values{"Action": {"TerminateInstances"}, "InstanceId.1": {inst1}}); rec.Code < 400 {
+		t.Fatalf("expected cross-account TerminateInstances denied, got %d", rec.Code)
+	}
+	var chkInst Instance
+	if ok, _ := store.Get(ctx, caller1.SessionID, "instance", inst1, &chkInst); !ok || chkInst.State != "running" {
+		t.Fatalf("expected account 1 instance still running, got ok=%v inst=%+v", ok, chkInst)
+	}
+	if rec := callEC2(t, svc, caller2, url.Values{"Action": {"AuthorizeSecurityGroupIngress"}, "GroupId": {sg1}, "IpProtocol": {"tcp"}, "FromPort": {"22"}, "ToPort": {"22"}, "CidrIp": {"0.0.0.0/0"}}); rec.Code < 400 {
+		t.Fatalf("expected cross-account AuthorizeSecurityGroupIngress denied, got %d", rec.Code)
+	}
+	if rec := callEC2(t, svc, caller2, url.Values{"Action": {"CreateSnapshot"}, "VolumeId": {vol1}}); rec.Code < 400 {
+		t.Fatalf("expected cross-account CreateSnapshot denied, got %d", rec.Code)
+	}
+	if rec := callEC2(t, svc, caller2, url.Values{"Action": {"CreateSubnet"}, "VpcId": {vpc1}, "CidrBlock": {"10.1.9.0/24"}}); rec.Code < 400 {
+		t.Fatalf("expected cross-account CreateSubnet in foreign VPC denied, got %d", rec.Code)
+	}
+	if rec := callEC2(t, svc, caller2, url.Values{"Action": {"CreateVpcEndpoint"}, "VpcId": {vpc1}, "ServiceName": {"com.amazonaws.us-east-1.s3"}}); rec.Code < 400 {
+		t.Fatalf("expected cross-account CreateVpcEndpoint in foreign VPC denied, got %d", rec.Code)
+	}
+}

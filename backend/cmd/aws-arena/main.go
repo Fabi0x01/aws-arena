@@ -110,12 +110,19 @@ func main() {
 
 	var defaultCallersMu sync.RWMutex
 	defaultCallers := make(map[string]*sts.CallerIdentity)
+	var gw, internalGW *gateway.Gateway
 	sm := arena.NewSessionManager(store, docker, emu, func(ctx context.Context, sid string) error {
 		defaultCallersMu.Lock()
 		delete(defaultCallers, sid)
 		defaultCallersMu.Unlock()
 		stsSvc.PurgeSession(sid)
 		eval.Invalidate(sid)
+		if gw != nil {
+			gw.ResetClients()
+		}
+		if internalGW != nil {
+			internalGW.ResetClients()
+		}
 		_ = docker.DisconnectNetwork(ctx, "aws-arena-cs-"+sid, "aws-arena-core")
 		return rec.TeardownSession(ctx, sid)
 	})
@@ -162,20 +169,16 @@ func main() {
 		"organizations": orgsSvc,
 		"controltower":  ctSvc,
 	}
-	scpLookup := func(sctx context.Context, sid, acctID string) (string, [][]iam.PolicyDoc) {
-		mgmt, levels, err := orgsStore.ResolveSCPChain(sctx, sid, acctID)
-		if err != nil {
-			return "", nil
-		}
-		return mgmt, levels
+	scpLookup := func(sctx context.Context, sid, acctID string) (string, [][]iam.PolicyDoc, error) {
+		return orgsStore.ResolveSCPChain(sctx, sid, acctID)
 	}
 	acctValidator := func(vctx context.Context, sid, acctID string) bool {
 		return orgsStore.AccountExists(vctx, sid, acctID)
 	}
-	gw := gateway.New(gateway.Config{TrustInternalVPCE: false}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
+	gw = gateway.New(gateway.Config{TrustInternalVPCE: false}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
 	gw.SetSCPLookup(scpLookup)
 	gw.SetAccountValidator(acctValidator)
-	internalGW := gateway.New(gateway.Config{TrustInternalVPCE: true}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
+	internalGW = gateway.New(gateway.Config{TrustInternalVPCE: true}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
 	internalGW.SetSCPLookup(scpLookup)
 	internalGW.SetAccountValidator(acctValidator)
 
@@ -248,6 +251,14 @@ func main() {
 	})
 	termHandler := terminal.NewHandler(docker, ec2Store, sm)
 	termHandler.SetDefaultCaller(seedCaller)
+	termHandler.SetCallerResolver(func(r *http.Request, sid string) *sts.CallerIdentity {
+		if c, err := r.Cookie("arena_console_ak"); err == nil && c.Value != "" {
+			if id, ok := stsSvc.ResolveAccessKey(c.Value); ok && id.SessionID == sid {
+				return id
+			}
+		}
+		return seedCaller(sid)
+	})
 	imdsSrv := imds.NewServer(ec2Store, iamStore, stsSvc, func() string {
 		if s := sm.Active(); s != nil {
 			return s.ID
@@ -383,6 +394,7 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 		if caller == nil {
 			return nil, fmt.Errorf("no caller credentials")
 		}
+		// Scenario setup/solution execution intentionally uses AssumeRoleInternal as a privileged harness op.
 		if step.Account != "" && step.Account != caller.AccountID {
 			roleARN := fmt.Sprintf("arn:aws:iam::%s:role/OrganizationAccountAccessRole", step.Account)
 			assumed, err := stsSvc.AssumeRoleInternal(ctx, caller, roleARN, "arena-setup", "", "", 3600)
@@ -545,13 +557,17 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			}
 			kind := fmt.Sprint(spec.Params["kind"])
 			expect := fmt.Sprint(spec.Params["expect"])
+			acctID := fmt.Sprint(spec.Params["account_id"])
+			if acctID == "" || acctID == "<nil>" {
+				acctID = sess.AccountID
+			}
 			switch kind {
 			case "sg":
 				targetID := fmt.Sprint(spec.Params["id"])
 				if targetID == "<nil>" {
 					targetID = ""
 				}
-				sgs, _ := ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, ec2Store, sess.ID, "sg")
+				sgs, _ := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, ec2Store, sess.ID, acctID, "sg")
 				for _, g := range sgs {
 					if targetID != "" && g.ID != targetID {
 						continue
@@ -568,7 +584,7 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				if targetID == "<nil>" {
 					targetID = ""
 				}
-				acls, _ := ec2cp.ListTyped[ec2cp.NetworkAcl](ctx, ec2Store, sess.ID, "nacl")
+				acls, _ := ec2cp.ListTypedByAccount[ec2cp.NetworkAcl](ctx, ec2Store, sess.ID, acctID, "nacl")
 				for _, a := range acls {
 					if targetID != "" && a.ID != targetID {
 						continue
@@ -584,7 +600,7 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				if rtbID == "<nil>" {
 					rtbID = ""
 				}
-				vpces, _ := ec2cp.ListTyped[ec2cp.VpcEndpoint](ctx, ec2Store, sess.ID, "vpce")
+				vpces, _ := ec2cp.ListTypedByAccount[ec2cp.VpcEndpoint](ctx, ec2Store, sess.ID, acctID, "vpce")
 				for _, v := range vpces {
 					if v.ServiceName != svc || v.State != "available" {
 						continue
@@ -662,7 +678,7 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			}
 			if viaVPCE && sourceVpce == "" {
 				svcPrefix, _, _ := strings.Cut(action, ":")
-				vpces, _ := ec2cp.ListTyped[ec2cp.VpcEndpoint](ctx, ec2Store, sess.ID, "vpce")
+				vpces, _ := ec2cp.ListTypedByAccount[ec2cp.VpcEndpoint](ctx, ec2Store, sess.ID, acctID, "vpce")
 				for _, v := range vpces {
 					if v.State == "available" && strings.HasSuffix(v.ServiceName, "."+svcPrefix) {
 						sourceVpce = v.ID
@@ -673,18 +689,24 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 					return false, "no active VPC endpoint for service " + svcPrefix
 				}
 			}
-			mgmtAcct, scpLevels, _ := orgsStore.ResolveSCPChain(ctx, sess.ID, acctID)
-			if mgmtAcct != "" {
-				eval.SetManagementAccountID(mgmtAcct)
+			mgmtAcct, scpLevels, err := orgsStore.ResolveSCPChain(ctx, sess.ID, acctID)
+			if err != nil {
+				return false, "failed resolving SCP chain: " + err.Error()
+			}
+			region := fmt.Sprint(spec.Params["region"])
+			if region == "" || region == "<nil>" {
+				region = sess.Regions[0]
 			}
 			dec := eval.Evaluate(ctx, sess.ID, iam.EvalRequest{
-				AccountID:    acctID,
-				PrincipalARN: prin,
-				Action:       action,
-				Resource:     fmt.Sprint(spec.Params["resource"]),
-				SourceVpce:   sourceVpce,
-				ViaVPCE:      viaVPCE,
-				SCPLevels:    scpLevels,
+				AccountID:           acctID,
+				ManagementAccountID: mgmtAcct,
+				PrincipalARN:        prin,
+				Action:              action,
+				Resource:            fmt.Sprint(spec.Params["resource"]),
+				Context:             map[string]string{"aws:RequestedRegion": region},
+				SourceVpce:          sourceVpce,
+				ViaVPCE:             viaVPCE,
+				SCPLevels:           scpLevels,
 			})
 			return dec.Allowed, dec.MatchedSource + ": " + dec.Reason
 		},
@@ -692,6 +714,10 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			sess := sm.Active()
 			if sess == nil {
 				return false, "no active session"
+			}
+			acctID := fmt.Sprint(spec.Params["account_id"])
+			if acctID == "" || acctID == "<nil>" {
+				acctID = sess.AccountID
 			}
 			targetID := fmt.Sprint(spec.Params["instance_id"])
 			if targetID == "<nil>" {
@@ -708,7 +734,7 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			if ok, _ := ec2Store.Get(ctx, sess.ID, "instance", targetID, &inst); !ok || inst.State != "running" || inst.PublicIP == "" {
 				return false, "instance not running with public IP"
 			}
-			igws, _ := ec2cp.ListTyped[ec2cp.InternetGateway](ctx, ec2Store, sess.ID, "igw")
+			igws, _ := ec2cp.ListTypedByAccount[ec2cp.InternetGateway](ctx, ec2Store, sess.ID, acctID, "igw")
 			hasIGW := false
 			for _, g := range igws {
 				if g.VpcID == inst.VpcID {
@@ -719,7 +745,7 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			if !hasIGW {
 				return false, "VPC has no attached Internet Gateway"
 			}
-			sgs, _ := ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, ec2Store, sess.ID, "sg")
+			sgs, _ := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, ec2Store, sess.ID, acctID, "sg")
 			sgOK := false
 			for _, g := range sgs {
 				if !slices.Contains(inst.SecurityGroupIDs, g.ID) {
@@ -734,7 +760,7 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			if !sgOK {
 				return false, fmt.Sprintf("attached SG blocks inbound TCP/%d", port)
 			}
-			acls, _ := ec2cp.ListTyped[ec2cp.NetworkAcl](ctx, ec2Store, sess.ID, "nacl")
+			acls, _ := ec2cp.ListTypedByAccount[ec2cp.NetworkAcl](ctx, ec2Store, sess.ID, acctID, "nacl")
 			if acl, ok := effectiveSubnetNACL(acls, inst.VpcID, inst.SubnetID); ok {
 				if !naclAllowsPort(acl, false, port) {
 					return false, fmt.Sprintf("NACL %s blocks inbound TCP/%d", acl.ID, port)

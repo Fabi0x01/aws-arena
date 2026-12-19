@@ -238,11 +238,11 @@ func TestGatewayEnforcesSCPLevelsAndLazyMemberEmulator(t *testing.T) {
 		Version:   "2012-10-17",
 		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
 	}
-	gw.SetSCPLookup(func(_ context.Context, _, acctID string) (string, [][]iam.PolicyDoc) {
+	gw.SetSCPLookup(func(_ context.Context, _, acctID string) (string, [][]iam.PolicyDoc, error) {
 		if acctID == memberAcct {
-			return "111111111111", [][]iam.PolicyDoc{{allowAll, denyPut}}
+			return "111111111111", [][]iam.PolicyDoc{{allowAll, denyPut}}, nil
 		}
-		return "111111111111", nil
+		return "111111111111", nil, nil
 	})
 	gw.SetAccountValidator(func(_ context.Context, _, acctID string) bool {
 		return acctID == memberAcct
@@ -351,6 +351,62 @@ func TestProxyPreservesHeadContentLengthAndSetsGetContentLength(t *testing.T) {
 	}
 	if getRec.Body.String() != "hello-arena\n" {
 		t.Fatalf("GET unexpected body: %q", getRec.Body.String())
+	}
+}
+
+func TestGatewayCrossAccountResourcePolicyIsolationAndSCPErrorFailClosed(t *testing.T) {
+	gw, _, sess, mgmtCaller, iamStore, eval := setupTestGateway(t)
+	ctx := context.Background()
+
+	memberAcct := "222222222222"
+	memberARN := "arn:aws:iam::" + memberAcct + ":role/Admin"
+	_, _ = iamStore.CreateRole(ctx, sess.ID, memberAcct, "Admin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, memberARN, "All", iam.PolicyDoc{
+		Version: "2012-10-17", Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
+	memberCaller, _ := gw.stsSvc.SeedPrincipal(ctx, sess.ID, memberAcct, memberARN, false)
+
+	// 1. S3 bucket policy written by account 1 must NOT be readable by account 2.
+	polBody := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::same-name/*"}]}`
+	putReq := httptest.NewRequest(http.MethodPut, "/same-name?policy=", strings.NewReader(polBody))
+	SignRequestV4(putReq, []byte(polBody), mgmtCaller.AccessKeyID, mgmtCaller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	putRec := httptest.NewRecorder()
+	gw.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusNoContent {
+		t.Fatalf("mgmt PutBucketPolicy failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "/same-name?policy=", nil)
+	SignRequestV4(getReq, nil, memberCaller.AccessKeyID, memberCaller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	getRec := httptest.NewRecorder()
+	gw.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusNotFound {
+		t.Fatalf("expected member GetBucketPolicy on foreign bucket name to return 404, got %d: %s", getRec.Code, getRec.Body.String())
+	}
+
+	// 2. KMS PutKeyPolicy/GetKeyPolicy targeting another account's full KeyId ARN must return 403.
+	kmsBody := `{"KeyId":"arn:aws:kms:us-east-1:111111111111:key/k-1","PolicyName":"default","Policy":"{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"kms:*\",\"Resource\":\"*\"}]}"}`
+	kReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(kmsBody))
+	kReq.Header.Set("X-Amz-Target", "TrentService.PutKeyPolicy")
+	kReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
+	SignRequestV4(kReq, []byte(kmsBody), memberCaller.AccessKeyID, memberCaller.SecretAccessKey, "us-east-1", "kms", time.Now().UTC())
+	kRec := httptest.NewRecorder()
+	gw.ServeHTTP(kRec, kReq)
+	if kRec.Code != http.StatusForbidden {
+		t.Fatalf("expected cross-account KMS PutKeyPolicy rejected with 403, got %d: %s", kRec.Code, kRec.Body.String())
+	}
+
+	// 3. scpLookup error must fail closed (500/503, never allow).
+	gw.SetSCPLookup(func(context.Context, string, string) (string, [][]iam.PolicyDoc, error) {
+		return "", nil, context.DeadlineExceeded
+	})
+	failReq := httptest.NewRequest(http.MethodGet, "/same-name?policy=", nil)
+	SignRequestV4(failReq, nil, mgmtCaller.AccessKeyID, mgmtCaller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	failRec := httptest.NewRecorder()
+	gw.ServeHTTP(failRec, failReq)
+	if failRec.Code < 500 {
+		t.Fatalf("expected 5xx fail-closed on scpLookup error, got %d: %s", failRec.Code, failRec.Body.String())
 	}
 }
 

@@ -94,9 +94,9 @@ func TestOrganizationsHierarchySCPChainAndMgmtGuard(t *testing.T) {
 	}
 	scpDoc := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`
 	_ = json.Unmarshal(call(mgmt, "CreatePolicy", map[string]any{"Name": "S3Only", "Type": "SERVICE_CONTROL_POLICY", "Content": scpDoc}).Body.Bytes(), &polOut)
-	// Detach FullAWSAccess from Production OU so S3Only restricts it.
-	call(mgmt, "DetachPolicy", map[string]any{"PolicyId": FullAWSAccessPolicyID, "TargetId": ouOut.OU.ID})
+	// Attach S3Only before detaching FullAWSAccess so Production OU always keeps >=1 SCP.
 	call(mgmt, "AttachPolicy", map[string]any{"PolicyId": polOut.Policy.PolicySummary.ID, "TargetId": ouOut.OU.ID})
+	call(mgmt, "DetachPolicy", map[string]any{"PolicyId": FullAWSAccessPolicyID, "TargetId": ouOut.OU.ID})
 
 	mgmtID, levels, err := store.ResolveSCPChain(context.Background(), "s-org", memberID)
 	if err != nil || mgmtID != "111111111111" || len(levels) != 3 {
@@ -120,5 +120,15 @@ func TestOrganizationsHierarchySCPChainAndMgmtGuard(t *testing.T) {
 	under, _ := store.ListAccountsUnderTarget(context.Background(), "s-org", ouOut.OU.ID)
 	if len(under) != 1 || under[0].ID != memberID {
 		t.Fatalf("expected member under OU, got %+v", under)
+	}
+
+	// Detaching the last SCP on a target must fail with ConstraintViolationException.
+	if rec := call(mgmt, "DetachPolicy", map[string]any{"PolicyId": polOut.Policy.PolicySummary.ID, "TargetId": ouOut.OU.ID}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "ConstraintViolationException") {
+		t.Fatalf("expected 400 ConstraintViolationException when detaching last SCP, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Deleting an attached policy must fail with PolicyInUseException.
+	if rec := call(mgmt, "DeletePolicy", map[string]any{"PolicyId": polOut.Policy.PolicySummary.ID}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "PolicyInUseException") {
+		t.Fatalf("expected 400 PolicyInUseException when deleting attached SCP, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

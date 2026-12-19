@@ -20,7 +20,7 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 	case "RunInstances":
 		subID := f.Get("SubnetId")
 		var sub Subnet
-		if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok {
+		if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+subID)
 			return true
 		}
@@ -43,8 +43,13 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 		}
 		var sgs []string
 		for i := 1; i <= 10; i++ {
-			if sg := f.Get(fmt.Sprintf("SecurityGroupId.%d", i)); sg != "" {
-				sgs = append(sgs, sg)
+			if sgID := f.Get(fmt.Sprintf("SecurityGroupId.%d", i)); sgID != "" {
+				var sg SecurityGroup
+				if ok, _ := s.store.Get(ctx, sid, "sg", sgID, &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+					writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+sgID)
+					return true
+				}
+				sgs = append(sgs, sgID)
 			}
 		}
 		if len(sgs) == 0 {
@@ -58,7 +63,8 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 		}
 		pubIP := ""
 		if f.Get("AssociatePublicIpAddress") == "true" || sub.MapPublicIPOnLaunch {
-			existing, _ := ListTypedByAccount[Instance](ctx, s.store, sid, acct, "instance")
+			// Scan session-wide so Public IPs never collide across accounts in reconciler.ingressTargets.
+			existing, _ := ListTyped[Instance](ctx, s.store, sid, "instance")
 			used := make(map[string]bool, len(existing))
 			for _, ex := range existing {
 				if ex.PublicIP != "" {
@@ -125,11 +131,14 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 				break
 			}
 			var inst Instance
-			if ok, _ := s.store.Get(ctx, sid, "instance", id, &inst); ok {
-				inst.State = newState
-				_ = s.store.Put(ctx, sid, acct, reg, "instance", inst.ID, inst)
-				s.emit(sid, "instance", inst.ID)
+			ok, _ := s.store.Get(ctx, sid, "instance", id, &inst)
+			if !ok || !ownsAccount(inst.AccountID, acct) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidInstanceID.NotFound", "instance not found: "+id)
+				return true
 			}
+			inst.State = newState
+			_ = s.store.Put(ctx, sid, acct, reg, "instance", inst.ID, inst)
+			s.emit(sid, "instance", inst.ID)
 			fmt.Fprintf(&items, `<item><instanceId>%s</instanceId><currentState><name>%s</name></currentState></item>`, id, newState)
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<%sResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><instancesSet>%s</instancesSet></%sResponse>`, p.Operation, items.String(), p.Operation))

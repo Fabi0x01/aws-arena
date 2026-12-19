@@ -17,29 +17,31 @@ type sessionSnapshot struct {
 
 // Evaluator enforces AWS IAM policy evaluation in official order with synchronous invalidation.
 type Evaluator struct {
-	store             *Store
-	managementAccount string
-	mu                sync.RWMutex
-	cache             map[string]*sessionSnapshot
+	store        *Store
+	mgmtAccounts map[string]string // sessionID -> management account ID ("*" fallback for legacy callers)
+	mu           sync.RWMutex
+	cache        map[string]*sessionSnapshot
 }
 
 func NewEvaluator(store *Store) *Evaluator {
 	return &Evaluator{
-		store: store,
-		cache: make(map[string]*sessionSnapshot),
+		store:        store,
+		mgmtAccounts: make(map[string]string),
+		cache:        make(map[string]*sessionSnapshot),
 	}
 }
 
 func (e *Evaluator) SetManagementAccountID(accountID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.managementAccount = accountID
+	e.mgmtAccounts["*"] = accountID
 }
 
 func (e *Evaluator) Invalidate(sessionID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.cache, sessionID)
+	delete(e.mgmtAccounts, sessionID)
 }
 
 func (e *Evaluator) snapshot(ctx context.Context, sessionID string) *sessionSnapshot {
@@ -80,14 +82,20 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	snap := e.snapshot(ctx, sessionID)
 
 	identityDocs, boundaryDoc, principal := collectIdentityDocs(snap, req.PrincipalARN)
-	resDocs := collectResourcePolicies(snap.resourcePolicies, req.Resource)
+	resDocs := collectResourcePolicies(snap.resourcePolicies, req.Resource, req.AccountID)
 	vpceDoc := findVPCEPolicy(snap.resourcePolicies, req.SourceVpce)
 
 	vars := buildVars(req)
 
-	e.mu.RLock()
-	mgmtAcct := e.managementAccount
-	e.mu.RUnlock()
+	mgmtAcct := req.ManagementAccountID
+	if mgmtAcct == "" {
+		e.mu.RLock()
+		mgmtAcct = e.mgmtAccounts[sessionID]
+		if mgmtAcct == "" {
+			mgmtAcct = e.mgmtAccounts["*"]
+		}
+		e.mu.RUnlock()
+	}
 
 	levels := req.SCPLevels
 	if len(levels) == 0 && len(req.SCPs) > 0 {
@@ -125,12 +133,9 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	}
 
 	// Step 2: Organizations SCPs (member accounts only; management account bypasses SCP).
-	// Every non-empty hierarchy level (Root -> OU -> Account) must contain an Allow.
+	// Every hierarchy level (Root -> OU -> Account) must contain an Allow (empty level fails closed).
 	if scpsApply {
 		for _, lvl := range levels {
-			if len(lvl) == 0 {
-				continue
-			}
 			if !anyAllow(lvl, req, vars, false) {
 				return EvalDecision{Allowed: false, MatchedSource: "scp_deny", Reason: "denied by organization SCP"}
 			}
@@ -145,7 +150,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	}
 
 	// Root user inside the same account is allowed unless explicitly denied above or blocked by SCP/VPCE.
-	if strings.HasSuffix(req.PrincipalARN, ":root") && strings.Contains(req.PrincipalARN, ":"+req.AccountID+":") {
+	if strings.HasSuffix(req.PrincipalARN, ":root") && extractARNAccount(req.PrincipalARN) == req.AccountID && req.AccountID != "" {
 		return EvalDecision{Allowed: true, MatchedSource: "root_allow", Reason: "allowed as account root"}
 	}
 
@@ -193,12 +198,26 @@ func EvaluateTrustPolicy(trust *PolicyDoc, callerARN, action string, ctxMap map[
 	if trust == nil || len(trust.Statement) == 0 {
 		return false
 	}
-	req := EvalRequest{PrincipalARN: callerARN, Action: action, Resource: "*", Context: ctxMap}
+	req := EvalRequest{
+		AccountID:    extractARNAccount(callerARN),
+		PrincipalARN: callerARN,
+		Action:       action,
+		Resource:     "*",
+		Context:      ctxMap,
+	}
 	vars := buildVars(req)
 	if matchesEffect(*trust, "Deny", req, vars, true) {
 		return false
 	}
 	return matchesEffect(*trust, "Allow", req, vars, true)
+}
+
+func extractARNAccount(arn string) string {
+	parts := strings.Split(arn, ":")
+	if len(parts) >= 5 && parts[0] == "arn" {
+		return parts[4]
+	}
+	return ""
 }
 
 func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDoc, *PolicyDoc, *Principal) {
@@ -252,13 +271,30 @@ func normalizePrincipalARN(arn string) string {
 	return arn
 }
 
-func collectResourcePolicies(all map[string]PolicyDoc, resource string) []PolicyDoc {
+func collectResourcePolicies(all map[string]PolicyDoc, resource, accountID string) []PolicyDoc {
 	var docs []PolicyDoc
 	for arn, doc := range all {
 		if strings.Contains(arn, ":vpc-endpoint/") {
 			continue
 		}
-		if resource == arn || (strings.HasPrefix(arn, "arn:aws:s3:::") && strings.HasPrefix(resource, arn+"/")) {
+		if strings.HasPrefix(arn, "arn:aws:s3:::") {
+			if resource == arn || strings.HasPrefix(resource, arn+"/") {
+				docs = append(docs, doc)
+			}
+			continue
+		}
+		if strings.HasPrefix(arn, "arn:aws:s3::") {
+			rest := strings.TrimPrefix(arn, "arn:aws:s3::")
+			acct, bucket, ok := strings.Cut(rest, ":")
+			if ok && acct == accountID && bucket != "" {
+				unscoped := "arn:aws:s3:::" + bucket
+				if resource == unscoped || strings.HasPrefix(resource, unscoped+"/") {
+					docs = append(docs, doc)
+				}
+			}
+			continue
+		}
+		if resource == arn {
 			docs = append(docs, doc)
 		}
 	}
@@ -282,6 +318,12 @@ func buildVars(req EvalRequest) map[string]string {
 	v := map[string]string{}
 	for k, val := range req.Context {
 		v[strings.ToLower(k)] = val
+	}
+	if req.PrincipalARN != "" {
+		v["aws:principalarn"] = req.PrincipalARN
+	}
+	if pa := extractARNAccount(req.PrincipalARN); pa != "" {
+		v["aws:principalaccount"] = pa
 	}
 	if idx := strings.LastIndex(req.PrincipalARN, ":user/"); idx >= 0 {
 		v["aws:username"] = req.PrincipalARN[idx+len(":user/"):]
@@ -338,8 +380,13 @@ func matchPrincipal(raw any, principalARN, accountID string) bool {
 func matchPrincipalValue(raw any, principalARN, accountID string) bool {
 	switch v := raw.(type) {
 	case string:
-		return v == "*" || v == principalARN || v == normalizePrincipalARN(principalARN) ||
-			(accountID != "" && (v == accountID || v == "arn:aws:iam::"+accountID+":root") && strings.Contains(principalARN, ":"+accountID+":"))
+		if v == "*" || v == principalARN || v == normalizePrincipalARN(principalARN) {
+			return true
+		}
+		if callerAcct := extractARNAccount(principalARN); callerAcct != "" {
+			return v == callerAcct || v == "arn:aws:iam::"+callerAcct+":root"
+		}
+		return false
 	case []any:
 		for _, item := range v {
 			if matchPrincipalValue(item, principalARN, accountID) {

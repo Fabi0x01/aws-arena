@@ -154,3 +154,34 @@ func TestSTSPurgeSessionEscapesXMLAndClampsSessionToken(t *testing.T) {
 		t.Fatalf("expected session token purged")
 	}
 }
+
+func TestSTSAssumeRoleCrossAccountRootTrust(t *testing.T) {
+	storeDB, err := db.Open(filepath.Join(t.TempDir(), "sts-xacct.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer storeDB.Close()
+
+	iamStore := iam.NewStore(storeDB)
+	eval := iam.NewEvaluator(iamStore)
+	svc := NewService(storeDB, iamStore, eval)
+	ctx := context.Background()
+	sid := "s-xacct"
+
+	caller, err := svc.SeedPrincipal(ctx, sid, "111111111111", "arn:aws:iam::111111111111:role/ArenaAdmin", false)
+	if err != nil {
+		t.Fatalf("SeedPrincipal: %v", err)
+	}
+	roleARN, _ := iamStore.CreateRole(ctx, sid, "222222222222", "AuditReadRole", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect: "Allow", Principal: map[string]any{"AWS": "arn:aws:iam::111111111111:root"}, Action: iam.StringOrSlice{"sts:AssumeRole"},
+		}},
+	})
+	eval.Invalidate(sid)
+
+	assumed, err := svc.AssumeRoleInternal(ctx, caller, roleARN, "audit", "", "", 3600)
+	if err != nil || assumed.AccountID != "222222222222" {
+		t.Fatalf("expected cross-account :root trust to allow ArenaAdmin, got err=%v id=%+v", err, assumed)
+	}
+}

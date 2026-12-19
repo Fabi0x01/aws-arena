@@ -41,6 +41,7 @@ type Manager struct {
 	network    string
 	mu         sync.RWMutex
 	instances  map[string]*Instance // key: sessionID|accountID|region
+	stopped    map[string]bool      // stopped session IDs to block late Ensure/Start
 	startingMu sync.Mutex
 	starting   map[string]*sync.Mutex
 }
@@ -51,8 +52,15 @@ func NewManager(d dockerctl.Client, image string) *Manager {
 		image:     image,
 		network:   "aws-arena-mgmt",
 		instances: make(map[string]*Instance),
+		stopped:   make(map[string]bool),
 		starting:  make(map[string]*sync.Mutex),
 	}
+}
+
+func (m *Manager) isStopped(sessionID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.stopped[sessionID]
 }
 
 func (m *Manager) keyLock(key string) *sync.Mutex {
@@ -94,6 +102,9 @@ func instanceKey(sessionID, accountID, region string) string {
 
 // Start launches a hardened aws/aws-emulator container for (sessionID, accountID, region).
 func (m *Manager) Start(ctx context.Context, sessionID, accountID, region string) (*Instance, error) {
+	if m.isStopped(sessionID) {
+		return nil, fmt.Errorf("session %s stopped", sessionID)
+	}
 	name := fmt.Sprintf("aws-arena-emu-%s-%s-%s", sessionID, accountID, region)
 	spec := dockerctl.ContainerSpec{
 		Name:    name,
@@ -151,6 +162,11 @@ func (m *Manager) Start(ctx context.Context, sessionID, accountID, region string
 	}
 
 	m.mu.Lock()
+	if m.stopped[sessionID] {
+		m.mu.Unlock()
+		_ = m.docker.StopRemoveContainer(context.Background(), cid)
+		return nil, fmt.Errorf("session %s stopped", sessionID)
+	}
 	m.instances[instanceKey(sessionID, accountID, region)] = inst
 	m.mu.Unlock()
 	return inst, nil
@@ -224,11 +240,37 @@ func parseCredentialsINI(raw []byte) (string, string) {
 	return ak, sk
 }
 
-// StopSession stops and removes all emulator instances for sessionID.
+// StopSession stops and removes all emulator instances for sessionID and blocks late Ensure/Start races.
 func (m *Manager) StopSession(ctx context.Context, sessionID string) error {
-	m.mu.Lock()
-	var toStop []*Instance
 	prefix := sessionID + "|"
+
+	m.mu.Lock()
+	m.stopped[sessionID] = true
+	var toStop []*Instance
+	for k, inst := range m.instances {
+		if strings.HasPrefix(k, prefix) {
+			toStop = append(toStop, inst)
+			delete(m.instances, k)
+		}
+	}
+	m.mu.Unlock()
+
+	// Drain any in-flight Ensure calls for this session and prune their mutexes.
+	m.startingMu.Lock()
+	var locks []*sync.Mutex
+	for k, lk := range m.starting {
+		if strings.HasPrefix(k, prefix) {
+			locks = append(locks, lk)
+			delete(m.starting, k)
+		}
+	}
+	m.startingMu.Unlock()
+	for _, lk := range locks {
+		lk.Lock()
+		lk.Unlock()
+	}
+
+	m.mu.Lock()
 	for k, inst := range m.instances {
 		if strings.HasPrefix(k, prefix) {
 			toStop = append(toStop, inst)

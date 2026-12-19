@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { OrganizationsPage } from "../pages/OrganizationsPage";
 import { ControlTowerPage } from "../pages/ControlTowerPage";
+import * as api from "../api";
 
 vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
@@ -16,6 +17,9 @@ vi.mock("../api", async (importOriginal) => {
       policies: [{ PolicySummary: { Id: "p-FullAWSAccess", Arn: "arn:pol", Name: "FullAWSAccess", Type: "SERVICE_CONTROL_POLICY", AwsManaged: true }, Content: "{}" }],
       attachments: [{ policy_id: "p-FullAWSAccess", target_id: "r-1111" }],
     })),
+    createOU: vi.fn(async () => {
+      throw new Error("AccessDeniedException: mgmt only");
+    }),
     fetchCTOverview: vi.fn(async () => ({
       landing_zone: { arn: "arn:lz", version: "3.3", status: "ACTIVE", root_id: "r-1111", security_ou_id: "ou-sec", sandbox_ou_id: "ou-sbx", core_accounts: ["333333333333"], regions: ["us-east-1"] },
       catalog: [{ identifier: "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_PUBLIC_SG_SSH", name: "Detect Unrestricted SSH (TCP/22)", behavior: "DETECTIVE", severity: "HIGH", description: "desc" }],
@@ -38,6 +42,39 @@ describe("Multi-account governance pages", () => {
     expect(screen.getByText("Production")).toBeInTheDocument();
     expect(screen.getByText("Workload")).toBeInTheDocument();
     expect(screen.getByText("FullAWSAccess")).toBeInTheDocument();
+  });
+
+  it("keeps Organizations modal open and shows error when createOU fails", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <OrganizationsPage />
+      </QueryClientProvider>
+    );
+    expect(await screen.findByText("o-abc123")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Create OU" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create Organizational Unit" });
+    const input = within(dialog).getByPlaceholderText("Production");
+    fireEvent.change(input, { target: { value: "Staging" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    expect(await screen.findByText("AccessDeniedException: mgmt only")).toBeInTheDocument();
+    expect(within(dialog).getByPlaceholderText("Production")).toHaveValue("Staging");
+  });
+
+  it("shows error state with Retry instead of setup CTA when query fails", async () => {
+    vi.mocked(api.fetchOrgsOverview).mockRejectedValueOnce(new Error("boom-orgs"));
+    vi.mocked(api.fetchCTOverview).mockRejectedValueOnce(new Error("boom-ct"));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <OrganizationsPage />
+        <ControlTowerPage />
+      </QueryClientProvider>
+    );
+    expect(await screen.findByText("boom-orgs")).toBeInTheDocument();
+    expect(await screen.findByText("boom-ct")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Create Organization" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Set up Landing Zone" })).not.toBeInTheDocument();
   });
 
   it("renders Control Tower guardrails and compliance findings", async () => {

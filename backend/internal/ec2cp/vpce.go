@@ -29,9 +29,15 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 		if typ == "" {
 			typ = "Gateway"
 		}
+		vpcID := f.Get("VpcId")
+		var v VPC
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
+			return true
+		}
 		vpce := VpcEndpoint{
 			ID:                newID("vpce"),
-			VpcID:             f.Get("VpcId"),
+			VpcID:             vpcID,
 			AccountID:         acct,
 			Region:            reg,
 			ServiceName:       svcName,
@@ -53,20 +59,24 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 		}
 		if typ == "Interface" && len(vpce.SubnetIDs) > 0 {
 			var sub Subnet
-			if ok, _ := s.store.Get(ctx, sid, "subnet", vpce.SubnetIDs[0], &sub); ok {
-				vpce.ENIIP, _ = AllocateNextIP(sub.CidrBlock, s.store.UsedSubnetIPs(ctx, sid, sub.ID))
+			if ok, _ := s.store.Get(ctx, sid, "subnet", vpce.SubnetIDs[0], &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+vpce.SubnetIDs[0])
+				return true
 			}
+			vpce.ENIIP, _ = AllocateNextIP(sub.CidrBlock, s.store.UsedSubnetIPs(ctx, sid, sub.ID))
 		}
 		if vpce.Type == "Gateway" {
 			for _, rtbID := range vpce.RouteTableIDs {
 				var rtb RouteTable
-				if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); ok {
-					rtb.Routes = append(rtb.Routes, Route{
-						DestinationPrefixList: vpce.ServiceName,
-						VpcEndpointID:         vpce.ID,
-					})
-					_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
+				if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+					writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+rtbID)
+					return true
 				}
+				rtb.Routes = append(rtb.Routes, Route{
+					DestinationPrefixList: vpce.ServiceName,
+					VpcEndpointID:         vpce.ID,
+				})
+				_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
 			}
 		}
 		if vpce.PolicyDocument != "" && s.iamStore != nil {
@@ -88,21 +98,23 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 
 	case "ModifyVpcEndpoint":
 		var vpce VpcEndpoint
-		if ok, _ := s.store.Get(ctx, sid, "vpce", f.Get("VpcEndpointId"), &vpce); ok {
-			if pol := f.Get("PolicyDocument"); pol != "" {
-				vpce.PolicyDocument = pol
-				var doc iam.PolicyDoc
-				if err := json.Unmarshal([]byte(pol), &doc); err == nil && s.iamStore != nil {
-					arn := fmt.Sprintf("arn:aws:ec2:%s:%s:vpc-endpoint/%s", reg, acct, vpce.ID)
-					_ = s.iamStore.SetResourcePolicy(ctx, sid, arn, doc)
-					if s.eval != nil {
-						s.eval.Invalidate(sid)
-					}
+		if ok, _ := s.store.Get(ctx, sid, "vpce", f.Get("VpcEndpointId"), &vpce); !ok || !ownsAccount(vpce.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcEndpointId.NotFound", "vpc endpoint not found: "+f.Get("VpcEndpointId"))
+			return true
+		}
+		if pol := f.Get("PolicyDocument"); pol != "" {
+			vpce.PolicyDocument = pol
+			var doc iam.PolicyDoc
+			if err := json.Unmarshal([]byte(pol), &doc); err == nil && s.iamStore != nil {
+				arn := fmt.Sprintf("arn:aws:ec2:%s:%s:vpc-endpoint/%s", reg, acct, vpce.ID)
+				_ = s.iamStore.SetResourcePolicy(ctx, sid, arn, doc)
+				if s.eval != nil {
+					s.eval.Invalidate(sid)
 				}
 			}
-			_ = s.store.Put(ctx, sid, acct, reg, "vpce", vpce.ID, vpce)
-			s.emit(sid, "vpce", vpce.ID)
 		}
+		_ = s.store.Put(ctx, sid, acct, reg, "vpce", vpce.ID, vpce)
+		s.emit(sid, "vpce", vpce.ID)
 		writeEC2XML(w, http.StatusOK, `<ModifyVpcEndpointResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></ModifyVpcEndpointResponse>`)
 		return true
 
@@ -123,30 +135,32 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 			}
 			var vpce VpcEndpoint
 			ok, _ := s.store.Get(ctx, sid, "vpce", id, &vpce)
-			if ok {
-				// Remove routes referencing this VPCE.
-				rtbs, _ := ListTyped[RouteTable](ctx, s.store, sid, "rtb")
-				for _, rtb := range rtbs {
-					kept := make([]Route, 0, len(rtb.Routes))
-					changed := false
-					for _, rt := range rtb.Routes {
-						if rt.VpcEndpointID == id {
-							changed = true
-							continue
-						}
-						kept = append(kept, rt)
+			if !ok || !ownsAccount(vpce.AccountID, acct) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidVpcEndpointId.NotFound", "vpc endpoint not found: "+id)
+				return true
+			}
+			// Remove routes referencing this VPCE.
+			rtbs, _ := ListTypedByAccount[RouteTable](ctx, s.store, sid, acct, "rtb")
+			for _, rtb := range rtbs {
+				kept := make([]Route, 0, len(rtb.Routes))
+				changed := false
+				for _, rt := range rtb.Routes {
+					if rt.VpcEndpointID == id {
+						changed = true
+						continue
 					}
-					if changed {
-						rtb.Routes = kept
-						_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
-					}
+					kept = append(kept, rt)
 				}
-				if s.iamStore != nil {
-					arn := fmt.Sprintf("arn:aws:ec2:%s:%s:vpc-endpoint/%s", vpce.Region, vpce.AccountID, vpce.ID)
-					_ = s.iamStore.DeleteResourcePolicy(ctx, sid, arn)
-					if s.eval != nil {
-						s.eval.Invalidate(sid)
-					}
+				if changed {
+					rtb.Routes = kept
+					_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
+				}
+			}
+			if s.iamStore != nil {
+				arn := fmt.Sprintf("arn:aws:ec2:%s:%s:vpc-endpoint/%s", vpce.Region, vpce.AccountID, vpce.ID)
+				_ = s.iamStore.DeleteResourcePolicy(ctx, sid, arn)
+				if s.eval != nil {
+					s.eval.Invalidate(sid)
 				}
 			}
 			_ = s.store.Delete(ctx, sid, "vpce", id)

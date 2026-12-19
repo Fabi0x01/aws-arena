@@ -50,25 +50,34 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 
 	case "AttachVolume":
 		var vol Volume
-		if ok, _ := s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol); ok {
-			vol.InstanceID = f.Get("InstanceId")
-			vol.Device = f.Get("Device")
-			vol.State = "in-use"
-			_ = s.store.Put(ctx, sid, acct, reg, "volume", vol.ID, vol)
-			s.emit(sid, "volume", vol.ID)
+		if ok, _ := s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol); !ok || !ownsAccount(vol.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVolume.NotFound", "volume not found: "+f.Get("VolumeId"))
+			return true
 		}
+		var inst Instance
+		if ok, _ := s.store.Get(ctx, sid, "instance", f.Get("InstanceId"), &inst); !ok || !ownsAccount(inst.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidInstanceID.NotFound", "instance not found: "+f.Get("InstanceId"))
+			return true
+		}
+		vol.InstanceID = f.Get("InstanceId")
+		vol.Device = f.Get("Device")
+		vol.State = "in-use"
+		_ = s.store.Put(ctx, sid, acct, reg, "volume", vol.ID, vol)
+		s.emit(sid, "volume", vol.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AttachVolumeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><volumeId>%s</volumeId><instanceId>%s</instanceId><device>%s</device><status>attached</status></AttachVolumeResponse>`, vol.ID, vol.InstanceID, xmlEsc(vol.Device)))
 		return true
 
 	case "DetachVolume":
 		var vol Volume
-		if ok, _ := s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol); ok {
-			vol.InstanceID = ""
-			vol.Device = ""
-			vol.State = "available"
-			_ = s.store.Put(ctx, sid, acct, reg, "volume", vol.ID, vol)
-			s.emit(sid, "volume", vol.ID)
+		if ok, _ := s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol); !ok || !ownsAccount(vol.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVolume.NotFound", "volume not found: "+f.Get("VolumeId"))
+			return true
 		}
+		vol.InstanceID = ""
+		vol.Device = ""
+		vol.State = "available"
+		_ = s.store.Put(ctx, sid, acct, reg, "volume", vol.ID, vol)
+		s.emit(sid, "volume", vol.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DetachVolumeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><volumeId>%s</volumeId><status>detached</status></DetachVolumeResponse>`, vol.ID))
 		return true
 
@@ -88,7 +97,10 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 
 	case "CreateSnapshot":
 		var vol Volume
-		_, _ = s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol)
+		if ok, _ := s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol); !ok || !ownsAccount(vol.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVolume.NotFound", "volume not found: "+f.Get("VolumeId"))
+			return true
+		}
 		snap := Snapshot{
 			ID: newID("snap"), VolumeID: vol.ID, AccountID: acct, Region: reg, SizeGB: vol.SizeGB,
 			Encrypted: vol.Encrypted, KmsKeyID: vol.KmsKeyID, Description: f.Get("Description"), State: "completed",

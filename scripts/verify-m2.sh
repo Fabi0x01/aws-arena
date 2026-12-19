@@ -6,6 +6,7 @@ GW="http://127.0.0.1:4566"
 API="http://127.0.0.1:8080/api/arena"
 
 cleanup_core() {
+  rm -f /tmp/verify-m2.txt /tmp/verify-m2-cookies.txt
   docker rm -f aws-arena-core >/dev/null 2>&1 || true
 }
 trap cleanup_core EXIT
@@ -117,6 +118,19 @@ aws --endpoint-url "$GW" s3 cp /tmp/verify-m2.txt s3://member-isolated-bucket/al
 rm -f /tmp/verify-m2.txt
 echo "  [OK] Member s3:PutObject succeeded after detaching SCP"
 
+# Verify Console BFF switch-role (via Gateway) forwards ASIA session token to /api/console/s3/buckets.
+CUR_SID="$(curl -sf "$API/sessions/current" | python3 -c 'import sys,json; print(json.load(sys.stdin)["session"]["id"])')"
+curl -sf -c /tmp/verify-m2-cookies.txt -H "Host: ${CUR_SID}.console.localhost:8080" -H 'Content-Type: application/json' \
+  -X POST "http://127.0.0.1:8080/api/console/switch-role" \
+  -d "{\"role_arn\":\"arn:aws:iam::${MEMBER_ID}:role/OrganizationAccountAccessRole\",\"session_name\":\"bff-check\"}" >/dev/null
+BFF_S3="$(curl -sf -b /tmp/verify-m2-cookies.txt -H "Host: ${CUR_SID}.console.localhost:8080" "http://127.0.0.1:8080/api/console/s3/buckets")"
+if ! echo "$BFF_S3" | grep -q "member-isolated-bucket"; then
+  echo "Expected BFF /api/console/s3/buckets with ASIA cookie to see member-isolated-bucket, got: $BFF_S3" >&2
+  exit 1
+fi
+rm -f /tmp/verify-m2-cookies.txt
+echo "  [OK] Console BFF switch-role + ASIA X-Amz-Security-Token forwarded to S3"
+
 echo "[verify-m2] Step 3: Verify all 3 M2 scenarios (setup -> FAIL -> AWS CLI fix -> PASS)"
 
 # 3a. m2-scp-locks-out-workload
@@ -131,6 +145,12 @@ echo "  [OK] m2-scp-locks-out-workload: FAIL -> CLI fix -> PASS"
 start_session "m2-cross-account-assume-role"
 assert_check "m2-cross-account-assume-role" "False"
 SEC_ID="$(aws --endpoint-url "$GW" organizations list-accounts --query "Accounts[?Name=='Security'].Id | [0]" --output text)"
+# Verify :root trust allows Management Account ArenaAdmin to assume AuditReadRole directly.
+use_mgmt
+aws --endpoint-url "$GW" sts assume-role \
+  --role-arn "arn:aws:iam::${SEC_ID}:role/AuditReadRole" \
+  --role-session-name "audit-check" >/dev/null
+echo "  [OK] Cross-account :root trust allowed ArenaAdmin -> AuditReadRole"
 assume_member "$SEC_ID"
 aws --endpoint-url "$GW" iam put-role-policy \
   --role-name AuditReadRole \

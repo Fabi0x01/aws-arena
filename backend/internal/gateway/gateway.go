@@ -9,6 +9,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"slices"
@@ -44,7 +45,7 @@ type Gateway struct {
 	emu              *emulator.Manager
 	store            *db.Store
 	vpceLookup       func(vpceID string) *iam.PolicyDoc
-	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc)
+	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
 	accountValidator func(ctx context.Context, sessionID, accountID string) bool
 
 	mu       sync.RWMutex
@@ -114,13 +115,22 @@ func (g *Gateway) RegisterService(service string, h ServiceHandler) {
 	g.handlers[strings.ToLower(service)] = h
 }
 
+func (g *Gateway) ResetClients() {
+	g.clientMu.Lock()
+	defer g.clientMu.Unlock()
+	for id, c := range g.clients {
+		c.CloseIdleConnections()
+		delete(g.clients, id)
+	}
+}
+
 func (g *Gateway) SetVPCEPolicyLookup(fn func(vpceID string) *iam.PolicyDoc) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.vpceLookup = fn
 }
 
-func (g *Gateway) SetSCPLookup(fn func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc)) {
+func (g *Gateway) SetSCPLookup(fn func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.scpLookup = fn
@@ -151,7 +161,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sess := g.sm.Active()
-	if sess == nil {
+	if sess == nil || sess.Status != arena.StatusReady {
 		writeProtocolError(w, parsed.Protocol, http.StatusServiceUnavailable, "SessionUnavailable", "no active AWS Arena session")
 		return
 	}
@@ -220,24 +230,32 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		scpFn := g.scpLookup
 		g.mu.RUnlock()
 		var scpLevels [][]iam.PolicyDoc
+		var mgmtAcct string
 		if scpFn != nil {
-			mgmtAcct, levels := scpFn(r.Context(), sess.ID, caller.AccountID)
-			if mgmtAcct != "" {
-				g.eval.SetManagementAccountID(mgmtAcct)
+			var scpErr error
+			mgmtAcct, scpLevels, scpErr = scpFn(r.Context(), sess.ID, caller.AccountID)
+			if scpErr != nil {
+				recordAudit(r.Context(), g.store, AuditEvent{
+					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
+					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: "InternalError",
+				})
+				writeProtocolError(w, parsed.Protocol, http.StatusInternalServerError, "InternalError", "failed resolving organization SCP chain")
+				return
 			}
-			scpLevels = levels
 		}
 		for _, resARN := range parsed.ResourceARNs {
 			dec := g.eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
-				AccountID:     caller.AccountID,
-				PrincipalARN:  caller.PrincipalARN,
-				Action:        parsed.Action,
-				Resource:      resARN,
-				Context:       parsed.Context,
-				SourceVpce:    sourceVpce,
-				ViaVPCE:       sourceVpce != "",
-				SessionPolicy: caller.SessionPolicy,
-				SCPLevels:     scpLevels,
+				AccountID:           caller.AccountID,
+				ManagementAccountID: mgmtAcct,
+				PrincipalARN:        caller.PrincipalARN,
+				Action:              parsed.Action,
+				Resource:            resARN,
+				Context:             parsed.Context,
+				SourceVpce:          sourceVpce,
+				ViaVPCE:             sourceVpce != "",
+				SessionPolicy:       caller.SessionPolicy,
+				SCPLevels:           scpLevels,
 			})
 			if !dec.Allowed {
 				errCode := "AccessDenied"
@@ -300,7 +318,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request, p *ParsedRequest, sid, accountID string) bool {
 	if p.Service == "s3" {
-		arn := "arn:aws:s3:::" + p.Bucket
+		arn := fmt.Sprintf("arn:aws:s3::%s:%s", accountID, p.Bucket)
 		switch p.Operation {
 		case "PutBucketPolicy":
 			var doc iam.PolicyDoc
@@ -351,7 +369,13 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 				return true
 			}
 			keyARN := payload.KeyId
-			if !strings.HasPrefix(keyARN, "arn:") {
+			if strings.HasPrefix(keyARN, "arn:") {
+				parts := strings.Split(keyARN, ":")
+				if len(parts) >= 5 && parts[4] != "" && parts[4] != accountID {
+					writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account KMS key policy modification is not allowed")
+					return true
+				}
+			} else {
 				keyARN = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", p.Region, accountID, payload.KeyId)
 			}
 			if err := g.iamStore.SetResourcePolicy(r.Context(), sid, keyARN, doc); err != nil {
@@ -369,7 +393,13 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			}
 			_ = json.Unmarshal(p.RawBody, &payload)
 			keyARN := payload.KeyId
-			if !strings.HasPrefix(keyARN, "arn:") {
+			if strings.HasPrefix(keyARN, "arn:") {
+				parts := strings.Split(keyARN, ":")
+				if len(parts) >= 5 && parts[4] != "" && parts[4] != accountID {
+					writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account KMS key policy access is not allowed")
+					return true
+				}
+			} else {
 				keyARN = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", p.Region, accountID, payload.KeyId)
 			}
 			doc, _ := g.iamStore.GetResourcePolicy(r.Context(), sid, keyARN)
@@ -413,6 +443,9 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 		if allowed {
 			var err error
 			inst, err = g.emu.Ensure(r.Context(), sid, accountID, p.Region)
+			if err != nil {
+				log.Printf("emulator Ensure(%s, %s, %s) failed: %v", sid, accountID, p.Region, err)
+			}
 			ok = err == nil && inst != nil
 		}
 	}

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 )
@@ -109,5 +111,65 @@ func TestEmulatorStartHardeningFlags(t *testing.T) {
 	}
 	if spec.Labels["aws-arena.session"] != "sess-abc" {
 		t.Errorf("expected label aws-arena.session=sess-abc, got %q", spec.Labels["aws-arena.session"])
+	}
+}
+
+type slowCopyFakeClient struct {
+	*dockerctl.FakeClient
+	started chan struct{}
+	release chan struct{}
+}
+
+func (f *slowCopyFakeClient) CopyFromContainer(ctx context.Context, cid, path string) ([]byte, error) {
+	select {
+	case <-f.started:
+	default:
+		close(f.started)
+	}
+	<-f.release
+	return f.FakeClient.CopyFromContainer(ctx, cid, path)
+}
+
+func TestEmulatorEnsureRacingWithStopSessionLeaksZeroContainers(t *testing.T) {
+	base := dockerctl.NewFakeClient()
+	base.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")
+	base.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AKIA\naws_secret_access_key = SEC\n")
+	fake := &slowCopyFakeClient{
+		FakeClient: base,
+		started:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+
+	mgr := NewManager(fake, "aws-arena/aws-emulator:local")
+	var wg sync.WaitGroup
+	var ensureErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, ensureErr = mgr.Ensure(context.Background(), "s-race", "222222222222", "us-east-1")
+	}()
+
+	<-fake.started
+	stopDone := make(chan struct{})
+	go func() {
+		_ = mgr.StopSession(context.Background(), "s-race")
+		close(stopDone)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(fake.release)
+	wg.Wait()
+	<-stopDone
+
+	if ensureErr == nil {
+		t.Fatalf("expected Ensure racing with StopSession to return error")
+	}
+	if len(base.Containers) != 0 {
+		t.Fatalf("expected 0 leaked containers after StopSession, got %d", len(base.Containers))
+	}
+	mgr.startingMu.Lock()
+	remaining := len(mgr.starting)
+	mgr.startingMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected m.starting cleaned up, got %d entries", remaining)
 	}
 }

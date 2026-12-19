@@ -35,17 +35,31 @@ export function ControlTowerPage() {
     await qc.invalidateQueries({ queryKey: ["session"] });
   };
 
-  const run = async (fn: () => Promise<unknown>) => {
+  const run = async (fn: () => Promise<unknown>): Promise<boolean> => {
     setErr("");
     try {
       await fn();
       await refresh();
+      return true;
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Operation failed");
+      return false;
     }
   };
 
   if (q.isLoading) return <Box padding="l">Loading Control Tower…</Box>;
+  if (q.isError) {
+    return (
+      <Container header={<Header variant="h1">Control Tower</Header>}>
+        <SpaceBetween size="m">
+          <Alert type="error">
+            {q.error instanceof Error ? q.error.message : "Failed to load Control Tower overview"}
+          </Alert>
+          <Button onClick={() => q.refetch()}>Retry</Button>
+        </SpaceBetween>
+      </Container>
+    );
+  }
   const data = q.data;
   if (!data || !data.landing_zone) {
     return (
@@ -165,11 +179,12 @@ export function ControlTowerPage() {
             <Button onClick={() => setFactoryOpen(false)}>Cancel</Button>
             <Button
               variant="primary"
-              onClick={() => {
-                run(() => provisionCTAccount(acctName, acctEmail, selectedOU));
-                setFactoryOpen(false);
-                setAcctName("");
-                setAcctEmail("");
+              onClick={async () => {
+                if (await run(() => provisionCTAccount(acctName, acctEmail, selectedOU))) {
+                  setFactoryOpen(false);
+                  setAcctName("");
+                  setAcctEmail("");
+                }
               }}
             >
               Provision

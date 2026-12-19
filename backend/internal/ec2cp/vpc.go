@@ -78,12 +78,23 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DeleteVpc":
 		id := f.Get("VpcId")
+		var v VPC
+		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+id)
+			return true
+		}
 		_ = s.store.Delete(ctx, sid, "vpc", id)
 		s.emit(sid, "vpc", id)
 		writeEC2XML(w, http.StatusOK, `<DeleteVpcResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteVpcResponse>`)
 		return true
 
 	case "CreateSubnet":
+		vpcID := f.Get("VpcId")
+		var v VPC
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
+			return true
+		}
 		cidr := f.Get("CidrBlock")
 		routerIP, dnsIP, err := SubnetReservedIPs(cidr)
 		if err != nil {
@@ -94,7 +105,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		if az == "" {
 			az = reg + "a"
 		}
-		sub := Subnet{ID: newID("subnet"), VpcID: f.Get("VpcId"), AccountID: acct, Region: reg, CidrBlock: cidr, AvailabilityZone: az, RouterIP: routerIP, DNSIP: dnsIP}
+		sub := Subnet{ID: newID("subnet"), VpcID: vpcID, AccountID: acct, Region: reg, CidrBlock: cidr, AvailabilityZone: az, RouterIP: routerIP, DNSIP: dnsIP}
 		_ = s.store.Put(ctx, sid, acct, reg, "subnet", sub.ID, sub)
 		s.emit(sid, "subnet", sub.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateSubnetResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><subnet><subnetId>%s</subnetId><vpcId>%s</vpcId><cidrBlock>%s</cidrBlock><availabilityZone>%s</availabilityZone><state>available</state></subnet></CreateSubnetResponse>`, sub.ID, sub.VpcID, xmlEsc(sub.CidrBlock), xmlEsc(sub.AvailabilityZone)))
@@ -111,18 +122,25 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "ModifySubnetAttribute":
 		var sub Subnet
-		if ok, _ := s.store.Get(ctx, sid, "subnet", f.Get("SubnetId"), &sub); ok {
-			if f.Get("MapPublicIpOnLaunch.Value") != "" {
-				sub.MapPublicIPOnLaunch = f.Get("MapPublicIpOnLaunch.Value") == "true"
-			}
-			_ = s.store.Put(ctx, sid, acct, reg, "subnet", sub.ID, sub)
-			s.emit(sid, "subnet", sub.ID)
+		if ok, _ := s.store.Get(ctx, sid, "subnet", f.Get("SubnetId"), &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+f.Get("SubnetId"))
+			return true
 		}
+		if f.Get("MapPublicIpOnLaunch.Value") != "" {
+			sub.MapPublicIPOnLaunch = f.Get("MapPublicIpOnLaunch.Value") == "true"
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "subnet", sub.ID, sub)
+		s.emit(sid, "subnet", sub.ID)
 		writeEC2XML(w, http.StatusOK, `<ModifySubnetAttributeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></ModifySubnetAttributeResponse>`)
 		return true
 
 	case "DeleteSubnet":
 		id := f.Get("SubnetId")
+		var sub Subnet
+		if ok, _ := s.store.Get(ctx, sid, "subnet", id, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+id)
+			return true
+		}
 		_ = s.store.Delete(ctx, sid, "subnet", id)
 		s.emit(sid, "subnet", id)
 		writeEC2XML(w, http.StatusOK, `<DeleteSubnetResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteSubnetResponse>`)
@@ -137,21 +155,30 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "AttachInternetGateway":
 		var igw InternetGateway
-		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); ok {
-			igw.VpcID = f.Get("VpcId")
-			_ = s.store.Put(ctx, sid, acct, reg, "igw", igw.ID, igw)
-			s.emit(sid, "igw", igw.ID)
+		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); !ok || !ownsAccount(igw.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidInternetGatewayID.NotFound", "internet gateway not found: "+f.Get("InternetGatewayId"))
+			return true
 		}
+		var v VPC
+		if ok, _ := s.store.Get(ctx, sid, "vpc", f.Get("VpcId"), &v); !ok || !ownsAccount(v.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+f.Get("VpcId"))
+			return true
+		}
+		igw.VpcID = f.Get("VpcId")
+		_ = s.store.Put(ctx, sid, acct, reg, "igw", igw.ID, igw)
+		s.emit(sid, "igw", igw.ID)
 		writeEC2XML(w, http.StatusOK, `<AttachInternetGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></AttachInternetGatewayResponse>`)
 		return true
 
 	case "DetachInternetGateway":
 		var igw InternetGateway
-		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); ok {
-			igw.VpcID = ""
-			_ = s.store.Put(ctx, sid, acct, reg, "igw", igw.ID, igw)
-			s.emit(sid, "igw", igw.ID)
+		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); !ok || !ownsAccount(igw.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidInternetGatewayID.NotFound", "internet gateway not found: "+f.Get("InternetGatewayId"))
+			return true
 		}
+		igw.VpcID = ""
+		_ = s.store.Put(ctx, sid, acct, reg, "igw", igw.ID, igw)
+		s.emit(sid, "igw", igw.ID)
 		writeEC2XML(w, http.StatusOK, `<DetachInternetGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DetachInternetGatewayResponse>`)
 		return true
 
@@ -169,7 +196,8 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "AllocateAddress":
-		eips, _ := ListTypedByAccount[ElasticIP](ctx, s.store, sid, acct, "eip")
+		// Scan session-wide so EIPs never collide across accounts in reconciler.ingressTargets.
+		eips, _ := ListTyped[ElasticIP](ctx, s.store, sid, "eip")
 		used := make(map[string]bool, len(eips))
 		for _, e := range eips {
 			used[e.PublicIP] = true
@@ -187,9 +215,19 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "CreateNatGateway":
 		subID := f.Get("SubnetId")
 		var sub Subnet
-		_, _ = s.store.Get(ctx, sid, "subnet", subID, &sub)
+		if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+subID)
+			return true
+		}
+		if allocID := f.Get("AllocationId"); allocID != "" {
+			var eip ElasticIP
+			if ok, _ := s.store.Get(ctx, sid, "eip", allocID, &eip); !ok || !ownsAccount(eip.AccountID, acct) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidAllocationID.NotFound", "allocation not found: "+allocID)
+				return true
+			}
+		}
 		privIP, _ := AllocateNextIP(sub.CidrBlock, s.store.UsedSubnetIPs(ctx, sid, subID))
-		nat := NatGateway{ID: newID("nat"), VpcID: sub.VpcID, SubnetID: subID, AllocationID: f.Get("AllocationId"), PrivateIP: privIP, State: "available"}
+		nat := NatGateway{ID: newID("nat"), AccountID: acct, VpcID: sub.VpcID, SubnetID: subID, AllocationID: f.Get("AllocationId"), PrivateIP: privIP, State: "available"}
 		_ = s.store.Put(ctx, sid, acct, reg, "nat", nat.ID, nat)
 		s.emit(sid, "nat", nat.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateNatGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><natGateway><natGatewayId>%s</natGatewayId><vpcId>%s</vpcId><subnetId>%s</subnetId><state>available</state></natGateway></CreateNatGatewayResponse>`, nat.ID, nat.VpcID, nat.SubnetID))
@@ -207,7 +245,10 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "CreateRouteTable":
 		vpcID := f.Get("VpcId")
 		var v VPC
-		_, _ = s.store.Get(ctx, sid, "vpc", vpcID, &v)
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
+			return true
+		}
 		rtb := RouteTable{ID: newID("rtb"), VpcID: vpcID, AccountID: acct, Region: reg, Routes: []Route{{DestinationCidrBlock: v.CidrBlock, GatewayID: "local"}}}
 		_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
 		s.emit(sid, "rtb", rtb.ID)
@@ -223,51 +264,67 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		var rtb RouteTable
-		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); ok {
-			nr := Route{
-				DestinationCidrBlock:   dst,
-				DestinationPrefixList:  f.Get("DestinationPrefixListId"),
-				GatewayID:              f.Get("GatewayId"),
-				NatGatewayID:           f.Get("NatGatewayId"),
-				VpcPeeringConnectionID: f.Get("VpcPeeringConnectionId"),
-			}
-			replaced := false
-			for i := range rtb.Routes {
-				if rtb.Routes[i].DestinationCidrBlock == nr.DestinationCidrBlock && nr.DestinationCidrBlock != "" {
-					rtb.Routes[i] = nr
-					replaced = true
-				}
-			}
-			if !replaced {
-				rtb.Routes = append(rtb.Routes, nr)
-			}
-			_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
-			s.emit(sid, "rtb", rtb.ID)
+		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+f.Get("RouteTableId"))
+			return true
 		}
+		nr := Route{
+			DestinationCidrBlock:   dst,
+			DestinationPrefixList:  f.Get("DestinationPrefixListId"),
+			GatewayID:              f.Get("GatewayId"),
+			NatGatewayID:           f.Get("NatGatewayId"),
+			VpcPeeringConnectionID: f.Get("VpcPeeringConnectionId"),
+		}
+		replaced := false
+		for i := range rtb.Routes {
+			if rtb.Routes[i].DestinationCidrBlock == nr.DestinationCidrBlock && nr.DestinationCidrBlock != "" {
+				rtb.Routes[i] = nr
+				replaced = true
+			}
+		}
+		if !replaced {
+			rtb.Routes = append(rtb.Routes, nr)
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
+		s.emit(sid, "rtb", rtb.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<%sResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></%sResponse>`, p.Operation, p.Operation))
 		return true
 
 	case "DeleteRoute":
 		var rtb RouteTable
-		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); ok {
-			dst := f.Get("DestinationCidrBlock")
-			kept := rtb.Routes[:0]
-			for _, rt := range rtb.Routes {
-				if rt.DestinationCidrBlock != dst {
-					kept = append(kept, rt)
-				}
-			}
-			rtb.Routes = kept
-			_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
-			s.emit(sid, "rtb", rtb.ID)
+		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+f.Get("RouteTableId"))
+			return true
 		}
+		dst := f.Get("DestinationCidrBlock")
+		kept := rtb.Routes[:0]
+		for _, rt := range rtb.Routes {
+			if rt.DestinationCidrBlock != dst {
+				kept = append(kept, rt)
+			}
+		}
+		rtb.Routes = kept
+		_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
+		s.emit(sid, "rtb", rtb.ID)
 		writeEC2XML(w, http.StatusOK, `<DeleteRouteResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteRouteResponse>`)
 		return true
 
 	case "AssociateRouteTable":
 		subID := f.Get("SubnetId")
 		rtbID := f.Get("RouteTableId")
-		rtbs, _ := ListTyped[RouteTable](ctx, s.store, sid, "rtb")
+		var rtb RouteTable
+		if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+rtbID)
+			return true
+		}
+		if subID != "" {
+			var sub Subnet
+			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+subID)
+				return true
+			}
+		}
+		rtbs, _ := ListTypedByAccount[RouteTable](ctx, s.store, sid, acct, "rtb")
 		for _, rt := range rtbs {
 			changed := false
 			filtered := rt.SubnetIDs[:0]
@@ -309,7 +366,13 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "CreateVpcPeeringConnection":
-		pcx := VpcPeering{ID: newID("pcx"), RequesterVpcID: f.Get("VpcId"), AccepterVpcID: f.Get("PeerVpcId"), Status: "pending-acceptance"}
+		reqVPCID := f.Get("VpcId")
+		var rv VPC
+		if ok, _ := s.store.Get(ctx, sid, "vpc", reqVPCID, &rv); !ok || !ownsAccount(rv.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+reqVPCID)
+			return true
+		}
+		pcx := VpcPeering{ID: newID("pcx"), AccountID: acct, RequesterVpcID: reqVPCID, AccepterVpcID: f.Get("PeerVpcId"), Status: "pending-acceptance"}
 		_ = s.store.Put(ctx, sid, acct, reg, "peering", pcx.ID, pcx)
 		s.emit(sid, "peering", pcx.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateVpcPeeringConnectionResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnection><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><status><code>pending-acceptance</code></status></vpcPeeringConnection></CreateVpcPeeringConnectionResponse>`, pcx.ID))
@@ -317,11 +380,20 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "AcceptVpcPeeringConnection":
 		var pcx VpcPeering
-		if ok, _ := s.store.Get(ctx, sid, "peering", f.Get("VpcPeeringConnectionId"), &pcx); ok {
-			pcx.Status = "active"
-			_ = s.store.Put(ctx, sid, acct, reg, "peering", pcx.ID, pcx)
-			s.emit(sid, "peering", pcx.ID)
+		if ok, _ := s.store.Get(ctx, sid, "peering", f.Get("VpcPeeringConnectionId"), &pcx); !ok {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcPeeringConnectionID.NotFound", "peering connection not found: "+f.Get("VpcPeeringConnectionId"))
+			return true
 		}
+		var reqV, accV VPC
+		_, _ = s.store.Get(ctx, sid, "vpc", pcx.RequesterVpcID, &reqV)
+		_, _ = s.store.Get(ctx, sid, "vpc", pcx.AccepterVpcID, &accV)
+		if !ownsAccount(pcx.AccountID, acct) && !ownsAccount(reqV.AccountID, acct) && !ownsAccount(accV.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcPeeringConnectionID.NotFound", "peering connection not found: "+f.Get("VpcPeeringConnectionId"))
+			return true
+		}
+		pcx.Status = "active"
+		_ = s.store.Put(ctx, sid, acct, reg, "peering", pcx.ID, pcx)
+		s.emit(sid, "peering", pcx.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AcceptVpcPeeringConnectionResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnection><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><status><code>active</code></status></vpcPeeringConnection></AcceptVpcPeeringConnectionResponse>`, pcx.ID))
 		return true
 
@@ -335,8 +407,14 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "CreateSecurityGroup":
+		vpcID := f.Get("VpcId")
+		var v VPC
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
+			return true
+		}
 		sg := SecurityGroup{
-			ID: newID("sg"), VpcID: f.Get("VpcId"), AccountID: acct, Region: reg,
+			ID: newID("sg"), VpcID: vpcID, AccountID: acct, Region: reg,
 			Name: f.Get("GroupName"), Description: f.Get("GroupDescription"),
 			Egress: []SGRule{{Protocol: "-1", CidrIP: "0.0.0.0/0"}},
 		}
@@ -399,51 +477,61 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		var sg SecurityGroup
-		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); ok {
-			if p.Operation == "AuthorizeSecurityGroupIngress" {
-				sg.Ingress = append(sg.Ingress, rules...)
-			} else {
-				sg.Egress = append(sg.Egress, rules...)
-			}
-			_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
-			s.emit(sid, "sg", sg.ID)
+		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+f.Get("GroupId"))
+			return true
 		}
+		if p.Operation == "AuthorizeSecurityGroupIngress" {
+			sg.Ingress = append(sg.Ingress, rules...)
+		} else {
+			sg.Egress = append(sg.Egress, rules...)
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
+		s.emit(sid, "sg", sg.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<%sResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></%sResponse>`, p.Operation, p.Operation))
 		return true
 
 	case "RevokeSecurityGroupIngress", "RevokeSecurityGroupEgress":
 		var sg SecurityGroup
-		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); ok {
-			toDrop := parseSGRules(f)
-			filter := func(existing []SGRule) []SGRule {
-				var out []SGRule
-				for _, e := range existing {
-					drop := false
-					for _, d := range toDrop {
-						if e == d {
-							drop = true
-						}
-					}
-					if !drop {
-						out = append(out, e)
+		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+f.Get("GroupId"))
+			return true
+		}
+		toDrop := parseSGRules(f)
+		filter := func(existing []SGRule) []SGRule {
+			var out []SGRule
+			for _, e := range existing {
+				drop := false
+				for _, d := range toDrop {
+					if e == d {
+						drop = true
 					}
 				}
-				return out
+				if !drop {
+					out = append(out, e)
+				}
 			}
-			if p.Operation == "RevokeSecurityGroupIngress" {
-				sg.Ingress = filter(sg.Ingress)
-			} else {
-				sg.Egress = filter(sg.Egress)
-			}
-			_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
-			s.emit(sid, "sg", sg.ID)
+			return out
 		}
+		if p.Operation == "RevokeSecurityGroupIngress" {
+			sg.Ingress = filter(sg.Ingress)
+		} else {
+			sg.Egress = filter(sg.Egress)
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
+		s.emit(sid, "sg", sg.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<%sResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></%sResponse>`, p.Operation, p.Operation))
 		return true
 
 	case "CreateNetworkAcl":
+		vpcID := f.Get("VpcId")
+		var v VPC
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
+			return true
+		}
 		acl := NetworkAcl{
-			ID: newID("acl"), VpcID: f.Get("VpcId"), AccountID: acct, Region: reg,
+			ID: newID("acl"), VpcID: vpcID, AccountID: acct, Region: reg,
 			Entries: []NACLEntry{
 				{RuleNumber: 32767, Protocol: "-1", Action: "deny", Egress: false, CidrBlock: "0.0.0.0/0"},
 				{RuleNumber: 32767, Protocol: "-1", Action: "deny", Egress: true, CidrBlock: "0.0.0.0/0"},
@@ -478,55 +566,71 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		var acl NetworkAcl
-		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); ok {
-			rn, _ := strconv.Atoi(f.Get("RuleNumber"))
-			entry := NACLEntry{
-				RuleNumber: rn,
-				Protocol:   proto,
-				Action:     strings.ToLower(f.Get("RuleAction")),
-				Egress:     f.Get("Egress") == "true",
-				CidrBlock:  cidr,
-				FromPort:   fp,
-				ToPort:     tp,
-			}
-			replaced := false
-			for i := range acl.Entries {
-				if acl.Entries[i].RuleNumber == entry.RuleNumber && acl.Entries[i].Egress == entry.Egress {
-					acl.Entries[i] = entry
-					replaced = true
-				}
-			}
-			if !replaced {
-				acl.Entries = append(acl.Entries, entry)
-			}
-			_ = s.store.Put(ctx, sid, acct, reg, "nacl", acl.ID, acl)
-			s.emit(sid, "nacl", acl.ID)
+		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); !ok || !ownsAccount(acl.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkAclID.NotFound", "network ACL not found: "+f.Get("NetworkAclId"))
+			return true
 		}
+		rn, _ := strconv.Atoi(f.Get("RuleNumber"))
+		entry := NACLEntry{
+			RuleNumber: rn,
+			Protocol:   proto,
+			Action:     strings.ToLower(f.Get("RuleAction")),
+			Egress:     f.Get("Egress") == "true",
+			CidrBlock:  cidr,
+			FromPort:   fp,
+			ToPort:     tp,
+		}
+		replaced := false
+		for i := range acl.Entries {
+			if acl.Entries[i].RuleNumber == entry.RuleNumber && acl.Entries[i].Egress == entry.Egress {
+				acl.Entries[i] = entry
+				replaced = true
+			}
+		}
+		if !replaced {
+			acl.Entries = append(acl.Entries, entry)
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "nacl", acl.ID, acl)
+		s.emit(sid, "nacl", acl.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<%sResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></%sResponse>`, p.Operation, p.Operation))
 		return true
 
 	case "DeleteNetworkAclEntry":
 		var acl NetworkAcl
-		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); ok {
-			rn, _ := strconv.Atoi(f.Get("RuleNumber"))
-			eg := f.Get("Egress") == "true"
-			kept := acl.Entries[:0]
-			for _, e := range acl.Entries {
-				if !(e.RuleNumber == rn && e.Egress == eg) {
-					kept = append(kept, e)
-				}
-			}
-			acl.Entries = kept
-			_ = s.store.Put(ctx, sid, acct, reg, "nacl", acl.ID, acl)
-			s.emit(sid, "nacl", acl.ID)
+		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); !ok || !ownsAccount(acl.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkAclID.NotFound", "network ACL not found: "+f.Get("NetworkAclId"))
+			return true
 		}
+		rn, _ := strconv.Atoi(f.Get("RuleNumber"))
+		eg := f.Get("Egress") == "true"
+		kept := acl.Entries[:0]
+		for _, e := range acl.Entries {
+			if !(e.RuleNumber == rn && e.Egress == eg) {
+				kept = append(kept, e)
+			}
+		}
+		acl.Entries = kept
+		_ = s.store.Put(ctx, sid, acct, reg, "nacl", acl.ID, acl)
+		s.emit(sid, "nacl", acl.ID)
 		writeEC2XML(w, http.StatusOK, `<DeleteNetworkAclEntryResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteNetworkAclEntryResponse>`)
 		return true
 
 	case "ReplaceNetworkAclAssociation":
 		aclID := f.Get("NetworkAclId")
 		subID := f.Get("SubnetId")
-		acls, _ := ListTyped[NetworkAcl](ctx, s.store, sid, "nacl")
+		var acl NetworkAcl
+		if ok, _ := s.store.Get(ctx, sid, "nacl", aclID, &acl); !ok || !ownsAccount(acl.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkAclID.NotFound", "network ACL not found: "+aclID)
+			return true
+		}
+		if subID != "" {
+			var sub Subnet
+			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+subID)
+				return true
+			}
+		}
+		acls, _ := ListTypedByAccount[NetworkAcl](ctx, s.store, sid, acct, "nacl")
 		for _, a := range acls {
 			changed := false
 			filtered := make([]string, 0, len(a.SubnetIDs))

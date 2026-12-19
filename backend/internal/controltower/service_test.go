@@ -114,4 +114,83 @@ func TestControlTowerLandingZonePreventiveAndDetectiveGuardrails(t *testing.T) {
 			t.Errorf("expected COMPLIANT after fix, got %+v", f)
 		}
 	}
+
+	// 5. Member account cannot call EnableControl (preventive or detective), DisableControl, CreateLandingZone, or DeleteLandingZone.
+	if _, _, err := ct.EnableControl(ctx, sid, appAcct.ID, ControlDetectMissingS3VPCE, lz.SandboxOU); err == nil {
+		t.Fatalf("expected member EnableControl detective rejected")
+	}
+	if _, _, err := ct.EnableControl(ctx, sid, appAcct.ID, ControlDisallowRootAccess, lz.SandboxOU); err == nil {
+		t.Fatalf("expected member EnableControl preventive rejected")
+	}
+	if _, _, err := ct.CreateLandingZone(ctx, sid, appAcct.ID, []string{"us-east-1"}); err == nil {
+		t.Fatalf("expected member CreateLandingZone rejected")
+	}
+	// Enable preventive guardrail as mgmt, verify member DisableControl fails and preserves ct_state.
+	if _, _, err := ct.EnableControl(ctx, sid, mgmt, ControlDisallowRootAccess, lz.SandboxOU); err != nil {
+		t.Fatalf("EnableControl DisallowRootAccess: %v", err)
+	}
+	if _, err := ct.DisableControl(ctx, sid, appAcct.ID, ControlDisallowRootAccess, lz.SandboxOU); err == nil {
+		t.Fatalf("expected member DisableControl rejected")
+	}
+	ecs, _ := ct.ListEnabledControls(ctx, sid)
+	foundRoot := false
+	for _, ec := range ecs {
+		if ec.ControlIdentifier == ControlDisallowRootAccess {
+			foundRoot = true
+		}
+	}
+	if !foundRoot {
+		t.Fatalf("expected ControlDisallowRootAccess to remain in ct_state after rejected member disable")
+	}
+	// Verify ControlDisallowRootAccess blocks member :root and allows member admin role.
+	_, rootLevels, _ := orgsStore.ResolveSCPChain(ctx, sid, appAcct.ID)
+	if dec := eval.Evaluate(ctx, sid, iam.EvalRequest{
+		AccountID: appAcct.ID, ManagementAccountID: mgmt,
+		PrincipalARN: "arn:aws:iam::" + appAcct.ID + ":root", Action: "s3:ListAllMyBuckets", Resource: "*", SCPLevels: rootLevels,
+	}); dec.Allowed {
+		t.Fatalf("expected member :root blocked by ControlDisallowRootAccess, got %+v", dec)
+	}
+	if dec := eval.Evaluate(ctx, sid, iam.EvalRequest{
+		AccountID: appAcct.ID, ManagementAccountID: mgmt,
+		PrincipalARN: roleARN, Action: "s3:ListAllMyBuckets", Resource: "*", SCPLevels: rootLevels,
+	}); !dec.Allowed {
+		t.Fatalf("expected member admin role allowed despite ControlDisallowRootAccess, got %+v", dec)
+	}
+	if _, err := ct.DeleteLandingZone(ctx, sid, appAcct.ID); err == nil {
+		t.Fatalf("expected member DeleteLandingZone rejected")
+	}
+
+	// 6. ControlRegionDeny respects non-us-east-1 Landing Zone regions.
+	sidEU := "s-ct-eu"
+	lzEU, _, err := ct.CreateLandingZone(ctx, sidEU, mgmt, []string{"eu-west-1"})
+	if err != nil {
+		t.Fatalf("CreateLandingZone EU: %v", err)
+	}
+	euAcct, err := ct.ProvisionAccount(ctx, sidEU, mgmt, "EUWork", "eu@arena.local", lzEU.SandboxOU, "eu-west-1")
+	if err != nil {
+		t.Fatalf("ProvisionAccount EU: %v", err)
+	}
+	ecEU, _, err := ct.EnableControl(ctx, sidEU, mgmt, ControlRegionDeny, lzEU.SandboxOU)
+	if err != nil {
+		t.Fatalf("EnableControl EU region deny: %v", err)
+	}
+	euRole := "arn:aws:iam::" + euAcct.ID + ":role/Admin"
+	_, _ = iamStore.CreateRole(ctx, sidEU, euAcct.ID, "Admin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sidEU, euRole, "All", iam.PolicyDoc{
+		Version: "2012-10-17", Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sidEU)
+	_, euLevels, _ := orgsStore.ResolveSCPChain(ctx, sidEU, euAcct.ID)
+	if dec := eval.Evaluate(ctx, sidEU, iam.EvalRequest{
+		AccountID: euAcct.ID, ManagementAccountID: mgmt, PrincipalARN: euRole, Action: "ec2:DescribeVpcs", Resource: "*",
+		Context: map[string]string{"aws:RequestedRegion": "eu-west-1"}, SCPLevels: euLevels,
+	}); !dec.Allowed {
+		t.Fatalf("expected eu-west-1 allowed under EU Landing Zone (%s), got %+v", ecEU.Arn, dec)
+	}
+	if dec := eval.Evaluate(ctx, sidEU, iam.EvalRequest{
+		AccountID: euAcct.ID, ManagementAccountID: mgmt, PrincipalARN: euRole, Action: "ec2:DescribeVpcs", Resource: "*",
+		Context: map[string]string{"aws:RequestedRegion": "us-east-1"}, SCPLevels: euLevels,
+	}); dec.Allowed {
+		t.Fatalf("expected us-east-1 denied under EU Landing Zone, got %+v", dec)
+	}
 }

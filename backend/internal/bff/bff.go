@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -134,25 +135,70 @@ func (h *Handler) routes() {
 
 	h.mux.HandleFunc("POST /api/console/switch-role", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		caller := h.resolveCaller(r, sess.ID)
-		if caller == nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
-			return
-		}
 		var req struct {
-			RoleARN     string `json:"role_arn"`
-			SessionName string `json:"session_name"`
-			ExternalID  string `json:"external_id"`
-			Policy      string `json:"policy"`
+			RoleARN        string `json:"role_arn"`
+			SessionName    string `json:"session_name"`
+			ExternalID     string `json:"external_id"`
+			Policy         string `json:"policy"`
+			FromManagement bool   `json:"from_management"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		newID, err := h.deps.STS.AssumeRoleInternal(r.Context(), caller, req.RoleARN, req.SessionName, req.ExternalID, req.Policy, 3600)
-		if err != nil {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		var caller *sts.CallerIdentity
+		if req.FromManagement && h.deps.DefaultCaller != nil {
+			caller = h.deps.DefaultCaller(sess.ID)
+		} else {
+			caller = h.resolveCaller(r, sess.ID)
+		}
+		if caller == nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
 			return
+		}
+
+		var newID *sts.CallerIdentity
+		if h.deps.Gateway != nil {
+			sessName := req.SessionName
+			if sessName == "" {
+				sessName = "console-user"
+			}
+			form := url.Values{
+				"Action":          {"AssumeRole"},
+				"RoleArn":         {req.RoleARN},
+				"RoleSessionName": {sessName},
+				"DurationSeconds": {"3600"},
+			}
+			if req.ExternalID != "" {
+				form.Set("ExternalId", req.ExternalID)
+			}
+			if req.Policy != "" {
+				form.Set("Policy", req.Policy)
+			}
+			hdrs := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+			code, xmlBody := h.callGateway(r.Context(), caller, sess.Regions[0], "sts", http.MethodPost, "/", hdrs, []byte(form.Encode()))
+			if code >= 400 {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": xmlBody})
+				return
+			}
+			ak := extractXMLValue(xmlBody, "AccessKeyId")
+			if ak == "" {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "missing AccessKeyId from STS response"})
+				return
+			}
+			var ok bool
+			newID, ok = h.deps.STS.ResolveAccessKey(ak)
+			if !ok {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed resolving assumed credentials"})
+				return
+			}
+		} else {
+			var err error
+			newID, err = h.deps.STS.AssumeRoleInternal(r.Context(), caller, req.RoleARN, req.SessionName, req.ExternalID, req.Policy, 3600)
+			if err != nil {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 		http.SetCookie(w, &http.Cookie{
 			Name:     consoleCookieName,
@@ -362,6 +408,7 @@ func (h *Handler) routes() {
 		for k, v := range req.Headers {
 			rawReq.Header.Set(k, v)
 		}
+		stampSessionToken(rawReq, caller)
 		gateway.SignRequestV4(rawReq, []byte(req.Body), caller.AccessKeyID, caller.SecretAccessKey, reg, req.Service, time.Now().UTC())
 		rec := httptest.NewRecorder()
 		h.deps.Gateway.ServeHTTP(rec, rawReq)
@@ -407,6 +454,27 @@ func (h *Handler) resolveCaller(r *http.Request, sessionID string) *sts.CallerId
 	return nil
 }
 
+func stampSessionToken(req *http.Request, caller *sts.CallerIdentity) {
+	if caller != nil && strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
+		req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+	}
+}
+
+func extractXMLValue(xmlBody, tag string) string {
+	open := "<" + tag + ">"
+	closeTag := "</" + tag + ">"
+	start := strings.Index(xmlBody, open)
+	if start < 0 {
+		return ""
+	}
+	start += len(open)
+	end := strings.Index(xmlBody[start:], closeTag)
+	if end < 0 {
+		return ""
+	}
+	return xmlBody[start : start+end]
+}
+
 func (h *Handler) callGateway(ctx context.Context, caller *sts.CallerIdentity, region, service, method, path string, headers map[string]string, body []byte) (int, string) {
 	req, err := http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
 	if err != nil {
@@ -415,6 +483,7 @@ func (h *Handler) callGateway(ctx context.Context, caller *sts.CallerIdentity, r
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	stampSessionToken(req, caller)
 	gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, region, service, time.Now().UTC())
 	rec := httptest.NewRecorder()
 	h.deps.Gateway.ServeHTTP(rec, req)

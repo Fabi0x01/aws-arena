@@ -87,16 +87,17 @@ type ManagedPolicy struct {
 }
 
 type EvalRequest struct {
-	AccountID     string
-	PrincipalARN  string
-	Action        string
-	Resource      string
-	Context       map[string]string
-	SourceVpce    string
-	ViaVPCE       bool
-	SessionPolicy *PolicyDoc
-	SCPs          []PolicyDoc
-	SCPLevels     [][]PolicyDoc
+	AccountID           string
+	ManagementAccountID string
+	PrincipalARN        string
+	Action              string
+	Resource            string
+	Context             map[string]string
+	SourceVpce          string
+	ViaVPCE             bool
+	SessionPolicy       *PolicyDoc
+	SCPs                []PolicyDoc
+	SCPLevels           [][]PolicyDoc
 }
 
 type EvalDecision struct {

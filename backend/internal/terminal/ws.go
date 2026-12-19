@@ -15,10 +15,11 @@ import (
 )
 
 type Handler struct {
-	docker        dockerctl.Client
-	ec2Store      *ec2cp.Store
-	sm            *arena.SessionManager
-	defaultCaller func(sessionID string) *sts.CallerIdentity
+	docker         dockerctl.Client
+	ec2Store       *ec2cp.Store
+	sm             *arena.SessionManager
+	defaultCaller  func(sessionID string) *sts.CallerIdentity
+	callerResolver func(r *http.Request, sessionID string) *sts.CallerIdentity
 }
 
 func NewHandler(docker dockerctl.Client, ec2Store *ec2cp.Store, sm *arena.SessionManager) *Handler {
@@ -27,6 +28,10 @@ func NewHandler(docker dockerctl.Client, ec2Store *ec2cp.Store, sm *arena.Sessio
 
 func (h *Handler) SetDefaultCaller(fn func(sessionID string) *sts.CallerIdentity) {
 	h.defaultCaller = fn
+}
+
+func (h *Handler) SetCallerResolver(fn func(r *http.Request, sessionID string) *sts.CallerIdentity) {
+	h.callerResolver = fn
 }
 
 func (h *Handler) validateRequest(w http.ResponseWriter, r *http.Request) (*arena.Session, bool) {
@@ -79,13 +84,20 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 	} else {
 		csNet = "aws-arena-mgmt"
 	}
+	var caller *sts.CallerIdentity
+	if h.callerResolver != nil {
+		caller = h.callerResolver(r, sess.ID)
+	} else if h.defaultCaller != nil {
+		caller = h.defaultCaller(sess.ID)
+	}
 	env := []string{
 		"AWS_ENDPOINT_URL=http://aws-arena-core:4566",
 		"AWS_DEFAULT_REGION=" + sess.Regions[0],
 	}
-	if h.defaultCaller != nil {
-		if id := h.defaultCaller(sess.ID); id != nil {
-			env = append(env, "AWS_ACCESS_KEY_ID="+id.AccessKeyID, "AWS_SECRET_ACCESS_KEY="+id.SecretAccessKey)
+	if caller != nil {
+		env = append(env, "AWS_ACCESS_KEY_ID="+caller.AccessKeyID, "AWS_SECRET_ACCESS_KEY="+caller.SecretAccessKey)
+		if caller.SessionToken != "" {
+			env = append(env, "AWS_SESSION_TOKEN="+caller.SessionToken)
 		}
 	}
 	if _, err := h.docker.RunContainer(ctx, dockerctl.ContainerSpec{
@@ -102,7 +114,20 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	welcome := "AWS Arena CloudShell — session " + sess.ID + " (" + sess.Regions[0] + ")\r\n$ "
+	execEnvCmd := []string{"env"}
+	if caller == nil || caller.SessionToken == "" {
+		execEnvCmd = append(execEnvCmd, "-u", "AWS_SESSION_TOKEN")
+	}
+	execEnvCmd = append(execEnvCmd, "AWS_ENDPOINT_URL=http://aws-arena-core:4566", "AWS_DEFAULT_REGION="+sess.Regions[0])
+	welcomePrin := ""
+	if caller != nil {
+		execEnvCmd = append(execEnvCmd, "AWS_ACCESS_KEY_ID="+caller.AccessKeyID, "AWS_SECRET_ACCESS_KEY="+caller.SecretAccessKey)
+		if caller.SessionToken != "" {
+			execEnvCmd = append(execEnvCmd, "AWS_SESSION_TOKEN="+caller.SessionToken)
+		}
+		welcomePrin = " [" + caller.PrincipalARN + " @ " + caller.AccountID + "]"
+	}
+	welcome := "AWS Arena CloudShell — session " + sess.ID + " (" + sess.Regions[0] + ")" + welcomePrin + "\r\n$ "
 	_ = conn.Write(ctx, websocket.MessageText, []byte(welcome))
 	for {
 		_, data, err := conn.Read(ctx)
@@ -115,7 +140,8 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		stdout, stderr, _, execErr := h.docker.Exec(execCtx, csName, []string{"bash", "-c", line})
+		cmd := append(append([]string(nil), execEnvCmd...), "bash", "-c", line)
+		stdout, stderr, _, execErr := h.docker.Exec(execCtx, csName, cmd)
 		cancel()
 		out := stdout + stderr
 		if execErr != nil {

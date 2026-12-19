@@ -431,9 +431,7 @@ func (s *Store) ResolveSCPChain(ctx context.Context, sessionID, accountID string
 				docs = append(docs, doc)
 			}
 		}
-		if len(docs) > 0 {
-			levels = append(levels, docs)
-		}
+		levels = append(levels, docs)
 	}
 	return org.MasterAccountID, levels, nil
 }

@@ -91,7 +91,21 @@ func (s *Service) GetLandingZone(ctx context.Context, sessionID string) (*Landin
 	return &lz, nil
 }
 
-func (s *Service) CreateLandingZone(ctx context.Context, sessionID, mgmtAccountID string, regions []string) (*LandingZone, string, error) {
+func (s *Service) requireMgmt(ctx context.Context, sessionID, callerAcct string) error {
+	org, err := s.orgs.Store().GetOrganization(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if org != nil && callerAcct != org.MasterAccountID {
+		return orgs.ErrMgmtAccountOnly
+	}
+	return nil
+}
+
+func (s *Service) CreateLandingZone(ctx context.Context, sessionID, callerAcct string, regions []string) (*LandingZone, string, error) {
+	if err := s.requireMgmt(ctx, sessionID, callerAcct); err != nil {
+		return nil, "", err
+	}
 	if existing, _ := s.GetLandingZone(ctx, sessionID); existing != nil {
 		return existing, "op-" + randID(6), nil
 	}
@@ -103,7 +117,7 @@ func (s *Service) CreateLandingZone(ctx context.Context, sessionID, mgmtAccountI
 		return nil, "", err
 	}
 	if org == nil {
-		org, err = s.orgs.CreateOrganization(ctx, sessionID, mgmtAccountID, "ALL")
+		org, err = s.orgs.CreateOrganization(ctx, sessionID, callerAcct, "ALL")
 		if err != nil {
 			return nil, "", err
 		}
@@ -113,24 +127,28 @@ func (s *Service) CreateLandingZone(ctx context.Context, sessionID, mgmtAccountI
 		return nil, "", errors.New("root not found")
 	}
 
-	secOU, err := s.orgs.CreateOrganizationalUnit(ctx, sessionID, org.MasterAccountID, root.ID, "Security")
+	secOU, err := s.orgs.CreateOrganizationalUnit(ctx, sessionID, callerAcct, root.ID, "Security")
 	if err != nil {
 		return nil, "", err
 	}
-	sandboxOU, err := s.orgs.CreateOrganizationalUnit(ctx, sessionID, org.MasterAccountID, root.ID, "Sandbox")
+	sandboxOU, err := s.orgs.CreateOrganizationalUnit(ctx, sessionID, callerAcct, root.ID, "Sandbox")
 	if err != nil {
 		return nil, "", err
 	}
-	_, logAcct, err := s.orgs.CreateAccount(ctx, sessionID, org.MasterAccountID, "Log Archive", "log-archive@arena.local", "OrganizationAccountAccessRole")
+	_, logAcct, err := s.orgs.CreateAccount(ctx, sessionID, callerAcct, "Log Archive", "log-archive@arena.local", "OrganizationAccountAccessRole")
 	if err != nil {
 		return nil, "", err
 	}
-	_ = s.orgs.MoveAccount(ctx, sessionID, org.MasterAccountID, logAcct.ID, secOU.ID)
-	_, auditAcct, err := s.orgs.CreateAccount(ctx, sessionID, org.MasterAccountID, "Audit", "audit@arena.local", "OrganizationAccountAccessRole")
+	if err := s.orgs.MoveAccount(ctx, sessionID, callerAcct, logAcct.ID, secOU.ID); err != nil {
+		return nil, "", err
+	}
+	_, auditAcct, err := s.orgs.CreateAccount(ctx, sessionID, callerAcct, "Audit", "audit@arena.local", "OrganizationAccountAccessRole")
 	if err != nil {
 		return nil, "", err
 	}
-	_ = s.orgs.MoveAccount(ctx, sessionID, org.MasterAccountID, auditAcct.ID, secOU.ID)
+	if err := s.orgs.MoveAccount(ctx, sessionID, callerAcct, auditAcct.ID, secOU.ID); err != nil {
+		return nil, "", err
+	}
 
 	lz := LandingZone{
 		Arn:          fmt.Sprintf("arn:aws:controltower:%s:%s:landingzone/%s", regions[0], org.MasterAccountID, randID(6)),
@@ -149,12 +167,46 @@ func (s *Service) CreateLandingZone(ctx context.Context, sessionID, mgmtAccountI
 	return &lz, "op-" + randID(6), nil
 }
 
-func (s *Service) DeleteLandingZone(ctx context.Context, sessionID string) (string, error) {
-	_, err := s.db.DB().ExecContext(ctx, `DELETE FROM ct_state WHERE session_id=? AND kind='landing_zone'`, sessionID)
+func (s *Service) DeleteLandingZone(ctx context.Context, sessionID, callerAcct string) (string, error) {
+	if err := s.requireMgmt(ctx, sessionID, callerAcct); err != nil {
+		return "", err
+	}
+	ecs, err := s.ListEnabledControls(ctx, sessionID)
+	if err != nil {
+		return "", err
+	}
+	for _, ec := range ecs {
+		if _, err := s.DisableControl(ctx, sessionID, callerAcct, ec.ControlIdentifier, ec.TargetOUID); err != nil {
+			return "", err
+		}
+	}
+	_, err = s.db.DB().ExecContext(ctx, `DELETE FROM ct_state WHERE session_id=?`, sessionID)
 	return "op-" + randID(6), err
 }
 
+func regionDenySCPDoc(regions []string) string {
+	doc := map[string]any{
+		"Version": "2012-10-17",
+		"Statement": []map[string]any{{
+			"Sid":       "GRRegionDeny",
+			"Effect":    "Deny",
+			"NotAction": []string{"iam:*", "sts:*", "organizations:*", "controltower:*", "s3:ListAllMyBuckets"},
+			"Resource":  "*",
+			"Condition": map[string]any{
+				"StringNotEquals": map[string]any{
+					"aws:RequestedRegion": regions,
+				},
+			},
+		}},
+	}
+	b, _ := json.Marshal(doc)
+	return string(b)
+}
+
 func (s *Service) EnableControl(ctx context.Context, sessionID, callerAcct, controlID, targetIdentifier string) (*EnabledControl, string, error) {
+	if err := s.requireMgmt(ctx, sessionID, callerAcct); err != nil {
+		return nil, "", err
+	}
 	if controlID == "" || targetIdentifier == "" {
 		return nil, "", ErrInvalidTarget
 	}
@@ -175,22 +227,32 @@ func (s *Service) EnableControl(ctx context.Context, sessionID, callerAcct, cont
 		}
 	}
 
+	lzRegions := []string{"us-east-1"}
+	if lz, _ := s.GetLandingZone(ctx, sessionID); lz != nil && len(lz.Regions) > 0 {
+		lzRegions = lz.Regions
+	}
+
 	policyID := ""
 	if def.Behavior == "PREVENTIVE" && def.SCPDocument != "" {
+		scpDoc := def.SCPDocument
+		if controlID == ControlRegionDeny {
+			scpDoc = regionDenySCPDoc(lzRegions)
+		}
 		short := strings.Split(controlID, "/")
 		polName := fmt.Sprintf("CT-%s-%s", short[len(short)-1], ouID)
-		pol, err := s.orgs.CreatePolicy(ctx, sessionID, callerAcct, polName, def.Description, "SERVICE_CONTROL_POLICY", def.SCPDocument)
+		pol, err := s.orgs.CreatePolicy(ctx, sessionID, callerAcct, polName, def.Description, "SERVICE_CONTROL_POLICY", scpDoc)
 		if err != nil {
 			return nil, "", err
 		}
 		if err := s.orgs.AttachPolicy(ctx, sessionID, callerAcct, pol.PolicySummary.ID, ouID); err != nil {
+			_ = s.orgs.DeletePolicy(ctx, sessionID, callerAcct, pol.PolicySummary.ID)
 			return nil, "", err
 		}
 		policyID = pol.PolicySummary.ID
 	}
 
 	ec := EnabledControl{
-		Arn:               fmt.Sprintf("arn:aws:controltower:us-east-1:%s:enabledcontrol/%s", callerAcct, stateID),
+		Arn:               fmt.Sprintf("arn:aws:controltower:%s:%s:enabledcontrol/%s", lzRegions[0], callerAcct, stateID),
 		ControlIdentifier: controlID,
 		TargetIdentifier:  targetIdentifier,
 		TargetOUID:        ouID,
@@ -200,12 +262,19 @@ func (s *Service) EnableControl(ctx context.Context, sessionID, callerAcct, cont
 		EnabledAt:         time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := s.putState(ctx, sessionID, "enabled_control", stateID, ec); err != nil {
+		if policyID != "" {
+			_ = s.orgs.DetachPolicy(ctx, sessionID, callerAcct, policyID, ouID)
+			_ = s.orgs.DeletePolicy(ctx, sessionID, callerAcct, policyID)
+		}
 		return nil, "", err
 	}
 	return &ec, "op-" + randID(6), nil
 }
 
 func (s *Service) DisableControl(ctx context.Context, sessionID, callerAcct, controlID, targetIdentifier string) (string, error) {
+	if err := s.requireMgmt(ctx, sessionID, callerAcct); err != nil {
+		return "", err
+	}
 	ouID := parseTargetOUID(targetIdentifier)
 	stateID := controlStateID(controlID, ouID)
 
@@ -216,8 +285,12 @@ func (s *Service) DisableControl(ctx context.Context, sessionID, callerAcct, con
 	if err == nil {
 		var ec EnabledControl
 		if json.Unmarshal([]byte(raw), &ec) == nil && ec.PolicyID != "" {
-			_ = s.orgs.DetachPolicy(ctx, sessionID, callerAcct, ec.PolicyID, ec.TargetOUID)
-			_ = s.orgs.DeletePolicy(ctx, sessionID, callerAcct, ec.PolicyID)
+			if err := s.orgs.DetachPolicy(ctx, sessionID, callerAcct, ec.PolicyID, ec.TargetOUID); err != nil && !errors.Is(err, orgs.ErrEntityNotFound) {
+				return "", err
+			}
+			if err := s.orgs.DeletePolicy(ctx, sessionID, callerAcct, ec.PolicyID); err != nil && !errors.Is(err, orgs.ErrEntityNotFound) {
+				return "", err
+			}
 		}
 	}
 	_, err = s.db.DB().ExecContext(ctx,
@@ -298,7 +371,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	case "CreateLandingZone":
 		lz, opID, err := s.CreateLandingZone(ctx, sid, acct, []string{p.Region})
 		if err != nil {
-			writeErr(http.StatusBadRequest, "ValidationException", err.Error())
+			if errors.Is(err, orgs.ErrMgmtAccountOnly) {
+				writeErr(http.StatusForbidden, "AccessDeniedException", err.Error())
+			} else {
+				writeErr(http.StatusBadRequest, "ValidationException", err.Error())
+			}
 			return true
 		}
 		writeCTJSON(w, http.StatusOK, map[string]any{"arn": lz.Arn, "operationIdentifier": opID})
@@ -323,9 +400,13 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "DeleteLandingZone":
-		opID, err := s.DeleteLandingZone(ctx, sid)
+		opID, err := s.DeleteLandingZone(ctx, sid, acct)
 		if err != nil {
-			writeErr(http.StatusInternalServerError, "InternalServerException", err.Error())
+			if errors.Is(err, orgs.ErrMgmtAccountOnly) {
+				writeErr(http.StatusForbidden, "AccessDeniedException", err.Error())
+			} else {
+				writeErr(http.StatusInternalServerError, "InternalServerException", err.Error())
+			}
 			return true
 		}
 		writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": opID})
@@ -334,7 +415,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	case "EnableControl":
 		ec, opID, err := s.EnableControl(ctx, sid, acct, str("controlIdentifier"), str("targetIdentifier"))
 		if err != nil {
-			writeErr(http.StatusBadRequest, "ValidationException", err.Error())
+			if errors.Is(err, orgs.ErrMgmtAccountOnly) {
+				writeErr(http.StatusForbidden, "AccessDeniedException", err.Error())
+			} else {
+				writeErr(http.StatusBadRequest, "ValidationException", err.Error())
+			}
 			return true
 		}
 		writeCTJSON(w, http.StatusOK, map[string]any{"arn": ec.Arn, "operationIdentifier": opID})
@@ -343,7 +428,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	case "DisableControl":
 		opID, err := s.DisableControl(ctx, sid, acct, str("controlIdentifier"), str("targetIdentifier"))
 		if err != nil {
-			writeErr(http.StatusBadRequest, "ValidationException", err.Error())
+			if errors.Is(err, orgs.ErrMgmtAccountOnly) {
+				writeErr(http.StatusForbidden, "AccessDeniedException", err.Error())
+			} else {
+				writeErr(http.StatusBadRequest, "ValidationException", err.Error())
+			}
 			return true
 		}
 		writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": opID})

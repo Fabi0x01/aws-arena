@@ -48,17 +48,31 @@ export function OrganizationsPage() {
     await qc.invalidateQueries({ queryKey: ["session"] });
   };
 
-  const run = async (fn: () => Promise<unknown>) => {
+  const run = async (fn: () => Promise<unknown>): Promise<boolean> => {
     setErr("");
     try {
       await fn();
       await refresh();
+      return true;
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Operation failed");
+      return false;
     }
   };
 
   if (q.isLoading) return <Box padding="l">Loading Organizations…</Box>;
+  if (q.isError) {
+    return (
+      <Container header={<Header variant="h1">AWS Organizations</Header>}>
+        <SpaceBetween size="m">
+          <Alert type="error">
+            {q.error instanceof Error ? q.error.message : "Failed to load Organizations overview"}
+          </Alert>
+          <Button onClick={() => q.refetch()}>Retry</Button>
+        </SpaceBetween>
+      </Container>
+    );
+  }
   const data = q.data;
   if (!data || !data.organization) {
     return (
@@ -178,7 +192,15 @@ export function OrganizationsPage() {
         footer={
           <SpaceBetween direction="horizontal" size="xs">
             <Button onClick={() => setOuOpen(false)}>Cancel</Button>
-            <Button variant="primary" onClick={() => { run(() => createOU(rootID, ouName)); setOuOpen(false); setOuName(""); }}>
+            <Button
+              variant="primary"
+              onClick={async () => {
+                if (await run(() => createOU(rootID, ouName))) {
+                  setOuOpen(false);
+                  setOuName("");
+                }
+              }}
+            >
               Create
             </Button>
           </SpaceBetween>
@@ -196,7 +218,16 @@ export function OrganizationsPage() {
         footer={
           <SpaceBetween direction="horizontal" size="xs">
             <Button onClick={() => setAcctOpen(false)}>Cancel</Button>
-            <Button variant="primary" onClick={() => { run(() => createOrgAccount(acctName, acctEmail)); setAcctOpen(false); setAcctName(""); setAcctEmail(""); }}>
+            <Button
+              variant="primary"
+              onClick={async () => {
+                if (await run(() => createOrgAccount(acctName, acctEmail))) {
+                  setAcctOpen(false);
+                  setAcctName("");
+                  setAcctEmail("");
+                }
+              }}
+            >
               Create
             </Button>
           </SpaceBetween>
@@ -219,7 +250,14 @@ export function OrganizationsPage() {
         footer={
           <SpaceBetween direction="horizontal" size="xs">
             <Button onClick={() => setMoveAcct("")}>Cancel</Button>
-            <Button variant="primary" onClick={() => { run(() => moveOrgAccount(moveAcct, moveTarget)); setMoveAcct(""); }}>
+            <Button
+              variant="primary"
+              onClick={async () => {
+                if (await run(() => moveOrgAccount(moveAcct, moveTarget))) {
+                  setMoveAcct("");
+                }
+              }}
+            >
               Move
             </Button>
           </SpaceBetween>
@@ -241,7 +279,15 @@ export function OrganizationsPage() {
         footer={
           <SpaceBetween direction="horizontal" size="xs">
             <Button onClick={() => setScpOpen(false)}>Cancel</Button>
-            <Button variant="primary" onClick={() => { run(() => createSCP(scpName, "Custom SCP", scpJson)); setScpOpen(false); setScpName(""); }}>
+            <Button
+              variant="primary"
+              onClick={async () => {
+                if (await run(() => createSCP(scpName, "Custom SCP", scpJson))) {
+                  setScpOpen(false);
+                  setScpName("");
+                }
+              }}
+            >
               Create
             </Button>
           </SpaceBetween>
@@ -264,10 +310,23 @@ export function OrganizationsPage() {
         footer={
           <SpaceBetween direction="horizontal" size="xs">
             <Button onClick={() => setAttachPolicy("")}>Close</Button>
-            <Button onClick={() => { run(() => updateSCPAttachment("detach", attachPolicy, attachTarget)); setAttachPolicy(""); }}>
+            <Button
+              onClick={async () => {
+                if (await run(() => updateSCPAttachment("detach", attachPolicy, attachTarget))) {
+                  setAttachPolicy("");
+                }
+              }}
+            >
               Detach
             </Button>
-            <Button variant="primary" onClick={() => { run(() => updateSCPAttachment("attach", attachPolicy, attachTarget)); setAttachPolicy(""); }}>
+            <Button
+              variant="primary"
+              onClick={async () => {
+                if (await run(() => updateSCPAttachment("attach", attachPolicy, attachTarget))) {
+                  setAttachPolicy("");
+                }
+              }}
+            >
               Attach
             </Button>
           </SpaceBetween>

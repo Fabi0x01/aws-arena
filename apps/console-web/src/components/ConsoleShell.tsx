@@ -1,6 +1,8 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import Alert from "@cloudscape-design/components/alert";
 import AppLayout from "@cloudscape-design/components/app-layout";
 import SideNavigation from "@cloudscape-design/components/side-navigation";
+import SpaceBetween from "@cloudscape-design/components/space-between";
 import TopNavigation from "@cloudscape-design/components/top-navigation";
 import { supportedServices, type CapabilityManifest } from "../capabilities";
 import { switchBack, switchRole, type SessionInfo } from "../api";
@@ -29,7 +31,13 @@ export function ConsoleShell({
   children,
 }: ConsoleShellProps) {
   const [switchOpen, setSwitchOpen] = useState(false);
+  const [switchErr, setSwitchErr] = useState("");
   const [activeRegion, setActiveRegion] = useState(session.regions[0]);
+  useEffect(() => {
+    if (!session.regions.includes(activeRegion) && session.regions[0]) {
+      setActiveRegion(session.regions[0]);
+    }
+  }, [session.regions, activeRegion]);
   const services = supportedServices(manifest);
   const mgmtID = session.management_account_id || session.account_id;
   const memberAccounts = (session.accounts || []).filter((a) => a.id !== mgmtID);
@@ -75,15 +83,25 @@ export function ConsoleShell({
             description: isSwitched ? `Switched (mgmt ${mgmtID})` : `Management Account ${mgmtID}`,
             items: accountMenuItems,
             onItemClick: async ({ detail }) => {
-              if (detail.id === "switch-role") {
-                setSwitchOpen(true);
-              } else if (detail.id === "switch-back") {
-                await switchBack();
-                onRoleChanged("");
-              } else if (detail.id.startsWith("assume:")) {
-                const [, acctId, roleName] = detail.id.split(":");
-                const res = await switchRole(`arn:aws:iam::${acctId}:role/${roleName}`, "console-user");
-                onRoleChanged(res.principal_arn);
+              setSwitchErr("");
+              try {
+                if (detail.id === "switch-role") {
+                  setSwitchOpen(true);
+                } else if (detail.id === "switch-back") {
+                  await switchBack();
+                  onRoleChanged("");
+                } else if (detail.id.startsWith("assume:")) {
+                  const [, acctId, roleName] = detail.id.split(":");
+                  const res = await switchRole(
+                    `arn:aws:iam::${acctId}:role/${roleName}`,
+                    "console-user",
+                    "",
+                    isSwitched
+                  );
+                  onRoleChanged(res.principal_arn);
+                }
+              } catch (e) {
+                setSwitchErr(e instanceof Error ? e.message : "Failed to switch account");
               }
             },
           },
@@ -107,7 +125,16 @@ export function ConsoleShell({
             ]}
           />
         }
-        content={children}
+        content={
+          <SpaceBetween size="m">
+            {switchErr && (
+              <Alert type="error" dismissible onDismiss={() => setSwitchErr("")}>
+                {switchErr}
+              </Alert>
+            )}
+            {children}
+          </SpaceBetween>
+        }
         splitPanelOpen={Boolean(shellTarget)}
         splitPanel={
           shellTarget ? (

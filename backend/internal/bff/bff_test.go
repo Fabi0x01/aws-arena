@@ -248,3 +248,123 @@ func TestBFFHomeAggregatesInParallelAndSwitchRoleUsesRealSTS(t *testing.T) {
 		t.Fatalf("expected HttpOnly console session cookie set")
 	}
 }
+
+type bffHandlerFunc func(http.ResponseWriter, *http.Request, *gateway.ParsedRequest, *sts.CallerIdentity) bool
+
+func (f bffHandlerFunc) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, c *sts.CallerIdentity) bool {
+	return f(w, r, p, c)
+}
+
+func TestBFFSwitchRoleForwardsASIATokenAndRoutesViaGateway(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "bff-asia.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	ec2Store := ec2cp.NewStore(d)
+	ctx := context.Background()
+
+	sess, _ := sm.StartSession(ctx, arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1"}})
+	_, _ = iamStore.CreateRole(ctx, sess.ID, "111111111111", "ArenaAdmin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, sess.StartingPrincipalARN, "Admin", iam.PolicyDoc{
+		Version: "2012-10-17", Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	// Member A (222222222222) and Member B (333333333333) trusting only mgmt :root.
+	trustMgmt := iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"AWS": "arn:aws:iam::111111111111:root"}, Action: iam.StringOrSlice{"sts:AssumeRole"}}},
+	}
+	allowAll := iam.PolicyDoc{
+		Version: "2012-10-17", Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	}
+	roleA, _ := iamStore.CreateRole(ctx, sess.ID, "222222222222", "OrganizationAccountAccessRole", trustMgmt)
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, roleA, "Admin", allowAll)
+	roleB, _ := iamStore.CreateRole(ctx, sess.ID, "333333333333", "OrganizationAccountAccessRole", trustMgmt)
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, roleB, "Admin", allowAll)
+	eval.Invalidate(sess.ID)
+
+	mgmtCaller, _ := stsSvc.SeedPrincipal(ctx, sess.ID, "111111111111", sess.StartingPrincipalARN, false)
+	extra := map[string]gateway.ServiceHandler{
+		"s3": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *gateway.ParsedRequest, c *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte("<ListAllMyBucketsResult><Buckets><Bucket><Name>acct-" + c.AccountID + "</Name></Bucket></Buckets></ListAllMyBucketsResult>"))
+			return true
+		}),
+		"kms": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"Keys":[{"KeyId":"k-1"}]}`))
+			return true
+		}),
+	}
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, extra)
+	h := New(Deps{
+		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store, Gateway: gw,
+		DefaultCaller: func(string) *sts.CallerIdentity { return mgmtCaller },
+	})
+
+	// 1. Switch to Member A through Gateway.
+	swA := httptest.NewRequest(http.MethodPost, "/api/console/switch-role", strings.NewReader(`{"role_arn":"`+roleA+`","session_name":"sa"}`))
+	swA.Host = sess.ID + ".console.localhost:8080"
+	swARec := httptest.NewRecorder()
+	h.ServeHTTP(swARec, swA)
+	if swARec.Code != http.StatusOK || len(swARec.Result().Cookies()) == 0 {
+		t.Fatalf("switch-role to A failed: %d %s", swARec.Code, swARec.Body.String())
+	}
+	cookieA := swARec.Result().Cookies()[0]
+
+	// 2. S3, KMS, Home, and Proxy must all succeed with ASIA token.
+	for _, tc := range []struct {
+		method, path, body, want string
+	}{
+		{http.MethodGet, "/api/console/s3/buckets", "", "acct-222222222222"},
+		{http.MethodGet, "/api/console/kms/keys", "", "k-1"},
+		{http.MethodGet, "/api/console/home", "", `"s3":1`},
+		{http.MethodPost, "/api/console/proxy", `{"service":"s3","action":"ListBuckets","method":"GET","path":"/"}`, "acct-222222222222"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Host = sess.ID + ".console.localhost:8080"
+		req.AddCookie(cookieA)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("%s %s with ASIA cookie failed: code=%d body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Switch directly from Member A to Member B with from_management=true.
+	swB := httptest.NewRequest(http.MethodPost, "/api/console/switch-role", strings.NewReader(`{"role_arn":"`+roleB+`","session_name":"sb","from_management":true}`))
+	swB.Host = sess.ID + ".console.localhost:8080"
+	swB.AddCookie(cookieA)
+	swBRec := httptest.NewRecorder()
+	h.ServeHTTP(swBRec, swB)
+	if swBRec.Code != http.StatusOK || !strings.Contains(swBRec.Body.String(), `"account_id":"333333333333"`) {
+		t.Fatalf("expected from_management switch A->B to succeed, got %d: %s", swBRec.Code, swBRec.Body.String())
+	}
+
+	// 4. Switch-role denied by SCP on Gateway returns 403.
+	denyAssume := iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Deny", Action: iam.StringOrSlice{"sts:AssumeRole"}, Resource: iam.StringOrSlice{"*"}}},
+	}
+	gw.SetSCPLookup(func(context.Context, string, string) (string, [][]iam.PolicyDoc, error) {
+		return "111111111111", [][]iam.PolicyDoc{{allowAll, denyAssume}}, nil
+	})
+	swDeny := httptest.NewRequest(http.MethodPost, "/api/console/switch-role", strings.NewReader(`{"role_arn":"`+roleB+`","session_name":"deny"}`))
+	swDeny.Host = sess.ID + ".console.localhost:8080"
+	swDeny.AddCookie(cookieA)
+	swDenyRec := httptest.NewRecorder()
+	h.ServeHTTP(swDenyRec, swDeny)
+	if swDenyRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when SCP blocks sts:AssumeRole, got %d: %s", swDenyRec.Code, swDenyRec.Body.String())
+	}
+}

@@ -148,8 +148,18 @@ export const fetchCapabilities = () => apiGet<CapabilityManifest>("/api/console/
 export const fetchSession = () => apiGet<SessionInfo>("/api/console/session");
 export const fetchHomeCounts = () => apiGet<Record<string, number>>("/api/console/home");
 
-export const switchRole = (role_arn: string, session_name = "console-user", external_id = "") =>
-  apiPost<{ principal_arn: string; account_id: string }>("/api/console/switch-role", { role_arn, session_name, external_id });
+export const switchRole = (
+  role_arn: string,
+  session_name = "console-user",
+  external_id = "",
+  from_management = false
+) =>
+  apiPost<{ principal_arn: string; account_id: string }>("/api/console/switch-role", {
+    role_arn,
+    session_name,
+    external_id,
+    from_management,
+  });
 export const switchBack = () => apiPost<{ status: string }>("/api/console/switch-back");
 
 export const fetchOrgsOverview = () => apiGet<OrgsOverview>("/api/console/organizations/overview");

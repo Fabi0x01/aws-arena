@@ -6,7 +6,7 @@ import FormField from "@cloudscape-design/components/form-field";
 import Input from "@cloudscape-design/components/input";
 import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
-import type { AccountOption } from "../api";
+import { switchRole, type AccountOption } from "../api";
 
 interface SwitchRoleModalProps {
   visible: boolean;
@@ -26,20 +26,7 @@ export function SwitchRoleModal({ visible, accounts = [], onDismiss, onSwitched 
     setError("");
     setLoading(true);
     try {
-      const res = await fetch("/api/console/switch-role", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          role_arn: roleArn.trim(),
-          session_name: sessionName.trim(),
-          external_id: externalId.trim(),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data?.error || `HTTP ${res.status}`);
-        return;
-      }
+      const data = await switchRole(roleArn.trim(), sessionName.trim(), externalId.trim());
       onSwitched(data.principal_arn);
       onDismiss();
     } catch (e) {

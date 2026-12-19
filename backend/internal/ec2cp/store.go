@@ -25,6 +25,10 @@ func newID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b[:])
 }
 
+func ownsAccount(resourceAcct, callerAcct string) bool {
+	return resourceAcct == "" || callerAcct == "" || resourceAcct == callerAcct
+}
+
 func (s *Store) Put(ctx context.Context, sessionID, accountID, region, kind, id string, val any) error {
 	raw, err := json.Marshal(val)
 	if err != nil {

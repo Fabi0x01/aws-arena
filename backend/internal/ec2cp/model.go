@@ -49,6 +49,7 @@ type ElasticIP struct {
 
 type NatGateway struct {
 	ID           string `json:"id"`
+	AccountID    string `json:"account_id,omitempty"`
 	VpcID        string `json:"vpc_id"`
 	SubnetID     string `json:"subnet_id"`
 	AllocationID string `json:"allocation_id,omitempty"`
@@ -78,6 +79,7 @@ type RouteTable struct {
 
 type VpcPeering struct {
 	ID             string `json:"id"`
+	AccountID      string `json:"account_id,omitempty"`
 	RequesterVpcID string `json:"requester_vpc_id"`
 	AccepterVpcID  string `json:"accepter_vpc_id"`
 	Status         string `json:"status"` // pending-acceptance, active

@@ -323,3 +323,95 @@ func TestIAMEvalMultiLevelSCPLevelsIntersection(t *testing.T) {
 		t.Fatalf("expected Management Account to bypass SCPLevels, got %+v", dec)
 	}
 }
+
+func TestIAMEvalM2RemediationSecurityInvariants(t *testing.T) {
+	store, eval := newTestIAM(t)
+	ctx := context.Background()
+
+	// 1. AWS-GR_DISALLOW_ROOT_ACCESS SCP denies member :root, allows member role, mgmt :root bypasses.
+	disallowRoot := PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect: "Deny", Action: StringOrSlice{"*"}, Resource: StringOrSlice{"*"},
+			Condition: map[string]map[string]any{"StringLike": {"aws:PrincipalArn": "arn:aws:iam::*:root"}},
+		}},
+	}
+	allowAll := PolicyDoc{Version: "2012-10-17", Statement: []Statement{{Effect: "Allow", Action: StringOrSlice{"*"}, Resource: StringOrSlice{"*"}}}}
+	sid := "s-root-gr"
+	memberRole := "arn:aws:iam::222222222222:role/Admin"
+	_, _ = store.CreateRole(ctx, sid, "222222222222", "Admin", PolicyDoc{})
+	_ = store.PutInlinePolicy(ctx, sid, memberRole, "All", allowAll)
+	eval.Invalidate(sid)
+
+	levels := [][]PolicyDoc{{allowAll, disallowRoot}}
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{
+		AccountID: "222222222222", ManagementAccountID: "111111111111",
+		PrincipalARN: "arn:aws:iam::222222222222:root", Action: "s3:ListAllMyBuckets", Resource: "*", SCPLevels: levels,
+	}); dec.Allowed || dec.MatchedSource != "explicit_deny" {
+		t.Fatalf("expected member :root denied by AWS-GR_DISALLOW_ROOT_ACCESS, got %+v", dec)
+	}
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{
+		AccountID: "222222222222", ManagementAccountID: "111111111111",
+		PrincipalARN: memberRole, Action: "s3:ListAllMyBuckets", Resource: "*", SCPLevels: levels,
+	}); !dec.Allowed {
+		t.Fatalf("expected member role allowed despite AWS-GR_DISALLOW_ROOT_ACCESS, got %+v", dec)
+	}
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{
+		AccountID: "111111111111", ManagementAccountID: "111111111111",
+		PrincipalARN: "arn:aws:iam::111111111111:root", Action: "s3:ListAllMyBuckets", Resource: "*", SCPLevels: levels,
+	}); !dec.Allowed {
+		t.Fatalf("expected mgmt :root to bypass AWS-GR_DISALLOW_ROOT_ACCESS, got %+v", dec)
+	}
+
+	// 2. EvaluateTrustPolicy allows :root trust for same-account role and rejects substring spoofing.
+	trustRoot := &PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect: "Allow", Principal: map[string]any{"AWS": "arn:aws:iam::111111111111:root"}, Action: StringOrSlice{"sts:AssumeRole"},
+		}},
+	}
+	if !EvaluateTrustPolicy(trustRoot, "arn:aws:iam::111111111111:role/ArenaAdmin", "sts:AssumeRole", nil) {
+		t.Fatalf("expected :root trust policy to allow arn:aws:iam::111111111111:role/ArenaAdmin")
+	}
+	if EvaluateTrustPolicy(trustRoot, "arn:aws:iam::333333333333:role/foo:111111111111:bar", "sts:AssumeRole", nil) {
+		t.Fatalf("expected :root trust policy to reject substring-spoofed account in role name")
+	}
+
+	// 3. Empty SCP level fails closed.
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{
+		AccountID: "222222222222", ManagementAccountID: "111111111111",
+		PrincipalARN: memberRole, Action: "s3:ListAllMyBuckets", Resource: "*", SCPLevels: [][]PolicyDoc{{allowAll}, {}},
+	}); dec.Allowed || dec.MatchedSource != "scp_deny" {
+		t.Fatalf("expected empty SCP level to fail closed with scp_deny, got %+v", dec)
+	}
+
+	// 4. Session-scoped ManagementAccountID does not bleed across sessions.
+	sid2 := "s-other"
+	role2 := "arn:aws:iam::333333333333:role/Admin"
+	_, _ = store.CreateRole(ctx, sid2, "333333333333", "Admin", PolicyDoc{})
+	_ = store.PutInlinePolicy(ctx, sid2, role2, "All", allowAll)
+	eval.Invalidate(sid2)
+	if dec := eval.Evaluate(ctx, sid2, EvalRequest{
+		AccountID: "333333333333", ManagementAccountID: "999999999999",
+		PrincipalARN: role2, Action: "ec2:TerminateInstances", Resource: "*",
+		SCPLevels: [][]PolicyDoc{{PolicyDoc{Version: "2012-10-17", Statement: []Statement{{Effect: "Deny", Action: StringOrSlice{"ec2:TerminateInstances"}, Resource: StringOrSlice{"*"}}}}}},
+	}); dec.Allowed {
+		t.Fatalf("expected non-mgmt account in sid2 denied, got %+v", dec)
+	}
+
+	// 5. Account-scoped S3 resource policy does not apply to another account.
+	_ = store.SetResourcePolicy(ctx, sid, "arn:aws:s3::222222222222:shared", PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{{Effect: "Deny", Principal: "*", Action: StringOrSlice{"s3:GetObject"}, Resource: StringOrSlice{"arn:aws:s3:::shared/*"}}},
+	})
+	role1 := "arn:aws:iam::111111111111:role/Admin"
+	_, _ = store.CreateRole(ctx, sid, "111111111111", "Admin", PolicyDoc{})
+	_ = store.PutInlinePolicy(ctx, sid, role1, "All", allowAll)
+	eval.Invalidate(sid)
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "222222222222", PrincipalARN: memberRole, Action: "s3:GetObject", Resource: "arn:aws:s3:::shared/k"}); dec.Allowed {
+		t.Fatalf("expected account 222222222222 denied by its scoped bucket policy, got %+v", dec)
+	}
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "111111111111", PrincipalARN: role1, Action: "s3:GetObject", Resource: "arn:aws:s3:::shared/k"}); !dec.Allowed {
+		t.Fatalf("expected account 111111111111 unaffected by account 222222222222 bucket policy, got %+v", dec)
+	}
+}
