@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -13,7 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
@@ -96,8 +100,20 @@ func main() {
 		GatewayInternalAddr: envOr("ARENA_INTERNAL_GW", "aws-arena-core:4568"),
 	})
 
+	var defaultCallersMu sync.RWMutex
 	defaultCallers := make(map[string]*sts.CallerIdentity)
-	sm := arena.NewSessionManager(store, docker, emu, rec.TeardownSession)
+	sm := arena.NewSessionManager(store, docker, emu, func(ctx context.Context, sid string) error {
+		defaultCallersMu.Lock()
+		delete(defaultCallers, sid)
+		defaultCallersMu.Unlock()
+		stsSvc.PurgeSession(sid)
+		eval.Invalidate(sid)
+		_ = docker.DisconnectNetwork(ctx, "aws-arena-cs-"+sid, "aws-arena-core")
+		return rec.TeardownSession(ctx, sid)
+	})
+	iamSvc.SetAccessKeyHook(func(ctx context.Context, sid, acct, prinARN, ak, sk string) {
+		_ = stsSvc.RegisterAccessKey(ctx, sid, acct, prinARN, ak, sk)
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -114,9 +130,12 @@ func main() {
 	})
 
 	seedCaller := func(sid string) *sts.CallerIdentity {
+		defaultCallersMu.RLock()
 		if id, ok := defaultCallers[sid]; ok {
+			defaultCallersMu.RUnlock()
 			return id
 		}
+		defaultCallersMu.RUnlock()
 		sess := sm.Active()
 		if sess == nil || sess.ID != sid {
 			return nil
@@ -138,7 +157,9 @@ func main() {
 		if err != nil {
 			return nil
 		}
+		defaultCallersMu.Lock()
 		defaultCallers[sid] = id
+		defaultCallersMu.Unlock()
 		return id
 	}
 
@@ -174,6 +195,7 @@ func main() {
 		DefaultCaller: seedCaller,
 	})
 	termHandler := terminal.NewHandler(docker, ec2Store, sm)
+	termHandler.SetDefaultCaller(seedCaller)
 	imdsSrv := imds.NewServer(ec2Store, iamStore, stsSvc, func() string {
 		if s := sm.Active(); s != nil {
 			return s.ID
@@ -181,8 +203,8 @@ func main() {
 		return ""
 	})
 
-	arenaDist := envOr("ARENA_WEB_DIST", "/app/web/arena")
-	consoleDist := envOr("CONSOLE_WEB_DIST", "/app/web/console")
+	arenaSPA := newSPAHandler(envOr("ARENA_WEB_DIST", "/app/web/arena"))
+	consoleSPA := newSPAHandler(envOr("CONSOLE_WEB_DIST", "/app/web/console"))
 
 	hostRouter := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
@@ -204,7 +226,7 @@ func main() {
 				termHandler.ServeEC2(w, r, instID)
 				return
 			}
-			serveSPA(consoleDist, w, r)
+			consoleSPA.ServeHTTP(w, r)
 		case strings.HasSuffix(host, ".ingress.localhost"):
 			routerName, targetIP, port, ok := rec.ResolveIngressTarget(host)
 			if !ok {
@@ -222,7 +244,7 @@ func main() {
 				arenaAPI.ServeHTTP(w, r)
 				return
 			}
-			serveSPA(arenaDist, w, r)
+			arenaSPA.ServeHTTP(w, r)
 		}
 	})
 
@@ -242,14 +264,34 @@ func main() {
 	log.Fatal(http.ListenAndServe(":8080", hostRouter))
 }
 
-func serveSPA(dir string, w http.ResponseWriter, r *http.Request) {
-	clean := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
-	full := filepath.Join(dir, clean)
-	if st, err := os.Stat(full); err == nil && !st.IsDir() {
-		http.ServeFile(w, r, full)
-		return
+func newSPAHandler(dir string) http.HandlerFunc {
+	absDir, _ := filepath.Abs(dir)
+	root, _ := os.OpenRoot(absDir)
+	return func(w http.ResponseWriter, r *http.Request) {
+		rawPath := r.URL.EscapedPath()
+		if decoded, err := url.PathUnescape(rawPath); err == nil {
+			rawPath = decoded
+		}
+		for _, seg := range strings.Split(rawPath, "/") {
+			if seg == ".." {
+				http.Error(w, "invalid path", http.StatusBadRequest)
+				return
+			}
+		}
+		rel := strings.TrimPrefix(filepath.Clean("/"+rawPath), "/")
+		if root != nil && rel != "" && rel != "." {
+			if f, err := root.Open(rel); err == nil {
+				st, stErr := f.Stat()
+				if stErr == nil && !st.IsDir() {
+					defer f.Close()
+					http.ServeContent(w, r, st.Name(), st.ModTime(), f)
+					return
+				}
+				_ = f.Close()
+			}
+		}
+		http.ServeFile(w, r, filepath.Join(absDir, "index.html"))
 	}
-	http.ServeFile(w, r, filepath.Join(dir, "index.html"))
 }
 
 func buildActionExecutor(gw *gateway.Gateway, getCaller func(string) *sts.CallerIdentity, sm *arena.SessionManager, _ *ec2cp.Store, _ dockerctl.Client) arena.ActionExecutor {
@@ -347,6 +389,46 @@ func extractXMLFields(data []byte, out map[string]any) {
 	}
 }
 
+func naclAllowsPort(acl ec2cp.NetworkAcl, egress bool, port int) bool {
+	return naclAllowsRange(acl, egress, port, port)
+}
+
+func naclAllowsRange(acl ec2cp.NetworkAcl, egress bool, fromPort, toPort int) bool {
+	entries := make([]ec2cp.NACLEntry, 0, len(acl.Entries))
+	for _, e := range acl.Entries {
+		if e.Egress == egress {
+			entries = append(entries, e)
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].RuleNumber < entries[j].RuleNumber })
+	for _, e := range entries {
+		proto := strings.ToLower(e.Protocol)
+		if proto != "-1" && proto != "all" && proto != "6" && proto != "tcp" {
+			continue
+		}
+		covers := proto == "-1" || proto == "all" || (e.FromPort == 0 && e.ToPort == 0) || (e.FromPort <= fromPort && e.ToPort >= toPort)
+		if !covers {
+			continue
+		}
+		return strings.EqualFold(e.Action, "allow")
+	}
+	return false
+}
+
+func effectiveSubnetNACL(acls []ec2cp.NetworkAcl, vpcID, subnetID string) (ec2cp.NetworkAcl, bool) {
+	for _, a := range acls {
+		if a.VpcID == vpcID && slices.Contains(a.SubnetIDs, subnetID) {
+			return a, true
+		}
+	}
+	for _, a := range acls {
+		if a.VpcID == vpcID && a.IsDefault {
+			return a, true
+		}
+	}
+	return ec2cp.NetworkAcl{}, false
+}
+
 func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {
 	return arena.CheckDeps{
 		AssertResource: func(ctx context.Context, spec arena.CheckSpec) (bool, string) {
@@ -368,7 +450,7 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 						continue
 					}
 					for _, r := range g.Ingress {
-						if expect == "ingress_tcp_80" && (r.Protocol == "tcp" || r.Protocol == "6") && r.FromPort <= 80 && r.ToPort >= 80 {
+						if expect == "ingress_tcp_80" && (r.Protocol == "tcp" || r.Protocol == "6") && r.FromPort <= 80 && r.ToPort >= 80 && (r.CidrIP != "" || r.SourceSecurityGroupID != "") {
 							return true, "SG " + g.ID + " allows inbound TCP/80"
 						}
 					}
@@ -384,10 +466,8 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 					if targetID != "" && a.ID != targetID {
 						continue
 					}
-					for _, e := range a.Entries {
-						if expect == "egress_ephemeral" && e.Egress && e.Action == "allow" && e.FromPort <= 1024 && e.ToPort >= 65535 {
-							return true, "NACL " + a.ID + " allows outbound ephemeral 1024-65535"
-						}
+					if expect == "egress_ephemeral" && naclAllowsRange(a, true, 1024, 65535) {
+						return true, "NACL " + a.ID + " allows outbound ephemeral 1024-65535"
 					}
 				}
 				return false, "no NACL allows outbound ephemeral 1024-65535"
@@ -454,39 +534,105 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			if sess == nil {
 				return false, "no active session"
 			}
-			insts, _ := ec2cp.ListTyped[ec2cp.Instance](ctx, ec2Store, sess.ID, "instance")
-			for _, i := range insts {
-				if i.State == "running" && i.PublicIP != "" {
-					sgs, _ := ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, ec2Store, sess.ID, "sg")
-					sgOK := false
-					for _, g := range sgs {
-						for _, r := range g.Ingress {
-							if (r.Protocol == "tcp" || r.Protocol == "6") && r.FromPort <= 80 && r.ToPort >= 80 {
-								sgOK = true
-							}
-						}
-					}
-					if sgOK {
-						return true, "probe OK for " + i.PublicIP
+			targetID := fmt.Sprint(spec.Params["instance_id"])
+			if targetID == "<nil>" {
+				targetID = ""
+			}
+			port := 80
+			if p, err := strconv.Atoi(fmt.Sprint(spec.Params["port"])); err == nil && p > 0 {
+				port = p
+			}
+			var inst ec2cp.Instance
+			if targetID == "" {
+				return false, "missing instance_id"
+			}
+			if ok, _ := ec2Store.Get(ctx, sess.ID, "instance", targetID, &inst); !ok || inst.State != "running" || inst.PublicIP == "" {
+				return false, "instance not running with public IP"
+			}
+			igws, _ := ec2cp.ListTyped[ec2cp.InternetGateway](ctx, ec2Store, sess.ID, "igw")
+			hasIGW := false
+			for _, g := range igws {
+				if g.VpcID == inst.VpcID {
+					hasIGW = true
+					break
+				}
+			}
+			if !hasIGW {
+				return false, "VPC has no attached Internet Gateway"
+			}
+			sgs, _ := ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, ec2Store, sess.ID, "sg")
+			sgOK := false
+			for _, g := range sgs {
+				if !slices.Contains(inst.SecurityGroupIDs, g.ID) {
+					continue
+				}
+				for _, r := range g.Ingress {
+					if (r.Protocol == "tcp" || r.Protocol == "6" || r.Protocol == "-1") && ((r.FromPort == 0 && r.ToPort == 0) || (r.FromPort <= port && r.ToPort >= port)) && (r.CidrIP != "" || r.SourceSecurityGroupID != "") {
+						sgOK = true
 					}
 				}
 			}
-			return false, "probe blocked by SG/NACL"
+			if !sgOK {
+				return false, fmt.Sprintf("attached SG blocks inbound TCP/%d", port)
+			}
+			acls, _ := ec2cp.ListTyped[ec2cp.NetworkAcl](ctx, ec2Store, sess.ID, "nacl")
+			if acl, ok := effectiveSubnetNACL(acls, inst.VpcID, inst.SubnetID); ok {
+				if !naclAllowsPort(acl, false, port) {
+					return false, fmt.Sprintf("NACL %s blocks inbound TCP/%d", acl.ID, port)
+				}
+				if !naclAllowsRange(acl, true, 1024, 65535) {
+					return false, fmt.Sprintf("NACL %s blocks outbound ephemeral 1024-65535", acl.ID)
+				}
+			}
+			return true, fmt.Sprintf("probe OK for %s (%s:%d)", inst.ID, inst.PublicIP, port)
 		},
 		AssertKMS: func(ctx context.Context, spec arena.CheckSpec) (bool, string) {
 			sess := sm.Active()
+			if sess == nil {
+				return false, "no active session"
+			}
 			caller := getCaller(sess.ID)
 			if caller == nil {
 				return false, "no caller"
 			}
-			body, _ := json.Marshal(map[string]string{"KeyId": fmt.Sprint(spec.Params["key_id"]), "Plaintext": "YXJlbmE="})
-			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("X-Amz-Target", "TrentService.Encrypt")
-			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-			gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, sess.Regions[0], "kms", time.Now().UTC())
-			rec := httptest.NewRecorder()
-			gw.ServeHTTP(rec, req)
-			return rec.Code == http.StatusOK, fmt.Sprintf("HTTP %d", rec.Code)
+			keyID := fmt.Sprint(spec.Params["key_id"])
+			encBody, _ := json.Marshal(map[string]string{"KeyId": keyID, "Plaintext": base64.StdEncoding.EncodeToString([]byte("arena"))})
+			encReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(encBody))
+			encReq.Header.Set("X-Amz-Target", "TrentService.Encrypt")
+			encReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			gateway.SignRequestV4(encReq, encBody, caller.AccessKeyID, caller.SecretAccessKey, sess.Regions[0], "kms", time.Now().UTC())
+			encRec := httptest.NewRecorder()
+			gw.ServeHTTP(encRec, encReq)
+			if encRec.Code != http.StatusOK {
+				return false, fmt.Sprintf("Encrypt HTTP %d", encRec.Code)
+			}
+			var encOut struct {
+				CiphertextBlob string `json:"CiphertextBlob"`
+			}
+			if err := json.Unmarshal(encRec.Body.Bytes(), &encOut); err != nil || encOut.CiphertextBlob == "" {
+				return false, "Encrypt missing CiphertextBlob"
+			}
+			decBody, _ := json.Marshal(map[string]string{"CiphertextBlob": encOut.CiphertextBlob})
+			decReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(decBody))
+			decReq.Header.Set("X-Amz-Target", "TrentService.Decrypt")
+			decReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			gateway.SignRequestV4(decReq, decBody, caller.AccessKeyID, caller.SecretAccessKey, sess.Regions[0], "kms", time.Now().UTC())
+			decRec := httptest.NewRecorder()
+			gw.ServeHTTP(decRec, decReq)
+			if decRec.Code != http.StatusOK {
+				return false, fmt.Sprintf("Decrypt HTTP %d", decRec.Code)
+			}
+			var decOut struct {
+				Plaintext string `json:"Plaintext"`
+			}
+			if err := json.Unmarshal(decRec.Body.Bytes(), &decOut); err != nil {
+				return false, "Decrypt bad JSON"
+			}
+			raw, err := base64.StdEncoding.DecodeString(decOut.Plaintext)
+			if err != nil || string(raw) != "arena" {
+				return false, "Decrypt plaintext mismatch"
+			}
+			return true, "KMS Encrypt/Decrypt round-trip OK"
 		},
 		ResolveDNS: func(ctx context.Context, spec arena.CheckSpec) (bool, string) {
 			sess := sm.Active()
@@ -496,8 +642,18 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			host := fmt.Sprint(spec.Params["hostname"])
 			vpces, _ := ec2cp.ListTyped[ec2cp.VpcEndpoint](ctx, ec2Store, sess.ID, "vpce")
 			for _, v := range vpces {
+				if v.State != "available" {
+					continue
+				}
+				if v.Type == "Interface" && !v.PrivateDNSEnabled {
+					continue
+				}
+				if v.Type == "Gateway" && len(v.RouteTableIDs) == 0 {
+					continue
+				}
 				parts := strings.Split(v.ServiceName, ".")
-				if strings.HasPrefix(host, parts[len(parts)-1]+".") {
+				svcShort := parts[len(parts)-1]
+				if len(parts) >= 4 && host == fmt.Sprintf("%s.%s.amazonaws.com", svcShort, v.Region) {
 					return true, host + " -> " + v.ID
 				}
 			}

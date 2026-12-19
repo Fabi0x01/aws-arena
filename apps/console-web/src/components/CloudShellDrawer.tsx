@@ -24,9 +24,19 @@ export function CloudShellDrawer({ open, targetPath, title, onClose }: CloudShel
     const ws = new WebSocket(`${proto}//${window.location.host}${targetPath}`);
     let buf = "";
     ws.onmessage = (ev) => term.write(String(ev.data));
+    ws.onerror = () => term.write("\r\n[connection error]\r\n");
+    ws.onclose = (ev) => {
+      if (ev.code !== 1000) {
+        term.write(`\r\n[disconnected: code ${ev.code}]\r\n`);
+      }
+    };
     term.onData((data) => {
       if (data === "\r") {
-        ws.send(buf);
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(buf);
+        } else {
+          term.write("\r\n[shell not connected]\r\n");
+        }
         buf = "";
       } else if (data === "\u007f") {
         if (buf.length > 0) {

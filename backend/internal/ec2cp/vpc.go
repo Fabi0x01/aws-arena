@@ -20,13 +20,20 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	switch p.Operation {
 	case "CreateVpc":
 		cidr := f.Get("CidrBlock")
+		if err := ValidateCIDR(cidr); err != nil {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+			return true
+		}
 		if s.hostCIDRs != nil {
-			if bridges, err := s.hostCIDRs(ctx); err == nil {
-				for _, b := range bridges {
-					if Overlaps(cidr, b) {
-						writeEC2Error(w, http.StatusBadRequest, "InvalidVpcRange", fmt.Sprintf("CIDR %s overlaps host Docker network %s", cidr, b))
-						return true
-					}
+			bridges, err := s.hostCIDRs(ctx)
+			if err != nil {
+				writeEC2Error(w, http.StatusInternalServerError, "InternalError", "failed to inspect host Docker networks: "+err.Error())
+				return true
+			}
+			for _, b := range bridges {
+				if Overlaps(cidr, b) {
+					writeEC2Error(w, http.StatusBadRequest, "InvalidVpcRange", fmt.Sprintf("CIDR %s overlaps host Docker network %s", cidr, b))
+					return true
 				}
 			}
 		}
@@ -163,7 +170,16 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "AllocateAddress":
 		eips, _ := ListTyped[ElasticIP](ctx, s.store, sid, "eip")
-		eip := ElasticIP{AllocationID: newID("eipalloc"), PublicIP: fmt.Sprintf("198.51.100.%d", len(eips)+10), AccountID: acct, Region: reg}
+		used := make(map[string]bool, len(eips))
+		for _, e := range eips {
+			used[e.PublicIP] = true
+		}
+		pubIP := allocatePublicIP(used, "198.51.100")
+		if pubIP == "" {
+			writeEC2Error(w, http.StatusBadRequest, "AddressLimitExceeded", "elastic IP pool exhausted")
+			return true
+		}
+		eip := ElasticIP{AllocationID: newID("eipalloc"), PublicIP: pubIP, AccountID: acct, Region: reg}
 		_ = s.store.Put(ctx, sid, acct, reg, "eip", eip.AllocationID, eip)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AllocateAddressResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><allocationId>%s</allocationId><publicIp>%s</publicIp><domain>vpc</domain></AllocateAddressResponse>`, eip.AllocationID, eip.PublicIP))
 		return true
@@ -199,10 +215,17 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "CreateRoute", "ReplaceRoute":
+		dst := f.Get("DestinationCidrBlock")
+		if dst != "" {
+			if err := ValidateCIDR(dst); err != nil {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+				return true
+			}
+		}
 		var rtb RouteTable
 		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); ok {
 			nr := Route{
-				DestinationCidrBlock:   f.Get("DestinationCidrBlock"),
+				DestinationCidrBlock:   dst,
 				DestinationPrefixList:  f.Get("DestinationPrefixListId"),
 				GatewayID:              f.Get("GatewayId"),
 				NatGatewayID:           f.Get("NatGatewayId"),
@@ -324,17 +347,59 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeSecurityGroups":
 		sgs, _ := ListTyped[SecurityGroup](ctx, s.store, sid, "sg")
+		formatRules := func(rules []SGRule) string {
+			var rb strings.Builder
+			for _, rl := range rules {
+				var ranges, pairs strings.Builder
+				if rl.CidrIP != "" {
+					fmt.Fprintf(&ranges, `<item><cidrIp>%s</cidrIp></item>`, xmlEsc(rl.CidrIP))
+				}
+				if rl.SourceSecurityGroupID != "" {
+					fmt.Fprintf(&pairs, `<item><groupId>%s</groupId></item>`, xmlEsc(rl.SourceSecurityGroupID))
+				}
+				fmt.Fprintf(&rb, `<item><ipProtocol>%s</ipProtocol><fromPort>%d</fromPort><toPort>%d</toPort><ipRanges>%s</ipRanges><groups>%s</groups></item>`,
+					xmlEsc(rl.Protocol), rl.FromPort, rl.ToPort, ranges.String(), pairs.String())
+			}
+			return rb.String()
+		}
 		var items strings.Builder
 		for _, g := range sgs {
-			fmt.Fprintf(&items, `<item><groupId>%s</groupId><groupName>%s</groupName><vpcId>%s</vpcId><groupDescription>%s</groupDescription></item>`, g.ID, xmlEsc(g.Name), g.VpcID, xmlEsc(g.Description))
+			fmt.Fprintf(&items, `<item><groupId>%s</groupId><groupName>%s</groupName><vpcId>%s</vpcId><groupDescription>%s</groupDescription><ipPermissions>%s</ipPermissions><ipPermissionsEgress>%s</ipPermissionsEgress></item>`,
+				g.ID, xmlEsc(g.Name), g.VpcID, xmlEsc(g.Description), formatRules(g.Ingress), formatRules(g.Egress))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSecurityGroupsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><securityGroupInfo>%s</securityGroupInfo></DescribeSecurityGroupsResponse>`, items.String()))
 		return true
 
 	case "AuthorizeSecurityGroupIngress", "AuthorizeSecurityGroupEgress":
+		rules := parseSGRules(f)
+		for _, rl := range rules {
+			if err := ValidateProtocol(rl.Protocol); err != nil {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+				return true
+			}
+			if err := ValidatePort(rl.FromPort); err != nil {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+				return true
+			}
+			if err := ValidatePort(rl.ToPort); err != nil {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+				return true
+			}
+			if rl.CidrIP != "" {
+				if err := ValidateCIDR(rl.CidrIP); err != nil {
+					writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+					return true
+				}
+			}
+			if rl.SourceSecurityGroupID != "" {
+				if err := ValidateSafeID(rl.SourceSecurityGroupID); err != nil {
+					writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+					return true
+				}
+			}
+		}
 		var sg SecurityGroup
 		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); ok {
-			rules := parseSGRules(f)
 			if p.Operation == "AuthorizeSecurityGroupIngress" {
 				sg.Ingress = append(sg.Ingress, rules...)
 			} else {
@@ -390,17 +455,37 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "CreateNetworkAclEntry", "ReplaceNetworkAclEntry":
+		proto := f.Get("Protocol")
+		cidr := f.Get("CidrBlock")
+		fp, _ := strconv.Atoi(f.Get("PortRange.From"))
+		tp, _ := strconv.Atoi(f.Get("PortRange.To"))
+		if err := ValidateProtocol(proto); err != nil {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+			return true
+		}
+		if err := ValidatePort(fp); err != nil {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+			return true
+		}
+		if err := ValidatePort(tp); err != nil {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+			return true
+		}
+		if cidr != "" {
+			if err := ValidateCIDR(cidr); err != nil {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+				return true
+			}
+		}
 		var acl NetworkAcl
 		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); ok {
 			rn, _ := strconv.Atoi(f.Get("RuleNumber"))
-			fp, _ := strconv.Atoi(f.Get("PortRange.From"))
-			tp, _ := strconv.Atoi(f.Get("PortRange.To"))
 			entry := NACLEntry{
 				RuleNumber: rn,
-				Protocol:   f.Get("Protocol"),
+				Protocol:   proto,
 				Action:     strings.ToLower(f.Get("RuleAction")),
 				Egress:     f.Get("Egress") == "true",
-				CidrBlock:  f.Get("CidrBlock"),
+				CidrBlock:  cidr,
 				FromPort:   fp,
 				ToPort:     tp,
 			}
@@ -443,8 +528,21 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		subID := f.Get("SubnetId")
 		acls, _ := ListTyped[NetworkAcl](ctx, s.store, sid, "nacl")
 		for _, a := range acls {
+			changed := false
+			filtered := make([]string, 0, len(a.SubnetIDs))
+			for _, x := range a.SubnetIDs {
+				if x == subID {
+					changed = true
+					continue
+				}
+				filtered = append(filtered, x)
+			}
+			a.SubnetIDs = filtered
 			if a.ID == aclID && subID != "" {
 				a.SubnetIDs = append(a.SubnetIDs, subID)
+				changed = true
+			}
+			if changed {
 				_ = s.store.Put(ctx, sid, acct, reg, "nacl", a.ID, a)
 			}
 		}
@@ -456,7 +554,21 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		acls, _ := ListTyped[NetworkAcl](ctx, s.store, sid, "nacl")
 		var items strings.Builder
 		for _, a := range acls {
-			fmt.Fprintf(&items, `<item><networkAclId>%s</networkAclId><vpcId>%s</vpcId><default>%t</default></item>`, a.ID, a.VpcID, a.IsDefault)
+			var entries strings.Builder
+			for _, e := range a.Entries {
+				portXML := ""
+				if e.FromPort > 0 || e.ToPort > 0 {
+					portXML = fmt.Sprintf(`<portRange><from>%d</from><to>%d</to></portRange>`, e.FromPort, e.ToPort)
+				}
+				fmt.Fprintf(&entries, `<item><ruleNumber>%d</ruleNumber><protocol>%s</protocol><ruleAction>%s</ruleAction><egress>%t</egress><cidrBlock>%s</cidrBlock>%s</item>`,
+					e.RuleNumber, xmlEsc(e.Protocol), xmlEsc(e.Action), e.Egress, xmlEsc(e.CidrBlock), portXML)
+			}
+			var assocs strings.Builder
+			for _, subID := range a.SubnetIDs {
+				fmt.Fprintf(&assocs, `<item><networkAclId>%s</networkAclId><subnetId>%s</subnetId></item>`, a.ID, xmlEsc(subID))
+			}
+			fmt.Fprintf(&items, `<item><networkAclId>%s</networkAclId><vpcId>%s</vpcId><default>%t</default><entrySet>%s</entrySet><associationSet>%s</associationSet></item>`,
+				a.ID, a.VpcID, a.IsDefault, entries.String(), assocs.String())
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeNetworkAclsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><networkAclSet>%s</networkAclSet></DescribeNetworkAclsResponse>`, items.String()))
 		return true

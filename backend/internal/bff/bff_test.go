@@ -14,10 +14,60 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
+
+func TestBFFProxyRequiresActionAndValidatesPath(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "bffp.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1"}})
+	caller, _ := stsSvc.SeedPrincipal(context.Background(), sess.ID, "111111111111", sess.StartingPrincipalARN, false)
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, nil)
+	h := New(Deps{Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2cp.NewStore(d), Gateway: gw, DefaultCaller: func(string) *sts.CallerIdentity { return caller }})
+
+	// Empty action must return 400.
+	req := httptest.NewRequest(http.MethodPost, "/api/console/proxy", strings.NewReader(`{"service":"s3","action":"","path":"/"}`))
+	req.Host = sess.ID + ".console.localhost:8080"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty action, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Unsupported action must return 501.
+	req2 := httptest.NewRequest(http.MethodPost, "/api/console/proxy", strings.NewReader(`{"service":"organizations","action":"CreateAccount","path":"/"}`))
+	req2.Host = sess.ID + ".console.localhost:8080"
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 for unsupported op, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	// Malformed URL path must return 400 (no panic).
+	req3 := httptest.NewRequest(http.MethodPost, "/api/console/proxy", strings.NewReader(`{"service":"s3","action":"ListBuckets","path":"://bad"}`))
+	req3.Host = sess.ID + ".console.localhost:8080"
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed path, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+}
 
 func setupTestBFF(t *testing.T) (*Handler, *arena.Session, *iam.Store, *iam.Evaluator, *sts.Service) {
 	t.Helper()

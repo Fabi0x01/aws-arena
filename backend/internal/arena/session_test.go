@@ -93,3 +93,42 @@ func TestSessionManagerSweepOrphansOnStartup(t *testing.T) {
 		t.Fatalf("expected zero leftover resources, got c=%d n=%d v=%d", len(fake.Containers), len(fake.Networks), len(fake.Volumes))
 	}
 }
+
+func TestSessionManagerCleansUpFirstRegionWhenSecondRegionFails(t *testing.T) {
+	fake := dockerctl.NewFakeClient()
+	sm := newTestSessionManager(t, fake)
+	// Fail on second emulator container start.
+	fake.ExecFn = func(_ context.Context, _ string, _ []string) (string, string, int, error) {
+		return "", "", 0, nil
+	}
+	sm2 := &failingSecondEmulatorFake{FakeClient: fake}
+	emu := newFailingEmulatorManager(sm2)
+	sm = NewSessionManager(sm.store, sm2, emu, nil)
+	_, err := sm.StartSession(context.Background(), StartSessionRequest{
+		AccountID: "111111111111",
+		Regions:   []string{"us-east-1", "us-west-2"},
+	})
+	if err == nil {
+		t.Fatalf("expected error on second region failure")
+	}
+	if len(sm2.Containers) != 0 {
+		t.Fatalf("expected region 1 emulator cleaned up on region 2 failure, got %v", sm2.Containers)
+	}
+}
+
+type failingSecondEmulatorFake struct {
+	*dockerctl.FakeClient
+	runs int
+}
+
+func (f *failingSecondEmulatorFake) RunContainer(ctx context.Context, spec dockerctl.ContainerSpec) (string, error) {
+	f.runs++
+	if f.runs == 2 {
+		return "", errors.New("boom region 2")
+	}
+	return f.FakeClient.RunContainer(ctx, spec)
+}
+
+func newFailingEmulatorManager(d dockerctl.Client) *emulator.Manager {
+	return emulator.NewManager(d, "aws-arena/aws-emulator:local")
+}

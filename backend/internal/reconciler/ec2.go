@@ -50,9 +50,14 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 	lim := limitsForType(inst.InstanceType)
 	netName := fmt.Sprintf("aws-arena-%s-%s", sessionID, inst.SubnetID)
 
-	// Attach EBS Docker volumes currently in-use on this instance.
+	// Attach EBS Docker volumes currently in-use on this instance & configure subnet DNS.
 	var binds []string
+	var dnsServers []string
 	if r.store != nil {
+		var sub ec2cp.Subnet
+		if ok, _ := r.store.Get(ctx, sessionID, "subnet", inst.SubnetID, &sub); ok && sub.RouterIP != "" {
+			dnsServers = []string{sub.RouterIP}
+		}
 		vols, _ := ec2cp.ListTyped[ec2cp.Volume](ctx, r.store, sessionID, "volume")
 		for _, v := range vols {
 			if v.InstanceID == inst.ID && v.State == "in-use" {
@@ -68,6 +73,7 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 		Image:       image,
 		Network:     netName,
 		IP:          inst.PrivateIP,
+		DNS:         dnsServers,
 		CapDrop:     []string{"ALL"},
 		SecurityOpt: []string{"no-new-privileges"},
 		Binds:       binds,
@@ -103,9 +109,16 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 		}
 	}
 
-	inst.ContainerID = cid
 	if r.store != nil {
-		_ = r.store.Put(ctx, sessionID, inst.AccountID, inst.Region, "instance", inst.ID, inst)
+		var latest ec2cp.Instance
+		if ok, _ := r.store.Get(ctx, sessionID, "instance", inst.ID, &latest); ok {
+			if latest.State == "stopped" || latest.State == "terminated" {
+				_ = r.docker.StopRemoveContainer(ctx, cid)
+				return nil
+			}
+			latest.ContainerID = cid
+			_ = r.store.Put(ctx, sessionID, latest.AccountID, latest.Region, "instance", latest.ID, latest)
+		}
 	}
 	r.mu.Lock()
 	r.ec2Containers[inst.ID] = cid

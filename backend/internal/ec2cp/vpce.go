@@ -20,6 +20,11 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 
 	switch p.Operation {
 	case "CreateVpcEndpoint":
+		svcName := f.Get("ServiceName")
+		if err := ValidateVPCEServiceName(svcName); err != nil {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+			return true
+		}
 		typ := f.Get("VpcEndpointType")
 		if typ == "" {
 			typ = "Gateway"
@@ -29,7 +34,7 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 			VpcID:             f.Get("VpcId"),
 			AccountID:         acct,
 			Region:            reg,
-			ServiceName:       f.Get("ServiceName"),
+			ServiceName:       svcName,
 			Type:              typ,
 			PrivateDNSEnabled: f.Get("PrivateDnsEnabled") != "false" && typ == "Interface",
 			PolicyDocument:    f.Get("PolicyDocument"),
@@ -115,6 +120,34 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 			id := f.Get(fmt.Sprintf("VpcEndpointId.%d", i))
 			if id == "" {
 				break
+			}
+			var vpce VpcEndpoint
+			ok, _ := s.store.Get(ctx, sid, "vpce", id, &vpce)
+			if ok {
+				// Remove routes referencing this VPCE.
+				rtbs, _ := ListTyped[RouteTable](ctx, s.store, sid, "rtb")
+				for _, rtb := range rtbs {
+					kept := make([]Route, 0, len(rtb.Routes))
+					changed := false
+					for _, rt := range rtb.Routes {
+						if rt.VpcEndpointID == id {
+							changed = true
+							continue
+						}
+						kept = append(kept, rt)
+					}
+					if changed {
+						rtb.Routes = kept
+						_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
+					}
+				}
+				if s.iamStore != nil {
+					arn := fmt.Sprintf("arn:aws:ec2:%s:%s:vpc-endpoint/%s", vpce.Region, vpce.AccountID, vpce.ID)
+					_ = s.iamStore.DeleteResourcePolicy(ctx, sid, arn)
+					if s.eval != nil {
+						s.eval.Invalidate(sid)
+					}
+				}
 			}
 			_ = s.store.Delete(ctx, sid, "vpce", id)
 			s.emit(sid, "vpce", id)

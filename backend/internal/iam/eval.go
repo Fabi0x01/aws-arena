@@ -157,7 +157,13 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	identityAllow := anyAllow(identityDocs, req, vars, false)
 
 	// Same-account allow if either identity OR resource policy allows; cross-account needs both (except role trust handled in STS).
-	sameAccount := principal == nil || principal.AccountID == req.AccountID
+	callerAcct := ""
+	if principal != nil {
+		callerAcct = principal.AccountID
+	} else if parts := strings.Split(req.PrincipalARN, ":"); len(parts) >= 5 {
+		callerAcct = parts[4]
+	}
+	sameAccount := callerAcct != "" && callerAcct == req.AccountID
 	if resourceAllow && (sameAccount || identityAllow) {
 		return EvalDecision{Allowed: true, MatchedSource: "resource_policy", Reason: "allowed by resource-based policy"}
 	}
@@ -293,7 +299,7 @@ func matchesEffect(doc PolicyDoc, effect string, req EvalRequest, vars map[strin
 		if !matchResource(st, req.Resource, vars) {
 			continue
 		}
-		if !matchConditions(st.Condition, vars) {
+		if !matchConditions(st.Condition, vars, effect) {
 			continue
 		}
 		return true
@@ -306,11 +312,11 @@ func matchPrincipal(raw any, principalARN, accountID string) bool {
 	case string:
 		return p == "*" || p == principalARN
 	case map[string]any:
-		if awsP, ok := p["AWS"]; ok {
-			return matchPrincipalValue(awsP, principalARN, accountID)
+		if awsP, ok := p["AWS"]; ok && matchPrincipalValue(awsP, principalARN, accountID) {
+			return true
 		}
-		if svcP, ok := p["Service"]; ok {
-			return matchPrincipalValue(svcP, principalARN, accountID)
+		if svcP, ok := p["Service"]; ok && matchPrincipalValue(svcP, principalARN, accountID) {
+			return true
 		}
 	}
 	return false
@@ -382,11 +388,11 @@ func substVars(s string, vars map[string]string) string {
 	return s
 }
 
-func matchConditions(conds map[string]map[string]any, vars map[string]string) bool {
+func matchConditions(conds map[string]map[string]any, vars map[string]string, effect string) bool {
 	for op, kv := range conds {
 		for key, expected := range kv {
-			actual := vars[strings.ToLower(key)]
-			if !evalConditionOp(op, actual, expected) {
+			actual, exists := vars[strings.ToLower(key)]
+			if !evalConditionOp(op, actual, exists, expected, effect) {
 				return false
 			}
 		}
@@ -394,10 +400,13 @@ func matchConditions(conds map[string]map[string]any, vars map[string]string) bo
 	return true
 }
 
-func evalConditionOp(op, actual string, expected any) bool {
+func evalConditionOp(op, actual string, exists bool, expected any, effect string) bool {
 	vals := toStringSlice(expected)
 	switch op {
 	case "StringEquals":
+		if !exists {
+			return false
+		}
 		for _, v := range vals {
 			if actual == v {
 				return true
@@ -405,6 +414,9 @@ func evalConditionOp(op, actual string, expected any) bool {
 		}
 		return false
 	case "StringNotEquals":
+		if !exists {
+			return false
+		}
 		for _, v := range vals {
 			if actual == v {
 				return false
@@ -412,6 +424,9 @@ func evalConditionOp(op, actual string, expected any) bool {
 		}
 		return true
 	case "StringLike", "ArnLike":
+		if !exists {
+			return false
+		}
 		for _, v := range vals {
 			if wildcardMatch(v, actual) {
 				return true
@@ -419,6 +434,9 @@ func evalConditionOp(op, actual string, expected any) bool {
 		}
 		return false
 	case "Bool":
+		if !exists {
+			return false
+		}
 		for _, v := range vals {
 			if strings.EqualFold(actual, v) {
 				return true
@@ -426,7 +444,7 @@ func evalConditionOp(op, actual string, expected any) bool {
 		}
 		return false
 	case "Null":
-		isNull := actual == ""
+		isNull := !exists || actual == ""
 		for _, v := range vals {
 			if (strings.EqualFold(v, "true") && isNull) || (strings.EqualFold(v, "false") && !isNull) {
 				return true
@@ -434,6 +452,9 @@ func evalConditionOp(op, actual string, expected any) bool {
 		}
 		return false
 	case "IpAddress":
+		if !exists {
+			return false
+		}
 		addr, err := netip.ParseAddr(actual)
 		if err != nil {
 			return false
@@ -445,7 +466,8 @@ func evalConditionOp(op, actual string, expected any) bool {
 		}
 		return false
 	default:
-		return false
+		// Fail closed on explicit Deny statements for unsupported condition operators.
+		return strings.EqualFold(effect, "Deny")
 	}
 }
 

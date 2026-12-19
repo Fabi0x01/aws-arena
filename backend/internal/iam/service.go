@@ -1,6 +1,7 @@
 package iam
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -12,12 +13,17 @@ import (
 )
 
 type Service struct {
-	store *Store
-	eval  *Evaluator
+	store     *Store
+	eval      *Evaluator
+	onNewKey  func(ctx context.Context, sessionID, accountID, principalARN, accessKeyID, secretAccessKey string)
 }
 
 func NewService(store *Store, eval *Evaluator) *Service {
 	return &Service{store: store, eval: eval}
+}
+
+func (s *Service) SetAccessKeyHook(fn func(ctx context.Context, sessionID, accountID, principalARN, accessKeyID, secretAccessKey string)) {
+	s.onNewKey = fn
 }
 
 func writeXML(w http.ResponseWriter, status int, body string) {
@@ -278,9 +284,14 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "CreateAccessKey":
+		userName := r.Form.Get("UserName")
 		ak := randToken("AKIA", 8)
 		sk := randToken("", 20)
-		writeXML(w, http.StatusOK, fmt.Sprintf(`<CreateAccessKeyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><CreateAccessKeyResult><AccessKey><UserName>%s</UserName><AccessKeyId>%s</AccessKeyId><SecretAccessKey>%s</SecretAccessKey><Status>Active</Status></AccessKey></CreateAccessKeyResult></CreateAccessKeyResponse>`, xmlEscape(r.Form.Get("UserName")), ak, sk))
+		if s.onNewKey != nil && userName != "" {
+			uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, userName)
+			s.onNewKey(ctx, sid, accountID, uARN, ak, sk)
+		}
+		writeXML(w, http.StatusOK, fmt.Sprintf(`<CreateAccessKeyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><CreateAccessKeyResult><AccessKey><UserName>%s</UserName><AccessKeyId>%s</AccessKeyId><SecretAccessKey>%s</SecretAccessKey><Status>Active</Status></AccessKey></CreateAccessKeyResult></CreateAccessKeyResponse>`, xmlEscape(userName), ak, sk))
 		return true
 
 	case "SimulatePrincipalPolicy":

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -24,6 +25,7 @@ type ContainerSpec struct {
 	Network     string
 	NetworkMode string
 	IP          string
+	DNS         []string
 	CapDrop     []string
 	CapAdd      []string
 	SecurityOpt []string
@@ -52,6 +54,7 @@ type Client interface {
 	ContainerPID(ctx context.Context, idOrName string) (int, error)
 	CopyFromContainer(ctx context.Context, idOrName, path string) ([]byte, error)
 	ContainerIP(ctx context.Context, idOrName string) (string, error)
+	WaitContainer(ctx context.Context, idOrName string) (int, error)
 }
 
 // MobyClient talks to the Docker Engine API over /var/run/docker.sock.
@@ -124,6 +127,9 @@ func (c *MobyClient) RunContainer(ctx context.Context, spec ContainerSpec) (stri
 	if spec.NetworkMode != "" {
 		hostCfg["NetworkMode"] = spec.NetworkMode
 	}
+	if len(spec.DNS) > 0 {
+		hostCfg["Dns"] = spec.DNS
+	}
 	if spec.CPUs > 0 {
 		hostCfg["NanoCpus"] = int64(spec.CPUs * 1e9)
 	}
@@ -173,6 +179,7 @@ func (c *MobyClient) RunContainer(ctx context.Context, spec ContainerSpec) (stri
 		return "", fmt.Errorf("start container: %w", err)
 	}
 	if code < 200 || code >= 300 {
+		_, _, _ = c.doJSON(ctx, http.MethodDelete, "/containers/"+created.ID+"?force=true", nil, nil)
 		return "", fmt.Errorf("start container (%d): %s", code, string(raw))
 	}
 	return created.ID, nil
@@ -302,17 +309,23 @@ func (c *MobyClient) Exec(ctx context.Context, containerID string, cmd []string)
 	if code < 200 || code >= 300 {
 		return "", "", -1, fmt.Errorf("exec create (%d): %s", code, string(raw))
 	}
-	_, stream, err := c.doJSON(ctx, http.MethodPost, "/exec/"+created.ID+"/start", map[string]any{"Detach": false, "Tty": false}, nil)
+	code, stream, err := c.doJSON(ctx, http.MethodPost, "/exec/"+created.ID+"/start", map[string]any{"Detach": false, "Tty": false}, nil)
 	if err != nil {
 		return "", "", -1, err
+	}
+	if code < 200 || code >= 300 {
+		return "", "", -1, fmt.Errorf("exec start (%d): %s", code, string(stream))
 	}
 	stdout, stderr := demuxDockerStream(stream)
 	var inspect struct {
 		ExitCode int `json:"ExitCode"`
 	}
-	_, _, err = c.doJSON(ctx, http.MethodGet, "/exec/"+created.ID+"/json", nil, &inspect)
+	code, raw, err = c.doJSON(ctx, http.MethodGet, "/exec/"+created.ID+"/json", nil, &inspect)
 	if err != nil {
 		return stdout, stderr, -1, err
+	}
+	if code < 200 || code >= 300 {
+		return stdout, stderr, -1, fmt.Errorf("exec inspect (%d): %s", code, string(raw))
 	}
 	return stdout, stderr, inspect.ExitCode, nil
 }
@@ -447,12 +460,31 @@ func (c *MobyClient) ContainerIP(ctx context.Context, idOrName string) (string, 
 	if info.NetworkSettings.IPAddress != "" {
 		return info.NetworkSettings.IPAddress, nil
 	}
-	for _, nw := range info.NetworkSettings.Networks {
-		if nw.IPAddress != "" {
-			return nw.IPAddress, nil
+	netKeys := make([]string, 0, len(info.NetworkSettings.Networks))
+	for k := range info.NetworkSettings.Networks {
+		netKeys = append(netKeys, k)
+	}
+	sort.Strings(netKeys)
+	for _, k := range netKeys {
+		if ip := info.NetworkSettings.Networks[k].IPAddress; ip != "" {
+			return ip, nil
 		}
 	}
 	return "", fmt.Errorf("no IP found for container %s", idOrName)
+}
+
+func (c *MobyClient) WaitContainer(ctx context.Context, idOrName string) (int, error) {
+	var out struct {
+		StatusCode int `json:"StatusCode"`
+	}
+	code, raw, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(idOrName)+"/wait", nil, &out)
+	if err != nil {
+		return -1, err
+	}
+	if code < 200 || code >= 300 {
+		return -1, fmt.Errorf("wait container %s (%d): %s", idOrName, code, string(raw))
+	}
+	return out.StatusCode, nil
 }
 
 func (c *MobyClient) CopyFromContainer(ctx context.Context, idOrName, path string) ([]byte, error) {

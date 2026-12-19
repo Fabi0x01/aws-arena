@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Spinner from "@cloudscape-design/components/spinner";
 import Box from "@cloudscape-design/components/box";
@@ -15,12 +15,21 @@ import { KMSPage } from "./pages/KMSPage";
 export default function App() {
   const [page, setPage] = useState("home");
   const [shellTarget, setShellTarget] = useState<{ path: string; title: string } | null>(null);
+  const [expired, setExpired] = useState(false);
   const qc = useQueryClient();
+
+  useEffect(() => {
+    return qc.getQueryCache().subscribe((event) => {
+      if (event.type === "updated" && event.query.state.error instanceof SessionExpiredError) {
+        setExpired(true);
+      }
+    });
+  }, [qc]);
 
   const sessQ = useQuery({ queryKey: ["session"], queryFn: fetchSession, retry: false });
   const capQ = useQuery({ queryKey: ["capabilities"], queryFn: fetchCapabilities, retry: false });
 
-  if (sessQ.error instanceof SessionExpiredError || capQ.error instanceof SessionExpiredError) {
+  if (expired || sessQ.error instanceof SessionExpiredError || capQ.error instanceof SessionExpiredError) {
     return <SessionExpired />;
   }
   if (sessQ.isLoading || capQ.isLoading || !sessQ.data || !capQ.data) {

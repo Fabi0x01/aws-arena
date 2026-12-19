@@ -208,3 +208,84 @@ func TestAuthorizeSecurityGroupIngressFlatCLIParams(t *testing.T) {
 		t.Fatalf("expected flat ingress rule tcp/80 0.0.0.0/0, got %+v", sg.Ingress)
 	}
 }
+
+func TestEC2ValidationNACLAssociationDescribeAndVPCECleanup(t *testing.T) {
+	svc, store, iamStore, _, caller := newTestEC2(t, []string{"172.17.0.0/16"})
+
+	// 1. Reject invalid/injectable CIDR, protocol, and VPCE service name.
+	badCIDR := callEC2(t, svc, caller, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.0.0.0/16; id"}})
+	if badCIDR.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on injectable CIDR, got %d: %s", badCIDR.Code, badCIDR.Body.String())
+	}
+	vpcRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.40.0.0/16"}})
+	vpcID := extractXMLTag(vpcRec.Body.String(), "vpcId")
+	subRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateSubnet"}, "VpcId": {vpcID}, "CidrBlock": {"10.40.1.0/24"}})
+	subID := extractXMLTag(subRec.Body.String(), "subnetId")
+	sgRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateSecurityGroup"}, "VpcId": {vpcID}, "GroupName": {"g"}, "GroupDescription": {"d"}})
+	sgID := extractXMLTag(sgRec.Body.String(), "groupId")
+
+	badProto := callEC2(t, svc, caller, url.Values{"Action": {"AuthorizeSecurityGroupIngress"}, "GroupId": {sgID}, "IpProtocol": {"tcp;id"}, "FromPort": {"80"}, "ToPort": {"80"}, "CidrIp": {"0.0.0.0/0"}})
+	if badProto.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on injectable protocol, got %d: %s", badProto.Code, badProto.Body.String())
+	}
+	badSvc := callEC2(t, svc, caller, url.Values{"Action": {"CreateVpcEndpoint"}, "VpcId": {vpcID}, "ServiceName": {"com.amazonaws.us-east-1.s3;id"}})
+	if badSvc.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on injectable ServiceName, got %d: %s", badSvc.Code, badSvc.Body.String())
+	}
+
+	// 2. ReplaceNetworkAclAssociation removes subnet from prior NACL.
+	a1 := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateNetworkAcl"}, "VpcId": {vpcID}}).Body.String(), "networkAclId")
+	a2 := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateNetworkAcl"}, "VpcId": {vpcID}}).Body.String(), "networkAclId")
+	callEC2(t, svc, caller, url.Values{"Action": {"ReplaceNetworkAclAssociation"}, "NetworkAclId": {a1}, "SubnetId": {subID}})
+	callEC2(t, svc, caller, url.Values{"Action": {"ReplaceNetworkAclAssociation"}, "NetworkAclId": {a2}, "SubnetId": {subID}})
+	var nacl1, nacl2 NetworkAcl
+	_, _ = store.Get(context.Background(), caller.SessionID, "nacl", a1, &nacl1)
+	_, _ = store.Get(context.Background(), caller.SessionID, "nacl", a2, &nacl2)
+	if len(nacl1.SubnetIDs) != 0 || len(nacl2.SubnetIDs) != 1 || nacl2.SubnetIDs[0] != subID {
+		t.Fatalf("expected subnet moved from a1 to a2, got a1=%v a2=%v", nacl1.SubnetIDs, nacl2.SubnetIDs)
+	}
+
+	// 3. Describe* includes rules/entries/associations/groups/attachments.
+	callEC2(t, svc, caller, url.Values{"Action": {"AuthorizeSecurityGroupIngress"}, "GroupId": {sgID}, "IpProtocol": {"tcp"}, "FromPort": {"443"}, "ToPort": {"443"}, "CidrIp": {"0.0.0.0/0"}})
+	dsg := callEC2(t, svc, caller, url.Values{"Action": {"DescribeSecurityGroups"}}).Body.String()
+	if !strings.Contains(dsg, "<ipPermissions>") || !strings.Contains(dsg, "<fromPort>443</fromPort>") {
+		t.Fatalf("DescribeSecurityGroups missing rules: %s", dsg)
+	}
+	dacl := callEC2(t, svc, caller, url.Values{"Action": {"DescribeNetworkAcls"}}).Body.String()
+	if !strings.Contains(dacl, "<entrySet>") || !strings.Contains(dacl, "<associationSet>") {
+		t.Fatalf("DescribeNetworkAcls missing entries/associations: %s", dacl)
+	}
+
+	// 4. RunInstances without SecurityGroupId attaches default SG.
+	instRec := callEC2(t, svc, caller, url.Values{"Action": {"RunInstances"}, "SubnetId": {subID}})
+	instID := extractXMLTag(instRec.Body.String(), "instanceId")
+	var inst Instance
+	_, _ = store.Get(context.Background(), caller.SessionID, "instance", instID, &inst)
+	if len(inst.SecurityGroupIDs) != 1 {
+		t.Fatalf("expected default SG attached on RunInstances, got %v", inst.SecurityGroupIDs)
+	}
+	di := callEC2(t, svc, caller, url.Values{"Action": {"DescribeInstances"}}).Body.String()
+	if !strings.Contains(di, "<groupSet>") || !strings.Contains(di, "<metadataOptions>") {
+		t.Fatalf("DescribeInstances missing groupSet/metadataOptions: %s", di)
+	}
+
+	// 5. DeleteVpcEndpoints removes RTB route and IAM resource policy.
+	rtbID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateRouteTable"}, "VpcId": {vpcID}}).Body.String(), "routeTableId")
+	pol := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":"*"}]}`
+	vpceID := extractXMLTag(callEC2(t, svc, caller, url.Values{
+		"Action": {"CreateVpcEndpoint"}, "VpcId": {vpcID}, "ServiceName": {"com.amazonaws.us-east-1.s3"},
+		"VpcEndpointType": {"Gateway"}, "RouteTableId.1": {rtbID}, "PolicyDocument": {pol},
+	}).Body.String(), "vpcEndpointId")
+	callEC2(t, svc, caller, url.Values{"Action": {"DeleteVpcEndpoints"}, "VpcEndpointId.1": {vpceID}})
+	var rtb RouteTable
+	_, _ = store.Get(context.Background(), caller.SessionID, "rtb", rtbID, &rtb)
+	for _, rt := range rtb.Routes {
+		if rt.VpcEndpointID == vpceID {
+			t.Fatalf("expected route for deleted VPCE %s removed", vpceID)
+		}
+	}
+	vpceARN := "arn:aws:ec2:us-east-1:111111111111:vpc-endpoint/" + vpceID
+	if doc, _ := iamStore.GetResourcePolicy(context.Background(), caller.SessionID, vpceARN); doc != nil {
+		t.Fatalf("expected VPCE resource policy deleted, got %+v", doc)
+	}
+}

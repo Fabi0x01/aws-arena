@@ -29,17 +29,7 @@ func (r *Reconciler) reconcileVPCs(
 	r.mu.RUnlock()
 
 	egressNet := ""
-	if !airGapped && len(igws) > 0 {
-		egressNet = "aws-arena-egress-" + sessionID
-		_, _ = r.docker.EnsureNetwork(ctx, egressNet, "", false, labels)
-	}
-
 	for _, v := range vpcs {
-		routerName := fmt.Sprintf("aws-arena-router-%s-%s", sessionID, v.ID)
-		r.mu.Lock()
-		r.routerByVPC[v.ID] = routerName
-		r.mu.Unlock()
-
 		var vpcSubs []ec2cp.Subnet
 		for _, s := range subnets {
 			if s.VpcID == v.ID {
@@ -51,12 +41,23 @@ func (r *Reconciler) reconcileVPCs(
 				vpcSubs = append(vpcSubs, s)
 			}
 		}
+		// Never attach vpc-router to Docker's default bridge network: wait until a subnet exists.
+		if len(vpcSubs) == 0 {
+			continue
+		}
 
-		// Launch router container if not already known.
+		routerName := fmt.Sprintf("aws-arena-router-%s-%s", sessionID, v.ID)
+		r.mu.Lock()
+		r.routerByVPC[v.ID] = routerName
+		r.mu.Unlock()
+
+		firstNet := fmt.Sprintf("aws-arena-%s-%s", sessionID, vpcSubs[0].ID)
 		if _, err := r.docker.RunContainer(ctx, dockerctl.ContainerSpec{
-			Name:   routerName,
-			Image:  r.cfg.RouterImage,
-			CapAdd: []string{"NET_ADMIN"},
+			Name:    routerName,
+			Image:   r.cfg.RouterImage,
+			Network: firstNet,
+			IP:      vpcSubs[0].RouterIP,
+			CapAdd:  []string{"NET_ADMIN"},
 			Labels: map[string]string{
 				"aws-arena.session": sessionID,
 				"aws-arena.role":    "vpc-router",
@@ -66,16 +67,23 @@ func (r *Reconciler) reconcileVPCs(
 			return err
 		}
 
-		for _, s := range vpcSubs {
+		for _, s := range vpcSubs[1:] {
 			netName := fmt.Sprintf("aws-arena-%s-%s", sessionID, s.ID)
 			_ = r.docker.ConnectNetwork(ctx, netName, routerName, s.RouterIP)
 		}
-		if egressNet != "" {
-			for _, g := range igws {
-				if g.VpcID == v.ID {
-					_ = r.docker.ConnectNetwork(ctx, egressNet, routerName, "")
-				}
+		hasIGW := false
+		for _, g := range igws {
+			if g.VpcID == v.ID {
+				hasIGW = true
+				break
 			}
+		}
+		if !airGapped && hasIGW {
+			if egressNet == "" {
+				egressNet = "aws-arena-egress-" + sessionID
+				_, _ = r.docker.EnsureNetwork(ctx, egressNet, "", false, labels)
+			}
+			_ = r.docker.ConnectNetwork(ctx, egressNet, routerName, "")
 		}
 
 		// Build and push stateless NACL rules per subnet.
@@ -95,7 +103,7 @@ func (r *Reconciler) reconcileVPCs(
 
 		// Apply NAT masquerade for NAT Gateways in this VPC.
 		for _, n := range nats {
-			if n.VpcID == v.ID && !airGapped {
+			if n.VpcID == v.ID && !airGapped && hasIGW && ec2cp.ValidateCIDR(v.CidrBlock) == nil {
 				natCmd := fmt.Sprintf("nft add table ip arena_nat 2>/dev/null || true; nft add chain ip arena_nat postrouting '{ type nat hook postrouting priority 100 ; }' 2>/dev/null || true; nft add rule ip arena_nat postrouting oifname != lo ip saddr %s masquerade 2>/dev/null || true", v.CidrBlock)
 				_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", natCmd})
 			}
@@ -132,6 +140,9 @@ func findSubnetCIDR(subs []ec2cp.Subnet, subID string) string {
 // It deliberately omits conntrack (`ct state established,related`) so missing ephemeral ports
 // (1024-65535) drop return traffic just like real AWS NACLs.
 func (r *Reconciler) BuildNACLScript(nacl ec2cp.NetworkAcl, subnetCIDR string) string {
+	if ec2cp.ValidateSafeID(nacl.ID) != nil || ec2cp.ValidateCIDR(subnetCIDR) != nil {
+		return ""
+	}
 	var inEntries, outEntries []ec2cp.NACLEntry
 	for _, e := range nacl.Entries {
 		if e.Egress {
@@ -148,14 +159,30 @@ func (r *Reconciler) BuildNACLScript(nacl ec2cp.NetworkAcl, subnetCIDR string) s
 	fmt.Fprintf(&b, "nft add table ip %s 2>/dev/null || true\n", tbl)
 	fmt.Fprintf(&b, "nft flush table ip %s\n", tbl)
 	fmt.Fprintf(&b, "nft add chain ip %s forward '{ type filter hook forward priority -10; policy accept; }'\n", tbl)
+	fmt.Fprintf(&b, "nft add chain ip %s input '{ type filter hook input priority -10; policy accept; }'\n", tbl)
+	fmt.Fprintf(&b, "nft add chain ip %s output '{ type filter hook output priority -10; policy accept; }'\n", tbl)
+	fmt.Fprintf(&b, "nft add rule ip %s input iif lo accept\n", tbl)
+	fmt.Fprintf(&b, "nft add rule ip %s input udp dport 53 accept\n", tbl)
+	fmt.Fprintf(&b, "nft add rule ip %s output oif lo accept\n", tbl)
+	fmt.Fprintf(&b, "nft add rule ip %s output udp dport 53 accept\n", tbl)
 
-	writeRule := func(dir, addrMatch string, e ec2cp.NACLEntry) {
+	writeRule := func(chain, dir, addrMatch string, e ec2cp.NACLEntry) {
+		if ec2cp.ValidateProtocol(e.Protocol) != nil || ec2cp.ValidatePort(e.FromPort) != nil || ec2cp.ValidatePort(e.ToPort) != nil {
+			return
+		}
+		cidr := e.CidrBlock
+		if cidr == "" {
+			cidr = "0.0.0.0/0"
+		}
+		if ec2cp.ValidateCIDR(cidr) != nil {
+			return
+		}
 		verdict := "counter accept"
 		if e.Action == "deny" {
 			verdict = "counter drop"
 		}
 		protoMatch := ""
-		switch e.Protocol {
+		switch strings.ToLower(e.Protocol) {
 		case "6", "tcp":
 			if e.FromPort > 0 && e.ToPort > 0 {
 				if e.FromPort == e.ToPort {
@@ -168,26 +195,28 @@ func (r *Reconciler) BuildNACLScript(nacl ec2cp.NetworkAcl, subnetCIDR string) s
 			}
 		case "17", "udp":
 			if e.FromPort > 0 && e.ToPort > 0 {
-				protoMatch = fmt.Sprintf("udp dport %d-%d ", e.FromPort, e.ToPort)
+				if e.FromPort == e.ToPort {
+					protoMatch = fmt.Sprintf("udp dport %d ", e.FromPort)
+				} else {
+					protoMatch = fmt.Sprintf("udp dport %d-%d ", e.FromPort, e.ToPort)
+				}
 			} else {
 				protoMatch = "ip protocol udp "
 			}
 		case "1", "icmp":
 			protoMatch = "ip protocol icmp "
 		}
-		cidr := e.CidrBlock
-		if cidr == "" {
-			cidr = "0.0.0.0/0"
-		}
-		fmt.Fprintf(&b, "# rule %d (%s)\n", e.RuleNumber, dir)
-		fmt.Fprintf(&b, "nft add rule ip %s forward %s ip %s %s %s %s\n", tbl, addrMatch, dir, cidr, protoMatch, verdict)
+		fmt.Fprintf(&b, "# rule %d (%s/%s)\n", e.RuleNumber, chain, dir)
+		fmt.Fprintf(&b, "nft add rule ip %s %s %s ip %s %s %s %s\n", tbl, chain, addrMatch, dir, cidr, protoMatch, verdict)
 	}
 
 	for _, e := range inEntries {
-		writeRule("saddr", fmt.Sprintf("ip daddr %s", subnetCIDR), e)
+		writeRule("forward", "saddr", fmt.Sprintf("ip daddr %s", subnetCIDR), e)
+		writeRule("output", "saddr", fmt.Sprintf("ip daddr %s", subnetCIDR), e)
 	}
 	for _, e := range outEntries {
-		writeRule("daddr", fmt.Sprintf("ip saddr %s", subnetCIDR), e)
+		writeRule("forward", "daddr", fmt.Sprintf("ip saddr %s", subnetCIDR), e)
+		writeRule("input", "daddr", fmt.Sprintf("ip saddr %s", subnetCIDR), e)
 	}
 	return b.String()
 }

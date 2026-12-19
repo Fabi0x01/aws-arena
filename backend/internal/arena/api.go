@@ -78,9 +78,12 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 		if req.ScenarioID != "" && runner != nil && runner.Exec != nil {
 			if sc, ok := byID[req.ScenarioID]; ok && len(sc.SetupSteps) > 0 {
 				vars, runErr := RunSteps(r.Context(), sc.SetupSteps, runner.Exec)
-				runner.Vars = vars
+				runner.SetVars(vars)
 				if runErr != nil {
 					log.Printf("scenario %s setup error: %v", req.ScenarioID, runErr)
+					_ = sm.StopSession(r.Context())
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": runErr.Error()})
+					return
 				}
 			}
 		}
@@ -136,7 +139,7 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 		var vars map[string]string
 		if runner != nil {
 			deps = runner.Deps
-			vars = runner.Vars
+			vars = runner.GetVars()
 		}
 		checks := make([]CheckSpec, len(sc.Checks))
 		for i, c := range sc.Checks {

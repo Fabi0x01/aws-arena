@@ -87,3 +87,70 @@ func TestSTSAssumeRoleEnforcesTrustAndExternalId(t *testing.T) {
 		t.Fatalf("expected expired access key to fail ResolveAccessKey")
 	}
 }
+
+func TestSTSPurgeSessionEscapesXMLAndClampsSessionToken(t *testing.T) {
+	storeDB, err := db.Open(filepath.Join(t.TempDir(), "sts2.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer storeDB.Close()
+
+	iamStore := iam.NewStore(storeDB)
+	eval := iam.NewEvaluator(iamStore)
+	svc := NewService(storeDB, iamStore, eval)
+	ctx := context.Background()
+
+	caller, _ := svc.SeedPrincipal(ctx, "s-a", "111111111111", "arn:aws:iam::111111111111:user/alice", false)
+	caller.SessionPolicy = &iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"s3:GetObject"}, Resource: iam.StringOrSlice{"*"}}},
+	}
+	_, _ = iamStore.CreateRole(ctx, "s-a", "111111111111", "EscRole", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"AWS": caller.PrincipalARN}, Action: iam.StringOrSlice{"sts:AssumeRole"}}},
+	})
+	eval.Invalidate("s-a")
+
+	// Special XML chars in RoleSessionName must be escaped.
+	form := url.Values{
+		"Action":          {"AssumeRole"},
+		"RoleArn":         {"arn:aws:iam::111111111111:role/EscRole"},
+		"RoleSessionName": {"a<b>&c"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	svc.ServeQuery(rec, req, caller)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "a&lt;b&gt;&amp;c") {
+		t.Fatalf("expected XML-escaped RoleSessionName, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// GetSessionToken preserves SessionPolicy and clamps huge DurationSeconds.
+	stForm := url.Values{"Action": {"GetSessionToken"}, "DurationSeconds": {"999999999999"}}
+	stReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(stForm.Encode()))
+	stReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	stRec := httptest.NewRecorder()
+	svc.ServeQuery(stRec, stReq, caller)
+	if stRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 GetSessionToken, got %d: %s", stRec.Code, stRec.Body.String())
+	}
+	body := stRec.Body.String()
+	akStart := strings.Index(body, "<AccessKeyId>") + len("<AccessKeyId>")
+	ak := body[akStart:strings.Index(body, "</AccessKeyId>")]
+	tokID, ok := svc.ResolveAccessKey(ak)
+	if !ok || tokID.SessionPolicy == nil {
+		t.Fatalf("expected SessionToken to preserve SessionPolicy, got ok=%v id=%+v", ok, tokID)
+	}
+	if time.Until(tokID.ExpiresAt) > 129601*time.Second {
+		t.Fatalf("expected DurationSeconds clamped to <=129600s, got %v", time.Until(tokID.ExpiresAt))
+	}
+
+	// PurgeSession invalidates all keys for s-a.
+	svc.PurgeSession("s-a")
+	if _, ok := svc.ResolveAccessKey(caller.AccessKeyID); ok {
+		t.Fatalf("expected caller key purged")
+	}
+	if _, ok := svc.ResolveAccessKey(ak); ok {
+		t.Fatalf("expected session token purged")
+	}
+}

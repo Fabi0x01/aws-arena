@@ -3,7 +3,61 @@ package ec2cp
 import (
 	"fmt"
 	"net/netip"
+	"regexp"
+	"strings"
 )
+
+var (
+	vpceServiceRe = regexp.MustCompile(`^com\.amazonaws\.[a-z0-9-]+\.[a-z0-9-]+$`)
+	safeIDRe      = regexp.MustCompile(`^[a-z0-9-]+$`)
+)
+
+func ValidateCIDR(cidr string) error {
+	if _, err := netip.ParsePrefix(cidr); err != nil {
+		return fmt.Errorf("invalid CIDR %q: %w", cidr, err)
+	}
+	return nil
+}
+
+func ValidateProtocol(proto string) error {
+	switch strings.ToLower(proto) {
+	case "-1", "1", "6", "17", "tcp", "udp", "icmp", "all":
+		return nil
+	default:
+		return fmt.Errorf("invalid protocol %q", proto)
+	}
+}
+
+func ValidatePort(port int) error {
+	if port < -1 || port > 65535 {
+		return fmt.Errorf("invalid port %d", port)
+	}
+	return nil
+}
+
+func ValidateVPCEServiceName(name string) error {
+	if !vpceServiceRe.MatchString(name) {
+		return fmt.Errorf("invalid VPC endpoint service name %q", name)
+	}
+	return nil
+}
+
+func ValidateSafeID(id string) error {
+	if !safeIDRe.MatchString(id) {
+		return fmt.Errorf("invalid resource identifier %q", id)
+	}
+	return nil
+}
+
+func allocatePublicIP(used map[string]bool, prefix string) string {
+	for i := 10; i < 250; i++ {
+		cand := fmt.Sprintf("%s.%d", prefix, i)
+		if !used[cand] {
+			return cand
+		}
+	}
+	return ""
+}
 
 // Overlaps reports whether two IPv4/IPv6 CIDR blocks share any address.
 func Overlaps(cidrA, cidrB string) bool {

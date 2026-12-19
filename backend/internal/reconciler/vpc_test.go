@@ -117,3 +117,41 @@ func TestReconcileNowIgnoredAfterTeardownSession(t *testing.T) {
 		t.Fatalf("expected 0 containers and 0 networks after teardown+reconcile, got containers=%d networks=%d", len(fake.Containers), len(fake.Networks))
 	}
 }
+
+func TestVPCRouterUsesInternalNetworkAndBlocksInjection(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "rec-iso.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	store := ec2cp.NewStore(d)
+	ctx := context.Background()
+	sid := "s-iso"
+
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "vpc", "vpc-1", ec2cp.VPC{ID: "vpc-1", CidrBlock: "10.60.0.0/16", Region: "us-east-1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "subnet", "subnet-1", ec2cp.Subnet{ID: "subnet-1", VpcID: "vpc-1", CidrBlock: "10.60.1.0/24", RouterIP: "10.60.1.1", DNSIP: "10.60.1.2", Region: "us-east-1"})
+	// Unattached IGW must NOT trigger egress network creation for vpc-1.
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "igw", "igw-other", ec2cp.InternetGateway{ID: "igw-other", VpcID: "vpc-other"})
+
+	fake := dockerctl.NewFakeClient()
+	r := New(fake, store, Config{RouterImage: "aws-arena/vpc-router:local", AirGapped: false})
+	if err := r.ReconcileNow(ctx, sid); err != nil {
+		t.Fatalf("ReconcileNow: %v", err)
+	}
+	if _, hasEgress := fake.Networks["aws-arena-egress-"+sid]; hasEgress {
+		t.Fatalf("unattached IGW must NOT create egress network")
+	}
+	rSpec := fake.Containers["aws-arena-router-"+sid+"-vpc-1"]
+	if rSpec.Network != "aws-arena-"+sid+"-subnet-1" {
+		t.Fatalf("expected vpc-router launched on internal subnet network, got %q", rSpec.Network)
+	}
+
+	// Injectable NACL CIDR must be skipped in BuildNACLScript.
+	script := r.BuildNACLScript(ec2cp.NetworkAcl{
+		ID: "acl-x",
+		Entries: []ec2cp.NACLEntry{{RuleNumber: 100, Protocol: "6", Action: "allow", CidrBlock: "0.0.0.0/0; touch /pwn", FromPort: 80, ToPort: 80}},
+	}, "10.60.1.0/24")
+	if strings.Contains(script, "touch /pwn") {
+		t.Fatalf("command injection leaked into NACL script:\n%s", script)
+	}
+}

@@ -46,6 +46,9 @@ type Gateway struct {
 
 	mu       sync.RWMutex
 	handlers map[string]ServiceHandler
+
+	clientMu sync.RWMutex
+	clients  map[string]*http.Client
 }
 
 func New(cfg Config, sm *arena.SessionManager, stsSvc *sts.Service, iamSvc *iam.Service, iamStore *iam.Store, eval *iam.Evaluator, emu *emulator.Manager, store *db.Store, extra map[string]ServiceHandler) *Gateway {
@@ -63,7 +66,43 @@ func New(cfg Config, sm *arena.SessionManager, stsSvc *sts.Service, iamSvc *iam.
 		emu:      emu,
 		store:    store,
 		handlers: h,
+		clients:  make(map[string]*http.Client),
 	}
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+}
+
+func (sw *statusWriter) WriteHeader(code int) {
+	sw.code = code
+	sw.ResponseWriter.WriteHeader(code)
+}
+
+func (g *Gateway) emulatorClient(containerID string, caPEM []byte) *http.Client {
+	g.clientMu.RLock()
+	c, ok := g.clients[containerID]
+	g.clientMu.RUnlock()
+	if ok {
+		return c
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	c = &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    pool,
+				ServerName: "localhost",
+				MinVersion: tls.VersionTLS12,
+			},
+		},
+	}
+	g.clientMu.Lock()
+	g.clients[containerID] = c
+	g.clientMu.Unlock()
+	return c
 }
 
 func (g *Gateway) RegisterService(service string, h ServiceHandler) {
@@ -119,9 +158,32 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	caller, ok := g.stsSvc.ResolveAccessKey(parsed.AccessKeyID)
-	if !ok {
+	if !ok || caller.SessionID != sess.ID {
 		writeProtocolError(w, parsed.Protocol, http.StatusForbidden, "InvalidClientTokenId", "The security token included in the request is invalid.")
 		return
+	}
+
+	// Verify incoming SigV4 signature & temporary ASIA session token on raw wire request.
+	if err := VerifySigV4(r, body, caller); err != nil {
+		writeProtocolError(w, parsed.Protocol, http.StatusForbidden, "SignatureDoesNotMatch", err.Error())
+		return
+	}
+
+	// Decode aws-chunked framing once after signature verification.
+	isChunked := strings.Contains(strings.ToLower(r.Header.Get("Content-Encoding")), "aws-chunked") ||
+		strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-")
+	if isChunked {
+		body = DecodeAWSChunked(body)
+		parsed.RawBody = body
+	}
+
+	// Normalize bare KMS KeyId resource ARNs once AccountID is known.
+	if parsed.Service == "kms" {
+		for i, resARN := range parsed.ResourceARNs {
+			if resARN != "*" && !strings.HasPrefix(resARN, "arn:") {
+				parsed.ResourceARNs[i] = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", parsed.Region, caller.AccountID, resARN)
+			}
+		}
 	}
 
 	// Undeclared-region guard.
@@ -168,38 +230,45 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Record allowed audit event.
-	recordAudit(r.Context(), g.store, AuditEvent{
-		SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
-		Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-		SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: true,
-	})
-
 	// Stamp active session header for Go-authoritative handlers.
 	r.Header.Set("X-Arena-Session", sess.ID)
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
+	sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
+	defer func() {
+		allowed := sw.code < 400
+		errCode := ""
+		if !allowed {
+			errCode = fmt.Sprintf("HTTP_%d", sw.code)
+		}
+		recordAudit(r.Context(), g.store, AuditEvent{
+			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
+			SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: allowed, ErrorCode: errCode,
+		})
+	}()
+
 	// Intercept Go-authoritative resource policy overlay mutations.
-	if g.interceptResourcePolicy(w, r, parsed, sess.ID, caller.AccountID) {
+	if g.interceptResourcePolicy(sw, r, parsed, sess.ID, caller.AccountID) {
 		return
 	}
 
 	// Dispatch to Go-authoritative STS / IAM / registered extra services.
-	if parsed.Service == "sts" && g.stsSvc.ServeQuery(w, r, caller) {
+	if parsed.Service == "sts" && g.stsSvc.ServeQuery(sw, r, caller) {
 		return
 	}
-	if parsed.Service == "iam" && g.iamSvc.ServeQuery(w, r, caller.AccountID, caller.PrincipalARN) {
+	if parsed.Service == "iam" && g.iamSvc.ServeQuery(sw, r, caller.AccountID, caller.PrincipalARN) {
 		return
 	}
 	g.mu.RLock()
 	extraH := g.handlers[parsed.Service]
 	g.mu.RUnlock()
-	if extraH != nil && extraH.HandleAWS(w, r, parsed, caller) {
+	if extraH != nil && extraH.HandleAWS(sw, r, parsed, caller) {
 		return
 	}
 
 	// Proxy remaining services (S3 data plane, KMS crypto, etc.) to managed aws-emulator.
-	g.proxyToEmulator(w, r, parsed, sess.ID, caller.AccountID, body)
+	g.proxyToEmulator(sw, r, parsed, sess.ID, caller.AccountID, body, isChunked)
 }
 
 func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request, p *ParsedRequest, sid, accountID string) bool {
@@ -212,7 +281,10 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 				writeProtocolError(w, "rest-xml", http.StatusBadRequest, "MalformedPolicy", err.Error())
 				return true
 			}
-			_ = g.iamStore.SetResourcePolicy(r.Context(), sid, arn, doc)
+			if err := g.iamStore.SetResourcePolicy(r.Context(), sid, arn, doc); err != nil {
+				writeProtocolError(w, "rest-xml", http.StatusInternalServerError, "InternalError", err.Error())
+				return true
+			}
 			g.eval.Invalidate(sid)
 			w.WriteHeader(http.StatusNoContent)
 			return true
@@ -226,7 +298,10 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			_ = json.NewEncoder(w).Encode(doc)
 			return true
 		case "DeleteBucketPolicy":
-			_ = g.iamStore.DeleteResourcePolicy(r.Context(), sid, arn)
+			if err := g.iamStore.DeleteResourcePolicy(r.Context(), sid, arn); err != nil {
+				writeProtocolError(w, "rest-xml", http.StatusInternalServerError, "InternalError", err.Error())
+				return true
+			}
 			g.eval.Invalidate(sid)
 			w.WriteHeader(http.StatusNoContent)
 			return true
@@ -252,7 +327,10 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			if !strings.HasPrefix(keyARN, "arn:") {
 				keyARN = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", p.Region, accountID, payload.KeyId)
 			}
-			_ = g.iamStore.SetResourcePolicy(r.Context(), sid, keyARN, doc)
+			if err := g.iamStore.SetResourcePolicy(r.Context(), sid, keyARN, doc); err != nil {
+				writeProtocolError(w, "json-1.1", http.StatusInternalServerError, "InternalError", err.Error())
+				return true
+			}
 			g.eval.Invalidate(sid)
 			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 			w.WriteHeader(http.StatusOK)
@@ -280,19 +358,28 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 	return false
 }
 
-func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *ParsedRequest, sid, accountID string, body []byte) {
+func isS3ObjectDataOp(p *ParsedRequest) bool {
+	if p.Service != "s3" {
+		return false
+	}
+	switch p.Operation {
+	case "PutObject", "GetObject", "HeadObject", "UploadPart":
+		return true
+	}
+	return false
+}
+
+func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *ParsedRequest, sid, accountID string, body []byte, isChunked bool) {
 	inst, ok := g.emu.Get(sid, accountID, p.Region)
 	if !ok {
 		writeProtocolError(w, p.Protocol, http.StatusBadGateway, "EmulatorUnavailable", "managed aws-emulator instance not running")
 		return
 	}
+	skipRewrite := isS3ObjectDataOp(p)
 	normBody := body
-	isChunked := strings.Contains(strings.ToLower(r.Header.Get("Content-Encoding")), "aws-chunked") ||
-		strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-")
-	if isChunked {
-		normBody = DecodeAWSChunked(normBody)
+	if !skipRewrite {
+		normBody = NormalizeAccountID(normBody, r.Header.Get("Content-Type"), accountID, emulatorDefaultAccount)
 	}
-	normBody = NormalizeAccountID(normBody, r.Header.Get("Content-Type"), accountID, emulatorDefaultAccount)
 	targetURL := strings.TrimRight(inst.BaseURL, "/") + r.URL.RequestURI()
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(normBody))
 	if err != nil {
@@ -315,18 +402,7 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	}
 	SignRequestV4(outReq, normBody, inst.AccessKeyID, inst.SecretAccessKey, p.Region, p.Service, time.Now().UTC())
 
-	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(inst.CAPEM)
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				RootCAs:    pool,
-				ServerName: "localhost",
-				MinVersion: tls.VersionTLS12,
-			},
-		},
-	}
+	client := g.emulatorClient(inst.ContainerID, inst.CAPEM)
 	resp, err := client.Do(outReq)
 	if err != nil {
 		writeProtocolError(w, p.Protocol, http.StatusBadGateway, "EmulatorError", err.Error())
@@ -334,11 +410,18 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(resp.Body)
-	respBody = NormalizeAccountID(respBody, resp.Header.Get("Content-Type"), emulatorDefaultAccount, accountID)
+	if !skipRewrite {
+		respBody = NormalizeAccountID(respBody, resp.Header.Get("Content-Type"), emulatorDefaultAccount, accountID)
+	}
 
 	for k, vals := range resp.Header {
-		if r.Method != http.MethodHead && strings.EqualFold(k, "Content-Length") {
+		switch strings.ToLower(k) {
+		case "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade":
 			continue
+		case "content-length":
+			if r.Method != http.MethodHead {
+				continue
+			}
 		}
 		for _, v := range vals {
 			w.Header().Add(k, v)

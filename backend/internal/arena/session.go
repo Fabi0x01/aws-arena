@@ -63,6 +63,7 @@ type SessionManager struct {
 	emu        *emulator.Manager
 	onTeardown func(ctx context.Context, sessionID string) error
 
+	lifecycleMu sync.Mutex
 	mu          sync.RWMutex
 	active      *Session
 	subscribers map[chan SessionEvent]struct{}
@@ -145,18 +146,22 @@ func randomSessionID() string {
 }
 
 func (sm *SessionManager) StartSession(ctx context.Context, req StartSessionRequest) (*Session, error) {
-	sm.mu.Lock()
-	if sm.active != nil {
+	sm.lifecycleMu.Lock()
+	defer sm.lifecycleMu.Unlock()
+
+	sm.mu.RLock()
+	hasActive := sm.active != nil
+	sm.mu.RUnlock()
+	if hasActive {
 		if !req.Replace {
-			sm.mu.Unlock()
 			return nil, ErrSessionActive
 		}
-		sm.mu.Unlock()
-		if err := sm.StopSession(ctx); err != nil {
+		if err := sm.stopSessionLocked(ctx); err != nil {
 			return nil, err
 		}
-		sm.mu.Lock()
 	}
+
+	sm.mu.Lock()
 
 	accountID := req.AccountID
 	if accountID == "" {
@@ -192,6 +197,7 @@ func (sm *SessionManager) StartSession(ctx context.Context, req StartSessionRequ
 	sm.emit("emulator", fmt.Sprintf("Starting aws-emulator for account %s (%s)", accountID, regions[0]), "info")
 	for _, region := range regions {
 		if _, err := sm.emu.Start(ctx, sid, accountID, region); err != nil {
+			_ = sm.emu.StopSession(ctx, sid)
 			sm.mu.Lock()
 			sm.active = nil
 			sm.mu.Unlock()
@@ -224,6 +230,12 @@ func (sm *SessionManager) StartSession(ctx context.Context, req StartSessionRequ
 }
 
 func (sm *SessionManager) StopSession(ctx context.Context) error {
+	sm.lifecycleMu.Lock()
+	defer sm.lifecycleMu.Unlock()
+	return sm.stopSessionLocked(ctx)
+}
+
+func (sm *SessionManager) stopSessionLocked(ctx context.Context) error {
 	sm.mu.Lock()
 	if sm.active == nil {
 		sm.mu.Unlock()

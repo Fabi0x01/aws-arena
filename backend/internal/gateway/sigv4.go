@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
 // DecodeAWSChunked strips AWS SigV4/unsigned chunked framing and trailing checksums from body.
@@ -92,6 +94,130 @@ func ParseSigV4(r *http.Request) (accessKey, region, service, payloadHash string
 		payloadHash = "UNSIGNED-PAYLOAD"
 	}
 	return parts[0], parts[2], parts[3], payloadHash, false, nil
+}
+
+// VerifySigV4 verifies incoming AWS SigV4 signatures (header and presigned query variants)
+// and enforces X-Amz-Security-Token equality for temporary ASIA credentials.
+func VerifySigV4(r *http.Request, body []byte, caller *sts.CallerIdentity) error {
+	if caller == nil {
+		return errors.New("missing caller identity")
+	}
+	q := r.URL.Query()
+	isPresigned := q.Get("X-Amz-Algorithm") == "AWS4-HMAC-SHA256" && q.Get("X-Amz-Credential") != ""
+
+	if strings.HasPrefix(caller.AccessKeyID, "ASIA") {
+		tok := r.Header.Get("X-Amz-Security-Token")
+		if isPresigned && tok == "" {
+			tok = q.Get("X-Amz-Security-Token")
+		}
+		if tok == "" || !hmac.Equal([]byte(tok), []byte(caller.SessionToken)) {
+			return errors.New("invalid or missing X-Amz-Security-Token")
+		}
+	}
+
+	var cred, signedHeadersStr, providedSig, amzDate, payloadHash string
+	var queryForCanon url.Values
+	if isPresigned {
+		cred = q.Get("X-Amz-Credential")
+		signedHeadersStr = q.Get("X-Amz-SignedHeaders")
+		providedSig = q.Get("X-Amz-Signature")
+		amzDate = q.Get("X-Amz-Date")
+		payloadHash = "UNSIGNED-PAYLOAD"
+		queryForCanon = url.Values{}
+		for k, vs := range q {
+			if k == "X-Amz-Signature" {
+				continue
+			}
+			queryForCanon[k] = vs
+		}
+	} else {
+		auth := r.Header.Get("Authorization")
+		if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 ") {
+			return errors.New("unsupported Authorization scheme")
+		}
+		for _, field := range strings.Split(strings.TrimPrefix(auth, "AWS4-HMAC-SHA256 "), ",") {
+			f := strings.TrimSpace(field)
+			switch {
+			case strings.HasPrefix(f, "Credential="):
+				cred = strings.TrimPrefix(f, "Credential=")
+			case strings.HasPrefix(f, "SignedHeaders="):
+				signedHeadersStr = strings.TrimPrefix(f, "SignedHeaders=")
+			case strings.HasPrefix(f, "Signature="):
+				providedSig = strings.TrimPrefix(f, "Signature=")
+			}
+		}
+		amzDate = r.Header.Get("X-Amz-Date")
+		if amzDate == "" {
+			amzDate = r.Header.Get("Date")
+		}
+		payloadHash = r.Header.Get("X-Amz-Content-Sha256")
+		if payloadHash == "" {
+			sum := sha256.Sum256(body)
+			payloadHash = hex.EncodeToString(sum[:])
+		}
+		queryForCanon = q
+	}
+
+	parts := strings.Split(cred, "/")
+	if len(parts) < 5 || signedHeadersStr == "" || providedSig == "" || len(amzDate) < 8 {
+		return errors.New("incomplete SigV4 authorization parameters")
+	}
+	dateStamp, region, service := parts[1], parts[2], parts[3]
+
+	signedHeaders := strings.Split(signedHeadersStr, ";")
+	var canonHeaders strings.Builder
+	for _, h := range signedHeaders {
+		lh := strings.ToLower(strings.TrimSpace(h))
+		var val string
+		if lh == "host" {
+			val = r.Host
+			if val == "" {
+				val = r.URL.Host
+			}
+		} else if lh == "content-length" && len(r.Header.Values(lh)) == 0 && r.ContentLength >= 0 {
+			val = strconv.FormatInt(r.ContentLength, 10)
+		} else {
+			vals := r.Header.Values(lh)
+			clean := make([]string, 0, len(vals))
+			for _, v := range vals {
+				clean = append(clean, strings.Join(strings.Fields(strings.TrimSpace(v)), " "))
+			}
+			val = strings.Join(clean, ",")
+		}
+		fmt.Fprintf(&canonHeaders, "%s:%s\n", lh, val)
+	}
+
+	canonURI := r.URL.EscapedPath()
+	if canonURI == "" {
+		canonURI = "/"
+	}
+	canonReq := strings.Join([]string{
+		r.Method,
+		canonURI,
+		canonicalQuery(queryForCanon),
+		canonHeaders.String(),
+		strings.ToLower(signedHeadersStr),
+		payloadHash,
+	}, "\n")
+
+	crSum := sha256.Sum256([]byte(canonReq))
+	scope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, service)
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256",
+		amzDate,
+		scope,
+		hex.EncodeToString(crSum[:]),
+	}, "\n")
+
+	kDate := hmacSHA256([]byte("AWS4"+caller.SecretAccessKey), dateStamp)
+	kRegion := hmacSHA256(kDate, region)
+	kService := hmacSHA256(kRegion, service)
+	kSigning := hmacSHA256(kService, "aws4_request")
+	expectedSig := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
+	if !hmac.Equal([]byte(strings.ToLower(providedSig)), []byte(expectedSig)) {
+		return errors.New("The request signature we calculated does not match the signature you provided.")
+	}
+	return nil
 }
 
 // SignRequestV4 signs req using AWS SigV4 (SHA256 + HMAC-SHA256) with the provided credentials.

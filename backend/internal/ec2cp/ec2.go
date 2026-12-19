@@ -47,10 +47,25 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 				sgs = append(sgs, sg)
 			}
 		}
+		if len(sgs) == 0 {
+			allSGs, _ := ListTyped[SecurityGroup](ctx, s.store, sid, "sg")
+			for _, g := range allSGs {
+				if g.VpcID == sub.VpcID && g.Name == "default" {
+					sgs = []string{g.ID}
+					break
+				}
+			}
+		}
 		pubIP := ""
 		if f.Get("AssociatePublicIpAddress") == "true" || sub.MapPublicIPOnLaunch {
 			existing, _ := ListTyped[Instance](ctx, s.store, sid, "instance")
-			pubIP = fmt.Sprintf("203.0.113.%d", len(existing)+10)
+			used := make(map[string]bool, len(existing))
+			for _, ex := range existing {
+				if ex.PublicIP != "" {
+					used[ex.PublicIP] = true
+				}
+			}
+			pubIP = allocatePublicIP(used, "203.0.113")
 		}
 		inst := Instance{
 			ID:                    newID("i"),
@@ -78,7 +93,20 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 		insts, _ := ListTyped[Instance](ctx, s.store, sid, "instance")
 		var items strings.Builder
 		for _, i := range insts {
-			fmt.Fprintf(&items, `<item><instanceId>%s</instanceId><imageId>%s</imageId><instanceType>%s</instanceType><vpcId>%s</vpcId><subnetId>%s</subnetId><privateIpAddress>%s</privateIpAddress><ipAddress>%s</ipAddress><instanceState><name>%s</name></instanceState></item>`, i.ID, xmlEsc(i.ImageID), xmlEsc(i.InstanceType), i.VpcID, i.SubnetID, i.PrivateIP, i.PublicIP, i.State)
+			var gs strings.Builder
+			for _, sgID := range i.SecurityGroupIDs {
+				fmt.Fprintf(&gs, `<item><groupId>%s</groupId></item>`, xmlEsc(sgID))
+			}
+			profXML := ""
+			if i.IamInstanceProfileARN != "" {
+				profXML = fmt.Sprintf(`<iamInstanceProfile><arn>%s</arn></iamInstanceProfile>`, xmlEsc(i.IamInstanceProfileARN))
+			}
+			httpTok := i.HttpTokens
+			if httpTok == "" {
+				httpTok = "required"
+			}
+			fmt.Fprintf(&items, `<item><instanceId>%s</instanceId><imageId>%s</imageId><instanceType>%s</instanceType><vpcId>%s</vpcId><subnetId>%s</subnetId><privateIpAddress>%s</privateIpAddress><ipAddress>%s</ipAddress><instanceState><name>%s</name></instanceState><groupSet>%s</groupSet>%s<metadataOptions><httpTokens>%s</httpTokens></metadataOptions></item>`,
+				i.ID, xmlEsc(i.ImageID), xmlEsc(i.InstanceType), i.VpcID, i.SubnetID, i.PrivateIP, i.PublicIP, i.State, gs.String(), profXML, xmlEsc(httpTok))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><reservationSet><item><instancesSet>%s</instancesSet></item></reservationSet></DescribeInstancesResponse>`, items.String()))
 		return true

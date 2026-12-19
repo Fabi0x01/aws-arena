@@ -25,36 +25,50 @@ export interface CheckResult {
   evidence: string;
 }
 
+async function checkOK(res: Response): Promise<Response> {
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === "string") msg = data.error;
+    } catch {
+      // ignore non-JSON error bodies
+    }
+    throw new Error(msg);
+  }
+  return res;
+}
+
 export async function listScenarios(): Promise<ScenarioSummary[]> {
-  const res = await fetch("/api/arena/scenarios");
+  const res = await checkOK(await fetch("/api/arena/scenarios"));
   const data = await res.json();
   return data.scenarios ?? [];
 }
 
 export async function getCurrentSession(): Promise<{ session: Session | null; scenario?: ScenarioSummary; cli_env?: string }> {
-  const res = await fetch("/api/arena/sessions/current");
+  const res = await checkOK(await fetch("/api/arena/sessions/current"));
   return res.json();
 }
 
 export async function startSession(scenarioId: string, airGapped: boolean, replace = true) {
-  const res = await fetch("/api/arena/sessions", {
+  const res = await checkOK(await fetch("/api/arena/sessions", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ scenario_id: scenarioId, air_gapped: airGapped, replace }),
-  });
+  }));
   return res.json();
 }
 
 export async function stopSession() {
-  await fetch("/api/arena/sessions/current", { method: "DELETE" });
+  await checkOK(await fetch("/api/arena/sessions/current", { method: "DELETE" }));
 }
 
 export async function runCheck(): Promise<{ results: CheckResult[]; all_passed: boolean }> {
-  const res = await fetch("/api/arena/sessions/current/check", { method: "POST" });
+  const res = await checkOK(await fetch("/api/arena/sessions/current/check", { method: "POST" }));
   return res.json();
 }
 
 export async function fetchHint(index: number): Promise<{ hint: string; total: number }> {
-  const res = await fetch(`/api/arena/sessions/current/hints/${index}`);
+  const res = await checkOK(await fetch(`/api/arena/sessions/current/hints/${index}`));
   return res.json();
 }

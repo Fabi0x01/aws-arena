@@ -69,7 +69,7 @@ func setupTestGateway(t *testing.T) (*Gateway, *db.Store, *arena.Session, *sts.C
 func TestGatewayRejectsUndeclaredRegion(t *testing.T) {
 	gw, _, _, caller, _, _ := setupTestGateway(t)
 	req := httptest.NewRequest(http.MethodGet, "/my-bucket", nil)
-	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+caller.AccessKeyID+"/20261219/eu-west-1/s3/aws4_request, SignedHeaders=host, Signature=abc")
+	SignRequestV4(req, nil, caller.AccessKeyID, caller.SecretAccessKey, "eu-west-1", "s3", time.Now().UTC())
 	rec := httptest.NewRecorder()
 	gw.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "InvalidRegion") {
@@ -83,7 +83,7 @@ func TestGatewayEnforcesS3BucketPolicyAndKMSKeyPolicy(t *testing.T) {
 	// PutBucketPolicy denies GetObject on secret-bucket.
 	pol := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::secret-bucket/*"}]}`
 	putReq := httptest.NewRequest(http.MethodPut, "/secret-bucket?policy", strings.NewReader(pol))
-	putReq.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+caller.AccessKeyID+"/20261219/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc")
+	SignRequestV4(putReq, []byte(pol), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
 	putRec := httptest.NewRecorder()
 	gw.ServeHTTP(putRec, putReq)
 	if putRec.Code != http.StatusNoContent && putRec.Code != http.StatusOK {
@@ -91,29 +91,31 @@ func TestGatewayEnforcesS3BucketPolicyAndKMSKeyPolicy(t *testing.T) {
 	}
 
 	getReq := httptest.NewRequest(http.MethodGet, "/secret-bucket/key.txt", nil)
-	getReq.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+caller.AccessKeyID+"/20261219/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc")
+	SignRequestV4(getReq, nil, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
 	getRec := httptest.NewRecorder()
 	gw.ServeHTTP(getRec, getReq)
 	if getRec.Code != http.StatusForbidden || !strings.Contains(getRec.Body.String(), "<Code>AccessDenied</Code>") {
 		t.Fatalf("expected 403 XML AccessDenied, got %d: %s", getRec.Code, getRec.Body.String())
 	}
 
-	// KMS key policy denies Decrypt.
+	// KMS key policy denies Decrypt (tested with BOTH full ARN and bare UUID KeyId).
 	_ = iamStore.SetResourcePolicy(context.Background(), sess.ID, "arn:aws:kms:us-east-1:111111111111:key/k-deny", iam.PolicyDoc{
 		Version:   "2012-10-17",
 		Statement: []iam.Statement{{Effect: "Deny", Principal: "*", Action: iam.StringOrSlice{"kms:Decrypt"}, Resource: iam.StringOrSlice{"*"}}},
 	})
 	eval.Invalidate(sess.ID)
 
-	kmsBody := `{"KeyId":"arn:aws:kms:us-east-1:111111111111:key/k-deny","CiphertextBlob":"AAAA"}`
-	kmsReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(kmsBody))
-	kmsReq.Header.Set("X-Amz-Target", "TrentService.Decrypt")
-	kmsReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
-	kmsReq.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+caller.AccessKeyID+"/20261219/us-east-1/kms/aws4_request, SignedHeaders=host, Signature=abc")
-	kmsRec := httptest.NewRecorder()
-	gw.ServeHTTP(kmsRec, kmsReq)
-	if kmsRec.Code != http.StatusForbidden || !strings.Contains(kmsRec.Body.String(), "AccessDeniedException") {
-		t.Fatalf("expected 403 JSON AccessDeniedException, got %d: %s", kmsRec.Code, kmsRec.Body.String())
+	for _, kid := range []string{"arn:aws:kms:us-east-1:111111111111:key/k-deny", "k-deny"} {
+		kmsBody := `{"KeyId":"` + kid + `","CiphertextBlob":"AAAA"}`
+		kmsReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(kmsBody))
+		kmsReq.Header.Set("X-Amz-Target", "TrentService.Decrypt")
+		kmsReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		SignRequestV4(kmsReq, []byte(kmsBody), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "kms", time.Now().UTC())
+		kmsRec := httptest.NewRecorder()
+		gw.ServeHTTP(kmsRec, kmsReq)
+		if kmsRec.Code != http.StatusForbidden || !strings.Contains(kmsRec.Body.String(), "AccessDeniedException") {
+			t.Fatalf("expected 403 JSON AccessDeniedException for KeyId=%q, got %d: %s", kid, kmsRec.Code, kmsRec.Body.String())
+		}
 	}
 
 	// Audit table must record denied events.
@@ -121,8 +123,8 @@ func TestGatewayEnforcesS3BucketPolicyAndKMSKeyPolicy(t *testing.T) {
 	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM audit_events WHERE session_id=? AND allowed=0`, sess.ID).Scan(&deniedCount); err != nil {
 		t.Fatalf("query audit_events: %v", err)
 	}
-	if deniedCount < 2 {
-		t.Fatalf("expected at least 2 denied audit events, got %d", deniedCount)
+	if deniedCount < 3 {
+		t.Fatalf("expected at least 3 denied audit events, got %d", deniedCount)
 	}
 }
 
@@ -154,13 +156,64 @@ func TestGatewayTrustsSourceVpceHeaderOnlyFromInternalListener(t *testing.T) {
 	}))
 
 	req := httptest.NewRequest(http.MethodGet, "/ok-bucket/obj", nil)
-	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+caller.AccessKeyID+"/20261219/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc")
+	SignRequestV4(req, nil, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
 	req.Header.Set("X-Arena-Source-Vpce", "vpce-spoof")
 	rec := httptest.NewRecorder()
 	gw.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK || capturedVpce != "" {
 		t.Fatalf("expected external gateway to strip X-Arena-Source-Vpce, got code=%d vpce=%q", rec.Code, capturedVpce)
+	}
+}
+
+func TestGatewayVerifiesSigV4SessionTokenAndCrossSessionIsolation(t *testing.T) {
+	gw, _, sess, caller, _, _ := setupTestGateway(t)
+
+	// 1. Tampered signature must return 403 SignatureDoesNotMatch.
+	badSig := httptest.NewRequest(http.MethodGet, "/b", nil)
+	badSig.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+caller.AccessKeyID+"/20261219/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=deadbeef")
+	badRec := httptest.NewRecorder()
+	gw.ServeHTTP(badRec, badSig)
+	if badRec.Code != http.StatusForbidden || !strings.Contains(badRec.Body.String(), "SignatureDoesNotMatch") {
+		t.Fatalf("expected 403 SignatureDoesNotMatch, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// 2. Credential from a different session must return 403 InvalidClientTokenId.
+	other, err := gw.stsSvc.SeedPrincipal(context.Background(), "other-session-id", "111111111111", "arn:aws:iam::111111111111:role/Other", false)
+	if err != nil {
+		t.Fatalf("SeedPrincipal other: %v", err)
+	}
+	crossReq := httptest.NewRequest(http.MethodGet, "/b", nil)
+	SignRequestV4(crossReq, nil, other.AccessKeyID, other.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	crossRec := httptest.NewRecorder()
+	gw.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden || !strings.Contains(crossRec.Body.String(), "InvalidClientTokenId") {
+		t.Fatalf("expected 403 InvalidClientTokenId for cross-session cred, got %d: %s", crossRec.Code, crossRec.Body.String())
+	}
+
+	// 3. Temporary ASIA creds without matching X-Amz-Security-Token must return 403.
+	_ = gw.iamStore.UpdateTrustPolicy(context.Background(), sess.ID, caller.PrincipalARN, iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"AWS": "*"}, Action: iam.StringOrSlice{"sts:AssumeRole"}}},
+	})
+	tempID, err := gw.stsSvc.AssumeRoleInternal(context.Background(), caller, caller.PrincipalARN, "tmp", "", "", 3600)
+	if err != nil {
+		t.Fatalf("AssumeRoleInternal: %v", err)
+	}
+	noTok := httptest.NewRequest(http.MethodGet, "/b", nil)
+	SignRequestV4(noTok, nil, tempID.AccessKeyID, tempID.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	noTokRec := httptest.NewRecorder()
+	gw.ServeHTTP(noTokRec, noTok)
+	if noTokRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for ASIA cred missing X-Amz-Security-Token, got %d: %s", noTokRec.Code, noTokRec.Body.String())
+	}
+}
+
+func TestNormalizeAccountIDSkipsBinaryContentTypes(t *testing.T) {
+	raw := []byte("id=000000000000")
+	out := NormalizeAccountID(raw, "application/octet-stream", "000000000000", "111111111111")
+	if string(out) != "id=000000000000" {
+		t.Fatalf("expected binary content type untouched, got %q", string(out))
 	}
 }
 

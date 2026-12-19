@@ -17,6 +17,8 @@ type FakeClient struct {
 	ExecFn      func(ctx context.Context, containerID string, cmd []string) (string, string, int, error)
 	BridgeCIDRs []string
 	Removed     []string
+	Waited      []string
+	WaitFn      func(ctx context.Context, idOrName string) (int, error)
 	Seq         int
 }
 
@@ -194,4 +196,15 @@ func (f *FakeClient) ContainerIP(_ context.Context, idOrName string) (string, er
 		return spec.IP, nil
 	}
 	return "172.20.0.10", nil
+}
+
+func (f *FakeClient) WaitContainer(ctx context.Context, idOrName string) (int, error) {
+	f.mu.Lock()
+	f.Waited = append(f.Waited, idOrName)
+	fn := f.WaitFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, idOrName)
+	}
+	return 0, nil
 }

@@ -228,3 +228,69 @@ func TestIAMEvalResourceDenyRespectsPrincipal(t *testing.T) {
 		t.Fatalf("expected good user allowed, got %+v", dec)
 	}
 }
+
+func TestIAMEvalSecurityEdgeCases(t *testing.T) {
+	store, eval := newTestIAM(t)
+	ctx := context.Background()
+	sid := "s-sec"
+
+	// 1. Unknown principal from ANOTHER account must NOT be treated as same-account.
+	_ = store.SetResourcePolicy(ctx, sid, "arn:aws:s3:::acct-bucket", PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect: "Allow", Principal: "*", Action: StringOrSlice{"s3:GetObject"}, Resource: StringOrSlice{"arn:aws:s3:::acct-bucket/*"},
+		}},
+	})
+	eval.Invalidate(sid)
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{
+		AccountID: "111111111111", PrincipalARN: "arn:aws:iam::999999999999:role/Outsider",
+		Action: "s3:GetObject", Resource: "arn:aws:s3:::acct-bucket/data",
+	}); dec.Allowed {
+		t.Fatalf("expected unknown cross-account principal denied without identity allow, got %+v", dec)
+	}
+
+	// 2. Principal map with both AWS and Service keys checks Service too.
+	trust := &PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect: "Allow", Principal: map[string]any{"AWS": "arn:aws:iam::111111111111:user/bob", "Service": "ec2.amazonaws.com"},
+			Action: StringOrSlice{"sts:AssumeRole"},
+		}},
+	}
+	if !EvaluateTrustPolicy(trust, "ec2.amazonaws.com", "sts:AssumeRole", nil) {
+		t.Fatalf("expected combined AWS+Service principal map to match Service")
+	}
+
+	// 3. StringNotEquals must return false when context key is missing.
+	roleARN := "arn:aws:iam::111111111111:role/CondRole"
+	_, _ = store.CreateRole(ctx, sid, "111111111111", "CondRole", PolicyDoc{})
+	_ = store.PutInlinePolicy(ctx, sid, roleARN, "CondAllow", PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect: "Allow", Action: StringOrSlice{"s3:GetObject"}, Resource: StringOrSlice{"*"},
+			Condition: map[string]map[string]any{"StringNotEquals": {"aws:SourceVpce": "vpce-bad"}},
+		}},
+	})
+	eval.Invalidate(sid)
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{
+		AccountID: "111111111111", PrincipalARN: roleARN, Action: "s3:GetObject", Resource: "*",
+	}); dec.Allowed {
+		t.Fatalf("expected StringNotEquals on missing context key to NOT allow, got %+v", dec)
+	}
+
+	// 4. Unknown condition operator must fail closed (match) on explicit Deny.
+	_ = store.PutInlinePolicy(ctx, sid, roleARN, "UnknownDeny", PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{
+			{Effect: "Allow", Action: StringOrSlice{"kms:Decrypt"}, Resource: StringOrSlice{"*"}},
+			{Effect: "Deny", Action: StringOrSlice{"kms:Decrypt"}, Resource: StringOrSlice{"*"},
+				Condition: map[string]map[string]any{"NumericGreaterThanIfExists": {"aws:EpochTime": "0"}}},
+		},
+	})
+	eval.Invalidate(sid)
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{
+		AccountID: "111111111111", PrincipalARN: roleARN, Action: "kms:Decrypt", Resource: "*",
+	}); dec.Allowed {
+		t.Fatalf("expected unknown condition operator on Deny to fail closed, got %+v", dec)
+	}
+}

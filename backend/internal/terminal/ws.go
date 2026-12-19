@@ -10,17 +10,23 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"github.com/coder/websocket"
 )
 
 type Handler struct {
-	docker   dockerctl.Client
-	ec2Store *ec2cp.Store
-	sm       *arena.SessionManager
+	docker        dockerctl.Client
+	ec2Store      *ec2cp.Store
+	sm            *arena.SessionManager
+	defaultCaller func(sessionID string) *sts.CallerIdentity
 }
 
 func NewHandler(docker dockerctl.Client, ec2Store *ec2cp.Store, sm *arena.SessionManager) *Handler {
 	return &Handler{docker: docker, ec2Store: ec2Store, sm: sm}
+}
+
+func (h *Handler) SetDefaultCaller(fn func(sessionID string) *sts.CallerIdentity) {
+	h.defaultCaller = fn
 }
 
 func (h *Handler) validateRequest(w http.ResponseWriter, r *http.Request) (*arena.Session, bool) {
@@ -63,22 +69,38 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	csName := "aws-arena-cloudshell-" + sess.ID
-	_, _ = h.docker.RunContainer(ctx, dockerctl.ContainerSpec{
+	csNet := "aws-arena-cs-" + sess.ID
+	labels := map[string]string{
+		"aws-arena.session": sess.ID,
+		"aws-arena.role":    "cloudshell",
+	}
+	if _, err := h.docker.EnsureNetwork(ctx, csNet, "", true, labels); err == nil {
+		_ = h.docker.ConnectNetwork(ctx, csNet, "aws-arena-core", "")
+	} else {
+		csNet = "aws-arena-mgmt"
+	}
+	env := []string{
+		"AWS_ENDPOINT_URL=http://aws-arena-core:4566",
+		"AWS_DEFAULT_REGION=" + sess.Regions[0],
+	}
+	if h.defaultCaller != nil {
+		if id := h.defaultCaller(sess.ID); id != nil {
+			env = append(env, "AWS_ACCESS_KEY_ID="+id.AccessKeyID, "AWS_SECRET_ACCESS_KEY="+id.SecretAccessKey)
+		}
+	}
+	if _, err := h.docker.RunContainer(ctx, dockerctl.ContainerSpec{
 		Name:        csName,
 		Image:       "aws-arena/ec2-al2023:local",
-		Network:     "aws-arena-mgmt",
+		Network:     csNet,
 		CapDrop:     []string{"ALL"},
 		SecurityOpt: []string{"no-new-privileges"},
 		PidsLimit:   256,
-		Env: []string{
-			"AWS_ENDPOINT_URL=http://aws-arena-core:4566",
-			"AWS_DEFAULT_REGION=" + sess.Regions[0],
-		},
-		Labels: map[string]string{
-			"aws-arena.session": sess.ID,
-			"aws-arena.role":    "cloudshell",
-		},
-	})
+		Env:         env,
+		Labels:      labels,
+	}); err != nil && !strings.Contains(err.Error(), "already in use") {
+		_ = conn.Write(ctx, websocket.MessageText, []byte("CloudShell failed to start: "+err.Error()+"\r\n"))
+		return
+	}
 
 	welcome := "AWS Arena CloudShell — session " + sess.ID + " (" + sess.Regions[0] + ")\r\n$ "
 	_ = conn.Write(ctx, websocket.MessageText, []byte(welcome))

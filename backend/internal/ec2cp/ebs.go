@@ -28,7 +28,7 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 				res = "*"
 			}
 			dec := s.eval.Evaluate(ctx, sid, iam.EvalRequest{
-				AccountID: acct, PrincipalARN: caller.PrincipalARN, Action: "kms:GenerateDataKey", Resource: res,
+				AccountID: acct, PrincipalARN: caller.PrincipalARN, Action: "kms:GenerateDataKey", Resource: res, SessionPolicy: caller.SessionPolicy,
 			})
 			if !dec.Allowed {
 				writeEC2Error(w, http.StatusForbidden, "UnauthorizedOperation", "caller lacks kms:GenerateDataKey for encrypted EBS volume")
@@ -76,7 +76,12 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 		vols, _ := ListTyped[Volume](ctx, s.store, sid, "volume")
 		var items strings.Builder
 		for _, v := range vols {
-			fmt.Fprintf(&items, `<item><volumeId>%s</volumeId><size>%d</size><status>%s</status><encrypted>%t</encrypted><kmsKeyId>%s</kmsKeyId></item>`, v.ID, v.SizeGB, v.State, v.Encrypted, xmlEsc(v.KmsKeyID))
+			attXML := ""
+			if v.InstanceID != "" {
+				attXML = fmt.Sprintf(`<item><volumeId>%s</volumeId><instanceId>%s</instanceId><device>%s</device><status>attached</status></item>`, v.ID, xmlEsc(v.InstanceID), xmlEsc(v.Device))
+			}
+			fmt.Fprintf(&items, `<item><volumeId>%s</volumeId><size>%d</size><availabilityZone>%s</availabilityZone><status>%s</status><encrypted>%t</encrypted><kmsKeyId>%s</kmsKeyId><attachmentSet>%s</attachmentSet></item>`,
+				v.ID, v.SizeGB, xmlEsc(v.AvailabilityZone), v.State, v.Encrypted, xmlEsc(v.KmsKeyID), attXML)
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVolumesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><volumeSet>%s</volumeSet></DescribeVolumesResponse>`, items.String()))
 		return true

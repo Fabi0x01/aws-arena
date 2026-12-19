@@ -95,6 +95,30 @@ func (s *Service) SeedPrincipal(ctx context.Context, sessionID, accountID, princ
 	return id, nil
 }
 
+// PurgeSession removes all in-memory credentials belonging to sessionID.
+func (s *Service) PurgeSession(sessionID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for ak, id := range s.vault {
+		if id.SessionID == sessionID {
+			delete(s.vault, ak)
+		}
+	}
+}
+
+// RegisterAccessKey persists an IAM user access key pair into the STS vault and SQLite.
+func (s *Service) RegisterAccessKey(ctx context.Context, sessionID, accountID, principalARN, accessKeyID, secretAccessKey string) error {
+	id := &CallerIdentity{
+		SessionID:       sessionID,
+		AccountID:       accountID,
+		PrincipalARN:    principalARN,
+		AccessKeyID:     accessKeyID,
+		SecretAccessKey: secretAccessKey,
+		ExpiresAt:       time.Now().UTC().Add(365 * 24 * time.Hour),
+	}
+	return s.storeIdentity(ctx, id)
+}
+
 // ResolveAccessKey returns the active CallerIdentity if it exists and has not expired.
 func (s *Service) ResolveAccessKey(accessKeyID string) (*CallerIdentity, bool) {
 	s.mu.RLock()
@@ -175,6 +199,12 @@ func writeSTSXML(w http.ResponseWriter, status int, body string) {
 	_, _ = w.Write([]byte(xml.Header + body))
 }
 
+func xmlEsc(s string) string {
+	var b strings.Builder
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
 func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *CallerIdentity) bool {
 	if err := r.ParseForm(); err != nil {
 		return false
@@ -184,7 +214,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 	case "GetCallerIdentity":
 		writeSTSXML(w, http.StatusOK, fmt.Sprintf(
 			`<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>%s</Arn><UserId>%s</UserId><Account>%s</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`,
-			caller.PrincipalARN, caller.AccessKeyID, caller.AccountID,
+			xmlEsc(caller.PrincipalARN), xmlEsc(caller.AccessKeyID), xmlEsc(caller.AccountID),
 		))
 		return true
 
@@ -201,14 +231,14 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 		if err != nil {
 			writeSTSXML(w, http.StatusForbidden, fmt.Sprintf(
 				`<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>%s</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`,
-				err.Error(),
+				xmlEsc(err.Error()),
 			))
 			return true
 		}
 		writeSTSXML(w, http.StatusOK, fmt.Sprintf(
 			`<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials><AccessKeyId>%s</AccessKeyId><SecretAccessKey>%s</SecretAccessKey><SessionToken>%s</SessionToken><Expiration>%s</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>%s</AssumedRoleId><Arn>%s</Arn></AssumedRoleUser></AssumeRoleResult></AssumeRoleResponse>`,
-			creds.AccessKeyID, creds.SecretAccessKey, creds.SessionToken, creds.ExpiresAt.Format(time.RFC3339),
-			creds.AccessKeyID, creds.PrincipalARN,
+			xmlEsc(creds.AccessKeyID), xmlEsc(creds.SecretAccessKey), xmlEsc(creds.SessionToken), creds.ExpiresAt.Format(time.RFC3339),
+			xmlEsc(creds.AccessKeyID), xmlEsc(creds.PrincipalARN),
 		))
 		return true
 
@@ -216,6 +246,10 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 		dur, _ := strconv.Atoi(r.Form.Get("DurationSeconds"))
 		if dur <= 0 {
 			dur = 3600
+		} else if dur < 900 {
+			dur = 900
+		} else if dur > 129600 {
+			dur = 129600
 		}
 		id := &CallerIdentity{
 			SessionID:       caller.SessionID,
@@ -224,12 +258,13 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 			AccessKeyID:     randKey("ASIA", 8),
 			SecretAccessKey: randKey("", 20),
 			SessionToken:    randKey("FwoG", 24),
+			SessionPolicy:   caller.SessionPolicy,
 			ExpiresAt:       time.Now().UTC().Add(time.Duration(dur) * time.Second),
 		}
 		_ = s.storeIdentity(r.Context(), id)
 		writeSTSXML(w, http.StatusOK, fmt.Sprintf(
 			`<GetSessionTokenResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetSessionTokenResult><Credentials><AccessKeyId>%s</AccessKeyId><SecretAccessKey>%s</SecretAccessKey><SessionToken>%s</SessionToken><Expiration>%s</Expiration></Credentials></GetSessionTokenResult></GetSessionTokenResponse>`,
-			id.AccessKeyID, id.SecretAccessKey, id.SessionToken, id.ExpiresAt.Format(time.RFC3339),
+			xmlEsc(id.AccessKeyID), xmlEsc(id.SecretAccessKey), xmlEsc(id.SessionToken), id.ExpiresAt.Format(time.RFC3339),
 		))
 		return true
 	}

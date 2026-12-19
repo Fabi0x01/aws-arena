@@ -71,16 +71,22 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	if strings.Contains(r.Header.Get("Content-Type"), "x-www-form-urlencoded") || r.URL.Query().Get("Action") != "" {
 		p.Protocol = "query"
 		op := r.URL.Query().Get("Action")
-		if op == "" {
-			if vals, err := url.ParseQuery(string(body)); err == nil {
+		if vals, err := url.ParseQuery(string(body)); err == nil {
+			if op == "" {
 				op = vals.Get("Action")
-				if rArn := vals.Get("RoleArn"); rArn != "" {
-					p.ResourceARNs = append(p.ResourceARNs, rArn)
-				}
-				if pArn := vals.Get("PolicySourceArn"); pArn != "" {
-					p.ResourceARNs = append(p.ResourceARNs, pArn)
-				}
 			}
+			if rArn := vals.Get("RoleArn"); rArn != "" {
+				p.ResourceARNs = append(p.ResourceARNs, rArn)
+			}
+			if pArn := vals.Get("PolicySourceArn"); pArn != "" {
+				p.ResourceARNs = append(p.ResourceARNs, pArn)
+			}
+		}
+		if rArn := r.URL.Query().Get("RoleArn"); rArn != "" && len(p.ResourceARNs) == 0 {
+			p.ResourceARNs = append(p.ResourceARNs, rArn)
+		}
+		if pArn := r.URL.Query().Get("PolicySourceArn"); pArn != "" && len(p.ResourceARNs) == 0 {
+			p.ResourceARNs = append(p.ResourceARNs, pArn)
 		}
 		p.Operation = op
 		p.Action = svc + ":" + op

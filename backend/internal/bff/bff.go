@@ -162,7 +162,7 @@ func (h *Handler) routes() {
 			if h.deps.Gateway != nil {
 				caller := h.resolveCaller(r, sess.ID)
 				if caller != nil {
-					body := h.callGateway(gctx, caller, sess.Regions[0], "s3", http.MethodGet, "/", nil, nil)
+					_, body := h.callGateway(gctx, caller, sess.Regions[0], "s3", http.MethodGet, "/", nil, nil)
 					mu.Lock()
 					counts["s3"] = strings.Count(body, "<Bucket>")
 					mu.Unlock()
@@ -175,7 +175,7 @@ func (h *Handler) routes() {
 				caller := h.resolveCaller(r, sess.ID)
 				if caller != nil {
 					hdrs := map[string]string{"X-Amz-Target": "TrentService.ListKeys", "Content-Type": "application/x-amz-json-1.1"}
-					body := h.callGateway(gctx, caller, sess.Regions[0], "kms", http.MethodPost, "/", hdrs, []byte("{}"))
+					_, body := h.callGateway(gctx, caller, sess.Regions[0], "kms", http.MethodPost, "/", hdrs, []byte("{}"))
 					var resp struct {
 						Keys []any `json:"Keys"`
 					}
@@ -234,7 +234,13 @@ func (h *Handler) routes() {
 			writeJSON(w, http.StatusOK, map[string]any{"xml": ""})
 			return
 		}
-		xmlBody := h.callGateway(r.Context(), caller, sess.Regions[0], "s3", http.MethodGet, "/", nil, nil)
+		code, xmlBody := h.callGateway(r.Context(), caller, sess.Regions[0], "s3", http.MethodGet, "/", nil, nil)
+		if code >= 400 {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(xmlBody))
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"xml": xmlBody})
 	})
 
@@ -246,8 +252,9 @@ func (h *Handler) routes() {
 			return
 		}
 		hdrs := map[string]string{"X-Amz-Target": "TrentService.ListKeys", "Content-Type": "application/x-amz-json-1.1"}
-		body := h.callGateway(r.Context(), caller, sess.Regions[0], "kms", http.MethodPost, "/", hdrs, []byte("{}"))
+		code, body := h.callGateway(r.Context(), caller, sess.Regions[0], "kms", http.MethodPost, "/", hdrs, []byte("{}"))
 		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
 		_, _ = w.Write([]byte(body))
 	})
 
@@ -271,7 +278,11 @@ func (h *Handler) routes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if req.Action != "" && !h.deps.Registry.IsSupported(req.Service, req.Action) {
+		if req.Service == "" || req.Action == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "service and action are required"})
+			return
+		}
+		if !h.deps.Registry.IsSupported(req.Service, req.Action) {
 			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "operation not verified in Capability Registry"})
 			return
 		}
@@ -287,7 +298,11 @@ func (h *Handler) routes() {
 		if path == "" {
 			path = "/"
 		}
-		rawReq, _ := http.NewRequestWithContext(r.Context(), method, path, bytes.NewReader([]byte(req.Body)))
+		rawReq, err := http.NewRequestWithContext(r.Context(), method, path, bytes.NewReader([]byte(req.Body)))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid proxy request: " + err.Error()})
+			return
+		}
 		for k, v := range req.Headers {
 			rawReq.Header.Set(k, v)
 		}
@@ -336,10 +351,10 @@ func (h *Handler) resolveCaller(r *http.Request, sessionID string) *sts.CallerId
 	return nil
 }
 
-func (h *Handler) callGateway(ctx context.Context, caller *sts.CallerIdentity, region, service, method, path string, headers map[string]string, body []byte) string {
+func (h *Handler) callGateway(ctx context.Context, caller *sts.CallerIdentity, region, service, method, path string, headers map[string]string, body []byte) (int, string) {
 	req, err := http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
 	if err != nil {
-		return ""
+		return http.StatusInternalServerError, ""
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -347,7 +362,7 @@ func (h *Handler) callGateway(ctx context.Context, caller *sts.CallerIdentity, r
 	gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, region, service, time.Now().UTC())
 	rec := httptest.NewRecorder()
 	h.deps.Gateway.ServeHTTP(rec, req)
-	return rec.Body.String()
+	return rec.Code, rec.Body.String()
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

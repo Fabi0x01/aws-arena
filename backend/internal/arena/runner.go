@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // ActionExecutor executes a single typed ActionStep and returns output key/value bindings.
@@ -70,6 +71,27 @@ func substituteStr(s string, vars map[string]string) string {
 type Runner struct {
 	Exec             ActionExecutor
 	Deps             CheckDeps
+	mu               sync.RWMutex
 	Vars             map[string]string
 	OnSessionStarted func(sess *Session) string
+}
+
+func (r *Runner) SetVars(vars map[string]string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := make(map[string]string, len(vars))
+	for k, v := range vars {
+		cp[k] = v
+	}
+	r.Vars = cp
+}
+
+func (r *Runner) GetVars() map[string]string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	cp := make(map[string]string, len(r.Vars))
+	for k, v := range r.Vars {
+		cp[k] = v
+	}
+	return cp
 }
