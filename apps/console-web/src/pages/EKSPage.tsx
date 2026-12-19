@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -48,6 +48,9 @@ export function EKSPage() {
   });
 
   const [selected, setSelected] = useState<EKSCluster[]>([]);
+  useEffect(() => {
+    setSelected([]);
+  }, [activeRegion]);
   const activeCluster = selected[0] ?? null;
 
   const workloadsQ = useQuery({
@@ -195,7 +198,7 @@ export function EKSPage() {
   const handleDownloadKubeconfig = async () => {
     if (!activeCluster) return;
     try {
-      const res = await fetchEKSKubeconfig(activeCluster.name);
+      const res = await fetchEKSKubeconfig(activeCluster.name, activeRegion);
       const blob = new Blob([res.kubeconfig_yaml], { type: "text/yaml" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");

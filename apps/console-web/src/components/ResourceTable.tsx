@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Box from "@cloudscape-design/components/box";
 import CollectionPreferences from "@cloudscape-design/components/collection-preferences";
 import Pagination from "@cloudscape-design/components/pagination";
@@ -9,22 +9,40 @@ export interface UseResourceCollectionOptions<T> {
   items: T[];
   filterText: (item: T) => string;
   initialPageSize?: number;
+  resetKey?: string;
 }
 
 export function useResourceCollection<T>({
   items,
   filterText,
   initialPageSize = 10,
+  resetKey,
 }: UseResourceCollectionOptions<T>) {
-  const [filteringText, setFilteringText] = useState("");
+  const [filteringText, setFilteringTextState] = useState("");
   const [currentPageIndex, setCurrentPageIndex] = useState(1);
-  const [pageSize, setPageSize] = useState(initialPageSize);
+  const [pageSize, setPageSizeState] = useState(initialPageSize);
+  const filterTextRef = useRef(filterText);
+  filterTextRef.current = filterText;
+
+  useEffect(() => {
+    setCurrentPageIndex(1);
+  }, [resetKey]);
+
+  const setFilteringText = useCallback((v: string) => {
+    setFilteringTextState(v);
+    setCurrentPageIndex(1);
+  }, []);
+
+  const setPageSize = useCallback((n: number) => {
+    setPageSizeState(n);
+    setCurrentPageIndex(1);
+  }, []);
 
   const filteredItems = useMemo(() => {
     const q = filteringText.trim().toLowerCase();
     if (!q) return items;
-    return items.filter((it) => filterText(it).toLowerCase().includes(q));
-  }, [items, filteringText, filterText]);
+    return items.filter((it) => String(filterTextRef.current(it) ?? "").toLowerCase().includes(q));
+  }, [items, filteringText]);
 
   const pagesCount = Math.max(1, Math.ceil(filteredItems.length / pageSize));
   const safePage = Math.min(currentPageIndex, pagesCount);
@@ -35,17 +53,11 @@ export function useResourceCollection<T>({
 
   return {
     filteringText,
-    setFilteringText: (v: string) => {
-      setFilteringText(v);
-      setCurrentPageIndex(1);
-    },
+    setFilteringText,
     currentPageIndex: safePage,
     setCurrentPageIndex,
     pageSize,
-    setPageSize: (n: number) => {
-      setPageSize(n);
-      setCurrentPageIndex(1);
-    },
+    setPageSize,
     filteredItems,
     pageItems,
     pagesCount,

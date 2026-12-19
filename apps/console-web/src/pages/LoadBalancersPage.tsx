@@ -118,7 +118,7 @@ export function LoadBalancersPage({
   useEffect(() => {
     setSelectedArn(null);
     clearSplitPanel();
-  }, [view, clearSplitPanel]);
+  }, [view, activeRegion, clearSplitPanel]);
 
   useEffect(() => {
     if (!selectedArn) {

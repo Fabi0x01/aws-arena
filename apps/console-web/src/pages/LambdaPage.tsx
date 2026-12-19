@@ -17,7 +17,6 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
-import TextFilter from "@cloudscape-design/components/text-filter";
 import Textarea from "@cloudscape-design/components/textarea";
 import {
   apiGet,
@@ -74,12 +73,17 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   const esmCol = useResourceCollection({
     items: esms,
     filterText: (e) => `${e.FunctionName} ${e.EventSourceArn} ${e.State}`,
+    resetKey: activeRegion,
+  });
+  const fnCol = useResourceCollection({
+    items: functions,
+    filterText: (f) => `${f.FunctionName} ${f.Runtime} ${f.State || ""}`,
+    resetKey: activeRegion,
   });
   const roles = iamQ.data?.roles ?? [];
   const subnets = vpcQ.data?.subnets ?? [];
   const sgs = vpcQ.data?.security_groups ?? [];
 
-  const [filter, setFilter] = useState("");
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -170,7 +174,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
       await fn();
       notifySuccess(label);
       qc.invalidateQueries({ queryKey: ["lambda"] });
-      qc.invalidateQueries({ queryKey: ["lambda-detail", activeFnName] });
+      qc.invalidateQueries({ queryKey: ["lambda-detail", activeRegion, activeFnName] });
       qc.invalidateQueries({ queryKey: ["home-counts"] });
     } catch (e) {
       notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
@@ -226,7 +230,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                           loading={busy}
                           onClick={() =>
                             run("Deployed updated code", () =>
-                              apiPost(`/api/console/lambda/functions/${encodeURIComponent(activeFnName)}/code`, {
+                              apiPost(`/api/console/lambda/functions/${encodeURIComponent(activeFnName)}/code?region=${encodeURIComponent(activeRegion)}`, {
                                 code_text: codeDraft,
                                 filename: activeFilename || undefined,
                                 runtime: cfg?.Runtime || fn?.Runtime || "python3.12",
@@ -261,7 +265,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                           onClick={async () => {
                             setBusy(true);
                             try {
-                              const res = await invokeLambdaFunction(activeFnName, testPayload);
+                              const res = await invokeLambdaFunction(activeFnName, testPayload, activeRegion);
                               setTestResult({ status: res.status_code, body: res.payload });
                               notifySuccess(`Invoked ${activeFnName} (HTTP ${res.status_code})`);
                               logsQ.refetch();
@@ -527,17 +531,19 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
           selectedItems={functions.filter((f) => f.FunctionName === selectedName)}
           onSelectionChange={({ detail }) => setSelectedName(detail.selectedItems[0]?.FunctionName || null)}
           trackBy="FunctionName"
-          filter={<TextFilter filteringText={filter} onChange={({ detail }) => setFilter(detail.filteringText)} filteringPlaceholder="Find functions" />}
+          filter={fnCol.filterControl("Find functions")}
+          pagination={fnCol.paginationControl()}
+          preferences={fnCol.preferencesControl()}
           header={
             <Header
               variant="h1"
-              counter={`(${functions.length})`}
+              counter={`(${fnCol.filteredItems.length}/${functions.length})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => listQ.refetch()} />
                   <Button
                     disabled={!selectedName}
-                    onClick={() => selectedName && run(`Deleted ${selectedName}`, () => deleteLambdaFunction(selectedName))}
+                    onClick={() => selectedName && run(`Deleted ${selectedName}`, () => deleteLambdaFunction(selectedName, activeRegion))}
                   >
                     Delete
                   </Button>
@@ -550,21 +556,23 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
               <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Functions</span></span>
             </Header>
           }
-          items={functions.filter((f) => f.FunctionName.toLowerCase().includes(filter.toLowerCase()))}
+          items={fnCol.pageItems}
           columnDefinitions={[
             {
               id: "name",
               header: "Function name",
               cell: (f) => (
-                <Link
-                  href={`#lambda/functions/${encodeURIComponent(f.FunctionName)}`}
-                  onFollow={(e) => {
-                    e.preventDefault();
-                    navigate("lambda", "functions", f.FunctionName);
-                  }}
-                >
-                  {f.FunctionName}
-                </Link>
+                <ResourceLabel type="function">
+                  <Link
+                    href={`#lambda/functions/${encodeURIComponent(f.FunctionName)}`}
+                    onFollow={(e) => {
+                      e.preventDefault();
+                      navigate("lambda", "functions", f.FunctionName);
+                    }}
+                  >
+                    {f.FunctionName}
+                  </Link>
+                </ResourceLabel>
               ),
             },
             { id: "rt", header: "Runtime", cell: (f) => f.Runtime },
@@ -589,13 +597,16 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                 loading={busy}
                 onClick={() =>
                   run(`Created Lambda ${fnName}`, async () => {
-                    await createLambdaFunction({
-                      function_name: fnName.trim(),
-                      runtime: fnRuntime,
-                      handler: fnHandler.trim(),
-                      role: fnRole.trim(),
-                      code_text: fnCode,
-                    });
+                    await createLambdaFunction(
+                      {
+                        function_name: fnName.trim(),
+                        runtime: fnRuntime,
+                        handler: fnHandler.trim(),
+                        role: fnRole.trim(),
+                        code_text: fnCode,
+                      },
+                      activeRegion,
+                    );
                     setCreateOpen(false);
                     navigate("lambda", "functions", fnName.trim());
                   })

@@ -55,14 +55,13 @@ func (h *Handler) registerM3Routes() {
 			writeJSON(w, http.StatusOK, map[string]any{"functions": []any{}, "event_sources": []any{}})
 			return
 		}
-		fns, _ := h.deps.Lambda.Store().ListFunctions(r.Context(), sess.ID, acct, h.resolveRegion(r, sess))
+		reg := h.resolveRegion(r, sess)
+		fns, _ := h.deps.Lambda.Store().ListFunctions(r.Context(), sess.ID, acct, reg)
 		if fns == nil {
 			fns = []lambda.FunctionConfig{}
 		}
 		esms, _ := h.deps.Lambda.Store().ListEventSources(r.Context(), sess.ID, acct)
-		if esms == nil {
-			esms = []lambda.EventSourceMapping{}
-		}
+		esms = filterRegionSlice(esms, reg, func(x lambda.EventSourceMapping) string { return x.Region })
 		writeJSON(w, http.StatusOK, map[string]any{"functions": fns, "event_sources": esms})
 	})
 
@@ -439,7 +438,7 @@ func (h *Handler) registerM3Routes() {
 			errs["cognito-idp"] = body
 		}
 
-		if code, body := h.callGateway(r.Context(), caller, reg, "cloudfront", http.MethodGet, "/2020-05-31/distribution", nil, nil); code < 400 {
+		if code, body := h.callGateway(r.Context(), caller, primaryRegion(sess), "cloudfront", http.MethodGet, "/2020-05-31/distribution", nil, nil); code < 400 {
 			out["distributions_xml"] = body
 			out["distributions"] = parseDistributionSummaries(body)
 		} else {
@@ -466,16 +465,16 @@ func (h *Handler) registerM3Routes() {
 			"tcp_proxies":    []any{},
 			"errors":         errs,
 		}
+		reg := h.resolveRegion(r, sess)
 		if h.deps.TCPProxies != nil {
 			if proxies, err := h.deps.TCPProxies.List(r.Context(), sess.ID, acct); err == nil && proxies != nil {
-				out["tcp_proxies"] = proxies
+				out["tcp_proxies"] = filterRegionSlice(proxies, reg, func(x elbv2.TCPProxyRecord) string { return x.Region })
 			}
 		}
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusOK, out)
 			return
 		}
-		reg := h.resolveRegion(r, sess)
 
 		if code, body := h.callGateway(r.Context(), caller, reg, "dynamodb", http.MethodPost, "/",
 			map[string]string{"X-Amz-Target": "DynamoDB_20120810.ListTables", "Content-Type": "application/x-amz-json-1.0"}, []byte("{}")); code < 400 {
@@ -609,7 +608,9 @@ func (h *Handler) registerM3Routes() {
 			SSMReady  bool   `json:"ssm_ready"`
 			SSMReason string `json:"ssm_reason"`
 		}
+		reg := h.resolveRegion(r, sess)
 		insts, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](r.Context(), h.deps.EC2Store, sess.ID, acct, "instance")
+		insts = filterRegionSlice(insts, reg, func(x ec2cp.Instance) string { return x.Region })
 		instViews := make([]instView, 0, len(insts))
 		for _, inst := range insts {
 			ready := false
@@ -645,7 +646,6 @@ func (h *Handler) registerM3Routes() {
 			writeJSON(w, http.StatusOK, out)
 			return
 		}
-		reg := h.resolveRegion(r, sess)
 
 		if code, body := h.callGateway(r.Context(), caller, reg, "secretsmanager", http.MethodPost, "/",
 			map[string]string{"X-Amz-Target": "secretsmanager.ListSecrets", "Content-Type": "application/x-amz-json-1.1"}, []byte("{}")); code < 400 {

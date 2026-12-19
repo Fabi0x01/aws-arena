@@ -47,8 +47,11 @@ export function getDefaultAwsRegion(): string | undefined {
   return defaultAwsRegion;
 }
 
+const GLOBAL_AWS_SERVICES = new Set(["iam", "sts", "organizations", "controltower", "s3", "cloudfront"]);
+
 export async function awsProxy(req: ProxyRequest): Promise<ProxyResponse> {
-  const payload = !req.region && defaultAwsRegion ? { ...req, region: defaultAwsRegion } : req;
+  const isGlobal = GLOBAL_AWS_SERVICES.has(req.service.toLowerCase());
+  const payload = !req.region && !isGlobal && defaultAwsRegion ? { ...req, region: defaultAwsRegion } : req;
   const res = await fetch("/api/console/proxy", {
     method: "POST",
     credentials: "same-origin",

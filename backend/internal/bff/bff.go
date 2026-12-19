@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -39,16 +40,30 @@ const consoleCookieName = "arena_console_ak"
 
 var awsRegionRe = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
 
-func (h *Handler) resolveRegion(r *http.Request, sess *arena.Session) string {
-	if r != nil {
-		if q := strings.TrimSpace(r.URL.Query().Get("region")); q != "" && awsRegionRe.MatchString(q) {
-			return q
-		}
-	}
+func primaryRegion(sess *arena.Session) string {
 	if sess != nil && len(sess.Regions) > 0 && sess.Regions[0] != "" {
 		return sess.Regions[0]
 	}
 	return "us-east-1"
+}
+
+func isValidSessionRegion(q string, sess *arena.Session) bool {
+	if q == "" || len(q) > 32 || !awsRegionRe.MatchString(q) {
+		return false
+	}
+	if sess != nil && len(sess.Regions) > 0 {
+		return slices.Contains(sess.Regions, q)
+	}
+	return true
+}
+
+func (h *Handler) resolveRegion(r *http.Request, sess *arena.Session) string {
+	if r != nil {
+		if q := strings.TrimSpace(r.URL.Query().Get("region")); isValidSessionRegion(q, sess) {
+			return q
+		}
+	}
+	return primaryRegion(sess)
 }
 
 func inRegion(itemRegion, activeRegion string) bool {
@@ -269,6 +284,8 @@ func (h *Handler) routes() {
 		sess := h.deps.Sessions.Active()
 		acct := h.activeAccountID(r, sess)
 		reg := h.resolveRegion(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
+		pReg := primaryRegion(sess)
 		ctx := r.Context()
 		var mu sync.Mutex
 		counts := map[string]int{
@@ -309,31 +326,25 @@ func (h *Handler) routes() {
 			return nil
 		})
 		g.Go(func() error {
-			if h.deps.Gateway != nil {
-				caller := h.resolveCaller(r, sess.ID)
-				if caller != nil {
-					_, body := h.callGateway(gctx, caller, reg, "s3", http.MethodGet, "/", nil, nil)
-					mu.Lock()
-					counts["s3"] = strings.Count(body, "<Bucket>")
-					mu.Unlock()
-				}
+			if h.deps.Gateway != nil && caller != nil {
+				_, body := h.callGateway(gctx, caller, pReg, "s3", http.MethodGet, "/", nil, nil)
+				mu.Lock()
+				counts["s3"] = strings.Count(body, "<Bucket>")
+				mu.Unlock()
 			}
 			return nil
 		})
 		g.Go(func() error {
-			if h.deps.Gateway != nil {
-				caller := h.resolveCaller(r, sess.ID)
-				if caller != nil {
-					hdrs := map[string]string{"X-Amz-Target": "TrentService.ListKeys", "Content-Type": "application/x-amz-json-1.1"}
-					_, body := h.callGateway(gctx, caller, reg, "kms", http.MethodPost, "/", hdrs, []byte("{}"))
-					var resp struct {
-						Keys []any `json:"Keys"`
-					}
-					if json.Unmarshal([]byte(body), &resp) == nil {
-						mu.Lock()
-						counts["kms"] = len(resp.Keys)
-						mu.Unlock()
-					}
+			if h.deps.Gateway != nil && caller != nil {
+				hdrs := map[string]string{"X-Amz-Target": "TrentService.ListKeys", "Content-Type": "application/x-amz-json-1.1"}
+				_, body := h.callGateway(gctx, caller, reg, "kms", http.MethodPost, "/", hdrs, []byte("{}"))
+				var resp struct {
+					Keys []any `json:"Keys"`
+				}
+				if json.Unmarshal([]byte(body), &resp) == nil {
+					mu.Lock()
+					counts["kms"] = len(resp.Keys)
+					mu.Unlock()
 				}
 			}
 			return nil
@@ -461,7 +472,7 @@ func (h *Handler) routes() {
 		}
 		filteredNats := make([]ec2cp.NatGateway, 0, len(nats))
 		for _, n := range nats {
-			if n.VpcID == "" || vpcSet[n.VpcID] {
+			if n.VpcID != "" && vpcSet[n.VpcID] {
 				filteredNats = append(filteredNats, n)
 			}
 		}
@@ -470,9 +481,13 @@ func (h *Handler) routes() {
 		sgs = filterRegionSlice(sgs, reg, func(x ec2cp.SecurityGroup) string { return x.Region })
 		acls = filterRegionSlice(acls, reg, func(x ec2cp.NetworkAcl) string { return x.Region })
 		vpces = filterRegionSlice(vpces, reg, func(x ec2cp.VpcEndpoint) string { return x.Region })
-		if peerings == nil {
-			peerings = []ec2cp.VpcPeering{}
+		filteredPeerings := make([]ec2cp.VpcPeering, 0, len(peerings))
+		for _, p := range peerings {
+			if vpcSet[p.RequesterVpcID] || vpcSet[p.AccepterVpcID] {
+				filteredPeerings = append(filteredPeerings, p)
+			}
 		}
+		peerings = filteredPeerings
 		writeJSON(w, http.StatusOK, map[string]any{
 			"region": reg,
 			"vpcs": vpcs, "subnets": subnets, "route_tables": rtbs,
@@ -507,6 +522,10 @@ func (h *Handler) routes() {
 		acct := h.activeAccountID(r, sess)
 		reg := h.resolveRegion(r, sess)
 		q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+		if len(q) > 256 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "search query exceeds 256 character limit"})
+			return
+		}
 		type searchItem struct {
 			ID           string `json:"id"`
 			Name         string `json:"name"`
@@ -589,7 +608,7 @@ func (h *Handler) routes() {
 				}
 			}
 		}
-		if h.deps.IAMStore != nil {
+		if h.deps.IAMStore != nil && len(items) < maxResults {
 			if princs, err := h.deps.IAMStore.ListPrincipalsByAccount(ctx, sess.ID, acct, ""); err == nil {
 				for _, p := range princs {
 					if (p.Kind == "user" || p.Kind == "role" || p.Kind == "group") && match(p.Name, p.ARN) {
@@ -606,7 +625,7 @@ func (h *Handler) routes() {
 				}
 			}
 		}
-		if h.deps.Lambda != nil {
+		if h.deps.Lambda != nil && len(items) < maxResults {
 			if fns, err := h.deps.Lambda.Store().ListFunctions(ctx, sess.ID, acct, reg); err == nil {
 				for _, fn := range fns {
 					if match(fn.FunctionName, fn.Runtime, fn.FunctionArn) {
@@ -615,7 +634,7 @@ func (h *Handler) routes() {
 				}
 			}
 		}
-		if h.deps.ELBv2 != nil {
+		if h.deps.ELBv2 != nil && len(items) < maxResults {
 			if lbs, err := elbv2.ListByAccount[elbv2.LoadBalancer](ctx, h.deps.ELBv2.Store(), sess.ID, acct, "lb"); err == nil {
 				for _, lb := range lbs {
 					if inRegion(lb.Region, reg) && match(lb.Name, lb.DNSName, lb.ARN) {
@@ -631,7 +650,7 @@ func (h *Handler) routes() {
 				}
 			}
 		}
-		if h.deps.ECR != nil {
+		if h.deps.ECR != nil && len(items) < maxResults {
 			if repos, err := h.deps.ECR.Store().ListRepos(ctx, sess.ID, acct, reg); err == nil {
 				for _, repo := range repos {
 					if match(repo.RepositoryName, repo.RepositoryUri) {
@@ -640,7 +659,7 @@ func (h *Handler) routes() {
 				}
 			}
 		}
-		if h.deps.ECS != nil {
+		if h.deps.ECS != nil && len(items) < maxResults {
 			if cls, err := ecs.ListTyped[ecs.Cluster](ctx, h.deps.ECS.Store(), sess.ID, acct, "cluster"); err == nil {
 				for _, cl := range cls {
 					if inRegion(cl.Region, reg) && match(cl.ClusterName, cl.ClusterArn) {
@@ -656,7 +675,7 @@ func (h *Handler) routes() {
 				}
 			}
 		}
-		if h.deps.EKS != nil {
+		if h.deps.EKS != nil && len(items) < maxResults {
 			if cls, err := h.deps.EKS.Store().ListClusters(ctx, sess.ID, acct); err == nil {
 				for _, cl := range cls {
 					if inRegion(cl.Region, reg) && match(cl.Name, cl.Arn, cl.Version) {
@@ -667,7 +686,10 @@ func (h *Handler) routes() {
 		}
 		if h.deps.Gateway != nil && len(items) < maxResults {
 			if caller := h.resolveCaller(r, sess.ID); caller != nil {
-				if code, body := h.callGateway(ctx, caller, reg, "s3", http.MethodGet, "/", nil, nil); code < 400 {
+				s3Ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				code, body := h.callGateway(s3Ctx, caller, primaryRegion(sess), "s3", http.MethodGet, "/", nil, nil)
+				cancel()
+				if code < 400 {
 					for _, b := range parseXMLBlocks(body, "Bucket", []string{"Name"}) {
 						name := b["Name"]
 						if name != "" && match(name) {
@@ -691,7 +713,7 @@ func (h *Handler) routes() {
 			writeJSON(w, http.StatusOK, map[string]any{"xml": ""})
 			return
 		}
-		code, xmlBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "s3", http.MethodGet, "/", nil, nil)
+		code, xmlBody := h.callGateway(r.Context(), caller, primaryRegion(sess), "s3", http.MethodGet, "/", nil, nil)
 		if code >= 400 {
 			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(code)
@@ -713,7 +735,7 @@ func (h *Handler) routes() {
 		if pfx := r.URL.Query().Get("prefix"); pfx != "" {
 			path += "&prefix=" + url.QueryEscape(pfx)
 		}
-		code, xmlBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "s3", http.MethodGet, path, nil, nil)
+		code, xmlBody := h.callGateway(r.Context(), caller, primaryRegion(sess), "s3", http.MethodGet, path, nil, nil)
 		if code >= 400 {
 			writeJSON(w, code, map[string]string{"error": xmlBody})
 			return
@@ -747,7 +769,7 @@ func (h *Handler) routes() {
 			return
 		}
 		stampSessionToken(req, caller)
-		gateway.SignRequestV4(req, nil, caller.AccessKeyID, caller.SecretAccessKey, h.resolveRegion(r, sess), "s3", time.Now().UTC())
+		gateway.SignRequestV4(req, nil, caller.AccessKeyID, caller.SecretAccessKey, primaryRegion(sess), "s3", time.Now().UTC())
 		rec := httptest.NewRecorder()
 		h.deps.Gateway.ServeHTTP(rec, req)
 		ct := rec.Header().Get("Content-Type")
@@ -790,7 +812,7 @@ func (h *Handler) routes() {
 			return
 		}
 		bucket := r.PathValue("bucket")
-		code, body := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "s3", http.MethodGet, "/"+url.PathEscape(bucket)+"?policy", nil, nil)
+		code, body := h.callGateway(r.Context(), caller, primaryRegion(sess), "s3", http.MethodGet, "/"+url.PathEscape(bucket)+"?policy", nil, nil)
 		if code == http.StatusNotFound && strings.Contains(body, "NoSuchBucketPolicy") {
 			writeJSON(w, http.StatusOK, map[string]any{"policy": nil})
 			return
@@ -969,8 +991,17 @@ func (h *Handler) routes() {
 		if path == "" {
 			path = "/"
 		}
-		reg := req.Region
-		if reg == "" || !awsRegionRe.MatchString(reg) {
+		svcLower := strings.ToLower(req.Service)
+		reg := strings.TrimSpace(req.Region)
+		if svcLower == "s3" || svcLower == "cloudfront" {
+			// Global emulator-backed services always execute in the session's primary region.
+			reg = primaryRegion(sess)
+		} else if reg != "" {
+			if !isValidSessionRegion(reg, sess) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("InvalidRegion: region %q is not enabled for this session", reg)})
+				return
+			}
+		} else {
 			reg = h.resolveRegion(r, sess)
 		}
 		method := req.Method

@@ -123,7 +123,11 @@ export function ConsoleProvider({
   children: ReactNode;
 }) {
   const [route, setRoute] = useState<ConsoleRoute>(() => parseHashRoute(window.location.hash));
-  const [activeRegion, setActiveRegionState] = useState(regions[0] || "us-east-1");
+  const [activeRegion, setActiveRegionState] = useState(() => {
+    const initial = regions[0] || "us-east-1";
+    setDefaultAwsRegion(initial);
+    return initial;
+  });
   const setActiveRegion = useCallback((region: string) => {
     setDefaultAwsRegion(region);
     setActiveRegionState(region);
@@ -138,6 +142,10 @@ export function ConsoleProvider({
   useEffect(() => {
     setDefaultAwsRegion(activeRegion);
   }, [activeRegion]);
+
+  useEffect(() => {
+    return () => setDefaultAwsRegion(undefined);
+  }, []);
 
   useEffect(() => {
     if (regions.length > 0 && !regions.includes(activeRegion)) {

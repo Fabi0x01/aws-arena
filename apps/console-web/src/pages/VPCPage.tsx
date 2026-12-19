@@ -110,7 +110,10 @@ export function SecurityGroupsPanel() {
       return;
     }
     const sg = sgs.find((g) => g.id === selectedId);
-    if (!sg) return;
+    if (!sg) {
+      clearSplitPanel();
+      return;
+    }
 
     const renderRules = (dir: "ingress" | "egress", rules: SGRuleItem[] | null | undefined = []) => {
       const safeRules = Array.isArray(rules) ? rules : [];
@@ -514,7 +517,12 @@ export function VPCPage() {
   useEffect(() => {
     setSelectedId(null);
     clearSplitPanel();
-  }, [view, clearSplitPanel]);
+  }, [view, activeRegion, clearSplitPanel]);
+
+  useEffect(() => {
+    setSubAz(`${activeRegion}a`);
+    setVpceSvc(`com.amazonaws.${activeRegion}.s3`);
+  }, [activeRegion]);
 
   useEffect(() => {
     if (!selectedId) {

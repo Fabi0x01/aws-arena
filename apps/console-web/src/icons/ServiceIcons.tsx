@@ -354,9 +354,10 @@ export interface ServiceIconProps {
   id: string;
   size?: ServiceIconSize;
   className?: string;
+  label?: string;
 }
 
-export function ServiceIcon({ id, size = "md", className }: ServiceIconProps) {
+export function ServiceIcon({ id, size = "md", className, label }: ServiceIconProps) {
   const px = SIZE_PX[size];
   const bg = SERVICE_COLORS[id] || "#5F6B7A";
   return (
@@ -365,8 +366,9 @@ export function ServiceIcon({ id, size = "md", className }: ServiceIconProps) {
       height={px}
       viewBox="0 0 24 24"
       className={`aws-svc-icon ${size}${className ? ` ${className}` : ""}`}
-      role="img"
-      aria-label={`${id} icon`}
+      role={label ? "img" : undefined}
+      aria-label={label || undefined}
+      aria-hidden={label ? undefined : "true"}
       style={{ flexShrink: 0, display: "inline-block", verticalAlign: "middle" }}
     >
       <rect width="24" height="24" rx="4" fill={bg} />

@@ -166,7 +166,11 @@ export function EC2Page({
   useEffect(() => {
     setSelectedId(null);
     clearSplitPanel();
-  }, [view, clearSplitPanel]);
+  }, [view, activeRegion, clearSplitPanel]);
+
+  useEffect(() => {
+    setVolAz(`${activeRegion}a`);
+  }, [activeRegion]);
 
   useEffect(() => {
     if (view === "launch" && !launchVpc && vpcs[0]) {

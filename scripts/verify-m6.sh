@@ -91,8 +91,28 @@ assert west_id in west_ids and east_id not in west_ids, f"us-west-2 leak: {west_
 print("  [OK] multi-region isolation verified")
 ' "$VPC_EAST" "$VPC_WEST" "$EAST_JSON" "$WEST_JSON"
 
+echo "[verify-m6] Asserting multi-region home counts and undeclared-region rejection..."
+HOME_EAST=$(curl -fsS -H "Host: $CONSOLE_HOST" "$PORTAL/api/console/home?region=us-east-1")
+HOME_WEST=$(curl -fsS -H "Host: $CONSOLE_HOST" "$PORTAL/api/console/home?region=us-west-2")
+python3 -c '
+import json, sys
+he, hw = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert he.get("vpc", 0) >= 1 and hw.get("vpc", 0) >= 1, f"expected vpc>=1 in both regions: east={he} west={hw}"
+print("  [OK] multi-region home counts verified")
+' "$HOME_EAST" "$HOME_WEST"
+
+BAD_REG_CODE=$(curl -sS -o /tmp/m6-bad-reg.json -w '%{http_code}' -X POST -H "Host: $CONSOLE_HOST" -H 'Content-Type: application/json' \
+  -d '{"service":"ec2","action":"DescribeVpcs","region":"eu-west-1","path":"/"}' \
+  "$PORTAL/api/console/proxy")
+if [ "$BAD_REG_CODE" != "400" ] || ! grep -q "InvalidRegion" /tmp/m6-bad-reg.json; then
+  echo "FAIL: expected 400 InvalidRegion for undeclared proxy region, got $BAD_REG_CODE: $(cat /tmp/m6-bad-reg.json)" >&2
+  exit 1
+fi
+rm -f /tmp/m6-bad-reg.json
+echo "  [OK] undeclared proxy region rejected with 400 InvalidRegion"
+
 echo "[verify-m6] Asserting live global search endpoint..."
-SEARCH_JSON=$(curl -fsS -H "Host: $CONSOLE_HOST" "$PORTAL/api/console/search?q=${VPC_EAST}&region=us-east-1")
+SEARCH_JSON=$(curl -fsS --get -H "Host: $CONSOLE_HOST" --data-urlencode "q=${VPC_EAST}" --data-urlencode "region=us-east-1" "$PORTAL/api/console/search")
 python3 -c '
 import json, sys
 vpc_id, sj = sys.argv[1], json.loads(sys.argv[2])

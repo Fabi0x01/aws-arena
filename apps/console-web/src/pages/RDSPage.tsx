@@ -87,15 +87,18 @@ export function TCPProxySection({ kind }: { kind: "rds" | "elasticache" }) {
                 variant="primary"
                 onClick={async () => {
                   try {
-                    await attachTCPProxy({
-                      kind,
-                      resource_id: resId.trim(),
-                      subnet_id: subnetId,
-                      security_group_ids: [],
-                      listen_port: Number(listenPort),
-                      upstream_addr: upstream.trim(),
-                      host_port: Number(hostPort || 0),
-                    });
+                    await attachTCPProxy(
+                      {
+                        kind,
+                        resource_id: resId.trim(),
+                        subnet_id: subnetId,
+                        security_group_ids: [],
+                        listen_port: Number(listenPort),
+                        upstream_addr: upstream.trim(),
+                        host_port: Number(hostPort || 0),
+                      },
+                      activeRegion,
+                    );
                     notifySuccess("Attached VPC TCP proxy");
                     setOpen(false);
                     qc.invalidateQueries({ queryKey: ["data"] });

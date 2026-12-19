@@ -45,12 +45,12 @@ function parseBuckets(xml: string): string[] {
 }
 
 export function S3Page() {
-  const { route, navigate, activeRegion } = useConsole();
+  const { route, navigate, regions } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const activeBucket = route.resourceId;
 
-  const [filter, setFilter] = useState("");
+  const [objFilter, setObjFilter] = useState("");
   const [selectedBucket, setSelectedBucket] = useState<string | null>(null);
   const [selectedObject, setSelectedObject] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -66,8 +66,8 @@ export function S3Page() {
   const [busy, setBusy] = useState(false);
 
   const bucketsQ = useQuery({
-    queryKey: ["s3-buckets", activeRegion],
-    queryFn: () => apiGet<{ xml: string }>(`/api/console/s3/buckets?region=${encodeURIComponent(activeRegion)}`),
+    queryKey: ["s3-buckets"],
+    queryFn: () => apiGet<{ xml: string }>("/api/console/s3/buckets"),
   });
   const buckets = useMemo(() => parseBuckets(bucketsQ.data?.xml || ""), [bucketsQ.data]);
   const bucketCol = useResourceCollection({
@@ -106,7 +106,7 @@ export function S3Page() {
     if (!name) return;
     setBusy(true);
     try {
-      await awsRest("s3", "CreateBucket", "PUT", `/${encodeURIComponent(name)}`, { region: activeRegion });
+      await awsRest("s3", "CreateBucket", "PUT", `/${encodeURIComponent(name)}`);
       notifySuccess(`Created bucket ${name}`);
       setCreateOpen(false);
       setBucketName("");
@@ -121,7 +121,7 @@ export function S3Page() {
   const handleDeleteBucket = async (name: string) => {
     setBusy(true);
     try {
-      await awsRest("s3", "DeleteBucket", "DELETE", `/${encodeURIComponent(name)}`, { region: activeRegion });
+      await awsRest("s3", "DeleteBucket", "DELETE", `/${encodeURIComponent(name)}`);
       notifySuccess(`Deleted bucket ${name}`);
       setSelectedBucket(null);
       refreshBuckets();
@@ -138,7 +138,6 @@ export function S3Page() {
     try {
       const path = `/${encodeURIComponent(activeBucket)}/${escapeS3KeyPath(objKey.trim())}`;
       await awsRest("s3", "PutObject", "PUT", path, {
-        region: activeRegion,
         headers: { "Content-Type": objContentType || "application/octet-stream" },
         bodyBase64: objFileB64 || utf8ToBase64(objText),
       });
@@ -159,9 +158,7 @@ export function S3Page() {
     if (!activeBucket) return;
     setBusy(true);
     try {
-      await awsRest("s3", "DeleteObject", "DELETE", `/${encodeURIComponent(activeBucket)}/${escapeS3KeyPath(key)}`, {
-        region: activeRegion,
-      });
+      await awsRest("s3", "DeleteObject", "DELETE", `/${encodeURIComponent(activeBucket)}/${escapeS3KeyPath(key)}`);
       notifySuccess(`Deleted ${key}`);
       setSelectedObject(null);
       qc.invalidateQueries({ queryKey: ["s3-objects", activeBucket] });
@@ -178,7 +175,6 @@ export function S3Page() {
     try {
       JSON.parse(policyDraft);
       await awsRest("s3", "PutBucketPolicy", "PUT", `/${encodeURIComponent(activeBucket)}?policy`, {
-        region: activeRegion,
         body: policyDraft,
         headers: { "Content-Type": "application/json" },
       });
@@ -195,9 +191,7 @@ export function S3Page() {
     if (!activeBucket) return;
     setBusy(true);
     try {
-      await awsRest("s3", "DeleteBucketPolicy", "DELETE", `/${encodeURIComponent(activeBucket)}?policy`, {
-        region: activeRegion,
-      });
+      await awsRest("s3", "DeleteBucketPolicy", "DELETE", `/${encodeURIComponent(activeBucket)}?policy`);
       notifySuccess(`Deleted bucket policy for ${activeBucket}`);
       setPolicyDraft("");
       qc.invalidateQueries({ queryKey: ["s3-policy", activeBucket] });
@@ -235,7 +229,7 @@ export function S3Page() {
                   selectedItems={objects.filter((o) => o.Key === selectedObject)}
                   onSelectionChange={({ detail }) => setSelectedObject(detail.selectedItems[0]?.Key || null)}
                   trackBy="Key"
-                  filter={<TextFilter filteringText={filter} onChange={({ detail }) => setFilter(detail.filteringText)} filteringPlaceholder="Find objects by prefix" />}
+                  filter={<TextFilter filteringText={objFilter} onChange={({ detail }) => setObjFilter(detail.filteringText)} filteringPlaceholder="Find objects by prefix" />}
                   header={
                     <Header
                       variant="h2"
@@ -268,7 +262,7 @@ export function S3Page() {
                       Objects
                     </Header>
                   }
-                  items={objects.filter((o) => o.Key.toLowerCase().includes(filter.trim().toLowerCase()))}
+                  items={objects.filter((o) => o.Key.toLowerCase().includes(objFilter.trim().toLowerCase()))}
                   columnDefinitions={[
                     { id: "key", header: "Name", cell: (o) => <span className="aws-mono">{o.Key}</span> },
                     { id: "size", header: "Size (bytes)", cell: (o) => o.Size || "0" },
@@ -288,7 +282,7 @@ export function S3Page() {
                     columns={3}
                     items={[
                       { label: "Bucket name", value: activeBucket },
-                      { label: "AWS Region", value: activeRegion },
+                      { label: "AWS Region", value: regions[0] || "us-east-1" },
                       { label: "ARN", value: <span className="aws-mono">arn:aws:s3:::{activeBucket}</span> },
                     ]}
                   />
@@ -395,11 +389,11 @@ export function S3Page() {
         selectedItems={buckets.filter((b) => b === selectedBucket).map((name) => ({ name }))}
         onSelectionChange={({ detail }) => setSelectedBucket(detail.selectedItems[0]?.name || null)}
         trackBy="name"
-        filter={<TextFilter filteringText={filter} onChange={({ detail }) => setFilter(detail.filteringText)} filteringPlaceholder="Find buckets by name" />}
+        filter={bucketCol.filterControl("Find buckets by name")}
         header={
           <Header
             variant="h1"
-            counter={`(${buckets.length})`}
+            counter={`(${bucketCol.filteredItems.length}/${buckets.length})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => bucketsQ.refetch()} />
@@ -417,7 +411,7 @@ export function S3Page() {
         }
         pagination={bucketCol.paginationControl()}
         preferences={bucketCol.preferencesControl()}
-        items={buckets.filter((b) => b.toLowerCase().includes(filter.trim().toLowerCase())).map((name) => ({ name })).slice((bucketCol.currentPageIndex - 1) * bucketCol.pageSize, bucketCol.currentPageIndex * bucketCol.pageSize)}
+        items={bucketCol.pageItems}
         columnDefinitions={[
           {
             id: "name",
@@ -436,7 +430,7 @@ export function S3Page() {
               </ResourceLabel>
             ),
           },
-          { id: "region", header: "AWS Region", cell: () => activeRegion },
+          { id: "region", header: "AWS Region", cell: () => regions[0] || "us-east-1" },
           { id: "arn", header: "ARN", cell: (b) => <span className="aws-mono">arn:aws:s3:::{b.name}</span> },
         ]}
         empty={<Box textAlign="center">No S3 buckets yet.</Box>}

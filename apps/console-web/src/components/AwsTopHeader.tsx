@@ -98,9 +98,11 @@ export function AwsTopHeader({
       setLiveResults([]);
       return;
     }
+    setLiveResults([]);
     let cancelled = false;
+    const ac = new AbortController();
     const timer = window.setTimeout(() => {
-      searchResources(q, activeRegion)
+      searchResources(q, activeRegion, ac.signal)
         .then((res) => {
           if (!cancelled) setLiveResults(res.items ?? []);
         })
@@ -110,6 +112,7 @@ export function AwsTopHeader({
     }, 180);
     return () => {
       cancelled = true;
+      ac.abort();
       window.clearTimeout(timer);
     };
   }, [searchTerm, searchOpen, activeRegion]);
@@ -199,13 +202,13 @@ export function AwsTopHeader({
     ).slice(0, 8);
 
     const resources: Array<{ label: string; sub: string; go: () => void }> = [];
-    const ec2Cache = qc.getQueryData<{ instances?: Array<{ id: string; state: string; private_ip: string }> }>(["ec2-instances"]);
+    const ec2Cache = qc.getQueryData<{ instances?: Array<{ id: string; state: string; private_ip: string }> }>(["ec2-instances", activeRegion]);
     for (const inst of ec2Cache?.instances ?? []) {
       if (inst.id.toLowerCase().includes(q) || inst.private_ip.includes(q)) {
         resources.push({ label: inst.id, sub: `EC2 Instance (${inst.state})`, go: () => navigate("ec2", "instances") });
       }
     }
-    const vpcCache = qc.getQueryData<{ vpcs?: Array<{ id: string; cidr_block: string }>; security_groups?: Array<{ id: string; name: string }> }>(["vpc"]);
+    const vpcCache = qc.getQueryData<{ vpcs?: Array<{ id: string; cidr_block: string }>; security_groups?: Array<{ id: string; name: string }> }>(["vpc", activeRegion]);
     for (const v of vpcCache?.vpcs ?? []) {
       if (v.id.toLowerCase().includes(q) || v.cidr_block.includes(q)) {
         resources.push({ label: v.id, sub: `VPC (${v.cidr_block})`, go: () => navigate("vpc", "vpcs") });
@@ -228,11 +231,11 @@ export function AwsTopHeader({
       }
     }
     return { services, features, resources: resources.slice(0, 6) };
-  }, [searchTerm, svcs, qc, navigate]);
+  }, [searchTerm, svcs, qc, navigate, activeRegion]);
 
   // Pull cached findings & denied CloudTrail events for the Notifications bell
   const ctCache = qc.getQueryData<CTOverview>(["controltower"]);
-  const opsCache = qc.getQueryData<OpsOverview>(["ops"]);
+  const opsCache = qc.getQueryData<OpsOverview>(["ops", activeRegion]);
   const nonCompliant = (ctCache?.findings ?? []).filter((f) => f.status === "NON_COMPLIANT");
   const deniedEvents = (opsCache?.audit_events ?? []).filter((e) => !e.allowed).slice(0, 5);
   const notifCount = nonCompliant.length + deniedEvents.length;
@@ -354,6 +357,8 @@ export function AwsTopHeader({
                     <button
                       key={s.id}
                       type="button"
+                      role="option"
+                      aria-selected="false"
                       className="aws-search-result"
                       onClick={() => {
                         navigate(s.id, s.defaultView);
@@ -377,6 +382,8 @@ export function AwsTopHeader({
                     <button
                       key={`${f.serviceId}:${f.view}`}
                       type="button"
+                      role="option"
+                      aria-selected="false"
                       className="aws-search-result"
                       onClick={() => {
                         navigate(f.serviceId, f.view);
@@ -397,9 +404,15 @@ export function AwsTopHeader({
                     <button
                       key={`${lr.service}:${lr.resource_type}:${lr.id}`}
                       type="button"
+                      role="option"
+                      aria-selected="false"
                       className="aws-search-result"
                       onClick={() => {
-                        navigate(lr.service, lr.view);
+                        if (lr.service === "s3" || lr.service === "lambda") {
+                          navigate(lr.service, lr.view, lr.name);
+                        } else {
+                          navigate(lr.service, lr.view);
+                        }
                         setSearchOpen(false);
                         setSearchTerm("");
                       }}
@@ -424,6 +437,8 @@ export function AwsTopHeader({
                     <button
                       key={idx}
                       type="button"
+                      role="option"
+                      aria-selected="false"
                       className="aws-search-result"
                       onClick={() => {
                         res.go();
@@ -602,6 +617,7 @@ export function AwsTopHeader({
                   <button
                     key={r}
                     type="button"
+                    role="menuitem"
                     className="aws-popover-item"
                     onClick={() => {
                       setActiveRegion(r);
@@ -688,7 +704,12 @@ export function AwsTopHeader({
                 <button
                   type="button"
                   className="aws-popover-item"
-                  onClick={() => copyText(session.cli_env, "CLI credentials")}
+                  onClick={() =>
+                    copyText(
+                      session.cli_env.replace(/AWS_DEFAULT_REGION=\S+/, `AWS_DEFAULT_REGION=${activeRegion}`),
+                      "CLI credentials",
+                    )
+                  }
                 >
                   <span>Copy CLI environment exports</span>
                   <span>⎘</span>

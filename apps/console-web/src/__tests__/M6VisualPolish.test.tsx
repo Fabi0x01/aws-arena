@@ -11,6 +11,7 @@ import { ControlTowerPage } from "../pages/ControlTowerPage";
 import { EC2Page } from "../pages/EC2Page";
 import { IAMPage } from "../pages/IAMPage";
 import { OrganizationsPage } from "../pages/OrganizationsPage";
+import { S3Page } from "../pages/S3Page";
 import { VPCPage } from "../pages/VPCPage";
 import { SERVICE_CATALOG } from "../serviceCatalog";
 import type { CapabilityManifest } from "../capabilities";
@@ -55,6 +56,11 @@ vi.mock("../api", async (importOriginal) => {
       }
       if (base === "/api/console/kms/keys") {
         return { Keys: [] };
+      }
+      if (base === "/api/console/s3/buckets") {
+        const names = ["alpha-logs", "beta-data", "alpha-archive", ...Array.from({ length: 12 }, (_, i) => `z-bucket-${i}`)];
+        const xml = `<ListAllMyBucketsResult><Buckets>${names.map((n) => `<Bucket><Name>${n}</Name></Bucket>`).join("")}</Buckets></ListAllMyBucketsResult>`;
+        return { xml };
       }
       return {};
     }),
@@ -192,6 +198,37 @@ describe("Milestone 6 Visual Polish, Icons, Live Search & View Routing", () => {
     await awsProxy({ service: "ec2", action: "DescribeVpcs", region: "eu-west-1", method: "POST", path: "/" });
     const body2 = JSON.parse(String(fetchSpy.mock.calls[1][1]?.body));
     expect(body2.region).toBe("eu-west-1");
+
+    // Global services must NOT receive defaultAwsRegion injection
+    for (const svc of ["s3", "cloudfront", "iam"]) {
+      await awsProxy({ service: svc, action: "List", method: "GET", path: "/" });
+    }
+    for (const idx of [2, 3, 4]) {
+      const b = JSON.parse(String(fetchSpy.mock.calls[idx][1]?.body));
+      expect(b.region).toBeUndefined();
+    }
+  });
+
+  it("filters and paginates S3Page buckets consistently even from page 2", async () => {
+    window.location.hash = "#s3/buckets";
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { container } = render(
+      <ConsoleProvider regions={["us-east-1", "us-west-2"]}>
+        <QueryClientProvider client={qc}>
+          <S3Page />
+        </QueryClientProvider>
+      </ConsoleProvider>,
+    );
+    expect(await screen.findByText("alpha-logs")).toBeInTheDocument();
+    // Move to page 2
+    fireEvent.click(container.querySelector("button[aria-label='Next page']")!);
+    await waitFor(() => expect(screen.queryByText("alpha-logs")).not.toBeInTheDocument());
+    // Filtering from page 2 must reset to page 1 and display matching buckets
+    const filterInput = screen.getByPlaceholderText("Find buckets by name");
+    fireEvent.change(filterInput, { target: { value: "alpha" } });
+    expect(await screen.findByText("alpha-logs")).toBeInTheDocument();
+    expect(screen.getByText("alpha-archive")).toBeInTheDocument();
+    expect(screen.getByText("(2/15)")).toBeInTheDocument();
   });
 
   it("renders ResourceLabel SVGs, TextFilter, and Pagination on VPCPage, EC2Page, and IAMPage", async () => {

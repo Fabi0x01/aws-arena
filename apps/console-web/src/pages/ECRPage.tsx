@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -39,6 +39,9 @@ export function ECRPage() {
   });
 
   const [selected, setSelected] = useState<ECRRepository[]>([]);
+  useEffect(() => {
+    setSelected([]);
+  }, [activeRegion]);
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [pushOpen, setPushOpen] = useState(false);

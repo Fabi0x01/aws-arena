@@ -186,7 +186,7 @@ export default function App() {
   }
 
   return (
-    <ConsoleProvider regions={sessQ.data.regions}>
+    <ConsoleProvider key={sessQ.data.session_id} regions={sessQ.data.regions}>
       <ConsoleRouter
         session={sessQ.data}
         manifest={capQ.data}

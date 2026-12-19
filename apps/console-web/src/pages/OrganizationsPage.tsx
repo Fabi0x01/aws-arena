@@ -42,7 +42,7 @@ export function OrganizationsPage() {
   });
   const scpCol = useResourceCollection({
     items: q.data?.policies ?? [],
-    filterText: (p) => `${p.PolicySummary.Id} ${p.PolicySummary.Name} ${p.PolicySummary.Type}`,
+    filterText: (p) => `${p.PolicySummary?.Id || ""} ${p.PolicySummary?.Name || ""} ${p.PolicySummary?.Type || ""}`,
   });
   const [err, setErr] = useState("");
   const [ouOpen, setOuOpen] = useState(false);

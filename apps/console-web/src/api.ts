@@ -135,8 +135,8 @@ export interface CTOverview {
   ous: Array<{ Id: string; Arn: string; Name: string }>;
 }
 
-export async function apiGet<T>(path: string): Promise<T> {
-  const res = await fetch(path, { credentials: "same-origin" });
+export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(path, { credentials: "same-origin", signal });
   if (res.status === 410) throw new SessionExpiredError();
   if (!res.ok) throw new Error(`API ${res.status}: ${await res.text()}`);
   return (await res.json()) as T;
@@ -164,9 +164,10 @@ function withRegion(path: string, region?: string): string {
 export const fetchCapabilities = () => apiGet<CapabilityManifest>("/api/console/capabilities");
 export const fetchSession = (region?: string) => apiGet<SessionInfo>(withRegion("/api/console/session", region));
 export const fetchHomeCounts = (region?: string) => apiGet<Record<string, number>>(withRegion("/api/console/home", region));
-export const searchResources = (q: string, region?: string) =>
+export const searchResources = (q: string, region?: string, signal?: AbortSignal) =>
   apiGet<{ items: SearchResultItem[]; region: string }>(
     withRegion(`/api/console/search?q=${encodeURIComponent(q)}`, region),
+    signal,
   );
 
 export const switchRole = (
@@ -491,19 +492,22 @@ export interface OpsOverview {
 }
 
 export const fetchLambdaFunctions = (region?: string) => apiGet<LambdaOverview>(withRegion("/api/console/lambda/functions", region));
-export const createLambdaFunction = (body: {
-  function_name: string;
-  runtime: string;
-  handler: string;
-  role: string;
-  code_text: string;
-  subnet_ids?: string[];
-  security_group_ids?: string[];
-}) => apiPost<LambdaFunction>("/api/console/lambda/functions", body);
-export const invokeLambdaFunction = (name: string, payload: string) =>
-  apiPost<{ status_code: number; payload: string }>(`/api/console/lambda/functions/${encodeURIComponent(name)}/invoke`, { payload });
-export const deleteLambdaFunction = (name: string) =>
-  apiPost(`/api/console/lambda/functions/${encodeURIComponent(name)}/delete`);
+export const createLambdaFunction = (
+  body: {
+    function_name: string;
+    runtime: string;
+    handler: string;
+    role: string;
+    code_text: string;
+    subnet_ids?: string[];
+    security_group_ids?: string[];
+  },
+  region?: string,
+) => apiPost<LambdaFunction>(withRegion("/api/console/lambda/functions", region), body);
+export const invokeLambdaFunction = (name: string, payload: string, region?: string) =>
+  apiPost<{ status_code: number; payload: string }>(withRegion(`/api/console/lambda/functions/${encodeURIComponent(name)}/invoke`, region), { payload });
+export const deleteLambdaFunction = (name: string, region?: string) =>
+  apiPost(withRegion(`/api/console/lambda/functions/${encodeURIComponent(name)}/delete`, region));
 
 export const fetchELBv2Overview = (region?: string) => apiGet<ELBv2Overview>(withRegion("/api/console/elbv2/overview", region));
 export const createLoadBalancer = (body: { name: string; type: string; scheme: string; subnet_ids: string[]; security_group_ids: string[] }) =>
@@ -512,15 +516,18 @@ export const createLoadBalancer = (body: { name: string; type: string; scheme: s
 export const fetchEdgeOverview = (region?: string) => apiGet<EdgeOverview>(withRegion("/api/console/edge/overview", region));
 
 export const fetchDataOverview = (region?: string) => apiGet<DataOverview>(withRegion("/api/console/data/overview", region));
-export const attachTCPProxy = (body: {
-  kind: string;
-  resource_id: string;
-  subnet_id: string;
-  security_group_ids: string[];
-  listen_port: number;
-  upstream_addr: string;
-  host_port: number;
-}) => apiPost<TCPProxyRecord>("/api/console/data/tcp-proxy/attach", body);
+export const attachTCPProxy = (
+  body: {
+    kind: string;
+    resource_id: string;
+    subnet_id: string;
+    security_group_ids: string[];
+    listen_port: number;
+    upstream_addr: string;
+    host_port: number;
+  },
+  region?: string,
+) => apiPost<TCPProxyRecord>(withRegion("/api/console/data/tcp-proxy/attach", region), body);
 export const setTCPProxyHostPort = (id: string, host_port: number) =>
   apiPost<TCPProxyRecord>("/api/console/data/tcp-proxy/host-port", { id, host_port });
 

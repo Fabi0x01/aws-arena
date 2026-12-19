@@ -58,6 +58,10 @@ export function KMSPage() {
   });
 
   useEffect(() => {
+    setSelectedKeyId(null);
+  }, [activeRegion]);
+
+  useEffect(() => {
     setPolicyDraft("");
     setCiphertext("");
     setDecrypted("");
@@ -94,7 +98,7 @@ export function KMSPage() {
       JSON.parse(policyDraft);
       await awsJson("kms", "TrentService", "PutKeyPolicy", { KeyId: selectedKeyId, PolicyName: "default", Policy: policyDraft }, "1.1", activeRegion);
       notifySuccess("Updated KMS key policy");
-      qc.invalidateQueries({ queryKey: ["kms-key", selectedKeyId] });
+      qc.invalidateQueries({ queryKey: ["kms-key", activeRegion, selectedKeyId] });
     } catch (e) {
       notifyError("PutKeyPolicy failed", e instanceof Error ? e.message : String(e));
     } finally {
