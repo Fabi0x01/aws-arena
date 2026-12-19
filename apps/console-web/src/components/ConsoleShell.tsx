@@ -39,6 +39,46 @@ export function ConsoleShell({
     }
   }, [session.regions, activeRegion]);
   const services = supportedServices(manifest);
+  const hasAny = (ids: string[]) => services.some((s) => ids.includes(s.id));
+  const navItems: Array<Record<string, unknown>> = [
+    { type: "link", text: "Console Home", href: "#home" },
+  ];
+  const secLinks = [
+    ...services
+      .filter((s) => ["iam", "organizations", "controltower", "kms"].includes(s.id))
+      .map((s) => ({ type: "link", text: s.display_name, href: `#${s.id}` })),
+    ...(hasAny(["ssm", "secretsmanager", "cloudtrail", "logs", "cloudwatch"])
+      ? [{ type: "link", text: "Ops & Security", href: "#ops" }]
+      : []),
+  ];
+  if (secLinks.length > 0) {
+    navItems.push({ type: "section", text: "Security & Governance", items: secLinks });
+  }
+  const computeLinks = services
+    .filter((s) => ["ec2", "lambda"].includes(s.id))
+    .map((s) => ({ type: "link", text: s.display_name, href: `#${s.id}` }));
+  if (computeLinks.length > 0) {
+    navItems.push({ type: "section", text: "Compute & Serverless", items: computeLinks });
+  }
+  const netLinks = [
+    ...(hasAny(["vpc"]) ? [{ type: "link", text: "VPC", href: "#vpc" }] : []),
+    ...(hasAny(["elasticloadbalancing"]) ? [{ type: "link", text: "Load Balancers", href: "#elbv2" }] : []),
+    ...(hasAny(["apigateway", "apigatewayv2", "cognito-idp", "cloudfront"])
+      ? [{ type: "link", text: "Edge & API", href: "#edge" }]
+      : []),
+  ];
+  if (netLinks.length > 0) {
+    navItems.push({ type: "section", text: "Networking & Edge", items: netLinks });
+  }
+  const dataLinks = [
+    ...(hasAny(["s3"]) ? [{ type: "link", text: "S3", href: "#s3" }] : []),
+    ...(hasAny(["dynamodb", "sqs", "sns", "events", "states", "kinesis", "rds", "elasticache"])
+      ? [{ type: "link", text: "Data & Integration", href: "#data" }]
+      : []),
+  ];
+  if (dataLinks.length > 0) {
+    navItems.push({ type: "section", text: "Storage, Data & Integration", items: dataLinks });
+  }
   const mgmtID = session.management_account_id || session.account_id;
   const memberAccounts = (session.accounts || []).filter((a) => a.id !== mgmtID);
   const isSwitched = session.account_id !== mgmtID || session.principal_arn.includes(":assumed-role/");
@@ -116,13 +156,7 @@ export function ConsoleShell({
               e.preventDefault();
               onNavigate(e.detail.href.replace(/^#/, ""));
             }}
-            items={[
-              { type: "link", text: "Console Home", href: "#home" },
-              { type: "divider" },
-              ...services
-                .filter((s) => ["iam", "organizations", "controltower", "vpc", "ec2", "s3", "kms"].includes(s.id))
-                .map((s) => ({ type: "link" as const, text: s.display_name, href: `#${s.id}` })),
-            ]}
+            items={navItems as never}
           />
         }
         content={

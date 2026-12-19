@@ -179,3 +179,185 @@ export const toggleCTControl = (action: "enable" | "disable", control_identifier
   apiPost("/api/console/controltower/controls", { action, control_identifier, target_identifier });
 export const provisionCTAccount = (name: string, email: string, target_ou_id: string) =>
   apiPost("/api/console/controltower/provision-account", { name, email, target_ou_id });
+
+// --- Milestone 3 ---
+export interface LambdaFunction {
+  FunctionName: string;
+  FunctionArn: string;
+  Runtime: string;
+  Role: string;
+  Handler: string;
+  Timeout: number;
+  MemorySize: number;
+  CodeSize: number;
+  LastModified: string;
+  State: string;
+  VpcConfig?: { VpcId?: string; SubnetIds?: string[]; SecurityGroupIds?: string[] };
+}
+
+export interface EventSourceMapping {
+  UUID: string;
+  EventSourceArn: string;
+  FunctionName: string;
+  FunctionArn: string;
+  BatchSize: number;
+  State: string;
+}
+
+export interface LambdaOverview {
+  functions: LambdaFunction[];
+  event_sources: EventSourceMapping[];
+}
+
+export interface LoadBalancer {
+  LoadBalancerArn: string;
+  LoadBalancerName: string;
+  DNSName: string;
+  Type: string;
+  Scheme: string;
+  VpcId: string;
+  State: string;
+}
+
+export interface TargetHealthDesc {
+  target_id: string;
+  port: number;
+  state: string;
+  reason: string;
+  description: string;
+}
+
+export interface TargetGroup {
+  TargetGroupArn: string;
+  TargetGroupName: string;
+  Protocol: string;
+  Port: number;
+  VpcId: string;
+  health?: TargetHealthDesc[];
+}
+
+export interface ELBListener {
+  ListenerArn: string;
+  LoadBalancerArn: string;
+  Port: number;
+  Protocol: string;
+}
+
+export interface ELBRule {
+  RuleArn: string;
+  ListenerArn: string;
+  Priority: number;
+}
+
+export interface ELBv2Overview {
+  load_balancers: LoadBalancer[];
+  target_groups: TargetGroup[];
+  listeners: ELBListener[];
+  rules: ELBRule[];
+}
+
+export interface EdgeOverview {
+  rest_apis: Array<{ id?: string; name?: string; description?: string }>;
+  http_apis: Array<{ apiId?: string; name?: string; protocolType?: string; apiEndpoint?: string }>;
+  user_pools: Array<{ Id?: string; Name?: string }>;
+  distributions: Array<{ Id?: string; DomainName?: string; Status?: string; Comment?: string }>;
+  errors?: Record<string, string>;
+}
+
+export interface TCPProxyRecord {
+  id: string;
+  service_kind: string;
+  resource_id: string;
+  subnet_id: string;
+  private_ip: string;
+  listen_port: number;
+  upstream_addr: string;
+  host_port: number;
+}
+
+export interface DataOverview {
+  tables: string[];
+  queues: string[];
+  topics: string[];
+  buses: Array<{ Name?: string; Arn?: string }>;
+  state_machines: Array<{ name?: string; stateMachineArn?: string; status?: string }>;
+  streams: string[];
+  db_instances: Array<{ DBInstanceIdentifier?: string; Engine?: string; DBInstanceStatus?: string; Address?: string; Port?: string }>;
+  cache_clusters: Array<{ CacheClusterId?: string; Engine?: string; CacheClusterStatus?: string; Address?: string; Port?: string }>;
+  tcp_proxies: TCPProxyRecord[];
+  errors?: Record<string, string>;
+}
+
+export interface AuditEventRecord {
+  id: number;
+  account_id: string;
+  region: string;
+  service: string;
+  action: string;
+  principal_arn: string;
+  source_ip: string;
+  allowed: boolean;
+  error_code: string;
+  timestamp: string;
+}
+
+export interface OpsInstanceView {
+  id: string;
+  state: string;
+  private_ip: string;
+  subnet_id: string;
+  ssm_ready: boolean;
+  ssm_reason: string;
+}
+
+export interface OpsOverview {
+  secrets: Array<{ Name?: string; ARN?: string }>;
+  parameters: Array<{ Name?: string; Type?: string }>;
+  log_groups: Array<{ logGroupName?: string; storedBytes?: number }>;
+  metrics: Array<{ Namespace?: string; MetricName?: string }>;
+  audit_events: AuditEventRecord[];
+  instances: OpsInstanceView[];
+  errors?: Record<string, string>;
+}
+
+export const fetchLambdaFunctions = () => apiGet<LambdaOverview>("/api/console/lambda/functions");
+export const createLambdaFunction = (body: {
+  function_name: string;
+  runtime: string;
+  handler: string;
+  role: string;
+  code_text: string;
+  subnet_ids?: string[];
+  security_group_ids?: string[];
+}) => apiPost<LambdaFunction>("/api/console/lambda/functions", body);
+export const invokeLambdaFunction = (name: string, payload: string) =>
+  apiPost<{ status_code: number; payload: string }>(`/api/console/lambda/functions/${encodeURIComponent(name)}/invoke`, { payload });
+export const deleteLambdaFunction = (name: string) =>
+  apiPost(`/api/console/lambda/functions/${encodeURIComponent(name)}/delete`);
+
+export const fetchELBv2Overview = () => apiGet<ELBv2Overview>("/api/console/elbv2/overview");
+export const createLoadBalancer = (body: { name: string; type: string; scheme: string; subnet_ids: string[]; security_group_ids: string[] }) =>
+  apiPost("/api/console/elbv2/load-balancers", body);
+
+export const fetchEdgeOverview = () => apiGet<EdgeOverview>("/api/console/edge/overview");
+
+export const fetchDataOverview = () => apiGet<DataOverview>("/api/console/data/overview");
+export const attachTCPProxy = (body: {
+  kind: string;
+  resource_id: string;
+  subnet_id: string;
+  security_group_ids: string[];
+  listen_port: number;
+  upstream_addr: string;
+  host_port: number;
+}) => apiPost<TCPProxyRecord>("/api/console/data/tcp-proxy/attach", body);
+export const setTCPProxyHostPort = (id: string, host_port: number) =>
+  apiPost<TCPProxyRecord>("/api/console/data/tcp-proxy/host-port", { id, host_port });
+
+export const fetchOpsOverview = (service = "", action = "") => {
+  const qs = new URLSearchParams();
+  if (service) qs.set("service", service);
+  if (action) qs.set("action", action);
+  const q = qs.toString();
+  return apiGet<OpsOverview>(`/api/console/ops/overview${q ? `?${q}` : ""}`);
+};

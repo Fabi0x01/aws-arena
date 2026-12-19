@@ -13,6 +13,11 @@ import { S3Page } from "./pages/S3Page";
 import { KMSPage } from "./pages/KMSPage";
 import { OrganizationsPage } from "./pages/OrganizationsPage";
 import { ControlTowerPage } from "./pages/ControlTowerPage";
+import { LambdaPage } from "./pages/LambdaPage";
+import { LoadBalancersPage } from "./pages/LoadBalancersPage";
+import { EdgePage } from "./pages/EdgePage";
+import { IntegrationDataPage } from "./pages/IntegrationDataPage";
+import { OpsSecurityPage } from "./pages/OpsSecurityPage";
 
 export default function App() {
   const [page, setPage] = useState("home");
@@ -50,6 +55,11 @@ export default function App() {
   if (page === "kms") body = <KMSPage />;
   if (page === "organizations") body = <OrganizationsPage />;
   if (page === "controltower") body = <ControlTowerPage />;
+  if (page === "lambda") body = <LambdaPage manifest={capQ.data} />;
+  if (page === "elbv2") body = <LoadBalancersPage manifest={capQ.data} />;
+  if (page === "edge") body = <EdgePage manifest={capQ.data} />;
+  if (page === "data") body = <IntegrationDataPage manifest={capQ.data} />;
+  if (page === "ops") body = <OpsSecurityPage manifest={capQ.data} onOpenShell={setShellTarget} />;
 
   return (
     <ConsoleShell
