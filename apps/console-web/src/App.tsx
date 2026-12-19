@@ -31,6 +31,9 @@ import { SecretsManagerPage } from "./pages/SecretsManagerPage";
 import { SSMPage } from "./pages/SSMPage";
 import { CloudWatchPage } from "./pages/CloudWatchPage";
 import { CloudTrailPage } from "./pages/CloudTrailPage";
+import { ECRPage } from "./pages/ECRPage";
+import { ECSPage } from "./pages/ECSPage";
+import { EKSPage } from "./pages/EKSPage";
 import type { CapabilityManifest } from "./capabilities";
 import type { SessionInfo } from "./api";
 
@@ -126,6 +129,15 @@ function ConsoleRouter({
       break;
     case "cloudtrail":
       body = <CloudTrailPage />;
+      break;
+    case "ecr":
+      body = <ECRPage />;
+      break;
+    case "ecs":
+      body = <ECSPage />;
+      break;
+    case "eks":
+      body = <EKSPage />;
       break;
     default:
       body = <HomePage session={session} />;

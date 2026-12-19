@@ -40,6 +40,7 @@ export function regionDisplayName(region: string): string {
 
 export const SERVICE_CATEGORIES = [
   "Compute",
+  "Containers",
   "Storage",
   "Database",
   "Networking & Content Delivery",
@@ -479,6 +480,49 @@ export const SERVICE_CATALOG: ServiceDef[] = [
       { type: "link", text: "Trails", href: "#cloudtrail/trails" },
     ],
   },
+  {
+    id: "ecr",
+    name: "Elastic Container Registry",
+    shortName: "ECR",
+    code: "ECR",
+    category: "Containers",
+    color: "#ed7100",
+    description: "Fully managed Docker container registry",
+    defaultView: "repositories",
+    requiredServices: ["ecr"],
+    sidebar: [
+      { type: "link", text: "Repositories", href: "#ecr/repositories" },
+    ],
+  },
+  {
+    id: "ecs",
+    name: "Elastic Container Service",
+    shortName: "ECS",
+    code: "ECS",
+    category: "Containers",
+    color: "#ed7100",
+    description: "Run containerized applications on VPC tasks",
+    defaultView: "clusters",
+    requiredServices: ["ecs"],
+    sidebar: [
+      { type: "link", text: "Clusters", href: "#ecs/clusters" },
+      { type: "link", text: "Task definitions", href: "#ecs/task-definitions" },
+    ],
+  },
+  {
+    id: "eks",
+    name: "Elastic Kubernetes Service",
+    shortName: "EKS",
+    code: "EKS",
+    category: "Containers",
+    color: "#ed7100",
+    description: "Managed Kubernetes clusters powered by kind",
+    defaultView: "clusters",
+    requiredServices: ["eks"],
+    sidebar: [
+      { type: "link", text: "Clusters", href: "#eks/clusters" },
+    ],
+  },
 ];
 
 export const FEATURE_SEARCH_INDEX: FeatureSearchItem[] = [
@@ -523,6 +567,10 @@ export const FEATURE_SEARCH_INDEX: FeatureSearchItem[] = [
   { serviceId: "dynamodb", view: "explore", title: "DynamoDB > Explore items", keywords: "dynamodb scan query putitem" },
   { serviceId: "rds", view: "proxies", title: "RDS > VPC TCP Proxies", keywords: "rds postgres mysql host port proxy" },
   { serviceId: "elasticache", view: "proxies", title: "ElastiCache > VPC TCP Proxies", keywords: "redis valkey cache host port proxy" },
+  { serviceId: "ecr", view: "repositories", title: "ECR > Repositories", keywords: "ecr container registry docker image push pull policy" },
+  { serviceId: "ecs", view: "clusters", title: "ECS > Clusters", keywords: "ecs cluster service task fargate container" },
+  { serviceId: "ecs", view: "task-definitions", title: "ECS > Task definitions", keywords: "ecs task definition json image role awslogs" },
+  { serviceId: "eks", view: "clusters", title: "EKS > Clusters", keywords: "eks kubernetes k8s kind nodegroup access entry kubeconfig" },
 ];
 
 export function availableServices(manifest: CapabilityManifest): ServiceDef[] {

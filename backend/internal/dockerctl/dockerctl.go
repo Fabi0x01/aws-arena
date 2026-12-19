@@ -58,6 +58,10 @@ type Client interface {
 	CopyToContainer(ctx context.Context, idOrName, dstDir string, tarStream []byte) error
 	ContainerIP(ctx context.Context, idOrName string) (string, error)
 	WaitContainer(ctx context.Context, idOrName string) (int, error)
+	PullImage(ctx context.Context, imageRef string, registryAuthB64 string) error
+	ImageExists(ctx context.Context, imageRef string) bool
+	ContainerLogs(ctx context.Context, idOrName string, tail int) (string, error)
+	ContainerRunning(ctx context.Context, idOrName string) (running bool, exitCode int, err error)
 }
 
 // MobyClient talks to the Docker Engine API over /var/run/docker.sock.
@@ -564,4 +568,87 @@ func (c *MobyClient) CopyFromContainer(ctx context.Context, idOrName, path strin
 		}
 	}
 	return nil, fmt.Errorf("no regular file found in archive %s:%s", idOrName, path)
+}
+
+func (c *MobyClient) PullImage(ctx context.Context, imageRef, registryAuthB64 string) error {
+	p := "/images/create?fromImage=" + url.QueryEscape(imageRef)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://docker"+p, nil)
+	if err != nil {
+		return err
+	}
+	if registryAuthB64 != "" {
+		req.Header.Set("X-Registry-Auth", registryAuthB64)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("pull image %s (%d): %s", imageRef, resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var evt struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(line, &evt) == nil && evt.Error != "" {
+			return fmt.Errorf("pull image %s: %s", imageRef, evt.Error)
+		}
+	}
+	return nil
+}
+
+func (c *MobyClient) ImageExists(ctx context.Context, imageRef string) bool {
+	code, _, err := c.doJSON(ctx, http.MethodGet, "/images/"+url.PathEscape(imageRef)+"/json", nil, nil)
+	return err == nil && code == http.StatusOK
+}
+
+func (c *MobyClient) ContainerLogs(ctx context.Context, idOrName string, tail int) (string, error) {
+	if tail <= 0 {
+		tail = 200
+	}
+	p := fmt.Sprintf("/containers/%s/logs?stdout=1&stderr=1&tail=%d", url.PathEscape(idOrName), tail)
+	code, raw, err := c.doJSON(ctx, http.MethodGet, p, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	if code < 200 || code >= 300 {
+		return "", fmt.Errorf("container logs %s (%d): %s", idOrName, code, string(raw))
+	}
+	stdout, stderr := demuxDockerStream(raw)
+	if stderr == "" {
+		return stdout, nil
+	}
+	if stdout == "" {
+		return stderr, nil
+	}
+	return stdout + stderr, nil
+}
+
+func (c *MobyClient) ContainerRunning(ctx context.Context, idOrName string) (bool, int, error) {
+	var info struct {
+		State struct {
+			Running  bool `json:"Running"`
+			ExitCode int  `json:"ExitCode"`
+		} `json:"State"`
+	}
+	code, raw, err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/json", nil, &info)
+	if err != nil {
+		return false, 0, err
+	}
+	if code == http.StatusNotFound {
+		return false, -1, nil
+	}
+	if code < 200 || code >= 300 {
+		return false, 0, fmt.Errorf("inspect container %s (%d): %s", idOrName, code, string(raw))
+	}
+	return info.State.Running, info.State.ExitCode, nil
 }

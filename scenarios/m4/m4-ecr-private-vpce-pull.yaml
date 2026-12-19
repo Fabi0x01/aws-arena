@@ -1,0 +1,81 @@
+id: m4-ecr-private-vpce-pull
+title: ECR PrivateLink Pull & Repository Policy
+domain: Containers
+difficulty: medium
+summary: Restore private ECR image pull access by creating both ecr.api and ecr.dkr Interface VPC endpoints and removing an explicit-deny repository policy.
+regions:
+  - us-east-1
+air_gapped: true
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The isolated private subnet needs to resolve ECR API and Docker registry endpoints privately, and pull images from repository `app/backend`.
+  Currently the ECR repository policy explicitly denies `ecr:BatchGetImage` and neither `ecr.api` nor `ecr.dkr` Interface VPC endpoints exist.
+hints:
+  - Create Interface VPC endpoints for `com.amazonaws.us-east-1.ecr.api` and `com.amazonaws.us-east-1.ecr.dkr` with private DNS enabled.
+  - Remove or update the repository policy on `app/backend` to allow `ecr:BatchGetImage`.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.40.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: sub
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: "10.40.1.0/24" }
+    save: { sub_id: SubnetId }
+  - id: repo
+    type: aws.call
+    service: ecr
+    action: CreateRepository
+    params: { repositoryName: "app/backend" }
+  - id: deny_pol
+    type: aws.call
+    service: ecr
+    action: SetRepositoryPolicy
+    params:
+      repositoryName: "app/backend"
+      policyText: '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"ecr:BatchGetImage","Resource":"*"}]}'
+solution_steps:
+  - id: vpce_api
+    type: aws.call
+    service: ec2
+    action: CreateVpcEndpoint
+    params:
+      VpcId: "{{vpc_id}}"
+      VpcEndpointType: Interface
+      ServiceName: com.amazonaws.us-east-1.ecr.api
+      SubnetId.1: "{{sub_id}}"
+      PrivateDnsEnabled: "true"
+  - id: vpce_dkr
+    type: aws.call
+    service: ec2
+    action: CreateVpcEndpoint
+    params:
+      VpcId: "{{vpc_id}}"
+      VpcEndpointType: Interface
+      ServiceName: com.amazonaws.us-east-1.ecr.dkr
+      SubnetId.1: "{{sub_id}}"
+      PrivateDnsEnabled: "true"
+  - id: del_pol
+    type: aws.call
+    service: ecr
+    action: DeleteRepositoryPolicy
+    params: { repositoryName: "app/backend" }
+checks:
+  - id: dns_api
+    label: Private DNS resolves api.ecr.us-east-1.amazonaws.com
+    type: dns_resolve_assert
+    params: { hostname: "api.ecr.us-east-1.amazonaws.com" }
+  - id: dns_dkr
+    label: Private DNS resolves 111111111111.dkr.ecr.us-east-1.amazonaws.com
+    type: dns_resolve_assert
+    params: { hostname: "111111111111.dkr.ecr.us-east-1.amazonaws.com" }
+  - id: iam_pull
+    label: Principal allowed ecr:BatchGetImage on app/backend
+    type: iam_simulate_call
+    params:
+      action: "ecr:BatchGetImage"
+      resource: "arn:aws:ecr:us-east-1:111111111111:repository/app/backend"

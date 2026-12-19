@@ -191,15 +191,151 @@ func VerifySigV4(r *http.Request, body []byte, caller *sts.CallerIdentity) error
 	if canonURI == "" {
 		canonURI = "/"
 	}
+	calcSig := func(uri string) string {
+		canonReq := strings.Join([]string{
+			r.Method,
+			uri,
+			canonicalQuery(queryForCanon),
+			canonHeaders.String(),
+			strings.ToLower(signedHeadersStr),
+			payloadHash,
+		}, "\n")
+		crSum := sha256.Sum256([]byte(canonReq))
+		scope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, service)
+		stringToSign := strings.Join([]string{
+			"AWS4-HMAC-SHA256",
+			amzDate,
+			scope,
+			hex.EncodeToString(crSum[:]),
+		}, "\n")
+		kDate := hmacSHA256([]byte("AWS4"+caller.SecretAccessKey), dateStamp)
+		kRegion := hmacSHA256(kDate, region)
+		kService := hmacSHA256(kRegion, service)
+		kSigning := hmacSHA256(kService, "aws4_request")
+		return hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
+	}
+
+	gotSig := strings.ToLower(providedSig)
+	if hmac.Equal([]byte(gotSig), []byte(calcSig(canonURI))) {
+		return nil
+	}
+	// Non-S3 SigV4 clients (incl. botocore / AWS CLI v2) double-URI-encode each path segment
+	// when building CanonicalURI (e.g., %3A -> %253A, %2F -> %252F in EKS access-entry ARNs).
+	if service != "s3" {
+		doubleURI := doubleEncodePath(canonURI)
+		if doubleURI != canonURI && hmac.Equal([]byte(gotSig), []byte(calcSig(doubleURI))) {
+			return nil
+		}
+	}
+	return errors.New("The request signature we calculated does not match the signature you provided.")
+}
+
+func doubleEncodePath(escapedPath string) string {
+	segs := strings.Split(escapedPath, "/")
+	for i, s := range segs {
+		segs[i] = awsURLEscape(s)
+	}
+	return strings.Join(segs, "/")
+}
+
+const emptySHA256Hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+// VerifyPresignedSTSURL validates an `aws eks get-token` presigned STS GetCallerIdentity URL
+// including cluster-bound x-k8s-aws-id header signing, expiration, and ASIA session token match.
+func VerifyPresignedSTSURL(rawURL, clusterName string, caller *sts.CallerIdentity, now time.Time) error {
+	if caller == nil {
+		return errors.New("missing caller identity")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid presigned STS URL: %w", err)
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return errors.New("unsupported presigned STS scheme")
+	}
+	q := u.Query()
+	if q.Get("Action") != "GetCallerIdentity" {
+		return errors.New("presigned URL action must be GetCallerIdentity")
+	}
+	if q.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" {
+		return errors.New("unsupported X-Amz-Algorithm")
+	}
+	if strings.HasPrefix(caller.AccessKeyID, "ASIA") {
+		tok := q.Get("X-Amz-Security-Token")
+		if tok == "" || !hmac.Equal([]byte(tok), []byte(caller.SessionToken)) {
+			return errors.New("invalid or missing X-Amz-Security-Token")
+		}
+	}
+	cred := q.Get("X-Amz-Credential")
+	parts := strings.Split(cred, "/")
+	if len(parts) < 5 {
+		return errors.New("invalid X-Amz-Credential")
+	}
+	if parts[0] != caller.AccessKeyID {
+		return errors.New("access key mismatch")
+	}
+	dateStamp, region, service := parts[1], parts[2], parts[3]
+	if service != "sts" {
+		return errors.New("presigned URL service must be sts")
+	}
+	amzDate := q.Get("X-Amz-Date")
+	signedAt, err := time.Parse("20060102T150405Z", amzDate)
+	if err != nil {
+		return errors.New("invalid X-Amz-Date")
+	}
+	expiresSec := 60
+	if expStr := q.Get("X-Amz-Expires"); expStr != "" {
+		if n, err := strconv.Atoi(expStr); err == nil && n > 0 && n <= 900 {
+			expiresSec = n
+		}
+	}
+	const skew = 60 * time.Second
+	if now.After(signedAt.Add(time.Duration(expiresSec)*time.Second+skew)) || now.Before(signedAt.Add(-skew)) {
+		return errors.New("presigned EKS token expired or not yet valid")
+	}
+
+	signedHeadersStr := strings.ToLower(strings.TrimSpace(q.Get("X-Amz-SignedHeaders")))
+	providedSig := q.Get("X-Amz-Signature")
+	if signedHeadersStr == "" || providedSig == "" {
+		return errors.New("incomplete presigned SigV4 parameters")
+	}
+	hasClusterHeader := false
+	var canonHeaders strings.Builder
+	for _, h := range strings.Split(signedHeadersStr, ";") {
+		lh := strings.ToLower(strings.TrimSpace(h))
+		switch lh {
+		case "host":
+			fmt.Fprintf(&canonHeaders, "host:%s\n", u.Host)
+		case "x-k8s-aws-id":
+			hasClusterHeader = true
+			fmt.Fprintf(&canonHeaders, "x-k8s-aws-id:%s\n", clusterName)
+		default:
+			return fmt.Errorf("unsupported signed header in EKS token: %s", lh)
+		}
+	}
+	if !hasClusterHeader {
+		return errors.New("missing x-k8s-aws-id in signed headers")
+	}
+
+	queryForCanon := url.Values{}
+	for k, vs := range q {
+		if k == "X-Amz-Signature" {
+			continue
+		}
+		queryForCanon[k] = vs
+	}
+	canonURI := u.EscapedPath()
+	if canonURI == "" {
+		canonURI = "/"
+	}
 	canonReq := strings.Join([]string{
-		r.Method,
+		http.MethodGet,
 		canonURI,
 		canonicalQuery(queryForCanon),
 		canonHeaders.String(),
-		strings.ToLower(signedHeadersStr),
-		payloadHash,
+		signedHeadersStr,
+		emptySHA256Hex,
 	}, "\n")
-
 	crSum := sha256.Sum256([]byte(canonReq))
 	scope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, service)
 	stringToSign := strings.Join([]string{
@@ -215,7 +351,7 @@ func VerifySigV4(r *http.Request, body []byte, caller *sts.CallerIdentity) error
 	kSigning := hmacSHA256(kService, "aws4_request")
 	expectedSig := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
 	if !hmac.Equal([]byte(strings.ToLower(providedSig)), []byte(expectedSig)) {
-		return errors.New("The request signature we calculated does not match the signature you provided.")
+		return errors.New("presigned EKS token signature mismatch")
 	}
 	return nil
 }

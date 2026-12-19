@@ -116,6 +116,14 @@ func (r *Reconciler) reconcileSGs(ctx context.Context, sessionID string, sgs []e
 			members[sgID] = append(members[sgID], inst.PrivateIP)
 		}
 	}
+	r.mu.RLock()
+	extraFn := r.extraSGMembers
+	r.mu.RUnlock()
+	if extraFn != nil {
+		for sgID, ips := range extraFn(ctx, sessionID, "") {
+			members[sgID] = append(members[sgID], ips...)
+		}
+	}
 	for _, inst := range insts {
 		if inst.State != "running" || inst.ContainerID == "" {
 			continue
@@ -185,6 +193,98 @@ func (r *Reconciler) ApplyTCPProxySecurityGroups(ctx context.Context, sessionID,
 	return r.applySGScript(ctx, sessionID, containerID, script)
 }
 
+// ApplyECSTaskSecurityGroups applies stateful SG rules to an ECS awsvpc task container,
+// allowing vpc-router health checks/ALB proxying on explicitly permitted ports plus VPC DNS/VPCE.
+func (r *Reconciler) ApplyECSTaskSecurityGroups(ctx context.Context, sessionID, accountID, containerID, routerIP string, sgIDs []string, allowRouterPorts []int) error {
+	script := r.buildContainerSGScript(ctx, sessionID, accountID, sgIDs)
+	if script == "" || containerID == "" {
+		return nil
+	}
+	if addr, err := netip.ParseAddr(routerIP); err == nil && addr.Is4() {
+		rip := addr.String()
+		script += fmt.Sprintf("nft add rule inet arena_sg output ip daddr %s udp dport 53 accept\n", rip)
+		script += fmt.Sprintf("nft add rule inet arena_sg output ip daddr %s tcp dport 4568 accept\n", rip)
+		for _, p := range allowRouterPorts {
+			if p >= 1 && p <= 65535 {
+				script += fmt.Sprintf("nft add rule inet arena_sg input ip saddr %s tcp dport %d accept\n", rip, p)
+			}
+		}
+	}
+	return r.applySGScript(ctx, sessionID, containerID, script)
+}
+
+// ApplyEKSNodeSecurityGroups applies VPC-scoped stateful SG rules to a kind node container
+// without disrupting Kubernetes control plane, kubelet, CoreDNS, or pod/service CIDR traffic.
+func (r *Reconciler) ApplyEKSNodeSecurityGroups(ctx context.Context, sessionID, accountID, containerID, vpcCIDR string, sgIDs []string) error {
+	if containerID == "" || ec2cp.ValidateCIDR(vpcCIDR) != nil {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString("nft add table inet arena_sg 2>/dev/null || true\n")
+	b.WriteString("nft flush table inet arena_sg\n")
+	b.WriteString("nft add chain inet arena_sg input '{ type filter hook input priority 0; policy accept; }'\n")
+	b.WriteString("nft add chain inet arena_sg output '{ type filter hook output priority 0; policy accept; }'\n")
+	b.WriteString("nft add rule inet arena_sg input iif lo accept\n")
+	b.WriteString("nft add rule inet arena_sg input ct state established,related accept\n")
+	b.WriteString("nft add rule inet arena_sg input ip saddr { 127.0.0.0/8, 10.244.0.0/16, 10.96.0.0/12 } accept\n")
+	b.WriteString("nft add rule inet arena_sg input tcp dport { 6443, 10250, 2379, 2380 } accept\n")
+	b.WriteString("nft add rule inet arena_sg output oif lo accept\n")
+	b.WriteString("nft add rule inet arena_sg output ct state established,related accept\n")
+	b.WriteString("nft add rule inet arena_sg output ip daddr { 127.0.0.0/8, 10.244.0.0/16, 10.96.0.0/12 } accept\n")
+
+	if r.store != nil {
+		var sgs []ec2cp.SecurityGroup
+		if accountID != "" {
+			sgs, _ = ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, r.store, sessionID, accountID, "sg")
+		} else {
+			sgs, _ = ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, r.store, sessionID, "sg")
+		}
+		sgByID := map[string]ec2cp.SecurityGroup{}
+		for _, sg := range sgs {
+			sgByID[sg.ID] = sg
+		}
+		for _, sgID := range sgIDs {
+			sg, ok := sgByID[sgID]
+			if !ok {
+				continue
+			}
+			for _, rule := range sg.Ingress {
+				if ec2cp.ValidateProtocol(rule.Protocol) != nil || ec2cp.ValidatePort(rule.FromPort) != nil || ec2cp.ValidatePort(rule.ToPort) != nil {
+					continue
+				}
+				if rule.CidrIP == "" || ec2cp.ValidateCIDR(rule.CidrIP) != nil {
+					continue
+				}
+				proto := ""
+				switch strings.ToLower(rule.Protocol) {
+				case "tcp", "6":
+					if rule.FromPort > 0 && rule.ToPort > 0 {
+						if rule.FromPort == rule.ToPort {
+							proto = fmt.Sprintf("tcp dport %d ", rule.FromPort)
+						} else {
+							proto = fmt.Sprintf("tcp dport %d-%d ", rule.FromPort, rule.ToPort)
+						}
+					} else {
+						proto = "ip protocol tcp "
+					}
+				case "udp", "17":
+					if rule.FromPort > 0 && rule.ToPort > 0 {
+						proto = fmt.Sprintf("udp dport %d-%d ", rule.FromPort, rule.ToPort)
+					} else {
+						proto = "ip protocol udp "
+					}
+				case "icmp", "1":
+					proto = "ip protocol icmp "
+				}
+				fmt.Fprintf(&b, "nft add rule inet arena_sg input ip saddr %s %saccept\n", rule.CidrIP, proto)
+			}
+		}
+	}
+	// Default-deny only unmatched traffic originating from the VPC CIDR so kind bridge/control-plane traffic keeps working.
+	fmt.Fprintf(&b, "nft add rule inet arena_sg input ip saddr %s drop\n", vpcCIDR)
+	return r.applySGScript(ctx, sessionID, containerID, b.String())
+}
+
 func (r *Reconciler) buildContainerSGScript(ctx context.Context, sessionID, accountID string, sgIDs []string) string {
 	if r.store == nil {
 		return ""
@@ -209,6 +309,14 @@ func (r *Reconciler) buildContainerSGScript(ctx context.Context, sessionID, acco
 		}
 		for _, sgID := range inst.SecurityGroupIDs {
 			members[sgID] = append(members[sgID], inst.PrivateIP)
+		}
+	}
+	r.mu.RLock()
+	extraFn := r.extraSGMembers
+	r.mu.RUnlock()
+	if extraFn != nil {
+		for sgID, ips := range extraFn(ctx, sessionID, accountID) {
+			members[sgID] = append(members[sgID], ips...)
 		}
 	}
 	var attached []ec2cp.SecurityGroup

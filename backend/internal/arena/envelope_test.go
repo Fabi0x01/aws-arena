@@ -31,14 +31,14 @@ difficulty: easy
 setup_steps:
   - id: s1
     type: aws.call
-    service: eks
-    action: CreateCluster
+    service: sagemaker
+    action: CreateNotebookInstance
 `
 	if err := os.WriteFile(filepath.Join(badDir, "bad.yaml"), []byte(badYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadScenarios(badDir, reg); err == nil {
-		t.Fatalf("expected LoadScenarios to reject unsupported eks:CreateCluster")
+		t.Fatalf("expected LoadScenarios to reject unsupported sagemaker:CreateNotebookInstance")
 	}
 }
 

@@ -504,3 +504,65 @@ services:
       - { name: DeleteTrail, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: StartLogging, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: StopLogging, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+
+  - id: ecr
+    display_name: Elastic Container Registry
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: CreateRepository, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeRepositories, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteRepository, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetAuthorizationToken, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
+      - { name: ListImages, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeImages, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutImage, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: BatchGetImage, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
+      - { name: BatchDeleteImage, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: SetRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: GetRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: ecs
+    display_name: Elastic Container Service
+    protocol: json-1.1
+    tier: docker-dataplane
+    operations:
+      - { name: CreateCluster, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeClusters, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListClusters, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCluster, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: RegisterTaskDefinition, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeTaskDefinition, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTaskDefinitions, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeregisterTaskDefinition, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateService, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateService, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeServices, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListServices, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteService, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RunTask, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StopTask, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeTasks, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTasks, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: eks
+    display_name: Elastic Kubernetes Service
+    protocol: rest-json
+    tier: docker-dataplane
+    operations:
+      - { name: CreateCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCluster, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListClusters, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateNodegroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeNodegroup, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListNodegroups, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteNodegroup, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateAccessEntry, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeAccessEntry, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAccessEntries, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteAccessEntry, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: AssociateAccessPolicy, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAssociatedAccessPolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DisassociateAccessPolicy, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }

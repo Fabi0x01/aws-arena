@@ -19,6 +19,11 @@ type FakeClient struct {
 	Removed     []string
 	Waited      []string
 	WaitFn      func(ctx context.Context, idOrName string) (int, error)
+	Images      map[string]bool
+	Logs        map[string]string
+	Running     map[string]bool
+	ExitCodes   map[string]int
+	PullFn      func(ctx context.Context, imageRef, registryAuthB64 string) error
 	Seq         int
 }
 
@@ -36,6 +41,10 @@ func NewFakeClient() *FakeClient {
 		Networks:   make(map[string]FakeNetwork),
 		Volumes:    make(map[string]map[string]string),
 		Files:      make(map[string][]byte),
+		Images:     make(map[string]bool),
+		Logs:       make(map[string]string),
+		Running:    make(map[string]bool),
+		ExitCodes:  make(map[string]int),
 	}
 }
 
@@ -214,4 +223,46 @@ func (f *FakeClient) WaitContainer(ctx context.Context, idOrName string) (int, e
 		return fn(ctx, idOrName)
 	}
 	return 0, nil
+}
+
+func (f *FakeClient) PullImage(ctx context.Context, imageRef, registryAuthB64 string) error {
+	f.mu.Lock()
+	fn := f.PullFn
+	f.mu.Unlock()
+	if fn != nil {
+		if err := fn(ctx, imageRef, registryAuthB64); err != nil {
+			return err
+		}
+	}
+	f.mu.Lock()
+	if f.Images == nil {
+		f.Images = make(map[string]bool)
+	}
+	f.Images[imageRef] = true
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *FakeClient) ImageExists(_ context.Context, imageRef string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.Images[imageRef]
+}
+
+func (f *FakeClient) ContainerLogs(_ context.Context, idOrName string, _ int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.Logs[idOrName], nil
+}
+
+func (f *FakeClient) ContainerRunning(_ context.Context, idOrName string) (bool, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, exists := f.Containers[idOrName]; !exists {
+		return false, -1, nil
+	}
+	if r, ok := f.Running[idOrName]; ok {
+		return r, f.ExitCodes[idOrName], nil
+	}
+	return true, 0, nil
 }

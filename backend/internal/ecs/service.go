@@ -1,0 +1,1035 @@
+package ecs
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ecr"
+	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
+	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+type LogSinkFunc func(ctx context.Context, sid, acct, reg, logGroup, logStream, message string)
+type SCPLookupFunc func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
+
+type taskCredEntry struct {
+	SessionID  string
+	RoleARN    string
+	Creds      *sts.CallerIdentity
+	Expiration string
+}
+
+type Service struct {
+	store    *Store
+	docker   dockerctl.Client
+	ec2Store *ec2cp.Store
+	rec      *reconciler.Reconciler
+	stsSvc   *sts.Service
+	iamStore *iam.Store
+	eval     *iam.Evaluator
+	ecr      *ecr.Service
+	elbv2    *elbv2.Service
+
+	mu         sync.RWMutex
+	stopped    map[string]bool
+	airGapped  bool
+	logSink    LogSinkFunc
+	scpLookup  SCPLookupFunc
+	reconciler map[string]context.CancelFunc
+	nudgeCh    map[string]chan struct{}
+	shippers   map[string]context.CancelFunc
+
+	ipMu      sync.Mutex
+	credsMu   sync.RWMutex
+	taskCreds map[string]taskCredEntry
+
+	restartMu    sync.Mutex
+	restartTimes map[string][]time.Time
+}
+
+func NewService(store *Store, docker dockerctl.Client, ec2Store *ec2cp.Store, rec *reconciler.Reconciler, stsSvc *sts.Service, iamStore *iam.Store, eval *iam.Evaluator, ecrSvc *ecr.Service, elbv2Svc *elbv2.Service) *Service {
+	return &Service{
+		store:        store,
+		docker:       docker,
+		ec2Store:     ec2Store,
+		rec:          rec,
+		stsSvc:       stsSvc,
+		iamStore:     iamStore,
+		eval:         eval,
+		ecr:          ecrSvc,
+		elbv2:        elbv2Svc,
+		stopped:      make(map[string]bool),
+		reconciler:   make(map[string]context.CancelFunc),
+		nudgeCh:      make(map[string]chan struct{}),
+		shippers:     make(map[string]context.CancelFunc),
+		taskCreds:    make(map[string]taskCredEntry),
+		restartTimes: make(map[string][]time.Time),
+	}
+}
+
+func (s *Service) Store() *Store { return s.store }
+
+func (s *Service) SetAirGapped(v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.airGapped = v
+}
+
+func (s *Service) isAirGapped() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.airGapped
+}
+
+func (s *Service) SetLogSink(fn LogSinkFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logSink = fn
+}
+
+func (s *Service) getLogSink() LogSinkFunc {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.logSink
+}
+
+func (s *Service) SetSCPLookup(fn SCPLookupFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.scpLookup = fn
+}
+
+func (s *Service) getSCPLookup() SCPLookupFunc {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.scpLookup
+}
+
+func (s *Service) isStopped(sid string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.stopped[sid]
+}
+
+// StartSession launches the background ECS service reconciler loop for sid.
+func (s *Service) StartSession(sid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.reconciler[sid]; exists {
+		return
+	}
+	delete(s.stopped, sid)
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan struct{}, 1)
+	s.reconciler[sid] = cancel
+	s.nudgeCh[sid] = ch
+	go func() {
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.ReconcileServicesOnce(ctx, sid)
+			case <-ch:
+				s.ReconcileServicesOnce(ctx, sid)
+			}
+		}
+	}()
+}
+
+func (s *Service) nudge(sid string) {
+	s.mu.RLock()
+	ch := s.nudgeCh[sid]
+	s.mu.RUnlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// StopSession cancels reconciler/log shippers and removes every tracked ECS container for sid.
+func (s *Service) StopSession(ctx context.Context, sid string) error {
+	s.mu.Lock()
+	s.stopped[sid] = true
+	cancel := s.reconciler[sid]
+	delete(s.reconciler, sid)
+	delete(s.nudgeCh, sid)
+	var shipCancels []context.CancelFunc
+	for k, c := range s.shippers {
+		if strings.HasPrefix(k, sid+"|") {
+			shipCancels = append(shipCancels, c)
+			delete(s.shippers, k)
+		}
+	}
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	for _, c := range shipCancels {
+		c()
+	}
+	s.credsMu.Lock()
+	for k, v := range s.taskCreds {
+		if v.SessionID == sid {
+			delete(s.taskCreds, k)
+		}
+	}
+	s.credsMu.Unlock()
+
+	tasks, _ := s.store.ListTasks(ctx, sid, "")
+	var firstErr error
+	for _, t := range tasks {
+		for _, cid := range t.ContainerIDs {
+			if err := s.docker.StopRemoveContainer(ctx, cid); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+func (s *Service) startLogShipper(sid string, task Task) {
+	if len(task.ContainerIDs) == 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	key := sid + "|" + task.TaskArn
+	s.mu.Lock()
+	s.shippers[key] = cancel
+	s.mu.Unlock()
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.shippers, key)
+			s.mu.Unlock()
+		}()
+		cid := task.ContainerIDs[0]
+		lastLen := 0
+		flush := func() {
+			sink := s.getLogSink()
+			if sink == nil {
+				return
+			}
+			raw, err := s.docker.ContainerLogs(ctx, cid, 200)
+			if err != nil || len(raw) <= lastLen {
+				return
+			}
+			chunk := strings.TrimSpace(raw[lastLen:])
+			lastLen = len(raw)
+			if chunk != "" {
+				sink(ctx, sid, task.AccountID, task.Region, task.LogGroup, task.LogStream, chunk)
+			}
+		}
+		flush()
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				flush()
+			}
+		}
+	}()
+}
+
+func (s *Service) stopLogShipper(taskARN string) {
+	s.mu.Lock()
+	for k, c := range s.shippers {
+		if strings.HasSuffix(k, "|"+taskARN) {
+			c()
+			delete(s.shippers, k)
+		}
+	}
+	s.mu.Unlock()
+}
+
+// ReconcileServicesOnce reconciles running task counts against DesiredCount for all active services in sid.
+func (s *Service) ReconcileServicesOnce(ctx context.Context, sid string) {
+	if s.isStopped(sid) || ctx.Err() != nil {
+		return
+	}
+	svcs, _ := ListTyped[ServiceDef](ctx, s.store, sid, "", "service")
+	tasks, _ := s.store.ListTasks(ctx, sid, "")
+	for _, sv := range svcs {
+		if sv.Status != "ACTIVE" {
+			continue
+		}
+		var running []Task
+		for i := range tasks {
+			t := &tasks[i]
+			if t.ClusterArn != sv.ClusterArn || t.ServiceName != sv.ServiceName || t.LastStatus != "RUNNING" {
+				continue
+			}
+			if len(t.ContainerIDs) > 0 {
+				alive, code, err := s.docker.ContainerRunning(ctx, t.ContainerIDs[0])
+				if err == nil && !alive {
+					_ = s.stopTaskInternal(ctx, sid, t, fmt.Sprintf("Essential container exited (code %d)", code))
+					continue
+				}
+			}
+			running = append(running, *t)
+		}
+		if len(running) > sv.DesiredCount {
+			for i := sv.DesiredCount; i < len(running); i++ {
+				_ = s.stopTaskInternal(ctx, sid, &running[i], "Scaling activity initiated by deployment")
+			}
+		} else if len(running) < sv.DesiredCount {
+			cl, ok, _ := s.resolveCluster(ctx, sid, sv.AccountID, sv.Region, sv.ClusterArn)
+			if !ok {
+				continue
+			}
+			td, ok, _ := s.resolveTaskDef(ctx, sid, sv.AccountID, sv.Region, sv.TaskDefinition)
+			if !ok {
+				continue
+			}
+			need := sv.DesiredCount - len(running)
+			for i := 0; i < need; i++ {
+				if !s.allowRestart(sid + "|" + sv.ServiceArn) {
+					break
+				}
+				if _, err := s.launchTask(ctx, sid, sv.AccountID, sv.Region, cl, td, sv.NetworkConfiguration, sv.ServiceName, sv.LoadBalancers, "service:"+sv.ServiceName); err != nil {
+					break
+				}
+			}
+		}
+	}
+}
+
+func (s *Service) allowRestart(key string) bool {
+	now := time.Now().UTC()
+	cutoff := now.Add(-1 * time.Minute)
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+	var kept []time.Time
+	for _, ts := range s.restartTimes[key] {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= 4 {
+		s.restartTimes[key] = kept
+		return false
+	}
+	s.restartTimes[key] = append(kept, now)
+	return true
+}
+
+// ResolveIPTarget implements elbv2.IPTargetResolver so ALB/NLB health checks track ECS tasks.
+func (s *Service) ResolveIPTarget(ctx context.Context, sid, acctID, vpcID, ip string) (bool, []string, bool) {
+	tasks, _ := s.store.ListTasks(ctx, sid, acctID)
+	for _, t := range tasks {
+		if t.VpcID == vpcID && t.PrivateIP == ip {
+			running := t.LastStatus == "RUNNING"
+			return running, t.SecurityGroupIDs, true
+		}
+	}
+	return false, nil, false
+}
+
+// ActiveSGMembers supplies running ECS task IPs for SG-to-SG nftables sets.
+func (s *Service) ActiveSGMembers(ctx context.Context, sid, acctID string) map[string][]string {
+	tasks, _ := s.store.ListTasks(ctx, sid, acctID)
+	out := map[string][]string{}
+	for _, t := range tasks {
+		if t.LastStatus != "RUNNING" || t.PrivateIP == "" {
+			continue
+		}
+		for _, sgID := range t.SecurityGroupIDs {
+			out[sgID] = append(out[sgID], t.PrivateIP)
+		}
+	}
+	return out
+}
+
+// ReconcileTaskSecurityGroups re-applies stateful nftables SG rules on all running VPC-attached ECS tasks.
+func (s *Service) ReconcileTaskSecurityGroups(ctx context.Context, sid string) {
+	if s.isStopped(sid) || s.rec == nil || s.ec2Store == nil {
+		return
+	}
+	tasks, _ := s.store.ListTasks(ctx, sid, "")
+	for _, t := range tasks {
+		if t.LastStatus != "RUNNING" || t.VpcID == "" || len(t.SecurityGroupIDs) == 0 || len(t.ContainerIDs) == 0 {
+			continue
+		}
+		var sub ec2cp.Subnet
+		if ok, _ := s.ec2Store.Get(ctx, sid, "subnet", t.SubnetID, &sub); !ok {
+			continue
+		}
+		sgs, _ := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, s.ec2Store, sid, t.AccountID, "sg")
+		var allowRouterPorts []int
+		seenPort := map[int]bool{}
+		for _, g := range sgs {
+			if !containsStr(t.SecurityGroupIDs, g.ID) {
+				continue
+			}
+			for _, r := range g.Ingress {
+				p := strings.ToLower(r.Protocol)
+				if p != "tcp" && p != "6" && p != "-1" && p != "all" {
+					continue
+				}
+				if r.FromPort > 0 && r.ToPort == r.FromPort && !seenPort[r.FromPort] {
+					seenPort[r.FromPort] = true
+					allowRouterPorts = append(allowRouterPorts, r.FromPort)
+				}
+			}
+		}
+		_ = s.rec.ApplyECSTaskSecurityGroups(ctx, sid, t.AccountID, t.ContainerIDs[0], sub.RouterIP, t.SecurityGroupIDs, allowRouterPorts)
+	}
+}
+
+// GetTaskLogs fetches recent stdout/stderr logs for a task container (used by Console BFF).
+func (s *Service) GetTaskLogs(ctx context.Context, sid, acctID, taskIDOrARN string, tail int) (string, error) {
+	tasks, err := s.store.ListTasks(ctx, sid, acctID)
+	if err != nil {
+		return "", err
+	}
+	for _, t := range tasks {
+		if t.TaskArn == taskIDOrARN || strings.HasSuffix(t.TaskArn, "/"+taskIDOrARN) {
+			if len(t.ContainerIDs) == 0 {
+				return t.StoppedReason, nil
+			}
+			return s.docker.ContainerLogs(ctx, t.ContainerIDs[0], tail)
+		}
+	}
+	return "", fmt.Errorf("task not found: %s", taskIDOrARN)
+}
+
+// HandleContainerCredentials serves AWS_CONTAINER_CREDENTIALS_RELATIVE_URI JSON on :4568.
+func (s *Service) HandleContainerCredentials(w http.ResponseWriter, r *http.Request) {
+	tok := strings.TrimPrefix(r.URL.Path, "/internal/ecs/credentials/")
+	tok = strings.TrimSpace(tok)
+	s.credsMu.RLock()
+	entry, ok := s.taskCreds[tok]
+	s.credsMu.RUnlock()
+	if !ok || entry.Creds == nil {
+		http.Error(w, `{"message":"credentials not found"}`, http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"AccessKeyId":     entry.Creds.AccessKeyID,
+		"SecretAccessKey": entry.Creds.SecretAccessKey,
+		"Token":           entry.Creds.SessionToken,
+		"Expiration":      entry.Expiration,
+		"RoleArn":         entry.RoleARN,
+	})
+}
+
+func (s *Service) resolveCluster(ctx context.Context, sid, acct, reg, nameOrARN string) (Cluster, bool, error) {
+	if nameOrARN == "" {
+		nameOrARN = "default"
+	}
+	arn := nameOrARN
+	if !strings.HasPrefix(arn, "arn:") {
+		arn = fmt.Sprintf("arn:aws:ecs:%s:%s:cluster/%s", reg, acct, nameOrARN)
+	}
+	var cl Cluster
+	ok, err := s.store.Get(ctx, sid, "cluster", arn, &cl)
+	if err != nil || !ok || cl.AccountID != acct {
+		return Cluster{}, false, err
+	}
+	return cl, true, nil
+}
+
+func (s *Service) resolveTaskDef(ctx context.Context, sid, acct, reg, ref string) (TaskDefinition, bool, error) {
+	if strings.HasPrefix(ref, "arn:") {
+		var td TaskDefinition
+		ok, err := s.store.Get(ctx, sid, "taskdef", ref, &td)
+		if err != nil || !ok || td.AccountID != acct {
+			return TaskDefinition{}, false, err
+		}
+		return td, true, nil
+	}
+	if strings.Contains(ref, ":") {
+		arn := fmt.Sprintf("arn:aws:ecs:%s:%s:task-definition/%s", reg, acct, ref)
+		var td TaskDefinition
+		ok, err := s.store.Get(ctx, sid, "taskdef", arn, &td)
+		if err != nil || !ok || td.AccountID != acct {
+			return TaskDefinition{}, false, err
+		}
+		return td, true, nil
+	}
+	// Latest active revision for family.
+	all, err := ListTyped[TaskDefinition](ctx, s.store, sid, acct, "taskdef")
+	if err != nil {
+		return TaskDefinition{}, false, err
+	}
+	var best TaskDefinition
+	found := false
+	for _, td := range all {
+		if td.Family == ref && td.Status == "ACTIVE" && (!found || td.Revision > best.Revision) {
+			best = td
+			found = true
+		}
+	}
+	return best, found, nil
+}
+
+func (s *Service) enrichClusterCounts(ctx context.Context, sid, acct string, cl *Cluster) {
+	svcs, _ := ListTyped[ServiceDef](ctx, s.store, sid, acct, "service")
+	tasks, _ := s.store.ListTasks(ctx, sid, acct)
+	activeSvcs, running, pending := 0, 0, 0
+	for _, sv := range svcs {
+		if sv.ClusterArn == cl.ClusterArn && sv.Status == "ACTIVE" {
+			activeSvcs++
+		}
+	}
+	for _, t := range tasks {
+		if t.ClusterArn != cl.ClusterArn {
+			continue
+		}
+		switch t.LastStatus {
+		case "RUNNING":
+			running++
+		case "PENDING", "PROVISIONING":
+			pending++
+		}
+	}
+	cl.ActiveServicesCount = activeSvcs
+	cl.RunningTasksCount = running
+	cl.PendingTasksCount = pending
+}
+
+func (s *Service) enrichServiceCounts(ctx context.Context, sid, acct string, sv *ServiceDef) {
+	tasks, _ := s.store.ListTasks(ctx, sid, acct)
+	running, pending := 0, 0
+	for _, t := range tasks {
+		if t.ClusterArn == sv.ClusterArn && t.ServiceName == sv.ServiceName {
+			if t.LastStatus == "RUNNING" {
+				running++
+			} else if t.LastStatus == "PENDING" || t.LastStatus == "PROVISIONING" {
+				pending++
+			}
+		}
+	}
+	sv.RunningCount = running
+	sv.PendingCount = pending
+}
+
+func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+	ctx := r.Context()
+	sid := caller.SessionID
+	acct := caller.AccountID
+	reg := p.Region
+
+	switch p.Operation {
+	case "CreateCluster":
+		var req struct {
+			ClusterName string `json:"clusterName"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		name := strings.TrimSpace(req.ClusterName)
+		if name == "" {
+			name = "default"
+		}
+		arn := fmt.Sprintf("arn:aws:ecs:%s:%s:cluster/%s", reg, acct, name)
+		cl := Cluster{
+			ClusterArn:  arn,
+			ClusterName: name,
+			Status:      "ACTIVE",
+			AccountID:   acct,
+			Region:      reg,
+		}
+		if err := s.store.Put(ctx, sid, acct, reg, "cluster", arn, cl); err != nil {
+			writeECSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{"cluster": cl})
+		return true
+
+	case "DescribeClusters":
+		var req struct {
+			Clusters []string `json:"clusters"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		if len(req.Clusters) == 0 {
+			all, _ := ListTyped[Cluster](ctx, s.store, sid, acct, "cluster")
+			for i := range all {
+				s.enrichClusterCounts(ctx, sid, acct, &all[i])
+			}
+			writeECSJSON(w, http.StatusOK, map[string]any{"clusters": all, "failures": []any{}})
+			return true
+		}
+		clusters := make([]Cluster, 0)
+		failures := make([]map[string]string, 0)
+		for _, ref := range req.Clusters {
+			cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, ref)
+			if !ok {
+				failures = append(failures, map[string]string{"arn": ref, "reason": "MISSING"})
+				continue
+			}
+			s.enrichClusterCounts(ctx, sid, acct, &cl)
+			clusters = append(clusters, cl)
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{"clusters": clusters, "failures": failures})
+		return true
+
+	case "ListClusters":
+		all, _ := ListTyped[Cluster](ctx, s.store, sid, acct, "cluster")
+		arns := make([]string, 0, len(all))
+		for _, cl := range all {
+			arns = append(arns, cl.ClusterArn)
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{"clusterArns": arns})
+		return true
+
+	case "DeleteCluster":
+		var req struct {
+			Cluster string `json:"cluster"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
+		if !ok {
+			writeECSError(w, http.StatusBadRequest, "ClusterNotFoundException", "Cluster not found.")
+			return true
+		}
+		s.enrichClusterCounts(ctx, sid, acct, &cl)
+		if cl.ActiveServicesCount > 0 {
+			writeECSError(w, http.StatusBadRequest, "ClusterContainsServicesException", "Cluster cannot be deleted while active services remain.")
+			return true
+		}
+		if cl.RunningTasksCount > 0 {
+			writeECSError(w, http.StatusBadRequest, "ClusterContainsTasksException", "Cluster cannot be deleted while running tasks remain.")
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "cluster", cl.ClusterArn)
+		cl.Status = "INACTIVE"
+		writeECSJSON(w, http.StatusOK, map[string]any{"cluster": cl})
+		return true
+
+	case "RegisterTaskDefinition":
+		var req TaskDefinition
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECSError(w, http.StatusBadRequest, "ClientException", err.Error())
+			return true
+		}
+		if req.Family == "" || len(req.ContainerDefinitions) == 0 {
+			writeECSError(w, http.StatusBadRequest, "ClientException", "family and containerDefinitions are required")
+			return true
+		}
+		existing, _ := ListTyped[TaskDefinition](ctx, s.store, sid, acct, "taskdef")
+		maxRev := 0
+		for _, td := range existing {
+			if td.Family == req.Family && td.Revision > maxRev {
+				maxRev = td.Revision
+			}
+		}
+		req.Revision = maxRev + 1
+		req.Status = "ACTIVE"
+		if req.NetworkMode == "" {
+			req.NetworkMode = "awsvpc"
+		}
+		if len(req.RequiresCompatibilities) == 0 {
+			req.RequiresCompatibilities = []string{"FARGATE"}
+		}
+		req.TaskDefinitionArn = fmt.Sprintf("arn:aws:ecs:%s:%s:task-definition/%s:%d", reg, acct, req.Family, req.Revision)
+		req.AccountID = acct
+		req.Region = reg
+		if err := s.store.Put(ctx, sid, acct, reg, "taskdef", req.TaskDefinitionArn, req); err != nil {
+			writeECSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{"taskDefinition": req})
+		return true
+
+	case "DescribeTaskDefinition":
+		var req struct {
+			TaskDefinition string `json:"taskDefinition"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		td, ok, _ := s.resolveTaskDef(ctx, sid, acct, reg, req.TaskDefinition)
+		if !ok {
+			writeECSError(w, http.StatusBadRequest, "ClientException", "Unable to describe task definition: "+req.TaskDefinition)
+			return true
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{"taskDefinition": td})
+		return true
+
+	case "ListTaskDefinitions":
+		var req struct {
+			FamilyPrefix string `json:"familyPrefix"`
+			Status       string `json:"status"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		all, _ := ListTyped[TaskDefinition](ctx, s.store, sid, acct, "taskdef")
+		arns := make([]string, 0)
+		wantStatus := strings.ToUpper(req.Status)
+		if wantStatus == "" {
+			wantStatus = "ACTIVE"
+		}
+		for _, td := range all {
+			if req.FamilyPrefix != "" && !strings.HasPrefix(td.Family, req.FamilyPrefix) {
+				continue
+			}
+			if wantStatus != "ALL" && td.Status != wantStatus {
+				continue
+			}
+			arns = append(arns, td.TaskDefinitionArn)
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{"taskDefinitionArns": arns})
+		return true
+
+	case "DeregisterTaskDefinition":
+		var req struct {
+			TaskDefinition string `json:"taskDefinition"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		td, ok, _ := s.resolveTaskDef(ctx, sid, acct, reg, req.TaskDefinition)
+		if !ok {
+			writeECSError(w, http.StatusBadRequest, "ClientException", "task definition not found")
+			return true
+		}
+		td.Status = "INACTIVE"
+		_ = s.store.Put(ctx, sid, acct, reg, "taskdef", td.TaskDefinitionArn, td)
+		writeECSJSON(w, http.StatusOK, map[string]any{"taskDefinition": td})
+		return true
+
+	case "CreateService":
+		var req struct {
+			Cluster              string               `json:"cluster"`
+			ServiceName          string               `json:"serviceName"`
+			TaskDefinition       string               `json:"taskDefinition"`
+			DesiredCount         int                  `json:"desiredCount"`
+			LaunchType           string               `json:"launchType"`
+			NetworkConfiguration NetworkConfiguration `json:"networkConfiguration"`
+			LoadBalancers        []LoadBalancerConfig `json:"loadBalancers"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECSError(w, http.StatusBadRequest, "ClientException", err.Error())
+			return true
+		}
+		cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
+		if !ok {
+			writeECSError(w, http.StatusBadRequest, "ClusterNotFoundException", "Cluster not found.")
+			return true
+		}
+		if req.ServiceName == "" || req.TaskDefinition == "" {
+			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "serviceName and taskDefinition are required")
+			return true
+		}
+		td, ok, _ := s.resolveTaskDef(ctx, sid, acct, reg, req.TaskDefinition)
+		if !ok {
+			writeECSError(w, http.StatusBadRequest, "ClientException", "TaskDefinition not found: "+req.TaskDefinition)
+			return true
+		}
+		if req.DesiredCount < 0 || req.DesiredCount > 10 {
+			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "desiredCount must be between 0 and 10")
+			return true
+		}
+		arn := fmt.Sprintf("arn:aws:ecs:%s:%s:service/%s/%s", reg, acct, cl.ClusterName, req.ServiceName)
+		lt := req.LaunchType
+		if lt == "" {
+			lt = "FARGATE"
+		}
+		sv := ServiceDef{
+			ServiceArn:           arn,
+			ServiceName:          req.ServiceName,
+			ClusterArn:           cl.ClusterArn,
+			TaskDefinition:       td.TaskDefinitionArn,
+			DesiredCount:         req.DesiredCount,
+			LaunchType:           lt,
+			Status:               "ACTIVE",
+			NetworkConfiguration: req.NetworkConfiguration,
+			LoadBalancers:        req.LoadBalancers,
+			CreatedAt:            float64(time.Now().UTC().Unix()),
+			AccountID:            acct,
+			Region:               reg,
+		}
+		if err := s.store.Put(ctx, sid, acct, reg, "service", arn, sv); err != nil {
+			writeECSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		// Immediately launch initial desired tasks so callers observe startup promptly.
+		for i := 0; i < sv.DesiredCount; i++ {
+			_, _ = s.launchTask(ctx, sid, acct, reg, cl, td, sv.NetworkConfiguration, sv.ServiceName, sv.LoadBalancers, "service:"+sv.ServiceName)
+		}
+		s.enrichServiceCounts(ctx, sid, acct, &sv)
+		s.nudge(sid)
+		writeECSJSON(w, http.StatusOK, map[string]any{"service": sv})
+		return true
+
+	case "UpdateService":
+		var req struct {
+			Cluster        string `json:"cluster"`
+			Service        string `json:"service"`
+			DesiredCount   *int   `json:"desiredCount"`
+			TaskDefinition string `json:"taskDefinition"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
+		if !ok {
+			writeECSError(w, http.StatusBadRequest, "ClusterNotFoundException", "Cluster not found.")
+			return true
+		}
+		arn := req.Service
+		if !strings.HasPrefix(arn, "arn:") {
+			arn = fmt.Sprintf("arn:aws:ecs:%s:%s:service/%s/%s", reg, acct, cl.ClusterName, req.Service)
+		}
+		var sv ServiceDef
+		ok, _ = s.store.Get(ctx, sid, "service", arn, &sv)
+		if !ok || sv.AccountID != acct {
+			writeECSError(w, http.StatusBadRequest, "ServiceNotFoundException", "Service not found.")
+			return true
+		}
+		if req.DesiredCount != nil {
+			if *req.DesiredCount < 0 || *req.DesiredCount > 10 {
+				writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "desiredCount must be between 0 and 10")
+				return true
+			}
+			sv.DesiredCount = *req.DesiredCount
+		}
+		if req.TaskDefinition != "" {
+			if td, ok, _ := s.resolveTaskDef(ctx, sid, acct, reg, req.TaskDefinition); ok {
+				sv.TaskDefinition = td.TaskDefinitionArn
+			}
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "service", sv.ServiceArn, sv)
+		s.ReconcileServicesOnce(ctx, sid)
+		s.enrichServiceCounts(ctx, sid, acct, &sv)
+		writeECSJSON(w, http.StatusOK, map[string]any{"service": sv})
+		return true
+
+	case "DescribeServices":
+		var req struct {
+			Cluster  string   `json:"cluster"`
+			Services []string `json:"services"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
+		if !ok {
+			writeECSError(w, http.StatusBadRequest, "ClusterNotFoundException", "Cluster not found.")
+			return true
+		}
+		services := make([]ServiceDef, 0)
+		failures := make([]map[string]string, 0)
+		for _, ref := range req.Services {
+			arn := ref
+			if !strings.HasPrefix(arn, "arn:") {
+				arn = fmt.Sprintf("arn:aws:ecs:%s:%s:service/%s/%s", reg, acct, cl.ClusterName, ref)
+			}
+			var sv ServiceDef
+			found, _ := s.store.Get(ctx, sid, "service", arn, &sv)
+			if !found || sv.AccountID != acct {
+				failures = append(failures, map[string]string{"arn": ref, "reason": "MISSING"})
+				continue
+			}
+			s.enrichServiceCounts(ctx, sid, acct, &sv)
+			services = append(services, sv)
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{"services": services, "failures": failures})
+		return true
+
+	case "ListServices":
+		var req struct {
+			Cluster string `json:"cluster"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
+		if !ok {
+			writeECSError(w, http.StatusBadRequest, "ClusterNotFoundException", "Cluster not found.")
+			return true
+		}
+		all, _ := ListTyped[ServiceDef](ctx, s.store, sid, acct, "service")
+		arns := make([]string, 0)
+		for _, sv := range all {
+			if sv.ClusterArn == cl.ClusterArn && sv.Status == "ACTIVE" {
+				arns = append(arns, sv.ServiceArn)
+			}
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{"serviceArns": arns})
+		return true
+
+	case "DeleteService":
+		var req struct {
+			Cluster string `json:"cluster"`
+			Service string `json:"service"`
+			Force   bool   `json:"force"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
+		if !ok {
+			writeECSError(w, http.StatusBadRequest, "ClusterNotFoundException", "Cluster not found.")
+			return true
+		}
+		arn := req.Service
+		if !strings.HasPrefix(arn, "arn:") {
+			arn = fmt.Sprintf("arn:aws:ecs:%s:%s:service/%s/%s", reg, acct, cl.ClusterName, req.Service)
+		}
+		var sv ServiceDef
+		found, _ := s.store.Get(ctx, sid, "service", arn, &sv)
+		if !found || sv.AccountID != acct {
+			writeECSError(w, http.StatusBadRequest, "ServiceNotFoundException", "Service not found.")
+			return true
+		}
+		if sv.DesiredCount > 0 && !req.Force {
+			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "Service cannot be deleted unless scaled to 0 or force=true")
+			return true
+		}
+		tasks, _ := s.store.ListTasks(ctx, sid, acct)
+		for i := range tasks {
+			if tasks[i].ClusterArn == cl.ClusterArn && tasks[i].ServiceName == sv.ServiceName && tasks[i].LastStatus != "STOPPED" {
+				_ = s.stopTaskInternal(ctx, sid, &tasks[i], "Service deleted")
+			}
+		}
+		sv.Status = "INACTIVE"
+		sv.DesiredCount = 0
+		_ = s.store.Delete(ctx, sid, "service", arn)
+		writeECSJSON(w, http.StatusOK, map[string]any{"service": sv})
+		return true
+
+	case "RunTask":
+		var req struct {
+			Cluster              string               `json:"cluster"`
+			TaskDefinition       string               `json:"taskDefinition"`
+			Count                int                  `json:"count"`
+			Group                string               `json:"group"`
+			NetworkConfiguration NetworkConfiguration `json:"networkConfiguration"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeECSError(w, http.StatusBadRequest, "ClientException", err.Error())
+			return true
+		}
+		cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
+		if !ok {
+			writeECSError(w, http.StatusBadRequest, "ClusterNotFoundException", "Cluster not found.")
+			return true
+		}
+		td, ok, _ := s.resolveTaskDef(ctx, sid, acct, reg, req.TaskDefinition)
+		if !ok {
+			writeECSError(w, http.StatusBadRequest, "ClientException", "TaskDefinition not found: "+req.TaskDefinition)
+			return true
+		}
+		count := req.Count
+		if count <= 0 {
+			count = 1
+		}
+		if count > 10 {
+			writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "count must be between 1 and 10")
+			return true
+		}
+		tasks := make([]Task, 0, count)
+		failures := make([]map[string]string, 0)
+		for i := 0; i < count; i++ {
+			t, err := s.launchTask(ctx, sid, acct, reg, cl, td, req.NetworkConfiguration, "", nil, req.Group)
+			if err != nil {
+				failures = append(failures, map[string]string{"reason": err.Error()})
+				continue
+			}
+			tasks = append(tasks, t)
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{"tasks": tasks, "failures": failures})
+		return true
+
+	case "StopTask":
+		var req struct {
+			Cluster string `json:"cluster"`
+			Task    string `json:"task"`
+			Reason  string `json:"reason"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		tasks, _ := s.store.ListTasks(ctx, sid, acct)
+		for i := range tasks {
+			t := &tasks[i]
+			if t.TaskArn == req.Task || strings.HasSuffix(t.TaskArn, "/"+req.Task) {
+				reason := req.Reason
+				if reason == "" {
+					reason = "Task stopped by user"
+				}
+				_ = s.stopTaskInternal(ctx, sid, t, reason)
+				writeECSJSON(w, http.StatusOK, map[string]any{"task": *t})
+				return true
+			}
+		}
+		writeECSError(w, http.StatusBadRequest, "InvalidParameterException", "Task not found: "+req.Task)
+		return true
+
+	case "DescribeTasks":
+		var req struct {
+			Cluster string   `json:"cluster"`
+			Tasks   []string `json:"tasks"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		all, _ := s.store.ListTasks(ctx, sid, acct)
+		out := make([]Task, 0)
+		failures := make([]map[string]string, 0)
+		for _, ref := range req.Tasks {
+			found := false
+			for _, t := range all {
+				if t.TaskArn == ref || strings.HasSuffix(t.TaskArn, "/"+ref) {
+					out = append(out, t)
+					found = true
+					break
+				}
+			}
+			if !found {
+				failures = append(failures, map[string]string{"arn": ref, "reason": "MISSING"})
+			}
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{"tasks": out, "failures": failures})
+		return true
+
+	case "ListTasks":
+		var req struct {
+			Cluster       string `json:"cluster"`
+			ServiceName   string `json:"serviceName"`
+			DesiredStatus string `json:"desiredStatus"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		var clARN string
+		if req.Cluster != "" {
+			if cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster); ok {
+				clARN = cl.ClusterArn
+			}
+		}
+		all, _ := s.store.ListTasks(ctx, sid, acct)
+		arns := make([]string, 0)
+		want := strings.ToUpper(req.DesiredStatus)
+		for _, t := range all {
+			if clARN != "" && t.ClusterArn != clARN {
+				continue
+			}
+			if req.ServiceName != "" && t.ServiceName != req.ServiceName {
+				continue
+			}
+			if want != "" && t.DesiredStatus != want {
+				continue
+			}
+			arns = append(arns, t.TaskArn)
+		}
+		writeECSJSON(w, http.StatusOK, map[string]any{"taskArns": arns})
+		return true
+	}
+	return false
+}
+
+func writeECSJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeECSError(w http.ResponseWriter, status int, code, msg string) {
+	writeECSJSON(w, status, map[string]string{
+		"__type":  code,
+		"message": msg,
+	})
+}
+
+var _ = strconv.Itoa

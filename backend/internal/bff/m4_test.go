@@ -1,0 +1,92 @@
+package bff
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
+	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ecr"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ecs"
+	"github.com/Fabi0x01/aws-arena/backend/internal/eks"
+	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
+	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
+	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+func TestM4BFFOverviewAndKubeconfig(t *testing.T) {
+	dir := t.TempDir()
+	d, err := db.Open(filepath.Join(dir, "bff-m4.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("FAKECA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AKIAEMU\naws_secret_access_key = SECEMU\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	ctx := context.Background()
+	sess, err := sm.StartSession(ctx, arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1"}})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	ec2Store := ec2cp.NewStore(d)
+	rec := reconciler.New(fake, ec2Store, reconciler.Config{})
+	elbSvc := elbv2.NewService(elbv2.NewStore(d), ec2Store, rec, fake)
+	ecrSvc := ecr.NewService(ecr.NewStore(d), iamStore, eval, dir, "127.0.0.1:5000", func() string { return sess.ID })
+	ecsSvc := ecs.NewService(ecs.NewStore(d), fake, ec2Store, rec, stsSvc, iamStore, eval, ecrSvc, elbSvc)
+	eksSvc := eks.NewService(eks.NewStore(d), eks.NewFakeDriver(), fake, ec2Store, stsSvc)
+
+	_ = ecrSvc.Store().PutRepo(ctx, sess.ID, ecr.Repository{
+		RepositoryArn: "arn:aws:ecr:us-east-1:111111111111:repository/app/web",
+		RegistryId: "111111111111", RepositoryName: "app/web",
+		RepositoryUri: "127.0.0.1:5000/111111111111/app/web",
+		AccountID: "111111111111", Region: "us-east-1",
+	})
+	_ = ecsSvc.Store().Put(ctx, sess.ID, "111111111111", "us-east-1", "cluster", "arn:aws:ecs:us-east-1:111111111111:cluster/c1", ecs.Cluster{
+		ClusterArn: "arn:aws:ecs:us-east-1:111111111111:cluster/c1", ClusterName: "c1", Status: "ACTIVE",
+	})
+	_ = eksSvc.Store().PutCluster(ctx, sess.ID, eks.Cluster{
+		Name: "k1", Status: "ACTIVE", Endpoint: "https://127.0.0.1:64431", HostKubeconfig: "apiVersion: v1\n",
+		AccountID: "111111111111", Region: "us-east-1",
+	})
+
+	h := New(Deps{
+		Sessions: sm, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store,
+		ECR: ecrSvc, ECS: ecsSvc, EKS: eksSvc,
+		DefaultCaller: func(sid string) *sts.CallerIdentity {
+			return &sts.CallerIdentity{SessionID: sid, AccountID: "111111111111", PrincipalARN: "arn:aws:iam::111111111111:role/ArenaAdmin"}
+		},
+	})
+
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/api/console/ecr/overview", "app/web"},
+		{"/api/console/ecs/overview", `"clusterName":"c1"`},
+		{"/api/console/eks/overview", `"name":"k1"`},
+		{"/api/console/eks/clusters/k1/kubeconfig", "update-kubeconfig --name k1"},
+		{"/api/console/eks/clusters/k1/workloads", "fake-control-plane"},
+		{"/api/console/home", `"ecr_repositories":1`},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), tc.want) {
+			t.Fatalf("%s expected 200 containing %q, got %d: %s", tc.path, tc.want, rr.Code, rr.Body.String())
+		}
+	}
+}
