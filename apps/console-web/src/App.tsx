@@ -1,0 +1,54 @@
+import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Spinner from "@cloudscape-design/components/spinner";
+import Box from "@cloudscape-design/components/box";
+import { fetchCapabilities, fetchSession, SessionExpiredError } from "./api";
+import { ConsoleShell } from "./components/ConsoleShell";
+import { SessionExpired } from "./components/SessionExpired";
+import { HomePage } from "./pages/HomePage";
+import { IAMPage } from "./pages/IAMPage";
+import { VPCPage } from "./pages/VPCPage";
+import { EC2Page } from "./pages/EC2Page";
+import { S3Page } from "./pages/S3Page";
+import { KMSPage } from "./pages/KMSPage";
+
+export default function App() {
+  const [page, setPage] = useState("home");
+  const [shellTarget, setShellTarget] = useState<{ path: string; title: string } | null>(null);
+  const qc = useQueryClient();
+
+  const sessQ = useQuery({ queryKey: ["session"], queryFn: fetchSession, retry: false });
+  const capQ = useQuery({ queryKey: ["capabilities"], queryFn: fetchCapabilities, retry: false });
+
+  if (sessQ.error instanceof SessionExpiredError || capQ.error instanceof SessionExpiredError) {
+    return <SessionExpired />;
+  }
+  if (sessQ.isLoading || capQ.isLoading || !sessQ.data || !capQ.data) {
+    return (
+      <Box padding="xxl" textAlign="center">
+        <Spinner size="large" />
+      </Box>
+    );
+  }
+
+  let body = <HomePage onNavigate={setPage} />;
+  if (page === "iam") body = <IAMPage />;
+  if (page === "vpc") body = <VPCPage />;
+  if (page === "ec2") body = <EC2Page onConnect={(id) => setShellTarget({ path: `/ws/terminal/ec2/${id}`, title: `EC2 Instance Connect: ${id}` })} />;
+  if (page === "s3") body = <S3Page />;
+  if (page === "kms") body = <KMSPage />;
+
+  return (
+    <ConsoleShell
+      session={sessQ.data}
+      manifest={capQ.data}
+      activePage={page}
+      onNavigate={setPage}
+      onRoleChanged={() => qc.invalidateQueries()}
+      shellTarget={shellTarget}
+      onOpenShell={setShellTarget}
+    >
+      {body}
+    </ConsoleShell>
+  );
+}
