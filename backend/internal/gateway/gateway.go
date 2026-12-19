@@ -338,6 +338,40 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		// Enforce iam:PassRole for execution roles referenced by scheduler/firehose/states/events.
+		for _, roleARN := range extractExecutionRoleARNs(parsed, body) {
+			passCtx := map[string]string{}
+			for k, v := range parsed.Context {
+				passCtx[k] = v
+			}
+			passCtx["iam:PassedToService"] = parsed.Service + ".amazonaws.com"
+			dec := g.eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
+				AccountID:           caller.AccountID,
+				ManagementAccountID: mgmtAcct,
+				PrincipalARN:        caller.PrincipalARN,
+				ParentPrincipalARN:  caller.ParentPrincipalARN,
+				Action:              "iam:PassRole",
+				Resource:            roleARN,
+				Context:             passCtx,
+				SourceVpce:          sourceVpce,
+				ViaVPCE:             sourceVpce != "",
+				SessionPolicy:       caller.SessionPolicy,
+				SCPLevels:           scpLevels,
+			})
+			if !dec.Allowed {
+				errCode := "AccessDenied"
+				if parsed.Protocol == "json-1.1" {
+					errCode = "AccessDeniedException"
+				}
+				recordAudit(r.Context(), g.store, AuditEvent{
+					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+					Service: parsed.Service, Action: "iam:PassRole", PrincipalARN: caller.PrincipalARN,
+					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+				})
+				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "iam:PassRole denied for "+roleARN+": "+dec.Reason)
+				return
+			}
+		}
 	}
 
 	// Stamp active session header for Go-authoritative handlers.

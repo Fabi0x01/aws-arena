@@ -65,10 +65,18 @@ export function SQSPage() {
     clearSplitPanel();
   }, [activeRegion, clearSplitPanel]);
 
+  const [hydratedUrl, setHydratedUrl] = useState<string | null>(null);
   useEffect(() => {
     setMessages([]);
-    setPolicyDraft(detailQ.data?.attributes?.Policy ? prettyJson(detailQ.data.attributes.Policy) : "");
-  }, [selectedUrl, detailQ.data]);
+    setPolicyDraft("");
+    setHydratedUrl(null);
+  }, [selectedUrl]);
+
+  useEffect(() => {
+    if (!selectedUrl || !detailQ.data || hydratedUrl === selectedUrl) return;
+    setPolicyDraft(detailQ.data.attributes?.Policy ? prettyJson(detailQ.data.attributes.Policy) : "");
+    setHydratedUrl(selectedUrl);
+  }, [selectedUrl, detailQ.data, hydratedUrl]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -186,7 +194,11 @@ export function SQSPage() {
               content: (
                 <SpaceBetween size="m">
                   <FormField label="Queue Policy JSON"><Textarea rows={6} className="aws-code-editor" value={policyDraft} onChange={({ detail }) => setPolicyDraft(detail.value)} /></FormField>
-                  <Button variant="primary" onClick={() => run("Saved queue policy", () => awsJson("sqs", "AmazonSQS", "SetQueueAttributes", { QueueUrl: selectedUrl, Attributes: { Policy: policyDraft.trim() } }, "1.0", activeRegion))}>
+                  <Button variant="primary" onClick={() => run("Saved queue policy", async () => {
+                    const trimmed = policyDraft.trim();
+                    if (trimmed) JSON.parse(trimmed);
+                    await awsJson("sqs", "AmazonSQS", "SetQueueAttributes", { QueueUrl: selectedUrl, Attributes: { Policy: trimmed } }, "1.0", activeRegion);
+                  })}>
                     Save policy
                   </Button>
                 </SpaceBetween>
@@ -280,7 +292,9 @@ export function SQSPage() {
                       attributes.ContentBasedDeduplication = "true";
                     }
                     if (dlqArn.trim()) {
-                      attributes.RedrivePolicy = JSON.stringify({ deadLetterTargetArn: dlqArn.trim(), maxReceiveCount: maxReceive || "3" });
+                      const mrc = Number.parseInt(maxReceive || "3", 10);
+                      if (!Number.isFinite(mrc) || mrc < 1) throw new Error("Max receive count must be an integer >= 1");
+                      attributes.RedrivePolicy = JSON.stringify({ deadLetterTargetArn: dlqArn.trim(), maxReceiveCount: mrc });
                     }
                     await awsJson("sqs", "AmazonSQS", "CreateQueue", { QueueName: name, ...(Object.keys(attributes).length > 0 ? { Attributes: attributes } : {}) }, "1.0", activeRegion);
                     setCreateOpen(false);

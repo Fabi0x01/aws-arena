@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
 )
+
+var defaultRoleSyncClient = &http.Client{Timeout: 30 * time.Second}
 
 func extractExecutionRoleARNs(p *ParsedRequest, body []byte) []string {
 	if p == nil || len(body) == 0 {
@@ -49,22 +52,52 @@ func extractExecutionRoleARNs(p *ParsedRequest, body []byte) []string {
 			RoleARN string `json:"RoleARN"`
 		}
 		var req struct {
-			S3DestinationConfiguration           roleCfg `json:"S3DestinationConfiguration"`
-			ExtendedS3DestinationConfiguration   roleCfg `json:"ExtendedS3DestinationConfiguration"`
-			KinesisStreamSourceConfiguration     roleCfg `json:"KinesisStreamSourceConfiguration"`
-			RedshiftDestinationConfiguration     roleCfg `json:"RedshiftDestinationConfiguration"`
-			ElasticsearchDestinationConfiguration roleCfg `json:"ElasticsearchDestinationConfiguration"`
-			OpenSearchDestinationConfiguration   roleCfg `json:"OpenSearchDestinationConfiguration"`
-			HttpEndpointDestinationConfiguration roleCfg `json:"HttpEndpointDestinationConfiguration"`
+			S3DestinationConfiguration                        roleCfg `json:"S3DestinationConfiguration"`
+			ExtendedS3DestinationConfiguration                roleCfg `json:"ExtendedS3DestinationConfiguration"`
+			KinesisStreamSourceConfiguration                  roleCfg `json:"KinesisStreamSourceConfiguration"`
+			RedshiftDestinationConfiguration                  roleCfg `json:"RedshiftDestinationConfiguration"`
+			ElasticsearchDestinationConfiguration             roleCfg `json:"ElasticsearchDestinationConfiguration"`
+			AmazonopensearchserviceDestinationConfiguration   roleCfg `json:"AmazonopensearchserviceDestinationConfiguration"`
+			OpenSearchDestinationConfiguration                roleCfg `json:"OpenSearchDestinationConfiguration"`
+			HttpEndpointDestinationConfiguration              roleCfg `json:"HttpEndpointDestinationConfiguration"`
+			IcebergDestinationConfiguration                   roleCfg `json:"IcebergDestinationConfiguration"`
+			SplunkDestinationConfiguration                    roleCfg `json:"SplunkDestinationConfiguration"`
+			SnowflakeDestinationConfiguration                 roleCfg `json:"SnowflakeDestinationConfiguration"`
+			S3DestinationUpdate                               roleCfg `json:"S3DestinationUpdate"`
+			ExtendedS3DestinationUpdate                       roleCfg `json:"ExtendedS3DestinationUpdate"`
+			RedshiftDestinationUpdate                         roleCfg `json:"RedshiftDestinationUpdate"`
+			ElasticsearchDestinationUpdate                    roleCfg `json:"ElasticsearchDestinationUpdate"`
+			AmazonopensearchserviceDestinationUpdate          roleCfg `json:"AmazonopensearchserviceDestinationUpdate"`
+			HttpEndpointDestinationUpdate                     roleCfg `json:"HttpEndpointDestinationUpdate"`
+			IcebergDestinationUpdate                          roleCfg `json:"IcebergDestinationUpdate"`
+			SplunkDestinationUpdate                           roleCfg `json:"SplunkDestinationUpdate"`
+			SnowflakeDestinationUpdate                        roleCfg `json:"SnowflakeDestinationUpdate"`
 		}
 		if json.Unmarshal(body, &req) == nil {
-			add(req.S3DestinationConfiguration.RoleARN)
-			add(req.ExtendedS3DestinationConfiguration.RoleARN)
-			add(req.KinesisStreamSourceConfiguration.RoleARN)
-			add(req.RedshiftDestinationConfiguration.RoleARN)
-			add(req.ElasticsearchDestinationConfiguration.RoleARN)
-			add(req.OpenSearchDestinationConfiguration.RoleARN)
-			add(req.HttpEndpointDestinationConfiguration.RoleARN)
+			for _, c := range []roleCfg{
+				req.S3DestinationConfiguration,
+				req.ExtendedS3DestinationConfiguration,
+				req.KinesisStreamSourceConfiguration,
+				req.RedshiftDestinationConfiguration,
+				req.ElasticsearchDestinationConfiguration,
+				req.AmazonopensearchserviceDestinationConfiguration,
+				req.OpenSearchDestinationConfiguration,
+				req.HttpEndpointDestinationConfiguration,
+				req.IcebergDestinationConfiguration,
+				req.SplunkDestinationConfiguration,
+				req.SnowflakeDestinationConfiguration,
+				req.S3DestinationUpdate,
+				req.ExtendedS3DestinationUpdate,
+				req.RedshiftDestinationUpdate,
+				req.ElasticsearchDestinationUpdate,
+				req.AmazonopensearchserviceDestinationUpdate,
+				req.HttpEndpointDestinationUpdate,
+				req.IcebergDestinationUpdate,
+				req.SplunkDestinationUpdate,
+				req.SnowflakeDestinationUpdate,
+			} {
+				add(c.RoleARN)
+			}
 		}
 	case "states":
 		if p.Operation != "CreateStateMachine" && p.Operation != "UpdateStateMachine" {
@@ -97,7 +130,7 @@ func extractExecutionRoleARNs(p *ParsedRequest, body []byte) []string {
 }
 
 func (g *Gateway) syncExecutionRolesToEmulator(ctx context.Context, inst *emulator.Instance, p *ParsedRequest, sid, accountID string, body []byte) {
-	if g.iamStore == nil || inst == nil {
+	if g.iamStore == nil || inst == nil || accountID == "" {
 		return
 	}
 	roleARNs := extractExecutionRoleARNs(p, body)
@@ -105,7 +138,7 @@ func (g *Gateway) syncExecutionRolesToEmulator(ctx context.Context, inst *emulat
 		return
 	}
 	prefix := "arn:aws:iam::" + accountID + ":role/"
-	client := http.DefaultClient
+	client := defaultRoleSyncClient
 	if len(inst.CAPEM) > 0 {
 		client = g.emulatorClient(inst.ContainerID, inst.CAPEM)
 	}
@@ -155,7 +188,12 @@ func (g *Gateway) syncExecutionRolesToEmulator(ctx context.Context, inst *emulat
 			upd.Set("Version", "2010-05-08")
 			upd.Set("RoleName", roleName)
 			upd.Set("PolicyDocument", normDoc)
-			_, _ = g.postEmulatorIAM(ctx, client, endpoint, inst, upd)
+			uCode, uBody := g.postEmulatorIAM(ctx, client, endpoint, inst, upd)
+			if uCode < 200 || uCode >= 300 {
+				log.Printf("role_sync UpdateAssumeRolePolicy(%s) failed: status=%d body=%s", roleName, uCode, strings.TrimSpace(string(uBody)))
+			}
+		} else if code < 200 || code >= 300 {
+			log.Printf("role_sync CreateRole(%s) failed: status=%d body=%s", roleName, code, strings.TrimSpace(string(respBody)))
 		}
 	}
 }
@@ -171,10 +209,11 @@ func (g *Gateway) postEmulatorIAM(ctx context.Context, client *http.Client, endp
 	SignRequestV4(req, payload, inst.AccessKeyID, inst.SecretAccessKey, "us-east-1", "iam", time.Now().UTC())
 	resp, err := client.Do(req)
 	if err != nil {
+		log.Printf("role_sync postEmulatorIAM(%s) transport error: %v", form.Get("Action"), err)
 		return 0, nil
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	return resp.StatusCode, body
 }

@@ -2,6 +2,7 @@ package bff
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"net/http"
 	"net/url"
 	"strings"
@@ -11,6 +12,10 @@ func (h *Handler) registerM10Routes() {
 	// --- DynamoDB Table Detail ---
 	h.mux.HandleFunc("GET /api/console/dynamodb/tables/{name}/detail", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		if sess == nil {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
+			return
+		}
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
@@ -95,6 +100,10 @@ func (h *Handler) registerM10Routes() {
 	// --- SQS Queue Detail ---
 	h.mux.HandleFunc("GET /api/console/sqs/queues/detail", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		if sess == nil {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
+			return
+		}
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
@@ -145,6 +154,10 @@ func (h *Handler) registerM10Routes() {
 	// --- SNS Topic Detail ---
 	h.mux.HandleFunc("GET /api/console/sns/topics/detail", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		if sess == nil {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
+			return
+		}
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
@@ -198,6 +211,10 @@ func (h *Handler) registerM10Routes() {
 	// --- EventBridge Rule Targets ---
 	h.mux.HandleFunc("GET /api/console/events/rules/{name}/targets", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		if sess == nil {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
+			return
+		}
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
@@ -229,6 +246,10 @@ func (h *Handler) registerM10Routes() {
 	// --- EventBridge Scheduler Overview ---
 	h.mux.HandleFunc("GET /api/console/scheduler/overview", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		if sess == nil {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
+			return
+		}
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
@@ -268,6 +289,10 @@ func (h *Handler) registerM10Routes() {
 	// --- Step Functions State Machine Detail ---
 	h.mux.HandleFunc("GET /api/console/states/machines/detail", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		if sess == nil {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
+			return
+		}
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
@@ -325,6 +350,10 @@ func (h *Handler) registerM10Routes() {
 	// --- Step Functions Execution History ---
 	h.mux.HandleFunc("GET /api/console/states/executions/history", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		if sess == nil {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
+			return
+		}
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
@@ -368,6 +397,10 @@ func (h *Handler) registerM10Routes() {
 	// --- Kinesis Stream Detail ---
 	h.mux.HandleFunc("GET /api/console/kinesis/streams/{name}/detail", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		if sess == nil {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
+			return
+		}
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
@@ -409,6 +442,10 @@ func (h *Handler) registerM10Routes() {
 	// --- Firehose Overview ---
 	h.mux.HandleFunc("GET /api/console/firehose/overview", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		if sess == nil {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
+			return
+		}
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
@@ -429,9 +466,12 @@ func (h *Handler) registerM10Routes() {
 			list.DeliveryStreamNames = []string{}
 		}
 		details := []any{}
+		errs := map[string]string{}
 		limit := len(list.DeliveryStreamNames)
+		truncated := false
 		if limit > 20 {
 			limit = 20
+			truncated = true
 		}
 		for _, dn := range list.DeliveryStreamNames[:limit] {
 			raw, _ := json.Marshal(map[string]string{"DeliveryStreamName": dn})
@@ -443,17 +483,25 @@ func (h *Handler) registerM10Routes() {
 				if json.Unmarshal([]byte(b), &p) == nil && p.DeliveryStreamDescription != nil {
 					details = append(details, p.DeliveryStreamDescription)
 				}
+			} else {
+				errs[dn] = b
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"stream_names": list.DeliveryStreamNames,
 			"streams":      details,
+			"truncated":    truncated,
+			"errors":       errs,
 		})
 	})
 
 	// --- RDS Extras ---
 	h.mux.HandleFunc("GET /api/console/rds/extras", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		if sess == nil {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
+			return
+		}
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
@@ -493,6 +541,10 @@ func (h *Handler) registerM10Routes() {
 	// --- ElastiCache Extras ---
 	h.mux.HandleFunc("GET /api/console/elasticache/extras", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		if sess == nil {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
+			return
+		}
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
@@ -503,7 +555,7 @@ func (h *Handler) registerM10Routes() {
 		repGroups := []map[string]string{}
 		if c, b := h.callGateway(r.Context(), caller, reg, "elasticache", http.MethodPost, "/",
 			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte("Action=DescribeReplicationGroups")); c < 400 {
-			repGroups = parseXMLBlocks(b, "ReplicationGroup", []string{"ReplicationGroupId", "Description", "Status"})
+			repGroups = parseReplicationGroupsXML(b)
 		} else {
 			errs["replication_groups"] = b
 		}
@@ -528,4 +580,58 @@ func (h *Handler) registerM10Routes() {
 			"errors":             errs,
 		})
 	})
+}
+
+func parseReplicationGroupsXML(xmlBody string) []map[string]string {
+	var parsed struct {
+		Groups []struct {
+			ID          string `xml:"ReplicationGroupId"`
+			Description string `xml:"Description"`
+			Status      string `xml:"Status"`
+			NodeGroups  []struct {
+				PrimaryEndpoint struct {
+					Address string `xml:"Address"`
+					Port    string `xml:"Port"`
+				} `xml:"PrimaryEndpoint"`
+			} `xml:"NodeGroups>NodeGroup"`
+		} `xml:"DescribeReplicationGroupsResult>ReplicationGroupsList>ReplicationGroup"`
+		AltGroups []struct {
+			ID          string `xml:"ReplicationGroupId"`
+			Description string `xml:"Description"`
+			Status      string `xml:"Status"`
+			NodeGroups  []struct {
+				PrimaryEndpoint struct {
+					Address string `xml:"Address"`
+					Port    string `xml:"Port"`
+				} `xml:"PrimaryEndpoint"`
+			} `xml:"NodeGroups>NodeGroup"`
+		} `xml:"ReplicationGroup"`
+	}
+	if err := xml.Unmarshal([]byte(xmlBody), &parsed); err != nil {
+		return parseXMLBlocks(xmlBody, "ReplicationGroup", []string{"ReplicationGroupId", "Description", "Status"})
+	}
+	src := parsed.Groups
+	if len(src) == 0 {
+		src = parsed.AltGroups
+	}
+	out := make([]map[string]string, 0, len(src))
+	for _, g := range src {
+		item := map[string]string{
+			"ReplicationGroupId": g.ID,
+			"Description":        g.Description,
+			"Status":             g.Status,
+		}
+		for _, ng := range g.NodeGroups {
+			if ng.PrimaryEndpoint.Address != "" {
+				ep := ng.PrimaryEndpoint.Address
+				if ng.PrimaryEndpoint.Port != "" {
+					ep += ":" + ng.PrimaryEndpoint.Port
+				}
+				item["PrimaryEndpoint"] = ep
+				break
+			}
+		}
+		out = append(out, item)
+	}
+	return out
 }

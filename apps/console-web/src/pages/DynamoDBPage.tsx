@@ -74,12 +74,37 @@ export function DynamoDBPage() {
     enabled: view === "backups",
   });
 
+  const [hydratedTable, setHydratedTable] = useState<string | null>(null);
   useEffect(() => {
     setSelectedTable(null);
     setExploreTable("");
     setItems([]);
+    setHydratedTable(null);
     clearSplitPanel();
-  }, [activeRegion, view, clearSplitPanel]);
+  }, [activeRegion, clearSplitPanel]);
+
+  useEffect(() => {
+    if (view !== "tables") {
+      setSelectedTable(null);
+      clearSplitPanel();
+    }
+    if (view !== "explore") {
+      setItems([]);
+    }
+  }, [view, clearSplitPanel]);
+
+  useEffect(() => {
+    setItems([]);
+    setHydratedTable(null);
+  }, [selectedTable]);
+
+  useEffect(() => {
+    if (!selectedTable || !detailQ.data || hydratedTable === selectedTable) return;
+    if (detailQ.data.ttl?.AttributeName) {
+      setTtlAttr(detailQ.data.ttl.AttributeName);
+    }
+    setHydratedTable(selectedTable);
+  }, [selectedTable, detailQ.data, hydratedTable]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -96,12 +121,17 @@ export function DynamoDBPage() {
     }
   };
 
+  const doScan = async (name: string) => {
+    const res = await awsJson<{ Items?: Array<Record<string, unknown>> }>("dynamodb", "DynamoDB_20120810", "Scan", { TableName: name }, "1.0", activeRegion);
+    setItems(res.Items ?? []);
+    return res.Items?.length ?? 0;
+  };
+
   const scanTable = async (name: string) => {
     setBusy(true);
     try {
-      const res = await awsJson<{ Items?: Array<Record<string, unknown>> }>("dynamodb", "DynamoDB_20120810", "Scan", { TableName: name }, "1.0", activeRegion);
-      setItems(res.Items ?? []);
-      notifySuccess(`Scanned ${res.Items?.length ?? 0} item(s) from ${name}`);
+      const count = await doScan(name);
+      notifySuccess(`Scanned ${count} item(s) from ${name}`);
     } catch (e) {
       notifyError("Scan failed", e instanceof Error ? e.message : String(e));
     } finally {
@@ -163,7 +193,13 @@ export function DynamoDBPage() {
                 <SpaceBetween size="m">
                   <SpaceBetween direction="horizontal" size="xs">
                     <Button variant="primary" loading={busy} onClick={() => scanTable(selectedTable)}>Scan table</Button>
-                    <Button loading={busy} onClick={() => run("Queried table", async () => { const res = await awsJson<{ Items?: Array<Record<string, unknown>> }>("dynamodb", "DynamoDB_20120810", "Query", { TableName: selectedTable, KeyConditionExpression: queryExpr, ExpressionAttributeValues: JSON.parse(queryVals) }, "1.0", activeRegion); setItems(res.Items ?? []); })}>Query</Button>
+                    <Button loading={busy} onClick={() => run("Queried table", async () => {
+                      const vals = queryVals.trim() ? (JSON.parse(queryVals) as Record<string, unknown>) : {};
+                      const payload: Record<string, unknown> = { TableName: selectedTable, KeyConditionExpression: queryExpr };
+                      if (Object.keys(vals).length > 0) payload.ExpressionAttributeValues = vals;
+                      const res = await awsJson<{ Items?: Array<Record<string, unknown>> }>("dynamodb", "DynamoDB_20120810", "Query", payload, "1.0", activeRegion);
+                      setItems(res.Items ?? []);
+                    })}>Query</Button>
                   </SpaceBetween>
                   <ColumnLayout columns={2}>
                     <FormField label="KeyConditionExpression"><Input value={queryExpr} onChange={({ detail: d }) => setQueryExpr(d.value)} /></FormField>
@@ -179,9 +215,17 @@ export function DynamoDBPage() {
                     <FormField label="Values JSON"><Input value={updateVals} onChange={({ detail: d }) => setUpdateVals(d.value)} /></FormField>
                   </ColumnLayout>
                   <SpaceBetween direction="horizontal" size="xs">
-                    <Button onClick={() => run("Put item", async () => { await awsJson("dynamodb", "DynamoDB_20120810", "PutItem", { TableName: selectedTable, Item: JSON.parse(itemJson) }, "1.0", activeRegion); await scanTable(selectedTable); })}>Put item</Button>
-                    <Button onClick={() => run("Updated item", async () => { await awsJson("dynamodb", "DynamoDB_20120810", "UpdateItem", { TableName: selectedTable, Key: JSON.parse(keyJson), UpdateExpression: updateExpr, ExpressionAttributeNames: JSON.parse(updateNames), ExpressionAttributeValues: JSON.parse(updateVals) }, "1.0", activeRegion); await scanTable(selectedTable); })}>Update item</Button>
-                    <Button onClick={() => run("Deleted item", async () => { await awsJson("dynamodb", "DynamoDB_20120810", "DeleteItem", { TableName: selectedTable, Key: JSON.parse(keyJson) }, "1.0", activeRegion); await scanTable(selectedTable); })}>Delete item</Button>
+                    <Button onClick={() => run("Put item", async () => { await awsJson("dynamodb", "DynamoDB_20120810", "PutItem", { TableName: selectedTable, Item: JSON.parse(itemJson) }, "1.0", activeRegion); await doScan(selectedTable); })}>Put item</Button>
+                    <Button onClick={() => run("Updated item", async () => {
+                      const names = updateNames.trim() ? (JSON.parse(updateNames) as Record<string, string>) : {};
+                      const vals = updateVals.trim() ? (JSON.parse(updateVals) as Record<string, unknown>) : {};
+                      const payload: Record<string, unknown> = { TableName: selectedTable, Key: JSON.parse(keyJson), UpdateExpression: updateExpr };
+                      if (Object.keys(names).length > 0) payload.ExpressionAttributeNames = names;
+                      if (Object.keys(vals).length > 0) payload.ExpressionAttributeValues = vals;
+                      await awsJson("dynamodb", "DynamoDB_20120810", "UpdateItem", payload, "1.0", activeRegion);
+                      await doScan(selectedTable);
+                    })}>Update item</Button>
+                    <Button onClick={() => run("Deleted item", async () => { await awsJson("dynamodb", "DynamoDB_20120810", "DeleteItem", { TableName: selectedTable, Key: JSON.parse(keyJson) }, "1.0", activeRegion); await doScan(selectedTable); })}>Delete item</Button>
                   </SpaceBetween>
                   <Table
                     variant="embedded"
@@ -305,7 +349,7 @@ export function DynamoDBPage() {
               <FormField label="PutItem JSON (DynamoDB AttributeValue format)">
                 <Textarea rows={4} className="aws-code-editor" value={itemJson} onChange={({ detail }) => setItemJson(detail.value)} />
               </FormField>
-              <Button disabled={!exploreTable} loading={busy} onClick={() => run("Put item", async () => { await awsJson("dynamodb", "DynamoDB_20120810", "PutItem", { TableName: exploreTable, Item: JSON.parse(itemJson) }, "1.0", activeRegion); await scanTable(exploreTable); })}>
+              <Button disabled={!exploreTable} loading={busy} onClick={() => run("Put item", async () => { await awsJson("dynamodb", "DynamoDB_20120810", "PutItem", { TableName: exploreTable, Item: JSON.parse(itemJson) }, "1.0", activeRegion); await doScan(exploreTable); })}>
                 Put item
               </Button>
               <Table

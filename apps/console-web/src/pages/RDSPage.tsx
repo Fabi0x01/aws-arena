@@ -8,6 +8,7 @@ import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
+import Multiselect from "@cloudscape-design/components/multiselect";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
@@ -218,7 +219,7 @@ function RDSGroupsView() {
   const [sgOpen, setSgOpen] = useState(false);
   const [sgName, setSgName] = useState("");
   const [sgDesc, setSgDesc] = useState("Arena subnet group");
-  const [sgSubnetId, setSgSubnetId] = useState("");
+  const [sgSubnetIds, setSgSubnetIds] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
@@ -268,7 +269,7 @@ function RDSGroupsView() {
           <Header
             variant="h2"
             counter={`(${subnetGroups.length})`}
-            actions={<Button onClick={() => { setSgName(""); setSgSubnetId(subnets[0]?.id || ""); setSgOpen(true); }}>Create subnet group</Button>}
+            actions={<Button onClick={() => { setSgName(""); setSgSubnetIds(subnets.slice(0, 2).map((s) => s.id)); setSgOpen(true); }}>Create subnet group</Button>}
           >
             DB subnet groups
           </Header>
@@ -311,12 +312,45 @@ function RDSGroupsView() {
         visible={sgOpen}
         onDismiss={() => setSgOpen(false)}
         header="Create DB subnet group"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setSgOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created subnet group", async () => { await awsQuery("rds", "CreateDBSubnetGroup", { DBSubnetGroupName: sgName.trim(), DBSubnetGroupDescription: sgDesc, "SubnetIds.member.1": sgSubnetId }, activeRegion); setSgOpen(false); })}>Create</Button></SpaceBetween></Box>}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setSgOpen(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={!sgName.trim() || sgSubnetIds.length < 2}
+                onClick={() =>
+                  run("Created subnet group", async () => {
+                    const params: Record<string, string | number | boolean> = {
+                      DBSubnetGroupName: sgName.trim(),
+                      DBSubnetGroupDescription: sgDesc,
+                    };
+                    sgSubnetIds.forEach((id, i) => {
+                      params[`SubnetIds.member.${i + 1}`] = id;
+                    });
+                    await awsQuery("rds", "CreateDBSubnetGroup", params, activeRegion);
+                    setSgOpen(false);
+                  })
+                }
+              >
+                Create
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
       >
         <SpaceBetween size="m">
           <FormField label="Name"><Input value={sgName} onChange={({ detail }) => setSgName(detail.value)} placeholder="app-db-subnets" /></FormField>
           <FormField label="Description"><Input value={sgDesc} onChange={({ detail }) => setSgDesc(detail.value)} /></FormField>
-          <FormField label="Subnet"><Select selectedOption={sgSubnetId ? { value: sgSubnetId, label: sgSubnetId } : null} onChange={({ detail }) => setSgSubnetId(detail.selectedOption.value || "")} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} /></FormField>
+          <FormField label="Subnets (select at least 2 across AZs)">
+            <Multiselect
+              selectedOptions={subnets.filter((s) => sgSubnetIds.includes(s.id)).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
+              onChange={({ detail }) => setSgSubnetIds(detail.selectedOptions.map((o) => o.value || "").filter(Boolean))}
+              options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
+              placeholder="Choose at least 2 subnets"
+            />
+          </FormField>
         </SpaceBetween>
       </Modal>
     </SpaceBetween>

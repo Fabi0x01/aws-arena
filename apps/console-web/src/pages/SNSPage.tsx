@@ -56,6 +56,10 @@ export function SNSPage() {
     clearSplitPanel();
   }, [activeRegion, clearSplitPanel]);
 
+  useEffect(() => {
+    setFilterSubArn("");
+  }, [selectedArn]);
+
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
     try {
@@ -127,9 +131,29 @@ export function SNSPage() {
                         header: "Actions",
                         cell: (s) => (
                           <SpaceBetween direction="horizontal" size="xs">
-                            <Button variant="inline-link" onClick={() => setFilterSubArn(s.SubscriptionArn || "")}>Filter</Button>
+                            <Button
+                              variant="inline-link"
+                              onClick={async () => {
+                                const subArn = s.SubscriptionArn || "";
+                                setFilterSubArn(subArn);
+                                setFilterPolicy('{"type":["order"]}');
+                                if (!subArn || subArn === "PendingConfirmation") return;
+                                try {
+                                  const xml = await awsQuery("sns", "GetSubscriptionAttributes", { SubscriptionArn: subArn }, activeRegion);
+                                  const match = xml.match(/<key>FilterPolicy<\/key>\s*<value>([\s\S]*?)<\/value>/);
+                                  if (match?.[1]) {
+                                    const unesc = match[1].replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+                                    setFilterPolicy(unesc);
+                                  }
+                                } catch {
+                                  // keep default template if attribute not set
+                                }
+                              }}
+                            >
+                              Filter
+                            </Button>
                             {s.SubscriptionArn && s.SubscriptionArn !== "PendingConfirmation" && (
-                              <Button variant="inline-link" onClick={() => run("Unsubscribed", () => awsQuery("sns", "Unsubscribe", { SubscriptionArn: s.SubscriptionArn }, activeRegion))}>
+                              <Button variant="inline-link" onClick={() => run("Unsubscribed", async () => { await awsQuery("sns", "Unsubscribe", { SubscriptionArn: s.SubscriptionArn }, activeRegion); if (filterSubArn === s.SubscriptionArn) setFilterSubArn(""); })}>
                                 Unsubscribe
                               </Button>
                             )}
@@ -144,7 +168,7 @@ export function SNSPage() {
                       <FormField label={`FilterPolicy JSON for ${filterSubArn.split(":").pop()}`}>
                         <Textarea rows={3} className="aws-code-editor" value={filterPolicy} onChange={({ detail: d }) => setFilterPolicy(d.value)} />
                       </FormField>
-                      <Button onClick={() => run("Updated filter policy", () => awsQuery("sns", "SetSubscriptionAttributes", { SubscriptionArn: filterSubArn, AttributeName: "FilterPolicy", AttributeValue: filterPolicy }, activeRegion))}>
+                      <Button onClick={() => run("Updated filter policy", async () => { JSON.parse(filterPolicy); await awsQuery("sns", "SetSubscriptionAttributes", { SubscriptionArn: filterSubArn, AttributeName: "FilterPolicy", AttributeValue: filterPolicy }, activeRegion); })}>
                         Save FilterPolicy
                       </Button>
                     </SpaceBetween>

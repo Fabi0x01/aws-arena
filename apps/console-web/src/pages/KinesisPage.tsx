@@ -434,18 +434,29 @@ function DataStreamsView({
                     loading={busy}
                     onClick={() =>
                       run("Put batch records", async () => {
-                        const parsed = JSON.parse(batchData) as Array<{ PartitionKey: string; Data: string }>;
-                        await awsJson(
+                        const parsed = JSON.parse(batchData) as unknown;
+                        if (!Array.isArray(parsed) || parsed.length === 0) {
+                          throw new Error("Batch payload must be a non-empty JSON array");
+                        }
+                        const recs = parsed.map((r, idx) => {
+                          if (!r || typeof r !== "object") throw new Error(`Record ${idx} must be an object`);
+                          const rec = r as Record<string, unknown>;
+                          if (typeof rec.PartitionKey !== "string" || !rec.PartitionKey || typeof rec.Data !== "string") {
+                            throw new Error(`Record ${idx} requires string PartitionKey and Data`);
+                          }
+                          return { PartitionKey: rec.PartitionKey, Data: utf8ToBase64(rec.Data) };
+                        });
+                        const res = await awsJson<{ FailedRecordCount?: number }>(
                           "kinesis",
                           "Kinesis_20131202",
                           "PutRecords",
-                          {
-                            StreamName: selectedName,
-                            Records: parsed.map((r) => ({ PartitionKey: r.PartitionKey, Data: utf8ToBase64(r.Data) })),
-                          },
+                          { StreamName: selectedName, Records: recs },
                           "1.1",
                           activeRegion,
                         );
+                        if ((res.FailedRecordCount ?? 0) > 0) {
+                          throw new Error(`${res.FailedRecordCount} record(s) failed in PutRecords`);
+                        }
                       })
                     }
                   >

@@ -1530,18 +1530,16 @@ func stampSessionToken(req *http.Request, caller *sts.CallerIdentity) {
 }
 
 func extractXMLValue(xmlBody, tag string) string {
-	open := "<" + tag + ">"
-	closeTag := "</" + tag + ">"
-	start := strings.Index(xmlBody, open)
-	if start < 0 {
+	_, contentStart := findOpenTag(xmlBody, tag)
+	if contentStart < 0 {
 		return ""
 	}
-	start += len(open)
-	end := strings.Index(xmlBody[start:], closeTag)
+	closeTag := "</" + tag + ">"
+	end := strings.Index(xmlBody[contentStart:], closeTag)
 	if end < 0 {
 		return ""
 	}
-	return xmlBody[start : start+end]
+	return xmlBody[contentStart : contentStart+end]
 }
 
 func (h *Handler) callGateway(ctx context.Context, caller *sts.CallerIdentity, region, service, method, path string, headers map[string]string, body []byte) (int, string) {

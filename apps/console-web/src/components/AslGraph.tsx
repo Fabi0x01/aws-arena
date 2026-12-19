@@ -1,3 +1,4 @@
+import { useId } from "react";
 import Box from "@cloudscape-design/components/box";
 
 interface AslStateDef {
@@ -5,13 +6,13 @@ interface AslStateDef {
   Next?: string;
   Default?: string;
   End?: boolean;
-  Choices?: Array<{ Next?: string }>;
-  Catch?: Array<{ Next?: string }>;
+  Choices?: Array<{ Next?: string } | null>;
+  Catch?: Array<{ Next?: string } | null>;
 }
 
 interface AslDoc {
   StartAt?: string;
-  States?: Record<string, AslStateDef>;
+  States?: Record<string, AslStateDef | null | undefined>;
 }
 
 const NODE_W = 168;
@@ -28,23 +29,32 @@ export function AslGraph({
   executedStates?: string[];
   failedStates?: string[];
 }) {
+  const rawId = useId();
+  const markerId = `asl-arrow-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+
   let doc: AslDoc | null = null;
   try {
-    const parsed = JSON.parse(definition) as AslDoc;
-    if (parsed && typeof parsed === "object" && parsed.States && typeof parsed.States === "object") {
-      doc = parsed;
+    const parsed = JSON.parse(definition) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const candidate = parsed as AslDoc;
+      if (candidate.States && typeof candidate.States === "object" && !Array.isArray(candidate.States)) {
+        doc = candidate;
+      }
     }
   } catch {
     doc = null;
   }
 
-  if (!doc || !doc.States || Object.keys(doc.States).length === 0) {
+  if (!doc || !doc.States) {
     return <Box color="text-body-secondary">Provide valid Amazon States Language JSON to preview the workflow graph.</Box>;
   }
 
   const states = doc.States;
-  const names = Object.keys(states);
-  const start = doc.StartAt && states[doc.StartAt] ? doc.StartAt : names[0];
+  const names = Object.keys(states).filter((n) => states[n] && typeof states[n] === "object");
+  if (names.length === 0) {
+    return <Box color="text-body-secondary">Provide valid Amazon States Language JSON to preview the workflow graph.</Box>;
+  }
+  const start = doc.StartAt && states[doc.StartAt] && typeof states[doc.StartAt] === "object" ? doc.StartAt : names[0];
 
   // Collect directed edges
   const adj: Record<string, string[]> = {};
@@ -52,16 +62,25 @@ export function AslGraph({
   for (const n of names) {
     const s = states[n];
     adj[n] = [];
+    if (!s || typeof s !== "object") continue;
     const add = (to?: string, label?: string) => {
-      if (to && states[to] && !adj[n].includes(to)) {
+      if (typeof to === "string" && states[to] && typeof states[to] === "object" && !adj[n].includes(to)) {
         adj[n].push(to);
         edges.push({ from: n, to, label });
       }
     };
     add(s.Next);
-    if (Array.isArray(s.Choices)) s.Choices.forEach((c) => add(c.Next, "choice"));
+    if (Array.isArray(s.Choices)) {
+      s.Choices.forEach((c) => {
+        if (c && typeof c === "object") add(c.Next, "choice");
+      });
+    }
     add(s.Default, "default");
-    if (Array.isArray(s.Catch)) s.Catch.forEach((c) => add(c.Next, "catch"));
+    if (Array.isArray(s.Catch)) {
+      s.Catch.forEach((c) => {
+        if (c && typeof c === "object") add(c.Next, "catch");
+      });
+    }
   }
 
   // BFS layering from StartAt
@@ -92,14 +111,16 @@ export function AslGraph({
   }
   const layerKeys = Object.keys(layers).map(Number).sort((a, b) => a - b);
   const maxWidthCount = Math.max(1, ...layerKeys.map((k) => layers[k].length));
-  const svgW = Math.max(360, maxWidthCount * (NODE_W + GAP_X) + GAP_X);
+  const hasSideEdge = edges.some((e) => e.from === e.to || level[e.to] <= level[e.from] || level[e.to] - level[e.from] > 1);
+  const sidePad = hasSideEdge ? 44 : 0;
+  const svgW = Math.max(360, maxWidthCount * (NODE_W + GAP_X) + GAP_X + sidePad);
   const svgH = Math.max(160, layerKeys.length * (NODE_H + GAP_Y) + GAP_Y + 20);
 
   const pos: Record<string, { x: number; y: number }> = {};
   layerKeys.forEach((lv, rowIdx) => {
     const row = layers[lv];
     const totalRowW = row.length * NODE_W + (row.length - 1) * GAP_X;
-    const startX = (svgW - totalRowW) / 2;
+    const startX = (svgW - sidePad - totalRowW) / 2;
     row.forEach((n, colIdx) => {
       pos[n] = { x: startX + colIdx * (NODE_W + GAP_X), y: 18 + rowIdx * (NODE_H + GAP_Y) };
     });
@@ -107,6 +128,7 @@ export function AslGraph({
 
   const execSet = new Set(executedStates);
   const failSet = new Set(failedStates);
+  let sideLane = 0;
 
   return (
     <div style={{ overflowX: "auto", padding: "8px 0" }}>
@@ -119,32 +141,48 @@ export function AslGraph({
         style={{ background: "var(--color-background-container-content-6u2u8k, #fbfcfd)", border: "1px solid #d5dbdb", borderRadius: 6 }}
       >
         <defs>
-          <marker id="asl-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+          <marker id={markerId} markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
             <path d="M0,1 L7,4 L0,7 Z" fill="#545b64" />
           </marker>
         </defs>
         {edges.map((e, idx) => {
           const a = pos[e.from];
           const b = pos[e.to];
-          const x1 = a.x + NODE_W / 2;
-          const y1 = a.y + NODE_H;
-          const x2 = b.x + NODE_W / 2;
-          const y2 = b.y;
+          const isSelf = e.from === e.to;
+          const isBack = b.y <= a.y;
+          const isSkip = level[e.to] - level[e.from] > 1;
+          let d: string;
+          if (isSelf) {
+            const rx = a.x + NODE_W;
+            const ry = a.y + NODE_H / 2;
+            d = `M ${rx} ${ry - 10} C ${rx + 36} ${ry - 26}, ${rx + 36} ${ry + 26}, ${rx} ${ry + 10}`;
+          } else if (isBack || isSkip) {
+            const laneX = svgW - 18 - (sideLane++ % 3) * 12;
+            const sy = a.y + NODE_H / 2;
+            const ty = b.y + NODE_H / 2;
+            d = `M ${a.x + NODE_W} ${sy} C ${laneX} ${sy}, ${laneX} ${ty}, ${b.x + NODE_W} ${ty}`;
+          } else {
+            const x1 = a.x + NODE_W / 2;
+            const y1 = a.y + NODE_H;
+            const x2 = b.x + NODE_W / 2;
+            const y2 = b.y;
+            d = `M ${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}`;
+          }
           return (
             <path
               key={`${e.from}-${e.to}-${idx}`}
-              d={`M ${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}`}
+              d={d}
               fill="none"
               stroke={e.label === "catch" ? "#d91515" : "#545b64"}
               strokeDasharray={e.label === "catch" ? "4 3" : undefined}
               strokeWidth={1.6}
-              markerEnd="url(#asl-arrow)"
+              markerEnd={`url(#${markerId})`}
             />
           );
         })}
         {names.map((n) => {
           const p = pos[n];
-          const st = states[n];
+          const st = states[n]!;
           const isFailed = failSet.has(n);
           const isExec = execSet.has(n);
           const border = isFailed ? "#d91515" : isExec ? "#037f0c" : n === start ? "#0972d3" : "#879596";
@@ -156,7 +194,7 @@ export function AslGraph({
                 {n.length > 20 ? n.slice(0, 19) + "…" : n}
               </text>
               <text x={NODE_W / 2} y={40} textAnchor="middle" fontSize={10} fill="#5f6b7a">
-                {st.Type || "Task"}{n === start ? " • Start" : ""}{st.End ? " • End" : ""}
+                {typeof st.Type === "string" ? st.Type : "Task"}{n === start ? " • Start" : ""}{st.End ? " • End" : ""}
               </text>
             </g>
           );

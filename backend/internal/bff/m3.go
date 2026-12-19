@@ -779,6 +779,11 @@ func findOpenTag(s, tag string) (start, end int) {
 				if gt < 0 {
 					return -1, -1
 				}
+				// Skip self-closing tags like <member attr="x"/>
+				if gt > 0 && s[after+gt-1] == '/' {
+					offset = after + gt + 1
+					continue
+				}
 				return abs, after + gt + 1
 			}
 		}

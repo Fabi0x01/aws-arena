@@ -697,6 +697,8 @@ export interface KinesisStreamDetail {
 export interface FirehoseOverview {
   stream_names: string[];
   streams: Array<{ DeliveryStreamName?: string; DeliveryStreamARN?: string; DeliveryStreamStatus?: string; DeliveryStreamType?: string }>;
+  truncated?: boolean;
+  errors?: Record<string, string>;
 }
 
 export interface RDSExtras {

@@ -101,20 +101,22 @@ export function StepFunctionsPage() {
     enabled: selectedExists && execExists,
   });
 
+  const [hydratedArn, setHydratedArn] = useState<string | null>(null);
   useEffect(() => {
     setSelectedExecArn(null);
     setEditDef("");
+    setHydratedArn(null);
   }, [selectedArn]);
 
   useEffect(() => {
-    if (detailQ.data?.state_machine?.definition && editDef === "") {
-      try {
-        setEditDef(prettyJson(JSON.parse(detailQ.data.state_machine.definition)));
-      } catch {
-        setEditDef(detailQ.data.state_machine.definition);
-      }
+    if (!selectedArn || !detailQ.data?.state_machine?.definition || hydratedArn === selectedArn) return;
+    try {
+      setEditDef(prettyJson(JSON.parse(detailQ.data.state_machine.definition)));
+    } catch {
+      setEditDef(detailQ.data.state_machine.definition);
     }
-  }, [detailQ.data?.state_machine?.definition, editDef]);
+    setHydratedArn(selectedArn);
+  }, [selectedArn, detailQ.data?.state_machine?.definition, hydratedArn]);
 
   const { executedStates, failedStates } = useMemo(() => {
     const entered = new Set<string>();

@@ -47,19 +47,73 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		}
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
-			for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "StreamArn", "stateMachineArn", "executionArn"} {
+			for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "StreamArn"} {
 				if v, ok := payload[key].(string); ok && v != "" {
 					p.ResourceARNs = append(p.ResourceARNs, v)
+				}
+			}
+			if svc == "states" {
+				for _, key := range []string{"stateMachineArn", "executionArn"} {
+					if v, ok := payload[key].(string); ok && v != "" {
+						p.ResourceARNs = append(p.ResourceARNs, v)
+					}
 				}
 			}
 			if dn, ok := payload["DeliveryStreamName"].(string); ok && dn != "" && svc == "firehose" {
 				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:firehose:"+region+":*:deliverystream/"+dn)
 			}
-			if bn, ok := payload["EventBusName"].(string); ok && bn != "" && svc == "events" {
-				if strings.HasPrefix(bn, "arn:") {
-					p.ResourceARNs = append(p.ResourceARNs, bn)
-				} else {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:event-bus/"+bn)
+			if svc == "events" {
+				busName, _ := payload["EventBusName"].(string)
+				ruleName, _ := payload["Rule"].(string)
+				if ruleName == "" && (p.Operation == "PutRule" || p.Operation == "DeleteRule" || p.Operation == "EnableRule" || p.Operation == "DisableRule" || p.Operation == "DescribeRule") {
+					ruleName, _ = payload["Name"].(string)
+				}
+				switch p.Operation {
+				case "CreateEventBus", "DeleteEventBus", "DescribeEventBus":
+					if busName == "" {
+						busName, _ = payload["Name"].(string)
+					}
+					if busName != "" {
+						if strings.HasPrefix(busName, "arn:") {
+							p.ResourceARNs = append(p.ResourceARNs, busName)
+						} else {
+							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:event-bus/"+busName)
+						}
+					}
+				case "PutEvents":
+					if entries, ok := payload["Entries"].([]any); ok {
+						seen := map[string]bool{}
+						for _, e := range entries {
+							if m, ok := e.(map[string]any); ok {
+								bn, _ := m["EventBusName"].(string)
+								if bn == "" {
+									bn = "default"
+								}
+								arn := bn
+								if !strings.HasPrefix(bn, "arn:") {
+									arn = "arn:aws:events:" + region + ":*:event-bus/" + bn
+								}
+								if !seen[arn] {
+									seen[arn] = true
+									p.ResourceARNs = append(p.ResourceARNs, arn)
+								}
+							}
+						}
+					}
+				default:
+					if ruleName != "" {
+						if busName != "" && busName != "default" && !strings.HasPrefix(busName, "arn:") {
+							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:rule/"+busName+"/"+ruleName)
+						} else {
+							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:rule/"+ruleName)
+						}
+					} else if busName != "" {
+						if strings.HasPrefix(busName, "arn:") {
+							p.ResourceARNs = append(p.ResourceARNs, busName)
+						} else {
+							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:event-bus/"+busName)
+						}
+					}
 				}
 			}
 			if qURL, ok := payload["QueueUrl"].(string); ok && qURL != "" {
@@ -145,15 +199,19 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 			if tArn := vals.Get("TopicArn"); tArn != "" {
 				p.ResourceARNs = append(p.ResourceARNs, tArn)
 			}
+			if resArn := vals.Get("ResourceArn"); resArn != "" {
+				p.ResourceARNs = append(p.ResourceARNs, resArn)
+			}
+			if subArn := vals.Get("SubscriptionArn"); subArn != "" {
+				p.ResourceARNs = append(p.ResourceARNs, subArn)
+			}
 		}
-		if rArn := r.URL.Query().Get("RoleArn"); rArn != "" && len(p.ResourceARNs) == 0 {
-			p.ResourceARNs = append(p.ResourceARNs, rArn)
-		}
-		if pArn := r.URL.Query().Get("PolicySourceArn"); pArn != "" && len(p.ResourceARNs) == 0 {
-			p.ResourceARNs = append(p.ResourceARNs, pArn)
-		}
-		if tArn := r.URL.Query().Get("TopicArn"); tArn != "" && len(p.ResourceARNs) == 0 {
-			p.ResourceARNs = append(p.ResourceARNs, tArn)
+		if len(p.ResourceARNs) == 0 {
+			for _, k := range []string{"RoleArn", "PolicySourceArn", "TopicArn", "ResourceArn", "SubscriptionArn"} {
+				if v := r.URL.Query().Get(k); v != "" {
+					p.ResourceARNs = append(p.ResourceARNs, v)
+				}
+			}
 		}
 		p.Operation = op
 		p.Action = svc + ":" + op
@@ -888,10 +946,15 @@ func classifyScheduler(r *http.Request, p *ParsedRequest) {
 		}
 	}
 	m := r.Method
+	groupName := r.URL.Query().Get("groupName")
+	if groupName == "" {
+		groupName = "default"
+	}
 	switch {
-	case len(segs) == 1 && segs[0] == "schedules":
+	case len(segs) == 1 && segs[0] == "schedules" && m == http.MethodGet:
 		p.Operation = "ListSchedules"
 	case len(segs) == 2 && segs[0] == "schedules":
+		p.ResourceARNs = []string{"arn:aws:scheduler:" + p.Region + ":*:schedule/" + groupName + "/" + segs[1]}
 		switch m {
 		case http.MethodPost:
 			p.Operation = "CreateSchedule"
@@ -902,9 +965,10 @@ func classifyScheduler(r *http.Request, p *ParsedRequest) {
 		default:
 			p.Operation = "GetSchedule"
 		}
-	case len(segs) == 1 && segs[0] == "schedule-groups":
+	case len(segs) == 1 && segs[0] == "schedule-groups" && m == http.MethodGet:
 		p.Operation = "ListScheduleGroups"
 	case len(segs) == 2 && segs[0] == "schedule-groups":
+		p.ResourceARNs = []string{"arn:aws:scheduler:" + p.Region + ":*:schedule-group/" + segs[1]}
 		switch m {
 		case http.MethodPost:
 			p.Operation = "CreateScheduleGroup"
@@ -922,8 +986,10 @@ func classifyScheduler(r *http.Request, p *ParsedRequest) {
 			p.Operation = "TagResource"
 		case http.MethodDelete:
 			p.Operation = "UntagResource"
-		default:
+		case http.MethodGet:
 			p.Operation = "ListTagsForResource"
+		default:
+			p.Operation = m
 		}
 	default:
 		p.Operation = m

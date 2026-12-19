@@ -89,10 +89,9 @@ echo "  [OK] DynamoDB verified"
 echo "[verify-m10] Testing SQS M10 parity..."
 DLQ_URL=$(aws --endpoint-url "$GW" --region us-east-1 sqs create-queue --queue-name m10-dlq --query 'QueueUrl' --output text)
 DLQ_ARN=$(aws --endpoint-url "$GW" --region us-east-1 sqs get-queue-attributes --queue-url "$DLQ_URL" --attribute-names QueueArn --query 'Attributes.QueueArn' --output text)
-REDRIVE=$(python3 -c "import json; print(json.dumps({'deadLetterTargetArn':'$DLQ_ARN','maxReceiveCount':'3'}))")
-Q_URL=$(aws --endpoint-url "$GW" --region us-east-1 sqs create-queue --queue-name m10-main --attributes "RedrivePolicy=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$REDRIVE")" --query 'QueueUrl' --output text 2>/dev/null || \
-  aws --endpoint-url "$GW" --region us-east-1 sqs create-queue --queue-name m10-main --query 'QueueUrl' --output text)
-aws --endpoint-url "$GW" --region us-east-1 sqs set-queue-attributes --queue-url "$Q_URL" --attributes "{\"RedrivePolicy\":\"{\\\"deadLetterTargetArn\\\":\\\"$DLQ_ARN\\\",\\\"maxReceiveCount\\\":\\\"3\\\"}\"}" >/dev/null
+Q_URL=$(aws --endpoint-url "$GW" --region us-east-1 sqs create-queue --queue-name m10-main --query 'QueueUrl' --output text)
+SQS_ATTRS=$(python3 -c 'import json,sys; print(json.dumps({"RedrivePolicy": json.dumps({"deadLetterTargetArn": sys.argv[1], "maxReceiveCount": 3})}))' "$DLQ_ARN")
+aws --endpoint-url "$GW" --region us-east-1 sqs set-queue-attributes --queue-url "$Q_URL" --attributes "$SQS_ATTRS" >/dev/null
 aws --endpoint-url "$GW" --region us-east-1 sqs create-queue --queue-name m10-orders.fifo --attributes FifoQueue=true,ContentBasedDeduplication=true >/dev/null
 aws --endpoint-url "$GW" --region us-east-1 sqs send-message --queue-url "$Q_URL" --message-body '{"job":"m10"}' >/dev/null
 RH=$(aws --endpoint-url "$GW" --region us-east-1 sqs receive-message --queue-url "$Q_URL" --max-number-of-messages 1 --query 'Messages[0].ReceiptHandle' --output text)
@@ -145,7 +144,13 @@ SM_ARN=$(aws --endpoint-url "$GW" --region us-east-1 stepfunctions create-state-
 aws --endpoint-url "$GW" --region us-east-1 stepfunctions describe-state-machine --state-machine-arn "$SM_ARN" --query 'name' --output text | grep -q "m10-flow"
 aws --endpoint-url "$GW" --region us-east-1 stepfunctions update-state-machine --state-machine-arn "$SM_ARN" --definition "$ASL" >/dev/null
 EXEC_ARN=$(aws --endpoint-url "$GW" --region us-east-1 stepfunctions start-execution --state-machine-arn "$SM_ARN" --input '{"ok":true}' --query 'executionArn' --output text)
-sleep 1
+EXEC_STATUS=""
+for i in $(seq 1 15); do
+  EXEC_STATUS=$(aws --endpoint-url "$GW" --region us-east-1 stepfunctions describe-execution --execution-arn "$EXEC_ARN" --query 'status' --output text)
+  [ "$EXEC_STATUS" = "SUCCEEDED" ] && break
+  sleep 1
+done
+test "$EXEC_STATUS" = "SUCCEEDED" || { echo "FAIL: Step Functions execution did not reach SUCCEEDED (got $EXEC_STATUS)" >&2; exit 1; }
 aws --endpoint-url "$GW" --region us-east-1 stepfunctions get-execution-history --execution-arn "$EXEC_ARN" --query 'length(events)' --output text | grep -qv '^0$'
 aws --endpoint-url "$GW" --region us-east-1 stepfunctions list-executions --state-machine-arn "$SM_ARN" --query 'executions[0].executionArn' --output text | grep -q "$EXEC_ARN"
 aws --endpoint-url "$GW" --region us-east-1 stepfunctions tag-resource --resource-arn "$SM_ARN" --tags key=env,value=m10 >/dev/null
@@ -167,11 +172,13 @@ FH_ROLE_ARN=$(aws --endpoint-url "$GW" iam create-role --role-name M10FirehoseRo
 aws --endpoint-url "$GW" --region us-east-1 firehose create-delivery-stream --delivery-stream-name m10-fh \
   --delivery-stream-type DirectPut \
   --s3-destination-configuration "BucketARN=arn:aws:s3:::m10-fh-dest,RoleARN=$FH_ROLE_ARN" >/dev/null
+FH_ST=""
 for i in $(seq 1 20); do
-  ST=$(aws --endpoint-url "$GW" --region us-east-1 firehose describe-delivery-stream --delivery-stream-name m10-fh --query 'DeliveryStreamDescription.DeliveryStreamStatus' --output text)
-  [ "$ST" = "ACTIVE" ] && break
+  FH_ST=$(aws --endpoint-url "$GW" --region us-east-1 firehose describe-delivery-stream --delivery-stream-name m10-fh --query 'DeliveryStreamDescription.DeliveryStreamStatus' --output text)
+  [ "$FH_ST" = "ACTIVE" ] && break
   sleep 1
 done
+test "$FH_ST" = "ACTIVE" || { echo "FAIL: Firehose m10-fh did not reach ACTIVE (got $FH_ST)" >&2; exit 1; }
 aws --endpoint-url "$GW" --region us-east-1 firehose put-record --delivery-stream-name m10-fh --record '{"Data":"bTEwLWZpcmVob3NlCg=="}' >/dev/null
 aws --endpoint-url "$GW" --region us-east-1 firehose list-delivery-streams --query 'DeliveryStreamNames[0]' --output text | grep -q "m10-fh"
 echo "  [OK] Kinesis & Firehose verified"
@@ -185,21 +192,46 @@ aws --endpoint-url "$GW" --region us-east-1 elasticache describe-replication-gro
 aws --endpoint-url "$GW" --region us-east-1 elasticache describe-snapshots >/dev/null
 echo "  [OK] RDS & ElastiCache verified"
 
-# --- 8. All 11 M10 BFF endpoints ---
+# --- 8. All 11 M10 BFF endpoints (strict errors=={} and non-empty data checks) ---
 echo "[verify-m10] Verifying all 11 M10 BFF endpoints..."
-R="--resolve ${SID}.console.localhost:8080:127.0.0.1"
-curl -fsS $R "$CONSOLE/api/console/dynamodb/tables/m10-orders/detail?region=us-east-1" | grep -q "status-idx"
-curl -fsS $R "$CONSOLE/api/console/sqs/queues/detail?url=$(urlencode "$Q_URL")&region=us-east-1" | grep -q "QueueArn"
-curl -fsS $R "$CONSOLE/api/console/sns/topics/detail?arn=$(urlencode "$TOPIC_ARN")&region=us-east-1" | grep -q '"Protocol":"sqs"'
-curl -fsS $R "$CONSOLE/api/console/sns/topics/detail?arn=$(urlencode "$TOPIC_ARN")&region=us-east-1" | grep -q '"Value":"m10"'
-curl -fsS $R "$CONSOLE/api/console/events/rules/m10-rule/targets?bus=m10-bus&region=us-east-1" | grep -q '"t1"'
-curl -fsS $R "$CONSOLE/api/console/scheduler/overview?region=us-east-1" | grep -q "m10-grp"
-curl -fsS $R "$CONSOLE/api/console/states/machines/detail?arn=$(urlencode "$SM_ARN")&region=us-east-1" | grep -q "m10-flow"
-curl -fsS $R "$CONSOLE/api/console/states/executions/history?arn=$(urlencode "$EXEC_ARN")&region=us-east-1" | grep -q "events"
-curl -fsS $R "$CONSOLE/api/console/kinesis/streams/m10-stream/detail?region=us-east-1" | grep -q "Shards"
-curl -fsS $R "$CONSOLE/api/console/firehose/overview?region=us-east-1" | grep -q "m10-fh"
-curl -fsS $R "$CONSOLE/api/console/rds/extras?region=us-east-1" | grep -q "snapshots"
-curl -fsS $R "$CONSOLE/api/console/elasticache/extras?region=us-east-1" | grep -q "replication_groups"
+RESOLVE_ARGS=(--resolve "${SID}.console.localhost:8080:127.0.0.1")
+check_bff() {
+  local label="$1" url="$2" expr="$3"
+  local body
+  body=$(curl -fsS "${RESOLVE_ARGS[@]}" "$url")
+  python3 -c '
+import json, sys
+label, expr = sys.argv[1], sys.argv[2]
+data = json.loads(sys.stdin.read())
+errs = data.get("errors")
+if errs not in (None, {}):
+    raise SystemExit(f"FAIL [{label}]: non-empty errors={errs}")
+if not eval(expr, {"d": data}):
+    raise SystemExit(f"FAIL [{label}]: assertion {expr} failed on {json.dumps(data)[:400]}")
+' "$label" "$expr" <<<"$body"
+}
+check_bff "dynamodb-detail" "$CONSOLE/api/console/dynamodb/tables/m10-orders/detail?region=us-east-1" \
+  'any(g.get("IndexName") == "status-idx" for g in d.get("table", {}).get("GlobalSecondaryIndexes", [])) and len(d.get("backups", [])) >= 1 and len(d.get("tags", [])) >= 1'
+check_bff "sqs-detail" "$CONSOLE/api/console/sqs/queues/detail?url=$(urlencode "$Q_URL")&region=us-east-1" \
+  '"QueueArn" in d.get("attributes", {}) and d.get("tags", {}).get("env") == "m10"'
+check_bff "sns-detail" "$CONSOLE/api/console/sns/topics/detail?arn=$(urlencode "$TOPIC_ARN")&region=us-east-1" \
+  'any(s.get("Protocol") == "sqs" for s in d.get("subscriptions", [])) and any(t.get("Key") == "env" and t.get("Value") == "m10" for t in d.get("tags", []))'
+check_bff "events-targets" "$CONSOLE/api/console/events/rules/m10-rule/targets?bus=m10-bus&region=us-east-1" \
+  'any(t.get("Id") == "t1" for t in d.get("targets", []))'
+check_bff "scheduler-overview" "$CONSOLE/api/console/scheduler/overview?region=us-east-1" \
+  'any(g.get("Name") == "m10-grp" for g in d.get("groups", []))'
+check_bff "sfn-detail" "$CONSOLE/api/console/states/machines/detail?arn=$(urlencode "$SM_ARN")&region=us-east-1" \
+  'd.get("state_machine", {}).get("name") == "m10-flow" and len(d.get("executions", [])) >= 1'
+check_bff "sfn-history" "$CONSOLE/api/console/states/executions/history?arn=$(urlencode "$EXEC_ARN")&region=us-east-1" \
+  'len(d.get("events", [])) >= 1'
+check_bff "kinesis-detail" "$CONSOLE/api/console/kinesis/streams/m10-stream/detail?region=us-east-1" \
+  'len(d.get("stream", {}).get("Shards", [])) >= 1'
+check_bff "firehose-overview" "$CONSOLE/api/console/firehose/overview?region=us-east-1" \
+  'any(s.get("DeliveryStreamName") == "m10-fh" for s in d.get("streams", [])) and d.get("truncated") is False'
+check_bff "rds-extras" "$CONSOLE/api/console/rds/extras?region=us-east-1" \
+  'isinstance(d.get("snapshots"), list) and isinstance(d.get("parameter_groups"), list)'
+check_bff "elasticache-extras" "$CONSOLE/api/console/elasticache/extras?region=us-east-1" \
+  'isinstance(d.get("replication_groups"), list) and isinstance(d.get("snapshots"), list)'
 echo "  [OK] All 11 M10 BFF endpoints verified"
 
 curl -fsS -X DELETE "$PORTAL/api/arena/sessions/current" >/dev/null

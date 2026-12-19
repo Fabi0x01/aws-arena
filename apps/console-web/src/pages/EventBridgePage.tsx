@@ -73,10 +73,15 @@ export function EventBridgePage() {
   const [grpName, setGrpName] = useState("");
   const [schedOpen, setSchedOpen] = useState(false);
   const [schedName, setSchedName] = useState("");
+  const [schedGroup, setSchedGroup] = useState("default");
   const [schedExpr, setSchedExpr] = useState("rate(5 minutes)");
   const [schedTargetArn, setSchedTargetArn] = useState("");
   const [schedRoleArn, setSchedRoleArn] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setActiveBus("default");
+  }, [activeRegion]);
 
   useEffect(() => {
     setSelectedRule(null);
@@ -139,7 +144,7 @@ export function EventBridgePage() {
     const schedules = schedQ.data?.schedules ?? [];
     return (
       <SpaceBetween size="l">
-        <Header variant="h1" actions={<Button variant="primary" onClick={() => { setSchedName(""); setSchedOpen(true); }}>Create schedule</Button>}>
+        <Header variant="h1" actions={<Button variant="primary" onClick={() => { setSchedName(""); setSchedGroup("default"); setSchedOpen(true); }}>Create schedule</Button>}>
           <span className="aws-page-title-wrap"><ServiceIcon id="eventbridge" size="md" /><span>EventBridge Scheduler</span></span>
         </Header>
         <Container
@@ -169,7 +174,7 @@ export function EventBridgePage() {
               { id: "grp", header: "Group", cell: (s) => s.GroupName || "default" },
               { id: "expr", header: "Expression", cell: (s) => <span className="aws-mono">{s.ScheduleExpression || "—"}</span> },
               { id: "st", header: "State", cell: (s) => s.State || "ENABLED" },
-              { id: "act", header: "Action", cell: (s) => s.Name && <Button variant="inline-link" onClick={() => run("Deleted schedule", () => awsRest("scheduler", "DeleteSchedule", "DELETE", `/schedules/${encodeURIComponent(s.Name!)}`, { region: activeRegion }))}>Delete</Button> },
+              { id: "act", header: "Action", cell: (s) => s.Name && <Button variant="inline-link" onClick={() => run("Deleted schedule", () => { const qs = s.GroupName && s.GroupName !== "default" ? `?groupName=${encodeURIComponent(s.GroupName)}` : ""; return awsRest("scheduler", "DeleteSchedule", "DELETE", `/schedules/${encodeURIComponent(s.Name!)}${qs}`, { region: activeRegion }); })}>Delete</Button> },
             ]}
             empty={<Box textAlign="center">No schedules yet.</Box>}
           />
@@ -178,10 +183,17 @@ export function EventBridgePage() {
           visible={schedOpen}
           onDismiss={() => setSchedOpen(false)}
           header="Create schedule"
-          footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setSchedOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!schedName.trim() || !schedTargetArn.trim() || !schedRoleArn.trim()} onClick={() => run("Created schedule", async () => { await awsRest("scheduler", "CreateSchedule", "POST", `/schedules/${encodeURIComponent(schedName.trim())}`, { region: activeRegion, body: { ScheduleExpression: schedExpr.trim(), FlexibleTimeWindow: { Mode: "OFF" }, Target: { Arn: schedTargetArn.trim(), RoleArn: schedRoleArn.trim() } } }); setSchedOpen(false); })}>Create</Button></SpaceBetween></Box>}
+          footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setSchedOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!schedName.trim() || !schedTargetArn.trim() || !schedRoleArn.trim()} onClick={() => run("Created schedule", async () => { const payload: Record<string, unknown> = { ScheduleExpression: schedExpr.trim(), FlexibleTimeWindow: { Mode: "OFF" }, Target: { Arn: schedTargetArn.trim(), RoleArn: schedRoleArn.trim() } }; if (schedGroup && schedGroup !== "default") payload.GroupName = schedGroup; await awsRest("scheduler", "CreateSchedule", "POST", `/schedules/${encodeURIComponent(schedName.trim())}`, { region: activeRegion, body: payload }); setSchedOpen(false); })}>Create</Button></SpaceBetween></Box>}
         >
           <SpaceBetween size="m">
             <FormField label="Schedule name"><Input value={schedName} onChange={({ detail }) => setSchedName(detail.value)} placeholder="nightly-job" /></FormField>
+            <FormField label="Schedule group">
+              <Select
+                selectedOption={{ value: schedGroup, label: schedGroup }}
+                onChange={({ detail }) => setSchedGroup(detail.selectedOption.value || "default")}
+                options={(groups.length > 0 ? groups : [{ Name: "default" }]).map((g) => ({ value: g.Name || "default", label: g.Name || "default" }))}
+              />
+            </FormField>
             <FormField label="Schedule expression"><Input value={schedExpr} onChange={({ detail }) => setSchedExpr(detail.value)} placeholder="rate(5 minutes)" /></FormField>
             <FormField label="Target ARN"><Input value={schedTargetArn} onChange={({ detail }) => setSchedTargetArn(detail.value)} placeholder="arn:aws:sqs:..." /></FormField>
             <FormField label="Execution Role ARN"><Input value={schedRoleArn} onChange={({ detail }) => setSchedRoleArn(detail.value)} placeholder="arn:aws:iam::..." /></FormField>

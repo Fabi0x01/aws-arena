@@ -1151,7 +1151,7 @@ func TestM10BFFEndpoints(t *testing.T) {
 			w.Header().Set("Content-Type", "text/xml")
 			switch p.Operation {
 			case "DescribeReplicationGroups":
-				_, _ = w.Write([]byte(`<R><ReplicationGroup><ReplicationGroupId>rg1</ReplicationGroupId></ReplicationGroup></R>`))
+				_, _ = w.Write([]byte(`<DescribeReplicationGroupsResponse><DescribeReplicationGroupsResult><ReplicationGroupsList><ReplicationGroup><ReplicationGroupId>rg1</ReplicationGroupId><Description>desc</Description><Status>available</Status><NodeGroups><NodeGroup><PrimaryEndpoint><Address>rg1.local</Address><Port>6379</Port></PrimaryEndpoint></NodeGroup></NodeGroups></ReplicationGroup></ReplicationGroupsList></DescribeReplicationGroupsResult></DescribeReplicationGroupsResponse>`))
 			case "DescribeSnapshots":
 				_, _ = w.Write([]byte(`<R><Snapshot><SnapshotName>esnap1</SnapshotName></Snapshot></R>`))
 			default:
@@ -1184,13 +1184,23 @@ func TestM10BFFEndpoints(t *testing.T) {
 		{"/api/console/states/executions/history?arn=ex1", `"ExecutionStarted"`},
 		{"/api/console/kinesis/streams/ks1/detail", `"shardId-0"`},
 		{"/api/console/firehose/overview", `"fh1"`},
+		{"/api/console/firehose/overview", `"truncated":false`},
+		{"/api/console/firehose/overview", `"errors":{}`},
 		{"/api/console/rds/extras", `"snap1"`},
-		{"/api/console/elasticache/extras", `"rg1"`},
+		{"/api/console/elasticache/extras", `"PrimaryEndpoint":"rg1.local:6379"`},
 	}
 	for _, tc := range checks {
 		rec := do(tc.path)
 		if rec.Code != 200 || !strings.Contains(rec.Body.String(), tc.want) {
 			t.Fatalf("GET %s -> %d %s (want %s)", tc.path, rec.Code, rec.Body.String(), tc.want)
 		}
+	}
+}
+
+func TestXMLHelpersHandleAttributesAndSelfClosing(t *testing.T) {
+	sample := `<Response><Subscriptions><member attr="x"/><member xmlns="http://sns.amazonaws.com/doc/2010-03-31/"><Protocol xmlns="ns">sqs</Protocol><SubscriptionArn>sub-ok</SubscriptionArn></member></Subscriptions></Response>`
+	blocks := parseXMLBlocks(sample, "member", []string{"Protocol", "SubscriptionArn"})
+	if len(blocks) != 1 || blocks[0]["Protocol"] != "sqs" || blocks[0]["SubscriptionArn"] != "sub-ok" {
+		t.Fatalf("unexpected parseXMLBlocks result: %+v", blocks)
 	}
 }

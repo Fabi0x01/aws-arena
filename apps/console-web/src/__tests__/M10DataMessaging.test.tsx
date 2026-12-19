@@ -40,7 +40,7 @@ describe("M10 Data, Messaging & Workflows console pages", () => {
           tables: ["orders-table"],
           queues: ["https://sqs.us-east-1.amazonaws.com/111111111111/jobs-queue"],
           topics: ["arn:aws:sns:us-east-1:111111111111:alerts-topic"],
-          rules: [{ Name: "nightly-rule", State: "ENABLED", EventBusName: "default" }],
+          buses: [{ Name: "default" }, { Name: "orders-bus" }],
           state_machines: [{ name: "order-flow", stateMachineArn: "arn:aws:states:us-east-1:111111111111:stateMachine:order-flow", status: "ACTIVE" }],
           streams: ["events-stream"],
           db_instances: [{ DBInstanceIdentifier: "app-pg", Engine: "postgres", DBInstanceStatus: "available", Address: "127.0.0.1", Port: "5432" }],
@@ -115,6 +115,27 @@ describe("M10 Data, Messaging & Workflows console pages", () => {
     expect(screen.getAllByText("Fail").length).toBe(2);
     expect(document.querySelector('rect[stroke="#037f0c"]')).toBeTruthy();
     expect(document.querySelector('rect[stroke="#d91515"]')).toBeTruthy();
+  });
+
+  it("handles malformed/null ASL states, cycles, and unique marker IDs across instances", () => {
+    const cyclic = JSON.stringify({
+      StartAt: "Retry",
+      States: {
+        Retry: { Type: "Task", Next: "Check" },
+        Check: { Type: "Choice", Choices: [{ Next: "Retry" }, null], Default: "Retry" },
+        NullNode: null,
+      },
+    });
+    render(
+      <>
+        <AslGraph definition={cyclic} />
+        <AslGraph definition={cyclic} />
+      </>,
+    );
+    const markers = Array.from(document.querySelectorAll("marker")).map((m) => m.id);
+    expect(markers.length).toBe(2);
+    expect(markers[0]).not.toBe(markers[1]);
+    expect(screen.queryByText("NullNode")).toBeNull();
   });
 
   it("renders DynamoDB tables and backups view", async () => {

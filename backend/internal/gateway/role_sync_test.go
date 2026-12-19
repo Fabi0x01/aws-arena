@@ -9,10 +9,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
 func TestExtractExecutionRoleARNs(t *testing.T) {
@@ -43,6 +45,20 @@ func TestExtractExecutionRoleARNs(t *testing.T) {
 			op:   "CreateDeliveryStream",
 			body: `{"ExtendedS3DestinationConfiguration":{"RoleARN":"arn:aws:iam::111111111111:role/ExtFh"}}`,
 			want: []string{"arn:aws:iam::111111111111:role/ExtFh"},
+		},
+		{
+			name: "firehose update destination s3",
+			svc:  "firehose",
+			op:   "UpdateDestination",
+			body: `{"S3DestinationUpdate":{"RoleARN":"arn:aws:iam::111111111111:role/UpdFh"}}`,
+			want: []string{"arn:aws:iam::111111111111:role/UpdFh"},
+		},
+		{
+			name: "firehose opensearch service config",
+			svc:  "firehose",
+			op:   "CreateDeliveryStream",
+			body: `{"AmazonopensearchserviceDestinationConfiguration":{"RoleARN":"arn:aws:iam::111111111111:role/OsFh"}}`,
+			want: []string{"arn:aws:iam::111111111111:role/OsFh"},
 		},
 		{
 			name: "events put targets dedupes",
@@ -191,8 +207,93 @@ func TestSyncExecutionRolesToEmulator(t *testing.T) {
 	}
 	mu.Unlock()
 
+	// Empty accountID must NOT make any HTTP calls.
+	gw.syncExecutionRolesToEmulator(ctx, inst, p, sid, "", body)
+	mu.Lock()
+	if len(actions) != 0 {
+		t.Fatalf("empty accountID should not sync, got actions=%v", actions)
+	}
+	mu.Unlock()
+
 	// Verify url encoding edge case: policy doc parses cleanly as JSON.
 	if _, err := url.QueryUnescape(url.QueryEscape(seenDoc)); err != nil {
 		t.Fatalf("QueryUnescape: %v", err)
 	}
+}
+
+func TestPassRoleEnforcedOnExecutionRoleOps(t *testing.T) {
+	ctx := context.Background()
+	gw, _, sess, caller, iamStore, eval := setupTestGateway(t)
+
+	// Target execution role trusting scheduler.amazonaws.com.
+	targetRoleARN, err := iamStore.CreateRole(ctx, sess.ID, "111111111111", "SchedTarget", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"Service": "scheduler.amazonaws.com"},
+			Action:    iam.StringOrSlice{"sts:AssumeRole"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateRole: %v", err)
+	}
+
+	// Register a scheduler handler so we can verify whether the gateway lets the request through.
+	reachedHandler := false
+	gw.RegisterService("scheduler", bffTestHandler(func(w http.ResponseWriter, _ *http.Request, _ *ParsedRequest) bool {
+		reachedHandler = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ScheduleArn":"arn:aws:scheduler:us-east-1:111111111111:schedule/default/s1"}`))
+		return true
+	}))
+
+	// Policy grants ONLY scheduler:CreateSchedule (no iam:PassRole).
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, caller.PrincipalARN, "OnlySched", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:   "Allow",
+			Action:   iam.StringOrSlice{"scheduler:CreateSchedule"},
+			Resource: iam.StringOrSlice{"*"},
+		}},
+	})
+	eval.Invalidate(sess.ID)
+
+	send := func() *httptest.ResponseRecorder {
+		payload := `{"ScheduleExpression":"rate(1 hour)","FlexibleTimeWindow":{"Mode":"OFF"},"Target":{"Arn":"arn:aws:sqs:us-east-1:111111111111:q","RoleArn":"` + targetRoleARN + `"}}`
+		req := httptest.NewRequest(http.MethodPost, "/schedules/s1", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Arena-Session", sess.ID)
+		SignRequestV4(req, []byte(payload), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "scheduler", time.Now().UTC())
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := send()
+	if rec.Code != http.StatusForbidden || reachedHandler || !strings.Contains(rec.Body.String(), "iam:PassRole") {
+		t.Fatalf("expected 403 iam:PassRole denial, got code=%d reached=%v body=%s", rec.Code, reachedHandler, rec.Body.String())
+	}
+
+	// Grant iam:PassRole scoped to scheduler.amazonaws.com -> must succeed.
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, caller.PrincipalARN, "AllowPassToSched", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Action:    iam.StringOrSlice{"iam:PassRole"},
+			Resource:  iam.StringOrSlice{targetRoleARN},
+			Condition: map[string]map[string]any{"StringEquals": {"iam:PassedToService": "scheduler.amazonaws.com"}},
+		}},
+	})
+	eval.Invalidate(sess.ID)
+
+	rec2 := send()
+	if rec2.Code != http.StatusOK || !reachedHandler {
+		t.Fatalf("expected 200 after granting iam:PassRole, got code=%d reached=%v body=%s", rec2.Code, reachedHandler, rec2.Body.String())
+	}
+}
+
+type bffTestHandler func(http.ResponseWriter, *http.Request, *ParsedRequest) bool
+
+func (f bffTestHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p *ParsedRequest, _ *sts.CallerIdentity) bool {
+	return f(w, r, p)
 }
