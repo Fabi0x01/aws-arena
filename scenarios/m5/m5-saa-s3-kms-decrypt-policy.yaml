@@ -1,0 +1,58 @@
+id: m5-saa-s3-kms-decrypt-policy
+title: S3 Bucket Policy Blocks Encrypted Object Reads
+domain: Security
+difficulty: medium
+cert_tracks: [SAA-C03, SCS-C02]
+estimated_minutes: 15
+summary: Remove an explicit Deny from an S3 bucket policy and allow FinanceReportRole to read objects.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Role `FinanceReportRole` has IAM permissions for `s3:GetObject`, but a restrictive bucket policy on `arena-fin-reports-m5` explicitly denies `s3:GetObject`.
+  Update or delete the bucket policy so `FinanceReportRole` can read objects from `arena-fin-reports-m5`.
+hints:
+  - Simulate `s3:GetObject` for `arn:aws:iam::111111111111:role/FinanceReportRole`.
+  - Inspect and remove the explicit Deny in the bucket policy on `arena-fin-reports-m5`.
+setup_steps:
+  - id: bucket
+    type: aws.call
+    service: s3
+    action: CreateBucket
+    params: { Bucket: arena-fin-reports-m5 }
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: FinanceReportRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}'
+  - id: allow_role
+    type: aws.call
+    service: iam
+    action: PutRolePolicy
+    params:
+      RoleName: FinanceReportRole
+      PolicyName: ReadReports
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::arena-fin-reports-m5/*"}]}'
+  - id: deny_bucket
+    type: aws.call
+    service: s3
+    action: PutBucketPolicy
+    params:
+      Bucket: arena-fin-reports-m5
+      Policy: '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::arena-fin-reports-m5/*"}]}'
+solution_steps:
+  - id: del_pol
+    type: aws.call
+    service: s3
+    action: DeleteBucketPolicy
+    params: { Bucket: arena-fin-reports-m5 }
+checks:
+  - id: allow_get
+    label: FinanceReportRole is allowed s3:GetObject on arena-fin-reports-m5
+    type: iam_simulate_call
+    params:
+      principal_arn: arn:aws:iam::111111111111:role/FinanceReportRole
+      action: s3:GetObject
+      resource: arn:aws:s3:::arena-fin-reports-m5/q4.pdf

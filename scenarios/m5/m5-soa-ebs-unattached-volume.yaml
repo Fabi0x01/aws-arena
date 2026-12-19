@@ -1,0 +1,52 @@
+id: m5-soa-ebs-unattached-volume
+title: Attach Missing EBS Data Volume to EC2 Instance
+domain: Compute
+difficulty: easy
+cert_tracks: [SOA-C02]
+estimated_minutes: 10
+summary: Attach an available 10 GiB EBS volume to the running application EC2 instance at /dev/xvdf.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  An EC2 instance is running in `us-east-1a`, and a 10 GiB data volume exists in `available` state waiting to be attached.
+  Attach the volume to the running instance at device `/dev/xvdf`.
+hints:
+  - List EC2 instances and EBS volumes to get their IDs.
+  - Run `ec2 attach-volume --volume-id ... --instance-id ... --device /dev/xvdf`.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.104.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: sub
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: "10.104.1.0/24", AvailabilityZone: us-east-1a }
+    save: { sub_id: SubnetId }
+  - id: inst
+    type: aws.call
+    service: ec2
+    action: RunInstances
+    params: { SubnetId: "{{sub_id}}", InstanceType: t3.micro }
+    save: { inst_id: InstanceId }
+  - id: vol
+    type: aws.call
+    service: ec2
+    action: CreateVolume
+    params: { AvailabilityZone: us-east-1a, Size: "10" }
+    save: { vol_id: VolumeId }
+solution_steps:
+  - id: attach
+    type: aws.call
+    service: ec2
+    action: AttachVolume
+    params: { VolumeId: "{{vol_id}}", InstanceId: "{{inst_id}}", Device: /dev/xvdf }
+checks:
+  - id: vol_attached
+    label: EBS volume is in-use and attached to the EC2 instance
+    type: aws_resource_assert
+    params: { kind: ebs_attached, volume_id: "{{vol_id}}", instance_id: "{{inst_id}}" }

@@ -1,0 +1,51 @@
+id: m5-ans-sg-chaining-tiered
+title: Two-Tier Security Group Chaining (ALB SG to DB SG)
+domain: Networking
+difficulty: medium
+cert_tracks: [ANS-C01, SAA-C03]
+estimated_minutes: 15
+summary: Allow inbound PostgreSQL TCP/5432 on db-sg strictly referencing app-sg as the source security group.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The two-tier VPC has `app-sg` and `db-sg`. Security policy forbids opening `0.0.0.0/0` to PostgreSQL.
+  Authorize inbound TCP/5432 on `db-sg` using `app-sg` as the source security group (`--source-group`).
+hints:
+  - Find the group IDs for `app-sg` and `db-sg`.
+  - Run `ec2 authorize-security-group-ingress --group-id <db-sg> --protocol tcp --port 5432 --source-group <app-sg>`.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.107.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: app_sg
+    type: aws.call
+    service: ec2
+    action: CreateSecurityGroup
+    params: { VpcId: "{{vpc_id}}", GroupName: app-sg, GroupDescription: Application tier SG }
+    save: { app_sg: GroupId }
+  - id: db_sg
+    type: aws.call
+    service: ec2
+    action: CreateSecurityGroup
+    params: { VpcId: "{{vpc_id}}", GroupName: db-sg, GroupDescription: Database tier SG }
+    save: { db_sg: GroupId }
+solution_steps:
+  - id: allow_5432
+    type: aws.call
+    service: ec2
+    action: AuthorizeSecurityGroupIngress
+    params:
+      GroupId: "{{db_sg}}"
+      IpProtocol: tcp
+      FromPort: "5432"
+      ToPort: "5432"
+      SourceSecurityGroupId: "{{app_sg}}"
+checks:
+  - id: sg_chain
+    label: db-sg allows TCP/5432 strictly from app-sg
+    type: aws_resource_assert
+    params: { kind: sg, id: "{{db_sg}}", protocol: tcp, port: 5432, source_sg_id: "{{app_sg}}" }

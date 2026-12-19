@@ -1,0 +1,59 @@
+id: m5-soa-iam-permissions-boundary
+title: IAM Permissions Boundary Blocks Developer S3 Writes
+domain: Security
+difficulty: medium
+cert_tracks: [SOA-C02, SCS-C02]
+estimated_minutes: 15
+summary: Identify a restrictive permissions boundary preventing a role from putting S3 objects and remove or fix it.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Role `DevWorkerRole` has an inline policy allowing `s3:*`, yet `s3:PutObject` is denied!
+  Inspect its permissions boundary (`ReadOnlyBoundary`) and remove the boundary so least-privilege S3 writes work again.
+hints:
+  - Check `DevWorkerRole` for an attached Permissions Boundary.
+  - Run `iam delete-role-permissions-boundary --role-name DevWorkerRole`.
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: DevWorkerRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}'
+  - id: allow_s3
+    type: aws.call
+    service: iam
+    action: PutRolePolicy
+    params:
+      RoleName: DevWorkerRole
+      PolicyName: DevS3Write
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::dev-artifacts/*"}]}'
+  - id: ro_pol
+    type: aws.call
+    service: iam
+    action: CreatePolicy
+    params:
+      PolicyName: ReadOnlyBoundary
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}'
+    save: { pol_arn: Arn }
+  - id: boundary
+    type: aws.call
+    service: iam
+    action: PutRolePermissionsBoundary
+    params: { RoleName: DevWorkerRole, PermissionsBoundary: "{{pol_arn}}" }
+solution_steps:
+  - id: remove_boundary
+    type: aws.call
+    service: iam
+    action: DeleteRolePermissionsBoundary
+    params: { RoleName: DevWorkerRole }
+checks:
+  - id: can_put
+    label: DevWorkerRole can call s3:PutObject on dev-artifacts
+    type: iam_simulate_call
+    params:
+      principal_arn: arn:aws:iam::111111111111:role/DevWorkerRole
+      action: s3:PutObject
+      resource: arn:aws:s3:::dev-artifacts/build.zip

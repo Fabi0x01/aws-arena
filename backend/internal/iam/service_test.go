@@ -134,3 +134,68 @@ func TestIAMDeleteAndDetachOperations(t *testing.T) {
 		t.Fatalf("DeleteInstanceProfile failed: %d", rec.Code)
 	}
 }
+
+func TestIAMTerraformCompatReadOperations(t *testing.T) {
+	store, eval := newTestIAM(t)
+	svc := NewService(store, eval)
+	ctx := context.Background()
+	sid := "s-tf-iam"
+	acct := "111111111111"
+
+	call := func(form url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Arena-Session", sid)
+		rec := httptest.NewRecorder()
+		if !svc.ServeQuery(rec, req, acct, "arn:aws:iam::"+acct+":root") {
+			t.Fatalf("action %s not handled", form.Get("Action"))
+		}
+		return rec
+	}
+
+	_, _ = store.CreateUser(ctx, sid, acct, "bob")
+	_, _ = store.CreateGroup(ctx, sid, acct, "ops")
+	_ = store.AddUserToGroup(ctx, sid, "arn:aws:iam::"+acct+":user/bob", "arn:aws:iam::"+acct+":group/ops")
+	_, _ = store.CreateRole(ctx, sid, acct, "tf-role", PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []Statement{{Effect: "Allow", Principal: map[string]any{"Service": "ec2.amazonaws.com"}, Action: StringOrSlice{"sts:AssumeRole"}}},
+	})
+	_ = store.PutInlinePolicy(ctx, sid, "arn:aws:iam::"+acct+":role/tf-role", "inl", PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []Statement{{Effect: "Allow", Action: StringOrSlice{"s3:GetObject"}, Resource: StringOrSlice{"*"}}},
+	})
+	polARN, _ := store.CreatePolicy(ctx, sid, acct, "tf-pol", PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []Statement{{Effect: "Allow", Action: StringOrSlice{"s3:ListAllMyBuckets"}, Resource: StringOrSlice{"*"}}},
+	})
+	_ = store.AttachManagedPolicy(ctx, sid, "arn:aws:iam::"+acct+":role/tf-role", polARN)
+	_, _ = store.CreateInstanceProfile(ctx, sid, acct, "tf-prof")
+	_ = store.AddRoleToInstanceProfile(ctx, sid, "arn:aws:iam::"+acct+":instance-profile/tf-prof", "arn:aws:iam::"+acct+":role/tf-role")
+
+	for _, tc := range []struct {
+		form url.Values
+		want string
+	}{
+		{url.Values{"Action": {"GetUser"}, "UserName": {"bob"}}, "<UserId>AIDA"},
+		{url.Values{"Action": {"ListUserPolicies"}, "UserName": {"bob"}}, "<PolicyNames>"},
+		{url.Values{"Action": {"ListAttachedUserPolicies"}, "UserName": {"bob"}}, "<AttachedPolicies>"},
+		{url.Values{"Action": {"ListGroupsForUser"}, "UserName": {"bob"}}, "<GroupName>ops</GroupName>"},
+		{url.Values{"Action": {"GetRole"}, "RoleName": {"tf-role"}}, "<MaxSessionDuration>3600</MaxSessionDuration>"},
+		{url.Values{"Action": {"ListRolePolicies"}, "RoleName": {"tf-role"}}, "<member>inl</member>"},
+		{url.Values{"Action": {"GetRolePolicy"}, "RoleName": {"tf-role"}, "PolicyName": {"inl"}}, "<PolicyName>inl</PolicyName>"},
+		{url.Values{"Action": {"ListAttachedRolePolicies"}, "RoleName": {"tf-role"}}, "<PolicyName>tf-pol</PolicyName>"},
+		{url.Values{"Action": {"ListRoleTags"}, "RoleName": {"tf-role"}}, "<Tags/>"},
+		{url.Values{"Action": {"ListInstanceProfilesForRole"}, "RoleName": {"tf-role"}}, "<InstanceProfileName>tf-prof</InstanceProfileName>"},
+		{url.Values{"Action": {"GetPolicy"}, "PolicyArn": {polARN}}, "<PolicyName>tf-pol</PolicyName>"},
+		{url.Values{"Action": {"GetPolicyVersion"}, "PolicyArn": {polARN}, "VersionId": {"v1"}}, "<IsDefaultVersion>true</IsDefaultVersion>"},
+		{url.Values{"Action": {"ListPolicies"}}, "<PolicyName>tf-pol</PolicyName>"},
+		{url.Values{"Action": {"ListPolicyVersions"}, "PolicyArn": {polARN}}, "<VersionId>v1</VersionId>"},
+		{url.Values{"Action": {"GetInstanceProfile"}, "InstanceProfileName": {"tf-prof"}}, "<RoleName>tf-role</RoleName>"},
+		{url.Values{"Action": {"ListInstanceProfiles"}}, "<InstanceProfileName>tf-prof</InstanceProfileName>"},
+	} {
+		rec := call(tc.form)
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("%s expected 200 containing %q, got %d: %s", tc.form.Get("Action"), tc.want, rec.Code, rec.Body.String())
+		}
+	}
+}

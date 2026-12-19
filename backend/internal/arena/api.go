@@ -6,29 +6,118 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 )
 
+type APIOptions struct {
+	Registry     *registry.Registry
+	CustomStore  *CustomScenarioStore
+	Progress     *ProgressStore
+	LLMFactory   func(StudioGenerateRequest) (LLMProvider, error)
+}
+
 func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Runner) http.Handler {
+	return NewAPIHandlerWithOptions(sm, scenarios, runner, APIOptions{})
+}
+
+func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Runner, opts APIOptions) http.Handler {
 	mux := http.NewServeMux()
-	byID := make(map[string]ScenarioEnvelope, len(scenarios))
-	for _, sc := range scenarios {
-		byID[sc.ID] = sc
+	curatedByID := make(map[string]ScenarioEnvelope, len(scenarios))
+	for i := range scenarios {
+		NormalizeScenarioDefaults(&scenarios[i], "curated")
+		curatedByID[scenarios[i].ID] = scenarios[i]
 	}
 
-	mux.HandleFunc("GET /api/arena/scenarios", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"scenarios": scenarios})
+	resolveScenario := func(r *http.Request, id string) (ScenarioEnvelope, bool) {
+		if sc, ok := curatedByID[id]; ok {
+			return sc, true
+		}
+		if opts.CustomStore != nil {
+			if rec, err := opts.CustomStore.Get(r.Context(), id); err == nil && rec != nil {
+				return rec.Envelope, true
+			}
+		}
+		return ScenarioEnvelope{}, false
+	}
+
+	allScenarios := func(r *http.Request) []ScenarioEnvelope {
+		out := make([]ScenarioEnvelope, len(scenarios))
+		copy(out, scenarios)
+		if opts.CustomStore != nil {
+			if custom, err := opts.CustomStore.List(r.Context()); err == nil {
+				for _, rec := range custom {
+					out = append(out, rec.Envelope)
+				}
+			}
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+		return out
+	}
+
+	mux.HandleFunc("GET /api/arena/scenarios", func(w http.ResponseWriter, r *http.Request) {
+		list := allScenarios(r)
+		solvedIDs := []string{}
+		if opts.Progress != nil {
+			if prog, err := opts.Progress.Summary(r.Context()); err == nil {
+				for id, p := range prog {
+					if p.Solved {
+						solvedIDs = append(solvedIDs, id)
+					}
+				}
+				sort.Strings(solvedIDs)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"scenarios": list, "solved_ids": solvedIDs})
 	})
 
-	mux.HandleFunc("GET /api/arena/sessions/current", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/arena/registry", func(w http.ResponseWriter, _ *http.Request) {
+		type svcSummary struct {
+			ID          string   `json:"id"`
+			DisplayName string   `json:"display_name"`
+			Protocol    string   `json:"protocol"`
+			Tier        string   `json:"tier"`
+			Operations  []string `json:"operations"`
+		}
+		var out []svcSummary
+		if opts.Registry != nil {
+			for _, svc := range opts.Registry.Services() {
+				ops := make([]string, 0, len(svc.Operations))
+				for _, op := range svc.Operations {
+					ops = append(ops, op.Name)
+				}
+				out = append(out, svcSummary{
+					ID: svc.ID, DisplayName: svc.DisplayName, Protocol: svc.Protocol, Tier: string(svc.Tier), Operations: ops,
+				})
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"services":         out,
+			"terraform_binary": DetectTerraformBin(),
+		})
+	})
+
+	mux.HandleFunc("GET /api/arena/progress", func(w http.ResponseWriter, r *http.Request) {
+		prog := map[string]ScenarioProgress{}
+		if opts.Progress != nil {
+			if p, err := opts.Progress.Summary(r.Context()); err == nil {
+				prog = p
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"progress": prog})
+	})
+
+	mux.HandleFunc("GET /api/arena/sessions/current", func(w http.ResponseWriter, r *http.Request) {
 		sess := sm.Active()
 		if sess == nil {
 			writeJSON(w, http.StatusOK, map[string]any{"session": nil})
 			return
 		}
 		var sc *ScenarioEnvelope
-		if s, ok := byID[sess.ScenarioID]; ok {
+		if s, ok := resolveScenario(r, sess.ScenarioID); ok {
 			cp := s
 			sc = &cp
 		}
@@ -49,8 +138,11 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		var foundSc *ScenarioEnvelope
 		if req.ScenarioID != "" {
-			if sc, ok := byID[req.ScenarioID]; ok {
+			if sc, ok := resolveScenario(r, req.ScenarioID); ok {
+				cp := sc
+				foundSc = &cp
 				if len(req.Regions) == 0 {
 					req.Regions = sc.Regions
 				}
@@ -75,16 +167,21 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 		if runner != nil && runner.OnSessionStarted != nil {
 			cliEnv = runner.OnSessionStarted(sess)
 		}
-		if req.ScenarioID != "" && runner != nil && runner.Exec != nil {
-			if sc, ok := byID[req.ScenarioID]; ok && len(sc.SetupSteps) > 0 {
-				vars, runErr := RunSteps(r.Context(), sc.SetupSteps, runner.Exec)
-				runner.SetVars(vars)
-				if runErr != nil {
-					log.Printf("scenario %s setup error: %v", req.ScenarioID, runErr)
-					_ = sm.StopSession(r.Context())
-					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": runErr.Error()})
-					return
-				}
+		if foundSc != nil && runner != nil {
+			var vars map[string]string
+			var runErr error
+			if foundSc.SetupDriver == "terraform" {
+				ak, sk := parseCLIEnvCreds(cliEnv)
+				vars, runErr = RunTerraformSetup(r.Context(), foundSc.TerraformHCL, sess.GatewayURL, sess.Regions[0], ak, sk)
+			} else if runner.Exec != nil && len(foundSc.SetupSteps) > 0 {
+				vars, runErr = RunSteps(r.Context(), foundSc.SetupSteps, runner.Exec)
+			}
+			runner.SetVars(vars)
+			if runErr != nil {
+				log.Printf("scenario %s setup error: %v", req.ScenarioID, runErr)
+				_ = sm.StopSession(r.Context())
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": runErr.Error()})
+				return
 			}
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{
@@ -130,7 +227,7 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no active session"})
 			return
 		}
-		sc, ok := byID[sess.ScenarioID]
+		sc, ok := resolveScenario(r, sess.ScenarioID)
 		if !ok {
 			writeJSON(w, http.StatusOK, map[string]any{"results": []CheckResult{}, "all_passed": true})
 			return
@@ -141,18 +238,11 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 			deps = runner.Deps
 			vars = runner.GetVars()
 		}
-		checks := make([]CheckSpec, len(sc.Checks))
-		for i, c := range sc.Checks {
-			c.Params = substituteMap(c.Params, vars)
-			checks[i] = c
-		}
+		checks := substituteCheckSpecs(sc.Checks, vars)
 		results := EvaluateChecks(r.Context(), checks, deps)
-		allPassed := len(results) > 0
-		for _, res := range results {
-			if res.Status != "PASS" {
-				allPassed = false
-				break
-			}
+		allPassed := allChecksPassed(results)
+		if opts.Progress != nil {
+			_ = opts.Progress.RecordCheck(r.Context(), sess.ID, sc.ID, results, allPassed)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"results": results, "all_passed": allPassed})
 	})
@@ -163,7 +253,7 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no active session"})
 			return
 		}
-		sc, ok := byID[sess.ScenarioID]
+		sc, ok := resolveScenario(r, sess.ScenarioID)
 		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "scenario not found"})
 			return
@@ -175,6 +265,106 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"index": idx, "hint": sc.Hints[idx], "total": len(sc.Hints)})
+	})
+
+	// --- AI Scenario Studio & Live Prove-Out ---
+	mux.HandleFunc("POST /api/arena/studio/generate", func(w http.ResponseWriter, r *http.Request) {
+		var req StudioGenerateRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		factory := opts.LLMFactory
+		if factory == nil {
+			factory = NewLLMProvider
+		}
+		provider, err := factory(req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		resp, err := GenerateAndValidateScenario(r.Context(), provider, opts.Registry, sm, runner, req)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+
+	mux.HandleFunc("POST /api/arena/studio/proveout", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			YAMLText string `json:"yaml_text"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		env, err := ParseScenarioYAML([]byte(req.YAMLText), "custom")
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, ProveOutReport{ValidStatic: false, ValidationErrors: []string{err.Error()}, Error: err.Error()})
+			return
+		}
+		rep := ProveOutScenario(r.Context(), sm, runner, opts.Registry, env)
+		status := http.StatusOK
+		if rep.Error == ErrSessionActive.Error() {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, rep)
+	})
+
+	mux.HandleFunc("POST /api/arena/studio/scenarios", func(w http.ResponseWriter, r *http.Request) {
+		if opts.CustomStore == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "custom scenario store unavailable"})
+			return
+		}
+		var req struct {
+			YAMLText string          `json:"yaml_text"`
+			Source   string          `json:"source,omitempty"`
+			ProveOut *ProveOutReport `json:"proveout_report,omitempty"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		src := req.Source
+		if src != "ai-studio" && src != "custom" {
+			src = "custom"
+		}
+		env, err := ParseScenarioYAML([]byte(req.YAMLText), src)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if _, isCurated := curatedByID[env.ID]; isCurated {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "cannot overwrite curated scenario " + env.ID})
+			return
+		}
+		if errs := ValidateScenarioEnvelope(env, opts.Registry); len(errs) > 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": strings.Join(errs, "; "), "validation_errors": errs})
+			return
+		}
+		if err := opts.CustomStore.Save(r.Context(), src, req.YAMLText, env, req.ProveOut); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"scenario": env})
+	})
+
+	mux.HandleFunc("DELETE /api/arena/studio/scenarios/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if _, isCurated := curatedByID[id]; isCurated {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cannot delete curated scenario"})
+			return
+		}
+		if opts.CustomStore == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "custom scenario store unavailable"})
+			return
+		}
+		if err := opts.CustomStore.Delete(r.Context(), id); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 	})
 
 	return mux

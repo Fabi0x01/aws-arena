@@ -3,14 +3,19 @@ set -euo pipefail
 
 YES=0
 CHECK_ONLY=0
+MODE="start"
 for arg in "$@"; do
   case "$arg" in
     --yes|-y) YES=1 ;;
     --check) CHECK_ONLY=1 ;;
+    --stop) MODE="stop" ;;
+    --status) MODE="status" ;;
     --help|-h)
-      echo "Usage: ./setup.sh [--check] [--yes]"
-      echo "  --check  Audit prerequisites only without building or launching containers"
-      echo "  --yes    Skip interactive confirmation prompt"
+      echo "Usage: ./setup.sh [--check] [--yes] [--status] [--stop]"
+      echo "  --check   Audit prerequisites only without building or launching containers"
+      echo "  --yes     Skip interactive confirmation prompt"
+      echo "  --status  Show aws-arena-core and labeled resource counts"
+      echo "  --stop    Stop active session, remove aws-arena-core, and verify clean state"
       exit 0
       ;;
     *) echo "Unknown flag: $arg" >&2; exit 2 ;;
@@ -18,12 +23,51 @@ for arg in "$@"; do
 done
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-echo "[aws-arena] Auditing prerequisites..."
+
+detect_platform() {
+  local uname_s
+  uname_s="$(uname -s 2>/dev/null || echo unknown)"
+  if [ "$uname_s" = "Darwin" ]; then
+    local ctx
+    ctx="$(docker context show 2>/dev/null || echo default)"
+    echo "macOS (docker context: $ctx)"
+  elif grep -qi microsoft /proc/version 2>/dev/null; then
+    echo "Linux/WSL2"
+  else
+    echo "$uname_s"
+  fi
+}
+
+if [ "$MODE" = "status" ]; then
+  echo "[aws-arena] Platform: $(detect_platform)"
+  if docker ps --filter name=^/aws-arena-core$ --format '{{.Status}}' | grep -q .; then
+    echo "  aws-arena-core: RUNNING ($(docker ps --filter name=^/aws-arena-core$ --format '{{.Status}}'))"
+  else
+    echo "  aws-arena-core: STOPPED"
+  fi
+  ctrs=$(docker ps -aq --filter label=aws-arena.session | wc -l | tr -d ' ')
+  nets=$(docker network ls -q --filter label=aws-arena.session | wc -l | tr -d ' ')
+  vols=$(docker volume ls -q --filter label=aws-arena.session | wc -l | tr -d ' ')
+  kinds=$(kind get clusters 2>/dev/null | grep -c '^arena-' || true)
+  echo "  session resources: containers=$ctrs networks=$nets volumes=$vols kind_clusters=$kinds"
+  exit 0
+fi
+
+if [ "$MODE" = "stop" ]; then
+  echo "[aws-arena] Stopping active session and aws-arena-core..."
+  curl -fsS -X DELETE "http://127.0.0.1:8080/api/arena/sessions/current" >/dev/null 2>&1 || true
+  docker rm -f aws-arena-core >/dev/null 2>&1 || true
+  echo "[aws-arena] Stopped."
+  exit 0
+fi
+
+echo "[aws-arena] Auditing prerequisites on $(detect_platform)..."
 
 check_bin() {
   local name="$1"
   if command -v "$name" >/dev/null 2>&1; then
     echo "  [OK] $name: $(command -v "$name")"
+    return 0
   else
     echo "  [MISSING] $name"
     return 1
@@ -36,6 +80,14 @@ if command -v docker >/dev/null 2>&1; then
   echo "  [OK] Docker engine: $(docker version --format '{{.Client.Version}} / {{.Server.Version}} ({{.Server.Os}}/{{.Server.Arch}})' 2>/dev/null || echo 'daemon unreachable')"
 fi
 check_bin aws && echo "  [OK] AWS CLI: $(aws --version 2>&1)" || true
+check_bin kubectl && echo "  [INFO] kubectl available for EKS labs" || echo "  [OPTIONAL] kubectl not installed (needed only for host EKS CLI labs)"
+if command -v tofu >/dev/null 2>&1; then
+  echo "  [OK] OpenTofu: $(tofu version | head -n1)"
+elif command -v terraform >/dev/null 2>&1; then
+  echo "  [OK] Terraform: $(terraform version | head -n1)"
+else
+  echo "  [OPTIONAL] tofu/terraform not installed (needed only for Terraform setup driver)"
+fi
 
 if [ "$MISSING" -ne 0 ]; then
   echo "[aws-arena] Docker is required. Install Docker Desktop / OrbStack / Colima / Docker Engine and retry." >&2
@@ -48,7 +100,7 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
 fi
 
 if [ "$YES" -eq 0 ]; then
-  read -r -p "[aws-arena] Build runtime images and start aws-arena-core on 127.0.0.1:8080 & 127.0.0.1:4566? [y/N] " ans
+  read -r -p "[aws-arena] Build runtime images and start aws-arena-core on 127.0.0.1:8080, 4566 & 5000? [y/N] " ans
   case "$ans" in
     y|Y|yes|YES) ;;
     *) echo "Aborted."; exit 0 ;;

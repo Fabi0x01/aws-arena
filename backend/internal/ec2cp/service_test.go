@@ -443,3 +443,55 @@ func TestEC2DeleteAndDisassociateOperations(t *testing.T) {
 		t.Fatalf("expected available DeleteVolume 200, got %d", rec.Code)
 	}
 }
+
+func TestEC2TerraformCompatAndFilters(t *testing.T) {
+	svc, _, _, _, caller := newTestEC2(t, nil)
+
+	vpc1 := extractXMLTag(callEC2(t, svc, caller, url.Values{
+		"Action":                               {"CreateVpc"},
+		"CidrBlock":                            {"10.50.0.0/16"},
+		"TagSpecification.1.ResourceType":      {"vpc"},
+		"TagSpecification.1.Tag.1.Key":         {"Env"},
+		"TagSpecification.1.Tag.1.Value":       {"prod"},
+	}).Body.String(), "vpcId")
+	vpc2 := extractXMLTag(callEC2(t, svc, caller, url.Values{
+		"Action":    {"CreateVpc"},
+		"CidrBlock": {"10.51.0.0/16"},
+	}).Body.String(), "vpcId")
+
+	// Filter by tag and direct VpcId.
+	byTag := callEC2(t, svc, caller, url.Values{"Action": {"DescribeVpcs"}, "Filter.1.Name": {"tag:Env"}, "Filter.1.Value.1": {"prod"}}).Body.String()
+	if !strings.Contains(byTag, vpc1) || strings.Contains(byTag, vpc2) || !strings.Contains(byTag, "<ownerId>111111111111</ownerId>") {
+		t.Fatalf("unexpected DescribeVpcs tag filter output: %s", byTag)
+	}
+	byID := callEC2(t, svc, caller, url.Values{"Action": {"DescribeVpcs"}, "VpcId.1": {vpc2}}).Body.String()
+	if !strings.Contains(byID, vpc2) || strings.Contains(byID, vpc1) {
+		t.Fatalf("unexpected DescribeVpcs VpcId filter output: %s", byID)
+	}
+
+	// Describe/ModifyVpcAttribute & DescribeAccountAttributes.
+	mod := callEC2(t, svc, caller, url.Values{"Action": {"ModifyVpcAttribute"}, "VpcId": {vpc1}, "EnableDnsHostnames.Value": {"false"}})
+	if mod.Code != 200 {
+		t.Fatalf("ModifyVpcAttribute failed: %d %s", mod.Code, mod.Body.String())
+	}
+	attr := callEC2(t, svc, caller, url.Values{"Action": {"DescribeVpcAttribute"}, "VpcId": {vpc1}, "Attribute": {"enableDnsHostnames"}}).Body.String()
+	if !strings.Contains(attr, "<value>false</value>") {
+		t.Fatalf("expected enableDnsHostnames=false, got %s", attr)
+	}
+	accAttr := callEC2(t, svc, caller, url.Values{"Action": {"DescribeAccountAttributes"}}).Body.String()
+	if !strings.Contains(accAttr, "<attributeValue>VPC</attributeValue>") {
+		t.Fatalf("expected VPC supported-platform, got %s", accAttr)
+	}
+
+	// DescribeSecurityGroups filter by group-name (prevents flaky default SG match!).
+	sg1 := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateSecurityGroup"}, "VpcId": {vpc1}, "GroupName": {"ecs-web-sg"}, "GroupDescription": {"web"}}).Body.String(), "groupId")
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"AuthorizeSecurityGroupIngress"}, "GroupId": {sg1}, "IpProtocol": {"tcp"}, "FromPort": {"80"}, "ToPort": {"80"}, "CidrIp": {"0.0.0.0/0"}})
+	dsg := callEC2(t, svc, caller, url.Values{"Action": {"DescribeSecurityGroups"}, "Filter.1.Name": {"group-name"}, "Filter.1.Value.1": {"ecs-web-sg"}}).Body.String()
+	if !strings.Contains(dsg, sg1) || strings.Contains(dsg, "<groupName>default</groupName>") {
+		t.Fatalf("expected only ecs-web-sg in filtered DescribeSecurityGroups, got %s", dsg)
+	}
+	rules := callEC2(t, svc, caller, url.Values{"Action": {"DescribeSecurityGroupRules"}, "Filter.1.Name": {"group-id"}, "Filter.1.Value.1": {sg1}}).Body.String()
+	if !strings.Contains(rules, "<securityGroupRuleId>sgr-") || !strings.Contains(rules, "<cidrIpv4>0.0.0.0/0</cidrIpv4>") {
+		t.Fatalf("unexpected DescribeSecurityGroupRules output: %s", rules)
+	}
+}

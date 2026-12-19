@@ -7,59 +7,47 @@ Independent, local-first, open-source cloud simulation platform, Cloudscape Web 
 ## Quickstart
 
 ```bash
-./setup.sh --check   # audit Docker & AWS CLI prerequisites
+./setup.sh --check   # audit Docker, AWS CLI, kubectl, and Terraform/OpenTofu
 ./setup.sh           # build images & start aws-arena-core on 127.0.0.1
+./setup.sh --status  # inspect container & session resource counts
+./setup.sh --stop    # stop active session & remove aws-arena-core
 ```
 
-- **Arena Portal:** `http://localhost:8080`
+- **Arena Portal & AI Scenario Studio:** `http://localhost:8080`
 - **Cloud Console (per session):** `http://<session-id>.console.localhost:8080`
 - **AWS API Gateway (`AWS_ENDPOINT_URL`):** `http://127.0.0.1:4566`
+- **ECR OCI v2 Registry:** `http://127.0.0.1:5000`
 - **Host Ingress (IGW path):** `http://<public-ip-dashed>.ingress.localhost:8080`
 
-## Milestone 1 Scope
+## Delivered Milestones (M1 – M5)
 
-- **Control plane (`aws-arena-core`):** Containerized Go binary managing hardened `aws/aws-emulator` sidecar container(s), SQLite WAL persistence, Capability Registry (`registry/capabilities.yaml`), single-active-session lock, SSE boot logs, and startup orphan sweep.
-- **IAM & STS (Go-authoritative):** Official 8-step evaluation order (Explicit Deny, SCPs, VPCE Policy, Resource-based Policy overlay, Permissions Boundary, Session Policy, Identity Policy, Implicit Deny) + real `sts:AssumeRole` (trust policies, `ExternalId`, expiry) for Console Switch Role and EC2 Instance Profiles.
-- **VPC, VPCE, EC2 & EBS (Go-authoritative + Docker/Linux Data Plane):**
-  - `--internal` Docker subnet networks with host CIDR collision guard (`InvalidVpcRange`)
-  - Per-VPC Alpine `vpc-router` with policy routing, stateless numbered `nftables` NACLs, `.2` `dnsmasq` private DNS, real internet egress (detachable via the optional air-gapped session toggle), and host-accessible ingress strictly via the IGW path
-  - External `netns` stateful Security Groups (including dynamic SG-to-SG `nft sets`) enforced outside unprivileged EC2 containers (`--cap-drop ALL`)
-  - Private subnets without IGW, NAT, or VPC Endpoint block AWS API traffic; Gateway (`s3`) and Interface (`kms`, `sts`) VPC Endpoints route authorized calls with `aws:SourceVpce` policy context
-  - Unprivileged AL2023/Ubuntu EC2 containers with instance-type CPU/RAM/PID caps, lightweight init + `systemctl` compatibility shim, User Data, Docker-volume EBS mounts, real IMDSv2 (`169.254.169.254`), and `xterm.js` WebSocket terminals
-- **S3 & KMS:** Native `aws/aws-emulator` data planes proxied through Go IAM/Resource-Policy enforcement with Account-ID normalization.
-- **Arena Hooks & Smoke Tests:** `ScenarioEnvelope` Action DSL, deterministic `CheckRunner`, and 3 verified M1 scenarios in `scenarios/m1/`.
+- **M1 — Foundation, Security & Core Infra:** Go control plane (`aws-arena-core`), hardened `aws/aws-emulator` sidecar, Capability Registry (`registry/capabilities.yaml`), Go-authoritative IAM/STS (8-step evaluation order), VPC/NACLs/SGs/VPCEs (`s3`, `kms`, `sts`), unprivileged AL2023/Ubuntu EC2 + EBS + IMDSv2 + `xterm.js`, S3 & KMS.
+- **M2 — Multi-Account & Governance:** Lazy per-account `aws/aws-emulator` orchestrator, Go-authoritative Organizations (24 ops, multi-level SCP intersection) & Control Tower (Landing Zone, Account Factory, preventive & detective guardrails), Console Account Switcher (`sts:AssumeRole`).
+- **M3 — Serverless, Edge, Streaming & Managed Data:** Multi-language Lambda RIE warm pool (Python 3.12, Node.js 22, `provided.al2023`), Go-authoritative ELBv2 (ALB/NLB + active health checks), RDS/ElastiCache VPC TCP proxies, Edge Bridge (`*.apigw` / `*.cf.ingress.localhost`), gated SSM Session Manager, CloudTrail audit, DynamoDB, SQS, SNS, EventBridge, Step Functions, Kinesis, Cognito, Secrets Manager, SSM, CloudWatch/Logs.
+- **M3.5 — AWS-like Console UX Refresh:** Cloudscape AWS-style global header, Services Mega-Menu w/ pinning, `Alt+S` search, CloudShell bottom drawer, per-service `SideNavigation`, full CRUD parity across M1–M3 services.
+- **M4 — Containers & Kubernetes:** Go-authoritative ECR + embedded OCI v2 registry on `:5000` (`ecr.api`/`ecr.dkr` VPCEs, repo policies, `IMMUTABLE` tags), ECS `awsvpc` Docker task runner (`executionRoleArn`, `taskRoleArn` `ASIA` creds, ALB IP targets, CW Logs), EKS REST-JSON + real `kind` clusters + IAM TokenReview webhook (`aws eks get-token`) + RBAC sync.
+- **M5 — Full Arena, AI Scenario Studio & Terraform Compatibility:**
+  - **30 curated scenarios** tagged across `SAA-C03`, `SOA-C02`, `DVA-C02`, `SAP-C02`, `SCS-C02`, and `ANS-C01` with progress tracking in SQLite (`scenario_runs`).
+  - **AI Scenario Studio (BYOK + Offline Template):** supports Gemini, OpenAI, Anthropic, OpenAI-compatible endpoints (keys never stored), and zero-key offline blueprints with auto-repair retries.
+  - **5-Stage Live Prove-Out Engine:** `Static Validation → Setup → Broken State (FAIL) → Solution → Fixed State (PASS)` verifying every scenario deterministically.
+  - **Terraform (`hashicorp/aws`) Setup Driver & Compatibility Suite:** EC2 filters/tags/attributes + IAM read/list/policy-version operations validated with live `init → apply → plan (0 drift) → destroy` (`scripts/verify-terraform.sh`).
 
 ## Security Model
 
-- All control-plane and ingress ports bind strictly to `127.0.0.1`. **Do not expose this platform to the internet or put a public reverse proxy in front of it.**
-- `aws/aws-emulator` runs with `--cap-drop ALL --security-opt no-new-privileges --read-only` and `EMULATOR_TELEMETRY=off`.
-- EC2 containers run unprivileged (`--cap-drop ALL`, no Docker socket). Only `vpc-router` and the short-lived `netns` SG helper hold `CAP_NET_ADMIN`.
-- Outbound `0.0.0.0/0 → IGW/NAT` connects to the real internet by default; enable **Air-gapped mode** in the Arena Portal when testing offline or untrusted scenarios.
-
-## Milestone 2 Scope
-
-- **AWS Organizations (Go-authoritative):** Create organizations, OUs, member accounts, move accounts, and attach/detach multi-level Service Control Policies (SCPs) evaluated in the Gateway (Management Account always bypasses SCPs).
-- **Control Tower (Go-authoritative):** Landing Zone bootstrap (`Security` OU w/ `Log Archive` & `Audit`, plus `Sandbox` OU), Account Factory, Preventive Guardrails (materialized as real SCPs), and Detective Guardrails (continuous compliance checks over governed accounts).
-- **Lazy Multi-Account Emulators:** Each member account automatically spawns its own isolated hardened `aws/aws-emulator` container on first S3/KMS request.
-- **Console Account Switcher:** Quick-assume member accounts (`OrganizationAccountAccessRole`), manual Switch Role (`sts:AssumeRole`), and one-click return to Management Admin.
-
-## Milestone 3 Scope
-
-- **Lambda (Go-authoritative + Docker RIE):** Multi-language warm container pool (`runtime/lambda-runtime`: Python 3.12, Node.js 22, `provided.al2023`/custom bootstrap + OCI image support), Execution Role temporary `ASIA` credentials, VPC attachment routed via `vpc-router` (no `aws-arena-mgmt` side-channel), SQS/Kinesis event-source polling, zip-slip/zip-bomb checks, and CloudWatch Logs sink (`/aws/lambda/<name>`).
-- **ELBv2 & Managed Database TCP Proxies:** Go-authoritative ALB/NLB, Target Groups, Listeners, Rules, active VPC-routed target health checks (`*.alb.ingress.localhost` / `*.nlb.ingress.localhost`), and ENI-scoped `socat` VPC TCP proxies for RDS Postgres/MySQL & ElastiCache Redis with optional `127.0.0.1` host-port binding.
-- **Edge Bridge & Gated SSM:** API Gateway -> Go Lambda (`*.apigw.ingress.localhost`), CloudFront -> S3/ALB origin cache (`*.cf.ingress.localhost` with `X-Cache: Miss/Hit from cloudfront`), and gated SSM Session Manager (`/ws/terminal/ssm/{instanceID}`) requiring Instance Profile + IAM/SCP + real VPC path.
-- **CloudTrail Audit & Native M3 Services:** Go-authoritative `cloudtrail:LookupEvents` strictly scoped by `(session_id, account_id)` backed by SQLite `audit_events`; native `aws/aws-emulator` services guarded by Go Gateway IAM/SCP/Resource-Policy overlays (`dynamodb`, `sqs`, `sns`, `events`, `states`, `kinesis`, `apigateway`, `apigatewayv2`, `cognito-idp`, `cloudfront`, `rds`, `elasticache`, `secretsmanager`, `ssm`, `logs`, `cloudwatch`).
-- **Cloudscape M3 Console Pages & Smoke Scenarios:** Grouped `SideNavigation` with Lambda, Load Balancers, Edge & API, Data & Integration, and Ops & Security pages, plus 4 verified M3 scenarios in `scenarios/m3/`.
+See [SECURITY.md](./SECURITY.md). All control-plane ports bind strictly to `127.0.0.1`. **Never expose AWS Arena to the public internet.**
 
 ## Verification
 
 ```bash
-cd backend && go test ./... -race
+cd backend && go test -count=1 -race ./...
 ./scripts/verify-m1.sh
 ./scripts/verify-m2.sh
 ./scripts/verify-m3.sh
+./scripts/verify-m4.sh
+./scripts/verify-m5.sh
+./scripts/verify-terraform.sh
 ```
 
-## License
+## Contributing & License
 
-MIT — see [LICENSE](./LICENSE). Third-party notices live in [NOTICE](./NOTICE).
+See [CONTRIBUTING.md](./CONTRIBUTING.md). Licensed under MIT — see [LICENSE](./LICENSE) and [NOTICE](./NOTICE).

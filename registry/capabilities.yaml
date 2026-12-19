@@ -35,6 +35,21 @@ services:
       - { name: RemoveRoleFromInstanceProfile, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: CreateAccessKey, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: SimulatePrincipalPolicy, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
+      - { name: GetUser, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListUserPolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAttachedUserPolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListGroupsForUser, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListRolePolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetRolePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAttachedRolePolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListRoleTags, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListInstanceProfilesForRole, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetPolicyVersion, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListPolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListPolicyVersions, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetInstanceProfile, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListInstanceProfiles, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: sts
     display_name: STS
@@ -112,6 +127,10 @@ services:
       - { name: DeleteSnapshot, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: CreateTags, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DescribeTags, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeVpcAttribute, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyVpcAttribute, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeAccountAttributes, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeSecurityGroupRules, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: vpc
     display_name: VPC

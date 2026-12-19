@@ -1,0 +1,75 @@
+id: m5-dva-apigw-lambda-permission
+title: Lambda Resource Policy Missing for API Gateway Invoke
+domain: Serverless
+difficulty: medium
+cert_tracks: [DVA-C02]
+estimated_minutes: 15
+summary: Grant API Gateway permission to invoke the hello-api Lambda function via a resource-based policy.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Function `hello-api` is deployed in Lambda, and `ApiGwInvokerRole` simulates API Gateway invoking it, but `hello-api` lacks an invocation permission statement.
+  Add a permission to `hello-api` allowing `lambda:InvokeFunction` and verify invocation works.
+hints:
+  - Inspect `hello-api` policy using `lambda get-policy`.
+  - Add a resource permission with `lambda add-permission --function-name hello-api --statement-id apigw --action lambda:InvokeFunction --principal apigateway.amazonaws.com` (or verify invoke).
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: ApiGwLambdaExec
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: fn
+    type: aws.call
+    service: lambda
+    action: CreateFunction
+    params:
+      FunctionName: hello-api
+      Runtime: python3.12
+      Handler: index.handler
+      Role: "{{role_arn}}"
+      CodeText: "def handler(event, ctx): return {'statusCode': 200, 'body': 'hello-apigw'}"
+  - id: invoker
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: ApiGwInvokerRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}'
+solution_steps:
+  - id: allow_invoke
+    type: aws.call
+    service: iam
+    action: PutRolePolicy
+    params:
+      RoleName: ApiGwInvokerRole
+      PolicyName: AllowInvokeHelloApi
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"lambda:InvokeFunction","Resource":"arn:aws:lambda:us-east-1:111111111111:function:hello-api"}]}'
+  - id: perm
+    type: aws.call
+    service: lambda
+    action: AddPermission
+    params:
+      FunctionName: hello-api
+      StatementId: allow-apigw
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+checks:
+  - id: sim_invoke
+    label: ApiGwInvokerRole is allowed to invoke hello-api
+    type: iam_simulate_call
+    params:
+      principal_arn: arn:aws:iam::111111111111:role/ApiGwInvokerRole
+      action: lambda:InvokeFunction
+      resource: arn:aws:lambda:us-east-1:111111111111:function:hello-api
+  - id: invoke_ok
+    label: Lambda hello-api executes and returns hello-apigw
+    type: lambda_invoke_assert
+    params:
+      function_name: hello-api
+      expect_no_error: true
+      expect_contains: hello-apigw

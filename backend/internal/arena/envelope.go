@@ -5,11 +5,26 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"gopkg.in/yaml.v3"
+)
+
+var (
+	scenarioIDRe        = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,79}$`)
+	supportedCheckTypes = []string{
+		"aws_resource_assert",
+		"iam_simulate_call",
+		"vpc_probe",
+		"ec2_exec_assert",
+		"lambda_invoke_assert",
+		"kms_crypto_assert",
+		"dns_resolve_assert",
+	}
 )
 
 type ActionStep struct {
@@ -37,6 +52,12 @@ type ScenarioEnvelope struct {
 	Domain            string       `yaml:"domain" json:"domain"`
 	Difficulty        string       `yaml:"difficulty" json:"difficulty"`
 	Summary           string       `yaml:"summary" json:"summary"`
+	CertTracks        []string     `yaml:"cert_tracks,omitempty" json:"cert_tracks,omitempty"`
+	Services          []string     `yaml:"services,omitempty" json:"services,omitempty"`
+	EstimatedMinutes  int          `yaml:"estimated_minutes,omitempty" json:"estimated_minutes,omitempty"`
+	Tags              []string     `yaml:"tags,omitempty" json:"tags,omitempty"`
+	SetupDriver       string       `yaml:"setup_driver,omitempty" json:"setup_driver,omitempty"` // dsl (default) | terraform
+	TerraformHCL      string       `yaml:"terraform_hcl,omitempty" json:"terraform_hcl,omitempty"`
 	Regions           []string     `yaml:"regions" json:"regions"`
 	AirGapped         bool         `yaml:"air_gapped" json:"air_gapped"`
 	StartingPrincipal string       `yaml:"starting_principal" json:"starting_principal"`
@@ -45,6 +66,109 @@ type ScenarioEnvelope struct {
 	SetupSteps        []ActionStep `yaml:"setup_steps" json:"setup_steps"`
 	SolutionSteps     []ActionStep `yaml:"solution_steps" json:"solution_steps"`
 	Checks            []CheckSpec  `yaml:"checks" json:"checks"`
+	Source            string       `yaml:"-" json:"source,omitempty"` // curated | ai-studio | custom
+	ProveOutStatus    string       `yaml:"-" json:"proveout_status,omitempty"`
+}
+
+// NormalizeScenarioDefaults fills inferred services, default estimated minutes,
+// regions, starting principal, and source metadata.
+func NormalizeScenarioDefaults(env *ScenarioEnvelope, defaultSource string) {
+	if len(env.Services) == 0 {
+		seen := map[string]bool{}
+		for _, st := range append(append([]ActionStep{}, env.SetupSteps...), env.SolutionSteps...) {
+			if st.Service != "" && !seen[st.Service] {
+				seen[st.Service] = true
+				env.Services = append(env.Services, st.Service)
+			}
+		}
+		sort.Strings(env.Services)
+	}
+	if env.EstimatedMinutes <= 0 {
+		env.EstimatedMinutes = 15
+	}
+	if env.SetupDriver == "" {
+		env.SetupDriver = "dsl"
+	}
+	if len(env.Regions) == 0 {
+		env.Regions = []string{"us-east-1"}
+	}
+	if env.StartingPrincipal == "" {
+		env.StartingPrincipal = "arn:aws:iam::111111111111:role/ArenaAdmin"
+	}
+	if env.Source == "" && defaultSource != "" {
+		env.Source = defaultSource
+	}
+}
+
+// ParseScenarioYAML parses raw YAML into a ScenarioEnvelope and applies defaults.
+func ParseScenarioYAML(raw []byte, defaultSource string) (ScenarioEnvelope, error) {
+	var env ScenarioEnvelope
+	if err := yaml.Unmarshal(raw, &env); err != nil {
+		return ScenarioEnvelope{}, fmt.Errorf("parse scenario YAML: %w", err)
+	}
+	NormalizeScenarioDefaults(&env, defaultSource)
+	return env, nil
+}
+
+// ValidateScenarioEnvelope checks schema completeness, Terraform safety,
+// Capability Registry support, and supported check types.
+func ValidateScenarioEnvelope(env ScenarioEnvelope, reg *registry.Registry) []string {
+	var errs []string
+	if !scenarioIDRe.MatchString(env.ID) {
+		errs = append(errs, "id must match ^[a-z0-9][a-z0-9-]{1,79}$")
+	}
+	if strings.TrimSpace(env.Title) == "" {
+		errs = append(errs, "title is required")
+	}
+	if strings.TrimSpace(env.Domain) == "" {
+		errs = append(errs, "domain is required")
+	}
+	if strings.TrimSpace(env.Difficulty) == "" {
+		errs = append(errs, "difficulty is required")
+	}
+	if strings.TrimSpace(env.Briefing) == "" {
+		errs = append(errs, "briefing is required")
+	}
+	driver := env.SetupDriver
+	if driver == "" {
+		driver = "dsl"
+	}
+	switch driver {
+	case "dsl":
+		if len(env.SetupSteps) == 0 {
+			errs = append(errs, "setup_steps must be non-empty when setup_driver is dsl")
+		}
+	case "terraform":
+		if strings.TrimSpace(env.TerraformHCL) == "" {
+			errs = append(errs, "terraform_hcl is required when setup_driver is terraform")
+		} else if err := ValidateTerraformHCL(env.TerraformHCL); err != nil {
+			errs = append(errs, err.Error())
+		}
+	default:
+		errs = append(errs, fmt.Sprintf("unsupported setup_driver %q (must be dsl or terraform)", driver))
+	}
+	if len(env.SolutionSteps) == 0 {
+		errs = append(errs, "solution_steps must be non-empty")
+	}
+	if len(env.Checks) == 0 {
+		errs = append(errs, "checks must be non-empty")
+	}
+	for _, st := range env.SetupSteps {
+		if st.Type == "aws.call" && reg != nil && !reg.IsSupported(st.Service, st.Action) {
+			errs = append(errs, fmt.Sprintf("setup step %s uses unsupported operation %s:%s", st.ID, st.Service, st.Action))
+		}
+	}
+	for _, st := range env.SolutionSteps {
+		if st.Type == "aws.call" && reg != nil && !reg.IsSupported(st.Service, st.Action) {
+			errs = append(errs, fmt.Sprintf("solution step %s uses unsupported operation %s:%s", st.ID, st.Service, st.Action))
+		}
+	}
+	for _, ck := range env.Checks {
+		if !slices.Contains(supportedCheckTypes, ck.Type) {
+			errs = append(errs, fmt.Sprintf("check %s uses unsupported type %q", ck.ID, ck.Type))
+		}
+	}
+	return errs
 }
 
 // LoadScenarios recursively reads all *.yaml/*.yml scenario files under dir and validates
@@ -66,8 +190,8 @@ func LoadScenarios(dir string, reg *registry.Registry) ([]ScenarioEnvelope, erro
 		if err != nil {
 			return err
 		}
-		var env ScenarioEnvelope
-		if err := yaml.Unmarshal(raw, &env); err != nil {
+		env, err := ParseScenarioYAML(raw, "curated")
+		if err != nil {
 			return fmt.Errorf("parse %s: %w", name, err)
 		}
 		if err := validateSteps(env.ID, env.SetupSteps, reg); err != nil {

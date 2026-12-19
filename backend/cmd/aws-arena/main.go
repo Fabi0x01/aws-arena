@@ -389,7 +389,11 @@ func main() {
 				sess.GatewayURL, sess.Regions[0], id.AccessKeyID, id.SecretAccessKey)
 		},
 	}
-	arenaAPI := arena.NewAPIHandler(sm, scens, runner)
+	arenaAPI := arena.NewAPIHandlerWithOptions(sm, scens, runner, arena.APIOptions{
+		Registry:    reg,
+		CustomStore: arena.NewCustomScenarioStore(store),
+		Progress:    arena.NewProgressStore(store),
+	})
 	bffHandler := bff.New(bff.Deps{
 		Sessions:      sm,
 		Registry:      reg,
@@ -584,11 +588,22 @@ func controlTowerPath(action string) string {
 	}
 }
 
-func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller func(string) *sts.CallerIdentity, sm *arena.SessionManager, _ *ec2cp.Store, _ dockerctl.Client) arena.ActionExecutor {
+func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller func(string) *sts.CallerIdentity, sm *arena.SessionManager, ec2Store *ec2cp.Store, docker dockerctl.Client) arena.ActionExecutor {
 	return func(ctx context.Context, step arena.ActionStep) (map[string]any, error) {
 		sess := sm.Active()
 		if sess == nil {
 			return nil, fmt.Errorf("no active session")
+		}
+		if step.Type == "ec2.exec" {
+			var inst ec2cp.Instance
+			if ok, _ := ec2Store.Get(ctx, sess.ID, "instance", step.TargetInstance, &inst); !ok || inst.ContainerID == "" {
+				return nil, fmt.Errorf("instance container not found: %s", step.TargetInstance)
+			}
+			stdout, stderr, code, err := docker.Exec(ctx, inst.ContainerID, []string{"sh", "-c", step.Command})
+			if err != nil || code != 0 {
+				return map[string]any{"stdout": stdout, "stderr": stderr}, fmt.Errorf("ec2.exec %s exited %d: %s %v", step.TargetInstance, code, stderr, err)
+			}
+			return map[string]any{"stdout": strings.TrimSpace(stdout), "stderr": stderr}, nil
 		}
 		caller := getCaller(sess.ID)
 		if caller == nil {
@@ -611,7 +626,67 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 		switch step.Service {
 		case "s3":
 			bucket := fmt.Sprint(step.Params["Bucket"])
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket, http.NoBody)
+			switch step.Action {
+			case "PutBucketPolicy":
+				body = []byte(fmt.Sprint(step.Params["Policy"]))
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket+"?policy=", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+			case "DeleteBucketPolicy":
+				req, _ = http.NewRequestWithContext(ctx, http.MethodDelete, "/"+bucket+"?policy=", http.NoBody)
+			default:
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket, http.NoBody)
+			}
+		case "apigateway":
+			params := make(map[string]any, len(step.Params))
+			for k, v := range step.Params {
+				params[k] = v
+			}
+			method := http.MethodPost
+			path := "/restapis"
+			switch step.Action {
+			case "CreateRestApi":
+				path = "/restapis"
+			case "GetResources":
+				method = http.MethodGet
+				path = "/restapis/" + url.PathEscape(fmt.Sprint(params["restApiId"])) + "/resources"
+				params = nil
+			case "CreateResource":
+				apiID := fmt.Sprint(params["restApiId"])
+				parentID := fmt.Sprint(params["parentId"])
+				delete(params, "restApiId")
+				delete(params, "parentId")
+				path = "/restapis/" + url.PathEscape(apiID) + "/resources/" + url.PathEscape(parentID)
+			case "PutMethod":
+				method = http.MethodPut
+				apiID := fmt.Sprint(params["restApiId"])
+				resID := fmt.Sprint(params["resourceId"])
+				httpMethod := fmt.Sprint(params["httpMethod"])
+				delete(params, "restApiId")
+				delete(params, "resourceId")
+				delete(params, "httpMethod")
+				path = "/restapis/" + url.PathEscape(apiID) + "/resources/" + url.PathEscape(resID) + "/methods/" + url.PathEscape(httpMethod)
+			case "PutIntegration":
+				method = http.MethodPut
+				apiID := fmt.Sprint(params["restApiId"])
+				resID := fmt.Sprint(params["resourceId"])
+				httpMethod := fmt.Sprint(params["httpMethod"])
+				delete(params, "restApiId")
+				delete(params, "resourceId")
+				delete(params, "httpMethod")
+				path = "/restapis/" + url.PathEscape(apiID) + "/resources/" + url.PathEscape(resID) + "/methods/" + url.PathEscape(httpMethod) + "/integration"
+			case "CreateDeployment":
+				apiID := fmt.Sprint(params["restApiId"])
+				delete(params, "restApiId")
+				path = "/restapis/" + url.PathEscape(apiID) + "/deployments"
+			}
+			if params != nil {
+				b, _ := json.Marshal(params)
+				body = b
+			}
+			req, _ = http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
+			if len(body) > 0 {
+				req.Header.Set("Content-Type", "application/json")
+			}
 		case "kms":
 			b, _ := json.Marshal(step.Params)
 			body = b
@@ -926,18 +1001,260 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				if targetID == "<nil>" {
 					targetID = ""
 				}
+				wantProto := strings.ToLower(fmt.Sprint(spec.Params["protocol"]))
+				if wantProto == "" || wantProto == "<nil>" {
+					wantProto = "tcp"
+				}
+				wantPort := 80
+				if expect != "ingress_tcp_80" {
+					wantPort = 0
+					if p, err := strconv.Atoi(fmt.Sprint(spec.Params["port"])); err == nil && p > 0 {
+						wantPort = p
+					}
+				}
+				wantSourceSG := fmt.Sprint(spec.Params["source_sg_id"])
+				if wantSourceSG == "<nil>" {
+					wantSourceSG = ""
+				}
 				sgs, _ := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, ec2Store, sess.ID, acctID, "sg")
 				for _, g := range sgs {
 					if targetID != "" && g.ID != targetID {
 						continue
 					}
 					for _, r := range g.Ingress {
-						if expect == "ingress_tcp_80" && (r.Protocol == "tcp" || r.Protocol == "6") && r.FromPort <= 80 && r.ToPort >= 80 && (r.CidrIP != "" || r.SourceSecurityGroupID != "") {
-							return true, "SG " + g.ID + " allows inbound TCP/80"
+						rp := strings.ToLower(r.Protocol)
+						protoOK := rp == wantProto || (wantProto == "tcp" && rp == "6") || (wantProto == "udp" && rp == "17") || rp == "-1" || rp == "all"
+						if !protoOK {
+							continue
+						}
+						portOK := wantPort == 0 || rp == "-1" || rp == "all" || (r.FromPort <= wantPort && r.ToPort >= wantPort)
+						if !portOK {
+							continue
+						}
+						if wantSourceSG != "" {
+							if r.SourceSecurityGroupID == wantSourceSG {
+								return true, fmt.Sprintf("SG %s allows %s/%d from %s", g.ID, wantProto, wantPort, wantSourceSG)
+							}
+						} else if r.CidrIP != "" || r.SourceSecurityGroupID != "" {
+							return true, fmt.Sprintf("SG %s allows inbound %s/%d", g.ID, wantProto, wantPort)
 						}
 					}
 				}
-				return false, "no SG allows inbound TCP/80"
+				if wantSourceSG != "" {
+					return false, fmt.Sprintf("no SG allows %s/%d from %s", wantProto, wantPort, wantSourceSG)
+				}
+				return false, fmt.Sprintf("no SG allows inbound %s/%d", wantProto, wantPort)
+			case "vpc_peering":
+				wantStatus := fmt.Sprint(spec.Params["status"])
+				if wantStatus == "" || wantStatus == "<nil>" {
+					wantStatus = "active"
+				}
+				vpcID := fmt.Sprint(spec.Params["vpc_id"])
+				if vpcID == "<nil>" {
+					vpcID = ""
+				}
+				pcxs, _ := ec2cp.ListTypedByAccount[ec2cp.VpcPeering](ctx, ec2Store, sess.ID, acctID, "peering")
+				for _, x := range pcxs {
+					if vpcID != "" && x.RequesterVpcID != vpcID && x.AccepterVpcID != vpcID {
+						continue
+					}
+					if x.Status == wantStatus {
+						return true, fmt.Sprintf("peering %s is %s", x.ID, x.Status)
+					}
+				}
+				return false, "no VPC peering connection in status " + wantStatus
+			case "route":
+				vpcID := fmt.Sprint(spec.Params["vpc_id"])
+				rtbID := fmt.Sprint(spec.Params["route_table_id"])
+				dst := fmt.Sprint(spec.Params["destination_cidr"])
+				tgtPrefix := fmt.Sprint(spec.Params["target_prefix"])
+				if vpcID == "<nil>" {
+					vpcID = ""
+				}
+				if rtbID == "<nil>" {
+					rtbID = ""
+				}
+				if tgtPrefix == "<nil>" {
+					tgtPrefix = ""
+				}
+				rtbs, _ := ec2cp.ListTypedByAccount[ec2cp.RouteTable](ctx, ec2Store, sess.ID, acctID, "rtb")
+				for _, rt := range rtbs {
+					if vpcID != "" && rt.VpcID != vpcID {
+						continue
+					}
+					if rtbID != "" && rt.ID != rtbID {
+						continue
+					}
+					for _, r := range rt.Routes {
+						if dst != "" && dst != "<nil>" && r.DestinationCidrBlock != dst {
+							continue
+						}
+						target := r.GatewayID
+						if target == "" {
+							target = r.NatGatewayID
+						}
+						if target == "" {
+							target = r.VpcPeeringConnectionID
+						}
+						if target == "" {
+							target = r.VpcEndpointID
+						}
+						if tgtPrefix == "" || strings.HasPrefix(target, tgtPrefix) {
+							return true, fmt.Sprintf("route %s -> %s on %s", r.DestinationCidrBlock, target, rt.ID)
+						}
+					}
+				}
+				return false, fmt.Sprintf("no matching route for %s (%s)", dst, tgtPrefix)
+			case "ebs_attached":
+				volID := fmt.Sprint(spec.Params["volume_id"])
+				instID := fmt.Sprint(spec.Params["instance_id"])
+				if volID == "<nil>" {
+					volID = ""
+				}
+				if instID == "<nil>" {
+					instID = ""
+				}
+				vols, _ := ec2cp.ListTypedByAccount[ec2cp.Volume](ctx, ec2Store, sess.ID, acctID, "volume")
+				for _, v := range vols {
+					if volID != "" && v.ID != volID {
+						continue
+					}
+					if instID != "" && v.InstanceID != instID {
+						continue
+					}
+					if v.State == "in-use" && v.InstanceID != "" {
+						return true, fmt.Sprintf("volume %s attached to %s (%s)", v.ID, v.InstanceID, v.Device)
+					}
+				}
+				return false, "no matching attached EBS volume"
+			case "alb_rule":
+				lsARN := fmt.Sprint(spec.Params["listener_arn"])
+				wantPath := fmt.Sprint(spec.Params["path_pattern"])
+				if lsARN == "<nil>" {
+					lsARN = ""
+				}
+				if wantPath == "<nil>" {
+					wantPath = ""
+				}
+				rules, _ := elbv2.ListByAccount[elbv2.Rule](ctx, elbv2Svc.Store(), sess.ID, acctID, "rule")
+				for _, rl := range rules {
+					if lsARN != "" && rl.ListenerARN != lsARN {
+						continue
+					}
+					if wantPath == "" {
+						return true, "listener rule exists: " + rl.ARN
+					}
+					for _, c := range rl.Conditions {
+						if c.Field == "path-pattern" && slices.Contains(c.Values, wantPath) {
+							return true, fmt.Sprintf("rule %s matches path %s", rl.ARN, wantPath)
+						}
+					}
+				}
+				return false, "no matching ALB listener rule found"
+			case "org_account_ou":
+				acctName := fmt.Sprint(spec.Params["account_name"])
+				ouName := fmt.Sprint(spec.Params["parent_ou_name"])
+				if acctName == "<nil>" {
+					acctName = ""
+				}
+				if ouName == "<nil>" {
+					ouName = ""
+				}
+				ous, _ := orgsStore.ListOUs(ctx, sess.ID, "")
+				for _, ou := range ous {
+					if ouName != "" && ou.Name != ouName {
+						continue
+					}
+					accts, _ := orgsStore.ListAccountsForParent(ctx, sess.ID, ou.ID)
+					for _, a := range accts {
+						if acctName == "" || a.Name == acctName {
+							return true, fmt.Sprintf("account %s in OU %s (%s)", a.Name, ou.Name, ou.ID)
+						}
+					}
+				}
+				return false, fmt.Sprintf("account %s not found in OU %s", acctName, ouName)
+			case "ssm_parameter", "log_group", "s3_bucket", "dynamodb_table", "sqs_queue", "sns_subscription", "kinesis_stream", "cognito_client":
+				caller := getCaller(sess.ID)
+				if caller == nil {
+					return false, "no caller"
+				}
+				name := fmt.Sprint(spec.Params["name"])
+				if name == "<nil>" {
+					name = ""
+				}
+				doGW := func(svc, method, path string, hdrs map[string]string, body []byte) (int, string) {
+					req, _ := http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
+					for k, v := range hdrs {
+						req.Header.Set(k, v)
+					}
+					gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, sess.Regions[0], svc, time.Now().UTC())
+					rr := httptest.NewRecorder()
+					gw.ServeHTTP(rr, req)
+					return rr.Code, rr.Body.String()
+				}
+				switch kind {
+				case "ssm_parameter":
+					b, _ := json.Marshal(map[string]string{"Name": name})
+					code, resp := doGW("ssm", http.MethodPost, "/", map[string]string{"X-Amz-Target": "AmazonSSM.GetParameter", "Content-Type": "application/x-amz-json-1.1"}, b)
+					if code == 200 && strings.Contains(resp, `"Parameter"`) {
+						return true, "SSM parameter exists: " + name
+					}
+					return false, fmt.Sprintf("SSM parameter %s returned HTTP %d", name, code)
+				case "log_group":
+					b, _ := json.Marshal(map[string]string{"logGroupNamePrefix": name})
+					code, resp := doGW("logs", http.MethodPost, "/", map[string]string{"X-Amz-Target": "Logs_20140328.DescribeLogGroups", "Content-Type": "application/x-amz-json-1.1"}, b)
+					if code == 200 && strings.Contains(resp, `"`+name+`"`) {
+						return true, "log group exists: " + name
+					}
+					return false, "log group not found: " + name
+				case "s3_bucket":
+					code, _ := doGW("s3", http.MethodHead, "/"+name, nil, nil)
+					if code == 200 {
+						return true, "S3 bucket exists: " + name
+					}
+					return false, fmt.Sprintf("S3 bucket %s returned HTTP %d", name, code)
+				case "dynamodb_table":
+					b, _ := json.Marshal(map[string]string{"TableName": name})
+					code, resp := doGW("dynamodb", http.MethodPost, "/", map[string]string{"X-Amz-Target": "DynamoDB_20120810.DescribeTable", "Content-Type": "application/x-amz-json-1.0"}, b)
+					if code == 200 && strings.Contains(resp, name) {
+						return true, "DynamoDB table exists: " + name
+					}
+					return false, "DynamoDB table not found: " + name
+				case "sqs_queue":
+					b, _ := json.Marshal(map[string]string{"QueueName": name})
+					code, resp := doGW("sqs", http.MethodPost, "/", map[string]string{"X-Amz-Target": "AmazonSQS.GetQueueUrl", "Content-Type": "application/x-amz-json-1.0"}, b)
+					if code == 200 && strings.Contains(resp, "QueueUrl") {
+						return true, "SQS queue exists: " + name
+					}
+					return false, "SQS queue not found: " + name
+				case "sns_subscription":
+					topicARN := fmt.Sprint(spec.Params["topic_arn"])
+					wantProto := fmt.Sprint(spec.Params["protocol"])
+					if wantProto == "<nil>" {
+						wantProto = ""
+					}
+					form := url.Values{"Action": {"ListSubscriptionsByTopic"}, "TopicArn": {topicARN}}.Encode()
+					code, resp := doGW("sns", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(form))
+					if code == 200 && strings.Contains(resp, "<SubscriptionArn>") && (wantProto == "" || strings.Contains(resp, "<Protocol>"+wantProto+"</Protocol>")) {
+						return true, "SNS subscription found on " + topicARN
+					}
+					return false, "no matching SNS subscription on " + topicARN
+				case "kinesis_stream":
+					b, _ := json.Marshal(map[string]string{"StreamName": name})
+					code, resp := doGW("kinesis", http.MethodPost, "/", map[string]string{"X-Amz-Target": "Kinesis_20131202.DescribeStream", "Content-Type": "application/x-amz-json-1.1"}, b)
+					if code == 200 && strings.Contains(resp, name) {
+						return true, "Kinesis stream exists: " + name
+					}
+					return false, "Kinesis stream not found: " + name
+				case "cognito_client":
+					poolID := fmt.Sprint(spec.Params["user_pool_id"])
+					b, _ := json.Marshal(map[string]any{"UserPoolId": poolID, "MaxResults": 10})
+					code, resp := doGW("cognito-idp", http.MethodPost, "/", map[string]string{"X-Amz-Target": "AWSCognitoIdentityProviderService.ListUserPoolClients", "Content-Type": "application/x-amz-json-1.1"}, b)
+					if code == 200 && strings.Contains(resp, `"ClientId"`) {
+						return true, "Cognito app client exists in pool " + poolID
+					}
+					return false, "no Cognito app client in pool " + poolID
+				}
 			case "nacl":
 				targetID := fmt.Sprint(spec.Params["id"])
 				if targetID == "<nil>" {
@@ -1221,7 +1538,14 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				ViaVPCE:             viaVPCE,
 				SCPLevels:           scpLevels,
 			})
-			return dec.Allowed, dec.MatchedSource + ": " + dec.Reason
+			expectAllowed := true
+			if ea, ok := spec.Params["expect_allowed"].(bool); ok {
+				expectAllowed = ea
+			}
+			if expectAllowed {
+				return dec.Allowed, dec.MatchedSource + ": " + dec.Reason
+			}
+			return !dec.Allowed, dec.MatchedSource + ": " + dec.Reason
 		},
 		ProbeVPC: func(ctx context.Context, spec arena.CheckSpec) (bool, string) {
 			sess := sm.Active()

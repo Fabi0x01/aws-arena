@@ -1,0 +1,76 @@
+id: m5-saa-alb-path-routing-rule
+title: ALB Path-Based Routing Rule for /api/*
+domain: Networking
+difficulty: easy
+cert_tracks: [SAA-C03]
+estimated_minutes: 10
+summary: Configure an Application Load Balancer listener rule to forward /api/* requests to the api target group.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  An ALB (`m5-route-alb`) serves default traffic to `web-tg`, but a dedicated target group `api-tg` exists for API requests.
+  Create a listener rule with priority 10 matching path-pattern `/api/*` and forwarding to `api-tg`.
+hints:
+  - Find the HTTP/80 listener ARN on `m5-route-alb` and the ARN of `api-tg`.
+  - Use `elbv2 create-rule` with `Conditions=[{Field=path-pattern,Values=[/api/*]}]`.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.102.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: sub
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: "10.102.1.0/24" }
+    save: { sub_id: SubnetId }
+  - id: sg
+    type: aws.call
+    service: ec2
+    action: CreateSecurityGroup
+    params: { VpcId: "{{vpc_id}}", GroupName: alb-route-sg, GroupDescription: ALB SG }
+    save: { sg_id: GroupId }
+  - id: lb
+    type: aws.call
+    service: elasticloadbalancing
+    action: CreateLoadBalancer
+    params: { Name: m5-route-alb, Subnets.member.1: "{{sub_id}}", SecurityGroups.member.1: "{{sg_id}}" }
+    save: { lb_arn: LoadBalancerArn }
+  - id: api_tg
+    type: aws.call
+    service: elasticloadbalancing
+    action: CreateTargetGroup
+    params: { Name: api-tg, VpcId: "{{vpc_id}}", Protocol: HTTP, Port: "8080", TargetType: ip }
+    save: { api_tg_arn: TargetGroupArn }
+  - id: listener
+    type: aws.call
+    service: elasticloadbalancing
+    action: CreateListener
+    params:
+      LoadBalancerArn: "{{lb_arn}}"
+      Protocol: HTTP
+      Port: "80"
+      DefaultActions.member.1.Type: fixed-response
+      DefaultActions.member.1.FixedResponseConfig.StatusCode: "200"
+      DefaultActions.member.1.FixedResponseConfig.MessageBody: web
+    save: { ls_arn: ListenerArn }
+solution_steps:
+  - id: rule
+    type: aws.call
+    service: elasticloadbalancing
+    action: CreateRule
+    params:
+      ListenerArn: "{{ls_arn}}"
+      Priority: "10"
+      Conditions.member.1.Field: path-pattern
+      Conditions.member.1.Values.member.1: /api/*
+      Actions.member.1.Type: forward
+      Actions.member.1.TargetGroupArn: "{{api_tg_arn}}"
+checks:
+  - id: has_api_rule
+    label: ALB listener has path-pattern rule for /api/*
+    type: aws_resource_assert
+    params: { kind: alb_rule, listener_arn: "{{ls_arn}}", path_pattern: /api/* }

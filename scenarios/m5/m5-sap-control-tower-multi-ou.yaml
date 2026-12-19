@@ -1,0 +1,48 @@
+id: m5-sap-control-tower-multi-ou
+title: Provision Sandbox Account via Control Tower Account Factory
+domain: Governance
+difficulty: medium
+cert_tracks: [SAP-C02]
+estimated_minutes: 15
+summary: Use Control Tower Account Factory to provision a new team sandbox account inside the governed Sandbox OU.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The Control Tower Landing Zone is deployed with `Security` and `Sandbox` OUs.
+  Provision a new governed member account named `TeamAlphaSandbox` (`alpha@example.com`) using Account Factory.
+hints:
+  - List Organizations OUs to find the `Sandbox` OU ID.
+  - Call Control Tower `ProvisionAccount` (via the Console Account Factory page or API).
+setup_steps:
+  - id: lz
+    type: aws.call
+    service: controltower
+    action: CreateLandingZone
+    params: { version: "3.3", homeRegion: us-east-1 }
+  - id: roots
+    type: aws.call
+    service: organizations
+    action: ListRoots
+    save: { root_id: Id }
+  - id: sand_ou
+    type: aws.call
+    service: organizations
+    action: CreateOrganizationalUnit
+    params: { ParentId: "{{root_id}}", Name: TeamSandbox }
+    save: { ou_id: Id }
+solution_steps:
+  - id: prov
+    type: aws.call
+    service: controltower
+    action: ProvisionAccount
+    params: { AccountName: TeamAlphaSandbox, Email: alpha@example.com, TargetOUId: "{{ou_id}}" }
+checks:
+  - id: acct_active
+    label: TeamAlphaSandbox account is ACTIVE
+    type: aws_resource_assert
+    params: { kind: org_account, name: TeamAlphaSandbox }
+  - id: in_ou
+    label: TeamAlphaSandbox resides inside TeamSandbox OU
+    type: aws_resource_assert
+    params: { kind: org_account_ou, account_name: TeamAlphaSandbox, parent_ou_name: TeamSandbox }

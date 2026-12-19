@@ -1,0 +1,78 @@
+id: m5-scs-kms-vpce-policy-restrict
+title: KMS VPC Endpoint Policy Blocks Encrypt/Decrypt
+domain: Security
+difficulty: hard
+cert_tracks: [SCS-C02, ANS-C01]
+estimated_minutes: 20
+summary: Fix an overly restrictive Interface VPC Endpoint policy that blocks private KMS encrypt/decrypt calls.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Private workloads reach KMS through an Interface VPC Endpoint with Private DNS enabled, but the endpoint policy explicitly denies `kms:Decrypt`.
+  Update the VPC Endpoint policy to allow `kms:*` for `AppCryptoRole`.
+hints:
+  - Inspect the `com.amazonaws.us-east-1.kms` VPC Endpoint policy.
+  - Modify the VPC Endpoint policy with `ec2 modify-vpc-endpoint --policy-document ...` to allow KMS actions.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.106.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: sub
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: "10.106.1.0/24" }
+    save: { sub_id: SubnetId }
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: AppCryptoRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}'
+  - id: allow_kms
+    type: aws.call
+    service: iam
+    action: PutRolePolicy
+    params:
+      RoleName: AppCryptoRole
+      PolicyName: UseKMS
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kms:*","Resource":"*"}]}'
+  - id: vpce
+    type: aws.call
+    service: ec2
+    action: CreateVpcEndpoint
+    params:
+      VpcId: "{{vpc_id}}"
+      ServiceName: com.amazonaws.us-east-1.kms
+      VpcEndpointType: Interface
+      SubnetId.1: "{{sub_id}}"
+      PrivateDnsEnabled: "true"
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"kms:Decrypt","Resource":"*"}]}'
+    save: { vpce_id: VpcEndpointId }
+solution_steps:
+  - id: fix_vpce
+    type: aws.call
+    service: ec2
+    action: ModifyVpcEndpoint
+    params:
+      VpcEndpointId: "{{vpce_id}}"
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"kms:*","Resource":"*"}]}'
+checks:
+  - id: dns_ok
+    label: KMS private DNS resolves via VPC Endpoint
+    type: dns_resolve_assert
+    params: { hostname: kms.us-east-1.amazonaws.com }
+  - id: sim_decrypt
+    label: AppCryptoRole can call kms:Decrypt via VPC Endpoint
+    type: iam_simulate_call
+    params:
+      principal_arn: arn:aws:iam::111111111111:role/AppCryptoRole
+      action: kms:Decrypt
+      resource: "*"
+      via_vpce: true
+      source_vpce: "{{vpce_id}}"

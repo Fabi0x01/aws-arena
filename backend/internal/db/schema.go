@@ -203,4 +203,15 @@ CREATE TABLE IF NOT EXISTS eks_resources (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (session_id, kind, id)
 );
+
+CREATE TABLE IF NOT EXISTS custom_scenarios (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT 'custom',
+    yaml_text TEXT NOT NULL,
+    envelope_json TEXT NOT NULL,
+    proveout_status TEXT NOT NULL DEFAULT 'unverified',
+    proveout_report_json TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 `
