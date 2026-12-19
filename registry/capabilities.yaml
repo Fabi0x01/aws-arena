@@ -1,0 +1,166 @@
+version: 1
+services:
+  - id: iam
+    display_name: IAM
+    protocol: query
+    tier: go-authoritative
+    operations:
+      - { name: CreateUser, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteUser, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListUsers, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateGroup, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AddUserToGroup, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateRole, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetRole, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteRole, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListRoles, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateAssumeRolePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreatePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AttachUserPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AttachRolePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutUserPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutRolePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutRolePermissionsBoundary, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateInstanceProfile, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AddRoleToInstanceProfile, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateAccessKey, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: SimulatePrincipalPolicy, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
+
+  - id: sts
+    display_name: STS
+    protocol: query
+    tier: go-authoritative
+    operations:
+      - { name: GetCallerIdentity, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AssumeRole, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
+      - { name: GetSessionToken, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: ec2
+    display_name: EC2
+    protocol: query
+    tier: go-authoritative
+    operations:
+      - { name: CreateVpc, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeVpcs, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteVpc, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateSubnet, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeSubnets, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifySubnetAttribute, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteSubnet, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateInternetGateway, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AttachInternetGateway, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DetachInternetGateway, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeInternetGateways, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AllocateAddress, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateNatGateway, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeNatGateways, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateRouteTable, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateRoute, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: ReplaceRoute, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: DeleteRoute, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: AssociateRouteTable, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeRouteTables, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateVpcPeeringConnection, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: AcceptVpcPeeringConnection, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: DescribeVpcPeeringConnections, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateSecurityGroup, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeSecurityGroups, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AuthorizeSecurityGroupIngress, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: AuthorizeSecurityGroupEgress, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: RevokeSecurityGroupIngress, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: RevokeSecurityGroupEgress, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: CreateNetworkAcl, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateNetworkAclEntry, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: ReplaceNetworkAclEntry, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: DeleteNetworkAclEntry, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: ReplaceNetworkAclAssociation, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: DescribeNetworkAcls, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateVpcEndpoint, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, dns_resolve_assert] }
+      - { name: ModifyVpcEndpoint, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: DescribeVpcEndpoints, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteVpcEndpoints, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: RunInstances, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert, ec2_exec_assert, vpc_probe] }
+      - { name: DescribeInstances, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StopInstances, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartInstances, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: TerminateInstances, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateVolume, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: AttachVolume, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert, ec2_exec_assert] }
+      - { name: DetachVolume, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeVolumes, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateSnapshot, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeSnapshots, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateTags, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeTags, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: vpc
+    display_name: VPC
+    protocol: query
+    tier: go-authoritative
+    operations:
+      - { name: CreateVpc, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateSubnet, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateRouteTable, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateNetworkAcl, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateSecurityGroup, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateVpcEndpoint, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+
+  - id: vpce
+    display_name: VPC Endpoints
+    protocol: query
+    tier: docker-dataplane
+    operations:
+      - { name: CreateVpcEndpoint, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert, dns_resolve_assert] }
+      - { name: ModifyVpcEndpoint, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: DescribeVpcEndpoints, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteVpcEndpoints, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+
+  - id: ebs
+    display_name: EBS
+    protocol: query
+    tier: docker-dataplane
+    operations:
+      - { name: CreateVolume, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: AttachVolume, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert, ec2_exec_assert] }
+      - { name: DetachVolume, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeVolumes, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateSnapshot, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeSnapshots, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: s3
+    display_name: S3
+    protocol: rest-xml
+    tier: emulator-native-dataplane
+    operations:
+      - { name: CreateBucket, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteBucket, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListBuckets, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListObjectsV2, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutObject, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert, ec2_exec_assert] }
+      - { name: GetObject, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert, ec2_exec_assert] }
+      - { name: DeleteObject, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutBucketPolicy, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
+      - { name: GetBucketPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteBucketPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: kms
+    display_name: KMS
+    protocol: json-1.1
+    tier: emulator-native-dataplane
+    operations:
+      - { name: CreateKey, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeKey, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListKeys, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutKeyPolicy, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
+      - { name: GetKeyPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: Encrypt, tier: emulator-native-dataplane, verified: true, check_types: [kms_crypto_assert, iam_simulate_call] }
+      - { name: Decrypt, tier: emulator-native-dataplane, verified: true, check_types: [kms_crypto_assert, iam_simulate_call] }
+      - { name: GenerateDataKey, tier: emulator-native-dataplane, verified: true, check_types: [kms_crypto_assert, iam_simulate_call] }
+      - { name: CreateGrant, tier: emulator-native-dataplane, verified: true, check_types: [iam_simulate_call] }
+
+  - id: organizations
+    display_name: Organizations (Milestone 2)
+    protocol: json-1.1
+    tier: unsupported
+    operations:
+      - { name: CreateAccount, tier: unsupported, verified: false, check_types: [] }

@@ -1,0 +1,93 @@
+package db
+
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    scenario_id TEXT NOT NULL DEFAULT '',
+    account_id TEXT NOT NULL,
+    regions_json TEXT NOT NULL,
+    air_gapped INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    console_url TEXT NOT NULL,
+    gateway_url TEXT NOT NULL,
+    starting_principal_arn TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS iam_principals (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    arn TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, arn)
+);
+
+CREATE TABLE IF NOT EXISTS iam_policies (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    arn TEXT NOT NULL,
+    name TEXT NOT NULL,
+    document_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, arn)
+);
+
+CREATE TABLE IF NOT EXISTS resource_policies (
+    session_id TEXT NOT NULL,
+    resource_arn TEXT NOT NULL,
+    document_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, resource_arn)
+);
+
+CREATE TABLE IF NOT EXISTS sts_sessions (
+    access_key_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    principal_arn TEXT NOT NULL,
+    secret_access_key TEXT NOT NULL,
+    session_token TEXT NOT NULL,
+    session_policy_json TEXT,
+    is_root INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ec2_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, kind, id)
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    service TEXT NOT NULL,
+    action TEXT NOT NULL,
+    principal_arn TEXT NOT NULL,
+    source_ip TEXT NOT NULL DEFAULT '',
+    source_vpce TEXT NOT NULL DEFAULT '',
+    allowed INTEGER NOT NULL,
+    error_code TEXT NOT NULL DEFAULT '',
+    timestamp TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scenario_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    scenario_id TEXT NOT NULL,
+    check_results_json TEXT NOT NULL,
+    all_passed INTEGER NOT NULL,
+    checked_at TEXT NOT NULL
+);
+`

@@ -1,0 +1,21 @@
+AWS Arena — Third-Party Notices & Disclaimer
+
+Independent Project Disclaimer:
+AWS Arena is an independent open-source study and local simulation tool.
+It is not affiliated with, sponsored by, or endorsed by Amazon Web Services, Inc.
+"AWS", "Amazon Web Services", and AWS service names are trademarks of
+Amazon.com, Inc. or its affiliates. AWS Arena ships no official AWS logos,
+icons, brand assets, or official certification exam content.
+
+Third-Party Components:
+1. Cloudscape Design System (@cloudscape-design/components, @cloudscape-design/global-styles)
+   License: Apache License 2.0
+   Source: https://github.com/cloudscape-design/components
+
+2. AWS Emulator (aws/aws-emulator)
+   License: CC0-1.0 Universal (Public Domain Dedication; certain dependencies Apache-2.0)
+   Source: https://github.com/aws/aws-emulator
+   Distributed via official AWS LTS RPM packages downloaded at container build time.
+
+3. Go & JavaScript Dependencies
+   See backend/go.mod and apps/*/package.json for respective open-source licenses.
