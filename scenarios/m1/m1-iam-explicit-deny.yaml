@@ -1,0 +1,62 @@
+id: m1-iam-explicit-deny
+title: Fix IAM Explicit Deny & KMS Key Policy Lockout
+domain: Security
+difficulty: medium
+summary: Diagnose why an application role cannot decrypt KMS-protected S3 objects despite broad S3 permissions.
+regions:
+  - us-east-1
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The role DataReaderRole has an inline policy that explicitly denies kms:Decrypt, and the KMS Key Policy
+  does not grant decryption permissions to the role. Remove the explicit deny and update the KMS Key Policy
+  so least-privilege decryption and S3 object reading succeed.
+hints:
+  - "Remember AWS IAM evaluation order: an Explicit Deny always overrides any Allow."
+  - "Check both the role inline policy and the KMS Key Policy document."
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: "DataReaderRole"
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: deny_pol
+    type: aws.call
+    service: iam
+    action: PutRolePolicy
+    params:
+      RoleName: "DataReaderRole"
+      PolicyName: "BrokenPolicy"
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","kms:Decrypt"],"Resource":"*"},{"Effect":"Deny","Action":"kms:Decrypt","Resource":"*"}]}'
+solution_steps:
+  - id: fix_role_pol
+    type: aws.call
+    service: iam
+    action: PutRolePolicy
+    params:
+      RoleName: "DataReaderRole"
+      PolicyName: "BrokenPolicy"
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","kms:Decrypt"],"Resource":"*"}]}'
+  - id: fix_key_pol
+    type: aws.call
+    service: kms
+    action: PutKeyPolicy
+    params:
+      KeyId: "arn:aws:kms:us-east-1:111111111111:key/arena-data-key"
+      Policy: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:role/DataReaderRole"},"Action":"kms:Decrypt","Resource":"*"}]}'
+checks:
+  - id: sim_decrypt
+    label: DataReaderRole allowed to call kms:Decrypt
+    type: iam_simulate_call
+    params: { principal_arn: "arn:aws:iam::111111111111:role/DataReaderRole", action: "kms:Decrypt", resource: "arn:aws:kms:us-east-1:111111111111:key/arena-data-key" }
+  - id: sim_s3
+    label: DataReaderRole allowed to call s3:GetObject
+    type: iam_simulate_call
+    params: { principal_arn: "arn:aws:iam::111111111111:role/DataReaderRole", action: "s3:GetObject", resource: "arn:aws:s3:::arena-data/report.csv" }
+  - id: kms_roundtrip
+    label: KMS Encrypt/Decrypt round-trip succeeds
+    type: kms_crypto_assert
+    params: { key_id: "arn:aws:kms:us-east-1:111111111111:key/arena-data-key" }

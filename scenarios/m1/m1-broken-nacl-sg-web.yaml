@@ -1,0 +1,91 @@
+id: m1-broken-nacl-sg-web
+title: Broken Public Web Server (Stateless NACL & SG)
+domain: Networking
+difficulty: easy
+summary: Restore host-ingress HTTP access to a public EC2 web server blocked by its Network ACL and Security Group.
+regions:
+  - us-east-1
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  A web server running on EC2 inside a public subnet cannot be reached from the host ingress URL.
+  Inspect the subnet Network ACL (remember NACLs are stateless!) and the attached Security Group,
+  then restore TCP port 80 connectivity without opening unnecessary ports.
+hints:
+  - Check outbound rules on the subnet Network ACL — stateless NACLs require ephemeral return ports 1024-65535.
+  - Check the EC2 Security Group ingress rules for TCP port 80 from 0.0.0.0/0.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.20.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: subnet
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: "10.20.1.0/24" }
+    save: { subnet_id: SubnetId }
+  - id: igw
+    type: aws.call
+    service: ec2
+    action: CreateInternetGateway
+    save: { igw_id: InternetGatewayId }
+  - id: attach_igw
+    type: aws.call
+    service: ec2
+    action: AttachInternetGateway
+    params: { VpcId: "{{vpc_id}}", InternetGatewayId: "{{igw_id}}" }
+  - id: sg
+    type: aws.call
+    service: ec2
+    action: CreateSecurityGroup
+    params: { VpcId: "{{vpc_id}}", GroupName: "web-sg", GroupDescription: "Web SG (broken)" }
+    save: { sg_id: GroupId }
+  - id: nacl
+    type: aws.call
+    service: ec2
+    action: CreateNetworkAcl
+    params: { VpcId: "{{vpc_id}}" }
+    save: { nacl_id: NetworkAclId }
+  - id: nacl_in
+    type: aws.call
+    service: ec2
+    action: CreateNetworkAclEntry
+    params: { NetworkAclId: "{{nacl_id}}", RuleNumber: 100, Protocol: "6", RuleAction: "allow", Egress: "false", CidrBlock: "0.0.0.0/0", PortRange.From: 80, PortRange.To: 80 }
+  - id: nacl_assoc
+    type: aws.call
+    service: ec2
+    action: ReplaceNetworkAclAssociation
+    params: { NetworkAclId: "{{nacl_id}}", SubnetId: "{{subnet_id}}" }
+  - id: ec2_web
+    type: aws.call
+    service: ec2
+    action: RunInstances
+    params: { SubnetId: "{{subnet_id}}", SecurityGroupId.1: "{{sg_id}}", AssociatePublicIpAddress: "true", InstanceType: "t3.micro" }
+    save: { web_id: InstanceId }
+solution_steps:
+  - id: fix_sg
+    type: aws.call
+    service: ec2
+    action: AuthorizeSecurityGroupIngress
+    params: { GroupId: "{{sg_id}}", IpPermissions.1.IpProtocol: "tcp", IpPermissions.1.FromPort: 80, IpPermissions.1.ToPort: 80, IpPermissions.1.IpRanges.1.CidrIp: "0.0.0.0/0" }
+  - id: fix_nacl_ephemeral
+    type: aws.call
+    service: ec2
+    action: CreateNetworkAclEntry
+    params: { NetworkAclId: "{{nacl_id}}", RuleNumber: 100, Protocol: "6", RuleAction: "allow", Egress: "true", CidrBlock: "0.0.0.0/0", PortRange.From: 1024, PortRange.To: 65535 }
+checks:
+  - id: sg_port_80
+    label: Security Group allows inbound TCP/80
+    type: aws_resource_assert
+    params: { kind: sg, id: "{{sg_id}}", expect: "ingress_tcp_80" }
+  - id: nacl_ephemeral
+    label: NACL allows outbound ephemeral TCP 1024-65535
+    type: aws_resource_assert
+    params: { kind: nacl, id: "{{nacl_id}}", expect: "egress_ephemeral" }
+  - id: web_reachable
+    label: Host ingress HTTP probe reaches web server
+    type: vpc_probe
+    params: { instance_id: "{{web_id}}", port: 80 }

@@ -1,0 +1,74 @@
+package arena
+
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+
+// ActionExecutor executes a single typed ActionStep and returns output key/value bindings.
+type ActionExecutor func(ctx context.Context, step ActionStep) (map[string]any, error)
+
+// RunSteps executes ActionSteps sequentially while substituting {{var}} bindings from prior Save maps.
+func RunSteps(ctx context.Context, steps []ActionStep, exec ActionExecutor) (map[string]string, error) {
+	vars := make(map[string]string)
+	for _, st := range steps {
+		cp := st
+		cp.Params = substituteMap(st.Params, vars)
+		cp.TargetInstance = substituteStr(st.TargetInstance, vars)
+		cp.Command = substituteStr(st.Command, vars)
+
+		out, err := exec(ctx, cp)
+		if err != nil {
+			return vars, fmt.Errorf("step %s failed: %w", st.ID, err)
+		}
+		for varName, outKey := range st.Save {
+			if val, ok := out[outKey]; ok {
+				vars[varName] = fmt.Sprint(val)
+			}
+		}
+	}
+	return vars, nil
+}
+
+func substituteMap(in map[string]any, vars map[string]string) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = substituteAny(v, vars)
+	}
+	return out
+}
+
+func substituteAny(v any, vars map[string]string) any {
+	switch x := v.(type) {
+	case string:
+		return substituteStr(x, vars)
+	case map[string]any:
+		return substituteMap(x, vars)
+	case []any:
+		res := make([]any, len(x))
+		for i, item := range x {
+			res[i] = substituteAny(item, vars)
+		}
+		return res
+	default:
+		return v
+	}
+}
+
+func substituteStr(s string, vars map[string]string) string {
+	for k, v := range vars {
+		s = strings.ReplaceAll(s, "{{"+k+"}}", v)
+	}
+	return s
+}
+
+// Runner coordinates setup execution and check evaluation for the active Arena session.
+type Runner struct {
+	Exec  ActionExecutor
+	Deps  CheckDeps
+	Vars  map[string]string
+}

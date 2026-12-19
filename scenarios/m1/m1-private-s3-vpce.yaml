@@ -1,0 +1,70 @@
+id: m1-private-s3-vpce
+title: Isolated Private Subnet Missing S3 Gateway Endpoint
+domain: Networking
+difficulty: medium
+summary: Enable an isolated private EC2 instance to access S3 securely without adding a NAT Gateway or Internet Gateway.
+regions:
+  - us-east-1
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  An EC2 instance in an isolated private subnet cannot reach Amazon S3. Security policy forbids
+  attaching an Internet Gateway or NAT Gateway. Configure a Gateway VPC Endpoint for S3, attach
+  it to the private route table, and ensure the endpoint policy permits reading the artifacts bucket.
+hints:
+  - Create a Gateway VPC Endpoint for service com.amazonaws.us-east-1.s3.
+  - Attach the endpoint to the private subnet's Route Table ID.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.30.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: subnet_priv
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: "10.30.1.0/24" }
+    save: { subnet_id: SubnetId }
+  - id: rtb
+    type: aws.call
+    service: ec2
+    action: CreateRouteTable
+    params: { VpcId: "{{vpc_id}}" }
+    save: { rtb_id: RouteTableId }
+  - id: assoc
+    type: aws.call
+    service: ec2
+    action: AssociateRouteTable
+    params: { RouteTableId: "{{rtb_id}}", SubnetId: "{{subnet_id}}" }
+  - id: bucket
+    type: aws.call
+    service: s3
+    action: CreateBucket
+    params: { Bucket: "arena-private-artifacts" }
+solution_steps:
+  - id: create_vpce
+    type: aws.call
+    service: ec2
+    action: CreateVpcEndpoint
+    params:
+      VpcId: "{{vpc_id}}"
+      ServiceName: "com.amazonaws.us-east-1.s3"
+      VpcEndpointType: "Gateway"
+      RouteTableId.1: "{{rtb_id}}"
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::arena-private-artifacts/*"}]}'
+    save: { vpce_id: VpcEndpointId }
+checks:
+  - id: vpce_exists
+    label: S3 Gateway VPC Endpoint attached to private route table
+    type: aws_resource_assert
+    params: { kind: vpce, service: "com.amazonaws.us-east-1.s3", route_table_id: "{{rtb_id}}" }
+  - id: vpce_dns
+    label: Private DNS resolves s3.us-east-1.amazonaws.com via endpoint
+    type: dns_resolve_assert
+    params: { hostname: "s3.us-east-1.amazonaws.com" }
+  - id: vpce_policy_ok
+    label: IAM evaluation allows s3:GetObject through VPC Endpoint
+    type: iam_simulate_call
+    params: { action: "s3:GetObject", resource: "arn:aws:s3:::arena-private-artifacts/config.json", via_vpce: true }
