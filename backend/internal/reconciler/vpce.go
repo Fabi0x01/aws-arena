@@ -22,9 +22,13 @@ func (r *Reconciler) buildVPCEScript(vpc ec2cp.VPC, rtbs []ec2cp.RouteTable, vpc
 		if ec2cp.ValidateVPCEServiceName(vpce.ServiceName) != nil || ec2cp.ValidateSafeID(vpce.ID) != nil {
 			continue
 		}
-		// Extract service short name from com.amazonaws.<region>.<svc>.
-		parts := strings.Split(vpce.ServiceName, ".")
-		svcName := parts[len(parts)-1]
+		// Extract service suffix from com.amazonaws.<region>.<svc> (supporting dotted names like ecr.api).
+		prefix := "com.amazonaws." + vpc.Region + "."
+		svcName := strings.TrimPrefix(vpce.ServiceName, prefix)
+		if svcName == vpce.ServiceName {
+			parts := strings.Split(vpce.ServiceName, ".")
+			svcName = parts[len(parts)-1]
+		}
 		fqdn := fmt.Sprintf("%s.%s.amazonaws.com", svcName, vpc.Region)
 
 		if vpce.Type == "Gateway" {

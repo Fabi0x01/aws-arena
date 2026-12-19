@@ -126,4 +126,35 @@ CREATE TABLE IF NOT EXISTS ct_state (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (session_id, kind, id)
 );
+
+CREATE TABLE IF NOT EXISTS lambda_functions (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    code_zip BLOB,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, name)
+);
+
+CREATE TABLE IF NOT EXISTS lambda_event_sources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    uuid TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, uuid)
+);
+
+CREATE TABLE IF NOT EXISTS elbv2_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, kind, id)
+);
 `

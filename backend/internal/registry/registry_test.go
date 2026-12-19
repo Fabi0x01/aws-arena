@@ -23,7 +23,14 @@ func TestRegistryLoadAndIsSupported(t *testing.T) {
 		{"kms", "Encrypt", true},
 		{"organizations", "CreateAccount", true},
 		{"controltower", "EnableControl", true},
-		{"lambda", "CreateFunction", false},
+		{"lambda", "CreateFunction", true},
+		{"elbv2", "CreateLoadBalancer", true},
+		{"dynamodb", "CreateTable", true},
+		{"sqs", "CreateQueue", true},
+		{"kinesis", "PutRecord", true},
+		{"rds", "CreateDBInstance", true},
+		{"cloudtrail", "LookupEvents", true},
+		{"eks", "CreateCluster", false},
 		{"s3", "NonExistentOp", false},
 	}
 	for _, tc := range cases {

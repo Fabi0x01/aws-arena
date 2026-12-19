@@ -148,3 +148,55 @@ func (r *Reconciler) reconcileSGs(ctx context.Context, sessionID string, sgs []e
 	}
 	return nil
 }
+
+// ApplySecurityGroupsToContainer applies stateful nftables Security Group rules
+// onto an arbitrary container (e.g. VPC-attached Lambda RIE or RDS/ElastiCache TCP proxy).
+func (r *Reconciler) ApplySecurityGroupsToContainer(ctx context.Context, sessionID, containerID string, sgIDs []string) error {
+	if r.store == nil || containerID == "" {
+		return nil
+	}
+	sgs, _ := ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, r.store, sessionID, "sg")
+	insts, _ := ec2cp.ListTyped[ec2cp.Instance](ctx, r.store, sessionID, "instance")
+	sgByID := map[string]ec2cp.SecurityGroup{}
+	for _, sg := range sgs {
+		sgByID[sg.ID] = sg
+	}
+	members := map[string][]string{}
+	for _, inst := range insts {
+		if inst.State == "terminated" || inst.PrivateIP == "" {
+			continue
+		}
+		for _, sgID := range inst.SecurityGroupIDs {
+			members[sgID] = append(members[sgID], inst.PrivateIP)
+		}
+	}
+	var attached []ec2cp.SecurityGroup
+	for _, sgID := range sgIDs {
+		if sg, ok := sgByID[sgID]; ok {
+			attached = append(attached, sg)
+		}
+	}
+	script := r.BuildSGScript(attached, members)
+	shortID := containerID
+	if len(shortID) > 12 {
+		shortID = shortID[:12]
+	}
+	helperName := fmt.Sprintf("aws-arena-sg-helper-%s", shortID)
+	_ = r.docker.StopRemoveContainer(ctx, helperName)
+	id, err := r.docker.RunContainer(ctx, dockerctl.ContainerSpec{
+		Name:        helperName,
+		Image:       r.cfg.RouterImage,
+		NetworkMode: "container:" + containerID,
+		CapAdd:      []string{"NET_ADMIN"},
+		Cmd:         []string{"bash", "-c", script},
+		Labels:      map[string]string{"aws-arena.session": sessionID, "aws-arena.role": "sg-helper"},
+	})
+	if err != nil {
+		return err
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	_, _ = r.docker.WaitContainer(waitCtx, id)
+	cancel()
+	_ = r.docker.StopRemoveContainer(ctx, id)
+	return nil
+}

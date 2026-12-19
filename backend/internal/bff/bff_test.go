@@ -109,7 +109,7 @@ func TestBFFProxyRequiresActionAndValidatesPath(t *testing.T) {
 	}
 
 	// Unsupported action must return 501.
-	req2 := httptest.NewRequest(http.MethodPost, "/api/console/proxy", strings.NewReader(`{"service":"lambda","action":"CreateFunction","path":"/"}`))
+	req2 := httptest.NewRequest(http.MethodPost, "/api/console/proxy", strings.NewReader(`{"service":"eks","action":"CreateCluster","path":"/"}`))
 	req2.Host = sess.ID + ".console.localhost:8080"
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, req2)

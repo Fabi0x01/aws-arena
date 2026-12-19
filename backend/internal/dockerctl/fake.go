@@ -189,6 +189,13 @@ func (f *FakeClient) CopyFromContainer(_ context.Context, idOrName, path string)
 	return nil, fmt.Errorf("file not found: %s:%s", idOrName, path)
 }
 
+func (f *FakeClient) CopyToContainer(_ context.Context, idOrName, dstDir string, tarStream []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Files[idOrName+":"+dstDir] = append([]byte(nil), tarStream...)
+	return nil
+}
+
 func (f *FakeClient) ContainerIP(_ context.Context, idOrName string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -410,6 +410,56 @@ func TestGatewayCrossAccountResourcePolicyIsolationAndSCPErrorFailClosed(t *test
 	}
 }
 
+func TestClassifyM3ProtocolsAndSQSResourcePolicyOverlay(t *testing.T) {
+	// Lambda Invoke -> lambda:InvokeFunction + function resource name.
+	lReq := httptest.NewRequest(http.MethodPost, "/2015-03-31/functions/my-fn/invocations", strings.NewReader(`{}`))
+	SignRequestV4(lReq, []byte(`{}`), "AKIA123", "SEC", "us-east-1", "lambda", time.Now().UTC())
+	lp, err := ClassifyRequest(lReq, []byte(`{}`))
+	if err != nil || lp.Operation != "Invoke" || lp.Action != "lambda:InvokeFunction" || lp.ResourceARNs[0] != "my-fn" {
+		t.Fatalf("unexpected lambda Invoke parse: %+v err=%v", lp, err)
+	}
+
+	// API Gateway v1 & CloudFront classification.
+	agReq := httptest.NewRequest(http.MethodPost, "/restapis", strings.NewReader(`{"name":"a"}`))
+	SignRequestV4(agReq, []byte(`{"name":"a"}`), "AKIA123", "SEC", "us-east-1", "apigateway", time.Now().UTC())
+	agp, err := ClassifyRequest(agReq, []byte(`{"name":"a"}`))
+	if err != nil || agp.Operation != "CreateRestApi" {
+		t.Fatalf("unexpected apigateway parse: %+v err=%v", agp, err)
+	}
+	cfReq := httptest.NewRequest(http.MethodGet, "/2020-05-31/distribution", nil)
+	SignRequestV4(cfReq, nil, "AKIA123", "SEC", "us-east-1", "cloudfront", time.Now().UTC())
+	cfp, err := ClassifyRequest(cfReq, nil)
+	if err != nil || cfp.Operation != "ListDistributions" {
+		t.Fatalf("unexpected cloudfront parse: %+v err=%v", cfp, err)
+	}
+
+	// SQS SetQueueAttributes mirrors policy into iamStore overlay.
+	gw, _, sess, mgmtCaller, iamStore, eval := setupTestGateway(t)
+	_ = iamStore.PutInlinePolicy(context.Background(), sess.ID, mgmtCaller.PrincipalARN, "AllowSQS", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"sqs:*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
+	gw.RegisterService("sqs", handlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.WriteHeader(http.StatusOK)
+		return true
+	}))
+	sqsBody := `{"QueueUrl":"http://127.0.0.1:4566/111111111111/jobs","Attributes":{"Policy":"{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"sqs:SendMessage\",\"Resource\":\"*\"}]}"}}`
+	sqsReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(sqsBody))
+	sqsReq.Header.Set("X-Amz-Target", "AmazonSQS.SetQueueAttributes")
+	sqsReq.Header.Set("Content-Type", "application/x-amz-json-1.0")
+	SignRequestV4(sqsReq, []byte(sqsBody), mgmtCaller.AccessKeyID, mgmtCaller.SecretAccessKey, "us-east-1", "sqs", time.Now().UTC())
+	sqsRec := httptest.NewRecorder()
+	gw.ServeHTTP(sqsRec, sqsReq)
+	if sqsRec.Code != http.StatusOK {
+		t.Fatalf("expected SQS SetQueueAttributes 200, got %d: %s", sqsRec.Code, sqsRec.Body.String())
+	}
+	pol, _ := iamStore.GetResourcePolicy(context.Background(), sess.ID, "arn:aws:sqs:us-east-1:111111111111:jobs")
+	if pol == nil || len(pol.Statement) != 1 {
+		t.Fatalf("expected mirrored SQS policy in iamStore, got %+v", pol)
+	}
+}
+
 type handlerFunc func(http.ResponseWriter, *http.Request, *ParsedRequest, *sts.CallerIdentity) bool
 
 func (f handlerFunc) HandleAWS(w http.ResponseWriter, r *http.Request, p *ParsedRequest, c *sts.CallerIdentity) bool {

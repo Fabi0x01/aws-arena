@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -202,12 +203,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		parsed.RawBody = body
 	}
 
-	// Normalize bare KMS KeyId resource ARNs once AccountID is known.
-	if parsed.Service == "kms" {
-		for i, resARN := range parsed.ResourceARNs {
-			if resARN != "*" && !strings.HasPrefix(resARN, "arn:") {
-				parsed.ResourceARNs[i] = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", parsed.Region, caller.AccountID, resARN)
-			}
+	// Normalize bare KMS KeyId, Lambda function name, and wildcard-account ARNs once AccountID is known.
+	for i, resARN := range parsed.ResourceARNs {
+		if parsed.Service == "kms" && resARN != "*" && !strings.HasPrefix(resARN, "arn:") {
+			parsed.ResourceARNs[i] = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", parsed.Region, caller.AccountID, resARN)
+		} else if parsed.Service == "lambda" && resARN != "*" && !strings.HasPrefix(resARN, "arn:") {
+			parsed.ResourceARNs[i] = fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", parsed.Region, caller.AccountID, resARN)
+		} else if strings.Contains(resARN, ":*:") {
+			parsed.ResourceARNs[i] = strings.Replace(resARN, ":*:", ":"+caller.AccountID+":", 1)
 		}
 	}
 
@@ -410,6 +413,56 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 			_ = json.NewEncoder(w).Encode(map[string]string{"Policy": string(raw)})
 			return true
+		}
+	}
+	// Mirror SQS / SNS resource policies into Go's authoritative resource policy overlay,
+	// returning false so the emulator still persists the queue/topic attributes.
+	if p.Service == "sqs" && p.Operation == "SetQueueAttributes" {
+		var polStr, qURL string
+		if p.Protocol == "json-1.1" {
+			var body struct {
+				QueueUrl   string            `json:"QueueUrl"`
+				Attributes map[string]string `json:"Attributes"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil {
+				qURL = body.QueueUrl
+				polStr = body.Attributes["Policy"]
+			}
+		} else if vals, err := url.ParseQuery(string(p.RawBody)); err == nil {
+			qURL = vals.Get("QueueUrl")
+			for i := 1; i <= 10; i++ {
+				if vals.Get(fmt.Sprintf("Attribute.%d.Name", i)) == "Policy" {
+					polStr = vals.Get(fmt.Sprintf("Attribute.%d.Value", i))
+					break
+				}
+			}
+		}
+		if polStr != "" && qURL != "" {
+			var doc iam.PolicyDoc
+			if json.Unmarshal([]byte(polStr), &doc) == nil {
+				qName := qURL[strings.LastIndex(qURL, "/")+1:]
+				arn := fmt.Sprintf("arn:aws:sqs:%s:%s:%s", p.Region, accountID, qName)
+				_ = g.iamStore.SetResourcePolicy(r.Context(), sid, arn, doc)
+				g.eval.Invalidate(sid)
+			}
+		}
+	}
+	if p.Service == "sns" && p.Operation == "SetTopicAttributes" {
+		if vals, err := url.ParseQuery(string(p.RawBody)); err == nil && vals.Get("AttributeName") == "Policy" {
+			topicARN := vals.Get("TopicArn")
+			polStr := vals.Get("AttributeValue")
+			if topicARN != "" && polStr != "" {
+				var doc iam.PolicyDoc
+				if json.Unmarshal([]byte(polStr), &doc) == nil {
+					parts := strings.Split(topicARN, ":")
+					if len(parts) >= 5 {
+						parts[4] = accountID
+						topicARN = strings.Join(parts, ":")
+					}
+					_ = g.iamStore.SetResourcePolicy(r.Context(), sid, topicARN, doc)
+					g.eval.Invalidate(sid)
+				}
+			}
 		}
 	}
 	return false

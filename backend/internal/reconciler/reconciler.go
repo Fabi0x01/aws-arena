@@ -53,6 +53,13 @@ func (r *Reconciler) SetAirGapped(v bool) {
 	r.cfg.AirGapped = v
 }
 
+// RouterForVPC returns the vpc-router container name for vpcID, if reconciled.
+func (r *Reconciler) RouterForVPC(vpcID string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.routerByVPC[vpcID]
+}
+
 func (r *Reconciler) Start(ctx context.Context, events <-chan ec2cp.ReconcileEvent) {
 	go func() {
 		for {

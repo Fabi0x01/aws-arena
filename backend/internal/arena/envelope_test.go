@@ -31,14 +31,14 @@ difficulty: easy
 setup_steps:
   - id: s1
     type: aws.call
-    service: lambda
-    action: CreateFunction
+    service: eks
+    action: CreateCluster
 `
 	if err := os.WriteFile(filepath.Join(badDir, "bad.yaml"), []byte(badYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadScenarios(badDir, reg); err == nil {
-		t.Fatalf("expected LoadScenarios to reject unsupported lambda:CreateFunction")
+		t.Fatalf("expected LoadScenarios to reject unsupported eks:CreateCluster")
 	}
 }
 

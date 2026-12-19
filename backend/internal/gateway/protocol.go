@@ -47,11 +47,38 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		}
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
-			if kid, ok := payload["KeyId"].(string); ok && kid != "" {
-				p.ResourceARNs = append(p.ResourceARNs, kid)
+			for _, key := range []string{"KeyId", "ResourceArn", "StreamARN", "stateMachineArn"} {
+				if v, ok := payload[key].(string); ok && v != "" {
+					p.ResourceARNs = append(p.ResourceARNs, v)
+				}
 			}
-			if arn, ok := payload["ResourceArn"].(string); ok && arn != "" {
-				p.ResourceARNs = append(p.ResourceARNs, arn)
+			if qURL, ok := payload["QueueUrl"].(string); ok && qURL != "" {
+				qName := qURL[strings.LastIndex(qURL, "/")+1:]
+				if qName != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:sqs:"+region+":*:"+qName)
+				}
+			}
+			if tn, ok := payload["TableName"].(string); ok && tn != "" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:dynamodb:"+region+":*:table/"+tn)
+			}
+			if sn, ok := payload["StreamName"].(string); ok && sn != "" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:kinesis:"+region+":*:stream/"+sn)
+			}
+			if qn, ok := payload["QueueName"].(string); ok && qn != "" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:sqs:"+region+":*:"+qn)
+			}
+			if sec, ok := payload["SecretId"].(string); ok && sec != "" {
+				if strings.HasPrefix(sec, "arn:") {
+					p.ResourceARNs = append(p.ResourceARNs, sec)
+				} else {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:secretsmanager:"+region+":*:secret:"+sec)
+				}
+			}
+			if nm, ok := payload["Name"].(string); ok && nm != "" && svc == "ssm" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ssm:"+region+":*:parameter/"+strings.TrimPrefix(nm, "/"))
+			}
+			if lg, ok := payload["logGroupName"].(string); ok && lg != "" && svc == "logs" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:logs:"+region+":*:log-group:"+lg)
 			}
 		}
 		if len(p.ResourceARNs) == 0 {
@@ -127,11 +154,231 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		return p, nil
 	}
 
+	if svc == "lambda" {
+		p.Protocol = "rest-json"
+		classifyLambda(r, p)
+		return p, nil
+	}
+	if svc == "apigateway" {
+		p.Protocol = "rest-json"
+		classifyAPIGateway(r, p)
+		return p, nil
+	}
+	if svc == "apigatewayv2" {
+		p.Protocol = "rest-json"
+		classifyAPIGatewayV2(r, p)
+		return p, nil
+	}
+	if svc == "cloudfront" {
+		p.Protocol = "rest-xml"
+		classifyCloudFront(r, p)
+		return p, nil
+	}
+
 	p.Protocol = "rest-json"
 	p.Operation = r.Method
 	p.Action = svc + ":" + r.Method
 	p.ResourceARNs = []string{"*"}
 	return p, nil
+}
+
+func classifyLambda(r *http.Request, p *ParsedRequest) {
+	path := r.URL.Path
+	m := r.Method
+	switch {
+	case strings.HasPrefix(path, "/2015-03-31/event-source-mappings"):
+		rest := strings.TrimPrefix(path, "/2015-03-31/event-source-mappings")
+		rest = strings.TrimPrefix(rest, "/")
+		switch m {
+		case http.MethodPost:
+			p.Operation = "CreateEventSourceMapping"
+		case http.MethodGet:
+			if rest == "" {
+				p.Operation = "ListEventSourceMappings"
+			} else {
+				p.Operation = "GetEventSourceMapping"
+			}
+		case http.MethodPut:
+			p.Operation = "UpdateEventSourceMapping"
+		case http.MethodDelete:
+			p.Operation = "DeleteEventSourceMapping"
+		default:
+			p.Operation = m
+		}
+		p.Action = "lambda:" + p.Operation
+		p.ResourceARNs = []string{"*"}
+		return
+
+	case path == "/2015-03-31/functions" || path == "/2015-03-31/functions/":
+		if m == http.MethodPost {
+			p.Operation = "CreateFunction"
+			var payload struct {
+				FunctionName string `json:"FunctionName"`
+			}
+			if json.Unmarshal(p.RawBody, &payload) == nil && payload.FunctionName != "" {
+				p.ResourceARNs = []string{payload.FunctionName}
+			}
+		} else {
+			p.Operation = "ListFunctions"
+		}
+	case strings.HasPrefix(path, "/2015-03-31/functions/"):
+		rest := strings.TrimPrefix(path, "/2015-03-31/functions/")
+		segs := strings.Split(rest, "/")
+		fnName := segs[0]
+		if unesc, err := url.PathUnescape(fnName); err == nil {
+			fnName = unesc
+		}
+		if fnName != "" {
+			p.ResourceARNs = []string{fnName}
+		}
+		sub := ""
+		if len(segs) >= 2 {
+			sub = segs[1]
+		}
+		switch {
+		case sub == "invocations" && m == http.MethodPost:
+			p.Operation = "Invoke"
+			p.Action = "lambda:InvokeFunction"
+			return
+		case sub == "code" && m == http.MethodPut:
+			p.Operation = "UpdateFunctionCode"
+		case sub == "configuration" && m == http.MethodPut:
+			p.Operation = "UpdateFunctionConfiguration"
+		case sub == "configuration" && m == http.MethodGet:
+			p.Operation = "GetFunctionConfiguration"
+		case sub == "policy" && m == http.MethodPost:
+			p.Operation = "AddPermission"
+		case sub == "policy" && m == http.MethodGet:
+			p.Operation = "GetPolicy"
+		case sub == "policy" && m == http.MethodDelete:
+			p.Operation = "RemovePermission"
+		case m == http.MethodGet:
+			p.Operation = "GetFunction"
+		case m == http.MethodDelete:
+			p.Operation = "DeleteFunction"
+		default:
+			p.Operation = m
+		}
+	default:
+		p.Operation = m
+	}
+	p.Action = "lambda:" + p.Operation
+	if len(p.ResourceARNs) == 0 {
+		p.ResourceARNs = []string{"*"}
+	}
+}
+
+func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
+	path := r.URL.Path
+	m := r.Method
+	switch {
+	case path == "/restapis":
+		if m == http.MethodPost {
+			p.Operation = "CreateRestApi"
+		} else {
+			p.Operation = "GetRestApis"
+		}
+	case strings.Contains(path, "/deployments"):
+		if m == http.MethodPost {
+			p.Operation = "CreateDeployment"
+		} else {
+			p.Operation = "GetDeployments"
+		}
+	case strings.Contains(path, "/integration"):
+		if m == http.MethodPut {
+			p.Operation = "PutIntegration"
+		} else {
+			p.Operation = "GetIntegration"
+		}
+	case strings.Contains(path, "/methods/"):
+		if m == http.MethodPut {
+			p.Operation = "PutMethod"
+		} else {
+			p.Operation = "GetMethod"
+		}
+	case strings.Contains(path, "/resources"):
+		if m == http.MethodPost {
+			p.Operation = "CreateResource"
+		} else {
+			p.Operation = "GetResources"
+		}
+	case strings.HasPrefix(path, "/restapis/"):
+		if m == http.MethodDelete {
+			p.Operation = "DeleteRestApi"
+		} else {
+			p.Operation = "GetRestApi"
+		}
+	default:
+		p.Operation = m
+	}
+	p.Action = "apigateway:" + p.Operation
+	p.ResourceARNs = []string{"*"}
+}
+
+func classifyAPIGatewayV2(r *http.Request, p *ParsedRequest) {
+	path := r.URL.Path
+	m := r.Method
+	switch {
+	case path == "/v2/apis":
+		if m == http.MethodPost {
+			p.Operation = "CreateApi"
+		} else {
+			p.Operation = "GetApis"
+		}
+	case strings.Contains(path, "/routes"):
+		if m == http.MethodPost {
+			p.Operation = "CreateRoute"
+		} else {
+			p.Operation = "GetRoutes"
+		}
+	case strings.Contains(path, "/integrations"):
+		if m == http.MethodPost {
+			p.Operation = "CreateIntegration"
+		} else {
+			p.Operation = "GetIntegrations"
+		}
+	case strings.Contains(path, "/stages"):
+		if m == http.MethodPost {
+			p.Operation = "CreateStage"
+		} else {
+			p.Operation = "GetStages"
+		}
+	case strings.HasPrefix(path, "/v2/apis/"):
+		if m == http.MethodDelete {
+			p.Operation = "DeleteApi"
+		} else {
+			p.Operation = "GetApi"
+		}
+	default:
+		p.Operation = m
+	}
+	p.Action = "apigateway:" + p.Operation
+	p.ResourceARNs = []string{"*"}
+}
+
+func classifyCloudFront(r *http.Request, p *ParsedRequest) {
+	path := r.URL.Path
+	m := r.Method
+	switch {
+	case path == "/2020-05-31/distribution":
+		if m == http.MethodPost {
+			p.Operation = "CreateDistribution"
+		} else {
+			p.Operation = "ListDistributions"
+		}
+	case strings.HasPrefix(path, "/2020-05-31/distribution/"):
+		if m == http.MethodDelete {
+			p.Operation = "DeleteDistribution"
+		} else if m == http.MethodPost && strings.Contains(path, "/invalidation") {
+			p.Operation = "CreateInvalidation"
+		} else {
+			p.Operation = "GetDistribution"
+		}
+	default:
+		p.Operation = m
+	}
+	p.Action = "cloudfront:" + p.Operation
+	p.ResourceARNs = []string{"*"}
 }
 
 func classifyS3(r *http.Request, p *ParsedRequest) {

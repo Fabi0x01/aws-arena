@@ -34,8 +34,9 @@ type ContainerSpec struct {
 	Binds       []string
 	CPUs        float64
 	MemoryBytes int64
-	PidsLimit   int64
-	ExtraHosts  []string
+	PidsLimit    int64
+	ExtraHosts   []string
+	PortBindings map[string]string // containerPort (e.g. "5432/tcp") -> hostAddr ("127.0.0.1:15432")
 }
 
 // Client abstracts Docker Engine operations for testability.
@@ -53,6 +54,7 @@ type Client interface {
 	HostBridgeCIDRs(ctx context.Context) ([]string, error)
 	ContainerPID(ctx context.Context, idOrName string) (int, error)
 	CopyFromContainer(ctx context.Context, idOrName, path string) ([]byte, error)
+	CopyToContainer(ctx context.Context, idOrName, dstDir string, tarStream []byte) error
 	ContainerIP(ctx context.Context, idOrName string) (string, error)
 	WaitContainer(ctx context.Context, idOrName string) (int, error)
 }
@@ -139,6 +141,20 @@ func (c *MobyClient) RunContainer(ctx context.Context, spec ContainerSpec) (stri
 	if spec.PidsLimit > 0 {
 		hostCfg["PidsLimit"] = spec.PidsLimit
 	}
+	var exposed map[string]struct{}
+	if len(spec.PortBindings) > 0 {
+		pb := make(map[string][]map[string]string, len(spec.PortBindings))
+		exposed = make(map[string]struct{}, len(spec.PortBindings))
+		for cPort, hSpec := range spec.PortBindings {
+			exposed[cPort] = struct{}{}
+			hostIP, hostPort, ok := strings.Cut(hSpec, ":")
+			if !ok {
+				hostIP, hostPort = "127.0.0.1", hSpec
+			}
+			pb[cPort] = []map[string]string{{"HostIp": hostIP, "HostPort": hostPort}}
+		}
+		hostCfg["PortBindings"] = pb
+	}
 
 	payload := map[string]any{
 		"Image":      spec.Image,
@@ -146,6 +162,9 @@ func (c *MobyClient) RunContainer(ctx context.Context, spec ContainerSpec) (stri
 		"Env":        spec.Env,
 		"Labels":     spec.Labels,
 		"HostConfig": hostCfg,
+	}
+	if len(exposed) > 0 {
+		payload["ExposedPorts"] = exposed
 	}
 	if spec.Network != "" && spec.NetworkMode == "" {
 		epCfg := map[string]any{}
@@ -439,6 +458,25 @@ func (c *MobyClient) ContainerPID(ctx context.Context, idOrName string) (int, er
 		return 0, fmt.Errorf("inspect container (%d): %s", code, string(raw))
 	}
 	return info.State.Pid, nil
+}
+
+func (c *MobyClient) CopyToContainer(ctx context.Context, idOrName, dstDir string, tarStream []byte) error {
+	p := "/containers/" + url.PathEscape(idOrName) + "/archive?path=" + url.QueryEscape(dstDir)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://docker"+p, bytes.NewReader(tarStream))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-tar")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("copy to container %s:%s (%d): %s", idOrName, dstDir, resp.StatusCode, string(raw))
+	}
+	return nil
 }
 
 func (c *MobyClient) ContainerIP(ctx context.Context, idOrName string) (string, error) {

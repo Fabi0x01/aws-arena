@@ -34,6 +34,9 @@ func TestDBOpenWALAndMigrations(t *testing.T) {
 		"org_policies",
 		"org_policy_attachments",
 		"ct_state",
+		"lambda_functions",
+		"lambda_event_sources",
+		"elbv2_resources",
 	}
 	for _, tbl := range required {
 		var name string

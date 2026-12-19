@@ -8,7 +8,7 @@ import (
 )
 
 var (
-	vpceServiceRe = regexp.MustCompile(`^com\.amazonaws\.[a-z0-9-]+\.[a-z0-9-]+$`)
+	vpceServiceRe = regexp.MustCompile(`^com\.amazonaws\.[a-z0-9-]+\.[a-z0-9-]+(?:\.[a-z0-9-]+)*$`)
 	safeIDRe      = regexp.MustCompile(`^[a-z0-9-]+$`)
 )
 

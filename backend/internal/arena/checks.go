@@ -18,6 +18,7 @@ type CheckDeps struct {
 	SimulateIAM    CheckFn
 	ProbeVPC       CheckFn
 	ExecEC2        CheckFn
+	InvokeLambda   CheckFn
 	AssertKMS      CheckFn
 	ResolveDNS     CheckFn
 }
@@ -35,6 +36,8 @@ func EvaluateChecks(ctx context.Context, checks []CheckSpec, deps CheckDeps) []C
 			fn = deps.ProbeVPC
 		case "ec2_exec_assert":
 			fn = deps.ExecEC2
+		case "lambda_invoke_assert":
+			fn = deps.InvokeLambda
 		case "kms_crypto_assert":
 			fn = deps.AssertKMS
 		case "dns_resolve_assert":
