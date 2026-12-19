@@ -2,11 +2,20 @@ package gateway
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -152,6 +161,85 @@ func TestGatewayTrustsSourceVpceHeaderOnlyFromInternalListener(t *testing.T) {
 
 	if rec.Code != http.StatusOK || capturedVpce != "" {
 		t.Fatalf("expected external gateway to strip X-Arena-Source-Vpce, got code=%d vpce=%q", rec.Code, capturedVpce)
+	}
+}
+
+func TestProxyPreservesHeadContentLengthAndSetsGetContentLength(t *testing.T) {
+	gw, _, sess, caller, _, _ := setupTestGateway(t)
+
+	// Self-signed ECDSA cert with SAN DNS:localhost matching real aws-emulator.
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, _ := x509.MarshalECPrivateKey(priv)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair: %v", err)
+	}
+
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", "12")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = w.Write([]byte("hello-arena\n"))
+	}))
+	upstream.TLS = &tls.Config{Certificates: []tls.Certificate{tlsCert}}
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	inst, ok := gw.emu.Get(sess.ID, "111111111111", "us-east-1")
+	if !ok {
+		t.Fatalf("expected emulator instance registered for session %s", sess.ID)
+	}
+	inst.BaseURL = upstream.URL
+	inst.CAPEM = certPEM
+
+	// HEAD must preserve upstream Content-Length: 12 with empty body.
+	headReq := httptest.NewRequest(http.MethodHead, "/my-bucket/hello.txt", nil)
+	SignRequestV4(headReq, nil, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	headRec := httptest.NewRecorder()
+	gw.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK {
+		t.Fatalf("HEAD expected 200, got %d: %s", headRec.Code, headRec.Body.String())
+	}
+	if got := headRec.Header().Get("Content-Length"); got != "12" {
+		t.Fatalf("HEAD expected Content-Length=12, got %q", got)
+	}
+
+	// GET must set Content-Length matching response body length.
+	getReq := httptest.NewRequest(http.MethodGet, "/my-bucket/hello.txt", nil)
+	SignRequestV4(getReq, nil, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	getRec := httptest.NewRecorder()
+	gw.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET expected 200, got %d: %s", getRec.Code, getRec.Body.String())
+	}
+	if got := getRec.Header().Get("Content-Length"); got != "12" {
+		t.Fatalf("GET expected Content-Length=12, got %q", got)
+	}
+	if getRec.Body.String() != "hello-arena\n" {
+		t.Fatalf("GET unexpected body: %q", getRec.Body.String())
 	}
 }
 

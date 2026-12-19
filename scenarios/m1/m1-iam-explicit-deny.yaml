@@ -15,6 +15,13 @@ hints:
   - "Remember AWS IAM evaluation order: an Explicit Deny always overrides any Allow."
   - "Check both the role inline policy and the KMS Key Policy document."
 setup_steps:
+  - id: kms_key
+    type: aws.call
+    service: kms
+    action: CreateKey
+    params:
+      Description: "Arena data key"
+    save: { key_id: KeyId, key_arn: Arn }
   - id: role
     type: aws.call
     service: iam
@@ -45,13 +52,14 @@ solution_steps:
     service: kms
     action: PutKeyPolicy
     params:
-      KeyId: "arn:aws:kms:us-east-1:111111111111:key/arena-data-key"
-      Policy: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:role/DataReaderRole"},"Action":"kms:Decrypt","Resource":"*"}]}'
+      KeyId: "{{key_id}}"
+      PolicyName: "default"
+      Policy: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:role/DataReaderRole"},"Action":"kms:Decrypt","Resource":"*"},{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:role/ArenaAdmin"},"Action":"kms:*","Resource":"*"}]}'
 checks:
   - id: sim_decrypt
     label: DataReaderRole allowed to call kms:Decrypt
     type: iam_simulate_call
-    params: { principal_arn: "arn:aws:iam::111111111111:role/DataReaderRole", action: "kms:Decrypt", resource: "arn:aws:kms:us-east-1:111111111111:key/arena-data-key" }
+    params: { principal_arn: "arn:aws:iam::111111111111:role/DataReaderRole", action: "kms:Decrypt", resource: "{{key_arn}}" }
   - id: sim_s3
     label: DataReaderRole allowed to call s3:GetObject
     type: iam_simulate_call
@@ -59,4 +67,4 @@ checks:
   - id: kms_roundtrip
     label: KMS Encrypt/Decrypt round-trip succeeds
     type: kms_crypto_assert
-    params: { key_id: "arn:aws:kms:us-east-1:111111111111:key/arena-data-key" }
+    params: { key_id: "{{key_id}}" }

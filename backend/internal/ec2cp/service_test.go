@@ -181,3 +181,30 @@ func TestCreateEncryptedEBSVolumeRequiresKMSPermission(t *testing.T) {
 		t.Fatalf("expected 403 UnauthorizedOperation without KMS permission, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestAuthorizeSecurityGroupIngressFlatCLIParams(t *testing.T) {
+	svc, store, _, _, caller := newTestEC2(t, nil)
+	vpcRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.20.0.0/16"}})
+	vpcID := extractXMLTag(vpcRec.Body.String(), "vpcId")
+	sgRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateSecurityGroup"}, "VpcId": {vpcID}, "GroupName": {"web-sg"}, "GroupDescription": {"web"}})
+	sgID := extractXMLTag(sgRec.Body.String(), "groupId")
+
+	rec := callEC2(t, svc, caller, url.Values{
+		"Action":     {"AuthorizeSecurityGroupIngress"},
+		"GroupId":    {sgID},
+		"IpProtocol": {"tcp"},
+		"FromPort":   {"80"},
+		"ToPort":     {"80"},
+		"CidrIp":     {"0.0.0.0/0"},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("AuthorizeSecurityGroupIngress flat failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var sg SecurityGroup
+	if ok, err := store.Get(context.Background(), caller.SessionID, "sg", sgID, &sg); err != nil || !ok {
+		t.Fatalf("store.Get sg: ok=%v err=%v", ok, err)
+	}
+	if len(sg.Ingress) != 1 || sg.Ingress[0].Protocol != "tcp" || sg.Ingress[0].FromPort != 80 || sg.Ingress[0].ToPort != 80 || sg.Ingress[0].CidrIP != "0.0.0.0/0" {
+		t.Fatalf("expected flat ingress rule tcp/80 0.0.0.0/0, got %+v", sg.Ingress)
+	}
+}

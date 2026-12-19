@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -78,10 +79,14 @@ func (g *Gateway) SetVPCEPolicyLookup(fn func(vpceID string) *iam.PolicyDoc) {
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		writeProtocolError(w, "query", http.StatusBadRequest, "InvalidRequest", "failed reading request body")
-		return
+	var body []byte
+	if r.Body != nil {
+		var err error
+		body, err = io.ReadAll(r.Body)
+		if err != nil {
+			writeProtocolError(w, "query", http.StatusBadRequest, "InvalidRequest", "failed reading request body")
+			return
+		}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
@@ -281,17 +286,28 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 		writeProtocolError(w, p.Protocol, http.StatusBadGateway, "EmulatorUnavailable", "managed aws-emulator instance not running")
 		return
 	}
-	normBody := NormalizeAccountID(body, r.Header.Get("Content-Type"), accountID, emulatorDefaultAccount)
+	normBody := body
+	isChunked := strings.Contains(strings.ToLower(r.Header.Get("Content-Encoding")), "aws-chunked") ||
+		strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-")
+	if isChunked {
+		normBody = DecodeAWSChunked(normBody)
+	}
+	normBody = NormalizeAccountID(normBody, r.Header.Get("Content-Type"), accountID, emulatorDefaultAccount)
 	targetURL := strings.TrimRight(inst.BaseURL, "/") + r.URL.RequestURI()
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(normBody))
 	if err != nil {
 		writeProtocolError(w, p.Protocol, http.StatusInternalServerError, "InternalError", err.Error())
 		return
 	}
+	outReq.ContentLength = int64(len(normBody))
 	for k, vals := range r.Header {
 		switch strings.ToLower(k) {
 		case "authorization", "host", "content-length", "x-amz-date", "x-amz-security-token", "x-amz-content-sha256", "x-arena-session", "x-arena-source-vpce":
 			continue
+		case "content-encoding", "x-amz-decoded-content-length", "x-amz-trailer", "x-amz-sdk-checksum-algorithm", "transfer-encoding":
+			if isChunked {
+				continue
+			}
 		}
 		for _, v := range vals {
 			outReq.Header.Add(k, v)
@@ -304,7 +320,11 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	client := &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+			TLSClientConfig: &tls.Config{
+				RootCAs:    pool,
+				ServerName: "localhost",
+				MinVersion: tls.VersionTLS12,
+			},
 		},
 	}
 	resp, err := client.Do(outReq)
@@ -317,12 +337,15 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	respBody = NormalizeAccountID(respBody, resp.Header.Get("Content-Type"), emulatorDefaultAccount, accountID)
 
 	for k, vals := range resp.Header {
-		if strings.EqualFold(k, "Content-Length") {
+		if r.Method != http.MethodHead && strings.EqualFold(k, "Content-Length") {
 			continue
 		}
 		for _, v := range vals {
 			w.Header().Add(k, v)
 		}
+	}
+	if r.Method != http.MethodHead {
+		w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)

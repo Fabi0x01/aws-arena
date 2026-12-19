@@ -2,11 +2,53 @@ package emulator
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 )
+
+type execOnlyFakeClient struct {
+	*dockerctl.FakeClient
+	execFiles map[string][]byte
+}
+
+func (f *execOnlyFakeClient) CopyFromContainer(context.Context, string, string) ([]byte, error) {
+	return nil, fmt.Errorf("archive 404 on tmpfs")
+}
+
+func (f *execOnlyFakeClient) Exec(_ context.Context, _ string, cmd []string) (string, string, int, error) {
+	if len(cmd) == 2 && cmd[0] == "cat" {
+		if b, ok := f.execFiles[cmd[1]]; ok {
+			return string(b), "", 0, nil
+		}
+	}
+	return "", "no such file", 1, nil
+}
+
+func TestEmulatorStartReads9297SubdirViaExecFallback(t *testing.T) {
+	base := dockerctl.NewFakeClient()
+	fake := &execOnlyFakeClient{
+		FakeClient: base,
+		execFiles: map[string][]byte{
+			"/home/emulator/.aws/emulator/9297/ca.pem":               []byte("-----BEGIN CERTIFICATE-----\nFAKE9297\n-----END CERTIFICATE-----\n"),
+			"/home/emulator/.aws/emulator/9297/emulator_credentials": []byte("[default]\naws_access_key_id = AKIA9297\naws_secret_access_key = SECRET9297\n"),
+		},
+	}
+
+	mgr := NewManager(fake, "aws-arena/aws-emulator:local")
+	inst, err := mgr.Start(context.Background(), "sess-9297", "111111111111", "us-east-1")
+	if err != nil {
+		t.Fatalf("Start() unexpected error: %v", err)
+	}
+	if inst.AccessKeyID != "AKIA9297" || inst.SecretAccessKey != "SECRET9297" {
+		t.Fatalf("unexpected creds: %+v", inst)
+	}
+	if string(inst.CAPEM) == "" {
+		t.Fatalf("expected CAPEM to be populated from 9297/ca.pem")
+	}
+}
 
 func TestEmulatorStartHardeningFlags(t *testing.T) {
 	fake := dockerctl.NewFakeClient()

@@ -1,0 +1,48 @@
+# AWS Arena
+
+Independent, local-first, open-source cloud simulation platform, Cloudscape Web Console, and hands-on certification/troubleshooting Arena powered by [`aws/aws-emulator`](https://github.com/aws/aws-emulator) and a Go control plane.
+
+> **Independence & Trademark Disclaimer:** AWS Arena is an independent open-source study and local simulation tool. It is **not** affiliated with, sponsored by, or endorsed by Amazon Web Services, Inc. "AWS" and AWS service names are trademarks of Amazon.com, Inc. or its affiliates. The console UI legally uses the Apache 2.0-licensed [Cloudscape Design System](https://cloudscape.design/) with independent branding and no AWS logos or official brand assets.
+
+## Quickstart
+
+```bash
+./setup.sh --check   # audit Docker & AWS CLI prerequisites
+./setup.sh           # build images & start aws-arena-core on 127.0.0.1
+```
+
+- **Arena Portal:** `http://localhost:8080`
+- **Cloud Console (per session):** `http://<session-id>.console.localhost:8080`
+- **AWS API Gateway (`AWS_ENDPOINT_URL`):** `http://127.0.0.1:4566`
+- **Host Ingress (IGW path):** `http://<public-ip-dashed>.ingress.localhost:8080`
+
+## Milestone 1 Scope
+
+- **Control plane (`aws-arena-core`):** Containerized Go binary managing hardened `aws/aws-emulator` sidecar container(s), SQLite WAL persistence, Capability Registry (`registry/capabilities.yaml`), single-active-session lock, SSE boot logs, and startup orphan sweep.
+- **IAM & STS (Go-authoritative):** Official 8-step evaluation order (Explicit Deny, SCPs, VPCE Policy, Resource-based Policy overlay, Permissions Boundary, Session Policy, Identity Policy, Implicit Deny) + real `sts:AssumeRole` (trust policies, `ExternalId`, expiry) for Console Switch Role and EC2 Instance Profiles.
+- **VPC, VPCE, EC2 & EBS (Go-authoritative + Docker/Linux Data Plane):**
+  - `--internal` Docker subnet networks with host CIDR collision guard (`InvalidVpcRange`)
+  - Per-VPC Alpine `vpc-router` with policy routing, stateless numbered `nftables` NACLs, `.2` `dnsmasq` private DNS, real internet egress (detachable via the optional air-gapped session toggle), and host-accessible ingress strictly via the IGW path
+  - External `netns` stateful Security Groups (including dynamic SG-to-SG `nft sets`) enforced outside unprivileged EC2 containers (`--cap-drop ALL`)
+  - Private subnets without IGW, NAT, or VPC Endpoint block AWS API traffic; Gateway (`s3`) and Interface (`kms`, `sts`) VPC Endpoints route authorized calls with `aws:SourceVpce` policy context
+  - Unprivileged AL2023/Ubuntu EC2 containers with instance-type CPU/RAM/PID caps, lightweight init + `systemctl` compatibility shim, User Data, Docker-volume EBS mounts, real IMDSv2 (`169.254.169.254`), and `xterm.js` WebSocket terminals
+- **S3 & KMS:** Native `aws/aws-emulator` data planes proxied through Go IAM/Resource-Policy enforcement with Account-ID normalization.
+- **Arena Hooks & Smoke Tests:** `ScenarioEnvelope` Action DSL, deterministic `CheckRunner`, and 3 verified M1 scenarios in `scenarios/m1/`.
+
+## Security Model
+
+- All control-plane and ingress ports bind strictly to `127.0.0.1`. **Do not expose this platform to the internet or put a public reverse proxy in front of it.**
+- `aws/aws-emulator` runs with `--cap-drop ALL --security-opt no-new-privileges --read-only` and `EMULATOR_TELEMETRY=off`.
+- EC2 containers run unprivileged (`--cap-drop ALL`, no Docker socket). Only `vpc-router` and the short-lived `netns` SG helper hold `CAP_NET_ADMIN`.
+- Outbound `0.0.0.0/0 → IGW/NAT` connects to the real internet by default; enable **Air-gapped mode** in the Arena Portal when testing offline or untrusted scenarios.
+
+## Verification
+
+```bash
+cd backend && go test ./... -race
+./scripts/verify-m1.sh
+```
+
+## License
+
+MIT — see [LICENSE](./LICENSE). Third-party notices live in [NOTICE](./NOTICE).

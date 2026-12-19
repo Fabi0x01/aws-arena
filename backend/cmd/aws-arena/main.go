@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -269,7 +270,7 @@ func buildActionExecutor(gw *gateway.Gateway, getCaller func(string) *sts.Caller
 		switch step.Service {
 		case "s3":
 			bucket := fmt.Sprint(step.Params["Bucket"])
-			req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket, nil)
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket, http.NoBody)
 		case "kms":
 			b, _ := json.Marshal(step.Params)
 			body = b
@@ -291,9 +292,36 @@ func buildActionExecutor(gw *gateway.Gateway, getCaller func(string) *sts.Caller
 		if rec.Code >= 400 {
 			return out, fmt.Errorf("%s:%s returned %d: %s", step.Service, step.Action, rec.Code, rec.Body.String())
 		}
-		extractXMLFields(rec.Body.Bytes(), out)
+		rawResp := rec.Body.Bytes()
+		if !extractJSONFields(rawResp, out) {
+			extractXMLFields(rawResp, out)
+		}
 		return out, nil
 	}
+}
+
+func extractJSONFields(data []byte, out map[string]any) bool {
+	var root map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(data), &root); err != nil {
+		return false
+	}
+	var walk func(m map[string]any)
+	walk = func(m map[string]any) {
+		for k, v := range m {
+			switch x := v.(type) {
+			case map[string]any:
+				walk(x)
+			case string:
+				if x != "" {
+					if _, exists := out[k]; !exists {
+						out[k] = x
+					}
+				}
+			}
+		}
+	}
+	walk(root)
+	return true
 }
 
 func extractXMLFields(data []byte, out map[string]any) {
@@ -330,8 +358,15 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			expect := fmt.Sprint(spec.Params["expect"])
 			switch kind {
 			case "sg":
+				targetID := fmt.Sprint(spec.Params["id"])
+				if targetID == "<nil>" {
+					targetID = ""
+				}
 				sgs, _ := ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, ec2Store, sess.ID, "sg")
 				for _, g := range sgs {
+					if targetID != "" && g.ID != targetID {
+						continue
+					}
 					for _, r := range g.Ingress {
 						if expect == "ingress_tcp_80" && (r.Protocol == "tcp" || r.Protocol == "6") && r.FromPort <= 80 && r.ToPort >= 80 {
 							return true, "SG " + g.ID + " allows inbound TCP/80"
@@ -340,8 +375,15 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				}
 				return false, "no SG allows inbound TCP/80"
 			case "nacl":
+				targetID := fmt.Sprint(spec.Params["id"])
+				if targetID == "<nil>" {
+					targetID = ""
+				}
 				acls, _ := ec2cp.ListTyped[ec2cp.NetworkAcl](ctx, ec2Store, sess.ID, "nacl")
 				for _, a := range acls {
+					if targetID != "" && a.ID != targetID {
+						continue
+					}
 					for _, e := range a.Entries {
 						if expect == "egress_ephemeral" && e.Egress && e.Action == "allow" && e.FromPort <= 1024 && e.ToPort >= 65535 {
 							return true, "NACL " + a.ID + " allows outbound ephemeral 1024-65535"
@@ -351,11 +393,19 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				return false, "no NACL allows outbound ephemeral 1024-65535"
 			case "vpce":
 				svc := fmt.Sprint(spec.Params["service"])
+				rtbID := fmt.Sprint(spec.Params["route_table_id"])
+				if rtbID == "<nil>" {
+					rtbID = ""
+				}
 				vpces, _ := ec2cp.ListTyped[ec2cp.VpcEndpoint](ctx, ec2Store, sess.ID, "vpce")
 				for _, v := range vpces {
-					if v.ServiceName == svc && v.State == "available" {
-						return true, "VPCE " + v.ID + " active for " + svc
+					if v.ServiceName != svc || v.State != "available" {
+						continue
 					}
+					if rtbID != "" && !slices.Contains(v.RouteTableIDs, rtbID) {
+						continue
+					}
+					return true, "VPCE " + v.ID + " active for " + svc
 				}
 				return false, "no active VPCE for " + svc
 			}
@@ -370,12 +420,31 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			if prin == "" || prin == "<nil>" {
 				prin = sess.StartingPrincipalARN
 			}
+			action := fmt.Sprint(spec.Params["action"])
 			viaVPCE, _ := spec.Params["via_vpce"].(bool)
+			sourceVpce := fmt.Sprint(spec.Params["source_vpce"])
+			if sourceVpce == "<nil>" {
+				sourceVpce = ""
+			}
+			if viaVPCE && sourceVpce == "" {
+				svcPrefix, _, _ := strings.Cut(action, ":")
+				vpces, _ := ec2cp.ListTyped[ec2cp.VpcEndpoint](ctx, ec2Store, sess.ID, "vpce")
+				for _, v := range vpces {
+					if v.State == "available" && strings.HasSuffix(v.ServiceName, "."+svcPrefix) {
+						sourceVpce = v.ID
+						break
+					}
+				}
+				if sourceVpce == "" {
+					return false, "no active VPC endpoint for service " + svcPrefix
+				}
+			}
 			dec := eval.Evaluate(ctx, sess.ID, iam.EvalRequest{
 				AccountID:    sess.AccountID,
 				PrincipalARN: prin,
-				Action:       fmt.Sprint(spec.Params["action"]),
+				Action:       action,
 				Resource:     fmt.Sprint(spec.Params["resource"]),
+				SourceVpce:   sourceVpce,
 				ViaVPCE:      viaVPCE,
 			})
 			return dec.Allowed, dec.MatchedSource + ": " + dec.Reason

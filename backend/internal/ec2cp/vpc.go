@@ -495,5 +495,16 @@ func parseSGRules(f map[string][]string) []SGRule {
 			out = append(out, SGRule{Protocol: proto, FromPort: fp, ToPort: tp})
 		}
 	}
+	if len(out) == 0 && get("IpProtocol") != "" {
+		fp, _ := strconv.Atoi(get("FromPort"))
+		tp, _ := strconv.Atoi(get("ToPort"))
+		out = append(out, SGRule{
+			Protocol:              get("IpProtocol"),
+			FromPort:              fp,
+			ToPort:                tp,
+			CidrIP:                get("CidrIp"),
+			SourceSecurityGroupID: get("SourceSecurityGroupId"),
+		})
+	}
 	return out
 }

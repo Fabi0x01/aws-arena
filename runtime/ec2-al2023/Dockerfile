@@ -2,7 +2,6 @@ FROM public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
 
 RUN microdnf install -y \
       bash \
-      curl \
       jq \
       iproute \
       python3 \

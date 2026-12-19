@@ -21,7 +21,9 @@ type Reconciler struct {
 	store  *ec2cp.Store
 	cfg    Config
 
+	reconcileMu    sync.Mutex
 	mu             sync.RWMutex
+	stopped        map[string]bool
 	ingressTargets map[string]ingressEntry // key: public IP / EIP
 	routerByVPC    map[string]string       // key: vpcID -> container name
 	ec2Containers  map[string]string       // key: instanceID -> container ID
@@ -38,6 +40,7 @@ func New(docker dockerctl.Client, store *ec2cp.Store, cfg Config) *Reconciler {
 		docker:         docker,
 		store:          store,
 		cfg:            cfg,
+		stopped:        make(map[string]bool),
 		ingressTargets: make(map[string]ingressEntry),
 		routerByVPC:    make(map[string]string),
 		ec2Containers:  make(map[string]string),
@@ -71,6 +74,14 @@ func (r *Reconciler) ReconcileNow(ctx context.Context, sessionID string) error {
 	if r.store == nil {
 		return nil
 	}
+	r.reconcileMu.Lock()
+	defer r.reconcileMu.Unlock()
+	r.mu.RLock()
+	isStopped := r.stopped[sessionID]
+	r.mu.RUnlock()
+	if isStopped {
+		return nil
+	}
 	vpcs, _ := ec2cp.ListTyped[ec2cp.VPC](ctx, r.store, sessionID, "vpc")
 	subnets, _ := ec2cp.ListTyped[ec2cp.Subnet](ctx, r.store, sessionID, "subnet")
 	igws, _ := ec2cp.ListTyped[ec2cp.InternetGateway](ctx, r.store, sessionID, "igw")
@@ -95,6 +106,11 @@ func (r *Reconciler) ReconcileNow(ctx context.Context, sessionID string) error {
 }
 
 func (r *Reconciler) TeardownSession(ctx context.Context, sessionID string) error {
+	r.mu.Lock()
+	r.stopped[sessionID] = true
+	r.mu.Unlock()
+	r.reconcileMu.Lock()
+	defer r.reconcileMu.Unlock()
 	ctrs, nets, vols, err := r.docker.ListByLabel(ctx, "aws-arena.session", sessionID)
 	if err != nil {
 		return err

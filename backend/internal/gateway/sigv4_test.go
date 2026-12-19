@@ -3,8 +3,38 @@ package gateway
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
+
+func TestSignRequestV4SignsAllXAmzHeaders(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPut, "https://172.18.0.2:9297/bucket/hello.txt", strings.NewReader("hi"))
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set("X-Amz-Sdk-Checksum-Algorithm", "CRC32")
+	req.Header.Set("X-Amz-Checksum-Crc32", "abcdef==")
+	req.Header.Set("X-Amz-Decoded-Content-Length", "2")
+	SignRequestV4(req, []byte("hi"), "AKIA", "SECRET", "us-east-1", "s3", time.Unix(1700000000, 0).UTC())
+	auth := req.Header.Get("Authorization")
+	for _, h := range []string{"x-amz-sdk-checksum-algorithm", "x-amz-checksum-crc32", "x-amz-decoded-content-length", "content-type", "host", "x-amz-content-sha256", "x-amz-date"} {
+		if !strings.Contains(auth, h) {
+			t.Errorf("expected SignedHeaders to include %q, got Authorization: %s", h, auth)
+		}
+	}
+}
+
+func TestDecodeAWSChunked(t *testing.T) {
+	wire := "c;chunk-signature=abc123\r\nhello-arena\n\r\n0;chunk-signature=def456\r\nx-amz-checksum-crc32:AAAA==\r\n\r\n"
+	got := string(DecodeAWSChunked([]byte(wire)))
+	if got != "hello-arena\n" {
+		t.Fatalf("expected %q, got %q", "hello-arena\n", got)
+	}
+
+	plain := "c\r\nhello-arena\n\r\n0\r\n\r\n"
+	if got2 := string(DecodeAWSChunked([]byte(plain))); got2 != "hello-arena\n" {
+		t.Fatalf("expected %q for unsigned chunked, got %q", "hello-arena\n", got2)
+	}
+}
 
 func TestParseSigV4CLIv2Variants(t *testing.T) {
 	t.Run("standard header", func(t *testing.T) {

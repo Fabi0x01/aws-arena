@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -76,8 +77,10 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 		}
 		if req.ScenarioID != "" && runner != nil && runner.Exec != nil {
 			if sc, ok := byID[req.ScenarioID]; ok && len(sc.SetupSteps) > 0 {
-				if vars, runErr := RunSteps(r.Context(), sc.SetupSteps, runner.Exec); runErr == nil {
-					runner.Vars = vars
+				vars, runErr := RunSteps(r.Context(), sc.SetupSteps, runner.Exec)
+				runner.Vars = vars
+				if runErr != nil {
+					log.Printf("scenario %s setup error: %v", req.ScenarioID, runErr)
 				}
 			}
 		}
@@ -130,10 +133,17 @@ func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Run
 			return
 		}
 		var deps CheckDeps
+		var vars map[string]string
 		if runner != nil {
 			deps = runner.Deps
+			vars = runner.Vars
 		}
-		results := EvaluateChecks(r.Context(), sc.Checks, deps)
+		checks := make([]CheckSpec, len(sc.Checks))
+		for i, c := range sc.Checks {
+			c.Params = substituteMap(c.Params, vars)
+			checks[i] = c
+		}
+		results := EvaluateChecks(r.Context(), checks, deps)
 		allPassed := len(results) > 0
 		for _, res := range results {
 			if res.Status != "PASS" {

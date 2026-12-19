@@ -2,8 +2,65 @@ package arena
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 )
+
+func TestAPIHandlerSubstitutesRunnerVarsIntoCheckParams(t *testing.T) {
+	fake := dockerctl.NewFakeClient()
+	sm := newTestSessionManager(t, fake)
+
+	var seenKeyID string
+	runner := &Runner{
+		Exec: func(context.Context, ActionStep) (map[string]any, error) {
+			return map[string]any{"KeyId": "key-live-123"}, nil
+		},
+		Deps: CheckDeps{
+			AssertKMS: func(_ context.Context, spec CheckSpec) (bool, string) {
+				seenKeyID, _ = spec.Params["key_id"].(string)
+				return seenKeyID == "key-live-123", seenKeyID
+			},
+		},
+	}
+	scens := []ScenarioEnvelope{{
+		ID:      "scen-vars",
+		Regions: []string{"us-east-1"},
+		SetupSteps: []ActionStep{{
+			ID:     "mk",
+			Type:   "aws.call",
+			Save:   map[string]string{"key_id": "KeyId"},
+			Params: map[string]any{},
+		}},
+		Checks: []CheckSpec{{
+			ID:     "c1",
+			Label:  "kms roundtrip",
+			Type:   "kms_crypto_assert",
+			Params: map[string]any{"key_id": "{{key_id}}"},
+		}},
+	}}
+
+	h := NewAPIHandler(sm, scens, runner)
+	startReq := httptest.NewRequest(http.MethodPost, "/api/arena/sessions", strings.NewReader(`{"scenario_id":"scen-vars"}`))
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created, got %d: %s", startRec.Code, startRec.Body.String())
+	}
+
+	chkReq := httptest.NewRequest(http.MethodPost, "/api/arena/sessions/current/check", nil)
+	chkRec := httptest.NewRecorder()
+	h.ServeHTTP(chkRec, chkReq)
+	if chkRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", chkRec.Code, chkRec.Body.String())
+	}
+	if seenKeyID != "key-live-123" {
+		t.Fatalf("expected substituted key_id=key-live-123, got %q", seenKeyID)
+	}
+}
 
 func TestEvaluateChecksCoversAll6M1Primitives(t *testing.T) {
 	passDeps := CheckDeps{

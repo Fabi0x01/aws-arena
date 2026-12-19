@@ -12,9 +12,15 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 )
 
-const (
-	caPath    = "/home/emulator/.aws/emulator/ca.pem"
-	credsPath = "/home/emulator/.aws/emulator/emulator_credentials"
+var (
+	caPaths = []string{
+		"/home/emulator/.aws/emulator/9297/ca.pem",
+		"/home/emulator/.aws/emulator/ca.pem",
+	}
+	credsPaths = []string{
+		"/home/emulator/.aws/emulator/9297/emulator_credentials",
+		"/home/emulator/.aws/emulator/emulator_credentials",
+	}
 )
 
 // Instance describes one running aws/aws-emulator container managed by AWS Arena.
@@ -127,11 +133,31 @@ func (m *Manager) Get(sessionID, accountID, region string) (*Instance, bool) {
 	return inst, ok
 }
 
+func (m *Manager) readFileAny(ctx context.Context, containerID string, paths []string) ([]byte, error) {
+	var lastErr error
+	for _, p := range paths {
+		if b, err := m.docker.CopyFromContainer(ctx, containerID, p); err == nil && len(b) > 0 {
+			return b, nil
+		} else if err != nil {
+			lastErr = err
+		}
+		// Docker /archive cannot read files inside --tmpfs mounts; fall back to exec cat.
+		if stdout, stderr, code, err := m.docker.Exec(ctx, containerID, []string{"cat", p}); err == nil && code == 0 && len(stdout) > 0 {
+			return []byte(stdout), nil
+		} else if err != nil {
+			lastErr = err
+		} else if stderr != "" {
+			lastErr = fmt.Errorf("cat %s (%d): %s", p, code, strings.TrimSpace(stderr))
+		}
+	}
+	return nil, lastErr
+}
+
 func (m *Manager) waitForBootstrapFiles(ctx context.Context, containerID string) ([]byte, []byte, error) {
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		ca, caErr := m.docker.CopyFromContainer(ctx, containerID, caPath)
-		creds, crErr := m.docker.CopyFromContainer(ctx, containerID, credsPath)
+		ca, caErr := m.readFileAny(ctx, containerID, caPaths)
+		creds, crErr := m.readFileAny(ctx, containerID, credsPaths)
 		if caErr == nil && crErr == nil && len(ca) > 0 && len(creds) > 0 {
 			return ca, creds, nil
 		}

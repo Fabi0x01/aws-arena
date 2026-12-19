@@ -88,3 +88,32 @@ func TestVPCRouterReconcileAirGapAndPrivateSubnetVPCE(t *testing.T) {
 		t.Errorf("isolated private subnet must NOT get a route to GatewayInternalAddr:\n%s", joined)
 	}
 }
+
+func TestReconcileNowIgnoredAfterTeardownSession(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "rec-stop.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	store := ec2cp.NewStore(d)
+	ctx := context.Background()
+	sid := "s-stopped"
+
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "vpc", "vpc-1", ec2cp.VPC{ID: "vpc-1", CidrBlock: "10.50.0.0/16", Region: "us-east-1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "subnet", "subnet-1", ec2cp.Subnet{ID: "subnet-1", VpcID: "vpc-1", CidrBlock: "10.50.1.0/24", RouterIP: "10.50.1.1", DNSIP: "10.50.1.2", Region: "us-east-1"})
+
+	fake := dockerctl.NewFakeClient()
+	r := New(fake, store, Config{
+		RouterImage:         "aws-arena/vpc-router:local",
+		GatewayInternalAddr: "172.30.0.2:4568",
+	})
+	if err := r.TeardownSession(ctx, sid); err != nil {
+		t.Fatalf("TeardownSession: %v", err)
+	}
+	if err := r.ReconcileNow(ctx, sid); err != nil {
+		t.Fatalf("ReconcileNow: %v", err)
+	}
+	if len(fake.Containers) != 0 || len(fake.Networks) != 0 {
+		t.Fatalf("expected 0 containers and 0 networks after teardown+reconcile, got containers=%d networks=%d", len(fake.Containers), len(fake.Networks))
+	}
+}

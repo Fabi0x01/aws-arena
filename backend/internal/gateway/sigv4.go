@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,9 +10,46 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// DecodeAWSChunked strips AWS SigV4/unsigned chunked framing and trailing checksums from body.
+// If body is not valid aws-chunked framing, it returns body unchanged.
+func DecodeAWSChunked(body []byte) []byte {
+	var out bytes.Buffer
+	rest := body
+	sawZero := false
+	for len(rest) > 0 {
+		idx := bytes.Index(rest, []byte("\r\n"))
+		if idx < 0 {
+			return body
+		}
+		header := string(rest[:idx])
+		if semi := strings.IndexByte(header, ';'); semi >= 0 {
+			header = header[:semi]
+		}
+		size, err := strconv.ParseInt(strings.TrimSpace(header), 16, 64)
+		if err != nil || size < 0 {
+			return body
+		}
+		rest = rest[idx+2:]
+		if size == 0 {
+			sawZero = true
+			break
+		}
+		if int64(len(rest)) < size+2 {
+			return body
+		}
+		out.Write(rest[:size])
+		rest = rest[size+2:]
+	}
+	if !sawZero {
+		return body
+	}
+	return out.Bytes()
+}
 
 // ParseSigV4 extracts AccessKeyID, region, service, payload hash, and presigned flag
 // from Authorization header (SigV4) or query-string presigned URLs (incl. AWS CLI v2 variants).
@@ -74,15 +112,17 @@ func SignRequestV4(req *http.Request, body []byte, accessKey, secretKey, region,
 	req.Host = host
 
 	headersToSign := map[string]string{
-		"host":                 host,
-		"x-amz-content-sha256": payloadHash,
-		"x-amz-date":           amzDate,
+		"host": host,
 	}
-	if ct := req.Header.Get("Content-Type"); ct != "" {
-		headersToSign["content-type"] = ct
-	}
-	if tgt := req.Header.Get("X-Amz-Target"); tgt != "" {
-		headersToSign["x-amz-target"] = tgt
+	for k, vals := range req.Header {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-amz-") || lk == "content-type" || lk == "content-md5" {
+			clean := make([]string, 0, len(vals))
+			for _, v := range vals {
+				clean = append(clean, strings.Join(strings.Fields(strings.TrimSpace(v)), " "))
+			}
+			headersToSign[lk] = strings.Join(clean, ",")
+		}
 	}
 
 	keys := make([]string, 0, len(headersToSign))

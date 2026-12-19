@@ -77,7 +77,11 @@ func VerifyEmulator(ctx context.Context, emu *emulator.Manager, _ *registry.Regi
 	client := &http.Client{
 		Timeout: 15 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+			TLSClientConfig: &tls.Config{
+				RootCAs:    pool,
+				ServerName: "localhost",
+				MinVersion: tls.VersionTLS12,
+			},
 		},
 	}
 
