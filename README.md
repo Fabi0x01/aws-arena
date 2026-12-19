@@ -36,11 +36,19 @@ Independent, local-first, open-source cloud simulation platform, Cloudscape Web 
 - EC2 containers run unprivileged (`--cap-drop ALL`, no Docker socket). Only `vpc-router` and the short-lived `netns` SG helper hold `CAP_NET_ADMIN`.
 - Outbound `0.0.0.0/0 → IGW/NAT` connects to the real internet by default; enable **Air-gapped mode** in the Arena Portal when testing offline or untrusted scenarios.
 
+## Milestone 2 Scope
+
+- **AWS Organizations (Go-authoritative):** Create organizations, OUs, member accounts, move accounts, and attach/detach multi-level Service Control Policies (SCPs) evaluated in the Gateway (Management Account always bypasses SCPs).
+- **Control Tower (Go-authoritative):** Landing Zone bootstrap (`Security` OU w/ `Log Archive` & `Audit`, plus `Sandbox` OU), Account Factory, Preventive Guardrails (materialized as real SCPs), and Detective Guardrails (continuous compliance checks over governed accounts).
+- **Lazy Multi-Account Emulators:** Each member account automatically spawns its own isolated hardened `aws/aws-emulator` container on first S3/KMS request.
+- **Console Account Switcher:** Quick-assume member accounts (`OrganizationAccountAccessRole`), manual Switch Role (`sts:AssumeRole`), and one-click return to Management Admin.
+
 ## Verification
 
 ```bash
 cd backend && go test ./... -race
 ./scripts/verify-m1.sh
+./scripts/verify-m2.sh
 ```
 
 ## License

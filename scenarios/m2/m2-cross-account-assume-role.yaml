@@ -1,0 +1,59 @@
+id: m2-cross-account-assume-role
+title: Cross-Account Audit Role Missing Read Permissions
+domain: Security
+difficulty: medium
+summary: Restore least-privilege S3 read permissions for a cross-account AuditReadRole in the Security member account.
+regions:
+  - us-east-1
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The Security member account contains an AuditReadRole trusted by the Management Account,
+  but it has no policy granting s3:GetObject on the audit-logs bucket. Assume into the Security
+  account and grant least-privilege s3:GetObject access to AuditReadRole.
+hints:
+  - "Assume arn:aws:iam::<security-account-id>:role/OrganizationAccountAccessRole using sts assume-role."
+  - "Attach or put an inline policy on AuditReadRole allowing s3:GetObject on arn:aws:s3:::audit-logs/*."
+setup_steps:
+  - id: org
+    type: aws.call
+    service: organizations
+    action: CreateOrganization
+    params: { FeatureSet: "ALL" }
+  - id: sec_acct
+    type: aws.call
+    service: organizations
+    action: CreateAccount
+    params: { AccountName: "Security", Email: "security@arena.local" }
+    save: { sec_acct_id: AccountId }
+  - id: audit_role
+    type: aws.call
+    account: "{{sec_acct_id}}"
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: "AuditReadRole"
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:root"},"Action":"sts:AssumeRole"}]}'
+solution_steps:
+  - id: grant_read
+    type: aws.call
+    account: "{{sec_acct_id}}"
+    service: iam
+    action: PutRolePolicy
+    params:
+      RoleName: "AuditReadRole"
+      PolicyName: "ReadAuditLogs"
+      PolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::audit-logs/*"}]}'
+checks:
+  - id: sec_exists
+    label: Security member account is active
+    type: aws_resource_assert
+    params: { kind: org_account, name: "Security" }
+  - id: can_read_logs
+    label: AuditReadRole allowed to call s3:GetObject on audit-logs
+    type: iam_simulate_call
+    params:
+      account_id: "{{sec_acct_id}}"
+      principal_arn: "arn:aws:iam::{{sec_acct_id}}:role/AuditReadRole"
+      action: "s3:GetObject"
+      resource: "arn:aws:s3:::audit-logs/2026.json"

@@ -38,20 +38,21 @@ setup_steps:
 		t.Fatal(err)
 	}
 	if _, err := LoadScenarios(badDir, reg); err == nil {
-		t.Fatalf("expected LoadScenarios to reject unsupported organizations:CreateAccount")
+		t.Fatalf("expected LoadScenarios to reject unsupported lambda:CreateFunction")
 	}
 }
 
 func TestRunStepsSubstitutesVarBindings(t *testing.T) {
 	steps := []ActionStep{
-		{ID: "s1", Type: "aws.call", Service: "ec2", Action: "CreateVpc", Params: map[string]any{"CidrBlock": "10.0.0.0/16"}, Save: map[string]string{"vpc_id": "VpcId"}},
-		{ID: "s2", Type: "aws.call", Service: "ec2", Action: "CreateSubnet", Params: map[string]any{"VpcId": "{{vpc_id}}", "CidrBlock": "10.0.1.0/24"}},
+		{ID: "s1", Type: "aws.call", Service: "organizations", Action: "CreateAccount", Save: map[string]string{"acct_id": "AccountId", "vpc_id": "VpcId"}},
+		{ID: "s2", Type: "aws.call", Account: "{{acct_id}}", Service: "ec2", Action: "CreateSubnet", Params: map[string]any{"VpcId": "{{vpc_id}}", "CidrBlock": "10.0.1.0/24"}},
 	}
-	var seenVpcID string
+	var seenVpcID, seenAccount string
 	vars, err := RunSteps(context.Background(), steps, func(_ context.Context, step ActionStep) (map[string]any, error) {
 		if step.ID == "s1" {
-			return map[string]any{"VpcId": "vpc-999"}, nil
+			return map[string]any{"AccountId": "222222222222", "VpcId": "vpc-999"}, nil
 		}
+		seenAccount = step.Account
 		if v, ok := step.Params["VpcId"].(string); ok {
 			seenVpcID = v
 		}
@@ -62,5 +63,8 @@ func TestRunStepsSubstitutesVarBindings(t *testing.T) {
 	}
 	if vars["vpc_id"] != "vpc-999" || seenVpcID != "vpc-999" {
 		t.Fatalf("expected vpc-999 substituted, got vars=%v seen=%q", vars, seenVpcID)
+	}
+	if seenAccount != "222222222222" {
+		t.Fatalf("expected account 222222222222 substituted, got %q", seenAccount)
 	}
 }

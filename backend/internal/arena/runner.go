@@ -15,6 +15,7 @@ func RunSteps(ctx context.Context, steps []ActionStep, exec ActionExecutor) (map
 	vars := make(map[string]string)
 	for _, st := range steps {
 		cp := st
+		cp.Account = substituteStr(st.Account, vars)
 		cp.Params = substituteMap(st.Params, vars)
 		cp.TargetInstance = substituteStr(st.TargetInstance, vars)
 		cp.Command = substituteStr(st.Command, vars)

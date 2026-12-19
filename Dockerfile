@@ -34,7 +34,7 @@ COPY scenarios /app/scenarios
 
 ENV ARENA_DB_PATH=/app/data/aws_arena.db \
     ARENA_REGISTRY_PATH=/app/registry/capabilities.yaml \
-    ARENA_SCENARIOS_DIR=/app/scenarios/m1 \
+    ARENA_SCENARIOS_DIR=/app/scenarios \
     ARENA_WEB_DIST=/app/web/arena \
     CONSOLE_WEB_DIST=/app/web/console \
     ARENA_MGMT_NETWORK=aws-arena-mgmt

@@ -1,0 +1,88 @@
+id: m2-control-tower-guardrails
+title: Remediate Control Tower Detective Guardrail Findings
+domain: Governance
+difficulty: medium
+summary: Remediate an unrestricted SSH (TCP/22) Security Group flagged by Control Tower inside a governed Sandbox account.
+regions:
+  - us-east-1
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Control Tower is enabled with the detective guardrail AWS-GR_DETECT_PUBLIC_SG_SSH monitoring the Sandbox OU.
+  The AppSandbox account has a Security Group exposing TCP port 22 to 0.0.0.0/0. Assume into AppSandbox and
+  revoke the public SSH ingress rule until the guardrail reports COMPLIANT.
+hints:
+  - "Inspect Control Tower compliance findings in the Console or via /api/console/controltower/overview."
+  - "Assume OrganizationAccountAccessRole in AppSandbox and run ec2 revoke-security-group-ingress for tcp/22."
+setup_steps:
+  - id: lz
+    type: aws.call
+    service: controltower
+    action: CreateLandingZone
+  - id: get_lz
+    type: aws.call
+    service: controltower
+    action: GetLandingZone
+    save: { sandbox_ou_id: sandbox_ou_id }
+  - id: enable_ssh_det
+    type: aws.call
+    service: controltower
+    action: EnableControl
+    params:
+      controlIdentifier: "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_PUBLIC_SG_SSH"
+      targetIdentifier: "{{sandbox_ou_id}}"
+  - id: app_acct
+    type: aws.call
+    service: controltower
+    action: ProvisionAccount
+    params:
+      AccountName: "AppSandbox"
+      Email: "app-sandbox@arena.local"
+      TargetOUId: "{{sandbox_ou_id}}"
+    save: { app_acct_id: Id }
+  - id: vpc
+    type: aws.call
+    account: "{{app_acct_id}}"
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: "10.70.0.0/16" }
+    save: { vpc_id: VpcId }
+  - id: sg
+    type: aws.call
+    account: "{{app_acct_id}}"
+    service: ec2
+    action: CreateSecurityGroup
+    params: { VpcId: "{{vpc_id}}", GroupName: "bastion-sg", GroupDescription: "Exposed SSH" }
+    save: { sg_id: GroupId }
+  - id: open_ssh
+    type: aws.call
+    account: "{{app_acct_id}}"
+    service: ec2
+    action: AuthorizeSecurityGroupIngress
+    params:
+      GroupId: "{{sg_id}}"
+      IpProtocol: "tcp"
+      FromPort: 22
+      ToPort: 22
+      CidrIp: "0.0.0.0/0"
+solution_steps:
+  - id: revoke_ssh
+    type: aws.call
+    account: "{{app_acct_id}}"
+    service: ec2
+    action: RevokeSecurityGroupIngress
+    params:
+      GroupId: "{{sg_id}}"
+      IpPermissions.1.IpProtocol: "tcp"
+      IpPermissions.1.FromPort: 22
+      IpPermissions.1.ToPort: 22
+      IpPermissions.1.IpRanges.1.CidrIp: "0.0.0.0/0"
+checks:
+  - id: det_enabled
+    label: Control Tower SSH detective guardrail enabled
+    type: aws_resource_assert
+    params: { kind: ct_control, control_id: "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_PUBLIC_SG_SSH" }
+  - id: ssh_compliant
+    label: Zero NON_COMPLIANT SSH findings across Sandbox OU
+    type: aws_resource_assert
+    params: { kind: ct_compliance, control_id: "arn:aws:controltower:us-east-1::control/AWS-GR_DETECT_PUBLIC_SG_SSH" }

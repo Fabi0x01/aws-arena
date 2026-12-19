@@ -1,0 +1,84 @@
+id: m2-scp-locks-out-workload
+title: Service Control Policy Blocks Workload Account Writes
+domain: Governance
+difficulty: medium
+summary: Diagnose why an administrator role in a member account cannot write to S3 due to an OU-level Service Control Policy.
+regions:
+  - us-east-1
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The Workload member account inside the Production OU cannot execute s3:PutObject even though its
+  OrganizationAccountAccessRole has AdministratorAccess. Inspect the SCPs attached to the Production OU,
+  remove the s3:PutObject deny while keeping ec2:TerminateInstances blocked for safety.
+hints:
+  - "Inspect attached policies using: aws organizations list-policies-for-target --target-id <production-ou-id> --filter SERVICE_CONTROL_POLICY"
+  - "Remember: the Management Account bypasses SCPs, while member accounts are evaluated against every level (Root -> OU -> Account)."
+setup_steps:
+  - id: org
+    type: aws.call
+    service: organizations
+    action: CreateOrganization
+    params: { FeatureSet: "ALL" }
+  - id: roots
+    type: aws.call
+    service: organizations
+    action: ListRoots
+    save: { root_id: Id }
+  - id: ou
+    type: aws.call
+    service: organizations
+    action: CreateOrganizationalUnit
+    params: { ParentId: "{{root_id}}", Name: "Production" }
+    save: { ou_id: Id }
+  - id: acct
+    type: aws.call
+    service: organizations
+    action: CreateAccount
+    params: { AccountName: "Workload", Email: "workload@arena.local" }
+    save: { acct_id: AccountId }
+  - id: move
+    type: aws.call
+    service: organizations
+    action: MoveAccount
+    params: { AccountId: "{{acct_id}}", SourceParentId: "{{root_id}}", DestinationParentId: "{{ou_id}}" }
+  - id: scp
+    type: aws.call
+    service: organizations
+    action: CreatePolicy
+    params:
+      Name: "DenyS3AndTerminate"
+      Description: "Blocks S3 writes and instance termination"
+      Type: "SERVICE_CONTROL_POLICY"
+      Content: '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:PutObject","ec2:TerminateInstances"],"Resource":"*"}]}'
+    save: { policy_id: Id }
+  - id: attach
+    type: aws.call
+    service: organizations
+    action: AttachPolicy
+    params: { PolicyId: "{{policy_id}}", TargetId: "{{ou_id}}" }
+solution_steps:
+  - id: fix_scp
+    type: aws.call
+    service: organizations
+    action: UpdatePolicy
+    params:
+      PolicyId: "{{policy_id}}"
+      Content: '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["ec2:TerminateInstances"],"Resource":"*"}]}'
+checks:
+  - id: acct_exists
+    label: Workload member account is active
+    type: aws_resource_assert
+    params: { kind: org_account, name: "Workload" }
+  - id: scp_exists
+    label: DenyS3AndTerminate SCP exists
+    type: aws_resource_assert
+    params: { kind: org_scp, name: "DenyS3AndTerminate" }
+  - id: s3_put_allowed
+    label: Workload admin role can execute s3:PutObject
+    type: iam_simulate_call
+    params:
+      account_id: "{{acct_id}}"
+      principal_arn: "arn:aws:iam::{{acct_id}}:role/OrganizationAccountAccessRole"
+      action: "s3:PutObject"
+      resource: "arn:aws:s3:::workload-data/app.json"
