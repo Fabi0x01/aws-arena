@@ -144,9 +144,15 @@ import json, sys
 d = json.load(sys.stdin)
 assert any(a.get("addonName") == "coredns" for a in d.get("addons", [])), "missing coredns addon"
 '
-  POD=$(curl -fsS "${RESOLVE_ARGS[@]}" "$CONSOLE/api/console/eks/clusters/m11-eks/workloads?region=us-east-1" | python3 -c 'import json,sys; ps=[p["name"] for p in json.load(sys.stdin).get("pods",[]) if p["namespace"]=="kube-system"]; print(ps[0] if ps else "")')
+  POD=$(curl -fsS "${RESOLVE_ARGS[@]}" "$CONSOLE/api/console/eks/clusters/m11-eks/workloads?region=us-east-1" | python3 -c 'import json,sys; ps=[p["name"] for p in json.load(sys.stdin).get("pods",[]) if p["namespace"]=="kube-system" and p.get("status")=="Running"]; print(ps[0] if ps else "")')
   if [ -n "$POD" ]; then
-    curl -fsS "${RESOLVE_ARGS[@]}" "$CONSOLE/api/console/eks/clusters/m11-eks/pods/kube-system/${POD}/logs?tail=50&region=us-east-1" | grep -q '"logs"'
+    LOGS_BODY=$(curl -sS -w "\n%{http_code}" "${RESOLVE_ARGS[@]}" "$CONSOLE/api/console/eks/clusters/m11-eks/pods/kube-system/${POD}/logs?tail=50&region=us-east-1")
+    LOGS_CODE=$(tail -n1 <<<"$LOGS_BODY")
+    if [ "$LOGS_CODE" != "200" ]; then
+      echo "FAIL: pod logs returned HTTP $LOGS_CODE for pod=$POD: $LOGS_BODY" >&2
+      exit 1
+    fi
+    grep -q '"logs"' <<<"$LOGS_BODY"
   fi
   aws --endpoint-url "$GW" --region us-east-1 eks delete-addon --cluster-name m11-eks --addon-name coredns >/dev/null
   aws --endpoint-url "$GW" --region us-east-1 eks delete-cluster --name m11-eks >/dev/null
