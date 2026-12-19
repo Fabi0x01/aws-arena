@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -22,15 +23,19 @@ import (
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bff"
+	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/doctor"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/edge"
+	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/imds"
+	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
@@ -111,10 +116,29 @@ func main() {
 	var defaultCallersMu sync.RWMutex
 	defaultCallers := make(map[string]*sts.CallerIdentity)
 	var gw, internalGW *gateway.Gateway
+
+	lambdaStore := lambda.NewStore(store)
+	lambdaPool := lambda.NewPool(docker, ec2Store, rec, stsSvc, envOr("ARENA_LAMBDA_IMAGE", "aws-arena/lambda-runtime:local"))
+	lambdaSvc := lambda.NewService(lambdaStore, lambdaPool, iamStore, eval, ec2Store)
+	elbv2Store := elbv2.NewStore(store)
+	elbv2Svc := elbv2.NewService(elbv2Store, ec2Store, rec, docker)
+	tcpProxies := elbv2.NewTCPProxyManager(docker, elbv2Store, ec2Store, rec, envOr("ARENA_ROUTER_IMAGE", "aws-arena/vpc-router:local"))
+	ctTrailSvc := cloudtrail.NewService(store)
+	var edgeBridge *edge.Bridge
+	var lambdaPoller *lambda.Poller
+
 	sm := arena.NewSessionManager(store, docker, emu, func(ctx context.Context, sid string) error {
 		defaultCallersMu.Lock()
 		delete(defaultCallers, sid)
 		defaultCallersMu.Unlock()
+		if lambdaPoller != nil {
+			lambdaPoller.StopSession(sid)
+		}
+		_ = lambdaPool.StopSession(ctx, sid)
+		_ = tcpProxies.StopSession(ctx, sid)
+		if edgeBridge != nil {
+			edgeBridge.ClearSession(sid)
+		}
 		stsSvc.PurgeSession(sid)
 		eval.Invalidate(sid)
 		if gw != nil {
@@ -165,9 +189,12 @@ func main() {
 	rec.Start(ctx, ec2Svc.Events())
 
 	services := map[string]gateway.ServiceHandler{
-		"ec2":           ec2Svc,
-		"organizations": orgsSvc,
-		"controltower":  ctSvc,
+		"ec2":                  ec2Svc,
+		"organizations":        orgsSvc,
+		"controltower":         ctSvc,
+		"lambda":               lambdaSvc,
+		"elasticloadbalancing": elbv2Svc,
+		"cloudtrail":           ctTrailSvc,
 	}
 	scpLookup := func(sctx context.Context, sid, acctID string) (string, [][]iam.PolicyDoc, error) {
 		return orgsStore.ResolveSCPChain(sctx, sid, acctID)
@@ -216,6 +243,56 @@ func main() {
 		return id
 	}
 
+	edgeBridge = edge.NewBridge(lambdaSvc, elbv2Svc, gw, seedCaller, sm)
+	lambdaPoller = lambda.NewPoller(lambdaSvc, gw, stsSvc)
+	lambdaSvc.SetLogSink(func(lctx context.Context, sid, acct, reg, logGroup, message string) {
+		caller := seedCaller(sid)
+		if caller == nil || gw == nil {
+			return
+		}
+		if acct != "" && acct != caller.AccountID {
+			roleARN := fmt.Sprintf("arn:aws:iam::%s:role/OrganizationAccountAccessRole", acct)
+			if assumed, err := stsSvc.AssumeRoleInternal(lctx, caller, roleARN, "lambda-logs", "", "", 900); err == nil && assumed != nil {
+				caller = assumed
+			}
+		}
+		callLogs := func(op string, body map[string]any) {
+			raw, _ := json.Marshal(body)
+			req, _ := http.NewRequestWithContext(lctx, http.MethodPost, "/", bytes.NewReader(raw))
+			req.Header.Set("X-Amz-Target", "Logs_20140328."+op)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
+				req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+			}
+			gateway.SignRequestV4(req, raw, caller.AccessKeyID, caller.SecretAccessKey, reg, "logs", time.Now().UTC())
+			rr := httptest.NewRecorder()
+			gw.ServeHTTP(rr, req)
+		}
+		streamName := "arena/" + time.Now().UTC().Format("2006-01-02")
+		callLogs("CreateLogGroup", map[string]any{"logGroupName": logGroup})
+		callLogs("CreateLogStream", map[string]any{"logGroupName": logGroup, "logStreamName": streamName})
+		callLogs("PutLogEvents", map[string]any{
+			"logGroupName":  logGroup,
+			"logStreamName": streamName,
+			"logEvents": []map[string]any{{
+				"timestamp": time.Now().UTC().UnixMilli(),
+				"message":   message,
+			}},
+		})
+	})
+	go func() {
+		ticker := time.NewTicker(1 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				lambdaPool.EvictIdle(ctx)
+			}
+		}
+	}()
+
 	scenDir := envOr("ARENA_SCENARIOS_DIR", "/app/scenarios")
 	if _, err := os.Stat(scenDir); err != nil {
 		scenDir = filepath.Join("..", "scenarios")
@@ -225,10 +302,24 @@ func main() {
 		log.Fatalf("load scenarios: %v", err)
 	}
 
+	termHandler := terminal.NewHandler(docker, ec2Store, sm)
+	termHandler.SetIAM(iamStore, eval)
+	termHandler.SetSCPLookup(scpLookup)
+	termHandler.SetDefaultCaller(seedCaller)
+	termHandler.SetCallerResolver(func(r *http.Request, sid string) *sts.CallerIdentity {
+		if c, err := r.Cookie("arena_console_ak"); err == nil && c.Value != "" {
+			if id, ok := stsSvc.ResolveAccessKey(c.Value); ok && id.SessionID == sid {
+				return id
+			}
+		}
+		return seedCaller(sid)
+	})
+
 	runner := &arena.Runner{
 		Exec: buildActionExecutor(gw, stsSvc, seedCaller, sm, ec2Store, docker),
-		Deps: buildCheckDeps(sm, ec2Store, iamStore, eval, gw, orgsStore, ctSvc, seedCaller),
+		Deps: buildCheckDeps(sm, ec2Store, iamStore, eval, gw, orgsStore, ctSvc, lambdaSvc, elbv2Svc, ctTrailSvc, termHandler, seedCaller),
 		OnSessionStarted: func(sess *arena.Session) string {
+			lambdaPoller.StartSession(sess.ID)
 			id := seedCaller(sess.ID)
 			if id == nil {
 				return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, sess.Regions[0])
@@ -247,17 +338,13 @@ func main() {
 		Gateway:       gw,
 		Orgs:          orgsSvc,
 		ControlTower:  ctSvc,
+		Lambda:        lambdaSvc,
+		ELBv2:         elbv2Svc,
+		TCPProxies:    tcpProxies,
+		CloudTrail:    ctTrailSvc,
+		Edge:          edgeBridge,
+		Terminal:      termHandler,
 		DefaultCaller: seedCaller,
-	})
-	termHandler := terminal.NewHandler(docker, ec2Store, sm)
-	termHandler.SetDefaultCaller(seedCaller)
-	termHandler.SetCallerResolver(func(r *http.Request, sid string) *sts.CallerIdentity {
-		if c, err := r.Cookie("arena_console_ak"); err == nil && c.Value != "" {
-			if id, ok := stsSvc.ResolveAccessKey(c.Value); ok && id.SessionID == sid {
-				return id
-			}
-		}
-		return seedCaller(sid)
 	})
 	imdsSrv := imds.NewServer(ec2Store, iamStore, stsSvc, func() string {
 		if s := sm.Active(); s != nil {
@@ -289,7 +376,38 @@ func main() {
 				termHandler.ServeEC2(w, r, instID)
 				return
 			}
+			if strings.HasPrefix(r.URL.Path, "/ws/terminal/ssm/") {
+				instID := strings.TrimPrefix(r.URL.Path, "/ws/terminal/ssm/")
+				termHandler.ServeSSM(w, r, instID)
+				return
+			}
 			consoleSPA.ServeHTTP(w, r)
+		case strings.HasSuffix(host, ".alb.ingress.localhost") || strings.HasSuffix(host, ".nlb.ingress.localhost"):
+			sess := sm.Active()
+			if sess == nil {
+				http.Error(w, "no active session", http.StatusServiceUnavailable)
+				return
+			}
+			routerName, targetIP, port, fixedStatus, fixedBody, ok := elbv2Svc.RouteHTTP(r.Context(), sess.ID, host, r.URL.Path)
+			if !ok {
+				http.Error(w, "load balancer not found", http.StatusNotFound)
+				return
+			}
+			if fixedStatus > 0 {
+				w.WriteHeader(fixedStatus)
+				_, _ = w.Write([]byte(fixedBody))
+				return
+			}
+			stdout, stderr, code, err := docker.Exec(r.Context(), routerName, []string{"curl", "-sS", "-m", "5", fmt.Sprintf("http://%s:%d%s", targetIP, port, r.URL.RequestURI())})
+			if err != nil || code != 0 {
+				http.Error(w, "upstream unreachable via VPC: "+stderr, http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte(stdout))
+		case strings.HasSuffix(host, ".apigw.ingress.localhost"):
+			edgeBridge.ServeAPIGW(w, r)
+		case strings.HasSuffix(host, ".cf.ingress.localhost"):
+			edgeBridge.ServeCloudFront(w, r)
 		case strings.HasSuffix(host, ".ingress.localhost"):
 			routerName, targetIP, port, ok := rec.ResolveIngressTarget(host)
 			if !ok {
@@ -429,6 +547,110 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 			body = b
 			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, controlTowerPath(step.Action), bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
+		case "lambda":
+			params := make(map[string]any, len(step.Params))
+			for k, v := range step.Params {
+				params[k] = v
+			}
+			if codeText, ok := params["CodeText"].(string); ok && codeText != "" {
+				delete(params, "CodeText")
+				fname := "index.py"
+				if rt, ok := params["Runtime"].(string); ok && strings.HasPrefix(strings.ToLower(rt), "node") {
+					fname = "index.mjs"
+				} else if rt, ok := params["Runtime"].(string); ok && strings.HasPrefix(strings.ToLower(rt), "provided") {
+					fname = "bootstrap"
+				}
+				var buf bytes.Buffer
+				zw := zip.NewWriter(&buf)
+				if fw, err := zw.Create(fname); err == nil {
+					_, _ = fw.Write([]byte(codeText))
+				}
+				_ = zw.Close()
+				params["Code"] = map[string]any{"ZipFile": base64.StdEncoding.EncodeToString(buf.Bytes())}
+			}
+			vpcCfg := map[string]any{}
+			if sids, ok := params["SubnetIds"].(string); ok && sids != "" {
+				delete(params, "SubnetIds")
+				vpcCfg["SubnetIds"] = strings.Split(sids, ",")
+			}
+			if sgids, ok := params["SecurityGroupIds"].(string); ok && sgids != "" {
+				delete(params, "SecurityGroupIds")
+				vpcCfg["SecurityGroupIds"] = strings.Split(sgids, ",")
+			}
+			if len(vpcCfg) > 0 {
+				params["VpcConfig"] = vpcCfg
+			}
+			path := "/2015-03-31/functions"
+			method := http.MethodPost
+			switch step.Action {
+			case "CreateEventSourceMapping":
+				path = "/2015-03-31/event-source-mappings"
+			case "AddPermission":
+				fn := fmt.Sprint(params["FunctionName"])
+				delete(params, "FunctionName")
+				path = "/2015-03-31/functions/" + url.PathEscape(fn) + "/policy"
+			case "DeleteFunction":
+				method = http.MethodDelete
+				path = "/2015-03-31/functions/" + url.PathEscape(fmt.Sprint(params["FunctionName"]))
+			}
+			b, _ := json.Marshal(params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+		case "sqs":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("X-Amz-Target", "AmazonSQS."+step.Action)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+		case "dynamodb":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("X-Amz-Target", "DynamoDB_20120810."+step.Action)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+		case "kinesis":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("X-Amz-Target", "Kinesis_20131202."+step.Action)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		case "secretsmanager":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("X-Amz-Target", "secretsmanager."+step.Action)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		case "ssm":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("X-Amz-Target", "AmazonSSM."+step.Action)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		case "logs":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("X-Amz-Target", "Logs_20140328."+step.Action)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		case "events":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("X-Amz-Target", "AWSEvents."+step.Action)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		case "states":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("X-Amz-Target", "AWSStepFunctions."+step.Action)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+		case "cognito-idp":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("X-Amz-Target", "AWSCognitoIdentityProviderService."+step.Action)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
 		default:
 			vals := url.Values{"Action": {step.Action}}
 			for k, v := range step.Params {
@@ -548,7 +770,7 @@ func effectiveSubnetNACL(acls []ec2cp.NetworkAcl, vpcID, subnetID string) (ec2cp
 	return ec2cp.NetworkAcl{}, false
 }
 
-func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, orgsStore *orgs.Store, ctSvc *controltower.Service, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {
+func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, orgsStore *orgs.Store, ctSvc *controltower.Service, lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, ctTrailSvc *cloudtrail.Service, termHandler *terminal.Handler, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {
 	return arena.CheckDeps{
 		AssertResource: func(ctx context.Context, spec arena.CheckSpec) (bool, string) {
 			sess := sm.Active()
@@ -654,6 +876,85 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 					return true, "all governed resources COMPLIANT"
 				}
 				return false, fmt.Sprintf("%d NON_COMPLIANT finding(s)", nonCompliant)
+			case "alb_target_health":
+				tgARN := fmt.Sprint(spec.Params["target_group_arn"])
+				tgName := fmt.Sprint(spec.Params["target_group_name"])
+				if tgARN == "<nil>" {
+					tgARN = ""
+				}
+				if tgName == "<nil>" {
+					tgName = ""
+				}
+				tgs, _ := elbv2.ListByAccount[elbv2.TargetGroup](ctx, elbv2Svc.Store(), sess.ID, acctID, "tg")
+				for _, tg := range tgs {
+					if (tgARN != "" && tg.ARN != tgARN) || (tgName != "" && tg.Name != tgName) {
+						continue
+					}
+					hs := elbv2Svc.EvaluateTargetHealth(ctx, sess.ID, tg)
+					for _, h := range hs {
+						if h.State == "healthy" {
+							return true, fmt.Sprintf("target %s healthy in %s", h.TargetID, tg.Name)
+						}
+					}
+					if len(hs) > 0 {
+						return false, fmt.Sprintf("target %s unhealthy: %s (%s)", hs[0].TargetID, hs[0].Reason, hs[0].Description)
+					}
+					return false, "target group " + tg.Name + " has no registered targets"
+				}
+				return false, "target group not found"
+			case "lambda_event_source":
+				fnName := fmt.Sprint(spec.Params["function_name"])
+				esms, _ := lambdaSvc.Store().ListEventSources(ctx, sess.ID, acctID)
+				for _, e := range esms {
+					if (fnName == "" || fnName == "<nil>" || e.FunctionName == fnName) && e.State == "Enabled" {
+						return true, "event source mapping enabled: " + e.UUID
+					}
+				}
+				return false, "no enabled event source mapping for " + fnName
+			case "ssm_ready":
+				instID := fmt.Sprint(spec.Params["instance_id"])
+				if instID == "" || instID == "<nil>" {
+					return false, "missing instance_id"
+				}
+				st, msg := termHandler.CheckSSMReadiness(ctx, sess.ID, acctID, instID)
+				if st == http.StatusOK {
+					return true, "SSM Session Manager ready for " + instID
+				}
+				return false, msg
+			case "cloudtrail_audit":
+				svcF := fmt.Sprint(spec.Params["service"])
+				actF := fmt.Sprint(spec.Params["action"])
+				if svcF == "<nil>" {
+					svcF = ""
+				}
+				if actF == "<nil>" {
+					actF = ""
+				}
+				evs, err := ctTrailSvc.QueryAuditEvents(ctx, sess.ID, acctID, svcF, actF, "", 10)
+				if err != nil {
+					return false, err.Error()
+				}
+				if len(evs) > 0 {
+					return true, fmt.Sprintf("found %d audit event(s)", len(evs))
+				}
+				return false, "no matching CloudTrail audit event found"
+			case "secret":
+				name := fmt.Sprint(spec.Params["name"])
+				caller := getCaller(sess.ID)
+				if caller == nil {
+					return false, "no caller"
+				}
+				raw, _ := json.Marshal(map[string]string{"SecretId": name})
+				req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(raw))
+				req.Header.Set("X-Amz-Target", "secretsmanager.DescribeSecret")
+				req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+				gateway.SignRequestV4(req, raw, caller.AccessKeyID, caller.SecretAccessKey, sess.Regions[0], "secretsmanager", time.Now().UTC())
+				rr := httptest.NewRecorder()
+				gw.ServeHTTP(rr, req)
+				if rr.Code == http.StatusOK {
+					return true, "secret exists: " + name
+				}
+				return false, fmt.Sprintf("secret %s returned HTTP %d", name, rr.Code)
 			}
 			return false, "unrecognized resource assertion"
 		},
@@ -843,6 +1144,34 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				}
 			}
 			return false, "no private DNS endpoint for " + host
+		},
+		InvokeLambda: func(ctx context.Context, spec arena.CheckSpec) (bool, string) {
+			sess := sm.Active()
+			if sess == nil {
+				return false, "no active session"
+			}
+			acctID := fmt.Sprint(spec.Params["account_id"])
+			if acctID == "" || acctID == "<nil>" {
+				acctID = sess.AccountID
+			}
+			fnName := fmt.Sprint(spec.Params["function_name"])
+			payloadStr := "{}"
+			if p, ok := spec.Params["payload"].(string); ok && p != "" {
+				payloadStr = p
+			}
+			res, err := lambdaSvc.Invoke(ctx, sess.ID, acctID, sess.Regions[0], fnName, []byte(payloadStr), "RequestResponse", "Tail")
+			if err != nil {
+				return false, "lambda invoke error: " + err.Error()
+			}
+			if expectNoErr, _ := spec.Params["expect_no_error"].(bool); expectNoErr && res.FunctionError != "" {
+				return false, fmt.Sprintf("lambda returned FunctionError %s: %s", res.FunctionError, string(res.Payload))
+			}
+			if expectContains, ok := spec.Params["expect_contains"].(string); ok && expectContains != "" {
+				if !strings.Contains(string(res.Payload), expectContains) {
+					return false, fmt.Sprintf("payload %q does not contain %q", string(res.Payload), expectContains)
+				}
+			}
+			return true, fmt.Sprintf("lambda %s invoked OK (%d)", fnName, res.StatusCode)
 		},
 		ExecEC2: func(context.Context, arena.CheckSpec) (bool, string) {
 			return false, "exec check not configured"

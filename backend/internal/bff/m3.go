@@ -1,0 +1,634 @@
+package bff
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
+	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
+	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
+)
+
+func zipSingleFile(filename, content string) (string, error) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create(filename)
+	if err != nil {
+		return "", err
+	}
+	if _, err := w.Write([]byte(content)); err != nil {
+		return "", err
+	}
+	if err := zw.Close(); err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+}
+
+func defaultFilenameForRuntime(rt string) string {
+	r := strings.ToLower(rt)
+	if strings.HasPrefix(r, "node") {
+		return "index.mjs"
+	}
+	if strings.HasPrefix(r, "provided") {
+		return "bootstrap"
+	}
+	return "index.py"
+}
+
+func (h *Handler) registerM3Routes() {
+	// --- Lambda ---
+	h.mux.HandleFunc("GET /api/console/lambda/functions", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		if h.deps.Lambda == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"functions": []any{}, "event_sources": []any{}})
+			return
+		}
+		fns, _ := h.deps.Lambda.Store().ListFunctions(r.Context(), sess.ID, acct, sess.Regions[0])
+		if fns == nil {
+			fns = []lambda.FunctionConfig{}
+		}
+		esms, _ := h.deps.Lambda.Store().ListEventSources(r.Context(), sess.ID, acct)
+		if esms == nil {
+			esms = []lambda.EventSourceMapping{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"functions": fns, "event_sources": esms})
+	})
+
+	h.mux.HandleFunc("POST /api/console/lambda/functions", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
+		var req struct {
+			FunctionName     string            `json:"function_name"`
+			Runtime          string            `json:"runtime"`
+			Handler          string            `json:"handler"`
+			Role             string            `json:"role"`
+			CodeText         string            `json:"code_text"`
+			ZipBase64        string            `json:"zip_base64"`
+			Env              map[string]string `json:"env"`
+			SubnetIDs        []string          `json:"subnet_ids"`
+			SecurityGroupIDs []string          `json:"security_group_ids"`
+			Timeout          int               `json:"timeout"`
+			MemorySize       int               `json:"memory_size"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if req.FunctionName == "" || req.Role == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "function_name and role are required"})
+			return
+		}
+		zipB64 := req.ZipBase64
+		if zipB64 == "" && req.CodeText != "" {
+			z, err := zipSingleFile(defaultFilenameForRuntime(req.Runtime), req.CodeText)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			zipB64 = z
+		}
+		payload := map[string]any{
+			"FunctionName": req.FunctionName,
+			"Runtime":      req.Runtime,
+			"Handler":      req.Handler,
+			"Role":         req.Role,
+			"Code":         map[string]any{"ZipFile": zipB64},
+		}
+		if req.Timeout > 0 {
+			payload["Timeout"] = req.Timeout
+		}
+		if req.MemorySize >= 128 {
+			payload["MemorySize"] = req.MemorySize
+		}
+		if len(req.Env) > 0 {
+			payload["Environment"] = map[string]any{"Variables": req.Env}
+		}
+		if len(req.SubnetIDs) > 0 || len(req.SecurityGroupIDs) > 0 {
+			payload["VpcConfig"] = map[string]any{
+				"SubnetIds":        req.SubnetIDs,
+				"SecurityGroupIds": req.SecurityGroupIDs,
+			}
+		}
+		raw, _ := json.Marshal(payload)
+		code, respBody := h.callGateway(r.Context(), caller, sess.Regions[0], "lambda", http.MethodPost, "/2015-03-31/functions",
+			map[string]string{"Content-Type": "application/json"}, raw)
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": respBody})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(respBody))
+	})
+
+	h.mux.HandleFunc("POST /api/console/lambda/functions/{name}/invoke", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
+		name := r.PathValue("name")
+		var req struct {
+			Payload string `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if strings.TrimSpace(req.Payload) == "" {
+			req.Payload = "{}"
+		}
+		code, respBody := h.callGateway(r.Context(), caller, sess.Regions[0], "lambda", http.MethodPost,
+			"/2015-03-31/functions/"+url.PathEscape(name)+"/invocations",
+			map[string]string{"Content-Type": "application/json", "X-Amz-Log-Type": "Tail"},
+			[]byte(req.Payload))
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": respBody})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status_code": code,
+			"payload":     respBody,
+		})
+	})
+
+	h.mux.HandleFunc("POST /api/console/lambda/functions/{name}/delete", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
+		name := r.PathValue("name")
+		code, respBody := h.callGateway(r.Context(), caller, sess.Regions[0], "lambda", http.MethodDelete,
+			"/2015-03-31/functions/"+url.PathEscape(name), nil, nil)
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": respBody})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+	})
+
+	// --- ELBv2 ---
+	h.mux.HandleFunc("GET /api/console/elbv2/overview", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		if h.deps.ELBv2 == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"load_balancers": []any{}, "target_groups": []any{}, "listeners": []any{}, "rules": []any{}})
+			return
+		}
+		lbs, _ := elbv2.ListByAccount[elbv2.LoadBalancer](r.Context(), h.deps.ELBv2.Store(), sess.ID, acct, "lb")
+		tgs, _ := elbv2.ListByAccount[elbv2.TargetGroup](r.Context(), h.deps.ELBv2.Store(), sess.ID, acct, "tg")
+		listeners, _ := elbv2.ListByAccount[elbv2.Listener](r.Context(), h.deps.ELBv2.Store(), sess.ID, acct, "listener")
+		rules, _ := elbv2.ListByAccount[elbv2.Rule](r.Context(), h.deps.ELBv2.Store(), sess.ID, acct, "rule")
+		type tgView struct {
+			elbv2.TargetGroup
+			Health []elbv2.TargetHealthDesc `json:"health"`
+		}
+		tgViews := make([]tgView, 0, len(tgs))
+		for _, tg := range tgs {
+			tgViews = append(tgViews, tgView{
+				TargetGroup: tg,
+				Health:      h.deps.ELBv2.EvaluateTargetHealth(r.Context(), sess.ID, tg),
+			})
+		}
+		if lbs == nil {
+			lbs = []elbv2.LoadBalancer{}
+		}
+		if listeners == nil {
+			listeners = []elbv2.Listener{}
+		}
+		if rules == nil {
+			rules = []elbv2.Rule{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"load_balancers": lbs,
+			"target_groups":  tgViews,
+			"listeners":      listeners,
+			"rules":          rules,
+		})
+	})
+
+	h.mux.HandleFunc("POST /api/console/elbv2/load-balancers", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
+		var req struct {
+			Name             string   `json:"name"`
+			Type             string   `json:"type"`
+			Scheme           string   `json:"scheme"`
+			SubnetIDs        []string `json:"subnet_ids"`
+			SecurityGroupIDs []string `json:"security_group_ids"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		form := url.Values{
+			"Action": {"CreateLoadBalancer"},
+			"Name":   {req.Name},
+			"Type":   {req.Type},
+			"Scheme": {req.Scheme},
+		}
+		for i, sid := range req.SubnetIDs {
+			form.Set("Subnets.member."+itoa(i+1), sid)
+		}
+		for i, sg := range req.SecurityGroupIDs {
+			form.Set("SecurityGroups.member."+itoa(i+1), sg)
+		}
+		code, respBody := h.callGateway(r.Context(), caller, sess.Regions[0], "elasticloadbalancing", http.MethodPost, "/",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(form.Encode()))
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": respBody})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]string{"xml": respBody})
+	})
+
+	// --- Edge (API Gateway v1/v2, Cognito, CloudFront) ---
+	h.mux.HandleFunc("GET /api/console/edge/overview", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		errs := map[string]string{}
+		out := map[string]any{
+			"rest_apis":     []any{},
+			"http_apis":     []any{},
+			"user_pools":    []any{},
+			"distributions": []any{},
+			"errors":        errs,
+		}
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+		reg := sess.Regions[0]
+
+		if code, body := h.callGateway(r.Context(), caller, reg, "apigateway", http.MethodGet, "/restapis", nil, nil); code < 400 {
+			var parsed struct {
+				Item  []any `json:"item"`
+				Items []any `json:"items"`
+			}
+			if json.Unmarshal([]byte(body), &parsed) == nil {
+				if parsed.Item != nil {
+					out["rest_apis"] = parsed.Item
+				} else if parsed.Items != nil {
+					out["rest_apis"] = parsed.Items
+				}
+			}
+		} else {
+			errs["apigateway"] = body
+		}
+
+		if code, body := h.callGateway(r.Context(), caller, reg, "apigateway", http.MethodGet, "/v2/apis", nil, nil); code < 400 {
+			var parsed struct {
+				Items []any `json:"items"`
+			}
+			if json.Unmarshal([]byte(body), &parsed) == nil && parsed.Items != nil {
+				out["http_apis"] = parsed.Items
+			}
+		} else {
+			errs["apigatewayv2"] = body
+		}
+
+		if code, body := h.callGateway(r.Context(), caller, reg, "cognito-idp", http.MethodPost, "/",
+			map[string]string{"X-Amz-Target": "AWSCognitoIdentityProviderService.ListUserPools", "Content-Type": "application/x-amz-json-1.1"},
+			[]byte(`{"MaxResults":60}`)); code < 400 {
+			var parsed struct {
+				UserPools []any `json:"UserPools"`
+			}
+			if json.Unmarshal([]byte(body), &parsed) == nil && parsed.UserPools != nil {
+				out["user_pools"] = parsed.UserPools
+			}
+		} else {
+			errs["cognito-idp"] = body
+		}
+
+		if code, body := h.callGateway(r.Context(), caller, reg, "cloudfront", http.MethodGet, "/2020-05-31/distribution", nil, nil); code < 400 {
+			out["distributions_xml"] = body
+			out["distributions"] = parseDistributionSummaries(body)
+		} else {
+			errs["cloudfront"] = body
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+
+	// --- Data & Integration ---
+	h.mux.HandleFunc("GET /api/console/data/overview", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		acct := h.activeAccountID(r, sess)
+		errs := map[string]string{}
+		out := map[string]any{
+			"tables":         []string{},
+			"queues":         []string{},
+			"topics":         []string{},
+			"buses":          []any{},
+			"state_machines": []any{},
+			"streams":        []string{},
+			"db_instances":   []any{},
+			"cache_clusters": []any{},
+			"tcp_proxies":    []any{},
+			"errors":         errs,
+		}
+		if h.deps.TCPProxies != nil {
+			if proxies, err := h.deps.TCPProxies.List(r.Context(), sess.ID, acct); err == nil && proxies != nil {
+				out["tcp_proxies"] = proxies
+			}
+		}
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+		reg := sess.Regions[0]
+
+		if code, body := h.callGateway(r.Context(), caller, reg, "dynamodb", http.MethodPost, "/",
+			map[string]string{"X-Amz-Target": "DynamoDB_20120810.ListTables", "Content-Type": "application/x-amz-json-1.0"}, []byte("{}")); code < 400 {
+			var p struct{ TableNames []string `json:"TableNames"` }
+			if json.Unmarshal([]byte(body), &p) == nil && p.TableNames != nil {
+				out["tables"] = p.TableNames
+			}
+		} else {
+			errs["dynamodb"] = body
+		}
+		if code, body := h.callGateway(r.Context(), caller, reg, "sqs", http.MethodPost, "/",
+			map[string]string{"X-Amz-Target": "AmazonSQS.ListQueues", "Content-Type": "application/x-amz-json-1.0"}, []byte("{}")); code < 400 {
+			var p struct{ QueueUrls []string `json:"QueueUrls"` }
+			if json.Unmarshal([]byte(body), &p) == nil && p.QueueUrls != nil {
+				out["queues"] = p.QueueUrls
+			}
+		} else {
+			errs["sqs"] = body
+		}
+		if code, body := h.callGateway(r.Context(), caller, reg, "sns", http.MethodPost, "/",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte("Action=ListTopics")); code < 400 {
+			out["topics"] = extractAllXMLValues(body, "TopicArn")
+		} else {
+			errs["sns"] = body
+		}
+		if code, body := h.callGateway(r.Context(), caller, reg, "events", http.MethodPost, "/",
+			map[string]string{"X-Amz-Target": "AWSEvents.ListEventBuses", "Content-Type": "application/x-amz-json-1.1"}, []byte("{}")); code < 400 {
+			var p struct{ EventBuses []any `json:"EventBuses"` }
+			if json.Unmarshal([]byte(body), &p) == nil && p.EventBuses != nil {
+				out["buses"] = p.EventBuses
+			}
+		} else {
+			errs["events"] = body
+		}
+		if code, body := h.callGateway(r.Context(), caller, reg, "states", http.MethodPost, "/",
+			map[string]string{"X-Amz-Target": "AWSStepFunctions.ListStateMachines", "Content-Type": "application/x-amz-json-1.0"}, []byte("{}")); code < 400 {
+			var p struct{ StateMachines []any `json:"stateMachines"` }
+			if json.Unmarshal([]byte(body), &p) == nil && p.StateMachines != nil {
+				out["state_machines"] = p.StateMachines
+			}
+		} else {
+			errs["states"] = body
+		}
+		if code, body := h.callGateway(r.Context(), caller, reg, "kinesis", http.MethodPost, "/",
+			map[string]string{"X-Amz-Target": "Kinesis_20131202.ListStreams", "Content-Type": "application/x-amz-json-1.1"}, []byte("{}")); code < 400 {
+			var p struct{ StreamNames []string `json:"StreamNames"` }
+			if json.Unmarshal([]byte(body), &p) == nil && p.StreamNames != nil {
+				out["streams"] = p.StreamNames
+			}
+		} else {
+			errs["kinesis"] = body
+		}
+		if code, body := h.callGateway(r.Context(), caller, reg, "rds", http.MethodPost, "/",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte("Action=DescribeDBInstances")); code < 400 {
+			out["db_instances"] = parseXMLBlocks(body, "DBInstance", []string{"DBInstanceIdentifier", "Engine", "DBInstanceStatus", "Address", "Port"})
+		} else {
+			errs["rds"] = body
+		}
+		if code, body := h.callGateway(r.Context(), caller, reg, "elasticache", http.MethodPost, "/",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte("Action=DescribeCacheClusters&ShowCacheNodeInfo=true")); code < 400 {
+			out["cache_clusters"] = parseXMLBlocks(body, "CacheCluster", []string{"CacheClusterId", "Engine", "CacheClusterStatus", "Address", "Port"})
+		} else {
+			errs["elasticache"] = body
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+
+	h.mux.HandleFunc("POST /api/console/data/tcp-proxy/attach", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		if h.deps.TCPProxies == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "tcp proxy manager unavailable"})
+			return
+		}
+		var req struct {
+			Kind             string   `json:"kind"`
+			ResourceID       string   `json:"resource_id"`
+			SubnetID         string   `json:"subnet_id"`
+			SecurityGroupIDs []string `json:"security_group_ids"`
+			ListenPort       int      `json:"listen_port"`
+			UpstreamAddr     string   `json:"upstream_addr"`
+			HostPort         int      `json:"host_port"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		rec, err := h.deps.TCPProxies.Attach(r.Context(), sess.ID, acct, sess.Regions[0], req.Kind, req.ResourceID, req.SubnetID, req.SecurityGroupIDs, req.ListenPort, req.UpstreamAddr, req.HostPort)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, rec)
+	})
+
+	h.mux.HandleFunc("POST /api/console/data/tcp-proxy/host-port", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		if h.deps.TCPProxies == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "tcp proxy manager unavailable"})
+			return
+		}
+		var req struct {
+			ID       string `json:"id"`
+			HostPort int    `json:"host_port"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		rec, err := h.deps.TCPProxies.SetHostPort(r.Context(), sess.ID, acct, req.ID, req.HostPort)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, rec)
+	})
+
+	// --- Ops & Security (SSM, Secrets Manager, Parameter Store, Logs, Metrics, CloudTrail) ---
+	h.mux.HandleFunc("GET /api/console/ops/overview", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		acct := h.activeAccountID(r, sess)
+		errs := map[string]string{}
+
+		type instView struct {
+			ID        string `json:"id"`
+			State     string `json:"state"`
+			PrivateIP string `json:"private_ip"`
+			SubnetID  string `json:"subnet_id"`
+			SSMReady  bool   `json:"ssm_ready"`
+			SSMReason string `json:"ssm_reason"`
+		}
+		insts, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](r.Context(), h.deps.EC2Store, sess.ID, acct, "instance")
+		instViews := make([]instView, 0, len(insts))
+		for _, inst := range insts {
+			ready := false
+			reason := "SSM readiness checker unavailable"
+			if h.deps.Terminal != nil {
+				st, msg := h.deps.Terminal.CheckSSMReadiness(r.Context(), sess.ID, acct, inst.ID)
+				ready = st == http.StatusOK
+				reason = msg
+			}
+			instViews = append(instViews, instView{
+				ID: inst.ID, State: inst.State, PrivateIP: inst.PrivateIP, SubnetID: inst.SubnetID,
+				SSMReady: ready, SSMReason: reason,
+			})
+		}
+
+		out := map[string]any{
+			"secrets":      []any{},
+			"parameters":   []any{},
+			"log_groups":   []any{},
+			"metrics":      []any{},
+			"audit_events": []any{},
+			"instances":    instViews,
+			"errors":       errs,
+		}
+		if h.deps.CloudTrail != nil {
+			svcF := r.URL.Query().Get("service")
+			actF := r.URL.Query().Get("action")
+			if evs, err := h.deps.CloudTrail.QueryAuditEvents(r.Context(), sess.ID, acct, svcF, actF, "", 50); err == nil {
+				out["audit_events"] = evs
+			}
+		}
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+		reg := sess.Regions[0]
+
+		if code, body := h.callGateway(r.Context(), caller, reg, "secretsmanager", http.MethodPost, "/",
+			map[string]string{"X-Amz-Target": "secretsmanager.ListSecrets", "Content-Type": "application/x-amz-json-1.1"}, []byte("{}")); code < 400 {
+			var p struct{ SecretList []any `json:"SecretList"` }
+			if json.Unmarshal([]byte(body), &p) == nil && p.SecretList != nil {
+				out["secrets"] = p.SecretList
+			}
+		} else {
+			errs["secretsmanager"] = body
+		}
+		if code, body := h.callGateway(r.Context(), caller, reg, "ssm", http.MethodPost, "/",
+			map[string]string{"X-Amz-Target": "AmazonSSM.DescribeParameters", "Content-Type": "application/x-amz-json-1.1"}, []byte("{}")); code < 400 {
+			var p struct{ Parameters []any `json:"Parameters"` }
+			if json.Unmarshal([]byte(body), &p) == nil && p.Parameters != nil {
+				out["parameters"] = p.Parameters
+			}
+		} else {
+			errs["ssm"] = body
+		}
+		if code, body := h.callGateway(r.Context(), caller, reg, "logs", http.MethodPost, "/",
+			map[string]string{"X-Amz-Target": "Logs_20140328.DescribeLogGroups", "Content-Type": "application/x-amz-json-1.1"}, []byte("{}")); code < 400 {
+			var p struct{ LogGroups []any `json:"logGroups"` }
+			if json.Unmarshal([]byte(body), &p) == nil && p.LogGroups != nil {
+				out["log_groups"] = p.LogGroups
+			}
+		} else {
+			errs["logs"] = body
+		}
+		if code, body := h.callGateway(r.Context(), caller, reg, "monitoring", http.MethodPost, "/",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte("Action=ListMetrics")); code < 400 {
+			out["metrics"] = parseXMLBlocks(body, "member", []string{"Namespace", "MetricName"})
+		} else {
+			errs["cloudwatch"] = body
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+func extractAllXMLValues(xmlBody, tag string) []string {
+	open := "<" + tag + ">"
+	closeTag := "</" + tag + ">"
+	var out []string
+	rem := xmlBody
+	for {
+		i := strings.Index(rem, open)
+		if i < 0 {
+			break
+		}
+		rem = rem[i+len(open):]
+		j := strings.Index(rem, closeTag)
+		if j < 0 {
+			break
+		}
+		out = append(out, rem[:j])
+		rem = rem[j+len(closeTag):]
+	}
+	return out
+}
+
+func parseXMLBlocks(xmlBody, blockTag string, fields []string) []map[string]string {
+	open := "<" + blockTag + ">"
+	closeTag := "</" + blockTag + ">"
+	out := make([]map[string]string, 0)
+	rem := xmlBody
+	for {
+		i := strings.Index(rem, open)
+		if i < 0 {
+			break
+		}
+		rem = rem[i+len(open):]
+		j := strings.Index(rem, closeTag)
+		if j < 0 {
+			break
+		}
+		block := rem[:j]
+		rem = rem[j+len(closeTag):]
+		item := map[string]string{}
+		for _, f := range fields {
+			if v := extractXMLValue(block, f); v != "" {
+				item[f] = v
+			}
+		}
+		if len(item) > 0 {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func parseDistributionSummaries(xmlBody string) []map[string]string {
+	return parseXMLBlocks(xmlBody, "DistributionSummary", []string{"Id", "ARN", "DomainName", "Status", "Comment"})
+}
+
+// Keep unused import check satisfied if terminal is only used through deps field type.
+var _ *terminal.Handler

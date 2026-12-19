@@ -14,13 +14,18 @@ import (
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
+	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/edge"
+	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
+	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -35,6 +40,12 @@ type Deps struct {
 	Gateway       *gateway.Gateway
 	Orgs          *orgs.Service
 	ControlTower  *controltower.Service
+	Lambda        *lambda.Service
+	ELBv2         *elbv2.Service
+	TCPProxies    *elbv2.TCPProxyManager
+	CloudTrail    *cloudtrail.Service
+	Edge          *edge.Bridge
+	Terminal      *terminal.Handler
 	DefaultCaller func(sessionID string) *sts.CallerIdentity
 }
 
@@ -223,7 +234,10 @@ func (h *Handler) routes() {
 		}
 		ctx := r.Context()
 		var mu sync.Mutex
-		counts := map[string]int{"iam": 0, "vpc": 0, "ec2": 0, "ebs": 0, "s3": 0, "kms": 0}
+		counts := map[string]int{
+			"iam": 0, "vpc": 0, "ec2": 0, "ebs": 0, "s3": 0, "kms": 0,
+			"lambda_functions": 0, "load_balancers": 0, "target_groups": 0, "audit_events": 0,
+		}
 		g, gctx := errgroup.WithContext(ctx)
 
 		g.Go(func() error {
@@ -284,6 +298,35 @@ func (h *Handler) routes() {
 			}
 			return nil
 		})
+		g.Go(func() error {
+			if h.deps.Lambda != nil {
+				fns, _ := h.deps.Lambda.Store().ListFunctions(gctx, sess.ID, acct, sess.Regions[0])
+				mu.Lock()
+				counts["lambda_functions"] = len(fns)
+				mu.Unlock()
+			}
+			return nil
+		})
+		g.Go(func() error {
+			if h.deps.ELBv2 != nil {
+				lbs, _ := elbv2.ListByAccount[elbv2.LoadBalancer](gctx, h.deps.ELBv2.Store(), sess.ID, acct, "lb")
+				tgs, _ := elbv2.ListByAccount[elbv2.TargetGroup](gctx, h.deps.ELBv2.Store(), sess.ID, acct, "tg")
+				mu.Lock()
+				counts["load_balancers"] = len(lbs)
+				counts["target_groups"] = len(tgs)
+				mu.Unlock()
+			}
+			return nil
+		})
+		g.Go(func() error {
+			if h.deps.CloudTrail != nil {
+				n := h.deps.CloudTrail.CountAuditEvents(gctx, sess.ID, acct)
+				mu.Lock()
+				counts["audit_events"] = n
+				mu.Unlock()
+			}
+			return nil
+		})
 		_ = g.Wait()
 		writeJSON(w, http.StatusOK, counts)
 	})
@@ -328,6 +371,7 @@ func (h *Handler) routes() {
 	})
 
 	h.registerGovernanceRoutes()
+	h.registerM3Routes()
 
 	h.mux.HandleFunc("GET /api/console/s3/buckets", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
