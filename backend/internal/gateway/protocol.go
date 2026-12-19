@@ -47,7 +47,7 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		}
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
-			for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "stateMachineArn"} {
+			for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "StreamArn", "stateMachineArn"} {
 				if v, ok := payload[key].(string); ok && v != "" {
 					p.ResourceARNs = append(p.ResourceARNs, v)
 				}
@@ -228,7 +228,10 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 }
 
 func classifyLambda(r *http.Request, p *ParsedRequest) {
-	path := r.URL.Path
+	path := strings.TrimSuffix(r.URL.EscapedPath(), "/")
+	if path == "" {
+		path = "/"
+	}
 	m := r.Method
 	switch {
 	case strings.HasPrefix(path, "/2015-03-31/event-source-mappings"):
@@ -508,7 +511,15 @@ func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
 		default:
 			p.Operation = "GetUsagePlan"
 		}
-	case strings.Contains(path, "/stages"):
+	case len(segs) == 2 && segs[0] == "restapis":
+		if m == http.MethodDelete {
+			p.Operation = "DeleteRestApi"
+		} else if m == http.MethodPatch {
+			p.Operation = "UpdateRestApi"
+		} else {
+			p.Operation = "GetRestApi"
+		}
+	case len(segs) >= 3 && segs[0] == "restapis" && segs[2] == "stages":
 		switch m {
 		case http.MethodPost:
 			p.Operation = "CreateStage"
@@ -523,7 +534,7 @@ func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
 				p.Operation = "GetStages"
 			}
 		}
-	case strings.Contains(path, "/authorizers"):
+	case len(segs) >= 3 && segs[0] == "restapis" && segs[2] == "authorizers":
 		switch m {
 		case http.MethodPost:
 			p.Operation = "CreateAuthorizer"
@@ -538,15 +549,17 @@ func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
 				p.Operation = "GetAuthorizers"
 			}
 		}
-	case strings.Contains(path, "/deployments"):
+	case len(segs) >= 3 && segs[0] == "restapis" && segs[2] == "deployments":
 		if m == http.MethodPost {
 			p.Operation = "CreateDeployment"
 		} else if m == http.MethodDelete {
 			p.Operation = "DeleteDeployment"
+		} else if len(segs) >= 4 {
+			p.Operation = "GetDeployment"
 		} else {
 			p.Operation = "GetDeployments"
 		}
-	case strings.Contains(path, "/integration/responses/"):
+	case len(segs) >= 8 && segs[0] == "restapis" && segs[2] == "resources" && segs[4] == "methods" && segs[6] == "integration" && segs[7] == "responses":
 		switch m {
 		case http.MethodPut:
 			p.Operation = "PutIntegrationResponse"
@@ -555,7 +568,7 @@ func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
 		default:
 			p.Operation = "GetIntegrationResponse"
 		}
-	case strings.Contains(path, "/integration"):
+	case len(segs) >= 7 && segs[0] == "restapis" && segs[2] == "resources" && segs[4] == "methods" && segs[6] == "integration":
 		switch m {
 		case http.MethodPut:
 			p.Operation = "PutIntegration"
@@ -564,7 +577,7 @@ func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
 		default:
 			p.Operation = "GetIntegration"
 		}
-	case strings.Contains(path, "/methods/") && strings.Contains(path, "/responses/"):
+	case len(segs) >= 8 && segs[0] == "restapis" && segs[2] == "resources" && segs[4] == "methods" && segs[6] == "responses":
 		switch m {
 		case http.MethodPut:
 			p.Operation = "PutMethodResponse"
@@ -573,7 +586,7 @@ func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
 		default:
 			p.Operation = "GetMethodResponse"
 		}
-	case strings.Contains(path, "/methods/"):
+	case len(segs) == 6 && segs[0] == "restapis" && segs[2] == "resources" && segs[4] == "methods":
 		switch m {
 		case http.MethodPut:
 			p.Operation = "PutMethod"
@@ -584,7 +597,7 @@ func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
 		default:
 			p.Operation = "GetMethod"
 		}
-	case strings.Contains(path, "/resources"):
+	case len(segs) >= 3 && segs[0] == "restapis" && segs[2] == "resources":
 		switch m {
 		case http.MethodPost:
 			p.Operation = "CreateResource"
@@ -592,14 +605,6 @@ func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
 			p.Operation = "DeleteResource"
 		default:
 			p.Operation = "GetResources"
-		}
-	case strings.HasPrefix(path, "/restapis/"):
-		if m == http.MethodDelete {
-			p.Operation = "DeleteRestApi"
-		} else if m == http.MethodPatch {
-			p.Operation = "UpdateRestApi"
-		} else {
-			p.Operation = "GetRestApi"
 		}
 	default:
 		p.Operation = m
@@ -609,7 +614,8 @@ func classifyAPIGateway(r *http.Request, p *ParsedRequest) {
 }
 
 func classifyAPIGatewayV2(r *http.Request, p *ParsedRequest) {
-	path := r.URL.Path
+	path := strings.TrimSuffix(r.URL.Path, "/")
+	segs := strings.Split(strings.Trim(path, "/"), "/")
 	m := r.Method
 	switch {
 	case path == "/v2/apis":
@@ -618,7 +624,20 @@ func classifyAPIGatewayV2(r *http.Request, p *ParsedRequest) {
 		} else {
 			p.Operation = "GetApis"
 		}
-	case strings.Contains(path, "/routes"):
+	case len(segs) == 3 && segs[0] == "v2" && segs[1] == "apis":
+		switch m {
+		case http.MethodDelete:
+			p.Operation = "DeleteApi"
+		case http.MethodPatch:
+			p.Operation = "UpdateApi"
+		default:
+			p.Operation = "GetApi"
+		}
+	case len(segs) >= 4 && segs[0] == "v2" && segs[1] == "apis" && segs[3] == "routes":
+		if len(segs) >= 6 && segs[5] == "routeresponses" {
+			p.Operation = m
+			break
+		}
 		switch m {
 		case http.MethodPost:
 			p.Operation = "CreateRoute"
@@ -627,9 +646,13 @@ func classifyAPIGatewayV2(r *http.Request, p *ParsedRequest) {
 		case http.MethodDelete:
 			p.Operation = "DeleteRoute"
 		default:
-			p.Operation = "GetRoutes"
+			if len(segs) >= 5 {
+				p.Operation = "GetRoute"
+			} else {
+				p.Operation = "GetRoutes"
+			}
 		}
-	case strings.Contains(path, "/integrations"):
+	case len(segs) >= 4 && segs[0] == "v2" && segs[1] == "apis" && segs[3] == "integrations":
 		switch m {
 		case http.MethodPost:
 			p.Operation = "CreateIntegration"
@@ -638,9 +661,13 @@ func classifyAPIGatewayV2(r *http.Request, p *ParsedRequest) {
 		case http.MethodDelete:
 			p.Operation = "DeleteIntegration"
 		default:
-			p.Operation = "GetIntegrations"
+			if len(segs) >= 5 {
+				p.Operation = "GetIntegration"
+			} else {
+				p.Operation = "GetIntegrations"
+			}
 		}
-	case strings.Contains(path, "/stages"):
+	case len(segs) >= 4 && segs[0] == "v2" && segs[1] == "apis" && segs[3] == "stages":
 		switch m {
 		case http.MethodPost:
 			p.Operation = "CreateStage"
@@ -649,9 +676,13 @@ func classifyAPIGatewayV2(r *http.Request, p *ParsedRequest) {
 		case http.MethodDelete:
 			p.Operation = "DeleteStage"
 		default:
-			p.Operation = "GetStages"
+			if len(segs) >= 5 {
+				p.Operation = "GetStage"
+			} else {
+				p.Operation = "GetStages"
+			}
 		}
-	case strings.Contains(path, "/authorizers"):
+	case len(segs) >= 4 && segs[0] == "v2" && segs[1] == "apis" && segs[3] == "authorizers":
 		switch m {
 		case http.MethodPost:
 			p.Operation = "CreateAuthorizer"
@@ -660,16 +691,24 @@ func classifyAPIGatewayV2(r *http.Request, p *ParsedRequest) {
 		case http.MethodDelete:
 			p.Operation = "DeleteAuthorizer"
 		default:
-			p.Operation = "GetAuthorizers"
+			if len(segs) >= 5 {
+				p.Operation = "GetAuthorizer"
+			} else {
+				p.Operation = "GetAuthorizers"
+			}
 		}
-	case strings.HasPrefix(path, "/v2/apis/"):
+	case len(segs) >= 4 && segs[0] == "v2" && segs[1] == "apis" && segs[3] == "deployments":
 		switch m {
+		case http.MethodPost:
+			p.Operation = "CreateDeployment"
 		case http.MethodDelete:
-			p.Operation = "DeleteApi"
-		case http.MethodPatch:
-			p.Operation = "UpdateApi"
+			p.Operation = "DeleteDeployment"
 		default:
-			p.Operation = "GetApi"
+			if len(segs) >= 5 {
+				p.Operation = "GetDeployment"
+			} else {
+				p.Operation = "GetDeployments"
+			}
 		}
 	default:
 		p.Operation = m

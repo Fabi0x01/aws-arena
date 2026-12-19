@@ -24,8 +24,11 @@ function decodeJwtClaims(token: string): string {
   try {
     const parts = token.split(".");
     if (parts.length < 2) return "";
-    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-    return prettyJson(atob(b64));
+    let b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4 !== 0) b64 += "=";
+    const bin = atob(b64);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    return prettyJson(new TextDecoder().decode(bytes));
   } catch {
     return "";
   }
@@ -50,7 +53,7 @@ export function CognitoPage() {
   const detailQ = useQuery({
     queryKey: ["cognito-pool-detail", activeRegion, selectedId],
     queryFn: () => fetchCognitoPoolDetail(selectedId!, activeRegion),
-    enabled: Boolean(selectedId),
+    enabled: Boolean(selectedId) && pools.some((p) => p.Id === selectedId),
   });
 
   // Form states
@@ -80,6 +83,14 @@ export function CognitoPage() {
   };
 
   useEffect(() => {
+    setSelectedId(null);
+    setAuthClientId("");
+    setAuthResult(null);
+    clearSplitPanel();
+  }, [activeRegion, clearSplitPanel]);
+
+  useEffect(() => {
+    setAuthClientId("");
     setAuthResult(null);
   }, [selectedId]);
 
@@ -326,9 +337,10 @@ export function CognitoPage() {
                   disabled={!selectedId}
                   onClick={() =>
                     selectedId &&
-                    run("Deleted user pool", () =>
-                      awsJson("cognito-idp", "AWSCognitoIdentityProviderService", "DeleteUserPool", { UserPoolId: selectedId }, "1.1", activeRegion),
-                    )
+                    run("Deleted user pool", async () => {
+                      await awsJson("cognito-idp", "AWSCognitoIdentityProviderService", "DeleteUserPool", { UserPoolId: selectedId }, "1.1", activeRegion);
+                      setSelectedId(null);
+                    })
                   }
                 >
                   Delete

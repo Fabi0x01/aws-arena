@@ -276,6 +276,39 @@ func TestEdgeServeLambdaURLAndALBProxy(t *testing.T) {
 		t.Fatalf("expected 403 for SCP-denied AWS_IAM function URL, got %d: %s", rrSCP.Code, rrSCP.Body.String())
 	}
 
+	// Cross-account :root user from Account B MUST be denied on Account A's AWS_IAM Function URL.
+	crossRoot, err := stsSvc.SeedPrincipal(context.Background(), sess.ID, "222222222222", "arn:aws:iam::222222222222:root", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	br.SetSCPLookup(nil)
+	reqCross := httptest.NewRequest(http.MethodGet, "http://u123.lambda-url.ingress.localhost/hello", nil)
+	reqCross.Host = "u123.lambda-url.ingress.localhost:8080"
+	gateway.SignRequestV4(reqCross, nil, crossRoot.AccessKeyID, crossRoot.SecretAccessKey, "us-east-1", "lambda", time.Now().UTC())
+	rrCross := httptest.NewRecorder()
+	br.ServeLambdaURL(rrCross, reqCross)
+	if rrCross.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-account :root on AWS_IAM function URL, got %d: %s", rrCross.Code, rrCross.Body.String())
+	}
+
+	// Wrong SigV4 service (s3) and wrong region (us-west-2) MUST be rejected with 403.
+	reqBadSvc := httptest.NewRequest(http.MethodGet, "http://u123.lambda-url.ingress.localhost/hello", nil)
+	reqBadSvc.Host = "u123.lambda-url.ingress.localhost:8080"
+	gateway.SignRequestV4(reqBadSvc, nil, scpUser.AccessKeyID, scpUser.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	rrBadSvc := httptest.NewRecorder()
+	br.ServeLambdaURL(rrBadSvc, reqBadSvc)
+	if rrBadSvc.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong SigV4 service on function URL, got %d", rrBadSvc.Code)
+	}
+	reqBadReg := httptest.NewRequest(http.MethodGet, "http://u123.lambda-url.ingress.localhost/hello", nil)
+	reqBadReg.Host = "u123.lambda-url.ingress.localhost:8080"
+	gateway.SignRequestV4(reqBadReg, nil, scpUser.AccessKeyID, scpUser.SecretAccessKey, "us-west-2", "lambda", time.Now().UTC())
+	rrBadReg := httptest.NewRecorder()
+	br.ServeLambdaURL(rrBadReg, reqBadReg)
+	if rrBadReg.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong SigV4 region on function URL, got %d", rrBadReg.Code)
+	}
+
 	// Verify ALB proxy hook reports 503 when elbv2 service is nil.
 	albCalled := false
 	br.SetALBProxy(func(_ context.Context, _, targetIP string, port int, method, reqURI string) (int, string, []byte, error) {

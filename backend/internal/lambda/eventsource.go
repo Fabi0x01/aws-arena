@@ -3,6 +3,7 @@ package lambda
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -275,6 +276,9 @@ func (p *Poller) pollKinesis(ctx context.Context, sid string, fn FunctionConfig,
 	}
 	code, body := p.signedJSONCall(ctx, creds, fn.Region, "kinesis", "Kinesis_20131202.GetRecords", "1.1", map[string]any{"ShardIterator": iter, "Limit": limit})
 	if code != http.StatusOK {
+		p.mu.Lock()
+		delete(p.shardIter, iterKey)
+		p.mu.Unlock()
 		return
 	}
 	var gr struct {
@@ -288,12 +292,18 @@ func (p *Poller) pollKinesis(ctx context.Context, sid string, fn FunctionConfig,
 	if json.Unmarshal(body, &gr) != nil {
 		return
 	}
-	if gr.NextShardIterator != "" {
+	advance := func() {
+		if gr.NextShardIterator == "" || ctx.Err() != nil {
+			return
+		}
 		p.mu.Lock()
-		p.shardIter[iterKey] = gr.NextShardIterator
+		if _, active := p.cancels[sid]; active {
+			p.shardIter[iterKey] = gr.NextShardIterator
+		}
 		p.mu.Unlock()
 	}
 	if len(gr.Records) == 0 {
+		advance()
 		return
 	}
 	records := make([]map[string]any, 0, len(gr.Records))
@@ -311,8 +321,15 @@ func (p *Poller) pollKinesis(ctx context.Context, sid string, fn FunctionConfig,
 	}
 	eventBytes, _ := json.Marshal(map[string]any{"Records": records})
 	res, err := p.svc.pool.Invoke(ctx, sid, fn, zipBytes, eventBytes)
+	if err == nil && res.FunctionError == "" {
+		advance()
+	}
 	if err == nil && p.svc.logSink != nil && res.LogTail != "" {
-		go p.svc.logSink(context.Background(), sid, fn.AccountID, fn.Region, "/aws/lambda/"+fn.FunctionName, res.LogTail)
+		logMsg := res.LogTail
+		if decoded, decErr := base64.StdEncoding.DecodeString(res.LogTail); decErr == nil {
+			logMsg = string(decoded)
+		}
+		go p.svc.logSink(context.Background(), sid, fn.AccountID, fn.Region, "/aws/lambda/"+fn.FunctionName, logMsg)
 	}
 }
 
@@ -358,6 +375,9 @@ func (p *Poller) pollDynamoDBStream(ctx context.Context, sid string, fn Function
 	}
 	code, body := p.signedJSONCall(ctx, creds, fn.Region, "dynamodbstreams", "DynamoDBStreams_20120810.GetRecords", "1.0", map[string]any{"ShardIterator": iter, "Limit": limit})
 	if code != http.StatusOK {
+		p.mu.Lock()
+		delete(p.shardIter, iterKey)
+		p.mu.Unlock()
 		return
 	}
 	var gr struct {
@@ -367,17 +387,30 @@ func (p *Poller) pollDynamoDBStream(ctx context.Context, sid string, fn Function
 	if json.Unmarshal(body, &gr) != nil {
 		return
 	}
-	if gr.NextShardIterator != "" {
+	advance := func() {
+		if gr.NextShardIterator == "" || ctx.Err() != nil {
+			return
+		}
 		p.mu.Lock()
-		p.shardIter[iterKey] = gr.NextShardIterator
+		if _, active := p.cancels[sid]; active {
+			p.shardIter[iterKey] = gr.NextShardIterator
+		}
 		p.mu.Unlock()
 	}
 	if len(gr.Records) == 0 {
+		advance()
 		return
 	}
 	eventBytes, _ := json.Marshal(map[string]any{"Records": gr.Records})
 	res, err := p.svc.pool.Invoke(ctx, sid, fn, zipBytes, eventBytes)
+	if err == nil && res.FunctionError == "" {
+		advance()
+	}
 	if err == nil && p.svc.logSink != nil && res.LogTail != "" {
-		go p.svc.logSink(context.Background(), sid, fn.AccountID, fn.Region, "/aws/lambda/"+fn.FunctionName, res.LogTail)
+		logMsg := res.LogTail
+		if decoded, decErr := base64.StdEncoding.DecodeString(res.LogTail); decErr == nil {
+			logMsg = string(decoded)
+		}
+		go p.svc.logSink(context.Background(), sid, fn.AccountID, fn.Region, "/aws/lambda/"+fn.FunctionName, logMsg)
 	}
 }

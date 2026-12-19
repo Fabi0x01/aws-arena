@@ -15,10 +15,12 @@ func (s *Store) PublishVersion(ctx context.Context, sessionID, accountID, region
 	}
 	defer func() { _ = tx.Rollback() }()
 	var maxV int
-	_ = tx.QueryRowContext(ctx,
+	if err := tx.QueryRowContext(ctx,
 		`SELECT COALESCE(MAX(version), 0) FROM lambda_versions WHERE session_id=? AND account_id=? AND region=? AND function_name=?`,
 		sessionID, accountID, region, fnName,
-	).Scan(&maxV)
+	).Scan(&maxV); err != nil {
+		return nil, err
+	}
 	nextV := maxV + 1
 	fn.Version = fmt.Sprintf("%d", nextV)
 	fn.FunctionArn = fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s:%d", region, accountID, fnName, nextV)
@@ -155,7 +157,7 @@ func (s *Store) PutFunctionUrl(ctx context.Context, sessionID, accountID, region
 	_, err = s.db.DB().ExecContext(ctx,
 		`INSERT INTO lambda_urls (session_id, account_id, region, function_name, url_id, data_json, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(session_id, account_id, region, function_name) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at`,
+		 ON CONFLICT(session_id, account_id, region, function_name) DO UPDATE SET url_id=excluded.url_id, data_json=excluded.data_json, updated_at=excluded.updated_at`,
 		sessionID, accountID, region, fnName, cfg.URLID, string(raw), time.Now().UTC().Format(time.RFC3339),
 	)
 	return err
@@ -214,10 +216,12 @@ func (s *Store) PublishLayerVersion(ctx context.Context, sessionID, accountID, r
 	}
 	defer func() { _ = tx.Rollback() }()
 	var maxV int
-	_ = tx.QueryRowContext(ctx,
+	if err := tx.QueryRowContext(ctx,
 		`SELECT COALESCE(MAX(version), 0) FROM lambda_layers WHERE session_id=? AND account_id=? AND region=? AND layer_name=?`,
 		sessionID, accountID, region, layerName,
-	).Scan(&maxV)
+	).Scan(&maxV); err != nil {
+		return nil, err
+	}
 	nextV := maxV + 1
 	lv.LayerName = layerName
 	lv.Version = nextV

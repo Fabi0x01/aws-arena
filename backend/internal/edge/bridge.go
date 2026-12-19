@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -102,10 +103,22 @@ func (b *Bridge) RegisterAPIGWRoute(sid, apiID, acct, reg, fnName string) {
 	b.apigwRoutes[sid+"|"+strings.ToLower(apiID)] = APIGWRoute{AccountID: acct, Region: reg, FunctionName: fnName}
 }
 
+func (b *Bridge) RemoveAPIGWRoute(sid, apiID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.apigwRoutes, sid+"|"+strings.ToLower(apiID))
+}
+
 func (b *Bridge) RegisterCFOrigin(sid, distID string, origin CFOrigin) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.cfOrigins[sid+"|"+strings.ToLower(distID)] = origin
+}
+
+func (b *Bridge) RemoveCFOrigin(sid, distID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.cfOrigins, sid+"|"+strings.ToLower(distID))
 }
 
 func (b *Bridge) Invalidate(sid, distID, pathPrefix string) int {
@@ -309,9 +322,13 @@ func (b *Bridge) ServeLambdaURL(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "IAM auth unavailable for function URL", http.StatusForbidden)
 			return
 		}
-		ak, _, _, _, _, err := gateway.ParseSigV4(r)
+		ak, sigRegion, sigSvc, _, _, err := gateway.ParseSigV4(r)
 		if err != nil {
 			http.Error(w, "Forbidden: "+err.Error(), http.StatusForbidden)
+			return
+		}
+		if !strings.EqualFold(sigSvc, "lambda") || (cfg.Region != "" && !strings.EqualFold(sigRegion, cfg.Region)) {
+			http.Error(w, "Forbidden: SigV4 credential scope must match lambda/"+cfg.Region, http.StatusForbidden)
 			return
 		}
 		caller, ok := stsSvc.ResolveAccessKey(ak)
@@ -333,13 +350,21 @@ func (b *Bridge) ServeLambdaURL(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+		evalCtx := map[string]string{"aws:RequestedRegion": cfg.Region}
+		if sourceIP != "" {
+			evalCtx["aws:SourceIp"] = sourceIP
+		}
+		// AccountID MUST be the resource owner's account (cfg.AccountID) so cross-account
+		// root/IAM principals require an explicit resource-based policy allow on Account A.
 		dec := eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
-			AccountID:           caller.AccountID,
+			AccountID:           cfg.AccountID,
 			ManagementAccountID: mgmtAcct,
 			PrincipalARN:        caller.PrincipalARN,
 			ParentPrincipalARN:  caller.ParentPrincipalARN,
 			Action:              "lambda:InvokeFunctionUrl",
 			Resource:            cfg.FunctionArn,
+			Context:             evalCtx,
 			SessionPolicy:       caller.SessionPolicy,
 			SCPLevels:           scpLevels,
 		})
@@ -424,9 +449,17 @@ func (b *Bridge) ServeCloudFront(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no active session", http.StatusServiceUnavailable)
 		return
 	}
+	if !hasSafeEdgePath(r.URL.EscapedPath()) || !hasSafeEdgePath(r.URL.Path) {
+		http.Error(w, "invalid path", http.StatusBadRequest)
+		return
+	}
 	host := strings.ToLower(cleanHost(r.Host))
 	distID := strings.TrimSuffix(host, ".cf.ingress.localhost")
-	cacheKey := sess.ID + "|" + distID + "|" + r.URL.Path
+	cachePath := r.URL.EscapedPath()
+	if r.URL.RawQuery != "" {
+		cachePath += "?" + r.URL.RawQuery
+	}
+	cacheKey := sess.ID + "|" + distID + "|" + cachePath
 
 	cacheable := r.Method == http.MethodGet || r.Method == http.MethodHead
 	if cacheable {
@@ -446,10 +479,6 @@ func (b *Bridge) ServeCloudFront(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !hasSafeEdgePath(r.URL.EscapedPath()) || !hasSafeEdgePath(r.URL.Path) {
-		http.Error(w, "invalid path", http.StatusBadRequest)
-		return
-	}
 	b.mu.RLock()
 	origin, hasOrigin := b.cfOrigins[sess.ID+"|"+distID]
 	b.mu.RUnlock()
@@ -462,7 +491,7 @@ func (b *Bridge) ServeCloudFront(w http.ResponseWriter, r *http.Request) {
 		origin = resolved
 	}
 
-	status, ct, body, err := b.fetchOrigin(r.Context(), sess, origin, r.URL.Path)
+	status, ct, body, err := b.fetchOrigin(r.Context(), sess, origin, cachePath)
 	if err != nil {
 		http.Error(w, "cloudfront origin error: "+err.Error(), http.StatusBadGateway)
 		return

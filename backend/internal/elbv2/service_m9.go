@@ -55,8 +55,15 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 	switch op {
 	case "ModifyLoadBalancerAttributes":
 		lbARN := f.Get("LoadBalancerArn")
+		s.tgMu.Lock()
+		defer s.tgMu.Unlock()
 		var lb LoadBalancer
-		if ok, _ := s.store.Get(ctx, sid, "lb", lbARN, &lb); !ok || !ownsAccount(lb.AccountID, acct) || (reg != "" && lb.Region != "" && lb.Region != reg) {
+		ok, err := s.store.Get(ctx, sid, "lb", lbARN, &lb)
+		if err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
+		if !ok || !ownsAccount(lb.AccountID, acct) || (reg != "" && lb.Region != "" && lb.Region != reg) {
 			writeELBError(w, http.StatusBadRequest, "LoadBalancerNotFound", "load balancer not found")
 			return true
 		}
@@ -66,14 +73,22 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 		for k, v := range parseAttrMap(f) {
 			lb.Attributes[k] = v
 		}
-		_ = s.store.Put(ctx, sid, acct, reg, "lb", lb.ARN, lb)
+		if err := s.store.Put(ctx, sid, acct, lb.Region, "lb", lb.ARN, lb); err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<ModifyLoadBalancerAttributesResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><ModifyLoadBalancerAttributesResult><Attributes>%s</Attributes></ModifyLoadBalancerAttributesResult></ModifyLoadBalancerAttributesResponse>`, formatAttrXML(lb.Attributes)))
 		return true
 
 	case "DescribeLoadBalancerAttributes":
 		lbARN := f.Get("LoadBalancerArn")
 		var lb LoadBalancer
-		if ok, _ := s.store.Get(ctx, sid, "lb", lbARN, &lb); !ok || !ownsAccount(lb.AccountID, acct) || (reg != "" && lb.Region != "" && lb.Region != reg) {
+		ok, err := s.store.Get(ctx, sid, "lb", lbARN, &lb)
+		if err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
+		if !ok || !ownsAccount(lb.AccountID, acct) || (reg != "" && lb.Region != "" && lb.Region != reg) {
 			writeELBError(w, http.StatusBadRequest, "LoadBalancerNotFound", "load balancer not found")
 			return true
 		}
@@ -83,17 +98,20 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 	case "ModifyTargetGroup":
 		tgARN := f.Get("TargetGroupArn")
 		s.tgMu.Lock()
+		defer s.tgMu.Unlock()
 		var tg TargetGroup
-		ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+		ok, err := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+		if err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
 		if !ok || !ownsAccount(tg.AccountID, acct) || (reg != "" && tg.Region != "" && tg.Region != reg) {
-			s.tgMu.Unlock()
 			writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found")
 			return true
 		}
 		if p := f.Get("HealthCheckPath"); p != "" {
-			if !strings.HasPrefix(p, "/") {
-				s.tgMu.Unlock()
-				writeELBError(w, http.StatusBadRequest, "ValidationError", "HealthCheckPath must start with /")
+			if !validHealthCheckPath(p) {
+				writeELBError(w, http.StatusBadRequest, "ValidationError", "invalid HealthCheckPath: must start with / and contain no @ or whitespace")
 				return true
 			}
 			tg.HealthCheckPath = p
@@ -113,20 +131,30 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 		if m := f.Get("Matcher.HttpCode"); m != "" {
 			tg.MatcherHTTPCode = m
 		}
-		_ = s.store.Put(ctx, sid, acct, reg, "tg", tg.ARN, tg)
-		s.tgMu.Unlock()
-		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<ModifyTargetGroupResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><ModifyTargetGroupResult><TargetGroups><member><TargetGroupArn>%s</TargetGroupArn><TargetGroupName>%s</TargetGroupName><Protocol>%s</Protocol><Port>%d</Port><VpcId>%s</VpcId><HealthCheckPath>%s</HealthCheckPath><HealthCheckIntervalSeconds>%d</HealthCheckIntervalSeconds><HealthCheckTimeoutSeconds>%d</HealthCheckTimeoutSeconds><HealthyThresholdCount>%d</HealthyThresholdCount><UnhealthyThresholdCount>%d</UnhealthyThresholdCount></member></TargetGroups></ModifyTargetGroupResult></ModifyTargetGroupResponse>`,
+		if err := s.store.Put(ctx, sid, acct, tg.Region, "tg", tg.ARN, tg); err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
+		matcherXML := ""
+		if tg.MatcherHTTPCode != "" {
+			matcherXML = fmt.Sprintf(`<Matcher><HttpCode>%s</HttpCode></Matcher>`, xmlEsc(tg.MatcherHTTPCode))
+		}
+		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<ModifyTargetGroupResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><ModifyTargetGroupResult><TargetGroups><member><TargetGroupArn>%s</TargetGroupArn><TargetGroupName>%s</TargetGroupName><Protocol>%s</Protocol><Port>%d</Port><VpcId>%s</VpcId><HealthCheckPath>%s</HealthCheckPath><HealthCheckIntervalSeconds>%d</HealthCheckIntervalSeconds><HealthCheckTimeoutSeconds>%d</HealthCheckTimeoutSeconds><HealthyThresholdCount>%d</HealthyThresholdCount><UnhealthyThresholdCount>%d</UnhealthyThresholdCount>%s</member></TargetGroups></ModifyTargetGroupResult></ModifyTargetGroupResponse>`,
 			xmlEsc(tg.ARN), xmlEsc(tg.Name), xmlEsc(tg.Protocol), tg.Port, xmlEsc(tg.VpcID), xmlEsc(tg.HealthCheckPath),
-			tg.HealthCheckIntervalSeconds, tg.HealthCheckTimeoutSeconds, tg.HealthyThresholdCount, tg.UnhealthyThresholdCount))
+			tg.HealthCheckIntervalSeconds, tg.HealthCheckTimeoutSeconds, tg.HealthyThresholdCount, tg.UnhealthyThresholdCount, matcherXML))
 		return true
 
 	case "ModifyTargetGroupAttributes":
 		tgARN := f.Get("TargetGroupArn")
 		s.tgMu.Lock()
+		defer s.tgMu.Unlock()
 		var tg TargetGroup
-		ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+		ok, err := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+		if err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
 		if !ok || !ownsAccount(tg.AccountID, acct) || (reg != "" && tg.Region != "" && tg.Region != reg) {
-			s.tgMu.Unlock()
 			writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found")
 			return true
 		}
@@ -136,15 +164,22 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 		for k, v := range parseAttrMap(f) {
 			tg.Attributes[k] = v
 		}
-		_ = s.store.Put(ctx, sid, acct, reg, "tg", tg.ARN, tg)
-		s.tgMu.Unlock()
+		if err := s.store.Put(ctx, sid, acct, tg.Region, "tg", tg.ARN, tg); err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<ModifyTargetGroupAttributesResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><ModifyTargetGroupAttributesResult><Attributes>%s</Attributes></ModifyTargetGroupAttributesResult></ModifyTargetGroupAttributesResponse>`, formatAttrXML(tg.Attributes)))
 		return true
 
 	case "DescribeTargetGroupAttributes":
 		tgARN := f.Get("TargetGroupArn")
 		var tg TargetGroup
-		if ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg); !ok || !ownsAccount(tg.AccountID, acct) || (reg != "" && tg.Region != "" && tg.Region != reg) {
+		ok, err := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+		if err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
+		if !ok || !ownsAccount(tg.AccountID, acct) || (reg != "" && tg.Region != "" && tg.Region != reg) {
 			writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found")
 			return true
 		}
@@ -153,8 +188,15 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 
 	case "ModifyListener":
 		arn := f.Get("ListenerArn")
+		s.tgMu.Lock()
+		defer s.tgMu.Unlock()
 		var ls Listener
-		if ok, _ := s.store.Get(ctx, sid, "listener", arn, &ls); !ok || !ownsAccount(ls.AccountID, acct) || (reg != "" && ls.Region != "" && ls.Region != reg) {
+		ok, err := s.store.Get(ctx, sid, "listener", arn, &ls)
+		if err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
+		if !ok || !ownsAccount(ls.AccountID, acct) || (reg != "" && ls.Region != "" && ls.Region != reg) {
 			writeELBError(w, http.StatusBadRequest, "ListenerNotFound", "listener not found")
 			return true
 		}
@@ -174,7 +216,12 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 				tgARN := f.Get(fmt.Sprintf("DefaultActions.member.%d.TargetGroupArn", i))
 				if tgARN != "" {
 					var tg TargetGroup
-					if ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg); !ok || !ownsAccount(tg.AccountID, acct) {
+					tgOK, tgErr := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+					if tgErr != nil {
+						writeELBError(w, http.StatusInternalServerError, "InternalFailure", tgErr.Error())
+						return true
+					}
+					if !tgOK || !ownsAccount(tg.AccountID, acct) || (reg != "" && tg.Region != "" && tg.Region != reg) {
 						writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found or unauthorized")
 						return true
 					}
@@ -191,14 +238,24 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 			}
 			ls.DefaultActions = acts
 		}
-		_ = s.store.Put(ctx, sid, acct, reg, "listener", ls.ARN, ls)
-		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<ModifyListenerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><ModifyListenerResult><Listeners><member><ListenerArn>%s</ListenerArn><LoadBalancerArn>%s</LoadBalancerArn><Port>%d</Port><Protocol>%s</Protocol></member></Listeners></ModifyListenerResult></ModifyListenerResponse>`, xmlEsc(ls.ARN), xmlEsc(ls.LoadBalancerARN), ls.Port, xmlEsc(ls.Protocol)))
+		if err := s.store.Put(ctx, sid, acct, ls.Region, "listener", ls.ARN, ls); err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
+		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<ModifyListenerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><ModifyListenerResult><Listeners><member><ListenerArn>%s</ListenerArn><LoadBalancerArn>%s</LoadBalancerArn><Port>%d</Port><Protocol>%s</Protocol><DefaultActions>%s</DefaultActions></member></Listeners></ModifyListenerResult></ModifyListenerResponse>`, xmlEsc(ls.ARN), xmlEsc(ls.LoadBalancerARN), ls.Port, xmlEsc(ls.Protocol), formatActionsXML(ls.DefaultActions)))
 		return true
 
 	case "ModifyRule":
 		arn := f.Get("RuleArn")
+		s.tgMu.Lock()
+		defer s.tgMu.Unlock()
 		var rl Rule
-		if ok, _ := s.store.Get(ctx, sid, "rule", arn, &rl); !ok || !ownsAccount(rl.AccountID, acct) || (reg != "" && rl.Region != "" && rl.Region != reg) {
+		ok, err := s.store.Get(ctx, sid, "rule", arn, &rl)
+		if err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
+		if !ok || !ownsAccount(rl.AccountID, acct) || (reg != "" && rl.Region != "" && rl.Region != reg) {
 			writeELBError(w, http.StatusBadRequest, "RuleNotFound", "rule not found")
 			return true
 		}
@@ -229,7 +286,12 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 				tgARN := f.Get(fmt.Sprintf("Actions.member.%d.TargetGroupArn", i))
 				if tgARN != "" {
 					var tg TargetGroup
-					if ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg); !ok || !ownsAccount(tg.AccountID, acct) {
+					tgOK, tgErr := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+					if tgErr != nil {
+						writeELBError(w, http.StatusInternalServerError, "InternalFailure", tgErr.Error())
+						return true
+					}
+					if !tgOK || !ownsAccount(tg.AccountID, acct) || (reg != "" && tg.Region != "" && tg.Region != reg) {
 						writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found or unauthorized")
 						return true
 					}
@@ -246,14 +308,24 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 			}
 			rl.Actions = acts
 		}
-		_ = s.store.Put(ctx, sid, acct, reg, "rule", rl.ARN, rl)
-		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<ModifyRuleResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><ModifyRuleResult><Rules><member><RuleArn>%s</RuleArn><Priority>%d</Priority></member></Rules></ModifyRuleResult></ModifyRuleResponse>`, xmlEsc(rl.ARN), rl.Priority))
+		if err := s.store.Put(ctx, sid, acct, rl.Region, "rule", rl.ARN, rl); err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
+		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<ModifyRuleResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><ModifyRuleResult><Rules><member><RuleArn>%s</RuleArn><Priority>%d</Priority><Conditions>%s</Conditions><Actions>%s</Actions><IsDefault>false</IsDefault></member></Rules></ModifyRuleResult></ModifyRuleResponse>`, xmlEsc(rl.ARN), rl.Priority, formatConditionsXML(rl.Conditions), formatActionsXML(rl.Actions)))
 		return true
 
 	case "SetSecurityGroups":
 		lbARN := f.Get("LoadBalancerArn")
+		s.tgMu.Lock()
+		defer s.tgMu.Unlock()
 		var lb LoadBalancer
-		if ok, _ := s.store.Get(ctx, sid, "lb", lbARN, &lb); !ok || !ownsAccount(lb.AccountID, acct) || (reg != "" && lb.Region != "" && lb.Region != reg) {
+		ok, err := s.store.Get(ctx, sid, "lb", lbARN, &lb)
+		if err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
+		if !ok || !ownsAccount(lb.AccountID, acct) || (reg != "" && lb.Region != "" && lb.Region != reg) {
 			writeELBError(w, http.StatusBadRequest, "LoadBalancerNotFound", "load balancer not found")
 			return true
 		}
@@ -265,22 +337,36 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 				break
 			}
 			var sg ec2cp.SecurityGroup
-			if ok, _ := s.ec2Store.Get(ctx, sid, "sg", id, &sg); !ok || !ownsAccount(sg.AccountID, acct) || (lb.VpcID != "" && sg.VpcID != lb.VpcID) {
+			if sgOK, _ := s.ec2Store.Get(ctx, sid, "sg", id, &sg); !sgOK || !ownsAccount(sg.AccountID, acct) || (lb.VpcID != "" && sg.VpcID != lb.VpcID) {
 				writeELBError(w, http.StatusBadRequest, "SecurityGroupNotFound", "security group not found in load balancer VPC: "+id)
 				return true
 			}
 			sgIDs = append(sgIDs, id)
 			fmt.Fprintf(&sgXML, `<member>%s</member>`, xmlEsc(id))
 		}
+		if len(sgIDs) == 0 {
+			writeELBError(w, http.StatusBadRequest, "ValidationError", "at least one security group is required")
+			return true
+		}
 		lb.SecurityGroupIDs = sgIDs
-		_ = s.store.Put(ctx, sid, acct, reg, "lb", lb.ARN, lb)
+		if err := s.store.Put(ctx, sid, acct, lb.Region, "lb", lb.ARN, lb); err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<SetSecurityGroupsResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><SetSecurityGroupsResult><SecurityGroupIds>%s</SecurityGroupIds></SetSecurityGroupsResult></SetSecurityGroupsResponse>`, sgXML.String()))
 		return true
 
 	case "SetSubnets":
 		lbARN := f.Get("LoadBalancerArn")
+		s.tgMu.Lock()
+		defer s.tgMu.Unlock()
 		var lb LoadBalancer
-		if ok, _ := s.store.Get(ctx, sid, "lb", lbARN, &lb); !ok || !ownsAccount(lb.AccountID, acct) || (reg != "" && lb.Region != "" && lb.Region != reg) {
+		ok, err := s.store.Get(ctx, sid, "lb", lbARN, &lb)
+		if err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
+		if !ok || !ownsAccount(lb.AccountID, acct) || (reg != "" && lb.Region != "" && lb.Region != reg) {
 			writeELBError(w, http.StatusBadRequest, "LoadBalancerNotFound", "load balancer not found")
 			return true
 		}
@@ -292,15 +378,22 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 				break
 			}
 			var sub ec2cp.Subnet
-			if ok, _ := s.ec2Store.Get(ctx, sid, "subnet", id, &sub); !ok || !ownsAccount(sub.AccountID, acct) || (lb.VpcID != "" && sub.VpcID != lb.VpcID) {
+			if subOK, _ := s.ec2Store.Get(ctx, sid, "subnet", id, &sub); !subOK || !ownsAccount(sub.AccountID, acct) || (lb.VpcID != "" && sub.VpcID != lb.VpcID) {
 				writeELBError(w, http.StatusBadRequest, "SubnetNotFound", "subnet not found in load balancer VPC: "+id)
 				return true
 			}
 			subIDs = append(subIDs, id)
 			fmt.Fprintf(&azXML, `<member><ZoneName>%s</ZoneName><SubnetId>%s</SubnetId></member>`, xmlEsc(sub.AvailabilityZone), xmlEsc(id))
 		}
+		if len(subIDs) == 0 {
+			writeELBError(w, http.StatusBadRequest, "ValidationError", "at least one subnet is required")
+			return true
+		}
 		lb.SubnetIDs = subIDs
-		_ = s.store.Put(ctx, sid, acct, reg, "lb", lb.ARN, lb)
+		if err := s.store.Put(ctx, sid, acct, lb.Region, "lb", lb.ARN, lb); err != nil {
+			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<SetSubnetsResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><SetSubnetsResult><AvailabilityZones>%s</AvailabilityZones></SetSubnetsResult></SetSubnetsResponse>`, azXML.String()))
 		return true
 
@@ -370,7 +463,38 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 	return false
 }
 
+func formatActionsXML(acts []ListenerAction) string {
+	var b strings.Builder
+	for _, a := range acts {
+		b.WriteString("<member><Type>")
+		b.WriteString(xmlEsc(a.Type))
+		b.WriteString("</Type>")
+		if a.TargetGroupARN != "" {
+			fmt.Fprintf(&b, "<TargetGroupArn>%s</TargetGroupArn>", xmlEsc(a.TargetGroupARN))
+		}
+		if a.StatusCode > 0 {
+			fmt.Fprintf(&b, "<FixedResponseConfig><StatusCode>%d</StatusCode><MessageBody>%s</MessageBody></FixedResponseConfig>", a.StatusCode, xmlEsc(a.MessageBody))
+		}
+		b.WriteString("</member>")
+	}
+	return b.String()
+}
+
+func formatConditionsXML(conds []RuleCondition) string {
+	var b strings.Builder
+	for _, c := range conds {
+		fmt.Fprintf(&b, "<member><Field>%s</Field><Values>", xmlEsc(c.Field))
+		for _, v := range c.Values {
+			fmt.Fprintf(&b, "<member>%s</member>", xmlEsc(v))
+		}
+		b.WriteString("</Values></member>")
+	}
+	return b.String()
+}
+
 func (s *Service) mutateELBTags(ctx context.Context, sid, acct, reg, resARN string, add map[string]string, removeKeys []string) bool {
+	s.tgMu.Lock()
+	defer s.tgMu.Unlock()
 	apply := func(tags map[string]string) map[string]string {
 		if tags == nil {
 			tags = map[string]string{}
@@ -385,8 +509,6 @@ func (s *Service) mutateELBTags(ctx context.Context, sid, acct, reg, resARN stri
 	}
 	switch {
 	case strings.Contains(resARN, ":targetgroup/"):
-		s.tgMu.Lock()
-		defer s.tgMu.Unlock()
 		var tg TargetGroup
 		if ok, _ := s.store.Get(ctx, sid, "tg", resARN, &tg); !ok || !ownsAccount(tg.AccountID, acct) || (reg != "" && tg.Region != "" && tg.Region != reg) {
 			return false

@@ -33,7 +33,9 @@ func TestM9ProtocolRoutesAndPostResponseHook(t *testing.T) {
 		{http.MethodPost, "/2015-03-31/functions/my-fn/versions", "lambda", "PublishVersion"},
 		{http.MethodGet, "/2015-03-31/functions/my-fn/versions", "lambda", "ListVersionsByFunction"},
 		{http.MethodPost, "/2015-03-31/functions/my-fn/aliases", "lambda", "CreateAlias"},
+		{http.MethodGet, "/2015-03-31/functions/my-fn/aliases/", "lambda", "ListAliases"},
 		{http.MethodPut, "/2015-03-31/functions/my-fn/aliases/prod", "lambda", "UpdateAlias"},
+		{http.MethodGet, "/2018-10-31/layers/shared/versions/", "lambda", "ListLayerVersions"},
 		{http.MethodPost, "/2021-10-31/functions/my-fn/url", "lambda", "CreateFunctionUrlConfig"},
 		{http.MethodGet, "/2021-10-31/functions/my-fn/urls", "lambda", "ListFunctionUrlConfigs"},
 		{http.MethodPut, "/2017-10-31/functions/my-fn/concurrency", "lambda", "PutFunctionConcurrency"},
@@ -51,6 +53,10 @@ func TestM9ProtocolRoutesAndPostResponseHook(t *testing.T) {
 		{http.MethodPatch, "/v2/apis/h1", "apigateway", "UpdateApi"},
 		{http.MethodPatch, "/v2/apis/h1/routes/rt1", "apigateway", "UpdateRoute"},
 		{http.MethodDelete, "/v2/apis/h1/routes/rt1", "apigateway", "DeleteRoute"},
+		{http.MethodGet, "/v2/apis/h1/routes/rt1", "apigateway", "GetRoute"},
+		{http.MethodGet, "/v2/apis/h1/routes/rt1/routeresponses", "apigateway", "GET"},
+		{http.MethodGet, "/v2/apis/h1/deployments", "apigateway", "GetDeployments"},
+		{http.MethodGet, "/restapis/a1/deployments/d1", "apigateway", "GetDeployment"},
 		{http.MethodDelete, "/v2/apis/h1/integrations/i1", "apigateway", "DeleteIntegration"},
 		{http.MethodDelete, "/v2/apis/h1/stages/prod", "apigateway", "DeleteStage"},
 		{http.MethodPost, "/v2/apis/h1/authorizers", "apigateway", "CreateAuthorizer"},
@@ -67,6 +73,14 @@ func TestM9ProtocolRoutesAndPostResponseHook(t *testing.T) {
 		if err != nil || p.Operation != tc.wantOp {
 			t.Fatalf("%s %s (%s) -> op=%q err=%v; want %q", tc.method, tc.path, tc.svc, p.Operation, err, tc.wantOp)
 		}
+	}
+
+	// Verify mixed-case StreamArn (DynamoDB Streams) extracts ResourceARNs cleanly.
+	ddbReq := sign(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"StreamArn":"arn:aws:dynamodb:us-east-1:111111111111:table/t/stream/1"}`)), "dynamodbstreams")
+	ddbReq.Header.Set("X-Amz-Target", "DynamoDBStreams_20120810.DescribeStream")
+	dp, err := ClassifyRequest(ddbReq, []byte(`{"StreamArn":"arn:aws:dynamodb:us-east-1:111111111111:table/t/stream/1"}`))
+	if err != nil || len(dp.ResourceARNs) != 1 || !strings.Contains(dp.ResourceARNs[0], ":table/t/stream/1") {
+		t.Fatalf("expected StreamArn extracted, got %+v err=%v", dp.ResourceARNs, err)
 	}
 
 	// Verify SetPostResponseHook fires on successful calls.

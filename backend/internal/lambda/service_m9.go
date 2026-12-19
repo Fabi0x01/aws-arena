@@ -136,7 +136,11 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 
 	case "CreateAlias":
 		name := fnNameFromPrefix("/2015-03-31/functions/")
-		fn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name)
+		fn, _, fnErr := s.store.GetFunction(ctx, sid, acct, reg, name)
+		if fnErr != nil {
+			writeErr(http.StatusInternalServerError, "ServiceException", fnErr.Error())
+			return true
+		}
 		if fn == nil {
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+name)
 			return true
@@ -150,12 +154,29 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 			writeErr(http.StatusBadRequest, "InvalidParameterValueException", "Name and FunctionVersion are required")
 			return true
 		}
-		if existing, _ := s.store.GetAlias(ctx, sid, acct, reg, name, req.Name); existing != nil {
-			writeErr(http.StatusConflict, "ResourceConflictException", "Alias already exists: "+req.Name)
+		if req.FunctionVersion != "$LATEST" {
+			ver, err := strconv.Atoi(req.FunctionVersion)
+			if err != nil || ver <= 0 {
+				writeErr(http.StatusBadRequest, "InvalidParameterValueException", "FunctionVersion must be $LATEST or a numeric version (aliases cannot point to other aliases)")
+				return true
+			}
+			target, _, tErr := s.store.GetVersion(ctx, sid, acct, reg, name, ver)
+			if tErr != nil {
+				writeErr(http.StatusInternalServerError, "ServiceException", tErr.Error())
+				return true
+			}
+			if target == nil {
+				writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function version not found: "+req.FunctionVersion)
+				return true
+			}
+		}
+		existing, exErr := s.store.GetAlias(ctx, sid, acct, reg, name, req.Name)
+		if exErr != nil {
+			writeErr(http.StatusInternalServerError, "ServiceException", exErr.Error())
 			return true
 		}
-		if target, _, _ := s.resolveQualifiedFunction(ctx, sid, acct, reg, name, req.FunctionVersion); target == nil {
-			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function version not found: "+req.FunctionVersion)
+		if existing != nil {
+			writeErr(http.StatusConflict, "ResourceConflictException", "Alias already exists: "+req.Name)
 			return true
 		}
 		alias := AliasConfig{
@@ -201,13 +222,17 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 	case "UpdateAlias":
 		name := fnNameFromPrefix("/2015-03-31/functions/")
 		aName := aliasNameFromPath(name)
-		a, _ := s.store.GetAlias(ctx, sid, acct, reg, name, aName)
+		a, aErr := s.store.GetAlias(ctx, sid, acct, reg, name, aName)
+		if aErr != nil {
+			writeErr(http.StatusInternalServerError, "ServiceException", aErr.Error())
+			return true
+		}
 		if a == nil {
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Alias not found: "+aName)
 			return true
 		}
 		var req struct {
-			FunctionVersion string `json:"FunctionVersion"`
+			FunctionVersion string  `json:"FunctionVersion"`
 			Description     *string `json:"Description"`
 		}
 		if err := json.Unmarshal(p.RawBody, &req); err != nil {
@@ -215,9 +240,21 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 			return true
 		}
 		if req.FunctionVersion != "" {
-			if target, _, _ := s.resolveQualifiedFunction(ctx, sid, acct, reg, name, req.FunctionVersion); target == nil {
-				writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function version not found: "+req.FunctionVersion)
-				return true
+			if req.FunctionVersion != "$LATEST" {
+				ver, err := strconv.Atoi(req.FunctionVersion)
+				if err != nil || ver <= 0 {
+					writeErr(http.StatusBadRequest, "InvalidParameterValueException", "FunctionVersion must be $LATEST or a numeric version (aliases cannot point to other aliases)")
+					return true
+				}
+				target, _, tErr := s.store.GetVersion(ctx, sid, acct, reg, name, ver)
+				if tErr != nil {
+					writeErr(http.StatusInternalServerError, "ServiceException", tErr.Error())
+					return true
+				}
+				if target == nil {
+					writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function version not found: "+req.FunctionVersion)
+					return true
+				}
 			}
 			a.FunctionVersion = req.FunctionVersion
 		}
@@ -525,6 +562,18 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Resource not found: "+resARN)
 			return true
 		}
+		if strings.Contains(resARN, ":function:") {
+			fnName := strings.Split(strings.SplitN(resARN, ":function:", 2)[1], ":")[0]
+			fn, _, fnErr := s.store.GetFunction(ctx, sid, acct, rgn, fnName)
+			if fnErr != nil {
+				writeErr(http.StatusInternalServerError, "ServiceException", fnErr.Error())
+				return true
+			}
+			if fn == nil {
+				writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+fnName)
+				return true
+			}
+		}
 		var req struct {
 			Tags map[string]string `json:"Tags"`
 		}
@@ -546,6 +595,18 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Resource not found: "+resARN)
 			return true
 		}
+		if strings.Contains(resARN, ":function:") {
+			fnName := strings.Split(strings.SplitN(resARN, ":function:", 2)[1], ":")[0]
+			fn, _, fnErr := s.store.GetFunction(ctx, sid, acct, rgn, fnName)
+			if fnErr != nil {
+				writeErr(http.StatusInternalServerError, "ServiceException", fnErr.Error())
+				return true
+			}
+			if fn == nil {
+				writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+fnName)
+				return true
+			}
+		}
 		keys := r.URL.Query()["tagKeys"]
 		if err := s.store.DeleteTags(ctx, sid, resARN, keys); err != nil {
 			writeErr(http.StatusInternalServerError, "ServiceException", err.Error())
@@ -560,6 +621,18 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 		if !ok || a != acct || (reg != "" && rgn != reg) {
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Resource not found: "+resARN)
 			return true
+		}
+		if strings.Contains(resARN, ":function:") {
+			fnName := strings.Split(strings.SplitN(resARN, ":function:", 2)[1], ":")[0]
+			fn, _, fnErr := s.store.GetFunction(ctx, sid, acct, rgn, fnName)
+			if fnErr != nil {
+				writeErr(http.StatusInternalServerError, "ServiceException", fnErr.Error())
+				return true
+			}
+			if fn == nil {
+				writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+fnName)
+				return true
+			}
 		}
 		tags, err := s.store.ListTags(ctx, sid, resARN)
 		if err != nil {

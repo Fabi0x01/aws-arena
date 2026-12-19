@@ -135,9 +135,19 @@ export function APIGatewayPage() {
 
   useEffect(() => {
     setSelectedId(null);
+    setResParentId("");
+    setMethodResId("");
     setTestResult("");
+    setLinkPlanId("");
+    setLinkKeyId("");
     clearSplitPanel();
-  }, [view, clearSplitPanel]);
+  }, [view, activeRegion, clearSplitPanel]);
+
+  useEffect(() => {
+    setResParentId("");
+    setMethodResId("");
+    setTestResult("");
+  }, [selectedId]);
 
   useEffect(() => {
     const firstRes = restDetailQ.data?.resources?.[0]?.id || "";
@@ -402,7 +412,7 @@ export function APIGatewayPage() {
                             region: activeRegion,
                             body: {
                               integrationType: v2IntType,
-                              integrationMethod: "GET",
+                              integrationMethod: v2IntType === "AWS_PROXY" ? "POST" : "GET",
                               integrationUri: v2IntUri.trim(),
                               payloadFormatVersion: v2IntType === "HTTP_PROXY" ? "1.0" : "2.0",
                             },
@@ -633,7 +643,7 @@ export function APIGatewayPage() {
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted REST API", () => awsRest("apigateway", "DeleteRestApi", "DELETE", `/restapis/${encodeURIComponent(selectedId)}`, { region: activeRegion }))}>
+                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted REST API", async () => { await awsRest("apigateway", "DeleteRestApi", "DELETE", `/restapis/${encodeURIComponent(selectedId)}`, { region: activeRegion }); setSelectedId(null); })}>
                     Delete
                   </Button>
                   <Button variant="primary" onClick={() => { setName(""); setDesc(""); setCreateOpen(true); }}>Create API</Button>
@@ -668,7 +678,7 @@ export function APIGatewayPage() {
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted HTTP API", () => awsRest("apigateway", "DeleteApi", "DELETE", `/v2/apis/${encodeURIComponent(selectedId)}`, { region: activeRegion }))}>
+                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted HTTP API", async () => { await awsRest("apigateway", "DeleteApi", "DELETE", `/v2/apis/${encodeURIComponent(selectedId)}`, { region: activeRegion }); setSelectedId(null); })}>
                     Delete
                   </Button>
                   <Button variant="primary" onClick={() => { setName(""); setDesc(""); setCreateOpen(true); }}>Create API</Button>

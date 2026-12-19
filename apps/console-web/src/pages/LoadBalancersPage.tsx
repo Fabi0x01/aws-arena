@@ -139,6 +139,27 @@ export function LoadBalancersPage({
   }, [view, activeRegion, clearSplitPanel]);
 
   useEffect(() => {
+    if (!selectedArn) return;
+    if (view === "load-balancers") {
+      const lb = lbs.find((x) => x.arn === selectedArn);
+      if (lb) {
+        setNetSubs(lb.subnet_ids || []);
+        setNetSgs(lb.security_group_ids || []);
+      }
+    } else {
+      const tg = tgs.find((x) => x.arn === selectedArn);
+      if (tg) {
+        setHcPath(tg.health_check_path || "/");
+        setHcInterval(String(tg.health_check_interval_seconds || 30));
+        setHcTimeout(String(tg.health_check_timeout_seconds || 5));
+        setHcHealthy(String(tg.healthy_threshold_count || 5));
+        setHcUnhealthy(String(tg.unhealthy_threshold_count || 2));
+        setHcMatcher(tg.matcher_http_code || "200");
+      }
+    }
+  }, [selectedArn, view, lbs, tgs]);
+
+  useEffect(() => {
     if (!selectedArn) {
       clearSplitPanel();
       return;
@@ -266,13 +287,13 @@ export function LoadBalancersPage({
                     <FormField label="Subnets (same VPC)">
                       <Multiselect selectedOptions={netSubs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setNetSubs(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.filter((s) => !lb.vpc_id || s.vpc_id === lb.vpc_id).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
                     </FormField>
-                    <Button onClick={() => run("Updated subnets", () => { const p: Record<string, string> = { LoadBalancerArn: lb.arn }; netSubs.forEach((s, i) => { p[`Subnets.member.${i + 1}`] = s; }); return awsQuery("elasticloadbalancing", "SetSubnets", p, activeRegion); })}>
+                    <Button disabled={netSubs.length === 0} onClick={() => run("Updated subnets", () => { const p: Record<string, string> = { LoadBalancerArn: lb.arn }; netSubs.forEach((s, i) => { p[`Subnets.member.${i + 1}`] = s; }); return awsQuery("elasticloadbalancing", "SetSubnets", p, activeRegion); })}>
                       Apply subnets
                     </Button>
                     <FormField label="Security groups (same VPC)">
                       <Multiselect selectedOptions={netSgs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setNetSgs(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.filter((g) => !lb.vpc_id || g.vpc_id === lb.vpc_id).map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
                     </FormField>
-                    <Button onClick={() => run("Updated security groups", () => { const p: Record<string, string> = { LoadBalancerArn: lb.arn }; netSgs.forEach((g, i) => { p[`SecurityGroups.member.${i + 1}`] = g; }); return awsQuery("elasticloadbalancing", "SetSecurityGroups", p, activeRegion); })}>
+                    <Button disabled={netSgs.length === 0} onClick={() => run("Updated security groups", () => { const p: Record<string, string> = { LoadBalancerArn: lb.arn }; netSgs.forEach((g, i) => { p[`SecurityGroups.member.${i + 1}`] = g; }); return awsQuery("elasticloadbalancing", "SetSecurityGroups", p, activeRegion); })}>
                       Apply security groups
                     </Button>
                   </SpaceBetween>

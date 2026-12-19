@@ -115,25 +115,24 @@ export function CloudFrontPage() {
     const etag = detail?.etag || "";
     const updateConfigXml = () => {
       const raw = detail?.config_xml || "";
-      try {
-        const doc = new DOMParser().parseFromString(raw, "application/xml");
-        const root = doc.documentElement;
-        const setDirect = (tag: string, val: string) => {
-          const el = Array.from(root.children).find((c) => c.localName === tag);
-          if (el) {
-            el.textContent = val;
-          } else {
-            const created = doc.createElementNS(root.namespaceURI || "", tag);
-            created.textContent = val;
-            root.appendChild(created);
-          }
-        };
-        setDirect("Comment", editComment);
-        setDirect("Enabled", editEnabled ? "true" : "false");
-        return new XMLSerializer().serializeToString(doc);
-      } catch {
-        return raw;
+      const doc = new DOMParser().parseFromString(raw, "application/xml");
+      if (doc.querySelector("parsererror")) {
+        throw new Error("Malformed DistributionConfig XML received from CloudFront");
       }
+      const root = doc.documentElement;
+      const setDirect = (tag: string, val: string) => {
+        const el = Array.from(root.children).find((c) => c.localName === tag);
+        if (el) {
+          el.textContent = val;
+        } else {
+          const created = doc.createElementNS(root.namespaceURI || "", tag);
+          created.textContent = val;
+          root.appendChild(created);
+        }
+      };
+      setDirect("Comment", editComment);
+      setDirect("Enabled", editEnabled ? "true" : "false");
+      return new XMLSerializer().serializeToString(doc);
     };
     const edgeHost = `${d.Id.toLowerCase()}.cf.ingress.localhost:8080`;
     setSplitPanel({
@@ -177,7 +176,7 @@ export function CloudFrontPage() {
                       Save changes
                     </Button>
                     <Button
-                      disabled={!etag || editEnabled}
+                      disabled={!etag || (detail?.summary?.enabled || "true").toLowerCase() !== "false"}
                       onClick={() =>
                         run("Deleted distribution", async () => {
                           await awsRest("cloudfront", "DeleteDistribution", "DELETE", `/2020-05-31/distribution/${encodeURIComponent(d.Id!)}`, {
@@ -271,9 +270,15 @@ export function CloudFrontPage() {
                   onClick={() =>
                     run("Deleted OAC", async () => {
                       const getResp = await awsProxy({ service: "cloudfront", action: "GetOriginAccessControl", method: "GET", path: `/2020-05-31/origin-access-control/${encodeURIComponent(o.Id)}` });
+                      if (getResp.status >= 400) {
+                        throw new Error(`Failed to fetch OAC ETag (HTTP ${getResp.status})`);
+                      }
                       const etag = getResp.headers.get("ETag") || getResp.headers.get("etag") || "";
+                      if (!etag) {
+                        throw new Error("Missing ETag header from GetOriginAccessControl");
+                      }
                       await awsRest("cloudfront", "DeleteOriginAccessControl", "DELETE", `/2020-05-31/origin-access-control/${encodeURIComponent(o.Id)}`, {
-                        headers: etag ? { "If-Match": etag } : undefined,
+                        headers: { "If-Match": etag },
                       });
                     })
                   }

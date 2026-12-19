@@ -104,6 +104,11 @@ func TestLambdaM9VersionsAliasesUrlsConcurrencyLayersTags(t *testing.T) {
 		t.Fatalf("GetFunction?Qualifier=prod failed: %d %s", rGFQ.Code, rGFQ.Body.String())
 	}
 
+	// Alias-to-alias chaining MUST be rejected.
+	if rChain := call(c1, http.MethodPost, "/2015-03-31/functions/m9-fn/aliases", "CreateAlias", map[string]any{"Name": "canary", "FunctionVersion": "prod"}); rChain.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting alias-to-alias chaining, got %d %s", rChain.Code, rChain.Body.String())
+	}
+
 	// Cross-account alias access rejected
 	if r := call(c2, http.MethodGet, "/2015-03-31/functions/m9-fn/aliases/prod", "GetAlias", nil); r.Code != http.StatusNotFound {
 		t.Fatalf("expected cross-account GetAlias 404, got %d", r.Code)
@@ -162,6 +167,10 @@ func TestLambdaM9VersionsAliasesUrlsConcurrencyLayersTags(t *testing.T) {
 	}
 	if rCross := call(c2, http.MethodGet, "/2017-03-31/tags/"+escARN, "ListTags", nil); rCross.Code != http.StatusNotFound {
 		t.Fatalf("expected cross-account ListTags 404, got %d", rCross.Code)
+	}
+	missingARN := url.PathEscape("arn:aws:lambda:us-east-1:111111111111:function:does-not-exist")
+	if rMissTag := call(c1, http.MethodPost, "/2017-03-31/tags/"+missingARN, "TagResource", map[string]any{"Tags": map[string]string{"k": "v"}}); rMissTag.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 tagging nonexistent function ARN, got %d", rMissTag.Code)
 	}
 	if rUT := call(c1, http.MethodDelete, "/2017-03-31/tags/"+escARN+"?tagKeys=team", "UntagResource", nil); rUT.Code != http.StatusNoContent {
 		t.Fatalf("UntagResource failed: %d %s", rUT.Code, rUT.Body.String())

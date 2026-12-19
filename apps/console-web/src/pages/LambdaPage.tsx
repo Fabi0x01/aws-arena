@@ -177,16 +177,32 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   });
 
   useEffect(() => {
+    setSelectedLayer(null);
+  }, [activeRegion]);
+
+  useEffect(() => {
     setCodeDraft("");
     setActiveFilename("");
     setTestResult(null);
+    setTestQualifier("$LATEST");
     setCfgHandler("index.handler");
     setCfgTimeout("3");
     setCfgMem("128");
     setCfgEnvJson("{}");
     setCfgSubs([]);
     setCfgSgs([]);
-  }, [activeFnName]);
+    setCfgLayersText("");
+    setConcVal("");
+    setUrlAuth("NONE");
+    setUrlOrigins("*");
+    setUrlMethods("GET,POST");
+    setVerDesc("");
+    setAliasName("");
+    setAliasVer("1");
+    setAliasDesc("");
+    setTagKey("");
+    setTagVal("");
+  }, [activeFnName, activeRegion]);
 
   useEffect(() => {
     const cfg = detailQ.data?.detail?.Configuration;

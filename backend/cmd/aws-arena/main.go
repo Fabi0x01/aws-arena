@@ -310,12 +310,28 @@ func main() {
 	edgeBridge.SetALBProxy(func(pctx context.Context, routerName, targetIP string, port int, method, reqURI string) (int, string, []byte, error) {
 		stdout, stderr, code, err := docker.Exec(pctx, routerName, []string{
 			"curl", "-sS", "-m", "5", "-X", method,
+			"-w", "\n__ARENA_META__:%{http_code}|%{content_type}",
 			fmt.Sprintf("http://%s:%d%s", targetIP, port, reqURI),
 		})
 		if err != nil || code != 0 {
 			return http.StatusBadGateway, "text/plain", []byte("upstream unreachable via VPC: " + stderr), nil
 		}
-		return http.StatusOK, "text/plain", []byte(stdout), nil
+		status := http.StatusOK
+		ct := "text/plain"
+		body := stdout
+		if idx := strings.LastIndex(stdout, "\n__ARENA_META__:"); idx >= 0 {
+			meta := strings.TrimSpace(stdout[idx+len("\n__ARENA_META__:"):])
+			body = stdout[:idx]
+			if scStr, ctVal, ok := strings.Cut(meta, "|"); ok {
+				if sc, convErr := strconv.Atoi(scStr); convErr == nil && sc >= 100 && sc <= 599 {
+					status = sc
+				}
+				if ctVal != "" {
+					ct = ctVal
+				}
+			}
+		}
+		return status, ct, []byte(body), nil
 	})
 	edgePostHook := func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int) {
 		if status >= 400 {
@@ -323,20 +339,33 @@ func main() {
 		}
 		switch service {
 		case "cloudfront":
-			if op != "CreateInvalidation" {
-				return
-			}
 			segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 			if len(segs) < 3 || segs[1] != "distribution" {
 				return
 			}
 			distID := segs[2]
+			if op == "DeleteDistribution" {
+				edgeBridge.RemoveCFOrigin(sessID, distID)
+				edgeBridge.Invalidate(sessID, distID, "/")
+				return
+			}
+			if op != "CreateInvalidation" {
+				return
+			}
 			for _, prefix := range parseInvalidationPaths(reqBody) {
 				edgeBridge.Invalidate(sessID, distID, prefix)
 			}
 		case "apigateway":
+			segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+			if op == "DeleteRestApi" && len(segs) >= 2 && segs[0] == "restapis" {
+				edgeBridge.RemoveAPIGWRoute(sessID, segs[1])
+				return
+			}
+			if op == "DeleteApi" && len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
+				edgeBridge.RemoveAPIGWRoute(sessID, segs[2])
+				return
+			}
 			if op == "PutIntegration" {
-				segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 				if len(segs) < 2 || segs[0] != "restapis" {
 					return
 				}
@@ -349,7 +378,6 @@ func main() {
 					}
 				}
 			} else if op == "CreateIntegration" {
-				segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 				if len(segs) < 3 || segs[0] != "v2" || segs[1] != "apis" {
 					return
 				}
@@ -363,8 +391,12 @@ func main() {
 				}
 			}
 		case "apigatewayv2":
+			segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+			if op == "DeleteApi" && len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
+				edgeBridge.RemoveAPIGWRoute(sessID, segs[2])
+				return
+			}
 			if op == "CreateIntegration" {
-				segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 				if len(segs) < 3 || segs[0] != "v2" || segs[1] != "apis" {
 					return
 				}

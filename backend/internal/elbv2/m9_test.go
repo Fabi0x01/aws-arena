@@ -67,18 +67,21 @@ func TestELBv2M9ModifyAttributesSubnetsSGsAndTags(t *testing.T) {
 	}
 
 	// TG Modify & Attributes
-	if r := call(c1, url.Values{"Action": {"ModifyTargetGroup"}, "TargetGroupArn": {tgARN}, "HealthCheckPath": {"/healthz"}, "HealthCheckIntervalSeconds": {"15"}, "HealthyThresholdCount": {"2"}}); r.Code != 200 || !strings.Contains(r.Body.String(), "/healthz") {
+	if r := call(c1, url.Values{"Action": {"ModifyTargetGroup"}, "TargetGroupArn": {tgARN}, "HealthCheckPath": {"/healthz"}, "HealthCheckIntervalSeconds": {"15"}, "HealthyThresholdCount": {"2"}, "Matcher.HttpCode": {"200-299"}}); r.Code != 200 || !strings.Contains(r.Body.String(), "/healthz") || !strings.Contains(r.Body.String(), "<HttpCode>200-299</HttpCode>") {
 		t.Fatalf("ModifyTargetGroup failed: %d %s", r.Code, r.Body.String())
+	}
+	if r := call(c1, url.Values{"Action": {"ModifyTargetGroup"}, "TargetGroupArn": {tgARN}, "HealthCheckPath": {"/bad path"}}); r.Code != 400 {
+		t.Fatalf("expected 400 for invalid HealthCheckPath, got %d", r.Code)
 	}
 	if r := call(c1, url.Values{"Action": {"ModifyTargetGroupAttributes"}, "TargetGroupArn": {tgARN}, "Attributes.member.1.Key": {"deregistration_delay.timeout_seconds"}, "Attributes.member.1.Value": {"30"}}); r.Code != 200 || !strings.Contains(r.Body.String(), "30") {
 		t.Fatalf("ModifyTargetGroupAttributes failed: %d %s", r.Code, r.Body.String())
 	}
 
 	// ModifyListener & ModifyRule
-	if r := call(c1, url.Values{"Action": {"ModifyListener"}, "ListenerArn": {lsARN}, "Port": {"8081"}}); r.Code != 200 || !strings.Contains(r.Body.String(), "8081") {
+	if r := call(c1, url.Values{"Action": {"ModifyListener"}, "ListenerArn": {lsARN}, "Port": {"8081"}}); r.Code != 200 || !strings.Contains(r.Body.String(), "8081") || !strings.Contains(r.Body.String(), "<DefaultActions>") {
 		t.Fatalf("ModifyListener failed: %d %s", r.Code, r.Body.String())
 	}
-	if r := call(c1, url.Values{"Action": {"ModifyRule"}, "RuleArn": {rlARN}, "Conditions.member.1.Field": {"path-pattern"}, "Conditions.member.1.Values.member.1": {"/v2/*"}}); r.Code != 200 {
+	if r := call(c1, url.Values{"Action": {"ModifyRule"}, "RuleArn": {rlARN}, "Conditions.member.1.Field": {"path-pattern"}, "Conditions.member.1.Values.member.1": {"/v2/*"}}); r.Code != 200 || !strings.Contains(r.Body.String(), "<Conditions>") || !strings.Contains(r.Body.String(), "<Actions>") {
 		t.Fatalf("ModifyRule failed: %d %s", r.Code, r.Body.String())
 	}
 
@@ -94,6 +97,12 @@ func TestELBv2M9ModifyAttributesSubnetsSGsAndTags(t *testing.T) {
 	}
 	if r := call(c1, url.Values{"Action": {"SetSubnets"}, "LoadBalancerArn": {lbARN}, "Subnets.member.1": {"sub-other"}}); r.Code != 400 {
 		t.Fatalf("expected cross-VPC SetSubnets rejected, got %d", r.Code)
+	}
+	if r := call(c1, url.Values{"Action": {"SetSecurityGroups"}, "LoadBalancerArn": {lbARN}}); r.Code != 400 {
+		t.Fatalf("expected empty SetSecurityGroups rejected, got %d", r.Code)
+	}
+	if r := call(c1, url.Values{"Action": {"SetSubnets"}, "LoadBalancerArn": {lbARN}}); r.Code != 400 {
+		t.Fatalf("expected empty SetSubnets rejected, got %d", r.Code)
 	}
 
 	// Tags for LB, TG, listener, rule + cross-account isolation
