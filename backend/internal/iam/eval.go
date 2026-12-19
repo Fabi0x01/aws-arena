@@ -91,25 +91,30 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	scpsApply := len(req.SCPs) > 0 && req.AccountID != mgmtAcct
 
 	// Step 1: Explicit Deny across all applicable policies.
-	allForDeny := make([]PolicyDoc, 0, len(identityDocs)+len(resDocs)+len(req.SCPs)+3)
-	allForDeny = append(allForDeny, identityDocs...)
-	allForDeny = append(allForDeny, resDocs...)
+	// Identity, SCP, boundary, and session policies omit Principal; resource/VPCE policies scope Deny by Principal.
+	identityDeny := make([]PolicyDoc, 0, len(identityDocs)+len(req.SCPs)+2)
+	identityDeny = append(identityDeny, identityDocs...)
 	if scpsApply {
-		allForDeny = append(allForDeny, req.SCPs...)
+		identityDeny = append(identityDeny, req.SCPs...)
 	}
 	if boundaryDoc != nil {
-		allForDeny = append(allForDeny, *boundaryDoc)
+		identityDeny = append(identityDeny, *boundaryDoc)
 	}
 	if req.SessionPolicy != nil {
-		allForDeny = append(allForDeny, *req.SessionPolicy)
+		identityDeny = append(identityDeny, *req.SessionPolicy)
 	}
-	if vpceDoc != nil {
-		allForDeny = append(allForDeny, *vpceDoc)
-	}
-	for _, doc := range allForDeny {
+	for _, doc := range identityDeny {
 		if matchesEffect(doc, "Deny", req, vars, false) {
 			return EvalDecision{Allowed: false, MatchedSource: "explicit_deny", Reason: "explicit deny in policy"}
 		}
+	}
+	for _, doc := range resDocs {
+		if matchesEffect(doc, "Deny", req, vars, true) {
+			return EvalDecision{Allowed: false, MatchedSource: "explicit_deny", Reason: "explicit deny in resource policy"}
+		}
+	}
+	if vpceDoc != nil && matchesEffect(*vpceDoc, "Deny", req, vars, true) {
+		return EvalDecision{Allowed: false, MatchedSource: "explicit_deny", Reason: "explicit deny in VPC endpoint policy"}
 	}
 
 	// Step 2: Organizations SCPs (member accounts only; management account bypasses SCP).

@@ -199,3 +199,32 @@ func TestIAMEvalResourcePolicyCrossAccountAndSameAccount(t *testing.T) {
 		t.Fatalf("expected resource policy to allow kms:Decrypt, got %+v", dec)
 	}
 }
+
+func TestIAMEvalResourceDenyRespectsPrincipal(t *testing.T) {
+	store, eval := newTestIAM(t)
+	ctx := context.Background()
+	sid := "s-deny-prin"
+	evilARN := "arn:aws:iam::111111111111:user/evil"
+	goodARN := "arn:aws:iam::111111111111:user/good"
+	_, _ = store.CreateUser(ctx, sid, "111111111111", "evil")
+	_, _ = store.CreateUser(ctx, sid, "111111111111", "good")
+	_ = store.PutInlinePolicy(ctx, sid, evilARN, "All", PolicyDoc{Version: "2012-10-17", Statement: []Statement{{Effect: "Allow", Action: StringOrSlice{"s3:*"}, Resource: StringOrSlice{"*"}}}})
+	_ = store.PutInlinePolicy(ctx, sid, goodARN, "All", PolicyDoc{Version: "2012-10-17", Statement: []Statement{{Effect: "Allow", Action: StringOrSlice{"s3:*"}, Resource: StringOrSlice{"*"}}}})
+	_ = store.SetResourcePolicy(ctx, sid, "arn:aws:s3:::shared-bucket", PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect:    "Deny",
+			Principal: map[string]any{"AWS": evilARN},
+			Action:    StringOrSlice{"s3:GetObject"},
+			Resource:  StringOrSlice{"arn:aws:s3:::shared-bucket/*"},
+		}},
+	})
+	eval.Invalidate(sid)
+
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "111111111111", PrincipalARN: evilARN, Action: "s3:GetObject", Resource: "arn:aws:s3:::shared-bucket/f"}); dec.Allowed {
+		t.Fatalf("expected evil user denied, got %+v", dec)
+	}
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "111111111111", PrincipalARN: goodARN, Action: "s3:GetObject", Resource: "arn:aws:s3:::shared-bucket/f"}); !dec.Allowed {
+		t.Fatalf("expected good user allowed, got %+v", dec)
+	}
+}

@@ -1,0 +1,346 @@
+package gateway
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
+	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+const emulatorDefaultAccount = "000000000000"
+
+type Config struct {
+	TrustInternalVPCE bool
+}
+
+type ServiceHandler interface {
+	HandleAWS(w http.ResponseWriter, r *http.Request, parsed *ParsedRequest, caller *sts.CallerIdentity) bool
+}
+
+type Gateway struct {
+	cfg        Config
+	sm         *arena.SessionManager
+	stsSvc     *sts.Service
+	iamSvc     *iam.Service
+	iamStore   *iam.Store
+	eval       *iam.Evaluator
+	emu        *emulator.Manager
+	store      *db.Store
+	vpceLookup func(vpceID string) *iam.PolicyDoc
+
+	mu       sync.RWMutex
+	handlers map[string]ServiceHandler
+}
+
+func New(cfg Config, sm *arena.SessionManager, stsSvc *sts.Service, iamSvc *iam.Service, iamStore *iam.Store, eval *iam.Evaluator, emu *emulator.Manager, store *db.Store, extra map[string]ServiceHandler) *Gateway {
+	h := make(map[string]ServiceHandler)
+	for k, v := range extra {
+		h[strings.ToLower(k)] = v
+	}
+	return &Gateway{
+		cfg:      cfg,
+		sm:       sm,
+		stsSvc:   stsSvc,
+		iamSvc:   iamSvc,
+		iamStore: iamStore,
+		eval:     eval,
+		emu:      emu,
+		store:    store,
+		handlers: h,
+	}
+}
+
+func (g *Gateway) RegisterService(service string, h ServiceHandler) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.handlers[strings.ToLower(service)] = h
+}
+
+func (g *Gateway) SetVPCEPolicyLookup(fn func(vpceID string) *iam.PolicyDoc) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.vpceLookup = fn
+}
+
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeProtocolError(w, "query", http.StatusBadRequest, "InvalidRequest", "failed reading request body")
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+
+	parsed, err := ClassifyRequest(r, body)
+	if err != nil {
+		writeProtocolError(w, "query", http.StatusForbidden, "InvalidSignature", err.Error())
+		return
+	}
+
+	sess := g.sm.Active()
+	if sess == nil {
+		writeProtocolError(w, parsed.Protocol, http.StatusServiceUnavailable, "SessionUnavailable", "no active AWS Arena session")
+		return
+	}
+
+	// Only trust X-Arena-Source-Vpce on the internal VPC-facing listener.
+	sourceVpce := ""
+	if g.cfg.TrustInternalVPCE {
+		sourceVpce = strings.TrimSpace(r.Header.Get("X-Arena-Source-Vpce"))
+		if sourceVpce != "" {
+			parsed.Context["aws:SourceVpce"] = sourceVpce
+		}
+	} else {
+		r.Header.Del("X-Arena-Source-Vpce")
+	}
+
+	sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if sourceIP != "" {
+		parsed.Context["aws:SourceIp"] = sourceIP
+	}
+
+	caller, ok := g.stsSvc.ResolveAccessKey(parsed.AccessKeyID)
+	if !ok {
+		writeProtocolError(w, parsed.Protocol, http.StatusForbidden, "InvalidClientTokenId", "The security token included in the request is invalid.")
+		return
+	}
+
+	// Undeclared-region guard.
+	if parsed.Region != "" && !slices.Contains(sess.Regions, parsed.Region) {
+		recordAudit(r.Context(), g.store, AuditEvent{
+			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
+			SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: "InvalidRegion",
+		})
+		writeProtocolError(w, parsed.Protocol, http.StatusBadRequest, "InvalidRegion",
+			fmt.Sprintf("Region %q is not enabled for session %s (declared: %v)", parsed.Region, sess.ID, sess.Regions))
+		return
+	}
+
+	// IAM evaluation (Skip only for sts:GetCallerIdentity and sts:AssumeRole which checks Trust Policy).
+	skipIAM := parsed.Service == "sts" && (parsed.Operation == "GetCallerIdentity" || parsed.Operation == "AssumeRole")
+	if !skipIAM {
+		for _, resARN := range parsed.ResourceARNs {
+			dec := g.eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
+				AccountID:     caller.AccountID,
+				PrincipalARN:  caller.PrincipalARN,
+				Action:        parsed.Action,
+				Resource:      resARN,
+				Context:       parsed.Context,
+				SourceVpce:    sourceVpce,
+				ViaVPCE:       sourceVpce != "",
+				SessionPolicy: caller.SessionPolicy,
+			})
+			if !dec.Allowed {
+				errCode := "AccessDenied"
+				if parsed.Protocol == "json-1.1" {
+					errCode = "AccessDeniedException"
+				} else if parsed.Service == "ec2" {
+					errCode = "UnauthorizedOperation"
+				}
+				recordAudit(r.Context(), g.store, AuditEvent{
+					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
+					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+				})
+				writeProtocolError(w, parsed.Protocol, http.StatusForbidden, errCode, dec.Reason)
+				return
+			}
+		}
+	}
+
+	// Record allowed audit event.
+	recordAudit(r.Context(), g.store, AuditEvent{
+		SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+		Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
+		SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: true,
+	})
+
+	// Stamp active session header for Go-authoritative handlers.
+	r.Header.Set("X-Arena-Session", sess.ID)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+
+	// Intercept Go-authoritative resource policy overlay mutations.
+	if g.interceptResourcePolicy(w, r, parsed, sess.ID, caller.AccountID) {
+		return
+	}
+
+	// Dispatch to Go-authoritative STS / IAM / registered extra services.
+	if parsed.Service == "sts" && g.stsSvc.ServeQuery(w, r, caller) {
+		return
+	}
+	if parsed.Service == "iam" && g.iamSvc.ServeQuery(w, r, caller.AccountID, caller.PrincipalARN) {
+		return
+	}
+	g.mu.RLock()
+	extraH := g.handlers[parsed.Service]
+	g.mu.RUnlock()
+	if extraH != nil && extraH.HandleAWS(w, r, parsed, caller) {
+		return
+	}
+
+	// Proxy remaining services (S3 data plane, KMS crypto, etc.) to managed aws-emulator.
+	g.proxyToEmulator(w, r, parsed, sess.ID, caller.AccountID, body)
+}
+
+func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request, p *ParsedRequest, sid, accountID string) bool {
+	if p.Service == "s3" {
+		arn := "arn:aws:s3:::" + p.Bucket
+		switch p.Operation {
+		case "PutBucketPolicy":
+			var doc iam.PolicyDoc
+			if err := json.Unmarshal(p.RawBody, &doc); err != nil {
+				writeProtocolError(w, "rest-xml", http.StatusBadRequest, "MalformedPolicy", err.Error())
+				return true
+			}
+			_ = g.iamStore.SetResourcePolicy(r.Context(), sid, arn, doc)
+			g.eval.Invalidate(sid)
+			w.WriteHeader(http.StatusNoContent)
+			return true
+		case "GetBucketPolicy":
+			doc, _ := g.iamStore.GetResourcePolicy(r.Context(), sid, arn)
+			if doc == nil {
+				writeProtocolError(w, "rest-xml", http.StatusNotFound, "NoSuchBucketPolicy", "The bucket policy does not exist")
+				return true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(doc)
+			return true
+		case "DeleteBucketPolicy":
+			_ = g.iamStore.DeleteResourcePolicy(r.Context(), sid, arn)
+			g.eval.Invalidate(sid)
+			w.WriteHeader(http.StatusNoContent)
+			return true
+		}
+	}
+	if p.Service == "kms" {
+		switch p.Operation {
+		case "PutKeyPolicy":
+			var payload struct {
+				KeyId  string `json:"KeyId"`
+				Policy string `json:"Policy"`
+			}
+			if err := json.Unmarshal(p.RawBody, &payload); err != nil {
+				writeProtocolError(w, "json-1.1", http.StatusBadRequest, "MalformedPolicyDocumentException", err.Error())
+				return true
+			}
+			var doc iam.PolicyDoc
+			if err := json.Unmarshal([]byte(payload.Policy), &doc); err != nil {
+				writeProtocolError(w, "json-1.1", http.StatusBadRequest, "MalformedPolicyDocumentException", err.Error())
+				return true
+			}
+			keyARN := payload.KeyId
+			if !strings.HasPrefix(keyARN, "arn:") {
+				keyARN = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", p.Region, accountID, payload.KeyId)
+			}
+			_ = g.iamStore.SetResourcePolicy(r.Context(), sid, keyARN, doc)
+			g.eval.Invalidate(sid)
+			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+			return true
+		case "GetKeyPolicy":
+			var payload struct {
+				KeyId string `json:"KeyId"`
+			}
+			_ = json.Unmarshal(p.RawBody, &payload)
+			keyARN := payload.KeyId
+			if !strings.HasPrefix(keyARN, "arn:") {
+				keyARN = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", p.Region, accountID, payload.KeyId)
+			}
+			doc, _ := g.iamStore.GetResourcePolicy(r.Context(), sid, keyARN)
+			if doc == nil {
+				doc = &iam.PolicyDoc{Version: "2012-10-17", Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"AWS": "arn:aws:iam::" + accountID + ":root"}, Action: iam.StringOrSlice{"kms:*"}, Resource: iam.StringOrSlice{"*"}}}}
+			}
+			raw, _ := json.Marshal(doc)
+			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+			_ = json.NewEncoder(w).Encode(map[string]string{"Policy": string(raw)})
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *ParsedRequest, sid, accountID string, body []byte) {
+	inst, ok := g.emu.Get(sid, accountID, p.Region)
+	if !ok {
+		writeProtocolError(w, p.Protocol, http.StatusBadGateway, "EmulatorUnavailable", "managed aws-emulator instance not running")
+		return
+	}
+	normBody := NormalizeAccountID(body, r.Header.Get("Content-Type"), accountID, emulatorDefaultAccount)
+	targetURL := strings.TrimRight(inst.BaseURL, "/") + r.URL.RequestURI()
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(normBody))
+	if err != nil {
+		writeProtocolError(w, p.Protocol, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	for k, vals := range r.Header {
+		switch strings.ToLower(k) {
+		case "authorization", "host", "content-length", "x-amz-date", "x-amz-security-token", "x-amz-content-sha256", "x-arena-session", "x-arena-source-vpce":
+			continue
+		}
+		for _, v := range vals {
+			outReq.Header.Add(k, v)
+		}
+	}
+	SignRequestV4(outReq, normBody, inst.AccessKeyID, inst.SecretAccessKey, p.Region, p.Service, time.Now().UTC())
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(inst.CAPEM)
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+		},
+	}
+	resp, err := client.Do(outReq)
+	if err != nil {
+		writeProtocolError(w, p.Protocol, http.StatusBadGateway, "EmulatorError", err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	respBody = NormalizeAccountID(respBody, resp.Header.Get("Content-Type"), emulatorDefaultAccount, accountID)
+
+	for k, vals := range resp.Header {
+		if strings.EqualFold(k, "Content-Length") {
+			continue
+		}
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(respBody)
+}
+
+func writeProtocolError(w http.ResponseWriter, protocol string, status int, code, message string) {
+	if protocol == "json-1.1" {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"__type":  code,
+			"message": message,
+		})
+		return
+	}
+	var b strings.Builder
+	_ = xml.EscapeText(&b, []byte(message))
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>%s</Message><RequestId>req-arena</RequestId></Error>`, code, b.String())
+}

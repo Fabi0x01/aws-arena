@@ -1,0 +1,162 @@
+package gateway
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
+	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
+	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+func setupTestGateway(t *testing.T) (*Gateway, *db.Store, *arena.Session, *sts.CallerIdentity, *iam.Store, *iam.Evaluator) {
+	t.Helper()
+	store, err := db.Open(filepath.Join(t.TempDir(), "gw.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("FAKECA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AKIAEMU\naws_secret_access_key = SECEMU\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(store, fake, emu, nil)
+
+	iamStore := iam.NewStore(store)
+	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
+	stsSvc := sts.NewService(store, iamStore, eval)
+
+	sess, err := sm.StartSession(context.Background(), arena.StartSessionRequest{
+		AccountID: "111111111111",
+		Regions:   []string{"us-east-1"},
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	caller, err := stsSvc.SeedPrincipal(context.Background(), sess.ID, "111111111111", "arn:aws:iam::111111111111:role/Dev", false)
+	if err != nil {
+		t.Fatalf("SeedPrincipal: %v", err)
+	}
+	_, _ = iamStore.CreateRole(context.Background(), sess.ID, "111111111111", "Dev", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(context.Background(), sess.ID, caller.PrincipalARN, "AllowS3KMS", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"s3:*", "kms:*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
+
+	gw := New(Config{TrustInternalVPCE: false}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, nil)
+	return gw, store, sess, caller, iamStore, eval
+}
+
+func TestGatewayRejectsUndeclaredRegion(t *testing.T) {
+	gw, _, _, caller, _, _ := setupTestGateway(t)
+	req := httptest.NewRequest(http.MethodGet, "/my-bucket", nil)
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+caller.AccessKeyID+"/20261219/eu-west-1/s3/aws4_request, SignedHeaders=host, Signature=abc")
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "InvalidRegion") {
+		t.Fatalf("expected 400 InvalidRegion, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGatewayEnforcesS3BucketPolicyAndKMSKeyPolicy(t *testing.T) {
+	gw, store, sess, caller, iamStore, eval := setupTestGateway(t)
+
+	// PutBucketPolicy denies GetObject on secret-bucket.
+	pol := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::secret-bucket/*"}]}`
+	putReq := httptest.NewRequest(http.MethodPut, "/secret-bucket?policy", strings.NewReader(pol))
+	putReq.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+caller.AccessKeyID+"/20261219/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc")
+	putRec := httptest.NewRecorder()
+	gw.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusNoContent && putRec.Code != http.StatusOK {
+		t.Fatalf("expected PutBucketPolicy 200/204, got %d: %s", putRec.Code, putRec.Body.String())
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "/secret-bucket/key.txt", nil)
+	getReq.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+caller.AccessKeyID+"/20261219/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc")
+	getRec := httptest.NewRecorder()
+	gw.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusForbidden || !strings.Contains(getRec.Body.String(), "<Code>AccessDenied</Code>") {
+		t.Fatalf("expected 403 XML AccessDenied, got %d: %s", getRec.Code, getRec.Body.String())
+	}
+
+	// KMS key policy denies Decrypt.
+	_ = iamStore.SetResourcePolicy(context.Background(), sess.ID, "arn:aws:kms:us-east-1:111111111111:key/k-deny", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Deny", Principal: "*", Action: iam.StringOrSlice{"kms:Decrypt"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
+
+	kmsBody := `{"KeyId":"arn:aws:kms:us-east-1:111111111111:key/k-deny","CiphertextBlob":"AAAA"}`
+	kmsReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(kmsBody))
+	kmsReq.Header.Set("X-Amz-Target", "TrentService.Decrypt")
+	kmsReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
+	kmsReq.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+caller.AccessKeyID+"/20261219/us-east-1/kms/aws4_request, SignedHeaders=host, Signature=abc")
+	kmsRec := httptest.NewRecorder()
+	gw.ServeHTTP(kmsRec, kmsReq)
+	if kmsRec.Code != http.StatusForbidden || !strings.Contains(kmsRec.Body.String(), "AccessDeniedException") {
+		t.Fatalf("expected 403 JSON AccessDeniedException, got %d: %s", kmsRec.Code, kmsRec.Body.String())
+	}
+
+	// Audit table must record denied events.
+	var deniedCount int
+	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM audit_events WHERE session_id=? AND allowed=0`, sess.ID).Scan(&deniedCount); err != nil {
+		t.Fatalf("query audit_events: %v", err)
+	}
+	if deniedCount < 2 {
+		t.Fatalf("expected at least 2 denied audit events, got %d", deniedCount)
+	}
+}
+
+func TestGatewayAccountIDNormalization(t *testing.T) {
+	jsonOut := string(NormalizeAccountID([]byte(`{"Arn":"arn:aws:s3:us-east-1:000000000000:bucket","Count":1000000000000}`), "application/json", "000000000000", "111111111111"))
+	if !strings.Contains(jsonOut, "111111111111") || !strings.Contains(jsonOut, "1000000000000") {
+		t.Fatalf("unexpected json normalization: %s", jsonOut)
+	}
+	xmlOut := string(NormalizeAccountID([]byte(`<Owner><ID>000000000000</ID><Arn>arn:aws:kms:us-east-1:000000000000:key/1</Arn></Owner>`), "text/xml", "000000000000", "111111111111"))
+	if !strings.Contains(xmlOut, "<ID>111111111111</ID>") || !strings.Contains(xmlOut, ":111111111111:key/1") {
+		t.Fatalf("unexpected xml normalization: %s", xmlOut)
+	}
+}
+
+func TestGatewayTrustsSourceVpceHeaderOnlyFromInternalListener(t *testing.T) {
+	gw, _, sess, caller, iamStore, eval := setupTestGateway(t)
+	_ = iamStore.SetResourcePolicy(context.Background(), sess.ID, "arn:aws:ec2:us-east-1:111111111111:vpc-endpoint/vpce-spoof", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Deny", Principal: "*", Action: iam.StringOrSlice{"s3:*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
+
+	// External gateway must strip X-Arena-Source-Vpce so spoofed header cannot alter evaluation.
+	var capturedVpce string
+	gw.RegisterService("s3", handlerFunc(func(w http.ResponseWriter, r *http.Request, p *ParsedRequest, _ *sts.CallerIdentity) bool {
+		capturedVpce = p.Context["aws:SourceVpce"]
+		w.WriteHeader(http.StatusOK)
+		return true
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/ok-bucket/obj", nil)
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+caller.AccessKeyID+"/20261219/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc")
+	req.Header.Set("X-Arena-Source-Vpce", "vpce-spoof")
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || capturedVpce != "" {
+		t.Fatalf("expected external gateway to strip X-Arena-Source-Vpce, got code=%d vpce=%q", rec.Code, capturedVpce)
+	}
+}
+
+type handlerFunc func(http.ResponseWriter, *http.Request, *ParsedRequest, *sts.CallerIdentity) bool
+
+func (f handlerFunc) HandleAWS(w http.ResponseWriter, r *http.Request, p *ParsedRequest, c *sts.CallerIdentity) bool {
+	return f(w, r, p, c)
+}
