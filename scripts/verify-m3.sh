@@ -185,7 +185,7 @@ echo "[verify-m3] Step 4: Verify all 4 M3 scenarios (setup -> FAIL -> AWS CLI fi
 start_session "m3-lambda-vpc-vpce-s3"
 assert_check "m3-lambda-vpc-vpce-s3" "False"
 VPC_ID="$(aws --endpoint-url "$GW" ec2 describe-vpcs --query "Vpcs[0].VpcId" --output text)"
-RTB_ID="$(aws --endpoint-url "$GW" ec2 describe-route-tables --query "RouteTables[?Associations].RouteTableId | [0]" --output text)"
+RTB_ID="$(aws --endpoint-url "$GW" ec2 describe-route-tables --query "RouteTables[?Associations[?SubnetId]].RouteTableId | [0]" --output text)"
 aws --endpoint-url "$GW" ec2 create-vpc-endpoint \
   --vpc-id "$VPC_ID" \
   --service-name com.amazonaws.us-east-1.s3 \

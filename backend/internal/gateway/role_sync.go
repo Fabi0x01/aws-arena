@@ -271,7 +271,9 @@ func (g *Gateway) mirrorBucketPolicyToEmulatorRegion(ctx context.Context, sid, a
 	if !ok || inst == nil {
 		return
 	}
-	g.syncSingleBucketPolicy(ctx, inst, sid, accountID, region, strings.TrimSpace(bucket))
+	mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	g.syncSingleBucketPolicy(mctx, inst, sid, accountID, region, strings.TrimSpace(bucket))
 }
 
 func (g *Gateway) syncBucketPoliciesToEmulator(ctx context.Context, inst *emulator.Instance, p *ParsedRequest, sid, accountID string, body []byte) {
