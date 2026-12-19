@@ -1,0 +1,480 @@
+package dockerctl
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+)
+
+// ContainerSpec describes a container launched by AWS Arena.
+type ContainerSpec struct {
+	Name        string
+	Image       string
+	Cmd         []string
+	Env         []string
+	Labels      map[string]string
+	Network     string
+	NetworkMode string
+	IP          string
+	CapDrop     []string
+	CapAdd      []string
+	SecurityOpt []string
+	ReadOnly    bool
+	Tmpfs       map[string]string
+	Binds       []string
+	CPUs        float64
+	MemoryBytes int64
+	PidsLimit   int64
+	ExtraHosts  []string
+}
+
+// Client abstracts Docker Engine operations for testability.
+type Client interface {
+	RunContainer(ctx context.Context, spec ContainerSpec) (string, error)
+	StopRemoveContainer(ctx context.Context, idOrName string) error
+	EnsureNetwork(ctx context.Context, name, subnet string, internal bool, labels map[string]string) (string, error)
+	RemoveNetwork(ctx context.Context, idOrName string) error
+	ConnectNetwork(ctx context.Context, netID, containerID, ip string) error
+	DisconnectNetwork(ctx context.Context, netID, containerID string) error
+	EnsureVolume(ctx context.Context, name string, labels map[string]string) error
+	RemoveVolume(ctx context.Context, name string) error
+	Exec(ctx context.Context, containerID string, cmd []string) (stdout, stderr string, code int, err error)
+	ListByLabel(ctx context.Context, key, val string) (containers, networks, volumes []string, err error)
+	HostBridgeCIDRs(ctx context.Context) ([]string, error)
+	ContainerPID(ctx context.Context, idOrName string) (int, error)
+	CopyFromContainer(ctx context.Context, idOrName, path string) ([]byte, error)
+	ContainerIP(ctx context.Context, idOrName string) (string, error)
+}
+
+// MobyClient talks to the Docker Engine API over /var/run/docker.sock.
+type MobyClient struct {
+	socket string
+	http   *http.Client
+}
+
+// NewMobyClient connects to DOCKER_HOST (unix://...) or /var/run/docker.sock.
+func NewMobyClient() (*MobyClient, error) {
+	sock := "/var/run/docker.sock"
+	if dh := strings.TrimSpace(os.Getenv("DOCKER_HOST")); strings.HasPrefix(dh, "unix://") {
+		sock = strings.TrimPrefix(dh, "unix://")
+	}
+	dialer := &net.Dialer{}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", sock)
+		},
+	}
+	return &MobyClient{
+		socket: sock,
+		http:   &http.Client{Transport: tr},
+	}, nil
+}
+
+func (c *MobyClient) doJSON(ctx context.Context, method, path string, body any, out any) (int, []byte, error) {
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://docker"+path, r)
+	if err != nil {
+		return 0, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	if out != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return resp.StatusCode, raw, err
+		}
+	}
+	return resp.StatusCode, raw, nil
+}
+
+func (c *MobyClient) RunContainer(ctx context.Context, spec ContainerSpec) (string, error) {
+	hostCfg := map[string]any{
+		"CapDrop":        spec.CapDrop,
+		"CapAdd":         spec.CapAdd,
+		"SecurityOpt":    spec.SecurityOpt,
+		"ReadonlyRootfs": spec.ReadOnly,
+		"Tmpfs":          spec.Tmpfs,
+		"Binds":          spec.Binds,
+		"ExtraHosts":     spec.ExtraHosts,
+	}
+	if spec.NetworkMode != "" {
+		hostCfg["NetworkMode"] = spec.NetworkMode
+	}
+	if spec.CPUs > 0 {
+		hostCfg["NanoCpus"] = int64(spec.CPUs * 1e9)
+	}
+	if spec.MemoryBytes > 0 {
+		hostCfg["Memory"] = spec.MemoryBytes
+	}
+	if spec.PidsLimit > 0 {
+		hostCfg["PidsLimit"] = spec.PidsLimit
+	}
+
+	payload := map[string]any{
+		"Image":      spec.Image,
+		"Cmd":        spec.Cmd,
+		"Env":        spec.Env,
+		"Labels":     spec.Labels,
+		"HostConfig": hostCfg,
+	}
+	if spec.Network != "" && spec.NetworkMode == "" {
+		epCfg := map[string]any{}
+		if spec.IP != "" {
+			epCfg["IPAMConfig"] = map[string]any{"IPv4Address": spec.IP}
+		}
+		payload["NetworkingConfig"] = map[string]any{
+			"EndpointsConfig": map[string]any{
+				spec.Network: epCfg,
+			},
+		}
+	}
+
+	path := "/containers/create"
+	if spec.Name != "" {
+		path += "?name=" + url.QueryEscape(spec.Name)
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	code, raw, err := c.doJSON(ctx, http.MethodPost, path, payload, &created)
+	if err != nil {
+		return "", fmt.Errorf("create container: %w", err)
+	}
+	if code < 200 || code >= 300 {
+		return "", fmt.Errorf("create container (%d): %s", code, string(raw))
+	}
+
+	code, raw, err = c.doJSON(ctx, http.MethodPost, "/containers/"+created.ID+"/start", nil, nil)
+	if err != nil {
+		return "", fmt.Errorf("start container: %w", err)
+	}
+	if code < 200 || code >= 300 {
+		return "", fmt.Errorf("start container (%d): %s", code, string(raw))
+	}
+	return created.ID, nil
+}
+
+func (c *MobyClient) StopRemoveContainer(ctx context.Context, idOrName string) error {
+	_, _, _ = c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(idOrName)+"/stop?t=2", nil, nil)
+	code, raw, err := c.doJSON(ctx, http.MethodDelete, "/containers/"+url.PathEscape(idOrName)+"?force=true&v=true", nil, nil)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound || (code >= 200 && code < 300) {
+		return nil
+	}
+	return fmt.Errorf("remove container %s (%d): %s", idOrName, code, string(raw))
+}
+
+func (c *MobyClient) EnsureNetwork(ctx context.Context, name, subnet string, internal bool, labels map[string]string) (string, error) {
+	var existing struct {
+		ID string `json:"Id"`
+	}
+	if code, _, err := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(name), nil, &existing); err == nil && code == http.StatusOK {
+		return existing.ID, nil
+	}
+	payload := map[string]any{
+		"Name":     name,
+		"Driver":   "bridge",
+		"Internal": internal,
+		"Labels":   labels,
+	}
+	if subnet != "" {
+		payload["IPAM"] = map[string]any{
+			"Config": []map[string]any{{"Subnet": subnet}},
+		}
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	code, raw, err := c.doJSON(ctx, http.MethodPost, "/networks/create", payload, &created)
+	if err != nil {
+		return "", err
+	}
+	if code < 200 || code >= 300 {
+		return "", fmt.Errorf("create network %s (%d): %s", name, code, string(raw))
+	}
+	return created.ID, nil
+}
+
+func (c *MobyClient) RemoveNetwork(ctx context.Context, idOrName string) error {
+	code, raw, err := c.doJSON(ctx, http.MethodDelete, "/networks/"+url.PathEscape(idOrName), nil, nil)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound || (code >= 200 && code < 300) {
+		return nil
+	}
+	return fmt.Errorf("remove network %s (%d): %s", idOrName, code, string(raw))
+}
+
+func (c *MobyClient) ConnectNetwork(ctx context.Context, netID, containerID, ip string) error {
+	ep := map[string]any{}
+	if ip != "" {
+		ep["IPAMConfig"] = map[string]any{"IPv4Address": ip}
+	}
+	payload := map[string]any{
+		"Container":      containerID,
+		"EndpointConfig": ep,
+	}
+	code, raw, err := c.doJSON(ctx, http.MethodPost, "/networks/"+url.PathEscape(netID)+"/connect", payload, nil)
+	if err != nil {
+		return err
+	}
+	if code >= 200 && code < 300 || strings.Contains(string(raw), "already exists") {
+		return nil
+	}
+	return fmt.Errorf("connect network (%d): %s", code, string(raw))
+}
+
+func (c *MobyClient) DisconnectNetwork(ctx context.Context, netID, containerID string) error {
+	payload := map[string]any{"Container": containerID, "Force": true}
+	code, raw, err := c.doJSON(ctx, http.MethodPost, "/networks/"+url.PathEscape(netID)+"/disconnect", payload, nil)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound || (code >= 200 && code < 300) {
+		return nil
+	}
+	return fmt.Errorf("disconnect network (%d): %s", code, string(raw))
+}
+
+func (c *MobyClient) EnsureVolume(ctx context.Context, name string, labels map[string]string) error {
+	payload := map[string]any{"Name": name, "Labels": labels}
+	code, raw, err := c.doJSON(ctx, http.MethodPost, "/volumes/create", payload, nil)
+	if err != nil {
+		return err
+	}
+	if code < 200 || code >= 300 {
+		return fmt.Errorf("create volume %s (%d): %s", name, code, string(raw))
+	}
+	return nil
+}
+
+func (c *MobyClient) RemoveVolume(ctx context.Context, name string) error {
+	code, raw, err := c.doJSON(ctx, http.MethodDelete, "/volumes/"+url.PathEscape(name)+"?force=true", nil, nil)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound || (code >= 200 && code < 300) {
+		return nil
+	}
+	return fmt.Errorf("remove volume %s (%d): %s", name, code, string(raw))
+}
+
+func (c *MobyClient) Exec(ctx context.Context, containerID string, cmd []string) (string, string, int, error) {
+	payload := map[string]any{
+		"AttachStdout": true,
+		"AttachStderr": true,
+		"Cmd":          cmd,
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	code, raw, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(containerID)+"/exec", payload, &created)
+	if err != nil {
+		return "", "", -1, err
+	}
+	if code < 200 || code >= 300 {
+		return "", "", -1, fmt.Errorf("exec create (%d): %s", code, string(raw))
+	}
+	_, stream, err := c.doJSON(ctx, http.MethodPost, "/exec/"+created.ID+"/start", map[string]any{"Detach": false, "Tty": false}, nil)
+	if err != nil {
+		return "", "", -1, err
+	}
+	stdout, stderr := demuxDockerStream(stream)
+	var inspect struct {
+		ExitCode int `json:"ExitCode"`
+	}
+	_, _, err = c.doJSON(ctx, http.MethodGet, "/exec/"+created.ID+"/json", nil, &inspect)
+	if err != nil {
+		return stdout, stderr, -1, err
+	}
+	return stdout, stderr, inspect.ExitCode, nil
+}
+
+func demuxDockerStream(raw []byte) (string, string) {
+	var outBuf, errBuf bytes.Buffer
+	i := 0
+	for i+8 <= len(raw) {
+		streamType := raw[i]
+		size := int(raw[i+4])<<24 | int(raw[i+5])<<16 | int(raw[i+6])<<8 | int(raw[i+7])
+		i += 8
+		if i+size > len(raw) {
+			break
+		}
+		switch streamType {
+		case 1:
+			outBuf.Write(raw[i : i+size])
+		case 2:
+			errBuf.Write(raw[i : i+size])
+		}
+		i += size
+	}
+	if outBuf.Len() == 0 && errBuf.Len() == 0 && len(raw) > 0 {
+		return string(raw), ""
+	}
+	return outBuf.String(), errBuf.String()
+}
+
+func (c *MobyClient) ListByLabel(ctx context.Context, key, val string) ([]string, []string, []string, error) {
+	labelExpr := key
+	if val != "" {
+		labelExpr = key + "=" + val
+	}
+	filters, _ := json.Marshal(map[string][]string{"label": {labelExpr}})
+	q := "?all=true&filters=" + url.QueryEscape(string(filters))
+
+	var ctrs []struct {
+		ID string `json:"Id"`
+	}
+	if _, _, err := c.doJSON(ctx, http.MethodGet, "/containers/json"+q, nil, &ctrs); err != nil {
+		return nil, nil, nil, err
+	}
+	cids := make([]string, 0, len(ctrs))
+	for _, x := range ctrs {
+		cids = append(cids, x.ID)
+	}
+
+	var nets []struct {
+		ID string `json:"Id"`
+	}
+	if _, _, err := c.doJSON(ctx, http.MethodGet, "/networks?filters="+url.QueryEscape(string(filters)), nil, &nets); err != nil {
+		return nil, nil, nil, err
+	}
+	nids := make([]string, 0, len(nets))
+	for _, x := range nets {
+		nids = append(nids, x.ID)
+	}
+
+	var vols struct {
+		Volumes []struct {
+			Name string `json:"Name"`
+		} `json:"Volumes"`
+	}
+	if _, _, err := c.doJSON(ctx, http.MethodGet, "/volumes?filters="+url.QueryEscape(string(filters)), nil, &vols); err != nil {
+		return nil, nil, nil, err
+	}
+	vnames := make([]string, 0, len(vols.Volumes))
+	for _, x := range vols.Volumes {
+		vnames = append(vnames, x.Name)
+	}
+	return cids, nids, vnames, nil
+}
+
+func (c *MobyClient) HostBridgeCIDRs(ctx context.Context) ([]string, error) {
+	var nets []struct {
+		Labels map[string]string `json:"Labels"`
+		IPAM   struct {
+			Config []struct {
+				Subnet string `json:"Subnet"`
+			} `json:"Config"`
+		} `json:"IPAM"`
+	}
+	if _, _, err := c.doJSON(ctx, http.MethodGet, "/networks", nil, &nets); err != nil {
+		return nil, err
+	}
+	var cidrs []string
+	for _, n := range nets {
+		if _, isSession := n.Labels["aws-arena.session"]; isSession {
+			continue
+		}
+		for _, cfg := range n.IPAM.Config {
+			if cfg.Subnet != "" {
+				cidrs = append(cidrs, cfg.Subnet)
+			}
+		}
+	}
+	return cidrs, nil
+}
+
+func (c *MobyClient) ContainerPID(ctx context.Context, idOrName string) (int, error) {
+	var info struct {
+		State struct {
+			Pid int `json:"Pid"`
+		} `json:"State"`
+	}
+	code, raw, err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/json", nil, &info)
+	if err != nil {
+		return 0, err
+	}
+	if code != http.StatusOK {
+		return 0, fmt.Errorf("inspect container (%d): %s", code, string(raw))
+	}
+	return info.State.Pid, nil
+}
+
+func (c *MobyClient) ContainerIP(ctx context.Context, idOrName string) (string, error) {
+	var info struct {
+		NetworkSettings struct {
+			IPAddress string `json:"IPAddress"`
+			Networks  map[string]struct {
+				IPAddress string `json:"IPAddress"`
+			} `json:"Networks"`
+		} `json:"NetworkSettings"`
+	}
+	code, raw, err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/json", nil, &info)
+	if err != nil {
+		return "", err
+	}
+	if code != http.StatusOK {
+		return "", fmt.Errorf("inspect container (%d): %s", code, string(raw))
+	}
+	if info.NetworkSettings.IPAddress != "" {
+		return info.NetworkSettings.IPAddress, nil
+	}
+	for _, nw := range info.NetworkSettings.Networks {
+		if nw.IPAddress != "" {
+			return nw.IPAddress, nil
+		}
+	}
+	return "", fmt.Errorf("no IP found for container %s", idOrName)
+}
+
+func (c *MobyClient) CopyFromContainer(ctx context.Context, idOrName, path string) ([]byte, error) {
+	code, raw, err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/archive?path="+url.QueryEscape(path), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("archive %s:%s (%d): %s", idOrName, path, code, string(raw))
+	}
+	tr := tar.NewReader(bytes.NewReader(raw))
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if hdr.Typeflag == tar.TypeReg {
+			return io.ReadAll(tr)
+		}
+	}
+	return nil, fmt.Errorf("no regular file found in archive %s:%s", idOrName, path)
+}

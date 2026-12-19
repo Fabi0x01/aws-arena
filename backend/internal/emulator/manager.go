@@ -1,0 +1,191 @@
+package emulator
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
+)
+
+const (
+	caPath    = "/home/emulator/.aws/emulator/ca.pem"
+	credsPath = "/home/emulator/.aws/emulator/emulator_credentials"
+)
+
+// Instance describes one running aws/aws-emulator container managed by AWS Arena.
+type Instance struct {
+	AccountID       string
+	Region          string
+	ContainerID     string
+	BaseURL         string
+	AccessKeyID     string
+	SecretAccessKey string
+	CAPEM           []byte
+}
+
+// Manager manages hardened aws/aws-emulator sidecar containers.
+type Manager struct {
+	docker    dockerctl.Client
+	image     string
+	network   string
+	mu        sync.RWMutex
+	instances map[string]*Instance // key: sessionID|accountID|region
+}
+
+func NewManager(d dockerctl.Client, image string) *Manager {
+	return &Manager{
+		docker:    d,
+		image:     image,
+		network:   "aws-arena-mgmt",
+		instances: make(map[string]*Instance),
+	}
+}
+
+func (m *Manager) SetNetwork(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.network = name
+}
+
+func instanceKey(sessionID, accountID, region string) string {
+	return sessionID + "|" + accountID + "|" + region
+}
+
+// Start launches a hardened aws/aws-emulator container for (sessionID, accountID, region).
+func (m *Manager) Start(ctx context.Context, sessionID, accountID, region string) (*Instance, error) {
+	name := fmt.Sprintf("aws-arena-emu-%s-%s-%s", sessionID, accountID, region)
+	spec := dockerctl.ContainerSpec{
+		Name:    name,
+		Image:   m.image,
+		Network: m.network,
+		Env: []string{
+			"EMULATOR_TELEMETRY=off",
+			"EMULATOR_BIND_ADDRESS=0.0.0.0",
+			"HOME=/home/emulator",
+		},
+		Labels: map[string]string{
+			"aws-arena.session": sessionID,
+			"aws-arena.role":    "emulator",
+			"aws-arena.account": accountID,
+			"aws-arena.region":  region,
+		},
+		CapDrop:     []string{"ALL"},
+		SecurityOpt: []string{"no-new-privileges"},
+		ReadOnly:    true,
+		Tmpfs: map[string]string{
+			"/home/emulator": "rw,uid=1000,gid=1000",
+			"/tmp":           "rw",
+		},
+	}
+
+	cid, err := m.docker.RunContainer(ctx, spec)
+	if err != nil {
+		return nil, fmt.Errorf("start emulator container: %w", err)
+	}
+
+	ca, creds, err := m.waitForBootstrapFiles(ctx, cid)
+	if err != nil {
+		_ = m.docker.StopRemoveContainer(ctx, cid)
+		return nil, err
+	}
+	ak, sk := parseCredentialsINI(creds)
+	if ak == "" || sk == "" {
+		_ = m.docker.StopRemoveContainer(ctx, cid)
+		return nil, fmt.Errorf("emulator credentials missing access key or secret key")
+	}
+
+	ip, err := m.docker.ContainerIP(ctx, cid)
+	if err != nil || ip == "" {
+		ip = name
+	}
+
+	inst := &Instance{
+		AccountID:       accountID,
+		Region:          region,
+		ContainerID:     cid,
+		BaseURL:         "https://" + ip + ":9297",
+		AccessKeyID:     ak,
+		SecretAccessKey: sk,
+		CAPEM:           ca,
+	}
+
+	m.mu.Lock()
+	m.instances[instanceKey(sessionID, accountID, region)] = inst
+	m.mu.Unlock()
+	return inst, nil
+}
+
+func (m *Manager) Get(sessionID, accountID, region string) (*Instance, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	inst, ok := m.instances[instanceKey(sessionID, accountID, region)]
+	return inst, ok
+}
+
+func (m *Manager) waitForBootstrapFiles(ctx context.Context, containerID string) ([]byte, []byte, error) {
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		ca, caErr := m.docker.CopyFromContainer(ctx, containerID, caPath)
+		creds, crErr := m.docker.CopyFromContainer(ctx, containerID, credsPath)
+		if caErr == nil && crErr == nil && len(ca) > 0 && len(creds) > 0 {
+			return ca, creds, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, nil, fmt.Errorf("timed out waiting for emulator bootstrap files: ca=%v creds=%v", caErr, crErr)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
+func parseCredentialsINI(raw []byte) (string, string) {
+	var ak, sk string
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(k) {
+		case "aws_access_key_id":
+			ak = strings.TrimSpace(v)
+		case "aws_secret_access_key":
+			sk = strings.TrimSpace(v)
+		}
+	}
+	return ak, sk
+}
+
+// StopSession stops and removes all emulator instances for sessionID.
+func (m *Manager) StopSession(ctx context.Context, sessionID string) error {
+	m.mu.Lock()
+	var toStop []*Instance
+	prefix := sessionID + "|"
+	for k, inst := range m.instances {
+		if strings.HasPrefix(k, prefix) {
+			toStop = append(toStop, inst)
+			delete(m.instances, k)
+		}
+	}
+	m.mu.Unlock()
+
+	var firstErr error
+	for _, inst := range toStop {
+		if err := m.docker.StopRemoveContainer(ctx, inst.ContainerID); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
