@@ -1,0 +1,18 @@
+import Container from "@cloudscape-design/components/container";
+import Header from "@cloudscape-design/components/header";
+import Box from "@cloudscape-design/components/box";
+
+export function BootLogStream({ events }: { events: { step: string; message: string }[] }) {
+  if (events.length === 0) return null;
+  return (
+    <Container header={<Header variant="h3">Provisioning Log</Header>}>
+      <Box fontFamily="monospace" fontSize="body-s">
+        {events.map((ev, i) => (
+          <div key={i}>
+            [{ev.step}] {ev.message}
+          </div>
+        ))}
+      </Box>
+    </Container>
+  );
+}
