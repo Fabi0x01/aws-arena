@@ -2,14 +2,17 @@ package terminal
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"github.com/coder/websocket"
 )
@@ -18,12 +21,24 @@ type Handler struct {
 	docker         dockerctl.Client
 	ec2Store       *ec2cp.Store
 	sm             *arena.SessionManager
+	iamStore       *iam.Store
+	eval           *iam.Evaluator
 	defaultCaller  func(sessionID string) *sts.CallerIdentity
 	callerResolver func(r *http.Request, sessionID string) *sts.CallerIdentity
+	scpLookup      func(ctx context.Context, sid, acct string) (string, [][]iam.PolicyDoc, error)
 }
 
 func NewHandler(docker dockerctl.Client, ec2Store *ec2cp.Store, sm *arena.SessionManager) *Handler {
 	return &Handler{docker: docker, ec2Store: ec2Store, sm: sm}
+}
+
+func (h *Handler) SetIAM(iamStore *iam.Store, eval *iam.Evaluator) {
+	h.iamStore = iamStore
+	h.eval = eval
+}
+
+func (h *Handler) SetSCPLookup(fn func(ctx context.Context, sid, acct string) (string, [][]iam.PolicyDoc, error)) {
+	h.scpLookup = fn
 }
 
 func (h *Handler) SetDefaultCaller(fn func(sessionID string) *sts.CallerIdentity) {
@@ -189,4 +204,100 @@ func (h *Handler) ServeEC2(w http.ResponseWriter, r *http.Request, instanceID st
 		}
 		_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n"+out+"\r\n$ "))
 	}
+}
+
+// CheckSSMReadiness verifies that instanceID belongs to callerAcct, has an Instance Profile
+// authorized for ssm:StartSession & ssmmessages:CreateControlChannel, and has a VPC path to SSM
+// (0.0.0.0/0 -> IGW/NAT or Interface VPC Endpoints for ssm, ssmmessages, and ec2messages).
+func (h *Handler) CheckSSMReadiness(ctx context.Context, sid, callerAcct, instanceID string) (int, string) {
+	var inst ec2cp.Instance
+	found, err := h.ec2Store.Get(ctx, sid, "instance", instanceID, &inst)
+	if err != nil || !found || (inst.AccountID != "" && callerAcct != "" && inst.AccountID != callerAcct) {
+		return http.StatusNotFound, "instance not found"
+	}
+	if inst.State != "running" {
+		return http.StatusBadRequest, "instance is not running"
+	}
+	if inst.IamInstanceProfileARN == "" {
+		return http.StatusForbidden, "instance has no IAM instance profile attached"
+	}
+	roleARN := inst.IamInstanceProfileARN
+	if h.iamStore != nil {
+		if prof, err := h.iamStore.GetPrincipal(ctx, sid, inst.IamInstanceProfileARN); err == nil && prof != nil && len(prof.Roles) > 0 {
+			roleARN = prof.Roles[0]
+		}
+	}
+	if h.eval != nil {
+		var mgmt string
+		var levels [][]iam.PolicyDoc
+		if h.scpLookup != nil {
+			var scpErr error
+			mgmt, levels, scpErr = h.scpLookup(ctx, sid, inst.AccountID)
+			if scpErr != nil {
+				return http.StatusInternalServerError, "failed resolving SCP chain"
+			}
+		}
+		for _, act := range []string{"ssm:StartSession", "ssmmessages:CreateControlChannel"} {
+			dec := h.eval.Evaluate(ctx, sid, iam.EvalRequest{
+				AccountID: inst.AccountID, ManagementAccountID: mgmt,
+				PrincipalARN: roleARN, Action: act, Resource: "*", SCPLevels: levels,
+			})
+			if !dec.Allowed {
+				return http.StatusForbidden, fmt.Sprintf("instance profile denied %s: %s", act, dec.Reason)
+			}
+		}
+	}
+
+	// Verify real VPC connectivity: default route to IGW/NAT OR Interface VPCEs for ssm/ssmmessages/ec2messages.
+	rtbs, _ := ec2cp.ListTypedByAccount[ec2cp.RouteTable](ctx, h.ec2Store, sid, inst.AccountID, "rtb")
+	hasEgress := false
+	for _, rtb := range rtbs {
+		if rtb.VpcID != inst.VpcID {
+			continue
+		}
+		if len(rtb.SubnetIDs) > 0 && !slices.Contains(rtb.SubnetIDs, inst.SubnetID) {
+			continue
+		}
+		for _, rt := range rtb.Routes {
+			if rt.DestinationCidrBlock == "0.0.0.0/0" && (strings.HasPrefix(rt.GatewayID, "igw-") || strings.HasPrefix(rt.NatGatewayID, "nat-")) {
+				hasEgress = true
+			}
+		}
+	}
+	if !hasEgress {
+		vpces, _ := ec2cp.ListTypedByAccount[ec2cp.VpcEndpoint](ctx, h.ec2Store, sid, inst.AccountID, "vpce")
+		have := map[string]bool{}
+		for _, v := range vpces {
+			if v.VpcID != inst.VpcID || v.State != "available" || v.Type != "Interface" {
+				continue
+			}
+			for _, suffix := range []string{".ssm", ".ssmmessages", ".ec2messages"} {
+				if strings.HasSuffix(v.ServiceName, suffix) {
+					have[suffix] = true
+				}
+			}
+		}
+		if !have[".ssm"] || !have[".ssmmessages"] || !have[".ec2messages"] {
+			return http.StatusBadGateway, "no route to SSM: add NAT/IGW or Interface VPC Endpoints for ssm, ssmmessages, and ec2messages"
+		}
+	}
+	return http.StatusOK, ""
+}
+
+func (h *Handler) ServeSSM(w http.ResponseWriter, r *http.Request, instanceID string) {
+	sess, ok := h.validateRequest(w, r)
+	if !ok {
+		return
+	}
+	acct := sess.AccountID
+	if h.callerResolver != nil {
+		if c := h.callerResolver(r, sess.ID); c != nil {
+			acct = c.AccountID
+		}
+	}
+	if status, msg := h.CheckSSMReadiness(r.Context(), sess.ID, acct, instanceID); status != http.StatusOK {
+		http.Error(w, msg, status)
+		return
+	}
+	h.ServeEC2(w, r, instanceID)
 }

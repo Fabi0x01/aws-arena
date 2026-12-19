@@ -1,0 +1,124 @@
+package elbv2
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+func extractTag(xmlBody, tag string) string {
+	o := "<" + tag + ">"
+	c := "</" + tag + ">"
+	i := strings.Index(xmlBody, o)
+	if i < 0 {
+		return ""
+	}
+	i += len(o)
+	j := strings.Index(xmlBody[i:], c)
+	if j < 0 {
+		return ""
+	}
+	return xmlBody[i : i+j]
+}
+
+func TestELBv2HealthCheckRoutingIsolationAndTCPProxy(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "elb.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	ec2Store := ec2cp.NewStore(d)
+	rec := reconciler.New(fake, ec2Store, reconciler.Config{RouterImage: "aws-arena/vpc-router:local"})
+	svc := NewService(NewStore(d), ec2Store, rec, fake)
+
+	ctx := context.Background()
+	sid := "s-elb"
+	acct1 := "111111111111"
+	acct2 := "222222222222"
+	c1 := &sts.CallerIdentity{SessionID: sid, AccountID: acct1}
+	c2 := &sts.CallerIdentity{SessionID: sid, AccountID: acct2}
+
+	_ = ec2Store.Put(ctx, sid, acct1, "us-east-1", "vpc", "vpc-1", ec2cp.VPC{ID: "vpc-1", AccountID: acct1, Region: "us-east-1", CidrBlock: "10.0.0.0/16"})
+	_ = ec2Store.Put(ctx, sid, acct1, "us-east-1", "subnet", "sub-1", ec2cp.Subnet{ID: "sub-1", VpcID: "vpc-1", AccountID: acct1, Region: "us-east-1", CidrBlock: "10.0.1.0/24"})
+	_ = ec2Store.Put(ctx, sid, acct1, "us-east-1", "sg", "sg-web", ec2cp.SecurityGroup{ID: "sg-web", VpcID: "vpc-1", AccountID: acct1, Region: "us-east-1"})
+	_ = ec2Store.Put(ctx, sid, acct1, "us-east-1", "instance", "i-web", ec2cp.Instance{
+		ID: "i-web", AccountID: acct1, Region: "us-east-1", VpcID: "vpc-1", SubnetID: "sub-1",
+		PrivateIP: "10.0.1.10", State: "running", SecurityGroupIDs: []string{"sg-web"},
+	})
+
+	call := func(c *sts.CallerIdentity, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		p := &gateway.ParsedRequest{Service: "elasticloadbalancing", Operation: vals.Get("Action"), Region: "us-east-1", Protocol: "query"}
+		svc.HandleAWS(rr, req, p, c)
+		return rr
+	}
+
+	lbRec := call(c1, url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"web"}, "Subnets.member.1": {"sub-1"}, "SecurityGroups.member.1": {"sg-web"}})
+	lbARN := extractTag(lbRec.Body.String(), "LoadBalancerArn")
+	if lbRec.Code != http.StatusOK || lbARN == "" {
+		t.Fatalf("CreateLoadBalancer failed: %d %s", lbRec.Code, lbRec.Body.String())
+	}
+
+	// Account 2 cannot delete Account 1 LB.
+	if r := call(c2, url.Values{"Action": {"DeleteLoadBalancer"}, "LoadBalancerArn": {lbARN}}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected cross-account DeleteLoadBalancer rejected, got %d", r.Code)
+	}
+
+	tgRec := call(c1, url.Values{"Action": {"CreateTargetGroup"}, "Name": {"web-tg"}, "VpcId": {"vpc-1"}, "Port": {"80"}})
+	tgARN := extractTag(tgRec.Body.String(), "TargetGroupArn")
+	call(c1, url.Values{"Action": {"RegisterTargets"}, "TargetGroupArn": {tgARN}, "Targets.member.1.Id": {"i-web"}, "Targets.member.1.Port": {"80"}})
+	call(c1, url.Values{"Action": {"CreateListener"}, "LoadBalancerArn": {lbARN}, "Port": {"80"}, "DefaultActions.member.1.Type": {"forward"}, "DefaultActions.member.1.TargetGroupArn": {tgARN}})
+
+	// Without SG ingress tcp/80, target health is unhealthy & RouteHTTP returns 503.
+	th1 := call(c1, url.Values{"Action": {"DescribeTargetHealth"}, "TargetGroupArn": {tgARN}})
+	if !strings.Contains(th1.Body.String(), "<State>unhealthy</State>") {
+		t.Fatalf("expected unhealthy target without SG tcp/80, got %s", th1.Body.String())
+	}
+	_, _, _, code, _, ok := svc.RouteHTTP(ctx, sid, "web.alb.ingress.localhost:8080", "/")
+	if !ok || code != 503 {
+		t.Fatalf("expected RouteHTTP 503 with no healthy targets, got ok=%v code=%d", ok, code)
+	}
+
+	// Open SG ingress tcp/80 -> healthy & RouteHTTP returns target IP.
+	_ = ec2Store.Put(ctx, sid, acct1, "us-east-1", "sg", "sg-web", ec2cp.SecurityGroup{
+		ID: "sg-web", VpcID: "vpc-1", AccountID: acct1, Region: "us-east-1",
+		Ingress: []ec2cp.SGRule{{Protocol: "tcp", FromPort: 80, ToPort: 80, CidrIP: "0.0.0.0/0"}},
+	})
+	th2 := call(c1, url.Values{"Action": {"DescribeTargetHealth"}, "TargetGroupArn": {tgARN}})
+	if !strings.Contains(th2.Body.String(), "<State>healthy</State>") {
+		t.Fatalf("expected healthy target after opening SG tcp/80, got %s", th2.Body.String())
+	}
+	_, tip, tport, code2, _, ok2 := svc.RouteHTTP(ctx, sid, "web.alb.ingress.localhost", "/")
+	if !ok2 || code2 != 0 || tip != "10.0.1.10" || tport != 80 {
+		t.Fatalf("expected RouteHTTP -> 10.0.1.10:80, got ok=%v code=%d ip=%s port=%d", ok2, code2, tip, tport)
+	}
+
+	// RDS VPC TCP Proxy attach + host port toggle + StopSession cleanup.
+	proxy, err := svc.TCPProxies().Attach(ctx, sid, acct1, "us-east-1", "rds", "db1", "sub-1", []string{"sg-web"}, 5432, "172.20.0.5:40103", 15432)
+	if err != nil {
+		t.Fatalf("TCPProxy Attach: %v", err)
+	}
+	if fake.Containers[proxy.ContainerID].PortBindings["5432/tcp"] != "127.0.0.1:15432" {
+		t.Fatalf("expected 127.0.0.1:15432 port binding, got %+v", fake.Containers[proxy.ContainerID].PortBindings)
+	}
+	if err := svc.TCPProxies().StopSession(ctx, sid); err != nil {
+		t.Fatalf("TCPProxy StopSession: %v", err)
+	}
+	if len(fake.Containers) != 0 {
+		t.Fatalf("expected 0 leaked proxy containers, got %d", len(fake.Containers))
+	}
+}
