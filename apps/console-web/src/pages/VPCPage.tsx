@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -22,22 +22,24 @@ import Textarea from "@cloudscape-design/components/textarea";
 import { apiGet } from "../api";
 import { awsQuery, extractXmlFirst, prettyJson } from "../awsClient";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
+import { VpcResourceMap } from "../components/VpcResourceMap";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
-export interface VPCItem { id: string; cidr_block: string; state: string; tags?: Record<string, string> }
+export interface VPCItem { id: string; cidr_block: string; state: string; enable_dns_support?: boolean; enable_dns_hostnames?: boolean; tags?: Record<string, string> }
 export interface SubnetItem { id: string; vpc_id: string; cidr_block: string; availability_zone: string; map_public_ip_on_launch?: boolean; router_ip?: string; dns_ip?: string; tags?: Record<string, string> }
 export interface RouteItem { destination_cidr_block?: string; destination_prefix_list?: string; gateway_id?: string; nat_gateway_id?: string; vpc_peering_connection_id?: string; vpc_endpoint_id?: string }
 export interface RouteTableItem { id: string; vpc_id: string; routes?: RouteItem[]; subnet_ids?: string[]; is_main?: boolean; tags?: Record<string, string> }
-export interface IGWItem { id: string; vpc_id?: string }
-export interface NATItem { id: string; vpc_id: string; subnet_id: string; private_ip: string; state: string }
-export interface EIPItem { allocation_id: string; public_ip: string; instance_id?: string }
-export interface PeeringItem { id: string; requester_vpc_id: string; accepter_vpc_id: string; status: string }
+export interface IGWItem { id: string; vpc_id?: string; tags?: Record<string, string> }
+export interface NATItem { id: string; vpc_id: string; subnet_id: string; private_ip: string; state: string; tags?: Record<string, string> }
+export interface EIPItem { allocation_id: string; association_id?: string; public_ip: string; instance_id?: string; tags?: Record<string, string> }
+export interface PeeringItem { id: string; requester_vpc_id: string; accepter_vpc_id: string; status: string; tags?: Record<string, string> }
 export interface SGRuleItem { protocol: string; from_port: number; to_port: number; cidr_ip?: string; source_security_group_id?: string }
 export interface SGItem { id: string; vpc_id: string; name: string; description: string; ingress?: SGRuleItem[]; egress?: SGRuleItem[]; tags?: Record<string, string> }
 export interface NACLEntryItem { rule_number: number; protocol: string; action: string; egress: boolean; cidr_block: string; from_port: number; to_port: number }
-export interface NACLItem { id: string; vpc_id: string; is_default: boolean; entries?: NACLEntryItem[]; subnet_ids?: string[] }
-export interface VPCEItem { id: string; vpc_id: string; service_name: string; type: string; eni_ip?: string; private_dns_enabled?: boolean; route_table_ids?: string[]; subnet_ids?: string[]; security_group_ids?: string[]; policy_document?: string; state: string }
+export interface NACLItem { id: string; vpc_id: string; is_default: boolean; entries?: NACLEntryItem[]; subnet_ids?: string[]; tags?: Record<string, string> }
+export interface VPCEItem { id: string; vpc_id: string; service_name: string; type: string; eni_ip?: string; private_dns_enabled?: boolean; route_table_ids?: string[]; subnet_ids?: string[]; security_group_ids?: string[]; policy_document?: string; state: string; tags?: Record<string, string> }
+export interface FlowLogItem { id: string; resource_id: string; resource_type: string; traffic_type: string; log_destination_type: string; log_group_name?: string; log_destination?: string; status: string; created_at: string; tags?: Record<string, string> }
 
 export interface VPCOverview {
   vpcs: VPCItem[];
@@ -50,6 +52,7 @@ export interface VPCOverview {
   security_groups: SGItem[];
   network_acls: NACLItem[];
   vpc_endpoints: VPCEItem[];
+  flow_logs?: FlowLogItem[];
 }
 
 export function useVPCOverview() {
@@ -342,16 +345,25 @@ export function SecurityGroupsPanel() {
 }
 
 export function ElasticIPsPanel() {
+  const { activeRegion } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const { data, isLoading, refetch } = useVPCOverview();
+  const instQ = useQuery({
+    queryKey: ["ec2-instances", activeRegion],
+    queryFn: () => apiGet<{ instances: Array<{ id: string; state: string; tags?: Record<string, string> }> }>(`/api/console/ec2/instances?region=${encodeURIComponent(activeRegion)}`),
+  });
   const eips = data?.elastic_ips ?? [];
+  const instances = (instQ.data?.instances ?? []).filter((i) => i.state !== "terminated");
   const eipCol = useResourceCollection({
     items: eips,
     filterText: (e) => `${e.allocation_id} ${e.public_ip} ${e.instance_id || ""}`,
   });
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [assocOpen, setAssocOpen] = useState(false);
+  const [targetInst, setTargetInst] = useState("");
   const [busy, setBusy] = useState(false);
+  const selectedEip = eips.find((e) => e.allocation_id === selectedId) || null;
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -359,6 +371,7 @@ export function ElasticIPsPanel() {
       await fn();
       notifySuccess(label);
       qc.invalidateQueries({ queryKey: ["vpc"] });
+      qc.invalidateQueries({ queryKey: ["ec2-instances"] });
     } catch (e) {
       notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
     } finally {
@@ -367,46 +380,98 @@ export function ElasticIPsPanel() {
   };
 
   return (
-    <Table
-      loading={isLoading}
-      selectionType="single"
-      selectedItems={eips.filter((e) => e.allocation_id === selectedId)}
-      onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.allocation_id || null)}
-      trackBy="allocation_id"
-      filter={eipCol.filterControl("Find Elastic IPs")}
-      pagination={eipCol.paginationControl()}
-      preferences={eipCol.preferencesControl()}
-      header={
-        <Header
-          variant="h1"
-          counter={`(${eips.length})`}
-          actions={
+    <SpaceBetween size="l">
+      <Table
+        loading={isLoading}
+        selectionType="single"
+        selectedItems={selectedEip ? [selectedEip] : []}
+        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.allocation_id || null)}
+        trackBy="allocation_id"
+        filter={eipCol.filterControl("Find Elastic IPs")}
+        pagination={eipCol.paginationControl()}
+        preferences={eipCol.preferencesControl()}
+        header={
+          <Header
+            variant="h1"
+            counter={`(${eips.length})`}
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" onClick={() => refetch()} />
+                <Button
+                  disabled={!selectedEip || Boolean(selectedEip.instance_id)}
+                  onClick={() => { setTargetInst(instances[0]?.id || ""); setAssocOpen(true); }}
+                >
+                  Associate
+                </Button>
+                <Button
+                  disabled={!selectedEip || !selectedEip.association_id}
+                  loading={busy}
+                  onClick={() => selectedEip?.association_id && run("Disassociated Elastic IP", () => awsQuery("ec2", "DisassociateAddress", { AssociationId: selectedEip.association_id }, activeRegion))}
+                >
+                  Disassociate
+                </Button>
+                <Button
+                  disabled={!selectedId}
+                  loading={busy}
+                  onClick={() => selectedId && run("Released Elastic IP", () => awsQuery("ec2", "ReleaseAddress", { AllocationId: selectedId }, activeRegion))}
+                >
+                  Release
+                </Button>
+                <Button variant="primary" loading={busy} onClick={() => run("Allocated Elastic IP", () => awsQuery("ec2", "AllocateAddress", {}, activeRegion))}>
+                  Allocate Elastic IP
+                </Button>
+              </SpaceBetween>
+            }
+          >
+            <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Elastic IPs</span></span>
+          </Header>
+        }
+        items={eipCol.pageItems}
+        columnDefinitions={[
+          { id: "alloc", header: "Allocation ID", cell: (e) => <ResourceLabel type="eip" name={<span className="aws-mono">{e.allocation_id}</span>} /> },
+          { id: "ip", header: "Public IPv4", cell: (e) => <span className="aws-mono">{e.public_ip}</span> },
+          { id: "inst", header: "Instance ID", cell: (e) => e.instance_id || "—" },
+          { id: "assoc", header: "Association ID", cell: (e) => <span className="aws-mono">{e.association_id || "—"}</span> },
+        ]}
+        empty={<Box textAlign="center">No Elastic IPs allocated.</Box>}
+      />
+
+      <Modal
+        visible={assocOpen}
+        onDismiss={() => setAssocOpen(false)}
+        header={`Associate Elastic IP ${selectedEip?.public_ip || ""}`}
+        footer={
+          <Box float="right">
             <SpaceBetween direction="horizontal" size="xs">
-              <Button iconName="refresh" onClick={() => refetch()} />
+              <Button onClick={() => setAssocOpen(false)}>Cancel</Button>
               <Button
-                disabled={!selectedId}
+                variant="primary"
                 loading={busy}
-                onClick={() => selectedId && run("Released Elastic IP", () => awsQuery("ec2", "ReleaseAddress", { AllocationId: selectedId }))}
+                disabled={!targetInst || !selectedEip}
+                onClick={() =>
+                  selectedEip &&
+                  run("Associated Elastic IP", async () => {
+                    await awsQuery("ec2", "AssociateAddress", { AllocationId: selectedEip.allocation_id, InstanceId: targetInst }, activeRegion);
+                    setAssocOpen(false);
+                  })
+                }
               >
-                Release
-              </Button>
-              <Button variant="primary" loading={busy} onClick={() => run("Allocated Elastic IP", () => awsQuery("ec2", "AllocateAddress"))}>
-                Allocate Elastic IP
+                Associate
               </Button>
             </SpaceBetween>
-          }
-        >
-          <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Elastic IPs</span></span>
-        </Header>
-      }
-      items={eipCol.pageItems}
-      columnDefinitions={[
-        { id: "alloc", header: "Allocation ID", cell: (e) => <ResourceLabel type="eip" name={<span className="aws-mono">{e.allocation_id}</span>} /> },
-        { id: "ip", header: "Public IPv4", cell: (e) => <span className="aws-mono">{e.public_ip}</span> },
-        { id: "inst", header: "Instance ID", cell: (e) => e.instance_id || "—" },
-      ]}
-      empty={<Box textAlign="center">No Elastic IPs allocated.</Box>}
-    />
+          </Box>
+        }
+      >
+        <FormField label="Instance">
+          <Select
+            selectedOption={targetInst ? { value: targetInst, label: targetInst } : null}
+            onChange={({ detail }) => setTargetInst(detail.selectedOption.value || "")}
+            options={instances.map((i) => ({ value: i.id, label: `${i.id}${i.tags?.Name ? ` (${i.tags.Name})` : ""} · ${i.state}` }))}
+            placeholder="Select an EC2 instance"
+          />
+        </FormField>
+      </Modal>
+    </SpaceBetween>
   );
 }
 
@@ -426,6 +491,7 @@ export function VPCPage() {
   const sgs = data?.security_groups ?? [];
   const nacls = data?.network_acls ?? [];
   const vpces = data?.vpc_endpoints ?? [];
+  const flowLogs = data?.flow_logs ?? [];
 
   const vpcCol = useResourceCollection({
     items: vpcs,
@@ -459,9 +525,25 @@ export function VPCPage() {
     items: nacls,
     filterText: (a) => `${a.id} ${a.vpc_id}`,
   });
+  const flCol = useResourceCollection({
+    items: flowLogs,
+    filterText: (fl) => `${fl.id} ${fl.resource_id} ${fl.traffic_type} ${fl.log_group_name || ""}`,
+  });
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Flow Log & Tags & VPCE modify state
+  const [flResId, setFlResId] = useState("");
+  const [flResType, setFlResType] = useState("VPC");
+  const [flTraffic, setFlTraffic] = useState("ALL");
+  const [flLogGroup, setFlLogGroup] = useState("/aws/vpc/flow-logs");
+  const [tagModal, setTagModal] = useState<{ resId: string } | null>(null);
+  const [tagKey, setTagKey] = useState("");
+  const [tagVal, setTagVal] = useState("");
+  const [routeIsReplace, setRouteIsReplace] = useState(false);
+  const pendingSelectRef = useRef<string | null>(null);
+  const [vpceModify, setVpceModify] = useState<{ id: string; vpcId: string; type: string; subIds: string[]; sgIds: string[]; rtbIds: string[]; origSubIds: string[]; origSgIds: string[]; origRtbIds: string[]; privDns: boolean } | null>(null);
 
   // Create modals state
   const [modal, setModal] = useState<string | null>(null);
@@ -515,8 +597,13 @@ export function VPCPage() {
   };
 
   useEffect(() => {
-    setSelectedId(null);
-    clearSplitPanel();
+    if (pendingSelectRef.current) {
+      setSelectedId(pendingSelectRef.current);
+      pendingSelectRef.current = null;
+    } else {
+      setSelectedId(null);
+      clearSplitPanel();
+    }
   }, [view, activeRegion, clearSplitPanel]);
 
   useEffect(() => {
@@ -542,7 +629,7 @@ export function VPCPage() {
                 label: `Routes (${rt.routes?.length || 0})`,
                 content: (
                   <SpaceBetween size="s">
-                    <Button onClick={() => { setRouteDst("0.0.0.0/0"); setRouteTarget(igws[0]?.id || nats[0]?.id || ""); setRouteModal({ rtbId: rt.id }); }}>
+                    <Button onClick={() => { setRouteIsReplace(false); setRouteDst("0.0.0.0/0"); setRouteTarget(igws[0]?.id || nats[0]?.id || ""); setRouteModal({ rtbId: rt.id }); }}>
                       Add / Replace route
                     </Button>
                     <Table
@@ -556,12 +643,25 @@ export function VPCPage() {
                           header: "Action",
                           cell: (r) =>
                             r.gateway_id !== "local" && r.destination_cidr_block ? (
-                              <Button
-                                variant="inline-link"
-                                onClick={() => run("Deleted route", () => awsQuery("ec2", "DeleteRoute", { RouteTableId: rt.id, DestinationCidrBlock: r.destination_cidr_block }))}
-                              >
-                                Delete
-                              </Button>
+                              <SpaceBetween direction="horizontal" size="xs">
+                                <Button
+                                  variant="inline-link"
+                                  onClick={() => {
+                                    setRouteDst(r.destination_cidr_block || "");
+                                    setRouteTarget(r.gateway_id || r.nat_gateway_id || r.vpc_peering_connection_id || r.vpc_endpoint_id || "");
+                                    setRouteIsReplace(true);
+                                    setRouteModal({ rtbId: rt.id });
+                                  }}
+                                >
+                                  Replace
+                                </Button>
+                                <Button
+                                  variant="inline-link"
+                                  onClick={() => run("Deleted route", () => awsQuery("ec2", "DeleteRoute", { RouteTableId: rt.id, DestinationCidrBlock: r.destination_cidr_block }))}
+                                >
+                                  Delete
+                                </Button>
+                              </SpaceBetween>
                             ) : null,
                         },
                       ]}
@@ -624,9 +724,29 @@ export function VPCPage() {
                 label: "Policy",
                 content: (
                   <SpaceBetween size="s">
-                    <Button onClick={() => setVpceEditPolicy({ id: ep.id, doc: ep.policy_document ? prettyJson(ep.policy_document) : DEFAULT_VPCE_POLICY })}>
-                      Edit policy
-                    </Button>
+                    <SpaceBetween direction="horizontal" size="xs">
+                      <Button onClick={() => setVpceEditPolicy({ id: ep.id, doc: ep.policy_document ? prettyJson(ep.policy_document) : DEFAULT_VPCE_POLICY })}>
+                        Edit policy
+                      </Button>
+                      <Button
+                        onClick={() =>
+                          setVpceModify({
+                            id: ep.id,
+                            vpcId: ep.vpc_id,
+                            type: ep.type,
+                            subIds: [...(ep.subnet_ids ?? [])],
+                            sgIds: [...(ep.security_group_ids ?? [])],
+                            rtbIds: [...(ep.route_table_ids ?? [])],
+                            origSubIds: [...(ep.subnet_ids ?? [])],
+                            origSgIds: [...(ep.security_group_ids ?? [])],
+                            origRtbIds: [...(ep.route_table_ids ?? [])],
+                            privDns: Boolean(ep.private_dns_enabled),
+                          })
+                        }
+                      >
+                        Manage subnets / SGs / route tables
+                      </Button>
+                    </SpaceBetween>
                     <pre className="aws-mono" style={{ margin: 0, fontSize: 12, overflowX: "auto" }}>
                       {ep.policy_document ? prettyJson(ep.policy_document) : "Full access (no explicit policy document)."}
                     </pre>
@@ -658,15 +778,31 @@ export function VPCPage() {
                 { id: "act", header: "Allow/Deny", cell: (e) => <StatusIndicator type={e.action === "allow" ? "success" : "error"}>{e.action}</StatusIndicator> },
                 {
                   id: "del",
-                  header: "Delete",
+                  header: "Actions",
                   cell: (e) =>
                     e.rule_number < 32767 ? (
-                      <Button
-                        variant="inline-link"
-                        onClick={() => run("Deleted NACL entry", () => awsQuery("ec2", "DeleteNetworkAclEntry", { NetworkAclId: acl.id, RuleNumber: e.rule_number, Egress: egress }))}
-                      >
-                        Delete
-                      </Button>
+                      <SpaceBetween direction="horizontal" size="xs">
+                        <Button
+                          variant="inline-link"
+                          onClick={() => {
+                            setNaclRuleNum(String(e.rule_number));
+                            setNaclProto(e.protocol);
+                            setNaclAction(e.action);
+                            setNaclCidr(e.cidr_block);
+                            setNaclFrom(String(e.from_port || 0));
+                            setNaclTo(String(e.to_port || 0));
+                            setNaclRuleModal({ aclId: acl.id, egress });
+                          }}
+                        >
+                          Replace
+                        </Button>
+                        <Button
+                          variant="inline-link"
+                          onClick={() => run("Deleted NACL entry", () => awsQuery("ec2", "DeleteNetworkAclEntry", { NetworkAclId: acl.id, RuleNumber: e.rule_number, Egress: egress }))}
+                        >
+                          Delete
+                        </Button>
+                      </SpaceBetween>
                     ) : null,
                 },
               ]}
@@ -700,15 +836,138 @@ export function VPCPage() {
     } else if (view === "vpcs") {
       const v = vpcs.find((x) => x.id === selectedId);
       if (!v) return;
+      const dnsSupport = v.enable_dns_support !== false;
+      const dnsHostnames = v.enable_dns_hostnames !== false;
+      const vpcFLs = flowLogs.filter((fl) => fl.resource_id === v.id);
+      const tagEntries = Object.entries(v.tags ?? {});
       setSplitPanel({
         header: `VPC: ${v.id}`,
         content: (
-          <KeyValuePairs
-            columns={3}
-            items={[
-              { label: "VPC ID", value: <CopyToClipboard textToCopy={v.id} copyButtonText={v.id} copySuccessText="Copied" copyErrorText="Failed" variant="inline" /> },
-              { label: "IPv4 CIDR", value: <span className="aws-mono">{v.cidr_block}</span> },
-              { label: "State", value: <StatusIndicator type="success">{v.state}</StatusIndicator> },
+          <Tabs
+            tabs={[
+              {
+                id: "details",
+                label: "Details",
+                content: (
+                  <SpaceBetween size="m">
+                    <KeyValuePairs
+                      columns={3}
+                      items={[
+                        { label: "VPC ID", value: <CopyToClipboard textToCopy={v.id} copyButtonText={v.id} copySuccessText="Copied" copyErrorText="Failed" variant="inline" /> },
+                        { label: "IPv4 CIDR", value: <span className="aws-mono">{v.cidr_block}</span> },
+                        { label: "State", value: <StatusIndicator type="success">{v.state}</StatusIndicator> },
+                        { label: "DNS resolution", value: dnsSupport ? "Enabled" : "Disabled" },
+                        { label: "DNS hostnames", value: dnsHostnames ? "Enabled" : "Disabled" },
+                      ]}
+                    />
+                    <SpaceBetween direction="horizontal" size="xs">
+                      <Button
+                        onClick={() =>
+                          run("Updated DNS resolution", () =>
+                            awsQuery("ec2", "ModifyVpcAttribute", { VpcId: v.id, "EnableDnsSupport.Value": !dnsSupport }, activeRegion),
+                          )
+                        }
+                      >
+                        {dnsSupport ? "Disable DNS resolution" : "Enable DNS resolution"}
+                      </Button>
+                      <Button
+                        onClick={() =>
+                          run("Updated DNS hostnames", () =>
+                            awsQuery("ec2", "ModifyVpcAttribute", { VpcId: v.id, "EnableDnsHostnames.Value": !dnsHostnames }, activeRegion),
+                          )
+                        }
+                      >
+                        {dnsHostnames ? "Disable DNS hostnames" : "Enable DNS hostnames"}
+                      </Button>
+                    </SpaceBetween>
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "resource-map",
+                label: "Resource map",
+                content: (
+                  <VpcResourceMap
+                    vpc={v}
+                    subnets={subnets}
+                    routeTables={rtbs}
+                    igws={igws}
+                    nats={nats}
+                    vpces={vpces}
+                    peerings={peerings}
+                    onNavigate={(targetView, id) => {
+                      if (id) pendingSelectRef.current = id;
+                      navigate("vpc", targetView);
+                      if (id && targetView === view) {
+                        setSelectedId(id);
+                        pendingSelectRef.current = null;
+                      }
+                    }}
+                  />
+                ),
+              },
+              {
+                id: "flow-logs",
+                label: `Flow logs (${vpcFLs.length})`,
+                content: (
+                  <SpaceBetween size="s">
+                    <Button onClick={() => { setFlResType("VPC"); setFlResId(v.id); setModal("flowlog"); }}>
+                      Create flow log
+                    </Button>
+                    {vpcFLs.length === 0 ? (
+                      <Box color="text-body-secondary">No flow logs attached to this VPC.</Box>
+                    ) : (
+                      <Table
+                        variant="embedded"
+                        items={vpcFLs}
+                        columnDefinitions={[
+                          { id: "id", header: "ID", cell: (fl) => <span className="aws-mono">{fl.id}</span> },
+                          { id: "traffic", header: "Traffic", cell: (fl) => fl.traffic_type },
+                          { id: "lg", header: "Log group", cell: (fl) => <span className="aws-mono">{fl.log_group_name || fl.log_destination || "—"}</span> },
+                          {
+                            id: "act",
+                            header: "Action",
+                            cell: (fl) => (
+                              <Button variant="inline-link" onClick={() => run("Deleted flow log", () => awsQuery("ec2", "DeleteFlowLogs", { "FlowLogId.1": fl.id }, activeRegion))}>
+                                Delete
+                              </Button>
+                            ),
+                          },
+                        ]}
+                      />
+                    )}
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "tags",
+                label: `Tags (${tagEntries.length})`,
+                content: (
+                  <SpaceBetween size="s">
+                    <Button onClick={() => { setTagKey(""); setTagVal(""); setTagModal({ resId: v.id }); }}>
+                      Add tag
+                    </Button>
+                    <Table
+                      variant="embedded"
+                      items={tagEntries.map(([k, val]) => ({ key: k, value: val }))}
+                      columnDefinitions={[
+                        { id: "k", header: "Key", cell: (t) => <span className="aws-mono">{t.key}</span> },
+                        { id: "v", header: "Value", cell: (t) => t.value },
+                        {
+                          id: "d",
+                          header: "Action",
+                          cell: (t) => (
+                            <Button variant="inline-link" onClick={() => run("Deleted tag", () => awsQuery("ec2", "DeleteTags", { "ResourceId.1": v.id, "Tag.1.Key": t.key }, activeRegion))}>
+                              Delete
+                            </Button>
+                          ),
+                        },
+                      ]}
+                      empty={<Box>No tags.</Box>}
+                    />
+                  </SpaceBetween>
+                ),
+              },
             ]}
           />
         ),
@@ -1027,7 +1286,7 @@ export function VPCPage() {
                   >
                     Delete
                   </Button>
-                  <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setVpceSvc(`com.amazonaws.${activeRegion}.s3`); setVpcePolicy(DEFAULT_VPCE_POLICY); setModal("vpce"); }}>
+                  <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setVpceType("Gateway"); setVpceRtbIds([]); setVpceSubIds([]); setVpceSgIds([]); setVpceSvc(`com.amazonaws.${activeRegion}.s3`); setVpcePolicy(DEFAULT_VPCE_POLICY); setModal("vpce"); }}>
                     Create endpoint
                   </Button>
                 </SpaceBetween>
@@ -1081,6 +1340,47 @@ export function VPCPage() {
             { id: "entries", header: "Rules", cell: (a) => a.entries?.length || 0 },
             { id: "subs", header: "Subnets", cell: (a) => a.subnet_ids?.length || 0 },
           ]}
+        />
+      )}
+
+      {view === "flow-logs" && (
+        <Table
+          loading={isLoading}
+          selectionType="single"
+          selectedItems={flowLogs.filter((fl) => fl.id === selectedId)}
+          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
+          trackBy="id"
+          filter={flCol.filterControl("Find flow logs")}
+          pagination={flCol.paginationControl()}
+          preferences={flCol.preferencesControl()}
+          header={
+            <Header
+              variant="h1"
+              counter={`(${flowLogs.length})`}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" onClick={() => refetch()} />
+                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted flow log", () => awsQuery("ec2", "DeleteFlowLogs", { "FlowLogId.1": selectedId }, activeRegion))}>
+                    Delete
+                  </Button>
+                  <Button variant="primary" onClick={() => { setFlResType("VPC"); setFlResId(vpcs[0]?.id || ""); setModal("flowlog"); }}>
+                    Create flow log
+                  </Button>
+                </SpaceBetween>
+              }
+            >
+              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Flow Logs</span></span>
+            </Header>
+          }
+          items={flCol.pageItems}
+          columnDefinitions={[
+            { id: "id", header: "Flow log ID", cell: (fl) => <span className="aws-mono">{fl.id}</span> },
+            { id: "res", header: "Resource ID", cell: (fl) => <span className="aws-mono">{fl.resource_id}</span> },
+            { id: "type", header: "Traffic type", cell: (fl) => fl.traffic_type },
+            { id: "lg", header: "Destination", cell: (fl) => <span className="aws-mono">{fl.log_group_name || fl.log_destination || "—"}</span> },
+            { id: "st", header: "Status", cell: (fl) => <StatusIndicator type="success">{fl.status}</StatusIndicator> },
+          ]}
+          empty={<Box textAlign="center">No VPC Flow Logs configured.</Box>}
         />
       )}
 
@@ -1191,9 +1491,9 @@ export function VPCPage() {
 
       <Modal
         visible={routeModal !== null}
-        onDismiss={() => setRouteModal(null)}
-        header="Add / Replace route"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setRouteModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => routeModal && run("Saved route", async () => { const params: Record<string, string> = { RouteTableId: routeModal.rtbId, DestinationCidrBlock: routeDst.trim() }; if (routeTarget.startsWith("nat-")) params.NatGatewayId = routeTarget; else if (routeTarget.startsWith("pcx-")) params.VpcPeeringConnectionId = routeTarget; else if (routeTarget.startsWith("vpce-")) params.VpcEndpointId = routeTarget; else params.GatewayId = routeTarget; await awsQuery("ec2", "CreateRoute", params); setRouteModal(null); })}>Save route</Button></SpaceBetween></Box>}
+        onDismiss={() => { setRouteModal(null); setRouteIsReplace(false); }}
+        header={routeIsReplace ? "Replace route" : "Add / Replace route"}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => { setRouteModal(null); setRouteIsReplace(false); }}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => routeModal && run(routeIsReplace ? "Replaced route" : "Saved route", async () => { const params: Record<string, string> = { RouteTableId: routeModal.rtbId, DestinationCidrBlock: routeDst.trim() }; if (routeTarget.startsWith("nat-")) params.NatGatewayId = routeTarget; else if (routeTarget.startsWith("pcx-")) params.VpcPeeringConnectionId = routeTarget; else if (routeTarget.startsWith("vpce-")) params.VpcEndpointId = routeTarget; else params.GatewayId = routeTarget; await awsQuery("ec2", routeIsReplace ? "ReplaceRoute" : "CreateRoute", params, activeRegion); setRouteModal(null); setRouteIsReplace(false); })}>Save route</Button></SpaceBetween></Box>}
       >
         <SpaceBetween size="m">
           <FormField label="Destination CIDR"><Input value={routeDst} onChange={({ detail }) => setRouteDst(detail.value)} /></FormField>
@@ -1234,6 +1534,111 @@ export function VPCPage() {
           </ColumnLayout>
           <FormField label="CIDR block"><Input value={naclCidr} onChange={({ detail }) => setNaclCidr(detail.value)} /></FormField>
         </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={modal === "flowlog"}
+        onDismiss={() => setModal(null)}
+        header="Create Flow Log"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created flow log", async () => { await awsQuery("ec2", "CreateFlowLogs", { ResourceType: flResType, "ResourceId.1": flResId, TrafficType: flTraffic, LogDestinationType: "cloud-watch-logs", LogGroupName: flLogGroup }, activeRegion); setModal(null); })}>Create flow log</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          <FormField label="Resource type">
+            <Select selectedOption={{ value: flResType, label: flResType }} onChange={({ detail }) => setFlResType(detail.selectedOption.value || "VPC")} options={[{ value: "VPC", label: "VPC" }, { value: "Subnet", label: "Subnet" }]} />
+          </FormField>
+          <FormField label="Resource ID">
+            <Input value={flResId} onChange={({ detail }) => setFlResId(detail.value)} placeholder="vpc-..." />
+          </FormField>
+          <FormField label="Traffic filter">
+            <Select selectedOption={{ value: flTraffic, label: flTraffic }} onChange={({ detail }) => setFlTraffic(detail.selectedOption.value || "ALL")} options={[{ value: "ALL", label: "All" }, { value: "ACCEPT", label: "Accept" }, { value: "REJECT", label: "Reject" }]} />
+          </FormField>
+          <FormField label="CloudWatch log group">
+            <Input value={flLogGroup} onChange={({ detail }) => setFlLogGroup(detail.value)} />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={tagModal !== null}
+        onDismiss={() => setTagModal(null)}
+        header={`Add tag to ${tagModal?.resId || ""}`}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setTagModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => tagModal && run("Saved tag", async () => { await awsQuery("ec2", "CreateTags", { "ResourceId.1": tagModal.resId, "Tag.1.Key": tagKey.trim(), "Tag.1.Value": tagVal }, activeRegion); setTagModal(null); })}>Save tag</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          <FormField label="Key"><Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} /></FormField>
+          <FormField label="Value"><Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} /></FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={vpceModify !== null}
+        onDismiss={() => setVpceModify(null)}
+        header={`Modify VPC Endpoint: ${vpceModify?.id || ""}`}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setVpceModify(null)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={() =>
+                  vpceModify &&
+                  run("Modified VPC endpoint", async () => {
+                    const params: Record<string, string | boolean> = { VpcEndpointId: vpceModify.id };
+                    if (vpceModify.type === "Gateway") {
+                      vpceModify.rtbIds.filter((id) => !vpceModify.origRtbIds.includes(id)).forEach((id, i) => { params[`AddRouteTableId.${i + 1}`] = id; });
+                      vpceModify.origRtbIds.filter((id) => !vpceModify.rtbIds.includes(id)).forEach((id, i) => { params[`RemoveRouteTableId.${i + 1}`] = id; });
+                    } else {
+                      vpceModify.subIds.filter((id) => !vpceModify.origSubIds.includes(id)).forEach((id, i) => { params[`AddSubnetId.${i + 1}`] = id; });
+                      vpceModify.origSubIds.filter((id) => !vpceModify.subIds.includes(id)).forEach((id, i) => { params[`RemoveSubnetId.${i + 1}`] = id; });
+                      vpceModify.sgIds.filter((id) => !vpceModify.origSgIds.includes(id)).forEach((id, i) => { params[`AddSecurityGroupId.${i + 1}`] = id; });
+                      vpceModify.origSgIds.filter((id) => !vpceModify.sgIds.includes(id)).forEach((id, i) => { params[`RemoveSecurityGroupId.${i + 1}`] = id; });
+                      params.PrivateDnsEnabled = vpceModify.privDns;
+                    }
+                    await awsQuery("ec2", "ModifyVpcEndpoint", params, activeRegion);
+                    setVpceModify(null);
+                  })
+                }
+              >
+                Save changes
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        {vpceModify && (
+          <SpaceBetween size="m">
+            {vpceModify.type === "Gateway" ? (
+              <FormField label="Route tables">
+                <Multiselect
+                  selectedOptions={vpceModify.rtbIds.map((id) => ({ value: id, label: id }))}
+                  onChange={({ detail }) => setVpceModify((m) => m ? { ...m, rtbIds: detail.selectedOptions.map((o) => o.value || "") } : null)}
+                  options={rtbs.filter((r) => r.vpc_id === vpceModify.vpcId).map((r) => ({ value: r.id, label: `${r.id} (${r.vpc_id})` }))}
+                />
+              </FormField>
+            ) : (
+              <>
+                <FormField label="Subnets">
+                  <Multiselect
+                    selectedOptions={vpceModify.subIds.map((id) => ({ value: id, label: id }))}
+                    onChange={({ detail }) => setVpceModify((m) => m ? { ...m, subIds: detail.selectedOptions.map((o) => o.value || "") } : null)}
+                    options={subnets.filter((s) => s.vpc_id === vpceModify.vpcId).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
+                  />
+                </FormField>
+                <FormField label="Security groups">
+                  <Multiselect
+                    selectedOptions={vpceModify.sgIds.map((id) => ({ value: id, label: id }))}
+                    onChange={({ detail }) => setVpceModify((m) => m ? { ...m, sgIds: detail.selectedOptions.map((o) => o.value || "") } : null)}
+                    options={sgs.filter((g) => g.vpc_id === vpceModify.vpcId).map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))}
+                  />
+                </FormField>
+                <Checkbox checked={vpceModify.privDns} onChange={({ detail }) => setVpceModify((m) => m ? { ...m, privDns: detail.checked } : null)}>
+                  Enable private DNS name
+                </Checkbox>
+              </>
+            )}
+          </SpaceBetween>
+        )}
       </Modal>
     </SpaceBetween>
   );

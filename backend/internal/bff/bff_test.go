@@ -567,3 +567,227 @@ func TestBFFMultiRegionAndSearch(t *testing.T) {
 		t.Fatalf("expected empty items for empty query, got %s", eRec.Body.String())
 	}
 }
+
+func TestM7BFFEndpoints(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "bff-m7.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	ec2Store := ec2cp.NewStore(d)
+	ctx := context.Background()
+
+	sess, _ := sm.StartSession(ctx, arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1", "us-west-2"}})
+	_, _ = iamStore.CreateRole(ctx, sess.ID, "111111111111", "ArenaAdmin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, sess.StartingPrincipalARN, "Admin", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
+	caller, _ := stsSvc.SeedPrincipal(ctx, sess.ID, "111111111111", sess.StartingPrincipalARN, false)
+
+	// Seed regional flow logs, key pairs, and custom AMIs.
+	_ = ec2Store.Put(ctx, sess.ID, "111111111111", "us-east-1", "flowlog", "fl-east1", ec2cp.FlowLog{
+		ID: "fl-east1", AccountID: "111111111111", Region: "us-east-1", ResourceID: "vpc-1", TrafficType: "ALL", Status: "ACTIVE",
+	})
+	_ = ec2Store.Put(ctx, sess.ID, "111111111111", "us-west-2", "flowlog", "fl-west2", ec2cp.FlowLog{
+		ID: "fl-west2", AccountID: "111111111111", Region: "us-west-2", ResourceID: "vpc-2", TrafficType: "ALL", Status: "ACTIVE",
+	})
+	_ = ec2Store.Put(ctx, sess.ID, "111111111111", "us-east-1", "keypair", "key-east1", ec2cp.KeyPair{
+		ID: "key-east1", AccountID: "111111111111", Region: "us-east-1", Name: "kp-east", KeyType: "rsa",
+	})
+	_ = ec2Store.Put(ctx, sess.ID, "111111111111", "us-east-1", "image", "ami-custom1", ec2cp.Image{
+		ID: "ami-custom1", AccountID: "111111111111", Region: "us-east-1", Name: "custom-east", State: "available", OwnerID: "111111111111",
+	})
+
+	var sawContentMD5 bool
+	extra := map[string]gateway.ServiceHandler{
+		"s3": bffHandlerFunc(func(w http.ResponseWriter, r *http.Request, _ *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			q := r.URL.Query()
+			if r.Method == http.MethodPut && q.Has("cors") {
+				if r.Header.Get("Content-MD5") != "" {
+					sawContentMD5 = true
+				}
+				w.WriteHeader(http.StatusOK)
+				return true
+			}
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Type", "text/plain")
+				w.Header().Set("Content-Length", "5")
+				w.Header().Set("ETag", `"abc"`)
+				w.WriteHeader(http.StatusOK)
+				return true
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			switch {
+			case q.Has("versioning"):
+				_, _ = w.Write([]byte(`<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>`))
+			case q.Has("versions"):
+				_, _ = w.Write([]byte(`<ListVersionsResult><Version><Key>logs/app.txt</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><Size>5</Size></Version></ListVersionsResult>`))
+			case q.Has("encryption"):
+				_, _ = w.Write([]byte(`<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>`))
+			case q.Has("publicAccessBlock"):
+				_, _ = w.Write([]byte(`<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls></PublicAccessBlockConfiguration>`))
+			case q.Has("cors"):
+				_, _ = w.Write([]byte(`<CORSConfiguration/>`))
+			case q.Has("lifecycle"):
+				_, _ = w.Write([]byte(`<LifecycleConfiguration/>`))
+			case q.Has("tagging"):
+				_, _ = w.Write([]byte(`<Tagging><TagSet><Tag><Key>Env</Key><Value>Dev</Value></Tag></TagSet></Tagging>`))
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+			return true
+		}),
+		"kms": bffHandlerFunc(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "application/json")
+			switch p.Operation {
+			case "ListKeys":
+				_, _ = w.Write([]byte(`{"Keys":[{"KeyId":"k-m7"}]}`))
+			case "ListAliases":
+				_, _ = w.Write([]byte(`{"Aliases":[{"AliasName":"alias/m7","TargetKeyId":"k-m7"}]}`))
+			case "DescribeKey":
+				_, _ = w.Write([]byte(`{"KeyMetadata":{"KeyId":"k-m7","KeyState":"Enabled"}}`))
+			case "GetKeyPolicy":
+				_, _ = w.Write([]byte(`{"Policy":"{\"Version\":\"2012-10-17\",\"Statement\":[]}"}`))
+			case "GetKeyRotationStatus":
+				_, _ = w.Write([]byte(`{"KeyRotationEnabled":true}`))
+			case "ListGrants":
+				_, _ = w.Write([]byte(`{"Grants":[{"GrantId":"g-1"}]}`))
+			case "ListResourceTags":
+				_, _ = w.Write([]byte(`{"Tags":[{"TagKey":"Env","TagValue":"Dev"}]}`))
+			default:
+				_, _ = w.Write([]byte(`{}`))
+			}
+			return true
+		}),
+	}
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, extra)
+	h := New(Deps{
+		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store, Gateway: gw,
+		DefaultCaller: func(string) *sts.CallerIdentity { return caller },
+	})
+
+	do := func(method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.Host = sess.ID + ".console.localhost:8080"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. vpc/overview returns flow_logs filtered by region.
+	vRec := do(http.MethodGet, "/api/console/vpc/overview?region=us-east-1", "")
+	if vRec.Code != 200 || !strings.Contains(vRec.Body.String(), "fl-east1") || strings.Contains(vRec.Body.String(), "fl-west2") {
+		t.Fatalf("unexpected vpc/overview flow_logs: %d %s", vRec.Code, vRec.Body.String())
+	}
+
+	// 2. ec2/instances returns key_pairs, built-in + custom images, and availability_zones.
+	eRec := do(http.MethodGet, "/api/console/ec2/instances?region=us-east-1", "")
+	if eRec.Code != 200 || !strings.Contains(eRec.Body.String(), "kp-east") || !strings.Contains(eRec.Body.String(), "ami-arena-al2023") || !strings.Contains(eRec.Body.String(), "ami-custom1") || !strings.Contains(eRec.Body.String(), "us-east-1a") {
+		t.Fatalf("unexpected ec2/instances response: %d %s", eRec.Code, eRec.Body.String())
+	}
+
+	// 3. Presign validation + clamping + VerifySigV4 round-trip.
+	if rec := do(http.MethodPost, "/api/console/s3/buckets/my-bkt/presign", `{"key":""}`); rec.Code != 400 {
+		t.Fatalf("expected 400 for empty presign key, got %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, "/api/console/s3/buckets/my-bkt/presign", `{"key":"../escape"}`); rec.Code != 400 {
+		t.Fatalf("expected 400 for traversal presign key, got %d", rec.Code)
+	}
+	for _, tc := range []struct {
+		in, want int
+	}{{0, 3600}, {10, 60}, {999999, 604800}} {
+		rec := do(http.MethodPost, "/api/console/s3/buckets/my-bkt/presign", `{"key":"logs/app.txt","expires_in":`+itoa(tc.in)+`}`)
+		if rec.Code != 200 {
+			t.Fatalf("presign %d failed: %d %s", tc.in, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			URL       string `json:"url"`
+			ExpiresIn int    `json:"expires_in"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal presign: %v", err)
+		}
+		if out.ExpiresIn != tc.want {
+			t.Fatalf("expected expires_in %d clamped to %d, got %d", tc.in, tc.want, out.ExpiresIn)
+		}
+		if err := gateway.VerifySigV4(httptest.NewRequest(http.MethodGet, out.URL, nil), nil, caller); err != nil {
+			t.Fatalf("presigned URL failed VerifySigV4: %v", err)
+		}
+	}
+
+	// Presign with temporary ASIA credentials includes X-Amz-Security-Token and verifies.
+	asiaCaller := &sts.CallerIdentity{
+		SessionID: sess.ID, AccountID: "111111111111", PrincipalARN: sess.StartingPrincipalARN,
+		AccessKeyID: "ASIATEST123456", SecretAccessKey: "SECRETASIA", SessionToken: "TOKASIA",
+	}
+	hAsia := New(Deps{
+		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store, Gateway: gw,
+		DefaultCaller: func(string) *sts.CallerIdentity { return asiaCaller },
+	})
+	asiaReq := httptest.NewRequest(http.MethodPost, "/api/console/s3/buckets/my-bkt/presign", strings.NewReader(`{"key":"logs/app.txt","expires_in":120}`))
+	asiaReq.Host = sess.ID + ".console.localhost:8080"
+	asiaRec := httptest.NewRecorder()
+	hAsia.ServeHTTP(asiaRec, asiaReq)
+	if asiaRec.Code != http.StatusOK {
+		t.Fatalf("ASIA presign failed: %d %s", asiaRec.Code, asiaRec.Body.String())
+	}
+	var asiaOut struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(asiaRec.Body.Bytes(), &asiaOut); err != nil {
+		t.Fatalf("unmarshal ASIA presign: %v", err)
+	}
+	if !strings.Contains(asiaOut.URL, "X-Amz-Security-Token=TOKASIA") {
+		t.Fatalf("expected X-Amz-Security-Token in ASIA presigned URL, got %s", asiaOut.URL)
+	}
+	if err := gateway.VerifySigV4(httptest.NewRequest(http.MethodGet, asiaOut.URL, nil), nil, asiaCaller); err != nil {
+		t.Fatalf("ASIA presigned URL failed VerifySigV4: %v", err)
+	}
+	// Reject "/" key and traversal bucket names.
+	if rec := do(http.MethodPost, "/api/console/s3/buckets/my-bkt/presign", `{"key":"/"}`); rec.Code != 400 {
+		t.Fatalf("expected 400 for '/' presign key, got %d", rec.Code)
+	}
+	// Case-insensitive PUT Content-MD5 computation.
+	sawContentMD5 = false
+	lpRec := do(http.MethodPost, "/api/console/proxy", `{"service":"s3","action":"PutBucketCors","method":"put","path":"/my-bkt?cors","headers":{"Content-Type":"application/xml"},"body":"<CORSConfiguration/>"}`)
+	if lpRec.Code != 200 || !sawContentMD5 {
+		t.Fatalf("expected lowercase put proxy to compute Content-MD5, code=%d sawMD5=%v", lpRec.Code, sawContentMD5)
+	}
+
+	// 4. S3 config, versions, and object/meta.
+	if cRec := do(http.MethodGet, "/api/console/s3/buckets/my-bkt/config", ""); cRec.Code != 200 || !strings.Contains(cRec.Body.String(), "Enabled") || !strings.Contains(cRec.Body.String(), "AES256") || !strings.Contains(cRec.Body.String(), "BlockPublicAcls") {
+		t.Fatalf("unexpected s3 config: %d %s", cRec.Code, cRec.Body.String())
+	}
+	if verRec := do(http.MethodGet, "/api/console/s3/buckets/my-bkt/versions", ""); verRec.Code != 200 || !strings.Contains(verRec.Body.String(), "logs/app.txt") {
+		t.Fatalf("unexpected s3 versions: %d %s", verRec.Code, verRec.Body.String())
+	}
+	if mRec := do(http.MethodGet, "/api/console/s3/buckets/my-bkt/object/meta?key=logs/app.txt", ""); mRec.Code != 200 || !strings.Contains(mRec.Body.String(), "text/plain") || !strings.Contains(mRec.Body.String(), "Env") {
+		t.Fatalf("unexpected s3 object/meta: %d %s", mRec.Code, mRec.Body.String())
+	}
+
+	// 5. KMS keys + key detail enrichment.
+	if kRec := do(http.MethodGet, "/api/console/kms/keys?region=us-east-1", ""); kRec.Code != 200 || !strings.Contains(kRec.Body.String(), "alias/m7") {
+		t.Fatalf("unexpected kms/keys: %d %s", kRec.Code, kRec.Body.String())
+	}
+	if kdRec := do(http.MethodGet, "/api/console/kms/key?keyId=k-m7&region=us-east-1", ""); kdRec.Code != 200 || !strings.Contains(kdRec.Body.String(), `"rotation_enabled":true`) || !strings.Contains(kdRec.Body.String(), "g-1") || !strings.Contains(kdRec.Body.String(), "alias/m7") {
+		t.Fatalf("unexpected kms/key: %d %s", kdRec.Code, kdRec.Body.String())
+	}
+
+	// 6. Proxy auto-computes Content-MD5 for S3 PUT XML subresources.
+	pRec := do(http.MethodPost, "/api/console/proxy", `{"service":"s3","action":"PutBucketCors","method":"PUT","path":"/my-bkt?cors","headers":{"Content-Type":"application/xml"},"body":"<CORSConfiguration/>"}`)
+	if pRec.Code != 200 || !sawContentMD5 {
+		t.Fatalf("expected proxy to compute Content-MD5 for S3 PUT ?cors, code=%d sawMD5=%v body=%s", pRec.Code, sawContentMD5, pRec.Body.String())
+	}
+}

@@ -73,6 +73,21 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 			}
 			pubIP = allocatePublicIP(used, "203.0.113")
 		}
+		keyName := strings.TrimSpace(f.Get("KeyName"))
+		if keyName != "" {
+			kps, _ := ListTypedByAccount[KeyPair](ctx, s.store, sid, acct, "keypair")
+			found := false
+			for _, kp := range kps {
+				if kp.Name == keyName && (kp.Region == "" || reg == "" || kp.Region == reg) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidKeyPair.NotFound", fmt.Sprintf("The key pair '%s' does not exist", keyName))
+				return true
+			}
+		}
 		inst := Instance{
 			ID:                    newID("i"),
 			AccountID:             acct,
@@ -82,6 +97,7 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 			AvailabilityZone:      sub.AvailabilityZone,
 			ImageID:               imgID,
 			InstanceType:          instType,
+			KeyName:               keyName,
 			PrivateIP:             privIP,
 			PublicIP:              pubIP,
 			SecurityGroupIDs:      sgs,
@@ -89,16 +105,24 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 			UserData:              f.Get("UserData"),
 			HttpTokens:            tokens,
 			State:                 "running",
+			Tags:                  parseTagSpecs(f),
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "instance", inst.ID, inst)
 		s.emit(sid, "instance", inst.ID)
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<RunInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><instancesSet><item><instanceId>%s</instanceId><imageId>%s</imageId><instanceType>%s</instanceType><vpcId>%s</vpcId><subnetId>%s</subnetId><privateIpAddress>%s</privateIpAddress><ipAddress>%s</ipAddress><instanceState><code>16</code><name>running</name></instanceState></item></instancesSet></RunInstancesResponse>`, inst.ID, xmlEsc(inst.ImageID), xmlEsc(inst.InstanceType), inst.VpcID, inst.SubnetID, inst.PrivateIP, inst.PublicIP))
+		keyXML := ""
+		if inst.KeyName != "" {
+			keyXML = fmt.Sprintf(`<keyName>%s</keyName>`, xmlEsc(inst.KeyName))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<RunInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><instancesSet><item><instanceId>%s</instanceId><imageId>%s</imageId><instanceType>%s</instanceType>%s<vpcId>%s</vpcId><subnetId>%s</subnetId><placement><availabilityZone>%s</availabilityZone></placement><privateIpAddress>%s</privateIpAddress><ipAddress>%s</ipAddress><instanceState><code>16</code><name>running</name></instanceState>%s</item></instancesSet></RunInstancesResponse>`, inst.ID, xmlEsc(inst.ImageID), xmlEsc(inst.InstanceType), keyXML, inst.VpcID, inst.SubnetID, xmlEsc(inst.AvailabilityZone), inst.PrivateIP, inst.PublicIP, formatTagSet(inst.Tags)))
 		return true
 
 	case "DescribeInstances":
 		insts, _ := ListTypedByAccount[Instance](ctx, s.store, sid, acct, "instance")
 		var items strings.Builder
 		for _, i := range insts {
+			if reg != "" && i.Region != "" && i.Region != reg {
+				continue
+			}
 			var gs strings.Builder
 			for _, sgID := range i.SecurityGroupIDs {
 				fmt.Fprintf(&gs, `<item><groupId>%s</groupId></item>`, xmlEsc(sgID))
@@ -107,12 +131,16 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 			if i.IamInstanceProfileARN != "" {
 				profXML = fmt.Sprintf(`<iamInstanceProfile><arn>%s</arn></iamInstanceProfile>`, xmlEsc(i.IamInstanceProfileARN))
 			}
+			keyXML := ""
+			if i.KeyName != "" {
+				keyXML = fmt.Sprintf(`<keyName>%s</keyName>`, xmlEsc(i.KeyName))
+			}
 			httpTok := i.HttpTokens
 			if httpTok == "" {
 				httpTok = "required"
 			}
-			fmt.Fprintf(&items, `<item><instanceId>%s</instanceId><imageId>%s</imageId><instanceType>%s</instanceType><vpcId>%s</vpcId><subnetId>%s</subnetId><privateIpAddress>%s</privateIpAddress><ipAddress>%s</ipAddress><instanceState><name>%s</name></instanceState><groupSet>%s</groupSet>%s<metadataOptions><httpTokens>%s</httpTokens></metadataOptions></item>`,
-				i.ID, xmlEsc(i.ImageID), xmlEsc(i.InstanceType), i.VpcID, i.SubnetID, i.PrivateIP, i.PublicIP, i.State, gs.String(), profXML, xmlEsc(httpTok))
+			fmt.Fprintf(&items, `<item><instanceId>%s</instanceId><imageId>%s</imageId><instanceType>%s</instanceType>%s<vpcId>%s</vpcId><subnetId>%s</subnetId><placement><availabilityZone>%s</availabilityZone></placement><privateIpAddress>%s</privateIpAddress><ipAddress>%s</ipAddress><instanceState><name>%s</name></instanceState><groupSet>%s</groupSet>%s<metadataOptions><httpTokens>%s</httpTokens></metadataOptions>%s</item>`,
+				i.ID, xmlEsc(i.ImageID), xmlEsc(i.InstanceType), keyXML, i.VpcID, i.SubnetID, xmlEsc(i.AvailabilityZone), i.PrivateIP, i.PublicIP, i.State, gs.String(), profXML, xmlEsc(httpTok), formatTagSet(i.Tags))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><reservationSet><item><instancesSet>%s</instancesSet></item></reservationSet></DescribeInstancesResponse>`, items.String()))
 		return true
@@ -132,12 +160,20 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 			}
 			var inst Instance
 			ok, _ := s.store.Get(ctx, sid, "instance", id, &inst)
-			if !ok || !ownsAccount(inst.AccountID, acct) {
+			if !ok || !ownsAccount(inst.AccountID, acct) || (reg != "" && inst.Region != "" && inst.Region != reg) {
 				writeEC2Error(w, http.StatusBadRequest, "InvalidInstanceID.NotFound", "instance not found: "+id)
 				return true
 			}
+			if p.Operation == "TerminateInstances" && inst.DisableApiTermination {
+				writeEC2Error(w, http.StatusBadRequest, "OperationNotPermitted", fmt.Sprintf("The instance '%s' may not be terminated. Modify its 'disableApiTermination' instance attribute and try again.", id))
+				return true
+			}
 			inst.State = newState
-			_ = s.store.Put(ctx, sid, acct, reg, "instance", inst.ID, inst)
+			instReg := inst.Region
+			if instReg == "" {
+				instReg = reg
+			}
+			_ = s.store.Put(ctx, sid, acct, instReg, "instance", inst.ID, inst)
 			s.emit(sid, "instance", inst.ID)
 			fmt.Fprintf(&items, `<item><instanceId>%s</instanceId><currentState><name>%s</name></currentState></item>`, id, newState)
 		}

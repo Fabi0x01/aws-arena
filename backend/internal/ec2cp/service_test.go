@@ -514,3 +514,210 @@ func TestEC2TerraformCompatAndFilters(t *testing.T) {
 		t.Fatalf("expected DescribeNetworkAcls association.subnet-id filter to return %s, got %s", nacl, naclBySub)
 	}
 }
+
+func TestM7CoreParityOps(t *testing.T) {
+	svc, store, _, _, caller := newTestEC2(t, nil)
+
+	// AZs
+	azResp := callEC2(t, svc, caller, url.Values{"Action": {"DescribeAvailabilityZones"}}).Body.String()
+	if !strings.Contains(azResp, "us-east-1a") || !strings.Contains(azResp, "us-east-1c") {
+		t.Fatalf("unexpected AZs: %s", azResp)
+	}
+
+	// KeyPairs: RSA + duplicate rejected + Ed25519 + private key NOT stored + Delete
+	kpRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateKeyPair"}, "KeyName": {"m7-key"}, "KeyType": {"rsa"}})
+	if kpRec.Code != 200 || !strings.Contains(kpRec.Body.String(), "RSA PRIVATE KEY") {
+		t.Fatalf("CreateKeyPair failed: %d %s", kpRec.Code, kpRec.Body.String())
+	}
+	dup := callEC2(t, svc, caller, url.Values{"Action": {"CreateKeyPair"}, "KeyName": {"m7-key"}})
+	if dup.Code != 400 || !strings.Contains(dup.Body.String(), "InvalidKeyPair.Duplicate") {
+		t.Fatalf("expected duplicate keypair 400, got %d %s", dup.Code, dup.Body.String())
+	}
+	kps, _ := ListTypedByAccount[KeyPair](context.Background(), store, caller.SessionID, caller.AccountID, "keypair")
+	if len(kps) != 1 {
+		t.Fatalf("expected 1 stored keypair, got %d", len(kps))
+	}
+	kpED := callEC2(t, svc, caller, url.Values{"Action": {"CreateKeyPair"}, "KeyName": {"m7-ed"}, "KeyType": {"ed25519"}})
+	if kpED.Code != 200 || !strings.Contains(kpED.Body.String(), "PRIVATE KEY") {
+		t.Fatalf("CreateKeyPair ed25519 failed: %d %s", kpED.Code, kpED.Body.String())
+	}
+	kpID := extractXMLTag(kpRec.Body.String(), "keyPairId")
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"DeleteKeyPair"}, "KeyName": {"m7-ed"}})
+	dkp := callEC2(t, svc, caller, url.Values{"Action": {"DescribeKeyPairs"}}).Body.String()
+	if !strings.Contains(dkp, "m7-key") || strings.Contains(dkp, "m7-ed") {
+		t.Fatalf("unexpected DescribeKeyPairs: %s", dkp)
+	}
+
+	// VPC + Subnet + SG + FlowLog + Instance + Reboot + ModifyInstanceAttribute + IAM profile
+	vpcID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.77.0.0/16"}}).Body.String(), "vpcId")
+	subID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateSubnet"}, "VpcId": {vpcID}, "CidrBlock": {"10.77.1.0/24"}}).Body.String(), "subnetId")
+	sg2 := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateSecurityGroup"}, "VpcId": {vpcID}, "GroupName": {"sg2"}, "GroupDescription": {"sg2"}}).Body.String(), "groupId")
+	igwID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateInternetGateway"}}).Body.String(), "internetGatewayId")
+	flRec := callEC2(t, svc, caller, url.Values{"Action": {"CreateFlowLogs"}, "ResourceType": {"VPC"}, "ResourceId.1": {vpcID}, "TrafficType": {"ALL"}, "LogGroupName": {"/vpc/flow"}})
+	flID := extractXMLTag(flRec.Body.String(), "item")
+	if flRec.Code != 200 || !strings.HasPrefix(flID, "fl-") {
+		t.Fatalf("CreateFlowLogs failed: %d %s", flRec.Code, flRec.Body.String())
+	}
+	if !strings.Contains(callEC2(t, svc, caller, url.Values{"Action": {"DescribeFlowLogs"}}).Body.String(), flID) {
+		t.Fatalf("expected flow log in DescribeFlowLogs")
+	}
+
+	instID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"RunInstances"}, "SubnetId": {subID}, "KeyName": {"m7-key"}, "InstanceType": {"t3.micro"}}).Body.String(), "instanceId")
+	if instID == "" {
+		t.Fatalf("RunInstances with keypair failed")
+	}
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"RebootInstances"}, "InstanceId.1": {instID}}); r.Code != 200 {
+		t.Fatalf("RebootInstances running failed: %d %s", r.Code, r.Body.String())
+	}
+	// Modifying instance type while running must fail.
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyInstanceAttribute"}, "InstanceId": {instID}, "InstanceType.Value": {"t3.small"}}); r.Code != 400 {
+		t.Fatalf("expected 400 modifying running instance type, got %d", r.Code)
+	}
+	// Changing SG while running works.
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyInstanceAttribute"}, "InstanceId": {instID}, "GroupId.1": {sg2}}); r.Code != 200 {
+		t.Fatalf("ModifyInstanceAttribute SG failed: %d %s", r.Code, r.Body.String())
+	}
+	// IAM instance profile assoc/disassoc.
+	assoc := callEC2(t, svc, caller, url.Values{"Action": {"AssociateIamInstanceProfile"}, "InstanceId": {instID}, "IamInstanceProfile.Name": {"AppProfile"}})
+	if assoc.Code != 200 || !strings.Contains(assoc.Body.String(), "iip-assoc-") {
+		t.Fatalf("AssociateIamInstanceProfile failed: %d %s", assoc.Code, assoc.Body.String())
+	}
+	assocID := extractXMLTag(assoc.Body.String(), "associationId")
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"DisassociateIamInstanceProfile"}, "AssociationId": {assocID}}); r.Code != 200 {
+		t.Fatalf("DisassociateIamInstanceProfile failed: %d %s", r.Code, r.Body.String())
+	}
+	// Stop -> Modify instance type succeeds.
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"StopInstances"}, "InstanceId.1": {instID}})
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyInstanceAttribute"}, "InstanceId": {instID}, "InstanceType.Value": {"t3.small"}}); r.Code != 200 {
+		t.Fatalf("ModifyInstanceAttribute stopped type failed: %d %s", r.Code, r.Body.String())
+	}
+
+	// Images: built-in + CreateImage + DeregisterImage.
+	imgID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateImage"}, "InstanceId": {instID}, "Name": {"m7-custom-ami"}}).Body.String(), "imageId")
+	imgs := callEC2(t, svc, caller, url.Values{"Action": {"DescribeImages"}}).Body.String()
+	if !strings.Contains(imgs, "ami-arena-al2023") || !strings.Contains(imgs, imgID) {
+		t.Fatalf("unexpected DescribeImages: %s", imgs)
+	}
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"DeregisterImage"}, "ImageId": {imgID}})
+
+	// Elastic IP lifecycle + in-use ReleaseAddress guard.
+	allocID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"AllocateAddress"}}).Body.String(), "allocationId")
+	eipAssoc := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"AssociateAddress"}, "AllocationId": {allocID}, "InstanceId": {instID}}).Body.String(), "associationId")
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ReleaseAddress"}, "AllocationId": {allocID}}); r.Code != 400 || !strings.Contains(r.Body.String(), "InUse") {
+		t.Fatalf("expected 400 InUse releasing associated EIP, got %d %s", r.Code, r.Body.String())
+	}
+	if !strings.Contains(callEC2(t, svc, caller, url.Values{"Action": {"DescribeAddresses"}}).Body.String(), eipAssoc) {
+		t.Fatalf("expected associationId in DescribeAddresses")
+	}
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"DisassociateAddress"}, "AssociationId": {eipAssoc}})
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ReleaseAddress"}, "AllocationId": {allocID}}); r.Code != 200 {
+		t.Fatalf("ReleaseAddress after disassociate failed: %d %s", r.Code, r.Body.String())
+	}
+
+	// EBS ModifyVolume (grow OK, shrink 400) + CopySnapshot.
+	volID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateVolume"}, "AvailabilityZone": {"us-east-1a"}, "Size": {"10"}, "VolumeType": {"gp3"}}).Body.String(), "volumeId")
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyVolume"}, "VolumeId": {volID}, "Size": {"5"}}); r.Code != 400 {
+		t.Fatalf("expected 400 shrinking volume, got %d", r.Code)
+	}
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyVolume"}, "VolumeId": {volID}, "Size": {"20"}, "Iops": {"4000"}}); r.Code != 200 || !strings.Contains(r.Body.String(), "<targetSize>20</targetSize>") {
+		t.Fatalf("ModifyVolume grow failed: %d %s", r.Code, r.Body.String())
+	}
+	snapID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateSnapshot"}, "VolumeId": {volID}, "Description": {"src"}}).Body.String(), "snapshotId")
+	snapCopy := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CopySnapshot"}, "SourceSnapshotId": {snapID}}).Body.String(), "snapshotId")
+	if !strings.HasPrefix(snapCopy, "snap-") || snapCopy == snapID {
+		t.Fatalf("CopySnapshot failed: %s", snapCopy)
+	}
+
+	// VPCE ModifyVpcEndpoint: invalid JSON 400 + Add/Remove RTB + ResetPolicy.
+	rtbID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateRouteTable"}, "VpcId": {vpcID}}).Body.String(), "routeTableId")
+	vpceID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateVpcEndpoint"}, "VpcId": {vpcID}, "ServiceName": {"com.amazonaws.us-east-1.s3"}, "VpcEndpointType": {"Gateway"}}).Body.String(), "vpcEndpointId")
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyVpcEndpoint"}, "VpcEndpointId": {vpceID}, "PolicyDocument": {"{bad"}}); r.Code != 400 {
+		t.Fatalf("expected 400 invalid VPCE policy JSON, got %d", r.Code)
+	}
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyVpcEndpoint"}, "VpcEndpointId": {vpceID}, "AddRouteTableId.1": {rtbID}, "PolicyDocument": {`{"Version":"2012-10-17","Statement":[]}`}}); r.Code != 200 {
+		t.Fatalf("ModifyVpcEndpoint AddRouteTableId failed: %d %s", r.Code, r.Body.String())
+	}
+	if !strings.Contains(callEC2(t, svc, caller, url.Values{"Action": {"DescribeVpcEndpoints"}}).Body.String(), rtbID) {
+		t.Fatalf("expected rtbID in DescribeVpcEndpoints")
+	}
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"ModifyVpcEndpoint"}, "VpcEndpointId": {vpceID}, "RemoveRouteTableId.1": {rtbID}, "ResetPolicy": {"true"}})
+
+	// Full tagging across igw, kp, fl, vpce + DescribeTags + DeleteTags.
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"CreateTags"}, "ResourceId.1": {igwID}, "ResourceId.2": {kpID}, "ResourceId.3": {flID}, "Tag.1.Key": {"Team"}, "Tag.1.Value": {"core"}})
+	dt := callEC2(t, svc, caller, url.Values{"Action": {"DescribeTags"}, "Filter.1.Name": {"key"}, "Filter.1.Value.1": {"Team"}}).Body.String()
+	if !strings.Contains(dt, igwID) || !strings.Contains(dt, kpID) || !strings.Contains(dt, flID) {
+		t.Fatalf("expected igw/kp/fl tags in DescribeTags, got %s", dt)
+	}
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"DeleteTags"}, "ResourceId.1": {igwID}, "Tag.1.Key": {"Team"}})
+	dt2 := callEC2(t, svc, caller, url.Values{"Action": {"DescribeTags"}, "Filter.1.Name": {"resource-id"}, "Filter.1.Value.1": {igwID}}).Body.String()
+	if strings.Contains(dt2, "Team") {
+		t.Fatalf("expected Team tag deleted from igw, got %s", dt2)
+	}
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"DeleteFlowLogs"}, "FlowLogId.1": {flID}})
+
+	// Cross-region isolation guards & NAT-held EIP AssociateAddress guard.
+	callEC2Region := func(region string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Arena-Session", caller.SessionID)
+		rec := httptest.NewRecorder()
+		parsed := &gateway.ParsedRequest{Service: "ec2", Operation: vals.Get("Action"), Action: "ec2:" + vals.Get("Action"), Region: region}
+		if !svc.HandleAWS(rec, req, parsed, caller) {
+			t.Fatalf("HandleAWS returned false for %s", vals.Get("Action"))
+		}
+		return rec
+	}
+	if r := callEC2Region("us-west-2", url.Values{"Action": {"ModifyInstanceAttribute"}, "InstanceId": {instID}, "DisableApiTermination.Value": {"true"}}); r.Code != 400 {
+		t.Fatalf("expected 400 cross-region ModifyInstanceAttribute, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEC2Region("us-west-2", url.Values{"Action": {"ModifyVolume"}, "VolumeId": {volID}, "Size": {"30"}}); r.Code != 400 {
+		t.Fatalf("expected 400 cross-region ModifyVolume, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEC2Region("us-west-2", url.Values{"Action": {"CopySnapshot"}, "SourceSnapshotId": {snapID}, "SourceRegion": {"us-west-2"}}); r.Code != 400 {
+		t.Fatalf("expected 400 mismatched SourceRegion CopySnapshot, got %d %s", r.Code, r.Body.String())
+	}
+	natAlloc := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"AllocateAddress"}}).Body.String(), "allocationId")
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"CreateNatGateway"}, "SubnetId": {subID}, "AllocationId": {natAlloc}})
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"AssociateAddress"}, "AllocationId": {natAlloc}, "InstanceId": {instID}}); r.Code != 400 || !strings.Contains(r.Body.String(), "InUse") {
+		t.Fatalf("expected 400 InUse associating NAT-held EIP, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEC2Region("us-west-2", url.Values{"Action": {"ReleaseAddress"}, "AllocationId": {natAlloc}}); r.Code != 400 {
+		t.Fatalf("expected 400 cross-region ReleaseAddress, got %d %s", r.Code, r.Body.String())
+	}
+	// Cross-region DeleteKeyPair by ID, DisableApiTermination, ModifyVolume invalid Iops, CreateFlowLogs validation, atomic ModifyVpcEndpoint.
+	if r := callEC2Region("us-west-2", url.Values{"Action": {"DeleteKeyPair"}, "KeyPairId": {kpID}}); r.Code != 200 {
+		t.Fatalf("unexpected DeleteKeyPair status: %d", r.Code)
+	}
+	if dkp2 := callEC2(t, svc, caller, url.Values{"Action": {"DescribeKeyPairs"}, "KeyPairId.1": {kpID}}).Body.String(); !strings.Contains(dkp2, kpID) {
+		t.Fatalf("expected us-east-1 keypair %s preserved after us-west-2 DeleteKeyPair by ID", kpID)
+	}
+	if dkpRaw := callEC2(t, svc, caller, url.Values{"Action": {"DescribeKeyPairs"}}).Body.String(); strings.Contains(dkpRaw, "PRIVATE KEY") {
+		t.Fatalf("DescribeKeyPairs must never expose private key material")
+	}
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"ModifyInstanceAttribute"}, "InstanceId": {instID}, "DisableApiTermination.Value": {"true"}})
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"TerminateInstances"}, "InstanceId.1": {instID}}); r.Code != 400 || !strings.Contains(r.Body.String(), "OperationNotPermitted") {
+		t.Fatalf("expected OperationNotPermitted terminating protected instance, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyVolume"}, "VolumeId": {volID}, "Iops": {"-5"}}); r.Code != 400 {
+		t.Fatalf("expected 400 for negative Iops, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"CreateFlowLogs"}, "ResourceType": {"BOGUS"}, "ResourceId.1": {vpcID}}); r.Code != 400 {
+		t.Fatalf("expected 400 for invalid FlowLog ResourceType, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"CreateFlowLogs"}, "ResourceType": {"VPC"}, "ResourceId.1": {vpcID}, "TrafficType": {"BOGUS"}}); r.Code != 400 {
+		t.Fatalf("expected 400 for invalid FlowLog TrafficType, got %d %s", r.Code, r.Body.String())
+	}
+	// ModifyVpcEndpoint rejects Gateway + subnet and cross-VPC route table atomically.
+	vpc2 := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.88.0.0/16"}}).Body.String(), "vpcId")
+	rtb2 := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateRouteTable"}, "VpcId": {vpc2}}).Body.String(), "routeTableId")
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyVpcEndpoint"}, "VpcEndpointId": {vpceID}, "AddRouteTableId.1": {rtb2}, "PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}`}}); r.Code != 400 {
+		t.Fatalf("expected 400 for cross-VPC RTB in ModifyVpcEndpoint, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyVpcEndpoint"}, "VpcEndpointId": {vpceID}, "AddSubnetId.1": {subID}}); r.Code != 400 {
+		t.Fatalf("expected 400 for AddSubnetId on Gateway VPCE, got %d %s", r.Code, r.Body.String())
+	}
+	// Ensure rejected ModifyVpcEndpoint did not persist the policy document.
+	if desc := callEC2(t, svc, caller, url.Values{"Action": {"DescribeVpcEndpoints"}}).Body.String(); strings.Contains(desc, "Deny") {
+		t.Fatalf("rejected ModifyVpcEndpoint must not mutate policy: %s", desc)
+	}
+}

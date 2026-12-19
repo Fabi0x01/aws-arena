@@ -123,6 +123,26 @@ func VerifySigV4(r *http.Request, body []byte, caller *sts.CallerIdentity) error
 		providedSig = q.Get("X-Amz-Signature")
 		amzDate = q.Get("X-Amz-Date")
 		payloadHash = "UNSIGNED-PAYLOAD"
+		signedAt, err := time.Parse("20060102T150405Z", amzDate)
+		if err != nil {
+			return errors.New("invalid X-Amz-Date")
+		}
+		es := q.Get("X-Amz-Expires")
+		if es == "" {
+			return errors.New("missing X-Amz-Expires")
+		}
+		expSec, e := strconv.Atoi(es)
+		if e != nil || expSec < 1 || expSec > 604800 {
+			return errors.New("invalid X-Amz-Expires")
+		}
+		now := time.Now().UTC()
+		const skew = 5 * time.Minute
+		if signedAt.After(now.Add(skew)) {
+			return errors.New("X-Amz-Date is in the future")
+		}
+		if now.After(signedAt.Add(time.Duration(expSec)*time.Second + 60*time.Second)) {
+			return errors.New("Request has expired")
+		}
 		queryForCanon = url.Values{}
 		for k, vs := range q {
 			if k == "X-Amz-Signature" {
@@ -432,6 +452,65 @@ func SignRequestV4(req *http.Request, body []byte, accessKey, secretKey, region,
 		"AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
 		accessKey, scope, signedHeaders, sig,
 	))
+}
+
+// PresignRequestV4 builds an AWS SigV4 query-string presigned URL (default payload UNSIGNED-PAYLOAD).
+func PresignRequestV4(rawURL, method, accessKey, secretKey, sessionToken, region, service string, expiresSeconds int, now time.Time) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	if expiresSeconds < 1 {
+		expiresSeconds = 3600
+	}
+	if expiresSeconds > 604800 {
+		expiresSeconds = 604800
+	}
+	amzDate := now.UTC().Format("20060102T150405Z")
+	dateStamp := now.UTC().Format("20060102")
+	scope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, service)
+
+	q := u.Query()
+	q.Set("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
+	q.Set("X-Amz-Credential", accessKey+"/"+scope)
+	q.Set("X-Amz-Date", amzDate)
+	q.Set("X-Amz-Expires", strconv.Itoa(expiresSeconds))
+	q.Set("X-Amz-SignedHeaders", "host")
+	if strings.HasPrefix(accessKey, "ASIA") {
+		if sessionToken == "" {
+			return "", errors.New("sessionToken is required for temporary ASIA credentials")
+		}
+		q.Set("X-Amz-Security-Token", sessionToken)
+	}
+
+	canonURI := u.EscapedPath()
+	if canonURI == "" {
+		canonURI = "/"
+	}
+	canonReq := strings.Join([]string{
+		strings.ToUpper(method),
+		canonURI,
+		canonicalQuery(q),
+		"host:" + u.Host + "\n",
+		"host",
+		"UNSIGNED-PAYLOAD",
+	}, "\n")
+	crSum := sha256.Sum256([]byte(canonReq))
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256",
+		amzDate,
+		scope,
+		hex.EncodeToString(crSum[:]),
+	}, "\n")
+
+	kDate := hmacSHA256([]byte("AWS4"+secretKey), dateStamp)
+	kRegion := hmacSHA256(kDate, region)
+	kService := hmacSHA256(kRegion, service)
+	kSigning := hmacSHA256(kService, "aws4_request")
+	sig := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
+	q.Set("X-Amz-Signature", sig)
+	u.RawQuery = canonicalQuery(q)
+	return u.String(), nil
 }
 
 func hmacSHA256(key []byte, data string) []byte {

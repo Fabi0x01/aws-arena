@@ -55,6 +55,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	if s.handleInstances(w, r, p, caller) {
 		return true
 	}
+	if s.handleEC2Extras(w, r, p, caller) {
+		return true
+	}
 	if s.handleEBSAndTags(w, r, p, caller) {
 		return true
 	}
