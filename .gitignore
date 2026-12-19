@@ -1,0 +1,9 @@
+.worktrees/
+.superpowers/
+data/
+*.db
+*.db-wal
+*.db-shm
+node_modules/
+dist/
+backend/aws-arena
