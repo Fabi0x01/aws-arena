@@ -24,6 +24,7 @@ import (
 )
 
 var nonDNSRe = regexp.MustCompile(`[^a-z0-9-]+`)
+var k8sNameRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
 
 type CreateKindClusterReq struct {
 	SessionID     string
@@ -53,6 +54,7 @@ type ClusterDriver interface {
 	ApplyRBAC(ctx context.Context, internalKubeconfig string, entries []AccessEntryWithPolicies) error
 	LabelNodegroup(ctx context.Context, internalKubeconfig, ngName string) error
 	GetWorkloads(ctx context.Context, internalKubeconfig string) (*WorkloadsSnapshot, error)
+	GetPodLogs(ctx context.Context, internalKubeconfig, namespace, pod string, tailLines int) (string, error)
 }
 
 func sanitizeDNSLabel(s string) string {
@@ -745,4 +747,83 @@ func (f *FakeDriver) GetWorkloads(_ context.Context, _ string) (*WorkloadsSnapsh
 		Pods:     []K8sPodSummary{{Namespace: "kube-system", Name: "coredns-1", Status: "Running", Ready: "1/1", Node: "fake-control-plane"}},
 		Services: []K8sServiceSummary{{Namespace: "default", Name: "kubernetes", Type: "ClusterIP", ClusterIP: "10.96.0.1", Ports: "443/TCP"}},
 	}, nil
+}
+
+func (f *FakeDriver) GetPodLogs(_ context.Context, _, namespace, pod string, tailLines int) (string, error) {
+	if len(namespace) > 253 || len(pod) > 253 || !k8sNameRe.MatchString(namespace) || !k8sNameRe.MatchString(pod) {
+		return "", fmt.Errorf("invalid namespace or pod name")
+	}
+	return fmt.Sprintf("[fake-logs %s/%s tail=%d]\nready\n", namespace, pod, tailLines), nil
+}
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.max <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return len(p), nil
+	}
+	overflow := len(b.buf) + len(p) - b.max
+	if overflow > 0 {
+		b.buf = append(b.buf[:0], b.buf[overflow:]...)
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+func (d *KindDriver) GetPodLogs(ctx context.Context, internalKubeconfig, namespace, pod string, tailLines int) (string, error) {
+	if len(namespace) > 253 || len(pod) > 253 || !k8sNameRe.MatchString(namespace) || !k8sNameRe.MatchString(pod) {
+		return "", fmt.Errorf("invalid namespace or pod name")
+	}
+	if tailLines < 1 {
+		tailLines = 200
+	}
+	if tailLines > 1000 {
+		tailLines = 1000
+	}
+	tmp, err := os.CreateTemp("", "eks-kc-logs-*.yaml")
+	if err != nil {
+		return "", fmt.Errorf("failed preparing kubeconfig")
+	}
+	defer os.Remove(tmp.Name())
+	_, _ = tmp.WriteString(internalKubeconfig)
+	_ = tmp.Close()
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	bin := d.kubectlBin
+	if bin == "" {
+		bin = "kubectl"
+	}
+	cmd := exec.CommandContext(cctx, bin, "--kubeconfig", tmp.Name(), "logs", "-n", namespace, pod, fmt.Sprintf("--tail=%d", tailLines))
+	tb := &tailBuffer{max: 256 * 1024}
+	cmd.Stdout = tb
+	cmd.Stderr = tb
+	err = cmd.Run()
+	out := tb.String()
+	if err != nil {
+		detail := strings.TrimSpace(out)
+		if len(detail) > 512 {
+			detail = detail[len(detail)-512:]
+		}
+		if detail != "" {
+			return out, fmt.Errorf("kubectl logs failed: %s", detail)
+		}
+		return out, fmt.Errorf("kubectl logs failed: %w", err)
+	}
+	return out, nil
 }

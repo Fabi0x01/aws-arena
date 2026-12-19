@@ -221,6 +221,7 @@ func main() {
 	eksStore := eks.NewStore(store)
 	eksDriver := eks.NewKindDriver(docker, ec2Store, rec, envOr("ARENA_EKS_NODE_IMAGE", "kindest/node:v1.32.2"), "http://"+envOr("ARENA_INTERNAL_GW", "aws-arena-core:4568"))
 	eksSvc = eks.NewService(eksStore, eksDriver, docker, ec2Store, stsSvc)
+	eksSvc.SetIAM(eval)
 	eksSvc.SetActiveSessionFunc(activeSessionID)
 	rec.SetExtraSGMembers(func(sctx context.Context, sid, acctID string) map[string][]string {
 		out := map[string][]string{}
@@ -260,6 +261,7 @@ func main() {
 	}
 	ecrSvc.SetSCPLookup(scpLookup)
 	ecsSvc.SetSCPLookup(scpLookup)
+	eksSvc.SetSCPLookup(scpLookup)
 	acctValidator := func(vctx context.Context, sid, acctID string) bool {
 		return orgsStore.AccountExists(vctx, sid, acctID)
 	}
@@ -479,6 +481,7 @@ func main() {
 
 	termHandler := terminal.NewHandler(docker, ec2Store, sm)
 	termHandler.SetIAM(iamStore, eval)
+	termHandler.SetECS(ecsSvc)
 	termHandler.SetSCPLookup(scpLookup)
 	termHandler.SetDefaultCaller(seedCaller)
 	termHandler.SetCallerResolver(func(r *http.Request, sid string) *sts.CallerIdentity {
@@ -567,6 +570,11 @@ func main() {
 			if strings.HasPrefix(r.URL.Path, "/ws/terminal/ssm/") {
 				instID := strings.TrimPrefix(r.URL.Path, "/ws/terminal/ssm/")
 				termHandler.ServeSSM(w, r, instID)
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/ws/terminal/ecs/") {
+				taskID := strings.TrimPrefix(r.URL.Path, "/ws/terminal/ecs/")
+				termHandler.ServeECSExec(w, r, taskID)
 				return
 			}
 			consoleSPA.ServeHTTP(w, r)

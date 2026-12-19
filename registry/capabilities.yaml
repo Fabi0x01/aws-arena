@@ -877,6 +877,16 @@ services:
       - { name: SetRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
       - { name: GetRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutLifecyclePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetLifecyclePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteLifecyclePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutImageTagMutability, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutImageScanningConfiguration, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartImageScan, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeImageScanFindings, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: ecs
     display_name: Elastic Container Service
@@ -900,6 +910,11 @@ services:
       - { name: StopTask, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DescribeTasks, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListTasks, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTaskDefinitionFamilies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ExecuteCommand, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: eks
     display_name: Elastic Kubernetes Service
@@ -921,3 +936,15 @@ services:
       - { name: AssociateAccessPolicy, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListAssociatedAccessPolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DisassociateAccessPolicy, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateClusterVersion, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateClusterConfig, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateNodegroupConfig, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateNodegroupVersion, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateAddon, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAddons, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeAddon, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateAddon, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteAddon, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -497,6 +498,9 @@ func (h *registryHandler) handleManifest(w http.ResponseWriter, r *http.Request,
 		}
 		h.svc.tagMu.Lock()
 		defer h.svc.tagMu.Unlock()
+		if latest, lOk, _ := h.svc.store.GetRepo(ctx, sid, repo.AccountID, repo.Region, repo.RepositoryName); lOk {
+			repo = latest
+		}
 		if tag != "" && repo.ImageTagMutability == "IMMUTABLE" {
 			if existing, _, exists, _ := h.svc.store.LookupImageDigestByTag(ctx, sid, repo.AccountID, repo.Region, repo.RepositoryName, tag); exists && existing != digest {
 				writeOCIError(w, http.StatusBadRequest, "TAG_IMMUTABLE", "repository image tag is immutable")
@@ -513,6 +517,11 @@ func (h *registryHandler) handleManifest(w http.ResponseWriter, r *http.Request,
 		if err := h.svc.store.PutImage(ctx, sid, repo.AccountID, repo.Region, repo.RepositoryName, digest, tag, mt, sz, now); err != nil {
 			writeOCIError(w, http.StatusInternalServerError, "UNKNOWN", err.Error())
 			return
+		}
+		if repo.ImageScanningConfiguration.ScanOnPush {
+			if _, err := h.svc.runImageScan(ctx, sid, repo.AccountID, repo.Region, repo.RepositoryName, digest, tag); err != nil {
+				log.Printf("ecr oci scan-on-push failed for %s:%s: %v", repo.RepositoryName, tag, err)
+			}
 		}
 		w.Header().Set("Location", fmt.Sprintf("/v2/%s/%s/manifests/%s", repo.AccountID, repo.RepositoryName, digest))
 		w.Header().Set("Docker-Content-Digest", digest)

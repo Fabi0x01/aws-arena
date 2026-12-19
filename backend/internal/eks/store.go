@@ -133,6 +133,8 @@ func ListTyped[T any](ctx context.Context, s *Store, sid, acct, kind string) ([]
 				v.AccountID, v.Region = a, r
 			case *AssociatedAccessPolicy:
 				v.AccountID, v.Region = a, r
+			case *Addon:
+				v.AccountID, v.Region = a, r
 			}
 			out = append(out, item)
 		}
@@ -155,4 +157,22 @@ func (s *Store) GetJSON(ctx context.Context, sid, kind, id string, out any) (str
 		return "", "", false, err
 	}
 	return acct, reg, true, nil
+}
+
+func (s *Store) Get(ctx context.Context, sid, kind, id string, out any) (bool, error) {
+	acct, reg, ok, err := s.GetJSON(ctx, sid, kind, id, out)
+	if !ok || err != nil {
+		return ok, err
+	}
+	switch v := out.(type) {
+	case *Nodegroup:
+		v.AccountID, v.Region = acct, reg
+	case *AccessEntry:
+		v.AccountID, v.Region = acct, reg
+	case *AssociatedAccessPolicy:
+		v.AccountID, v.Region = acct, reg
+	case *Addon:
+		v.AccountID, v.Region = acct, reg
+	}
+	return true, nil
 }

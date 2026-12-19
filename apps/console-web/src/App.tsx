@@ -134,7 +134,7 @@ function ConsoleRouter({
       body = <ECRPage />;
       break;
     case "ecs":
-      body = <ECSPage />;
+      body = <ECSPage onOpenShell={setShellTarget} />;
       break;
     case "eks":
       body = <EKSPage />;

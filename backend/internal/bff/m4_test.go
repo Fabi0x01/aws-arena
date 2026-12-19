@@ -81,6 +81,10 @@ func TestM4BFFOverviewAndKubeconfig(t *testing.T) {
 		{"/api/console/eks/overview", `"name":"k1"`},
 		{"/api/console/eks/clusters/k1/kubeconfig", "get-token"},
 		{"/api/console/eks/clusters/k1/workloads", "fake-control-plane"},
+		{"/api/console/ecr/overview", `"lifecycle_policies"`},
+		{"/api/console/ecs/overview", `"families"`},
+		{"/api/console/eks/overview", `"addons"`},
+		{"/api/console/eks/clusters/k1/pods/kube-system/coredns-1/logs?tail=50", "fake-logs kube-system/coredns-1"},
 		{"/api/console/home", `"ecr_repositories":1`},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)

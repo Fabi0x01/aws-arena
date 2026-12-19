@@ -8,13 +8,30 @@ type Cluster struct {
 	RunningTasksCount                 int    `json:"runningTasksCount"`
 	PendingTasksCount                 int    `json:"pendingTasksCount"`
 	ActiveServicesCount               int    `json:"activeServicesCount"`
+	Tags                              []Tag  `json:"tags,omitempty"`
 	AccountID                         string `json:"-"`
 	Region                            string `json:"-"`
+}
+
+type Tag struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type ServiceEvent struct {
+	ID        string  `json:"id"`
+	CreatedAt float64 `json:"createdAt"`
+	Message   string  `json:"message"`
 }
 
 type KeyValuePair struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`
+}
+
+type Secret struct {
+	Name      string `json:"name"`
+	ValueFrom string `json:"valueFrom"`
 }
 
 type PortMapping struct {
@@ -37,6 +54,7 @@ type ContainerDefinition struct {
 	Command          []string          `json:"command,omitempty"`
 	EntryPoint       []string          `json:"entryPoint,omitempty"`
 	Environment      []KeyValuePair    `json:"environment,omitempty"`
+	Secrets          []Secret          `json:"secrets,omitempty"`
 	PortMappings     []PortMapping     `json:"portMappings,omitempty"`
 	LogConfiguration *LogConfiguration `json:"logConfiguration,omitempty"`
 }
@@ -53,6 +71,7 @@ type TaskDefinition struct {
 	TaskRoleArn             string                `json:"taskRoleArn,omitempty"`
 	ExecutionRoleArn        string                `json:"executionRoleArn,omitempty"`
 	ContainerDefinitions    []ContainerDefinition `json:"containerDefinitions"`
+	Tags                    []Tag                 `json:"tags,omitempty"`
 	AccountID               string                `json:"-"`
 	Region                  string                `json:"-"`
 }
@@ -85,6 +104,9 @@ type ServiceDef struct {
 	Status               string               `json:"status"`
 	NetworkConfiguration NetworkConfiguration `json:"networkConfiguration"`
 	LoadBalancers        []LoadBalancerConfig `json:"loadBalancers,omitempty"`
+	EnableExecuteCommand bool                 `json:"enableExecuteCommand,omitempty"`
+	Events               []ServiceEvent       `json:"events,omitempty"`
+	Tags                 []Tag                `json:"tags,omitempty"`
 	CreatedAt            float64              `json:"createdAt"`
 	AccountID            string               `json:"-"`
 	Region               string               `json:"-"`
@@ -113,8 +135,10 @@ type Task struct {
 	LaunchType        string          `json:"launchType"`
 	LastStatus        string          `json:"lastStatus"`
 	DesiredStatus     string          `json:"desiredStatus"`
-	StoppedReason     string          `json:"stoppedReason,omitempty"`
-	Containers        []TaskContainer `json:"containers"`
+	StoppedReason        string          `json:"stoppedReason,omitempty"`
+	EnableExecuteCommand bool            `json:"enableExecuteCommand,omitempty"`
+	Tags                 []Tag           `json:"tags,omitempty"`
+	Containers           []TaskContainer `json:"containers"`
 	CreatedAt         float64         `json:"createdAt"`
 	StartedAt         float64         `json:"startedAt,omitempty"`
 	StoppedAt         float64         `json:"stoppedAt,omitempty"`

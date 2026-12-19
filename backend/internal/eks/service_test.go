@@ -39,6 +39,7 @@ func setupEKS(t *testing.T) (*Service, *FakeDriver, *sts.Service, *sts.CallerIde
 	stsSvc := sts.NewService(d, iamStore, eval)
 	fakeDriver := NewFakeDriver()
 	svc := NewService(NewStore(d), fakeDriver, fakeDocker, ec2Store, stsSvc)
+	svc.SetIAM(eval)
 
 	ctx := context.Background()
 	sid := "s-eks-1"

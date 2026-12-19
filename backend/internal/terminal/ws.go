@@ -12,6 +12,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ecs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"github.com/coder/websocket"
@@ -20,6 +21,7 @@ import (
 type Handler struct {
 	docker         dockerctl.Client
 	ec2Store       *ec2cp.Store
+	ecsSvc         *ecs.Service
 	sm             *arena.SessionManager
 	iamStore       *iam.Store
 	eval           *iam.Evaluator
@@ -35,6 +37,10 @@ func NewHandler(docker dockerctl.Client, ec2Store *ec2cp.Store, sm *arena.Sessio
 func (h *Handler) SetIAM(iamStore *iam.Store, eval *iam.Evaluator) {
 	h.iamStore = iamStore
 	h.eval = eval
+}
+
+func (h *Handler) SetECS(ecsSvc *ecs.Service) {
+	h.ecsSvc = ecsSvc
 }
 
 func (h *Handler) SetSCPLookup(fn func(ctx context.Context, sid, acct string) (string, [][]iam.PolicyDoc, error)) {
@@ -309,4 +315,122 @@ func (h *Handler) ServeSSM(w http.ResponseWriter, r *http.Request, instanceID st
 		return
 	}
 	h.ServeEC2(w, r, instanceID)
+}
+
+func (h *Handler) ServeECSExec(w http.ResponseWriter, r *http.Request, taskID string) {
+	sess, ok := h.validateRequest(w, r)
+	if !ok {
+		return
+	}
+	if h.ecsSvc == nil {
+		http.Error(w, "ECS unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var caller *sts.CallerIdentity
+	if h.callerResolver != nil {
+		caller = h.callerResolver(r, sess.ID)
+		if caller == nil {
+			http.Error(w, "no active caller identity", http.StatusUnauthorized)
+			return
+		}
+	} else if h.defaultCaller != nil {
+		caller = h.defaultCaller(sess.ID)
+	}
+	acct := sess.AccountID
+	prinARN := sess.StartingPrincipalARN
+	parentARN := ""
+	var sessPolicy *iam.PolicyDoc
+	if caller != nil {
+		acct = caller.AccountID
+		prinARN = caller.PrincipalARN
+		parentARN = caller.ParentPrincipalARN
+		sessPolicy = caller.SessionPolicy
+	}
+	task, err := h.ecsSvc.ResolveTaskForExec(r.Context(), sess.ID, acct, taskID)
+	if err != nil {
+		http.Error(w, "task not found", http.StatusNotFound)
+		return
+	}
+	if qReg := strings.TrimSpace(r.URL.Query().Get("region")); qReg != "" && task.Region != "" && task.Region != qReg {
+		http.Error(w, "task not found in region "+qReg, http.StatusNotFound)
+		return
+	}
+	if !task.EnableExecuteCommand {
+		http.Error(w, "ECS Exec is not enabled for this task", http.StatusForbidden)
+		return
+	}
+	if task.LastStatus != "RUNNING" || len(task.ContainerIDs) == 0 {
+		http.Error(w, "task is not running", http.StatusBadRequest)
+		return
+	}
+	targetIdx := 0
+	if qContainer := strings.TrimSpace(r.URL.Query().Get("container")); qContainer != "" {
+		foundIdx := -1
+		for i, c := range task.Containers {
+			if c.Name == qContainer {
+				foundIdx = i
+				break
+			}
+		}
+		if foundIdx < 0 || foundIdx >= len(task.ContainerIDs) {
+			http.Error(w, "container not found in task", http.StatusBadRequest)
+			return
+		}
+		targetIdx = foundIdx
+	}
+	if h.eval != nil {
+		var mgmt string
+		var levels [][]iam.PolicyDoc
+		if h.scpLookup != nil {
+			var scpErr error
+			mgmt, levels, scpErr = h.scpLookup(r.Context(), sess.ID, acct)
+			if scpErr != nil {
+				http.Error(w, "failed resolving SCP chain", http.StatusInternalServerError)
+				return
+			}
+		}
+		dec := h.eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
+			AccountID:           acct,
+			ManagementAccountID: mgmt,
+			PrincipalARN:        prinARN,
+			ParentPrincipalARN:  parentARN,
+			SessionPolicy:       sessPolicy,
+			Action:              "ecs:ExecuteCommand",
+			Resource:            task.TaskArn,
+			Context:             map[string]string{"aws:RequestedRegion": task.Region},
+			SCPLevels:           levels,
+		})
+		if !dec.Allowed {
+			http.Error(w, "ecs:ExecuteCommand denied: "+dec.Reason, http.StatusForbidden)
+			return
+		}
+	}
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "bye")
+
+	ctx := r.Context()
+	shortID := task.TaskArn[strings.LastIndex(task.TaskArn, "/")+1:]
+	_ = conn.Write(ctx, websocket.MessageText, []byte("Connected to ECS task "+shortID+"\r\n$ "))
+	for {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		cmd := strings.TrimSpace(string(data))
+		if cmd == "" {
+			_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n$ "))
+			continue
+		}
+		execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		stdout, stderr, _, execErr := h.docker.Exec(execCtx, task.ContainerIDs[targetIdx], []string{"sh", "-c", cmd})
+		cancel()
+		out := stdout + stderr
+		if execErr != nil {
+			out += "\r\nerror: " + execErr.Error()
+		}
+		_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n"+out+"\r\n$ "))
+	}
 }
