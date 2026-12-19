@@ -31,6 +31,9 @@ import { SecretsManagerPage } from "./pages/SecretsManagerPage";
 import { SSMPage } from "./pages/SSMPage";
 import { CloudWatchPage } from "./pages/CloudWatchPage";
 import { CloudTrailPage } from "./pages/CloudTrailPage";
+import { ConfigPage } from "./pages/ConfigPage";
+import { GuardDutyPage } from "./pages/GuardDutyPage";
+import { XRayPage } from "./pages/XRayPage";
 import { ECRPage } from "./pages/ECRPage";
 import { ECSPage } from "./pages/ECSPage";
 import { EKSPage } from "./pages/EKSPage";
@@ -129,6 +132,15 @@ function ConsoleRouter({
       break;
     case "cloudtrail":
       body = <CloudTrailPage />;
+      break;
+    case "config":
+      body = <ConfigPage />;
+      break;
+    case "guardduty":
+      body = <GuardDutyPage />;
+      break;
+    case "xray":
+      body = <XRayPage />;
       break;
     case "ecr":
       body = <ECRPage />;

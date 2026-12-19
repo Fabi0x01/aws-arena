@@ -39,34 +39,70 @@ func NewService(database *db.Store) *Service {
 	return &Service{db: database}
 }
 
+// AuditQueryFilter defines optional server-side filters for CloudTrail audit event queries.
+type AuditQueryFilter struct {
+	Service  string
+	Action   string
+	Username string
+	Region   string
+	Status   string // "allowed" | "denied"
+	Limit    int
+}
+
 func (s *Service) QueryAuditEvents(ctx context.Context, sid, acct, serviceFilter, actionFilter, usernameFilter string, limit int) ([]AuditEventRecord, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 50
+	}
+	return s.QueryAuditEventsFiltered(ctx, sid, acct, AuditQueryFilter{
+		Service:  serviceFilter,
+		Action:   actionFilter,
+		Username: usernameFilter,
+		Limit:    limit,
+	})
+}
+
+func (s *Service) QueryAuditEventsFiltered(ctx context.Context, sid, acct string, f AuditQueryFilter) ([]AuditEventRecord, error) {
 	if s.db == nil {
 		return []AuditEventRecord{}, nil
 	}
-	if limit <= 0 || limit > 50 {
+	limit := f.Limit
+	if limit <= 0 {
 		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
 	}
 	query := `SELECT id, session_id, account_id, region, service, action, principal_arn, source_ip, source_vpce, allowed, error_code, timestamp
 		FROM audit_events
 		WHERE session_id = ? AND account_id = ?`
 	args := []any{sid, acct}
 
-	if serviceFilter != "" {
-		svc := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(serviceFilter)), ".amazonaws.com")
+	if f.Service != "" {
+		svc := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(f.Service)), ".amazonaws.com")
 		query += " AND LOWER(service) = ?"
 		args = append(args, svc)
 	}
-	if actionFilter != "" {
-		act := strings.TrimSpace(actionFilter)
+	if f.Action != "" {
+		act := strings.TrimSpace(f.Action)
 		if _, after, ok := strings.Cut(act, ":"); ok {
 			act = after
 		}
 		query += " AND (LOWER(action) = LOWER(?) OR LOWER(action) LIKE LOWER(?))"
 		args = append(args, act, "%:"+act)
 	}
-	if usernameFilter != "" {
+	if f.Username != "" {
 		query += " AND LOWER(principal_arn) LIKE LOWER(?)"
-		args = append(args, "%"+strings.TrimSpace(usernameFilter)+"%")
+		args = append(args, "%"+strings.TrimSpace(f.Username)+"%")
+	}
+	if f.Region != "" {
+		query += " AND LOWER(region) = LOWER(?)"
+		args = append(args, strings.TrimSpace(f.Region))
+	}
+	switch strings.ToLower(strings.TrimSpace(f.Status)) {
+	case "allowed":
+		query += " AND allowed != 0"
+	case "denied":
+		query += " AND allowed = 0"
 	}
 	query += " ORDER BY id DESC LIMIT ?"
 	args = append(args, limit)

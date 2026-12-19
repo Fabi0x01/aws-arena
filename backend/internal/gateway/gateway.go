@@ -623,6 +623,7 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 		return
 	}
 	g.syncExecutionRolesToEmulator(r.Context(), inst, p, sid, accountID, body)
+	g.syncBucketPoliciesToEmulator(r.Context(), inst, p, sid, accountID, body)
 	skipRewrite := isS3ObjectDataOp(p)
 	normBody := body
 	if !skipRewrite {

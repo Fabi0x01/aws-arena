@@ -98,6 +98,7 @@ export async function awsJson<T = Record<string, unknown>>(
   payload: unknown = {},
   version: "1.0" | "1.1" = "1.1",
   region?: string,
+  extraHeaders?: Record<string, string>,
 ): Promise<T> {
   const resp = await awsProxy({
     service,
@@ -108,6 +109,7 @@ export async function awsJson<T = Record<string, unknown>>(
     headers: {
       "X-Amz-Target": `${targetPrefix}.${action}`,
       "Content-Type": `application/x-amz-json-${version}`,
+      ...(extraHeaders ?? {}),
     },
     body: JSON.stringify(payload ?? {}),
   });
@@ -116,6 +118,16 @@ export async function awsJson<T = Record<string, unknown>>(
   }
   if (!resp.text.trim()) return {} as T;
   return JSON.parse(resp.text) as T;
+}
+
+export async function awsCloudWatchJson<T = Record<string, unknown>>(
+  action: string,
+  payload: unknown = {},
+  region?: string,
+): Promise<T> {
+  return awsJson<T>("monitoring", "GraniteServiceVersion20100801", action, payload, "1.0", region, {
+    "X-Amzn-Query-Mode": "true",
+  });
 }
 
 export async function awsRest<T = string>(
