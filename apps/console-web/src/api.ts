@@ -793,3 +793,189 @@ export const fetchRDSExtras = (region?: string) =>
   apiGet<RDSExtras>(withRegion("/api/console/rds/extras", region));
 export const fetchElastiCacheExtras = (region?: string) =>
   apiGet<ElastiCacheExtras>(withRegion("/api/console/elasticache/extras", region));
+
+// --- Milestone 12: Observability, Auditing & Compliance ---
+export interface CWAlarm {
+  AlarmName?: string;
+  AlarmArn?: string;
+  AlarmDescription?: string;
+  StateValue?: string;
+  StateReason?: string;
+  Namespace?: string;
+  MetricName?: string;
+  Statistic?: string;
+  Threshold?: number;
+  ComparisonOperator?: string;
+  Period?: number;
+  EvaluationPeriods?: number;
+}
+
+export interface CWDashboardEntry {
+  DashboardName?: string;
+  DashboardArn?: string;
+  LastModified?: string | number;
+  Size?: number;
+}
+
+export interface CWOverview {
+  log_groups: Array<{ logGroupName?: string; retentionInDays?: number; storedBytes?: number; arn?: string }>;
+  metrics: Array<{ Namespace?: string; MetricName?: string; Dimensions?: Array<{ Name: string; Value: string }> }>;
+  alarms: CWAlarm[];
+  dashboards: CWDashboardEntry[];
+  errors?: Record<string, string>;
+}
+
+export interface CWDatapoint {
+  Timestamp?: string | number;
+  Average?: number;
+  Maximum?: number;
+  Minimum?: number;
+  Sum?: number;
+  SampleCount?: number;
+  Unit?: string;
+}
+
+export interface ConfigOverview {
+  recorders: Array<{ name?: string; arn?: string; roleARN?: string; recordingGroup?: Record<string, unknown> }>;
+  recorder_statuses: Array<{ name?: string; recording?: boolean; lastStatus?: string; lastStartTime?: string | number }>;
+  delivery_channels: Array<{ name?: string; s3BucketName?: string }>;
+  rules: Array<{ ConfigRuleName?: string; ConfigRuleArn?: string; Description?: string; Source?: { Owner?: string; SourceIdentifier?: string }; ConfigRuleState?: string }>;
+  rule_compliance: Array<{ ConfigRuleName?: string; Compliance?: { ComplianceType?: string } }>;
+  compliance_summary?: {
+    CompliantResourceCount?: { CappedCount?: number };
+    NonCompliantResourceCount?: { CappedCount?: number };
+  } | null;
+  errors?: Record<string, string>;
+}
+
+export interface GuardDutyDetector {
+  detectorId: string;
+  status?: string;
+  findingPublishingFrequency?: string;
+  serviceRole?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface GuardDutyFinding {
+  id: string;
+  detectorId?: string;
+  type?: string;
+  title?: string;
+  description?: string;
+  severity?: number;
+  region?: string;
+  accountId?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  service?: { archived?: boolean; count?: number; action?: Record<string, unknown> };
+  resource?: Record<string, unknown>;
+}
+
+export interface GuardDutyOverview {
+  detectors: GuardDutyDetector[];
+  findings: GuardDutyFinding[];
+  truncated?: boolean;
+  errors?: Record<string, string>;
+}
+
+export interface XRayEdge {
+  ReferenceId: number;
+  SummaryStatistics?: {
+    OkCount?: number;
+    TotalCount?: number;
+    TotalResponseTime?: number;
+    ErrorStatistics?: { TotalCount?: number; ThrottleCount?: number };
+    FaultStatistics?: { TotalCount?: number };
+  };
+}
+
+export interface XRayServiceNode {
+  ReferenceId: number;
+  Name: string;
+  Names?: string[];
+  Type?: string;
+  Root?: boolean;
+  State?: string;
+  Edges?: XRayEdge[];
+  SummaryStatistics?: {
+    OkCount?: number;
+    TotalCount?: number;
+    TotalResponseTime?: number;
+    ErrorStatistics?: { TotalCount?: number; ThrottleCount?: number };
+    FaultStatistics?: { TotalCount?: number };
+  };
+}
+
+export interface XRayTraceSummary {
+  Id: string;
+  Duration?: number;
+  ResponseTime?: number;
+  StartTime?: string | number;
+  HasFault?: boolean;
+  HasError?: boolean;
+  HasThrottle?: boolean;
+  Http?: { HttpStatus?: number; HttpMethod?: string; HttpURL?: string };
+}
+
+export interface XRayGroup {
+  GroupName: string;
+  GroupARN?: string;
+  FilterExpression?: string;
+}
+
+export interface XRayOverview {
+  service_graph: XRayServiceNode[];
+  trace_summaries: XRayTraceSummary[];
+  groups: XRayGroup[];
+  errors?: Record<string, string>;
+}
+
+export const fetchCWOverview = (region?: string) =>
+  apiGet<CWOverview>(withRegion("/api/console/cloudwatch/overview", region));
+export const fetchCWDashboard = (name: string, region?: string) =>
+  apiGet<{ DashboardName?: string; DashboardArn?: string; DashboardBody?: string }>(
+    withRegion(`/api/console/cloudwatch/dashboard?name=${encodeURIComponent(name)}`, region),
+  );
+export const fetchCWMetricStats = (ns: string, mn: string, stat = "Average", period = 60, minutes = 60, region?: string) =>
+  apiGet<{ label?: string; stat: string; datapoints: CWDatapoint[] }>(
+    withRegion(
+      `/api/console/cloudwatch/metric-stats?namespace=${encodeURIComponent(ns)}&metricName=${encodeURIComponent(mn)}&stat=${encodeURIComponent(stat)}&period=${period}&minutes=${minutes}`,
+      region,
+    ),
+  );
+export const fetchLogsMetricFilters = (logGroupName: string, region?: string) =>
+  apiGet<{ metricFilters?: Array<{ filterName?: string; filterPattern?: string; metricTransformations?: Array<{ metricName?: string; metricNamespace?: string; metricValue?: string }> }> }>(
+    withRegion(`/api/console/logs/metric-filters?logGroupName=${encodeURIComponent(logGroupName)}`, region),
+  );
+export const postLogsFilter = (body: { logGroupName: string; filterPattern?: string; limit?: number; region?: string }) =>
+  apiPost<{ events?: Array<{ logStreamName?: string; timestamp?: number; message?: string }> }>("/api/console/logs/filter", body);
+export const postLogsInsightsQuery = (body: { logGroupName: string; queryString: string; minutes?: number; region?: string }) =>
+  apiPost<{ status?: string; results?: Array<Array<{ field: string; value: string }>>; statistics?: Record<string, unknown> }>(
+    "/api/console/logs/insights-query",
+    body,
+  );
+export const fetchCloudTrailEventsFiltered = (params: { service?: string; action?: string; username?: string; status?: string; region?: string; limit?: number }) => {
+  const sp = new URLSearchParams();
+  if (params.service) sp.set("service", params.service);
+  if (params.action) sp.set("action", params.action);
+  if (params.username) sp.set("username", params.username);
+  if (params.status) sp.set("status", params.status);
+  if (params.region) sp.set("region", params.region);
+  if (params.limit) sp.set("limit", String(params.limit));
+  return apiGet<{ events: AuditEventRecord[] }>(`/api/console/cloudtrail/events?${sp.toString()}`);
+};
+export const fetchCloudTrailDetail = (name: string, region?: string) =>
+  apiGet<{ name: string; status?: Record<string, unknown> | null; event_selectors?: Array<Record<string, unknown>>; errors?: Record<string, string> }>(
+    withRegion(`/api/console/cloudtrail/trail-detail?name=${encodeURIComponent(name)}`, region),
+  );
+export const fetchConfigOverview = (region?: string) =>
+  apiGet<ConfigOverview>(withRegion("/api/console/config/overview", region));
+export const fetchGuardDutyOverview = (region?: string) =>
+  apiGet<GuardDutyOverview>(withRegion("/api/console/guardduty/overview", region));
+export const fetchXRayOverview = (minutes = 60, region?: string) =>
+  apiGet<XRayOverview>(withRegion(`/api/console/xray/overview?minutes=${minutes}`, region));
+export const fetchXRayTrace = (id: string, region?: string) =>
+  apiGet<{ Traces?: Array<{ Id?: string; Duration?: number; Segments?: Array<{ Id?: string; Document?: string }> }> }>(
+    withRegion(`/api/console/xray/trace?id=${encodeURIComponent(id)}`, region),
+  );

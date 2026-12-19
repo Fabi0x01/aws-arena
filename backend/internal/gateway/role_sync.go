@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -16,115 +17,98 @@ import (
 
 var defaultRoleSyncClient = &http.Client{Timeout: 30 * time.Second}
 
+func extractAllJSONStringsByKey(body []byte, targetKeyLower string) []string {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	var out []string
+	type frame struct {
+		isObject  bool
+		expectKey bool
+		lastKey   string
+	}
+	var stack []frame
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch v := tok.(type) {
+		case json.Delim:
+			switch v {
+			case '{':
+				stack = append(stack, frame{isObject: true, expectKey: true})
+			case '[':
+				stack = append(stack, frame{isObject: false})
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+				if len(stack) > 0 && stack[len(stack)-1].isObject {
+					stack[len(stack)-1].expectKey = true
+					stack[len(stack)-1].lastKey = ""
+				}
+			}
+		case string:
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				top := &stack[len(stack)-1]
+				if top.expectKey {
+					top.lastKey = v
+					top.expectKey = false
+				} else {
+					if strings.ToLower(top.lastKey) == targetKeyLower {
+						out = append(out, v)
+					}
+					top.expectKey = true
+					top.lastKey = ""
+				}
+			}
+		default:
+			if len(stack) > 0 && stack[len(stack)-1].isObject && !stack[len(stack)-1].expectKey {
+				stack[len(stack)-1].expectKey = true
+				stack[len(stack)-1].lastKey = ""
+			}
+		}
+	}
+	return out
+}
+
 func extractExecutionRoleARNs(p *ParsedRequest, body []byte) []string {
 	if p == nil || len(body) == 0 {
 		return nil
 	}
-	var out []string
-	seen := map[string]bool{}
-	add := func(arn string) {
-		arn = strings.TrimSpace(arn)
-		if arn == "" || seen[arn] {
-			return
-		}
-		seen[arn] = true
-		out = append(out, arn)
-	}
-
 	switch p.Service {
 	case "scheduler":
 		if p.Operation != "CreateSchedule" && p.Operation != "UpdateSchedule" {
 			return nil
 		}
-		var req struct {
-			Target struct {
-				RoleArn string `json:"RoleArn"`
-			} `json:"Target"`
-		}
-		if json.Unmarshal(body, &req) == nil {
-			add(req.Target.RoleArn)
-		}
 	case "firehose":
 		if p.Operation != "CreateDeliveryStream" && p.Operation != "UpdateDestination" {
 			return nil
-		}
-		type roleCfg struct {
-			RoleARN string `json:"RoleARN"`
-		}
-		var req struct {
-			S3DestinationConfiguration                        roleCfg `json:"S3DestinationConfiguration"`
-			ExtendedS3DestinationConfiguration                roleCfg `json:"ExtendedS3DestinationConfiguration"`
-			KinesisStreamSourceConfiguration                  roleCfg `json:"KinesisStreamSourceConfiguration"`
-			RedshiftDestinationConfiguration                  roleCfg `json:"RedshiftDestinationConfiguration"`
-			ElasticsearchDestinationConfiguration             roleCfg `json:"ElasticsearchDestinationConfiguration"`
-			AmazonopensearchserviceDestinationConfiguration   roleCfg `json:"AmazonopensearchserviceDestinationConfiguration"`
-			OpenSearchDestinationConfiguration                roleCfg `json:"OpenSearchDestinationConfiguration"`
-			HttpEndpointDestinationConfiguration              roleCfg `json:"HttpEndpointDestinationConfiguration"`
-			IcebergDestinationConfiguration                   roleCfg `json:"IcebergDestinationConfiguration"`
-			SplunkDestinationConfiguration                    roleCfg `json:"SplunkDestinationConfiguration"`
-			SnowflakeDestinationConfiguration                 roleCfg `json:"SnowflakeDestinationConfiguration"`
-			S3DestinationUpdate                               roleCfg `json:"S3DestinationUpdate"`
-			ExtendedS3DestinationUpdate                       roleCfg `json:"ExtendedS3DestinationUpdate"`
-			RedshiftDestinationUpdate                         roleCfg `json:"RedshiftDestinationUpdate"`
-			ElasticsearchDestinationUpdate                    roleCfg `json:"ElasticsearchDestinationUpdate"`
-			AmazonopensearchserviceDestinationUpdate          roleCfg `json:"AmazonopensearchserviceDestinationUpdate"`
-			HttpEndpointDestinationUpdate                     roleCfg `json:"HttpEndpointDestinationUpdate"`
-			IcebergDestinationUpdate                          roleCfg `json:"IcebergDestinationUpdate"`
-			SplunkDestinationUpdate                           roleCfg `json:"SplunkDestinationUpdate"`
-			SnowflakeDestinationUpdate                        roleCfg `json:"SnowflakeDestinationUpdate"`
-		}
-		if json.Unmarshal(body, &req) == nil {
-			for _, c := range []roleCfg{
-				req.S3DestinationConfiguration,
-				req.ExtendedS3DestinationConfiguration,
-				req.KinesisStreamSourceConfiguration,
-				req.RedshiftDestinationConfiguration,
-				req.ElasticsearchDestinationConfiguration,
-				req.AmazonopensearchserviceDestinationConfiguration,
-				req.OpenSearchDestinationConfiguration,
-				req.HttpEndpointDestinationConfiguration,
-				req.IcebergDestinationConfiguration,
-				req.SplunkDestinationConfiguration,
-				req.SnowflakeDestinationConfiguration,
-				req.S3DestinationUpdate,
-				req.ExtendedS3DestinationUpdate,
-				req.RedshiftDestinationUpdate,
-				req.ElasticsearchDestinationUpdate,
-				req.AmazonopensearchserviceDestinationUpdate,
-				req.HttpEndpointDestinationUpdate,
-				req.IcebergDestinationUpdate,
-				req.SplunkDestinationUpdate,
-				req.SnowflakeDestinationUpdate,
-			} {
-				add(c.RoleARN)
-			}
 		}
 	case "states":
 		if p.Operation != "CreateStateMachine" && p.Operation != "UpdateStateMachine" {
 			return nil
 		}
-		var req struct {
-			RoleArn string `json:"roleArn"`
-		}
-		if json.Unmarshal(body, &req) == nil {
-			add(req.RoleArn)
-		}
 	case "events":
 		if p.Operation != "PutTargets" {
 			return nil
 		}
-		var req struct {
-			Targets []struct {
-				RoleArn string `json:"RoleArn"`
-			} `json:"Targets"`
-		}
-		if json.Unmarshal(body, &req) == nil {
-			for _, t := range req.Targets {
-				add(t.RoleArn)
-			}
+	case "config":
+		if p.Operation != "PutConfigurationRecorder" {
+			return nil
 		}
 	default:
 		return nil
+	}
+
+	var out []string
+	seen := map[string]bool{}
+	for _, arn := range extractAllJSONStringsByKey(body, "rolearn") {
+		arn = strings.TrimSpace(arn)
+		if arn == "" || seen[arn] {
+			continue
+		}
+		seen[arn] = true
+		out = append(out, arn)
 	}
 	return out
 }
@@ -216,4 +200,167 @@ func (g *Gateway) postEmulatorIAM(ctx context.Context, client *http.Client, endp
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	return resp.StatusCode, body
+}
+
+func extractBucketPolicySyncTargets(p *ParsedRequest, body []byte) []string {
+	if p == nil || len(body) == 0 {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(bucket string) {
+		bucket = strings.TrimSpace(bucket)
+		if bucket == "" || bucket == "." || bucket == ".." || seen[bucket] {
+			return
+		}
+		if strings.ContainsAny(bucket, `/\?#`+" \t\r\n") {
+			return
+		}
+		seen[bucket] = true
+		out = append(out, bucket)
+	}
+
+	switch p.Service {
+	case "cloudtrail":
+		if p.Operation != "CreateTrail" && p.Operation != "UpdateTrail" {
+			return nil
+		}
+		var req struct {
+			S3BucketName string `json:"S3BucketName"`
+		}
+		if json.Unmarshal(body, &req) == nil {
+			add(req.S3BucketName)
+		}
+	case "config":
+		if p.Operation != "PutDeliveryChannel" {
+			return nil
+		}
+		var req struct {
+			DeliveryChannel struct {
+				S3BucketName string `json:"s3BucketName"`
+			} `json:"DeliveryChannel"`
+		}
+		if json.Unmarshal(body, &req) == nil {
+			add(req.DeliveryChannel.S3BucketName)
+		}
+	default:
+		return nil
+	}
+	return out
+}
+
+func isValidBucketSyncTarget(bucket string) bool {
+	bucket = strings.TrimSpace(bucket)
+	if bucket == "" || bucket == "." || bucket == ".." {
+		return false
+	}
+	if strings.ContainsAny(bucket, `/\?#`+" \t\r\n") {
+		return false
+	}
+	return true
+}
+
+func (g *Gateway) mirrorBucketPolicyToEmulatorRegion(ctx context.Context, sid, accountID, region, bucket string) {
+	if g.emu == nil || g.iamStore == nil || accountID == "" || !isValidBucketSyncTarget(bucket) {
+		return
+	}
+	if region == "" {
+		region = "us-east-1"
+	}
+	inst, ok := g.emu.Get(sid, accountID, region)
+	if !ok || inst == nil {
+		return
+	}
+	mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	g.syncSingleBucketPolicy(mctx, inst, sid, accountID, region, strings.TrimSpace(bucket))
+}
+
+func (g *Gateway) syncBucketPoliciesToEmulator(ctx context.Context, inst *emulator.Instance, p *ParsedRequest, sid, accountID string, body []byte) {
+	if g.iamStore == nil || inst == nil || accountID == "" {
+		return
+	}
+	buckets := extractBucketPolicySyncTargets(p, body)
+	if len(buckets) == 0 {
+		return
+	}
+	region := inst.Region
+	if region == "" {
+		region = p.Region
+	}
+	if region == "" {
+		region = "us-east-1"
+	}
+	for _, bucket := range buckets {
+		g.syncSingleBucketPolicy(ctx, inst, sid, accountID, region, bucket)
+	}
+}
+
+func (g *Gateway) syncSingleBucketPolicy(ctx context.Context, inst *emulator.Instance, sid, accountID, region, bucket string) {
+	if !isValidBucketSyncTarget(bucket) {
+		return
+	}
+	client := defaultRoleSyncClient
+	if len(inst.CAPEM) > 0 {
+		client = g.emulatorClient(inst.ContainerID, inst.CAPEM)
+	}
+	base := strings.TrimRight(inst.BaseURL, "/")
+	doc, err := g.iamStore.GetResourcePolicy(ctx, sid, fmt.Sprintf("arn:aws:s3::%s:%s", accountID, bucket))
+	if err != nil {
+		log.Printf("bucket_policy_sync GetResourcePolicy(%s) error: %v", bucket, err)
+		return
+	}
+	targetURL := base + "/" + url.PathEscape(bucket) + "?policy"
+	if doc == nil || len(doc.Statement) == 0 {
+		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
+		if err != nil {
+			log.Printf("bucket_policy_sync NewRequest DELETE(%s) error: %v", bucket, err)
+			return
+		}
+		SignRequestV4(req, nil, inst.AccessKeyID, inst.SecretAccessKey, region, "s3", time.Now().UTC())
+		resp, err := client.Do(req)
+		if err != nil {
+			log.Printf("bucket_policy_sync DELETE(%s) transport error: %v", bucket, err)
+			return
+		}
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
+			log.Printf("bucket_policy_sync DELETE(%s) failed: status=%d body=%s", bucket, resp.StatusCode, strings.TrimSpace(string(respBody)))
+		}
+		return
+	}
+
+	pol := *doc
+	if pol.Version == "" {
+		pol.Version = "2012-10-17"
+	}
+	docBytes, err := json.Marshal(pol)
+	if err != nil {
+		return
+	}
+	normDoc := NormalizeAccountID(docBytes, "application/json", accountID, emulatorDefaultAccount)
+	// Scoped AWSLogs account-ID rewrite inside S3 bucket policy documents only.
+	normDoc = bytes.ReplaceAll(normDoc, []byte("/AWSLogs/"+accountID+"/"), []byte("/AWSLogs/"+emulatorDefaultAccount+"/"))
+	normDoc = bytes.ReplaceAll(normDoc, []byte("/AWSLogs/"+accountID+"\""), []byte("/AWSLogs/"+emulatorDefaultAccount+"\""))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, bytes.NewReader(normDoc))
+	if err != nil {
+		log.Printf("bucket_policy_sync NewRequest PUT(%s) error: %v", bucket, err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.ContentLength = int64(len(normDoc))
+	SignRequestV4(req, normDoc, inst.AccessKeyID, inst.SecretAccessKey, region, "s3", time.Now().UTC())
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("bucket_policy_sync PUT(%s) transport error: %v", bucket, err)
+		return
+	}
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		log.Printf("bucket_policy_sync PUT(%s) failed: status=%d body=%s", bucket, resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
 }

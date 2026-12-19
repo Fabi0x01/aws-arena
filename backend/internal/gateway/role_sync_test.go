@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -73,6 +74,13 @@ func TestExtractExecutionRoleARNs(t *testing.T) {
 			op:   "CreateStateMachine",
 			body: `{"name":"flow","roleArn":"arn:aws:iam::111111111111:role/SfnRole"}`,
 			want: []string{"arn:aws:iam::111111111111:role/SfnRole"},
+		},
+		{
+			name: "config put configuration recorder",
+			svc:  "config",
+			op:   "PutConfigurationRecorder",
+			body: `{"ConfigurationRecorder":{"name":"default","roleARN":"arn:aws:iam::111111111111:role/ConfigRole"}}`,
+			want: []string{"arn:aws:iam::111111111111:role/ConfigRole"},
 		},
 		{
 			name: "unrelated op returns nil",
@@ -296,4 +304,247 @@ type bffTestHandler func(http.ResponseWriter, *http.Request, *ParsedRequest) boo
 
 func (f bffTestHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p *ParsedRequest, _ *sts.CallerIdentity) bool {
 	return f(w, r, p)
+}
+
+func TestExtractBucketPolicySyncTargets(t *testing.T) {
+	cases := []struct {
+		name string
+		svc  string
+		op   string
+		body string
+		want []string
+	}{
+		{
+			name: "cloudtrail create trail",
+			svc:  "cloudtrail",
+			op:   "CreateTrail",
+			body: `{"Name":"t","S3BucketName":"audit-bkt"}`,
+			want: []string{"audit-bkt"},
+		},
+		{
+			name: "cloudtrail update trail",
+			svc:  "cloudtrail",
+			op:   "UpdateTrail",
+			body: `{"Name":"t","S3BucketName":"audit-bkt2"}`,
+			want: []string{"audit-bkt2"},
+		},
+		{
+			name: "config put delivery channel",
+			svc:  "config",
+			op:   "PutDeliveryChannel",
+			body: `{"DeliveryChannel":{"name":"default","s3BucketName":"cfg-bkt"}}`,
+			want: []string{"cfg-bkt"},
+		},
+		{
+			name: "reject path traversal",
+			svc:  "cloudtrail",
+			op:   "CreateTrail",
+			body: `{"Name":"t","S3BucketName":"../evil"}`,
+			want: nil,
+		},
+		{
+			name: "reject slash",
+			svc:  "cloudtrail",
+			op:   "CreateTrail",
+			body: `{"Name":"t","S3BucketName":"a/b"}`,
+			want: nil,
+		},
+		{
+			name: "reject query string",
+			svc:  "config",
+			op:   "PutDeliveryChannel",
+			body: `{"DeliveryChannel":{"s3BucketName":"bkt?x=1"}}`,
+			want: nil,
+		},
+		{
+			name: "reject dot",
+			svc:  "cloudtrail",
+			op:   "CreateTrail",
+			body: `{"S3BucketName":"."}`,
+			want: nil,
+		},
+		{
+			name: "reject dotdot",
+			svc:  "cloudtrail",
+			op:   "CreateTrail",
+			body: `{"S3BucketName":".."}`,
+			want: nil,
+		},
+		{
+			name: "reject whitespace inside bucket name",
+			svc:  "cloudtrail",
+			op:   "CreateTrail",
+			body: `{"S3BucketName":"a b"}`,
+			want: nil,
+		},
+		{
+			name: "unrelated s3 put object",
+			svc:  "s3",
+			op:   "PutObject",
+			body: `{"S3BucketName":"audit-bkt"}`,
+			want: nil,
+		},
+		{
+			name: "unrelated cloudtrail start logging",
+			svc:  "cloudtrail",
+			op:   "StartLogging",
+			body: `{"S3BucketName":"audit-bkt"}`,
+			want: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractBucketPolicySyncTargets(&ParsedRequest{Service: tc.svc, Operation: tc.op}, []byte(tc.body))
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("got[%d]=%q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestSyncBucketPoliciesToEmulator(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "bkt_sync.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	iamStore := iam.NewStore(st)
+	sid := "s-bkt-sync"
+	acct := "111111111111"
+	bucket := "audit-bkt"
+	arn := "arn:aws:s3::" + acct + ":" + bucket
+	doc := iam.PolicyDoc{
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"Service": "cloudtrail.amazonaws.com"},
+			Action:    iam.StringOrSlice{"s3:PutObject"},
+			Resource:  iam.StringOrSlice{"arn:aws:s3:::" + bucket + "/AWSLogs/" + acct + "/*"},
+			Condition: map[string]map[string]any{
+				"StringEquals": {"aws:SourceAccount": acct},
+			},
+		}},
+	}
+	if err := iamStore.SetResourcePolicy(ctx, sid, arn, doc); err != nil {
+		t.Fatalf("SetResourcePolicy: %v", err)
+	}
+
+	type captured struct {
+		method string
+		path   string
+		query  string
+		body   string
+		auth   string
+	}
+	var mu sync.Mutex
+	var calls []captured
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		calls = append(calls, captured{
+			method: r.Method,
+			path:   r.URL.Path,
+			query:  r.URL.RawQuery,
+			body:   string(b),
+			auth:   r.Header.Get("Authorization"),
+		})
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	gw := &Gateway{iamStore: iamStore}
+	inst := &emulator.Instance{BaseURL: srv.URL, AccessKeyID: "AK", SecretAccessKey: "SK", Region: "us-east-1"}
+
+	// 1. Policy exists -> PUT /audit-bkt?policy with normalized account ID and SigV4 scope /s3/aws4_request.
+	pCreate := &ParsedRequest{Service: "cloudtrail", Operation: "CreateTrail", Region: "us-east-1"}
+	bodyCreate := []byte(`{"Name":"t","S3BucketName":"` + bucket + `"}`)
+	gw.syncBucketPoliciesToEmulator(ctx, inst, pCreate, sid, acct, bodyCreate)
+
+	mu.Lock()
+	if len(calls) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 PUT call, got %d (%+v)", len(calls), calls)
+	}
+	c := calls[0]
+	calls = nil
+	mu.Unlock()
+	if c.method != http.MethodPut || c.path != "/"+bucket || c.query != "policy" {
+		t.Fatalf("unexpected request: %s %s?%s", c.method, c.path, c.query)
+	}
+	if !strings.Contains(c.body, emulatorDefaultAccount) || strings.Contains(c.body, acct) {
+		t.Fatalf("expected account ID normalized to %s, got body=%s", emulatorDefaultAccount, c.body)
+	}
+	if !strings.Contains(c.auth, "/s3/aws4_request") {
+		t.Fatalf("expected SigV4 s3 scope in Authorization header, got %q", c.auth)
+	}
+
+	// 2. Policy deleted -> DELETE /audit-bkt?policy so stale policies do not linger.
+	if err := iamStore.DeleteResourcePolicy(ctx, sid, arn); err != nil {
+		t.Fatalf("DeleteResourcePolicy: %v", err)
+	}
+	pCfg := &ParsedRequest{Service: "config", Operation: "PutDeliveryChannel", Region: "us-east-1"}
+	bodyCfg := []byte(`{"DeliveryChannel":{"name":"default","s3BucketName":"` + bucket + `"}}`)
+	gw.syncBucketPoliciesToEmulator(ctx, inst, pCfg, sid, acct, bodyCfg)
+
+	mu.Lock()
+	if len(calls) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 DELETE call, got %d (%+v)", len(calls), calls)
+	}
+	c = calls[0]
+	calls = nil
+	mu.Unlock()
+	if c.method != http.MethodDelete || c.path != "/"+bucket || c.query != "policy" {
+		t.Fatalf("unexpected delete request: %s %s?%s", c.method, c.path, c.query)
+	}
+	if !strings.Contains(c.auth, "/s3/aws4_request") {
+		t.Fatalf("expected SigV4 s3 scope on DELETE Authorization header, got %q", c.auth)
+	}
+
+	// 3. Empty-statement policy -> DELETE /audit-bkt?policy (do not PUT invalid empty policy).
+	if err := iamStore.SetResourcePolicy(ctx, sid, arn, iam.PolicyDoc{}); err != nil {
+		t.Fatalf("SetResourcePolicy empty: %v", err)
+	}
+	gw.syncBucketPoliciesToEmulator(ctx, inst, pCreate, sid, acct, bodyCreate)
+	mu.Lock()
+	if len(calls) != 1 || calls[0].method != http.MethodDelete {
+		mu.Unlock()
+		t.Fatalf("expected DELETE for empty-statement policy, got %+v", calls)
+	}
+	calls = nil
+	mu.Unlock()
+
+	// 4. Empty accountID -> 0 HTTP requests.
+	gw.syncBucketPoliciesToEmulator(ctx, inst, pCreate, sid, "", bodyCreate)
+	mu.Lock()
+	gotLen := len(calls)
+	mu.Unlock()
+	if gotLen != 0 {
+		t.Fatalf("expected 0 calls for empty accountID, got %d", gotLen)
+	}
+}
+
+func TestExtractExecutionRoleARNsDuplicateKeys(t *testing.T) {
+	body := []byte(`{"ConfigurationRecorder":{"roleARN":"arn:aws:iam::111111111111:role/Victim","RoleARN":"arn:aws:iam::111111111111:role/Allowed"}}`)
+	got := extractExecutionRoleARNs(&ParsedRequest{Service: "config", Operation: "PutConfigurationRecorder"}, body)
+	if len(got) != 2 || got[0] != "arn:aws:iam::111111111111:role/Victim" || got[1] != "arn:aws:iam::111111111111:role/Allowed" {
+		t.Fatalf("expected both duplicate-key role ARNs, got %v", got)
+	}
+}
+
+func TestNormalizeAccountIDPreservesSlashPaths(t *testing.T) {
+	jsonIn := []byte(`{"Key":"backups/111111111111/file.txt"}`)
+	if got := string(NormalizeAccountID(jsonIn, "application/json", "111111111111", "000000000000")); got != string(jsonIn) {
+		t.Fatalf("NormalizeAccountID corrupted JSON key path: %s", got)
+	}
+	xmlIn := []byte(`<Key>backups/000000000000/file.txt</Key>`)
+	if got := string(NormalizeAccountID(xmlIn, "application/xml", "000000000000", "111111111111")); got != string(xmlIn) {
+		t.Fatalf("NormalizeAccountID corrupted XML key path: %s", got)
+	}
 }

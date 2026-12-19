@@ -92,4 +92,19 @@ func TestLookupEventsAccountIsolationAndFilters(t *testing.T) {
 	if got, _ := svc.QueryAuditEvents(context.Background(), "s1", "111111111111", "s3", "", "", 10); len(got) != 1 {
 		t.Fatalf("expected 1 s3 audit event, got %d", len(got))
 	}
+
+	// M12: QueryAuditEventsFiltered supports region, status, and username filters with strict isolation.
+	insert("s1", "111111111111", "us-west-2", "ec2", "ec2:RunInstances", "arn:aws:iam::111111111111:role/DevRole", 0, "UnauthorizedOperation")
+	denied, err := svc.QueryAuditEventsFiltered(context.Background(), "s1", "111111111111", AuditQueryFilter{Status: "denied"})
+	if err != nil || len(denied) != 2 {
+		t.Fatalf("expected 2 denied events, got %d (err=%v)", len(denied), err)
+	}
+	west, err := svc.QueryAuditEventsFiltered(context.Background(), "s1", "111111111111", AuditQueryFilter{Region: "us-west-2"})
+	if err != nil || len(west) != 1 || west[0].Service != "ec2" {
+		t.Fatalf("expected 1 us-west-2 event, got %+v (err=%v)", west, err)
+	}
+	allowedAdmin, err := svc.QueryAuditEventsFiltered(context.Background(), "s1", "111111111111", AuditQueryFilter{Status: "allowed", Username: "Admin"})
+	if err != nil || len(allowedAdmin) != 1 || allowedAdmin[0].Service != "s3" {
+		t.Fatalf("expected 1 allowed Admin event, got %+v (err=%v)", allowedAdmin, err)
+	}
 }

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -41,10 +42,16 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	// JSON 1.0 / 1.1 (e.g., KMS TrentService.Decrypt, DynamoDB, SQS, Organizations).
 	if target := r.Header.Get("X-Amz-Target"); target != "" {
 		p.Protocol = "json-1.1"
-		if _, op, ok := strings.Cut(target, "."); ok {
-			p.Operation = op
-			p.Action = svc + ":" + op
+		idx := strings.LastIndexByte(target, '.')
+		if idx <= 0 || idx+1 >= len(target) {
+			return nil, errors.New("malformed X-Amz-Target header")
 		}
+		op := target[idx+1:]
+		if strings.ContainsAny(op, " \t\r\n") {
+			return nil, errors.New("malformed X-Amz-Target operation")
+		}
+		p.Operation = op
+		p.Action = svc + ":" + op
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
 			for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "StreamArn"} {
@@ -143,6 +150,57 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 			}
 			if lg, ok := payload["logGroupName"].(string); ok && lg != "" && svc == "logs" {
 				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:logs:"+region+":*:log-group:"+lg)
+			}
+			if svc == "monitoring" {
+				if an, ok := payload["AlarmName"].(string); ok && an != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudwatch:"+region+":*:alarm:"+an)
+				}
+				if ans, ok := payload["AlarmNames"].([]any); ok {
+					for _, raw := range ans {
+						if an, ok := raw.(string); ok && an != "" {
+							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudwatch:"+region+":*:alarm:"+an)
+						}
+					}
+				}
+				if dn, ok := payload["DashboardName"].(string); ok && dn != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudwatch::*:dashboard/"+dn)
+				}
+				if dns, ok := payload["DashboardNames"].([]any); ok {
+					for _, raw := range dns {
+						if dn, ok := raw.(string); ok && dn != "" {
+							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudwatch::*:dashboard/"+dn)
+						}
+					}
+				}
+			}
+			if svc == "cloudtrail" {
+				for _, key := range []string{"Name", "TrailName"} {
+					if tn, ok := payload[key].(string); ok && tn != "" {
+						if strings.HasPrefix(tn, "arn:") {
+							p.ResourceARNs = append(p.ResourceARNs, tn)
+						} else {
+							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudtrail:"+region+":*:trail/"+tn)
+						}
+					}
+				}
+			}
+			if svc == "config" {
+				if rn, ok := payload["ConfigRuleName"].(string); ok && rn != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:config:"+region+":*:config-rule/"+rn)
+				}
+				if cr, ok := payload["ConfigRule"].(map[string]any); ok {
+					if rn, ok := cr["ConfigRuleName"].(string); ok && rn != "" {
+						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:config:"+region+":*:config-rule/"+rn)
+					}
+				}
+				if crn, ok := payload["ConfigurationRecorderName"].(string); ok && crn != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:config:"+region+":*:configuration-recorder/"+crn)
+				}
+				if rec, ok := payload["ConfigurationRecorder"].(map[string]any); ok {
+					if crn, ok := rec["name"].(string); ok && crn != "" {
+						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:config:"+region+":*:configuration-recorder/"+crn)
+					}
+				}
 			}
 			if svc == "ecr" {
 				if rn, ok := payload["repositoryName"].(string); ok && rn != "" {
@@ -299,6 +357,16 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	if svc == "scheduler" {
 		p.Protocol = "rest-json"
 		classifyScheduler(r, p)
+		return p, nil
+	}
+	if svc == "guardduty" {
+		p.Protocol = "rest-json"
+		classifyGuardDuty(r, p)
+		return p, nil
+	}
+	if svc == "xray" {
+		p.Protocol = "rest-json"
+		classifyXRay(r, p)
 		return p, nil
 	}
 
@@ -1049,6 +1117,102 @@ func classifyScheduler(r *http.Request, p *ParsedRequest) {
 		p.Operation = m
 	}
 	p.Action = "scheduler:" + p.Operation
+	if len(p.ResourceARNs) == 0 {
+		p.ResourceARNs = []string{"*"}
+	}
+}
+
+func classifyGuardDuty(r *http.Request, p *ParsedRequest) {
+	path := strings.Trim(r.URL.EscapedPath(), "/")
+	segs := []string{}
+	if path != "" {
+		raw := strings.Split(path, "/")
+		for _, s := range raw {
+			if u, err := url.PathUnescape(s); err == nil {
+				segs = append(segs, u)
+			} else {
+				segs = append(segs, s)
+			}
+		}
+	}
+	m := r.Method
+	switch {
+	case len(segs) == 1 && segs[0] == "detector":
+		switch m {
+		case http.MethodPost:
+			p.Operation = "CreateDetector"
+		case http.MethodGet:
+			p.Operation = "ListDetectors"
+		}
+	case len(segs) == 2 && segs[0] == "detector":
+		p.ResourceARNs = []string{"arn:aws:guardduty:" + p.Region + ":*:detector/" + segs[1]}
+		switch m {
+		case http.MethodGet:
+			p.Operation = "GetDetector"
+		case http.MethodPost:
+			p.Operation = "UpdateDetector"
+		case http.MethodDelete:
+			p.Operation = "DeleteDetector"
+		}
+	case len(segs) == 3 && segs[0] == "detector" && segs[2] == "findings" && m == http.MethodPost:
+		p.ResourceARNs = []string{"arn:aws:guardduty:" + p.Region + ":*:detector/" + segs[1]}
+		p.Operation = "ListFindings"
+	case len(segs) == 4 && segs[0] == "detector" && segs[2] == "findings" && m == http.MethodPost:
+		p.ResourceARNs = []string{"arn:aws:guardduty:" + p.Region + ":*:detector/" + segs[1]}
+		switch segs[3] {
+		case "create":
+			p.Operation = "CreateSampleFindings"
+		case "get":
+			p.Operation = "GetFindings"
+		case "archive":
+			p.Operation = "ArchiveFindings"
+		case "unarchive":
+			p.Operation = "UnarchiveFindings"
+		}
+	}
+	if p.Operation == "" {
+		p.Operation = m
+	}
+	p.Action = "guardduty:" + p.Operation
+	if len(p.ResourceARNs) == 0 {
+		p.ResourceARNs = []string{"*"}
+	}
+}
+
+func classifyXRay(r *http.Request, p *ParsedRequest) {
+	path := strings.TrimSuffix(r.URL.EscapedPath(), "/")
+	if r.Method == http.MethodPost {
+		switch path {
+		case "/TraceSegments":
+			p.Operation = "PutTraceSegments"
+		case "/TraceSummaries":
+			p.Operation = "GetTraceSummaries"
+		case "/Traces":
+			p.Operation = "BatchGetTraces"
+		case "/ServiceGraph":
+			p.Operation = "GetServiceGraph"
+		case "/CreateGroup":
+			p.Operation = "CreateGroup"
+		case "/Groups":
+			p.Operation = "GetGroups"
+		case "/DeleteGroup":
+			p.Operation = "DeleteGroup"
+		}
+	}
+	if p.Operation == "" {
+		p.Operation = r.Method
+	}
+	if p.Operation == "CreateGroup" || p.Operation == "DeleteGroup" {
+		var body map[string]any
+		if json.Unmarshal(p.RawBody, &body) == nil {
+			if ga, ok := body["GroupARN"].(string); ok && ga != "" {
+				p.ResourceARNs = []string{ga}
+			} else if gn, ok := body["GroupName"].(string); ok && gn != "" {
+				p.ResourceARNs = []string{"arn:aws:xray:" + p.Region + ":*:group/" + gn + "/*"}
+			}
+		}
+	}
+	p.Action = "xray:" + p.Operation
 	if len(p.ResourceARNs) == 0 {
 		p.ResourceARNs = []string{"*"}
 	}

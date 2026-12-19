@@ -52,6 +52,13 @@ export type ResourceIconType =
   | "log-group"
   | "metric"
   | "trail"
+  | "alarm"
+  | "dashboard"
+  | "config-rule"
+  | "detector"
+  | "finding"
+  | "trace"
+  | "xray-group"
   | string;
 
 const RES_COLORS: Record<string, string> = {
@@ -106,6 +113,13 @@ const RES_COLORS: Record<string, string> = {
   "log-group": "#E7157B",
   metric: "#E7157B",
   trail: "#E7157B",
+  alarm: "#E7157B",
+  dashboard: "#E7157B",
+  "config-rule": "#E7157B",
+  detector: "#DD344C",
+  finding: "#DD344C",
+  trace: "#E7157B",
+  "xray-group": "#E7157B",
 };
 
 function renderResourceGlyph(type: string, stroke: string): ReactNode {
@@ -375,6 +389,47 @@ function renderResourceGlyph(type: string, stroke: string): ReactNode {
         <>
           <path d="M3.5 15.5h13" {...s} />
           <path d="M5 12l3-3.5 2.5 2L15 5.5" {...s} />
+        </>
+      );
+    case "alarm":
+      return (
+        <>
+          <circle cx="10" cy="10.5" r="5.5" {...s} />
+          <path d="M10 7.5v3l2 1.5M4.5 4.5l2-1.5M15.5 4.5l-2-1.5" {...s} />
+        </>
+      );
+    case "dashboard":
+      return (
+        <>
+          <rect x="3" y="3.5" width="6" height="6" rx="1" {...s} />
+          <rect x="11" y="3.5" width="6" height="4" rx="1" {...s} />
+          <rect x="11" y="9.5" width="6" height="7" rx="1" {...s} />
+          <rect x="3" y="11.5" width="6" height="5" rx="1" {...s} />
+        </>
+      );
+    case "config-rule":
+      return (
+        <>
+          <rect x="3.5" y="3.5" width="13" height="13" rx="2" {...s} />
+          <path d="M6.8 10.2l2.1 2.1 4.3-4.6" {...s} />
+        </>
+      );
+    case "detector":
+    case "finding":
+      return (
+        <>
+          <path d="M10 3l6.5 2.8v4.6c0 3.7-2.6 6.2-6.5 7.4-3.9-1.2-6.5-3.7-6.5-7.4V5.8L10 3z" {...s} />
+          <path d="M10 7.5v3.5M10 13.5h.01" {...s} />
+        </>
+      );
+    case "trace":
+    case "xray-group":
+      return (
+        <>
+          <circle cx="5" cy="10" r="2" {...s} />
+          <circle cx="15" cy="5.5" r="2" {...s} />
+          <circle cx="15" cy="14.5" r="2" {...s} />
+          <path d="M7 9.2l6-2.8M7 10.8l6 2.8" {...s} />
         </>
       );
     default:

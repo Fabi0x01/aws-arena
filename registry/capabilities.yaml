@@ -835,18 +835,35 @@ services:
       - { name: DescribeLogGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: CreateLogStream, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DescribeLogStreams, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteLogStream, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: PutLogEvents, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: GetLogEvents, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteLogGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutRetentionPolicy, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: FilterLogEvents, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartQuery, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetQueryResults, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutMetricFilter, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeMetricFilters, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteMetricFilter, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: monitoring
     display_name: CloudWatch
+    # Supports both Query XML and JSON 1.0 (X-Amzn-Query-Mode: true)
     protocol: query
     tier: emulator-native-dataplane
     operations:
       - { name: PutMetricData, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListMetrics, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: GetMetricStatistics, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutMetricAlarm, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeAlarms, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: SetAlarmState, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteAlarms, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutDashboard, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListDashboards, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetDashboard, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDashboards, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: cloudtrail
     display_name: CloudTrail
@@ -855,10 +872,61 @@ services:
     operations:
       - { name: LookupEvents, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: CreateTrail, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateTrail, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DescribeTrails, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetTrailStatus, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteTrail, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: StartLogging, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: StopLogging, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutEventSelectors, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetEventSelectors, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+
+  - id: config
+    display_name: AWS Config
+    protocol: json-1.1
+    tier: emulator-native-dataplane
+    operations:
+      - { name: PutConfigurationRecorder, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeConfigurationRecorders, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeConfigurationRecorderStatus, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartConfigurationRecorder, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StopConfigurationRecorder, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutDeliveryChannel, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDeliveryChannels, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutConfigRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeConfigRules, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteConfigRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeComplianceByConfigRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetComplianceSummaryByConfigRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+
+  - id: guardduty
+    display_name: Amazon GuardDuty
+    protocol: rest-json
+    tier: emulator-native-dataplane
+    operations:
+      - { name: CreateDetector, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListDetectors, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetDetector, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateDetector, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDetector, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateSampleFindings, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListFindings, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetFindings, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ArchiveFindings, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UnarchiveFindings, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+
+  - id: xray
+    display_name: AWS X-Ray
+    protocol: rest-json
+    tier: emulator-native-dataplane
+    operations:
+      - { name: PutTraceSegments, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetTraceSummaries, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: BatchGetTraces, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetServiceGraph, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: ecr
     display_name: Elastic Container Registry

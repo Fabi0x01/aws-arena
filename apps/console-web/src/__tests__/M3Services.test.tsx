@@ -39,6 +39,11 @@ vi.mock("../api", async (importOriginal) => {
       listeners: [],
       rules: [],
     })),
+    fetchCloudTrailEventsFiltered: vi.fn(async () => ({
+      events: [
+        { id: 1, session_id: "s1", account_id: "111111111111", region: "us-east-1", service: "s3", action: "GetObject", principal_arn: "arn:aws:iam::111111111111:role/App", source_ip: "10.0.1.5", source_vpce: "", allowed: false, error_code: "AccessDenied", timestamp: "2026-12-19T00:00:00Z" },
+      ],
+    })),
     fetchOpsOverview: vi.fn(async () => ({
       secrets: [],
       parameters: [{ Name: "/app/env", Type: "String" }],
