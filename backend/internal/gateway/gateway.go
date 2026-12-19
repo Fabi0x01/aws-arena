@@ -438,6 +438,7 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 				return true
 			}
 			g.eval.Invalidate(sid)
+			g.mirrorBucketPolicyToEmulatorRegion(r.Context(), sid, accountID, p.Region, p.Bucket)
 			w.WriteHeader(http.StatusNoContent)
 			return true
 		case "GetBucketPolicy":
@@ -455,6 +456,7 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 				return true
 			}
 			g.eval.Invalidate(sid)
+			g.mirrorBucketPolicyToEmulatorRegion(r.Context(), sid, accountID, p.Region, p.Bucket)
 			w.WriteHeader(http.StatusNoContent)
 			return true
 		}

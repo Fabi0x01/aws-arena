@@ -90,4 +90,15 @@ func TestM12GuardDutyXRayAndJSONARNs(t *testing.T) {
 			t.Fatalf("%s %s: got arns=%v, want %s", tc.svc, tc.target, p.ResourceARNs, tc.wantARN)
 		}
 	}
+
+	// Malformed X-Amz-Target headers must be rejected to prevent empty-action IAM bypass.
+	badTargets := []string{"NoDot", ".CreateTrail", "CloudTrail_20131101.", "CloudTrail_20131101.CreateTrail ", "CloudTrail_20131101.Create\tTrail"}
+	for _, tgt := range badTargets {
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("Authorization", sigAuth("cloudtrail", "us-east-1"))
+		req.Header.Set("X-Amz-Target", tgt)
+		if _, err := ClassifyRequest(req, []byte(`{}`)); err == nil {
+			t.Fatalf("expected error for malformed X-Amz-Target %q", tgt)
+		}
+	}
 }

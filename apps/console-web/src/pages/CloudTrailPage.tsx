@@ -47,8 +47,11 @@ export function CloudTrailPage() {
   const [statusFilter, setStatusFilter] = useState("");
   const [regionFilter, setRegionFilter] = useState("");
 
-  const [selectedEvent, setSelectedEvent] = useState<AuditEventRecord | null>(null);
-  const [selectedTrail, setSelectedTrail] = useState<TrailEntry | null>(null);
+  const [selectedEventId, setSelectedEventId] = useState<string | number | null>(null);
+  const [selectedTrailName, setSelectedTrailName] = useState<string | null>(null);
+  const [panelOpenNonce, setPanelOpenNonce] = useState(0);
+  const splitOpenRef = useRef(splitPanelOpen);
+  splitOpenRef.current = splitPanelOpen;
   const lastPanelKeyRef = useRef<string | null>(null);
 
   const [trailOpen, setTrailOpen] = useState(false);
@@ -66,8 +69,8 @@ export function CloudTrailPage() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setSelectedEvent(null);
-    setSelectedTrail(null);
+    setSelectedEventId(null);
+    setSelectedTrailName(null);
     lastPanelKeyRef.current = null;
     setTrailOpen(false);
     setEditTrailOpen(false);
@@ -93,10 +96,24 @@ export function CloudTrailPage() {
     enabled: view === "trails",
   });
   const trailDetailQ = useQuery({
-    queryKey: ["cloudtrail-detail", activeRegion, selectedTrail?.Name],
-    queryFn: () => fetchCloudTrailDetail(selectedTrail!.Name!, activeRegion),
-    enabled: Boolean(view === "trails" && selectedTrail?.Name),
+    queryKey: ["cloudtrail-detail", activeRegion, selectedTrailName],
+    queryFn: () => fetchCloudTrailDetail(selectedTrailName!, activeRegion),
+    enabled: Boolean(view === "trails" && selectedTrailName),
   });
+
+  const eventsList = eventsQ.data?.events ?? [];
+  const trailsList = trailsQ.data?.trailList ?? [];
+  const selectedEvent = selectedEventId !== null ? eventsList.find((e) => e.id === selectedEventId) ?? null : null;
+  const selectedTrail = selectedTrailName ? trailsList.find((t) => t.Name === selectedTrailName) ?? null : null;
+
+  useEffect(() => {
+    if (view !== "trails" || !selectedTrailName) return;
+    const first = trailDetailQ.data?.event_selectors?.[0] as { ReadWriteType?: string; IncludeManagementEvents?: boolean } | undefined;
+    if (first) {
+      setSelRW(first.ReadWriteType || "All");
+      setSelMgmt(first.IncludeManagementEvents !== false);
+    }
+  }, [view, selectedTrailName, trailDetailQ.data]);
 
   const trailCol = useResourceCollection({
     items: trailsQ.data?.trailList ?? [],
@@ -135,7 +152,7 @@ export function CloudTrailPage() {
     lastPanelKeyRef.current = key;
     const rawJson = prettyJson(selectedEvent);
     setSplitPanel({
-      open: isNew ? true : splitPanelOpen,
+      open: isNew ? true : splitOpenRef.current,
       header: selectedEvent.action?.includes(":")
         ? `Event: ${selectedEvent.action}`
         : `Event: ${selectedEvent.service}:${selectedEvent.action}`,
@@ -147,7 +164,7 @@ export function CloudTrailPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedEvent, view, splitPanelOpen]);
+  }, [selectedEvent, view, panelOpenNonce]);
 
   useEffect(() => {
     if (view !== "trails") return;
@@ -162,21 +179,32 @@ export function CloudTrailPage() {
     const st = trailDetailQ.data?.status as Record<string, unknown> | undefined;
     const isLogging = Boolean(st?.IsLogging);
     const selectors = trailDetailQ.data?.event_selectors ?? [];
+    const detailErrs = Object.entries(trailDetailQ.data?.errors ?? {});
     setSplitPanel({
-      open: isNew ? true : splitPanelOpen,
+      open: isNew ? true : splitOpenRef.current,
       header: `Trail: ${selectedTrail.Name}`,
       content: (
         <SpaceBetween size="m">
-          <KeyValuePairs
-            columns={3}
-            items={[
-              { label: "Logging", value: <StatusIndicator type={isLogging ? "success" : "stopped"}>{isLogging ? "Logging" : "Stopped"}</StatusIndicator> },
-              { label: "Multi-region", value: selectedTrail.IsMultiRegionTrail ? "Yes" : "No" },
-              { label: "Log validation", value: selectedTrail.LogFileValidationEnabled ? "Enabled" : "Disabled" },
-              { label: "S3 bucket", value: selectedTrail.S3BucketName || "—" },
-              { label: "Event selectors", value: String(selectors.length) },
-            ]}
-          />
+          {trailDetailQ.isError && <Alert type="error">{String(trailDetailQ.error)}</Alert>}
+          {detailErrs.length > 0 && (
+            <Alert type="warning" header="Trail detail reported errors">
+              {detailErrs.map(([k, v]) => <div key={k}><strong>{k}:</strong> {v}</div>)}
+            </Alert>
+          )}
+          {trailDetailQ.isLoading ? (
+            <StatusIndicator type="loading">Loading trail status…</StatusIndicator>
+          ) : (
+            <KeyValuePairs
+              columns={3}
+              items={[
+                { label: "Logging", value: <StatusIndicator type={isLogging ? "success" : "stopped"}>{isLogging ? "Logging" : "Stopped"}</StatusIndicator> },
+                { label: "Multi-region", value: selectedTrail.IsMultiRegionTrail ? "Yes" : "No" },
+                { label: "Log validation", value: selectedTrail.LogFileValidationEnabled ? "Enabled" : "Disabled" },
+                { label: "S3 bucket", value: selectedTrail.S3BucketName || "—" },
+                { label: "Event selectors", value: String(selectors.length) },
+              ]}
+            />
+          )}
           <ColumnLayout columns={3}>
             <Select
               ariaLabel="Event selector read/write type"
@@ -209,7 +237,7 @@ export function CloudTrailPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedTrail, view, trailDetailQ.data, selRW, selMgmt, busy, activeRegion, splitPanelOpen]);
+  }, [selectedTrail, view, trailDetailQ.data, trailDetailQ.isLoading, trailDetailQ.isError, trailDetailQ.error, selRW, selMgmt, busy, activeRegion, panelOpenNonce]);
 
   if (view === "trails") {
     const trails = trailsQ.data?.trailList ?? [];
@@ -220,7 +248,14 @@ export function CloudTrailPage() {
           loading={trailsQ.isLoading}
           selectionType="single"
           selectedItems={selectedTrail ? trails.filter((t) => t.Name === selectedTrail.Name) : []}
-          onSelectionChange={({ detail }) => setSelectedTrail(detail.selectedItems[0] || null)}
+          onSelectionChange={({ detail }) => {
+            const next = detail.selectedItems[0]?.Name || null;
+            setSelectedTrailName(next);
+            if (next) {
+              lastPanelKeyRef.current = null;
+              setPanelOpenNonce((n) => n + 1);
+            }
+          }}
           trackBy="Name"
           header={
             <Header
@@ -242,7 +277,7 @@ export function CloudTrailPage() {
                   </Button>
                   <Button disabled={!selectedTrail || busy} onClick={() => selectedTrail?.Name && run("Started logging", () => awsJson("cloudtrail", "CloudTrail_20131101", "StartLogging", { Name: selectedTrail.Name }, "1.1", activeRegion))}>Start logging</Button>
                   <Button disabled={!selectedTrail || busy} onClick={() => selectedTrail?.Name && run("Stopped logging", () => awsJson("cloudtrail", "CloudTrail_20131101", "StopLogging", { Name: selectedTrail.Name }, "1.1", activeRegion))}>Stop logging</Button>
-                  <Button disabled={!selectedTrail || busy} onClick={() => selectedTrail?.Name && run("Deleted trail", async () => { await awsJson("cloudtrail", "CloudTrail_20131101", "DeleteTrail", { Name: selectedTrail.Name }, "1.1", activeRegion); setSelectedTrail(null); })}>Delete</Button>
+                  <Button disabled={!selectedTrail || busy} onClick={() => selectedTrail?.Name && run("Deleted trail", async () => { await awsJson("cloudtrail", "CloudTrail_20131101", "DeleteTrail", { Name: selectedTrail.Name }, "1.1", activeRegion); setSelectedTrailName(null); })}>Delete</Button>
                   <Button variant="primary" onClick={() => setTrailOpen(true)}>Create trail</Button>
                 </SpaceBetween>
               }
@@ -255,7 +290,24 @@ export function CloudTrailPage() {
           preferences={trailCol.preferencesControl()}
           items={trailCol.pageItems}
           columnDefinitions={[
-            { id: "name", header: "Trail name", cell: (t) => <ResourceLabel type="trail"><Link onFollow={() => setSelectedTrail(t)}>{t.Name || "—"}</Link></ResourceLabel> },
+            {
+              id: "name",
+              header: "Trail name",
+              cell: (t) => (
+                <ResourceLabel type="trail">
+                  <Link
+                    onFollow={(e) => {
+                      e.preventDefault();
+                      setSelectedTrailName(t.Name || null);
+                      lastPanelKeyRef.current = null;
+                      setPanelOpenNonce((n) => n + 1);
+                    }}
+                  >
+                    {t.Name || "—"}
+                  </Link>
+                </ResourceLabel>
+              ),
+            },
             { id: "bucket", header: "S3 bucket", cell: (t) => t.S3BucketName || "—" },
             { id: "multi", header: "Multi-region", cell: (t) => (t.IsMultiRegionTrail ? "Yes" : "No") },
             { id: "arn", header: "ARN", cell: (t) => <span className="aws-mono">{t.TrailARN || "—"}</span> },
@@ -299,7 +351,14 @@ export function CloudTrailPage() {
         loading={eventsQ.isLoading}
         selectionType="single"
         selectedItems={selectedEvent ? [selectedEvent] : []}
-        onSelectionChange={({ detail }) => setSelectedEvent(detail.selectedItems[0] || null)}
+        onSelectionChange={({ detail }) => {
+          const next = detail.selectedItems[0]?.id ?? null;
+          setSelectedEventId(next);
+          if (next !== null) {
+            lastPanelKeyRef.current = null;
+            setPanelOpenNonce((n) => n + 1);
+          }
+        }}
         trackBy="id"
         header={
           <Header
@@ -336,9 +395,24 @@ export function CloudTrailPage() {
         columnDefinitions={[
           { id: "time", header: "Event time", cell: (e) => e.timestamp },
           { id: "svc", header: "Event source", cell: (e) => e.service },
-          { id: "act", header: "Event name", cell: (e) => <Link onFollow={() => setSelectedEvent(e)}>{e.action}</Link> },
+          {
+            id: "act",
+            header: "Event name",
+            cell: (e) => (
+              <Link
+                onFollow={(ev) => {
+                  ev.preventDefault();
+                  setSelectedEventId(e.id);
+                  lastPanelKeyRef.current = null;
+                  setPanelOpenNonce((n) => n + 1);
+                }}
+              >
+                {e.action}
+              </Link>
+            ),
+          },
           { id: "reg", header: "Region", cell: (e) => e.region || "—" },
-          { id: "prin", header: "Principal", cell: (e) => <span className="aws-mono">{e.principal_arn.split("/").pop() || e.principal_arn}</span> },
+          { id: "prin", header: "Principal", cell: (e) => <span className="aws-mono">{(e.principal_arn || "").split("/").pop() || e.principal_arn || "—"}</span> },
           { id: "st", header: "Status", cell: (e) => <StatusIndicator type={e.allowed ? "success" : "error"}>{e.allowed ? "Allowed" : e.error_code || "Denied"}</StatusIndicator> },
         ]}
         empty={<Box textAlign="center">No matching audit events recorded yet.</Box>}

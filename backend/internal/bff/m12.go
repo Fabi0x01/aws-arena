@@ -245,6 +245,7 @@ func (h *Handler) registerM12Routes() {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req struct {
 			LogGroupName  string `json:"logGroupName"`
 			FilterPattern string `json:"filterPattern"`
@@ -255,7 +256,8 @@ func (h *Handler) registerM12Routes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "logGroupName is required"})
 			return
 		}
-		reg := req.Region
+		req.LogGroupName = strings.TrimSpace(req.LogGroupName)
+		reg := strings.TrimSpace(req.Region)
 		if reg == "" {
 			reg = h.resolveRegion(r, sess)
 		} else if !isValidSessionRegion(reg, sess) {
@@ -289,6 +291,7 @@ func (h *Handler) registerM12Routes() {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req struct {
 			LogGroupName string `json:"logGroupName"`
 			QueryString  string `json:"queryString"`
@@ -299,7 +302,9 @@ func (h *Handler) registerM12Routes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "logGroupName and queryString are required"})
 			return
 		}
-		reg := req.Region
+		req.LogGroupName = strings.TrimSpace(req.LogGroupName)
+		req.QueryString = strings.TrimSpace(req.QueryString)
+		reg := strings.TrimSpace(req.Region)
 		if reg == "" {
 			reg = h.resolveRegion(r, sess)
 		} else if !isValidSessionRegion(reg, sess) {
@@ -347,11 +352,13 @@ func (h *Handler) registerM12Routes() {
 			if json.Unmarshal([]byte(lastBody), &res) == nil && res.Status != "Running" && res.Status != "Scheduled" {
 				break
 			}
+			timer := time.NewTimer(150 * time.Millisecond)
 			select {
 			case <-r.Context().Done():
+				timer.Stop()
 				writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "query cancelled"})
 				return
-			case <-time.After(150 * time.Millisecond):
+			case <-timer.C:
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -367,6 +374,22 @@ func (h *Handler) registerM12Routes() {
 			return
 		}
 		acct := h.activeAccountID(r, sess)
+		if h.deps.Gateway != nil {
+			caller := h.resolveCaller(r, sess.ID)
+			if caller == nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
+				return
+			}
+			code, errBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "cloudtrail", http.MethodPost, "/", map[string]string{
+				"Content-Type": "application/x-amz-json-1.1",
+				"X-Amz-Target": "CloudTrail_20131101.LookupEvents",
+			}, []byte(`{"MaxResults":1}`))
+			if code >= 400 {
+				writeJSON(w, code, map[string]string{"error": errBody})
+				return
+			}
+			acct = caller.AccountID
+		}
 		if h.deps.CloudTrail == nil {
 			writeJSON(w, http.StatusOK, map[string]any{"events": []any{}})
 			return
@@ -517,10 +540,16 @@ func (h *Handler) registerM12Routes() {
 			out["truncated"] = true
 		}
 		for _, id := range ids {
+			if r.Context().Err() != nil {
+				break
+			}
+			if id == "" || id == "." || id == ".." {
+				continue
+			}
 			dc, db := h.callGateway(r.Context(), caller, reg, "guardduty", http.MethodGet, "/detector/"+url.PathEscape(id), nil, nil)
 			if dc < 400 {
 				var det map[string]any
-				if json.Unmarshal([]byte(db), &det) == nil {
+				if json.Unmarshal([]byte(db), &det) == nil && det != nil {
 					det["detectorId"] = id
 					detectors = append(detectors, det)
 				}
@@ -549,6 +578,9 @@ func (h *Handler) registerM12Routes() {
 					}
 					if json.Unmarshal([]byte(gb), &gf) == nil {
 						for _, f := range gf.Findings {
+							if f == nil {
+								continue
+							}
 							f["detectorId"] = id
 							findings = append(findings, f)
 						}

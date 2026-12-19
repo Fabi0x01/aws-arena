@@ -17,7 +17,7 @@ function ringColor(node: XRayServiceNode): string {
 
 function avgLatencyMs(node: XRayServiceNode): string {
   const s = node.SummaryStatistics;
-  if (!s || !s.TotalCount) return "—";
+  if (!s || typeof s.TotalCount !== "number" || s.TotalCount <= 0 || !Number.isFinite(s.TotalResponseTime ?? 0)) return "—";
   const ms = ((s.TotalResponseTime ?? 0) / s.TotalCount) * 1000;
   return `${ms.toFixed(ms < 10 ? 1 : 0)}ms`;
 }
@@ -144,7 +144,7 @@ export function XRayServiceMap({ services, selectedId, onSelect }: XRayServiceMa
           </marker>
         </defs>
         {nodes.map((src) =>
-          (src.Edges ?? []).map((edge) => {
+          (src.Edges ?? []).map((edge, edgeIdx) => {
             const p1 = pos.get(src.ReferenceId);
             const p2 = pos.get(edge.ReferenceId);
             if (!p1 || !p2) return null;
@@ -160,7 +160,7 @@ export function XRayServiceMap({ services, selectedId, onSelect }: XRayServiceMa
             const eCnt = edge.SummaryStatistics?.TotalCount ?? 0;
             const eMs = eCnt > 0 ? `${(((edge.SummaryStatistics?.TotalResponseTime ?? 0) / eCnt) * 1000).toFixed(0)}ms` : "";
             return (
-              <g key={`${src.ReferenceId}-${edge.ReferenceId}`}>
+              <g key={`${src.ReferenceId}-${edge.ReferenceId}-${edgeIdx}`}>
                 <line
                   x1={x1}
                   y1={y1}
@@ -188,7 +188,7 @@ export function XRayServiceMap({ services, selectedId, onSelect }: XRayServiceMa
           const isSel = selectedId === node.ReferenceId;
           const stroke = ringColor(node);
           const count = node.SummaryStatistics?.TotalCount ?? 0;
-          const label = node.Type === "client" ? "Client" : node.Name;
+          const label = node.Type === "client" ? "Client" : String(node.Name ?? node.ReferenceId);
           return (
             <g
               key={node.ReferenceId}

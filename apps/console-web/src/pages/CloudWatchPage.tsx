@@ -58,6 +58,12 @@ function alarmStatusType(state?: string): "success" | "error" | "warning" | "inf
   return "info";
 }
 
+function formatEpochMs(ts?: number): string {
+  if (typeof ts !== "number" || !Number.isFinite(ts)) return "—";
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? "—" : d.toISOString();
+}
+
 export function CloudWatchPage() {
   const { route, navigate, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
@@ -110,6 +116,7 @@ export function CloudWatchPage() {
   const [evMsg, setEvMsg] = useState("INFO application started");
   const [filterPattern, setFilterPattern] = useState("");
   const [filteredEvents, setFilteredEvents] = useState<Array<{ logStreamName?: string; timestamp?: number; message?: string }> | null>(null);
+  const filterReqRef = useRef(0);
   const [mfOpen, setMfOpen] = useState(false);
   const [mfName, setMfName] = useState("err-count");
   const [mfPattern, setMfPattern] = useState("ERROR");
@@ -131,7 +138,10 @@ export function CloudWatchPage() {
   const [chartStat, setChartStat] = useState("Average");
 
   // Alarms state
-  const [selectedAlarm, setSelectedAlarm] = useState<CWAlarm | null>(null);
+  const [selectedAlarmName, setSelectedAlarmName] = useState<string | null>(null);
+  const [panelOpenNonce, setPanelOpenNonce] = useState(0);
+  const splitOpenRef = useRef(splitPanelOpen);
+  splitOpenRef.current = splitPanelOpen;
   const lastAlarmKeyRef = useRef<string | null>(null);
   const [alarmOpen, setAlarmOpen] = useState(false);
   const [aName, setAName] = useState("high-latency");
@@ -149,16 +159,25 @@ export function CloudWatchPage() {
 
   const [busy, setBusy] = useState(false);
 
+  const alarmsList = q.data?.alarms ?? [];
+  const selectedAlarm = selectedAlarmName ? alarmsList.find((a) => a.AlarmName === selectedAlarmName) ?? null : null;
+
+  useEffect(() => {
+    setInsGroup("");
+  }, [activeRegion]);
+
   useEffect(() => {
     setSelectedLg(null);
     setSelectedStream(null);
-    setSelectedAlarm(null);
+    setSelectedAlarmName(null);
     setSelectedDash(null);
     setChartTarget(null);
     setFilteredEvents(null);
+    setFilterPattern("");
     setInsResults([]);
     setInsStatus("");
     insReqRef.current += 1;
+    filterReqRef.current += 1;
     lastAlarmKeyRef.current = null;
     setLgOpen(false);
     setRetOpen(false);
@@ -168,7 +187,7 @@ export function CloudWatchPage() {
     setAlarmOpen(false);
     setDashOpen(false);
     clearSplitPanel();
-  }, [activeRegion, view, clearSplitPanel]);
+  }, [activeRegion, view, activeGroup, clearSplitPanel]);
 
   const streamsQ = useQuery({
     queryKey: ["cw-streams", activeRegion, activeGroup],
@@ -240,7 +259,7 @@ export function CloudWatchPage() {
     const isNew = lastAlarmKeyRef.current !== key;
     lastAlarmKeyRef.current = key;
     setSplitPanel({
-      open: isNew ? true : splitPanelOpen,
+      open: isNew ? true : splitOpenRef.current,
       header: `Alarm: ${key}`,
       content: (
         <SpaceBetween size="m">
@@ -253,6 +272,7 @@ export function CloudWatchPage() {
             ]}
           />
           {selectedAlarm.StateReason && <Box variant="small" color="text-body-secondary">{selectedAlarm.StateReason}</Box>}
+          {alarmStatsQ.isError && <Alert type="error">{String(alarmStatsQ.error)}</Alert>}
           <MetricLineChart
             datapoints={alarmStatsQ.data?.datapoints ?? []}
             stat={selectedAlarm.Statistic || "Average"}
@@ -279,7 +299,7 @@ export function CloudWatchPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, selectedAlarm, alarmStatsQ.data, busy, activeRegion, splitPanelOpen]);
+  }, [view, selectedAlarm, alarmStatsQ.data, alarmStatsQ.isError, alarmStatsQ.error, busy, activeRegion, panelOpenNonce]);
 
   const errors = q.data?.errors ?? {};
   const errEntries = Object.entries(errors);
@@ -295,7 +315,17 @@ export function CloudWatchPage() {
   if (view === "insights") {
     const groups = q.data?.log_groups ?? [];
     const targetGroup = insGroup || groups[0]?.logGroupName || "";
-    const cols = insResults.length > 0 ? insResults[0].map((c) => c.field) : [];
+    const cols: string[] = [];
+    const seenCols = new Set<string>();
+    for (const row of insResults) {
+      if (!Array.isArray(row)) continue;
+      for (const cell of row) {
+        if (cell?.field && !seenCols.has(cell.field)) {
+          seenCols.add(cell.field);
+          cols.push(cell.field);
+        }
+      }
+    }
     return (
       <SpaceBetween size="l">
         <Header variant="h1"><span className="aws-page-title-wrap"><ServiceIcon id="cloudwatch" size="md" /><span>Logs Insights</span></span></Header>
@@ -329,14 +359,21 @@ export function CloudWatchPage() {
                     region: activeRegion,
                   });
                   if (insReqRef.current !== reqId) return;
-                  setInsStatus(res.status || "Complete");
+                  const st = res.status || "Complete";
+                  setInsStatus(st);
                   setInsResults(res.results ?? []);
-                  notifySuccess("Logs Insights query completed");
+                  if (st === "Complete") {
+                    notifySuccess("Logs Insights query completed");
+                  } else if (st === "Failed" || st === "Cancelled" || st === "Timeout") {
+                    notifyError("Logs Insights query failed", `Status: ${st}`);
+                  } else {
+                    notifySuccess(`Logs Insights query status: ${st}`);
+                  }
                 } catch (e) {
                   if (insReqRef.current !== reqId) return;
                   notifyError("Logs Insights query failed", e instanceof Error ? e.message : String(e));
                 } finally {
-                  setBusy(false);
+                  if (insReqRef.current === reqId) setBusy(false);
                 }
               }}
             >
@@ -349,10 +386,12 @@ export function CloudWatchPage() {
           items={insResults}
           columnDefinitions={
             cols.length > 0
-              ? cols.map((col, idx) => ({
+              ? cols.map((col) => ({
                   id: col,
                   header: col,
-                  cell: (row: Array<{ field: string; value: string }>) => <span className="aws-mono">{row[idx]?.value ?? ""}</span>,
+                  cell: (row: Array<{ field: string; value: string }>) => (
+                    <span className="aws-mono">{Array.isArray(row) ? row.find((c) => c?.field === col)?.value ?? "" : ""}</span>
+                  ),
                 }))
               : [{ id: "empty", header: "Field", cell: () => "—" }]
           }
@@ -388,12 +427,15 @@ export function CloudWatchPage() {
           }
         >
           {chartTarget ? (
-            <MetricLineChart
-              datapoints={statsQ.data?.datapoints ?? []}
-              stat={chartStat}
-              title={`${chartTarget.ns} — ${chartTarget.name}`}
-              height={230}
-            />
+            <SpaceBetween size="s">
+              {statsQ.isError && <Alert type="error">{String(statsQ.error)}</Alert>}
+              <MetricLineChart
+                datapoints={statsQ.data?.datapoints ?? []}
+                stat={chartStat}
+                title={`${chartTarget.ns} — ${chartTarget.name}`}
+                height={230}
+              />
+            </SpaceBetween>
           ) : (
             <Box color="text-body-secondary">Select a metric below to render its time-series chart.</Box>
           )}
@@ -462,7 +504,14 @@ export function CloudWatchPage() {
           loading={q.isLoading}
           selectionType="single"
           selectedItems={selectedAlarm ? alarms.filter((a) => a.AlarmName === selectedAlarm.AlarmName) : []}
-          onSelectionChange={({ detail }) => setSelectedAlarm(detail.selectedItems[0] || null)}
+          onSelectionChange={({ detail }) => {
+            const next = detail.selectedItems[0]?.AlarmName || null;
+            setSelectedAlarmName(next);
+            if (next) {
+              lastAlarmKeyRef.current = null;
+              setPanelOpenNonce((n) => n + 1);
+            }
+          }}
           trackBy="AlarmName"
           header={
             <Header
@@ -477,7 +526,7 @@ export function CloudWatchPage() {
                       selectedAlarm?.AlarmName &&
                       run(`Deleted alarm ${selectedAlarm.AlarmName}`, async () => {
                         await awsCloudWatchJson("DeleteAlarms", { AlarmNames: [selectedAlarm.AlarmName] }, activeRegion);
-                        setSelectedAlarm(null);
+                        setSelectedAlarmName(null);
                       })
                     }
                   >
@@ -500,7 +549,15 @@ export function CloudWatchPage() {
               header: "Name",
               cell: (a) => (
                 <ResourceLabel type="alarm">
-                  <Link onFollow={() => setSelectedAlarm(a)}>{a.AlarmName || "—"}</Link>
+                  <Link
+                    onFollow={() => {
+                      setSelectedAlarmName(a.AlarmName || null);
+                      lastAlarmKeyRef.current = null;
+                      setPanelOpenNonce((n) => n + 1);
+                    }}
+                  >
+                    {a.AlarmName || "—"}
+                  </Link>
                 </ResourceLabel>
               ),
             },
@@ -645,9 +702,11 @@ export function CloudWatchPage() {
           <Container header={<Header variant="h2">{selectedDash.DashboardName}</Header>}>
             {dashDetailQ.isError ? (
               <Alert type="error">{String(dashDetailQ.error)}</Alert>
+            ) : dashDetailQ.isLoading ? (
+              <Box color="text-body-secondary">Loading…</Box>
             ) : (
               <pre className="aws-mono" style={{ margin: 0, fontSize: 12, overflowX: "auto" }}>
-                {dashDetailQ.data?.DashboardBody ? prettyJson(dashDetailQ.data.DashboardBody) : "Loading…"}
+                {dashDetailQ.data?.DashboardBody ? prettyJson(dashDetailQ.data.DashboardBody) : "Empty dashboard body"}
               </pre>
             )}
           </Container>
@@ -714,12 +773,13 @@ export function CloudWatchPage() {
               label: `Log streams (${streams.length})`,
               content: (
                 <SpaceBetween size="m">
+                  {streamsQ.isError && <Alert type="error">{String(streamsQ.error)}</Alert>}
                   <Table
                     loading={streamsQ.isLoading}
                     items={streams}
                     columnDefinitions={[
                       { id: "name", header: "Log stream", cell: (s) => <Link onFollow={() => setSelectedStream(s.logStreamName || null)}>{s.logStreamName}</Link> },
-                      { id: "ts", header: "Last event", cell: (s) => (s.lastEventTimestamp ? new Date(s.lastEventTimestamp).toISOString() : "—") },
+                      { id: "ts", header: "Last event", cell: (s) => formatEpochMs(s.lastEventTimestamp) },
                       {
                         id: "act",
                         header: "Actions",
@@ -751,16 +811,19 @@ export function CloudWatchPage() {
                     empty={<Box textAlign="center">No log streams in this group.</Box>}
                   />
                   {selectedStream && (
-                    <Table
-                      loading={eventsQ.isLoading}
-                      header={<Header variant="h2">Events: {selectedStream}</Header>}
-                      items={events}
-                      columnDefinitions={[
-                        { id: "ts", header: "Timestamp", cell: (e) => (e.timestamp ? new Date(e.timestamp).toISOString() : "—") },
-                        { id: "msg", header: "Message", cell: (e) => <span className="aws-mono">{e.message || ""}</span> },
-                      ]}
-                      empty={<Box textAlign="center">No events in this stream.</Box>}
-                    />
+                    <>
+                      {eventsQ.isError && <Alert type="error">{String(eventsQ.error)}</Alert>}
+                      <Table
+                        loading={eventsQ.isLoading}
+                        header={<Header variant="h2">Events: {selectedStream}</Header>}
+                        items={events}
+                        columnDefinitions={[
+                          { id: "ts", header: "Timestamp", cell: (e) => formatEpochMs(e.timestamp) },
+                          { id: "msg", header: "Message", cell: (e) => <span className="aws-mono">{e.message || ""}</span> },
+                        ]}
+                        empty={<Box textAlign="center">No events in this stream.</Box>}
+                      />
+                    </>
                   )}
                 </SpaceBetween>
               ),
@@ -776,14 +839,17 @@ export function CloudWatchPage() {
                       variant="primary"
                       loading={busy}
                       onClick={async () => {
+                        const reqId = ++filterReqRef.current;
                         setBusy(true);
                         try {
                           const res = await postLogsFilter({ logGroupName: activeGroup, filterPattern: filterPattern.trim(), region: activeRegion });
+                          if (filterReqRef.current !== reqId) return;
                           setFilteredEvents(res.events ?? []);
                         } catch (e) {
+                          if (filterReqRef.current !== reqId) return;
                           notifyError("FilterLogEvents failed", String(e));
                         } finally {
-                          setBusy(false);
+                          if (filterReqRef.current === reqId) setBusy(false);
                         }
                       }}
                     >
@@ -794,7 +860,7 @@ export function CloudWatchPage() {
                     items={filteredEvents ?? []}
                     columnDefinitions={[
                       { id: "st", header: "Stream", cell: (e) => e.logStreamName || "—" },
-                      { id: "ts", header: "Timestamp", cell: (e) => (e.timestamp ? new Date(e.timestamp).toISOString() : "—") },
+                      { id: "ts", header: "Timestamp", cell: (e) => formatEpochMs(e.timestamp) },
                       { id: "msg", header: "Message", cell: (e) => <span className="aws-mono">{e.message || ""}</span> },
                     ]}
                     empty={<Box textAlign="center" color="text-body-secondary">Run a filter to search log events across all streams.</Box>}
@@ -806,8 +872,10 @@ export function CloudWatchPage() {
               id: "metric-filters",
               label: `Metric filters (${mfs.length})`,
               content: (
-                <Table
-                  header={<Header actions={<Button variant="primary" onClick={() => setMfOpen(true)}>Create metric filter</Button>}>Metric filters</Header>}
+                <SpaceBetween size="m">
+                  {metricFiltersQ.isError && <Alert type="error">{String(metricFiltersQ.error)}</Alert>}
+                  <Table
+                    header={<Header actions={<Button variant="primary" onClick={() => setMfOpen(true)}>Create metric filter</Button>}>Metric filters</Header>}
                   items={mfs}
                   columnDefinitions={[
                     { id: "n", header: "Filter name", cell: (f) => f.filterName || "—" },
@@ -834,6 +902,7 @@ export function CloudWatchPage() {
                   ]}
                   empty={<Box textAlign="center">No metric filters configured.</Box>}
                 />
+                </SpaceBetween>
               ),
             },
           ]}

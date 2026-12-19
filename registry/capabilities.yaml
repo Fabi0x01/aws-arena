@@ -849,6 +849,7 @@ services:
 
   - id: monitoring
     display_name: CloudWatch
+    # Supports both Query XML and JSON 1.0 (X-Amzn-Query-Mode: true)
     protocol: query
     tier: emulator-native-dataplane
     operations:

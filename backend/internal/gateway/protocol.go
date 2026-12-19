@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -41,11 +42,16 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	// JSON 1.0 / 1.1 (e.g., KMS TrentService.Decrypt, DynamoDB, SQS, Organizations).
 	if target := r.Header.Get("X-Amz-Target"); target != "" {
 		p.Protocol = "json-1.1"
-		if idx := strings.LastIndexByte(target, '.'); idx >= 0 && idx+1 < len(target) {
-			op := target[idx+1:]
-			p.Operation = op
-			p.Action = svc + ":" + op
+		idx := strings.LastIndexByte(target, '.')
+		if idx <= 0 || idx+1 >= len(target) {
+			return nil, errors.New("malformed X-Amz-Target header")
 		}
+		op := target[idx+1:]
+		if strings.ContainsAny(op, " \t\r\n") {
+			return nil, errors.New("malformed X-Amz-Target operation")
+		}
+		p.Operation = op
+		p.Action = svc + ":" + op
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
 			for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "StreamArn"} {

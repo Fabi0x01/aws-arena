@@ -57,7 +57,10 @@ export function GuardDutyPage() {
     resetKey: activeRegion,
   });
 
-  const [selectedFinding, setSelectedFinding] = useState<GuardDutyFinding | null>(null);
+  const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
+  const [panelOpenNonce, setPanelOpenNonce] = useState(0);
+  const splitOpenRef = useRef(splitPanelOpen);
+  splitOpenRef.current = splitPanelOpen;
   const lastFindingRef = useRef<string | null>(null);
   const [selectedDet, setSelectedDet] = useState<GuardDutyDetector | null>(null);
   const [sampleOpen, setSampleOpen] = useState(false);
@@ -66,8 +69,10 @@ export function GuardDutyPage() {
   const [freq, setFreq] = useState("FIFTEEN_MINUTES");
   const [busy, setBusy] = useState(false);
 
+  const selectedFinding = selectedFindingId ? findings.find((f) => f.id === selectedFindingId) ?? null : null;
+
   useEffect(() => {
-    setSelectedFinding(null);
+    setSelectedFindingId(null);
     setSelectedDet(null);
     setSampleOpen(false);
     setEditDet(null);
@@ -100,7 +105,7 @@ export function GuardDutyPage() {
     lastFindingRef.current = selectedFinding.id;
     const raw = prettyJson(selectedFinding);
     setSplitPanel({
-      open: isNew ? true : splitPanelOpen,
+      open: isNew ? true : splitOpenRef.current,
       header: `Finding: ${selectedFinding.type || selectedFinding.id}`,
       content: (
         <SpaceBetween size="m">
@@ -119,16 +124,24 @@ export function GuardDutyPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, selectedFinding, splitPanelOpen]);
+  }, [view, selectedFinding, panelOpenNonce]);
 
   const errEntries = Object.entries(q.data?.errors ?? {});
-  const errorBanner = errEntries.length > 0 ? (
-    <Alert type="warning" header="GuardDuty reported errors">
-      {errEntries.map(([k, v]) => (
-        <div key={k}><strong>{k}:</strong> {v}</div>
-      ))}
-    </Alert>
-  ) : null;
+  const errorBanner = (
+    <>
+      {q.isError && <Alert type="error">{String(q.error)}</Alert>}
+      {q.data?.truncated && (
+        <Alert type="info">Results truncated to the first batch; inspect via AWS CLI for complete findings.</Alert>
+      )}
+      {errEntries.length > 0 && (
+        <Alert type="warning" header="GuardDuty reported errors">
+          {errEntries.map(([k, v]) => (
+            <div key={k}><strong>{k}:</strong> {v}</div>
+          ))}
+        </Alert>
+      )}
+    </>
+  );
 
   if (view === "detectors") {
     return (
@@ -225,7 +238,14 @@ export function GuardDutyPage() {
         loading={q.isLoading}
         selectionType="single"
         selectedItems={selectedFinding ? findings.filter((f) => f.id === selectedFinding.id) : []}
-        onSelectionChange={({ detail }) => setSelectedFinding(detail.selectedItems[0] || null)}
+        onSelectionChange={({ detail }) => {
+          const next = detail.selectedItems[0]?.id || null;
+          setSelectedFindingId(next);
+          if (next) {
+            lastFindingRef.current = null;
+            setPanelOpenNonce((n) => n + 1);
+          }
+        }}
         trackBy="id"
         header={
           <Header
@@ -270,7 +290,23 @@ export function GuardDutyPage() {
         items={findCol.pageItems}
         columnDefinitions={[
           { id: "sev", header: "Severity", cell: (f) => severityBadge(f.severity) },
-          { id: "type", header: "Type", cell: (f) => <ResourceLabel type="finding"><Link onFollow={() => setSelectedFinding(f)}>{f.type || f.id}</Link></ResourceLabel> },
+          {
+            id: "type",
+            header: "Type",
+            cell: (f) => (
+              <ResourceLabel type="finding">
+                <Link
+                  onFollow={() => {
+                    setSelectedFindingId(f.id);
+                    lastFindingRef.current = null;
+                    setPanelOpenNonce((n) => n + 1);
+                  }}
+                >
+                  {f.type || f.id}
+                </Link>
+              </ResourceLabel>
+            ),
+          },
           { id: "title", header: "Title", cell: (f) => f.title || "—" },
           { id: "st", header: "Status", cell: (f) => (f.service?.archived ? "Archived" : "Active") },
           { id: "upd", header: "Updated", cell: (f) => f.updatedAt || "—" },

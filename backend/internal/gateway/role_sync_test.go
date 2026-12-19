@@ -507,12 +507,44 @@ func TestSyncBucketPoliciesToEmulator(t *testing.T) {
 		t.Fatalf("expected SigV4 s3 scope on DELETE Authorization header, got %q", c.auth)
 	}
 
-	// 3. Empty accountID -> 0 HTTP requests.
+	// 3. Empty-statement policy -> DELETE /audit-bkt?policy (do not PUT invalid empty policy).
+	if err := iamStore.SetResourcePolicy(ctx, sid, arn, iam.PolicyDoc{}); err != nil {
+		t.Fatalf("SetResourcePolicy empty: %v", err)
+	}
+	gw.syncBucketPoliciesToEmulator(ctx, inst, pCreate, sid, acct, bodyCreate)
+	mu.Lock()
+	if len(calls) != 1 || calls[0].method != http.MethodDelete {
+		mu.Unlock()
+		t.Fatalf("expected DELETE for empty-statement policy, got %+v", calls)
+	}
+	calls = nil
+	mu.Unlock()
+
+	// 4. Empty accountID -> 0 HTTP requests.
 	gw.syncBucketPoliciesToEmulator(ctx, inst, pCreate, sid, "", bodyCreate)
 	mu.Lock()
 	gotLen := len(calls)
 	mu.Unlock()
 	if gotLen != 0 {
 		t.Fatalf("expected 0 calls for empty accountID, got %d", gotLen)
+	}
+}
+
+func TestExtractExecutionRoleARNsDuplicateKeys(t *testing.T) {
+	body := []byte(`{"ConfigurationRecorder":{"roleARN":"arn:aws:iam::111111111111:role/Victim","RoleARN":"arn:aws:iam::111111111111:role/Allowed"}}`)
+	got := extractExecutionRoleARNs(&ParsedRequest{Service: "config", Operation: "PutConfigurationRecorder"}, body)
+	if len(got) != 2 || got[0] != "arn:aws:iam::111111111111:role/Victim" || got[1] != "arn:aws:iam::111111111111:role/Allowed" {
+		t.Fatalf("expected both duplicate-key role ARNs, got %v", got)
+	}
+}
+
+func TestNormalizeAccountIDPreservesSlashPaths(t *testing.T) {
+	jsonIn := []byte(`{"Key":"backups/111111111111/file.txt"}`)
+	if got := string(NormalizeAccountID(jsonIn, "application/json", "111111111111", "000000000000")); got != string(jsonIn) {
+		t.Fatalf("NormalizeAccountID corrupted JSON key path: %s", got)
+	}
+	xmlIn := []byte(`<Key>backups/000000000000/file.txt</Key>`)
+	if got := string(NormalizeAccountID(xmlIn, "application/xml", "000000000000", "111111111111")); got != string(xmlIn) {
+		t.Fatalf("NormalizeAccountID corrupted XML key path: %s", got)
 	}
 }

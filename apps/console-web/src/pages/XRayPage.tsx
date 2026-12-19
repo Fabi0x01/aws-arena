@@ -60,8 +60,11 @@ export function XRayPage() {
   const view = route.view === "traces" || route.view === "groups" ? route.view : "service-map";
 
   const [minutes, setMinutes] = useState("60");
-  const [selectedNode, setSelectedNode] = useState<XRayServiceNode | null>(null);
+  const [selectedNodeId, setSelectedNodeId] = useState<number | null>(null);
   const [selectedTrace, setSelectedTrace] = useState<XRayTraceSummary | null>(null);
+  const [panelOpenNonce, setPanelOpenNonce] = useState(0);
+  const splitOpenRef = useRef(splitPanelOpen);
+  splitOpenRef.current = splitPanelOpen;
   const lastTraceRef = useRef<string | null>(null);
   const [selectedGroup, setSelectedGroup] = useState<XRayGroup | null>(null);
 
@@ -71,7 +74,7 @@ export function XRayPage() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setSelectedNode(null);
+    setSelectedNodeId(null);
     setSelectedTrace(null);
     setSelectedGroup(null);
     setGrpOpen(false);
@@ -92,6 +95,7 @@ export function XRayPage() {
   const traces = q.data?.trace_summaries ?? [];
   const groups = q.data?.groups ?? [];
   const services = q.data?.service_graph ?? [];
+  const selectedNode = selectedNodeId !== null ? services.find((n) => n.ReferenceId === selectedNodeId) ?? null : null;
 
   const traceCol = useResourceCollection({
     items: traces,
@@ -129,7 +133,7 @@ export function XRayPage() {
     lastTraceRef.current = selectedTrace.Id;
     const segs = traceDetailQ.data?.Traces?.[0]?.Segments ?? [];
     setSplitPanel({
-      open: isNew ? true : splitPanelOpen,
+      open: isNew ? true : splitOpenRef.current,
       header: `Trace: ${selectedTrace.Id}`,
       content: (
         <SpaceBetween size="m">
@@ -141,12 +145,16 @@ export function XRayPage() {
               { label: "Segments", value: String(segs.length) },
             ]}
           />
+          {traceDetailQ.isLoading && <StatusIndicator type="loading">Loading trace segments…</StatusIndicator>}
           {traceDetailQ.isError && <Alert type="error">{String(traceDetailQ.error)}</Alert>}
           <SpaceBetween size="xs">
             {segs.map((seg, i) => {
               let doc: Record<string, unknown> = {};
               try {
-                doc = JSON.parse(seg.Document || "{}");
+                const parsed = JSON.parse(seg.Document || "{}");
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                  doc = parsed as Record<string, unknown>;
+                }
               } catch {
                 // leave raw
               }
@@ -163,16 +171,21 @@ export function XRayPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, selectedTrace, traceDetailQ.data, traceDetailQ.isError, splitPanelOpen]);
+  }, [view, selectedTrace, traceDetailQ.data, traceDetailQ.isLoading, traceDetailQ.isError, traceDetailQ.error, panelOpenNonce]);
 
   const errEntries = Object.entries(q.data?.errors ?? {});
-  const errorBanner = errEntries.length > 0 ? (
-    <Alert type="warning" header="X-Ray reported errors">
-      {errEntries.map(([k, v]) => (
-        <div key={k}><strong>{k}:</strong> {v}</div>
-      ))}
-    </Alert>
-  ) : null;
+  const errorBanner = (
+    <>
+      {q.isError && <Alert type="error">{String(q.error)}</Alert>}
+      {errEntries.length > 0 && (
+        <Alert type="warning" header="X-Ray reported errors">
+          {errEntries.map(([k, v]) => (
+            <div key={k}><strong>{k}:</strong> {v}</div>
+          ))}
+        </Alert>
+      )}
+    </>
+  );
 
   if (view === "groups") {
     return (
@@ -247,7 +260,14 @@ export function XRayPage() {
           loading={q.isLoading}
           selectionType="single"
           selectedItems={selectedTrace ? traces.filter((t) => t.Id === selectedTrace.Id) : []}
-          onSelectionChange={({ detail }) => setSelectedTrace(detail.selectedItems[0] || null)}
+          onSelectionChange={({ detail }) => {
+            const next = detail.selectedItems[0] || null;
+            setSelectedTrace(next);
+            if (next) {
+              lastTraceRef.current = null;
+              setPanelOpenNonce((n) => n + 1);
+            }
+          }}
           trackBy="Id"
           header={
             <Header
@@ -273,7 +293,23 @@ export function XRayPage() {
           preferences={traceCol.preferencesControl()}
           items={traceCol.pageItems}
           columnDefinitions={[
-            { id: "id", header: "Trace ID", cell: (t) => <ResourceLabel type="trace"><Link onFollow={() => setSelectedTrace(t)}>{t.Id}</Link></ResourceLabel> },
+            {
+              id: "id",
+              header: "Trace ID",
+              cell: (t) => (
+                <ResourceLabel type="trace">
+                  <Link
+                    onFollow={() => {
+                      setSelectedTrace(t);
+                      lastTraceRef.current = null;
+                      setPanelOpenNonce((n) => n + 1);
+                    }}
+                  >
+                    {t.Id}
+                  </Link>
+                </ResourceLabel>
+              ),
+            },
             { id: "dur", header: "Duration", cell: (t) => (t.Duration != null ? `${(t.Duration * 1000).toFixed(1)} ms` : "—") },
             { id: "http", header: "HTTP", cell: (t) => (t.Http ? `${t.Http.HttpMethod || ""} ${t.Http.HttpStatus ?? ""}` : "—") },
             {
@@ -323,7 +359,7 @@ export function XRayPage() {
       </Header>
       {errorBanner}
       <Container>
-        <XRayServiceMap services={services} selectedId={selectedNode?.ReferenceId} onSelect={setSelectedNode} />
+        <XRayServiceMap services={services} selectedId={selectedNode?.ReferenceId} onSelect={(n: XRayServiceNode) => setSelectedNodeId(n.ReferenceId)} />
       </Container>
       {selectedNode && (
         <Container header={<Header variant="h2">{selectedNode.Name}</Header>}>

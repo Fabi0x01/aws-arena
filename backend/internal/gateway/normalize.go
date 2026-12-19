@@ -21,7 +21,7 @@ func NormalizeAccountID(body []byte, contentType, fromID, toID string) []byte {
 	}
 	escaped := regexp.QuoteMeta(fromID)
 	// Match account ID framed by raw or URL-encoded delimiters (%3A, %2F, %2C, %22); run twice so adjacent IDs both rewrite.
-	re := regexp.MustCompile(`(?i)(^|[:">,\s=/]|%3a|%2f|%2c|%22)` + escaped + `($|[:<",\s/&]|%3a|%2f|%2c|%22)`)
+	re := regexp.MustCompile(`(?i)(^|[:">,\s=]|%3a|%2f|%2c|%22)` + escaped + `($|[:<",\s/&]|%3a|%2f|%2c|%22)`)
 	out := re.ReplaceAll(body, []byte("${1}"+toID+"${2}"))
 	if bytes.Contains(out, []byte(fromID)) {
 		out = re.ReplaceAll(out, []byte("${1}"+toID+"${2}"))

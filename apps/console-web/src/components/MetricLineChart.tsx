@@ -10,12 +10,15 @@ interface MetricLineChartProps {
 }
 
 function parseTs(ts: string | number | undefined): number {
-  if (typeof ts === "number") return ts < 1e12 ? ts * 1000 : ts;
+  if (typeof ts === "number") {
+    if (!Number.isFinite(ts)) return NaN;
+    return ts < 1e12 ? ts * 1000 : ts;
+  }
   if (typeof ts === "string") {
     const parsed = Date.parse(ts);
-    return Number.isNaN(parsed) ? 0 : parsed;
+    return Number.isNaN(parsed) ? NaN : parsed;
   }
-  return 0;
+  return NaN;
 }
 
 function fmtTime(ms: number): string {
@@ -36,11 +39,14 @@ export function MetricLineChart({
 
   const pts = (datapoints ?? [])
     .map((dp) => {
-      const raw = (dp as Record<string, unknown>)[stat] ?? dp.Average ?? dp.Maximum ?? dp.Sum ?? dp.Minimum ?? dp.SampleCount;
+      const rec = dp as Record<string, unknown>;
+      const raw = Object.prototype.hasOwnProperty.call(dp, stat)
+        ? rec[stat]
+        : dp.Average ?? dp.Maximum ?? dp.Sum ?? dp.Minimum ?? dp.SampleCount;
       const val = typeof raw === "number" && Number.isFinite(raw) ? raw : NaN;
       return { ts: parseTs(dp.Timestamp), val, unit: dp.Unit || "" };
     })
-    .filter((p) => Number.isFinite(p.val))
+    .filter((p) => Number.isFinite(p.val) && Number.isFinite(p.ts))
     .sort((a, b) => a.ts - b.ts);
 
   if (pts.length === 0) {
@@ -78,12 +84,13 @@ export function MetricLineChart({
     minV = Math.min(minV, threshold);
     maxV = Math.max(maxV, threshold);
   }
+  const origMin = minV;
   if (minV === maxV) {
-    minV = Math.max(0, minV - 1);
+    minV = origMin >= 0 ? Math.max(0, minV - 1) : minV - 1;
     maxV = maxV + 1;
   } else {
     const pad = (maxV - minV) * 0.1;
-    minV = Math.max(0, minV - pad);
+    minV = origMin >= 0 ? Math.max(0, minV - pad) : minV - pad;
     maxV = maxV + pad;
   }
 

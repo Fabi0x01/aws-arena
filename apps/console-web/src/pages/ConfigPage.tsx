@@ -85,13 +85,18 @@ export function ConfigPage() {
   };
 
   const errEntries = Object.entries(q.data?.errors ?? {});
-  const errorBanner = errEntries.length > 0 ? (
-    <Alert type="warning" header="Some AWS Config endpoints reported errors">
-      {errEntries.map(([k, v]) => (
-        <div key={k}><strong>{k}:</strong> {v}</div>
-      ))}
-    </Alert>
-  ) : null;
+  const errorBanner = (
+    <>
+      {q.isError && <Alert type="error">{String(q.error)}</Alert>}
+      {errEntries.length > 0 && (
+        <Alert type="warning" header="Some AWS Config endpoints reported errors">
+          {errEntries.map(([k, v]) => (
+            <div key={k}><strong>{k}:</strong> {v}</div>
+          ))}
+        </Alert>
+      )}
+    </>
+  );
 
   const recorders = q.data?.recorders ?? [];
   const statuses = q.data?.recorder_statuses ?? [];
@@ -104,7 +109,7 @@ export function ConfigPage() {
     }
   }
   const activeRec = recorders[0];
-  const activeStatus = statuses[0];
+  const activeStatus = statuses.find((s) => s.name === activeRec?.name) ?? statuses[0];
   const summary = q.data?.compliance_summary;
 
   if (view === "settings") {

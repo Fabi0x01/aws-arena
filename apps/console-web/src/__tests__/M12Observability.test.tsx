@@ -200,4 +200,94 @@ describe("M12 Observability, Auditing & Compliance", () => {
     wrap(<XRayPage />, "#xray/groups");
     await waitFor(() => expect(screen.getAllByText("faults").length).toBeGreaterThan(0));
   });
+
+  it("handles negative metric values and invalid timestamps without NaN SVG coords", () => {
+    const { container } = render(
+      <MetricLineChart
+        datapoints={[
+          { Timestamp: "not-a-date", Average: 10 },
+          { Timestamp: "2026-12-19T22:00:00Z", Average: -5 },
+          { Timestamp: "2026-12-19T22:05:00Z", Average: -1 },
+        ]}
+        title="NegMetric"
+      />,
+    );
+    const paths = Array.from(container.querySelectorAll("path"));
+    expect(paths.length).toBeGreaterThan(0);
+    for (const p of paths) {
+      expect(p.getAttribute("d") || "").not.toContain("NaN");
+    }
+    const circles = Array.from(container.querySelectorAll("circle"));
+    expect(circles.length).toBe(2);
+    for (const c of circles) {
+      expect(Number.isFinite(Number(c.getAttribute("cy")))).toBe(true);
+    }
+  });
+
+  it("renders XRayServiceMap safely when node Name is missing", () => {
+    const { container } = render(
+      <XRayServiceMap
+        services={[
+          { ReferenceId: 7, Name: undefined as unknown as string, Edges: [], SummaryStatistics: { TotalCount: 1, OkCount: 1, TotalResponseTime: 0.1 } },
+        ]}
+      />,
+    );
+    expect(container.querySelector("svg")).toBeTruthy();
+    expect(screen.getByText("7")).toBeTruthy();
+  });
+
+  it("aligns Logs Insights result cells by field name when rows reorder fields", async () => {
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (url: string): Promise<Response> => {
+      if (url.includes("/api/console/logs/insights-query")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "application/json" }),
+          json: async () => ({
+            status: "Complete",
+            results: [
+              [{ field: "@timestamp", value: "2026-12-19T00:00:00Z" }, { field: "@message", value: "FIRST" }],
+              [{ field: "@message", value: "SECOND" }, { field: "@timestamp", value: "2026-12-19T00:01:00Z" }],
+            ],
+          }),
+          text: async () => "",
+        } as Response;
+      }
+      return (origFetch as typeof fetch)(url);
+    }));
+    wrap(<CloudWatchPage />, "#cloudwatch/insights");
+    await waitFor(() => expect(screen.getAllByText("Run query").length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByText("Run query")[0]);
+    await waitFor(() => expect(screen.getByText("SECOND")).toBeTruthy());
+    const secondRow = screen.getByText("SECOND").closest("tr");
+    const cells = Array.from(secondRow?.querySelectorAll("td") ?? []).map((td) => td.textContent);
+    expect(cells).toEqual(["2026-12-19T00:01:00Z", "SECOND"]);
+  });
+
+  it("hydrates CloudTrail event selectors from trail detail instead of overwriting with defaults", async () => {
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (url: string): Promise<Response> => {
+      if (url.includes("/api/console/cloudtrail/trail-detail")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "application/json" }),
+          json: async () => ({
+            name: "org-trail",
+            status: { IsLogging: true },
+            event_selectors: [{ ReadWriteType: "ReadOnly", IncludeManagementEvents: false }],
+          }),
+          text: async () => "",
+        } as Response;
+      }
+      return (origFetch as typeof fetch)(url);
+    }));
+    wrap(<CloudTrailPage />, "#cloudtrail/trails");
+    await waitFor(() => expect(screen.getAllByText("org-trail").length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByText("org-trail")[0]);
+    await waitFor(() => expect(screen.getByText("ReadOnly")).toBeTruthy());
+    const mgmtCheckbox = screen.getByLabelText("Include management events") as HTMLInputElement;
+    expect(mgmtCheckbox.checked).toBe(false);
+  });
 });

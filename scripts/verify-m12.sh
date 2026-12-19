@@ -33,6 +33,7 @@ for i in $(seq 1 30); do
   curl -fsS "$PORTAL/api/arena/scenarios" >/dev/null 2>&1 && break
   sleep 1
 done
+curl -fsS "$PORTAL/api/arena/scenarios" >/dev/null
 
 curl -fsS --max-time 60 -X DELETE "$PORTAL/api/arena/sessions/current" >/dev/null 2>&1 || true
 START_JSON=$(curl -fsS -X POST -H 'Content-Type: application/json' \
@@ -63,6 +64,9 @@ curl -fsS "${RESOLVE_ARGS[@]}" "$CONSOLE/api/console/logs/metric-filters?logGrou
 curl -fsS "${RESOLVE_ARGS[@]}" -X POST -H 'Content-Type: application/json' \
   -d '{"logGroupName":"/m12/app","queryString":"fields @timestamp, @message | limit 5","minutes":60,"region":"us-east-1"}' \
   "$CONSOLE/api/console/logs/insights-query" | grep -q "ERROR failed db conn"
+curl -fsS "${RESOLVE_ARGS[@]}" -X POST -H 'Content-Type: application/json' \
+  -d '{"logGroupName":"/m12/app","filterPattern":"ERROR","limit":10,"region":"us-east-1"}' \
+  "$CONSOLE/api/console/logs/filter" | grep -q "ERROR failed db conn"
 echo "  [OK] CloudWatch Logs verified"
 
 # --- 2. CloudWatch Metrics, Alarms & Dashboards ---
@@ -86,13 +90,14 @@ import json, sys
 d = json.load(sys.stdin)
 assert len(d.get("datapoints", [])) >= 1, "expected >=1 metric datapoint"
 '
+curl -fsS "${RESOLVE_ARGS[@]}" "$CONSOLE/api/console/cloudwatch/dashboard?name=m12-dash&region=us-east-1" | grep -q "M12/App"
 echo "  [OK] CloudWatch verified"
 
 # --- 3. CloudTrail ---
 echo "[verify-m12] Testing CloudTrail..."
 aws --endpoint-url "$GW" --region us-east-1 s3api create-bucket --bucket m12-audit-bucket >/dev/null
 aws --endpoint-url "$GW" --region us-east-1 s3api put-bucket-policy --bucket m12-audit-bucket \
-  --policy '{"Version":"2012-10-17","Statement":[{"Sid":"AuditAcl","Effect":"Allow","Principal":{"Service":["cloudtrail.amazonaws.com","config.amazonaws.com"]},"Action":"s3:GetBucketAcl","Resource":"arn:aws:s3:::m12-audit-bucket"},{"Sid":"AuditPut","Effect":"Allow","Principal":{"Service":["cloudtrail.amazonaws.com","config.amazonaws.com"]},"Action":"s3:PutObject","Resource":"arn:aws:s3:::m12-audit-bucket/*"}]}' >/dev/null
+  --policy '{"Version":"2012-10-17","Statement":[{"Sid":"AuditAcl","Effect":"Allow","Principal":{"Service":["cloudtrail.amazonaws.com","config.amazonaws.com"]},"Action":"s3:GetBucketAcl","Resource":"arn:aws:s3:::m12-audit-bucket"},{"Sid":"CloudTrailPut","Effect":"Allow","Principal":{"Service":"cloudtrail.amazonaws.com"},"Action":"s3:PutObject","Resource":"arn:aws:s3:::m12-audit-bucket/AWSLogs/111111111111/*","Condition":{"StringEquals":{"aws:SourceAccount":"111111111111"}}},{"Sid":"ConfigPut","Effect":"Allow","Principal":{"Service":"config.amazonaws.com"},"Action":"s3:PutObject","Resource":"arn:aws:s3:::m12-audit-bucket/*"}]}' >/dev/null
 aws --endpoint-url "$GW" --region us-east-1 cloudtrail create-trail --name m12-trail --s3-bucket-name m12-audit-bucket >/dev/null
 aws --endpoint-url "$GW" --region us-east-1 cloudtrail update-trail --name m12-trail --is-multi-region-trail --enable-log-file-validation >/dev/null
 aws --endpoint-url "$GW" --region us-east-1 cloudtrail start-logging --name m12-trail >/dev/null
