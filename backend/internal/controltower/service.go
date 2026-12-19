@@ -1,0 +1,396 @@
+package controltower
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+var (
+	ErrControlNotFound = errors.New("ResourceNotFoundException: control identifier not in catalog")
+	ErrLZNotFound      = errors.New("ResourceNotFoundException: landing zone not found")
+	ErrInvalidTarget   = errors.New("ValidationException: missing targetIdentifier or controlIdentifier")
+)
+
+type Service struct {
+	db       *db.Store
+	orgs     *orgs.Service
+	ec2Store *ec2cp.Store
+	onWarm   func(ctx context.Context, sessionID, accountID, region string)
+}
+
+func NewService(d *db.Store, orgsSvc *orgs.Service, ec2Store *ec2cp.Store) *Service {
+	return &Service{db: d, orgs: orgsSvc, ec2Store: ec2Store}
+}
+
+func (s *Service) SetAccountWarmHook(fn func(ctx context.Context, sessionID, accountID, region string)) {
+	s.onWarm = fn
+}
+
+func randID(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func parseTargetOUID(target string) string {
+	if strings.HasPrefix(target, "arn:") {
+		parts := strings.Split(target, "/")
+		return parts[len(parts)-1]
+	}
+	return target
+}
+
+func controlStateID(controlID, ouID string) string {
+	parts := strings.Split(controlID, "/")
+	return parts[len(parts)-1] + "@" + ouID
+}
+
+func (s *Service) putState(ctx context.Context, sessionID, kind, id string, val any) error {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.DB().ExecContext(ctx,
+		`INSERT INTO ct_state (session_id, kind, id, data_json, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(session_id, kind, id) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at`,
+		sessionID, kind, id, string(raw), time.Now().UTC().Format(time.RFC3339),
+	)
+	return err
+}
+
+func (s *Service) GetLandingZone(ctx context.Context, sessionID string) (*LandingZone, error) {
+	var raw string
+	err := s.db.DB().QueryRowContext(ctx,
+		`SELECT data_json FROM ct_state WHERE session_id=? AND kind='landing_zone' LIMIT 1`, sessionID,
+	).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var lz LandingZone
+	if err := json.Unmarshal([]byte(raw), &lz); err != nil {
+		return nil, err
+	}
+	return &lz, nil
+}
+
+func (s *Service) CreateLandingZone(ctx context.Context, sessionID, mgmtAccountID string, regions []string) (*LandingZone, string, error) {
+	if existing, _ := s.GetLandingZone(ctx, sessionID); existing != nil {
+		return existing, "op-" + randID(6), nil
+	}
+	if len(regions) == 0 {
+		regions = []string{"us-east-1"}
+	}
+	org, err := s.orgs.Store().GetOrganization(ctx, sessionID)
+	if err != nil {
+		return nil, "", err
+	}
+	if org == nil {
+		org, err = s.orgs.CreateOrganization(ctx, sessionID, mgmtAccountID, "ALL")
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	root, err := s.orgs.Store().GetRoot(ctx, sessionID)
+	if err != nil || root == nil {
+		return nil, "", errors.New("root not found")
+	}
+
+	secOU, err := s.orgs.CreateOrganizationalUnit(ctx, sessionID, org.MasterAccountID, root.ID, "Security")
+	if err != nil {
+		return nil, "", err
+	}
+	sandboxOU, err := s.orgs.CreateOrganizationalUnit(ctx, sessionID, org.MasterAccountID, root.ID, "Sandbox")
+	if err != nil {
+		return nil, "", err
+	}
+	_, logAcct, err := s.orgs.CreateAccount(ctx, sessionID, org.MasterAccountID, "Log Archive", "log-archive@arena.local", "OrganizationAccountAccessRole")
+	if err != nil {
+		return nil, "", err
+	}
+	_ = s.orgs.MoveAccount(ctx, sessionID, org.MasterAccountID, logAcct.ID, secOU.ID)
+	_, auditAcct, err := s.orgs.CreateAccount(ctx, sessionID, org.MasterAccountID, "Audit", "audit@arena.local", "OrganizationAccountAccessRole")
+	if err != nil {
+		return nil, "", err
+	}
+	_ = s.orgs.MoveAccount(ctx, sessionID, org.MasterAccountID, auditAcct.ID, secOU.ID)
+
+	lz := LandingZone{
+		Arn:          fmt.Sprintf("arn:aws:controltower:%s:%s:landingzone/%s", regions[0], org.MasterAccountID, randID(6)),
+		Version:      "3.3",
+		Status:       "ACTIVE",
+		RootID:       root.ID,
+		SecurityOU:   secOU.ID,
+		SandboxOU:    sandboxOU.ID,
+		CoreAccounts: []string{logAcct.ID, auditAcct.ID},
+		Regions:      regions,
+		UpdatedAt:    time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := s.putState(ctx, sessionID, "landing_zone", "default", lz); err != nil {
+		return nil, "", err
+	}
+	return &lz, "op-" + randID(6), nil
+}
+
+func (s *Service) DeleteLandingZone(ctx context.Context, sessionID string) (string, error) {
+	_, err := s.db.DB().ExecContext(ctx, `DELETE FROM ct_state WHERE session_id=? AND kind='landing_zone'`, sessionID)
+	return "op-" + randID(6), err
+}
+
+func (s *Service) EnableControl(ctx context.Context, sessionID, callerAcct, controlID, targetIdentifier string) (*EnabledControl, string, error) {
+	if controlID == "" || targetIdentifier == "" {
+		return nil, "", ErrInvalidTarget
+	}
+	def, ok := FindControl(controlID)
+	if !ok {
+		return nil, "", ErrControlNotFound
+	}
+	ouID := parseTargetOUID(targetIdentifier)
+	stateID := controlStateID(controlID, ouID)
+
+	// Return existing if already enabled.
+	if existing, _ := s.ListEnabledControls(ctx, sessionID); len(existing) > 0 {
+		for _, ec := range existing {
+			if ec.ControlIdentifier == controlID && ec.TargetOUID == ouID {
+				cp := ec
+				return &cp, "op-" + randID(6), nil
+			}
+		}
+	}
+
+	policyID := ""
+	if def.Behavior == "PREVENTIVE" && def.SCPDocument != "" {
+		short := strings.Split(controlID, "/")
+		polName := fmt.Sprintf("CT-%s-%s", short[len(short)-1], ouID)
+		pol, err := s.orgs.CreatePolicy(ctx, sessionID, callerAcct, polName, def.Description, "SERVICE_CONTROL_POLICY", def.SCPDocument)
+		if err != nil {
+			return nil, "", err
+		}
+		if err := s.orgs.AttachPolicy(ctx, sessionID, callerAcct, pol.PolicySummary.ID, ouID); err != nil {
+			return nil, "", err
+		}
+		policyID = pol.PolicySummary.ID
+	}
+
+	ec := EnabledControl{
+		Arn:               fmt.Sprintf("arn:aws:controltower:us-east-1:%s:enabledcontrol/%s", callerAcct, stateID),
+		ControlIdentifier: controlID,
+		TargetIdentifier:  targetIdentifier,
+		TargetOUID:        ouID,
+		Behavior:          def.Behavior,
+		PolicyID:          policyID,
+		Status:            "SUCCEEDED",
+		EnabledAt:         time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := s.putState(ctx, sessionID, "enabled_control", stateID, ec); err != nil {
+		return nil, "", err
+	}
+	return &ec, "op-" + randID(6), nil
+}
+
+func (s *Service) DisableControl(ctx context.Context, sessionID, callerAcct, controlID, targetIdentifier string) (string, error) {
+	ouID := parseTargetOUID(targetIdentifier)
+	stateID := controlStateID(controlID, ouID)
+
+	var raw string
+	err := s.db.DB().QueryRowContext(ctx,
+		`SELECT data_json FROM ct_state WHERE session_id=? AND kind='enabled_control' AND id=?`, sessionID, stateID,
+	).Scan(&raw)
+	if err == nil {
+		var ec EnabledControl
+		if json.Unmarshal([]byte(raw), &ec) == nil && ec.PolicyID != "" {
+			_ = s.orgs.DetachPolicy(ctx, sessionID, callerAcct, ec.PolicyID, ec.TargetOUID)
+			_ = s.orgs.DeletePolicy(ctx, sessionID, callerAcct, ec.PolicyID)
+		}
+	}
+	_, err = s.db.DB().ExecContext(ctx,
+		`DELETE FROM ct_state WHERE session_id=? AND kind='enabled_control' AND id=?`, sessionID, stateID,
+	)
+	return "op-" + randID(6), err
+}
+
+func (s *Service) ListEnabledControls(ctx context.Context, sessionID string) ([]EnabledControl, error) {
+	rows, err := s.db.DB().QueryContext(ctx,
+		`SELECT data_json FROM ct_state WHERE session_id=? AND kind='enabled_control' ORDER BY id`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EnabledControl
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var ec EnabledControl
+		if json.Unmarshal([]byte(raw), &ec) == nil {
+			out = append(out, ec)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ProvisionAccount implements Control Tower Account Factory: creates a member account, moves it
+// into the governed OU, and optionally warms its isolated aws-emulator container.
+func (s *Service) ProvisionAccount(ctx context.Context, sessionID, callerAcct, name, email, ouID, region string) (*orgs.Account, error) {
+	if ouID == "" {
+		if lz, _ := s.GetLandingZone(ctx, sessionID); lz != nil {
+			ouID = lz.SandboxOU
+		}
+	}
+	_, acct, err := s.orgs.CreateAccount(ctx, sessionID, callerAcct, name, email, "OrganizationAccountAccessRole")
+	if err != nil {
+		return nil, err
+	}
+	if ouID != "" {
+		if err := s.orgs.MoveAccount(ctx, sessionID, callerAcct, acct.ID, ouID); err != nil {
+			return nil, err
+		}
+		acct.ParentID = ouID
+	}
+	if s.onWarm != nil {
+		if region == "" {
+			region = "us-east-1"
+		}
+		s.onWarm(ctx, sessionID, acct.ID, region)
+	}
+	return acct, nil
+}
+
+func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+	ctx := r.Context()
+	sid := caller.SessionID
+	acct := caller.AccountID
+
+	var body map[string]any
+	if len(p.RawBody) > 0 {
+		_ = json.Unmarshal(p.RawBody, &body)
+	}
+	str := func(k string) string {
+		if v, ok := body[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+
+	writeErr := func(status int, code, msg string) {
+		writeCTJSON(w, status, map[string]string{"message": msg, "__type": code})
+	}
+
+	switch p.Operation {
+	case "CreateLandingZone":
+		lz, opID, err := s.CreateLandingZone(ctx, sid, acct, []string{p.Region})
+		if err != nil {
+			writeErr(http.StatusBadRequest, "ValidationException", err.Error())
+			return true
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"arn": lz.Arn, "operationIdentifier": opID})
+		return true
+
+	case "GetLandingZone":
+		lz, err := s.GetLandingZone(ctx, sid)
+		if err != nil || lz == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", ErrLZNotFound.Error())
+			return true
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"landingZone": lz})
+		return true
+
+	case "ListLandingZones":
+		lz, _ := s.GetLandingZone(ctx, sid)
+		list := []map[string]any{}
+		if lz != nil {
+			list = append(list, map[string]any{"arn": lz.Arn})
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"landingZones": list})
+		return true
+
+	case "DeleteLandingZone":
+		opID, err := s.DeleteLandingZone(ctx, sid)
+		if err != nil {
+			writeErr(http.StatusInternalServerError, "InternalServerException", err.Error())
+			return true
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": opID})
+		return true
+
+	case "EnableControl":
+		ec, opID, err := s.EnableControl(ctx, sid, acct, str("controlIdentifier"), str("targetIdentifier"))
+		if err != nil {
+			writeErr(http.StatusBadRequest, "ValidationException", err.Error())
+			return true
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"arn": ec.Arn, "operationIdentifier": opID})
+		return true
+
+	case "DisableControl":
+		opID, err := s.DisableControl(ctx, sid, acct, str("controlIdentifier"), str("targetIdentifier"))
+		if err != nil {
+			writeErr(http.StatusBadRequest, "ValidationException", err.Error())
+			return true
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": opID})
+		return true
+
+	case "ListEnabledControls":
+		list, _ := s.ListEnabledControls(ctx, sid)
+		if list == nil {
+			list = []EnabledControl{}
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"enabledControls": list})
+		return true
+
+	case "GetEnabledControl":
+		arn := str("enabledControlIdentifier")
+		list, _ := s.ListEnabledControls(ctx, sid)
+		for _, ec := range list {
+			if ec.Arn == arn {
+				writeCTJSON(w, http.StatusOK, map[string]any{"enabledControlDetails": ec})
+				return true
+			}
+		}
+		writeErr(http.StatusNotFound, "ResourceNotFoundException", "enabled control not found")
+		return true
+
+	case "ProvisionAccount":
+		a, err := s.ProvisionAccount(ctx, sid, acct, str("AccountName"), str("Email"), str("TargetOUId"), p.Region)
+		if err != nil {
+			writeErr(http.StatusBadRequest, "ValidationException", err.Error())
+			return true
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"Account": a})
+		return true
+
+	case "ListComplianceFindings":
+		findings, _ := s.EvaluateCompliance(ctx, sid)
+		if findings == nil {
+			findings = []ComplianceFinding{}
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"findings": findings})
+		return true
+	}
+	return false
+}
+
+func writeCTJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
