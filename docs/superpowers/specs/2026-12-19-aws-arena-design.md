@@ -3,7 +3,7 @@
 **Date:** 2026-12-19
 **Repository:** `https://github.com/Fabi0x01/aws-arena` (private during initial build; planned MIT open-source release)
 **Local Path:** `/Users/fabio/Projects/aws-arena`
-**Status:** Ready for User Approval (Builder Check Complete)
+**Status:** Approved (2026-12-19) — Milestone 1 Plan Ready (`docs/superpowers/plans/2026-12-19-milestone-1-core-infra.md`)
 
 > **Disclaimer / Independence:** AWS Arena is an independent, community-oriented open-source study and local simulation tool. It is not affiliated with, sponsored by, or endorsed by Amazon Web Services, Inc. "AWS" and AWS service names are trademarks of Amazon.com, Inc. or its affiliates. The console UI legally builds on the Apache 2.0-licensed Cloudscape Design System (`@cloudscape-design/components`) with independent branding and no AWS logos or official brand assets.
 
