@@ -81,7 +81,11 @@ func (e *Evaluator) snapshot(ctx context.Context, sessionID string) *sessionSnap
 func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequest) EvalDecision {
 	snap := e.snapshot(ctx, sessionID)
 
-	identityDocs, boundaryDoc, principal := collectIdentityDocs(snap, req.PrincipalARN)
+	lookupARN := req.PrincipalARN
+	if req.ParentPrincipalARN != "" {
+		lookupARN = req.ParentPrincipalARN
+	}
+	identityDocs, boundaryDoc, principal := collectIdentityDocs(snap, lookupARN)
 	resDocs := collectResourcePolicies(snap.resourcePolicies, req.Resource, req.AccountID)
 	vpceDoc := findVPCEPolicy(snap.resourcePolicies, req.SourceVpce)
 
@@ -193,8 +197,17 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	return EvalDecision{Allowed: false, MatchedSource: "implicit_deny", Reason: "no matching allow statement"}
 }
 
-// EvaluateTrustPolicy evaluates a role's AssumeRolePolicyDocument against a caller.
+// EvaluateTrustPolicy evaluates a role's AssumeRolePolicyDocument against a non-federated caller.
 func EvaluateTrustPolicy(trust *PolicyDoc, callerARN, action string, ctxMap map[string]string) bool {
+	return evalTrustPolicy(trust, callerARN, action, ctxMap, false)
+}
+
+// EvaluateFederatedTrustPolicy evaluates a role's AssumeRolePolicyDocument strictly against Principal.Federated.
+func EvaluateFederatedTrustPolicy(trust *PolicyDoc, federatedARN, action string, ctxMap map[string]string) bool {
+	return evalTrustPolicy(trust, federatedARN, action, ctxMap, true)
+}
+
+func evalTrustPolicy(trust *PolicyDoc, callerARN, action string, ctxMap map[string]string, federatedOnly bool) bool {
 	if trust == nil || len(trust.Statement) == 0 {
 		return false
 	}
@@ -206,10 +219,10 @@ func EvaluateTrustPolicy(trust *PolicyDoc, callerARN, action string, ctxMap map[
 		Context:      ctxMap,
 	}
 	vars := buildVars(req)
-	if matchesEffect(*trust, "Deny", req, vars, true) {
+	if matchesEffectMode(*trust, "Deny", req, vars, true, federatedOnly) {
 		return false
 	}
-	return matchesEffect(*trust, "Allow", req, vars, true)
+	return matchesEffectMode(*trust, "Allow", req, vars, true, federatedOnly)
 }
 
 func extractARNAccount(arn string) string {
@@ -231,16 +244,22 @@ func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDo
 		docs = append(docs, d)
 	}
 	for _, polARN := range p.AttachedPolicies {
+		if extractARNAccount(polARN) != p.AccountID {
+			continue
+		}
 		if d, ok := snap.policies[polARN]; ok {
 			docs = append(docs, d)
 		}
 	}
 	for _, gARN := range p.Groups {
-		if g, ok := snap.principals[gARN]; ok {
+		if g, ok := snap.principals[gARN]; ok && g.AccountID == p.AccountID {
 			for _, d := range g.InlinePolicies {
 				docs = append(docs, d)
 			}
 			for _, polARN := range g.AttachedPolicies {
+				if extractARNAccount(polARN) != p.AccountID {
+					continue
+				}
 				if d, ok := snap.policies[polARN]; ok {
 					docs = append(docs, d)
 				}
@@ -249,7 +268,9 @@ func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDo
 	}
 	var boundary *PolicyDoc
 	if p.PermissionsBoundary != "" {
-		if d, ok := snap.policies[p.PermissionsBoundary]; ok {
+		if extractARNAccount(p.PermissionsBoundary) != p.AccountID {
+			boundary = &PolicyDoc{}
+		} else if d, ok := snap.policies[p.PermissionsBoundary]; ok {
 			b := d
 			boundary = &b
 		} else {
@@ -344,11 +365,15 @@ func anyAllow(docs []PolicyDoc, req EvalRequest, vars map[string]string, checkPr
 }
 
 func matchesEffect(doc PolicyDoc, effect string, req EvalRequest, vars map[string]string, checkPrincipal bool) bool {
+	return matchesEffectMode(doc, effect, req, vars, checkPrincipal, false)
+}
+
+func matchesEffectMode(doc PolicyDoc, effect string, req EvalRequest, vars map[string]string, checkPrincipal, federatedOnly bool) bool {
 	for _, st := range doc.Statement {
 		if !strings.EqualFold(st.Effect, effect) {
 			continue
 		}
-		if checkPrincipal && st.Principal != nil && !matchPrincipal(st.Principal, req.PrincipalARN, req.AccountID) {
+		if checkPrincipal && st.Principal != nil && !matchPrincipalMode(st.Principal, req.PrincipalARN, req.AccountID, federatedOnly) {
 			continue
 		}
 		if !matchAction(st, req.Action) {
@@ -365,16 +390,45 @@ func matchesEffect(doc PolicyDoc, effect string, req EvalRequest, vars map[strin
 	return false
 }
 
-func matchPrincipal(raw any, principalARN, accountID string) bool {
+func matchPrincipalMode(raw any, principalARN, accountID string, federatedOnly bool) bool {
 	switch p := raw.(type) {
 	case string:
+		if federatedOnly {
+			return false
+		}
 		return p == "*" || p == principalARN
 	case map[string]any:
+		if federatedOnly {
+			if fedP, ok := p["Federated"]; ok && matchFederatedPrincipal(fedP, principalARN) {
+				return true
+			}
+			return false
+		}
 		if awsP, ok := p["AWS"]; ok && matchPrincipalValue(awsP, principalARN, accountID) {
 			return true
 		}
 		if svcP, ok := p["Service"]; ok && matchPrincipalValue(svcP, principalARN, accountID) {
 			return true
+		}
+	}
+	return false
+}
+
+func matchFederatedPrincipal(raw any, principalARN string) bool {
+	switch v := raw.(type) {
+	case string:
+		return v == "*" || v == principalARN
+	case []any:
+		for _, item := range v {
+			if matchFederatedPrincipal(item, principalARN) {
+				return true
+			}
+		}
+	case []string:
+		for _, item := range v {
+			if item == "*" || item == principalARN {
+				return true
+			}
 		}
 	}
 	return false

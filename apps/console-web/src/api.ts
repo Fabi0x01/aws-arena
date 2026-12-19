@@ -88,6 +88,8 @@ export interface OrgsOverview {
   accounts: OrgAccount[];
   policies: OrgPolicy[];
   attachments: OrgAttachment[];
+  delegated_admins?: Array<{ Id: string; Name: string; ServicePrincipal: string; Email?: string; Status?: string }>;
+  tags?: Record<string, Array<{ Key: string; Value: string }>>;
 }
 
 export interface CTControlDef {

@@ -287,12 +287,16 @@ export const SERVICE_CATALOG: ServiceDef[] = [
           { type: "link", text: "Roles", href: "#iam/roles" },
           { type: "link", text: "Policies", href: "#iam/policies" },
           { type: "link", text: "Instance profiles", href: "#iam/instance-profiles" },
+          { type: "link", text: "Identity providers", href: "#iam/oidc" },
         ],
       },
       {
         type: "section",
         text: "Access reports",
-        items: [{ type: "link", text: "Policy simulator", href: "#iam/simulator" }],
+        items: [
+          { type: "link", text: "Policy simulator", href: "#iam/simulator" },
+          { type: "link", text: "STS decoder", href: "#iam/sts" },
+        ],
       },
     ],
   },
@@ -442,7 +446,10 @@ export const SERVICE_CATALOG: ServiceDef[] = [
       {
         type: "section",
         text: "Node Management",
-        items: [{ type: "link", text: "Session Manager", href: "#ssm/session-manager" }],
+        items: [
+          { type: "link", text: "Session Manager", href: "#ssm/session-manager" },
+          { type: "link", text: "Run Command", href: "#ssm/run-command" },
+        ],
       },
       {
         type: "section",

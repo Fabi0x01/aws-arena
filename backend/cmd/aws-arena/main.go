@@ -42,6 +42,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
 )
@@ -105,6 +106,7 @@ func main() {
 	orgsStore := orgs.NewStore(store)
 	orgsSvc := orgs.NewService(orgsStore, eval)
 	ctSvc := controltower.NewService(store, orgsSvc, ec2Store)
+	ctSvc.SetIAMStore(iamStore)
 	ctSvc.SetAccountWarmHook(func(wctx context.Context, sid, acctID, region string) {
 		_, _ = emu.Ensure(wctx, sid, acctID, region)
 	})
@@ -167,6 +169,12 @@ func main() {
 	})
 	iamSvc.SetAccessKeyHook(func(ctx context.Context, sid, acct, prinARN, ak, sk string) {
 		_ = stsSvc.RegisterAccessKey(ctx, sid, acct, prinARN, ak, sk)
+	})
+	iamSvc.SetAccessKeyStatusHook(func(ctx context.Context, sid, akID string, active bool) {
+		stsSvc.SetAccessKeyStatus(ctx, sid, akID, active)
+	})
+	iamSvc.SetAccessKeyDeleteHook(func(ctx context.Context, sid, akID string) {
+		stsSvc.DeleteAccessKey(ctx, sid, akID)
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -373,6 +381,9 @@ func main() {
 		}
 		return seedCaller(sid)
 	})
+	ssmSvc := ssm.NewService(store, docker, ec2Store, termHandler.CheckSSMReadiness)
+	gw.RegisterService("ssm", ssmSvc)
+	internalGW.RegisterService("ssm", ssmSvc)
 
 	runner := &arena.Runner{
 		Exec: buildActionExecutor(gw, stsSvc, seedCaller, sm, ec2Store, docker),
@@ -412,6 +423,7 @@ func main() {
 		EKS:           eksSvc,
 		Edge:          edgeBridge,
 		Terminal:      termHandler,
+		SSM:           ssmSvc,
 		DefaultCaller: seedCaller,
 	})
 	imdsSrv := imds.NewServer(ec2Store, iamStore, stsSvc, func() string {

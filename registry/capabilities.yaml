@@ -50,6 +50,32 @@ services:
       - { name: ListPolicyVersions, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: GetInstanceProfile, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: ListInstanceProfiles, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListGroups, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetGroup, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AttachGroupPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DetachGroupPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAttachedGroupPolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutGroupPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetGroupPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteGroupPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListGroupPolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAccessKeys, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateAccessKey, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteAccessKey, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagRole, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagRole, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagUser, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagUser, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListUserTags, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreatePolicyVersion, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: SetDefaultPolicyVersion, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeletePolicyVersion, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListEntitiesForPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetAccountSummary, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateOpenIDConnectProvider, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListOpenIDConnectProviders, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetOpenIDConnectProvider, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteOpenIDConnectProvider, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: sts
     display_name: STS
@@ -59,6 +85,9 @@ services:
       - { name: GetCallerIdentity, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: AssumeRole, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
       - { name: GetSessionToken, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DecodeAuthorizationMessage, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AssumeRoleWithWebIdentity, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
+      - { name: GetFederationToken, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: ec2
     display_name: EC2
@@ -289,6 +318,15 @@ services:
       - { name: ListPoliciesForTarget, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: ListTargetsForPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: ListParents, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateOrganizationalUnit, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CloseAccount, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DisablePolicyType, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: RegisterDelegatedAdministrator, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListDelegatedAdministrators, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeregisterDelegatedAdministrator, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: controltower
     display_name: Control Tower
@@ -299,8 +337,11 @@ services:
       - { name: GetLandingZone, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: ListLandingZones, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteLandingZone, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateLandingZone, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ResetLandingZone, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: EnableControl, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
       - { name: DisableControl, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: UpdateEnabledControl, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: ListEnabledControls, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: GetEnabledControl, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: ProvisionAccount, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
@@ -537,6 +578,16 @@ services:
       - { name: ListSecrets, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: PutSecretValue, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteSecret, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeSecret, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateSecret, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RotateSecret, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListSecretVersionIds, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutResourcePolicy, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetResourcePolicy, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteResourcePolicy, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RestoreSecret, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: ssm
     display_name: Systems Manager (SSM)
@@ -547,7 +598,16 @@ services:
       - { name: GetParameter, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
       - { name: DescribeParameters, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteParameter, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetParametersByPath, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetParameterHistory, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: AddTagsToResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RemoveTagsFromResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: StartSession, tier: docker-dataplane, verified: true, check_types: [iam_simulate_call, vpc_probe] }
+      - { name: SendCommand, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert, ec2_exec_assert] }
+      - { name: GetCommandInvocation, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListCommands, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListCommandInvocations, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: logs
     display_name: CloudWatch Logs

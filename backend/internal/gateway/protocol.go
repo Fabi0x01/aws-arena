@@ -164,8 +164,14 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 			p.Operation = "ListLandingZones"
 		case "/delete-landing-zone":
 			p.Operation = "DeleteLandingZone"
+		case "/update-landing-zone":
+			p.Operation = "UpdateLandingZone"
+		case "/reset-landing-zone":
+			p.Operation = "ResetLandingZone"
 		case "/enable-control":
 			p.Operation = "EnableControl"
+		case "/update-enabled-control":
+			p.Operation = "UpdateEnabledControl"
 		case "/disable-control":
 			p.Operation = "DisableControl"
 		case "/list-enabled-controls":

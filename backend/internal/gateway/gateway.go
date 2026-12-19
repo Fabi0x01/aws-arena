@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -155,6 +156,45 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
+	// In real AWS, sts:AssumeRoleWithWebIdentity is unsigned (authenticated by the OIDC JWT).
+	if r.Header.Get("Authorization") == "" && r.URL.Query().Get("X-Amz-Signature") == "" {
+		vals, qErr := url.ParseQuery(string(body))
+		action := r.URL.Query().Get("Action")
+		if qErr == nil && vals.Get("Action") != "" {
+			action = vals.Get("Action")
+		}
+		if action == "AssumeRoleWithWebIdentity" {
+			sess := g.sm.Active()
+			if sess == nil || sess.Status != arena.StatusReady {
+				writeProtocolError(w, "query", http.StatusServiceUnavailable, "SessionUnavailable", "no active AWS Arena session")
+				return
+			}
+			auditAcct := sess.AccountID
+			roleARN := r.URL.Query().Get("RoleArn")
+			if qErr == nil && vals.Get("RoleArn") != "" {
+				roleARN = vals.Get("RoleArn")
+			}
+			if parts := strings.Split(roleARN, ":"); len(parts) >= 5 && parts[0] == "arn" && parts[4] != "" {
+				auditAcct = parts[4]
+			}
+			sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+			sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
+			if g.stsSvc.ServeQuery(sw, r, &sts.CallerIdentity{SessionID: sess.ID, AccountID: sess.AccountID}) {
+				recordAudit(r.Context(), g.store, AuditEvent{
+					SessionID: sess.ID, AccountID: auditAcct, Region: "",
+					Service: "sts", Action: "sts:AssumeRoleWithWebIdentity", PrincipalARN: "anonymous",
+					SourceIP: sourceIP, Allowed: sw.code < 400, ErrorCode: func() string {
+						if sw.code < 400 {
+							return ""
+						}
+						return fmt.Sprintf("HTTP_%d", sw.code)
+					}(),
+				})
+				return
+			}
+		}
+	}
+
 	parsed, err := ClassifyRequest(r, body)
 	if err != nil {
 		writeProtocolError(w, "query", http.StatusForbidden, "InvalidSignature", err.Error())
@@ -252,6 +292,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				AccountID:           caller.AccountID,
 				ManagementAccountID: mgmtAcct,
 				PrincipalARN:        caller.PrincipalARN,
+				ParentPrincipalARN:  caller.ParentPrincipalARN,
 				Action:              parsed.Action,
 				Resource:            resARN,
 				Context:             parsed.Context,
@@ -272,7 +313,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
 					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
 				})
-				writeProtocolError(w, parsed.Protocol, http.StatusForbidden, errCode, dec.Reason)
+				encPayload, _ := json.Marshal(map[string]any{
+					"allowed":  false,
+					"account":  caller.AccountID,
+					"principal": caller.PrincipalARN,
+					"action":   parsed.Action,
+					"resource": resARN,
+					"source":   dec.MatchedSource,
+					"reason":   dec.Reason,
+					"region":   parsed.Region,
+				})
+				errMsg := fmt.Sprintf("%s. Encoded authorization failure message: %s", dec.Reason, base64.StdEncoding.EncodeToString(encPayload))
+				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, errMsg)
 				return
 			}
 		}
@@ -584,8 +636,17 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 }
 
 func writeProtocolError(w http.ResponseWriter, protocol string, status int, code, message string) {
-	if protocol == "json-1.1" {
-		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+	writeServiceProtocolError(w, "", protocol, status, code, message)
+}
+
+func writeServiceProtocolError(w http.ResponseWriter, service, protocol string, status int, code, message string) {
+	if protocol == "json-1.1" || protocol == "rest-json" {
+		ct := "application/x-amz-json-1.1"
+		if protocol == "rest-json" {
+			ct = "application/json"
+			w.Header().Set("X-Amzn-Errortype", code)
+		}
+		w.Header().Set("Content-Type", ct)
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"__type":  code,
@@ -597,5 +658,13 @@ func writeProtocolError(w http.ResponseWriter, protocol string, status int, code
 	_ = xml.EscapeText(&b, []byte(message))
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
+	if service == "ec2" {
+		_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Response><Errors><Error><Code>%s</Code><Message>%s</Message></Error></Errors><RequestID>req-arena</RequestID></Response>`, code, b.String())
+		return
+	}
+	if protocol == "query" {
+		_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><ErrorResponse><Error><Type>Sender</Type><Code>%s</Code><Message>%s</Message></Error><RequestId>req-arena</RequestId></ErrorResponse>`, code, b.String())
+		return
+	}
 	_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>%s</Message><RequestId>req-arena</RequestId></Error>`, code, b.String())
 }

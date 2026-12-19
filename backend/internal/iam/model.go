@@ -66,17 +66,40 @@ func (p *PolicyDoc) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type AccessKeyMeta struct {
+	AccessKeyID string `json:"access_key_id"`
+	Status      string `json:"status"` // Active | Inactive
+	CreatedAt   string `json:"created_at"`
+}
+
+type OIDCProviderData struct {
+	URL            string   `json:"url"`
+	ClientIDList   []string `json:"client_id_list,omitempty"`
+	ThumbprintList []string `json:"thumbprint_list,omitempty"`
+	CreatedAt      string   `json:"created_at"`
+}
+
+type PolicyVersion struct {
+	VersionID string    `json:"version_id"`
+	Document  PolicyDoc `json:"document"`
+	IsDefault bool      `json:"is_default"`
+	CreatedAt string    `json:"created_at"`
+}
+
 type Principal struct {
-	ARN                 string            `json:"arn"`
-	AccountID           string            `json:"account_id"`
-	Kind                string            `json:"kind"` // user, group, role, instance-profile
-	Name                string            `json:"name"`
-	TrustPolicy         *PolicyDoc        `json:"trust_policy,omitempty"`
+	ARN                 string               `json:"arn"`
+	AccountID           string               `json:"account_id"`
+	Kind                string               `json:"kind"` // user, group, role, instance-profile, oidc-provider
+	Name                string               `json:"name"`
+	TrustPolicy         *PolicyDoc           `json:"trust_policy,omitempty"`
 	InlinePolicies      map[string]PolicyDoc `json:"inline_policies,omitempty"`
-	AttachedPolicies    []string          `json:"attached_policies,omitempty"`
-	PermissionsBoundary string            `json:"permissions_boundary,omitempty"`
-	Groups              []string          `json:"groups,omitempty"`
-	Roles               []string          `json:"roles,omitempty"`
+	AttachedPolicies    []string             `json:"attached_policies,omitempty"`
+	PermissionsBoundary string               `json:"permissions_boundary,omitempty"`
+	Groups              []string             `json:"groups,omitempty"`
+	Roles               []string             `json:"roles,omitempty"`
+	Tags                map[string]string    `json:"tags,omitempty"`
+	AccessKeys          []AccessKeyMeta      `json:"access_keys,omitempty"`
+	OIDC                *OIDCProviderData    `json:"oidc,omitempty"`
 }
 
 type ManagedPolicy struct {
@@ -90,6 +113,7 @@ type EvalRequest struct {
 	AccountID           string
 	ManagementAccountID string
 	PrincipalARN        string
+	ParentPrincipalARN  string
 	Action              string
 	Resource            string
 	Context             map[string]string

@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
+import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Container from "@cloudscape-design/components/container";
@@ -23,6 +24,7 @@ import {
   setupOrganization,
   updateSCPAttachment,
 } from "../api";
+import { awsJson } from "../awsClient";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -31,7 +33,7 @@ export function OrganizationsPage() {
   const qc = useQueryClient();
   const { route, navigate } = useConsole();
   const q = useQuery({ queryKey: ["organizations"], queryFn: fetchOrgsOverview });
-  const activeView = route.view === "policies" ? "policies" : "accounts";
+  const activeView = route.view === "policies" ? "policies" : route.view === "hierarchy" ? "hierarchy" : route.view === "delegated" ? "delegated" : "accounts";
   const acctCol = useResourceCollection({
     items: q.data?.accounts ?? [],
     filterText: (a) => `${a.id} ${a.name} ${a.email} ${a.parent_id} ${a.status}`,
@@ -59,6 +61,12 @@ export function OrganizationsPage() {
   const [moveAcct, setMoveAcct] = useState<string>("");
   const [attachPolicy, setAttachPolicy] = useState<string>("");
   const [attachTarget, setAttachTarget] = useState<string>("");
+  const [renameOU, setRenameOU] = useState<{ id: string; name: string } | null>(null);
+  const [daAcct, setDaAcct] = useState("");
+  const [daSvc, setDaSvc] = useState("guardduty.amazonaws.com");
+  const [tagRes, setTagRes] = useState<{ id: string; key: string; val: string } | null>(null);
+  const [editScp, setEditScp] = useState<{ id: string; name: string; description: string; content: string } | null>(null);
+  const [confirmAction, setConfirmAction] = useState<{ title: string; message: string; fn: () => Promise<unknown> } | null>(null);
 
   const refresh = async () => {
     await qc.invalidateQueries({ queryKey: ["organizations"] });
@@ -115,9 +123,20 @@ export function OrganizationsPage() {
     ...data.accounts.map((a) => ({ label: `Account: ${a.name} (${a.id})`, value: a.id })),
   ];
 
+  const anyModalOpen =
+    ouOpen ||
+    acctOpen ||
+    scpOpen ||
+    Boolean(moveAcct) ||
+    Boolean(attachPolicy) ||
+    renameOU !== null ||
+    tagRes !== null ||
+    editScp !== null ||
+    confirmAction !== null;
+
   return (
     <SpaceBetween size="l">
-      {err && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
+      {err && !anyModalOpen && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
       <Container
         header={
           <Header
@@ -127,8 +146,14 @@ export function OrganizationsPage() {
                 <Button variant={activeView === "accounts" ? "primary" : "normal"} onClick={() => navigate("organizations", "accounts")}>
                   Accounts &amp; OUs
                 </Button>
+                <Button variant={activeView === "hierarchy" ? "primary" : "normal"} onClick={() => navigate("organizations", "hierarchy")}>
+                  OU Tree
+                </Button>
                 <Button variant={activeView === "policies" ? "primary" : "normal"} onClick={() => navigate("organizations", "policies")}>
                   Policies (SCPs)
+                </Button>
+                <Button variant={activeView === "delegated" ? "primary" : "normal"} onClick={() => navigate("organizations", "delegated")}>
+                  Delegated Admins
                 </Button>
               </SpaceBetween>
             }
@@ -174,14 +199,24 @@ export function OrganizationsPage() {
           { id: "name", header: "Name", cell: (a) => a.name },
           { id: "email", header: "Email", cell: (a) => a.email },
           { id: "parent", header: "Parent", cell: (a) => a.parent_id },
-          { id: "status", header: "Status", cell: (a) => <StatusIndicator type="success">{a.status}</StatusIndicator> },
+          { id: "status", header: "Status", cell: (a) => <StatusIndicator type={a.status === "SUSPENDED" ? "stopped" : "success"}>{a.status}</StatusIndicator> },
           {
             id: "actions",
             header: "Actions",
             cell: (a) => (
-              <Button onClick={() => { setMoveAcct(a.id); setMoveTarget(a.parent_id); }}>
-                Move
-              </Button>
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button onClick={() => { setMoveAcct(a.id); setMoveTarget(a.parent_id); }}>
+                  Move
+                </Button>
+                <Button onClick={() => setTagRes({ id: a.id, key: "", val: "" })}>
+                  Tag
+                </Button>
+                {a.id !== data.organization?.MasterAccountId && a.status !== "SUSPENDED" && (
+                  <Button onClick={() => setConfirmAction({ title: `Close account ${a.id}`, message: `Are you sure you want to close account ${a.name} (${a.id})? Its status will become SUSPENDED.`, fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "CloseAccount", { AccountId: a.id }, "1.1") })}>
+                    Close
+                  </Button>
+                )}
+              </SpaceBetween>
             ),
           },
         ]}
@@ -199,9 +234,145 @@ export function OrganizationsPage() {
           { id: "id", header: "OU ID", cell: (o) => <ResourceLabel type="ou" name={o.id} /> },
           { id: "name", header: "Name", cell: (o) => o.name },
           { id: "parent", header: "Parent", cell: (o) => o.parent_id },
+          {
+            id: "actions",
+            header: "Actions",
+            cell: (o) => (
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button onClick={() => setRenameOU({ id: o.id, name: o.name })}>Rename</Button>
+                <Button onClick={() => setTagRes({ id: o.id, key: "", val: "" })}>Tag</Button>
+                <Button onClick={() => setConfirmAction({ title: `Delete OU ${o.name}`, message: `Are you sure you want to delete organizational unit ${o.name} (${o.id})?`, fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "DeleteOrganizationalUnit", { OrganizationalUnitId: o.id }, "1.1") })}>Delete</Button>
+              </SpaceBetween>
+            ),
+          },
         ]}
       />
       )}
+
+      {activeView === "hierarchy" && (() => {
+        const renderChildren = (parentID: string, visited = new Set<string>()): ReactNode => {
+          if (visited.has(parentID)) return null;
+          const nextVisited = new Set(visited);
+          nextVisited.add(parentID);
+          const childAccts = data.accounts.filter((a) => a.parent_id === parentID);
+          const childOUs = data.ous.filter((o) => o.parent_id === parentID);
+          return (
+            <div className="org-tree-children">
+              {childAccts.map((a) => (
+                <div key={a.id} className="org-tree-node">
+                  <ResourceLabel type="account" name={`${a.name} (${a.id})`} />
+                  <Badge color={a.status === "SUSPENDED" ? "grey" : "green"}>{a.status}</Badge>
+                </div>
+              ))}
+              {childOUs.map((o) => (
+                <div key={o.id} className="org-tree-branch">
+                  <div className="org-tree-node">
+                    <ResourceLabel type="ou" name={`${o.name} (${o.id})`} />
+                    {(data.attachments ?? []).filter((a) => a.target_id === o.id).map((a) => (
+                      <Badge key={a.policy_id} color="blue">{a.policy_id}</Badge>
+                    ))}
+                  </div>
+                  {renderChildren(o.id, nextVisited)}
+                </div>
+              ))}
+            </div>
+          );
+        };
+        return (
+          <Container header={<Header variant="h2">Organization Hierarchy</Header>}>
+            <div className="org-tree">
+              <div className="org-tree-node org-tree-root">
+                <ResourceLabel type="ou" name={`Root (${rootID})`} />
+                {(data.attachments ?? []).filter((a) => a.target_id === rootID).map((a) => (
+                  <Badge key={a.policy_id} color="blue">{a.policy_id}</Badge>
+                ))}
+              </div>
+              {renderChildren(rootID)}
+            </div>
+          </Container>
+        );
+      })()}
+
+      {activeView === "delegated" && (
+        <Container header={<Header variant="h2">Delegated Administrators</Header>}>
+          <SpaceBetween size="m">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Select
+                selectedOption={daAcct ? { value: daAcct, label: daAcct } : null}
+                onChange={({ detail }) => setDaAcct(detail.selectedOption.value || "")}
+                options={data.accounts.filter((a) => a.id !== data.organization?.MasterAccountId).map((a) => ({ value: a.id, label: `${a.name} (${a.id})` }))}
+                placeholder="Select member account"
+              />
+              <div style={{ minWidth: 260 }}>
+                <Input value={daSvc} onChange={({ detail }) => setDaSvc(detail.value)} placeholder="guardduty.amazonaws.com" />
+              </div>
+              <Button variant="primary" disabled={!daAcct || !daSvc.trim()} onClick={() => run(() => awsJson("organizations", "AWSOrganizationsV20161128", "RegisterDelegatedAdministrator", { AccountId: daAcct, ServicePrincipal: daSvc.trim() }, "1.1"))}>
+                Register
+              </Button>
+            </SpaceBetween>
+            <Table
+              variant="embedded"
+              items={data.delegated_admins ?? []}
+              columnDefinitions={[
+                { id: "id", header: "Account ID", cell: (d) => d.Id },
+                { id: "name", header: "Name", cell: (d) => d.Name || "—" },
+                { id: "svc", header: "Service principal", cell: (d) => <span className="aws-mono">{d.ServicePrincipal}</span> },
+                { id: "rm", header: "Action", cell: (d) => <Button variant="inline-link" onClick={() => run(() => awsJson("organizations", "AWSOrganizationsV20161128", "DeregisterDelegatedAdministrator", { AccountId: d.Id, ServicePrincipal: d.ServicePrincipal }, "1.1"))}>Deregister</Button> },
+              ]}
+              empty={<Box>No delegated administrators registered.</Box>}
+            />
+          </SpaceBetween>
+        </Container>
+      )}
+
+      <Modal
+        visible={renameOU !== null}
+        onDismiss={() => setRenameOU(null)}
+        header={`Rename OU: ${renameOU?.id || ""}`}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setRenameOU(null)}>Cancel</Button><Button variant="primary" disabled={!renameOU?.name.trim()} onClick={async () => { if (renameOU && await run(() => awsJson("organizations", "AWSOrganizationsV20161128", "UpdateOrganizationalUnit", { OrganizationalUnitId: renameOU.id, Name: renameOU.name.trim() }, "1.1"))) setRenameOU(null); }}>Save</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          {err && renameOU !== null && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
+          <FormField label="New OU name"><Input value={renameOU?.name || ""} onChange={({ detail }) => setRenameOU((x) => x ? { ...x, name: detail.value } : null)} /></FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={tagRes !== null}
+        onDismiss={() => setTagRes(null)}
+        header={`Tag resource: ${tagRes?.id || ""}`}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setTagRes(null)}>Close</Button><Button variant="primary" disabled={!tagRes?.key.trim()} onClick={async () => { if (tagRes && await run(() => awsJson("organizations", "AWSOrganizationsV20161128", "TagResource", { ResourceId: tagRes.id, Tags: [{ Key: tagRes.key.trim(), Value: tagRes.val }] }, "1.1"))) setTagRes((t) => t ? { ...t, key: "", val: "" } : null); }}>Save tag</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          {err && tagRes !== null && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
+          <Table
+            variant="embedded"
+            items={tagRes ? (data.tags?.[tagRes.id] ?? []) : []}
+            columnDefinitions={[
+              { id: "k", header: "Key", cell: (t) => <span className="aws-mono">{t.Key}</span> },
+              { id: "v", header: "Value", cell: (t) => t.Value },
+              { id: "rm", header: "Action", cell: (t) => <Button variant="inline-link" onClick={() => tagRes && run(() => awsJson("organizations", "AWSOrganizationsV20161128", "UntagResource", { ResourceId: tagRes.id, TagKeys: [t.Key] }, "1.1"))}>Remove</Button> },
+            ]}
+            empty={<Box>No tags on this resource.</Box>}
+          />
+          <FormField label="Key"><Input value={tagRes?.key || ""} onChange={({ detail }) => setTagRes((t) => t ? { ...t, key: detail.value } : null)} /></FormField>
+          <FormField label="Value"><Input value={tagRes?.val || ""} onChange={({ detail }) => setTagRes((t) => t ? { ...t, val: detail.value } : null)} /></FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={editScp !== null}
+        onDismiss={() => setEditScp(null)}
+        header={`Edit SCP: ${editScp?.id || ""}`}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setEditScp(null)}>Cancel</Button><Button variant="primary" disabled={!editScp?.name.trim()} onClick={async () => { if (editScp && await run(async () => { JSON.parse(editScp.content); await awsJson("organizations", "AWSOrganizationsV20161128", "UpdatePolicy", { PolicyId: editScp.id, Name: editScp.name.trim(), Description: editScp.description, Content: editScp.content }, "1.1"); })) setEditScp(null); }}>Save changes</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          {err && editScp !== null && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
+          <FormField label="Policy Name"><Input value={editScp?.name || ""} onChange={({ detail }) => setEditScp((p) => p ? { ...p, name: detail.value } : null)} /></FormField>
+          <FormField label="Description"><Input value={editScp?.description || ""} onChange={({ detail }) => setEditScp((p) => p ? { ...p, description: detail.value } : null)} /></FormField>
+          <FormField label="JSON Policy Document"><Textarea rows={8} className="aws-code-editor" value={editScp?.content || ""} onChange={({ detail }) => setEditScp((p) => p ? { ...p, content: detail.value } : null)} /></FormField>
+        </SpaceBetween>
+      </Modal>
 
       {activeView === "policies" && (
       <Table
@@ -231,11 +402,23 @@ export function OrganizationsPage() {
           },
           {
             id: "actions",
-            header: "Attach / Detach",
+            header: "Actions",
             cell: (p) => (
-              <Button onClick={() => { setAttachPolicy(p.PolicySummary.Id); setAttachTarget(rootID); }}>
-                Manage
-              </Button>
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button onClick={() => { setAttachPolicy(p.PolicySummary.Id); setAttachTarget(rootID); }}>
+                  Manage
+                </Button>
+                {!p.PolicySummary.AwsManaged && (
+                  <>
+                    <Button onClick={() => setEditScp({ id: p.PolicySummary.Id, name: p.PolicySummary.Name, description: p.PolicySummary.Description || "", content: p.Content || "{}" })}>
+                      Edit
+                    </Button>
+                    <Button onClick={() => setConfirmAction({ title: `Delete SCP ${p.PolicySummary.Name}`, message: `Are you sure you want to delete SCP ${p.PolicySummary.Name} (${p.PolicySummary.Id})?`, fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "DeletePolicy", { PolicyId: p.PolicySummary.Id }, "1.1") })}>
+                      Delete
+                    </Button>
+                  </>
+                )}
+              </SpaceBetween>
             ),
           },
         ]}
@@ -263,9 +446,12 @@ export function OrganizationsPage() {
           </SpaceBetween>
         }
       >
-        <FormField label="OU Name">
-          <Input value={ouName} onChange={({ detail }) => setOuName(detail.value)} placeholder="Production" />
-        </FormField>
+        <SpaceBetween size="m">
+          {err && ouOpen && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
+          <FormField label="OU Name">
+            <Input value={ouName} onChange={({ detail }) => setOuName(detail.value)} placeholder="Production" />
+          </FormField>
+        </SpaceBetween>
       </Modal>
 
       <Modal
@@ -396,6 +582,33 @@ export function OrganizationsPage() {
             onChange={({ detail }) => setAttachTarget(detail.selectedOption.value || "")}
           />
         </FormField>
+      </Modal>
+      <Modal
+        visible={confirmAction !== null}
+        onDismiss={() => setConfirmAction(null)}
+        header={confirmAction?.title || "Confirm action"}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setConfirmAction(null)}>Cancel</Button>
+              <Button
+                variant="primary"
+                onClick={async () => {
+                  if (confirmAction && await run(confirmAction.fn)) {
+                    setConfirmAction(null);
+                  }
+                }}
+              >
+                Confirm
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="s">
+          {err && confirmAction !== null && <Alert type="error" dismissible onDismiss={() => setErr("")}>{err}</Alert>}
+          <Box>{confirmAction?.message}</Box>
+        </SpaceBetween>
       </Modal>
     </SpaceBetween>
   );

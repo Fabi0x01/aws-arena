@@ -543,10 +543,34 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "EnablePolicyType":
-		root, err := s.store.GetRoot(ctx, sid)
-		if err != nil || root == nil {
-			writeErr(ErrNotInOrg)
+		if _, err := s.requireMgmt(ctx, sid, acct); err != nil {
+			writeErr(err)
 			return true
+		}
+		root, err := s.store.GetRoot(ctx, sid)
+		if err != nil || root == nil || root.ID != str("RootId") {
+			writeErr(ErrEntityNotFound)
+			return true
+		}
+		pt := strings.TrimSpace(str("PolicyType"))
+		if pt == "" {
+			writeErr(ErrInvalidParameters)
+			return true
+		}
+		exists := false
+		for _, cur := range root.PolicyTypes {
+			if cur.Type == pt {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			root.PolicyTypes = append(root.PolicyTypes, PolicyType{Type: pt, Status: "ENABLED"})
+			if err := s.store.putEntity(ctx, sid, "root", root.ID, "", root); err != nil {
+				writeOrgsJSON(w, http.StatusInternalServerError, map[string]string{"__type": "ServiceException", "message": err.Error()})
+				return true
+			}
+			s.invalidate(sid)
 		}
 		writeOrgsJSON(w, http.StatusOK, map[string]any{"Root": root})
 		return true
@@ -665,7 +689,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		writeOrgsJSON(w, http.StatusOK, map[string]any{"Parents": parents})
 		return true
 	}
-	return false
+	return s.serveM8Op(w, ctx, sid, acct, p.Operation, body, str)
 }
 
 func writeOrgsJSON(w http.ResponseWriter, status int, payload any) {

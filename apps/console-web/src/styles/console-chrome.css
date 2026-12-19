@@ -788,3 +788,49 @@
 [data-arena-theme="dark"] .aws-home-metric {
   border-color: #414d5c;
 }
+
+.org-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.org-tree-children {
+  margin-left: 24px;
+  padding-left: 12px;
+  border-left: 2px solid #d5dbdb;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+[data-arena-theme="dark"] .org-tree-children {
+  border-left-color: #414d5c;
+}
+
+.org-tree-branch {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.org-tree-node {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid #d5dbdb;
+  border-radius: 6px;
+  background: #fafafa;
+  flex-wrap: wrap;
+}
+
+.org-tree-root {
+  border-color: #0972d3;
+  font-weight: 600;
+}
+
+[data-arena-theme="dark"] .org-tree-node {
+  border-color: #354150;
+  background: #131920;
+}
