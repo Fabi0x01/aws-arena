@@ -145,14 +145,19 @@ func (h *Handler) registerM3Routes() {
 		}
 		name := r.PathValue("name")
 		var req struct {
-			Payload string `json:"payload"`
+			Payload   string `json:"payload"`
+			Qualifier string `json:"qualifier"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if strings.TrimSpace(req.Payload) == "" {
 			req.Payload = "{}"
 		}
+		invPath := "/2015-03-31/functions/" + url.PathEscape(name) + "/invocations"
+		if q := strings.TrimSpace(req.Qualifier); q != "" {
+			invPath += "?Qualifier=" + url.QueryEscape(q)
+		}
 		code, respBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "lambda", http.MethodPost,
-			"/2015-03-31/functions/"+url.PathEscape(name)+"/invocations",
+			invPath,
 			map[string]string{"Content-Type": "application/json", "X-Amz-Log-Type": "Tail"},
 			[]byte(req.Payload))
 		if code >= 400 {
@@ -245,10 +250,66 @@ func (h *Handler) registerM3Routes() {
 				}
 			}
 		}
+		reg := h.resolveRegion(r, sess)
+		versions := []any{}
+		if vCode, vBody := h.callGateway(r.Context(), caller, reg, "lambda", http.MethodGet,
+			"/2015-03-31/functions/"+url.PathEscape(name)+"/versions", nil, nil); vCode < 400 {
+			var vr struct {
+				Versions []any `json:"Versions"`
+			}
+			if json.Unmarshal([]byte(vBody), &vr) == nil && vr.Versions != nil {
+				versions = vr.Versions
+			}
+		}
+		aliases := []any{}
+		if aCode, aBody := h.callGateway(r.Context(), caller, reg, "lambda", http.MethodGet,
+			"/2015-03-31/functions/"+url.PathEscape(name)+"/aliases", nil, nil); aCode < 400 {
+			var ar struct {
+				Aliases []any `json:"Aliases"`
+			}
+			if json.Unmarshal([]byte(aBody), &ar) == nil && ar.Aliases != nil {
+				aliases = ar.Aliases
+			}
+		}
+		var fnURL any
+		if uCode, uBody := h.callGateway(r.Context(), caller, reg, "lambda", http.MethodGet,
+			"/2021-10-31/functions/"+url.PathEscape(name)+"/url", nil, nil); uCode < 400 {
+			var ur map[string]any
+			if json.Unmarshal([]byte(uBody), &ur) == nil {
+				fnURL = ur
+			}
+		}
+		var concurrency any
+		if cCode, cBody := h.callGateway(r.Context(), caller, reg, "lambda", http.MethodGet,
+			"/2017-10-31/functions/"+url.PathEscape(name)+"/concurrency", nil, nil); cCode < 400 {
+			var cr map[string]any
+			if json.Unmarshal([]byte(cBody), &cr) == nil {
+				concurrency = cr
+			}
+		}
+		tags := map[string]string{}
+		if cfg, ok := detail["Configuration"].(map[string]any); ok {
+			if fnARN, ok := cfg["FunctionArn"].(string); ok && fnARN != "" {
+				if tCode, tBody := h.callGateway(r.Context(), caller, reg, "lambda", http.MethodGet,
+					"/2017-03-31/tags/"+url.PathEscape(fnARN), nil, nil); tCode < 400 {
+					var tr struct {
+						Tags map[string]string `json:"Tags"`
+					}
+					if json.Unmarshal([]byte(tBody), &tr) == nil && tr.Tags != nil {
+						tags = tr.Tags
+					}
+				}
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"detail":     detail,
-			"policy":     policyStr,
-			"code_files": codeFiles,
+			"detail":       detail,
+			"policy":       policyStr,
+			"code_files":   codeFiles,
+			"versions":     versions,
+			"aliases":      aliases,
+			"function_url": fnURL,
+			"concurrency":  concurrency,
+			"tags":         tags,
 		})
 	})
 

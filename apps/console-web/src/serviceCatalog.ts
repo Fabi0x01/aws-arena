@@ -122,7 +122,10 @@ export const SERVICE_CATALOG: ServiceDef[] = [
       {
         type: "section",
         text: "Additional resources",
-        items: [{ type: "link", text: "Event source mappings", href: "#lambda/event-sources" }],
+        items: [
+          { type: "link", text: "Layers", href: "#lambda/layers" },
+          { type: "link", text: "Event source mappings", href: "#lambda/event-sources" },
+        ],
       },
     ],
   },
@@ -250,6 +253,7 @@ export const SERVICE_CATALOG: ServiceDef[] = [
     sidebar: [
       { type: "link", text: "REST APIs (v1)", href: "#apigateway/rest" },
       { type: "link", text: "HTTP APIs (v2)", href: "#apigateway/http" },
+      { type: "link", text: "API keys & usage plans", href: "#apigateway/keys" },
     ],
   },
   {
@@ -263,7 +267,10 @@ export const SERVICE_CATALOG: ServiceDef[] = [
     isGlobal: true,
     defaultView: "distributions",
     requiredServices: ["cloudfront"],
-    sidebar: [{ type: "link", text: "Distributions", href: "#cloudfront/distributions" }],
+    sidebar: [
+      { type: "link", text: "Distributions", href: "#cloudfront/distributions" },
+      { type: "link", text: "Origin access", href: "#cloudfront/oac" },
+    ],
   },
   {
     id: "iam",

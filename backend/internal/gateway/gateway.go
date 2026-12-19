@@ -49,6 +49,7 @@ type Gateway struct {
 	vpceLookup       func(vpceID string) *iam.PolicyDoc
 	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
 	accountValidator func(ctx context.Context, sessionID, accountID string) bool
+	postResponseHook func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int)
 
 	mu       sync.RWMutex
 	handlers map[string]ServiceHandler
@@ -142,6 +143,12 @@ func (g *Gateway) SetAccountValidator(fn func(ctx context.Context, sessionID, ac
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.accountValidator = fn
+}
+
+func (g *Gateway) SetPostResponseHook(fn func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.postResponseHook = fn
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -346,6 +353,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
 			SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: allowed, ErrorCode: errCode,
 		})
+		if allowed {
+			g.mu.RLock()
+			hook := g.postResponseHook
+			g.mu.RUnlock()
+			if hook != nil {
+				hook(sess.ID, caller.AccountID, parsed.Region, parsed.Service, parsed.Operation, r, body, sw.code)
+			}
+		}
 	}()
 
 	// Intercept Go-authoritative resource policy overlay mutations.

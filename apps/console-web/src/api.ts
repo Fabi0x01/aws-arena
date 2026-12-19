@@ -389,7 +389,11 @@ export interface LoadBalancer {
   type: string;
   scheme: string;
   vpc_id: string;
+  subnet_ids?: string[];
+  security_group_ids?: string[];
   state: string;
+  attributes?: Record<string, string>;
+  tags?: Record<string, string>;
 }
 
 export interface TargetHealthDesc {
@@ -406,7 +410,17 @@ export interface TargetGroup {
   protocol: string;
   port: number;
   vpc_id: string;
+  target_type?: string;
+  health_check_path?: string;
+  health_check_port?: number;
+  health_check_interval_seconds?: number;
+  health_check_timeout_seconds?: number;
+  healthy_threshold_count?: number;
+  unhealthy_threshold_count?: number;
+  matcher_http_code?: string;
   health?: TargetHealthDesc[];
+  attributes?: Record<string, string>;
+  tags?: Record<string, string>;
 }
 
 export interface ELBListener {
@@ -506,8 +520,11 @@ export const createLambdaFunction = (
   },
   region?: string,
 ) => apiPost<LambdaFunction>(withRegion("/api/console/lambda/functions", region), body);
-export const invokeLambdaFunction = (name: string, payload: string, region?: string) =>
-  apiPost<{ status_code: number; payload: string }>(withRegion(`/api/console/lambda/functions/${encodeURIComponent(name)}/invoke`, region), { payload });
+export const invokeLambdaFunction = (name: string, payload: string, region?: string, qualifier?: string) =>
+  apiPost<{ status_code: number; payload: string }>(
+    withRegion(`/api/console/lambda/functions/${encodeURIComponent(name)}/invoke`, region),
+    qualifier ? { payload, qualifier } : { payload },
+  );
 export const deleteLambdaFunction = (name: string, region?: string) =>
   apiPost(withRegion(`/api/console/lambda/functions/${encodeURIComponent(name)}/delete`, region));
 
@@ -541,3 +558,76 @@ export const fetchOpsOverview = (service = "", action = "", region?: string) => 
   const q = qs.toString();
   return apiGet<OpsOverview>(`/api/console/ops/overview${q ? `?${q}` : ""}`);
 };
+
+// --- Milestone 9 ---
+export interface LambdaLayerSummary {
+  LayerName: string;
+  LayerArn: string;
+  LatestMatchingVersion?: {
+    LayerVersionArn: string;
+    Version: number;
+    Description?: string;
+    CreatedDate?: string;
+    CompatibleRuntimes?: string[];
+  };
+}
+
+export interface APIGatewayRestDetail {
+  api: { id?: string; name?: string; description?: string };
+  resources: Array<{
+    id?: string;
+    parentId?: string;
+    pathPart?: string;
+    path?: string;
+    resourceMethods?: Record<string, Record<string, unknown>>;
+  }>;
+  stages: Array<{ stageName?: string; deploymentId?: string; description?: string }>;
+  authorizers: Array<{ id?: string; name?: string; type?: string; providerARNs?: string[] }>;
+  deployments: Array<{ id?: string; description?: string; createdDate?: string }>;
+  errors?: Record<string, string>;
+}
+
+export interface APIGatewayHttpDetail {
+  api: { apiId?: string; name?: string; protocolType?: string; apiEndpoint?: string };
+  routes: Array<{ routeId?: string; routeKey?: string; target?: string }>;
+  integrations: Array<{ integrationId?: string; integrationType?: string; integrationUri?: string; payloadFormatVersion?: string }>;
+  stages: Array<{ stageName?: string; autoDeploy?: boolean; defaultRouteSettings?: Record<string, unknown> }>;
+  authorizers: Array<{ authorizerId?: string; name?: string; authorizerType?: string; identitySource?: string[] }>;
+  errors?: Record<string, string>;
+}
+
+export interface CloudFrontDetail {
+  id: string;
+  etag?: string;
+  distribution_xml: string;
+  config_xml: string;
+  invalidations: Array<{ Id?: string; CreateTime?: string; Status?: string }>;
+  summary: {
+    id?: string;
+    arn?: string;
+    domain_name?: string;
+    status?: string;
+    enabled?: string;
+    comment?: string;
+  };
+  errors?: Record<string, string>;
+}
+
+export interface CognitoPoolDetail {
+  pool: { Id?: string; Name?: string; Arn?: string; Status?: string; CreationDate?: number };
+  users: Array<{ Username?: string; UserStatus?: string; Enabled?: boolean; Attributes?: Array<{ Name?: string; Value?: string }> }>;
+  groups: Array<{ GroupName?: string; Description?: string; Precedence?: number }>;
+  clients: Array<{ ClientId?: string; ClientName?: string }>;
+  errors?: Record<string, string>;
+}
+
+export const fetchLambdaLayers = (region?: string) =>
+  apiGet<{ layers: LambdaLayerSummary[] }>(withRegion("/api/console/lambda/layers", region));
+export const fetchAPIGatewayRestDetail = (id: string, region?: string) =>
+  apiGet<APIGatewayRestDetail>(withRegion(`/api/console/apigateway/rest/${encodeURIComponent(id)}/detail`, region));
+export const fetchAPIGatewayHttpDetail = (id: string, region?: string) =>
+  apiGet<APIGatewayHttpDetail>(withRegion(`/api/console/apigateway/http/${encodeURIComponent(id)}/detail`, region));
+export const fetchCloudFrontDetail = (id: string) =>
+  apiGet<CloudFrontDetail>(`/api/console/cloudfront/distributions/${encodeURIComponent(id)}/detail`);
+export const fetchCognitoPoolDetail = (id: string, region?: string) =>
+  apiGet<CognitoPoolDetail>(withRegion(`/api/console/cognito/pools/${encodeURIComponent(id)}/detail`, region));

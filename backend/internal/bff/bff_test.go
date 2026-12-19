@@ -906,3 +906,124 @@ func TestM8BFFEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestM9BFFEndpoints(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "bff_m9.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	reg, err := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	sess, err := sm.StartSession(context.Background(), arena.StartSessionRequest{
+		AccountID: "111111111111", Regions: []string{"us-east-1"}, StartingPrincipalARN: "arn:aws:iam::111111111111:root",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	caller, _ := stsSvc.SeedPrincipal(context.Background(), sess.ID, sess.AccountID, sess.StartingPrincipalARN, true)
+	extra := map[string]gateway.ServiceHandler{
+		"lambda": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "application/json")
+			switch p.Operation {
+			case "ListLayers":
+				_, _ = w.Write([]byte(`{"Layers":[{"LayerName":"l1"}]}`))
+			case "GetFunction":
+				_, _ = w.Write([]byte(`{"Configuration":{"FunctionName":"f1","FunctionArn":"arn:aws:lambda:us-east-1:111111111111:function:f1"}}`))
+			case "ListVersionsByFunction":
+				_, _ = w.Write([]byte(`{"Versions":[{"Version":"$LATEST"}]}`))
+			case "ListAliases":
+				_, _ = w.Write([]byte(`{"Aliases":[{"Name":"prod"}]}`))
+			case "GetFunctionUrlConfig":
+				_, _ = w.Write([]byte(`{"FunctionUrl":"http://u1.lambda-url.ingress.localhost:8080/"}`))
+			case "GetFunctionConcurrency":
+				_, _ = w.Write([]byte(`{"ReservedConcurrentExecutions":5}`))
+			case "ListTags":
+				_, _ = w.Write([]byte(`{"Tags":{"env":"dev"}}`))
+			default:
+				_, _ = w.Write([]byte(`{}`))
+			}
+			return true
+		}),
+		"apigateway": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "application/json")
+			switch p.Operation {
+			case "GetRestApi":
+				_, _ = w.Write([]byte(`{"id":"r1","name":"rest1"}`))
+			case "GetResources", "GetStages", "GetAuthorizers", "GetDeployments":
+				_, _ = w.Write([]byte(`{"item":[]}`))
+			case "GetApi":
+				_, _ = w.Write([]byte(`{"apiId":"h1","name":"http1"}`))
+			default:
+				_, _ = w.Write([]byte(`{"items":[]}`))
+			}
+			return true
+		}),
+		"cloudfront": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "application/xml")
+			switch p.Operation {
+			case "ListInvalidations":
+				_, _ = w.Write([]byte(`<InvalidationList><Items><InvalidationSummary><Id>I1</Id><Status>Completed</Status></InvalidationSummary></Items></InvalidationList>`))
+			case "GetDistributionConfig":
+				w.Header().Set("ETag", "ETAG123")
+				_, _ = w.Write([]byte(`<DistributionConfig><Logging><Enabled>false</Enabled></Logging><Comment>test</Comment><Enabled>true</Enabled></DistributionConfig>`))
+			default:
+				_, _ = w.Write([]byte(`<Distribution><Id>D1</Id><DomainName>d1.cf.ingress.localhost</DomainName><Status>Deployed</Status><Enabled>true</Enabled></Distribution>`))
+			}
+			return true
+		}),
+		"cognito-idp": bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+			switch p.Operation {
+			case "DescribeUserPool":
+				_, _ = w.Write([]byte(`{"UserPool":{"Id":"us-east-1_abc","Name":"p1"}}`))
+			case "ListUsers":
+				_, _ = w.Write([]byte(`{"Users":[{"Username":"alice"}]}`))
+			case "ListGroups":
+				_, _ = w.Write([]byte(`{"Groups":[{"GroupName":"admins"}]}`))
+			case "ListUserPoolClients":
+				_, _ = w.Write([]byte(`{"UserPoolClients":[{"ClientId":"c1"}]}`))
+			}
+			return true
+		}),
+	}
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, extra)
+	h := New(Deps{Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, Gateway: gw, DefaultCaller: func(string) *sts.CallerIdentity { return caller }})
+	do := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = sess.ID + ".console.localhost:8080"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := do("/api/console/lambda/layers"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"l1"`) {
+		t.Fatalf("lambda/layers failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do("/api/console/lambda/functions/f1/detail"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"prod"`) || !strings.Contains(rec.Body.String(), `"ReservedConcurrentExecutions":5`) || !strings.Contains(rec.Body.String(), `"env":"dev"`) {
+		t.Fatalf("lambda/detail failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do("/api/console/apigateway/rest/r1/detail"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"rest1"`) || !strings.Contains(rec.Body.String(), `"stages":[]`) {
+		t.Fatalf("apigateway/rest/detail failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do("/api/console/apigateway/http/h1/detail"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"http1"`) || !strings.Contains(rec.Body.String(), `"routes":[]`) {
+		t.Fatalf("apigateway/http/detail failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do("/api/console/cloudfront/distributions/D1/detail"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"I1"`) || !strings.Contains(rec.Body.String(), `"d1.cf.ingress.localhost"`) || !strings.Contains(rec.Body.String(), `"etag":"ETAG123"`) || !strings.Contains(rec.Body.String(), `"enabled":"true"`) {
+		t.Fatalf("cloudfront/detail failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do("/api/console/cognito/pools/us-east-1_abc/detail"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"alice"`) || !strings.Contains(rec.Body.String(), `"admins"`) {
+		t.Fatalf("cognito/detail failed: %d %s", rec.Code, rec.Body.String())
+	}
+}

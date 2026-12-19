@@ -101,6 +101,24 @@ export function LoadBalancersPage({
   const [rulePath, setRulePath] = useState("/api/*");
   const [ruleTgArn, setRuleTgArn] = useState("");
 
+  // M9 edit modals & attributes/network/tags state
+  const [editLstModal, setEditLstModal] = useState<{ arn: string; port: string; proto: string; tgArn: string } | null>(null);
+  const [editRuleModal, setEditRuleModal] = useState<{ arn: string; path: string; tgArn: string } | null>(null);
+  const [attrKey, setAttrKey] = useState("idle_timeout.timeout_seconds");
+  const [attrVal, setAttrVal] = useState("60");
+  const [netSubs, setNetSubs] = useState<string[]>([]);
+  const [netSgs, setNetSgs] = useState<string[]>([]);
+  const [hcPath, setHcPath] = useState("/");
+  const [hcInterval, setHcInterval] = useState("30");
+  const [hcTimeout, setHcTimeout] = useState("5");
+  const [hcHealthy, setHcHealthy] = useState("5");
+  const [hcUnhealthy, setHcUnhealthy] = useState("2");
+  const [hcMatcher, setHcMatcher] = useState("200");
+  const [tgAttrKey, setTgAttrKey] = useState("deregistration_delay.timeout_seconds");
+  const [tgAttrVal, setTgAttrVal] = useState("300");
+  const [tagKey, setTagKey] = useState("");
+  const [tagVal, setTagVal] = useState("");
+
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
     try {
@@ -129,6 +147,8 @@ export function LoadBalancersPage({
       const lb = lbs.find((x) => x.arn === selectedArn);
       if (!lb) { clearSplitPanel(); return; }
       const lbListeners = listeners.filter((l) => l.load_balancer_arn === lb.arn);
+      const lbAttrs = Object.entries(lb.attributes || {});
+      const lbTags = Object.entries(lb.tags || {});
       setSplitPanel({
         header: `Load balancer: ${lb.name}`,
         content: (
@@ -168,10 +188,13 @@ export function LoadBalancersPage({
                               variant="h3"
                               actions={
                                 <SpaceBetween direction="horizontal" size="xs">
+                                  <Button onClick={() => setEditLstModal({ arn: l.arn, port: String(l.port), proto: l.protocol, tgArn: tgs[0]?.arn || "" })}>
+                                    Edit listener
+                                  </Button>
                                   <Button onClick={() => { setRuleTgArn(tgs[0]?.arn || ""); setRuleModal({ listenerArn: l.arn }); }}>
                                     Add rule
                                   </Button>
-                                  <Button onClick={() => run("Deleted listener", () => awsQuery("elasticloadbalancing", "DeleteListener", { ListenerArn: l.arn }))}>
+                                  <Button onClick={() => run("Deleted listener", () => awsQuery("elasticloadbalancing", "DeleteListener", { ListenerArn: l.arn }, activeRegion))}>
                                     Delete listener
                                   </Button>
                                 </SpaceBetween>
@@ -188,12 +211,17 @@ export function LoadBalancersPage({
                               {lRules.map((rl) => (
                                 <div key={rl.arn} style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                                   <span>Priority {rl.priority}</span>
-                                  <Button
-                                    variant="inline-link"
-                                    onClick={() => run("Deleted rule", () => awsQuery("elasticloadbalancing", "DeleteRule", { RuleArn: rl.arn }))}
-                                  >
-                                    Delete rule
-                                  </Button>
+                                  <SpaceBetween direction="horizontal" size="xs">
+                                    <Button variant="inline-link" onClick={() => setEditRuleModal({ arn: rl.arn, path: "/api/*", tgArn: tgs[0]?.arn || "" })}>
+                                      Edit rule
+                                    </Button>
+                                    <Button
+                                      variant="inline-link"
+                                      onClick={() => run("Deleted rule", () => awsQuery("elasticloadbalancing", "DeleteRule", { RuleArn: rl.arn }, activeRegion))}
+                                    >
+                                      Delete rule
+                                    </Button>
+                                  </SpaceBetween>
                                 </div>
                               ))}
                             </SpaceBetween>
@@ -204,6 +232,79 @@ export function LoadBalancersPage({
                   </SpaceBetween>
                 ),
               },
+              {
+                id: "attrs",
+                label: "Attributes",
+                content: (
+                  <SpaceBetween size="m">
+                    <ColumnLayout columns={3}>
+                      <FormField label="Key"><Input value={attrKey} onChange={({ detail }) => setAttrKey(detail.value)} /></FormField>
+                      <FormField label="Value"><Input value={attrVal} onChange={({ detail }) => setAttrVal(detail.value)} /></FormField>
+                      <FormField label="Action">
+                        <Button onClick={() => run("Updated LB attributes", () => awsQuery("elasticloadbalancing", "ModifyLoadBalancerAttributes", { LoadBalancerArn: lb.arn, "Attributes.member.1.Key": attrKey, "Attributes.member.1.Value": attrVal }, activeRegion))}>
+                          Save attribute
+                        </Button>
+                      </FormField>
+                    </ColumnLayout>
+                    <Table
+                      variant="embedded"
+                      items={lbAttrs.map(([k, v]) => ({ key: k, value: v }))}
+                      columnDefinitions={[
+                        { id: "k", header: "Key", cell: (a) => <span className="aws-mono">{a.key}</span> },
+                        { id: "v", header: "Value", cell: (a) => a.value },
+                      ]}
+                      empty={<Box textAlign="center">Default attributes active.</Box>}
+                    />
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "network",
+                label: "Network & Security",
+                content: (
+                  <SpaceBetween size="m">
+                    <FormField label="Subnets (same VPC)">
+                      <Multiselect selectedOptions={netSubs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setNetSubs(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.filter((s) => !lb.vpc_id || s.vpc_id === lb.vpc_id).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
+                    </FormField>
+                    <Button onClick={() => run("Updated subnets", () => { const p: Record<string, string> = { LoadBalancerArn: lb.arn }; netSubs.forEach((s, i) => { p[`Subnets.member.${i + 1}`] = s; }); return awsQuery("elasticloadbalancing", "SetSubnets", p, activeRegion); })}>
+                      Apply subnets
+                    </Button>
+                    <FormField label="Security groups (same VPC)">
+                      <Multiselect selectedOptions={netSgs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setNetSgs(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.filter((g) => !lb.vpc_id || g.vpc_id === lb.vpc_id).map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
+                    </FormField>
+                    <Button onClick={() => run("Updated security groups", () => { const p: Record<string, string> = { LoadBalancerArn: lb.arn }; netSgs.forEach((g, i) => { p[`SecurityGroups.member.${i + 1}`] = g; }); return awsQuery("elasticloadbalancing", "SetSecurityGroups", p, activeRegion); })}>
+                      Apply security groups
+                    </Button>
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "tags",
+                label: `Tags (${lbTags.length})`,
+                content: (
+                  <SpaceBetween size="m">
+                    <ColumnLayout columns={3}>
+                      <FormField label="Key"><Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} /></FormField>
+                      <FormField label="Value"><Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} /></FormField>
+                      <FormField label="Action">
+                        <Button disabled={!tagKey.trim()} onClick={() => run("Added tag", async () => { await awsQuery("elasticloadbalancing", "AddTags", { "ResourceArns.member.1": lb.arn, "Tags.member.1.Key": tagKey.trim(), "Tags.member.1.Value": tagVal }, activeRegion); setTagKey(""); setTagVal(""); })}>
+                          Add tag
+                        </Button>
+                      </FormField>
+                    </ColumnLayout>
+                    <Table
+                      variant="embedded"
+                      items={lbTags.map(([k, v]) => ({ key: k, value: v }))}
+                      columnDefinitions={[
+                        { id: "k", header: "Key", cell: (t) => <span className="aws-mono">{t.key}</span> },
+                        { id: "v", header: "Value", cell: (t) => t.value },
+                        { id: "rm", header: "Action", cell: (t) => <Button variant="inline-link" onClick={() => run("Removed tag", () => awsQuery("elasticloadbalancing", "RemoveTags", { "ResourceArns.member.1": lb.arn, "TagKeys.member.1": t.key }, activeRegion))}>Remove</Button> },
+                      ]}
+                      empty={<Box textAlign="center">No tags.</Box>}
+                    />
+                  </SpaceBetween>
+                ),
+              },
             ]}
           />
         ),
@@ -211,58 +312,142 @@ export function LoadBalancersPage({
     } else {
       const tg = tgs.find((x) => x.arn === selectedArn);
       if (!tg) { clearSplitPanel(); return; }
+      const tgAttrs = Object.entries(tg.attributes || {});
+      const tgTags = Object.entries(tg.tags || {});
       setSplitPanel({
         header: `Target group: ${tg.name}`,
         content: (
-          <SpaceBetween size="s">
-            <Button onClick={() => { setRegInst(instances[0]?.id || ""); setRegPort(String(tg.port)); setRegModal(tg); }}>
-              Register targets
-            </Button>
-            <Table
-              variant="embedded"
-              items={tg.health || []}
-              columnDefinitions={[
-                { id: "id", header: "Target ID", cell: (h) => <span className="aws-mono">{h.target_id}</span> },
-                { id: "port", header: "Port", cell: (h) => h.port },
-                {
-                  id: "st",
-                  header: "Health status",
-                  cell: (h) => (
-                    <StatusIndicator type={h.state === "healthy" ? "success" : h.state === "unhealthy" ? "error" : "pending"}>
-                      {h.state}
-                    </StatusIndicator>
-                  ),
-                },
-                { id: "reason", header: "Details", cell: (h) => h.description || h.reason || "—" },
-                {
-                  id: "act",
-                  header: "Action",
-                  cell: (h) => (
-                    <Button
-                      variant="inline-link"
-                      onClick={() =>
-                        run("Deregistered target", () =>
-                          awsQuery("elasticloadbalancing", "DeregisterTargets", {
-                            TargetGroupArn: tg.arn,
-                            "Targets.member.1.Id": h.target_id,
-                            "Targets.member.1.Port": h.port,
-                          }),
-                        )
-                      }
-                    >
-                      Deregister
+          <Tabs
+            tabs={[
+              {
+                id: "targets",
+                label: "Targets",
+                content: (
+                  <SpaceBetween size="s">
+                    <Button onClick={() => { setRegInst(instances[0]?.id || ""); setRegPort(String(tg.port)); setRegModal(tg); }}>
+                      Register targets
                     </Button>
-                  ),
-                },
-              ]}
-              empty={<Box textAlign="center">No targets registered.</Box>}
-            />
-          </SpaceBetween>
+                    <Table
+                      variant="embedded"
+                      items={tg.health || []}
+                      columnDefinitions={[
+                        { id: "id", header: "Target ID", cell: (h) => <span className="aws-mono">{h.target_id}</span> },
+                        { id: "port", header: "Port", cell: (h) => h.port },
+                        {
+                          id: "st",
+                          header: "Health status",
+                          cell: (h) => (
+                            <StatusIndicator type={h.state === "healthy" ? "success" : h.state === "unhealthy" ? "error" : "pending"}>
+                              {h.state}
+                            </StatusIndicator>
+                          ),
+                        },
+                        { id: "reason", header: "Details", cell: (h) => h.description || h.reason || "—" },
+                        {
+                          id: "act",
+                          header: "Action",
+                          cell: (h) => (
+                            <Button
+                              variant="inline-link"
+                              onClick={() =>
+                                run("Deregistered target", () =>
+                                  awsQuery("elasticloadbalancing", "DeregisterTargets", {
+                                    TargetGroupArn: tg.arn,
+                                    "Targets.member.1.Id": h.target_id,
+                                    "Targets.member.1.Port": h.port,
+                                  }, activeRegion),
+                                )
+                              }
+                            >
+                              Deregister
+                            </Button>
+                          ),
+                        },
+                      ]}
+                      empty={<Box textAlign="center">No targets registered.</Box>}
+                    />
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "health",
+                label: "Health checks",
+                content: (
+                  <SpaceBetween size="m">
+                    <ColumnLayout columns={3}>
+                      <FormField label="Path"><Input value={hcPath} onChange={({ detail }) => setHcPath(detail.value)} /></FormField>
+                      <FormField label="Interval (s)"><Input value={hcInterval} onChange={({ detail }) => setHcInterval(detail.value)} /></FormField>
+                      <FormField label="Timeout (s)"><Input value={hcTimeout} onChange={({ detail }) => setHcTimeout(detail.value)} /></FormField>
+                      <FormField label="Healthy threshold"><Input value={hcHealthy} onChange={({ detail }) => setHcHealthy(detail.value)} /></FormField>
+                      <FormField label="Unhealthy threshold"><Input value={hcUnhealthy} onChange={({ detail }) => setHcUnhealthy(detail.value)} /></FormField>
+                      <FormField label="Matcher HTTP code"><Input value={hcMatcher} onChange={({ detail }) => setHcMatcher(detail.value)} /></FormField>
+                    </ColumnLayout>
+                    <Button variant="primary" onClick={() => run("Updated health check", () => awsQuery("elasticloadbalancing", "ModifyTargetGroup", { TargetGroupArn: tg.arn, HealthCheckPath: hcPath, HealthCheckIntervalSeconds: hcInterval, HealthCheckTimeoutSeconds: hcTimeout, HealthyThresholdCount: hcHealthy, UnhealthyThresholdCount: hcUnhealthy, "Matcher.HttpCode": hcMatcher }, activeRegion))}>
+                      Save health checks
+                    </Button>
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "attrs",
+                label: "Attributes",
+                content: (
+                  <SpaceBetween size="m">
+                    <ColumnLayout columns={3}>
+                      <FormField label="Key"><Input value={tgAttrKey} onChange={({ detail }) => setTgAttrKey(detail.value)} /></FormField>
+                      <FormField label="Value"><Input value={tgAttrVal} onChange={({ detail }) => setTgAttrVal(detail.value)} /></FormField>
+                      <FormField label="Action">
+                        <Button onClick={() => run("Updated TG attributes", () => awsQuery("elasticloadbalancing", "ModifyTargetGroupAttributes", { TargetGroupArn: tg.arn, "Attributes.member.1.Key": tgAttrKey, "Attributes.member.1.Value": tgAttrVal }, activeRegion))}>
+                          Save attribute
+                        </Button>
+                      </FormField>
+                    </ColumnLayout>
+                    <Table
+                      variant="embedded"
+                      items={tgAttrs.map(([k, v]) => ({ key: k, value: v }))}
+                      columnDefinitions={[
+                        { id: "k", header: "Key", cell: (a) => <span className="aws-mono">{a.key}</span> },
+                        { id: "v", header: "Value", cell: (a) => a.value },
+                      ]}
+                      empty={<Box textAlign="center">Default attributes active.</Box>}
+                    />
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "tags",
+                label: `Tags (${tgTags.length})`,
+                content: (
+                  <SpaceBetween size="m">
+                    <ColumnLayout columns={3}>
+                      <FormField label="Key"><Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} /></FormField>
+                      <FormField label="Value"><Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} /></FormField>
+                      <FormField label="Action">
+                        <Button disabled={!tagKey.trim()} onClick={() => run("Added tag", async () => { await awsQuery("elasticloadbalancing", "AddTags", { "ResourceArns.member.1": tg.arn, "Tags.member.1.Key": tagKey.trim(), "Tags.member.1.Value": tagVal }, activeRegion); setTagKey(""); setTagVal(""); })}>
+                          Add tag
+                        </Button>
+                      </FormField>
+                    </ColumnLayout>
+                    <Table
+                      variant="embedded"
+                      items={tgTags.map(([k, v]) => ({ key: k, value: v }))}
+                      columnDefinitions={[
+                        { id: "k", header: "Key", cell: (t) => <span className="aws-mono">{t.key}</span> },
+                        { id: "v", header: "Value", cell: (t) => t.value },
+                        { id: "rm", header: "Action", cell: (t) => <Button variant="inline-link" onClick={() => run("Removed tag", () => awsQuery("elasticloadbalancing", "RemoveTags", { "ResourceArns.member.1": tg.arn, "TagKeys.member.1": t.key }, activeRegion))}>Remove</Button> },
+                      ]}
+                      empty={<Box textAlign="center">No tags.</Box>}
+                    />
+                  </SpaceBetween>
+                ),
+              },
+            ]}
+          />
         ),
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedArn, view, elbQ.data, instQ.data, activeRegion]);
+  }, [selectedArn, view, elbQ.data, instQ.data, activeRegion, attrKey, attrVal, netSubs, netSgs, hcPath, hcInterval, hcTimeout, hcHealthy, hcUnhealthy, hcMatcher, tgAttrKey, tgAttrVal, tagKey, tagVal]);
 
   return (
     <SpaceBetween size="l">
@@ -443,6 +628,38 @@ export function LoadBalancersPage({
           <FormField label="Path pattern"><Input value={rulePath} onChange={({ detail }) => setRulePath(detail.value)} /></FormField>
           <FormField label="Forward to target group"><Select selectedOption={ruleTgArn ? { value: ruleTgArn, label: ruleTgArn } : null} onChange={({ detail }) => setRuleTgArn(detail.selectedOption.value || "")} options={tgs.map((t) => ({ value: t.arn, label: t.name }))} /></FormField>
         </SpaceBetween>
+      </Modal>
+      {/* Edit Listener Modal */}
+      <Modal
+        visible={editLstModal !== null}
+        onDismiss={() => setEditLstModal(null)}
+        header="Edit listener"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setEditLstModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => editLstModal && run("Updated listener", async () => { await awsQuery("elasticloadbalancing", "ModifyListener", { ListenerArn: editLstModal.arn, Protocol: editLstModal.proto, Port: editLstModal.port, ...(editLstModal.tgArn ? { "DefaultActions.member.1.Type": "forward", "DefaultActions.member.1.TargetGroupArn": editLstModal.tgArn } : {}) }, activeRegion); setEditLstModal(null); })}>Save</Button></SpaceBetween></Box>}
+      >
+        {editLstModal && (
+          <SpaceBetween size="m">
+            <ColumnLayout columns={2}>
+              <FormField label="Protocol"><Select selectedOption={{ value: editLstModal.proto, label: editLstModal.proto }} onChange={({ detail }) => setEditLstModal({ ...editLstModal, proto: detail.selectedOption.value || "HTTP" })} options={[{ value: "HTTP", label: "HTTP" }, { value: "TCP", label: "TCP" }]} /></FormField>
+              <FormField label="Port"><Input value={editLstModal.port} onChange={({ detail }) => setEditLstModal({ ...editLstModal, port: detail.value })} /></FormField>
+            </ColumnLayout>
+            <FormField label="Default target group"><Select selectedOption={editLstModal.tgArn ? { value: editLstModal.tgArn, label: editLstModal.tgArn } : null} onChange={({ detail }) => setEditLstModal({ ...editLstModal, tgArn: detail.selectedOption.value || "" })} options={tgs.map((t) => ({ value: t.arn, label: t.name }))} /></FormField>
+          </SpaceBetween>
+        )}
+      </Modal>
+
+      {/* Edit Rule Modal */}
+      <Modal
+        visible={editRuleModal !== null}
+        onDismiss={() => setEditRuleModal(null)}
+        header="Edit listener rule"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setEditRuleModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => editRuleModal && run("Updated rule", async () => { await awsQuery("elasticloadbalancing", "ModifyRule", { RuleArn: editRuleModal.arn, "Conditions.member.1.Field": "path-pattern", "Conditions.member.1.Values.member.1": editRuleModal.path, ...(editRuleModal.tgArn ? { "Actions.member.1.Type": "forward", "Actions.member.1.TargetGroupArn": editRuleModal.tgArn } : {}) }, activeRegion); setEditRuleModal(null); })}>Save</Button></SpaceBetween></Box>}
+      >
+        {editRuleModal && (
+          <SpaceBetween size="m">
+            <FormField label="Path pattern"><Input value={editRuleModal.path} onChange={({ detail }) => setEditRuleModal({ ...editRuleModal, path: detail.value })} /></FormField>
+            <FormField label="Forward to target group"><Select selectedOption={editRuleModal.tgArn ? { value: editRuleModal.tgArn, label: editRuleModal.tgArn } : null} onChange={({ detail }) => setEditRuleModal({ ...editRuleModal, tgArn: detail.selectedOption.value || "" })} options={tgs.map((t) => ({ value: t.arn, label: t.name }))} /></FormField>
+          </SpaceBetween>
+        )}
       </Modal>
     </SpaceBetween>
   );

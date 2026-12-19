@@ -130,6 +130,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	reg := p.Region
 	f := r.Form
 
+	if s.handleM9Op(w, r, sid, acct, reg, p.Operation, f) {
+		return true
+	}
+
 	switch p.Operation {
 	case "CreateLoadBalancer":
 		name := f.Get("Name")

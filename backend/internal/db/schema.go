@@ -250,4 +250,59 @@ CREATE TABLE IF NOT EXISTS ssm_commands (
     created_at TEXT NOT NULL,
     PRIMARY KEY (session_id, command_id)
 );
+
+CREATE TABLE IF NOT EXISTS lambda_versions (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    function_name TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    data_json TEXT NOT NULL,
+    code_zip BLOB,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, function_name, version)
+);
+
+CREATE TABLE IF NOT EXISTS lambda_aliases (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    function_name TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, function_name, name)
+);
+
+CREATE TABLE IF NOT EXISTS lambda_urls (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    function_name TEXT NOT NULL,
+    url_id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, function_name)
+);
+CREATE INDEX IF NOT EXISTS idx_lambda_urls_id ON lambda_urls(session_id, url_id);
+
+CREATE TABLE IF NOT EXISTS lambda_layers (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    layer_name TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    data_json TEXT NOT NULL,
+    code_zip BLOB,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, layer_name, version)
+);
+
+CREATE TABLE IF NOT EXISTS lambda_tags (
+    session_id TEXT NOT NULL,
+    resource_arn TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (session_id, resource_arn, key)
+);
 `

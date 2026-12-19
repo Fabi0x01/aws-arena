@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
@@ -38,12 +40,19 @@ type cacheEntry struct {
 	expiresAt   time.Time
 }
 
-// Bridge routes *.apigw.ingress.localhost requests to Go Lambda functions
-// and *.cf.ingress.localhost requests to S3/ALB origins with an in-memory edge cache.
+type ALBProxyFunc func(ctx context.Context, routerName, targetIP string, port int, method, reqURI string) (status int, contentType string, body []byte, err error)
+
+// Bridge routes *.apigw.ingress.localhost and *.lambda-url.ingress.localhost requests
+// to Go Lambda functions and *.cf.ingress.localhost requests to S3/ALB origins with an
+// in-memory edge cache.
 type Bridge struct {
 	lambdaSvc *lambda.Service
 	elbv2Svc  *elbv2.Service
 	gw        *gateway.Gateway
+	stsSvc    *sts.Service
+	eval      *iam.Evaluator
+	scpLookup func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
+	albProxy  ALBProxyFunc
 	getCaller func(sessionID string) *sts.CallerIdentity
 	sm        *arena.SessionManager
 	ttl       time.Duration
@@ -66,6 +75,25 @@ func NewBridge(lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, gw *gateway.G
 		cfOrigins:   make(map[string]CFOrigin),
 		cache:       make(map[string]cacheEntry),
 	}
+}
+
+func (b *Bridge) SetAuth(stsSvc *sts.Service, eval *iam.Evaluator) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.stsSvc = stsSvc
+	b.eval = eval
+}
+
+func (b *Bridge) SetSCPLookup(fn func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.scpLookup = fn
+}
+
+func (b *Bridge) SetALBProxy(fn ALBProxyFunc) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.albProxy = fn
 }
 
 func (b *Bridge) RegisterAPIGWRoute(sid, apiID, acct, reg, fnName string) {
@@ -201,6 +229,174 @@ func (b *Bridge) ServeAPIGW(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Interpret API Gateway Lambda proxy integration envelope when present.
+	var proxyResp struct {
+		StatusCode int               `json:"statusCode"`
+		Headers    map[string]string `json:"headers"`
+		Body       string            `json:"body"`
+	}
+	if err := json.Unmarshal(res.Payload, &proxyResp); err == nil && proxyResp.StatusCode >= 100 && proxyResp.StatusCode <= 599 {
+		for k, v := range proxyResp.Headers {
+			w.Header().Set(k, v)
+		}
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		w.WriteHeader(proxyResp.StatusCode)
+		_, _ = w.Write([]byte(proxyResp.Body))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(res.Payload)
+}
+
+// ServeLambdaURL handles *.lambda-url.ingress.localhost requests using the Lambda Function URL v2 envelope.
+func (b *Bridge) ServeLambdaURL(w http.ResponseWriter, r *http.Request) {
+	sess := b.sm.Active()
+	if sess == nil {
+		http.Error(w, "no active session", http.StatusServiceUnavailable)
+		return
+	}
+	if b.lambdaSvc == nil {
+		http.Error(w, "lambda service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	host := strings.ToLower(cleanHost(r.Host))
+	urlID := strings.TrimSuffix(host, ".lambda-url.ingress.localhost")
+	cfg, err := b.lambdaSvc.Store().GetFunctionUrlByID(r.Context(), sess.ID, urlID)
+	if err != nil || cfg == nil {
+		http.Error(w, "lambda function URL not found", http.StatusNotFound)
+		return
+	}
+	if cfg.Cors != nil {
+		if origin := r.Header.Get("Origin"); origin != "" {
+			for _, ao := range cfg.Cors.AllowOrigins {
+				if ao == "*" || strings.EqualFold(ao, origin) {
+					w.Header().Set("Access-Control-Allow-Origin", ao)
+					break
+				}
+			}
+		}
+		if len(cfg.Cors.AllowMethods) > 0 {
+			w.Header().Set("Access-Control-Allow-Methods", strings.Join(cfg.Cors.AllowMethods, ", "))
+		}
+		if len(cfg.Cors.AllowHeaders) > 0 {
+			w.Header().Set("Access-Control-Allow-Headers", strings.Join(cfg.Cors.AllowHeaders, ", "))
+		}
+		if len(cfg.Cors.ExposeHeaders) > 0 {
+			w.Header().Set("Access-Control-Expose-Headers", strings.Join(cfg.Cors.ExposeHeaders, ", "))
+		}
+		if cfg.Cors.AllowCredentials {
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
+		if cfg.Cors.MaxAge > 0 {
+			w.Header().Set("Access-Control-Max-Age", strconv.Itoa(cfg.Cors.MaxAge))
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+
+	rawBody, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if strings.EqualFold(cfg.AuthType, "AWS_IAM") {
+		b.mu.RLock()
+		stsSvc := b.stsSvc
+		eval := b.eval
+		scpFn := b.scpLookup
+		b.mu.RUnlock()
+		if stsSvc == nil || eval == nil {
+			http.Error(w, "IAM auth unavailable for function URL", http.StatusForbidden)
+			return
+		}
+		ak, _, _, _, _, err := gateway.ParseSigV4(r)
+		if err != nil {
+			http.Error(w, "Forbidden: "+err.Error(), http.StatusForbidden)
+			return
+		}
+		caller, ok := stsSvc.ResolveAccessKey(ak)
+		if !ok || caller.SessionID != sess.ID {
+			http.Error(w, "Forbidden: invalid credentials", http.StatusForbidden)
+			return
+		}
+		if err := gateway.VerifySigV4(r, rawBody, caller); err != nil {
+			http.Error(w, "Forbidden: "+err.Error(), http.StatusForbidden)
+			return
+		}
+		var mgmtAcct string
+		var scpLevels [][]iam.PolicyDoc
+		if scpFn != nil {
+			var scpErr error
+			mgmtAcct, scpLevels, scpErr = scpFn(r.Context(), sess.ID, caller.AccountID)
+			if scpErr != nil {
+				http.Error(w, "InternalError: failed resolving organization SCP chain", http.StatusInternalServerError)
+				return
+			}
+		}
+		dec := eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
+			AccountID:           caller.AccountID,
+			ManagementAccountID: mgmtAcct,
+			PrincipalARN:        caller.PrincipalARN,
+			ParentPrincipalARN:  caller.ParentPrincipalARN,
+			Action:              "lambda:InvokeFunctionUrl",
+			Resource:            cfg.FunctionArn,
+			SessionPolicy:       caller.SessionPolicy,
+			SCPLevels:           scpLevels,
+		})
+		if !dec.Allowed {
+			http.Error(w, "Forbidden: "+dec.Reason, http.StatusForbidden)
+			return
+		}
+	}
+
+	headers := make(map[string]string, len(r.Header))
+	for k, vs := range r.Header {
+		if len(vs) > 0 {
+			headers[strings.ToLower(k)] = vs[0]
+		}
+	}
+	query := make(map[string]string, len(r.URL.Query()))
+	for k, vs := range r.URL.Query() {
+		if len(vs) > 0 {
+			query[k] = vs[0]
+		}
+	}
+	event, _ := json.Marshal(map[string]any{
+		"version":               "2.0",
+		"routeKey":              "$default",
+		"rawPath":               r.URL.Path,
+		"rawQueryString":        r.URL.RawQuery,
+		"headers":               headers,
+		"queryStringParameters": query,
+		"body":                  string(rawBody),
+		"isBase64Encoded":       false,
+		"requestContext": map[string]any{
+			"accountId": cfg.AccountID,
+			"apiId":     cfg.URLID,
+			"domainName": host,
+			"http": map[string]any{
+				"method": r.Method,
+				"path":   r.URL.Path,
+			},
+		},
+	})
+	res, err := b.lambdaSvc.Invoke(r.Context(), sess.ID, cfg.AccountID, cfg.Region, cfg.FunctionName, event, "RequestResponse", "")
+	if err != nil {
+		status := http.StatusBadGateway
+		if strings.Contains(err.Error(), "TooManyRequestsException") {
+			status = http.StatusTooManyRequests
+		} else if strings.Contains(err.Error(), "ResourceNotFoundException") {
+			status = http.StatusNotFound
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	if res.FunctionError != "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write(res.Payload)
+		return
+	}
 	var proxyResp struct {
 		StatusCode int               `json:"statusCode"`
 		Headers    map[string]string `json:"headers"`
@@ -385,12 +581,18 @@ func (b *Bridge) fetchOrigin(ctx context.Context, sess *arena.Session, origin CF
 		if b.elbv2Svc == nil {
 			return http.StatusServiceUnavailable, "text/plain", []byte("elbv2 unavailable"), nil
 		}
-		_, _, _, fixedStatus, fixedBody, ok := b.elbv2Svc.RouteHTTP(ctx, sess.ID, origin.Target, p)
+		routerName, targetIP, port, fixedStatus, fixedBody, ok := b.elbv2Svc.RouteHTTP(ctx, sess.ID, origin.Target, p)
 		if !ok {
 			return http.StatusBadGateway, "text/plain", []byte("alb origin not found"), nil
 		}
 		if fixedStatus > 0 {
 			return fixedStatus, "text/plain", []byte(fixedBody), nil
+		}
+		b.mu.RLock()
+		proxyFn := b.albProxy
+		b.mu.RUnlock()
+		if proxyFn != nil && routerName != "" && targetIP != "" {
+			return proxyFn(ctx, routerName, targetIP, port, http.MethodGet, p)
 		}
 		return http.StatusOK, "text/plain", []byte("alb-origin-ok"), nil
 	default:
