@@ -107,13 +107,20 @@ func TestELBv2HealthCheckRoutingIsolationAndTCPProxy(t *testing.T) {
 		t.Fatalf("expected RouteHTTP -> 10.0.1.10:80, got ok=%v code=%d ip=%s port=%d", ok2, code2, tip, tport)
 	}
 
-	// RDS VPC TCP Proxy attach + host port toggle + StopSession cleanup.
+	// RDS VPC TCP Proxy attach + mgmt bridge + host port toggle + StopSession cleanup.
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "", false, nil)
 	proxy, err := svc.TCPProxies().Attach(ctx, sid, acct1, "us-east-1", "rds", "db1", "sub-1", []string{"sg-web"}, 5432, "172.20.0.5:40103", 15432)
 	if err != nil {
 		t.Fatalf("TCPProxy Attach: %v", err)
 	}
+	if fake.Containers[proxy.ContainerID].Network != "aws-arena-"+sid+"-sub-1" {
+		t.Fatalf("expected TCP proxy attached to aws-arena-%s-sub-1, got %q", sid, fake.Containers[proxy.ContainerID].Network)
+	}
 	if fake.Containers[proxy.ContainerID].PortBindings["5432/tcp"] != "127.0.0.1:15432" {
 		t.Fatalf("expected 127.0.0.1:15432 port binding, got %+v", fake.Containers[proxy.ContainerID].PortBindings)
+	}
+	if _, mgmtConnected := fake.Networks["aws-arena-mgmt"].Containers[proxy.ContainerID]; !mgmtConnected {
+		t.Fatalf("expected TCP proxy connected to aws-arena-mgmt to reach emulator upstream, network=%+v", fake.Networks["aws-arena-mgmt"])
 	}
 	if err := svc.TCPProxies().StopSession(ctx, sid); err != nil {
 		t.Fatalf("TCPProxy StopSession: %v", err)

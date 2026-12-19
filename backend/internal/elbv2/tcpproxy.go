@@ -3,7 +3,9 @@ package elbv2
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
@@ -78,7 +80,7 @@ func (m *TCPProxyManager) Attach(ctx context.Context, sid, acct, reg, kind, resI
 	cid, err := m.docker.RunContainer(ctx, dockerctl.ContainerSpec{
 		Name:    name,
 		Image:   m.image,
-		Network: "aws-arena-sub-" + subnetID,
+		Network: fmt.Sprintf("aws-arena-%s-%s", sid, subnetID),
 		IP:      ip,
 		CapDrop: []string{"ALL"},
 		SecurityOpt: []string{"no-new-privileges"},
@@ -99,6 +101,11 @@ func (m *TCPProxyManager) Attach(ctx context.Context, sid, acct, reg, kind, resI
 		return nil, err
 	}
 
+	if err := m.docker.ConnectNetwork(ctx, "aws-arena-mgmt", cid, ""); err != nil {
+		_ = m.docker.StopRemoveContainer(context.Background(), cid)
+		return nil, fmt.Errorf("connect tcp proxy to mgmt network: %w", err)
+	}
+
 	m.mu.Lock()
 	if m.stopped[sid] {
 		m.mu.Unlock()
@@ -108,7 +115,13 @@ func (m *TCPProxyManager) Attach(ctx context.Context, sid, acct, reg, kind, resI
 	m.mu.Unlock()
 
 	if m.rec != nil && len(sgIDs) > 0 {
-		_ = m.rec.ApplySecurityGroupsToContainer(ctx, sid, cid, sgIDs)
+		upHost, upPortStr, splitErr := net.SplitHostPort(upstreamAddr)
+		if splitErr == nil {
+			upPort, _ := strconv.Atoi(upPortStr)
+			_ = m.rec.ApplyTCPProxySecurityGroups(ctx, sid, cid, upHost, upPort, sgIDs)
+		} else {
+			_ = m.rec.ApplySecurityGroupsToContainer(ctx, sid, cid, sgIDs)
+		}
 	}
 	rec := TCPProxyRecord{
 		ID: id, ServiceKind: kind, ResourceID: resID, AccountID: acct, Region: reg,

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -281,6 +282,7 @@ func (p *Pool) ensure(ctx context.Context, sid string, fn FunctionConfig, zipByt
 	var ip string
 	var dns []string
 	var vpcID string
+	var routerIP string
 	if len(fn.VpcConfig.SubnetIds) > 0 && p.ec2Store != nil {
 		subID := fn.VpcConfig.SubnetIds[0]
 		var sub ec2cp.Subnet
@@ -292,12 +294,20 @@ func (p *Pool) ensure(ctx context.Context, sid string, fn FunctionConfig, zipByt
 		if err != nil {
 			return nil, err
 		}
-		network = "aws-arena-sub-" + subID
+		network = fmt.Sprintf("aws-arena-%s-%s", sid, subID)
 		ip = allocIP
-		dns = []string{sub.DNSIP}
+		routerIP = sub.RouterIP
+		if routerIP != "" {
+			dns = []string{routerIP}
+			// NO aws-arena-mgmt side-channel for VPC-attached Lambda: must reach vpc-router VPCE listener on :4568.
+			env = append(env, "AWS_ENDPOINT_URL=http://"+routerIP+":4568")
+		} else {
+			if sub.DNSIP != "" {
+				dns = []string{sub.DNSIP}
+			}
+			env = append(env, "AWS_ENDPOINT_URL=http://169.254.169.253:4568")
+		}
 		vpcID = sub.VpcID
-		// NO aws-arena-mgmt side-channel for VPC-attached Lambda: must route via NAT/IGW or VPCE.
-		env = append(env, "AWS_ENDPOINT_URL=http://169.254.169.253:4568")
 	} else {
 		env = append(env, "AWS_ENDPOINT_URL=http://aws-arena-core:4566")
 	}
@@ -345,7 +355,7 @@ func (p *Pool) ensure(ctx context.Context, sid string, fn FunctionConfig, zipByt
 	}
 
 	if vpcID != "" && p.rec != nil && len(fn.VpcConfig.SecurityGroupIds) > 0 {
-		_ = p.rec.ApplySecurityGroupsToContainer(ctx, sid, cid, fn.VpcConfig.SecurityGroupIds)
+		_ = p.rec.ApplyLambdaSecurityGroups(ctx, sid, cid, routerIP, fn.VpcConfig.SecurityGroupIds)
 	}
 
 	entry := &warmEntry{
@@ -392,18 +402,32 @@ func (p *Pool) Invoke(ctx context.Context, sid string, fn FunctionConfig, zipByt
 			return nil, fmt.Errorf("stage payload on router: %w", err)
 		}
 		tmpPath := "/tmp/" + tmpName
+		defer func() {
+			_, _, _, _ = p.docker.Exec(context.Background(), router, []string{"rm", "-f", tmpPath})
+		}()
 		targetURL := fmt.Sprintf("http://%s:8080/2015-03-15/functions/function/invocations", entry.ip)
-		// Argv-only execution (zero sh -c) to prevent shell injection.
-		stdout, stderr, code, execErr := p.docker.Exec(ctx, router, []string{
-			"curl", "-sS", "-m", fmt.Sprintf("%d", max(fn.Timeout, 5)),
-			"-X", "POST", "-H", "Content-Type: application/json",
-			"--data-binary", "@" + tmpPath, targetURL,
-		})
-		_, _, _, _ = p.docker.Exec(context.Background(), router, []string{"rm", "-f", tmpPath})
-		if execErr != nil || code != 0 {
+		deadline := time.Now().Add(8 * time.Second)
+		for {
+			// Argv-only execution (zero sh -c) to prevent shell injection.
+			stdout, stderr, code, execErr := p.docker.Exec(ctx, router, []string{
+				"curl", "-sS", "-i", "-m", fmt.Sprintf("%d", max(fn.Timeout, 5)),
+				"-X", "POST", "-H", "Content-Type: application/json",
+				"--data-binary", "@" + tmpPath, targetURL,
+			})
+			if execErr == nil && code == 0 {
+				return parseCurlHTTPResponse(stdout), nil
+			}
+			// Retry briefly ONLY on curl exit code 7 (connection refused while lambda-rie binds :8080).
+			if code == 7 && time.Now().Before(deadline) {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(150 * time.Millisecond):
+				}
+				continue
+			}
 			return nil, fmt.Errorf("vpc lambda invoke failed (code=%d): %s %v", code, stderr, execErr)
 		}
-		return &InvokeResult{StatusCode: http.StatusOK, Payload: []byte(stdout)}, nil
 	}
 
 	url := fmt.Sprintf("http://%s:8080/2015-03-15/functions/function/invocations", entry.ip)
@@ -436,6 +460,71 @@ func (p *Pool) Invoke(ctx context.Context, sid string, fn FunctionConfig, zipByt
 			return nil, ctx.Err()
 		case <-time.After(150 * time.Millisecond):
 		}
+	}
+}
+
+// parseCurlHTTPResponse extracts HTTP status code, X-Amz-Function-Error,
+// X-Arena-Lambda-Log, and body from `curl -i` output, stripping any 100 Continue preamble.
+func parseCurlHTTPResponse(raw string) *InvokeResult {
+	data := raw
+	for {
+		sep := "\r\n\r\n"
+		idx := strings.Index(data, sep)
+		if idx < 0 {
+			sep = "\n\n"
+			idx = strings.Index(data, sep)
+		}
+		if idx < 0 {
+			return &InvokeResult{StatusCode: http.StatusOK, Payload: []byte(data)}
+		}
+		head := data[:idx]
+		rest := data[idx+len(sep):]
+		lines := strings.Split(strings.ReplaceAll(head, "\r\n", "\n"), "\n")
+		if len(lines) == 0 || !strings.HasPrefix(lines[0], "HTTP/") {
+			return &InvokeResult{StatusCode: http.StatusOK, Payload: []byte(data)}
+		}
+		status := http.StatusOK
+		fields := strings.Fields(lines[0])
+		if len(fields) >= 2 {
+			if n, err := strconv.Atoi(fields[1]); err == nil {
+				status = n
+			}
+		}
+		if status == http.StatusContinue {
+			data = rest
+			continue
+		}
+		res := &InvokeResult{StatusCode: status, Payload: []byte(rest)}
+		for _, line := range lines[1:] {
+			k, v, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "x-amz-function-error":
+				res.FunctionError = strings.TrimSpace(v)
+			case "x-arena-lambda-log":
+				res.LogTail = strings.TrimSpace(v)
+			}
+		}
+		return res
+	}
+}
+
+// InvalidateFunction stops and removes any cached warm container for the named function.
+func (p *Pool) InvalidateFunction(ctx context.Context, sid, acct, reg, name string) {
+	prefix := sid + "|" + acct + "|" + reg + "|" + name + "|"
+	p.mu.Lock()
+	var stale []*warmEntry
+	for k, e := range p.entries {
+		if strings.HasPrefix(k, prefix) {
+			stale = append(stale, e)
+			delete(p.entries, k)
+		}
+	}
+	p.mu.Unlock()
+	for _, e := range stale {
+		_ = p.docker.StopRemoveContainer(ctx, e.containerID)
 	}
 }
 

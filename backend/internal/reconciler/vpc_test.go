@@ -87,6 +87,12 @@ func TestVPCRouterReconcileAirGapAndPrivateSubnetVPCE(t *testing.T) {
 	if strings.Contains(joined, "10.0.2.0/24 via 172.30.0.2") || strings.Contains(joined, "subnet-iso-gw") {
 		t.Errorf("isolated private subnet must NOT get a route to GatewayInternalAddr:\n%s", joined)
 	}
+	if !strings.Contains(joined, "TCP-LISTEN:4568,bind=10.0.1.1,fork,reuseaddr TCP:172.30.0.2:4568") {
+		t.Errorf("expected socat VPCE forwarder bound ONLY on VPCE-associated subnet router 10.0.1.1:\n%s", joined)
+	}
+	if strings.Contains(joined, "bind=10.0.2.1") {
+		t.Errorf("isolated private subnet router 10.0.2.1 must NOT bind socat VPCE forwarder:\n%s", joined)
+	}
 }
 
 func TestReconcileNowIgnoredAfterTeardownSession(t *testing.T) {

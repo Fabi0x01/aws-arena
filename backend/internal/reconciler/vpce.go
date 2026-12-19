@@ -2,18 +2,51 @@ package reconciler
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 )
 
+var safeGWHostRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+func validGatewayInternalAddr(addr string) bool {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || !safeGWHostRe.MatchString(host) {
+		return false
+	}
+	p, err := strconv.Atoi(portStr)
+	return err == nil && p >= 1 && p <= 65535
+}
+
 // buildVPCEScript configures Gateway and Interface VPC Endpoints on vpc-router.
-// Isolated private subnets with no IGW, NAT, or VPCE receive NO route to GatewayInternalAddr.
-func (r *Reconciler) buildVPCEScript(vpc ec2cp.VPC, rtbs []ec2cp.RouteTable, vpces []ec2cp.VpcEndpoint) string {
+// Isolated private subnets with no IGW, NAT, or VPCE receive NO route or socat listener to GatewayInternalAddr.
+func (r *Reconciler) buildVPCEScript(vpc ec2cp.VPC, vpcSubs []ec2cp.Subnet, rtbs []ec2cp.RouteTable, vpces []ec2cp.VpcEndpoint) (string, bool) {
 	var b strings.Builder
 	var dnsLines []string
 	dnsChanged := false
+	bindIPSet := map[string]bool{}
+
+	associatedSubnets := map[string]bool{}
+	for _, rtb := range rtbs {
+		if rtb.VpcID != vpc.ID || rtb.IsMain {
+			continue
+		}
+		for _, sid := range rtb.SubnetIDs {
+			associatedSubnets[sid] = true
+		}
+	}
+
+	addBindForSubnet := func(sub ec2cp.Subnet) {
+		if addr, err := netip.ParseAddr(sub.RouterIP); err == nil && addr.Is4() {
+			bindIPSet[addr.String()] = true
+		}
+	}
 
 	for _, vpce := range vpces {
 		if vpce.VpcID != vpc.ID {
@@ -38,10 +71,20 @@ func (r *Reconciler) buildVPCEScript(vpc ec2cp.VPC, rtbs []ec2cp.RouteTable, vpc
 				if rtb.VpcID != vpc.ID {
 					continue
 				}
+				refsVPCE := false
 				for _, rt := range rtb.Routes {
 					if rt.VpcEndpointID == vpce.ID {
-						attached = true
+						refsVPCE = true
 						break
+					}
+				}
+				if !refsVPCE {
+					continue
+				}
+				attached = true
+				for _, sub := range vpcSubs {
+					if slices.Contains(rtb.SubnetIDs, sub.ID) || (rtb.IsMain && !associatedSubnets[sub.ID]) {
+						addBindForSubnet(sub)
 					}
 				}
 			}
@@ -55,6 +98,17 @@ func (r *Reconciler) buildVPCEScript(vpc ec2cp.VPC, rtbs []ec2cp.RouteTable, vpc
 		} else if vpce.Type == "Interface" && vpce.ENIIP != "" {
 			if addr, err := netip.ParseAddr(vpce.ENIIP); err != nil || !addr.Is4() {
 				continue
+			}
+			if len(vpce.SubnetIDs) == 0 {
+				for _, sub := range vpcSubs {
+					addBindForSubnet(sub)
+				}
+			} else {
+				for _, sub := range vpcSubs {
+					if slices.Contains(vpce.SubnetIDs, sub.ID) {
+						addBindForSubnet(sub)
+					}
+				}
 			}
 			fmt.Fprintf(&b, "# Interface VPCE %s (%s -> %s)\n", vpce.ID, fqdn, vpce.ENIIP)
 			if vpce.PrivateDNSEnabled {
@@ -71,5 +125,19 @@ func (r *Reconciler) buildVPCEScript(vpc ec2cp.VPC, rtbs []ec2cp.RouteTable, vpc
 	if dnsChanged {
 		b.WriteString("pkill -HUP dnsmasq 2>/dev/null || true\n")
 	}
-	return b.String()
+
+	hasActiveVPCE := len(bindIPSet) > 0 && validGatewayInternalAddr(r.cfg.GatewayInternalAddr)
+	if hasActiveVPCE {
+		ips := make([]string, 0, len(bindIPSet))
+		for ip := range bindIPSet {
+			ips = append(ips, ip)
+		}
+		sort.Strings(ips)
+		for _, ip := range ips {
+			fmt.Fprintf(&b, "pgrep -f \"TCP-LISTEN:4568,bind=%s\" >/dev/null || nohup socat TCP-LISTEN:4568,bind=%s,fork,reuseaddr TCP:%s >/dev/null 2>&1 &\n", ip, ip, r.cfg.GatewayInternalAddr)
+		}
+	} else {
+		b.WriteString("pkill -f \"socat TCP-LISTEN:4568\" 2>/dev/null || true\n")
+	}
+	return b.String(), hasActiveVPCE
 }

@@ -110,7 +110,10 @@ func (r *Reconciler) reconcileVPCs(
 		}
 
 		// Configure Gateway & Interface VPC Endpoints (and private DNS).
-		vpceScript := r.buildVPCEScript(v, rtbs, vpces)
+		vpceScript, hasActiveVPCE := r.buildVPCEScript(v, vpcSubs, rtbs, vpces)
+		if hasActiveVPCE {
+			_ = r.docker.ConnectNetwork(ctx, "aws-arena-mgmt", routerName, "")
+		}
 		if vpceScript != "" {
 			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", vpceScript})
 		}

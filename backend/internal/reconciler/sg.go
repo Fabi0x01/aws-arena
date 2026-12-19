@@ -152,8 +152,42 @@ func (r *Reconciler) reconcileSGs(ctx context.Context, sessionID string, sgs []e
 // ApplySecurityGroupsToContainer applies stateful nftables Security Group rules
 // onto an arbitrary container (e.g. VPC-attached Lambda RIE or RDS/ElastiCache TCP proxy).
 func (r *Reconciler) ApplySecurityGroupsToContainer(ctx context.Context, sessionID, containerID string, sgIDs []string) error {
-	if r.store == nil || containerID == "" {
+	script := r.buildContainerSGScript(ctx, sessionID, sgIDs)
+	if script == "" || containerID == "" {
 		return nil
+	}
+	return r.applySGScript(ctx, sessionID, containerID, script)
+}
+
+// ApplyLambdaSecurityGroups applies stateful SG rules and permits vpc-router to reach
+// the Lambda RIE invocation listener on TCP/8080.
+func (r *Reconciler) ApplyLambdaSecurityGroups(ctx context.Context, sessionID, containerID, routerIP string, sgIDs []string) error {
+	script := r.buildContainerSGScript(ctx, sessionID, sgIDs)
+	if script == "" || containerID == "" {
+		return nil
+	}
+	if addr, err := netip.ParseAddr(routerIP); err == nil && addr.Is4() {
+		script += fmt.Sprintf("nft add rule inet arena_sg input ip saddr %s tcp dport 8080 accept\n", addr.String())
+	}
+	return r.applySGScript(ctx, sessionID, containerID, script)
+}
+
+// ApplyTCPProxySecurityGroups applies stateful SG rules and permits outbound socat
+// forwarding to the upstream emulator listener on aws-arena-mgmt.
+func (r *Reconciler) ApplyTCPProxySecurityGroups(ctx context.Context, sessionID, containerID, upstreamIP string, upstreamPort int, sgIDs []string) error {
+	script := r.buildContainerSGScript(ctx, sessionID, sgIDs)
+	if script == "" || containerID == "" {
+		return nil
+	}
+	if addr, err := netip.ParseAddr(upstreamIP); err == nil && addr.Is4() && upstreamPort >= 1 && upstreamPort <= 65535 {
+		script += fmt.Sprintf("nft add rule inet arena_sg output ip daddr %s tcp dport %d accept\n", addr.String(), upstreamPort)
+	}
+	return r.applySGScript(ctx, sessionID, containerID, script)
+}
+
+func (r *Reconciler) buildContainerSGScript(ctx context.Context, sessionID string, sgIDs []string) string {
+	if r.store == nil {
+		return ""
 	}
 	sgs, _ := ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, r.store, sessionID, "sg")
 	insts, _ := ec2cp.ListTyped[ec2cp.Instance](ctx, r.store, sessionID, "instance")
@@ -176,7 +210,10 @@ func (r *Reconciler) ApplySecurityGroupsToContainer(ctx context.Context, session
 			attached = append(attached, sg)
 		}
 	}
-	script := r.BuildSGScript(attached, members)
+	return r.BuildSGScript(attached, members)
+}
+
+func (r *Reconciler) applySGScript(ctx context.Context, sessionID, containerID, script string) error {
 	shortID := containerID
 	if len(shortID) > 12 {
 		shortID = shortID[:12]

@@ -306,6 +306,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		fn.CodeSha256 = base64.StdEncoding.EncodeToString(sum[:])
 		fn.LastModified = time.Now().UTC().Format(time.RFC3339)
 		_ = s.store.PutFunction(ctx, sid, acct, reg, *fn, zipBytes)
+		if s.pool != nil {
+			s.pool.InvalidateFunction(ctx, sid, acct, reg, name)
+		}
 		writeJSON(http.StatusOK, fn)
 		return true
 
@@ -356,6 +359,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		fn.LastModified = time.Now().UTC().Format(time.RFC3339)
 		_ = s.store.PutFunction(ctx, sid, acct, reg, *fn, zipBytes)
+		if s.pool != nil {
+			s.pool.InvalidateFunction(ctx, sid, acct, reg, name)
+		}
 		writeJSON(http.StatusOK, fn)
 		return true
 
@@ -367,6 +373,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		_ = s.store.DeleteFunction(ctx, sid, acct, reg, name)
+		if s.pool != nil {
+			s.pool.InvalidateFunction(ctx, sid, acct, reg, name)
+		}
 		if s.iamStore != nil {
 			_ = s.iamStore.DeleteResourcePolicy(ctx, sid, fn.FunctionArn)
 			if s.eval != nil {
