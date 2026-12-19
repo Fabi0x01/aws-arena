@@ -102,18 +102,133 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcEndpointId.NotFound", "vpc endpoint not found: "+f.Get("VpcEndpointId"))
 			return true
 		}
-		if pol := f.Get("PolicyDocument"); pol != "" {
-			vpce.PolicyDocument = pol
+		if f.Get("ResetPolicy") == "true" {
+			vpce.PolicyDocument = ""
+			if s.iamStore != nil {
+				arn := fmt.Sprintf("arn:aws:ec2:%s:%s:vpc-endpoint/%s", vpce.Region, acct, vpce.ID)
+				_ = s.iamStore.DeleteResourcePolicy(ctx, sid, arn)
+				if s.eval != nil {
+					s.eval.Invalidate(sid)
+				}
+			}
+		} else if pol := f.Get("PolicyDocument"); pol != "" {
 			var doc iam.PolicyDoc
-			if err := json.Unmarshal([]byte(pol), &doc); err == nil && s.iamStore != nil {
-				arn := fmt.Sprintf("arn:aws:ec2:%s:%s:vpc-endpoint/%s", reg, acct, vpce.ID)
+			if err := json.Unmarshal([]byte(pol), &doc); err != nil {
+				writeEC2Error(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
+				return true
+			}
+			vpce.PolicyDocument = pol
+			if s.iamStore != nil {
+				arn := fmt.Sprintf("arn:aws:ec2:%s:%s:vpc-endpoint/%s", vpce.Region, acct, vpce.ID)
 				_ = s.iamStore.SetResourcePolicy(ctx, sid, arn, doc)
 				if s.eval != nil {
 					s.eval.Invalidate(sid)
 				}
 			}
 		}
-		_ = s.store.Put(ctx, sid, acct, reg, "vpce", vpce.ID, vpce)
+		if dnsStr := f.Get("PrivateDnsEnabled"); dnsStr != "" {
+			vpce.PrivateDNSEnabled = strings.EqualFold(dnsStr, "true")
+		}
+		addUnique := func(dst []string, vals []string) []string {
+			for _, v := range vals {
+				exists := false
+				for _, cur := range dst {
+					if cur == v {
+						exists = true
+						break
+					}
+				}
+				if !exists {
+					dst = append(dst, v)
+				}
+			}
+			return dst
+		}
+		removeItems := func(dst []string, vals []string) []string {
+			drop := make(map[string]bool, len(vals))
+			for _, v := range vals {
+				drop[v] = true
+			}
+			kept := make([]string, 0, len(dst))
+			for _, cur := range dst {
+				if !drop[cur] {
+					kept = append(kept, cur)
+				}
+			}
+			return kept
+		}
+		if addSubs := parseListParams(f, "AddSubnetId"); len(addSubs) > 0 {
+			for _, sidItem := range addSubs {
+				var sub Subnet
+				if ok, _ := s.store.Get(ctx, sid, "subnet", sidItem, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+					writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+sidItem)
+					return true
+				}
+			}
+			vpce.SubnetIDs = addUnique(vpce.SubnetIDs, addSubs)
+		}
+		if remSubs := parseListParams(f, "RemoveSubnetId"); len(remSubs) > 0 {
+			vpce.SubnetIDs = removeItems(vpce.SubnetIDs, remSubs)
+		}
+		if addSGs := parseListParams(f, "AddSecurityGroupId"); len(addSGs) > 0 {
+			for _, sgID := range addSGs {
+				var sg SecurityGroup
+				if ok, _ := s.store.Get(ctx, sid, "sg", sgID, &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+					writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+sgID)
+					return true
+				}
+			}
+			vpce.SecurityGroupIDs = addUnique(vpce.SecurityGroupIDs, addSGs)
+		}
+		if remSGs := parseListParams(f, "RemoveSecurityGroupId"); len(remSGs) > 0 {
+			vpce.SecurityGroupIDs = removeItems(vpce.SecurityGroupIDs, remSGs)
+		}
+		if addRtbs := parseListParams(f, "AddRouteTableId"); len(addRtbs) > 0 {
+			for _, rtbID := range addRtbs {
+				var rtb RouteTable
+				if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+					writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+rtbID)
+					return true
+				}
+				if vpce.Type == "Gateway" {
+					has := false
+					for _, rt := range rtb.Routes {
+						if rt.VpcEndpointID == vpce.ID {
+							has = true
+							break
+						}
+					}
+					if !has {
+						rtb.Routes = append(rtb.Routes, Route{DestinationPrefixList: vpce.ServiceName, VpcEndpointID: vpce.ID})
+						_ = s.store.Put(ctx, sid, acct, rtb.Region, "rtb", rtb.ID, rtb)
+					}
+				}
+			}
+			vpce.RouteTableIDs = addUnique(vpce.RouteTableIDs, addRtbs)
+		}
+		if remRtbs := parseListParams(f, "RemoveRouteTableId"); len(remRtbs) > 0 {
+			if vpce.Type == "Gateway" {
+				for _, rtbID := range remRtbs {
+					var rtb RouteTable
+					if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); ok && ownsAccount(rtb.AccountID, acct) {
+						kept := make([]Route, 0, len(rtb.Routes))
+						for _, rt := range rtb.Routes {
+							if rt.VpcEndpointID != vpce.ID {
+								kept = append(kept, rt)
+							}
+						}
+						rtb.Routes = kept
+						_ = s.store.Put(ctx, sid, acct, rtb.Region, "rtb", rtb.ID, rtb)
+					}
+				}
+			}
+			vpce.RouteTableIDs = removeItems(vpce.RouteTableIDs, remRtbs)
+		}
+		vpceReg := vpce.Region
+		if vpceReg == "" {
+			vpceReg = reg
+		}
+		_ = s.store.Put(ctx, sid, acct, vpceReg, "vpce", vpce.ID, vpce)
 		s.emit(sid, "vpce", vpce.ID)
 		writeEC2XML(w, http.StatusOK, `<ModifyVpcEndpointResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></ModifyVpcEndpointResponse>`)
 		return true
@@ -122,7 +237,25 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 		list, _ := ListTypedByAccount[VpcEndpoint](ctx, s.store, sid, acct, "vpce")
 		var items strings.Builder
 		for _, v := range list {
-			fmt.Fprintf(&items, `<item><vpcEndpointId>%s</vpcEndpointId><vpcId>%s</vpcId><vpcEndpointType>%s</vpcEndpointType><serviceName>%s</serviceName><state>%s</state></item>`, v.ID, v.VpcID, v.Type, xmlEsc(v.ServiceName), v.State)
+			if reg != "" && v.Region != "" && v.Region != reg {
+				continue
+			}
+			var subSet, rtbSet, sgSet strings.Builder
+			for _, id := range v.SubnetIDs {
+				fmt.Fprintf(&subSet, `<item>%s</item>`, xmlEsc(id))
+			}
+			for _, id := range v.RouteTableIDs {
+				fmt.Fprintf(&rtbSet, `<item>%s</item>`, xmlEsc(id))
+			}
+			for _, id := range v.SecurityGroupIDs {
+				fmt.Fprintf(&sgSet, `<item><groupId>%s</groupId></item>`, xmlEsc(id))
+			}
+			polXML := ""
+			if v.PolicyDocument != "" {
+				polXML = fmt.Sprintf(`<policyDocument>%s</policyDocument>`, xmlEsc(v.PolicyDocument))
+			}
+			fmt.Fprintf(&items, `<item><vpcEndpointId>%s</vpcEndpointId><vpcId>%s</vpcId><vpcEndpointType>%s</vpcEndpointType><serviceName>%s</serviceName><state>%s</state><privateDnsEnabled>%t</privateDnsEnabled><subnetIdSet>%s</subnetIdSet><routeTableIdSet>%s</routeTableIdSet><groupSet>%s</groupSet>%s%s</item>`,
+				v.ID, v.VpcID, v.Type, xmlEsc(v.ServiceName), v.State, v.PrivateDNSEnabled, subSet.String(), rtbSet.String(), sgSet.String(), polXML, formatTagSet(v.Tags))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcEndpointsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcEndpointSet>%s</vpcEndpointSet></DescribeVpcEndpointsResponse>`, items.String()))
 		return true

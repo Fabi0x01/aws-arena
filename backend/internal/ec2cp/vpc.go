@@ -428,17 +428,170 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			writeEC2Error(w, http.StatusBadRequest, "AddressLimitExceeded", "elastic IP pool exhausted")
 			return true
 		}
-		eip := ElasticIP{AllocationID: newID("eipalloc"), PublicIP: pubIP, AccountID: acct, Region: reg}
+		eip := ElasticIP{AllocationID: newID("eipalloc"), PublicIP: pubIP, AccountID: acct, Region: reg, Tags: parseTagSpecs(f)}
 		_ = s.store.Put(ctx, sid, acct, reg, "eip", eip.AllocationID, eip)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AllocateAddressResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><allocationId>%s</allocationId><publicIp>%s</publicIp><domain>vpc</domain></AllocateAddressResponse>`, eip.AllocationID, eip.PublicIP))
+		return true
+
+	case "DescribeAddresses":
+		eips, _ := ListTypedByAccount[ElasticIP](ctx, s.store, sid, acct, "eip")
+		allocIDs := parseListParams(f, "AllocationId")
+		pubIPs := parseListParams(f, "PublicIp")
+		filters := parseFilters(f)
+		var items strings.Builder
+		for _, e := range eips {
+			if reg != "" && e.Region != "" && e.Region != reg {
+				continue
+			}
+			if len(allocIDs) > 0 && !slices.Contains(allocIDs, e.AllocationID) {
+				continue
+			}
+			if len(pubIPs) > 0 && !slices.Contains(pubIPs, e.PublicIP) {
+				continue
+			}
+			if fv, ok := filters["allocation-id"]; ok && !slices.Contains(fv, e.AllocationID) {
+				continue
+			}
+			if fv, ok := filters["instance-id"]; ok && !slices.Contains(fv, e.InstanceID) {
+				continue
+			}
+			if !matchTagFilter(filters, e.Tags) {
+				continue
+			}
+			instXML := ""
+			if e.InstanceID != "" {
+				instXML = fmt.Sprintf(`<instanceId>%s</instanceId>`, xmlEsc(e.InstanceID))
+			}
+			assocXML := ""
+			if e.AssociationID != "" {
+				assocXML = fmt.Sprintf(`<associationId>%s</associationId>`, xmlEsc(e.AssociationID))
+			}
+			fmt.Fprintf(&items, `<item><allocationId>%s</allocationId><publicIp>%s</publicIp><domain>vpc</domain>%s%s%s</item>`,
+				e.AllocationID, e.PublicIP, instXML, assocXML, formatTagSet(e.Tags))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeAddressesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><addressesSet>%s</addressesSet></DescribeAddressesResponse>`, items.String()))
+		return true
+
+	case "AssociateAddress":
+		allocID := f.Get("AllocationId")
+		pubIP := f.Get("PublicIp")
+		instID := f.Get("InstanceId")
+		var eip ElasticIP
+		found := false
+		if allocID != "" {
+			if ok, _ := s.store.Get(ctx, sid, "eip", allocID, &eip); ok && ownsAccount(eip.AccountID, acct) && (reg == "" || eip.Region == "" || eip.Region == reg) {
+				found = true
+			}
+		} else if pubIP != "" {
+			eips, _ := ListTypedByAccount[ElasticIP](ctx, s.store, sid, acct, "eip")
+			for _, ex := range eips {
+				if ex.PublicIP == pubIP && (reg == "" || ex.Region == "" || ex.Region == reg) {
+					eip = ex
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidAllocationID.NotFound", "elastic IP not found")
+			return true
+		}
+		nats, _ := ListTypedByAccount[NatGateway](ctx, s.store, sid, acct, "nat")
+		for _, n := range nats {
+			if n.AllocationID == eip.AllocationID {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidAllocationID.InUse", "elastic IP is currently in use by NAT gateway "+n.ID)
+				return true
+			}
+		}
+		var inst Instance
+		if ok, _ := s.store.Get(ctx, sid, "instance", instID, &inst); !ok || !ownsAccount(inst.AccountID, acct) || (reg != "" && inst.Region != "" && inst.Region != reg) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidInstanceID.NotFound", "instance not found: "+instID)
+			return true
+		}
+		// Disassociate any previous EIP attached to this instance.
+		allEips, _ := ListTypedByAccount[ElasticIP](ctx, s.store, sid, acct, "eip")
+		for _, prev := range allEips {
+			if prev.InstanceID == inst.ID && prev.AllocationID != eip.AllocationID {
+				prev.InstanceID = ""
+				prev.AssociationID = ""
+				_ = s.store.Put(ctx, sid, acct, prev.Region, "eip", prev.AllocationID, prev)
+			}
+		}
+		eip.InstanceID = inst.ID
+		eip.AssociationID = newID("eipassoc")
+		eipReg := eip.Region
+		if eipReg == "" {
+			eipReg = reg
+		}
+		_ = s.store.Put(ctx, sid, acct, eipReg, "eip", eip.AllocationID, eip)
+		inst.PublicIP = eip.PublicIP
+		instReg := inst.Region
+		if instReg == "" {
+			instReg = reg
+		}
+		_ = s.store.Put(ctx, sid, acct, instReg, "instance", inst.ID, inst)
+		s.emit(sid, "instance", inst.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AssociateAddressResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return><associationId>%s</associationId></AssociateAddressResponse>`, eip.AssociationID))
+		return true
+
+	case "DisassociateAddress":
+		assocID := f.Get("AssociationId")
+		pubIP := f.Get("PublicIp")
+		allEips, _ := ListTypedByAccount[ElasticIP](ctx, s.store, sid, acct, "eip")
+		var target *ElasticIP
+		for i := range allEips {
+			if (reg != "" && allEips[i].Region != "" && allEips[i].Region != reg) {
+				continue
+			}
+			if (assocID != "" && allEips[i].AssociationID == assocID) || (pubIP != "" && allEips[i].PublicIP == pubIP) {
+				target = &allEips[i]
+				break
+			}
+		}
+		if target == nil {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidAssociationID.NotFound", "elastic IP association not found")
+			return true
+		}
+		prevInstID := target.InstanceID
+		target.InstanceID = ""
+		target.AssociationID = ""
+		tReg := target.Region
+		if tReg == "" {
+			tReg = reg
+		}
+		_ = s.store.Put(ctx, sid, acct, tReg, "eip", target.AllocationID, *target)
+		if prevInstID != "" {
+			var inst Instance
+			if ok, _ := s.store.Get(ctx, sid, "instance", prevInstID, &inst); ok && ownsAccount(inst.AccountID, acct) && inst.PublicIP == target.PublicIP {
+				inst.PublicIP = ""
+				instReg := inst.Region
+				if instReg == "" {
+					instReg = reg
+				}
+				_ = s.store.Put(ctx, sid, acct, instReg, "instance", inst.ID, inst)
+				s.emit(sid, "instance", inst.ID)
+			}
+		}
+		writeEC2XML(w, http.StatusOK, `<DisassociateAddressResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DisassociateAddressResponse>`)
 		return true
 
 	case "ReleaseAddress":
 		allocID := f.Get("AllocationId")
 		var eip ElasticIP
-		if ok, _ := s.store.Get(ctx, sid, "eip", allocID, &eip); !ok || !ownsAccount(eip.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "eip", allocID, &eip); !ok || !ownsAccount(eip.AccountID, acct) || (reg != "" && eip.Region != "" && eip.Region != reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidAllocationID.NotFound", "allocation not found: "+allocID)
 			return true
+		}
+		if eip.InstanceID != "" {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidAllocationID.InUse", "elastic IP is currently associated with instance "+eip.InstanceID)
+			return true
+		}
+		nats, _ := ListTypedByAccount[NatGateway](ctx, s.store, sid, acct, "nat")
+		for _, n := range nats {
+			if n.AllocationID == allocID {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidAllocationID.InUse", "elastic IP is currently in use by NAT gateway "+n.ID)
+				return true
+			}
 		}
 		_ = s.store.Delete(ctx, sid, "eip", allocID)
 		writeEC2XML(w, http.StatusOK, `<ReleaseAddressResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></ReleaseAddressResponse>`)
@@ -459,17 +612,20 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		privIP, _ := AllocateNextIP(sub.CidrBlock, s.store.UsedSubnetIPs(ctx, sid, subID))
-		nat := NatGateway{ID: newID("nat"), AccountID: acct, VpcID: sub.VpcID, SubnetID: subID, AllocationID: f.Get("AllocationId"), PrivateIP: privIP, State: "available"}
+		nat := NatGateway{ID: newID("nat"), AccountID: acct, Region: reg, VpcID: sub.VpcID, SubnetID: subID, AllocationID: f.Get("AllocationId"), PrivateIP: privIP, State: "available", Tags: parseTagSpecs(f)}
 		_ = s.store.Put(ctx, sid, acct, reg, "nat", nat.ID, nat)
 		s.emit(sid, "nat", nat.ID)
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateNatGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><natGateway><natGatewayId>%s</natGatewayId><vpcId>%s</vpcId><subnetId>%s</subnetId><state>available</state></natGateway></CreateNatGatewayResponse>`, nat.ID, nat.VpcID, nat.SubnetID))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateNatGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><natGateway><natGatewayId>%s</natGatewayId><vpcId>%s</vpcId><subnetId>%s</subnetId><state>available</state>%s</natGateway></CreateNatGatewayResponse>`, nat.ID, nat.VpcID, nat.SubnetID, formatTagSet(nat.Tags)))
 		return true
 
 	case "DescribeNatGateways":
 		nats, _ := ListTypedByAccount[NatGateway](ctx, s.store, sid, acct, "nat")
 		var items strings.Builder
 		for _, n := range nats {
-			fmt.Fprintf(&items, `<item><natGatewayId>%s</natGatewayId><vpcId>%s</vpcId><subnetId>%s</subnetId><state>%s</state></item>`, n.ID, n.VpcID, n.SubnetID, n.State)
+			if reg != "" && n.Region != "" && n.Region != reg {
+				continue
+			}
+			fmt.Fprintf(&items, `<item><natGatewayId>%s</natGatewayId><vpcId>%s</vpcId><subnetId>%s</subnetId><state>%s</state>%s</item>`, n.ID, n.VpcID, n.SubnetID, n.State, formatTagSet(n.Tags))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeNatGatewaysResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><natGatewaySet>%s</natGatewaySet></DescribeNatGatewaysResponse>`, items.String()))
 		return true
@@ -715,10 +871,10 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+reqVPCID)
 			return true
 		}
-		pcx := VpcPeering{ID: newID("pcx"), AccountID: acct, RequesterVpcID: reqVPCID, AccepterVpcID: f.Get("PeerVpcId"), Status: "pending-acceptance"}
+		pcx := VpcPeering{ID: newID("pcx"), AccountID: acct, Region: reg, RequesterVpcID: reqVPCID, AccepterVpcID: f.Get("PeerVpcId"), Status: "pending-acceptance", Tags: parseTagSpecs(f)}
 		_ = s.store.Put(ctx, sid, acct, reg, "peering", pcx.ID, pcx)
 		s.emit(sid, "peering", pcx.ID)
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateVpcPeeringConnectionResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnection><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><status><code>pending-acceptance</code></status></vpcPeeringConnection></CreateVpcPeeringConnectionResponse>`, pcx.ID))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateVpcPeeringConnectionResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnection><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><status><code>pending-acceptance</code></status>%s</vpcPeeringConnection></CreateVpcPeeringConnectionResponse>`, pcx.ID, formatTagSet(pcx.Tags)))
 		return true
 
 	case "AcceptVpcPeeringConnection":
@@ -748,7 +904,10 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		pcxs, _ := ListTypedByAccount[VpcPeering](ctx, s.store, sid, acct, "peering")
 		var items strings.Builder
 		for _, x := range pcxs {
-			fmt.Fprintf(&items, `<item><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><status><code>%s</code></status></item>`, x.ID, x.Status)
+			if reg != "" && x.Region != "" && x.Region != reg {
+				continue
+			}
+			fmt.Fprintf(&items, `<item><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><requesterVpcInfo><vpcId>%s</vpcId></requesterVpcInfo><accepterVpcInfo><vpcId>%s</vpcId></accepterVpcInfo><status><code>%s</code></status>%s</item>`, x.ID, xmlEsc(x.RequesterVpcID), xmlEsc(x.AccepterVpcID), x.Status, formatTagSet(x.Tags))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcPeeringConnectionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnectionSet>%s</vpcPeeringConnectionSet></DescribeVpcPeeringConnectionsResponse>`, items.String()))
 		return true

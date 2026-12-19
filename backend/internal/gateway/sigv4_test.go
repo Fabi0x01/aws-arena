@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
 func TestSignRequestV4SignsAllXAmzHeaders(t *testing.T) {
@@ -77,4 +79,43 @@ func TestParseSigV4CLIv2Variants(t *testing.T) {
 			t.Fatalf("unexpected presigned parse: ak=%s region=%s svc=%s presigned=%v err=%v", ak, region, svc, presigned, err)
 		}
 	})
+}
+
+func TestPresignRequestV4RoundTripAndExpiry(t *testing.T) {
+	caller := &sts.CallerIdentity{
+		AccessKeyID:     "AKIAEXAMPLE",
+		SecretAccessKey: "SECRETEXAMPLE",
+	}
+	now := time.Now().UTC()
+	signed, err := PresignRequestV4("http://127.0.0.1:4566/my-bucket/dir/hello.txt", http.MethodGet, caller.AccessKeyID, caller.SecretAccessKey, "", "us-east-1", "s3", 300, now)
+	if err != nil {
+		t.Fatalf("PresignRequestV4: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, signed, nil)
+	if err := VerifySigV4(req, nil, caller); err != nil {
+		t.Fatalf("expected fresh presigned URL to verify, got %v", err)
+	}
+
+	expiredURL, err := PresignRequestV4("http://127.0.0.1:4566/my-bucket/hello.txt", http.MethodGet, caller.AccessKeyID, caller.SecretAccessKey, "", "us-east-1", "s3", 60, now.Add(-10*time.Minute))
+	if err != nil {
+		t.Fatalf("PresignRequestV4 expired: %v", err)
+	}
+	expReq := httptest.NewRequest(http.MethodGet, expiredURL, nil)
+	if err := VerifySigV4(expReq, nil, caller); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expected expired error, got %v", err)
+	}
+
+	// Malformed X-Amz-Date and X-Amz-Expires must be rejected explicitly.
+	badDate := strings.Replace(signed, "X-Amz-Date="+now.Format("20060102T150405Z"), "X-Amz-Date=notadate", 1)
+	if err := VerifySigV4(httptest.NewRequest(http.MethodGet, badDate, nil), nil, caller); err == nil || !strings.Contains(err.Error(), "X-Amz-Date") {
+		t.Fatalf("expected invalid X-Amz-Date error, got %v", err)
+	}
+	badExp := strings.Replace(signed, "X-Amz-Expires=300", "X-Amz-Expires=abc", 1)
+	if err := VerifySigV4(httptest.NewRequest(http.MethodGet, badExp, nil), nil, caller); err == nil || !strings.Contains(err.Error(), "X-Amz-Expires") {
+		t.Fatalf("expected invalid X-Amz-Expires error for abc, got %v", err)
+	}
+	overExp := strings.Replace(signed, "X-Amz-Expires=300", "X-Amz-Expires=999999", 1)
+	if err := VerifySigV4(httptest.NewRequest(http.MethodGet, overExp, nil), nil, caller); err == nil || !strings.Contains(err.Error(), "X-Amz-Expires") {
+		t.Fatalf("expected invalid X-Amz-Expires error for 999999, got %v", err)
+	}
 }

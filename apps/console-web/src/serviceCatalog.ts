@@ -74,6 +74,13 @@ export const SERVICE_CATALOG: ServiceDef[] = [
       },
       {
         type: "section",
+        text: "Images",
+        items: [
+          { type: "link", text: "AMIs", href: "#ec2/amis" },
+        ],
+      },
+      {
+        type: "section",
         text: "Elastic Block Store",
         items: [
           { type: "link", text: "Volumes", href: "#ec2/volumes" },
@@ -86,6 +93,7 @@ export const SERVICE_CATALOG: ServiceDef[] = [
         items: [
           { type: "link", text: "Security Groups", href: "#ec2/security-groups" },
           { type: "link", text: "Elastic IPs", href: "#ec2/eips" },
+          { type: "link", text: "Key Pairs", href: "#ec2/key-pairs" },
         ],
       },
       {
@@ -201,6 +209,7 @@ export const SERVICE_CATALOG: ServiceDef[] = [
           { type: "link", text: "Elastic IPs", href: "#vpc/eips" },
           { type: "link", text: "Peering connections", href: "#vpc/peerings" },
           { type: "link", text: "Endpoints", href: "#vpc/endpoints" },
+          { type: "link", text: "Flow Logs", href: "#vpc/flow-logs" },
         ],
       },
       {
@@ -540,9 +549,12 @@ export const FEATURE_SEARCH_INDEX: FeatureSearchItem[] = [
   { serviceId: "vpc", view: "eips", title: "VPC > Elastic IPs", keywords: "eip elastic ip public address" },
   { serviceId: "vpc", view: "peerings", title: "VPC > Peering connections", keywords: "peering pcx" },
   { serviceId: "vpc", view: "endpoints", title: "VPC > Endpoints (VPCE)", keywords: "endpoint vpce privatelink gateway interface policy" },
+  { serviceId: "vpc", view: "flow-logs", title: "VPC > Flow Logs", keywords: "flow log traffic accept reject" },
   { serviceId: "vpc", view: "nacls", title: "VPC > Network ACLs", keywords: "nacl acl stateless rule" },
   { serviceId: "vpc", view: "security-groups", title: "VPC > Security groups", keywords: "security group sg firewall inbound outbound" },
-  { serviceId: "ec2", view: "instances", title: "EC2 > Instances", keywords: "ec2 vm instance connect start stop terminate" },
+  { serviceId: "ec2", view: "instances", title: "EC2 > Instances", keywords: "ec2 vm instance connect start stop terminate reboot" },
+  { serviceId: "ec2", view: "amis", title: "EC2 > AMIs", keywords: "ami image launch snapshot" },
+  { serviceId: "ec2", view: "key-pairs", title: "EC2 > Key Pairs", keywords: "keypair ssh pem rsa ed25519" },
   { serviceId: "ec2", view: "launch", title: "EC2 > Launch an instance", keywords: "launch wizard ami userdata" },
   { serviceId: "ec2", view: "volumes", title: "EC2 > EBS Volumes", keywords: "ebs volume disk encrypted attach" },
   { serviceId: "ec2", view: "snapshots", title: "EC2 > Snapshots", keywords: "snapshot backup" },

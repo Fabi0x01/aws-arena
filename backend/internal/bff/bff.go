@@ -3,6 +3,7 @@ package bff
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -481,6 +482,8 @@ func (h *Handler) routes() {
 		sgs = filterRegionSlice(sgs, reg, func(x ec2cp.SecurityGroup) string { return x.Region })
 		acls = filterRegionSlice(acls, reg, func(x ec2cp.NetworkAcl) string { return x.Region })
 		vpces = filterRegionSlice(vpces, reg, func(x ec2cp.VpcEndpoint) string { return x.Region })
+		flowLogs, _ := ec2cp.ListTypedByAccount[ec2cp.FlowLog](r.Context(), h.deps.EC2Store, sess.ID, acct, "flowlog")
+		flowLogs = filterRegionSlice(flowLogs, reg, func(x ec2cp.FlowLog) string { return x.Region })
 		filteredPeerings := make([]ec2cp.VpcPeering, 0, len(peerings))
 		for _, p := range peerings {
 			if vpcSet[p.RequesterVpcID] || vpcSet[p.AccepterVpcID] {
@@ -493,7 +496,7 @@ func (h *Handler) routes() {
 			"vpcs": vpcs, "subnets": subnets, "route_tables": rtbs,
 			"internet_gateways": igws, "nat_gateways": nats, "elastic_ips": eips,
 			"vpc_peerings": peerings, "security_groups": sgs, "network_acls": acls,
-			"vpc_endpoints": vpces,
+			"vpc_endpoints": vpces, "flow_logs": flowLogs,
 		})
 	})
 
@@ -503,7 +506,18 @@ func (h *Handler) routes() {
 		reg := h.resolveRegion(r, sess)
 		insts, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](r.Context(), h.deps.EC2Store, sess.ID, acct, "instance")
 		insts = filterRegionSlice(insts, reg, func(x ec2cp.Instance) string { return x.Region })
-		writeJSON(w, http.StatusOK, map[string]any{"region": reg, "instances": insts})
+		kps, _ := ec2cp.ListTypedByAccount[ec2cp.KeyPair](r.Context(), h.deps.EC2Store, sess.ID, acct, "keypair")
+		kps = filterRegionSlice(kps, reg, func(x ec2cp.KeyPair) string { return x.Region })
+		imgs := ec2cp.BuiltInImages(reg)
+		customImgs, _ := ec2cp.ListTypedByAccount[ec2cp.Image](r.Context(), h.deps.EC2Store, sess.ID, acct, "image")
+		imgs = append(imgs, filterRegionSlice(customImgs, reg, func(x ec2cp.Image) string { return x.Region })...)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"region":             reg,
+			"instances":          insts,
+			"key_pairs":          kps,
+			"images":             imgs,
+			"availability_zones": ec2cp.AvailabilityZonesForRegion(reg),
+		})
 	})
 
 	h.mux.HandleFunc("GET /api/console/ec2/volumes", func(w http.ResponseWriter, r *http.Request) {
@@ -824,18 +838,177 @@ func (h *Handler) routes() {
 		writeJSON(w, http.StatusOK, map[string]any{"policy": body})
 	})
 
+	h.mux.HandleFunc("GET /api/console/s3/buckets/{bucket}/config", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusOK, map[string]any{})
+			return
+		}
+		bucket := url.PathEscape(r.PathValue("bucket"))
+		pReg := primaryRegion(sess)
+		getXML := func(sub string) string {
+			code, body := h.callGateway(r.Context(), caller, pReg, "s3", http.MethodGet, "/"+bucket+"?"+sub, nil, nil)
+			if code >= 400 {
+				return ""
+			}
+			return body
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"versioning_xml":          getXML("versioning"),
+			"encryption_xml":          getXML("encryption"),
+			"public_access_block_xml": getXML("publicAccessBlock"),
+			"cors_xml":                getXML("cors"),
+			"lifecycle_xml":           getXML("lifecycle"),
+			"tagging_xml":             getXML("tagging"),
+		})
+	})
+
+	h.mux.HandleFunc("GET /api/console/s3/buckets/{bucket}/versions", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"versions": []any{}, "xml": ""})
+			return
+		}
+		bucket := url.PathEscape(r.PathValue("bucket"))
+		path := "/" + bucket + "?versions"
+		if pfx := r.URL.Query().Get("prefix"); pfx != "" {
+			path += "&prefix=" + url.QueryEscape(pfx)
+		}
+		code, xmlBody := h.callGateway(r.Context(), caller, primaryRegion(sess), "s3", http.MethodGet, path, nil, nil)
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": xmlBody})
+			return
+		}
+		versions := parseXMLBlocks(xmlBody, "Version", []string{"Key", "VersionId", "IsLatest", "LastModified", "Size", "ETag"})
+		writeJSON(w, http.StatusOK, map[string]any{"versions": versions, "xml": xmlBody})
+	})
+
+	h.mux.HandleFunc("GET /api/console/s3/buckets/{bucket}/object/meta", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
+		bucket := r.PathValue("bucket")
+		key := r.URL.Query().Get("key")
+		if key == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "key query parameter is required"})
+			return
+		}
+		reqPath, err := escapeS3Key(key)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		pReg := primaryRegion(sess)
+		fullPath := "/" + url.PathEscape(bucket) + "/" + reqPath
+		headReq, err := http.NewRequestWithContext(r.Context(), http.MethodHead, fullPath, nil)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		stampSessionToken(headReq, caller)
+		gateway.SignRequestV4(headReq, nil, caller.AccessKeyID, caller.SecretAccessKey, pReg, "s3", time.Now().UTC())
+		rec := httptest.NewRecorder()
+		h.deps.Gateway.ServeHTTP(rec, headReq)
+		if rec.Code >= 400 {
+			writeJSON(w, rec.Code, map[string]string{"error": rec.Body.String()})
+			return
+		}
+		headers := map[string]string{}
+		for _, k := range []string{"Content-Type", "Content-Length", "ETag", "Last-Modified", "X-Amz-Server-Side-Encryption", "X-Amz-Version-Id"} {
+			if v := rec.Header().Get(k); v != "" {
+				headers[k] = v
+			}
+		}
+		tCode, tBody := h.callGateway(r.Context(), caller, pReg, "s3", http.MethodGet, fullPath+"?tagging", nil, nil)
+		tags := []map[string]string{}
+		if tCode < 400 {
+			tags = parseXMLBlocks(tBody, "Tag", []string{"Key", "Value"})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"key": key, "headers": headers, "tags": tags})
+	})
+
+	h.mux.HandleFunc("POST /api/console/s3/buckets/{bucket}/presign", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		if caller == nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller"})
+			return
+		}
+		var req struct {
+			Key       string `json:"key"`
+			ExpiresIn int    `json:"expires_in"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if req.Key == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "key is required"})
+			return
+		}
+		reqPath, err := escapeS3Key(req.Key)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		exp := req.ExpiresIn
+		if exp <= 0 {
+			exp = 3600
+		}
+		if exp < 60 {
+			exp = 60
+		}
+		if exp > 604800 {
+			exp = 604800
+		}
+		base := strings.TrimRight(sess.GatewayURL, "/")
+		rawURL := base + "/" + url.PathEscape(r.PathValue("bucket")) + "/" + reqPath
+		now := time.Now().UTC()
+		signedURL, err := gateway.PresignRequestV4(rawURL, http.MethodGet, caller.AccessKeyID, caller.SecretAccessKey, caller.SessionToken, primaryRegion(sess), "s3", exp, now)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"url":        signedURL,
+			"expires_in": exp,
+			"expires_at": now.Add(time.Duration(exp) * time.Second).Format(time.RFC3339),
+		})
+	})
+
 	h.mux.HandleFunc("GET /api/console/kms/keys", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"keys": []any{}})
+			writeJSON(w, http.StatusOK, map[string]any{"Keys": []any{}, "Aliases": []any{}})
 			return
 		}
+		reg := h.resolveRegion(r, sess)
 		hdrs := map[string]string{"X-Amz-Target": "TrentService.ListKeys", "Content-Type": "application/x-amz-json-1.1"}
-		code, body := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "kms", http.MethodPost, "/", hdrs, []byte("{}"))
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(code)
-		_, _ = w.Write([]byte(body))
+		code, body := h.callGateway(r.Context(), caller, reg, "kms", http.MethodPost, "/", hdrs, []byte("{}"))
+		if code >= 400 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		out := map[string]any{}
+		_ = json.Unmarshal([]byte(body), &out)
+		aHdrs := map[string]string{"X-Amz-Target": "TrentService.ListAliases", "Content-Type": "application/x-amz-json-1.1"}
+		if aCode, aBody := h.callGateway(r.Context(), caller, reg, "kms", http.MethodPost, "/", aHdrs, []byte("{}")); aCode < 400 {
+			var ar struct {
+				Aliases []any `json:"Aliases"`
+			}
+			if json.Unmarshal([]byte(aBody), &ar) == nil && ar.Aliases != nil {
+				out["Aliases"] = ar.Aliases
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
 	})
 
 	handleKMSKey := func(w http.ResponseWriter, r *http.Request, keyID string) {
@@ -872,7 +1045,49 @@ func (h *Handler) routes() {
 			writeJSON(w, dCode, map[string]string{"error": dBody})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"metadata": meta, "policy": polStr})
+		reg := h.resolveRegion(r, sess)
+		kmsCall := func(target string) map[string]any {
+			hdrs := map[string]string{"X-Amz-Target": "TrentService." + target, "Content-Type": "application/x-amz-json-1.1"}
+			c, b := h.callGateway(r.Context(), caller, reg, "kms", http.MethodPost, "/", hdrs, payload)
+			if c >= 400 {
+				return nil
+			}
+			var m map[string]any
+			if json.Unmarshal([]byte(b), &m) == nil {
+				return m
+			}
+			return nil
+		}
+		aliases := []any{}
+		if am := kmsCall("ListAliases"); am != nil {
+			if arr, ok := am["Aliases"].([]any); ok {
+				aliases = arr
+			}
+		}
+		rotEnabled := false
+		if rm := kmsCall("GetKeyRotationStatus"); rm != nil {
+			rotEnabled, _ = rm["KeyRotationEnabled"].(bool)
+		}
+		grants := []any{}
+		if gm := kmsCall("ListGrants"); gm != nil {
+			if arr, ok := gm["Grants"].([]any); ok {
+				grants = arr
+			}
+		}
+		tags := []any{}
+		if tm := kmsCall("ListResourceTags"); tm != nil {
+			if arr, ok := tm["Tags"].([]any); ok {
+				tags = arr
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"metadata":         meta,
+			"policy":           polStr,
+			"aliases":          aliases,
+			"rotation_enabled": rotEnabled,
+			"grants":           grants,
+			"tags":             tags,
+		})
 	}
 	h.mux.HandleFunc("GET /api/console/kms/key", func(w http.ResponseWriter, r *http.Request) {
 		handleKMSKey(w, r, r.URL.Query().Get("keyId"))
@@ -1036,6 +1251,13 @@ func (h *Handler) routes() {
 			rawReq.Header.Set(k, v)
 		}
 		sigService := mapSigV4Service(req.Service)
+		if sigService == "s3" && method == http.MethodPut && rawReq.Header.Get("Content-MD5") == "" && len(rawBody) > 0 {
+			q := rawReq.URL.Query()
+			if q.Has("cors") || q.Has("lifecycle") || q.Has("tagging") || q.Has("encryption") || q.Has("publicAccessBlock") || q.Has("versioning") {
+				sum := md5.Sum(rawBody)
+				rawReq.Header.Set("Content-MD5", base64.StdEncoding.EncodeToString(sum[:]))
+			}
+		}
 		stampSessionToken(rawReq, caller)
 		gateway.SignRequestV4(rawReq, rawBody, caller.AccessKeyID, caller.SecretAccessKey, reg, sigService, time.Now().UTC())
 		// Gate against the ACTUAL classified wire request, not client-declared service/action.

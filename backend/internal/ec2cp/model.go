@@ -42,21 +42,25 @@ type InternetGateway struct {
 }
 
 type ElasticIP struct {
-	AllocationID string `json:"allocation_id"`
-	PublicIP     string `json:"public_ip"`
-	AccountID    string `json:"account_id"`
-	Region       string `json:"region"`
-	InstanceID   string `json:"instance_id,omitempty"`
+	AllocationID  string            `json:"allocation_id"`
+	AssociationID string            `json:"association_id,omitempty"`
+	PublicIP      string            `json:"public_ip"`
+	AccountID     string            `json:"account_id"`
+	Region        string            `json:"region"`
+	InstanceID    string            `json:"instance_id,omitempty"`
+	Tags          map[string]string `json:"tags,omitempty"`
 }
 
 type NatGateway struct {
-	ID           string `json:"id"`
-	AccountID    string `json:"account_id,omitempty"`
-	VpcID        string `json:"vpc_id"`
-	SubnetID     string `json:"subnet_id"`
-	AllocationID string `json:"allocation_id,omitempty"`
-	PrivateIP    string `json:"private_ip"`
-	State        string `json:"state"`
+	ID           string            `json:"id"`
+	AccountID    string            `json:"account_id,omitempty"`
+	Region       string            `json:"region,omitempty"`
+	VpcID        string            `json:"vpc_id"`
+	SubnetID     string            `json:"subnet_id"`
+	AllocationID string            `json:"allocation_id,omitempty"`
+	PrivateIP    string            `json:"private_ip"`
+	State        string            `json:"state"`
+	Tags         map[string]string `json:"tags,omitempty"`
 }
 
 type Route struct {
@@ -80,11 +84,13 @@ type RouteTable struct {
 }
 
 type VpcPeering struct {
-	ID             string `json:"id"`
-	AccountID      string `json:"account_id,omitempty"`
-	RequesterVpcID string `json:"requester_vpc_id"`
-	AccepterVpcID  string `json:"accepter_vpc_id"`
-	Status         string `json:"status"` // pending-acceptance, active
+	ID             string            `json:"id"`
+	AccountID      string            `json:"account_id,omitempty"`
+	Region         string            `json:"region,omitempty"`
+	RequesterVpcID string            `json:"requester_vpc_id"`
+	AccepterVpcID  string            `json:"accepter_vpc_id"`
+	Status         string            `json:"status"` // pending-acceptance, active
+	Tags           map[string]string `json:"tags,omitempty"`
 }
 
 type SGRule struct {
@@ -154,12 +160,14 @@ type Instance struct {
 	AvailabilityZone      string            `json:"availability_zone"`
 	ImageID               string            `json:"image_id"`
 	InstanceType          string            `json:"instance_type"`
+	KeyName               string            `json:"key_name,omitempty"`
 	PrivateIP             string            `json:"private_ip"`
 	PublicIP              string            `json:"public_ip,omitempty"`
 	SecurityGroupIDs      []string          `json:"security_group_ids"`
 	IamInstanceProfileARN string            `json:"iam_instance_profile_arn,omitempty"`
 	UserData              string            `json:"user_data,omitempty"` // base64
 	HttpTokens            string            `json:"http_tokens"`         // required | optional
+	DisableApiTermination bool              `json:"disable_api_termination,omitempty"`
 	State                 string            `json:"state"`               // running, stopped, terminated
 	ContainerID           string            `json:"container_id,omitempty"`
 	Tags                  map[string]string `json:"tags,omitempty"`
@@ -171,6 +179,8 @@ type Volume struct {
 	Region           string            `json:"region"`
 	AvailabilityZone string            `json:"availability_zone"`
 	SizeGB           int               `json:"size_gb"`
+	VolumeType       string            `json:"volume_type,omitempty"`
+	Iops             int               `json:"iops,omitempty"`
 	Encrypted        bool              `json:"encrypted"`
 	KmsKeyID         string            `json:"kms_key_id,omitempty"`
 	State            string            `json:"state"` // available, in-use
@@ -180,13 +190,56 @@ type Volume struct {
 }
 
 type Snapshot struct {
-	ID          string `json:"id"`
-	VolumeID    string `json:"volume_id"`
-	AccountID   string `json:"account_id"`
-	Region      string `json:"region"`
-	SizeGB      int    `json:"size_gb"`
-	Encrypted   bool   `json:"encrypted"`
-	KmsKeyID    string `json:"kms_key_id,omitempty"`
-	Description string `json:"description,omitempty"`
-	State       string `json:"state"`
+	ID          string            `json:"id"`
+	VolumeID    string            `json:"volume_id"`
+	AccountID   string            `json:"account_id"`
+	Region      string            `json:"region"`
+	SizeGB      int               `json:"size_gb"`
+	Encrypted   bool              `json:"encrypted"`
+	KmsKeyID    string            `json:"kms_key_id,omitempty"`
+	Description string            `json:"description,omitempty"`
+	State       string            `json:"state"`
+	Tags        map[string]string `json:"tags,omitempty"`
+}
+
+type KeyPair struct {
+	ID          string            `json:"id"`
+	AccountID   string            `json:"account_id"`
+	Region      string            `json:"region"`
+	Name        string            `json:"name"`
+	KeyType     string            `json:"key_type"` // rsa | ed25519
+	Fingerprint string            `json:"fingerprint"`
+	PublicKey   string            `json:"public_key,omitempty"`
+	CreatedAt   string            `json:"created_at"`
+	Tags        map[string]string `json:"tags,omitempty"`
+}
+
+type Image struct {
+	ID             string            `json:"id"`
+	AccountID      string            `json:"account_id"`
+	Region         string            `json:"region"`
+	Name           string            `json:"name"`
+	Description    string            `json:"description,omitempty"`
+	State          string            `json:"state"`
+	Architecture   string            `json:"architecture"`
+	OwnerID        string            `json:"owner_id"`
+	RootSnapshotID string            `json:"root_snapshot_id,omitempty"`
+	BuiltIn        bool              `json:"built_in,omitempty"`
+	CreatedAt      string            `json:"created_at"`
+	Tags           map[string]string `json:"tags,omitempty"`
+}
+
+type FlowLog struct {
+	ID                 string            `json:"id"`
+	AccountID          string            `json:"account_id"`
+	Region             string            `json:"region"`
+	ResourceID         string            `json:"resource_id"`
+	ResourceType       string            `json:"resource_type"` // VPC | Subnet
+	TrafficType        string            `json:"traffic_type"`  // ACCEPT | REJECT | ALL
+	LogDestinationType string            `json:"log_destination_type"`
+	LogGroupName       string            `json:"log_group_name,omitempty"`
+	LogDestination     string            `json:"log_destination,omitempty"`
+	Status             string            `json:"status"`
+	CreatedAt          string            `json:"created_at"`
+	Tags               map[string]string `json:"tags,omitempty"`
 }

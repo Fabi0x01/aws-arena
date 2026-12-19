@@ -47,7 +47,7 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		}
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
-			for _, key := range []string{"KeyId", "ResourceArn", "StreamARN", "stateMachineArn"} {
+			for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "stateMachineArn"} {
 				if v, ok := payload[key].(string); ok && v != "" {
 					p.ResourceARNs = append(p.ResourceARNs, v)
 				}
@@ -537,6 +537,75 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
 			return
 		}
+		switch {
+		case q.Has("versioning"):
+			if r.Method == http.MethodPut {
+				p.Operation, p.Action = "PutBucketVersioning", "s3:PutBucketVersioning"
+			} else {
+				p.Operation, p.Action = "GetBucketVersioning", "s3:GetBucketVersioning"
+			}
+			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
+			return
+		case q.Has("versions"):
+			p.Operation, p.Action = "ListObjectVersions", "s3:ListBucketVersions"
+			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
+			return
+		case q.Has("encryption"):
+			switch r.Method {
+			case http.MethodPut:
+				p.Operation, p.Action = "PutBucketEncryption", "s3:PutEncryptionConfiguration"
+			case http.MethodDelete:
+				p.Operation, p.Action = "DeleteBucketEncryption", "s3:PutEncryptionConfiguration"
+			default:
+				p.Operation, p.Action = "GetBucketEncryption", "s3:GetEncryptionConfiguration"
+			}
+			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
+			return
+		case q.Has("publicAccessBlock"):
+			switch r.Method {
+			case http.MethodPut:
+				p.Operation, p.Action = "PutPublicAccessBlock", "s3:PutBucketPublicAccessBlock"
+			case http.MethodDelete:
+				p.Operation, p.Action = "DeletePublicAccessBlock", "s3:PutBucketPublicAccessBlock"
+			default:
+				p.Operation, p.Action = "GetPublicAccessBlock", "s3:GetBucketPublicAccessBlock"
+			}
+			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
+			return
+		case q.Has("cors"):
+			switch r.Method {
+			case http.MethodPut:
+				p.Operation, p.Action = "PutBucketCors", "s3:PutBucketCORS"
+			case http.MethodDelete:
+				p.Operation, p.Action = "DeleteBucketCors", "s3:PutBucketCORS"
+			default:
+				p.Operation, p.Action = "GetBucketCors", "s3:GetBucketCORS"
+			}
+			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
+			return
+		case q.Has("lifecycle"):
+			switch r.Method {
+			case http.MethodPut:
+				p.Operation, p.Action = "PutBucketLifecycleConfiguration", "s3:PutLifecycleConfiguration"
+			case http.MethodDelete:
+				p.Operation, p.Action = "DeleteBucketLifecycle", "s3:PutLifecycleConfiguration"
+			default:
+				p.Operation, p.Action = "GetBucketLifecycleConfiguration", "s3:GetLifecycleConfiguration"
+			}
+			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
+			return
+		case q.Has("tagging"):
+			switch r.Method {
+			case http.MethodPut:
+				p.Operation, p.Action = "PutBucketTagging", "s3:PutBucketTagging"
+			case http.MethodDelete:
+				p.Operation, p.Action = "DeleteBucketTagging", "s3:PutBucketTagging"
+			default:
+				p.Operation, p.Action = "GetBucketTagging", "s3:GetBucketTagging"
+			}
+			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
+			return
+		}
 		switch r.Method {
 		case http.MethodPut:
 			p.Operation = "CreateBucket"
@@ -556,6 +625,33 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 	}
 
 	p.ResourceARNs = []string{"arn:aws:s3:::" + bucket + "/" + key}
+	switch {
+	case q.Has("tagging"):
+		switch r.Method {
+		case http.MethodPut:
+			p.Operation, p.Action = "PutObjectTagging", "s3:PutObjectTagging"
+		case http.MethodDelete:
+			p.Operation, p.Action = "DeleteObjectTagging", "s3:DeleteObjectTagging"
+		default:
+			p.Operation, p.Action = "GetObjectTagging", "s3:GetObjectTagging"
+		}
+		return
+	case q.Has("uploads"):
+		p.Operation, p.Action = "CreateMultipartUpload", "s3:PutObject"
+		return
+	case q.Has("uploadId"):
+		switch r.Method {
+		case http.MethodPut:
+			p.Operation, p.Action = "UploadPart", "s3:PutObject"
+		case http.MethodPost:
+			p.Operation, p.Action = "CompleteMultipartUpload", "s3:PutObject"
+		case http.MethodDelete:
+			p.Operation, p.Action = "AbortMultipartUpload", "s3:AbortMultipartUpload"
+		default:
+			p.Operation, p.Action = "ListParts", "s3:ListMultipartUploadParts"
+		}
+		return
+	}
 	switch r.Method {
 	case http.MethodPut:
 		p.Operation = "PutObject"
