@@ -62,6 +62,41 @@ func (s *Store) Delete(ctx context.Context, sessionID, kind, id string) error {
 	return err
 }
 
+func (s *Store) ListRawByAccount(ctx context.Context, sessionID, accountID, kind string) ([]json.RawMessage, error) {
+	rows, err := s.db.DB().QueryContext(ctx,
+		`SELECT data_json FROM ec2_resources WHERE session_id=? AND account_id=? AND kind=?`,
+		sessionID, accountID, kind,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []json.RawMessage
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		out = append(out, json.RawMessage(raw))
+	}
+	return out, rows.Err()
+}
+
+func ListTypedByAccount[T any](ctx context.Context, s *Store, sessionID, accountID, kind string) ([]T, error) {
+	raws, err := s.ListRawByAccount(ctx, sessionID, accountID, kind)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]T, 0, len(raws))
+	for _, r := range raws {
+		var v T
+		if err := json.Unmarshal(r, &v); err == nil {
+			out = append(out, v)
+		}
+	}
+	return out, nil
+}
+
 func (s *Store) ListRaw(ctx context.Context, sessionID, kind string) ([]json.RawMessage, error) {
 	rows, err := s.db.DB().QueryContext(ctx,
 		`SELECT data_json FROM ec2_resources WHERE session_id=? AND kind=?`,

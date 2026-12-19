@@ -73,7 +73,7 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 		return true
 
 	case "DescribeVolumes":
-		vols, _ := ListTyped[Volume](ctx, s.store, sid, "volume")
+		vols, _ := ListTypedByAccount[Volume](ctx, s.store, sid, acct, "volume")
 		var items strings.Builder
 		for _, v := range vols {
 			attXML := ""
@@ -98,7 +98,7 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 		return true
 
 	case "DescribeSnapshots":
-		snaps, _ := ListTyped[Snapshot](ctx, s.store, sid, "snapshot")
+		snaps, _ := ListTypedByAccount[Snapshot](ctx, s.store, sid, acct, "snapshot")
 		var items strings.Builder
 		for _, sn := range snaps {
 			fmt.Fprintf(&items, `<item><snapshotId>%s</snapshotId><volumeId>%s</volumeId><status>%s</status><encrypted>%t</encrypted></item>`, sn.ID, sn.VolumeID, sn.State, sn.Encrypted)

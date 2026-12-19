@@ -107,7 +107,7 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 		return true
 
 	case "DescribeVpcEndpoints":
-		list, _ := ListTyped[VpcEndpoint](ctx, s.store, sid, "vpce")
+		list, _ := ListTypedByAccount[VpcEndpoint](ctx, s.store, sid, acct, "vpce")
 		var items strings.Builder
 		for _, v := range list {
 			fmt.Fprintf(&items, `<item><vpcEndpointId>%s</vpcEndpointId><vpcId>%s</vpcId><vpcEndpointType>%s</vpcEndpointType><serviceName>%s</serviceName><state>%s</state></item>`, v.ID, v.VpcID, v.Type, xmlEsc(v.ServiceName), v.State)

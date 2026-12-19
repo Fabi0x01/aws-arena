@@ -289,3 +289,23 @@ func TestEC2ValidationNACLAssociationDescribeAndVPCECleanup(t *testing.T) {
 		t.Fatalf("expected VPCE resource policy deleted, got %+v", doc)
 	}
 }
+
+func TestEC2DescribeScopedByAccountID(t *testing.T) {
+	svc, _, _, _, caller1 := newTestEC2(t, nil)
+	caller2 := &sts.CallerIdentity{
+		SessionID:    caller1.SessionID,
+		AccountID:    "222222222222",
+		PrincipalARN: "arn:aws:iam::222222222222:role/Admin",
+	}
+	vpc1 := extractXMLTag(callEC2(t, svc, caller1, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.1.0.0/16"}}).Body.String(), "vpcId")
+	vpc2 := extractXMLTag(callEC2(t, svc, caller2, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.2.0.0/16"}}).Body.String(), "vpcId")
+
+	d1 := callEC2(t, svc, caller1, url.Values{"Action": {"DescribeVpcs"}}).Body.String()
+	d2 := callEC2(t, svc, caller2, url.Values{"Action": {"DescribeVpcs"}}).Body.String()
+	if !strings.Contains(d1, vpc1) || strings.Contains(d1, vpc2) {
+		t.Fatalf("account 1 should only see %s, got %s", vpc1, d1)
+	}
+	if !strings.Contains(d2, vpc2) || strings.Contains(d2, vpc1) {
+		t.Fatalf("account 2 should only see %s, got %s", vpc2, d2)
+	}
+}

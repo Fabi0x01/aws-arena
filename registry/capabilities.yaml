@@ -159,8 +159,47 @@ services:
       - { name: CreateGrant, tier: emulator-native-dataplane, verified: true, check_types: [iam_simulate_call] }
 
   - id: organizations
-    display_name: Organizations (Milestone 2)
+    display_name: Organizations
     protocol: json-1.1
-    tier: unsupported
+    tier: go-authoritative
     operations:
-      - { name: CreateAccount, tier: unsupported, verified: false, check_types: [] }
+      - { name: CreateOrganization, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeOrganization, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListRoots, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateOrganizationalUnit, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListOrganizationalUnitsForParent, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeOrganizationalUnit, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteOrganizationalUnit, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateAccount, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCreateAccountStatus, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAccounts, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAccountsForParent, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeAccount, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: MoveAccount, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: EnablePolicyType, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreatePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: DescribePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdatePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: DeletePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListPolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AttachPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: DetachPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: ListPoliciesForTarget, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTargetsForPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListParents, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: controltower
+    display_name: Control Tower
+    protocol: rest-json
+    tier: go-authoritative
+    operations:
+      - { name: CreateLandingZone, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetLandingZone, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListLandingZones, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteLandingZone, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: EnableControl, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: DisableControl, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: ListEnabledControls, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetEnabledControl, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ProvisionAccount, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListComplianceFindings, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }

@@ -60,6 +60,32 @@ func (s *Store) GetPrincipal(ctx context.Context, sessionID, arn string) (*Princ
 	return &p, nil
 }
 
+func (s *Store) ListPrincipalsByAccount(ctx context.Context, sessionID, accountID, kind string) ([]Principal, error) {
+	q := `SELECT data_json FROM iam_principals WHERE session_id=? AND account_id=?`
+	args := []any{sessionID, accountID}
+	if kind != "" {
+		q += ` AND kind=?`
+		args = append(args, kind)
+	}
+	rows, err := s.db.DB().QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Principal
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var p Principal
+		if err := json.Unmarshal([]byte(raw), &p); err == nil {
+			out = append(out, p)
+		}
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListPrincipals(ctx context.Context, sessionID, kind string) ([]Principal, error) {
 	q := `SELECT data_json FROM iam_principals WHERE session_id=?`
 	args := []any{sessionID}
@@ -202,6 +228,26 @@ func (s *Store) GetPolicy(ctx context.Context, sessionID, arn string) (*ManagedP
 		return nil, err
 	}
 	return &ManagedPolicy{ARN: arn, AccountID: acct, Name: name, Document: doc}, nil
+}
+
+func (s *Store) ListPoliciesByAccount(ctx context.Context, sessionID, accountID string) ([]ManagedPolicy, error) {
+	rows, err := s.db.DB().QueryContext(ctx,
+		`SELECT account_id, arn, name, document_json FROM iam_policies WHERE session_id=? AND account_id=?`, sessionID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ManagedPolicy
+	for rows.Next() {
+		var acct, arn, name, raw string
+		if err := rows.Scan(&acct, &arn, &name, &raw); err != nil {
+			return nil, err
+		}
+		var doc PolicyDoc
+		_ = json.Unmarshal([]byte(raw), &doc)
+		out = append(out, ManagedPolicy{ARN: arn, AccountID: acct, Name: name, Document: doc})
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) ListPolicies(ctx context.Context, sessionID string) ([]ManagedPolicy, error) {

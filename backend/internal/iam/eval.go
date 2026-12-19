@@ -88,14 +88,21 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	e.mu.RLock()
 	mgmtAcct := e.managementAccount
 	e.mu.RUnlock()
-	scpsApply := len(req.SCPs) > 0 && req.AccountID != mgmtAcct
+
+	levels := req.SCPLevels
+	if len(levels) == 0 && len(req.SCPs) > 0 {
+		levels = [][]PolicyDoc{req.SCPs}
+	}
+	scpsApply := len(levels) > 0 && req.AccountID != mgmtAcct
 
 	// Step 1: Explicit Deny across all applicable policies.
 	// Identity, SCP, boundary, and session policies omit Principal; resource/VPCE policies scope Deny by Principal.
-	identityDeny := make([]PolicyDoc, 0, len(identityDocs)+len(req.SCPs)+2)
+	identityDeny := make([]PolicyDoc, 0, len(identityDocs)+2)
 	identityDeny = append(identityDeny, identityDocs...)
 	if scpsApply {
-		identityDeny = append(identityDeny, req.SCPs...)
+		for _, lvl := range levels {
+			identityDeny = append(identityDeny, lvl...)
+		}
 	}
 	if boundaryDoc != nil {
 		identityDeny = append(identityDeny, *boundaryDoc)
@@ -118,9 +125,15 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	}
 
 	// Step 2: Organizations SCPs (member accounts only; management account bypasses SCP).
+	// Every non-empty hierarchy level (Root -> OU -> Account) must contain an Allow.
 	if scpsApply {
-		if !anyAllow(req.SCPs, req, vars, false) {
-			return EvalDecision{Allowed: false, MatchedSource: "scp_deny", Reason: "denied by organization SCP"}
+		for _, lvl := range levels {
+			if len(lvl) == 0 {
+				continue
+			}
+			if !anyAllow(lvl, req, vars, false) {
+				return EvalDecision{Allowed: false, MatchedSource: "scp_deny", Reason: "denied by organization SCP"}
+			}
 		}
 	}
 

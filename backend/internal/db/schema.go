@@ -90,4 +90,40 @@ CREATE TABLE IF NOT EXISTS scenario_runs (
     all_passed INTEGER NOT NULL,
     checked_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS org_entities (
+    session_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    parent_id TEXT NOT NULL DEFAULT '',
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, kind, id)
+);
+
+CREATE TABLE IF NOT EXISTS org_policies (
+    session_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    policy_type TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS org_policy_attachments (
+    session_id TEXT NOT NULL,
+    policy_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    PRIMARY KEY (session_id, policy_id, target_id)
+);
+
+CREATE TABLE IF NOT EXISTS ct_state (
+    session_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, kind, id)
+);
 `

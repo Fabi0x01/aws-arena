@@ -48,7 +48,7 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		if len(sgs) == 0 {
-			allSGs, _ := ListTyped[SecurityGroup](ctx, s.store, sid, "sg")
+			allSGs, _ := ListTypedByAccount[SecurityGroup](ctx, s.store, sid, acct, "sg")
 			for _, g := range allSGs {
 				if g.VpcID == sub.VpcID && g.Name == "default" {
 					sgs = []string{g.ID}
@@ -58,7 +58,7 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 		}
 		pubIP := ""
 		if f.Get("AssociatePublicIpAddress") == "true" || sub.MapPublicIPOnLaunch {
-			existing, _ := ListTyped[Instance](ctx, s.store, sid, "instance")
+			existing, _ := ListTypedByAccount[Instance](ctx, s.store, sid, acct, "instance")
 			used := make(map[string]bool, len(existing))
 			for _, ex := range existing {
 				if ex.PublicIP != "" {
@@ -90,7 +90,7 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "DescribeInstances":
-		insts, _ := ListTyped[Instance](ctx, s.store, sid, "instance")
+		insts, _ := ListTypedByAccount[Instance](ctx, s.store, sid, acct, "instance")
 		var items strings.Builder
 		for _, i := range insts {
 			var gs strings.Builder

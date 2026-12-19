@@ -36,11 +36,13 @@ type Instance struct {
 
 // Manager manages hardened aws/aws-emulator sidecar containers.
 type Manager struct {
-	docker    dockerctl.Client
-	image     string
-	network   string
-	mu        sync.RWMutex
-	instances map[string]*Instance // key: sessionID|accountID|region
+	docker     dockerctl.Client
+	image      string
+	network    string
+	mu         sync.RWMutex
+	instances  map[string]*Instance // key: sessionID|accountID|region
+	startingMu sync.Mutex
+	starting   map[string]*sync.Mutex
 }
 
 func NewManager(d dockerctl.Client, image string) *Manager {
@@ -49,7 +51,35 @@ func NewManager(d dockerctl.Client, image string) *Manager {
 		image:     image,
 		network:   "aws-arena-mgmt",
 		instances: make(map[string]*Instance),
+		starting:  make(map[string]*sync.Mutex),
 	}
+}
+
+func (m *Manager) keyLock(key string) *sync.Mutex {
+	m.startingMu.Lock()
+	defer m.startingMu.Unlock()
+	l, ok := m.starting[key]
+	if !ok {
+		l = &sync.Mutex{}
+		m.starting[key] = l
+	}
+	return l
+}
+
+// Ensure returns the running emulator for (sessionID, accountID, region), lazily starting
+// exactly one hardened container per key even under concurrent calls.
+func (m *Manager) Ensure(ctx context.Context, sessionID, accountID, region string) (*Instance, error) {
+	if inst, ok := m.Get(sessionID, accountID, region); ok {
+		return inst, nil
+	}
+	key := instanceKey(sessionID, accountID, region)
+	lk := m.keyLock(key)
+	lk.Lock()
+	defer lk.Unlock()
+	if inst, ok := m.Get(sessionID, accountID, region); ok {
+		return inst, nil
+	}
+	return m.Start(ctx, sessionID, accountID, region)
 }
 
 func (m *Manager) SetNetwork(name string) {

@@ -294,3 +294,32 @@ func TestIAMEvalSecurityEdgeCases(t *testing.T) {
 		t.Fatalf("expected unknown condition operator on Deny to fail closed, got %+v", dec)
 	}
 }
+
+func TestIAMEvalMultiLevelSCPLevelsIntersection(t *testing.T) {
+	store, eval := newTestIAM(t)
+	ctx := context.Background()
+	sid := "s-scplevels"
+	eval.SetManagementAccountID("111111111111")
+
+	fullAllow := PolicyDoc{Version: "2012-10-17", Statement: []Statement{{Effect: "Allow", Action: StringOrSlice{"*"}, Resource: StringOrSlice{"*"}}}}
+	s3Only := PolicyDoc{Version: "2012-10-17", Statement: []Statement{{Effect: "Allow", Action: StringOrSlice{"s3:*"}, Resource: StringOrSlice{"*"}}}}
+
+	memberARN := "arn:aws:iam::222222222222:role/Admin"
+	_, _ = store.CreateRole(ctx, sid, "222222222222", "Admin", PolicyDoc{})
+	_ = store.PutInlinePolicy(ctx, sid, memberARN, "All", fullAllow)
+	mgmtARN := "arn:aws:iam::111111111111:role/Admin"
+	_, _ = store.CreateRole(ctx, sid, "111111111111", "Admin", PolicyDoc{})
+	_ = store.PutInlinePolicy(ctx, sid, mgmtARN, "All", fullAllow)
+	eval.Invalidate(sid)
+
+	levels := [][]PolicyDoc{{fullAllow}, {s3Only}, {fullAllow}}
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "222222222222", PrincipalARN: memberARN, Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", SCPLevels: levels}); !dec.Allowed {
+		t.Fatalf("expected s3:GetObject allowed by intersection, got %+v", dec)
+	}
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "222222222222", PrincipalARN: memberARN, Action: "ec2:RunInstances", Resource: "*", SCPLevels: levels}); dec.Allowed || dec.MatchedSource != "scp_deny" {
+		t.Fatalf("expected ec2:RunInstances denied by OU SCP level, got %+v", dec)
+	}
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "111111111111", PrincipalARN: mgmtARN, Action: "ec2:RunInstances", Resource: "*", SCPLevels: levels}); !dec.Allowed {
+		t.Fatalf("expected Management Account to bypass SCPLevels, got %+v", dec)
+	}
+}

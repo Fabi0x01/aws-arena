@@ -95,7 +95,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "ListUsers":
-		users, _ := s.store.ListPrincipals(ctx, sid, "user")
+		users, _ := s.store.ListPrincipalsByAccount(ctx, sid, accountID, "user")
 		var items strings.Builder
 		for _, u := range users {
 			fmt.Fprintf(&items, `<member><UserName>%s</UserName><Arn>%s</Arn><Path>/</Path></member>`, xmlEscape(u.Name), xmlEscape(u.ARN))
@@ -163,7 +163,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "ListRoles":
-		roles, _ := s.store.ListPrincipals(ctx, sid, "role")
+		roles, _ := s.store.ListPrincipalsByAccount(ctx, sid, accountID, "role")
 		var items strings.Builder
 		for _, p := range roles {
 			trustJSON, _ := json.Marshal(p.TrustPolicy)

@@ -68,7 +68,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "DescribeVpcs":
-		vpcs, _ := ListTyped[VPC](ctx, s.store, sid, "vpc")
+		vpcs, _ := ListTypedByAccount[VPC](ctx, s.store, sid, acct, "vpc")
 		var items strings.Builder
 		for _, v := range vpcs {
 			fmt.Fprintf(&items, `<item><vpcId>%s</vpcId><state>%s</state><cidrBlock>%s</cidrBlock></item>`, v.ID, v.State, xmlEsc(v.CidrBlock))
@@ -101,7 +101,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "DescribeSubnets":
-		subs, _ := ListTyped[Subnet](ctx, s.store, sid, "subnet")
+		subs, _ := ListTypedByAccount[Subnet](ctx, s.store, sid, acct, "subnet")
 		var items strings.Builder
 		for _, sub := range subs {
 			fmt.Fprintf(&items, `<item><subnetId>%s</subnetId><vpcId>%s</vpcId><cidrBlock>%s</cidrBlock><availabilityZone>%s</availabilityZone><mapPublicIpOnLaunch>%t</mapPublicIpOnLaunch><state>available</state></item>`, sub.ID, sub.VpcID, xmlEsc(sub.CidrBlock), xmlEsc(sub.AvailabilityZone), sub.MapPublicIPOnLaunch)
@@ -156,7 +156,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "DescribeInternetGateways":
-		igws, _ := ListTyped[InternetGateway](ctx, s.store, sid, "igw")
+		igws, _ := ListTypedByAccount[InternetGateway](ctx, s.store, sid, acct, "igw")
 		var items strings.Builder
 		for _, g := range igws {
 			att := ""
@@ -169,7 +169,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "AllocateAddress":
-		eips, _ := ListTyped[ElasticIP](ctx, s.store, sid, "eip")
+		eips, _ := ListTypedByAccount[ElasticIP](ctx, s.store, sid, acct, "eip")
 		used := make(map[string]bool, len(eips))
 		for _, e := range eips {
 			used[e.PublicIP] = true
@@ -196,7 +196,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "DescribeNatGateways":
-		nats, _ := ListTyped[NatGateway](ctx, s.store, sid, "nat")
+		nats, _ := ListTypedByAccount[NatGateway](ctx, s.store, sid, acct, "nat")
 		var items strings.Builder
 		for _, n := range nats {
 			fmt.Fprintf(&items, `<item><natGatewayId>%s</natGatewayId><vpcId>%s</vpcId><subnetId>%s</subnetId><state>%s</state></item>`, n.ID, n.VpcID, n.SubnetID, n.State)
@@ -292,7 +292,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "DescribeRouteTables":
-		rtbs, _ := ListTyped[RouteTable](ctx, s.store, sid, "rtb")
+		rtbs, _ := ListTypedByAccount[RouteTable](ctx, s.store, sid, acct, "rtb")
 		var items strings.Builder
 		for _, rt := range rtbs {
 			var routes strings.Builder
@@ -326,7 +326,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "DescribeVpcPeeringConnections":
-		pcxs, _ := ListTyped[VpcPeering](ctx, s.store, sid, "peering")
+		pcxs, _ := ListTypedByAccount[VpcPeering](ctx, s.store, sid, acct, "peering")
 		var items strings.Builder
 		for _, x := range pcxs {
 			fmt.Fprintf(&items, `<item><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><status><code>%s</code></status></item>`, x.ID, x.Status)
@@ -346,7 +346,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "DescribeSecurityGroups":
-		sgs, _ := ListTyped[SecurityGroup](ctx, s.store, sid, "sg")
+		sgs, _ := ListTypedByAccount[SecurityGroup](ctx, s.store, sid, acct, "sg")
 		formatRules := func(rules []SGRule) string {
 			var rb strings.Builder
 			for _, rl := range rules {
@@ -551,7 +551,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "DescribeNetworkAcls":
-		acls, _ := ListTyped[NetworkAcl](ctx, s.store, sid, "nacl")
+		acls, _ := ListTypedByAccount[NetworkAcl](ctx, s.store, sid, acct, "nacl")
 		var items strings.Builder
 		for _, a := range acls {
 			var entries strings.Builder

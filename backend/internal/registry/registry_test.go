@@ -21,7 +21,9 @@ func TestRegistryLoadAndIsSupported(t *testing.T) {
 		{"ec2", "CreateVpc", true},
 		{"s3", "PutObject", true},
 		{"kms", "Encrypt", true},
-		{"organizations", "CreateAccount", false},
+		{"organizations", "CreateAccount", true},
+		{"controltower", "EnableControl", true},
+		{"lambda", "CreateFunction", false},
 		{"s3", "NonExistentOp", false},
 	}
 	for _, tc := range cases {

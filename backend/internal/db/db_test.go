@@ -30,6 +30,10 @@ func TestDBOpenWALAndMigrations(t *testing.T) {
 		"ec2_resources",
 		"audit_events",
 		"scenario_runs",
+		"org_entities",
+		"org_policies",
+		"org_policy_attachments",
+		"ct_state",
 	}
 	for _, tbl := range required {
 		var name string

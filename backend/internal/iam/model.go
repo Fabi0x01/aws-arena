@@ -96,6 +96,7 @@ type EvalRequest struct {
 	ViaVPCE       bool
 	SessionPolicy *PolicyDoc
 	SCPs          []PolicyDoc
+	SCPLevels     [][]PolicyDoc
 }
 
 type EvalDecision struct {

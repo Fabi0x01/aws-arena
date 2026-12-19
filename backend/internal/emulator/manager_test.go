@@ -50,6 +50,29 @@ func TestEmulatorStartReads9297SubdirViaExecFallback(t *testing.T) {
 	}
 }
 
+func TestEmulatorEnsureIsIdempotentPerAccount(t *testing.T) {
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AKIAEMU\naws_secret_access_key = SECEMU\n")
+
+	mgr := NewManager(fake, "aws-arena/aws-emulator:local")
+	a1, err := mgr.Ensure(context.Background(), "s-multi", "111111111111", "us-east-1")
+	if err != nil {
+		t.Fatalf("Ensure acct1: %v", err)
+	}
+	a1Again, err := mgr.Ensure(context.Background(), "s-multi", "111111111111", "us-east-1")
+	if err != nil || a1Again.ContainerID != a1.ContainerID {
+		t.Fatalf("expected idempotent Ensure for acct1, got %v vs %v err=%v", a1Again, a1, err)
+	}
+	a2, err := mgr.Ensure(context.Background(), "s-multi", "222222222222", "us-east-1")
+	if err != nil || a2.ContainerID == a1.ContainerID {
+		t.Fatalf("expected distinct container for acct2, got a1=%s a2=%s err=%v", a1.ContainerID, a2.ContainerID, err)
+	}
+	if len(fake.Containers) != 2 {
+		t.Fatalf("expected 2 emulator containers, got %d", len(fake.Containers))
+	}
+}
+
 func TestEmulatorStartHardeningFlags(t *testing.T) {
 	fake := dockerctl.NewFakeClient()
 	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")
