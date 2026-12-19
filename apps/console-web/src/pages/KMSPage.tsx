@@ -96,6 +96,10 @@ export function KMSPage() {
     setCiphertext("");
     setDecrypted("");
     setDataKeyOut(null);
+    setNewAlias("");
+    setTagKey("");
+    setTagVal("");
+    setGrantee("");
   }, [selectedKeyId]);
 
   useEffect(() => {
@@ -192,7 +196,7 @@ export function KMSPage() {
                   <KeyValuePairs
                     columns={3}
                     items={[
-                      { label: "Key state", value: <StatusIndicator type={meta?.KeyState === "Enabled" ? "success" : "warning"}>{meta?.KeyState || "Enabled"}</StatusIndicator> },
+                      { label: "Key state", value: detailQ.isLoading ? <StatusIndicator type="loading">Loading</StatusIndicator> : <StatusIndicator type={meta?.KeyState === "Enabled" ? "success" : "warning"}>{meta?.KeyState || "Unknown"}</StatusIndicator> },
                       { label: "Usage", value: meta?.KeyUsage || "ENCRYPT_DECRYPT" },
                       { label: "Description", value: meta?.Description || "—" },
                     ]}

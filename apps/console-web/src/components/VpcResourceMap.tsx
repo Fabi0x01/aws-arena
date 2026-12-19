@@ -204,6 +204,7 @@ export function VpcResourceMap({
   });
 
   const rtbToConnEdges: Array<{ d: string; hot: boolean }> = [];
+  const seenRtbConn = new Set<string>();
   vpcRtbs.forEach((rt, ri) => {
     for (const r of rt.routes ?? []) {
       const target =
@@ -213,6 +214,9 @@ export function VpcResourceMap({
         r.vpc_peering_connection_id ||
         "";
       if (!target) continue;
+      const edgeKey = `${rt.id}->${target}`;
+      if (seenRtbConn.has(edgeKey)) continue;
+      seenRtbConn.add(edgeKey);
       const ci = connOrder.indexOf(target);
       if (ci < 0) continue;
       const y1 = yPct(ri, rtbOrder.length);
@@ -254,6 +258,8 @@ export function VpcResourceMap({
             className={cardClass("vpc", vpc.id, highlight.active && hovered?.kind === "vpc")}
             onMouseEnter={() => setHovered({ kind: "vpc", id: vpc.id })}
             onMouseLeave={() => setHovered(null)}
+            onFocus={() => setHovered({ kind: "vpc", id: vpc.id })}
+            onBlur={() => setHovered(null)}
             onClick={() => onNavigate?.("vpcs", vpc.id)}
           >
             <ResourceIcon type="vpc" size={18} />
@@ -297,6 +303,8 @@ export function VpcResourceMap({
                       className={cardClass("subnet", s.id, highlight.subSet.has(s.id))}
                       onMouseEnter={() => setHovered({ kind: "subnet", id: s.id })}
                       onMouseLeave={() => setHovered(null)}
+                      onFocus={() => setHovered({ kind: "subnet", id: s.id })}
+                      onBlur={() => setHovered(null)}
                       onClick={() => onNavigate?.("subnets", s.id)}
                     >
                       <ResourceIcon type="subnet" size={16} />
@@ -342,6 +350,8 @@ export function VpcResourceMap({
                 className={cardClass("rtb", rt.id, highlight.rtbSet.has(rt.id))}
                 onMouseEnter={() => setHovered({ kind: "rtb", id: rt.id })}
                 onMouseLeave={() => setHovered(null)}
+                onFocus={() => setHovered({ kind: "rtb", id: rt.id })}
+                onBlur={() => setHovered(null)}
                 onClick={() => onNavigate?.("route-tables", rt.id)}
               >
                 <ResourceIcon type="route-table" size={16} />
@@ -385,6 +395,8 @@ export function VpcResourceMap({
                 className={cardClass(c.kind, c.id, highlight.connSet.has(c.id))}
                 onMouseEnter={() => setHovered({ kind: c.kind, id: c.id })}
                 onMouseLeave={() => setHovered(null)}
+                onFocus={() => setHovered({ kind: c.kind, id: c.id })}
+                onBlur={() => setHovered(null)}
                 onClick={() => onNavigate?.(c.view, c.id)}
               >
                 <ResourceIcon type={c.kind} size={16} />

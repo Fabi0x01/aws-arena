@@ -838,18 +838,32 @@ func (h *Handler) routes() {
 		writeJSON(w, http.StatusOK, map[string]any{"policy": body})
 	})
 
+	validS3Bucket := func(b string) bool {
+		return b != "" && !strings.ContainsAny(b, `/\?#`) && !strings.Contains(b, "..")
+	}
+
 	h.mux.HandleFunc("GET /api/console/s3/buckets/{bucket}/config", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
-			writeJSON(w, http.StatusOK, map[string]any{})
+			writeJSON(w, http.StatusOK, map[string]any{"errors": map[string]string{}})
 			return
 		}
-		bucket := url.PathEscape(r.PathValue("bucket"))
+		rawBucket := r.PathValue("bucket")
+		if !validS3Bucket(rawBucket) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid bucket name"})
+			return
+		}
+		bucket := url.PathEscape(rawBucket)
 		pReg := primaryRegion(sess)
+		errs := map[string]string{}
 		getXML := func(sub string) string {
 			code, body := h.callGateway(r.Context(), caller, pReg, "s3", http.MethodGet, "/"+bucket+"?"+sub, nil, nil)
+			if code == http.StatusNotFound {
+				return ""
+			}
 			if code >= 400 {
+				errs[sub] = body
 				return ""
 			}
 			return body
@@ -861,6 +875,7 @@ func (h *Handler) routes() {
 			"cors_xml":                getXML("cors"),
 			"lifecycle_xml":           getXML("lifecycle"),
 			"tagging_xml":             getXML("tagging"),
+			"errors":                  errs,
 		})
 	})
 
@@ -868,10 +883,15 @@ func (h *Handler) routes() {
 		sess := h.deps.Sessions.Active()
 		caller := h.resolveCaller(r, sess.ID)
 		if h.deps.Gateway == nil || caller == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"versions": []any{}, "xml": ""})
+			writeJSON(w, http.StatusOK, map[string]any{"versions": []any{}, "delete_markers": []any{}, "xml": ""})
 			return
 		}
-		bucket := url.PathEscape(r.PathValue("bucket"))
+		rawBucket := r.PathValue("bucket")
+		if !validS3Bucket(rawBucket) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid bucket name"})
+			return
+		}
+		bucket := url.PathEscape(rawBucket)
 		path := "/" + bucket + "?versions"
 		if pfx := r.URL.Query().Get("prefix"); pfx != "" {
 			path += "&prefix=" + url.QueryEscape(pfx)
@@ -882,7 +902,8 @@ func (h *Handler) routes() {
 			return
 		}
 		versions := parseXMLBlocks(xmlBody, "Version", []string{"Key", "VersionId", "IsLatest", "LastModified", "Size", "ETag"})
-		writeJSON(w, http.StatusOK, map[string]any{"versions": versions, "xml": xmlBody})
+		deleteMarkers := parseXMLBlocks(xmlBody, "DeleteMarker", []string{"Key", "VersionId", "IsLatest", "LastModified"})
+		writeJSON(w, http.StatusOK, map[string]any{"versions": versions, "delete_markers": deleteMarkers, "xml": xmlBody})
 	})
 
 	h.mux.HandleFunc("GET /api/console/s3/buckets/{bucket}/object/meta", func(w http.ResponseWriter, r *http.Request) {
@@ -893,14 +914,18 @@ func (h *Handler) routes() {
 			return
 		}
 		bucket := r.PathValue("bucket")
+		if !validS3Bucket(bucket) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid bucket name"})
+			return
+		}
 		key := r.URL.Query().Get("key")
 		if key == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "key query parameter is required"})
 			return
 		}
 		reqPath, err := escapeS3Key(key)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		if err != nil || reqPath == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid object key"})
 			return
 		}
 		pReg := primaryRegion(sess)
@@ -926,10 +951,13 @@ func (h *Handler) routes() {
 		}
 		tCode, tBody := h.callGateway(r.Context(), caller, pReg, "s3", http.MethodGet, fullPath+"?tagging", nil, nil)
 		tags := []map[string]string{}
+		tagErr := ""
 		if tCode < 400 {
 			tags = parseXMLBlocks(tBody, "Tag", []string{"Key", "Value"})
+		} else if tCode != http.StatusNotFound {
+			tagErr = tBody
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"key": key, "headers": headers, "tags": tags})
+		writeJSON(w, http.StatusOK, map[string]any{"key": key, "headers": headers, "tags": tags, "tags_error": tagErr})
 	})
 
 	h.mux.HandleFunc("POST /api/console/s3/buckets/{bucket}/presign", func(w http.ResponseWriter, r *http.Request) {
@@ -937,6 +965,11 @@ func (h *Handler) routes() {
 		caller := h.resolveCaller(r, sess.ID)
 		if caller == nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller"})
+			return
+		}
+		bucket := r.PathValue("bucket")
+		if !validS3Bucket(bucket) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid bucket name"})
 			return
 		}
 		var req struct {
@@ -952,8 +985,8 @@ func (h *Handler) routes() {
 			return
 		}
 		reqPath, err := escapeS3Key(req.Key)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		if err != nil || reqPath == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid object key"})
 			return
 		}
 		exp := req.ExpiresIn
@@ -1219,7 +1252,7 @@ func (h *Handler) routes() {
 		} else {
 			reg = h.resolveRegion(r, sess)
 		}
-		method := req.Method
+		method := strings.ToUpper(strings.TrimSpace(req.Method))
 		if method == "" {
 			method = http.MethodPost
 		}
@@ -1251,7 +1284,7 @@ func (h *Handler) routes() {
 			rawReq.Header.Set(k, v)
 		}
 		sigService := mapSigV4Service(req.Service)
-		if sigService == "s3" && method == http.MethodPut && rawReq.Header.Get("Content-MD5") == "" && len(rawBody) > 0 {
+		if sigService == "s3" && strings.EqualFold(method, http.MethodPut) && rawReq.Header.Get("Content-MD5") == "" && len(rawBody) > 0 {
 			q := rawReq.URL.Query()
 			if q.Has("cors") || q.Has("lifecycle") || q.Has("tagging") || q.Has("encryption") || q.Has("publicAccessBlock") || q.Has("versioning") {
 				sum := md5.Sum(rawBody)

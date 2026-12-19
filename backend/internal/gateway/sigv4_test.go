@@ -118,4 +118,18 @@ func TestPresignRequestV4RoundTripAndExpiry(t *testing.T) {
 	if err := VerifySigV4(httptest.NewRequest(http.MethodGet, overExp, nil), nil, caller); err == nil || !strings.Contains(err.Error(), "X-Amz-Expires") {
 		t.Fatalf("expected invalid X-Amz-Expires error for 999999, got %v", err)
 	}
+	futureURL, err := PresignRequestV4("http://127.0.0.1:4566/my-bucket/hello.txt", http.MethodGet, caller.AccessKeyID, caller.SecretAccessKey, "", "us-east-1", "s3", 300, now.Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("PresignRequestV4 future: %v", err)
+	}
+	if err := VerifySigV4(httptest.NewRequest(http.MethodGet, futureURL, nil), nil, caller); err == nil || !strings.Contains(err.Error(), "future") {
+		t.Fatalf("expected future X-Amz-Date error, got %v", err)
+	}
+	noExp := strings.Replace(signed, "&X-Amz-Expires=300", "", 1)
+	if err := VerifySigV4(httptest.NewRequest(http.MethodGet, noExp, nil), nil, caller); err == nil || !strings.Contains(err.Error(), "X-Amz-Expires") {
+		t.Fatalf("expected missing X-Amz-Expires error, got %v", err)
+	}
+	if _, err := PresignRequestV4("http://127.0.0.1:4566/my-bucket/hello.txt", http.MethodGet, "ASIAEMPTY", "SECRET", "", "us-east-1", "s3", 300, now); err == nil {
+		t.Fatalf("expected error for ASIA presign without sessionToken")
+	}
 }

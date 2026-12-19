@@ -508,13 +508,29 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			writeEC2Error(w, http.StatusBadRequest, "InvalidInstanceID.NotFound", "instance not found: "+instID)
 			return true
 		}
-		// Disassociate any previous EIP attached to this instance.
+		// Disassociate any previous EIP attached to this instance, and clear previous instance's PublicIP if this EIP moved.
+		if eip.InstanceID != "" && eip.InstanceID != inst.ID {
+			var prevInst Instance
+			if ok, _ := s.store.Get(ctx, sid, "instance", eip.InstanceID, &prevInst); ok && ownsAccount(prevInst.AccountID, acct) && prevInst.PublicIP == eip.PublicIP {
+				prevInst.PublicIP = ""
+				pReg := prevInst.Region
+				if pReg == "" {
+					pReg = reg
+				}
+				_ = s.store.Put(ctx, sid, acct, pReg, "instance", prevInst.ID, prevInst)
+				s.emit(sid, "instance", prevInst.ID)
+			}
+		}
 		allEips, _ := ListTypedByAccount[ElasticIP](ctx, s.store, sid, acct, "eip")
 		for _, prev := range allEips {
 			if prev.InstanceID == inst.ID && prev.AllocationID != eip.AllocationID {
 				prev.InstanceID = ""
 				prev.AssociationID = ""
-				_ = s.store.Put(ctx, sid, acct, prev.Region, "eip", prev.AllocationID, prev)
+				pReg := prev.Region
+				if pReg == "" {
+					pReg = reg
+				}
+				_ = s.store.Put(ctx, sid, acct, pReg, "eip", prev.AllocationID, prev)
 			}
 		}
 		eip.InstanceID = inst.ID
@@ -600,15 +616,26 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "CreateNatGateway":
 		subID := f.Get("SubnetId")
 		var sub Subnet
-		if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) || (reg != "" && sub.Region != "" && sub.Region != reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+subID)
 			return true
 		}
 		if allocID := f.Get("AllocationId"); allocID != "" {
 			var eip ElasticIP
-			if ok, _ := s.store.Get(ctx, sid, "eip", allocID, &eip); !ok || !ownsAccount(eip.AccountID, acct) {
+			if ok, _ := s.store.Get(ctx, sid, "eip", allocID, &eip); !ok || !ownsAccount(eip.AccountID, acct) || (reg != "" && eip.Region != "" && eip.Region != reg) {
 				writeEC2Error(w, http.StatusBadRequest, "InvalidAllocationID.NotFound", "allocation not found: "+allocID)
 				return true
+			}
+			if eip.InstanceID != "" {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidAllocationID.InUse", "elastic IP is currently associated with instance "+eip.InstanceID)
+				return true
+			}
+			nats, _ := ListTypedByAccount[NatGateway](ctx, s.store, sid, acct, "nat")
+			for _, n := range nats {
+				if n.AllocationID == allocID {
+					writeEC2Error(w, http.StatusBadRequest, "InvalidAllocationID.InUse", "elastic IP is currently in use by NAT gateway "+n.ID)
+					return true
+				}
 			}
 		}
 		privIP, _ := AllocateNextIP(sub.CidrBlock, s.store.UsedSubnetIPs(ctx, sid, subID))

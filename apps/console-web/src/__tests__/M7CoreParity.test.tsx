@@ -92,7 +92,7 @@ vi.mock("../api", async (importOriginal) => {
       }
       if (base === "/api/console/kms/key") {
         return {
-          metadata: { KeyId: "k-m7-1", KeyState: "Enabled", KeyUsage: "ENCRYPT_DECRYPT", Description: "M7 key" },
+          metadata: { KeyMetadata: { KeyId: "k-m7-1", KeyState: "Enabled", KeyUsage: "ENCRYPT_DECRYPT", Description: "M7 key" } },
           policy: '{"Version":"2012-10-17","Statement":[]}',
           aliases: [{ AliasName: "alias/m7-demo", TargetKeyId: "k-m7-1" }],
           rotation_enabled: true,

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -98,29 +99,110 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 
 	case "ModifyVpcEndpoint":
 		var vpce VpcEndpoint
-		if ok, _ := s.store.Get(ctx, sid, "vpce", f.Get("VpcEndpointId"), &vpce); !ok || !ownsAccount(vpce.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpce", f.Get("VpcEndpointId"), &vpce); !ok || !ownsAccount(vpce.AccountID, acct) || (reg != "" && vpce.Region != "" && vpce.Region != reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcEndpointId.NotFound", "vpc endpoint not found: "+f.Get("VpcEndpointId"))
 			return true
 		}
-		if f.Get("ResetPolicy") == "true" {
+		vpceReg := vpce.Region
+		if vpceReg == "" {
+			vpceReg = reg
+		}
+
+		// Phase 1: validate ALL inputs before mutating IAM policies, route tables, or SQLite.
+		resetPol := f.Get("ResetPolicy") == "true"
+		pol := f.Get("PolicyDocument")
+		var parsedDoc iam.PolicyDoc
+		if !resetPol && pol != "" {
+			if err := json.Unmarshal([]byte(pol), &parsedDoc); err != nil {
+				writeEC2Error(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
+				return true
+			}
+		}
+
+		addSubs := parseListParams(f, "AddSubnetId")
+		remSubs := parseListParams(f, "RemoveSubnetId")
+		addSGs := parseListParams(f, "AddSecurityGroupId")
+		remSGs := parseListParams(f, "RemoveSecurityGroupId")
+		addRtbs := parseListParams(f, "AddRouteTableId")
+		remRtbs := parseListParams(f, "RemoveRouteTableId")
+
+		if vpce.Type == "Gateway" && (len(addSubs) > 0 || len(addSGs) > 0) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameter", "Gateway VPC endpoints do not support subnets or security groups")
+			return true
+		}
+		if vpce.Type != "Gateway" && len(addRtbs) > 0 {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameter", "Interface VPC endpoints do not support route table associations")
+			return true
+		}
+
+		for _, sidItem := range addSubs {
+			var sub Subnet
+			if ok, _ := s.store.Get(ctx, sid, "subnet", sidItem, &sub); !ok || !ownsAccount(sub.AccountID, acct) || (vpceReg != "" && sub.Region != "" && sub.Region != vpceReg) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+sidItem)
+				return true
+			}
+			if sub.VpcID != vpce.VpcID {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", fmt.Sprintf("subnet %s does not belong to VPC %s", sidItem, vpce.VpcID))
+				return true
+			}
+		}
+		for _, sgID := range addSGs {
+			var sg SecurityGroup
+			if ok, _ := s.store.Get(ctx, sid, "sg", sgID, &sg); !ok || !ownsAccount(sg.AccountID, acct) || (vpceReg != "" && sg.Region != "" && sg.Region != vpceReg) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+sgID)
+				return true
+			}
+			if sg.VpcID != "" && sg.VpcID != vpce.VpcID {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", fmt.Sprintf("security group %s does not belong to VPC %s", sgID, vpce.VpcID))
+				return true
+			}
+		}
+		addRtbObjs := make([]RouteTable, 0, len(addRtbs))
+		for _, rtbID := range addRtbs {
+			var rtb RouteTable
+			if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) || (vpceReg != "" && rtb.Region != "" && rtb.Region != vpceReg) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+rtbID)
+				return true
+			}
+			if rtb.VpcID != vpce.VpcID {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", fmt.Sprintf("route table %s does not belong to VPC %s", rtbID, vpce.VpcID))
+				return true
+			}
+			addRtbObjs = append(addRtbObjs, rtb)
+		}
+
+		// Phase 2: apply validated mutations.
+		addUnique := func(dst []string, vals []string) []string {
+			for _, v := range vals {
+				if !slices.Contains(dst, v) {
+					dst = append(dst, v)
+				}
+			}
+			return dst
+		}
+		removeItems := func(dst []string, vals []string) []string {
+			kept := make([]string, 0, len(dst))
+			for _, cur := range dst {
+				if !slices.Contains(vals, cur) {
+					kept = append(kept, cur)
+				}
+			}
+			return kept
+		}
+
+		arn := fmt.Sprintf("arn:aws:ec2:%s:%s:vpc-endpoint/%s", vpceReg, acct, vpce.ID)
+		if resetPol {
 			vpce.PolicyDocument = ""
 			if s.iamStore != nil {
-				arn := fmt.Sprintf("arn:aws:ec2:%s:%s:vpc-endpoint/%s", vpce.Region, acct, vpce.ID)
 				_ = s.iamStore.DeleteResourcePolicy(ctx, sid, arn)
 				if s.eval != nil {
 					s.eval.Invalidate(sid)
 				}
 			}
-		} else if pol := f.Get("PolicyDocument"); pol != "" {
-			var doc iam.PolicyDoc
-			if err := json.Unmarshal([]byte(pol), &doc); err != nil {
-				writeEC2Error(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
-				return true
-			}
+		} else if pol != "" {
 			vpce.PolicyDocument = pol
 			if s.iamStore != nil {
-				arn := fmt.Sprintf("arn:aws:ec2:%s:%s:vpc-endpoint/%s", vpce.Region, acct, vpce.ID)
-				_ = s.iamStore.SetResourcePolicy(ctx, sid, arn, doc)
+				_ = s.iamStore.SetResourcePolicy(ctx, sid, arn, parsedDoc)
 				if s.eval != nil {
 					s.eval.Invalidate(sid)
 				}
@@ -129,67 +211,20 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 		if dnsStr := f.Get("PrivateDnsEnabled"); dnsStr != "" {
 			vpce.PrivateDNSEnabled = strings.EqualFold(dnsStr, "true")
 		}
-		addUnique := func(dst []string, vals []string) []string {
-			for _, v := range vals {
-				exists := false
-				for _, cur := range dst {
-					if cur == v {
-						exists = true
-						break
-					}
-				}
-				if !exists {
-					dst = append(dst, v)
-				}
-			}
-			return dst
-		}
-		removeItems := func(dst []string, vals []string) []string {
-			drop := make(map[string]bool, len(vals))
-			for _, v := range vals {
-				drop[v] = true
-			}
-			kept := make([]string, 0, len(dst))
-			for _, cur := range dst {
-				if !drop[cur] {
-					kept = append(kept, cur)
-				}
-			}
-			return kept
-		}
-		if addSubs := parseListParams(f, "AddSubnetId"); len(addSubs) > 0 {
-			for _, sidItem := range addSubs {
-				var sub Subnet
-				if ok, _ := s.store.Get(ctx, sid, "subnet", sidItem, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
-					writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+sidItem)
-					return true
-				}
-			}
+		if len(addSubs) > 0 {
 			vpce.SubnetIDs = addUnique(vpce.SubnetIDs, addSubs)
 		}
-		if remSubs := parseListParams(f, "RemoveSubnetId"); len(remSubs) > 0 {
+		if len(remSubs) > 0 {
 			vpce.SubnetIDs = removeItems(vpce.SubnetIDs, remSubs)
 		}
-		if addSGs := parseListParams(f, "AddSecurityGroupId"); len(addSGs) > 0 {
-			for _, sgID := range addSGs {
-				var sg SecurityGroup
-				if ok, _ := s.store.Get(ctx, sid, "sg", sgID, &sg); !ok || !ownsAccount(sg.AccountID, acct) {
-					writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+sgID)
-					return true
-				}
-			}
+		if len(addSGs) > 0 {
 			vpce.SecurityGroupIDs = addUnique(vpce.SecurityGroupIDs, addSGs)
 		}
-		if remSGs := parseListParams(f, "RemoveSecurityGroupId"); len(remSGs) > 0 {
+		if len(remSGs) > 0 {
 			vpce.SecurityGroupIDs = removeItems(vpce.SecurityGroupIDs, remSGs)
 		}
-		if addRtbs := parseListParams(f, "AddRouteTableId"); len(addRtbs) > 0 {
-			for _, rtbID := range addRtbs {
-				var rtb RouteTable
-				if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
-					writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+rtbID)
-					return true
-				}
+		if len(addRtbObjs) > 0 {
+			for _, rtb := range addRtbObjs {
 				if vpce.Type == "Gateway" {
 					has := false
 					for _, rt := range rtb.Routes {
@@ -200,17 +235,21 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 					}
 					if !has {
 						rtb.Routes = append(rtb.Routes, Route{DestinationPrefixList: vpce.ServiceName, VpcEndpointID: vpce.ID})
-						_ = s.store.Put(ctx, sid, acct, rtb.Region, "rtb", rtb.ID, rtb)
+						rtbReg := rtb.Region
+						if rtbReg == "" {
+							rtbReg = vpceReg
+						}
+						_ = s.store.Put(ctx, sid, acct, rtbReg, "rtb", rtb.ID, rtb)
 					}
 				}
 			}
 			vpce.RouteTableIDs = addUnique(vpce.RouteTableIDs, addRtbs)
 		}
-		if remRtbs := parseListParams(f, "RemoveRouteTableId"); len(remRtbs) > 0 {
+		if len(remRtbs) > 0 {
 			if vpce.Type == "Gateway" {
 				for _, rtbID := range remRtbs {
 					var rtb RouteTable
-					if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); ok && ownsAccount(rtb.AccountID, acct) {
+					if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); ok && ownsAccount(rtb.AccountID, acct) && (vpceReg == "" || rtb.Region == "" || rtb.Region == vpceReg) && rtb.VpcID == vpce.VpcID {
 						kept := make([]Route, 0, len(rtb.Routes))
 						for _, rt := range rtb.Routes {
 							if rt.VpcEndpointID != vpce.ID {
@@ -218,15 +257,15 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 							}
 						}
 						rtb.Routes = kept
-						_ = s.store.Put(ctx, sid, acct, rtb.Region, "rtb", rtb.ID, rtb)
+						rtbReg := rtb.Region
+						if rtbReg == "" {
+							rtbReg = vpceReg
+						}
+						_ = s.store.Put(ctx, sid, acct, rtbReg, "rtb", rtb.ID, rtb)
 					}
 				}
 			}
 			vpce.RouteTableIDs = removeItems(vpce.RouteTableIDs, remRtbs)
-		}
-		vpceReg := vpce.Region
-		if vpceReg == "" {
-			vpceReg = reg
 		}
 		_ = s.store.Put(ctx, sid, acct, vpceReg, "vpce", vpce.ID, vpce)
 		s.emit(sid, "vpce", vpce.ID)

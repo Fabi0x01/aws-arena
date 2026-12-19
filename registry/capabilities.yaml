@@ -151,8 +151,6 @@ services:
       - { name: CreateFlowLogs, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DescribeFlowLogs, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteFlowLogs, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
-      - { name: ModifyVolume, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
-      - { name: CopySnapshot, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: vpc
     display_name: VPC

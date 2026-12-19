@@ -160,12 +160,20 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 			}
 			var inst Instance
 			ok, _ := s.store.Get(ctx, sid, "instance", id, &inst)
-			if !ok || !ownsAccount(inst.AccountID, acct) {
+			if !ok || !ownsAccount(inst.AccountID, acct) || (reg != "" && inst.Region != "" && inst.Region != reg) {
 				writeEC2Error(w, http.StatusBadRequest, "InvalidInstanceID.NotFound", "instance not found: "+id)
 				return true
 			}
+			if p.Operation == "TerminateInstances" && inst.DisableApiTermination {
+				writeEC2Error(w, http.StatusBadRequest, "OperationNotPermitted", fmt.Sprintf("The instance '%s' may not be terminated. Modify its 'disableApiTermination' instance attribute and try again.", id))
+				return true
+			}
 			inst.State = newState
-			_ = s.store.Put(ctx, sid, acct, reg, "instance", inst.ID, inst)
+			instReg := inst.Region
+			if instReg == "" {
+				instReg = reg
+			}
+			_ = s.store.Put(ctx, sid, acct, instReg, "instance", inst.ID, inst)
 			s.emit(sid, "instance", inst.ID)
 			fmt.Fprintf(&items, `<item><instanceId>%s</instanceId><currentState><name>%s</name></currentState></item>`, id, newState)
 		}

@@ -77,100 +77,103 @@ func (s *Service) mutateResourceTags(ctx context.Context, sid, acct, fallbackReg
 		}
 		return fallbackReg
 	}
+	sameReg := func(r string) bool {
+		return fallbackReg == "" || r == "" || r == fallbackReg
+	}
 	switch kind {
 	case "instance":
 		var v Instance
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "vpc":
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "subnet":
 		var v Subnet
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "volume":
 		var v Volume
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "rtb":
 		var v RouteTable
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "sg":
 		var v SecurityGroup
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "igw":
 		var v InternetGateway
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "nat":
 		var v NatGateway
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "eip":
 		var v ElasticIP
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.AllocationID, v)
 		}
 	case "nacl":
 		var v NetworkAcl
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "peering":
 		var v VpcPeering
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "vpce":
 		var v VpcEndpoint
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "snapshot":
 		var v Snapshot
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "keypair":
 		var v KeyPair
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "image":
 		var v Image
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
 	case "flowlog":
 		var v FlowLog
-		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
 		}
@@ -239,9 +242,12 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 			vol.VolumeType = vt
 		}
 		if iopsStr := f.Get("Iops"); iopsStr != "" {
-			if n, err := strconv.Atoi(iopsStr); err == nil && n > 0 {
-				vol.Iops = n
+			n, err := strconv.Atoi(iopsStr)
+			if err != nil || n <= 0 {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", "Iops must be a positive integer")
+				return true
 			}
+			vol.Iops = n
 		}
 		volReg := vol.Region
 		if volReg == "" {
@@ -348,6 +354,9 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 	case "CopySnapshot":
 		srcID := f.Get("SourceSnapshotId")
 		srcReg := f.Get("SourceRegion")
+		if srcReg == "" {
+			srcReg = reg
+		}
 		var src Snapshot
 		if ok, _ := s.store.Get(ctx, sid, "snapshot", srcID, &src); !ok || !ownsAccount(src.AccountID, acct) || (srcReg != "" && src.Region != "" && src.Region != srcReg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidSnapshot.NotFound", "source snapshot not found: "+srcID)
@@ -360,6 +369,20 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 		kmsKey := src.KmsKeyID
 		if k := f.Get("KmsKeyId"); k != "" {
 			kmsKey = k
+			encrypted = true
+		}
+		if encrypted && s.eval != nil {
+			res := kmsKey
+			if res == "" {
+				res = "*"
+			}
+			dec := s.eval.Evaluate(ctx, sid, iam.EvalRequest{
+				AccountID: acct, PrincipalARN: caller.PrincipalARN, Action: "kms:GenerateDataKey", Resource: res, SessionPolicy: caller.SessionPolicy,
+			})
+			if !dec.Allowed {
+				writeEC2Error(w, http.StatusForbidden, "UnauthorizedOperation", "caller lacks kms:GenerateDataKey for encrypted EBS snapshot copy")
+				return true
+			}
 		}
 		desc := f.Get("Description")
 		if desc == "" {

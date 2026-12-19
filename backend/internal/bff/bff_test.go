@@ -740,15 +740,30 @@ func TestM7BFFEndpoints(t *testing.T) {
 	asiaReq.Host = sess.ID + ".console.localhost:8080"
 	asiaRec := httptest.NewRecorder()
 	hAsia.ServeHTTP(asiaRec, asiaReq)
+	if asiaRec.Code != http.StatusOK {
+		t.Fatalf("ASIA presign failed: %d %s", asiaRec.Code, asiaRec.Body.String())
+	}
 	var asiaOut struct {
 		URL string `json:"url"`
 	}
-	_ = json.Unmarshal(asiaRec.Body.Bytes(), &asiaOut)
+	if err := json.Unmarshal(asiaRec.Body.Bytes(), &asiaOut); err != nil {
+		t.Fatalf("unmarshal ASIA presign: %v", err)
+	}
 	if !strings.Contains(asiaOut.URL, "X-Amz-Security-Token=TOKASIA") {
 		t.Fatalf("expected X-Amz-Security-Token in ASIA presigned URL, got %s", asiaOut.URL)
 	}
 	if err := gateway.VerifySigV4(httptest.NewRequest(http.MethodGet, asiaOut.URL, nil), nil, asiaCaller); err != nil {
 		t.Fatalf("ASIA presigned URL failed VerifySigV4: %v", err)
+	}
+	// Reject "/" key and traversal bucket names.
+	if rec := do(http.MethodPost, "/api/console/s3/buckets/my-bkt/presign", `{"key":"/"}`); rec.Code != 400 {
+		t.Fatalf("expected 400 for '/' presign key, got %d", rec.Code)
+	}
+	// Case-insensitive PUT Content-MD5 computation.
+	sawContentMD5 = false
+	lpRec := do(http.MethodPost, "/api/console/proxy", `{"service":"s3","action":"PutBucketCors","method":"put","path":"/my-bkt?cors","headers":{"Content-Type":"application/xml"},"body":"<CORSConfiguration/>"}`)
+	if lpRec.Code != 200 || !sawContentMD5 {
+		t.Fatalf("expected lowercase put proxy to compute Content-MD5, code=%d sawMD5=%v", lpRec.Code, sawContentMD5)
 	}
 
 	// 4. S3 config, versions, and object/meta.

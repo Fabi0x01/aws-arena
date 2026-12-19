@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -542,7 +542,8 @@ export function VPCPage() {
   const [tagKey, setTagKey] = useState("");
   const [tagVal, setTagVal] = useState("");
   const [routeIsReplace, setRouteIsReplace] = useState(false);
-  const [vpceModify, setVpceModify] = useState<{ id: string; type: string; subIds: string[]; sgIds: string[]; rtbIds: string[]; origSubIds: string[]; origSgIds: string[]; origRtbIds: string[]; privDns: boolean } | null>(null);
+  const pendingSelectRef = useRef<string | null>(null);
+  const [vpceModify, setVpceModify] = useState<{ id: string; vpcId: string; type: string; subIds: string[]; sgIds: string[]; rtbIds: string[]; origSubIds: string[]; origSgIds: string[]; origRtbIds: string[]; privDns: boolean } | null>(null);
 
   // Create modals state
   const [modal, setModal] = useState<string | null>(null);
@@ -596,8 +597,13 @@ export function VPCPage() {
   };
 
   useEffect(() => {
-    setSelectedId(null);
-    clearSplitPanel();
+    if (pendingSelectRef.current) {
+      setSelectedId(pendingSelectRef.current);
+      pendingSelectRef.current = null;
+    } else {
+      setSelectedId(null);
+      clearSplitPanel();
+    }
   }, [view, activeRegion, clearSplitPanel]);
 
   useEffect(() => {
@@ -623,7 +629,7 @@ export function VPCPage() {
                 label: `Routes (${rt.routes?.length || 0})`,
                 content: (
                   <SpaceBetween size="s">
-                    <Button onClick={() => { setRouteDst("0.0.0.0/0"); setRouteTarget(igws[0]?.id || nats[0]?.id || ""); setRouteModal({ rtbId: rt.id }); }}>
+                    <Button onClick={() => { setRouteIsReplace(false); setRouteDst("0.0.0.0/0"); setRouteTarget(igws[0]?.id || nats[0]?.id || ""); setRouteModal({ rtbId: rt.id }); }}>
                       Add / Replace route
                     </Button>
                     <Table
@@ -726,6 +732,7 @@ export function VPCPage() {
                         onClick={() =>
                           setVpceModify({
                             id: ep.id,
+                            vpcId: ep.vpc_id,
                             type: ep.type,
                             subIds: [...(ep.subnet_ids ?? [])],
                             sgIds: [...(ep.security_group_ids ?? [])],
@@ -889,8 +896,12 @@ export function VPCPage() {
                     vpces={vpces}
                     peerings={peerings}
                     onNavigate={(targetView, id) => {
+                      if (id) pendingSelectRef.current = id;
                       navigate("vpc", targetView);
-                      if (id) setSelectedId(id);
+                      if (id && targetView === view) {
+                        setSelectedId(id);
+                        pendingSelectRef.current = null;
+                      }
                     }}
                   />
                 ),
@@ -1275,7 +1286,7 @@ export function VPCPage() {
                   >
                     Delete
                   </Button>
-                  <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setVpceSvc(`com.amazonaws.${activeRegion}.s3`); setVpcePolicy(DEFAULT_VPCE_POLICY); setModal("vpce"); }}>
+                  <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setVpceType("Gateway"); setVpceRtbIds([]); setVpceSubIds([]); setVpceSgIds([]); setVpceSvc(`com.amazonaws.${activeRegion}.s3`); setVpcePolicy(DEFAULT_VPCE_POLICY); setModal("vpce"); }}>
                     Create endpoint
                   </Button>
                 </SpaceBetween>
@@ -1602,7 +1613,7 @@ export function VPCPage() {
                 <Multiselect
                   selectedOptions={vpceModify.rtbIds.map((id) => ({ value: id, label: id }))}
                   onChange={({ detail }) => setVpceModify((m) => m ? { ...m, rtbIds: detail.selectedOptions.map((o) => o.value || "") } : null)}
-                  options={rtbs.map((r) => ({ value: r.id, label: `${r.id} (${r.vpc_id})` }))}
+                  options={rtbs.filter((r) => r.vpc_id === vpceModify.vpcId).map((r) => ({ value: r.id, label: `${r.id} (${r.vpc_id})` }))}
                 />
               </FormField>
             ) : (
@@ -1611,14 +1622,14 @@ export function VPCPage() {
                   <Multiselect
                     selectedOptions={vpceModify.subIds.map((id) => ({ value: id, label: id }))}
                     onChange={({ detail }) => setVpceModify((m) => m ? { ...m, subIds: detail.selectedOptions.map((o) => o.value || "") } : null)}
-                    options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
+                    options={subnets.filter((s) => s.vpc_id === vpceModify.vpcId).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
                   />
                 </FormField>
                 <FormField label="Security groups">
                   <Multiselect
                     selectedOptions={vpceModify.sgIds.map((id) => ({ value: id, label: id }))}
                     onChange={({ detail }) => setVpceModify((m) => m ? { ...m, sgIds: detail.selectedOptions.map((o) => o.value || "") } : null)}
-                    options={sgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))}
+                    options={sgs.filter((g) => g.vpc_id === vpceModify.vpcId).map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))}
                   />
                 </FormField>
                 <Checkbox checked={vpceModify.privDns} onChange={({ detail }) => setVpceModify((m) => m ? { ...m, privDns: detail.checked } : null)}>

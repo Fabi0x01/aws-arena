@@ -127,17 +127,20 @@ func VerifySigV4(r *http.Request, body []byte, caller *sts.CallerIdentity) error
 		if err != nil {
 			return errors.New("invalid X-Amz-Date")
 		}
-		expSec := 3600
-		if es := q.Get("X-Amz-Expires"); es != "" {
-			n, e := strconv.Atoi(es)
-			if e != nil || n < 1 || n > 604800 {
-				return errors.New("invalid X-Amz-Expires")
-			}
-			expSec = n
+		es := q.Get("X-Amz-Expires")
+		if es == "" {
+			return errors.New("missing X-Amz-Expires")
+		}
+		expSec, e := strconv.Atoi(es)
+		if e != nil || expSec < 1 || expSec > 604800 {
+			return errors.New("invalid X-Amz-Expires")
 		}
 		now := time.Now().UTC()
-		const skew = 60 * time.Second
-		if now.After(signedAt.Add(time.Duration(expSec)*time.Second + skew)) {
+		const skew = 5 * time.Minute
+		if signedAt.After(now.Add(skew)) {
+			return errors.New("X-Amz-Date is in the future")
+		}
+		if now.After(signedAt.Add(time.Duration(expSec)*time.Second + 60*time.Second)) {
 			return errors.New("Request has expired")
 		}
 		queryForCanon = url.Values{}
@@ -473,7 +476,10 @@ func PresignRequestV4(rawURL, method, accessKey, secretKey, sessionToken, region
 	q.Set("X-Amz-Date", amzDate)
 	q.Set("X-Amz-Expires", strconv.Itoa(expiresSeconds))
 	q.Set("X-Amz-SignedHeaders", "host")
-	if sessionToken != "" && strings.HasPrefix(accessKey, "ASIA") {
+	if strings.HasPrefix(accessKey, "ASIA") {
+		if sessionToken == "" {
+			return "", errors.New("sessionToken is required for temporary ASIA credentials")
+		}
 		q.Set("X-Amz-Security-Token", sessionToken)
 	}
 

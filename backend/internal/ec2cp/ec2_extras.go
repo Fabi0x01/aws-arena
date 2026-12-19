@@ -118,7 +118,7 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 		if sgIDs := parseListParams(f, "GroupId"); len(sgIDs) > 0 {
 			for _, sgID := range sgIDs {
 				var sg SecurityGroup
-				if ok, _ := s.store.Get(ctx, sid, "sg", sgID, &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+				if ok, _ := s.store.Get(ctx, sid, "sg", sgID, &sg); !ok || !ownsAccount(sg.AccountID, acct) || (reg != "" && sg.Region != "" && sg.Region != reg) {
 					writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+sgID)
 					return true
 				}
@@ -285,7 +285,10 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 		id := f.Get("KeyPairId")
 		kps, _ := ListTypedByAccount[KeyPair](ctx, s.store, sid, acct, "keypair")
 		for _, kp := range kps {
-			if (id != "" && kp.ID == id) || (name != "" && kp.Name == name && (reg == "" || kp.Region == "" || kp.Region == reg)) {
+			if reg != "" && kp.Region != "" && kp.Region != reg {
+				continue
+			}
+			if (id != "" && kp.ID == id) || (name != "" && kp.Name == name) {
 				_ = s.store.Delete(ctx, sid, "keypair", kp.ID)
 				break
 			}
@@ -394,12 +397,16 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 		if traffic == "" {
 			traffic = "ALL"
 		}
+		if !slices.Contains([]string{"ACCEPT", "REJECT", "ALL"}, traffic) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", "unsupported TrafficType: "+traffic)
+			return true
+		}
 		destType := f.Get("LogDestinationType")
 		if destType == "" {
 			destType = "cloud-watch-logs"
 		}
 		tags := parseTagSpecs(f)
-		var flIDs strings.Builder
+		// Validate all resource IDs before persisting any flow log.
 		for _, rid := range resIDs {
 			switch strings.ToLower(resType) {
 			case "vpc":
@@ -414,7 +421,13 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 					writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+rid)
 					return true
 				}
+			default:
+				writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", "unsupported ResourceType: "+resType)
+				return true
 			}
+		}
+		var flIDs strings.Builder
+		for _, rid := range resIDs {
 			fl := FlowLog{
 				ID:                 newID("fl"),
 				AccountID:          acct,

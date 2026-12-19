@@ -5,8 +5,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PORTAL="http://127.0.0.1:8080"
 GW="http://127.0.0.1:4566"
 
+TMP_DIR="$(mktemp -d)"
+umask 077
+
 cleanup() {
-  rm -f /tmp/m7-payload.txt /tmp/m7-presigned.txt /tmp/m7-kp.pem >/dev/null 2>&1 || true
+  rm -rf "$TMP_DIR" >/dev/null 2>&1 || true
   curl -fsS -X DELETE "$PORTAL/api/arena/sessions/current" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -72,8 +75,8 @@ echo "[verify-m7] Testing EC2 AZs & KeyPairs..."
 AZS=$(aws --endpoint-url "$GW" --region us-east-1 ec2 describe-availability-zones --query 'AvailabilityZones[].ZoneName' --output text)
 echo "$AZS" | grep -q "us-east-1a" || { echo "FAIL: missing us-east-1a in AZs: $AZS" >&2; exit 1; }
 
-aws --endpoint-url "$GW" --region us-east-1 ec2 create-key-pair --key-name m7-verify-key --key-type rsa --query 'KeyMaterial' --output text > /tmp/m7-kp.pem
-grep -q "PRIVATE KEY" /tmp/m7-kp.pem || { echo "FAIL: missing PEM key material" >&2; exit 1; }
+aws --endpoint-url "$GW" --region us-east-1 ec2 create-key-pair --key-name m7-verify-key --key-type rsa --query 'KeyMaterial' --output text > "$TMP_DIR/kp.pem"
+grep -q "PRIVATE KEY" "$TMP_DIR/kp.pem" || { echo "FAIL: missing PEM key material" >&2; exit 1; }
 if aws --endpoint-url "$GW" --region us-east-1 ec2 create-key-pair --key-name m7-verify-key >/dev/null 2>&1; then
   echo "FAIL: duplicate key pair should fail" >&2; exit 1
 fi
@@ -143,7 +146,7 @@ echo "  [OK] VPC, FlowLogs, VPCE, EIP, Instance, AMI, EBS"
 # --- 2. S3 Config, Tagging, Versioning, HeadObject, Presigned URL ---
 echo "[verify-m7] Testing S3 parity ops & presigned URL..."
 BKT="m7-verify-bucket"
-printf 'hello-m7-presign\n' > /tmp/m7-payload.txt
+printf 'hello-m7-presign\n' > "$TMP_DIR/payload.txt"
 aws --endpoint-url "$GW" --region us-east-1 s3api create-bucket --bucket "$BKT" >/dev/null
 aws --endpoint-url "$GW" --region us-east-1 s3api put-bucket-versioning --bucket "$BKT" --versioning-configuration Status=Enabled >/dev/null
 aws --endpoint-url "$GW" --region us-east-1 s3api get-bucket-versioning --bucket "$BKT" --query 'Status' --output text | grep -q "Enabled"
@@ -172,7 +175,7 @@ aws --endpoint-url "$GW" --region us-east-1 s3api put-bucket-tagging --bucket "$
 aws --endpoint-url "$GW" --region us-east-1 s3api get-bucket-tagging --bucket "$BKT" --query 'TagSet[0].Value' --output text | grep -q "M7"
 aws --endpoint-url "$GW" --region us-east-1 s3api delete-bucket-tagging --bucket "$BKT" >/dev/null
 
-aws --endpoint-url "$GW" --region us-east-1 s3api put-object --bucket "$BKT" --key logs/app.txt --body /tmp/m7-payload.txt --content-type text/plain >/dev/null
+aws --endpoint-url "$GW" --region us-east-1 s3api put-object --bucket "$BKT" --key logs/app.txt --body "$TMP_DIR/payload.txt" --content-type text/plain >/dev/null
 aws --endpoint-url "$GW" --region us-east-1 s3api head-object --bucket "$BKT" --key logs/app.txt >/dev/null
 aws --endpoint-url "$GW" --region us-east-1 s3api list-object-versions --bucket "$BKT" --prefix logs/ --query 'Versions[0].Key' --output text | grep -q "logs/app.txt"
 aws --endpoint-url "$GW" --region us-east-1 s3api put-object-tagging --bucket "$BKT" --key logs/app.txt --tagging 'TagSet=[{Key=Tier,Value=Hot}]' >/dev/null
@@ -184,8 +187,8 @@ PRESIGN_JSON=$(curl -fsS -X POST -H "Host: $CONSOLE_HOST" -H 'Content-Type: appl
   -d '{"key":"logs/app.txt","expires_in":300}' \
   "$PORTAL/api/console/s3/buckets/$BKT/presign")
 SIGNED_URL=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])' <<<"$PRESIGN_JSON")
-curl -fsS "$SIGNED_URL" -o /tmp/m7-presigned.txt
-diff -u /tmp/m7-payload.txt /tmp/m7-presigned.txt
+curl -fsS "$SIGNED_URL" -o "$TMP_DIR/presigned.txt"
+diff -u "$TMP_DIR/payload.txt" "$TMP_DIR/presigned.txt"
 echo "  [OK] S3 parity ops & presigned URL verified"
 
 # --- 3. KMS Aliases, Rotation, Lifecycle, Grants, GenerateDataKey, Tags ---

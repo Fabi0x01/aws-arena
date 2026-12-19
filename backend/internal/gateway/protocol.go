@@ -509,15 +509,23 @@ func classifyEKS(r *http.Request, p *ParsedRequest) {
 }
 
 func classifyS3(r *http.Request, p *ParsedRequest) {
-	trimmed := strings.TrimPrefix(r.URL.Path, "/")
+	escaped := strings.TrimPrefix(r.URL.EscapedPath(), "/")
 	q := r.URL.Query()
-	if trimmed == "" {
+	if escaped == "" {
 		p.Operation = "ListBuckets"
 		p.Action = "s3:ListAllMyBuckets"
 		p.ResourceARNs = []string{"*"}
 		return
 	}
-	bucket, key, hasKey := strings.Cut(trimmed, "/")
+	rawBucket, rawKey, hasKey := strings.Cut(escaped, "/")
+	bucket, err := url.PathUnescape(rawBucket)
+	if err != nil {
+		bucket = rawBucket
+	}
+	key, err := url.PathUnescape(rawKey)
+	if err != nil {
+		key = rawKey
+	}
 	p.Bucket = bucket
 	p.ObjectKey = key
 
@@ -636,7 +644,7 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 			p.Operation, p.Action = "GetObjectTagging", "s3:GetObjectTagging"
 		}
 		return
-	case q.Has("uploads"):
+	case q.Has("uploads") && r.Method == http.MethodPost:
 		p.Operation, p.Action = "CreateMultipartUpload", "s3:PutObject"
 		return
 	case q.Has("uploadId"):

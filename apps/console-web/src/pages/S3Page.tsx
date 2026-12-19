@@ -21,7 +21,7 @@ import TextFilter from "@cloudscape-design/components/text-filter";
 import Textarea from "@cloudscape-design/components/textarea";
 import Toggle from "@cloudscape-design/components/toggle";
 import { apiGet, apiPost } from "../api";
-import { awsRest, escapeS3KeyPath, extractXmlFirst, prettyJson, utf8ToBase64 } from "../awsClient";
+import { awsRest, escapeS3KeyPath, escapeXml, extractXmlFirst, prettyJson, utf8ToBase64 } from "../awsClient";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -48,21 +48,23 @@ interface S3ConfigResp {
   cors_xml?: string;
   lifecycle_xml?: string;
   tagging_xml?: string;
+  errors?: Record<string, string>;
 }
 
 interface S3ObjectMetaResp {
   key: string;
   headers: Record<string, string>;
   tags: Array<{ Key: string; Value: string }>;
+  tags_error?: string;
 }
 
 const DEFAULT_BUCKET_POLICY = prettyJson({
   Version: "2012-10-17",
   Statement: [
     {
-      Sid: "AllowAccountRead",
+      Sid: "AllowRead",
       Effect: "Allow",
-      Principal: { AWS: "arn:aws:iam::111111111111:root" },
+      Principal: { AWS: "*" },
       Action: ["s3:GetObject"],
       Resource: "arn:aws:s3:::BUCKET_NAME/*",
     },
@@ -78,9 +80,7 @@ const DEFAULT_CORS_XML = `<CORSConfiguration>
   </CORSRule>
 </CORSConfiguration>`;
 
-function escXml(s: string): string {
-  return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
-}
+const escXml = escapeXml;
 
 function parseBuckets(xml: string): string[] {
   if (!xml) return [];
@@ -195,6 +195,15 @@ export function S3Page() {
     setPrefix("");
     setSelectedObject(null);
     setShowVersions(false);
+    setObjFilter("");
+    setCorsDraft(DEFAULT_CORS_XML);
+    setSseAlgo("AES256");
+    setPab({ blockAcls: false, ignoreAcls: false, blockPol: false, restrictPub: false });
+    setBTagKey("");
+    setBTagVal("");
+    setOTagKey("");
+    setOTagVal("");
+    setPresignModal(null);
     clearSplitPanel();
   }, [activeBucket, clearSplitPanel]);
 
@@ -209,9 +218,8 @@ export function S3Page() {
   useEffect(() => {
     const cfg = configQ.data;
     if (!cfg) return;
-    if (cfg.cors_xml) setCorsDraft(cfg.cors_xml);
-    const encAlgo = extractXmlFirst(cfg.encryption_xml || "", "SSEAlgorithm");
-    if (encAlgo) setSseAlgo(encAlgo);
+    setCorsDraft(cfg.cors_xml || DEFAULT_CORS_XML);
+    setSseAlgo(extractXmlFirst(cfg.encryption_xml || "", "SSEAlgorithm") || "AES256");
     const pxml = cfg.public_access_block_xml || "";
     setPab({
       blockAcls: extractXmlFirst(pxml, "BlockPublicAcls") === "true",
@@ -441,7 +449,16 @@ export function S3Page() {
                         setSelectedObject(null);
                       }}
                     />
-                    <Toggle checked={showVersions} onChange={({ detail }) => setShowVersions(detail.checked)}>
+                    <Toggle
+                      checked={showVersions}
+                      onChange={({ detail }) => {
+                        setShowVersions(detail.checked);
+                        if (detail.checked) {
+                          setSelectedObject(null);
+                          clearSplitPanel();
+                        }
+                      }}
+                    >
                       Show versions
                     </Toggle>
                   </div>
@@ -606,7 +623,7 @@ export function S3Page() {
                         <Input value={bTagVal} onChange={({ detail }) => setBTagVal(detail.value)} placeholder="Value" />
                         <Button
                           loading={busy}
-                          disabled={!bTagKey.trim()}
+                          disabled={!bTagKey.trim() || Boolean(configQ.data?.errors?.tagging)}
                           onClick={() =>
                             runS3("Saved bucket tag", async () => {
                               const merged = [...bucketTags.filter((t) => t.Key !== bTagKey.trim()), { Key: bTagKey.trim(), Value: bTagVal }];
@@ -761,6 +778,7 @@ export function S3Page() {
                       <Button
                         variant="primary"
                         loading={busy}
+                        disabled={Boolean(configQ.data?.errors?.lifecycle)}
                         onClick={() =>
                           runS3("Saved lifecycle rule", async () => {
                             const rules = [
@@ -808,12 +826,13 @@ export function S3Page() {
                 <Button
                   variant="primary"
                   loading={busy}
+                  disabled={!objKey.trim() || objKey.trim().endsWith("/")}
                   onClick={() =>
                     runS3(`Uploaded ${objKey.trim()}`, async () => {
                       const path = `/${encodeURIComponent(activeBucket)}/${escapeS3KeyPath(objKey.trim())}`;
                       await awsRest("s3", "PutObject", "PUT", path, {
                         headers: { "Content-Type": objContentType || "application/octet-stream" },
-                        bodyBase64: objFileB64 || utf8ToBase64(objText),
+                        bodyBase64: objFileB64 !== null ? objFileB64 : utf8ToBase64(objText),
                       });
                       setUploadOpen(false);
                     })
@@ -893,13 +912,21 @@ export function S3Page() {
               <SpaceBetween direction="horizontal" size="xs">
                 <Input type="number" value={presignSecs} onChange={({ detail }) => setPresignSecs(detail.value)} />
                 <Button
+                  loading={busy}
                   onClick={async () => {
                     if (!presignModal) return;
-                    const res = await apiPost<{ url: string; expires_at: string }>(
-                      `/api/console/s3/buckets/${encodeURIComponent(activeBucket)}/presign`,
-                      { key: presignModal.key, expires_in: Number(presignSecs || 3600) },
-                    );
-                    setPresignModal({ key: presignModal.key, url: res.url, expiresAt: res.expires_at });
+                    setBusy(true);
+                    try {
+                      const res = await apiPost<{ url: string; expires_at: string }>(
+                        `/api/console/s3/buckets/${encodeURIComponent(activeBucket)}/presign`,
+                        { key: presignModal.key, expires_in: Number(presignSecs || 3600) },
+                      );
+                      setPresignModal({ key: presignModal.key, url: res.url, expiresAt: res.expires_at });
+                    } catch (e) {
+                      notifyError("Failed to generate presigned URL", e instanceof Error ? e.message : String(e));
+                    } finally {
+                      setBusy(false);
+                    }
                   }}
                 >
                   Regenerate

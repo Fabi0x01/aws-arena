@@ -229,6 +229,13 @@ export function EC2Page({
 
   useEffect(() => {
     setVolAz(`${activeRegion}a`);
+    setLaunchVpc("");
+    setLaunchSub("");
+    setLaunchSgs([]);
+    setLaunchKeyName("");
+    setInstName("");
+    setLaunchUserData("");
+    setWizStep(0);
   }, [activeRegion]);
 
   useEffect(() => {
@@ -245,7 +252,10 @@ export function EC2Page({
       return;
     }
     const inst = instances.find((i) => i.id === selectedId);
-    if (!inst) return;
+    if (!inst) {
+      clearSplitPanel();
+      return;
+    }
     const attachedVols = volumes.filter((v) => v.instance_id === inst.id);
     setSplitPanel({
       header: `${inst.tags?.Name ? `${inst.tags.Name} — ` : ""}${inst.id}`,
@@ -861,7 +871,7 @@ export function EC2Page({
         visible={kpOpen}
         onDismiss={() => setKpOpen(false)}
         header="Create key pair"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setKpOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created key pair", async () => { const xml = await awsQuery("ec2", "CreateKeyPair", { KeyName: kpName.trim(), KeyType: kpType }, activeRegion); const mat = extractXmlFirst(xml, "keyMaterial"); if (mat) { setCreatedPem({ name: kpName.trim(), material: mat }); const blob = new Blob([mat], { type: "application/x-pem-file" }); const u = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = u; a.download = `${kpName.trim()}.pem`; a.click(); URL.revokeObjectURL(u); } setKpOpen(false); })}>Create key pair</Button></SpaceBetween></Box>}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setKpOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!kpName.trim()} onClick={() => run("Created key pair", async () => { const xml = await awsQuery("ec2", "CreateKeyPair", { KeyName: kpName.trim(), KeyType: kpType }, activeRegion); const mat = extractXmlFirst(xml, "keyMaterial"); if (mat) { setCreatedPem({ name: kpName.trim(), material: mat }); const blob = new Blob([mat], { type: "application/x-pem-file" }); const u = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = u; a.download = `${kpName.trim()}.pem`; a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000); } setKpOpen(false); })}>Create key pair</Button></SpaceBetween></Box>}
       >
         <SpaceBetween size="m">
           <FormField label="Name"><Input value={kpName} onChange={({ detail }) => setKpName(detail.value)} placeholder="my-ssh-key" /></FormField>
@@ -898,7 +908,7 @@ export function EC2Page({
       </Modal>
 
       {/* Modify Volume & Copy Snapshot */}
-      <Modal visible={modVolModal !== null} onDismiss={() => setModVolModal(null)} header={`Modify volume: ${modVolModal?.id}`} footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModVolModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => modVolModal && run("Modified volume", async () => { await awsQuery("ec2", "ModifyVolume", { VolumeId: modVolModal.id, Size: String(modVolModal.size), VolumeType: modVolModal.type, Iops: String(modVolModal.iops) }, activeRegion); setModVolModal(null); })}>Modify</Button></SpaceBetween></Box>}>
+      <Modal visible={modVolModal !== null} onDismiss={() => setModVolModal(null)} header={`Modify volume: ${modVolModal?.id}`} footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModVolModal(null)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!modVolModal || !Number.isFinite(modVolModal.size) || modVolModal.size <= 0} onClick={() => modVolModal && run("Modified volume", async () => { const params: Record<string, string> = { VolumeId: modVolModal.id, Size: String(modVolModal.size), VolumeType: modVolModal.type }; if (modVolModal.type !== "gp2" && Number.isFinite(modVolModal.iops) && modVolModal.iops > 0) params.Iops = String(modVolModal.iops); await awsQuery("ec2", "ModifyVolume", params, activeRegion); setModVolModal(null); })}>Modify</Button></SpaceBetween></Box>}>
         {modVolModal && (
           <SpaceBetween size="m">
             <FormField label="Size (GiB — cannot shrink)"><Input type="number" value={String(modVolModal.size)} onChange={({ detail }) => setModVolModal((v) => v ? { ...v, size: Number(detail.value) } : null)} /></FormField>

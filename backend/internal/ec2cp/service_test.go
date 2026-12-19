@@ -684,4 +684,40 @@ func TestM7CoreParityOps(t *testing.T) {
 	if r := callEC2Region("us-west-2", url.Values{"Action": {"ReleaseAddress"}, "AllocationId": {natAlloc}}); r.Code != 400 {
 		t.Fatalf("expected 400 cross-region ReleaseAddress, got %d %s", r.Code, r.Body.String())
 	}
+	// Cross-region DeleteKeyPair by ID, DisableApiTermination, ModifyVolume invalid Iops, CreateFlowLogs validation, atomic ModifyVpcEndpoint.
+	if r := callEC2Region("us-west-2", url.Values{"Action": {"DeleteKeyPair"}, "KeyPairId": {kpID}}); r.Code != 200 {
+		t.Fatalf("unexpected DeleteKeyPair status: %d", r.Code)
+	}
+	if dkp2 := callEC2(t, svc, caller, url.Values{"Action": {"DescribeKeyPairs"}, "KeyPairId.1": {kpID}}).Body.String(); !strings.Contains(dkp2, kpID) {
+		t.Fatalf("expected us-east-1 keypair %s preserved after us-west-2 DeleteKeyPair by ID", kpID)
+	}
+	if dkpRaw := callEC2(t, svc, caller, url.Values{"Action": {"DescribeKeyPairs"}}).Body.String(); strings.Contains(dkpRaw, "PRIVATE KEY") {
+		t.Fatalf("DescribeKeyPairs must never expose private key material")
+	}
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"ModifyInstanceAttribute"}, "InstanceId": {instID}, "DisableApiTermination.Value": {"true"}})
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"TerminateInstances"}, "InstanceId.1": {instID}}); r.Code != 400 || !strings.Contains(r.Body.String(), "OperationNotPermitted") {
+		t.Fatalf("expected OperationNotPermitted terminating protected instance, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyVolume"}, "VolumeId": {volID}, "Iops": {"-5"}}); r.Code != 400 {
+		t.Fatalf("expected 400 for negative Iops, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"CreateFlowLogs"}, "ResourceType": {"BOGUS"}, "ResourceId.1": {vpcID}}); r.Code != 400 {
+		t.Fatalf("expected 400 for invalid FlowLog ResourceType, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"CreateFlowLogs"}, "ResourceType": {"VPC"}, "ResourceId.1": {vpcID}, "TrafficType": {"BOGUS"}}); r.Code != 400 {
+		t.Fatalf("expected 400 for invalid FlowLog TrafficType, got %d %s", r.Code, r.Body.String())
+	}
+	// ModifyVpcEndpoint rejects Gateway + subnet and cross-VPC route table atomically.
+	vpc2 := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.88.0.0/16"}}).Body.String(), "vpcId")
+	rtb2 := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateRouteTable"}, "VpcId": {vpc2}}).Body.String(), "routeTableId")
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyVpcEndpoint"}, "VpcEndpointId": {vpceID}, "AddRouteTableId.1": {rtb2}, "PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}`}}); r.Code != 400 {
+		t.Fatalf("expected 400 for cross-VPC RTB in ModifyVpcEndpoint, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callEC2(t, svc, caller, url.Values{"Action": {"ModifyVpcEndpoint"}, "VpcEndpointId": {vpceID}, "AddSubnetId.1": {subID}}); r.Code != 400 {
+		t.Fatalf("expected 400 for AddSubnetId on Gateway VPCE, got %d %s", r.Code, r.Body.String())
+	}
+	// Ensure rejected ModifyVpcEndpoint did not persist the policy document.
+	if desc := callEC2(t, svc, caller, url.Values{"Action": {"DescribeVpcEndpoints"}}).Body.String(); strings.Contains(desc, "Deny") {
+		t.Fatalf("rejected ModifyVpcEndpoint must not mutate policy: %s", desc)
+	}
 }
