@@ -180,6 +180,155 @@ export const toggleCTControl = (action: "enable" | "disable", control_identifier
 export const provisionCTAccount = (name: string, email: string, target_ou_id: string) =>
   apiPost("/api/console/controltower/provision-account", { name, email, target_ou_id });
 
+// --- Milestone 4 ---
+export interface ECRRepository {
+  repositoryArn: string;
+  registryId: string;
+  repositoryName: string;
+  repositoryUri: string;
+  createdAt: number;
+  imageTagMutability: string;
+}
+
+export interface ECRImage {
+  registryId: string;
+  repositoryName: string;
+  imageDigest: string;
+  imageTags?: string[];
+  imageSizeInBytes: number;
+  imagePushedAt: number;
+  imageManifestMediaType?: string;
+}
+
+export interface ECROverview {
+  registry_endpoint: string;
+  repositories: ECRRepository[];
+  images: Record<string, ECRImage[]>;
+  policies: Record<string, string>;
+}
+
+export interface ECSCluster {
+  clusterArn: string;
+  clusterName: string;
+  status: string;
+  runningTasksCount: number;
+  pendingTasksCount: number;
+  activeServicesCount: number;
+}
+
+export interface ECSTaskDef {
+  taskDefinitionArn: string;
+  family: string;
+  revision: number;
+  status: string;
+  networkMode: string;
+  cpu?: string;
+  memory?: string;
+  taskRoleArn?: string;
+  executionRoleArn?: string;
+  containerDefinitions: Array<{
+    name: string;
+    image: string;
+    portMappings?: Array<{ containerPort: number }>;
+    logConfiguration?: { logDriver: string; options?: Record<string, string> };
+  }>;
+}
+
+export interface ECSServiceDef {
+  serviceArn: string;
+  serviceName: string;
+  clusterArn: string;
+  taskDefinition: string;
+  desiredCount: number;
+  runningCount: number;
+  pendingCount: number;
+  launchType: string;
+  status: string;
+  loadBalancers?: Array<{ targetGroupArn?: string; containerName?: string; containerPort?: number }>;
+}
+
+export interface ECSTask {
+  taskArn: string;
+  clusterArn: string;
+  taskDefinitionArn: string;
+  lastStatus: string;
+  desiredStatus: string;
+  stoppedReason?: string;
+  privateIp?: string;
+  createdAt: number;
+  containers?: Array<{ name: string; image: string; lastStatus: string }>;
+}
+
+export interface ECSOverview {
+  clusters: ECSCluster[];
+  services: ECSServiceDef[];
+  tasks: ECSTask[];
+  task_definitions: ECSTaskDef[];
+}
+
+export interface EKSCluster {
+  name: string;
+  arn: string;
+  version: string;
+  endpoint: string;
+  roleArn: string;
+  status: string;
+  resourcesVpcConfig?: { vpcId?: string; subnetIds?: string[]; securityGroupIds?: string[] };
+  accessConfig?: { authenticationMode?: string; bootstrapClusterCreatorAdminPermissions?: boolean };
+  certificateAuthority?: { data?: string };
+}
+
+export interface EKSNodegroup {
+  nodegroupName: string;
+  nodegroupArn: string;
+  clusterName: string;
+  version: string;
+  status: string;
+  nodeRole: string;
+  scalingConfig?: { minSize: number; maxSize: number; desiredSize: number };
+}
+
+export interface EKSAccessEntry {
+  clusterName: string;
+  principalArn: string;
+  accessEntryArn: string;
+  username: string;
+  kubernetesGroups?: string[];
+}
+
+export interface EKSPolicyAssoc {
+  policyArn: string;
+  accessScope: { type: string; namespaces?: string[] };
+  clusterName?: string;
+  principalArn?: string;
+}
+
+export interface EKSOverview {
+  clusters: EKSCluster[];
+  nodegroups: EKSNodegroup[];
+  access_entries: EKSAccessEntry[];
+  policies: EKSPolicyAssoc[];
+}
+
+export interface EKSWorkloads {
+  nodes: Array<{ name: string; status: string; roles: string; version: string }>;
+  pods: Array<{ namespace: string; name: string; status: string; ready: string; node: string }>;
+  services: Array<{ namespace: string; name: string; type: string; cluster_ip: string; ports: string }>;
+}
+
+export const fetchECROverview = (region?: string) =>
+  apiGet<ECROverview>(`/api/console/ecr/overview${region ? `?region=${encodeURIComponent(region)}` : ""}`);
+export const fetchECSOverview = () => apiGet<ECSOverview>("/api/console/ecs/overview");
+export const fetchECSTaskLogs = (taskId: string) =>
+  apiGet<{ logs: string }>(`/api/console/ecs/tasks/${encodeURIComponent(taskId)}/logs`);
+export const fetchEKSOverview = () => apiGet<EKSOverview>("/api/console/eks/overview");
+export const fetchEKSKubeconfig = (name: string) =>
+  apiGet<{ kubeconfig_yaml: string; endpoint: string; update_kubeconfig_cmd: string }>(
+    `/api/console/eks/clusters/${encodeURIComponent(name)}/kubeconfig`,
+  );
+export const fetchEKSWorkloads = (name: string) =>
+  apiGet<EKSWorkloads>(`/api/console/eks/clusters/${encodeURIComponent(name)}/workloads`);
+
 // --- Milestone 3 ---
 export interface LambdaFunction {
   FunctionName: string;

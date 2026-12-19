@@ -19,7 +19,10 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ecr"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ecs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/edge"
+	"github.com/Fabi0x01/aws-arena/backend/internal/eks"
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
@@ -46,6 +49,9 @@ type Deps struct {
 	ELBv2         *elbv2.Service
 	TCPProxies    *elbv2.TCPProxyManager
 	CloudTrail    *cloudtrail.Service
+	ECR           *ecr.Service
+	ECS           *ecs.Service
+	EKS           *eks.Service
 	Edge          *edge.Bridge
 	Terminal      *terminal.Handler
 	DefaultCaller func(sessionID string) *sts.CallerIdentity
@@ -329,6 +335,35 @@ func (h *Handler) routes() {
 			}
 			return nil
 		})
+		g.Go(func() error {
+			if h.deps.ECR != nil {
+				repos, _ := h.deps.ECR.Store().ListRepos(gctx, sess.ID, acct, sess.Regions[0])
+				mu.Lock()
+				counts["ecr_repositories"] = len(repos)
+				mu.Unlock()
+			}
+			return nil
+		})
+		g.Go(func() error {
+			if h.deps.ECS != nil {
+				cls, _ := ecs.ListTyped[ecs.Cluster](gctx, h.deps.ECS.Store(), sess.ID, acct, "cluster")
+				svcs, _ := ecs.ListTyped[ecs.ServiceDef](gctx, h.deps.ECS.Store(), sess.ID, acct, "service")
+				mu.Lock()
+				counts["ecs_clusters"] = len(cls)
+				counts["ecs_services"] = len(svcs)
+				mu.Unlock()
+			}
+			return nil
+		})
+		g.Go(func() error {
+			if h.deps.EKS != nil {
+				cls, _ := h.deps.EKS.Store().ListClusters(gctx, sess.ID, acct)
+				mu.Lock()
+				counts["eks_clusters"] = len(cls)
+				mu.Unlock()
+			}
+			return nil
+		})
 		_ = g.Wait()
 		writeJSON(w, http.StatusOK, counts)
 	})
@@ -433,6 +468,7 @@ func (h *Handler) routes() {
 
 	h.registerGovernanceRoutes()
 	h.registerM3Routes()
+	h.registerM4Routes()
 
 	h.mux.HandleFunc("GET /api/console/s3/buckets", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()

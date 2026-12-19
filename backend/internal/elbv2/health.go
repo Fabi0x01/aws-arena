@@ -67,6 +67,66 @@ func (s *Service) EvaluateTargetHealth(ctx context.Context, sid string, tg Targe
 		if hcPort <= 0 {
 			hcPort = port
 		}
+		isIPTarget := tg.TargetType == "ip"
+		if !isIPTarget {
+			if addr, err := netip.ParseAddr(t.ID); err == nil && addr.Is4() {
+				isIPTarget = true
+			}
+		}
+		if isIPTarget {
+			addr, err := netip.ParseAddr(t.ID)
+			if err != nil || !addr.Is4() {
+				out = append(out, TargetHealthDesc{
+					TargetID: t.ID, Port: port, State: "unhealthy",
+					Reason: "Target.InvalidState", Description: "Invalid IPv4 target address",
+				})
+				continue
+			}
+			if resolver := s.getIPTargetResolver(); resolver != nil {
+				running, sgIDs, managed := resolver(ctx, sid, tg.AccountID, tg.VpcID, addr.String())
+				if managed {
+					if !running {
+						out = append(out, TargetHealthDesc{
+							TargetID: t.ID, Port: port, State: "unhealthy",
+							Reason: "Target.InvalidState", Description: "Target task is not running",
+						})
+						continue
+					}
+					if !sgAllowsPort(sgIDs, sgByID, lbSGs, hcPort) {
+						out = append(out, TargetHealthDesc{
+							TargetID: t.ID, Port: port, State: "unhealthy",
+							Reason: "Target.Timeout", Description: fmt.Sprintf("Security group blocks TCP/%d health check", hcPort),
+						})
+						continue
+					}
+				}
+			}
+			if s.rec != nil && s.docker != nil {
+				if router := s.rec.RouterForVPC(tg.VpcID); router != "" {
+					hp := tg.HealthCheckPath
+					if hp == "" || !validHealthCheckPath(hp) {
+						hp = "/"
+					}
+					probeURL := fmt.Sprintf("http://%s:%d%s", addr.String(), hcPort, hp)
+					stdout, _, code, execErr := s.docker.Exec(ctx, router, []string{
+						"curl", "-sS", "-m", "2", "-o", "/dev/null", "-w", "%{http_code}", probeURL,
+					})
+					status, _ := strconv.Atoi(strings.TrimSpace(stdout))
+					if execErr != nil || code != 0 || status < 200 || status >= 400 {
+						out = append(out, TargetHealthDesc{
+							TargetID: t.ID, Port: port, State: "unhealthy",
+							Reason: "Target.FailedHealthChecks", Description: fmt.Sprintf("Health check returned HTTP %d", status),
+						})
+						continue
+					}
+				}
+			}
+			out = append(out, TargetHealthDesc{
+				TargetID: t.ID, Port: port, State: "healthy",
+				Reason: "", Description: "Target is healthy",
+			})
+			continue
+		}
 		var inst ec2cp.Instance
 		ok, _ := s.ec2Store.Get(ctx, sid, "instance", t.ID, &inst)
 		if !ok || !ownsAccount(inst.AccountID, tg.AccountID) || inst.State != "running" {
@@ -242,6 +302,20 @@ func (s *Service) RouteHTTP(ctx context.Context, sid, host, path string) (router
 	s.rrMu.Unlock()
 
 	picked := healthy[idx]
+	if tg.TargetType == "ip" {
+		router := ""
+		if s.rec != nil {
+			router = s.rec.RouterForVPC(tg.VpcID)
+		}
+		return router, picked.TargetID, picked.Port, 0, "", true
+	}
+	if addr, err := netip.ParseAddr(picked.TargetID); err == nil && addr.Is4() {
+		router := ""
+		if s.rec != nil {
+			router = s.rec.RouterForVPC(tg.VpcID)
+		}
+		return router, addr.String(), picked.Port, 0, "", true
+	}
 	var inst ec2cp.Instance
 	if ok, _ := s.ec2Store.Get(ctx, sid, "instance", picked.TargetID, &inst); !ok {
 		return "", "", 0, 503, "target instance missing", true

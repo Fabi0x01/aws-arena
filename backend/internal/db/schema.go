@@ -157,4 +157,50 @@ CREATE TABLE IF NOT EXISTS elbv2_resources (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (session_id, kind, id)
 );
+
+CREATE TABLE IF NOT EXISTS ecr_repositories (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, name)
+);
+
+CREATE TABLE IF NOT EXISTS ecr_images (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    repo_name TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    pushed_at TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, repo_name, digest, tag)
+);
+
+CREATE TABLE IF NOT EXISTS ecs_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, kind, id)
+);
+
+CREATE TABLE IF NOT EXISTS eks_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, kind, id)
+);
 `

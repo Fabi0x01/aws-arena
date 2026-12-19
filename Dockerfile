@@ -24,7 +24,12 @@ RUN CGO_ENABLED=0 go build -o /out/aws-arena ./cmd/aws-arena
 
 # Stage 4: minimal runtime image
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates
+ARG TARGETARCH
+RUN apk add --no-cache ca-certificates docker-cli curl \
+ && curl -fsSL "https://kind.sigs.k8s.io/dl/v0.31.0/kind-linux-${TARGETARCH}" -o /usr/local/bin/kind \
+ && chmod +x /usr/local/bin/kind \
+ && curl -fsSL "https://dl.k8s.io/release/v1.32.3/bin/linux/${TARGETARCH}/kubectl" -o /usr/local/bin/kubectl \
+ && chmod +x /usr/local/bin/kubectl
 WORKDIR /app
 COPY --from=go-build /out/aws-arena /usr/local/bin/aws-arena
 COPY --from=console-build /app/dist /app/web/console
@@ -37,8 +42,10 @@ ENV ARENA_DB_PATH=/app/data/aws_arena.db \
     ARENA_SCENARIOS_DIR=/app/scenarios \
     ARENA_WEB_DIST=/app/web/arena \
     CONSOLE_WEB_DIST=/app/web/console \
-    ARENA_MGMT_NETWORK=aws-arena-mgmt
+    ARENA_MGMT_NETWORK=aws-arena-mgmt \
+    ARENA_ECR_ENDPOINT=127.0.0.1:5000 \
+    ARENA_EKS_NODE_IMAGE=kindest/node:v1.32.2
 
-EXPOSE 8080 4566 4568 4569
+EXPOSE 8080 4566 4568 4569 5000
 ENTRYPOINT ["aws-arena"]
 CMD ["serve"]

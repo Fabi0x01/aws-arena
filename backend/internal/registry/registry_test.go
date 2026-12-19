@@ -30,7 +30,10 @@ func TestRegistryLoadAndIsSupported(t *testing.T) {
 		{"kinesis", "PutRecord", true},
 		{"rds", "CreateDBInstance", true},
 		{"cloudtrail", "LookupEvents", true},
-		{"eks", "CreateCluster", false},
+		{"ecr", "CreateRepository", true},
+		{"ecs", "CreateCluster", true},
+		{"eks", "CreateCluster", true},
+		{"sagemaker", "CreateNotebookInstance", false},
 		{"s3", "NonExistentOp", false},
 	}
 	for _, tc := range cases {

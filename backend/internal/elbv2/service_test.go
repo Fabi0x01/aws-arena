@@ -154,3 +154,99 @@ func TestELBv2HealthCheckRoutingIsolationAndTCPProxy(t *testing.T) {
 		t.Fatalf("expected 0 leaked proxy containers, got %d", len(fake.Containers))
 	}
 }
+
+func TestELBv2IPTargetGroupHealthAndRouting(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "elb-ip.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	ec2Store := ec2cp.NewStore(d)
+	rec := reconciler.New(fake, ec2Store, reconciler.Config{RouterImage: "aws-arena/vpc-router:local"})
+	svc := NewService(NewStore(d), ec2Store, rec, fake)
+
+	ctx := context.Background()
+	sid := "s-elb-ip"
+	acct := "111111111111"
+	caller := &sts.CallerIdentity{SessionID: sid, AccountID: acct}
+
+	_ = ec2Store.Put(ctx, sid, acct, "us-east-1", "vpc", "vpc-1", ec2cp.VPC{ID: "vpc-1", AccountID: acct, Region: "us-east-1", CidrBlock: "10.0.0.0/16"})
+	_ = ec2Store.Put(ctx, sid, acct, "us-east-1", "subnet", "sub-1", ec2cp.Subnet{ID: "sub-1", VpcID: "vpc-1", AccountID: acct, Region: "us-east-1", CidrBlock: "10.0.1.0/24"})
+	_ = ec2Store.Put(ctx, sid, acct, "us-east-1", "sg", "sg-task", ec2cp.SecurityGroup{ID: "sg-task", VpcID: "vpc-1", AccountID: acct, Region: "us-east-1"})
+
+	call := func(vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		p := &gateway.ParsedRequest{Service: "elasticloadbalancing", Operation: vals.Get("Action"), Region: "us-east-1", Protocol: "query"}
+		svc.HandleAWS(rr, req, p, caller)
+		return rr
+	}
+
+	lbRec := call(url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"ecs-alb"}, "Subnets.member.1": {"sub-1"}})
+	lbARN := extractTag(lbRec.Body.String(), "LoadBalancerArn")
+	tgRec := call(url.Values{"Action": {"CreateTargetGroup"}, "Name": {"ecs-tg"}, "VpcId": {"vpc-1"}, "Port": {"8080"}, "TargetType": {"ip"}})
+	tgARN := extractTag(tgRec.Body.String(), "TargetGroupArn")
+	if !strings.Contains(tgRec.Body.String(), "<TargetType>ip</TargetType>") {
+		t.Fatalf("expected TargetType ip in XML, got %s", tgRec.Body.String())
+	}
+	if bad := call(url.Values{"Action": {"RegisterTargets"}, "TargetGroupArn": {tgARN}, "Targets.member.1.Id": {"not-an-ip"}}); bad.Code != http.StatusBadRequest {
+		t.Fatalf("expected non-IP rejected for ip target group, got %d", bad.Code)
+	}
+	if err := svc.RegisterIPTarget(ctx, sid, acct, "us-east-1", tgARN, "10.0.1.42", 8080); err != nil {
+		t.Fatalf("RegisterIPTarget: %v", err)
+	}
+	call(url.Values{"Action": {"CreateListener"}, "LoadBalancerArn": {lbARN}, "Port": {"80"}, "DefaultActions.member.1.Type": {"forward"}, "DefaultActions.member.1.TargetGroupArn": {tgARN}})
+
+	svc.SetIPTargetResolver(func(_ context.Context, _, _, _, ip string) (bool, []string, bool) {
+		if ip == "10.0.1.42" {
+			return true, []string{"sg-task"}, true
+		}
+		return false, nil, false
+	})
+
+	// SG blocks TCP/8080 -> unhealthy.
+	th1 := call(url.Values{"Action": {"DescribeTargetHealth"}, "TargetGroupArn": {tgARN}})
+	if !strings.Contains(th1.Body.String(), "<State>unhealthy</State>") {
+		t.Fatalf("expected unhealthy when task SG blocks 8080, got %s", th1.Body.String())
+	}
+
+	// Open TCP/8080 on sg-task -> healthy & RouteHTTP returns IP.
+	_ = ec2Store.Put(ctx, sid, acct, "us-east-1", "sg", "sg-task", ec2cp.SecurityGroup{
+		ID: "sg-task", VpcID: "vpc-1", AccountID: acct, Region: "us-east-1",
+		Ingress: []ec2cp.SGRule{{Protocol: "tcp", FromPort: 8080, ToPort: 8080, CidrIP: "0.0.0.0/0"}},
+	})
+	th2 := call(url.Values{"Action": {"DescribeTargetHealth"}, "TargetGroupArn": {tgARN}})
+	if !strings.Contains(th2.Body.String(), "<State>healthy</State>") {
+		t.Fatalf("expected healthy after SG opens 8080, got %s", th2.Body.String())
+	}
+	_, tip, tport, code, _, ok := svc.RouteHTTP(ctx, sid, "ecs-alb.alb.ingress.localhost", "/")
+	if !ok || code != 0 || tip != "10.0.1.42" || tport != 8080 {
+		t.Fatalf("expected RouteHTTP -> 10.0.1.42:8080, got ok=%v code=%d ip=%s port=%d", ok, code, tip, tport)
+	}
+	if err := svc.DeregisterIPTarget(ctx, sid, acct, "us-east-1", tgARN, "10.0.1.42"); err != nil {
+		t.Fatalf("DeregisterIPTarget: %v", err)
+	}
+	_, _, _, code2, _, _ := svc.RouteHTTP(ctx, sid, "ecs-alb.alb.ingress.localhost", "/")
+	if code2 != 503 {
+		t.Fatalf("expected 503 after DeregisterIPTarget, got %d", code2)
+	}
+
+	// Out-of-VPC IP targets (SSRF) must be rejected by both RegisterTargets and RegisterIPTarget.
+	for _, badIP := range []string{"169.254.169.254", "127.0.0.1"} {
+		if r := call(url.Values{"Action": {"RegisterTargets"}, "TargetGroupArn": {tgARN}, "Targets.member.1.Id": {badIP}}); r.Code != http.StatusBadRequest {
+			t.Fatalf("expected out-of-VPC IP %s rejected by RegisterTargets, got %d %s", badIP, r.Code, r.Body.String())
+		}
+		if err := svc.RegisterIPTarget(ctx, sid, acct, "us-east-1", tgARN, badIP, 8080); err == nil {
+			t.Fatalf("expected out-of-VPC IP %s rejected by RegisterIPTarget", badIP)
+		}
+	}
+
+	// RegisterIPTarget rejects instance-type target groups.
+	instTGRec := call(url.Values{"Action": {"CreateTargetGroup"}, "Name": {"inst-tg"}, "VpcId": {"vpc-1"}, "Port": {"80"}})
+	instTGARN := extractTag(instTGRec.Body.String(), "TargetGroupArn")
+	if err := svc.RegisterIPTarget(ctx, sid, acct, "us-east-1", instTGARN, "10.0.1.42", 80); err == nil {
+		t.Fatalf("expected RegisterIPTarget rejected on instance-type target group")
+	}
+}

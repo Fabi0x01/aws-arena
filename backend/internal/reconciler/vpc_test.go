@@ -161,3 +161,18 @@ func TestVPCRouterUsesInternalNetworkAndBlocksInjection(t *testing.T) {
 		t.Fatalf("command injection leaked into NACL script:\n%s", script)
 	}
 }
+
+func TestVPCEServicePrivateDNSForECR(t *testing.T) {
+	api := VPCEServicePrivateDNS("com.amazonaws.us-east-1.ecr.api", "us-east-1")
+	if len(api) != 1 || api[0] != "api.ecr.us-east-1.amazonaws.com" {
+		t.Fatalf("unexpected ecr.api private DNS: %v", api)
+	}
+	dkr := VPCEServicePrivateDNS("com.amazonaws.us-east-1.ecr.dkr", "us-east-1")
+	if len(dkr) != 1 || dkr[0] != "dkr.ecr.us-east-1.amazonaws.com" {
+		t.Fatalf("unexpected ecr.dkr private DNS: %v", dkr)
+	}
+	s3 := VPCEServicePrivateDNS("com.amazonaws.sa-east-1.s3", "sa-east-1")
+	if len(s3) != 1 || s3[0] != "s3.sa-east-1.amazonaws.com" {
+		t.Fatalf("unexpected s3 private DNS: %v", s3)
+	}
+}

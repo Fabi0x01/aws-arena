@@ -28,6 +28,8 @@ type Reconciler struct {
 	ingressTargets map[string]ingressEntry // key: public IP / EIP
 	routerByVPC    map[string]string       // key: vpcID -> container name
 	ec2Containers  map[string]string       // key: instanceID -> container ID
+	extraSGMembers func(ctx context.Context, sessionID, accountID string) map[string][]string
+	postReconcile  func(ctx context.Context, sessionID string)
 }
 
 type ingressEntry struct {
@@ -52,6 +54,21 @@ func (r *Reconciler) SetAirGapped(v bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cfg.AirGapped = v
+}
+
+// SetExtraSGMembers registers a callback supplying additional SG member IPs
+// (e.g., ECS tasks, EKS nodes) for SG-to-SG nftables sets.
+func (r *Reconciler) SetExtraSGMembers(fn func(ctx context.Context, sessionID, accountID string) map[string][]string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.extraSGMembers = fn
+}
+
+// SetPostReconcileHook registers a callback run after ReconcileNow finishes updating VPC/EC2/SG state.
+func (r *Reconciler) SetPostReconcileHook(fn func(ctx context.Context, sessionID string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.postReconcile = fn
 }
 
 // RouterForVPC returns the vpc-router container name for vpcID, if reconciled.
@@ -112,6 +129,12 @@ func (r *Reconciler) ReconcileNow(ctx context.Context, sessionID string) error {
 	insts, _ = ec2cp.ListTyped[ec2cp.Instance](ctx, r.store, sessionID, "instance")
 	r.updateIngressMap(vpcs, insts)
 	_ = r.reconcileSGs(ctx, sessionID, sgs, insts)
+	r.mu.RLock()
+	hook := r.postReconcile
+	r.mu.RUnlock()
+	if hook != nil {
+		hook(ctx, sessionID)
+	}
 	return nil
 }
 

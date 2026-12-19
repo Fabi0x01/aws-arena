@@ -24,6 +24,25 @@ func validGatewayInternalAddr(addr string) bool {
 	return err == nil && p >= 1 && p <= 65535
 }
 
+// VPCEServicePrivateDNS maps an AWS VPC Endpoint service name (e.g.
+// com.amazonaws.us-east-1.ecr.dkr) to the PrivateLink DNS domain(s) it serves.
+func VPCEServicePrivateDNS(serviceName, region string) []string {
+	prefix := "com.amazonaws." + region + "."
+	svcName := strings.TrimPrefix(serviceName, prefix)
+	if svcName == serviceName {
+		parts := strings.Split(serviceName, ".")
+		svcName = parts[len(parts)-1]
+	}
+	switch svcName {
+	case "ecr.api":
+		return []string{fmt.Sprintf("api.ecr.%s.amazonaws.com", region)}
+	case "ecr.dkr":
+		return []string{fmt.Sprintf("dkr.ecr.%s.amazonaws.com", region)}
+	default:
+		return []string{fmt.Sprintf("%s.%s.amazonaws.com", svcName, region)}
+	}
+}
+
 // buildVPCEScript configures Gateway and Interface VPC Endpoints on vpc-router.
 // Isolated private subnets with no IGW, NAT, or VPCE receive NO route or socat listener to GatewayInternalAddr.
 func (r *Reconciler) buildVPCEScript(vpc ec2cp.VPC, vpcSubs []ec2cp.Subnet, rtbs []ec2cp.RouteTable, vpces []ec2cp.VpcEndpoint) (string, bool) {
@@ -55,14 +74,8 @@ func (r *Reconciler) buildVPCEScript(vpc ec2cp.VPC, vpcSubs []ec2cp.Subnet, rtbs
 		if ec2cp.ValidateVPCEServiceName(vpce.ServiceName) != nil || ec2cp.ValidateSafeID(vpce.ID) != nil {
 			continue
 		}
-		// Extract service suffix from com.amazonaws.<region>.<svc> (supporting dotted names like ecr.api).
-		prefix := "com.amazonaws." + vpc.Region + "."
-		svcName := strings.TrimPrefix(vpce.ServiceName, prefix)
-		if svcName == vpce.ServiceName {
-			parts := strings.Split(vpce.ServiceName, ".")
-			svcName = parts[len(parts)-1]
-		}
-		fqdn := fmt.Sprintf("%s.%s.amazonaws.com", svcName, vpc.Region)
+		fqdns := VPCEServicePrivateDNS(vpce.ServiceName, vpc.Region)
+		fqdn := fqdns[0]
 
 		if vpce.Type == "Gateway" {
 			// Verify at least one route table in this VPC references the endpoint.
@@ -93,7 +106,11 @@ func (r *Reconciler) buildVPCEScript(vpc ec2cp.VPC, vpcSubs []ec2cp.Subnet, rtbs
 			}
 			dnsChanged = true
 			fmt.Fprintf(&b, "# Gateway VPCE %s (%s)\n", vpce.ID, vpce.ServiceName)
-			fmt.Fprintf(&b, "cat > /etc/dnsmasq.d/vpce-%s.conf <<'EOF'\naddress=/%s/169.254.169.253\nEOF\n", vpce.ID, fqdn)
+			var gwDNS []string
+			for _, d := range fqdns {
+				gwDNS = append(gwDNS, fmt.Sprintf("address=/%s/169.254.169.253", d))
+			}
+			fmt.Fprintf(&b, "cat > /etc/dnsmasq.d/vpce-%s.conf <<'EOF'\n%s\nEOF\n", vpce.ID, strings.Join(gwDNS, "\n"))
 			fmt.Fprintf(&b, "echo 'proxy_set_header X-Arena-Source-Vpce: %s -> %s' > /var/run/arena/vpce-%s.cfg\n", vpce.ID, r.cfg.GatewayInternalAddr, vpce.ID)
 		} else if vpce.Type == "Interface" && vpce.ENIIP != "" {
 			if addr, err := netip.ParseAddr(vpce.ENIIP); err != nil || !addr.Is4() {
@@ -112,7 +129,9 @@ func (r *Reconciler) buildVPCEScript(vpc ec2cp.VPC, vpcSubs []ec2cp.Subnet, rtbs
 			}
 			fmt.Fprintf(&b, "# Interface VPCE %s (%s -> %s)\n", vpce.ID, fqdn, vpce.ENIIP)
 			if vpce.PrivateDNSEnabled {
-				dnsLines = append(dnsLines, fmt.Sprintf("address=/%s/%s", fqdn, vpce.ENIIP))
+				for _, d := range fqdns {
+					dnsLines = append(dnsLines, fmt.Sprintf("address=/%s/%s", d, vpce.ENIIP))
+				}
 				dnsChanged = true
 			}
 			fmt.Fprintf(&b, "echo 'proxy_set_header X-Arena-Source-Vpce: %s -> %s' > /var/run/arena/vpce-%s.cfg\n", vpce.ID, r.cfg.GatewayInternalAddr, vpce.ID)

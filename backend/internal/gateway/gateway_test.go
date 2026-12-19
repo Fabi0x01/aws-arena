@@ -5,13 +5,16 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -467,4 +470,89 @@ type handlerFunc func(http.ResponseWriter, *http.Request, *ParsedRequest, *sts.C
 
 func (f handlerFunc) HandleAWS(w http.ResponseWriter, r *http.Request, p *ParsedRequest, c *sts.CallerIdentity) bool {
 	return f(w, r, p, c)
+}
+
+func TestClassifyEKSAndVerifyPresignedSTSURL(t *testing.T) {
+	// Escaped %2F and %3A inside principalArn and policyArn MUST stay intact as single segments.
+	roleEsc := url.PathEscape("arn:aws:iam::111111111111:role/EksOperator")
+	polEsc := url.PathEscape("arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy")
+	delPath := "/clusters/demo-eks/access-entries/" + roleEsc + "/access-policies/" + polEsc
+	req := httptest.NewRequest(http.MethodDelete, delPath, nil)
+	SignRequestV4(req, nil, "AKIA123", "SEC", "us-east-1", "eks", time.Now().UTC())
+	p, err := ClassifyRequest(req, nil)
+	if err != nil {
+		t.Fatalf("ClassifyRequest: %v", err)
+	}
+	if p.Operation != "DisassociateAccessPolicy" || p.Action != "eks:DisassociateAccessPolicy" {
+		t.Fatalf("unexpected EKS op: %+v", p)
+	}
+	if !strings.Contains(p.ResourceARNs[0], "access-entry/demo-eks/arn:aws:iam::111111111111:role/EksOperator") {
+		t.Fatalf("expected intact principalArn in resource ARN, got %+v", p.ResourceARNs)
+	}
+
+	// Build real aws eks get-token shaped presigned STS URL.
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	amzDate := now.Format("20060102T150405Z")
+	dateStamp := now.Format("20060102")
+	caller := &sts.CallerIdentity{AccessKeyID: "AKIAEXAMPLE", SecretAccessKey: "SECRETEXAMPLE"}
+	buildPresigned := func(cluster string, ts time.Time) string {
+		ad := ts.Format("20060102T150405Z")
+		ds := ts.Format("20060102")
+		q := url.Values{}
+		q.Set("Action", "GetCallerIdentity")
+		q.Set("Version", "2011-06-15")
+		q.Set("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
+		q.Set("X-Amz-Credential", caller.AccessKeyID+"/"+ds+"/us-east-1/sts/aws4_request")
+		q.Set("X-Amz-Date", ad)
+		q.Set("X-Amz-Expires", "60")
+		q.Set("X-Amz-SignedHeaders", "host;x-k8s-aws-id")
+		canonReq := "GET\n/\n" + canonicalQuery(q) + "\nhost:sts.us-east-1.amazonaws.com\nx-k8s-aws-id:" + cluster + "\n\nhost;x-k8s-aws-id\n" + emptySHA256Hex
+		sum := sha256.Sum256([]byte(canonReq))
+		scope := ds + "/us-east-1/sts/aws4_request"
+		s2s := "AWS4-HMAC-SHA256\n" + ad + "\n" + scope + "\n" + hex.EncodeToString(sum[:])
+		kd := hmacSHA256([]byte("AWS4"+caller.SecretAccessKey), ds)
+		kr := hmacSHA256(kd, "us-east-1")
+		ks := hmacSHA256(kr, "sts")
+		ksig := hmacSHA256(ks, "aws4_request")
+		q.Set("X-Amz-Signature", hex.EncodeToString(hmacSHA256(ksig, s2s)))
+		return "https://sts.us-east-1.amazonaws.com/?" + q.Encode()
+	}
+
+	valid := buildPresigned("demo-eks", now)
+	if err := VerifyPresignedSTSURL(valid, "demo-eks", caller, now); err != nil {
+		t.Fatalf("expected valid presigned URL accepted: %v", err)
+	}
+	if err := VerifyPresignedSTSURL(valid, "other-cluster", caller, now); err == nil {
+		t.Fatalf("expected wrong cluster name rejected")
+	}
+	if err := VerifyPresignedSTSURL(valid, "demo-eks", caller, now.Add(5*time.Minute)); err == nil {
+		t.Fatalf("expected expired presigned URL rejected")
+	}
+	badSecret := &sts.CallerIdentity{AccessKeyID: caller.AccessKeyID, SecretAccessKey: "WRONG"}
+	if err := VerifyPresignedSTSURL(valid, "demo-eks", badSecret, now); err == nil {
+		t.Fatalf("expected wrong secret rejected")
+	}
+
+	// Double-URI-encoded non-S3 path signature (botocore / AWS CLI v2 EKS AssociateAccessPolicy).
+	doubleReq := httptest.NewRequest(http.MethodPost, "/clusters/demo-eks/access-entries/"+roleEsc+"/access-policies", strings.NewReader(`{}`))
+	amzD := now.Format("20060102T150405Z")
+	ds := now.Format("20060102")
+	doubleReq.Header.Set("X-Amz-Date", amzD)
+	pHash := sha256.Sum256([]byte(`{}`))
+	pHex := hex.EncodeToString(pHash[:])
+	doubleReq.Header.Set("X-Amz-Content-Sha256", pHex)
+	canonDouble := "POST\n" + doubleEncodePath(doubleReq.URL.EscapedPath()) + "\n\nhost:" + doubleReq.Host + "\nx-amz-content-sha256:" + pHex + "\nx-amz-date:" + amzD + "\n\nhost;x-amz-content-sha256;x-amz-date\n" + pHex
+	csum := sha256.Sum256([]byte(canonDouble))
+	scope := ds + "/us-east-1/eks/aws4_request"
+	stsStr := "AWS4-HMAC-SHA256\n" + amzD + "\n" + scope + "\n" + hex.EncodeToString(csum[:])
+	kd := hmacSHA256([]byte("AWS4"+caller.SecretAccessKey), ds)
+	kr := hmacSHA256(kd, "us-east-1")
+	ks := hmacSHA256(kr, "eks")
+	ksig := hmacSHA256(ks, "aws4_request")
+	doubleReq.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+caller.AccessKeyID+"/"+scope+", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="+hex.EncodeToString(hmacSHA256(ksig, stsStr)))
+	if err := VerifySigV4(doubleReq, []byte(`{}`), caller); err != nil {
+		t.Fatalf("expected double-encoded non-S3 SigV4 accepted: %v", err)
+	}
+	_ = amzDate
+	_ = dateStamp
 }

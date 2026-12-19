@@ -1,0 +1,60 @@
+id: m4-eks-access-entry-rbac
+title: EKS Access Entry & Cluster Admin RBAC
+domain: Containers
+difficulty: easy
+summary: Grant IAM role EksOperator cluster-admin access to EKS cluster eks-rbac-lab using EKS Access Entries and Access Policies.
+regions:
+  - us-east-1
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The EKS cluster `eks-rbac-lab` is running and IAM role `arn:aws:iam::111111111111:role/EksOperator` exists,
+  but it has no EKS Access Entry yet so `kubectl` requests authenticated with that role are rejected.
+hints:
+  - Create an EKS Access Entry for `arn:aws:iam::111111111111:role/EksOperator` on `eks-rbac-lab`.
+  - Associate `arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy` with cluster scope.
+setup_steps:
+  - id: op_role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: EksOperator
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}'
+  - id: cluster
+    type: aws.call
+    service: eks
+    action: CreateCluster
+    params:
+      name: eks-rbac-lab
+      roleArn: arn:aws:iam::111111111111:role/ArenaAdmin
+solution_steps:
+  - id: create_ae
+    type: aws.call
+    service: eks
+    action: CreateAccessEntry
+    params:
+      clusterName: eks-rbac-lab
+      principalArn: arn:aws:iam::111111111111:role/EksOperator
+  - id: assoc_pol
+    type: aws.call
+    service: eks
+    action: AssociateAccessPolicy
+    params:
+      clusterName: eks-rbac-lab
+      principalArn: arn:aws:iam::111111111111:role/EksOperator
+      policyArn: arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
+      accessScope: { type: cluster }
+checks:
+  - id: cl_active
+    label: EKS cluster eks-rbac-lab is ACTIVE
+    type: aws_resource_assert
+    params: { kind: "eks:cluster", name: "eks-rbac-lab" }
+  - id: ae_admin
+    label: EksOperator has Access Entry with AmazonEKSClusterAdminPolicy
+    type: aws_resource_assert
+    params:
+      kind: "eks:access_entry"
+      cluster: "eks-rbac-lab"
+      principal_arn: "arn:aws:iam::111111111111:role/EksOperator"
+      policy_arn: "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"

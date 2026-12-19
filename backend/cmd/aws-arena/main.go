@@ -29,7 +29,10 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/doctor"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ecr"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ecs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/edge"
+	"github.com/Fabi0x01/aws-arena/backend/internal/eks"
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -126,6 +129,9 @@ func main() {
 	ctTrailSvc := cloudtrail.NewService(store)
 	var edgeBridge *edge.Bridge
 	var lambdaPoller *lambda.Poller
+	var ecrSvc *ecr.Service
+	var ecsSvc *ecs.Service
+	var eksSvc *eks.Service
 
 	sm := arena.NewSessionManager(store, docker, emu, func(ctx context.Context, sid string) error {
 		defaultCallersMu.Lock()
@@ -135,6 +141,15 @@ func main() {
 			lambdaPoller.StopSession(sid)
 		}
 		_ = lambdaPool.StopSession(ctx, sid)
+		if ecsSvc != nil {
+			_ = ecsSvc.StopSession(ctx, sid)
+		}
+		if eksSvc != nil {
+			_ = eksSvc.StopSession(ctx, sid)
+		}
+		if ecrSvc != nil {
+			_ = ecrSvc.StopSession(ctx, sid)
+		}
 		_ = tcpProxies.StopSession(ctx, sid)
 		if edgeBridge != nil {
 			edgeBridge.ClearSession(sid)
@@ -183,8 +198,41 @@ func main() {
 		eval.Invalidate(sid)
 		return nil
 	})
+	activeSessionID := func() string {
+		if s := sm.Active(); s != nil {
+			return s.ID
+		}
+		return ""
+	}
+	ecrStore := ecr.NewStore(store)
+	ecrSvc = ecr.NewService(ecrStore, iamStore, eval, filepath.Dir(dbPath), envOr("ARENA_ECR_ENDPOINT", "127.0.0.1:5000"), activeSessionID)
+	ecsStore := ecs.NewStore(store)
+	ecsSvc = ecs.NewService(ecsStore, docker, ec2Store, rec, stsSvc, iamStore, eval, ecrSvc, elbv2Svc)
+	ecsSvc.SetActiveSessionFunc(activeSessionID)
+	elbv2Svc.SetIPTargetResolver(ecsSvc.ResolveIPTarget)
+	eksStore := eks.NewStore(store)
+	eksDriver := eks.NewKindDriver(docker, ec2Store, rec, envOr("ARENA_EKS_NODE_IMAGE", "kindest/node:v1.32.2"), "http://"+envOr("ARENA_INTERNAL_GW", "aws-arena-core:4568"))
+	eksSvc = eks.NewService(eksStore, eksDriver, docker, ec2Store, stsSvc)
+	eksSvc.SetActiveSessionFunc(activeSessionID)
+	rec.SetExtraSGMembers(func(sctx context.Context, sid, acctID string) map[string][]string {
+		out := map[string][]string{}
+		for k, vs := range ecsSvc.ActiveSGMembers(sctx, sid, acctID) {
+			out[k] = append(out[k], vs...)
+		}
+		for k, vs := range eksSvc.ActiveSGMembers(sctx, sid, acctID) {
+			out[k] = append(out[k], vs...)
+		}
+		return out
+	})
+	rec.SetPostReconcileHook(func(rctx context.Context, sid string) {
+		ecsSvc.ReconcileTaskSecurityGroups(rctx, sid)
+	})
+
 	if n, err := sm.SweepOrphans(ctx); err == nil && n > 0 {
 		log.Printf("swept %d orphan session Docker resources", n)
+	}
+	if n := eksSvc.SweepOrphans(ctx, ""); n > 0 {
+		log.Printf("swept %d orphan kind clusters", n)
 	}
 	rec.Start(ctx, ec2Svc.Events())
 
@@ -195,10 +243,15 @@ func main() {
 		"lambda":               lambdaSvc,
 		"elasticloadbalancing": elbv2Svc,
 		"cloudtrail":           ctTrailSvc,
+		"ecr":                  ecrSvc,
+		"ecs":                  ecsSvc,
+		"eks":                  eksSvc,
 	}
 	scpLookup := func(sctx context.Context, sid, acctID string) (string, [][]iam.PolicyDoc, error) {
 		return orgsStore.ResolveSCPChain(sctx, sid, acctID)
 	}
+	ecrSvc.SetSCPLookup(scpLookup)
+	ecsSvc.SetSCPLookup(scpLookup)
 	acctValidator := func(vctx context.Context, sid, acctID string) bool {
 		return orgsStore.AccountExists(vctx, sid, acctID)
 	}
@@ -245,16 +298,19 @@ func main() {
 
 	edgeBridge = edge.NewBridge(lambdaSvc, elbv2Svc, gw, seedCaller, sm)
 	lambdaPoller = lambda.NewPoller(lambdaSvc, gw, stsSvc)
-	lambdaSvc.SetLogSink(func(lctx context.Context, sid, acct, reg, logGroup, message string) {
+	shipCWLogs := func(lctx context.Context, sid, acct, reg, logGroup, streamName, message string) {
 		caller := seedCaller(sid)
 		if caller == nil || gw == nil {
 			return
 		}
 		if acct != "" && acct != caller.AccountID {
 			roleARN := fmt.Sprintf("arn:aws:iam::%s:role/OrganizationAccountAccessRole", acct)
-			if assumed, err := stsSvc.AssumeRoleInternal(lctx, caller, roleARN, "lambda-logs", "", "", 900); err == nil && assumed != nil {
-				caller = assumed
+			assumed, err := stsSvc.AssumeRoleInternal(lctx, caller, roleARN, "arena-logs", "", "", 900)
+			if err != nil || assumed == nil {
+				log.Printf("shipCWLogs: failed assuming %s for session %s: %v", roleARN, sid, err)
+				return
 			}
+			caller = assumed
 		}
 		callLogs := func(op string, body map[string]any) {
 			raw, _ := json.Marshal(body)
@@ -268,7 +324,6 @@ func main() {
 			rr := httptest.NewRecorder()
 			gw.ServeHTTP(rr, req)
 		}
-		streamName := "arena/" + time.Now().UTC().Format("2006-01-02")
 		callLogs("CreateLogGroup", map[string]any{"logGroupName": logGroup})
 		callLogs("CreateLogStream", map[string]any{"logGroupName": logGroup, "logStreamName": streamName})
 		callLogs("PutLogEvents", map[string]any{
@@ -279,7 +334,11 @@ func main() {
 				"message":   message,
 			}},
 		})
+	}
+	lambdaSvc.SetLogSink(func(lctx context.Context, sid, acct, reg, logGroup, message string) {
+		shipCWLogs(lctx, sid, acct, reg, logGroup, "arena/"+time.Now().UTC().Format("2006-01-02"), message)
 	})
+	ecsSvc.SetLogSink(shipCWLogs)
 	go func() {
 		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()
@@ -317,8 +376,10 @@ func main() {
 
 	runner := &arena.Runner{
 		Exec: buildActionExecutor(gw, stsSvc, seedCaller, sm, ec2Store, docker),
-		Deps: buildCheckDeps(sm, ec2Store, iamStore, eval, gw, orgsStore, ctSvc, lambdaSvc, elbv2Svc, ctTrailSvc, termHandler, seedCaller),
+		Deps: buildCheckDeps(sm, ec2Store, iamStore, eval, gw, orgsStore, ctSvc, lambdaSvc, elbv2Svc, ctTrailSvc, ecrSvc, ecsSvc, eksSvc, termHandler, seedCaller),
 		OnSessionStarted: func(sess *arena.Session) string {
+			ecsSvc.SetAirGapped(sess.AirGapped)
+			ecsSvc.StartSession(sess.ID)
 			lambdaPoller.StartSession(sess.ID)
 			id := seedCaller(sess.ID)
 			if id == nil {
@@ -342,6 +403,9 @@ func main() {
 		ELBv2:         elbv2Svc,
 		TCPProxies:    tcpProxies,
 		CloudTrail:    ctTrailSvc,
+		ECR:           ecrSvc,
+		ECS:           ecsSvc,
+		EKS:           eksSvc,
 		Edge:          edgeBridge,
 		Terminal:      termHandler,
 		DefaultCaller: seedCaller,
@@ -436,17 +500,28 @@ func main() {
 		}
 	})
 
+	internalMux := http.NewServeMux()
+	internalMux.HandleFunc("/internal/eks/authenticate/{session}/{cluster}/{secret}", eksSvc.HandleTokenReview)
+	internalMux.HandleFunc("/internal/eks/authenticate/{session}/{cluster}", eksSvc.HandleTokenReview)
+	internalMux.HandleFunc("/internal/eks/authenticate", eksSvc.HandleTokenReview)
+	internalMux.HandleFunc("/internal/ecs/credentials/", ecsSvc.HandleContainerCredentials)
+	internalMux.Handle("/", internalGW)
+
 	go func() {
 		log.Printf("AWS API Gateway listening on :4566")
 		log.Fatal(http.ListenAndServe(":4566", gw))
 	}()
 	go func() {
-		log.Printf("Internal VPC Gateway listening on :4568")
-		log.Fatal(http.ListenAndServe(":4568", internalGW))
+		log.Printf("Internal VPC/EKS/ECS listener on :4568")
+		log.Fatal(http.ListenAndServe(":4568", internalMux))
 	}()
 	go func() {
 		log.Printf("IMDSv2 listener on :4569")
 		log.Fatal(http.ListenAndServe(":4569", imdsSrv))
+	}()
+	go func() {
+		log.Printf("ECR OCI v2 registry listening on :5000")
+		log.Fatal(http.ListenAndServe(":5000", ecrSvc.RegistryHandler()))
 	}()
 	log.Printf("AWS Arena Portal & Console router listening on :8080")
 	log.Fatal(http.ListenAndServe(":8080", hostRouter))
@@ -658,6 +733,61 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
 			req.Header.Set("X-Amz-Target", "AWSCognitoIdentityProviderService."+step.Action)
 			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		case "ecr":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("X-Amz-Target", "AmazonEC2ContainerRegistry_V20150921."+step.Action)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		case "ecs":
+			b, _ := json.Marshal(step.Params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("X-Amz-Target", "AmazonEC2ContainerServiceV20141113."+step.Action)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		case "eks":
+			params := make(map[string]any, len(step.Params))
+			for k, v := range step.Params {
+				params[k] = v
+			}
+			method := http.MethodPost
+			path := "/clusters"
+			switch step.Action {
+			case "CreateCluster":
+				path = "/clusters"
+			case "DeleteCluster":
+				method = http.MethodDelete
+				path = "/clusters/" + url.PathEscape(fmt.Sprint(params["name"]))
+			case "CreateNodegroup":
+				cl := fmt.Sprint(params["clusterName"])
+				delete(params, "clusterName")
+				path = "/clusters/" + url.PathEscape(cl) + "/node-groups"
+			case "CreateAccessEntry":
+				cl := fmt.Sprint(params["clusterName"])
+				delete(params, "clusterName")
+				path = "/clusters/" + url.PathEscape(cl) + "/access-entries"
+			case "AssociateAccessPolicy":
+				cl := fmt.Sprint(params["clusterName"])
+				prin := fmt.Sprint(params["principalArn"])
+				delete(params, "clusterName")
+				delete(params, "principalArn")
+				path = "/clusters/" + url.PathEscape(cl) + "/access-entries/" + url.PathEscape(prin) + "/access-policies"
+			case "DeleteAccessEntry":
+				method = http.MethodDelete
+				cl := fmt.Sprint(params["clusterName"])
+				prin := fmt.Sprint(params["principalArn"])
+				path = "/clusters/" + url.PathEscape(cl) + "/access-entries/" + url.PathEscape(prin)
+			case "DisassociateAccessPolicy":
+				method = http.MethodDelete
+				cl := fmt.Sprint(params["clusterName"])
+				prin := fmt.Sprint(params["principalArn"])
+				pol := fmt.Sprint(params["policyArn"])
+				path = "/clusters/" + url.PathEscape(cl) + "/access-entries/" + url.PathEscape(prin) + "/access-policies/" + url.PathEscape(pol)
+			}
+			b, _ := json.Marshal(params)
+			body = b
+			req, _ = http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
 		default:
 			vals := url.Values{"Action": {step.Action}}
 			for k, v := range step.Params {
@@ -777,7 +907,7 @@ func effectiveSubnetNACL(acls []ec2cp.NetworkAcl, vpcID, subnetID string) (ec2cp
 	return ec2cp.NetworkAcl{}, false
 }
 
-func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, orgsStore *orgs.Store, ctSvc *controltower.Service, lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, ctTrailSvc *cloudtrail.Service, termHandler *terminal.Handler, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {
+func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, orgsStore *orgs.Store, ctSvc *controltower.Service, lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, ctTrailSvc *cloudtrail.Service, ecrSvc *ecr.Service, ecsSvc *ecs.Service, eksSvc *eks.Service, termHandler *terminal.Handler, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {
 	return arena.CheckDeps{
 		AssertResource: func(ctx context.Context, spec arena.CheckSpec) (bool, string) {
 			sess := sm.Active()
@@ -962,6 +1092,81 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 					return true, "secret exists: " + name
 				}
 				return false, fmt.Sprintf("secret %s returned HTTP %d", name, rr.Code)
+			case "ecr:repository":
+				repo := fmt.Sprint(spec.Params["name"])
+				if _, ok, _ := ecrSvc.Store().GetRepo(ctx, sess.ID, acctID, sess.Regions[0], repo); ok {
+					return true, "ECR repository exists: " + repo
+				}
+				return false, "ECR repository not found: " + repo
+			case "ecr:image":
+				repo := fmt.Sprint(spec.Params["repository_name"])
+				tag := fmt.Sprint(spec.Params["tag"])
+				if d, _, ok, _ := ecrSvc.Store().LookupImageDigestByTag(ctx, sess.ID, acctID, sess.Regions[0], repo, tag); ok {
+					return true, fmt.Sprintf("image %s:%s (%s) found", repo, tag, d)
+				}
+				return false, fmt.Sprintf("image %s:%s not found", repo, tag)
+			case "ecs:cluster":
+				name := fmt.Sprint(spec.Params["name"])
+				arn := fmt.Sprintf("arn:aws:ecs:%s:%s:cluster/%s", sess.Regions[0], acctID, name)
+				var cl ecs.Cluster
+				if ok, _ := ecsSvc.Store().Get(ctx, sess.ID, "cluster", arn, &cl); ok {
+					return true, "ECS cluster active: " + name
+				}
+				return false, "ECS cluster not found: " + name
+			case "ecs:service":
+				clName := fmt.Sprint(spec.Params["cluster"])
+				svName := fmt.Sprint(spec.Params["service"])
+				arn := fmt.Sprintf("arn:aws:ecs:%s:%s:service/%s/%s", sess.Regions[0], acctID, clName, svName)
+				var sv ecs.ServiceDef
+				if ok, _ := ecsSvc.Store().Get(ctx, sess.ID, "service", arn, &sv); !ok {
+					return false, "ECS service not found: " + svName
+				}
+				tasks, _ := ecsSvc.Store().ListTasks(ctx, sess.ID, acctID)
+				running := 0
+				for _, t := range tasks {
+					if t.ClusterArn == sv.ClusterArn && t.ServiceName == svName && t.LastStatus == "RUNNING" {
+						running++
+					}
+				}
+				if running >= 1 {
+					return true, fmt.Sprintf("ECS service %s has %d running task(s)", svName, running)
+				}
+				return false, fmt.Sprintf("ECS service %s has 0 running tasks", svName)
+			case "eks:cluster":
+				name := fmt.Sprint(spec.Params["name"])
+				cl, ok, _ := eksSvc.Store().GetCluster(ctx, sess.ID, name)
+				if ok && cl.Status == "ACTIVE" {
+					return true, "EKS cluster ACTIVE: " + name
+				}
+				return false, "EKS cluster not ACTIVE: " + name
+			case "eks:access_entry":
+				clName := fmt.Sprint(spec.Params["cluster"])
+				prin := fmt.Sprint(spec.Params["principal_arn"])
+				wantPol := fmt.Sprint(spec.Params["policy_arn"])
+				if wantPol == "<nil>" {
+					wantPol = ""
+				}
+				entries, _ := eks.ListTyped[eks.AccessEntry](ctx, eksSvc.Store(), sess.ID, acctID, "access_entry")
+				found := false
+				for _, e := range entries {
+					if e.ClusterName == clName && e.PrincipalArn == prin {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return false, "EKS access entry not found for " + prin
+				}
+				if wantPol != "" {
+					pols, _ := eks.ListTyped[eks.AssociatedAccessPolicy](ctx, eksSvc.Store(), sess.ID, acctID, "access_policy")
+					for _, ap := range pols {
+						if ap.ClusterName == clName && ap.PrincipalArn == prin && ap.PolicyArn == wantPol {
+							return true, fmt.Sprintf("EKS access entry %s has policy %s", prin, wantPol)
+						}
+					}
+					return false, "EKS access entry missing policy " + wantPol
+				}
+				return true, "EKS access entry exists for " + prin
 			}
 			return false, "unrecognized resource assertion"
 		},
@@ -1144,10 +1349,10 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				if v.Type == "Gateway" && len(v.RouteTableIDs) == 0 {
 					continue
 				}
-				parts := strings.Split(v.ServiceName, ".")
-				svcShort := parts[len(parts)-1]
-				if len(parts) >= 4 && host == fmt.Sprintf("%s.%s.amazonaws.com", svcShort, v.Region) {
-					return true, host + " -> " + v.ID
+				for _, fqdn := range reconciler.VPCEServicePrivateDNS(v.ServiceName, v.Region) {
+					if host == fqdn || strings.HasSuffix(host, "."+fqdn) {
+						return true, host + " -> " + v.ID
+					}
 				}
 			}
 			return false, "no private DNS endpoint for " + host

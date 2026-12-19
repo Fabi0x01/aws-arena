@@ -1,8 +1,10 @@
 package elbv2
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,13 +17,19 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
-type Service struct {
-	store    *Store
-	ec2Store *ec2cp.Store
-	rec      *reconciler.Reconciler
-	docker   dockerctl.Client
-	tcp      *TCPProxyManager
+// IPTargetResolver reports whether an IP target belongs to a managed workload
+// (e.g. an ECS task) and its current running state and attached Security Groups.
+type IPTargetResolver func(ctx context.Context, sid, acctID, vpcID, ip string) (running bool, sgIDs []string, managed bool)
 
+type Service struct {
+	store      *Store
+	ec2Store   *ec2cp.Store
+	rec        *reconciler.Reconciler
+	docker     dockerctl.Client
+	tcp        *TCPProxyManager
+	ipResolver IPTargetResolver
+
+	tgMu  sync.Mutex
 	rrMu  sync.Mutex
 	rrIdx map[string]int
 }
@@ -39,6 +47,77 @@ func NewService(store *Store, ec2Store *ec2cp.Store, rec *reconciler.Reconciler,
 
 func (s *Service) Store() *Store              { return s.store }
 func (s *Service) TCPProxies() *TCPProxyManager { return s.tcp }
+
+func (s *Service) SetIPTargetResolver(fn IPTargetResolver) {
+	s.rrMu.Lock()
+	defer s.rrMu.Unlock()
+	s.ipResolver = fn
+}
+
+func (s *Service) getIPTargetResolver() IPTargetResolver {
+	s.rrMu.Lock()
+	defer s.rrMu.Unlock()
+	return s.ipResolver
+}
+
+// RegisterIPTarget adds an IPv4 target to an IP TargetGroup under tgMu.
+func (s *Service) RegisterIPTarget(ctx context.Context, sid, acct, reg, tgARN, ip string, port int) error {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || !addr.Is4() {
+		return fmt.Errorf("invalid IPv4 target address: %q", ip)
+	}
+	s.tgMu.Lock()
+	defer s.tgMu.Unlock()
+	var tg TargetGroup
+	ok, err := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+	if err != nil || !ok || !ownsAccount(tg.AccountID, acct) {
+		return fmt.Errorf("target group not found: %s", tgARN)
+	}
+	if tg.TargetType != "ip" {
+		return fmt.Errorf("target group %s has target type %q, expected ip", tgARN, tg.TargetType)
+	}
+	var vpc ec2cp.VPC
+	if vok, _ := s.ec2Store.Get(ctx, sid, "vpc", tg.VpcID, &vpc); vok && vpc.CidrBlock != "" {
+		if pfx, err := netip.ParsePrefix(vpc.CidrBlock); err == nil && !pfx.Contains(addr) {
+			return fmt.Errorf("IP target %s is outside VPC CIDR %s", addr.String(), vpc.CidrBlock)
+		}
+	}
+	if port <= 0 {
+		port = tg.Port
+	}
+	for _, t := range tg.Targets {
+		if t.ID == addr.String() && t.Port == port {
+			return nil
+		}
+	}
+	tg.Targets = append(tg.Targets, Target{ID: addr.String(), Port: port})
+	return s.store.Put(ctx, sid, acct, reg, "tg", tg.ARN, tg)
+}
+
+// DeregisterIPTarget removes an IPv4 target from a TargetGroup under tgMu.
+func (s *Service) DeregisterIPTarget(ctx context.Context, sid, acct, reg, tgARN, ip string) error {
+	s.tgMu.Lock()
+	defer s.tgMu.Unlock()
+	var tg TargetGroup
+	ok, err := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+	if err != nil || !ok || !ownsAccount(tg.AccountID, acct) {
+		return nil
+	}
+	kept := make([]Target, 0, len(tg.Targets))
+	changed := false
+	for _, t := range tg.Targets {
+		if t.ID == ip {
+			changed = true
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if !changed {
+		return nil
+	}
+	tg.Targets = kept
+	return s.store.Put(ctx, sid, acct, reg, "tg", tg.ARN, tg)
+}
 
 func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
 	if err := r.ParseForm(); err != nil {
@@ -168,22 +247,34 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if hcPort <= 0 {
 			hcPort = port
 		}
+		targetType := strings.ToLower(strings.TrimSpace(f.Get("TargetType")))
+		if targetType == "" {
+			targetType = "instance"
+		}
+		if targetType != "instance" && targetType != "ip" {
+			writeELBError(w, http.StatusBadRequest, "ValidationError", "TargetType must be instance or ip")
+			return true
+		}
 		shortID := strings.TrimPrefix(newID("tg"), "tg-")
 		arn := fmt.Sprintf("arn:aws:elasticloadbalancing:%s:%s:targetgroup/%s/%s", reg, acct, name, shortID)
 		tg := TargetGroup{
 			ARN: arn, Name: name, AccountID: acct, Region: reg, Protocol: proto, Port: port,
-			VpcID: vpcID, HealthCheckPath: hcPath, HealthCheckPort: hcPort,
+			VpcID: vpcID, TargetType: targetType, HealthCheckPath: hcPath, HealthCheckPort: hcPort,
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "tg", arn, tg)
-		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateTargetGroupResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateTargetGroupResult><TargetGroups><member><TargetGroupArn>%s</TargetGroupArn><TargetGroupName>%s</TargetGroupName><Protocol>%s</Protocol><Port>%d</Port><VpcId>%s</VpcId><HealthCheckPath>%s</HealthCheckPath></member></TargetGroups></CreateTargetGroupResult></CreateTargetGroupResponse>`, xmlEsc(tg.ARN), xmlEsc(tg.Name), xmlEsc(tg.Protocol), tg.Port, xmlEsc(tg.VpcID), xmlEsc(tg.HealthCheckPath)))
+		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateTargetGroupResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateTargetGroupResult><TargetGroups><member><TargetGroupArn>%s</TargetGroupArn><TargetGroupName>%s</TargetGroupName><Protocol>%s</Protocol><Port>%d</Port><VpcId>%s</VpcId><TargetType>%s</TargetType><HealthCheckPath>%s</HealthCheckPath></member></TargetGroups></CreateTargetGroupResult></CreateTargetGroupResponse>`, xmlEsc(tg.ARN), xmlEsc(tg.Name), xmlEsc(tg.Protocol), tg.Port, xmlEsc(tg.VpcID), xmlEsc(tg.TargetType), xmlEsc(tg.HealthCheckPath)))
 		return true
 
 	case "DescribeTargetGroups":
 		tgs, _ := ListByAccount[TargetGroup](ctx, s.store, sid, acct, "tg")
 		var items strings.Builder
 		for _, tg := range tgs {
-			fmt.Fprintf(&items, `<member><TargetGroupArn>%s</TargetGroupArn><TargetGroupName>%s</TargetGroupName><Protocol>%s</Protocol><Port>%d</Port><VpcId>%s</VpcId><HealthCheckPath>%s</HealthCheckPath></member>`,
-				xmlEsc(tg.ARN), xmlEsc(tg.Name), xmlEsc(tg.Protocol), tg.Port, xmlEsc(tg.VpcID), xmlEsc(tg.HealthCheckPath))
+			tt := tg.TargetType
+			if tt == "" {
+				tt = "instance"
+			}
+			fmt.Fprintf(&items, `<member><TargetGroupArn>%s</TargetGroupArn><TargetGroupName>%s</TargetGroupName><Protocol>%s</Protocol><Port>%d</Port><VpcId>%s</VpcId><TargetType>%s</TargetType><HealthCheckPath>%s</HealthCheckPath></member>`,
+				xmlEsc(tg.ARN), xmlEsc(tg.Name), xmlEsc(tg.Protocol), tg.Port, xmlEsc(tg.VpcID), xmlEsc(tt), xmlEsc(tg.HealthCheckPath))
 		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<DescribeTargetGroupsResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DescribeTargetGroupsResult><TargetGroups>%s</TargetGroups></DescribeTargetGroupsResult></DescribeTargetGroupsResponse>`, items.String()))
 		return true
@@ -201,6 +292,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "RegisterTargets":
 		arn := f.Get("TargetGroupArn")
+		s.tgMu.Lock()
+		defer s.tgMu.Unlock()
 		var tg TargetGroup
 		if ok, _ := s.store.Get(ctx, sid, "tg", arn, &tg); !ok || !ownsAccount(tg.AccountID, acct) {
 			writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found")
@@ -211,16 +304,40 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			if id == "" {
 				break
 			}
-			var inst ec2cp.Instance
-			if ok, _ := s.ec2Store.Get(ctx, sid, "instance", id, &inst); !ok || !ownsAccount(inst.AccountID, acct) {
-				writeELBError(w, http.StatusBadRequest, "InvalidTarget", "instance not found: "+id)
-				return true
+			if tg.TargetType == "ip" {
+				addr, err := netip.ParseAddr(id)
+				if err != nil || !addr.Is4() {
+					writeELBError(w, http.StatusBadRequest, "InvalidTarget", "invalid IPv4 target: "+id)
+					return true
+				}
+				var vpc ec2cp.VPC
+				if vok, _ := s.ec2Store.Get(ctx, sid, "vpc", tg.VpcID, &vpc); vok && vpc.CidrBlock != "" {
+					if pfx, err := netip.ParsePrefix(vpc.CidrBlock); err == nil && !pfx.Contains(addr) {
+						writeELBError(w, http.StatusBadRequest, "InvalidTarget", fmt.Sprintf("IP target %s is outside VPC CIDR %s", addr.String(), vpc.CidrBlock))
+						return true
+					}
+				}
+			} else {
+				var inst ec2cp.Instance
+				if ok, _ := s.ec2Store.Get(ctx, sid, "instance", id, &inst); !ok || !ownsAccount(inst.AccountID, acct) {
+					writeELBError(w, http.StatusBadRequest, "InvalidTarget", "instance not found: "+id)
+					return true
+				}
 			}
 			port, _ := strconv.Atoi(f.Get(fmt.Sprintf("Targets.member.%d.Port", i)))
 			if port <= 0 {
 				port = tg.Port
 			}
-			tg.Targets = append(tg.Targets, Target{ID: id, Port: port})
+			dup := false
+			for _, ex := range tg.Targets {
+				if ex.ID == id && ex.Port == port {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				tg.Targets = append(tg.Targets, Target{ID: id, Port: port})
+			}
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "tg", tg.ARN, tg)
 		writeELBXML(w, http.StatusOK, `<RegisterTargetsResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><RegisterTargetsResult/></RegisterTargetsResponse>`)
@@ -228,6 +345,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "DeregisterTargets":
 		arn := f.Get("TargetGroupArn")
+		s.tgMu.Lock()
+		defer s.tgMu.Unlock()
 		var tg TargetGroup
 		if ok, _ := s.store.Get(ctx, sid, "tg", arn, &tg); !ok || !ownsAccount(tg.AccountID, acct) {
 			writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found")

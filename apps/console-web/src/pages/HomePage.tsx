@@ -27,6 +27,9 @@ const RESOURCE_TILES = [
   { key: "lambda_functions", label: "Lambda Functions", service: "lambda", view: "functions" },
   { key: "load_balancers", label: "Load Balancers", service: "elbv2", view: "load-balancers" },
   { key: "target_groups", label: "Target Groups", service: "elbv2", view: "target-groups" },
+  { key: "ecr_repositories", label: "ECR Repositories", service: "ecr", view: "repositories" },
+  { key: "ecs_clusters", label: "ECS Clusters", service: "ecs", view: "clusters" },
+  { key: "eks_clusters", label: "EKS Clusters", service: "eks", view: "clusters" },
   { key: "audit_events", label: "CloudTrail Events", service: "cloudtrail", view: "events" },
 ];
 

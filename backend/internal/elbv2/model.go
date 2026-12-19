@@ -28,6 +28,7 @@ type TargetGroup struct {
 	Protocol           string   `json:"protocol"`
 	Port               int      `json:"port"`
 	VpcID              string   `json:"vpc_id"`
+	TargetType         string   `json:"target_type,omitempty"` // instance | ip
 	HealthCheckPath    string   `json:"health_check_path"`
 	HealthCheckPort    int      `json:"health_check_port"`
 	Targets            []Target `json:"targets,omitempty"`

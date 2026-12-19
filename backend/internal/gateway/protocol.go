@@ -80,6 +80,30 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 			if lg, ok := payload["logGroupName"].(string); ok && lg != "" && svc == "logs" {
 				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:logs:"+region+":*:log-group:"+lg)
 			}
+			if svc == "ecr" {
+				if rn, ok := payload["repositoryName"].(string); ok && rn != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ecr:"+region+":*:repository/"+rn)
+				}
+			}
+			if svc == "ecs" {
+				if cl, ok := payload["cluster"].(string); ok && cl != "" {
+					if strings.HasPrefix(cl, "arn:") {
+						p.ResourceARNs = append(p.ResourceARNs, cl)
+					} else {
+						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ecs:"+region+":*:cluster/"+cl)
+					}
+				}
+				if sv, ok := payload["service"].(string); ok && sv != "" {
+					if strings.HasPrefix(sv, "arn:") {
+						p.ResourceARNs = append(p.ResourceARNs, sv)
+					} else if cl, ok := payload["cluster"].(string); ok && cl != "" && !strings.HasPrefix(cl, "arn:") {
+						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ecs:"+region+":*:service/"+cl+"/"+sv)
+					}
+				}
+				if td, ok := payload["taskDefinition"].(string); ok && td != "" && strings.HasPrefix(td, "arn:") {
+					p.ResourceARNs = append(p.ResourceARNs, td)
+				}
+			}
 		}
 		if len(p.ResourceARNs) == 0 {
 			p.ResourceARNs = []string{"*"}
@@ -182,6 +206,11 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	if svc == "cloudfront" {
 		p.Protocol = "rest-xml"
 		classifyCloudFront(r, p)
+		return p, nil
+	}
+	if svc == "eks" {
+		p.Protocol = "rest-json"
+		classifyEKS(r, p)
 		return p, nil
 	}
 
@@ -389,6 +418,94 @@ func classifyCloudFront(r *http.Request, p *ParsedRequest) {
 	}
 	p.Action = "cloudfront:" + p.Operation
 	p.ResourceARNs = []string{"*"}
+}
+
+func classifyEKS(r *http.Request, p *ParsedRequest) {
+	// Split on EscapedPath BEFORE unescaping segments so %2F inside IAM/EKS policy ARNs
+	// stays intact as a single path segment.
+	escaped := strings.Trim(r.URL.EscapedPath(), "/")
+	var segs []string
+	if escaped != "" {
+		rawSegs := strings.Split(escaped, "/")
+		segs = make([]string, len(rawSegs))
+		for i, s := range rawSegs {
+			if unesc, err := url.PathUnescape(s); err == nil {
+				segs[i] = unesc
+			} else {
+				segs[i] = s
+			}
+		}
+	}
+	m := r.Method
+	switch {
+	case len(segs) == 1 && segs[0] == "clusters":
+		if m == http.MethodPost {
+			p.Operation = "CreateCluster"
+			var body struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil && body.Name != "" {
+				p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:cluster/" + body.Name}
+			}
+		} else {
+			p.Operation = "ListClusters"
+		}
+	case len(segs) == 2 && segs[0] == "clusters":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:cluster/" + segs[1]}
+		if m == http.MethodDelete {
+			p.Operation = "DeleteCluster"
+		} else {
+			p.Operation = "DescribeCluster"
+		}
+	case len(segs) == 3 && segs[0] == "clusters" && segs[2] == "node-groups":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:cluster/" + segs[1]}
+		if m == http.MethodPost {
+			p.Operation = "CreateNodegroup"
+		} else {
+			p.Operation = "ListNodegroups"
+		}
+	case len(segs) == 4 && segs[0] == "clusters" && segs[2] == "node-groups":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:nodegroup/" + segs[1] + "/" + segs[3]}
+		if m == http.MethodDelete {
+			p.Operation = "DeleteNodegroup"
+		} else {
+			p.Operation = "DescribeNodegroup"
+		}
+	case len(segs) == 3 && segs[0] == "clusters" && segs[2] == "access-entries":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:cluster/" + segs[1]}
+		if m == http.MethodPost {
+			p.Operation = "CreateAccessEntry"
+		} else {
+			p.Operation = "ListAccessEntries"
+		}
+	case len(segs) == 4 && segs[0] == "clusters" && segs[2] == "access-entries":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:access-entry/" + segs[1] + "/" + segs[3]}
+		if m == http.MethodDelete {
+			p.Operation = "DeleteAccessEntry"
+		} else {
+			p.Operation = "DescribeAccessEntry"
+		}
+	case len(segs) == 5 && segs[0] == "clusters" && segs[2] == "access-entries" && segs[4] == "access-policies":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:access-entry/" + segs[1] + "/" + segs[3]}
+		if m == http.MethodPost {
+			p.Operation = "AssociateAccessPolicy"
+		} else {
+			p.Operation = "ListAssociatedAccessPolicies"
+		}
+	case len(segs) == 6 && segs[0] == "clusters" && segs[2] == "access-entries" && segs[4] == "access-policies":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:access-entry/" + segs[1] + "/" + segs[3]}
+		if m == http.MethodDelete {
+			p.Operation = "DisassociateAccessPolicy"
+		} else {
+			p.Operation = m
+		}
+	default:
+		p.Operation = m
+	}
+	p.Action = "eks:" + p.Operation
+	if len(p.ResourceARNs) == 0 {
+		p.ResourceARNs = []string{"*"}
+	}
 }
 
 func classifyS3(r *http.Request, p *ParsedRequest) {

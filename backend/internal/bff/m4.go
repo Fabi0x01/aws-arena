@@ -1,0 +1,248 @@
+package bff
+
+import (
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/ecr"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ecs"
+	"github.com/Fabi0x01/aws-arena/backend/internal/eks"
+)
+
+func (h *Handler) registerM4Routes() {
+	// --- ECR ---
+	h.mux.HandleFunc("GET /api/console/ecr/overview", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		reg := sess.Regions[0]
+		if q := r.URL.Query().Get("region"); q != "" {
+			reg = q
+		}
+		if h.deps.ECR == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"registry_endpoint": "127.0.0.1:5000",
+				"repositories":      []any{},
+				"images":            map[string]any{},
+				"policies":          map[string]string{},
+			})
+			return
+		}
+		repos, _ := h.deps.ECR.Store().ListRepos(r.Context(), sess.ID, acct, reg)
+		if repos == nil {
+			repos = []ecr.Repository{}
+		}
+		images := make(map[string][]ecr.ImageRecord, len(repos))
+		policies := make(map[string]string, len(repos))
+		for _, repo := range repos {
+			imgs, _ := h.deps.ECR.Store().ListImagesGrouped(r.Context(), sess.ID, acct, reg, repo.RepositoryName)
+			if imgs == nil {
+				imgs = []ecr.ImageRecord{}
+			}
+			images[repo.RepositoryName] = imgs
+			if p := h.deps.ECR.GetRepositoryPolicyText(r.Context(), sess.ID, repo.RepositoryArn); p != "" {
+				policies[repo.RepositoryName] = p
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"registry_endpoint": h.deps.ECR.Endpoint(),
+			"repositories":      repos,
+			"images":            images,
+			"policies":          policies,
+		})
+	})
+
+	// --- ECS ---
+	h.mux.HandleFunc("GET /api/console/ecs/overview", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		if h.deps.ECS == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"clusters":         []any{},
+				"services":         []any{},
+				"tasks":            []any{},
+				"task_definitions": []any{},
+			})
+			return
+		}
+		ctx := r.Context()
+		clusters, _ := ecs.ListTyped[ecs.Cluster](ctx, h.deps.ECS.Store(), sess.ID, acct, "cluster")
+		services, _ := ecs.ListTyped[ecs.ServiceDef](ctx, h.deps.ECS.Store(), sess.ID, acct, "service")
+		tasks, _ := h.deps.ECS.Store().ListTasks(ctx, sess.ID, acct)
+		taskDefs, _ := ecs.ListTyped[ecs.TaskDefinition](ctx, h.deps.ECS.Store(), sess.ID, acct, "taskdef")
+		if clusters == nil {
+			clusters = []ecs.Cluster{}
+		}
+		if services == nil {
+			services = []ecs.ServiceDef{}
+		}
+		if tasks == nil {
+			tasks = []ecs.Task{}
+		}
+		if taskDefs == nil {
+			taskDefs = []ecs.TaskDefinition{}
+		}
+		type taskView struct {
+			ecs.Task
+			PrivateIP string `json:"privateIp,omitempty"`
+		}
+		tViews := make([]taskView, 0, len(tasks))
+		for _, t := range tasks {
+			tViews = append(tViews, taskView{Task: t, PrivateIP: t.PrivateIP})
+		}
+		// Compute live running/pending/active counts.
+		for i := range clusters {
+			for _, sv := range services {
+				if sv.ClusterArn == clusters[i].ClusterArn && sv.Status == "ACTIVE" {
+					clusters[i].ActiveServicesCount++
+				}
+			}
+			for _, t := range tasks {
+				if t.ClusterArn == clusters[i].ClusterArn {
+					if t.LastStatus == "RUNNING" {
+						clusters[i].RunningTasksCount++
+					} else if t.LastStatus == "PENDING" || t.LastStatus == "PROVISIONING" {
+						clusters[i].PendingTasksCount++
+					}
+				}
+			}
+		}
+		for i := range services {
+			for _, t := range tasks {
+				if t.ClusterArn == services[i].ClusterArn && t.ServiceName == services[i].ServiceName {
+					if t.LastStatus == "RUNNING" {
+						services[i].RunningCount++
+					} else if t.LastStatus == "PENDING" || t.LastStatus == "PROVISIONING" {
+						services[i].PendingCount++
+					}
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"clusters":         clusters,
+			"services":         services,
+			"tasks":            tViews,
+			"task_definitions": taskDefs,
+		})
+	})
+
+	h.mux.HandleFunc("GET /api/console/ecs/tasks/{id}/logs", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		id := r.PathValue("id")
+		if h.deps.ECS == nil {
+			writeJSON(w, http.StatusOK, map[string]string{"logs": ""})
+			return
+		}
+		logs, err := h.deps.ECS.GetTaskLogs(r.Context(), sess.ID, acct, id, 200)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"logs": logs})
+	})
+
+	// --- EKS ---
+	h.mux.HandleFunc("GET /api/console/eks/overview", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		if h.deps.EKS == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"clusters":       []any{},
+				"nodegroups":     []any{},
+				"access_entries": []any{},
+				"policies":       []any{},
+			})
+			return
+		}
+		ctx := r.Context()
+		clusters, _ := h.deps.EKS.Store().ListClusters(ctx, sess.ID, acct)
+		nodegroups, _ := eks.ListTyped[eks.Nodegroup](ctx, h.deps.EKS.Store(), sess.ID, acct, "nodegroup")
+		entries, _ := eks.ListTyped[eks.AccessEntry](ctx, h.deps.EKS.Store(), sess.ID, acct, "access_entry")
+		policies, _ := eks.ListTyped[eks.AssociatedAccessPolicy](ctx, h.deps.EKS.Store(), sess.ID, acct, "access_policy")
+		if clusters == nil {
+			clusters = []eks.Cluster{}
+		}
+		if nodegroups == nil {
+			nodegroups = []eks.Nodegroup{}
+		}
+		if entries == nil {
+			entries = []eks.AccessEntry{}
+		}
+		if policies == nil {
+			policies = []eks.AssociatedAccessPolicy{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"clusters":       clusters,
+			"nodegroups":     nodegroups,
+			"access_entries": entries,
+			"policies":       policies,
+		})
+	})
+
+	h.mux.HandleFunc("GET /api/console/eks/clusters/{name}/kubeconfig", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		name := strings.TrimSpace(r.PathValue("name"))
+		if h.deps.Gateway != nil {
+			caller := h.resolveCaller(r, sess.ID)
+			if caller == nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
+				return
+			}
+			reg := sess.Regions[0]
+			if q := r.URL.Query().Get("region"); q != "" {
+				reg = q
+			}
+			if code, body := h.callGateway(r.Context(), caller, reg, "eks", http.MethodGet, "/clusters/"+url.PathEscape(name), nil, nil); code >= 400 {
+				writeJSON(w, code, map[string]string{"error": body})
+				return
+			}
+		}
+		if h.deps.EKS == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "EKS unavailable"})
+			return
+		}
+		kc, ep, cmd, err := h.deps.EKS.GetClusterKubeconfig(r.Context(), sess.ID, acct, name)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{
+			"kubeconfig_yaml":       kc,
+			"endpoint":              ep,
+			"update_kubeconfig_cmd": cmd,
+		})
+	})
+
+	h.mux.HandleFunc("GET /api/console/eks/clusters/{name}/workloads", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		acct := h.activeAccountID(r, sess)
+		name := strings.TrimSpace(r.PathValue("name"))
+		if h.deps.Gateway != nil {
+			caller := h.resolveCaller(r, sess.ID)
+			if caller == nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
+				return
+			}
+			reg := sess.Regions[0]
+			if q := r.URL.Query().Get("region"); q != "" {
+				reg = q
+			}
+			if code, body := h.callGateway(r.Context(), caller, reg, "eks", http.MethodGet, "/clusters/"+url.PathEscape(name), nil, nil); code >= 400 {
+				writeJSON(w, code, map[string]string{"error": body})
+				return
+			}
+		}
+		if h.deps.EKS == nil {
+			writeJSON(w, http.StatusOK, eks.WorkloadsSnapshot{Nodes: []eks.K8sNodeSummary{}, Pods: []eks.K8sPodSummary{}, Services: []eks.K8sServiceSummary{}})
+			return
+		}
+		snap, err := h.deps.EKS.GetClusterWorkloads(r.Context(), sess.ID, acct, name)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
+	})
+}
