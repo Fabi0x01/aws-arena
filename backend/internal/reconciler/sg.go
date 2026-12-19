@@ -1,0 +1,131 @@
+package reconciler
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+)
+
+// BuildSGScript emits STATEFUL nftables rules (`ct state established,related accept` first)
+// with dynamic named nft sets for SG-to-SG rules so intra-subnet filtering works identically to AWS.
+func (r *Reconciler) BuildSGScript(sgs []ec2cp.SecurityGroup, memberIPs map[string][]string) string {
+	var b strings.Builder
+	b.WriteString("nft add table inet arena_sg 2>/dev/null || true\n")
+	b.WriteString("nft flush table inet arena_sg\n")
+
+	// Declare dynamic sets for referenced SourceSecurityGroupIds.
+	declared := map[string]bool{}
+	for _, sg := range sgs {
+		for _, rule := range append(append([]ec2cp.SGRule(nil), sg.Ingress...), sg.Egress...) {
+			if rule.SourceSecurityGroupID == "" || declared[rule.SourceSecurityGroupID] {
+				continue
+			}
+			declared[rule.SourceSecurityGroupID] = true
+			setName := strings.ReplaceAll(rule.SourceSecurityGroupID, "-", "_")
+			fmt.Fprintf(&b, "nft add set inet arena_sg %s '{ type ipv4_addr; }'\n", setName)
+			if ips := memberIPs[rule.SourceSecurityGroupID]; len(ips) > 0 {
+				fmt.Fprintf(&b, "nft add element inet arena_sg %s '{ %s }'\n", setName, strings.Join(ips, ", "))
+			}
+		}
+	}
+
+	b.WriteString("nft add chain inet arena_sg input '{ type filter hook input priority 0; policy drop; }'\n")
+	b.WriteString("nft add chain inet arena_sg output '{ type filter hook output priority 0; policy drop; }'\n")
+	b.WriteString("nft add rule inet arena_sg input iif lo accept\n")
+	b.WriteString("nft add rule inet arena_sg output oif lo accept\n")
+	b.WriteString("nft add rule inet arena_sg input ct state established,related accept\n")
+	b.WriteString("nft add rule inet arena_sg output ct state established,related accept\n")
+
+	emitRule := func(chain string, rule ec2cp.SGRule) {
+		addrField := "ip saddr"
+		if chain == "output" {
+			addrField = "ip daddr"
+		}
+		match := ""
+		if rule.SourceSecurityGroupID != "" {
+			match = fmt.Sprintf("%s @%s ", addrField, strings.ReplaceAll(rule.SourceSecurityGroupID, "-", "_"))
+		} else if rule.CidrIP != "" {
+			match = fmt.Sprintf("%s %s ", addrField, rule.CidrIP)
+		}
+		proto := ""
+		switch strings.ToLower(rule.Protocol) {
+		case "tcp", "6":
+			if rule.FromPort > 0 && rule.ToPort > 0 {
+				if rule.FromPort == rule.ToPort {
+					proto = fmt.Sprintf("tcp dport %d ", rule.FromPort)
+				} else {
+					proto = fmt.Sprintf("tcp dport %d-%d ", rule.FromPort, rule.ToPort)
+				}
+			} else {
+				proto = "ip protocol tcp "
+			}
+		case "udp", "17":
+			if rule.FromPort > 0 && rule.ToPort > 0 {
+				proto = fmt.Sprintf("udp dport %d-%d ", rule.FromPort, rule.ToPort)
+			} else {
+				proto = "ip protocol udp "
+			}
+		case "icmp", "1":
+			proto = "ip protocol icmp "
+		}
+		fmt.Fprintf(&b, "nft add rule inet arena_sg %s %s%saccept\n", chain, match, proto)
+	}
+
+	for _, sg := range sgs {
+		for _, rule := range sg.Ingress {
+			emitRule("input", rule)
+		}
+		for _, rule := range sg.Egress {
+			emitRule("output", rule)
+		}
+	}
+	return b.String()
+}
+
+func (r *Reconciler) reconcileSGs(ctx context.Context, sessionID string, sgs []ec2cp.SecurityGroup, insts []ec2cp.Instance) error {
+	sgByID := map[string]ec2cp.SecurityGroup{}
+	for _, sg := range sgs {
+		sgByID[sg.ID] = sg
+	}
+	members := map[string][]string{}
+	for _, inst := range insts {
+		if inst.State == "terminated" || inst.PrivateIP == "" {
+			continue
+		}
+		for _, sgID := range inst.SecurityGroupIDs {
+			members[sgID] = append(members[sgID], inst.PrivateIP)
+		}
+	}
+	for _, inst := range insts {
+		if inst.State != "running" || inst.ContainerID == "" {
+			continue
+		}
+		var attached []ec2cp.SecurityGroup
+		for _, sgID := range inst.SecurityGroupIDs {
+			if sg, ok := sgByID[sgID]; ok {
+				attached = append(attached, sg)
+			}
+		}
+		if len(attached) == 0 {
+			continue
+		}
+		script := r.BuildSGScript(attached, members)
+		// Apply nftables from outside the unprivileged EC2 container using a short-lived netns helper.
+		helperName := fmt.Sprintf("aws-arena-sg-helper-%s", inst.ID)
+		id, err := r.docker.RunContainer(ctx, dockerctl.ContainerSpec{
+			Name:        helperName,
+			Image:       r.cfg.RouterImage,
+			NetworkMode: "container:" + inst.ContainerID,
+			CapAdd:      []string{"NET_ADMIN"},
+			Cmd:         []string{"bash", "-c", script},
+			Labels:      map[string]string{"aws-arena.session": sessionID, "aws-arena.role": "sg-helper"},
+		})
+		if err == nil {
+			_ = r.docker.StopRemoveContainer(ctx, id)
+		}
+	}
+	return nil
+}

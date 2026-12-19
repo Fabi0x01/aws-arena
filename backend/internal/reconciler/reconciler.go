@@ -1,0 +1,113 @@
+package reconciler
+
+import (
+	"context"
+	"sync"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+)
+
+type Config struct {
+	RouterImage         string
+	EC2AL2023Image      string
+	EC2UbuntuImage      string
+	GatewayInternalAddr string
+	AirGapped           bool
+}
+
+type Reconciler struct {
+	docker dockerctl.Client
+	store  *ec2cp.Store
+	cfg    Config
+
+	mu             sync.RWMutex
+	ingressTargets map[string]ingressEntry // key: public IP / EIP
+	routerByVPC    map[string]string       // key: vpcID -> container name
+	ec2Containers  map[string]string       // key: instanceID -> container ID
+}
+
+type ingressEntry struct {
+	routerName string
+	targetIP   string
+	targetPort int
+}
+
+func New(docker dockerctl.Client, store *ec2cp.Store, cfg Config) *Reconciler {
+	return &Reconciler{
+		docker:         docker,
+		store:          store,
+		cfg:            cfg,
+		ingressTargets: make(map[string]ingressEntry),
+		routerByVPC:    make(map[string]string),
+		ec2Containers:  make(map[string]string),
+	}
+}
+
+func (r *Reconciler) SetAirGapped(v bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cfg.AirGapped = v
+}
+
+func (r *Reconciler) Start(ctx context.Context, events <-chan ec2cp.ReconcileEvent) {
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-events:
+				if !ok {
+					return
+				}
+				_ = r.ReconcileNow(ctx, ev.SessionID)
+			}
+		}
+	}()
+}
+
+// ReconcileNow converges Docker networks, VPC routers, NACLs, VPCEs, EC2 containers, and SGs.
+func (r *Reconciler) ReconcileNow(ctx context.Context, sessionID string) error {
+	if r.store == nil {
+		return nil
+	}
+	vpcs, _ := ec2cp.ListTyped[ec2cp.VPC](ctx, r.store, sessionID, "vpc")
+	subnets, _ := ec2cp.ListTyped[ec2cp.Subnet](ctx, r.store, sessionID, "subnet")
+	igws, _ := ec2cp.ListTyped[ec2cp.InternetGateway](ctx, r.store, sessionID, "igw")
+	nats, _ := ec2cp.ListTyped[ec2cp.NatGateway](ctx, r.store, sessionID, "nat")
+	rtbs, _ := ec2cp.ListTyped[ec2cp.RouteTable](ctx, r.store, sessionID, "rtb")
+	acls, _ := ec2cp.ListTyped[ec2cp.NetworkAcl](ctx, r.store, sessionID, "nacl")
+	vpces, _ := ec2cp.ListTyped[ec2cp.VpcEndpoint](ctx, r.store, sessionID, "vpce")
+	pcxs, _ := ec2cp.ListTyped[ec2cp.VpcPeering](ctx, r.store, sessionID, "peering")
+	insts, _ := ec2cp.ListTyped[ec2cp.Instance](ctx, r.store, sessionID, "instance")
+	sgs, _ := ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, r.store, sessionID, "sg")
+
+	if err := r.reconcileVPCs(ctx, sessionID, vpcs, subnets, igws, nats, rtbs, acls, vpces, pcxs); err != nil {
+		return err
+	}
+	r.updateIngressMap(vpcs, insts)
+	_ = r.reconcileSGs(ctx, sessionID, sgs, insts)
+	return nil
+}
+
+func (r *Reconciler) TeardownSession(ctx context.Context, sessionID string) error {
+	ctrs, nets, vols, err := r.docker.ListByLabel(ctx, "aws-arena.session", sessionID)
+	if err != nil {
+		return err
+	}
+	for _, id := range ctrs {
+		_ = r.docker.StopRemoveContainer(ctx, id)
+	}
+	for _, id := range nets {
+		_ = r.docker.RemoveNetwork(ctx, id)
+	}
+	for _, v := range vols {
+		_ = r.docker.RemoveVolume(ctx, v)
+	}
+	r.mu.Lock()
+	r.ingressTargets = make(map[string]ingressEntry)
+	r.routerByVPC = make(map[string]string)
+	r.ec2Containers = make(map[string]string)
+	r.mu.Unlock()
+	return nil
+}
