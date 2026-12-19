@@ -366,3 +366,73 @@ func TestEC2CrossAccountMutationIsolationAndUniqueIPs(t *testing.T) {
 		t.Fatalf("expected cross-account CreateVpcEndpoint in foreign VPC denied, got %d", rec.Code)
 	}
 }
+
+func TestEC2DeleteAndDisassociateOperations(t *testing.T) {
+	svc, store, _, _, caller := newTestEC2(t, []string{"192.168.0.0/16"})
+
+	vpcID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.20.0.0/16"}}).Body.String(), "vpcId")
+	subID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateSubnet"}, "VpcId": {vpcID}, "CidrBlock": {"10.20.1.0/24"}}).Body.String(), "subnetId")
+	igwID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateInternetGateway"}}).Body.String(), "internetGatewayId")
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"AttachInternetGateway"}, "InternetGatewayId": {igwID}, "VpcId": {vpcID}})
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DeleteInternetGateway"}, "InternetGatewayId": {igwID}}); rec.Code < 400 {
+		t.Fatalf("expected attached IGW delete rejected, got %d", rec.Code)
+	}
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"DetachInternetGateway"}, "InternetGatewayId": {igwID}, "VpcId": {vpcID}})
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DeleteInternetGateway"}, "InternetGatewayId": {igwID}}); rec.Code != 200 {
+		t.Fatalf("expected detached IGW delete 200, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	rtbID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateRouteTable"}, "VpcId": {vpcID}}).Body.String(), "routeTableId")
+	assocID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"AssociateRouteTable"}, "RouteTableId": {rtbID}, "SubnetId": {subID}}).Body.String(), "associationId")
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DeleteRouteTable"}, "RouteTableId": {rtbID}}); rec.Code < 400 {
+		t.Fatalf("expected associated RTB delete rejected, got %d", rec.Code)
+	}
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DisassociateRouteTable"}, "AssociationId": {assocID}}); rec.Code != 200 {
+		t.Fatalf("expected disassociate 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DeleteRouteTable"}, "RouteTableId": {rtbID}}); rec.Code != 200 {
+		t.Fatalf("expected unassociated RTB delete 200, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	sgID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateSecurityGroup"}, "VpcId": {vpcID}, "GroupName": {"tmp-sg"}, "GroupDescription": {"tmp"}}).Body.String(), "groupId")
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DeleteSecurityGroup"}, "GroupId": {sgID}}); rec.Code != 200 {
+		t.Fatalf("expected DeleteSecurityGroup 200, got %d", rec.Code)
+	}
+	naclID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateNetworkAcl"}, "VpcId": {vpcID}}).Body.String(), "networkAclId")
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DeleteNetworkAcl"}, "NetworkAclId": {naclID}}); rec.Code != 200 {
+		t.Fatalf("expected DeleteNetworkAcl 200, got %d", rec.Code)
+	}
+	allocID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"AllocateAddress"}}).Body.String(), "allocationId")
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"ReleaseAddress"}, "AllocationId": {allocID}}); rec.Code != 200 {
+		t.Fatalf("expected ReleaseAddress 200, got %d", rec.Code)
+	}
+	natID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateNatGateway"}, "SubnetId": {subID}}).Body.String(), "natGatewayId")
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DeleteNatGateway"}, "NatGatewayId": {natID}}); rec.Code != 200 {
+		t.Fatalf("expected DeleteNatGateway 200, got %d", rec.Code)
+	}
+	pcxID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateVpcPeeringConnection"}, "VpcId": {vpcID}, "PeerVpcId": {vpcID}}).Body.String(), "vpcPeeringConnectionId")
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DeleteVpcPeeringConnection"}, "VpcPeeringConnectionId": {pcxID}}); rec.Code != 200 {
+		t.Fatalf("expected DeleteVpcPeeringConnection 200, got %d", rec.Code)
+	}
+
+	// EBS volume & snapshot delete + CreateTags persistence
+	instID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"RunInstances"}, "SubnetId": {subID}}).Body.String(), "instanceId")
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"CreateTags"}, "ResourceId.1": {instID}, "Tag.1.Key": {"Name"}, "Tag.1.Value": {"web-1"}})
+	var inst Instance
+	if ok, _ := store.Get(context.Background(), caller.SessionID, "instance", instID, &inst); !ok || inst.Tags["Name"] != "web-1" {
+		t.Fatalf("expected Name tag persisted on instance, got %+v", inst.Tags)
+	}
+	volID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateVolume"}, "AvailabilityZone": {"us-east-1a"}, "Size": {"10"}}).Body.String(), "volumeId")
+	snapID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateSnapshot"}, "VolumeId": {volID}}).Body.String(), "snapshotId")
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DeleteSnapshot"}, "SnapshotId": {snapID}}); rec.Code != 200 {
+		t.Fatalf("expected DeleteSnapshot 200, got %d", rec.Code)
+	}
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"AttachVolume"}, "VolumeId": {volID}, "InstanceId": {instID}, "Device": {"/dev/xvdf"}})
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DeleteVolume"}, "VolumeId": {volID}}); rec.Code < 400 {
+		t.Fatalf("expected in-use DeleteVolume rejected, got %d", rec.Code)
+	}
+	_ = callEC2(t, svc, caller, url.Values{"Action": {"DetachVolume"}, "VolumeId": {volID}})
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"DeleteVolume"}, "VolumeId": {volID}}); rec.Code != 200 {
+		t.Fatalf("expected available DeleteVolume 200, got %d", rec.Code)
+	}
+}

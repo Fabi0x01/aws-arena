@@ -151,12 +151,30 @@ func (s *Store) AddUserToGroup(ctx context.Context, sessionID, userARN, groupARN
 	return s.savePrincipal(ctx, sessionID, *p)
 }
 
+func (s *Store) RemoveUserFromGroup(ctx context.Context, sessionID, userARN, groupARN string) error {
+	p, err := s.GetPrincipal(ctx, sessionID, userARN)
+	if err != nil || p == nil {
+		return fmt.Errorf("user not found: %s", userARN)
+	}
+	p.Groups = removeItem(p.Groups, groupARN)
+	return s.savePrincipal(ctx, sessionID, *p)
+}
+
 func (s *Store) AddRoleToInstanceProfile(ctx context.Context, sessionID, profileARN, roleARN string) error {
 	p, err := s.GetPrincipal(ctx, sessionID, profileARN)
 	if err != nil || p == nil {
 		return fmt.Errorf("instance profile not found: %s", profileARN)
 	}
 	p.Roles = []string{roleARN}
+	return s.savePrincipal(ctx, sessionID, *p)
+}
+
+func (s *Store) RemoveRoleFromInstanceProfile(ctx context.Context, sessionID, profileARN, roleARN string) error {
+	p, err := s.GetPrincipal(ctx, sessionID, profileARN)
+	if err != nil || p == nil {
+		return fmt.Errorf("instance profile not found: %s", profileARN)
+	}
+	p.Roles = removeItem(p.Roles, roleARN)
 	return s.savePrincipal(ctx, sessionID, *p)
 }
 
@@ -179,12 +197,33 @@ func (s *Store) PutInlinePolicy(ctx context.Context, sessionID, principalARN, po
 	return s.savePrincipal(ctx, sessionID, *p)
 }
 
+func (s *Store) DeleteInlinePolicy(ctx context.Context, sessionID, principalARN, policyName string) error {
+	p, err := s.GetPrincipal(ctx, sessionID, principalARN)
+	if err != nil || p == nil {
+		return fmt.Errorf("principal not found: %s", principalARN)
+	}
+	if _, ok := p.InlinePolicies[policyName]; !ok {
+		return fmt.Errorf("inline policy not found: %s", policyName)
+	}
+	delete(p.InlinePolicies, policyName)
+	return s.savePrincipal(ctx, sessionID, *p)
+}
+
 func (s *Store) AttachManagedPolicy(ctx context.Context, sessionID, principalARN, policyARN string) error {
 	p, err := s.GetPrincipal(ctx, sessionID, principalARN)
 	if err != nil || p == nil {
 		return fmt.Errorf("principal not found: %s", principalARN)
 	}
 	p.AttachedPolicies = appendUnique(p.AttachedPolicies, policyARN)
+	return s.savePrincipal(ctx, sessionID, *p)
+}
+
+func (s *Store) DetachManagedPolicy(ctx context.Context, sessionID, principalARN, policyARN string) error {
+	p, err := s.GetPrincipal(ctx, sessionID, principalARN)
+	if err != nil || p == nil {
+		return fmt.Errorf("principal not found: %s", principalARN)
+	}
+	p.AttachedPolicies = removeItem(p.AttachedPolicies, policyARN)
 	return s.savePrincipal(ctx, sessionID, *p)
 }
 
@@ -195,6 +234,17 @@ func (s *Store) SetPermissionsBoundary(ctx context.Context, sessionID, principal
 	}
 	p.PermissionsBoundary = policyARN
 	return s.savePrincipal(ctx, sessionID, *p)
+}
+
+func (s *Store) DeletePolicy(ctx context.Context, sessionID, accountID, policyARN string) error {
+	res, err := s.db.DB().ExecContext(ctx, `DELETE FROM iam_policies WHERE session_id=? AND account_id=? AND arn=?`, sessionID, accountID, policyARN)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("policy not found: %s", policyARN)
+	}
+	return nil
 }
 
 func (s *Store) CreatePolicy(ctx context.Context, sessionID, accountID, name string, doc PolicyDoc) (string, error) {
@@ -335,4 +385,14 @@ func appendUnique(slice []string, val string) []string {
 		}
 	}
 	return append(slice, val)
+}
+
+func removeItem(slice []string, val string) []string {
+	out := make([]string, 0, len(slice))
+	for _, x := range slice {
+		if x != val {
+			out = append(out, x)
+		}
+	}
+	return out
 }

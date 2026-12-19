@@ -182,6 +182,22 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		writeEC2XML(w, http.StatusOK, `<DetachInternetGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DetachInternetGatewayResponse>`)
 		return true
 
+	case "DeleteInternetGateway":
+		id := f.Get("InternetGatewayId")
+		var igw InternetGateway
+		if ok, _ := s.store.Get(ctx, sid, "igw", id, &igw); !ok || !ownsAccount(igw.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidInternetGatewayID.NotFound", "internet gateway not found: "+id)
+			return true
+		}
+		if igw.VpcID != "" {
+			writeEC2Error(w, http.StatusBadRequest, "DependencyViolation", "internet gateway is still attached to vpc "+igw.VpcID)
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "igw", id)
+		s.emit(sid, "igw", id)
+		writeEC2XML(w, http.StatusOK, `<DeleteInternetGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteInternetGatewayResponse>`)
+		return true
+
 	case "DescribeInternetGateways":
 		igws, _ := ListTypedByAccount[InternetGateway](ctx, s.store, sid, acct, "igw")
 		var items strings.Builder
@@ -212,6 +228,17 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AllocateAddressResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><allocationId>%s</allocationId><publicIp>%s</publicIp><domain>vpc</domain></AllocateAddressResponse>`, eip.AllocationID, eip.PublicIP))
 		return true
 
+	case "ReleaseAddress":
+		allocID := f.Get("AllocationId")
+		var eip ElasticIP
+		if ok, _ := s.store.Get(ctx, sid, "eip", allocID, &eip); !ok || !ownsAccount(eip.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidAllocationID.NotFound", "allocation not found: "+allocID)
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "eip", allocID)
+		writeEC2XML(w, http.StatusOK, `<ReleaseAddressResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></ReleaseAddressResponse>`)
+		return true
+
 	case "CreateNatGateway":
 		subID := f.Get("SubnetId")
 		var sub Subnet
@@ -240,6 +267,18 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			fmt.Fprintf(&items, `<item><natGatewayId>%s</natGatewayId><vpcId>%s</vpcId><subnetId>%s</subnetId><state>%s</state></item>`, n.ID, n.VpcID, n.SubnetID, n.State)
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeNatGatewaysResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><natGatewaySet>%s</natGatewaySet></DescribeNatGatewaysResponse>`, items.String()))
+		return true
+
+	case "DeleteNatGateway":
+		id := f.Get("NatGatewayId")
+		var nat NatGateway
+		if ok, _ := s.store.Get(ctx, sid, "nat", id, &nat); !ok || !ownsAccount(nat.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "NatGatewayNotFound", "nat gateway not found: "+id)
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "nat", id)
+		s.emit(sid, "nat", id)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DeleteNatGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><natGatewayId>%s</natGatewayId></DeleteNatGatewayResponse>`, id))
 		return true
 
 	case "CreateRouteTable":
@@ -345,7 +384,55 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		s.emit(sid, "rtb", rtbID)
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AssociateRouteTableResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><associationId>%s</associationId></AssociateRouteTableResponse>`, newID("rtbassoc")))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AssociateRouteTableResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><associationId>rtbassoc-%s-%s</associationId></AssociateRouteTableResponse>`, rtbID, subID))
+		return true
+
+	case "DisassociateRouteTable":
+		assocID := f.Get("AssociationId")
+		rtbID := f.Get("RouteTableId")
+		subID := f.Get("SubnetId")
+		if strings.HasPrefix(assocID, "rtbassoc-") && (rtbID == "" || subID == "") {
+			parts := strings.TrimPrefix(assocID, "rtbassoc-")
+			if idx := strings.Index(parts, "-subnet-"); idx >= 0 {
+				rtbID = parts[:idx]
+				subID = parts[idx+1:]
+			}
+		}
+		var rtb RouteTable
+		if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidAssociationID.NotFound", "route table association not found: "+assocID)
+			return true
+		}
+		filtered := make([]string, 0, len(rtb.SubnetIDs))
+		for _, x := range rtb.SubnetIDs {
+			if x != subID {
+				filtered = append(filtered, x)
+			}
+		}
+		rtb.SubnetIDs = filtered
+		_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
+		s.emit(sid, "rtb", rtbID)
+		writeEC2XML(w, http.StatusOK, `<DisassociateRouteTableResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DisassociateRouteTableResponse>`)
+		return true
+
+	case "DeleteRouteTable":
+		id := f.Get("RouteTableId")
+		var rtb RouteTable
+		if ok, _ := s.store.Get(ctx, sid, "rtb", id, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+id)
+			return true
+		}
+		if rtb.IsMain {
+			writeEC2Error(w, http.StatusBadRequest, "DependencyViolation", "cannot delete main route table")
+			return true
+		}
+		if len(rtb.SubnetIDs) > 0 {
+			writeEC2Error(w, http.StatusBadRequest, "DependencyViolation", "route table has associated subnets")
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "rtb", id)
+		s.emit(sid, "rtb", id)
+		writeEC2XML(w, http.StatusOK, `<DeleteRouteTableResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteRouteTableResponse>`)
 		return true
 
 	case "DescribeRouteTables":
@@ -404,6 +491,18 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			fmt.Fprintf(&items, `<item><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><status><code>%s</code></status></item>`, x.ID, x.Status)
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcPeeringConnectionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnectionSet>%s</vpcPeeringConnectionSet></DescribeVpcPeeringConnectionsResponse>`, items.String()))
+		return true
+
+	case "DeleteVpcPeeringConnection":
+		id := f.Get("VpcPeeringConnectionId")
+		var pcx VpcPeering
+		if ok, _ := s.store.Get(ctx, sid, "peering", id, &pcx); !ok || !ownsAccount(pcx.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcPeeringConnectionID.NotFound", "peering connection not found: "+id)
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "peering", id)
+		s.emit(sid, "peering", id)
+		writeEC2XML(w, http.StatusOK, `<DeleteVpcPeeringConnectionResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteVpcPeeringConnectionResponse>`)
 		return true
 
 	case "CreateSecurityGroup":
@@ -521,6 +620,22 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
 		s.emit(sid, "sg", sg.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<%sResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></%sResponse>`, p.Operation, p.Operation))
+		return true
+
+	case "DeleteSecurityGroup":
+		id := f.Get("GroupId")
+		var sg SecurityGroup
+		if ok, _ := s.store.Get(ctx, sid, "sg", id, &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+id)
+			return true
+		}
+		if sg.Name == "default" {
+			writeEC2Error(w, http.StatusBadRequest, "CannotDelete", "cannot delete default security group")
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "sg", id)
+		s.emit(sid, "sg", id)
+		writeEC2XML(w, http.StatusOK, `<DeleteSecurityGroupResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteSecurityGroupResponse>`)
 		return true
 
 	case "CreateNetworkAcl":
@@ -675,6 +790,26 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 				a.ID, a.VpcID, a.IsDefault, entries.String(), assocs.String())
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeNetworkAclsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><networkAclSet>%s</networkAclSet></DescribeNetworkAclsResponse>`, items.String()))
+		return true
+
+	case "DeleteNetworkAcl":
+		id := f.Get("NetworkAclId")
+		var acl NetworkAcl
+		if ok, _ := s.store.Get(ctx, sid, "nacl", id, &acl); !ok || !ownsAccount(acl.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkAclID.NotFound", "network ACL not found: "+id)
+			return true
+		}
+		if acl.IsDefault {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", "cannot delete default network ACL")
+			return true
+		}
+		if len(acl.SubnetIDs) > 0 {
+			writeEC2Error(w, http.StatusBadRequest, "DependencyViolation", "network ACL has associated subnets")
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "nacl", id)
+		s.emit(sid, "nacl", id)
+		writeEC2XML(w, http.StatusOK, `<DeleteNetworkAclResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteNetworkAclResponse>`)
 		return true
 	}
 	return false

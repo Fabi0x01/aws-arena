@@ -1,0 +1,514 @@
+/* AWS Management Console Visual Refresh inspired chrome (independent Arena Cloud branding) */
+
+#aws-arena-top-chrome {
+  position: sticky;
+  top: 0;
+  z-index: 1002;
+  width: 100%;
+  font-family: "Amazon Ember", "Helvetica Neue", Roboto, Arial, sans-serif;
+}
+
+.aws-global-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 48px;
+  padding: 0 12px;
+  background-color: #0f141a;
+  border-bottom: 1px solid #2a3441;
+  color: #ffffff;
+  box-sizing: border-box;
+}
+
+.aws-global-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.aws-home-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #ffffff;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.aws-home-btn:hover,
+.aws-bar-btn:hover {
+  background-color: #1f2937;
+  border-color: #414d5c;
+}
+
+.aws-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #e9ebed;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  position: relative;
+}
+
+.aws-bar-btn.active {
+  background-color: #1f2937;
+  border-color: #539fe5;
+  color: #ffffff;
+}
+
+.aws-search-wrap {
+  position: relative;
+  flex: 1 1 360px;
+  max-width: 560px;
+  min-width: 140px;
+  margin: 0 8px;
+}
+
+.aws-search-input-box {
+  display: flex;
+  align-items: center;
+  height: 32px;
+  background-color: #161d26;
+  border: 1px solid #5f6b7a;
+  border-radius: 6px;
+  padding: 0 8px;
+  gap: 6px;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.aws-search-input-box:focus-within {
+  border-color: #539fe5;
+  box-shadow: 0 0 0 1px #539fe5;
+  background-color: #0f141a;
+}
+
+.aws-search-input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #ffffff;
+  font-size: 13px;
+  min-width: 0;
+}
+
+.aws-search-input::placeholder {
+  color: #9ba7b6;
+}
+
+.aws-keycap {
+  font-size: 10px;
+  color: #b6bec9;
+  border: 1px solid #5f6b7a;
+  border-radius: 3px;
+  padding: 1px 5px;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+.aws-search-dropdown {
+  position: absolute;
+  top: 38px;
+  left: 0;
+  right: 0;
+  max-height: 440px;
+  overflow-y: auto;
+  background-color: #ffffff;
+  color: #0f141a;
+  border: 1px solid #b6bec9;
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgba(0, 7, 22, 0.28);
+  z-index: 2100;
+  padding: 8px 0;
+}
+
+[data-arena-theme="dark"] .aws-search-dropdown {
+  background-color: #161d26;
+  color: #e9ebed;
+  border-color: #414d5c;
+}
+
+.aws-search-group-label {
+  padding: 6px 14px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #5f6b7a;
+}
+
+[data-arena-theme="dark"] .aws-search-group-label {
+  color: #9ba7b6;
+}
+
+.aws-search-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 8px 14px;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+}
+
+.aws-search-result:hover {
+  background-color: #f2f8fd;
+}
+
+[data-arena-theme="dark"] .aws-search-result:hover {
+  background-color: #232f3e;
+}
+
+.aws-global-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.aws-bar-divider {
+  width: 1px;
+  height: 20px;
+  background-color: #354150;
+  margin: 0 4px;
+}
+
+.aws-badge-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  background-color: #d91515;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+}
+
+.aws-acct-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+/* Favorites bar directly below 48px global bar */
+.aws-favorites-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  padding: 0 12px;
+  background-color: #161d26;
+  border-bottom: 1px solid #2a3441;
+  overflow-x: auto;
+  overflow-y: hidden;
+  box-sizing: border-box;
+}
+
+.aws-fav-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: #d5dbdb;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.aws-fav-chip:hover {
+  color: #ffffff;
+  background-color: #232f3e;
+  border-radius: 4px 4px 0 0;
+}
+
+.aws-fav-chip.active {
+  color: #ffffff;
+  border-bottom-color: #539fe5;
+  font-weight: 600;
+}
+
+.aws-fav-empty {
+  color: #8d99a6;
+  font-size: 11px;
+  padding: 0 8px;
+}
+
+/* Service tile icon badge (used in mega-menu, favorites, home) */
+.aws-svc-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  flex-shrink: 0;
+}
+
+.aws-svc-tile.sm {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  font-size: 8px;
+}
+
+/* Services 9-dot Mega-Menu */
+.aws-megamenu-backdrop {
+  position: fixed;
+  top: 48px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: rgba(0, 7, 22, 0.35);
+  z-index: 1990;
+}
+
+.aws-megamenu-panel {
+  position: fixed;
+  top: 48px;
+  left: 0;
+  width: min(880px, 96vw);
+  max-height: calc(100vh - 64px);
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  background-color: #0f141a;
+  color: #e9ebed;
+  border: 1px solid #414d5c;
+  border-top: none;
+  border-radius: 0 0 10px 0;
+  box-shadow: 0 16px 40px rgba(0, 7, 22, 0.45);
+  z-index: 2000;
+  overflow: hidden;
+}
+
+.aws-megamenu-cats {
+  background-color: #161d26;
+  border-right: 1px solid #2a3441;
+  overflow-y: auto;
+  padding: 10px 0;
+}
+
+.aws-megamenu-cat {
+  display: block;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: #d5dbdb;
+  padding: 8px 16px;
+  text-align: left;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.aws-megamenu-cat:hover {
+  background-color: #232f3e;
+  color: #ffffff;
+}
+
+.aws-megamenu-cat.active {
+  background-color: #0a2a47;
+  color: #539fe5;
+  font-weight: 700;
+  border-left: 3px solid #539fe5;
+}
+
+.aws-megamenu-services {
+  overflow-y: auto;
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.aws-megamenu-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 8px;
+}
+
+.aws-megamenu-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+}
+
+.aws-megamenu-item:hover {
+  background-color: #1f2937;
+  border-color: #414d5c;
+}
+
+.aws-megamenu-link {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+  flex: 1;
+}
+
+.aws-star-btn {
+  border: none;
+  background: transparent;
+  color: #8d99a6;
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 4px;
+}
+
+.aws-star-btn.starred {
+  color: #f5b400;
+}
+
+/* Top header dropdown popovers (notifications, settings, region, account) */
+.aws-popover-anchor {
+  position: relative;
+}
+
+.aws-popover-panel {
+  position: absolute;
+  top: 40px;
+  right: 0;
+  min-width: 280px;
+  max-width: 380px;
+  background-color: #0f141a;
+  color: #e9ebed;
+  border: 1px solid #414d5c;
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgba(0, 7, 22, 0.45);
+  z-index: 2100;
+  padding: 12px;
+  font-size: 13px;
+}
+
+.aws-popover-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: #e9ebed;
+  padding: 7px 8px;
+  border-radius: 5px;
+  text-align: left;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.aws-popover-item:hover {
+  background-color: #232f3e;
+}
+
+.aws-popover-sep {
+  height: 1px;
+  background-color: #2a3441;
+  margin: 8px 0;
+}
+
+/* Docked CloudShell / SSM / Instance Connect drawer (independent of SplitPanel) */
+.aws-cloudshell-overlay {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: #0f141a;
+  border-top: 2px solid #539fe5;
+  box-shadow: 0 -8px 28px rgba(0, 7, 22, 0.35);
+  z-index: 1500;
+  color: #e9ebed;
+}
+
+.aws-cloudshell-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 36px;
+  padding: 0 12px;
+  background-color: #161d26;
+  border-bottom: 1px solid #2a3441;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.aws-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+.aws-code-editor textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace !important;
+  font-size: 12px !important;
+  line-height: 1.5 !important;
+}
+
+/* Console Home widget cards */
+.aws-home-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.aws-home-metric {
+  border: 1px solid #d5dbdb;
+  border-radius: 8px;
+  padding: 12px;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  color: inherit;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.aws-home-metric:hover {
+  border-color: #006ce0;
+  background-color: rgba(0, 108, 224, 0.05);
+}
+
+[data-arena-theme="dark"] .aws-home-metric {
+  border-color: #414d5c;
+}

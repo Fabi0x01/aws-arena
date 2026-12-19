@@ -368,3 +368,68 @@ func TestBFFSwitchRoleForwardsASIATokenAndRoutesViaGateway(t *testing.T) {
 		t.Fatalf("expected 403 when SCP blocks sts:AssumeRole, got %d: %s", swDenyRec.Code, swDenyRec.Body.String())
 	}
 }
+
+func TestBFFEnrichedOverviewsAndProxyAliases(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "bff-enrich.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	ec2Store := ec2cp.NewStore(d)
+	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1"}})
+	caller, _ := stsSvc.SeedPrincipal(context.Background(), sess.ID, "111111111111", sess.StartingPrincipalARN, false)
+	h := New(Deps{
+		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store,
+		DefaultCaller: func(string) *sts.CallerIdentity { return caller },
+	})
+	ctx := context.Background()
+
+	// Seed IAM group & instance profile
+	_, _ = iamStore.CreateGroup(ctx, sess.ID, sess.AccountID, "engineers")
+	_, _ = iamStore.CreateInstanceProfile(ctx, sess.ID, sess.AccountID, "ec2-prof")
+
+	req := httptest.NewRequest(http.MethodGet, "/api/console/iam/overview", nil)
+	req.Host = sess.ID + ".console.localhost:8080"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("iam overview failed: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, field := range []string{`"groups"`, `"instance_profiles"`, `"users"`, `"roles"`, `"policies"`} {
+		if !strings.Contains(rec.Body.String(), field) {
+			t.Fatalf("expected iam overview to include %s, got: %s", field, rec.Body.String())
+		}
+	}
+
+	vreq := httptest.NewRequest(http.MethodGet, "/api/console/vpc/overview", nil)
+	vreq.Host = sess.ID + ".console.localhost:8080"
+	vrec := httptest.NewRecorder()
+	h.ServeHTTP(vrec, vreq)
+	if vrec.Code != http.StatusOK {
+		t.Fatalf("vpc overview failed: %d %s", vrec.Code, vrec.Body.String())
+	}
+	for _, field := range []string{`"internet_gateways"`, `"nat_gateways"`, `"elastic_ips"`, `"vpc_peerings"`} {
+		if !strings.Contains(vrec.Body.String(), field) {
+			t.Fatalf("expected vpc overview to include %s, got: %s", field, vrec.Body.String())
+		}
+	}
+
+	if got := mapSigV4Service("apigatewayv2"); got != "apigateway" {
+		t.Fatalf("expected apigatewayv2->apigateway, got %s", got)
+	}
+	if got := mapSigV4Service("elbv2"); got != "elasticloadbalancing" {
+		t.Fatalf("expected elbv2->elasticloadbalancing, got %s", got)
+	}
+	if got := mapSigV4Service("vpce"); got != "ec2" {
+		t.Fatalf("expected vpce->ec2, got %s", got)
+	}
+}

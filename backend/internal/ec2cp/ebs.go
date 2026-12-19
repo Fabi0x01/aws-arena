@@ -95,6 +95,22 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVolumesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><volumeSet>%s</volumeSet></DescribeVolumesResponse>`, items.String()))
 		return true
 
+	case "DeleteVolume":
+		id := f.Get("VolumeId")
+		var vol Volume
+		if ok, _ := s.store.Get(ctx, sid, "volume", id, &vol); !ok || !ownsAccount(vol.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVolume.NotFound", "volume not found: "+id)
+			return true
+		}
+		if vol.State == "in-use" {
+			writeEC2Error(w, http.StatusBadRequest, "VolumeInUse", "volume is currently attached to "+vol.InstanceID)
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "volume", id)
+		s.emit(sid, "volume", id)
+		writeEC2XML(w, http.StatusOK, `<DeleteVolumeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteVolumeResponse>`)
+		return true
+
 	case "CreateSnapshot":
 		var vol Volume
 		if ok, _ := s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol); !ok || !ownsAccount(vol.AccountID, acct) {
@@ -118,7 +134,100 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSnapshotsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><snapshotSet>%s</snapshotSet></DescribeSnapshotsResponse>`, items.String()))
 		return true
 
+	case "DeleteSnapshot":
+		id := f.Get("SnapshotId")
+		var snap Snapshot
+		if ok, _ := s.store.Get(ctx, sid, "snapshot", id, &snap); !ok || !ownsAccount(snap.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidSnapshot.NotFound", "snapshot not found: "+id)
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "snapshot", id)
+		writeEC2XML(w, http.StatusOK, `<DeleteSnapshotResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteSnapshotResponse>`)
+		return true
+
 	case "CreateTags":
+		tags := map[string]string{}
+		for i := 1; i <= 20; i++ {
+			k := f.Get(fmt.Sprintf("Tag.%d.Key", i))
+			if k == "" {
+				break
+			}
+			tags[k] = f.Get(fmt.Sprintf("Tag.%d.Value", i))
+		}
+		for i := 1; i <= 20; i++ {
+			resID := f.Get(fmt.Sprintf("ResourceId.%d", i))
+			if resID == "" {
+				break
+			}
+			switch {
+			case strings.HasPrefix(resID, "i-"):
+				var inst Instance
+				if ok, _ := s.store.Get(ctx, sid, "instance", resID, &inst); ok && ownsAccount(inst.AccountID, acct) {
+					if inst.Tags == nil {
+						inst.Tags = map[string]string{}
+					}
+					for k, v := range tags {
+						inst.Tags[k] = v
+					}
+					_ = s.store.Put(ctx, sid, acct, reg, "instance", inst.ID, inst)
+				}
+			case strings.HasPrefix(resID, "vpc-"):
+				var v VPC
+				if ok, _ := s.store.Get(ctx, sid, "vpc", resID, &v); ok && ownsAccount(v.AccountID, acct) {
+					if v.Tags == nil {
+						v.Tags = map[string]string{}
+					}
+					for k, val := range tags {
+						v.Tags[k] = val
+					}
+					_ = s.store.Put(ctx, sid, acct, reg, "vpc", v.ID, v)
+				}
+			case strings.HasPrefix(resID, "subnet-"):
+				var sub Subnet
+				if ok, _ := s.store.Get(ctx, sid, "subnet", resID, &sub); ok && ownsAccount(sub.AccountID, acct) {
+					if sub.Tags == nil {
+						sub.Tags = map[string]string{}
+					}
+					for k, val := range tags {
+						sub.Tags[k] = val
+					}
+					_ = s.store.Put(ctx, sid, acct, reg, "subnet", sub.ID, sub)
+				}
+			case strings.HasPrefix(resID, "vol-"):
+				var vol Volume
+				if ok, _ := s.store.Get(ctx, sid, "volume", resID, &vol); ok && ownsAccount(vol.AccountID, acct) {
+					if vol.Tags == nil {
+						vol.Tags = map[string]string{}
+					}
+					for k, val := range tags {
+						vol.Tags[k] = val
+					}
+					_ = s.store.Put(ctx, sid, acct, reg, "volume", vol.ID, vol)
+				}
+			case strings.HasPrefix(resID, "rtb-"):
+				var rtb RouteTable
+				if ok, _ := s.store.Get(ctx, sid, "rtb", resID, &rtb); ok && ownsAccount(rtb.AccountID, acct) {
+					if rtb.Tags == nil {
+						rtb.Tags = map[string]string{}
+					}
+					for k, val := range tags {
+						rtb.Tags[k] = val
+					}
+					_ = s.store.Put(ctx, sid, acct, reg, "rtb", rtb.ID, rtb)
+				}
+			case strings.HasPrefix(resID, "sg-"):
+				var sg SecurityGroup
+				if ok, _ := s.store.Get(ctx, sid, "sg", resID, &sg); ok && ownsAccount(sg.AccountID, acct) {
+					if sg.Tags == nil {
+						sg.Tags = map[string]string{}
+					}
+					for k, val := range tags {
+						sg.Tags[k] = val
+					}
+					_ = s.store.Put(ctx, sid, acct, reg, "sg", sg.ID, sg)
+				}
+			}
+		}
 		writeEC2XML(w, http.StatusOK, `<CreateTagsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></CreateTagsResponse>`)
 		return true
 

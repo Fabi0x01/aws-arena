@@ -47,3 +47,87 @@ func TestIAMSimulatePrincipalPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestIAMDeleteAndDetachOperations(t *testing.T) {
+	store, eval := newTestIAM(t)
+	svc := NewService(store, eval)
+	ctx := context.Background()
+	sid := "s-del"
+	acct := "111111111111"
+
+	call := func(form url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Arena-Session", sid)
+		rec := httptest.NewRecorder()
+		if !svc.ServeQuery(rec, req, acct, "arn:aws:iam::"+acct+":root") {
+			t.Fatalf("action %s not handled", form.Get("Action"))
+		}
+		return rec
+	}
+
+	_, _ = store.CreateUser(ctx, sid, acct, "alice")
+	_, _ = store.CreateGroup(ctx, sid, acct, "devs")
+	_, _ = store.CreateRole(ctx, sid, acct, "app-role", PolicyDoc{})
+	polARN, _ := store.CreatePolicy(ctx, sid, acct, "ReadS3", PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []Statement{{Effect: "Allow", Action: StringOrSlice{"s3:GetObject"}, Resource: StringOrSlice{"*"}}},
+	})
+	_, _ = store.CreateInstanceProfile(ctx, sid, acct, "app-prof")
+
+	// Group add/remove/delete
+	if rec := call(url.Values{"Action": {"AddUserToGroup"}, "UserName": {"alice"}, "GroupName": {"devs"}}); rec.Code != 200 {
+		t.Fatalf("AddUserToGroup failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(url.Values{"Action": {"RemoveUserFromGroup"}, "UserName": {"alice"}, "GroupName": {"devs"}}); rec.Code != 200 {
+		t.Fatalf("RemoveUserFromGroup failed: %d %s", rec.Code, rec.Body.String())
+	}
+	u, _ := store.GetPrincipal(ctx, sid, "arn:aws:iam::"+acct+":user/alice")
+	if len(u.Groups) != 0 {
+		t.Fatalf("expected user removed from group, got %v", u.Groups)
+	}
+	if rec := call(url.Values{"Action": {"DeleteGroup"}, "GroupName": {"devs"}}); rec.Code != 200 {
+		t.Fatalf("DeleteGroup failed: %d", rec.Code)
+	}
+
+	// Managed policy attach/detach/delete
+	_ = call(url.Values{"Action": {"AttachUserPolicy"}, "UserName": {"alice"}, "PolicyArn": {polARN}})
+	_ = call(url.Values{"Action": {"AttachRolePolicy"}, "RoleName": {"app-role"}, "PolicyArn": {polARN}})
+	if rec := call(url.Values{"Action": {"DetachUserPolicy"}, "UserName": {"alice"}, "PolicyArn": {polARN}}); rec.Code != 200 {
+		t.Fatalf("DetachUserPolicy failed: %d", rec.Code)
+	}
+	if rec := call(url.Values{"Action": {"DetachRolePolicy"}, "RoleName": {"app-role"}, "PolicyArn": {polARN}}); rec.Code != 200 {
+		t.Fatalf("DetachRolePolicy failed: %d", rec.Code)
+	}
+
+	// Inline policy put/delete + permissions boundary put/delete
+	docJSON := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListAllMyBuckets","Resource":"*"}]}`
+	_ = call(url.Values{"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"inl"}, "PolicyDocument": {docJSON}})
+	if rec := call(url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"inl"}}); rec.Code != 200 {
+		t.Fatalf("DeleteUserPolicy failed: %d", rec.Code)
+	}
+	_ = call(url.Values{"Action": {"PutRolePolicy"}, "RoleName": {"app-role"}, "PolicyName": {"inl"}, "PolicyDocument": {docJSON}})
+	if rec := call(url.Values{"Action": {"DeleteRolePolicy"}, "RoleName": {"app-role"}, "PolicyName": {"inl"}}); rec.Code != 200 {
+		t.Fatalf("DeleteRolePolicy failed: %d", rec.Code)
+	}
+	_ = call(url.Values{"Action": {"PutRolePermissionsBoundary"}, "RoleName": {"app-role"}, "PermissionsBoundary": {polARN}})
+	if rec := call(url.Values{"Action": {"DeleteRolePermissionsBoundary"}, "RoleName": {"app-role"}}); rec.Code != 200 {
+		t.Fatalf("DeleteRolePermissionsBoundary failed: %d", rec.Code)
+	}
+	r, _ := store.GetPrincipal(ctx, sid, "arn:aws:iam::"+acct+":role/app-role")
+	if r.PermissionsBoundary != "" {
+		t.Fatalf("expected boundary cleared, got %q", r.PermissionsBoundary)
+	}
+	if rec := call(url.Values{"Action": {"DeletePolicy"}, "PolicyArn": {polARN}}); rec.Code != 200 {
+		t.Fatalf("DeletePolicy failed: %d", rec.Code)
+	}
+
+	// Instance profile role remove/delete
+	_ = call(url.Values{"Action": {"AddRoleToInstanceProfile"}, "InstanceProfileName": {"app-prof"}, "RoleName": {"app-role"}})
+	if rec := call(url.Values{"Action": {"RemoveRoleFromInstanceProfile"}, "InstanceProfileName": {"app-prof"}, "RoleName": {"app-role"}}); rec.Code != 200 {
+		t.Fatalf("RemoveRoleFromInstanceProfile failed: %d", rec.Code)
+	}
+	if rec := call(url.Values{"Action": {"DeleteInstanceProfile"}, "InstanceProfileName": {"app-prof"}}); rec.Code != 200 {
+		t.Fatalf("DeleteInstanceProfile failed: %d", rec.Code)
+	}
+}

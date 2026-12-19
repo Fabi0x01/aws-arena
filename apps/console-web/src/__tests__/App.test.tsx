@@ -18,7 +18,7 @@ vi.mock("../api", async (importOriginal) => {
       cli_env: "",
     })),
     fetchCapabilities: vi.fn(async () => ({ version: "1", services: [] })),
-    fetchHome: vi.fn(async () => ({ iam: 0, vpc: 0, ec2: 0, ebs: 0, s3: 0, kms: 0 })),
+    fetchHomeCounts: vi.fn(async () => ({ iam: 0, vpc: 0, ec2: 0, ebs: 0, s3: 0, kms: 0 })),
   };
 });
 
@@ -31,7 +31,7 @@ describe("App mid-session expiry", () => {
       </QueryClientProvider>
     );
 
-    await screen.findAllByText(/Arena Cloud Console/i);
+    await screen.findByRole("heading", { name: /Console Home/i });
 
     await act(async () => {
       await qc.fetchQuery({

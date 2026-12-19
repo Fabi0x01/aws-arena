@@ -125,6 +125,24 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		writeXML(w, http.StatusOK, `<AddUserToGroupResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 
+	case "RemoveUserFromGroup":
+		uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, r.Form.Get("UserName"))
+		gARN := fmt.Sprintf("arn:aws:iam::%s:group/%s", accountID, r.Form.Get("GroupName"))
+		if err := s.store.RemoveUserFromGroup(ctx, sid, uARN, gARN); err != nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
+			return true
+		}
+		s.eval.Invalidate(sid)
+		writeXML(w, http.StatusOK, `<RemoveUserFromGroupResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
+		return true
+
+	case "DeleteGroup":
+		gARN := fmt.Sprintf("arn:aws:iam::%s:group/%s", accountID, r.Form.Get("GroupName"))
+		_ = s.store.DeletePrincipal(ctx, sid, gARN)
+		s.eval.Invalidate(sid)
+		writeXML(w, http.StatusOK, `<DeleteGroupResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
+		return true
+
 	case "CreateRole":
 		name := r.Form.Get("RoleName")
 		var trust PolicyDoc
@@ -203,6 +221,16 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		writeXML(w, http.StatusOK, fmt.Sprintf(`<CreatePolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><CreatePolicyResult><Policy><PolicyName>%s</PolicyName><Arn>%s</Arn><DefaultVersionId>v1</DefaultVersionId></Policy></CreatePolicyResult></CreatePolicyResponse>`, xmlEscape(name), xmlEscape(arn)))
 		return true
 
+	case "DeletePolicy":
+		polARN := r.Form.Get("PolicyArn")
+		if err := s.store.DeletePolicy(ctx, sid, accountID, polARN); err != nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
+			return true
+		}
+		s.eval.Invalidate(sid)
+		writeXML(w, http.StatusOK, `<DeletePolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
+		return true
+
 	case "AttachUserPolicy":
 		uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, r.Form.Get("UserName"))
 		if err := s.store.AttachManagedPolicy(ctx, sid, uARN, r.Form.Get("PolicyArn")); err != nil {
@@ -213,6 +241,16 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		writeXML(w, http.StatusOK, `<AttachUserPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 
+	case "DetachUserPolicy":
+		uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, r.Form.Get("UserName"))
+		if err := s.store.DetachManagedPolicy(ctx, sid, uARN, r.Form.Get("PolicyArn")); err != nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
+			return true
+		}
+		s.eval.Invalidate(sid)
+		writeXML(w, http.StatusOK, `<DetachUserPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
+		return true
+
 	case "AttachRolePolicy":
 		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
 		if err := s.store.AttachManagedPolicy(ctx, sid, rARN, r.Form.Get("PolicyArn")); err != nil {
@@ -221,6 +259,16 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		}
 		s.eval.Invalidate(sid)
 		writeXML(w, http.StatusOK, `<AttachRolePolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
+		return true
+
+	case "DetachRolePolicy":
+		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		if err := s.store.DetachManagedPolicy(ctx, sid, rARN, r.Form.Get("PolicyArn")); err != nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
+			return true
+		}
+		s.eval.Invalidate(sid)
+		writeXML(w, http.StatusOK, `<DetachRolePolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 
 	case "PutUserPolicy":
@@ -238,6 +286,16 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		writeXML(w, http.StatusOK, `<PutUserPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 
+	case "DeleteUserPolicy":
+		uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, r.Form.Get("UserName"))
+		if err := s.store.DeleteInlinePolicy(ctx, sid, uARN, r.Form.Get("PolicyName")); err != nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
+			return true
+		}
+		s.eval.Invalidate(sid)
+		writeXML(w, http.StatusOK, `<DeleteUserPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
+		return true
+
 	case "PutRolePolicy":
 		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
 		var doc PolicyDoc
@@ -253,6 +311,16 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		writeXML(w, http.StatusOK, `<PutRolePolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 
+	case "DeleteRolePolicy":
+		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		if err := s.store.DeleteInlinePolicy(ctx, sid, rARN, r.Form.Get("PolicyName")); err != nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
+			return true
+		}
+		s.eval.Invalidate(sid)
+		writeXML(w, http.StatusOK, `<DeleteRolePolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
+		return true
+
 	case "PutRolePermissionsBoundary":
 		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
 		if err := s.store.SetPermissionsBoundary(ctx, sid, rARN, r.Form.Get("PermissionsBoundary")); err != nil {
@@ -261,6 +329,16 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		}
 		s.eval.Invalidate(sid)
 		writeXML(w, http.StatusOK, `<PutRolePermissionsBoundaryResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
+		return true
+
+	case "DeleteRolePermissionsBoundary":
+		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		if err := s.store.SetPermissionsBoundary(ctx, sid, rARN, ""); err != nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
+			return true
+		}
+		s.eval.Invalidate(sid)
+		writeXML(w, http.StatusOK, `<DeleteRolePermissionsBoundaryResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 
 	case "CreateInstanceProfile":
@@ -273,6 +351,12 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		writeXML(w, http.StatusOK, fmt.Sprintf(`<CreateInstanceProfileResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><CreateInstanceProfileResult><InstanceProfile><InstanceProfileName>%s</InstanceProfileName><Arn>%s</Arn><Path>/</Path></InstanceProfile></CreateInstanceProfileResult></CreateInstanceProfileResponse>`, xmlEscape(name), xmlEscape(arn)))
 		return true
 
+	case "DeleteInstanceProfile":
+		pARN := fmt.Sprintf("arn:aws:iam::%s:instance-profile/%s", accountID, r.Form.Get("InstanceProfileName"))
+		_ = s.store.DeletePrincipal(ctx, sid, pARN)
+		writeXML(w, http.StatusOK, `<DeleteInstanceProfileResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
+		return true
+
 	case "AddRoleToInstanceProfile":
 		pARN := fmt.Sprintf("arn:aws:iam::%s:instance-profile/%s", accountID, r.Form.Get("InstanceProfileName"))
 		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
@@ -281,6 +365,16 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 			return true
 		}
 		writeXML(w, http.StatusOK, `<AddRoleToInstanceProfileResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
+		return true
+
+	case "RemoveRoleFromInstanceProfile":
+		pARN := fmt.Sprintf("arn:aws:iam::%s:instance-profile/%s", accountID, r.Form.Get("InstanceProfileName"))
+		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		if err := s.store.RemoveRoleFromInstanceProfile(ctx, sid, pARN, rARN); err != nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
+			return true
+		}
+		writeXML(w, http.StatusOK, `<RemoveRoleFromInstanceProfileResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 
 	case "CreateAccessKey":

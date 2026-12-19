@@ -1,7 +1,6 @@
-import { useEffect, useRef } from "react";
-import Box from "@cloudscape-design/components/box";
+import { useEffect, useRef, useState } from "react";
 import Button from "@cloudscape-design/components/button";
-import Header from "@cloudscape-design/components/header";
+import SpaceBetween from "@cloudscape-design/components/space-between";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
@@ -14,10 +13,16 @@ interface CloudShellDrawerProps {
 
 export function CloudShellDrawer({ open, targetPath, title, onClose }: CloudShellDrawerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
     if (!open || !containerRef.current) return;
-    const term = new Terminal({ cursorBlink: true, fontSize: 13, rows: 14 });
+    const term = new Terminal({
+      cursorBlink: true,
+      fontSize: 13,
+      rows: expanded ? 22 : 12,
+      theme: { background: "#0f141a", foreground: "#e9ebed" },
+    });
     term.open(containerRef.current);
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -53,13 +58,26 @@ export function CloudShellDrawer({ open, targetPath, title, onClose }: CloudShel
       ws.close();
       term.dispose();
     };
-  }, [open, targetPath]);
+  }, [open, targetPath, expanded]);
 
   if (!open) return null;
   return (
-    <Box padding="s">
-      <Header actions={<Button onClick={onClose}>Close</Button>}>{title}</Header>
-      <div ref={containerRef} style={{ height: 240, background: "#0f1b2a" }} />
-    </Box>
+    <div className="aws-cloudshell-overlay" role="region" aria-label={title}>
+      <div className="aws-cloudshell-header">
+        <span>
+          <span className="aws-mono" style={{ color: "#539fe5", marginRight: 8 }}>&gt;_</span>
+          {title}
+        </span>
+        <SpaceBetween direction="horizontal" size="xs">
+          <Button variant="inline-link" onClick={() => setExpanded((v) => !v)}>
+            {expanded ? "Restore" : "Maximize"}
+          </Button>
+          <Button variant="inline-link" onClick={onClose}>
+            Close
+          </Button>
+        </SpaceBetween>
+      </div>
+      <div ref={containerRef} style={{ height: expanded ? 420 : 230, background: "#0f141a", padding: 4 }} />
+    </div>
   );
 }

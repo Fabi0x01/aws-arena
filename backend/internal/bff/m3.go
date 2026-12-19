@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -178,6 +179,104 @@ func (h *Handler) registerM3Routes() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+	})
+
+	h.mux.HandleFunc("GET /api/console/lambda/functions/{name}/detail", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		acct := h.activeAccountID(r, sess)
+		name := r.PathValue("name")
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
+		code, respBody := h.callGateway(r.Context(), caller, sess.Regions[0], "lambda", http.MethodGet,
+			"/2015-03-31/functions/"+url.PathEscape(name), nil, nil)
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": respBody})
+			return
+		}
+		var detail map[string]any
+		_ = json.Unmarshal([]byte(respBody), &detail)
+		pCode, pBody := h.callGateway(r.Context(), caller, sess.Regions[0], "lambda", http.MethodGet,
+			"/2015-03-31/functions/"+url.PathEscape(name)+"/policy", nil, nil)
+		var policyStr string
+		if pCode < 400 {
+			var pr struct {
+				Policy string `json:"Policy"`
+			}
+			if json.Unmarshal([]byte(pBody), &pr) == nil {
+				policyStr = pr.Policy
+			}
+		}
+		codeFiles := map[string]string{}
+		if h.deps.Lambda != nil {
+			if _, zipBytes, err := h.deps.Lambda.Store().GetFunction(r.Context(), sess.ID, acct, sess.Regions[0], name); err == nil && len(zipBytes) > 0 {
+				if zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes))); err == nil {
+					for _, zf := range zr.File {
+						if zf.FileInfo().IsDir() || zf.UncompressedSize64 > 256*1024 {
+							continue
+						}
+						rc, err := zf.Open()
+						if err != nil {
+							continue
+						}
+						data, _ := io.ReadAll(io.LimitReader(rc, 256*1024))
+						_ = rc.Close()
+						codeFiles[zf.Name] = string(data)
+					}
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"detail":     detail,
+			"policy":     policyStr,
+			"code_files": codeFiles,
+		})
+	})
+
+	h.mux.HandleFunc("POST /api/console/lambda/functions/{name}/code", func(w http.ResponseWriter, r *http.Request) {
+		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
+		name := r.PathValue("name")
+		var req struct {
+			CodeText  string `json:"code_text"`
+			Filename  string `json:"filename"`
+			Runtime   string `json:"runtime"`
+			ZipBase64 string `json:"zip_base64"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		zipB64 := req.ZipBase64
+		if zipB64 == "" {
+			fname := req.Filename
+			if fname == "" {
+				fname = defaultFilenameForRuntime(req.Runtime)
+			}
+			z, err := zipSingleFile(fname, req.CodeText)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			zipB64 = z
+		}
+		raw, _ := json.Marshal(map[string]string{"ZipFile": zipB64})
+		code, respBody := h.callGateway(r.Context(), caller, sess.Regions[0], "lambda", http.MethodPut,
+			"/2015-03-31/functions/"+url.PathEscape(name)+"/code",
+			map[string]string{"Content-Type": "application/json"}, raw)
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": respBody})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(respBody))
 	})
 
 	// --- ELBv2 ---
