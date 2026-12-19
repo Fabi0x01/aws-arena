@@ -152,7 +152,7 @@ export function HomePage({ session }: { session: SessionInfo }) {
                     label: "Account ID",
                     value: (
                       <CopyToClipboard
-                        copyText={session.account_id}
+                        textToCopy={session.account_id}
                         copyButtonText={formatAccountId(session.account_id)}
                         copySuccessText="Copied"
                         copyErrorText="Failed"
@@ -191,7 +191,7 @@ export function HomePage({ session }: { session: SessionInfo }) {
                     {session.cli_env}
                   </pre>
                   <CopyToClipboard
-                    copyText={session.cli_env}
+                    textToCopy={session.cli_env}
                     copyButtonText="Copy CLI exports"
                     copySuccessText="Copied CLI exports"
                     copyErrorText="Copy failed"

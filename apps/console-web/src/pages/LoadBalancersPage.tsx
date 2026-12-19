@@ -1,185 +1,431 @@
-import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import Alert from "@cloudscape-design/components/alert";
-import Badge from "@cloudscape-design/components/badge";
+import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
+import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
+import Multiselect from "@cloudscape-design/components/multiselect";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
+import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
-import { createLoadBalancer, fetchELBv2Overview } from "../api";
-import { isOperationVerified, type CapabilityManifest } from "../capabilities";
+import Tabs from "@cloudscape-design/components/tabs";
+import {
+  apiGet,
+  fetchELBv2Overview,
+  type LoadBalancer,
+  type TargetGroup,
+} from "../api";
+import { awsQuery } from "../awsClient";
+import type { CapabilityManifest } from "../capabilities";
+import { useConsole, useFlash } from "../context/ConsoleContext";
+import { useVPCOverview } from "./VPCPage";
 
-export function LoadBalancersPage({ manifest }: { manifest: CapabilityManifest }) {
+export function LoadBalancersPage({
+  manifest: _manifest,
+  embeddedView,
+}: {
+  manifest?: CapabilityManifest;
+  embeddedView?: "load-balancers" | "target-groups";
+}) {
+  const { route, setSplitPanel, clearSplitPanel } = useConsole();
+  const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const canCreate = isOperationVerified(manifest, "elasticloadbalancing", "CreateLoadBalancer");
-  const q = useQuery({ queryKey: ["elbv2"], queryFn: fetchELBv2Overview });
+  const view = embeddedView || (route.view === "target-groups" ? "target-groups" : "load-balancers");
 
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [lbType, setLbType] = useState({ label: "Application (ALB)", value: "application" });
-  const [scheme, setScheme] = useState({ label: "internet-facing", value: "internet-facing" });
-  const [subnets, setSubnets] = useState("");
-  const [sgs, setSgs] = useState("");
-  const [err, setErr] = useState("");
-
-  const createM = useMutation({
-    mutationFn: () =>
-      createLoadBalancer({
-        name: name.trim(),
-        type: lbType.value,
-        scheme: scheme.value,
-        subnet_ids: subnets.split(",").map((s) => s.trim()).filter(Boolean),
-        security_group_ids: sgs.split(",").map((s) => s.trim()).filter(Boolean),
-      }),
-    onSuccess: () => {
-      setErr("");
-      setOpen(false);
-      setName("");
-      qc.invalidateQueries({ queryKey: ["elbv2"] });
-    },
-    onError: (e) => setErr(e instanceof Error ? e.message : "Failed to create load balancer"),
+  const elbQ = useQuery({ queryKey: ["elbv2"], queryFn: fetchELBv2Overview });
+  const vpcQ = useVPCOverview();
+  const instQ = useQuery({
+    queryKey: ["ec2-instances"],
+    queryFn: () => apiGet<{ instances: Array<{ id: string; state: string; private_ip: string }> }>("/api/console/ec2/instances"),
   });
+
+  const lbs = elbQ.data?.load_balancers ?? [];
+  const tgs = elbQ.data?.target_groups ?? [];
+  const listeners = elbQ.data?.listeners ?? [];
+  const rules = elbQ.data?.rules ?? [];
+  const vpcs = vpcQ.data?.vpcs ?? [];
+  const subnets = vpcQ.data?.subnets ?? [];
+  const sgs = vpcQ.data?.security_groups ?? [];
+  const instances = instQ.data?.instances ?? [];
+
+  const [selectedArn, setSelectedArn] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // LB create modal
+  const [lbOpen, setLbOpen] = useState(false);
+  const [lbName, setLbName] = useState("");
+  const [lbType, setLbType] = useState("application");
+  const [lbScheme, setLbScheme] = useState("internet-facing");
+  const [lbSubnets, setLbSubnets] = useState<string[]>([]);
+  const [lbSgs, setLbSgs] = useState<string[]>([]);
+
+  // TG create modal
+  const [tgOpen, setTgOpen] = useState(false);
+  const [tgName, setTgName] = useState("");
+  const [tgProto, setTgProto] = useState("HTTP");
+  const [tgPort, setTgPort] = useState("80");
+  const [tgVpc, setTgVpc] = useState("");
+  const [tgHealthPath, setTgHealthPath] = useState("/");
+
+  // Register target modal
+  const [regModal, setRegModal] = useState<TargetGroup | null>(null);
+  const [regInst, setRegInst] = useState("");
+  const [regPort, setRegPort] = useState("80");
+
+  // Create listener modal
+  const [lstModal, setLstModal] = useState<LoadBalancer | null>(null);
+  const [lstPort, setLstPort] = useState("80");
+  const [lstProto, setLstProto] = useState("HTTP");
+  const [lstTgArn, setLstTgArn] = useState("");
+
+  // Create rule modal
+  const [ruleModal, setRuleModal] = useState<{ listenerArn: string } | null>(null);
+  const [rulePriority, setRulePriority] = useState("10");
+  const [rulePath, setRulePath] = useState("/api/*");
+  const [ruleTgArn, setRuleTgArn] = useState("");
+
+  const run = async (label: string, fn: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await fn();
+      notifySuccess(label);
+      qc.invalidateQueries({ queryKey: ["elbv2"] });
+      qc.invalidateQueries({ queryKey: ["home-counts"] });
+    } catch (e) {
+      notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    setSelectedArn(null);
+    clearSplitPanel();
+  }, [view, clearSplitPanel]);
+
+  useEffect(() => {
+    if (!selectedArn) {
+      clearSplitPanel();
+      return;
+    }
+    if (view === "load-balancers") {
+      const lb = lbs.find((x) => x.arn === selectedArn);
+      if (!lb) return;
+      const lbListeners = listeners.filter((l) => l.load_balancer_arn === lb.arn);
+      setSplitPanel({
+        header: `Load balancer: ${lb.name}`,
+        content: (
+          <Tabs
+            tabs={[
+              {
+                id: "desc",
+                label: "Description",
+                content: (
+                  <KeyValuePairs
+                    columns={3}
+                    items={[
+                      { label: "DNS name", value: <a href={`http://${lb.dns_name}:8080`} target="_blank" rel="noreferrer">{lb.dns_name}</a> },
+                      { label: "Type", value: lb.type },
+                      { label: "Scheme", value: lb.scheme },
+                      { label: "VPC ID", value: <span className="aws-mono">{lb.vpc_id}</span> },
+                      { label: "State", value: <StatusIndicator type="success">{lb.state}</StatusIndicator> },
+                    ]}
+                  />
+                ),
+              },
+              {
+                id: "listeners",
+                label: `Listeners and rules (${lbListeners.length})`,
+                content: (
+                  <SpaceBetween size="m">
+                    <Button onClick={() => { setLstTgArn(tgs[0]?.arn || ""); setLstModal(lb); }}>
+                      Add listener
+                    </Button>
+                    {lbListeners.map((l) => {
+                      const lRules = rules.filter((r) => r.listener_arn === l.arn);
+                      return (
+                        <Container
+                          key={l.arn}
+                          header={
+                            <Header
+                              variant="h3"
+                              actions={
+                                <SpaceBetween direction="horizontal" size="xs">
+                                  <Button onClick={() => { setRuleTgArn(tgs[0]?.arn || ""); setRuleModal({ listenerArn: l.arn }); }}>
+                                    Add rule
+                                  </Button>
+                                  <Button onClick={() => run("Deleted listener", () => awsQuery("elasticloadbalancing", "DeleteListener", { ListenerArn: l.arn }))}>
+                                    Delete listener
+                                  </Button>
+                                </SpaceBetween>
+                              }
+                            >
+                              {l.protocol}:{l.port}
+                            </Header>
+                          }
+                        >
+                          {lRules.length === 0 ? (
+                            <Box color="text-body-secondary">Default forward rule active.</Box>
+                          ) : (
+                            <SpaceBetween size="xs">
+                              {lRules.map((rl) => (
+                                <div key={rl.arn} style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                                  <span>Priority {rl.priority}</span>
+                                  <Button
+                                    variant="inline-link"
+                                    onClick={() => run("Deleted rule", () => awsQuery("elasticloadbalancing", "DeleteRule", { RuleArn: rl.arn }))}
+                                  >
+                                    Delete rule
+                                  </Button>
+                                </div>
+                              ))}
+                            </SpaceBetween>
+                          )}
+                        </Container>
+                      );
+                    })}
+                  </SpaceBetween>
+                ),
+              },
+            ]}
+          />
+        ),
+      });
+    } else {
+      const tg = tgs.find((x) => x.arn === selectedArn);
+      if (!tg) return;
+      setSplitPanel({
+        header: `Target group: ${tg.name}`,
+        content: (
+          <SpaceBetween size="s">
+            <Button onClick={() => { setRegInst(instances[0]?.id || ""); setRegPort(String(tg.port)); setRegModal(tg); }}>
+              Register targets
+            </Button>
+            <Table
+              variant="embedded"
+              items={tg.health || []}
+              columnDefinitions={[
+                { id: "id", header: "Target ID", cell: (h) => <span className="aws-mono">{h.target_id}</span> },
+                { id: "port", header: "Port", cell: (h) => h.port },
+                {
+                  id: "st",
+                  header: "Health status",
+                  cell: (h) => (
+                    <StatusIndicator type={h.state === "healthy" ? "success" : h.state === "unhealthy" ? "error" : "pending"}>
+                      {h.state}
+                    </StatusIndicator>
+                  ),
+                },
+                { id: "reason", header: "Details", cell: (h) => h.description || h.reason || "—" },
+                {
+                  id: "act",
+                  header: "Action",
+                  cell: (h) => (
+                    <Button
+                      variant="inline-link"
+                      onClick={() =>
+                        run("Deregistered target", () =>
+                          awsQuery("elasticloadbalancing", "DeregisterTargets", {
+                            TargetGroupArn: tg.arn,
+                            "Targets.member.1.Id": h.target_id,
+                            "Targets.member.1.Port": h.port,
+                          }),
+                        )
+                      }
+                    >
+                      Deregister
+                    </Button>
+                  ),
+                },
+              ]}
+              empty={<Box textAlign="center">No targets registered.</Box>}
+            />
+          </SpaceBetween>
+        ),
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedArn, view, elbQ.data]);
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Application & Network Load Balancers with active VPC target health evaluation"
-        actions={
-          <SpaceBetween direction="horizontal" size="xs">
-            <Button onClick={() => q.refetch()}>Refresh</Button>
-            {canCreate && (
-              <Button variant="primary" onClick={() => { setErr(""); setOpen(true); }}>
-                Create load balancer
-              </Button>
-            )}
-          </SpaceBetween>
-        }
-      >
-        Load Balancers (ELBv2)
-      </Header>
-
-      {q.isError && (
-        <Alert type="error" action={<Button onClick={() => q.refetch()}>Retry</Button>}>
-          {q.error instanceof Error ? q.error.message : "Failed to load ELBv2 overview"}
-        </Alert>
+      {view === "load-balancers" ? (
+        <Table
+          loading={elbQ.isLoading}
+          selectionType="single"
+          selectedItems={lbs.filter((l) => l.arn === selectedArn)}
+          onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
+          trackBy="arn"
+          header={
+            <Header
+              variant="h1"
+              counter={`(${lbs.length})`}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" onClick={() => elbQ.refetch()} />
+                  <Button
+                    disabled={!selectedArn}
+                    onClick={() => selectedArn && run("Deleted load balancer", () => awsQuery("elasticloadbalancing", "DeleteLoadBalancer", { LoadBalancerArn: selectedArn }))}
+                  >
+                    Delete
+                  </Button>
+                  <Button variant="primary" onClick={() => { setLbName(""); setLbSubnets([]); setLbSgs([]); setLbOpen(true); }}>
+                    Create load balancer
+                  </Button>
+                </SpaceBetween>
+              }
+            >
+              Load Balancers
+            </Header>
+          }
+          items={lbs}
+          columnDefinitions={[
+            { id: "name", header: "Name", cell: (lb) => <Link onFollow={() => setSelectedArn(lb.arn)}>{lb.name}</Link> },
+            { id: "dns", header: "DNS name", cell: (lb) => <a href={`http://${lb.dns_name}:8080`} target="_blank" rel="noreferrer">{lb.dns_name}</a> },
+            { id: "type", header: "Type", cell: (lb) => lb.type },
+            { id: "scheme", header: "Scheme", cell: (lb) => lb.scheme },
+            { id: "state", header: "State", cell: (lb) => <StatusIndicator type="success">{lb.state}</StatusIndicator> },
+          ]}
+          empty={<Box textAlign="center">No load balancers yet.</Box>}
+        />
+      ) : (
+        <Table
+          loading={elbQ.isLoading}
+          selectionType="single"
+          selectedItems={tgs.filter((t) => t.arn === selectedArn)}
+          onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
+          trackBy="arn"
+          header={
+            <Header
+              variant="h1"
+              counter={`(${tgs.length})`}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" onClick={() => elbQ.refetch()} />
+                  <Button
+                    disabled={!selectedArn}
+                    onClick={() => selectedArn && run("Deleted target group", () => awsQuery("elasticloadbalancing", "DeleteTargetGroup", { TargetGroupArn: selectedArn }))}
+                  >
+                    Delete
+                  </Button>
+                  <Button variant="primary" onClick={() => { setTgVpc(vpcs[0]?.id || ""); setTgName(""); setTgOpen(true); }}>
+                    Create target group
+                  </Button>
+                </SpaceBetween>
+              }
+            >
+              Target Groups
+            </Header>
+          }
+          items={tgs}
+          columnDefinitions={[
+            { id: "name", header: "Name", cell: (t) => <Link onFollow={() => setSelectedArn(t.arn)}>{t.name}</Link> },
+            { id: "proto", header: "Protocol", cell: (t) => t.protocol },
+            { id: "port", header: "Port", cell: (t) => t.port },
+            { id: "vpc", header: "VPC ID", cell: (t) => <span className="aws-mono">{t.vpc_id}</span> },
+            {
+              id: "health",
+              header: "Healthy / Total",
+              cell: (t) => {
+                const list = t.health || [];
+                const ok = list.filter((h) => h.state === "healthy").length;
+                return `${ok} / ${list.length}`;
+              },
+            },
+          ]}
+          empty={<Box textAlign="center">No target groups yet.</Box>}
+        />
       )}
 
-      <Table
-        header={<Header variant="h2">Load balancers ({q.data?.load_balancers.length ?? 0})</Header>}
-        loading={q.isLoading}
-        items={q.data?.load_balancers ?? []}
-        empty={<Box textAlign="center">No load balancers</Box>}
-        columnDefinitions={[
-          { id: "name", header: "Name", cell: (lb) => lb.name },
-          { id: "type", header: "Type", cell: (lb) => <Badge color="blue">{lb.type}</Badge> },
-          { id: "scheme", header: "Scheme", cell: (lb) => lb.scheme },
-          {
-            id: "dns",
-            header: "Ingress DNS",
-            cell: (lb) => (
-              <a href={`http://${lb.dns_name}:8080`} target="_blank" rel="noreferrer">
-                {lb.dns_name}
-              </a>
-            ),
-          },
-          { id: "vpc", header: "VPC", cell: (lb) => lb.vpc_id },
-          { id: "state", header: "State", cell: (lb) => <Badge color="green">{lb.state || "active"}</Badge> },
-        ]}
-      />
-
-      <Table
-        header={<Header variant="h2">Target groups ({q.data?.target_groups.length ?? 0})</Header>}
-        items={q.data?.target_groups ?? []}
-        empty={<Box textAlign="center">No target groups</Box>}
-        columnDefinitions={[
-          { id: "name", header: "Name", cell: (tg) => tg.name },
-          { id: "proto", header: "Protocol / Port", cell: (tg) => `${tg.protocol}:${tg.port}` },
-          { id: "vpc", header: "VPC", cell: (tg) => tg.vpc_id },
-          {
-            id: "health",
-            header: "Targets & health",
-            cell: (tg) =>
-              tg.health && tg.health.length > 0 ? (
-                <SpaceBetween size="xxs">
-                  {tg.health.map((h) => (
-                    <div key={`${h.target_id}:${h.port}`}>
-                      <Badge color={h.state === "healthy" ? "green" : "red"}>
-                        {h.target_id}:{h.port} ({h.state})
-                      </Badge>{" "}
-                      {h.description && <Box variant="small" display="inline">{h.description}</Box>}
-                    </div>
-                  ))}
-                </SpaceBetween>
-              ) : (
-                "No registered targets"
-              ),
-          },
-        ]}
-      />
-
-      <Table
-        header={<Header variant="h2">Listeners ({q.data?.listeners.length ?? 0}) · Rules ({q.data?.rules.length ?? 0})</Header>}
-        items={q.data?.listeners ?? []}
-        empty={<Box textAlign="center">No listeners</Box>}
-        columnDefinitions={[
-          { id: "arn", header: "Listener ARN", cell: (l) => l.arn },
-          { id: "lb", header: "Load Balancer", cell: (l) => l.load_balancer_arn },
-          { id: "port", header: "Port", cell: (l) => `${l.protocol}:${l.port}` },
-        ]}
-      />
-
+      {/* Create LB Modal */}
       <Modal
-        visible={open}
-        onDismiss={() => setOpen(false)}
+        visible={lbOpen}
+        onDismiss={() => setLbOpen(false)}
         header="Create load balancer"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={createM.isPending} onClick={() => createM.mutate()}>
-                Create
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setLbOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created load balancer", async () => { const params: Record<string, string> = { Name: lbName.trim(), Type: lbType, Scheme: lbScheme }; lbSubnets.forEach((s, i) => { params[`Subnets.member.${i + 1}`] = s; }); lbSgs.forEach((g, i) => { params[`SecurityGroups.member.${i + 1}`] = g; }); await awsQuery("elasticloadbalancing", "CreateLoadBalancer", params); setLbOpen(false); })}>Create</Button></SpaceBetween></Box>}
       >
         <SpaceBetween size="m">
-          {err && <Alert type="error">{err}</Alert>}
-          <FormField label="Name">
-            <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="web-alb" />
+          <FormField label="Name"><Input value={lbName} onChange={({ detail }) => setLbName(detail.value)} placeholder="app-alb" /></FormField>
+          <ColumnLayout columns={2}>
+            <FormField label="Type"><Select selectedOption={{ value: lbType, label: lbType }} onChange={({ detail }) => setLbType(detail.selectedOption.value || "application")} options={[{ value: "application", label: "Application (ALB)" }, { value: "network", label: "Network (NLB)" }]} /></FormField>
+            <FormField label="Scheme"><Select selectedOption={{ value: lbScheme, label: lbScheme }} onChange={({ detail }) => setLbScheme(detail.selectedOption.value || "internet-facing")} options={[{ value: "internet-facing", label: "internet-facing" }, { value: "internal", label: "internal" }]} /></FormField>
+          </ColumnLayout>
+          <FormField label="Subnets">
+            <Multiselect selectedOptions={lbSubnets.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setLbSubnets(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
           </FormField>
-          <FormField label="Type">
-            <Select
-              selectedOption={lbType}
-              options={[
-                { label: "Application (ALB)", value: "application" },
-                { label: "Network (NLB)", value: "network" },
-              ]}
-              onChange={({ detail }) => setLbType({ label: detail.selectedOption.label || "", value: detail.selectedOption.value || "application" })}
-            />
+          <FormField label="Security groups">
+            <Multiselect selectedOptions={lbSgs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setLbSgs(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
           </FormField>
-          <FormField label="Scheme">
-            <Select
-              selectedOption={scheme}
-              options={[
-                { label: "internet-facing", value: "internet-facing" },
-                { label: "internal", value: "internal" },
-              ]}
-              onChange={({ detail }) => setScheme({ label: detail.selectedOption.label || "", value: detail.selectedOption.value || "internet-facing" })}
-            />
+        </SpaceBetween>
+      </Modal>
+
+      {/* Create TG Modal */}
+      <Modal
+        visible={tgOpen}
+        onDismiss={() => setTgOpen(false)}
+        header="Create target group"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setTgOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created target group", async () => { await awsQuery("elasticloadbalancing", "CreateTargetGroup", { Name: tgName.trim(), Protocol: tgProto, Port: tgPort, VpcId: tgVpc, HealthCheckPath: tgHealthPath }); setTgOpen(false); })}>Create</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          <FormField label="Name"><Input value={tgName} onChange={({ detail }) => setTgName(detail.value)} placeholder="app-tg" /></FormField>
+          <ColumnLayout columns={2}>
+            <FormField label="Protocol"><Select selectedOption={{ value: tgProto, label: tgProto }} onChange={({ detail }) => setTgProto(detail.selectedOption.value || "HTTP")} options={[{ value: "HTTP", label: "HTTP" }, { value: "TCP", label: "TCP" }]} /></FormField>
+            <FormField label="Port"><Input value={tgPort} onChange={({ detail }) => setTgPort(detail.value)} /></FormField>
+          </ColumnLayout>
+          <FormField label="VPC"><Select selectedOption={tgVpc ? { value: tgVpc, label: tgVpc } : null} onChange={({ detail }) => setTgVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
+          <FormField label="Health check path"><Input value={tgHealthPath} onChange={({ detail }) => setTgHealthPath(detail.value)} /></FormField>
+        </SpaceBetween>
+      </Modal>
+
+      {/* Register Targets Modal */}
+      <Modal
+        visible={regModal !== null}
+        onDismiss={() => setRegModal(null)}
+        header={`Register targets: ${regModal?.name}`}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setRegModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => regModal && run("Registered target", async () => { await awsQuery("elasticloadbalancing", "RegisterTargets", { TargetGroupArn: regModal.arn, "Targets.member.1.Id": regInst, "Targets.member.1.Port": regPort }); setRegModal(null); })}>Register</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          <FormField label="EC2 instance">
+            <Select selectedOption={regInst ? { value: regInst, label: regInst } : null} onChange={({ detail }) => setRegInst(detail.selectedOption.value || "")} options={instances.map((i) => ({ value: i.id, label: `${i.id} (${i.private_ip}, ${i.state})` }))} />
           </FormField>
-          <FormField label="Subnet IDs (comma-separated)">
-            <Input value={subnets} onChange={({ detail }) => setSubnets(detail.value)} placeholder="subnet-..." />
-          </FormField>
-          <FormField label="Security Group IDs (comma-separated)">
-            <Input value={sgs} onChange={({ detail }) => setSgs(detail.value)} placeholder="sg-..." />
-          </FormField>
+          <FormField label="Port"><Input value={regPort} onChange={({ detail }) => setRegPort(detail.value)} /></FormField>
+        </SpaceBetween>
+      </Modal>
+
+      {/* Add Listener Modal */}
+      <Modal
+        visible={lstModal !== null}
+        onDismiss={() => setLstModal(null)}
+        header={`Add listener to ${lstModal?.name}`}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setLstModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => lstModal && run("Created listener", async () => { await awsQuery("elasticloadbalancing", "CreateListener", { LoadBalancerArn: lstModal.arn, Protocol: lstProto, Port: lstPort, "DefaultActions.member.1.Type": "forward", "DefaultActions.member.1.TargetGroupArn": lstTgArn }); setLstModal(null); })}>Create listener</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          <ColumnLayout columns={2}>
+            <FormField label="Protocol"><Select selectedOption={{ value: lstProto, label: lstProto }} onChange={({ detail }) => setLstProto(detail.selectedOption.value || "HTTP")} options={[{ value: "HTTP", label: "HTTP" }, { value: "TCP", label: "TCP" }]} /></FormField>
+            <FormField label="Port"><Input value={lstPort} onChange={({ detail }) => setLstPort(detail.value)} /></FormField>
+          </ColumnLayout>
+          <FormField label="Forward to target group"><Select selectedOption={lstTgArn ? { value: lstTgArn, label: lstTgArn } : null} onChange={({ detail }) => setLstTgArn(detail.selectedOption.value || "")} options={tgs.map((t) => ({ value: t.arn, label: t.name }))} /></FormField>
+        </SpaceBetween>
+      </Modal>
+
+      {/* Add Rule Modal */}
+      <Modal
+        visible={ruleModal !== null}
+        onDismiss={() => setRuleModal(null)}
+        header="Add listener rule"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setRuleModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => ruleModal && run("Created rule", async () => { await awsQuery("elasticloadbalancing", "CreateRule", { ListenerArn: ruleModal.listenerArn, Priority: rulePriority, "Conditions.member.1.Field": "path-pattern", "Conditions.member.1.Values.member.1": rulePath, "Actions.member.1.Type": "forward", "Actions.member.1.TargetGroupArn": ruleTgArn }); setRuleModal(null); })}>Create rule</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          <FormField label="Priority"><Input value={rulePriority} onChange={({ detail }) => setRulePriority(detail.value)} /></FormField>
+          <FormField label="Path pattern"><Input value={rulePath} onChange={({ detail }) => setRulePath(detail.value)} /></FormField>
+          <FormField label="Forward to target group"><Select selectedOption={ruleTgArn ? { value: ruleTgArn, label: ruleTgArn } : null} onChange={({ detail }) => setRuleTgArn(detail.selectedOption.value || "")} options={tgs.map((t) => ({ value: t.arn, label: t.name }))} /></FormField>
         </SpaceBetween>
       </Modal>
     </SpaceBetween>

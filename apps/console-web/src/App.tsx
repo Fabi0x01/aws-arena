@@ -16,9 +16,21 @@ import { OrganizationsPage } from "./pages/OrganizationsPage";
 import { ControlTowerPage } from "./pages/ControlTowerPage";
 import { LambdaPage } from "./pages/LambdaPage";
 import { LoadBalancersPage } from "./pages/LoadBalancersPage";
-import { EdgePage } from "./pages/EdgePage";
-import { IntegrationDataPage } from "./pages/IntegrationDataPage";
-import { OpsSecurityPage } from "./pages/OpsSecurityPage";
+import { APIGatewayPage } from "./pages/APIGatewayPage";
+import { CognitoPage } from "./pages/CognitoPage";
+import { CloudFrontPage } from "./pages/CloudFrontPage";
+import { DynamoDBPage } from "./pages/DynamoDBPage";
+import { SQSPage } from "./pages/SQSPage";
+import { SNSPage } from "./pages/SNSPage";
+import { EventBridgePage } from "./pages/EventBridgePage";
+import { StepFunctionsPage } from "./pages/StepFunctionsPage";
+import { KinesisPage } from "./pages/KinesisPage";
+import { RDSPage } from "./pages/RDSPage";
+import { ElastiCachePage } from "./pages/ElastiCachePage";
+import { SecretsManagerPage } from "./pages/SecretsManagerPage";
+import { SSMPage } from "./pages/SSMPage";
+import { CloudWatchPage } from "./pages/CloudWatchPage";
+import { CloudTrailPage } from "./pages/CloudTrailPage";
 import type { CapabilityManifest } from "./capabilities";
 import type { SessionInfo } from "./api";
 
@@ -45,6 +57,7 @@ function ConsoleRouter({
     case "ec2":
       body = (
         <EC2Page
+          manifest={manifest}
           onConnect={(id) =>
             setShellTarget({ path: `/ws/terminal/ec2/${id}`, title: `EC2 Instance Connect: ${id}` })
           }
@@ -70,25 +83,49 @@ function ConsoleRouter({
       body = <LoadBalancersPage manifest={manifest} />;
       break;
     case "apigateway":
+      body = <APIGatewayPage />;
+      break;
     case "cognito":
+      body = <CognitoPage />;
+      break;
     case "cloudfront":
-      body = <EdgePage manifest={manifest} />;
+      body = <CloudFrontPage />;
       break;
     case "dynamodb":
+      body = <DynamoDBPage />;
+      break;
     case "sqs":
+      body = <SQSPage />;
+      break;
     case "sns":
+      body = <SNSPage />;
+      break;
     case "eventbridge":
+      body = <EventBridgePage />;
+      break;
     case "stepfunctions":
+      body = <StepFunctionsPage />;
+      break;
     case "kinesis":
+      body = <KinesisPage />;
+      break;
     case "rds":
+      body = <RDSPage />;
+      break;
     case "elasticache":
-      body = <IntegrationDataPage manifest={manifest} />;
+      body = <ElastiCachePage />;
       break;
     case "secretsmanager":
+      body = <SecretsManagerPage />;
+      break;
     case "ssm":
+      body = <SSMPage onOpenShell={setShellTarget} />;
+      break;
     case "cloudwatch":
+      body = <CloudWatchPage />;
+      break;
     case "cloudtrail":
-      body = <OpsSecurityPage manifest={manifest} onOpenShell={setShellTarget} />;
+      body = <CloudTrailPage />;
       break;
     default:
       body = <HomePage session={session} />;

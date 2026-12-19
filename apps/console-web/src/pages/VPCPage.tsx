@@ -1,76 +1,1158 @@
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Box from "@cloudscape-design/components/box";
+import Button from "@cloudscape-design/components/button";
+import Checkbox from "@cloudscape-design/components/checkbox";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
+import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
+import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
+import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
+import Link from "@cloudscape-design/components/link";
+import Modal from "@cloudscape-design/components/modal";
+import Multiselect from "@cloudscape-design/components/multiselect";
+import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
+import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
+import Tabs from "@cloudscape-design/components/tabs";
+import TextFilter from "@cloudscape-design/components/text-filter";
+import Textarea from "@cloudscape-design/components/textarea";
 import { apiGet } from "../api";
+import { awsQuery, extractXmlFirst, prettyJson } from "../awsClient";
+import { useConsole, useFlash } from "../context/ConsoleContext";
 
-interface VPCOverview {
-  vpcs: { id: string; cidr_block: string; state: string }[] | null;
-  subnets: { id: string; vpc_id: string; cidr_block: string; availability_zone: string }[] | null;
-  route_tables: { id: string; vpc_id: string; subnet_ids?: string[] }[] | null;
-  security_groups: { id: string; vpc_id: string; name: string }[] | null;
-  network_acls: { id: string; vpc_id: string; is_default: boolean }[] | null;
-  vpc_endpoints: { id: string; vpc_id: string; service_name: string; type: string; eni_ip?: string; state: string }[] | null;
+export interface VPCItem { id: string; cidr_block: string; state: string; tags?: Record<string, string> }
+export interface SubnetItem { id: string; vpc_id: string; cidr_block: string; availability_zone: string; map_public_ip_on_launch?: boolean; router_ip?: string; dns_ip?: string; tags?: Record<string, string> }
+export interface RouteItem { destination_cidr_block?: string; destination_prefix_list?: string; gateway_id?: string; nat_gateway_id?: string; vpc_peering_connection_id?: string; vpc_endpoint_id?: string }
+export interface RouteTableItem { id: string; vpc_id: string; routes?: RouteItem[]; subnet_ids?: string[]; is_main?: boolean; tags?: Record<string, string> }
+export interface IGWItem { id: string; vpc_id?: string }
+export interface NATItem { id: string; vpc_id: string; subnet_id: string; private_ip: string; state: string }
+export interface EIPItem { allocation_id: string; public_ip: string; instance_id?: string }
+export interface PeeringItem { id: string; requester_vpc_id: string; accepter_vpc_id: string; status: string }
+export interface SGRuleItem { protocol: string; from_port: number; to_port: number; cidr_ip?: string; source_security_group_id?: string }
+export interface SGItem { id: string; vpc_id: string; name: string; description: string; ingress?: SGRuleItem[]; egress?: SGRuleItem[]; tags?: Record<string, string> }
+export interface NACLEntryItem { rule_number: number; protocol: string; action: string; egress: boolean; cidr_block: string; from_port: number; to_port: number }
+export interface NACLItem { id: string; vpc_id: string; is_default: boolean; entries?: NACLEntryItem[]; subnet_ids?: string[] }
+export interface VPCEItem { id: string; vpc_id: string; service_name: string; type: string; eni_ip?: string; private_dns_enabled?: boolean; route_table_ids?: string[]; subnet_ids?: string[]; security_group_ids?: string[]; policy_document?: string; state: string }
+
+export interface VPCOverview {
+  vpcs: VPCItem[];
+  subnets: SubnetItem[];
+  route_tables: RouteTableItem[];
+  internet_gateways: IGWItem[];
+  nat_gateways: NATItem[];
+  elastic_ips: EIPItem[];
+  vpc_peerings: PeeringItem[];
+  security_groups: SGItem[];
+  network_acls: NACLItem[];
+  vpc_endpoints: VPCEItem[];
+}
+
+export function useVPCOverview() {
+  return useQuery({
+    queryKey: ["vpc"],
+    queryFn: () => apiGet<VPCOverview>("/api/console/vpc/overview"),
+  });
+}
+
+const DEFAULT_VPCE_POLICY = prettyJson({
+  Version: "2012-10-17",
+  Statement: [{ Effect: "Allow", Principal: "*", Action: "*", Resource: "*" }],
+});
+
+export function SecurityGroupsPanel() {
+  const { setSplitPanel, clearSplitPanel } = useConsole();
+  const { notifySuccess, notifyError } = useFlash();
+  const qc = useQueryClient();
+  const { data, isLoading, refetch } = useVPCOverview();
+
+  const sgs = data?.security_groups ?? [];
+  const vpcs = data?.vpcs ?? [];
+
+  const [filter, setFilter] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [sgName, setSgName] = useState("");
+  const [sgDesc, setSgDesc] = useState("Managed via Arena Console");
+  const [sgVpc, setSgVpc] = useState("");
+  const [ruleModal, setRuleModal] = useState<{ dir: "ingress" | "egress"; sgId: string } | null>(null);
+  const [ruleProto, setRuleProto] = useState("tcp");
+  const [rulePort, setRulePort] = useState("80");
+  const [ruleToPort, setRuleToPort] = useState("80");
+  const [ruleCidr, setRuleCidr] = useState("0.0.0.0/0");
+  const [ruleSourceSg, setRuleSourceSg] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const run = async (label: string, fn: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await fn();
+      notifySuccess(label);
+      qc.invalidateQueries({ queryKey: ["vpc"] });
+    } catch (e) {
+      notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!selectedId) {
+      clearSplitPanel();
+      return;
+    }
+    const sg = sgs.find((g) => g.id === selectedId);
+    if (!sg) return;
+
+    const renderRules = (dir: "ingress" | "egress", rules: SGRuleItem[] = []) => (
+      <SpaceBetween size="s">
+        <Button onClick={() => { setRuleSourceSg(""); setRuleCidr("0.0.0.0/0"); setRuleProto("tcp"); setRulePort("80"); setRuleToPort("80"); setRuleModal({ dir, sgId: sg.id }); }}>
+          Add {dir === "ingress" ? "inbound" : "outbound"} rule
+        </Button>
+        <Table
+          variant="embedded"
+          items={rules}
+          columnDefinitions={[
+            { id: "proto", header: "Protocol", cell: (r) => r.protocol === "-1" ? "All" : r.protocol.toUpperCase() },
+            { id: "port", header: "Port range", cell: (r) => r.protocol === "-1" ? "All" : (r.from_port === r.to_port ? String(r.from_port) : `${r.from_port}-${r.to_port}`) },
+            { id: "src", header: dir === "ingress" ? "Source" : "Destination", cell: (r) => <span className="aws-mono">{r.source_security_group_id || r.cidr_ip || "—"}</span> },
+            {
+              id: "act",
+              header: "Actions",
+              cell: (r) => (
+                <Button
+                  variant="inline-link"
+                  onClick={() =>
+                    run(`Revoked ${dir} rule`, () => {
+                      const params: Record<string, string | number> = {
+                        GroupId: sg.id,
+                        "IpPermissions.1.IpProtocol": r.protocol,
+                        "IpPermissions.1.FromPort": r.from_port,
+                        "IpPermissions.1.ToPort": r.to_port,
+                      };
+                      if (r.cidr_ip) params["IpPermissions.1.IpRanges.1.CidrIp"] = r.cidr_ip;
+                      if (r.source_security_group_id) params["IpPermissions.1.Groups.1.GroupId"] = r.source_security_group_id;
+                      return awsQuery("ec2", dir === "ingress" ? "RevokeSecurityGroupIngress" : "RevokeSecurityGroupEgress", params);
+                    })
+                  }
+                >
+                  Revoke
+                </Button>
+              ),
+            },
+          ]}
+          empty={<Box textAlign="center">No {dir} rules.</Box>}
+        />
+      </SpaceBetween>
+    );
+
+    setSplitPanel({
+      header: `Security group: ${sg.name} (${sg.id})`,
+      content: (
+        <Tabs
+          tabs={[
+            { id: "in", label: `Inbound rules (${sg.ingress?.length || 0})`, content: renderRules("ingress", sg.ingress) },
+            { id: "out", label: `Outbound rules (${sg.egress?.length || 0})`, content: renderRules("egress", sg.egress) },
+            {
+              id: "details",
+              label: "Details",
+              content: (
+                <KeyValuePairs
+                  columns={3}
+                  items={[
+                    { label: "Group ID", value: <span className="aws-mono">{sg.id}</span> },
+                    { label: "VPC ID", value: <span className="aws-mono">{sg.vpc_id}</span> },
+                    { label: "Description", value: sg.description || "—" },
+                  ]}
+                />
+              ),
+            },
+          ]}
+        />
+      ),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId, data]);
+
+  return (
+    <SpaceBetween size="l">
+      <Table
+        loading={isLoading}
+        selectionType="single"
+        selectedItems={sgs.filter((g) => g.id === selectedId)}
+        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
+        trackBy="id"
+        filter={<TextFilter filteringText={filter} onChange={({ detail }) => setFilter(detail.filteringText)} filteringPlaceholder="Find security groups" />}
+        header={
+          <Header
+            variant="h1"
+            counter={`(${sgs.length})`}
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" onClick={() => refetch()} />
+                <Button
+                  disabled={!selectedId}
+                  onClick={() => selectedId && run(`Deleted security group ${selectedId}`, () => awsQuery("ec2", "DeleteSecurityGroup", { GroupId: selectedId }))}
+                >
+                  Delete
+                </Button>
+                <Button variant="primary" onClick={() => { setSgVpc(vpcs[0]?.id || ""); setSgName(""); setCreateOpen(true); }}>
+                  Create security group
+                </Button>
+              </SpaceBetween>
+            }
+          >
+            Security groups
+          </Header>
+        }
+        items={sgs.filter((g) => g.id.includes(filter) || g.name.toLowerCase().includes(filter.toLowerCase()))}
+        columnDefinitions={[
+          { id: "id", header: "Security group ID", cell: (g) => <Link onFollow={() => setSelectedId(g.id)}>{g.id}</Link> },
+          { id: "name", header: "Name", cell: (g) => g.name },
+          { id: "vpc", header: "VPC ID", cell: (g) => <span className="aws-mono">{g.vpc_id}</span> },
+          { id: "in", header: "Inbound", cell: (g) => g.ingress?.length || 0 },
+          { id: "out", header: "Outbound", cell: (g) => g.egress?.length || 0 },
+          { id: "desc", header: "Description", cell: (g) => g.description || "—" },
+        ]}
+        empty={<Box textAlign="center">No security groups yet.</Box>}
+      />
+
+      <Modal
+        visible={createOpen}
+        onDismiss={() => setCreateOpen(false)}
+        header="Create security group"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={() =>
+                  run("Created security group", async () => {
+                    await awsQuery("ec2", "CreateSecurityGroup", { VpcId: sgVpc, GroupName: sgName.trim(), GroupDescription: sgDesc.trim() });
+                    setCreateOpen(false);
+                  })
+                }
+              >
+                Create security group
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Security group name"><Input value={sgName} onChange={({ detail }) => setSgName(detail.value)} placeholder="web-sg" /></FormField>
+          <FormField label="Description"><Input value={sgDesc} onChange={({ detail }) => setSgDesc(detail.value)} /></FormField>
+          <FormField label="VPC">
+            <Select
+              selectedOption={sgVpc ? { value: sgVpc, label: sgVpc } : null}
+              onChange={({ detail }) => setSgVpc(detail.selectedOption.value || "")}
+              options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))}
+            />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={ruleModal !== null}
+        onDismiss={() => setRuleModal(null)}
+        header={`Add ${ruleModal?.dir === "ingress" ? "inbound" : "outbound"} rule`}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setRuleModal(null)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={() => {
+                  if (!ruleModal) return;
+                  run(`Authorized ${ruleModal.dir} rule`, async () => {
+                    const params: Record<string, string | number> = {
+                      GroupId: ruleModal.sgId,
+                      "IpPermissions.1.IpProtocol": ruleProto,
+                      "IpPermissions.1.FromPort": ruleProto === "-1" ? 0 : Number(rulePort || 0),
+                      "IpPermissions.1.ToPort": ruleProto === "-1" ? 0 : Number(ruleToPort || rulePort || 0),
+                    };
+                    if (ruleSourceSg) {
+                      params["IpPermissions.1.Groups.1.GroupId"] = ruleSourceSg;
+                    } else {
+                      params["IpPermissions.1.IpRanges.1.CidrIp"] = ruleCidr.trim();
+                    }
+                    await awsQuery("ec2", ruleModal.dir === "ingress" ? "AuthorizeSecurityGroupIngress" : "AuthorizeSecurityGroupEgress", params);
+                    setRuleModal(null);
+                  });
+                }}
+              >
+                Save rule
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Protocol">
+            <Select
+              selectedOption={{ value: ruleProto, label: ruleProto === "-1" ? "All traffic (-1)" : ruleProto.toUpperCase() }}
+              onChange={({ detail }) => setRuleProto(detail.selectedOption.value || "tcp")}
+              options={[
+                { value: "tcp", label: "TCP" },
+                { value: "udp", label: "UDP" },
+                { value: "icmp", label: "ICMP" },
+                { value: "-1", label: "All traffic (-1)" },
+              ]}
+            />
+          </FormField>
+          {ruleProto !== "-1" && (
+            <ColumnLayout columns={2}>
+              <FormField label="From port"><Input value={rulePort} onChange={({ detail }) => setRulePort(detail.value)} /></FormField>
+              <FormField label="To port"><Input value={ruleToPort} onChange={({ detail }) => setRuleToPort(detail.value)} /></FormField>
+            </ColumnLayout>
+          )}
+          <FormField label="Source/Destination Security Group (optional — overrides CIDR)">
+            <Select
+              selectedOption={ruleSourceSg ? { value: ruleSourceSg, label: ruleSourceSg } : { value: "", label: "Use CIDR block below" }}
+              onChange={({ detail }) => setRuleSourceSg(detail.selectedOption.value || "")}
+              options={[{ value: "", label: "Use CIDR block below" }, ...sgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))]}
+            />
+          </FormField>
+          {!ruleSourceSg && (
+            <FormField label="CIDR block"><Input value={ruleCidr} onChange={({ detail }) => setRuleCidr(detail.value)} /></FormField>
+          )}
+        </SpaceBetween>
+      </Modal>
+    </SpaceBetween>
+  );
+}
+
+export function ElasticIPsPanel() {
+  const { notifySuccess, notifyError } = useFlash();
+  const qc = useQueryClient();
+  const { data, isLoading, refetch } = useVPCOverview();
+  const eips = data?.elastic_ips ?? [];
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const run = async (label: string, fn: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await fn();
+      notifySuccess(label);
+      qc.invalidateQueries({ queryKey: ["vpc"] });
+    } catch (e) {
+      notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Table
+      loading={isLoading}
+      selectionType="single"
+      selectedItems={eips.filter((e) => e.allocation_id === selectedId)}
+      onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.allocation_id || null)}
+      trackBy="allocation_id"
+      header={
+        <Header
+          variant="h1"
+          counter={`(${eips.length})`}
+          actions={
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button iconName="refresh" onClick={() => refetch()} />
+              <Button
+                disabled={!selectedId}
+                loading={busy}
+                onClick={() => selectedId && run("Released Elastic IP", () => awsQuery("ec2", "ReleaseAddress", { AllocationId: selectedId }))}
+              >
+                Release
+              </Button>
+              <Button variant="primary" loading={busy} onClick={() => run("Allocated Elastic IP", () => awsQuery("ec2", "AllocateAddress"))}>
+                Allocate Elastic IP
+              </Button>
+            </SpaceBetween>
+          }
+        >
+          Elastic IPs
+        </Header>
+      }
+      items={eips}
+      columnDefinitions={[
+        { id: "alloc", header: "Allocation ID", cell: (e) => <span className="aws-mono">{e.allocation_id}</span> },
+        { id: "ip", header: "Public IPv4", cell: (e) => <span className="aws-mono">{e.public_ip}</span> },
+        { id: "inst", header: "Instance ID", cell: (e) => e.instance_id || "—" },
+      ]}
+      empty={<Box textAlign="center">No Elastic IPs allocated.</Box>}
+    />
+  );
 }
 
 export function VPCPage() {
-  const { data, isLoading } = useQuery({ queryKey: ["vpc"], queryFn: () => apiGet<VPCOverview>("/api/console/vpc/overview") });
+  const { route, navigate, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
+  const { notifySuccess, notifyError } = useFlash();
+  const qc = useQueryClient();
+  const view = route.view || "vpcs";
+  const { data, isLoading, refetch } = useVPCOverview();
+
+  const vpcs = data?.vpcs ?? [];
+  const subnets = data?.subnets ?? [];
+  const rtbs = data?.route_tables ?? [];
+  const igws = data?.internet_gateways ?? [];
+  const nats = data?.nat_gateways ?? [];
+  const peerings = data?.vpc_peerings ?? [];
+  const sgs = data?.security_groups ?? [];
+  const nacls = data?.network_acls ?? [];
+  const vpces = data?.vpc_endpoints ?? [];
+
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Create modals state
+  const [modal, setModal] = useState<string | null>(null);
+  const [vpcCidr, setVpcCidr] = useState("10.0.0.0/16");
+  const [vpcNameTag, setVpcNameTag] = useState("");
+  const [parentVpc, setParentVpc] = useState("");
+  const [subCidr, setSubCidr] = useState("10.0.1.0/24");
+  const [subAz, setSubAz] = useState(`${activeRegion}a`);
+  const [natSubnet, setNatSubnet] = useState("");
+  const [peerTargetVpc, setPeerTargetVpc] = useState("");
+  const [igwAttachVpc, setIgwAttachVpc] = useState("");
+
+  // VPCE create / edit policy
+  const [vpceSvc, setVpceSvc] = useState(`com.amazonaws.${activeRegion}.s3`);
+  const [vpceType, setVpceType] = useState("Gateway");
+  const [vpceRtbIds, setVpceRtbIds] = useState<string[]>([]);
+  const [vpceSubIds, setVpceSubIds] = useState<string[]>([]);
+  const [vpceSgIds, setVpceSgIds] = useState<string[]>([]);
+  const [vpcePrivDns, setVpcePrivDns] = useState(true);
+  const [vpcePolicy, setVpcePolicy] = useState(DEFAULT_VPCE_POLICY);
+  const [vpceEditPolicy, setVpceEditPolicy] = useState<{ id: string; doc: string } | null>(null);
+
+  // Route table edits
+  const [routeModal, setRouteModal] = useState<{ rtbId: string } | null>(null);
+  const [routeDst, setRouteDst] = useState("0.0.0.0/0");
+  const [routeTarget, setRouteTarget] = useState("");
+  const [assocSubModal, setAssocSubModal] = useState<{ kind: "rtb" | "nacl"; id: string } | null>(null);
+  const [assocSubId, setAssocSubId] = useState("");
+
+  // NACL entry modal
+  const [naclRuleModal, setNaclRuleModal] = useState<{ aclId: string; egress: boolean } | null>(null);
+  const [naclRuleNum, setNaclRuleNum] = useState("100");
+  const [naclProto, setNaclProto] = useState("6");
+  const [naclAction, setNaclAction] = useState("allow");
+  const [naclCidr, setNaclCidr] = useState("0.0.0.0/0");
+  const [naclFrom, setNaclFrom] = useState("80");
+  const [naclTo, setNaclTo] = useState("80");
+
+  const run = async (label: string, fn: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await fn();
+      notifySuccess(label);
+      qc.invalidateQueries({ queryKey: ["vpc"] });
+      qc.invalidateQueries({ queryKey: ["home-counts"] });
+    } catch (e) {
+      notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    setSelectedId(null);
+    clearSplitPanel();
+  }, [view, clearSplitPanel]);
+
+  useEffect(() => {
+    if (!selectedId) {
+      clearSplitPanel();
+      return;
+    }
+    if (view === "route-tables") {
+      const rt = rtbs.find((x) => x.id === selectedId);
+      if (!rt) return;
+      setSplitPanel({
+        header: `Route table: ${rt.id}`,
+        content: (
+          <Tabs
+            tabs={[
+              {
+                id: "routes",
+                label: `Routes (${rt.routes?.length || 0})`,
+                content: (
+                  <SpaceBetween size="s">
+                    <Button onClick={() => { setRouteDst("0.0.0.0/0"); setRouteTarget(igws[0]?.id || nats[0]?.id || ""); setRouteModal({ rtbId: rt.id }); }}>
+                      Add / Replace route
+                    </Button>
+                    <Table
+                      variant="embedded"
+                      items={rt.routes || []}
+                      columnDefinitions={[
+                        { id: "dst", header: "Destination", cell: (r) => <span className="aws-mono">{r.destination_cidr_block || r.destination_prefix_list || "—"}</span> },
+                        { id: "tgt", header: "Target", cell: (r) => <span className="aws-mono">{r.gateway_id || r.nat_gateway_id || r.vpc_peering_connection_id || r.vpc_endpoint_id || "—"}</span> },
+                        {
+                          id: "act",
+                          header: "Action",
+                          cell: (r) =>
+                            r.gateway_id !== "local" && r.destination_cidr_block ? (
+                              <Button
+                                variant="inline-link"
+                                onClick={() => run("Deleted route", () => awsQuery("ec2", "DeleteRoute", { RouteTableId: rt.id, DestinationCidrBlock: r.destination_cidr_block }))}
+                              >
+                                Delete
+                              </Button>
+                            ) : null,
+                        },
+                      ]}
+                    />
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "assoc",
+                label: `Subnet associations (${rt.subnet_ids?.length || 0})`,
+                content: (
+                  <SpaceBetween size="s">
+                    <Button onClick={() => { setAssocSubId(subnets.filter((s) => s.vpc_id === rt.vpc_id)[0]?.id || ""); setAssocSubModal({ kind: "rtb", id: rt.id }); }}>
+                      Associate subnet
+                    </Button>
+                    {(rt.subnet_ids || []).map((sid) => (
+                      <div key={sid} style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <span className="aws-mono">{sid}</span>
+                        <Button
+                          onClick={() => run("Disassociated subnet", () => awsQuery("ec2", "DisassociateRouteTable", { RouteTableId: rt.id, SubnetId: sid }))}
+                        >
+                          Disassociate
+                        </Button>
+                      </div>
+                    ))}
+                  </SpaceBetween>
+                ),
+              },
+            ]}
+          />
+        ),
+      });
+    } else if (view === "endpoints") {
+      const ep = vpces.find((x) => x.id === selectedId);
+      if (!ep) return;
+      setSplitPanel({
+        header: `Endpoint: ${ep.id}`,
+        content: (
+          <Tabs
+            tabs={[
+              {
+                id: "details",
+                label: "Details",
+                content: (
+                  <KeyValuePairs
+                    columns={3}
+                    items={[
+                      { label: "Service name", value: <span className="aws-mono">{ep.service_name}</span> },
+                      { label: "Type", value: ep.type },
+                      { label: "ENI IP", value: <span className="aws-mono">{ep.eni_ip || "—"}</span> },
+                      { label: "VPC ID", value: <span className="aws-mono">{ep.vpc_id}</span> },
+                      { label: "Private DNS", value: String(Boolean(ep.private_dns_enabled)) },
+                      { label: "State", value: <StatusIndicator type="success">{ep.state}</StatusIndicator> },
+                    ]}
+                  />
+                ),
+              },
+              {
+                id: "policy",
+                label: "Policy",
+                content: (
+                  <SpaceBetween size="s">
+                    <Button onClick={() => setVpceEditPolicy({ id: ep.id, doc: ep.policy_document ? prettyJson(ep.policy_document) : DEFAULT_VPCE_POLICY })}>
+                      Edit policy
+                    </Button>
+                    <pre className="aws-mono" style={{ margin: 0, fontSize: 12, overflowX: "auto" }}>
+                      {ep.policy_document ? prettyJson(ep.policy_document) : "Full access (no explicit policy document)."}
+                    </pre>
+                  </SpaceBetween>
+                ),
+              },
+            ]}
+          />
+        ),
+      });
+    } else if (view === "nacls") {
+      const acl = nacls.find((x) => x.id === selectedId);
+      if (!acl) return;
+      const renderEntries = (egress: boolean) => {
+        const list = (acl.entries || []).filter((e) => e.egress === egress).sort((a, b) => a.rule_number - b.rule_number);
+        return (
+          <SpaceBetween size="s">
+            <Button onClick={() => { setNaclRuleNum("100"); setNaclRuleModal({ aclId: acl.id, egress }); }}>
+              Add / Replace {egress ? "outbound" : "inbound"} rule
+            </Button>
+            <Table
+              variant="embedded"
+              items={list}
+              columnDefinitions={[
+                { id: "num", header: "Rule #", cell: (e) => e.rule_number },
+                { id: "proto", header: "Protocol", cell: (e) => e.protocol === "-1" ? "All" : e.protocol },
+                { id: "ports", header: "Ports", cell: (e) => e.from_port || e.to_port ? `${e.from_port}-${e.to_port}` : "All" },
+                { id: "cidr", header: "CIDR", cell: (e) => <span className="aws-mono">{e.cidr_block}</span> },
+                { id: "act", header: "Allow/Deny", cell: (e) => <StatusIndicator type={e.action === "allow" ? "success" : "error"}>{e.action}</StatusIndicator> },
+                {
+                  id: "del",
+                  header: "Delete",
+                  cell: (e) =>
+                    e.rule_number < 32767 ? (
+                      <Button
+                        variant="inline-link"
+                        onClick={() => run("Deleted NACL entry", () => awsQuery("ec2", "DeleteNetworkAclEntry", { NetworkAclId: acl.id, RuleNumber: e.rule_number, Egress: egress }))}
+                      >
+                        Delete
+                      </Button>
+                    ) : null,
+                },
+              ]}
+            />
+          </SpaceBetween>
+        );
+      };
+      setSplitPanel({
+        header: `Network ACL: ${acl.id}`,
+        content: (
+          <Tabs
+            tabs={[
+              { id: "in", label: "Inbound rules", content: renderEntries(false) },
+              { id: "out", label: "Outbound rules", content: renderEntries(true) },
+              {
+                id: "assoc",
+                label: `Subnet associations (${acl.subnet_ids?.length || 0})`,
+                content: (
+                  <SpaceBetween size="s">
+                    <Button onClick={() => { setAssocSubId(subnets.filter((s) => s.vpc_id === acl.vpc_id)[0]?.id || ""); setAssocSubModal({ kind: "nacl", id: acl.id }); }}>
+                      Associate subnet
+                    </Button>
+                    {(acl.subnet_ids || []).map((sid) => <Box key={sid}><span className="aws-mono">{sid}</span></Box>)}
+                  </SpaceBetween>
+                ),
+              },
+            ]}
+          />
+        ),
+      });
+    } else if (view === "vpcs") {
+      const v = vpcs.find((x) => x.id === selectedId);
+      if (!v) return;
+      setSplitPanel({
+        header: `VPC: ${v.id}`,
+        content: (
+          <KeyValuePairs
+            columns={3}
+            items={[
+              { label: "VPC ID", value: <CopyToClipboard textToCopy={v.id} copyButtonText={v.id} copySuccessText="Copied" copyErrorText="Failed" variant="inline" /> },
+              { label: "IPv4 CIDR", value: <span className="aws-mono">{v.cidr_block}</span> },
+              { label: "State", value: <StatusIndicator type="success">{v.state}</StatusIndicator> },
+            ]}
+          />
+        ),
+      });
+    } else if (view === "subnets") {
+      const s = subnets.find((x) => x.id === selectedId);
+      if (!s) return;
+      setSplitPanel({
+        header: `Subnet: ${s.id}`,
+        content: (
+          <SpaceBetween size="s">
+            <KeyValuePairs
+              columns={3}
+              items={[
+                { label: "CIDR", value: <span className="aws-mono">{s.cidr_block}</span> },
+                { label: "AZ", value: s.availability_zone },
+                { label: "Auto-assign public IP", value: String(Boolean(s.map_public_ip_on_launch)) },
+                { label: "Router IP (.1)", value: <span className="aws-mono">{s.router_ip || "—"}</span> },
+                { label: "VPC DNS IP (.2)", value: <span className="aws-mono">{s.dns_ip || "—"}</span> },
+              ]}
+            />
+            <Button
+              onClick={() =>
+                run("Updated subnet public IP setting", () =>
+                  awsQuery("ec2", "ModifySubnetAttribute", {
+                    SubnetId: s.id,
+                    "MapPublicIpOnLaunch.Value": !s.map_public_ip_on_launch,
+                  }),
+                )
+              }
+            >
+              {s.map_public_ip_on_launch ? "Disable auto-assign public IP" : "Enable auto-assign public IP"}
+            </Button>
+          </SpaceBetween>
+        ),
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId, view, data]);
+
+  if (view === "security-groups") return <SecurityGroupsPanel />;
+  if (view === "eips") return <ElasticIPsPanel />;
+
   return (
     <SpaceBetween size="l">
-      <Header variant="h1">VPC & Endpoints</Header>
-      <Table
-        loading={isLoading}
-        header={<Header variant="h2">VPCs</Header>}
-        items={data?.vpcs ?? []}
-        columnDefinitions={[
-          { id: "id", header: "VPC ID", cell: (v) => v.id },
-          { id: "cidr", header: "CIDR", cell: (v) => v.cidr_block },
-          { id: "state", header: "State", cell: (v) => v.state },
-        ]}
-      />
-      <Table
-        loading={isLoading}
-        header={<Header variant="h2">Subnets</Header>}
-        items={data?.subnets ?? []}
-        columnDefinitions={[
-          { id: "id", header: "Subnet ID", cell: (s) => s.id },
-          { id: "vpc", header: "VPC ID", cell: (s) => s.vpc_id },
-          { id: "cidr", header: "CIDR", cell: (s) => s.cidr_block },
-          { id: "az", header: "AZ", cell: (s) => s.availability_zone },
-        ]}
-      />
-      <Table
-        loading={isLoading}
-        header={<Header variant="h2">VPC Endpoints</Header>}
-        items={data?.vpc_endpoints ?? []}
-        columnDefinitions={[
-          { id: "id", header: "Endpoint ID", cell: (v) => v.id },
-          { id: "svc", header: "Service", cell: (v) => v.service_name },
-          { id: "type", header: "Type", cell: (v) => v.type },
-          { id: "ip", header: "ENI IP", cell: (v) => v.eni_ip || "—" },
-          { id: "state", header: "State", cell: (v) => v.state },
-        ]}
-      />
-      <Table
-        loading={isLoading}
-        header={<Header variant="h2">Security Groups</Header>}
-        items={data?.security_groups ?? []}
-        columnDefinitions={[
-          { id: "id", header: "Group ID", cell: (g) => g.id },
-          { id: "name", header: "Name", cell: (g) => g.name },
-          { id: "vpc", header: "VPC ID", cell: (g) => g.vpc_id },
-        ]}
-      />
-      <Table
-        loading={isLoading}
-        header={<Header variant="h2">Network ACLs (stateless)</Header>}
-        items={data?.network_acls ?? []}
-        columnDefinitions={[
-          { id: "id", header: "ACL ID", cell: (a) => a.id },
-          { id: "vpc", header: "VPC ID", cell: (a) => a.vpc_id },
-          { id: "def", header: "Default", cell: (a) => String(a.is_default) },
-        ]}
-      />
+      {view === "dashboard" && (
+        <>
+          <Header variant="h1" actions={<Button iconName="refresh" onClick={() => refetch()}>Refresh</Button>}>VPC Dashboard</Header>
+          <Container header={<Header variant="h2">Resources by region ({activeRegion})</Header>}>
+            <ColumnLayout columns={4} variant="text-grid">
+              <div><Box variant="awsui-key-label">VPCs</Box><Link fontSize="heading-xl" onFollow={() => navigate("vpc", "vpcs")}>{vpcs.length}</Link></div>
+              <div><Box variant="awsui-key-label">Subnets</Box><Link fontSize="heading-xl" onFollow={() => navigate("vpc", "subnets")}>{subnets.length}</Link></div>
+              <div><Box variant="awsui-key-label">Route tables</Box><Link fontSize="heading-xl" onFollow={() => navigate("vpc", "route-tables")}>{rtbs.length}</Link></div>
+              <div><Box variant="awsui-key-label">Internet gateways</Box><Link fontSize="heading-xl" onFollow={() => navigate("vpc", "igws")}>{igws.length}</Link></div>
+              <div><Box variant="awsui-key-label">NAT gateways</Box><Link fontSize="heading-xl" onFollow={() => navigate("vpc", "nats")}>{nats.length}</Link></div>
+              <div><Box variant="awsui-key-label">Endpoints (VPCE)</Box><Link fontSize="heading-xl" onFollow={() => navigate("vpc", "endpoints")}>{vpces.length}</Link></div>
+              <div><Box variant="awsui-key-label">Security groups</Box><Link fontSize="heading-xl" onFollow={() => navigate("vpc", "security-groups")}>{sgs.length}</Link></div>
+              <div><Box variant="awsui-key-label">Network ACLs</Box><Link fontSize="heading-xl" onFollow={() => navigate("vpc", "nacls")}>{nacls.length}</Link></div>
+            </ColumnLayout>
+          </Container>
+        </>
+      )}
+
+      {view === "vpcs" && (
+        <Table
+          loading={isLoading}
+          selectionType="single"
+          selectedItems={vpcs.filter((v) => v.id === selectedId)}
+          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
+          trackBy="id"
+          header={
+            <Header
+              variant="h1"
+              counter={`(${vpcs.length})`}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" onClick={() => refetch()} />
+                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted VPC", () => awsQuery("ec2", "DeleteVpc", { VpcId: selectedId }))}>Delete</Button>
+                  <Button variant="primary" onClick={() => { setVpcCidr("10.0.0.0/16"); setVpcNameTag(""); setModal("vpc"); }}>Create VPC</Button>
+                </SpaceBetween>
+              }
+            >
+              Your VPCs
+            </Header>
+          }
+          items={vpcs}
+          columnDefinitions={[
+            { id: "id", header: "VPC ID", cell: (v) => <Link onFollow={() => setSelectedId(v.id)}>{v.id}</Link> },
+            { id: "name", header: "Name", cell: (v) => v.tags?.Name || "—" },
+            { id: "cidr", header: "IPv4 CIDR", cell: (v) => <span className="aws-mono">{v.cidr_block}</span> },
+            { id: "state", header: "State", cell: (v) => <StatusIndicator type="success">{v.state}</StatusIndicator> },
+          ]}
+          empty={<Box textAlign="center">No VPCs yet.</Box>}
+        />
+      )}
+
+      {view === "subnets" && (
+        <Table
+          loading={isLoading}
+          selectionType="single"
+          selectedItems={subnets.filter((s) => s.id === selectedId)}
+          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
+          trackBy="id"
+          header={
+            <Header
+              variant="h1"
+              counter={`(${subnets.length})`}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted subnet", () => awsQuery("ec2", "DeleteSubnet", { SubnetId: selectedId }))}>Delete</Button>
+                  <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setSubCidr("10.0.1.0/24"); setSubAz(`${activeRegion}a`); setModal("subnet"); }}>Create subnet</Button>
+                </SpaceBetween>
+              }
+            >
+              Subnets
+            </Header>
+          }
+          items={subnets}
+          columnDefinitions={[
+            { id: "id", header: "Subnet ID", cell: (s) => <Link onFollow={() => setSelectedId(s.id)}>{s.id}</Link> },
+            { id: "vpc", header: "VPC ID", cell: (s) => <span className="aws-mono">{s.vpc_id}</span> },
+            { id: "cidr", header: "IPv4 CIDR", cell: (s) => <span className="aws-mono">{s.cidr_block}</span> },
+            { id: "az", header: "AZ", cell: (s) => s.availability_zone },
+            { id: "pub", header: "Auto public IP", cell: (s) => s.map_public_ip_on_launch ? "Yes" : "No" },
+          ]}
+          empty={<Box textAlign="center">No subnets yet.</Box>}
+        />
+      )}
+
+      {view === "route-tables" && (
+        <Table
+          loading={isLoading}
+          selectionType="single"
+          selectedItems={rtbs.filter((r) => r.id === selectedId)}
+          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
+          trackBy="id"
+          header={
+            <Header
+              variant="h1"
+              counter={`(${rtbs.length})`}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted route table", () => awsQuery("ec2", "DeleteRouteTable", { RouteTableId: selectedId }))}>Delete</Button>
+                  <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setModal("rtb"); }}>Create route table</Button>
+                </SpaceBetween>
+              }
+            >
+              Route tables
+            </Header>
+          }
+          items={rtbs}
+          columnDefinitions={[
+            { id: "id", header: "Route table ID", cell: (r) => <Link onFollow={() => setSelectedId(r.id)}>{r.id}</Link> },
+            { id: "vpc", header: "VPC ID", cell: (r) => <span className="aws-mono">{r.vpc_id}</span> },
+            { id: "main", header: "Main", cell: (r) => r.is_main ? "Yes" : "No" },
+            { id: "routes", header: "Routes", cell: (r) => r.routes?.length || 0 },
+            { id: "subs", header: "Subnets", cell: (r) => r.subnet_ids?.length || 0 },
+          ]}
+        />
+      )}
+
+      {view === "igws" && (
+        <Table
+          loading={isLoading}
+          selectionType="single"
+          selectedItems={igws.filter((g) => g.id === selectedId)}
+          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
+          trackBy="id"
+          header={
+            <Header
+              variant="h1"
+              counter={`(${igws.length})`}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button
+                    disabled={!selectedId || Boolean(igws.find((g) => g.id === selectedId)?.vpc_id)}
+                    onClick={() => { setIgwAttachVpc(vpcs[0]?.id || ""); setModal("attach-igw"); }}
+                  >
+                    Attach to VPC
+                  </Button>
+                  <Button
+                    disabled={!selectedId || !igws.find((g) => g.id === selectedId)?.vpc_id}
+                    onClick={() => {
+                      const g = igws.find((x) => x.id === selectedId);
+                      if (g?.vpc_id) run("Detached IGW", () => awsQuery("ec2", "DetachInternetGateway", { InternetGatewayId: g.id, VpcId: g.vpc_id }));
+                    }}
+                  >
+                    Detach
+                  </Button>
+                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted IGW", () => awsQuery("ec2", "DeleteInternetGateway", { InternetGatewayId: selectedId }))}>Delete</Button>
+                  <Button variant="primary" onClick={() => run("Created Internet gateway", () => awsQuery("ec2", "CreateInternetGateway"))}>Create internet gateway</Button>
+                </SpaceBetween>
+              }
+            >
+              Internet gateways
+            </Header>
+          }
+          items={igws}
+          columnDefinitions={[
+            { id: "id", header: "Internet gateway ID", cell: (g) => <span className="aws-mono">{g.id}</span> },
+            { id: "state", header: "State", cell: (g) => <StatusIndicator type={g.vpc_id ? "success" : "stopped"}>{g.vpc_id ? "Attached" : "Detached"}</StatusIndicator> },
+            { id: "vpc", header: "VPC ID", cell: (g) => g.vpc_id || "—" },
+          ]}
+          empty={<Box textAlign="center">No internet gateways yet.</Box>}
+        />
+      )}
+
+      {view === "nats" && (
+        <Table
+          loading={isLoading}
+          selectionType="single"
+          selectedItems={nats.filter((n) => n.id === selectedId)}
+          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
+          trackBy="id"
+          header={
+            <Header
+              variant="h1"
+              counter={`(${nats.length})`}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted NAT gateway", () => awsQuery("ec2", "DeleteNatGateway", { NatGatewayId: selectedId }))}>Delete</Button>
+                  <Button variant="primary" onClick={() => { setNatSubnet(subnets[0]?.id || ""); setModal("nat"); }}>Create NAT gateway</Button>
+                </SpaceBetween>
+              }
+            >
+              NAT gateways
+            </Header>
+          }
+          items={nats}
+          columnDefinitions={[
+            { id: "id", header: "NAT gateway ID", cell: (n) => <span className="aws-mono">{n.id}</span> },
+            { id: "vpc", header: "VPC ID", cell: (n) => n.vpc_id },
+            { id: "sub", header: "Subnet ID", cell: (n) => n.subnet_id },
+            { id: "ip", header: "Private IP", cell: (n) => n.private_ip },
+            { id: "state", header: "State", cell: (n) => <StatusIndicator type="success">{n.state}</StatusIndicator> },
+          ]}
+          empty={<Box textAlign="center">No NAT gateways yet.</Box>}
+        />
+      )}
+
+      {view === "peerings" && (
+        <Table
+          loading={isLoading}
+          selectionType="single"
+          selectedItems={peerings.filter((p) => p.id === selectedId)}
+          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
+          trackBy="id"
+          header={
+            <Header
+              variant="h1"
+              counter={`(${peerings.length})`}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button
+                    disabled={!selectedId || peerings.find((p) => p.id === selectedId)?.status === "active"}
+                    onClick={() => selectedId && run("Accepted peering connection", () => awsQuery("ec2", "AcceptVpcPeeringConnection", { VpcPeeringConnectionId: selectedId }))}
+                  >
+                    Accept request
+                  </Button>
+                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted peering", () => awsQuery("ec2", "DeleteVpcPeeringConnection", { VpcPeeringConnectionId: selectedId }))}>Delete</Button>
+                  <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setPeerTargetVpc(vpcs[1]?.id || vpcs[0]?.id || ""); setModal("peering"); }}>Create peering connection</Button>
+                </SpaceBetween>
+              }
+            >
+              Peering connections
+            </Header>
+          }
+          items={peerings}
+          columnDefinitions={[
+            { id: "id", header: "Peering ID", cell: (p) => <span className="aws-mono">{p.id}</span> },
+            { id: "req", header: "Requester VPC", cell: (p) => p.requester_vpc_id },
+            { id: "acc", header: "Accepter VPC", cell: (p) => p.accepter_vpc_id },
+            { id: "st", header: "Status", cell: (p) => <StatusIndicator type={p.status === "active" ? "success" : "pending"}>{p.status}</StatusIndicator> },
+          ]}
+          empty={<Box textAlign="center">No peering connections yet.</Box>}
+        />
+      )}
+
+      {view === "endpoints" && (
+        <Table
+          loading={isLoading}
+          selectionType="single"
+          selectedItems={vpces.filter((v) => v.id === selectedId)}
+          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
+          trackBy="id"
+          header={
+            <Header
+              variant="h1"
+              counter={`(${vpces.length})`}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button
+                    disabled={!selectedId}
+                    onClick={() => selectedId && run("Deleted VPC endpoint", () => awsQuery("ec2", "DeleteVpcEndpoints", { "VpcEndpointId.1": selectedId }))}
+                  >
+                    Delete
+                  </Button>
+                  <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setVpceSvc(`com.amazonaws.${activeRegion}.s3`); setVpcePolicy(DEFAULT_VPCE_POLICY); setModal("vpce"); }}>
+                    Create endpoint
+                  </Button>
+                </SpaceBetween>
+              }
+            >
+              VPC Endpoints
+            </Header>
+          }
+          items={vpces}
+          columnDefinitions={[
+            { id: "id", header: "Endpoint ID", cell: (v) => <Link onFollow={() => setSelectedId(v.id)}>{v.id}</Link> },
+            { id: "svc", header: "Service name", cell: (v) => <span className="aws-mono">{v.service_name}</span> },
+            { id: "type", header: "Type", cell: (v) => v.type },
+            { id: "vpc", header: "VPC ID", cell: (v) => v.vpc_id },
+            { id: "ip", header: "ENI IP", cell: (v) => v.eni_ip || "—" },
+            { id: "state", header: "State", cell: (v) => <StatusIndicator type="success">{v.state}</StatusIndicator> },
+          ]}
+          empty={<Box textAlign="center">No VPC endpoints yet.</Box>}
+        />
+      )}
+
+      {view === "nacls" && (
+        <Table
+          loading={isLoading}
+          selectionType="single"
+          selectedItems={nacls.filter((n) => n.id === selectedId)}
+          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
+          trackBy="id"
+          header={
+            <Header
+              variant="h1"
+              counter={`(${nacls.length})`}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted NACL", () => awsQuery("ec2", "DeleteNetworkAcl", { NetworkAclId: selectedId }))}>Delete</Button>
+                  <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setModal("nacl"); }}>Create network ACL</Button>
+                </SpaceBetween>
+              }
+            >
+              Network ACLs (stateless)
+            </Header>
+          }
+          items={nacls}
+          columnDefinitions={[
+            { id: "id", header: "ACL ID", cell: (a) => <Link onFollow={() => setSelectedId(a.id)}>{a.id}</Link> },
+            { id: "vpc", header: "VPC ID", cell: (a) => a.vpc_id },
+            { id: "def", header: "Default", cell: (a) => a.is_default ? "Yes" : "No" },
+            { id: "entries", header: "Rules", cell: (a) => a.entries?.length || 0 },
+            { id: "subs", header: "Subnets", cell: (a) => a.subnet_ids?.length || 0 },
+          ]}
+        />
+      )}
+
+      {/* Generic Create Modals */}
+      <Modal
+        visible={modal === "vpc"}
+        onDismiss={() => setModal(null)}
+        header="Create VPC"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created VPC", async () => { const xml = await awsQuery("ec2", "CreateVpc", { CidrBlock: vpcCidr }); const id = extractXmlFirst(xml, "vpcId"); if (id && vpcNameTag.trim()) { await awsQuery("ec2", "CreateTags", { "ResourceId.1": id, "Tag.1.Key": "Name", "Tag.1.Value": vpcNameTag.trim() }); } setModal(null); })}>Create VPC</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          <FormField label="Name tag (optional)"><Input value={vpcNameTag} onChange={({ detail }) => setVpcNameTag(detail.value)} placeholder="prod-vpc" /></FormField>
+          <FormField label="IPv4 CIDR block"><Input value={vpcCidr} onChange={({ detail }) => setVpcCidr(detail.value)} /></FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={modal === "subnet"}
+        onDismiss={() => setModal(null)}
+        header="Create subnet"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created subnet", async () => { await awsQuery("ec2", "CreateSubnet", { VpcId: parentVpc, CidrBlock: subCidr, AvailabilityZone: subAz }); setModal(null); })}>Create subnet</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          <FormField label="VPC"><Select selectedOption={parentVpc ? { value: parentVpc, label: parentVpc } : null} onChange={({ detail }) => setParentVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))} /></FormField>
+          <FormField label="IPv4 CIDR block"><Input value={subCidr} onChange={({ detail }) => setSubCidr(detail.value)} /></FormField>
+          <FormField label="Availability Zone"><Input value={subAz} onChange={({ detail }) => setSubAz(detail.value)} /></FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={modal === "rtb" || modal === "nacl"}
+        onDismiss={() => setModal(null)}
+        header={modal === "rtb" ? "Create route table" : "Create network ACL"}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run(modal === "rtb" ? "Created route table" : "Created NACL", async () => { await awsQuery("ec2", modal === "rtb" ? "CreateRouteTable" : "CreateNetworkAcl", { VpcId: parentVpc }); setModal(null); })}>Create</Button></SpaceBetween></Box>}
+      >
+        <FormField label="VPC"><Select selectedOption={parentVpc ? { value: parentVpc, label: parentVpc } : null} onChange={({ detail }) => setParentVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))} /></FormField>
+      </Modal>
+
+      <Modal
+        visible={modal === "attach-igw"}
+        onDismiss={() => setModal(null)}
+        header={`Attach ${selectedId} to VPC`}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Attached IGW", async () => { await awsQuery("ec2", "AttachInternetGateway", { InternetGatewayId: selectedId || "", VpcId: igwAttachVpc }); setModal(null); })}>Attach</Button></SpaceBetween></Box>}
+      >
+        <FormField label="VPC"><Select selectedOption={igwAttachVpc ? { value: igwAttachVpc, label: igwAttachVpc } : null} onChange={({ detail }) => setIgwAttachVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))} /></FormField>
+      </Modal>
+
+      <Modal
+        visible={modal === "nat"}
+        onDismiss={() => setModal(null)}
+        header="Create NAT gateway"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created NAT gateway", async () => { await awsQuery("ec2", "CreateNatGateway", { SubnetId: natSubnet }); setModal(null); })}>Create</Button></SpaceBetween></Box>}
+      >
+        <FormField label="Subnet"><Select selectedOption={natSubnet ? { value: natSubnet, label: natSubnet } : null} onChange={({ detail }) => setNatSubnet(detail.selectedOption.value || "")} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} /></FormField>
+      </Modal>
+
+      <Modal
+        visible={modal === "peering"}
+        onDismiss={() => setModal(null)}
+        header="Create VPC peering connection"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created peering request", async () => { await awsQuery("ec2", "CreateVpcPeeringConnection", { VpcId: parentVpc, PeerVpcId: peerTargetVpc }); setModal(null); })}>Create</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          <FormField label="Requester VPC"><Select selectedOption={parentVpc ? { value: parentVpc, label: parentVpc } : null} onChange={({ detail }) => setParentVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
+          <FormField label="Accepter VPC"><Select selectedOption={peerTargetVpc ? { value: peerTargetVpc, label: peerTargetVpc } : null} onChange={({ detail }) => setPeerTargetVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={modal === "vpce"}
+        onDismiss={() => setModal(null)}
+        header="Create VPC Endpoint"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created VPC endpoint", async () => { JSON.parse(vpcePolicy); const params: Record<string, string | boolean> = { VpcId: parentVpc, ServiceName: vpceSvc, VpcEndpointType: vpceType, PrivateDnsEnabled: vpcePrivDns, PolicyDocument: vpcePolicy }; if (vpceType === "Gateway") { vpceRtbIds.forEach((id, i) => { params[`RouteTableId.${i + 1}`] = id; }); } else { vpceSubIds.forEach((id, i) => { params[`SubnetId.${i + 1}`] = id; }); vpceSgIds.forEach((id, i) => { params[`SecurityGroupId.${i + 1}`] = id; }); } await awsQuery("ec2", "CreateVpcEndpoint", params); setModal(null); })}>Create endpoint</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          <FormField label="VPC"><Select selectedOption={parentVpc ? { value: parentVpc, label: parentVpc } : null} onChange={({ detail }) => setParentVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
+          <FormField label="Service name"><Input value={vpceSvc} onChange={({ detail }) => setVpceSvc(detail.value)} placeholder={`com.amazonaws.${activeRegion}.s3`} /></FormField>
+          <FormField label="Endpoint type">
+            <Select selectedOption={{ value: vpceType, label: vpceType }} onChange={({ detail }) => setVpceType(detail.selectedOption.value || "Gateway")} options={[{ value: "Gateway", label: "Gateway (S3)" }, { value: "Interface", label: "Interface (KMS, STS, SSM, Secrets, Logs)" }]} />
+          </FormField>
+          {vpceType === "Gateway" ? (
+            <FormField label="Route tables">
+              <Multiselect selectedOptions={vpceRtbIds.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setVpceRtbIds(detail.selectedOptions.map((o) => o.value || ""))} options={rtbs.filter((r) => r.vpc_id === parentVpc).map((r) => ({ value: r.id, label: r.id }))} />
+            </FormField>
+          ) : (
+            <>
+              <FormField label="Subnets">
+                <Multiselect selectedOptions={vpceSubIds.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setVpceSubIds(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.filter((s) => s.vpc_id === parentVpc).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
+              </FormField>
+              <FormField label="Security groups">
+                <Multiselect selectedOptions={vpceSgIds.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setVpceSgIds(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.filter((g) => g.vpc_id === parentVpc).map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
+              </FormField>
+              <Checkbox checked={vpcePrivDns} onChange={({ detail }) => setVpcePrivDns(detail.checked)}>Enable private DNS name</Checkbox>
+            </>
+          )}
+          <FormField label="Endpoint policy JSON"><Textarea rows={6} className="aws-code-editor" value={vpcePolicy} onChange={({ detail }) => setVpcePolicy(detail.value)} /></FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={vpceEditPolicy !== null}
+        onDismiss={() => setVpceEditPolicy(null)}
+        header={`Edit endpoint policy: ${vpceEditPolicy?.id}`}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setVpceEditPolicy(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => vpceEditPolicy && run("Updated VPCE policy", async () => { JSON.parse(vpceEditPolicy.doc); await awsQuery("ec2", "ModifyVpcEndpoint", { VpcEndpointId: vpceEditPolicy.id, PolicyDocument: vpceEditPolicy.doc }); setVpceEditPolicy(null); })}>Save policy</Button></SpaceBetween></Box>}
+      >
+        <Textarea rows={12} className="aws-code-editor" value={vpceEditPolicy?.doc || ""} onChange={({ detail }) => setVpceEditPolicy((p) => p ? { ...p, doc: detail.value } : null)} />
+      </Modal>
+
+      <Modal
+        visible={routeModal !== null}
+        onDismiss={() => setRouteModal(null)}
+        header="Add / Replace route"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setRouteModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => routeModal && run("Saved route", async () => { const params: Record<string, string> = { RouteTableId: routeModal.rtbId, DestinationCidrBlock: routeDst.trim() }; if (routeTarget.startsWith("nat-")) params.NatGatewayId = routeTarget; else if (routeTarget.startsWith("pcx-")) params.VpcPeeringConnectionId = routeTarget; else params.GatewayId = routeTarget; await awsQuery("ec2", "CreateRoute", params); setRouteModal(null); })}>Save route</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          <FormField label="Destination CIDR"><Input value={routeDst} onChange={({ detail }) => setRouteDst(detail.value)} /></FormField>
+          <FormField label="Target ID (igw-..., nat-..., pcx-...)">
+            <Input value={routeTarget} onChange={({ detail }) => setRouteTarget(detail.value)} placeholder={igws[0]?.id || "igw-..."} />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={assocSubModal !== null}
+        onDismiss={() => setAssocSubModal(null)}
+        header="Associate subnet"
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setAssocSubModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => assocSubModal && run("Associated subnet", async () => { if (assocSubModal.kind === "rtb") { await awsQuery("ec2", "AssociateRouteTable", { RouteTableId: assocSubModal.id, SubnetId: assocSubId }); } else { await awsQuery("ec2", "ReplaceNetworkAclAssociation", { NetworkAclId: assocSubModal.id, SubnetId: assocSubId }); } setAssocSubModal(null); })}>Associate</Button></SpaceBetween></Box>}
+      >
+        <FormField label="Subnet"><Select selectedOption={assocSubId ? { value: assocSubId, label: assocSubId } : null} onChange={({ detail }) => setAssocSubId(detail.selectedOption.value || "")} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} /></FormField>
+      </Modal>
+
+      <Modal
+        visible={naclRuleModal !== null}
+        onDismiss={() => setNaclRuleModal(null)}
+        header={`Add / Replace ${naclRuleModal?.egress ? "outbound" : "inbound"} NACL entry`}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setNaclRuleModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => naclRuleModal && run("Saved NACL entry", async () => { await awsQuery("ec2", "CreateNetworkAclEntry", { NetworkAclId: naclRuleModal.aclId, RuleNumber: naclRuleNum, Protocol: naclProto, RuleAction: naclAction, Egress: naclRuleModal.egress, CidrBlock: naclCidr, "PortRange.From": naclFrom, "PortRange.To": naclTo }); setNaclRuleModal(null); })}>Save entry</Button></SpaceBetween></Box>}
+      >
+        <SpaceBetween size="m">
+          <ColumnLayout columns={2}>
+            <FormField label="Rule number"><Input value={naclRuleNum} onChange={({ detail }) => setNaclRuleNum(detail.value)} /></FormField>
+            <FormField label="Action">
+              <Select selectedOption={{ value: naclAction, label: naclAction }} onChange={({ detail }) => setNaclAction(detail.selectedOption.value || "allow")} options={[{ value: "allow", label: "Allow" }, { value: "deny", label: "Deny" }]} />
+            </FormField>
+          </ColumnLayout>
+          <ColumnLayout columns={3}>
+            <FormField label="Protocol">
+              <Select selectedOption={{ value: naclProto, label: naclProto }} onChange={({ detail }) => setNaclProto(detail.selectedOption.value || "6")} options={[{ value: "6", label: "TCP (6)" }, { value: "17", label: "UDP (17)" }, { value: "1", label: "ICMP (1)" }, { value: "-1", label: "All (-1)" }]} />
+            </FormField>
+            <FormField label="From port"><Input value={naclFrom} onChange={({ detail }) => setNaclFrom(detail.value)} /></FormField>
+            <FormField label="To port"><Input value={naclTo} onChange={({ detail }) => setNaclTo(detail.value)} /></FormField>
+          </ColumnLayout>
+          <FormField label="CIDR block"><Input value={naclCidr} onChange={({ detail }) => setNaclCidr(detail.value)} /></FormField>
+        </SpaceBetween>
+      </Modal>
     </SpaceBetween>
   );
 }
