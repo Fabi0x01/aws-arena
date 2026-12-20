@@ -487,18 +487,7 @@ export function HomeBoardWidgets({
             </Box>
             <ExpandableSection headerText="CLI credentials (export AWS_...)">
               <SpaceBetween size="xs">
-                <pre
-                  className="aws-mono"
-                  style={{
-                    margin: 0,
-                    padding: 10,
-                    fontSize: 11,
-                    borderRadius: 6,
-                    background: "rgba(15, 20, 26, 0.06)",
-                    whiteSpace: "pre-wrap",
-                    wordBreak: "break-all",
-                  }}
-                >
+                <pre className="aws-mono aws-home-cli-pre">
                   {session.cli_env}
                 </pre>
                 <CopyToClipboard

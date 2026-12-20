@@ -808,16 +808,25 @@
   gap: 10px;
 }
 
-.aws-home-add-widgets-wrap button {
-  background-color: #ec7211 !important;
-  border-color: #ec7211 !important;
-  color: #ffffff !important;
-  border-radius: 20px !important;
+.aws-home-cli-pre {
+  margin: 0;
+  padding: 10px;
+  font-size: 11px;
+  border-radius: 6px;
+  background: var(--color-background-cell-shaded-twxsbz, #f6f6f9);
+  border: 1px solid var(--color-border-divider-default-diwd4w, #eaeded);
+  color: inherit;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 
-.aws-home-add-widgets-wrap button:hover {
-  background-color: #eb5f07 !important;
-  border-color: #eb5f07 !important;
+[data-arena-theme="dark"] .aws-home-cli-pre {
+  background: var(--color-background-cell-shaded-twxsbz, #131920);
+  border-color: var(--color-border-divider-default-diwd4w, #354150);
+}
+
+.aws-home-add-widgets-wrap button {
+  border-radius: 20px !important;
 }
 
 .aws-home-palette-row {

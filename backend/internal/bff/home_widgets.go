@@ -203,7 +203,7 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 					if !inRegion(nat.Region, reg) {
 						continue
 					}
-				} else if nat.VpcID != "" && len(vpcSet) > 0 && !vpcSet[nat.VpcID] {
+				} else if nat.VpcID != "" && !vpcSet[nat.VpcID] {
 					continue
 				}
 				addCost("VPC", natGatewayHourlyRate*hoursElapsed, natGatewayHourlyRate*hoursInMonth)
