@@ -242,7 +242,7 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 		return true
 
 	case "TagRole":
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, f.Get("RoleName"))
+		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, f.Get("RoleName"))
 		if err := s.store.TagPrincipal(ctx, sid, rARN, parseIAMTags(f)); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
@@ -251,7 +251,7 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 		return true
 
 	case "UntagRole":
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, f.Get("RoleName"))
+		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, f.Get("RoleName"))
 		if err := s.store.UntagPrincipal(ctx, sid, rARN, memberList(f, "TagKeys")); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true

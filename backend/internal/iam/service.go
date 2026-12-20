@@ -252,7 +252,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "GetRole":
-		arn := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		arn := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		p, _ := s.store.GetPrincipal(ctx, sid, arn)
 		if p == nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Role not found")
@@ -264,7 +264,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "ListRolePolicies":
-		arn := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		arn := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		p, _ := s.store.GetPrincipal(ctx, sid, arn)
 		if p == nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Role not found")
@@ -285,7 +285,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 	case "GetRolePolicy":
 		rName := r.Form.Get("RoleName")
 		pName := r.Form.Get("PolicyName")
-		arn := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, rName)
+		arn := s.store.ResolveRoleARN(ctx, sid, accountID, rName)
 		p, _ := s.store.GetPrincipal(ctx, sid, arn)
 		if p == nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Role not found")
@@ -301,7 +301,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "ListAttachedRolePolicies":
-		arn := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		arn := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		p, _ := s.store.GetPrincipal(ctx, sid, arn)
 		if p == nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Role not found")
@@ -319,7 +319,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "ListRoleTags":
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		p, _ := s.store.GetPrincipal(ctx, sid, rARN)
 		if p == nil || p.AccountID != accountID {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Role not found")
@@ -330,7 +330,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 
 	case "ListInstanceProfilesForRole":
 		roleName := r.Form.Get("RoleName")
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, roleName)
+		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, roleName)
 		roleP, _ := s.store.GetPrincipal(ctx, sid, rARN)
 		if roleP == nil || roleP.AccountID != accountID {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Role not found")
@@ -358,7 +358,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "DeleteRole":
-		arn := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		arn := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		_ = s.store.DeletePrincipal(ctx, sid, arn)
 		s.eval.Invalidate(sid)
 		writeXML(w, http.StatusOK, `<DeleteRoleResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
@@ -375,7 +375,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "UpdateAssumeRolePolicy":
-		arn := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		arn := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		var trust PolicyDoc
 		if err := json.Unmarshal([]byte(r.Form.Get("PolicyDocument")), &trust); err != nil {
 			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
@@ -549,7 +549,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "AttachRolePolicy":
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		polARN := r.Form.Get("PolicyArn")
 		if !canReferencePolicy(accountID, polARN) {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
@@ -568,7 +568,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "DetachRolePolicy":
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		if err := s.store.DetachManagedPolicy(ctx, sid, rARN, r.Form.Get("PolicyArn")); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
@@ -662,7 +662,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "PutRolePolicy":
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		var doc PolicyDoc
 		if err := json.Unmarshal([]byte(r.Form.Get("PolicyDocument")), &doc); err != nil {
 			writeIAMError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
@@ -677,7 +677,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "DeleteRolePolicy":
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		if err := s.store.DeleteInlinePolicy(ctx, sid, rARN, r.Form.Get("PolicyName")); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
@@ -687,7 +687,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "PutRolePermissionsBoundary":
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		bARN := r.Form.Get("PermissionsBoundary")
 		if !canReferencePolicy(accountID, bARN) {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+bARN)
@@ -706,7 +706,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "DeleteRolePermissionsBoundary":
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		if err := s.store.SetPermissionsBoundary(ctx, sid, rARN, ""); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
@@ -776,7 +776,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 
 	case "AddRoleToInstanceProfile":
 		pARN := fmt.Sprintf("arn:aws:iam::%s:instance-profile/%s", accountID, r.Form.Get("InstanceProfileName"))
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		if err := s.store.AddRoleToInstanceProfile(ctx, sid, pARN, rARN); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
@@ -786,7 +786,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 
 	case "RemoveRoleFromInstanceProfile":
 		pARN := fmt.Sprintf("arn:aws:iam::%s:instance-profile/%s", accountID, r.Form.Get("InstanceProfileName"))
-		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
+		rARN := s.store.ResolveRoleARN(ctx, sid, accountID, r.Form.Get("RoleName"))
 		if err := s.store.RemoveRoleFromInstanceProfile(ctx, sid, pARN, rARN); err != nil {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true

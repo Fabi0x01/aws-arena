@@ -338,6 +338,25 @@ func lookupPolicyDoc(snap *sessionSnapshot, acctID, polARN string) (PolicyDoc, b
 func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDoc, *PolicyDoc, *Principal) {
 	lookupARN := normalizePrincipalARN(principalARN)
 	p, ok := snap.principals[lookupARN]
+	if !ok && strings.Contains(lookupARN, ":role/") {
+		// Fallback for path-qualified IAM roles (e.g. /aws-reserved/sso.amazonaws.com/AWSReservedSSO_...)
+		// because STS assumed-role ARNs omit the IAM role path.
+		acct := extractARNAccount(lookupARN)
+		idx := strings.LastIndex(lookupARN, "/")
+		roleName := ""
+		if idx >= 0 && idx+1 < len(lookupARN) {
+			roleName = lookupARN[idx+1:]
+		}
+		if acct != "" && roleName != "" {
+			for _, cand := range snap.principals {
+				if cand.AccountID == acct && cand.Kind == "role" && cand.Name == roleName {
+					p = cand
+					ok = true
+					break
+				}
+			}
+		}
+	}
 	if !ok {
 		return nil, nil, nil
 	}

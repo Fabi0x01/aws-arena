@@ -54,6 +54,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/route53"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sso"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"github.com/Fabi0x01/aws-arena/backend/internal/study"
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
@@ -1237,6 +1238,12 @@ func main() {
 	ssmSvc := ssm.NewService(store, docker, ec2Store, termHandler.CheckSSMReadiness)
 	gw.RegisterService("ssm", ssmSvc)
 	internalGW.RegisterService("ssm", ssmSvc)
+
+	ssoSvc := sso.NewService(store, iamStore, eval, orgsStore)
+	gw.RegisterService("sso", ssoSvc)
+	gw.RegisterService("identitystore", ssoSvc)
+	internalGW.RegisterService("sso", ssoSvc)
+	internalGW.RegisterService("identitystore", ssoSvc)
 
 	cliEnvForSession := func(sess *arena.Session) string {
 		reg := ""
