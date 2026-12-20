@@ -75,8 +75,14 @@ type MobyClient struct {
 // NewMobyClient connects to DOCKER_HOST (unix://...) or /var/run/docker.sock.
 func NewMobyClient() (*MobyClient, error) {
 	sock := "/var/run/docker.sock"
-	if dh := strings.TrimSpace(os.Getenv("DOCKER_HOST")); strings.HasPrefix(dh, "unix://") {
+	if dh := strings.TrimSpace(os.Getenv("DOCKER_HOST")); dh != "" {
+		if !strings.HasPrefix(dh, "unix://") {
+			return nil, fmt.Errorf("unsupported DOCKER_HOST %q: only unix:// sockets are supported", dh)
+		}
 		sock = strings.TrimPrefix(dh, "unix://")
+		if sock == "" {
+			return nil, fmt.Errorf("invalid DOCKER_HOST %q: empty unix socket path", dh)
+		}
 	}
 	dialer := &net.Dialer{}
 	tr := &http.Transport{

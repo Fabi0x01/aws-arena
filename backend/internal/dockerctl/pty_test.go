@@ -200,13 +200,19 @@ func TestMobyExecInteractiveRawPTYAndLifecycle(t *testing.T) {
 		t.Fatalf("expected exec ID exec-123, got %q", sess.ID())
 	}
 
-	// Verify exec create payload asked for TTY + stdin/stdout/stderr + env.
+	// Verify exec create payload asked for TTY + stdin/stdout/stderr + Cmd + Env.
 	srv.mu.Lock()
 	ec := srv.execCreate
 	resizes := append([]string(nil), srv.resizes...)
 	srv.mu.Unlock()
 	if ec["Tty"] != true || ec["AttachStdin"] != true || ec["AttachStdout"] != true || ec["AttachStderr"] != true {
 		t.Fatalf("unexpected exec create payload: %#v", ec)
+	}
+	if cmdList, ok := ec["Cmd"].([]any); !ok || len(cmdList) != 2 || cmdList[0] != "/bin/bash" || cmdList[1] != "-l" {
+		t.Fatalf("unexpected exec create Cmd: %#v", ec["Cmd"])
+	}
+	if envList, ok := ec["Env"].([]any); !ok || len(envList) != 1 || envList[0] != "TERM=xterm-256color" {
+		t.Fatalf("unexpected exec create Env: %#v", ec["Env"])
 	}
 	if len(resizes) != 1 || resizes[0] != "h=30&w=120" {
 		t.Fatalf("expected initial resize h=30&w=120, got %v", resizes)
@@ -290,17 +296,24 @@ func TestMobyExecInteractiveStartErrorAndEnsureVolume(t *testing.T) {
 	}
 
 	// EnsureVolume creates labeled volume idempotently.
-	if err := cli.EnsureVolume(ctx, "aws-arena-cs-home-s1", map[string]string{
+	wantLabels := map[string]string{
 		"aws-arena.session": "s1",
 		"aws-arena.role":    "cloudshell-home",
-	}); err != nil {
-		t.Fatalf("EnsureVolume: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := cli.EnsureVolume(ctx, "aws-arena-cs-home-s1", wantLabels); err != nil {
+			t.Fatalf("EnsureVolume call %d: %v", i+1, err)
+		}
 	}
 	srv.mu.Lock()
 	vols := srv.volumes
 	srv.mu.Unlock()
-	if len(vols) != 1 || vols[0]["Name"] != "aws-arena-cs-home-s1" {
+	if len(vols) != 2 || vols[0]["Name"] != "aws-arena-cs-home-s1" {
 		t.Fatalf("unexpected volumes: %#v", vols)
+	}
+	labels, ok := vols[0]["Labels"].(map[string]any)
+	if !ok || labels["aws-arena.session"] != "s1" || labels["aws-arena.role"] != "cloudshell-home" {
+		t.Fatalf("unexpected volume labels: %#v", vols[0]["Labels"])
 	}
 }
 
@@ -323,5 +336,41 @@ func TestMobyExecInteractiveWaitHonorsCancel(t *testing.T) {
 	_, err = sess.Wait(waitCtx)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestNewMobyClientRejectsNonUnixDockerHost(t *testing.T) {
+	for _, bad := range []string{"tcp://127.0.0.1:2375", "http://localhost:2375", "unix://"} {
+		t.Setenv("DOCKER_HOST", bad)
+		if _, err := NewMobyClient(); err == nil {
+			t.Fatalf("expected error for DOCKER_HOST=%q", bad)
+		}
+	}
+}
+
+func TestMobyExecInteractiveHTTP200Fallback(t *testing.T) {
+	leftover := []byte("# ")
+	srv := newMockDockerPTYServer(t, leftover)
+	srv.startCode = http.StatusOK
+
+	t.Setenv("DOCKER_HOST", "unix://"+srv.sockPath)
+	cli, err := NewMobyClient()
+	if err != nil {
+		t.Fatalf("NewMobyClient: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	sess, err := cli.ExecInteractive(ctx, "ctr-1", []string{"/bin/sh"}, nil, 24, 80)
+	if err != nil {
+		t.Fatalf("ExecInteractive 200 fallback: %v", err)
+	}
+	defer sess.Close()
+
+	got := make([]byte, len(leftover))
+	if _, err := io.ReadFull(sess, got); err != nil {
+		t.Fatalf("ReadFull leftover: %v", err)
+	}
+	if !bytes.Equal(got, leftover) {
+		t.Fatalf("expected %q, got %q", leftover, got)
 	}
 }

@@ -3,13 +3,13 @@ package terminal
 import (
 	"bytes"
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,16 +141,25 @@ func TestCloudShellPTYStreamingResizeRegionAndHomeVolume(t *testing.T) {
 	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"resize","cols":140,"rows":42}`)); err != nil {
 		t.Fatalf("conn.Write resize: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(ptySess.Resizes()) > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	// Invalid resize frame (cols=0, rows=0) -> ignored (not clamped to 1x1, not written to stdin).
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"resize","cols":0,"rows":0}`)); err != nil {
+		t.Fatalf("conn.Write zero resize: %v", err)
+	}
+	// Sentinel after resize proves neither resize control frame leaked to PTY stdin.
+	sentinel := []byte("SENTINEL\n")
+	if err := conn.Write(ctx, websocket.MessageBinary, sentinel); err != nil {
+		t.Fatalf("conn.Write sentinel: %v", err)
+	}
+	msgType, got, err = conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("conn.Read sentinel: %v", err)
+	}
+	if msgType != websocket.MessageBinary || !bytes.Equal(got, sentinel) {
+		t.Fatalf("resize control frame leaked to PTY stdin: type=%v data=%q", msgType, got)
 	}
 	resizes := ptySess.Resizes()
 	if len(resizes) != 1 || resizes[0].Rows != 42 || resizes[0].Cols != 140 {
-		t.Fatalf("expected PTY resize 42x140, got %+v", resizes)
+		t.Fatalf("expected exactly 1 PTY resize 42x140 (0x0 ignored), got %+v", resizes)
 	}
 
 	// Verify CloudShell volume, mount, label, region, and env.
@@ -166,8 +175,11 @@ func TestCloudShellPTYStreamingResizeRegionAndHomeVolume(t *testing.T) {
 	if !slices.Contains(ctrSpec.Binds, volName+":/root") {
 		t.Fatalf("expected volume bind %s:/root, got %v", volName, ctrSpec.Binds)
 	}
-	if !slices.Contains(ctrSpec.Env, "AWS_DEFAULT_REGION=eu-west-1") || !slices.Contains(ctrSpec.Env, "AWS_REGION=eu-west-1") {
-		t.Fatalf("expected eu-west-1 in container env, got %v", ctrSpec.Env)
+	// Container base env must NOT carry caller credentials (prevents stale token inheritance).
+	for _, e := range ctrSpec.Env {
+		if strings.HasPrefix(e, "AWS_ACCESS_KEY_ID=") || strings.HasPrefix(e, "AWS_SECRET_ACCESS_KEY=") || strings.HasPrefix(e, "AWS_SESSION_TOKEN=") {
+			t.Fatalf("container base env must not contain caller credential %q", e)
+		}
 	}
 	if len(fake.InteractiveExecs) != 1 {
 		t.Fatalf("expected 1 interactive exec, got %d", len(fake.InteractiveExecs))
@@ -222,6 +234,74 @@ func TestCloudShellInvalidRegionFallsBackToPrimary(t *testing.T) {
 	}
 }
 
+func TestCloudShellRoleSwitchClearsStaleToken(t *testing.T) {
+	sess, fake, _, h, _ := setupTerminalTestEnv(t, []string{"us-east-1"})
+	var curCaller atomic.Pointer[sts.CallerIdentity]
+	h.SetCallerResolver(func(_ *http.Request, _ string) *sts.CallerIdentity { return curCaller.Load() })
+	started := make(chan []string, 3)
+	fake.ExecInteractiveFn = func(_ context.Context, _ string, _, env []string, _, _ int) (dockerctl.PTYSession, error) {
+		started <- append([]string(nil), env...)
+		return dockerctl.NewFakePTYSession("exec-role"), nil
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(h.ServeCloudShell))
+	defer srv.Close()
+	host := sess.ID + ".console.localhost:8080"
+
+	waitExecEnv := func() []string {
+		t.Helper()
+		select {
+		case env := <-started:
+			return env
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for ExecInteractive")
+			return nil
+		}
+	}
+
+	// 1. Session with AWS_SESSION_TOKEN.
+	curCaller.Store(&sts.CallerIdentity{
+		SessionID:       sess.ID,
+		AccountID:       "111111111111",
+		AccessKeyID:     "ASIA-ROLE",
+		SecretAccessKey: "SEC-ROLE",
+		SessionToken:    "TOK-STALE",
+	})
+	c1 := dialWS(t, srv.URL, "/ws/terminal/cloudshell", host)
+	env1 := waitExecEnv()
+	_ = c1.Close(websocket.StatusNormalClosure, "bye")
+
+	// 2. Switch to permanent IAM user without SessionToken -> must explicitly pass empty AWS_SESSION_TOKEN=.
+	curCaller.Store(&sts.CallerIdentity{
+		SessionID:       sess.ID,
+		AccountID:       "111111111111",
+		AccessKeyID:     "AKIA-USER",
+		SecretAccessKey: "SEC-USER",
+		SessionToken:    "",
+	})
+	c2 := dialWS(t, srv.URL, "/ws/terminal/cloudshell", host)
+	env2 := waitExecEnv()
+	_ = c2.Close(websocket.StatusNormalClosure, "bye")
+
+	// 3. Nil caller -> all 3 credential vars explicitly cleared.
+	curCaller.Store(nil)
+	c3 := dialWS(t, srv.URL, "/ws/terminal/cloudshell", host)
+	env3 := waitExecEnv()
+	_ = c3.Close(websocket.StatusNormalClosure, "bye")
+
+	if !slices.Contains(env1, "AWS_SESSION_TOKEN=TOK-STALE") {
+		t.Fatalf("expected TOK-STALE on first exec, got %v", env1)
+	}
+	if !slices.Contains(env2, "AWS_SESSION_TOKEN=") {
+		t.Fatalf("expected explicit empty AWS_SESSION_TOKEN= on second exec, got %v", env2)
+	}
+	for _, k := range []string{"AWS_ACCESS_KEY_ID=", "AWS_SECRET_ACCESS_KEY=", "AWS_SESSION_TOKEN="} {
+		if !slices.Contains(env3, k) {
+			t.Fatalf("expected %q on nil-caller exec, got %v", k, env3)
+		}
+	}
+}
+
 func TestServeEC2OwnershipAndStateGuardsAndPTY(t *testing.T) {
 	sess, fake, ec2Store, h, _ := setupTerminalTestEnv(t, []string{"us-east-1"})
 	ctx := context.Background()
@@ -235,6 +315,17 @@ func TestServeEC2OwnershipAndStateGuardsAndPTY(t *testing.T) {
 
 	host := sess.ID + ".console.localhost:8080"
 	origin := "http://" + host
+
+	// callerResolver returning nil -> 401 Unauthorized (fail closed).
+	h.SetCallerResolver(func(_ *http.Request, _ string) *sts.CallerIdentity { return nil })
+	reqNil := httptest.NewRequest(http.MethodGet, "/ws/terminal/ec2/i-run", nil)
+	reqNil.Host = host
+	reqNil.Header.Set("Origin", origin)
+	recNil := httptest.NewRecorder()
+	h.ServeEC2(recNil, reqNil, "i-run")
+	if recNil.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when callerResolver returns nil, got %d %s", recNil.Code, recNil.Body.String())
+	}
 
 	// Cross-account caller -> 403.
 	h.SetCallerResolver(func(_ *http.Request, _ string) *sts.CallerIdentity {
@@ -288,11 +379,11 @@ func TestServeEC2OwnershipAndStateGuardsAndPTY(t *testing.T) {
 	if mt != websocket.MessageBinary || string(data) != "ec2-ready\r\n" {
 		t.Fatalf("unexpected EC2 output: type=%v data=%q", mt, data)
 	}
-	// Closing PTY from shell side closes WS cleanly.
+	// Closing PTY from shell side closes WS cleanly with StatusNormalClosure (1000).
 	_ = ptySess.Close()
 	_, _, err = conn.Read(rctx)
-	if err == nil && err != io.EOF {
-		t.Fatalf("expected WS read error after PTY close")
+	if status := websocket.CloseStatus(err); status != websocket.StatusNormalClosure {
+		t.Fatalf("expected WS StatusNormalClosure (1000) on PTY EOF, got status=%v err=%v", status, err)
 	}
 }
 

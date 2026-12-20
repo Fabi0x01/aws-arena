@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
@@ -55,12 +56,18 @@ func initialPTYSize(r *http.Request) (rows, cols int) {
 	return rows, cols
 }
 
-func parseResizeMessage(data []byte) (cols, rows int, ok bool) {
+// parseResizeMessage parses a JSON resize control frame.
+// Returns isResize=true when type=="resize"; if cols<=0 or rows<=0, ok is false
+// so the invalid control frame is ignored rather than clamped or sent to stdin.
+func parseResizeMessage(data []byte) (cols, rows int, ok bool, isResize bool) {
 	var msg resizeControlMsg
 	if err := json.Unmarshal(data, &msg); err != nil || msg.Type != "resize" {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
-	return clampInt(msg.Cols, 1, maxPTYCols), clampInt(msg.Rows, 1, maxPTYRows), true
+	if msg.Cols <= 0 || msg.Rows <= 0 {
+		return 0, 0, false, true
+	}
+	return clampInt(msg.Cols, 1, maxPTYCols), clampInt(msg.Rows, 1, maxPTYRows), true, true
 }
 
 func bridgePTY(ctx context.Context, conn *websocket.Conn, ptySess dockerctl.PTYSession) {
@@ -91,6 +98,9 @@ func bridgePTY(ctx context.Context, conn *websocket.Conn, ptySess dockerctl.PTYS
 				}
 			}
 			if err != nil {
+				if bridgeCtx.Err() == nil {
+					_ = conn.Close(websocket.StatusNormalClosure, "bye")
+				}
 				return
 			}
 		}
@@ -102,8 +112,12 @@ func bridgePTY(ctx context.Context, conn *websocket.Conn, ptySess dockerctl.PTYS
 			break
 		}
 		if msgType == websocket.MessageText {
-			if cols, rows, ok := parseResizeMessage(data); ok {
-				_ = ptySess.Resize(bridgeCtx, rows, cols)
+			if cols, rows, ok, isResize := parseResizeMessage(data); isResize {
+				if ok {
+					rctx, rcancel := context.WithTimeout(bridgeCtx, 3*time.Second)
+					_ = ptySess.Resize(rctx, rows, cols)
+					rcancel()
+				}
 				continue
 			}
 			// Backward compatibility: non-resize text frames are forwarded as raw stdin.
@@ -232,18 +246,11 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 	} else if h.defaultCaller != nil {
 		caller = h.defaultCaller(sess.ID)
 	}
-	env := []string{
+	// Keep container base env free of caller credentials so role switches never inherit stale tokens.
+	baseEnv := []string{
 		"AWS_ENDPOINT_URL=http://aws-arena-core:4566",
-		"AWS_DEFAULT_REGION=" + region,
-		"AWS_REGION=" + region,
 		"TERM=xterm-256color",
 		"HOME=/root",
-	}
-	if caller != nil {
-		env = append(env, "AWS_ACCESS_KEY_ID="+caller.AccessKeyID, "AWS_SECRET_ACCESS_KEY="+caller.SecretAccessKey)
-		if caller.SessionToken != "" {
-			env = append(env, "AWS_SESSION_TOKEN="+caller.SessionToken)
-		}
 	}
 	if _, err := h.docker.RunContainer(ctx, dockerctl.ContainerSpec{
 		Name:        csName,
@@ -253,15 +260,36 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 		SecurityOpt: []string{"no-new-privileges"},
 		PidsLimit:   256,
 		Binds:       []string{homeVol + ":/root"},
-		Env:         env,
+		Env:         baseEnv,
 		Labels:      labels,
 	}); err != nil && !strings.Contains(err.Error(), "already in use") {
 		_ = conn.Write(ctx, websocket.MessageText, []byte("CloudShell failed to start: "+err.Error()+"\r\n"))
 		return
 	}
 
+	execEnv := []string{
+		"AWS_ENDPOINT_URL=http://aws-arena-core:4566",
+		"AWS_DEFAULT_REGION=" + region,
+		"AWS_REGION=" + region,
+		"TERM=xterm-256color",
+		"HOME=/root",
+	}
+	if caller != nil {
+		execEnv = append(execEnv,
+			"AWS_ACCESS_KEY_ID="+caller.AccessKeyID,
+			"AWS_SECRET_ACCESS_KEY="+caller.SecretAccessKey,
+			"AWS_SESSION_TOKEN="+caller.SessionToken,
+		)
+	} else {
+		execEnv = append(execEnv,
+			"AWS_ACCESS_KEY_ID=",
+			"AWS_SECRET_ACCESS_KEY=",
+			"AWS_SESSION_TOKEN=",
+		)
+	}
+
 	rows, cols := initialPTYSize(r)
-	ptySess, err := h.docker.ExecInteractive(ctx, csName, []string{"/bin/bash", "-l"}, env, rows, cols)
+	ptySess, err := h.docker.ExecInteractive(ctx, csName, []string{"/bin/bash", "-l"}, execEnv, rows, cols)
 	if err != nil {
 		_ = conn.Write(ctx, websocket.MessageText, []byte("CloudShell PTY failed: "+err.Error()+"\r\n"))
 		return
@@ -283,6 +311,10 @@ func (h *Handler) ServeEC2(w http.ResponseWriter, r *http.Request, instanceID st
 	var caller *sts.CallerIdentity
 	if h.callerResolver != nil {
 		caller = h.callerResolver(r, sess.ID)
+		if caller == nil {
+			http.Error(w, "no active caller identity", http.StatusUnauthorized)
+			return
+		}
 	} else if h.defaultCaller != nil {
 		caller = h.defaultCaller(sess.ID)
 	}
