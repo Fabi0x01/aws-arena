@@ -933,6 +933,7 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		s.dropCredToken(taskARN, credToken)
 		return Task{}, err
 	}
+	s.notifyStateChange(sid, task.AccountID, task.Region, "RunTask")
 
 	// Register IP target with ELBv2 Target Groups when launched for a service.
 	if s.elbv2 != nil && task.PrivateIP != "" {
@@ -993,7 +994,11 @@ func (s *Service) stopTaskInternalWithLBs(ctx context.Context, sid string, task 
 	for i := range task.Containers {
 		task.Containers[i].LastStatus = "STOPPED"
 	}
-	return s.store.PutTask(ctx, sid, *task)
+	err := s.store.PutTask(ctx, sid, *task)
+	if err == nil {
+		s.notifyStateChange(sid, task.AccountID, task.Region, "StopTask")
+	}
+	return err
 }
 
 func containsStr(slice []string, target string) bool {

@@ -44,6 +44,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/eks"
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
+	"github.com/Fabi0x01/aws-arena/backend/internal/events"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/imds"
@@ -141,6 +142,25 @@ func main() {
 	}
 	defer store.Close()
 	auditWriter := gateway.NewAuditWriter(store)
+	eventBroker := events.NewBroker()
+	auditWriter.SetOnAudit(func(ev gateway.AuditEvent) {
+		eventBroker.PublishAudit(events.AuditEvent{
+			SessionID:     ev.SessionID,
+			AccountID:     ev.AccountID,
+			Region:        ev.Region,
+			Service:       ev.Service,
+			Action:        ev.Action,
+			PrincipalARN:  ev.PrincipalARN,
+			SourceIP:      ev.SourceIP,
+			SourceVpce:    ev.SourceVpce,
+			Allowed:       ev.Allowed,
+			ErrorCode:     ev.ErrorCode,
+			DenyReason:    ev.DenyReason,
+			MatchedSource: ev.MatchedSource,
+			ResourceARNs:  ev.ResourceARNs,
+			Timestamp:     ev.Timestamp.UTC().Format(time.RFC3339),
+		})
+	})
 	defer func() {
 		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer drainCancel()
@@ -228,6 +248,7 @@ func main() {
 	sniCertCache := make(map[string]*tls.Certificate)
 
 	sm := arena.NewSessionManager(store, docker, emu, func(ctx context.Context, sid string) error {
+		eventBroker.BroadcastSessionExpired(sid, "stopped")
 		defaultCallersMu.Lock()
 		delete(defaultCallers, sid)
 		defaultCallersMu.Unlock()
@@ -362,6 +383,34 @@ func main() {
 	})
 	rec.SetPostReconcileHook(func(rctx context.Context, sid string) {
 		ecsSvc.ReconcileTaskSecurityGroups(rctx, sid)
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			Service:   "ec2",
+			Operation: "Reconcile",
+		})
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			Service:   "vpc",
+			Operation: "Reconcile",
+		})
+	})
+	ecsSvc.SetOnStateChange(func(sid, acct, reg, op string) {
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   "ecs",
+			Operation: op,
+		})
+	})
+	eksSvc.SetOnStateChange(func(sid, acct, reg, op string) {
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   "eks",
+			Operation: op,
+		})
 	})
 
 	if n, err := sm.SweepOrphans(ctx); err == nil && n > 0 {
@@ -374,6 +423,15 @@ func main() {
 
 	route53Svc = route53.NewService(ec2Store)
 	r53Prober := route53.NewHealthCheckProber(route53Svc, 15*time.Second)
+	r53Prober.SetOnStateChange(func(sid, acct, reg, op string) {
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   "route53",
+			Operation: op,
+		})
+	})
 	defer r53Prober.StopAll()
 	route53Svc.SetProber(r53Prober)
 	route53Svc.SetOnChange(func(sid string) {
@@ -391,6 +449,22 @@ func main() {
 	asgSvc.SetTargetHealthChecker(asgHealthAdapter{elb: elbv2Svc})
 	asgSvc.SetOnReconcile(func(sid string) {
 		go func() { _ = rec.ReconcileNow(ctx, sid) }()
+	})
+	asgSvc.SetOnStateChange(func(sid, acct, reg, op string) {
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   "autoscaling",
+			Operation: op,
+		})
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   "ec2",
+			Operation: op,
+		})
 	})
 	wafAssocSvc = wafassoc.NewService(ec2Store)
 	efsmtSvc := efsmt.NewService(ec2Store)
@@ -1026,15 +1100,56 @@ func main() {
 		S3PutPolicyEval:     newCloudTrailS3PutPolicyEval(iamStore, eval, orgsStore),
 	})
 	ctDelivery.SetBeforeReadHook(auditWriter.Flush)
+	eventBridge.SetOnStateChange(func(sid, acct, reg, svc, op string) {
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   svc,
+			Operation: op,
+		})
+	})
+	sseResourceHook := func(sessID, acctID, region, service, op string, r *http.Request, _ []byte, status int) {
+		if status >= 400 || sessID == "" || op == "" {
+			return
+		}
+		if r != nil && gateway.IsInternalCall(r.Context()) {
+			return
+		}
+		if service == "cloudtrail" && op == "LookupEvents" {
+			return
+		}
+		if events.IsReadOnlyOperation(op) {
+			return
+		}
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sessID,
+			AccountID: acctID,
+			Region:    region,
+			Service:   service,
+			Operation: op,
+		})
+	}
 	gw.AddPostResponseHook(edgePostHook)
 	gw.AddPostResponseHook(ctDelivery.HandlePostResponse)
+	gw.AddPostResponseHook(sseResourceHook)
 	gw.AddPostResponseHookFull(eventBridge.HandlePostResponse)
 	internalGW.AddPostResponseHook(edgePostHook)
 	internalGW.AddPostResponseHook(ctDelivery.HandlePostResponse)
+	internalGW.AddPostResponseHook(sseResourceHook)
 	internalGW.AddPostResponseHookFull(eventBridge.HandlePostResponse)
 	lambdaSvc.SetGateway(gw)
 	lambdaSvc.SetSTS(stsSvc)
 	lambdaPoller = lambda.NewPoller(lambdaSvc, gw, stsSvc)
+	lambdaPoller.SetOnStateChange(func(sid, acct, reg, op string) {
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   "lambda",
+			Operation: op,
+		})
+	})
 	lambdaSvc.SetPoller(lambdaPoller)
 	shipCWLogs := func(lctx context.Context, sid, acct, reg, logGroup, streamName, message string) {
 		caller := seedCaller(sid)
@@ -1167,6 +1282,7 @@ func main() {
 		Edge:          edgeBridge,
 		Terminal:      termHandler,
 		SSM:           ssmSvc,
+		Events:        eventBroker,
 		DefaultCaller: seedCaller,
 	})
 	imdsSrv = imds.NewServer(ec2Store, iamStore, stsSvc, func() string {

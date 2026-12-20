@@ -434,6 +434,8 @@ func (m *Manager) dispatchTarget(ctx context.Context, sid, acct, reg, svcPrincip
 		}
 		if err := m.lambdaInvoker(ctx, sid, fnAcct, fnReg, fnName, payload, true); err != nil {
 			log.Printf("bridge %s: failed invoking Lambda %s: %v", svcPrincipal, t.ARN, err)
+		} else {
+			m.notifyStateChange(sid, fnAcct, fnReg, "lambda", "Invoke")
 		}
 		return
 	}
@@ -464,6 +466,8 @@ func (m *Manager) dispatchTarget(ctx context.Context, sid, acct, reg, svcPrincip
 		}
 		if err := m.ecsRunner(ctx, sid, clAcct, clReg, req); err != nil {
 			log.Printf("bridge %s: ECS RunTask failed on %s: %v", svcPrincipal, t.ARN, err)
+		} else {
+			m.notifyStateChange(sid, clAcct, clReg, "ecs", "RunTask")
 		}
 		return
 	}

@@ -95,6 +95,7 @@ type Manager struct {
 	nowFn               func() time.Time
 
 	mu             sync.Mutex
+	onStateChange  func(sessionID, accountID, region, service, op string)
 	sessions       map[string]*sessionState
 	stopping       map[string]*sessionState
 	s3Notifs       map[string]*s3NotifEntry   // key: sid|acct|reg|bucket
@@ -147,6 +148,22 @@ func NewManager(cfg Config) *Manager {
 
 func (m *Manager) now() time.Time {
 	return m.nowFn().UTC()
+}
+
+// SetOnStateChange registers an optional callback invoked outside locks when an alarm changes state or S3/EventBridge dispatches.
+func (m *Manager) SetOnStateChange(fn func(sessionID, accountID, region, service, op string)) {
+	m.mu.Lock()
+	m.onStateChange = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyStateChange(sid, acct, reg, service, op string) {
+	m.mu.Lock()
+	fn := m.onStateChange
+	m.mu.Unlock()
+	if fn != nil {
+		fn(sid, acct, reg, service, op)
+	}
 }
 
 // StartSession starts background schedule, metric flush, and alarm evaluation loops for sid.

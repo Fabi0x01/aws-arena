@@ -29,6 +29,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/edge"
 	"github.com/Fabi0x01/aws-arena/backend/internal/eks"
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
+	"github.com/Fabi0x01/aws-arena/backend/internal/events"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
@@ -104,6 +105,7 @@ type Deps struct {
 	Edge          *edge.Bridge
 	Terminal      *terminal.Handler
 	SSM           *ssm.Service
+	Events        *events.Broker
 	DefaultCaller func(sessionID string) *sts.CallerIdentity
 }
 
@@ -120,6 +122,8 @@ func New(deps Deps) *Handler {
 }
 
 func (h *Handler) routes() {
+	h.mux.HandleFunc("GET /api/console/events", h.handleEventsSSE)
+
 	h.mux.HandleFunc("GET /api/console/capabilities", func(w http.ResponseWriter, _ *http.Request) {
 		raw, err := h.deps.Registry.MarshalJSON()
 		if err != nil {

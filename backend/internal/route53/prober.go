@@ -57,6 +57,7 @@ type HealthCheckProber struct {
 	mu             sync.RWMutex
 	allowLoopback  bool
 	airGappedCheck func(sessionID string) bool
+	onStateChange  func(sessionID, accountID, region, op string)
 	stopEpoch      uint64
 	generations   map[string]uint64
 	statuses      map[string]map[string]HealthCheckStatus // sessionID -> hcID -> status
@@ -89,6 +90,13 @@ func (p *HealthCheckProber) SetAllowLoopbackForTest(allow bool) {
 func (p *HealthCheckProber) SetAirGappedCheck(fn func(sessionID string) bool) {
 	p.mu.Lock()
 	p.airGappedCheck = fn
+	p.mu.Unlock()
+}
+
+// SetOnStateChange registers an optional callback invoked outside locks when a health check status transitions.
+func (p *HealthCheckProber) SetOnStateChange(fn func(sessionID, accountID, region, op string)) {
+	p.mu.Lock()
+	p.onStateChange = fn
 	p.mu.Unlock()
 }
 
@@ -296,6 +304,8 @@ func (p *HealthCheckProber) ProbeNow(ctx context.Context, sessionID string) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	activeIDs := make(map[string]bool, len(hcs))
 	changed := false
+	type hcChange struct{ acct string }
+	var changes []hcChange
 
 	for _, hc := range hcs {
 		if ctx.Err() != nil {
@@ -344,8 +354,10 @@ func (p *HealthCheckProber) ProbeNow(ctx context.Context, sessionID string) {
 
 		if hadPrev && prev.Healthy != next.Healthy {
 			changed = true
+			changes = append(changes, hcChange{acct: hc.AccountID})
 		} else if !hadPrev && !next.Healthy {
 			changed = true
+			changes = append(changes, hcChange{acct: hc.AccountID})
 		}
 	}
 
@@ -364,8 +376,17 @@ func (p *HealthCheckProber) ProbeNow(ctx context.Context, sessionID string) {
 	}
 	p.mu.Unlock()
 
+	p.mu.RLock()
+	onStateChange := p.onStateChange
+	p.mu.RUnlock()
+
 	if changed {
 		p.svc.notifyChange(sessionID)
+		if onStateChange != nil {
+			for _, ch := range changes {
+				onStateChange(sessionID, ch.acct, "us-east-1", "HealthCheckStatusChanged")
+			}
+		}
 	}
 }
 

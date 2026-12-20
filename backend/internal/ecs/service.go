@@ -71,6 +71,7 @@ type Service struct {
 	airGapped     bool
 	logSink       LogSinkFunc
 	scpLookup     SCPLookupFunc
+	onStateChange func(sessionID, accountID, region, op string)
 	reconciler    map[string]context.CancelFunc
 	nudgeCh       map[string]chan struct{}
 	shippers      map[string]context.CancelFunc
@@ -140,6 +141,22 @@ func (s *Service) SetActiveSessionFunc(fn func() string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.activeSession = fn
+}
+
+// SetOnStateChange registers an optional callback invoked outside locks when ECS tasks/services change state.
+func (s *Service) SetOnStateChange(fn func(sessionID, accountID, region, op string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onStateChange = fn
+}
+
+func (s *Service) notifyStateChange(sid, acct, reg, op string) {
+	s.mu.RLock()
+	fn := s.onStateChange
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(sid, acct, reg, op)
+	}
 }
 
 func (s *Service) sessionRecLock(sid string) *sync.Mutex {
@@ -509,6 +526,7 @@ func (s *Service) reconcileServicesLocked(ctx context.Context, sid string) {
 						if len(fresh.Events) == 0 || fresh.Events[0].Message != failMsg {
 							appendServiceEvent(&fresh, failMsg)
 							_ = s.store.Put(ctx, sid, fresh.AccountID, fresh.Region, "service", fresh.ServiceArn, fresh)
+							s.notifyStateChange(sid, fresh.AccountID, fresh.Region, "UpdateService")
 						}
 					} else if started > 0 {
 						appendServiceEvent(&fresh, fmt.Sprintf("(service %s) has started %d task(s).", fresh.ServiceName, started))
