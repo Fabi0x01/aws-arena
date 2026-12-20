@@ -55,6 +55,10 @@ RUN set -eux; \
     chmod 0755 /usr/local/bin/terraform; \
     rm -f /tmp/terraform.zip
 
+# AL2023-minimal ships /root as 0550; with CapDrop=["ALL"] (no CAP_DAC_OVERRIDE),
+# even uid 0 cannot write to a 0550 home directory or named volume initialized from it.
+RUN chmod 0700 /root
+
 ENV TERM=xterm-256color \
     HOME=/root
 
