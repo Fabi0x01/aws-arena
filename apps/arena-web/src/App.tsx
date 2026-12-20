@@ -25,6 +25,9 @@ import { ScenarioCard } from "./components/ScenarioCard";
 import { ActiveSessionView } from "./components/ActiveSessionView";
 import { BootLogStream } from "./components/BootLogStream";
 import { AIStudioPanel } from "./components/AIStudioPanel";
+import { StudyGuidesPanel } from "./components/StudyGuidesPanel";
+import { ExamSimulatorPanel } from "./components/ExamSimulatorPanel";
+import { ScenarioPacksPanel } from "./components/ScenarioPacksPanel";
 
 const CERT_TRACKS = ["All", "SAA-C03", "SOA-C02", "DVA-C02", "SAP-C02", "SCS-C02", "ANS-C01"];
 
@@ -307,6 +310,41 @@ export default function App() {
                     onLaunch={async (id) => {
                       setActiveTab("bank");
                       await handleStart(id);
+                    }}
+                  />
+                ),
+              },
+              {
+                id: "study",
+                label: "Study Guides & FSRS",
+                content: (
+                  <StudyGuidesPanel
+                    onLaunchScenario={async (id) => {
+                      setActiveTab("bank");
+                      await handleStart(id);
+                    }}
+                  />
+                ),
+              },
+              {
+                id: "exams",
+                label: "Exam Simulator",
+                content: (
+                  <ExamSimulatorPanel
+                    onLaunchScenario={async (id) => {
+                      setActiveTab("bank");
+                      await handleStart(id);
+                    }}
+                  />
+                ),
+              },
+              {
+                id: "packs",
+                label: "Import / Export Packs",
+                content: (
+                  <ScenarioPacksPanel
+                    onImported={async () => {
+                      await reloadScenarios();
                     }}
                   />
                 ),

@@ -1,0 +1,32 @@
+id: m15-dva-xray-trace-group
+title: Create AWS X-Ray Group to Isolate Failing Traces
+domain: Operations
+difficulty: easy
+cert_tracks: [DVA-C02, SOA-C02]
+estimated_minutes: 10
+summary: Create an X-Ray trace group named FaultyPayments filtering traces with fault = true.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Developers need a focused X-Ray service map for failing payment requests.
+  Create an X-Ray Group named `FaultyPayments` with filter expression `fault = true`.
+hints:
+  - Run `xray create-group --group-name FaultyPayments --filter-expression 'fault = true'`.
+setup_steps:
+  - id: grp_seed
+    type: aws.call
+    service: xray
+    action: CreateGroup
+    params: { GroupName: AllTraffic, FilterExpression: "duration >= 0" }
+solution_steps:
+  - id: grp
+    type: aws.call
+    service: xray
+    action: CreateGroup
+    params: { GroupName: FaultyPayments, FilterExpression: "fault = true" }
+checks:
+  - id: xr_ok
+    label: X-Ray group FaultyPayments exists
+    type: aws_resource_assert
+    params: { kind: xray_group, name: FaultyPayments }

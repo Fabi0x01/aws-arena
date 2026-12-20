@@ -1,0 +1,47 @@
+id: m15-dva-eventbridge-scheduler-cron
+title: Create Hourly EventBridge Scheduler Job
+domain: Serverless
+difficulty: medium
+cert_tracks: [DVA-C02, SOA-C02]
+estimated_minutes: 15
+summary: Schedule the hourly-billing-sync job using EventBridge Scheduler targeting an SQS queue.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The billing team needs an automated `rate(1 hour)` schedule named `hourly-billing-sync` sending jobs to `billing-jobs-q` using `ArenaSchedulerRole`.
+  Create the EventBridge Schedule.
+hints:
+  - Find the SQS queue ARN and `ArenaSchedulerRole` ARN.
+  - Run `scheduler create-schedule --name hourly-billing-sync --schedule-expression 'rate(1 hour)' --flexible-time-window Mode=OFF --target ...`.
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: ArenaSchedulerRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"scheduler.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: q
+    type: aws.call
+    service: sqs
+    action: CreateQueue
+    params: { QueueName: billing-jobs-q }
+solution_steps:
+  - id: sched
+    type: aws.call
+    service: scheduler
+    action: CreateSchedule
+    params:
+      Name: hourly-billing-sync
+      ScheduleExpression: "rate(1 hour)"
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:sqs:us-east-1:111111111111:billing-jobs-q
+        RoleArn: "{{role_arn}}"
+checks:
+  - id: sched_ok
+    label: EventBridge Schedule hourly-billing-sync exists
+    type: aws_resource_assert
+    params: { kind: schedule, name: hourly-billing-sync }

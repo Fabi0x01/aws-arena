@@ -1,0 +1,46 @@
+id: m15-dva-codebuild-project-iam
+title: Configure AWS CodeBuild Project with Service Role
+domain: Operations
+difficulty: medium
+cert_tracks: [DVA-C02, SAP-C02]
+estimated_minutes: 15
+summary: Create the orders-ci CodeBuild project wired to CodeCommit source and ArenaCodeBuildRole.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Repository `orders-ci-src` and IAM role `ArenaCodeBuildRole` exist, but the build project is missing.
+  Create a CodeBuild project named `orders-ci` using `ArenaCodeBuildRole`.
+hints:
+  - Run `codebuild create-project` with `serviceRole` set to `ArenaCodeBuildRole` ARN.
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: ArenaCodeBuildRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"codebuild.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: repo
+    type: aws.call
+    service: codecommit
+    action: CreateRepository
+    params: { repositoryName: orders-ci-src }
+    save: { clone_url: cloneUrlHttp }
+solution_steps:
+  - id: proj
+    type: aws.call
+    service: codebuild
+    action: CreateProject
+    params:
+      name: orders-ci
+      serviceRole: "{{role_arn}}"
+      source: { type: CODECOMMIT, location: "{{clone_url}}" }
+      artifacts: { type: NO_ARTIFACTS }
+      environment: { type: LINUX_CONTAINER, image: aws/codebuild/standard:7.0, computeType: BUILD_GENERAL1_SMALL }
+checks:
+  - id: proj_ok
+    label: CodeBuild project orders-ci exists
+    type: aws_resource_assert
+    params: { kind: codebuild_project, name: orders-ci }

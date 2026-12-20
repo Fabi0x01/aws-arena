@@ -1,0 +1,32 @@
+id: m15-saa-opensearch-domain-provision
+title: Provision Amazon OpenSearch Search Domain
+domain: Operations
+difficulty: easy
+cert_tracks: [SAA-C03, SOA-C02]
+estimated_minutes: 10
+summary: Create the arena-logs-search OpenSearch domain for centralized operational log search.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Platform engineering needs an OpenSearch domain named `arena-logs-search` for searchable application logs.
+  Create the domain.
+hints:
+  - Run `opensearch create-domain --domain-name arena-logs-search`.
+setup_steps:
+  - id: seed_lg
+    type: aws.call
+    service: logs
+    action: CreateLogGroup
+    params: { logGroupName: /aws/opensearch/arena-logs-search }
+solution_steps:
+  - id: dom
+    type: aws.call
+    service: es
+    action: CreateDomain
+    params: { DomainName: arena-logs-search }
+checks:
+  - id: dom_ok
+    label: OpenSearch domain arena-logs-search exists
+    type: aws_resource_assert
+    params: { kind: opensearch_domain, name: arena-logs-search }

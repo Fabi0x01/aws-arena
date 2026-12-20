@@ -1,0 +1,48 @@
+id: m15-soa-cloudformation-changeset-execute
+title: Execute Pending CloudFormation Change Set Safely
+domain: Operations
+difficulty: medium
+cert_tracks: [SOA-C02, SAP-C02]
+estimated_minutes: 15
+summary: Review and execute the pending CloudFormation Change Set on app-baseline-stack to add the audit bucket.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  A peer prepared Change Set `add-audit-bucket` on stack `app-baseline-stack` to provision `arena-cfn-audit-m15`, but it has not been executed yet.
+  Execute `add-audit-bucket` so the stack updates cleanly.
+hints:
+  - Inspect pending changes with `cloudformation describe-change-set`.
+  - Run `cloudformation execute-change-set --stack-name app-baseline-stack --change-set-name add-audit-bucket`.
+setup_steps:
+  - id: base_stack
+    type: aws.call
+    service: cloudformation
+    action: CreateStack
+    params:
+      StackName: app-baseline-stack
+      TemplateBody: '{"AWSTemplateFormatVersion":"2010-09-09","Resources":{"PrimaryBucket":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"arena-cfn-primary-m15"}}}}'
+  - id: cs
+    type: aws.call
+    service: cloudformation
+    action: CreateChangeSet
+    params:
+      StackName: app-baseline-stack
+      ChangeSetName: add-audit-bucket
+      ChangeSetType: UPDATE
+      TemplateBody: '{"AWSTemplateFormatVersion":"2010-09-09","Resources":{"PrimaryBucket":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"arena-cfn-primary-m15"}},"AuditBucket":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"arena-cfn-audit-m15"}}}}'
+solution_steps:
+  - id: exec
+    type: aws.call
+    service: cloudformation
+    action: ExecuteChangeSet
+    params: { StackName: app-baseline-stack, ChangeSetName: add-audit-bucket }
+checks:
+  - id: stack_ok
+    label: Stack app-baseline-stack completed update
+    type: aws_resource_assert
+    params: { kind: cfn_stack, name: app-baseline-stack, status: COMPLETE }
+  - id: audit_bkt
+    label: Audit bucket arena-cfn-audit-m15 provisioned
+    type: aws_resource_assert
+    params: { kind: s3_bucket, name: arena-cfn-audit-m15 }

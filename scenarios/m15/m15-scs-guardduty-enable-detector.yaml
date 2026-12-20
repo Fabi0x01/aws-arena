@@ -1,0 +1,34 @@
+id: m15-scs-guardduty-enable-detector
+title: Re-Enable Suspended Amazon GuardDuty Detector
+domain: Security
+difficulty: easy
+cert_tracks: [SCS-C02]
+estimated_minutes: 10
+summary: Enable the disabled GuardDuty threat detector so CloudTrail and VPC Flow Logs are monitored.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The account's GuardDuty detector was paused during maintenance (`Enable: false`).
+  Update the detector to re-enable threat detection.
+hints:
+  - List detectors with `guardduty list-detectors`.
+  - Run `guardduty update-detector --detector-id ... --enable`.
+setup_steps:
+  - id: det
+    type: aws.call
+    service: guardduty
+    action: CreateDetector
+    params: { enable: false }
+    save: { det_id: detectorId }
+solution_steps:
+  - id: enable
+    type: aws.call
+    service: guardduty
+    action: UpdateDetector
+    params: { DetectorId: "{{det_id}}", enable: true }
+checks:
+  - id: gd_ok
+    label: GuardDuty detector is ENABLED
+    type: aws_resource_assert
+    params: { kind: guardduty_detector, detector_id: "{{det_id}}" }

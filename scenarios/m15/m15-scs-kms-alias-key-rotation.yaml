@@ -1,0 +1,43 @@
+id: m15-scs-kms-alias-key-rotation
+title: Enable Automatic Rotation and Alias on KMS Key
+domain: Security
+difficulty: easy
+cert_tracks: [SCS-C02, SAA-C03]
+estimated_minutes: 10
+summary: Create alias/prod-data and enable automatic annual key rotation on the customer-managed KMS key.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The customer-managed KMS key for production data currently lacks a human-readable alias and has automatic rotation disabled.
+  Create `alias/prod-data` targeting the key and enable key rotation.
+hints:
+  - Use `kms create-alias --alias-name alias/prod-data --target-key-id ...`.
+  - Use `kms enable-key-rotation --key-id ...`.
+setup_steps:
+  - id: key
+    type: aws.call
+    service: kms
+    action: CreateKey
+    params: { Description: prod data key m15 }
+    save: { key_id: KeyId }
+solution_steps:
+  - id: alias
+    type: aws.call
+    service: kms
+    action: CreateAlias
+    params: { AliasName: alias/prod-data, TargetKeyId: "{{key_id}}" }
+  - id: rot
+    type: aws.call
+    service: kms
+    action: EnableKeyRotation
+    params: { KeyId: "{{key_id}}" }
+checks:
+  - id: alias_ok
+    label: KMS alias alias/prod-data exists
+    type: aws_resource_assert
+    params: { kind: kms_alias, name: alias/prod-data }
+  - id: rot_ok
+    label: Automatic KMS key rotation is enabled
+    type: aws_resource_assert
+    params: { kind: kms_rotation, key_id: "{{key_id}}" }

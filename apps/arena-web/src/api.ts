@@ -161,3 +161,267 @@ export async function saveCustomScenario(yamlText: string, source: "ai-studio" |
 export async function deleteCustomScenario(id: string): Promise<void> {
   await checkOK(await fetch(`/api/arena/studio/scenarios/${encodeURIComponent(id)}`, { method: "DELETE" }));
 }
+
+// --- M15: Study Guides & FSRS Spaced Repetition ---
+
+export interface DecisionRow {
+  scenario: string;
+  choice: string;
+  why: string;
+}
+
+export interface GuideChapter {
+  id: string;
+  title: string;
+  weight_percent: number;
+  summary: string;
+  key_concepts: string[];
+  decision_table: DecisionRow[];
+  cli_cheatsheet: string[];
+  related_scenario_ids: string[];
+}
+
+export interface TrackGuide {
+  code: string;
+  title: string;
+  level: string;
+  passing_score: number;
+  passing_percent: number;
+  exam_minutes: number;
+  overview: string;
+  chapters: GuideChapter[];
+}
+
+export interface Flashcard {
+  id: string;
+  track: string;
+  domain: string;
+  chapter_id: string;
+  front: string;
+  back: string;
+  tags?: string[];
+  related_scenario_id?: string;
+}
+
+export interface CardState {
+  card_id: string;
+  stability: number;
+  difficulty: number;
+  elapsed_days: number;
+  scheduled_days: number;
+  reps: number;
+  lapses: number;
+  state: string;
+  due_at: string;
+  last_review_at?: string;
+}
+
+export interface QueueItem {
+  card: Flashcard;
+  state: CardState;
+  interval_previews: Record<string, string>;
+}
+
+export interface TrackStudyStats {
+  track: string;
+  total: number;
+  due: number;
+  mastered: number;
+  mastery_percent: number;
+}
+
+export interface StudyStats {
+  total_cards: number;
+  due_count: number;
+  new_count: number;
+  learning_count: number;
+  review_count: number;
+  relearning_count: number;
+  reviewed_today: number;
+  mastery_percent: number;
+  by_track: TrackStudyStats[];
+}
+
+export interface QueueResponse {
+  items: QueueItem[];
+  stats: StudyStats;
+}
+
+export interface ReviewResponse {
+  card: CardState;
+  interval_label: string;
+  interval_previews: Record<string, string>;
+  stats: StudyStats;
+}
+
+export async function fetchStudyGuides(track = ""): Promise<TrackGuide[]> {
+  const qs = track && track !== "All" ? `?track=${encodeURIComponent(track)}` : "";
+  const res = await checkOK(await fetch(`/api/arena/study/guides${qs}`));
+  const data = await res.json();
+  return data.guides ?? [];
+}
+
+export async function fetchStudyQueue(track = "All", limit = 50): Promise<QueueResponse> {
+  const qs = new URLSearchParams({ track, limit: String(limit) }).toString();
+  const res = await checkOK(await fetch(`/api/arena/study/queue?${qs}`));
+  return res.json();
+}
+
+export async function submitFSRSReview(cardId: string, rating: 1 | 2 | 3 | 4): Promise<ReviewResponse> {
+  const res = await checkOK(await fetch("/api/arena/study/review", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ card_id: cardId, rating }),
+  }));
+  return res.json();
+}
+
+export async function resetStudyProgress(track?: string, cardId?: string): Promise<void> {
+  await checkOK(await fetch("/api/arena/study/reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ track: track && track !== "All" ? track : undefined, card_id: cardId }),
+  }));
+}
+
+// --- M15: Timed Exam Simulator ---
+
+export interface TrackExamInfo {
+  code: string;
+  title: string;
+  level: string;
+  passing_score: number;
+  passing_percent: number;
+  exam_minutes: number;
+  question_count: number;
+  card_count: number;
+}
+
+export interface PublicQuestion {
+  id: string;
+  track: string;
+  domain: string;
+  stem: string;
+  options: string[];
+  related_scenario_id?: string;
+}
+
+export interface GradedQuestion extends PublicQuestion {
+  user_answer: number | null;
+  correct_index: number;
+  is_correct: boolean;
+  explanation: string;
+}
+
+export interface DomainScore {
+  domain: string;
+  correct: number;
+  total: number;
+  percent: number;
+}
+
+export interface ExamAttemptSummary {
+  id: string;
+  track: string;
+  mode: "timed" | "practice";
+  time_limit_minutes: number;
+  status: "in_progress" | "submitted";
+  score_percent: number;
+  correct_count: number;
+  total_count: number;
+  passed: boolean;
+  passing_percent: number;
+  started_at: string;
+  submitted_at?: string;
+}
+
+export interface ExamDetailResponse {
+  attempt: ExamAttemptSummary;
+  questions?: PublicQuestion[];
+  graded_questions?: GradedQuestion[];
+  domain_scores?: Record<string, DomainScore>;
+}
+
+export async function fetchExamTracks(): Promise<{ tracks: TrackExamInfo[]; attempts: ExamAttemptSummary[] }> {
+  const res = await checkOK(await fetch("/api/arena/exams/tracks"));
+  const data = await res.json();
+  return { tracks: data.tracks ?? [], attempts: data.attempts ?? [] };
+}
+
+export async function startExam(req: {
+  track: string;
+  mode: "timed" | "practice";
+  question_count: number;
+  time_limit_minutes: number;
+}): Promise<ExamDetailResponse> {
+  const res = await checkOK(await fetch("/api/arena/exams/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+  }));
+  return res.json();
+}
+
+export async function getExam(id: string): Promise<ExamDetailResponse> {
+  const res = await checkOK(await fetch(`/api/arena/exams/${encodeURIComponent(id)}`));
+  return res.json();
+}
+
+export async function submitExam(id: string, answers: Record<string, number>): Promise<ExamDetailResponse> {
+  const res = await checkOK(await fetch(`/api/arena/exams/${encodeURIComponent(id)}/submit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ answers }),
+  }));
+  return res.json();
+}
+
+// --- M15: Scenario Pack Import / Export ---
+
+export interface PackItemIssue {
+  id: string;
+  reason: string;
+}
+
+export interface PackImportResult {
+  dry_run: boolean;
+  total: number;
+  imported: string[];
+  skipped?: PackItemIssue[];
+  errors?: PackItemIssue[];
+}
+
+export async function exportScenarioPack(params: {
+  scope: "custom" | "curated" | "all";
+  format: "json" | "yaml";
+  track?: string;
+}): Promise<{ text: string; filename: string; contentType: string }> {
+  const qs = new URLSearchParams({ scope: params.scope, format: params.format });
+  if (params.track && params.track !== "All") qs.set("track", params.track);
+  const res = await checkOK(await fetch(`/api/arena/packs/export?${qs.toString()}`));
+  const text = await res.text();
+  const ext = params.format === "yaml" ? "yaml" : "json";
+  return {
+    text,
+    filename: `aws-arena-${params.scope}${params.track && params.track !== "All" ? "-" + params.track.toLowerCase() : ""}.${ext}`,
+    contentType: res.headers.get("Content-Type") ?? "text/plain",
+  };
+}
+
+export async function importScenarioPack(req: {
+  format: "json" | "yaml" | "";
+  content: string;
+  overwrite: boolean;
+  dry_run: boolean;
+}): Promise<PackImportResult> {
+  const res = await fetch("/api/arena/packs/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+  });
+  const data = await res.json();
+  if (!res.ok && !("total" in data)) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data as PackImportResult;
+}

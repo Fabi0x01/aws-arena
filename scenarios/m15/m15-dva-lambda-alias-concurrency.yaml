@@ -1,0 +1,61 @@
+id: m15-dva-lambda-alias-concurrency
+title: Publish Lambda Version, Prod Alias, and Reserved Concurrency
+domain: Serverless
+difficulty: medium
+cert_tracks: [DVA-C02]
+estimated_minutes: 15
+summary: Stabilize checkout-fn deployments by publishing an immutable version, creating the prod alias, and setting reserved concurrency.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Function `checkout-fn` is invoked via `$LATEST` with unreserved concurrency.
+  Publish version `1`, create alias `prod` pointing to it, and set reserved concurrency to `5`.
+hints:
+  - Run `lambda publish-version --function-name checkout-fn`.
+  - Create alias `prod` and run `lambda put-function-concurrency --reserved-concurrent-executions 5`.
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: CheckoutLambdaRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: fn
+    type: aws.call
+    service: lambda
+    action: CreateFunction
+    params:
+      FunctionName: checkout-fn
+      Runtime: python3.12
+      Handler: index.handler
+      Role: "{{role_arn}}"
+      CodeText: "def handler(e, c): return {'ok': True}"
+solution_steps:
+  - id: ver
+    type: aws.call
+    service: lambda
+    action: PublishVersion
+    params: { FunctionName: checkout-fn }
+    save: { fn_ver: Version }
+  - id: alias
+    type: aws.call
+    service: lambda
+    action: CreateAlias
+    params: { FunctionName: checkout-fn, Name: prod, FunctionVersion: "{{fn_ver}}" }
+  - id: conc
+    type: aws.call
+    service: lambda
+    action: PutFunctionConcurrency
+    params: { FunctionName: checkout-fn, ReservedConcurrentExecutions: 5 }
+checks:
+  - id: alias_ok
+    label: Lambda alias prod exists on checkout-fn
+    type: aws_resource_assert
+    params: { kind: lambda_alias, function_name: checkout-fn, name: prod }
+  - id: conc_ok
+    label: Reserved concurrency is configured on checkout-fn
+    type: aws_resource_assert
+    params: { kind: lambda_concurrency, function_name: checkout-fn }

@@ -1,0 +1,34 @@
+id: m15-ans-tgw-blackhole-route
+title: Isolate Quarantine CIDR with Transit Gateway Blackhole Route
+domain: Networking
+difficulty: medium
+cert_tracks: [ANS-C01, SCS-C02]
+estimated_minutes: 15
+summary: Add an explicit blackhole route on the Transit Gateway route table to drop traffic to 10.99.0.0/16.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Security requires that the production Transit Gateway route table explicitly drops all traffic destined for the quarantine CIDR `10.99.0.0/16`.
+  Create a blackhole static route for `10.99.0.0/16` in the TGW route table.
+hints:
+  - List Transit Gateway route tables with `ec2 describe-transit-gateway-route-tables`.
+  - Run `ec2 create-transit-gateway-route --destination-cidr-block 10.99.0.0/16 --blackhole`.
+setup_steps:
+  - id: tgw
+    type: aws.call
+    service: ec2
+    action: CreateTransitGateway
+    params: { Description: prod-hub-tgw }
+    save: { tgw_id: TransitGatewayId, tgw_rtb_id: AssociationDefaultRouteTableId }
+solution_steps:
+  - id: bh
+    type: aws.call
+    service: ec2
+    action: CreateTransitGatewayRoute
+    params: { TransitGatewayRouteTableId: "{{tgw_rtb_id}}", DestinationCidrBlock: 10.99.0.0/16, Blackhole: "true" }
+checks:
+  - id: bh_ok
+    label: TGW route table has blackhole route for 10.99.0.0/16
+    type: aws_resource_assert
+    params: { kind: tgw_route, tgw_route_table_id: "{{tgw_rtb_id}}", destination_cidr: 10.99.0.0/16, route_type: blackhole }

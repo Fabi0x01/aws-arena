@@ -1,0 +1,55 @@
+id: m15-ans-route53-vpc-association
+title: Second Spoke VPC Missing Private Hosted Zone Association
+domain: Networking
+difficulty: medium
+cert_tracks: [ANS-C01, SAP-C02]
+estimated_minutes: 15
+summary: Associate the spoke VPC with the shared Route 53 private hosted zone to restore cross-VPC name resolution.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The shared services zone `corp.arena` resolves `db.corp.arena` inside the primary VPC, but the newly created spoke VPC cannot resolve it.
+  Associate the spoke VPC with the `corp.arena` private hosted zone.
+hints:
+  - Inspect the hosted zone associations with `route53 get-hosted-zone`.
+  - Run `route53 associate-vpc-with-hosted-zone` for the spoke VPC ID.
+setup_steps:
+  - id: vpc1
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.20.0.0/16 }
+    save: { vpc1_id: VpcId }
+  - id: vpc2
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.21.0.0/16 }
+    save: { vpc2_id: VpcId }
+  - id: zone
+    type: aws.call
+    service: route53
+    action: CreateHostedZone
+    params: { Name: corp.arena, PrivateZone: true, VPCId: "{{vpc1_id}}", VPCRegion: us-east-1, CallerReference: m15-phz-assoc }
+    save: { zone_id: Id }
+  - id: rec
+    type: aws.call
+    service: route53
+    action: ChangeResourceRecordSets
+    params: { HostedZoneId: "{{zone_id}}", ChangeAction: UPSERT, Name: db.corp.arena., Type: A, TTL: 300, Value: 10.20.5.10 }
+solution_steps:
+  - id: assoc
+    type: aws.call
+    service: route53
+    action: AssociateVPCWithHostedZone
+    params: { HostedZoneId: "{{zone_id}}", VPCId: "{{vpc2_id}}", VPCRegion: us-east-1 }
+checks:
+  - id: assoc_ok
+    label: Spoke VPC is associated with corp.arena private hosted zone
+    type: aws_resource_assert
+    params: { kind: route53_vpc_assoc, hosted_zone_id: "{{zone_id}}", vpc_id: "{{vpc2_id}}" }
+  - id: dns_ok
+    label: db.corp.arena resolves from spoke VPC
+    type: dns_resolve_assert
+    params: { hostname: db.corp.arena, vpc_id: "{{vpc2_id}}" }

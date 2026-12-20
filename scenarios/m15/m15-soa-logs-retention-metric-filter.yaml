@@ -1,0 +1,46 @@
+id: m15-soa-logs-retention-metric-filter
+title: Set Log Retention and Add Error Metric Filter
+domain: Operations
+difficulty: medium
+cert_tracks: [SOA-C02, DVA-C02]
+estimated_minutes: 15
+summary: Enforce a 30-day retention policy on /aws/arena/orders and attach an ERROR metric filter.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Log group `/aws/arena/orders` is set to never expire and has no metric filter for application errors.
+  Set retention to `30` days and create a metric filter named `OrderErrors` matching pattern `ERROR`.
+hints:
+  - Run `logs put-retention-policy --log-group-name /aws/arena/orders --retention-in-days 30`.
+  - Run `logs put-metric-filter` to emit metric `Errors` in namespace `Arena/Orders`.
+setup_steps:
+  - id: lg
+    type: aws.call
+    service: logs
+    action: CreateLogGroup
+    params: { logGroupName: /aws/arena/orders }
+solution_steps:
+  - id: ret
+    type: aws.call
+    service: logs
+    action: PutRetentionPolicy
+    params: { logGroupName: /aws/arena/orders, retentionInDays: 30 }
+  - id: mf
+    type: aws.call
+    service: logs
+    action: PutMetricFilter
+    params:
+      logGroupName: /aws/arena/orders
+      filterName: OrderErrors
+      filterPattern: ERROR
+      metricTransformations: [{ metricName: Errors, metricNamespace: Arena/Orders, metricValue: "1" }]
+checks:
+  - id: ret_ok
+    label: Log group retention is 30 days
+    type: aws_resource_assert
+    params: { kind: log_group_retention, name: /aws/arena/orders, retention_days: 30 }
+  - id: mf_ok
+    label: Metric filter OrderErrors exists
+    type: aws_resource_assert
+    params: { kind: log_metric_filter, log_group_name: /aws/arena/orders, name: OrderErrors }

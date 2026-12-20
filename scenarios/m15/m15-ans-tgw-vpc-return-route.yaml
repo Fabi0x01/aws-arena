@@ -1,0 +1,85 @@
+id: m15-ans-tgw-vpc-return-route
+title: Missing Return Route in Spoke VPC for Transit Gateway Traffic
+domain: Networking
+difficulty: hard
+cert_tracks: [ANS-C01, SAP-C02]
+estimated_minutes: 20
+summary: Restore bidirectional routing between two Transit Gateway spoke VPCs by adding the missing return route in VPC B.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Both VPC A (`10.30.0.0/16`) and VPC B (`10.31.0.0/16`) are attached to a shared Transit Gateway.
+  VPC A can reach `10.31.0.0/16`, but VPC B's route table is missing the return route to `10.30.0.0/16` via the Transit Gateway. Add it!
+hints:
+  - Inspect VPC B's route tables and the Transit Gateway ID.
+  - Use `ec2 create-route --route-table-id ... --destination-cidr-block 10.30.0.0/16 --transit-gateway-id ...`.
+setup_steps:
+  - id: tgw
+    type: aws.call
+    service: ec2
+    action: CreateTransitGateway
+    params: { Description: spoke-hub }
+    save: { tgw_id: TransitGatewayId }
+  - id: vpc_a
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.30.0.0/16 }
+    save: { vpc_a_id: VpcId }
+  - id: sub_a
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_a_id}}", CidrBlock: 10.30.1.0/24 }
+    save: { sub_a_id: SubnetId }
+  - id: rtb_a
+    type: aws.call
+    service: ec2
+    action: CreateRouteTable
+    params: { VpcId: "{{vpc_a_id}}" }
+    save: { rtb_a_id: RouteTableId }
+  - id: vpc_b
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.31.0.0/16 }
+    save: { vpc_b_id: VpcId }
+  - id: sub_b
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_b_id}}", CidrBlock: 10.31.1.0/24 }
+    save: { sub_b_id: SubnetId }
+  - id: rtb_b
+    type: aws.call
+    service: ec2
+    action: CreateRouteTable
+    params: { VpcId: "{{vpc_b_id}}" }
+    save: { rtb_b_id: RouteTableId }
+  - id: att_a
+    type: aws.call
+    service: ec2
+    action: CreateTransitGatewayVpcAttachment
+    params: { TransitGatewayId: "{{tgw_id}}", VpcId: "{{vpc_a_id}}", SubnetIds.1: "{{sub_a_id}}" }
+  - id: att_b
+    type: aws.call
+    service: ec2
+    action: CreateTransitGatewayVpcAttachment
+    params: { TransitGatewayId: "{{tgw_id}}", VpcId: "{{vpc_b_id}}", SubnetIds.1: "{{sub_b_id}}" }
+  - id: fwd_route
+    type: aws.call
+    service: ec2
+    action: CreateRoute
+    params: { RouteTableId: "{{rtb_a_id}}", DestinationCidrBlock: 10.31.0.0/16, TransitGatewayId: "{{tgw_id}}" }
+solution_steps:
+  - id: ret_route
+    type: aws.call
+    service: ec2
+    action: CreateRoute
+    params: { RouteTableId: "{{rtb_b_id}}", DestinationCidrBlock: 10.30.0.0/16, TransitGatewayId: "{{tgw_id}}" }
+checks:
+  - id: ret_ok
+    label: VPC B route table sends 10.30.0.0/16 to Transit Gateway
+    type: aws_resource_assert
+    params: { kind: route, vpc_id: "{{vpc_b_id}}", route_table_id: "{{rtb_b_id}}", destination_cidr: 10.30.0.0/16, target_prefix: tgw- }

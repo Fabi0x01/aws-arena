@@ -1,0 +1,42 @@
+id: m15-saa-s3-public-access-block-versioning
+title: Harden S3 Bucket with Block Public Access and Versioning
+domain: Storage
+difficulty: easy
+cert_tracks: [SAA-C03, SCS-C02]
+estimated_minutes: 10
+summary: Enable S3 Block Public Access and Versioning on the compliance archive bucket.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The newly created `arena-compliance-archive-m15` bucket lacks both S3 Block Public Access and Versioning.
+  Enable all four Block Public Access settings and turn on bucket Versioning (`Enabled`).
+hints:
+  - Run `s3api put-public-access-block` with all four booleans set to `true`.
+  - Run `s3api put-bucket-versioning --versioning-configuration Status=Enabled`.
+setup_steps:
+  - id: bkt
+    type: aws.call
+    service: s3
+    action: CreateBucket
+    params: { Bucket: arena-compliance-archive-m15 }
+solution_steps:
+  - id: pab
+    type: aws.call
+    service: s3
+    action: PutPublicAccessBlock
+    params: { Bucket: arena-compliance-archive-m15 }
+  - id: ver
+    type: aws.call
+    service: s3
+    action: PutBucketVersioning
+    params: { Bucket: arena-compliance-archive-m15, Status: Enabled }
+checks:
+  - id: pab_ok
+    label: S3 Block Public Access is enabled
+    type: aws_resource_assert
+    params: { kind: s3_public_access_block, name: arena-compliance-archive-m15 }
+  - id: ver_ok
+    label: S3 Versioning is Enabled
+    type: aws_resource_assert
+    params: { kind: s3_versioning, name: arena-compliance-archive-m15 }

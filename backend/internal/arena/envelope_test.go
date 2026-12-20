@@ -69,7 +69,7 @@ func TestRunStepsSubstitutesVarBindings(t *testing.T) {
 	}
 }
 
-func TestAllCuratedScenariosValid30(t *testing.T) {
+func TestAllCuratedScenariosValid62(t *testing.T) {
 	reg, err := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
 	if err != nil {
 		t.Fatalf("registry.Load: %v", err)
@@ -78,15 +78,29 @@ func TestAllCuratedScenariosValid30(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadScenarios: %v", err)
 	}
-	if len(scens) != 30 {
-		t.Fatalf("expected 30 curated scenarios across m1..m5, got %d", len(scens))
+	if len(scens) != 62 {
+		t.Fatalf("expected 62 curated scenarios across m1..m15, got %d", len(scens))
 	}
+	seen := map[string]bool{}
+	trackCounts := map[string]int{}
 	for _, sc := range scens {
+		if seen[sc.ID] {
+			t.Fatalf("duplicate scenario id %q", sc.ID)
+		}
+		seen[sc.ID] = true
 		if errs := ValidateScenarioEnvelope(sc, reg); len(errs) > 0 {
 			t.Fatalf("scenario %s failed validation: %v", sc.ID, errs)
 		}
 		if len(sc.CertTracks) == 0 {
 			t.Fatalf("scenario %s missing cert_tracks", sc.ID)
+		}
+		for _, tr := range sc.CertTracks {
+			trackCounts[tr]++
+		}
+	}
+	for _, tr := range []string{"SAA-C03", "SOA-C02", "DVA-C02", "SAP-C02", "SCS-C02", "ANS-C01"} {
+		if trackCounts[tr] < 8 {
+			t.Fatalf("expected at least 8 scenarios for track %s, got %d", tr, trackCounts[tr])
 		}
 	}
 }

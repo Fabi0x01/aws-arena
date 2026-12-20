@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -13,13 +14,16 @@ import (
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
+	"github.com/Fabi0x01/aws-arena/backend/internal/study"
+	"gopkg.in/yaml.v3"
 )
 
 type APIOptions struct {
-	Registry     *registry.Registry
-	CustomStore  *CustomScenarioStore
-	Progress     *ProgressStore
-	LLMFactory   func(StudioGenerateRequest) (LLMProvider, error)
+	Registry    *registry.Registry
+	CustomStore *CustomScenarioStore
+	Progress    *ProgressStore
+	Study       *study.Service
+	LLMFactory  func(StudioGenerateRequest) (LLMProvider, error)
 }
 
 func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Runner) http.Handler {
@@ -380,6 +384,118 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 	})
+
+	// --- Scenario Pack Import / Export ---
+	mux.HandleFunc("GET /api/arena/packs/export", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+		if format != "yaml" && format != "yml" {
+			format = "json"
+		}
+		scope := strings.ToLower(strings.TrimSpace(q.Get("scope")))
+		if scope == "" {
+			scope = "custom"
+		}
+		track := strings.TrimSpace(q.Get("track"))
+		var ids []string
+		if rawIDs := strings.TrimSpace(q.Get("ids")); rawIDs != "" {
+			ids = strings.Split(rawIDs, ",")
+		}
+		var customEnvs []ScenarioEnvelope
+		if opts.CustomStore != nil && (scope == "custom" || scope == "all") {
+			if recs, err := opts.CustomStore.List(r.Context()); err == nil {
+				for _, rec := range recs {
+					env := rec.Envelope
+					env.RawYAML = rec.YAMLText
+					customEnvs = append(customEnvs, env)
+				}
+			}
+		}
+		pack := BuildScenarioPack(scenarios, customEnvs, scope, track, ids)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if format == "yaml" || format == "yml" {
+			b, err := yaml.Marshal(pack)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-yaml; charset=utf-8")
+			w.Header().Set("Content-Disposition", `attachment; filename="aws-arena-pack.yaml"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="aws-arena-pack.json"`)
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(pack)
+	})
+
+	mux.HandleFunc("POST /api/arena/packs/import", func(w http.ResponseWriter, r *http.Request) {
+		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request body too large or unreadable: " + err.Error()})
+			return
+		}
+		var envelopeReq struct {
+			Format    string `json:"format"`
+			Content   string `json:"content"`
+			Overwrite bool   `json:"overwrite"`
+			DryRun    bool   `json:"dry_run"`
+		}
+		var pack ScenarioPack
+		overwrite := false
+		dryRun := false
+		if strings.HasPrefix(strings.TrimSpace(string(rawBody)), "{") && json.Unmarshal(rawBody, &envelopeReq) == nil && envelopeReq.Content != "" {
+			overwrite = envelopeReq.Overwrite
+			dryRun = envelopeReq.DryRun
+			pack, err = ParseScenarioPack([]byte(envelopeReq.Content), envelopeReq.Format)
+		} else {
+			ct := r.Header.Get("Content-Type")
+			hint := ""
+			if strings.Contains(ct, "yaml") {
+				hint = "yaml"
+			} else if strings.Contains(ct, "json") {
+				hint = "json"
+			}
+			pack, err = ParseScenarioPack(rawBody, hint)
+		}
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if !dryRun && opts.CustomStore == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "custom scenario store unavailable"})
+			return
+		}
+		res, err := ImportScenarioPack(r.Context(), pack, PackImportOptions{
+			Registry:    opts.Registry,
+			CuratedByID: curatedByID,
+			CustomStore: opts.CustomStore,
+			Overwrite:   overwrite,
+			DryRun:      dryRun,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		status := http.StatusCreated
+		switch {
+		case dryRun:
+			status = http.StatusOK
+		case len(res.Imported) > 0:
+			status = http.StatusCreated
+		case len(res.Errors) > 0:
+			status = http.StatusBadRequest
+		case len(res.Skipped) > 0:
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, res)
+	})
+
+	if opts.Study != nil {
+		opts.Study.RegisterRoutes(mux)
+	}
 
 	return mux
 }

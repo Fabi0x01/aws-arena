@@ -1,0 +1,40 @@
+id: m15-sap-cloudformation-stack-deploy
+title: Provision Declarative S3 Bucket via CloudFormation Stack
+domain: Governance
+difficulty: easy
+cert_tracks: [SAP-C02, SOA-C02]
+estimated_minutes: 10
+summary: Deploy the core-artifacts-stack CloudFormation stack to provision an S3 bucket declaratively.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The platform team standardizes baseline resources with AWS CloudFormation.
+  Create a stack named `core-artifacts-stack` that provisions an `AWS::S3::Bucket` named `arena-cfn-artifacts-m15`.
+hints:
+  - Run `cloudformation create-stack --stack-name core-artifacts-stack --template-body ...`.
+  - Wait until stack status is `CREATE_COMPLETE`.
+setup_steps:
+  - id: tpl_check
+    type: aws.call
+    service: cloudformation
+    action: ValidateTemplate
+    params:
+      TemplateBody: '{"AWSTemplateFormatVersion":"2010-09-09","Resources":{"ArtifactsBucket":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"arena-cfn-artifacts-m15"}}}}'
+solution_steps:
+  - id: stack
+    type: aws.call
+    service: cloudformation
+    action: CreateStack
+    params:
+      StackName: core-artifacts-stack
+      TemplateBody: '{"AWSTemplateFormatVersion":"2010-09-09","Resources":{"ArtifactsBucket":{"Type":"AWS::S3::Bucket","Properties":{"BucketName":"arena-cfn-artifacts-m15"}}}}'
+checks:
+  - id: stack_ok
+    label: CloudFormation stack core-artifacts-stack is CREATE_COMPLETE
+    type: aws_resource_assert
+    params: { kind: cfn_stack, name: core-artifacts-stack, status: COMPLETE }
+  - id: bkt_ok
+    label: S3 bucket arena-cfn-artifacts-m15 exists
+    type: aws_resource_assert
+    params: { kind: s3_bucket, name: arena-cfn-artifacts-m15 }
