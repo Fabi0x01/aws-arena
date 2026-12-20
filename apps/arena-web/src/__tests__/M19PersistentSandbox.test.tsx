@@ -255,6 +255,10 @@ describe("M19 Persistent Sandboxes & State Snapshots", () => {
     expect(screen.getAllByText("prod-rehearsal").length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByRole("button", { name: /stop session/i })).not.toBeInTheDocument();
     expect(screen.getByText(/Snapshot Scope: control-plane-sqlite/i)).toBeInTheDocument();
+    const scopeAlert = screen.getByText(/Snapshot Scope: control-plane-sqlite/i).closest<HTMLElement>('[role="alert"]') ?? document.body;
+    expect(within(scopeAlert).getByText(/aws-emulator/i)).toBeInTheDocument();
+    expect(scopeAlert.textContent).toMatch(/rootfs/i);
+    expect(scopeAlert.textContent).toMatch(/etcd/i);
     expect(screen.getByText(/captured in SQLite snapshots/i)).toBeInTheDocument();
     expect(screen.getByText(/preserved while paused via Docker pause\/unpause/i)).toBeInTheDocument();
 
@@ -291,6 +295,9 @@ describe("M19 Persistent Sandboxes & State Snapshots", () => {
     const postRow = screen.getByText("post-apply").closest("tr")!;
     fireEvent.click(within(postRow).getByRole("button", { name: /^delete$/i }));
     const deleteDialog = await screen.findByRole("dialog");
+    expect(
+      calls.some((c) => c.method === "DELETE" && c.url === "/api/arena/sessions/s-p-9/snapshots/snap-2"),
+    ).toBe(false);
     fireEvent.click(within(deleteDialog).getByRole("button", { name: /delete snapshot/i }));
 
     await waitFor(() => expect(screen.queryByText("post-apply")).not.toBeInTheDocument());
@@ -331,5 +338,181 @@ describe("M19 Persistent Sandboxes & State Snapshots", () => {
     expect(screen.queryByRole("button", { name: /destroy sandbox/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/State Snapshots/i)).not.toBeInTheDocument();
     expect(screen.queryByText("Persistent")).not.toBeInTheDocument();
+  });
+
+  it("shows modal errors without dismissing and validates snapshot name length", async () => {
+    const snapshots: SnapshotMeta[] = [
+      {
+        id: "snap-err-1",
+        session_id: "s-err",
+        name: "checkpoint-alpha",
+        description: "desc",
+        created_at: "2026-12-20T12:00:00Z",
+        schema_version: 2,
+        scope: "control-plane-sqlite",
+        excluded: [],
+        resource_counts: { iam_principals: 1 },
+        size_bytes: 1024,
+      },
+    ];
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/arena/sessions/s-err/snapshots" && (!init?.method || init.method === "GET")) {
+        return { ok: true, json: async () => ({ snapshots }) };
+      }
+      if (url === "/api/arena/sessions/s-err/snapshots" && init?.method === "POST") {
+        return { ok: false, status: 500, text: async () => "disk full", json: async () => ({ error: "disk full" }) };
+      }
+      if (url === "/api/arena/sessions/s-err/snapshots/snap-err-1/restore" && init?.method === "POST") {
+        return { ok: false, status: 500, text: async () => "corrupt db", json: async () => ({ error: "corrupt db" }) };
+      }
+      if (url === "/api/arena/sessions/s-err/snapshots/snap-err-1" && init?.method === "DELETE") {
+        return { ok: false, status: 500, text: async () => "permission denied", json: async () => ({ error: "permission denied" }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <ActiveSessionView
+        session={{
+          id: "s-err",
+          name: "err-lab",
+          scenario_id: "",
+          status: "ready",
+          persistent: true,
+          console_url: "http://s-err.console.localhost:8080",
+          gateway_url: "http://127.0.0.1:4566",
+          regions: ["us-east-1"],
+        }}
+        cliEnv="export AWS_ENDPOINT_URL=http://127.0.0.1:4566"
+        results={[]}
+        allPassed={true}
+        onCheck={vi.fn()}
+        onStop={vi.fn()}
+        onPause={vi.fn()}
+        onDestroy={vi.fn()}
+        onRevealHint={async () => ""}
+      />,
+    );
+
+    // Persistent solved banner uses pause/destroy wording.
+    expect(screen.getByText(/Pause or destroy this persistent sandbox when ready\./i)).toBeInTheDocument();
+
+    await waitFor(() => expect(screen.getByText("checkpoint-alpha")).toBeInTheDocument());
+
+    // Create modal validation (>128 chars) + failed create keeps modal open & form populated.
+    fireEvent.click(screen.getByRole("button", { name: /create snapshot/i }));
+    const createDialog = await screen.findByRole("dialog");
+    const nameInput = within(createDialog).getByLabelText(/snapshot name/i);
+    const descInput = within(createDialog).getByLabelText(/description/i);
+    const saveBtn = within(createDialog).getByRole("button", { name: /save snapshot/i });
+
+    expect(saveBtn).toBeDisabled();
+    fireEvent.change(nameInput, { target: { value: "a".repeat(129) } });
+    expect(saveBtn).toBeDisabled();
+    expect(within(createDialog).getByText(/128 characters or fewer/i)).toBeInTheDocument();
+
+    fireEvent.change(nameInput, { target: { value: "my-failed-snap" } });
+    fireEvent.change(descInput, { target: { value: "keep this note" } });
+    expect(saveBtn).not.toBeDisabled();
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(within(createDialog).getByText(/Failed to create snapshot/i)).toBeInTheDocument();
+    });
+    expect(within(createDialog).getByDisplayValue("my-failed-snap")).toBeInTheDocument();
+    expect(within(createDialog).getByDisplayValue("keep this note")).toBeInTheDocument();
+
+    // Cancelling resets the form fields.
+    fireEvent.click(within(createDialog).getByRole("button", { name: /^cancel$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /create snapshot/i }));
+    const reopenedDialog = await screen.findByRole("dialog");
+    expect(within(reopenedDialog).getByLabelText(/snapshot name/i)).toHaveValue("");
+    expect(within(reopenedDialog).getByLabelText(/description/i)).toHaveValue("");
+    fireEvent.click(within(reopenedDialog).getByRole("button", { name: /^cancel$/i }));
+
+    // Failed restore shows error inside the Restore modal.
+    const row = screen.getByText("checkpoint-alpha").closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: /^restore$/i }));
+    const restoreDialog = await screen.findByRole("dialog");
+    fireEvent.click(within(restoreDialog).getByRole("button", { name: /restore snapshot/i }));
+    await waitFor(() => {
+      expect(within(restoreDialog).getByText(/Failed to restore snapshot/i)).toBeInTheDocument();
+    });
+    fireEvent.click(within(restoreDialog).getByRole("button", { name: /^cancel$/i }));
+
+    // Failed delete shows error inside the Delete modal.
+    fireEvent.click(within(row).getByRole("button", { name: /^delete$/i }));
+    const deleteDialog = await screen.findByRole("dialog");
+    fireEvent.click(within(deleteDialog).getByRole("button", { name: /delete snapshot/i }));
+    await waitFor(() => {
+      expect(within(deleteDialog).getByText(/Failed to delete snapshot/i)).toBeInTheDocument();
+    });
+    fireEvent.click(within(deleteDialog).getByRole("button", { name: /^cancel$/i }));
+  });
+
+  it("surfaces listPersistentSessions failure and destroys active persistent sandbox via App", async () => {
+    const calls: { url: string; method?: string }[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method });
+      if (url === "/api/arena/scenarios") {
+        return { ok: true, json: async () => ({ scenarios: [], solved_ids: [] }) };
+      }
+      if (url === "/api/arena/sessions/persistent") {
+        return { ok: false, status: 500, text: async () => "backend down", json: async () => ({ error: "backend down" }) };
+      }
+      if (url === "/api/arena/sessions/current") {
+        return {
+          ok: true,
+          json: async () => ({
+            session: {
+              id: "s-app-destroy-1",
+              name: "ephemeral-proof",
+              scenario_id: "",
+              status: "ready",
+              persistent: true,
+              console_url: "http://s-app-destroy-1.console.localhost:8080",
+              gateway_url: "http://127.0.0.1:4566",
+              regions: ["us-east-1"],
+            },
+            cli_env: "export AWS_ENDPOINT_URL=http://127.0.0.1:4566",
+          }),
+        };
+      }
+      if (url === "/api/arena/sessions/s-app-destroy-1/snapshots") {
+        return { ok: true, json: async () => ({ snapshots: [] }) };
+      }
+      if (url === "/api/arena/sessions/s-app-destroy-1" && init?.method === "DELETE") {
+        return { ok: true, json: async () => ({ status: "destroyed" }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    stubEventSource();
+
+    render(<App />);
+
+    // Failed listPersistentSessions surfaces an error alert instead of swallowing silently.
+    await waitFor(() => {
+      expect(screen.getByText(/Failed to load saved sandboxes/i)).toBeInTheDocument();
+    });
+
+    // Wait for active persistent session to load and destroy it via App.
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /destroy sandbox/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /destroy sandbox/i }));
+    const dialog = await screen.findByRole("dialog");
+    expect(calls.some((c) => c.method === "DELETE" && c.url === "/api/arena/sessions/s-app-destroy-1")).toBe(false);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /destroy sandbox/i }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === "DELETE" && c.url === "/api/arena/sessions/s-app-destroy-1")).toBe(true);
+    });
+    expect(calls.some((c) => c.method === "DELETE" && c.url === "/api/arena/sessions/current")).toBe(false);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /launch free sandbox/i })).toBeInTheDocument();
+    });
   });
 });

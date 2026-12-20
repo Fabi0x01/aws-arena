@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Alert from "@cloudscape-design/components/alert";
 import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
@@ -46,6 +46,10 @@ export function ActiveSessionView({
   const [destroyOpen, setDestroyOpen] = useState(false);
   const [destroying, setDestroying] = useState(false);
   const [dismissedWarnings, setDismissedWarnings] = useState(false);
+
+  useEffect(() => {
+    setDismissedWarnings(false);
+  }, [session.id, warnings]);
 
   const isPersistent = Boolean(session.persistent);
 
@@ -108,7 +112,9 @@ export function ActiveSessionView({
       )}
       {allPassed === true && (
         <Alert type="success" header="Scenario Solved!">
-          All deterministic checks passed. Stop this session when ready to return to the Scenario Bank.
+          {isPersistent
+            ? "All deterministic checks passed. Pause or destroy this persistent sandbox when ready."
+            : "All deterministic checks passed. Stop this session when ready to return to the Scenario Bank."}
         </Alert>
       )}
       <Container
@@ -202,12 +208,15 @@ export function ActiveSessionView({
           {destroyOpen && (
             <Modal
               visible
-              onDismiss={() => setDestroyOpen(false)}
+              onDismiss={() => {
+                if (destroying) return;
+                setDestroyOpen(false);
+              }}
               header="Destroy Persistent Sandbox"
               footer={
                 <Box float="right">
                   <SpaceBetween direction="horizontal" size="xs">
-                    <Button variant="link" onClick={() => setDestroyOpen(false)}>
+                    <Button variant="link" disabled={destroying} onClick={() => setDestroyOpen(false)}>
                       Cancel
                     </Button>
                     <Button

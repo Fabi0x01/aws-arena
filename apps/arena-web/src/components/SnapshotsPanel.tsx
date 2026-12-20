@@ -63,6 +63,54 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
   const [deleteTarget, setDeleteTarget] = useState<SnapshotMeta | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  const [modalErr, setModalErr] = useState<string | null>(null);
+
+  const busy = creating || restoring || deleting;
+  const trimmedSnapName = snapName.trim();
+  const snapNameTooLong = trimmedSnapName.length > 128;
+  const snapNameBlankAfterInput = snapName.length > 0 && trimmedSnapName.length === 0;
+  const snapNameInvalid = trimmedSnapName.length === 0 || snapNameTooLong;
+  const snapNameError = snapNameTooLong
+    ? "Snapshot name must be 128 characters or fewer."
+    : snapNameBlankAfterInput
+      ? "Snapshot name cannot be blank."
+      : undefined;
+
+  const openCreateModal = () => {
+    setModalErr(null);
+    setCreateOpen(true);
+  };
+
+  const closeCreateModal = () => {
+    if (creating) return;
+    setCreateOpen(false);
+    setSnapName("");
+    setSnapDesc("");
+    setModalErr(null);
+  };
+
+  const openRestoreModal = (item: SnapshotMeta) => {
+    setModalErr(null);
+    setRestoreTarget(item);
+  };
+
+  const closeRestoreModal = () => {
+    if (restoring) return;
+    setRestoreTarget(null);
+    setModalErr(null);
+  };
+
+  const openDeleteModal = (item: SnapshotMeta) => {
+    setModalErr(null);
+    setDeleteTarget(item);
+  };
+
+  const closeDeleteModal = () => {
+    if (deleting) return;
+    setDeleteTarget(null);
+    setModalErr(null);
+  };
+
   const loadSnapshots = useCallback(async () => {
     setLoading(true);
     setErrMsg(null);
@@ -81,27 +129,26 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
   }, [loadSnapshots]);
 
   const handleCreate = async () => {
-    const trimmed = snapName.trim();
-    if (!trimmed) return;
+    if (busy || snapNameInvalid) return;
     setCreating(true);
-    setErrMsg(null);
+    setModalErr(null);
     try {
-      await createSnapshot(sessionId, trimmed, snapDesc);
+      await createSnapshot(sessionId, trimmedSnapName, snapDesc);
       setSnapName("");
       setSnapDesc("");
       setCreateOpen(false);
       await loadSnapshots();
     } catch (e) {
-      setErrMsg(`Failed to create snapshot: ${String(e)}`);
+      setModalErr(`Failed to create snapshot: ${String(e)}`);
     } finally {
       setCreating(false);
     }
   };
 
   const handleConfirmRestore = async () => {
-    if (!restoreTarget) return;
+    if (!restoreTarget || busy) return;
     setRestoring(true);
-    setErrMsg(null);
+    setModalErr(null);
     setRestoreResult(null);
     try {
       const res = await restoreSnapshot(sessionId, restoreTarget.id);
@@ -109,22 +156,22 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
       setRestoreTarget(null);
       await loadSnapshots();
     } catch (e) {
-      setErrMsg(`Failed to restore snapshot: ${String(e)}`);
+      setModalErr(`Failed to restore snapshot: ${String(e)}`);
     } finally {
       setRestoring(false);
     }
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || busy) return;
     setDeleting(true);
-    setErrMsg(null);
+    setModalErr(null);
     try {
       await deleteSnapshot(sessionId, deleteTarget.id);
       setDeleteTarget(null);
       await loadSnapshots();
     } catch (e) {
-      setErrMsg(`Failed to delete snapshot: ${String(e)}`);
+      setModalErr(`Failed to delete snapshot: ${String(e)}`);
     } finally {
       setDeleting(false);
     }
@@ -141,7 +188,7 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
               <Button loading={loading} onClick={() => void loadSnapshots()}>
                 Refresh
               </Button>
-              <Button variant="primary" onClick={() => setCreateOpen(true)}>
+              <Button variant="primary" disabled={busy} onClick={openCreateModal}>
                 Create Snapshot
               </Button>
             </SpaceBetween>
@@ -233,8 +280,12 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
               header: "Actions",
               cell: (item) => (
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button onClick={() => setRestoreTarget(item)}>Restore</Button>
-                  <Button onClick={() => setDeleteTarget(item)}>Delete</Button>
+                  <Button disabled={busy} onClick={() => openRestoreModal(item)}>
+                    Restore
+                  </Button>
+                  <Button disabled={busy} onClick={() => openDeleteModal(item)}>
+                    Delete
+                  </Button>
                 </SpaceBetween>
               ),
             },
@@ -245,18 +296,18 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
       {createOpen && (
         <Modal
           visible
-          onDismiss={() => setCreateOpen(false)}
+          onDismiss={closeCreateModal}
           header="Create State Snapshot"
           footer={
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateOpen(false)}>
+                <Button variant="link" disabled={creating} onClick={closeCreateModal}>
                   Cancel
                 </Button>
                 <Button
                   variant="primary"
                   loading={creating}
-                  disabled={!snapName.trim()}
+                  disabled={snapNameInvalid || restoring || deleting}
                   onClick={() => void handleCreate()}
                 >
                   Save Snapshot
@@ -266,7 +317,16 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
           }
         >
           <SpaceBetween size="m">
-            <FormField label="Snapshot name" constraintText="Required (max 128 characters)">
+            {modalErr && (
+              <Alert type="error" dismissible onDismiss={() => setModalErr(null)}>
+                {modalErr}
+              </Alert>
+            )}
+            <FormField
+              label="Snapshot name"
+              constraintText="Required (max 128 characters)"
+              errorText={snapNameError}
+            >
               <Input
                 value={snapName}
                 onChange={({ detail }) => setSnapName(detail.value)}
@@ -287,17 +347,18 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
       {restoreTarget !== null && (
         <Modal
           visible
-          onDismiss={() => setRestoreTarget(null)}
+          onDismiss={closeRestoreModal}
           header="Restore State Snapshot"
           footer={
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setRestoreTarget(null)}>
+                <Button variant="link" disabled={restoring} onClick={closeRestoreModal}>
                   Cancel
                 </Button>
                 <Button
                   variant="primary"
                   loading={restoring}
+                  disabled={creating || deleting}
                   onClick={() => void handleConfirmRestore()}
                 >
                   Restore Snapshot
@@ -307,6 +368,11 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
           }
         >
           <SpaceBetween size="s">
+            {modalErr && (
+              <Alert type="error" dismissible onDismiss={() => setModalErr(null)}>
+                {modalErr}
+              </Alert>
+            )}
             <Box>
               Restore <strong>{restoreTarget.name}</strong>? This replaces current{" "}
               <code>control-plane-sqlite</code> tables for this session.
@@ -322,17 +388,18 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
       {deleteTarget !== null && (
         <Modal
           visible
-          onDismiss={() => setDeleteTarget(null)}
+          onDismiss={closeDeleteModal}
           header="Delete Snapshot"
           footer={
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setDeleteTarget(null)}>
+                <Button variant="link" disabled={deleting} onClick={closeDeleteModal}>
                   Cancel
                 </Button>
                 <Button
                   variant="primary"
                   loading={deleting}
+                  disabled={creating || restoring}
                   onClick={() => void handleConfirmDelete()}
                 >
                   Delete Snapshot
@@ -341,7 +408,17 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
             </Box>
           }
         >
-          Permanently delete snapshot <strong>{deleteTarget.name}</strong>? This action cannot be undone.
+          <SpaceBetween size="s">
+            {modalErr && (
+              <Alert type="error" dismissible onDismiss={() => setModalErr(null)}>
+                {modalErr}
+              </Alert>
+            )}
+            <Box>
+              Permanently delete snapshot <strong>{deleteTarget.name}</strong>? This action cannot be
+              undone.
+            </Box>
+          </SpaceBetween>
         </Modal>
       )}
     </Container>

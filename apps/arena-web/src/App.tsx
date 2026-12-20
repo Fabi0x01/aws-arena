@@ -44,9 +44,12 @@ export default function App() {
   const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
   const [solvedIds, setSolvedIds] = useState<string[]>([]);
   const [savedSandboxes, setSavedSandboxes] = useState<PersistentSessionSummary[]>([]);
+  const [loadingSaved, setLoadingSaved] = useState(false);
   const [resumingId, setResumingId] = useState<string | null>(null);
+  const [pausing, setPausing] = useState(false);
   const [pendingDeleteSandbox, setPendingDeleteSandbox] = useState<PersistentSessionSummary | null>(null);
-  const [deletingSandbox, setDeletingSandbox] = useState(false);
+  const [deletingSandboxId, setDeletingSandboxId] = useState<string | null>(null);
+  const sandboxBusy = resumingId !== null || deletingSandboxId !== null || pausing;
 
   const [session, setSession] = useState<Session | null>(null);
   const [sessionWarnings, setSessionWarnings] = useState<string[]>([]);
@@ -83,11 +86,14 @@ export default function App() {
   };
 
   const reloadSavedSandboxes = async () => {
+    setLoadingSaved(true);
     try {
       const list = await listPersistentSessions();
       setSavedSandboxes(list);
-    } catch {
-      // keep existing saved sandboxes if transient fetch fails
+    } catch (e) {
+      setErrMsg(`Failed to load saved sandboxes: ${String(e)}`);
+    } finally {
+      setLoadingSaved(false);
     }
   };
 
@@ -186,6 +192,8 @@ export default function App() {
   };
 
   const handlePause = async () => {
+    if (sandboxBusy) return;
+    setPausing(true);
     setErrMsg(null);
     try {
       await pauseCurrentSession();
@@ -197,10 +205,13 @@ export default function App() {
       await Promise.all([reloadScenarios(), reloadSavedSandboxes()]);
     } catch (e) {
       setErrMsg(String(e));
+    } finally {
+      setPausing(false);
     }
   };
 
   const handleResume = async (id: string) => {
+    if (sandboxBusy) return;
     setResumingId(id);
     setErrMsg(null);
     setResults([]);
@@ -211,7 +222,11 @@ export default function App() {
       setCliEnv(res.cli_env ?? "");
       setSessionWarnings(res.warnings ?? []);
       const scId = res.session.scenario_id;
-      const found = scId ? scenarios.find((s) => s.id === scId) : undefined;
+      let found = scId ? scenarios.find((s) => s.id === scId) : undefined;
+      if (!found && scId) {
+        const refreshed = await reloadScenarios(true);
+        found = refreshed.find((s) => s.id === scId);
+      }
       setActiveScenario(found);
       await reloadSavedSandboxes();
     } catch (e) {
@@ -239,12 +254,12 @@ export default function App() {
   };
 
   const handleConfirmDeleteSandbox = async () => {
-    if (!pendingDeleteSandbox) return;
-    setDeletingSandbox(true);
+    if (!pendingDeleteSandbox || sandboxBusy) return;
+    setDeletingSandboxId(pendingDeleteSandbox.id);
     try {
       await handleDestroy(pendingDeleteSandbox.id);
     } finally {
-      setDeletingSandbox(false);
+      setDeletingSandboxId(null);
       setPendingDeleteSandbox(null);
     }
   };
@@ -362,7 +377,9 @@ export default function App() {
                           variant="h2"
                           counter={`(${savedSandboxes.length})`}
                           actions={
-                            <Button onClick={() => void reloadSavedSandboxes()}>Refresh</Button>
+                            <Button loading={loadingSaved} onClick={() => void reloadSavedSandboxes()}>
+                              Refresh
+                            </Button>
                           }
                         >
                           Saved Sandboxes
@@ -423,12 +440,16 @@ export default function App() {
                                   <Button
                                     variant="primary"
                                     loading={resumingId === item.id}
+                                    disabled={sandboxBusy && resumingId !== item.id}
                                     onClick={() => void handleResume(item.id)}
                                   >
                                     Resume
                                   </Button>
                                 )}
-                                <Button onClick={() => setPendingDeleteSandbox(item)}>
+                                <Button
+                                  disabled={sandboxBusy}
+                                  onClick={() => setPendingDeleteSandbox(item)}
+                                >
                                   Delete
                                 </Button>
                               </SpaceBetween>
@@ -563,17 +584,25 @@ export default function App() {
         {pendingDeleteSandbox !== null && (
           <Modal
             visible
-            onDismiss={() => setPendingDeleteSandbox(null)}
+            onDismiss={() => {
+              if (deletingSandboxId !== null) return;
+              setPendingDeleteSandbox(null);
+            }}
             header="Delete Saved Sandbox"
             footer={
               <Box float="right">
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button variant="link" onClick={() => setPendingDeleteSandbox(null)}>
+                  <Button
+                    variant="link"
+                    disabled={deletingSandboxId !== null}
+                    onClick={() => setPendingDeleteSandbox(null)}
+                  >
                     Cancel
                   </Button>
                   <Button
                     variant="primary"
-                    loading={deletingSandbox}
+                    loading={deletingSandboxId !== null}
+                    disabled={resumingId !== null || pausing}
                     onClick={() => void handleConfirmDeleteSandbox()}
                   >
                     Delete Sandbox
