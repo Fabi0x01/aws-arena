@@ -35,13 +35,17 @@ type LambdaInvoker func(ctx context.Context, sid, acct, reg, fnName string, payl
 // ECSRunner runs one or more ECS tasks for an EventBridge / Scheduler target.
 type ECSRunner func(ctx context.Context, sid, acct, reg string, req ecs.RunTaskRequest) error
 
-// ASGScaler executes an Auto Scaling scaling policy by PolicyARN.
-type ASGScaler func(ctx context.Context, sid, policyARN, cause string) error
+// ASGScaler executes an Auto Scaling scaling policy by PolicyARN within the given account and region.
+type ASGScaler func(ctx context.Context, sid, acct, reg, policyARN, cause string) error
+
+// AccountCallerProvider resolves temporary credentials for a target member account.
+type AccountCallerProvider func(ctx context.Context, sid, acct string) (*sts.CallerIdentity, error)
 
 // Config configures the Bridge Manager.
 type Config struct {
 	Gateway             *gateway.Gateway
 	CallerProvider      func(sid string) *sts.CallerIdentity
+	AssumeAccountCaller AccountCallerProvider
 	AccountRegions      func(sid string) []string
 	LambdaPolicyChecker LambdaPolicyChecker
 	LambdaInvoker       LambdaInvoker
@@ -53,13 +57,22 @@ type Config struct {
 	Now                 func() time.Time
 }
 
+const maxDispatchPerSec = 20
+
+type dispatchWindow struct {
+	windowStart time.Time
+	count       int
+}
+
 type sessionState struct {
-	id      string
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	sem     chan struct{}
-	stopped bool
+	id       string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	sem      chan struct{}
+	stopped  bool
+	done     chan struct{}
+	stopOnce sync.Once
 	// knownAcctRegs tracks (acct|region) pairs observed for this session.
 	knownAcctRegs map[string]struct{}
 }
@@ -68,24 +81,27 @@ type sessionState struct {
 // S3 Event Notifications → Lambda, EventBridge/Scheduler → Lambda/ECS,
 // and CloudWatch automatic metrics + Alarm evaluator → ASG / SNS.
 type Manager struct {
-	gw               *gateway.Gateway
-	callerProvider   func(sid string) *sts.CallerIdentity
-	accountRegions   func(sid string) []string
-	lambdaPolicy     LambdaPolicyChecker
-	lambdaInvoker    LambdaInvoker
-	ecsRunner        ECSRunner
-	asgScaler        ASGScaler
-	scheduleInterval time.Duration
-	alarmInterval    time.Duration
-	metricInterval   time.Duration
-	nowFn            func() time.Time
+	gw                  *gateway.Gateway
+	callerProvider      func(sid string) *sts.CallerIdentity
+	assumeAccountCaller AccountCallerProvider
+	accountRegions      func(sid string) []string
+	lambdaPolicy        LambdaPolicyChecker
+	lambdaInvoker       LambdaInvoker
+	ecsRunner           ECSRunner
+	asgScaler           ASGScaler
+	scheduleInterval    time.Duration
+	alarmInterval       time.Duration
+	metricInterval      time.Duration
+	nowFn               func() time.Time
 
-	mu          sync.Mutex
-	sessions    map[string]*sessionState
-	s3Notifs    map[string]*s3NotifEntry // key: sid|acct|reg|bucket
-	ebRules     map[string]*ebRule       // key: sid|acct|reg|bus|name
-	ebSchedules map[string]*ebSchedule   // key: sid|acct|reg|group|name
-	metricsBuf  map[string][]metricPoint // key: sid|acct|reg|namespace
+	mu             sync.Mutex
+	sessions       map[string]*sessionState
+	stopping       map[string]*sessionState
+	s3Notifs       map[string]*s3NotifEntry   // key: sid|acct|reg|bucket
+	ebRules        map[string]*ebRule         // key: sid|acct|reg|bus|name
+	ebSchedules    map[string]*ebSchedule     // key: sid|acct|reg|group|name
+	metricsBuf     map[string][]metricPoint   // key: sid|acct|reg|namespace
+	dispatchLimits map[string]*dispatchWindow // key: sid|kind|...
 }
 
 // NewManager creates a new bridge Manager with safe defaults.
@@ -107,22 +123,25 @@ func NewManager(cfg Config) *Manager {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &Manager{
-		gw:               cfg.Gateway,
-		callerProvider:   cfg.CallerProvider,
-		accountRegions:   cfg.AccountRegions,
-		lambdaPolicy:     cfg.LambdaPolicyChecker,
-		lambdaInvoker:    cfg.LambdaInvoker,
-		ecsRunner:        cfg.ECSRunner,
-		asgScaler:        cfg.ASGScaler,
-		scheduleInterval: schedInt,
-		alarmInterval:    alarmInt,
-		metricInterval:   flushInt,
-		nowFn:            nowFn,
-		sessions:         make(map[string]*sessionState),
-		s3Notifs:         make(map[string]*s3NotifEntry),
-		ebRules:          make(map[string]*ebRule),
-		ebSchedules:      make(map[string]*ebSchedule),
-		metricsBuf:       make(map[string][]metricPoint),
+		gw:                  cfg.Gateway,
+		callerProvider:      cfg.CallerProvider,
+		assumeAccountCaller: cfg.AssumeAccountCaller,
+		accountRegions:      cfg.AccountRegions,
+		lambdaPolicy:        cfg.LambdaPolicyChecker,
+		lambdaInvoker:       cfg.LambdaInvoker,
+		ecsRunner:           cfg.ECSRunner,
+		asgScaler:           cfg.ASGScaler,
+		scheduleInterval:    schedInt,
+		alarmInterval:       alarmInt,
+		metricInterval:      flushInt,
+		nowFn:               nowFn,
+		sessions:            make(map[string]*sessionState),
+		stopping:            make(map[string]*sessionState),
+		s3Notifs:            make(map[string]*s3NotifEntry),
+		ebRules:             make(map[string]*ebRule),
+		ebSchedules:         make(map[string]*ebSchedule),
+		metricsBuf:          make(map[string][]metricPoint),
+		dispatchLimits:      make(map[string]*dispatchWindow),
 	}
 }
 
@@ -147,6 +166,7 @@ func (m *Manager) StartSession(sid string) {
 		ctx:           ctx,
 		cancel:        cancel,
 		sem:           make(chan struct{}, maxAsyncPerSession),
+		done:          make(chan struct{}),
 		knownAcctRegs: make(map[string]struct{}),
 	}
 	m.sessions[sid] = ss
@@ -197,6 +217,7 @@ func (m *Manager) StartSession(sid string) {
 }
 
 // StopSession cancels all goroutines for sid, waits for them to exit, and clears all per-session caches.
+// Concurrent calls wait on the active session's done channel so drain is guaranteed before returning.
 func (m *Manager) StopSession(sid string) {
 	if sid == "" {
 		return
@@ -207,6 +228,9 @@ func (m *Manager) StopSession(sid string) {
 		ss.stopped = true
 		ss.cancel()
 		delete(m.sessions, sid)
+		m.stopping[sid] = ss
+	} else {
+		ss = m.stopping[sid]
 	}
 	prefix := sid + "|"
 	for k := range m.s3Notifs {
@@ -229,11 +253,49 @@ func (m *Manager) StopSession(sid string) {
 			delete(m.metricsBuf, k)
 		}
 	}
+	for k := range m.dispatchLimits {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.dispatchLimits, k)
+		}
+	}
 	m.mu.Unlock()
 
 	if ss != nil {
-		ss.wg.Wait()
+		ss.stopOnce.Do(func() {
+			ss.wg.Wait()
+			close(ss.done)
+			m.mu.Lock()
+			if m.stopping[sid] == ss {
+				delete(m.stopping, sid)
+			}
+			m.mu.Unlock()
+		})
+		<-ss.done
 	}
+}
+
+func (m *Manager) allowDispatch(key string) bool {
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.dispatchLimits) > 4096 {
+		cutoff := now.Add(-1 * time.Second)
+		for k, w := range m.dispatchLimits {
+			if w.windowStart.Before(cutoff) {
+				delete(m.dispatchLimits, k)
+			}
+		}
+	}
+	w := m.dispatchLimits[key]
+	if w == nil || now.Sub(w.windowStart) >= time.Second {
+		m.dispatchLimits[key] = &dispatchWindow{windowStart: now, count: 1}
+		return true
+	}
+	if w.count >= maxDispatchPerSec {
+		return false
+	}
+	w.count++
+	return true
 }
 
 func (m *Manager) recordAcctRegion(sid, acct, reg string) {
@@ -357,6 +419,19 @@ func (m *Manager) callGateway(ctx context.Context, sid, acct, reg, service, meth
 	caller := m.callerProvider(sid)
 	if caller == nil {
 		return 0, nil, fmt.Errorf("no caller credentials for session %s", sid)
+	}
+	if acct != "" && acct != caller.AccountID {
+		if m.assumeAccountCaller == nil {
+			return 0, nil, fmt.Errorf("cross-account caller provider not configured for account %s (session %s)", acct, sid)
+		}
+		assumed, err := m.assumeAccountCaller(ctx, sid, acct)
+		if err != nil {
+			return 0, nil, fmt.Errorf("failed assuming caller for account %s (session %s): %w", acct, sid, err)
+		}
+		if assumed == nil || assumed.AccountID != acct {
+			return 0, nil, fmt.Errorf("assumed caller account mismatch for %s (session %s)", acct, sid)
+		}
+		caller = assumed
 	}
 	if reg == "" {
 		reg = "us-east-1"

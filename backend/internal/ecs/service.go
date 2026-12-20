@@ -170,6 +170,9 @@ type RunTaskRequest struct {
 
 // RunTaskFromBridge resolves the cluster and task definition and launches up to Count tasks.
 func (s *Service) RunTaskFromBridge(ctx context.Context, sid, acct, reg string, req RunTaskRequest) ([]Task, error) {
+	if s.isStopped(sid) {
+		return nil, fmt.Errorf("session stopped: %s", sid)
+	}
 	cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
 	if !ok {
 		return nil, fmt.Errorf("ClusterNotFoundException: cluster not found: %s", req.Cluster)

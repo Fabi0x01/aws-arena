@@ -127,6 +127,10 @@ type statusWriter struct {
 	truncated bool
 }
 
+func (sw *statusWriter) Unwrap() http.ResponseWriter {
+	return sw.ResponseWriter
+}
+
 func (sw *statusWriter) WriteHeader(code int) {
 	sw.code = code
 	sw.ResponseWriter.WriteHeader(code)
@@ -614,12 +618,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if sw.capture {
 				capturedResp = sw.buf.Bytes()
 			}
-			respHdr := sw.Header().Clone()
 			for _, hk := range fullHooks {
 				h := hk
 				var respCopy []byte
 				if len(capturedResp) > 0 {
 					respCopy = bytes.Clone(capturedResp)
+				}
+				var respHdr http.Header
+				if sw.Header() != nil {
+					respHdr = sw.Header().Clone()
 				}
 				ev := PostResponseEvent{
 					SessionID:     sess.ID,

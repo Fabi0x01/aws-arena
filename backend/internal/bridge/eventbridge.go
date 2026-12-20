@@ -312,6 +312,11 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 
 		for _, j := range jobs {
 			job := j
+			rlKey := sid + "|eb|" + acct + "|" + reg + "|" + job.ruleARN
+			if !m.allowDispatch(rlKey) {
+				log.Printf("bridge events: rate limit exceeded for rule %s; dropping dispatch", job.ruleARN)
+				continue
+			}
 			m.spawnAsync(sid, func(ctx context.Context) {
 				for _, t := range job.targets {
 					m.dispatchTarget(ctx, sid, acct, reg, "events.amazonaws.com", job.ruleARN, job.ruleAccount, t, job.eventJSON)
@@ -372,7 +377,16 @@ func (m *Manager) handleSchedulerPostResponse(ev gateway.PostResponseEvent) {
 			state = "ENABLED"
 		}
 		key := ebScheduleKey(sid, acct, reg, group, name)
+		now := m.now()
 		m.mu.Lock()
+		lastFired := now
+		firedOnce := false
+		if ev.Operation == "UpdateSchedule" {
+			if existing := m.ebSchedules[key]; existing != nil && strings.TrimSpace(existing.ScheduleExpression) == strings.TrimSpace(req.ScheduleExpression) {
+				firedOnce = existing.firedOnce
+				lastFired = existing.lastFired
+			}
+		}
 		m.ebSchedules[key] = &ebSchedule{
 			Name:               name,
 			GroupName:          group,
@@ -388,7 +402,8 @@ func (m *Manager) handleSchedulerPostResponse(ev gateway.PostResponseEvent) {
 				RoleARN:       req.Target.RoleARN,
 				EcsParameters: req.Target.EcsParameters,
 			},
-			lastFired: m.now(),
+			lastFired: lastFired,
+			firedOnce: firedOnce,
 		}
 		m.mu.Unlock()
 
@@ -424,6 +439,10 @@ func (m *Manager) dispatchTarget(ctx context.Context, sid, acct, reg, svcPrincip
 	}
 
 	if clReg, clAcct, clName, ok := parseECSClusterARN(t.ARN); ok {
+		if clAcct != sourceAcct || clReg != reg {
+			log.Printf("bridge %s: denied cross-account/region ECS RunTask target %s from %s (source=%s/%s)", svcPrincipal, t.ARN, sourceARN, sourceAcct, reg)
+			return
+		}
 		if m.ecsRunner == nil {
 			log.Printf("bridge %s: ECS runner not configured for target %s", svcPrincipal, t.ARN)
 			return
@@ -442,12 +461,6 @@ func (m *Manager) dispatchTarget(ctx context.Context, sid, acct, reg, svcPrincip
 			Count:                count,
 			Group:                t.EcsParameters.Group,
 			NetworkConfiguration: t.EcsParameters.NetworkConfiguration,
-		}
-		if clReg == "" {
-			clReg = reg
-		}
-		if clAcct == "" {
-			clAcct = acct
 		}
 		if err := m.ecsRunner(ctx, sid, clAcct, clReg, req); err != nil {
 			log.Printf("bridge %s: ECS RunTask failed on %s: %v", svcPrincipal, t.ARN, err)
@@ -546,7 +559,10 @@ func (m *Manager) TickSchedules(ctx context.Context, sid string, now time.Time) 
 	for _, j := range jobs {
 		job := j
 		for _, t := range job.targets {
-			m.dispatchTarget(ctx, sid, job.acct, job.reg, job.svcPrincipal, job.sourceARN, job.sourceAcct, t, job.payload)
+			target := t
+			m.spawnAsync(sid, func(actx context.Context) {
+				m.dispatchTarget(actx, sid, job.acct, job.reg, job.svcPrincipal, job.sourceARN, job.sourceAcct, target, job.payload)
+			})
 		}
 	}
 }
@@ -632,6 +648,34 @@ func shouldFireSchedule(expr string, lastFired time.Time, firedOnce bool, now ti
 	return false, false
 }
 
+var cronMonthNames = map[string]int{
+	"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+	"JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+
+var cronDOWNames = map[string]int{
+	"SUN": 1, "MON": 2, "TUE": 3, "WED": 4, "THU": 5, "FRI": 6, "SAT": 7,
+}
+
+func parseCronToken(tok string, minVal, maxVal int) (int, bool) {
+	tok = strings.TrimSpace(tok)
+	if n, err := strconv.Atoi(tok); err == nil {
+		return n, true
+	}
+	upper := strings.ToUpper(tok)
+	if minVal == 1 && maxVal == 12 {
+		if n, ok := cronMonthNames[upper]; ok {
+			return n, true
+		}
+	}
+	if minVal == 1 && maxVal == 7 {
+		if n, ok := cronDOWNames[upper]; ok {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
 func matchCronField(field string, val, minVal, maxVal int) bool {
 	field = strings.TrimSpace(field)
 	if field == "*" || field == "?" {
@@ -649,8 +693,8 @@ func matchCronField(field string, val, minVal, maxVal int) bool {
 			}
 			start := minVal
 			if base != "*" {
-				s, err := strconv.Atoi(base)
-				if err != nil {
+				s, ok := parseCronToken(base, minVal, maxVal)
+				if !ok {
 					continue
 				}
 				start = s
@@ -661,14 +705,14 @@ func matchCronField(field string, val, minVal, maxVal int) bool {
 			continue
 		}
 		if loStr, hiStr, hasRange := strings.Cut(part, "-"); hasRange {
-			lo, err1 := strconv.Atoi(loStr)
-			hi, err2 := strconv.Atoi(hiStr)
-			if err1 == nil && err2 == nil && val >= lo && val <= hi {
+			lo, ok1 := parseCronToken(loStr, minVal, maxVal)
+			hi, ok2 := parseCronToken(hiStr, minVal, maxVal)
+			if ok1 && ok2 && val >= lo && val <= hi {
 				return true
 			}
 			continue
 		}
-		if exact, err := strconv.Atoi(part); err == nil && val == exact {
+		if exact, ok := parseCronToken(part, minVal, maxVal); ok && val == exact {
 			return true
 		}
 	}
@@ -849,22 +893,53 @@ func evalNumericCondition(actual float64, conds []any) bool {
 	return true
 }
 
+func sliceOrValueContains(actual, target any) bool {
+	switch arr := actual.(type) {
+	case []string:
+		for _, item := range arr {
+			if valuesEqual(target, item) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range arr {
+			if valuesEqual(target, item) {
+				return true
+			}
+		}
+		return false
+	default:
+		return valuesEqual(target, actual)
+	}
+}
+
 func evalAnythingBut(arg, actual any) bool {
 	switch v := arg.(type) {
 	case []any:
 		for _, item := range v {
-			if valuesEqual(item, actual) {
+			if sliceOrValueContains(actual, item) {
 				return false
 			}
 		}
 		return true
 	case map[string]any:
+		matchedOp := false
 		if p, ok := v["prefix"].(string); ok {
-			return !matchAnyString(actual, func(s string) bool { return strings.HasPrefix(s, p) })
+			matchedOp = true
+			if matchAnyString(actual, func(s string) bool { return strings.HasPrefix(s, p) }) {
+				return false
+			}
 		}
-		return false
+		if suf, ok := v["suffix"].(string); ok {
+			matchedOp = true
+			if matchAnyString(actual, func(s string) bool { return strings.HasSuffix(s, suf) }) {
+				return false
+			}
+		}
+		return matchedOp
 	default:
-		return !valuesEqual(v, actual)
+		return !sliceOrValueContains(actual, v)
 	}
 }
 

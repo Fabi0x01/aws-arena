@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -69,6 +70,17 @@ type statusRecorder struct {
 func (sr *statusRecorder) WriteHeader(code int) {
 	sr.code = code
 	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
+func (sr *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := sr.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
 }
 
 func (sr *statusRecorder) Flush() {
@@ -197,6 +209,9 @@ func main() {
 		defaultCallersMu.Lock()
 		delete(defaultCallers, sid)
 		defaultCallersMu.Unlock()
+		if eventBridge != nil {
+			eventBridge.StopSession(sid)
+		}
 		if lambdaPoller != nil {
 			lambdaPoller.StopSession(sid)
 		}
@@ -213,9 +228,6 @@ func main() {
 		_ = tcpProxies.StopSession(ctx, sid)
 		if edgeBridge != nil {
 			edgeBridge.ClearSession(sid)
-		}
-		if eventBridge != nil {
-			eventBridge.StopSession(sid)
 		}
 		if route53Svc != nil {
 			route53Svc.ClearSession(sid)
@@ -861,6 +873,18 @@ func main() {
 	eventBridge = bridge.NewManager(bridge.Config{
 		Gateway:        gw,
 		CallerProvider: seedCaller,
+		AssumeAccountCaller: func(actx context.Context, sid, acct string) (*sts.CallerIdentity, error) {
+			caller := seedCaller(sid)
+			if caller == nil {
+				return nil, fmt.Errorf("no seed caller for session %s", sid)
+			}
+			roleARN := fmt.Sprintf("arn:aws:iam::%s:role/OrganizationAccountAccessRole", acct)
+			assumed, err := stsSvc.AssumeRoleInternal(actx, caller, roleARN, "arena-bridge", "", "", 900)
+			if err != nil || assumed == nil {
+				return nil, fmt.Errorf("failed assuming %s for session %s: %w", roleARN, sid, err)
+			}
+			return assumed, nil
+		},
 		AccountRegions: func(sid string) []string {
 			if sess := sm.Active(); sess != nil && sess.ID == sid {
 				return sess.Regions

@@ -137,6 +137,14 @@ func TestAutoScalingLifecycleAndGuards(t *testing.T) {
 		t.Fatalf("account1 ASG poisoned by account2: %s", d1.Body.String())
 	}
 
+	// Cross-account and cross-region ExecutePolicyByARN must be rejected.
+	if err := svc.ExecutePolicyByARN(ctx, sid, c2.AccountID, "us-east-1", "arn:aws:autoscaling:us-east-1:"+c1.AccountID+":scalingPolicy:p1:autoScalingGroupName/web-asg:policyName/scale-out", "test"); err == nil {
+		t.Fatal("expected cross-account ExecutePolicyByARN rejected")
+	}
+	if err := svc.ExecutePolicyByARN(ctx, sid, c1.AccountID, "us-west-2", "arn:aws:autoscaling:us-east-1:"+c1.AccountID+":scalingPolicy:p1:autoScalingGroupName/web-asg:policyName/scale-out", "test"); err == nil {
+		t.Fatal("expected cross-region ExecutePolicyByARN rejected")
+	}
+
 	// Put + Execute scaling policy (+1 -> 3 instances).
 	_ = call("PutScalingPolicy", url.Values{"AutoScalingGroupName": {"web-asg"}, "PolicyName": {"scale-out"}, "AdjustmentType": {"ChangeInCapacity"}, "ScalingAdjustment": {"1"}})
 	if ex := call("ExecutePolicy", url.Values{"AutoScalingGroupName": {"web-asg"}, "PolicyName": {"scale-out"}}); ex.Code != http.StatusOK {

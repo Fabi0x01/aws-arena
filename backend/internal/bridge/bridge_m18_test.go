@@ -590,7 +590,7 @@ func TestCloudWatchMetricsAndAlarmEvaluatorASGAndSNS(t *testing.T) {
 	bm := NewManager(Config{
 		Gateway:        env.gw,
 		CallerProvider: func(string) *sts.CallerIdentity { return env.caller },
-		ASGScaler: func(_ context.Context, _, policyARN, _ string) error {
+		ASGScaler: func(_ context.Context, _, _, _, policyARN, _ string) error {
 			mu.Lock()
 			asgScalings = append(asgScalings, policyARN)
 			mu.Unlock()
@@ -655,3 +655,367 @@ func TestCloudWatchMetricsAndAlarmEvaluatorASGAndSNS(t *testing.T) {
 
 	bm.StopSession(env.sid)
 }
+
+func TestBridgeCrossAccountCallerAndFailClosed(t *testing.T) {
+	var seenAcct string
+	var mu sync.Mutex
+	cwStub := funcServiceHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+		mu.Lock()
+		seenAcct = caller.AccountID
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+		return true
+	})
+	env := newBridgeTestEnv(t, map[string]gateway.ServiceHandler{"monitoring": cwStub})
+	ctx := context.Background()
+
+	memberAcct := "222222222222"
+	roleARN, err := env.iamStore.CreateRole(ctx, env.sid, memberAcct, "OrganizationAccountAccessRole", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"AWS": "*"},
+			Action:    iam.StringOrSlice{"sts:AssumeRole"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateRole: %v", err)
+	}
+	if err := env.iamStore.PutInlinePolicy(ctx, env.sid, roleARN, "AllowAll", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	}); err != nil {
+		t.Fatalf("PutInlinePolicy: %v", err)
+	}
+	env.eval.Invalidate(env.sid)
+
+	// 1. Without AssumeAccountCaller, cross-account callGateway must fail closed (never fall back to seed account).
+	bmNoAssume := NewManager(Config{
+		Gateway:        env.gw,
+		CallerProvider: func(string) *sts.CallerIdentity { return env.caller },
+	})
+	if _, _, err := bmNoAssume.callGateway(ctx, env.sid, memberAcct, env.reg, "monitoring", http.MethodPost, "/", nil, []byte(`{}`)); err == nil {
+		t.Fatal("expected cross-account callGateway without AssumeAccountCaller to fail closed")
+	}
+
+	// 2. With AssumeAccountCaller returning error, must fail closed.
+	bmErr := NewManager(Config{
+		Gateway:        env.gw,
+		CallerProvider: func(string) *sts.CallerIdentity { return env.caller },
+		AssumeAccountCaller: func(context.Context, string, string) (*sts.CallerIdentity, error) {
+			return nil, context.DeadlineExceeded
+		},
+	})
+	if _, _, err := bmErr.callGateway(ctx, env.sid, memberAcct, env.reg, "monitoring", http.MethodPost, "/", nil, []byte(`{}`)); err == nil {
+		t.Fatal("expected cross-account callGateway with failing AssumeAccountCaller to fail closed")
+	}
+
+	// 3. With AssumeAccountCaller succeeding, request executes as the member account caller.
+	bmOK := NewManager(Config{
+		Gateway:        env.gw,
+		CallerProvider: func(string) *sts.CallerIdentity { return env.caller },
+		AssumeAccountCaller: func(actx context.Context, _ string, acct string) (*sts.CallerIdentity, error) {
+			return env.stsSvc.AssumeRoleInternal(actx, env.caller, "arn:aws:iam::"+acct+":role/OrganizationAccountAccessRole", "bridge-test", "", "", 900)
+		},
+	})
+	code, _, err := bmOK.callGateway(ctx, env.sid, memberAcct, env.reg, "monitoring", http.MethodPost, "/", map[string]string{
+		"Content-Type": "application/x-amz-json-1.0",
+		"X-Amz-Target": "GraniteServiceVersion20100801.DescribeAlarms",
+	}, []byte(`{}`))
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("expected member-account callGateway 200, got code=%d err=%v", code, err)
+	}
+	mu.Lock()
+	got := seenAcct
+	mu.Unlock()
+	if got != memberAcct {
+		t.Fatalf("expected gateway caller account %s, got %s", memberAcct, got)
+	}
+}
+
+func TestBridgeRejectsCrossAccountECSASGSNS(t *testing.T) {
+	var ecsCalled, asgCalled, snsCalled int
+	snsStub := funcServiceHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+		snsCalled++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<PublishResponse/>`))
+		return true
+	})
+	env := newBridgeTestEnv(t, map[string]gateway.ServiceHandler{"sns": snsStub})
+	bm := NewManager(Config{
+		Gateway:        env.gw,
+		CallerProvider: func(string) *sts.CallerIdentity { return env.caller },
+		ECSRunner: func(context.Context, string, string, string, ecs.RunTaskRequest) error {
+			ecsCalled++
+			return nil
+		},
+		ASGScaler: func(context.Context, string, string, string, string, string) error {
+			asgCalled++
+			return nil
+		},
+	})
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	// Cross-account and cross-region ECS targets must be denied.
+	bm.dispatchTarget(ctx, env.sid, env.acct, env.reg, "events.amazonaws.com", "arn:aws:events:us-east-1:111111111111:rule/r", env.acct, ebTarget{
+		ID:            "xacct",
+		ARN:           "arn:aws:ecs:us-east-1:222222222222:cluster/other",
+		EcsParameters: &ebEcsParameters{TaskDefinitionArn: "arn:aws:ecs:us-east-1:222222222222:task-definition/td:1"},
+	}, []byte(`{}`))
+	bm.dispatchTarget(ctx, env.sid, env.acct, env.reg, "events.amazonaws.com", "arn:aws:events:us-east-1:111111111111:rule/r", env.acct, ebTarget{
+		ID:            "xreg",
+		ARN:           "arn:aws:ecs:us-west-2:111111111111:cluster/other",
+		EcsParameters: &ebEcsParameters{TaskDefinitionArn: "arn:aws:ecs:us-west-2:111111111111:task-definition/td:1"},
+	}, []byte(`{}`))
+	if ecsCalled != 0 {
+		t.Fatalf("expected cross-account/region ECS targets rejected, got %d calls", ecsCalled)
+	}
+
+	// Cross-account and cross-region ASG & SNS alarm actions must be denied.
+	alarm := cwMetricAlarm{AlarmName: "a1", StateValue: "OK"}
+	bm.executeAlarmAction(ctx, env.sid, env.acct, env.reg, alarm, "ALARM", "r",
+		"arn:aws:autoscaling:us-east-1:222222222222:scalingPolicy:p1:autoScalingGroupName/g:policyName/out", now)
+	bm.executeAlarmAction(ctx, env.sid, env.acct, env.reg, alarm, "ALARM", "r",
+		"arn:aws:autoscaling:us-west-2:111111111111:scalingPolicy:p1:autoScalingGroupName/g:policyName/out", now)
+	bm.executeAlarmAction(ctx, env.sid, env.acct, env.reg, alarm, "ALARM", "r",
+		"arn:aws:sns:us-east-1:222222222222:alerts", now)
+	bm.executeAlarmAction(ctx, env.sid, env.acct, env.reg, alarm, "ALARM", "r",
+		"arn:aws:sns:us-west-2:111111111111:alerts", now)
+	if asgCalled != 0 || snsCalled != 0 {
+		t.Fatalf("expected cross-account/region ASG/SNS rejected, got asg=%d sns=%d", asgCalled, snsCalled)
+	}
+}
+
+func TestBridgeSetAlarmStateErrorSkipsActions(t *testing.T) {
+	var asgCalled, snsCalled int
+	cwStub := funcServiceHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+		switch p.Operation {
+		case "PutMetricData":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"boom"}`))
+		case "DescribeAlarms":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MetricAlarms": []map[string]any{{
+					"AlarmName":          "high-err",
+					"StateValue":         "OK",
+					"Namespace":          "AWS/Lambda",
+					"MetricName":         "Errors",
+					"Statistic":          "Sum",
+					"Period":             60,
+					"EvaluationPeriods":  1,
+					"Threshold":          1,
+					"ComparisonOperator": "GreaterThanThreshold",
+					"ActionsEnabled":     true,
+					"AlarmActions": []string{
+						"arn:aws:autoscaling:us-east-1:111111111111:scalingPolicy:pol-1:autoScalingGroupName/web:policyName/out",
+						"arn:aws:sns:us-east-1:111111111111:alerts",
+					},
+				}},
+			})
+		case "GetMetricStatistics":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"Datapoints":[{"Sum":5}]}`))
+		case "SetAlarmState":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"cannot transition"}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+		return true
+	})
+	snsStub := funcServiceHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+		snsCalled++
+		w.WriteHeader(http.StatusOK)
+		return true
+	})
+	env := newBridgeTestEnv(t, map[string]gateway.ServiceHandler{"monitoring": cwStub, "sns": snsStub})
+	bm := NewManager(Config{
+		Gateway:        env.gw,
+		CallerProvider: func(string) *sts.CallerIdentity { return env.caller },
+		ASGScaler: func(context.Context, string, string, string, string, string) error {
+			asgCalled++
+			return nil
+		},
+	})
+	bm.RecordLambdaMetric(env.sid, env.acct, env.reg, "fn", true, 10)
+	bm.EvaluateAlarmsNow(context.Background(), env.sid)
+	if asgCalled != 0 || snsCalled != 0 {
+		t.Fatalf("expected AlarmActions skipped when SetAlarmState returns >=400, got asg=%d sns=%d", asgCalled, snsCalled)
+	}
+}
+
+func TestEventBridgeAnythingButSliceSuffixAndCronNames(t *testing.T) {
+	evt := map[string]any{
+		"tags":   []string{"prod", "internal"},
+		"items":  []any{"alpha", "beta"},
+		"path":   "/assets/app.tmp",
+		"source": "svc.api",
+	}
+	if MatchEventPattern(`{"tags":[{"anything-but":["internal"]}]}`, evt) {
+		t.Fatal("expected anything-but to fail when []string contains excluded value")
+	}
+	if !MatchEventPattern(`{"tags":[{"anything-but":["staging"]}]}`, evt) {
+		t.Fatal("expected anything-but to pass when []string omits excluded value")
+	}
+	if MatchEventPattern(`{"items":[{"anything-but":["beta"]}]}`, evt) {
+		t.Fatal("expected anything-but to fail when []any contains excluded value")
+	}
+	if MatchEventPattern(`{"path":[{"anything-but":{"suffix":".tmp"}}]}`, evt) {
+		t.Fatal("expected anything-but suffix to reject .tmp")
+	}
+	if !MatchEventPattern(`{"path":[{"anything-but":{"suffix":".log"}}]}`, evt) {
+		t.Fatal("expected anything-but suffix to allow .tmp when excluding .log")
+	}
+	if !MatchEventPattern(`{"tags":[{"anything-but":{"prefix":"dev"}}]}`, evt) {
+		t.Fatal("expected anything-but prefix on []string to pass")
+	}
+
+	// AWS cron month/day-of-week name tokens (2026-12-20 is Sunday=1, DEC=12).
+	sunDec := time.Date(2026, 12, 20, 10, 30, 0, 0, time.UTC)
+	if due, _ := shouldFireSchedule("cron(30 10 ? DEC SUN 2026)", time.Time{}, false, sunDec); !due {
+		t.Fatal("expected cron(30 10 ? DEC SUN 2026) to match Sunday Dec 20 2026")
+	}
+	if due, _ := shouldFireSchedule("cron(30 10 ? JAN MON-FRI 2026)", time.Time{}, false, sunDec); due {
+		t.Fatal("expected cron(30 10 ? JAN MON-FRI 2026) not to match Sunday Dec 20 2026")
+	}
+}
+
+func TestUpdateSchedulePreservesFiredOnce(t *testing.T) {
+	schedStub := funcServiceHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ScheduleArn":"arn:aws:scheduler:us-east-1:111111111111:schedule/default/once"}`))
+		return true
+	})
+	env := newBridgeTestEnv(t, map[string]gateway.ServiceHandler{"scheduler": schedStub})
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	var calls int
+	bm := NewManager(Config{
+		Gateway:             env.gw,
+		CallerProvider:      func(string) *sts.CallerIdentity { return env.caller },
+		LambdaPolicyChecker: func(context.Context, string, string, string, string, string, string, string) bool { return true },
+		LambdaInvoker: func(context.Context, string, string, string, string, []byte, bool) error {
+			calls++
+			return nil
+		},
+		Now: func() time.Time { return now },
+	})
+	env.gw.AddPostResponseHookFull(bm.HandlePostResponse)
+
+	makeBody := func(expr, input string) []byte {
+		b, _ := json.Marshal(map[string]any{
+			"ScheduleExpression": expr,
+			"State":              "ENABLED",
+			"Target": map[string]any{
+				"Arn":   "arn:aws:lambda:us-east-1:111111111111:function:fn",
+				"Input": input,
+			},
+		})
+		return b
+	}
+
+	env.doSigned(t, "scheduler", http.MethodPost, "/schedules/once", map[string]string{"Content-Type": "application/json"}, makeBody("at(2026-12-20T12:00:00)", `{"v":1}`))
+	bm.TickSchedules(context.Background(), env.sid, now.Add(time.Second))
+	if calls != 1 {
+		t.Fatalf("expected 1 one-shot fire, got %d", calls)
+	}
+
+	// UpdateSchedule with SAME expression preserves firedOnce -> does not re-fire.
+	env.doSigned(t, "scheduler", http.MethodPut, "/schedules/once", map[string]string{"Content-Type": "application/json"}, makeBody("at(2026-12-20T12:00:00)", `{"v":2}`))
+	bm.TickSchedules(context.Background(), env.sid, now.Add(2*time.Second))
+	if calls != 1 {
+		t.Fatalf("expected UpdateSchedule with unchanged expr to preserve firedOnce, got %d calls", calls)
+	}
+
+	// UpdateSchedule with NEW expression resets firedOnce -> fires again.
+	env.doSigned(t, "scheduler", http.MethodPut, "/schedules/once", map[string]string{"Content-Type": "application/json"}, makeBody("at(2026-12-20T12:00:01)", `{"v":3}`))
+	bm.TickSchedules(context.Background(), env.sid, now.Add(3*time.Second))
+	if calls != 2 {
+		t.Fatalf("expected UpdateSchedule with changed expr to reset firedOnce, got %d calls", calls)
+	}
+}
+
+func TestGatewayRespHeaderIsolationPerHook(t *testing.T) {
+	stub := funcServiceHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.Header().Set("X-Test", "original")
+		w.WriteHeader(http.StatusOK)
+		return true
+	})
+	env := newBridgeTestEnv(t, map[string]gateway.ServiceHandler{"events": stub})
+
+	var secondSaw string
+	env.gw.AddPostResponseHookFull(func(ev gateway.PostResponseEvent) {
+		ev.RespHeader.Set("X-Test", "mutated")
+	})
+	env.gw.AddPostResponseHookFull(func(ev gateway.PostResponseEvent) {
+		secondSaw = ev.RespHeader.Get("X-Test")
+	})
+	env.doSigned(t, "events", http.MethodPost, "/", map[string]string{
+		"Content-Type": "application/x-amz-json-1.1",
+		"X-Amz-Target": "AWSEvents.ListRules",
+	}, []byte(`{}`))
+	if secondSaw != "original" {
+		t.Fatalf("expected per-hook cloned RespHeader, second hook saw %q", secondSaw)
+	}
+}
+
+func TestBridgeMetricsNormalizationAndAlarmEdgeCases(t *testing.T) {
+	bm := NewManager(Config{})
+	// Lambda ARN with alias should normalize to bare function name.
+	bm.handleMetricsPostResponse(gateway.PostResponseEvent{
+		SessionID: "s1", AccountID: "111111111111", Region: "us-east-1",
+		Service: "lambda", Operation: "Invoke", Status: 200,
+		Request: httptest.NewRequest(http.MethodPost, "/2015-03-31/functions/arn%3Aaws%3Alambda%3Aus-east-1%3A111111111111%3Afunction%3Amy-fn%3Alive/invocations", nil),
+	})
+	// SQS form-urlencoded SendMessage body.
+	form := url.Values{"Action": {"SendMessage"}, "QueueUrl": {"https://sqs.us-east-1.amazonaws.com/111111111111/jobs"}}
+	bm.handleMetricsPostResponse(gateway.PostResponseEvent{
+		SessionID: "s1", AccountID: "111111111111", Region: "us-east-1",
+		Service: "sqs", Operation: "SendMessage", Status: 200,
+		ReqBody: []byte(form.Encode()),
+	})
+
+	bm.mu.Lock()
+	lPts := bm.metricsBuf[metricBufKey("s1", "111111111111", "us-east-1", "AWS/Lambda")]
+	sPts := bm.metricsBuf[metricBufKey("s1", "111111111111", "us-east-1", "AWS/SQS")]
+	bm.mu.Unlock()
+	if len(lPts) == 0 || len(lPts[0].Dimensions) == 0 || lPts[0].Dimensions[0].Value != "my-fn" {
+		t.Fatalf("expected normalized Lambda FunctionName=my-fn, got %+v", lPts)
+	}
+	if len(sPts) != 1 || len(sPts[0].Dimensions) == 0 || sPts[0].Dimensions[0].Value != "jobs" {
+		t.Fatalf("expected SQS QueueName=jobs from form body, got %+v", sPts)
+	}
+
+	// Unknown Statistic / ComparisonOperator must not transition to OK.
+	if _, _, changed := evaluateAlarmState(cwMetricAlarm{StateValue: "ALARM", Statistic: "p99", ComparisonOperator: "GreaterThanThreshold", Threshold: 1}, []cwDatapoint{{Sum: ptrFloat(10)}}); changed {
+		t.Fatal("expected unknown statistic to skip transition")
+	}
+	if _, _, changed := evaluateAlarmState(cwMetricAlarm{StateValue: "ALARM", Statistic: "Sum", ComparisonOperator: "GreaterThanUpperThreshold", Threshold: 1}, []cwDatapoint{{Sum: ptrFloat(10)}}); changed {
+		t.Fatal("expected unsupported comparison operator to skip transition")
+	}
+	// Partial window with treatMissing=ignore retains state.
+	if _, _, changed := evaluateAlarmState(cwMetricAlarm{
+		StateValue: "ALARM", Statistic: "Sum", ComparisonOperator: "GreaterThanThreshold",
+		EvaluationPeriods: 3, Threshold: 10, TreatMissingData: "ignore",
+	}, []cwDatapoint{{Sum: ptrFloat(1)}}); changed {
+		t.Fatal("expected partial window with ignore to retain ALARM state")
+	}
+	// Latest evalPeriods points are used when more datapoints are returned.
+	next, _, changed := evaluateAlarmState(cwMetricAlarm{
+		StateValue: "OK", Statistic: "Sum", ComparisonOperator: "GreaterThanThreshold",
+		EvaluationPeriods: 1, Threshold: 10,
+	}, []cwDatapoint{
+		{Timestamp: float64(200), Sum: ptrFloat(50)},
+		{Timestamp: float64(100), Sum: ptrFloat(1)},
+	})
+	if !changed || next != "ALARM" {
+		t.Fatalf("expected latest datapoint (ts=200, Sum=50) to trigger ALARM, got next=%s changed=%v", next, changed)
+	}
+}
+
+func ptrFloat(v float64) *float64 { return &v }

@@ -6,11 +6,19 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 )
+
+func truncateBody(b []byte, max int) string {
+	if len(b) <= max {
+		return string(b)
+	}
+	return string(b[:max]) + "..."
+}
 
 type metricDimension struct {
 	Name  string `json:"Name"`
@@ -109,6 +117,14 @@ func (m *Manager) handleMetricsPostResponse(ev gateway.PostResponseEvent) {
 		if unesc, err := url.PathUnescape(fnName); err == nil {
 			fnName = unesc
 		}
+		if strings.HasPrefix(fnName, "arn:") {
+			if _, _, parsedName, ok := parseLambdaARN(fnName); ok {
+				fnName = parsedName
+			}
+		}
+		if base, _, hasQual := strings.Cut(fnName, ":"); hasQual {
+			fnName = base
+		}
 		isErr := ev.Status >= 400
 		if !isErr && ev.RespHeader != nil && ev.RespHeader.Get("X-Amz-Function-Error") != "" {
 			isErr = true
@@ -126,6 +142,15 @@ func (m *Manager) handleMetricsPostResponse(ev gateway.PostResponseEvent) {
 		if json.Unmarshal(ev.ReqBody, &body) == nil && body.QueueUrl != "" {
 			if idx := strings.LastIndex(body.QueueUrl, "/"); idx >= 0 {
 				qName = body.QueueUrl[idx+1:]
+			}
+		}
+		if qName == "" && len(ev.ReqBody) > 0 {
+			if vals, err := url.ParseQuery(string(ev.ReqBody)); err == nil {
+				if q := vals.Get("QueueUrl"); q != "" {
+					if idx := strings.LastIndex(q, "/"); idx >= 0 {
+						qName = q[idx+1:]
+					}
+				}
 			}
 		}
 		if qName == "" && ev.Request != nil {
@@ -178,12 +203,12 @@ func (m *Manager) FlushMetrics(ctx context.Context, sid string) {
 			if end > len(b.pts) {
 				end = len(b.pts)
 			}
-			_, _, err := m.callMonitoringJSON(ctx, sid, b.acct, b.reg, "PutMetricData", map[string]any{
+			code, respBody, err := m.callMonitoringJSON(ctx, sid, b.acct, b.reg, "PutMetricData", map[string]any{
 				"Namespace":  b.ns,
 				"MetricData": b.pts[i:end],
 			})
-			if err != nil {
-				log.Printf("bridge metrics: PutMetricData failed (%s/%s): %v", b.ns, b.reg, err)
+			if err != nil || code >= 400 {
+				log.Printf("bridge metrics: PutMetricData failed (%s/%s/%s status=%d): %v %s", b.acct, b.ns, b.reg, code, err, truncateBody(respBody, 256))
 			}
 		}
 	}
@@ -209,6 +234,7 @@ type cwMetricAlarm struct {
 }
 
 type cwDatapoint struct {
+	Timestamp   any      `json:"Timestamp"`
 	Average     *float64 `json:"Average"`
 	Sum         *float64 `json:"Sum"`
 	Maximum     *float64 `json:"Maximum"`
@@ -216,8 +242,26 @@ type cwDatapoint struct {
 	SampleCount *float64 `json:"SampleCount"`
 }
 
+func (dp cwDatapoint) timestampUnix() (float64, bool) {
+	switch t := dp.Timestamp.(type) {
+	case float64:
+		return t, true
+	case int64:
+		return float64(t), true
+	case string:
+		if ts, err := time.Parse(time.RFC3339, t); err == nil {
+			return float64(ts.Unix()), true
+		}
+	}
+	return 0, false
+}
+
 func (dp cwDatapoint) valueFor(stat string) (float64, bool) {
 	switch stat {
+	case "Average":
+		if dp.Average != nil {
+			return *dp.Average, true
+		}
 	case "Sum":
 		if dp.Sum != nil {
 			return *dp.Sum, true
@@ -234,12 +278,26 @@ func (dp cwDatapoint) valueFor(stat string) (float64, bool) {
 		if dp.SampleCount != nil {
 			return *dp.SampleCount, true
 		}
-	default:
-		if dp.Average != nil {
-			return *dp.Average, true
-		}
 	}
 	return 0, false
+}
+
+func isKnownStatistic(stat string) bool {
+	switch stat {
+	case "Average", "Sum", "Maximum", "Minimum", "SampleCount":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSupportedComparisonOperator(op string) bool {
+	switch op {
+	case "GreaterThanThreshold", "GreaterThanOrEqualToThreshold", "LessThanThreshold", "LessThanOrEqualToThreshold":
+		return true
+	default:
+		return false
+	}
 }
 
 func compareThreshold(val float64, op string, threshold float64) bool {
@@ -261,6 +319,9 @@ func evaluateAlarmState(alarm cwMetricAlarm, dps []cwDatapoint) (nextState strin
 	stat := alarm.Statistic
 	if stat == "" {
 		stat = "Average"
+	}
+	if !isKnownStatistic(stat) || !isSupportedComparisonOperator(alarm.ComparisonOperator) {
+		return alarm.StateValue, "", false
 	}
 	evalPeriods := alarm.EvaluationPeriods
 	if evalPeriods <= 0 {
@@ -288,8 +349,33 @@ func evaluateAlarmState(alarm cwMetricAlarm, dps []cwDatapoint) (nextState strin
 		}
 	}
 
+	// Retain state when evaluation window is partially populated and missing data is ignored.
+	if len(dps) < evalPeriods && treatMissing == "ignore" {
+		return alarm.StateValue, "", false
+	}
+
+	// Sort by timestamp if available and cap to the latest evalPeriods points.
+	evalDps := append([]cwDatapoint(nil), dps...)
+	allHaveTS := len(evalDps) > 1
+	for _, dp := range evalDps {
+		if _, ok := dp.timestampUnix(); !ok {
+			allHaveTS = false
+			break
+		}
+	}
+	if allHaveTS {
+		sort.SliceStable(evalDps, func(i, j int) bool {
+			ti, _ := evalDps[i].timestampUnix()
+			tj, _ := evalDps[j].timestampUnix()
+			return ti < tj
+		})
+	}
+	if len(evalDps) > evalPeriods {
+		evalDps = evalDps[len(evalDps)-evalPeriods:]
+	}
+
 	breaching := 0
-	for _, dp := range dps {
+	for _, dp := range evalDps {
 		v, ok := dp.valueFor(stat)
 		if !ok {
 			continue
@@ -298,7 +384,7 @@ func evaluateAlarmState(alarm cwMetricAlarm, dps []cwDatapoint) (nextState strin
 			breaching++
 		}
 	}
-	missing := evalPeriods - len(dps)
+	missing := evalPeriods - len(evalDps)
 	if missing > 0 && treatMissing == "breaching" {
 		breaching += missing
 	}
@@ -366,11 +452,15 @@ func (m *Manager) EvaluateAlarmsNow(ctx context.Context, sid string) {
 			if !changed {
 				continue
 			}
-			_, _, _ = m.callMonitoringJSON(ctx, sid, acct, reg, "SetAlarmState", map[string]any{
+			setCode, setBody, setErr := m.callMonitoringJSON(ctx, sid, acct, reg, "SetAlarmState", map[string]any{
 				"AlarmName":   alarm.AlarmName,
 				"StateValue":  nextState,
 				"StateReason": reason,
 			})
+			if setErr != nil || setCode >= 400 {
+				log.Printf("bridge alarms: SetAlarmState failed (%s/%s/%s alarm=%s status=%d): %v %s", acct, reg, sid, alarm.AlarmName, setCode, setErr, truncateBody(setBody, 256))
+				continue
+			}
 
 			actionsEnabled := true
 			if alarm.ActionsEnabled != nil {
@@ -396,19 +486,34 @@ func (m *Manager) EvaluateAlarmsNow(ctx context.Context, sid string) {
 func (m *Manager) executeAlarmAction(ctx context.Context, sid, acct, reg string, alarm cwMetricAlarm, newState, reason, actionARN string, now time.Time) {
 	switch {
 	case strings.HasPrefix(actionARN, "arn:aws:autoscaling:") && strings.Contains(actionARN, ":policyName/"):
+		parts := strings.Split(actionARN, ":")
+		if len(parts) < 8 || parts[0] != "arn" || parts[2] != "autoscaling" {
+			log.Printf("bridge alarms: invalid ASG scaling policy ARN %s", actionARN)
+			return
+		}
+		policyReg, policyAcct := parts[3], parts[4]
+		if policyAcct != acct || policyReg != reg {
+			log.Printf("bridge alarms: denied cross-account/region ASG scaling policy %s from alarm in %s/%s", actionARN, acct, reg)
+			return
+		}
 		if m.asgScaler == nil {
 			log.Printf("bridge alarms: ASG scaler not configured for action %s", actionARN)
 			return
 		}
-		if err := m.asgScaler(ctx, sid, actionARN, "At "+now.Format(time.RFC3339)+" alarm "+alarm.AlarmName+" entered "+newState); err != nil {
+		if err := m.asgScaler(ctx, sid, acct, reg, actionARN, "At "+now.Format(time.RFC3339)+" alarm "+alarm.AlarmName+" entered "+newState); err != nil {
 			log.Printf("bridge alarms: ASG scaling policy %s failed: %v", actionARN, err)
 		}
 
 	case strings.HasPrefix(actionARN, "arn:aws:sns:"):
-		snsReg := reg
 		parts := strings.Split(actionARN, ":")
-		if len(parts) >= 4 && parts[3] != "" {
-			snsReg = parts[3]
+		if len(parts) < 6 || parts[0] != "arn" || parts[2] != "sns" {
+			log.Printf("bridge alarms: invalid SNS topic ARN %s", actionARN)
+			return
+		}
+		snsReg, snsAcct := parts[3], parts[4]
+		if snsAcct != acct || snsReg != reg {
+			log.Printf("bridge alarms: denied cross-account/region SNS target %s from alarm in %s/%s", actionARN, acct, reg)
+			return
 		}
 		msgBytes, _ := json.Marshal(map[string]any{
 			"AlarmName":       alarm.AlarmName,
@@ -435,11 +540,11 @@ func (m *Manager) executeAlarmAction(ctx context.Context, sid, acct, reg string,
 		form.Set("TopicArn", actionARN)
 		form.Set("Subject", newState+": \""+alarm.AlarmName+"\" in "+reg)
 		form.Set("Message", string(msgBytes))
-		code, respBody, err := m.callGateway(ctx, sid, acct, snsReg, "sns", http.MethodPost, "/", map[string]string{
+		code, respBody, err := m.callGateway(ctx, sid, snsAcct, snsReg, "sns", http.MethodPost, "/", map[string]string{
 			"Content-Type": "application/x-www-form-urlencoded",
 		}, []byte(form.Encode()))
 		if err != nil || code >= 400 {
-			log.Printf("bridge alarms: SNS publish to %s failed (%d): %v %s", actionARN, code, err, string(respBody))
+			log.Printf("bridge alarms: SNS publish to %s failed (%d): %v %s", actionARN, code, err, truncateBody(respBody, 256))
 		}
 	}
 }

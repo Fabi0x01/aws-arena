@@ -351,7 +351,7 @@ func (s *Service) reconcileCapacity(ctx context.Context, sid string, g *Group, c
 func (s *Service) loadOwnedGroup(ctx context.Context, sid, acct, reg, name string) (*Group, bool) {
 	var g Group
 	ok, err := s.ec2Store.Get(ctx, sid, asgKind, asgKey(acct, reg, name), &g)
-	if err != nil || !ok || g.AccountID != acct {
+	if err != nil || !ok || g.AccountID != acct || g.Region != reg {
 		return nil, false
 	}
 	return &g, true
@@ -384,49 +384,42 @@ func (s *Service) applyScalingPolicy(ctx context.Context, sid string, g *Group, 
 	return s.ec2Store.Put(ctx, sid, g.AccountID, g.Region, asgKind, asgKey(g.AccountID, g.Region, g.Name), *g)
 }
 
-// ExecutePolicyByARN executes an Auto Scaling policy identified by its PolicyARN.
-func (s *Service) ExecutePolicyByARN(ctx context.Context, sid, policyARN, cause string) error {
-	if s.ec2Store == nil || policyARN == "" {
-		return fmt.Errorf("invalid scaling policy ARN")
+// ExecutePolicyByARN executes an Auto Scaling policy identified by its PolicyARN within the given account and region.
+func (s *Service) ExecutePolicyByARN(ctx context.Context, sid, acct, reg, policyARN, cause string) error {
+	if s.ec2Store == nil || policyARN == "" || acct == "" || reg == "" {
+		return fmt.Errorf("invalid scaling policy request")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var reg, acct, asgName, polName string
+	var polReg, polAcct, asgName, polName string
 	parts := strings.Split(policyARN, ":")
-	if len(parts) >= 8 && parts[0] == "arn" && parts[2] == "autoscaling" {
-		reg = parts[3]
-		acct = parts[4]
-		for _, seg := range parts[5:] {
-			if strings.HasPrefix(seg, "autoScalingGroupName/") {
-				asgName = strings.TrimPrefix(seg, "autoScalingGroupName/")
-			} else if strings.HasPrefix(seg, "policyName/") {
-				polName = strings.TrimPrefix(seg, "policyName/")
+	if len(parts) < 8 || parts[0] != "arn" || parts[2] != "autoscaling" {
+		return fmt.Errorf("invalid scaling policy ARN: %s", policyARN)
+	}
+	polReg = parts[3]
+	polAcct = parts[4]
+	if polAcct != acct || polReg != reg {
+		return fmt.Errorf("cross-account or cross-region scaling policy denied: %s (expected %s/%s)", policyARN, acct, reg)
+	}
+	for _, seg := range parts[5:] {
+		if strings.HasPrefix(seg, "autoScalingGroupName/") {
+			asgName = strings.TrimPrefix(seg, "autoScalingGroupName/")
+		} else if strings.HasPrefix(seg, "policyName/") {
+			polName = strings.TrimPrefix(seg, "policyName/")
+		}
+	}
+	if asgName == "" {
+		return fmt.Errorf("scaling policy ARN missing group name: %s", policyARN)
+	}
+	if g, ok := s.loadOwnedGroup(ctx, sid, acct, reg, asgName); ok {
+		for i := range g.Policies {
+			if g.Policies[i].PolicyARN == policyARN || (polName != "" && g.Policies[i].PolicyName == polName) {
+				return s.applyScalingPolicy(ctx, sid, g, &g.Policies[i], cause)
 			}
 		}
 	}
-	if acct != "" && reg != "" && asgName != "" {
-		if g, ok := s.loadOwnedGroup(ctx, sid, acct, reg, asgName); ok {
-			for i := range g.Policies {
-				if g.Policies[i].PolicyARN == policyARN || (polName != "" && g.Policies[i].PolicyName == polName) {
-					return s.applyScalingPolicy(ctx, sid, g, &g.Policies[i], cause)
-				}
-			}
-		}
-	}
-	// Fallback scan across all groups in the account/session.
-	if acct != "" {
-		all, _ := ec2cp.ListTypedByAccount[Group](ctx, s.ec2Store, sid, acct, asgKind)
-		for i := range all {
-			g := &all[i]
-			for j := range g.Policies {
-				if g.Policies[j].PolicyARN == policyARN {
-					return s.applyScalingPolicy(ctx, sid, g, &g.Policies[j], cause)
-				}
-			}
-		}
-	}
-	return fmt.Errorf("scaling policy not found: %s", policyARN)
+	return fmt.Errorf("scaling policy not found in %s/%s: %s", acct, reg, policyARN)
 }
 
 func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {

@@ -313,6 +313,11 @@ func (m *Manager) handleS3PostResponse(ev gateway.PostResponseEvent) {
 				if m.lambdaInvoker == nil {
 					continue
 				}
+				rlKey := sid + "|s3|" + acct + "|" + reg + "|" + bucket + "|" + item.key
+				if !m.allowDispatch(rlKey) {
+					log.Printf("bridge s3: rate limit exceeded for %s/%s (%s); dropping notification", bucket, item.key, cfg.LambdaFunctionArn)
+					continue
+				}
 				payload, _ := json.Marshal(map[string]any{
 					"Records": []map[string]any{{
 						"eventVersion": "2.1",
