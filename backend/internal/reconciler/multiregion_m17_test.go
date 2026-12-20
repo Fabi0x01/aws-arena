@@ -19,6 +19,7 @@ func TestReconcilerSessionScopedMapsAndTGWSlotCollision(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	store := ec2cp.NewStore(st)
 	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
 	// Pre-occupy 100.64.1.0/24 and 100.64.2.0/24 on host Docker bridges so TGW must pick slot 3.
 	fake.BridgeCIDRs = []string{"100.64.1.0/24"}
 	rec := New(fake, store, Config{RouterImage: "router:local"})

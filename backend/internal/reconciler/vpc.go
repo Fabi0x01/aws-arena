@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
@@ -33,7 +34,11 @@ func (r *Reconciler) reconcileVPCs(
 	r53Fn := r.route53Resolver
 	r.mu.RUnlock()
 
-	gwURL, gwHost, _ := gatewayURLAndHost(r.cfg.GatewayInternalAddr)
+	gwURL, gwHost, _, _ := gatewayURLAndHost(r.cfg.GatewayInternalAddr)
+	if gwURL == "" {
+		gwURL = "http://aws-arena-core:4568"
+		gwHost = "aws-arena-core"
+	}
 	tunnelTok := r.TunnelToken(sessionID)
 	imdsURL := fmt.Sprintf("http://%s:4569", gwHost)
 
@@ -103,9 +108,19 @@ func (r *Reconciler) reconcileVPCs(
 
 		// Always attach vpc-router to aws-arena-mgmt for vpc-agent tunnel/VPCE/IMDS,
 		// and enforce nftables forward drop so VPC subnets can NEVER bypass vpc-agent.
-		_ = r.docker.ConnectNetwork(ctx, "aws-arena-mgmt", routerName, "")
+		if err := r.docker.ConnectNetwork(ctx, "aws-arena-mgmt", routerName, ""); err != nil &&
+			!strings.Contains(err.Error(), "already exists") &&
+			!strings.Contains(err.Error(), "already connected") {
+			return fmt.Errorf("connect router %s to aws-arena-mgmt: %w", routerName, err)
+		}
 		if guardScript := buildMgmtGuardScript(gwHost); guardScript != "" {
-			stdout, _, _, _ := r.docker.Exec(ctx, routerName, []string{"bash", "-c", guardScript})
+			stdout, stderr, code, err := r.docker.Exec(ctx, routerName, []string{"bash", "-c", guardScript})
+			if err != nil {
+				return fmt.Errorf("exec arena_mgmt_guard on %s: %w", routerName, err)
+			}
+			if code != 0 {
+				return fmt.Errorf("arena_mgmt_guard failed on %s (exit %d): %s", routerName, code, strings.TrimSpace(stderr))
+			}
 			if ip := parseMgmtIPFromOutput(stdout); ip != "" {
 				r.mu.Lock()
 				r.routerMgmtIP[sessionID+"|"+v.ID] = ip
@@ -212,18 +227,20 @@ nft add table inet arena_mgmt_guard 2>/dev/null || true
 nft flush table inet arena_mgmt_guard
 nft add chain inet arena_mgmt_guard forward '{ type filter hook forward priority -20; policy accept; }'
 nft add chain inet arena_mgmt_guard input '{ type filter hook input priority -20; policy accept; }'
-if [ -n "$DEV" ]; then
-  nft add rule inet arena_mgmt_guard forward oifname "$DEV" drop
-  nft add rule inet arena_mgmt_guard forward iifname "$DEV" drop
-  nft add rule inet arena_mgmt_guard input iifname != "$DEV" iifname != "lo" tcp dport 15001 drop
-  if [ -n "$SRC" ]; then
-    nft add rule inet arena_mgmt_guard input iifname != "$DEV" iifname != "lo" ip daddr "$SRC" drop
-  fi
+if [ -z "$DEV" ]; then
+  nft add rule inet arena_mgmt_guard forward tcp dport 15001 drop
+  nft add rule inet arena_mgmt_guard input iifname != "lo" tcp dport 15001 drop
+  echo "arena_mgmt_guard: failed to resolve aws-arena-mgmt interface for %s" >&2
+  exit 1
 fi
+nft add rule inet arena_mgmt_guard forward oifname "$DEV" drop
+nft add rule inet arena_mgmt_guard forward iifname "$DEV" drop
+nft add rule inet arena_mgmt_guard input iifname != "$DEV" iifname != "lo" tcp dport 15001 drop
 if [ -n "$SRC" ]; then
+  nft add rule inet arena_mgmt_guard input iifname != "$DEV" iifname != "lo" ip daddr "$SRC" drop
   echo "ARENA_MGMT_IP=$SRC"
 fi
-`, gwHost)
+`, gwHost, gwHost)
 }
 
 func parseMgmtIPFromOutput(stdout string) string {
@@ -320,7 +337,7 @@ func (r *Reconciler) reconcilePeerings(
 	desiredRoutesByVPC := map[string]map[string]string{} // vpcID -> destCIDR -> nextHopIP
 
 	for _, pcx := range pcxs {
-		if pcx.Status != "active" || ec2cp.ValidateSafeID(pcx.ID) != nil {
+		if pcx.Status != "active" || ec2cp.ValidateSafeID(pcx.ID) != nil || pcx.RequesterVpcID == pcx.AccepterVpcID {
 			continue
 		}
 		reqRouter := r.RouterForVPCSession(sessionID, pcx.RequesterVpcID)
@@ -490,6 +507,16 @@ func findSubnetCIDR(subs []ec2cp.Subnet, subID string) string {
 	return ""
 }
 
+func formatPortRange(fromPort, toPort int) (string, bool) {
+	if fromPort < 0 || toPort < 0 || (fromPort == 0 && toPort == 0) || fromPort > toPort {
+		return "", false
+	}
+	if fromPort == toPort {
+		return strconv.Itoa(fromPort), true
+	}
+	return fmt.Sprintf("%d-%d", fromPort, toPort), true
+}
+
 func naclTableNameForSubnet(subID string) string {
 	return "arena_nacl_" + strings.ReplaceAll(subID, "-", "_")
 }
@@ -554,22 +581,14 @@ func (r *Reconciler) buildNACLScriptWithTable(nacl ec2cp.NetworkAcl, tbl, subnet
 		protoMatch := ""
 		switch strings.ToLower(e.Protocol) {
 		case "6", "tcp":
-			if e.FromPort > 0 && e.ToPort > 0 {
-				if e.FromPort == e.ToPort {
-					protoMatch = fmt.Sprintf("tcp dport %d ", e.FromPort)
-				} else {
-					protoMatch = fmt.Sprintf("tcp dport %d-%d ", e.FromPort, e.ToPort)
-				}
+			if pr, ok := formatPortRange(e.FromPort, e.ToPort); ok {
+				protoMatch = fmt.Sprintf("tcp dport %s ", pr)
 			} else {
 				protoMatch = "ip protocol tcp "
 			}
 		case "17", "udp":
-			if e.FromPort > 0 && e.ToPort > 0 {
-				if e.FromPort == e.ToPort {
-					protoMatch = fmt.Sprintf("udp dport %d ", e.FromPort)
-				} else {
-					protoMatch = fmt.Sprintf("udp dport %d-%d ", e.FromPort, e.ToPort)
-				}
+			if pr, ok := formatPortRange(e.FromPort, e.ToPort); ok {
+				protoMatch = fmt.Sprintf("udp dport %s ", pr)
 			} else {
 				protoMatch = "ip protocol udp "
 			}

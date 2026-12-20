@@ -58,6 +58,7 @@ func TestVPCRouterReconcileAirGapAndPrivateSubnetVPCE(t *testing.T) {
 
 	var execLog []string
 	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
 	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
 		execLog = append(execLog, strings.Join(cmd, " "))
 		return "", "", 0, nil
@@ -140,6 +141,7 @@ func TestVPCRouterUsesInternalNetworkAndBlocksInjection(t *testing.T) {
 	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "igw", "igw-other", ec2cp.InternetGateway{ID: "igw-other", VpcID: "vpc-other"})
 
 	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
 	r := New(fake, store, Config{RouterImage: "aws-arena/vpc-router:local", AirGapped: false})
 	if err := r.ReconcileNow(ctx, sid); err != nil {
 		t.Fatalf("ReconcileNow: %v", err)

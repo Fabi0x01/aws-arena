@@ -41,6 +41,7 @@ func TestM18MultiSubnetNACLIndependentTablesAndCleanup(t *testing.T) {
 
 	var execs []string
 	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
 	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
 		execs = append(execs, strings.Join(cmd, " "))
 		return "", "", 0, nil
@@ -104,6 +105,7 @@ func TestM18NATGatewayScopedToEgressRequiresIGWRouteAndCleansUp(t *testing.T) {
 	})
 	var execs []string
 	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
 	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
 		execs = append(execs, strings.Join(cmd, " "))
 		return "", "", 0, nil
@@ -172,6 +174,7 @@ func TestM18VPCPeeringDeterministicIPsBothRoutesAndCleanup(t *testing.T) {
 
 	execByRouter := map[string][]string{}
 	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
 	fake.ExecFn = func(_ context.Context, ctr string, cmd []string) (string, string, int, error) {
 		execByRouter[ctr] = append(execByRouter[ctr], strings.Join(cmd, " "))
 		return "", "", 0, nil
@@ -242,6 +245,7 @@ func TestM18TGWDefaultRouteUsesPolicyRoutingTable100(t *testing.T) {
 
 	var execs []string
 	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
 	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
 		execs = append(execs, strings.Join(cmd, " "))
 		return "", "", 0, nil
@@ -254,14 +258,16 @@ func TestM18TGWDefaultRouteUsesPolicyRoutingTable100(t *testing.T) {
 	if strings.Contains(joined, "ip route replace 0.0.0.0/0 via") {
 		t.Fatalf("must NOT clobber main table default route:\n%s", joined)
 	}
-	if !strings.Contains(joined, "ip rule add from 10.10.1.0/24 table 100") {
-		t.Fatalf("expected policy routing rule for 10.10.1.0/24 in table 100:\n%s", joined)
+	idxPref100 := strings.Index(joined, "ip rule add pref 100 from 10.10.1.0/24 lookup main suppress_prefixlength 0")
+	idxPref200 := strings.Index(joined, "ip rule add pref 200 from 10.10.1.0/24 lookup 100")
+	if idxPref100 < 0 || idxPref200 < 0 || idxPref100 > idxPref200 {
+		t.Fatalf("expected pref 100 suppress_prefixlength 0 before pref 200 lookup 100:\n%s", joined)
 	}
 	if !strings.Contains(joined, "ip route replace default via 100.64.1.11 table 100") {
 		t.Fatalf("expected default route via 100.64.1.11 in table 100:\n%s", joined)
 	}
 
-	// Remove static 0.0.0.0/0 route -> policy rule & table 100 default route must be cleaned up.
+	// Remove static 0.0.0.0/0 route -> both pref 100 and pref 200 rules & table 100 default route must be cleaned up.
 	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw_rtb", "tgw-rtb-1", ec2cp.TransitGatewayRouteTable{
 		ID: "tgw-rtb-1", TransitGatewayID: "tgw-1", State: "available",
 		AssociatedAttachmentIDs: []string{"att-spoke", "att-egress"},
@@ -271,8 +277,11 @@ func TestM18TGWDefaultRouteUsesPolicyRoutingTable100(t *testing.T) {
 		t.Fatalf("ReconcileNow cleanup: %v", err)
 	}
 	joined = strings.Join(execs, "\n")
-	if !strings.Contains(joined, "ip rule del from 10.10.1.0/24 table 100") {
-		t.Fatalf("expected policy rule cleanup:\n%s", joined)
+	if !strings.Contains(joined, "ip rule del pref 100 from 10.10.1.0/24") || !strings.Contains(joined, "ip rule del pref 200 from 10.10.1.0/24") {
+		t.Fatalf("expected pref 100 and pref 200 policy rule cleanup:\n%s", joined)
+	}
+	if !strings.Contains(joined, "ip route del default table 100") {
+		t.Fatalf("expected table 100 default route cleanup:\n%s", joined)
 	}
 }
 
@@ -340,7 +349,8 @@ func TestM18AlwaysMgmtWithGuardAndTunnelTokenAndVPCERoutesJSON(t *testing.T) {
 	for _, want := range []string{
 		"arena_mgmt_guard",
 		"hook forward",
-		"vpce-routes.json",
+		"vpce-routes.json.tmp",
+		"mv /var/run/arena/vpce-routes.json.tmp /var/run/arena/vpce-routes.json",
 		`"vpce_id":"vpce-kms"`,
 		`"bind_ip":"10.0.1.25"`,
 		"ip addr replace 10.0.1.25/32 dev lo",
@@ -349,7 +359,8 @@ func TestM18AlwaysMgmtWithGuardAndTunnelTokenAndVPCERoutesJSON(t *testing.T) {
 		"pkill -x dnsmasq",
 		"setsid dnsmasq",
 		"arena_vpce_sg",
-		"10.0.1.25",
+		"ip daddr 10.0.1.25",
+		"ip daddr 10.0.1.1 tcp dport 4568",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected %q in reconciler execs:\n%s", want, joined)
@@ -377,5 +388,166 @@ func TestM18AlwaysMgmtWithGuardAndTunnelTokenAndVPCERoutesJSON(t *testing.T) {
 	}
 	if !strings.Contains(joined, `{"routes":[]}`) {
 		t.Fatalf("expected empty vpce-routes.json when no VPCEs remain:\n%s", joined)
+	}
+}
+
+func TestM18TGWDistinctPolicyTablesPerNextHop(t *testing.T) {
+	store := openTestStore(t, "m18-tgw-multi.db")
+	ctx := context.Background()
+	sid := "s-m18-tgw-multi"
+
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "vpc", "vpc-spoke", ec2cp.VPC{ID: "vpc-spoke", CidrBlock: "10.10.0.0/16", Region: "us-east-1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "vpc", "vpc-e1", ec2cp.VPC{ID: "vpc-e1", CidrBlock: "10.20.0.0/16", Region: "us-east-1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "vpc", "vpc-e2", ec2cp.VPC{ID: "vpc-e2", CidrBlock: "10.30.0.0/16", Region: "us-east-1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "subnet", "sub-a", ec2cp.Subnet{ID: "sub-a", VpcID: "vpc-spoke", CidrBlock: "10.10.1.0/24", RouterIP: "10.10.1.1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "subnet", "sub-b", ec2cp.Subnet{ID: "sub-b", VpcID: "vpc-spoke", CidrBlock: "10.10.2.0/24", RouterIP: "10.10.2.1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "subnet", "sub-e1", ec2cp.Subnet{ID: "sub-e1", VpcID: "vpc-e1", CidrBlock: "10.20.1.0/24", RouterIP: "10.20.1.1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "subnet", "sub-e2", ec2cp.Subnet{ID: "sub-e2", VpcID: "vpc-e2", CidrBlock: "10.30.1.0/24", RouterIP: "10.30.1.1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "rtb", "rtb-a", ec2cp.RouteTable{
+		ID: "rtb-a", VpcID: "vpc-spoke", SubnetIDs: []string{"sub-a"},
+		Routes: []ec2cp.Route{{DestinationCidrBlock: "0.0.0.0/0", TransitGatewayID: "tgw-1"}},
+	})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "rtb", "rtb-b", ec2cp.RouteTable{
+		ID: "rtb-b", VpcID: "vpc-spoke", SubnetIDs: []string{"sub-b"},
+		Routes: []ec2cp.Route{{DestinationCidrBlock: "0.0.0.0/0", TransitGatewayID: "tgw-2"}},
+	})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw", "tgw-1", ec2cp.TransitGateway{ID: "tgw-1", State: "available", CreatedAt: "2026-12-20T00:00:01Z"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw", "tgw-2", ec2cp.TransitGateway{ID: "tgw-2", State: "available", CreatedAt: "2026-12-20T00:00:02Z"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw_attach", "att-s1", ec2cp.TransitGatewayVpcAttachment{ID: "att-s1", TransitGatewayID: "tgw-1", VpcID: "vpc-spoke", State: "available", AssociationRouteTableID: "tgw-rtb-1", CreatedAt: "2026-12-20T00:00:01Z"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw_attach", "att-e1", ec2cp.TransitGatewayVpcAttachment{ID: "att-e1", TransitGatewayID: "tgw-1", VpcID: "vpc-e1", State: "available", AssociationRouteTableID: "tgw-rtb-1", CreatedAt: "2026-12-20T00:00:02Z"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw_attach", "att-s2", ec2cp.TransitGatewayVpcAttachment{ID: "att-s2", TransitGatewayID: "tgw-2", VpcID: "vpc-spoke", State: "available", AssociationRouteTableID: "tgw-rtb-2", CreatedAt: "2026-12-20T00:00:01Z"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw_attach", "att-e2", ec2cp.TransitGatewayVpcAttachment{ID: "att-e2", TransitGatewayID: "tgw-2", VpcID: "vpc-e2", State: "available", AssociationRouteTableID: "tgw-rtb-2", CreatedAt: "2026-12-20T00:00:02Z"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw_rtb", "tgw-rtb-1", ec2cp.TransitGatewayRouteTable{
+		ID: "tgw-rtb-1", TransitGatewayID: "tgw-1", State: "available",
+		AssociatedAttachmentIDs: []string{"att-s1", "att-e1"},
+		StaticRoutes:            []ec2cp.TransitGatewayRoute{{DestinationCidrBlock: "0.0.0.0/0", AttachmentID: "att-e1", Type: "static", State: "active"}},
+	})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw_rtb", "tgw-rtb-2", ec2cp.TransitGatewayRouteTable{
+		ID: "tgw-rtb-2", TransitGatewayID: "tgw-2", State: "available",
+		AssociatedAttachmentIDs: []string{"att-s2", "att-e2"},
+		StaticRoutes:            []ec2cp.TransitGatewayRoute{{DestinationCidrBlock: "0.0.0.0/0", AttachmentID: "att-e2", Type: "static", State: "active"}},
+	})
+
+	var execs []string
+	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
+	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
+		execs = append(execs, strings.Join(cmd, " "))
+		return "", "", 0, nil
+	}
+	r := New(fake, store, Config{RouterImage: "aws-arena/vpc-router:local"})
+	if err := r.ReconcileNow(ctx, sid); err != nil {
+		t.Fatalf("ReconcileNow: %v", err)
+	}
+	joined := strings.Join(execs, "\n")
+	for _, want := range []string{
+		"ip route replace default via 100.64.1.11 table 100",
+		"ip route replace default via 100.64.2.11 table 101",
+		"ip rule add pref 100 from 10.10.1.0/24 lookup main suppress_prefixlength 0",
+		"ip rule add pref 200 from 10.10.1.0/24 lookup 100",
+		"ip rule add pref 100 from 10.10.2.0/24 lookup main suppress_prefixlength 0",
+		"ip rule add pref 200 from 10.10.2.0/24 lookup 101",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in TGW policy routing cmds:\n%s", want, joined)
+		}
+	}
+}
+
+func TestM18MgmtGuardFailClosed(t *testing.T) {
+	script := buildMgmtGuardScript("aws-arena-core")
+	for _, want := range []string{
+		`if [ -z "$DEV" ]; then`,
+		"nft add rule inet arena_mgmt_guard forward tcp dport 15001 drop",
+		`nft add rule inet arena_mgmt_guard input iifname != "lo" tcp dport 15001 drop`,
+		"exit 1",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("expected fail-closed %q in buildMgmtGuardScript:\n%s", want, script)
+		}
+	}
+
+	store := openTestStore(t, "m18-guard-fail.db")
+	ctx := context.Background()
+	sid := "s-m18-guard"
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "vpc", "vpc-1", ec2cp.VPC{ID: "vpc-1", CidrBlock: "10.0.0.0/16", Region: "us-east-1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "subnet", "sub-1", ec2cp.Subnet{ID: "sub-1", VpcID: "vpc-1", CidrBlock: "10.0.1.0/24", RouterIP: "10.0.1.1"})
+
+	// Missing aws-arena-mgmt network must fail ReconcileNow.
+	fake := dockerctl.NewFakeClient()
+	r := New(fake, store, Config{RouterImage: "aws-arena/vpc-router:local"})
+	if err := r.ReconcileNow(ctx, sid); err == nil {
+		t.Fatalf("expected ReconcileNow error when aws-arena-mgmt network is missing")
+	}
+
+	// Non-zero exit from guard script must fail ReconcileNow.
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
+	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
+		if strings.Contains(strings.Join(cmd, " "), "arena_mgmt_guard") {
+			return "", "failed to resolve mgmt iface", 1, nil
+		}
+		return "", "", 0, nil
+	}
+	if err := r.ReconcileNow(ctx, sid); err == nil {
+		t.Fatalf("expected ReconcileNow error when arena_mgmt_guard exits non-zero")
+	}
+}
+
+func TestM18MalformedGatewayURLPortRangeRegionAndSelfPeering(t *testing.T) {
+	// Malformed GatewayInternalAddr ("http://") must be rejected cleanly.
+	rBad := New(dockerctl.NewFakeClient(), nil, Config{GatewayInternalAddr: "http://"})
+	script, active := rBad.buildVPCEScript(
+		ec2cp.VPC{ID: "vpc-1", Region: "us-east-1"},
+		[]ec2cp.Subnet{{ID: "sub-1", VpcID: "vpc-1", CidrBlock: "10.0.1.0/24", RouterIP: "10.0.1.1"}},
+		nil,
+		[]ec2cp.VpcEndpoint{{ID: "vpce-1", VpcID: "vpc-1", Region: "us-east-1", ServiceName: "com.amazonaws.us-east-1.kms", Type: "Interface", SubnetIDs: []string{"sub-1"}, ENIIP: "10.0.1.25"}},
+		nil,
+		nil,
+	)
+	if active || !strings.Contains(script, `{"routes":[]}`) {
+		t.Fatalf("expected malformed GatewayInternalAddr rejected with empty routes, active=%v:\n%s", active, script)
+	}
+
+	// FromPort: 0, ToPort: 443 must render 0-443 in both NACL and VPCE SG rules.
+	naclScript := rBad.BuildNACLScript(ec2cp.NetworkAcl{
+		ID: "acl-0",
+		Entries: []ec2cp.NACLEntry{
+			{RuleNumber: 100, Protocol: "6", Action: "allow", CidrBlock: "0.0.0.0/0", FromPort: 0, ToPort: 443},
+		},
+	}, "10.0.1.0/24")
+	if !strings.Contains(naclScript, "tcp dport 0-443 ") {
+		t.Fatalf("expected tcp dport 0-443 in NACL script:\n%s", naclScript)
+	}
+	rGood := New(dockerctl.NewFakeClient(), nil, Config{GatewayInternalAddr: "aws-arena-core:4568"})
+	sgScript, _ := rGood.buildVPCEScript(
+		ec2cp.VPC{ID: "vpc-1", Region: "us-east-1\ninjected"},
+		[]ec2cp.Subnet{{ID: "sub-1", VpcID: "vpc-1", CidrBlock: "10.0.1.0/24", RouterIP: "10.0.1.1"}},
+		nil,
+		[]ec2cp.VpcEndpoint{{ID: "vpce-1", VpcID: "vpc-1", ServiceName: "com.amazonaws.us-east-1.kms", Type: "Interface", SubnetIDs: []string{"sub-1"}, SecurityGroupIDs: []string{"sg-1"}, PrivateDNSEnabled: true, ENIIP: "10.0.1.25"}},
+		[]ec2cp.SecurityGroup{{ID: "sg-1", Ingress: []ec2cp.SGRule{{Protocol: "tcp", FromPort: 0, ToPort: 443, CidrIP: "10.0.1.0/24"}}}},
+		nil,
+	)
+	if !strings.Contains(sgScript, "ip daddr 10.0.1.25 ip saddr 10.0.1.0/24 tcp dport 0-443 accept") {
+		t.Fatalf("expected tcp dport 0-443 on ENI IP in VPCE SG script:\n%s", sgScript)
+	}
+	if strings.Contains(sgScript, "injected") {
+		t.Fatalf("invalid vpc.Region must not be interpolated into dnsmasq config:\n%s", sgScript)
+	}
+
+	// Self-peering (RequesterVpcID == AccepterVpcID) must be ignored.
+	store := openTestStore(t, "m18-self-pcx.db")
+	ctx := context.Background()
+	sid := "s-self-pcx"
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "vpc", "vpc-a", ec2cp.VPC{ID: "vpc-a", CidrBlock: "10.10.0.0/16", Region: "us-east-1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "subnet", "sub-a", ec2cp.Subnet{ID: "sub-a", VpcID: "vpc-a", CidrBlock: "10.10.1.0/24", RouterIP: "10.10.1.1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "peering", "pcx-self", ec2cp.VpcPeering{ID: "pcx-self", RequesterVpcID: "vpc-a", AccepterVpcID: "vpc-a", Status: "active"})
+	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
+	r := New(fake, store, Config{RouterImage: "aws-arena/vpc-router:local"})
+	if err := r.ReconcileNow(ctx, sid); err != nil {
+		t.Fatalf("ReconcileNow self-peering: %v", err)
+	}
+	if _, exists := fake.Networks["aws-arena-pcx-"+sid+"-pcx-self"]; exists {
+		t.Fatalf("self-peering network must NOT be created")
 	}
 }

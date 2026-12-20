@@ -33,8 +33,9 @@ type Reconciler struct {
 	ec2Containers  map[string]string       // key: sessionID|instanceID -> container ID
 	extraSGMembers  func(ctx context.Context, sessionID, accountID string) map[string][]string
 	route53Resolver func(ctx context.Context, sessionID, accountID, vpcID string) []Route53Record
-	tgwRoutesByVPC      map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed CIDRs
-	tgwPolicyRulesByVPC map[string]map[string]bool   // key: sessionID|vpcID -> set of policy-routed subnet CIDRs (table 100)
+	tgwRoutesByVPC       map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed CIDRs
+	tgwPolicyRulesByVPC  map[string]map[string]bool   // key: sessionID|vpcID -> set of policy-routed subnet CIDRs
+	tgwPolicyTablesByVPC map[string]map[int]bool      // key: sessionID|vpcID -> set of active policy routing table IDs (100+)
 	tgwAttIP            map[string]string            // key: sessionID|tgwID|attID -> stable 100.64.x.y IP
 	tgwSlot             map[string]int               // key: sessionID|tgwID -> stable slot (1..250)
 	tgwConnected        map[string]map[string]string // key: sessionID|tgwID -> routerName -> attID
@@ -62,8 +63,9 @@ func New(docker dockerctl.Client, store *ec2cp.Store, cfg Config) *Reconciler {
 		ingressTargets:      make(map[string]ingressEntry),
 		routerByVPC:         make(map[string]string),
 		ec2Containers:       make(map[string]string),
-		tgwRoutesByVPC:      make(map[string]map[string]bool),
-		tgwPolicyRulesByVPC: make(map[string]map[string]bool),
+		tgwRoutesByVPC:       make(map[string]map[string]bool),
+		tgwPolicyRulesByVPC:  make(map[string]map[string]bool),
+		tgwPolicyTablesByVPC: make(map[string]map[int]bool),
 		tgwAttIP:            make(map[string]string),
 		tgwSlot:             make(map[string]int),
 		tgwConnected:        make(map[string]map[string]string),
@@ -264,6 +266,11 @@ func (r *Reconciler) TeardownSession(ctx context.Context, sessionID string) erro
 	for k := range r.tgwPolicyRulesByVPC {
 		if strings.HasPrefix(k, prefix) {
 			delete(r.tgwPolicyRulesByVPC, k)
+		}
+	}
+	for k := range r.tgwPolicyTablesByVPC {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.tgwPolicyTablesByVPC, k)
 		}
 	}
 	for k := range r.tgwAttIP {

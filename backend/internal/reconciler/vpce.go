@@ -15,7 +15,10 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 )
 
-var safeGWHostRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+var (
+	safeGWHostRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	safeRegionRe = regexp.MustCompile(`^[a-z0-9-]+$`)
+)
 
 type vpceRouteJSON struct {
 	BindIP   string `json:"bind_ip"`
@@ -37,25 +40,47 @@ func validGatewayInternalAddr(addr string) bool {
 	return err == nil && p >= 1 && p <= 65535
 }
 
-func gatewayURLAndHost(raw string) (gwURL, gwHost, gwAddr string) {
+func gatewayURLAndHost(raw string) (gwURL, gwHost, gwAddr string, ok bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		raw = "aws-arena-core:4568"
+		return "http://aws-arena-core:4568", "aws-arena-core", "aws-arena-core:4568", true
 	}
 	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
-		if u, err := url.Parse(raw); err == nil && u.Host != "" {
-			host := u.Hostname()
-			if host == "" {
-				host = "aws-arena-core"
-			}
-			return strings.TrimRight(raw, "/"), host, u.Host
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "", "", "", false
 		}
+		host := u.Hostname()
+		if host == "" || !safeGWHostRe.MatchString(host) {
+			return "", "", "", false
+		}
+		if ps := u.Port(); ps != "" {
+			p, perr := strconv.Atoi(ps)
+			if perr != nil || p < 1 || p > 65535 {
+				return "", "", "", false
+			}
+		}
+		return strings.TrimRight(raw, "/"), host, u.Host, true
 	}
-	host, _, err := net.SplitHostPort(raw)
-	if err != nil || host == "" {
-		host = "aws-arena-core"
+	if !validGatewayInternalAddr(raw) {
+		return "", "", "", false
 	}
-	return "http://" + raw, host, raw
+	host, _, _ := net.SplitHostPort(raw)
+	return "http://" + raw, host, raw, true
+}
+
+func ruleCoversTCPPort(rule ec2cp.SGRule, port int) bool {
+	proto := strings.ToLower(rule.Protocol)
+	if proto == "-1" || proto == "all" {
+		return true
+	}
+	if proto != "tcp" && proto != "6" {
+		return false
+	}
+	if rule.FromPort < 0 || rule.ToPort < 0 || (rule.FromPort == 0 && rule.ToPort == 0) {
+		return true
+	}
+	return rule.FromPort <= port && port <= rule.ToPort
 }
 
 // VPCEServicePrivateDNS maps an AWS VPC Endpoint service name (e.g.
@@ -96,11 +121,8 @@ func (r *Reconciler) buildVPCEScript(
 	}
 	loIPs := map[string]bool{}
 	routesByKey := map[string]vpceRouteJSON{}
-	gwURL, _, _ := gatewayURLAndHost(r.cfg.GatewayInternalAddr)
-	upstreamOK := r.cfg.GatewayInternalAddr == "" || validGatewayInternalAddr(r.cfg.GatewayInternalAddr)
-	if strings.HasPrefix(r.cfg.GatewayInternalAddr, "http://") || strings.HasPrefix(r.cfg.GatewayInternalAddr, "https://") {
-		upstreamOK = true
-	}
+	gwURL, _, _, upstreamOK := gatewayURLAndHost(r.cfg.GatewayInternalAddr)
+	validRegion := vpc.Region != "" && safeRegionRe.MatchString(vpc.Region)
 
 	sgByID := make(map[string]ec2cp.SecurityGroup, len(sgs))
 	for _, sg := range sgs {
@@ -132,11 +154,11 @@ func (r *Reconciler) buildVPCEScript(
 		}
 	}
 
-	type vpceSGEntry struct {
+	type vpceSGMeta struct {
 		eniIP string
 		sgs   []ec2cp.SecurityGroup
 	}
-	var vpceSGEntries []vpceSGEntry
+	vpceSGByID := map[string]vpceSGMeta{}
 
 	for _, vpce := range vpces {
 		if vpce.VpcID != vpc.ID {
@@ -145,7 +167,10 @@ func (r *Reconciler) buildVPCEScript(
 		if ec2cp.ValidateVPCEServiceName(vpce.ServiceName) != nil || ec2cp.ValidateSafeID(vpce.ID) != nil {
 			continue
 		}
-		fqdns := VPCEServicePrivateDNS(vpce.ServiceName, vpc.Region)
+		var fqdns []string
+		if validRegion {
+			fqdns = VPCEServicePrivateDNS(vpce.ServiceName, vpc.Region)
+		}
 
 		if vpce.Type == "Gateway" {
 			// Verify at least one route table in this VPC references the endpoint.
@@ -183,14 +208,16 @@ func (r *Reconciler) buildVPCEScript(
 			for _, ip := range subIPs {
 				addRoute(ip, 4568, vpce.ID)
 			}
-			var gwDNS []string
-			for _, d := range fqdns {
-				gwDNS = append(gwDNS, fmt.Sprintf("address=/%s/169.254.169.253", d))
+			if len(fqdns) > 0 {
+				var gwDNS []string
+				for _, d := range fqdns {
+					gwDNS = append(gwDNS, fmt.Sprintf("address=/%s/169.254.169.253", d))
+				}
+				gwFiles = append(gwFiles, struct {
+					id    string
+					lines []string
+				}{id: vpce.ID, lines: gwDNS})
 			}
-			gwFiles = append(gwFiles, struct {
-				id    string
-				lines []string
-			}{id: vpce.ID, lines: gwDNS})
 		} else if vpce.Type == "Interface" && vpce.ENIIP != "" {
 			addr, err := netip.ParseAddr(vpce.ENIIP)
 			if err != nil || !addr.Is4() {
@@ -219,7 +246,7 @@ func (r *Reconciler) buildVPCEScript(
 			for _, ip := range subIPs {
 				addRoute(ip, 4568, vpce.ID)
 			}
-			if vpce.PrivateDNSEnabled {
+			if vpce.PrivateDNSEnabled && len(fqdns) > 0 {
 				for _, d := range fqdns {
 					dnsLines = append(dnsLines, fmt.Sprintf("address=/%s/%s", d, eniIP))
 				}
@@ -231,7 +258,7 @@ func (r *Reconciler) buildVPCEScript(
 						attached = append(attached, sg)
 					}
 				}
-				vpceSGEntries = append(vpceSGEntries, vpceSGEntry{eniIP: eniIP, sgs: attached})
+				vpceSGByID[vpce.ID] = vpceSGMeta{eniIP: eniIP, sgs: attached}
 			}
 		}
 	}
@@ -269,15 +296,47 @@ fi
 		fmt.Fprintf(&b, "ip addr replace %s/32 dev lo 2>/dev/null || true\n", ip)
 	}
 
-	// Enforce Interface VPCE SecurityGroupIDs ingress rules on each ENI IP.
-	if len(vpceSGEntries) == 0 {
+	keys := make([]string, 0, len(routesByKey))
+	for k := range routesByKey {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	routeList := make([]vpceRouteJSON, 0, len(keys))
+	for _, k := range keys {
+		routeList = append(routeList, routesByKey[k])
+	}
+
+	// Build SG target list covering BOTH each Interface VPCE's ENI IP AND any sub.RouterIP:4568
+	// listener routed to that Interface VPCE (scoped to tcp dport <port> on RouterIP so DNS/other ports keep working).
+	type sgTarget struct {
+		bindIP  string
+		port    int
+		isENI   bool
+		sgs     []ec2cp.SecurityGroup
+	}
+	var sgTargets []sgTarget
+	for _, rt := range routeList {
+		meta, ok := vpceSGByID[rt.VPCEID]
+		if !ok {
+			continue
+		}
+		sgTargets = append(sgTargets, sgTarget{
+			bindIP: rt.BindIP,
+			port:   rt.Port,
+			isENI:  rt.BindIP == meta.eniIP,
+			sgs:    meta.sgs,
+		})
+	}
+
+	// Enforce Interface VPCE SecurityGroupIDs ingress rules on ENI IP and mapped sub.RouterIP:4568.
+	if len(sgTargets) == 0 {
 		b.WriteString("nft delete table inet arena_vpce_sg 2>/dev/null || true\n")
 	} else {
 		b.WriteString("nft add table inet arena_vpce_sg 2>/dev/null || true\n")
 		b.WriteString("nft flush table inet arena_vpce_sg\n")
 		declared := map[string]bool{}
-		for _, entry := range vpceSGEntries {
-			for _, sg := range entry.sgs {
+		for _, tgt := range sgTargets {
+			for _, sg := range tgt.sgs {
 				for _, rule := range sg.Ingress {
 					if rule.SourceSecurityGroupID == "" || declared[rule.SourceSecurityGroupID] || ec2cp.ValidateSafeID(rule.SourceSecurityGroupID) != nil {
 						continue
@@ -300,8 +359,8 @@ fi
 		b.WriteString("nft add chain inet arena_vpce_sg input '{ type filter hook input priority -5; policy accept; }'\n")
 		b.WriteString("nft add rule inet arena_vpce_sg input iif lo accept\n")
 		b.WriteString("nft add rule inet arena_vpce_sg input ct state established,related accept\n")
-		for _, entry := range vpceSGEntries {
-			for _, sg := range entry.sgs {
+		for _, tgt := range sgTargets {
+			for _, sg := range tgt.sgs {
 				for _, rule := range sg.Ingress {
 					if ec2cp.ValidateProtocol(rule.Protocol) != nil || ec2cp.ValidatePort(rule.FromPort) != nil || ec2cp.ValidatePort(rule.ToPort) != nil {
 						continue
@@ -318,50 +377,45 @@ fi
 						}
 						srcMatch = fmt.Sprintf("ip saddr %s ", rule.CidrIP)
 					}
+					if !tgt.isENI {
+						if !ruleCoversTCPPort(rule, tgt.port) {
+							continue
+						}
+						fmt.Fprintf(&b, "nft add rule inet arena_vpce_sg input ip daddr %s tcp dport %d %saccept\n", tgt.bindIP, tgt.port, srcMatch)
+						continue
+					}
 					proto := ""
 					switch strings.ToLower(rule.Protocol) {
 					case "tcp", "6":
-						if rule.FromPort > 0 && rule.ToPort > 0 {
-							if rule.FromPort == rule.ToPort {
-								proto = fmt.Sprintf("tcp dport %d ", rule.FromPort)
-							} else {
-								proto = fmt.Sprintf("tcp dport %d-%d ", rule.FromPort, rule.ToPort)
-							}
+						if pr, ok := formatPortRange(rule.FromPort, rule.ToPort); ok {
+							proto = fmt.Sprintf("tcp dport %s ", pr)
 						} else {
 							proto = "ip protocol tcp "
 						}
 					case "udp", "17":
-						if rule.FromPort > 0 && rule.ToPort > 0 {
-							if rule.FromPort == rule.ToPort {
-								proto = fmt.Sprintf("udp dport %d ", rule.FromPort)
-							} else {
-								proto = fmt.Sprintf("udp dport %d-%d ", rule.FromPort, rule.ToPort)
-							}
+						if pr, ok := formatPortRange(rule.FromPort, rule.ToPort); ok {
+							proto = fmt.Sprintf("udp dport %s ", pr)
 						} else {
 							proto = "ip protocol udp "
 						}
 					case "icmp", "1":
 						proto = "ip protocol icmp "
 					}
-					fmt.Fprintf(&b, "nft add rule inet arena_vpce_sg input ip daddr %s %s%saccept\n", entry.eniIP, srcMatch, proto)
+					fmt.Fprintf(&b, "nft add rule inet arena_vpce_sg input ip daddr %s %s%saccept\n", tgt.bindIP, srcMatch, proto)
 				}
 			}
-			fmt.Fprintf(&b, "nft add rule inet arena_vpce_sg input ip daddr %s drop\n", entry.eniIP)
+			if tgt.isENI {
+				fmt.Fprintf(&b, "nft add rule inet arena_vpce_sg input ip daddr %s drop\n", tgt.bindIP)
+			} else {
+				fmt.Fprintf(&b, "nft add rule inet arena_vpce_sg input ip daddr %s tcp dport %d drop\n", tgt.bindIP, tgt.port)
+			}
 		}
 	}
 
-	// Write vpc-agent dynamic routes file and trigger SIGHUP reload.
-	keys := make([]string, 0, len(routesByKey))
-	for k := range routesByKey {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	routeList := make([]vpceRouteJSON, 0, len(keys))
-	for _, k := range keys {
-		routeList = append(routeList, routesByKey[k])
-	}
+	// Atomically write vpc-agent dynamic routes file and trigger SIGHUP reload.
 	payload, _ := json.Marshal(vpceRoutesFileJSON{Routes: routeList})
-	fmt.Fprintf(&b, "cat > /var/run/arena/vpce-routes.json <<'ARENA_VPCE_ROUTES_EOF'\n%s\nARENA_VPCE_ROUTES_EOF\n", string(payload))
+	fmt.Fprintf(&b, "cat > /var/run/arena/vpce-routes.json.tmp <<'ARENA_VPCE_ROUTES_EOF'\n%s\nARENA_VPCE_ROUTES_EOF\n", string(payload))
+	b.WriteString("mv /var/run/arena/vpce-routes.json.tmp /var/run/arena/vpce-routes.json\n")
 	b.WriteString("kill -HUP $(cat /var/run/arena/vpc-agent.pid 2>/dev/null) 2>/dev/null || true\n")
 
 	return b.String(), len(routeList) > 0

@@ -65,7 +65,7 @@ func (r *Reconciler) reconcileTransitGateways(
 	}
 
 	desiredByVPC := make(map[string]map[string]string)       // vpcID -> destCIDR -> nextHopIP
-	desiredPolicyByVPC := make(map[string]map[string]string) // vpcID -> subnetCIDR -> nextHopIP ("blackhole" or peerIP) in table 100
+	desiredPolicyByVPC := make(map[string]map[string]string) // vpcID -> subnetCIDR -> nextHopIP ("blackhole" or peerIP) in per-hop tables (100+)
 	activeSlotKeys := make(map[string]bool, len(activeTGWs))
 
 	for _, tgw := range activeTGWs {
@@ -371,6 +371,7 @@ func (r *Reconciler) reconcileTransitGateways(
 		r.mu.RLock()
 		prev := r.tgwRoutesByVPC[key]
 		prevPolicy := r.tgwPolicyRulesByVPC[key]
+		prevTables := r.tgwPolicyTablesByVPC[key]
 		r.mu.RUnlock()
 
 		var cmds []string
@@ -394,36 +395,61 @@ func (r *Reconciler) reconcileTransitGateways(
 			nextSet[c] = true
 		}
 
-		// Policy routing table 100 for TGW 0.0.0.0/0 routes.
+		// Policy routing per distinct next-hop table (100, 101, ...) for TGW 0.0.0.0/0 routes.
+		// pref 100 keeps all non-default routes (VPC local, peering, specific TGW) in main via suppress_prefixlength 0.
 		for oldSub := range prevPolicy {
 			if _, stillWanted := desiredPolicy[oldSub]; !stillWanted && ec2cp.ValidateCIDR(oldSub) == nil {
-				cmds = append(cmds, fmt.Sprintf("ip rule del from %s table 100 2>/dev/null || true", oldSub))
+				cmds = append(cmds, fmt.Sprintf("ip rule del pref 100 from %s 2>/dev/null || true", oldSub))
+				cmds = append(cmds, fmt.Sprintf("ip rule del pref 200 from %s 2>/dev/null || true", oldSub))
 			}
 		}
 		nextPolicySet := make(map[string]bool, len(desiredPolicy))
-		if len(desiredPolicy) == 0 && len(prevPolicy) > 0 {
-			cmds = append(cmds, "ip route del default table 100 2>/dev/null || true")
-		} else if len(desiredPolicy) > 0 {
+		nextTables := make(map[int]bool)
+		if len(desiredPolicy) > 0 {
+			hopSet := make(map[string]bool)
+			for _, hop := range desiredPolicy {
+				hopSet[hop] = true
+			}
+			hops := make([]string, 0, len(hopSet))
+			for h := range hopSet {
+				hops = append(hops, h)
+			}
+			sort.Strings(hops)
+			tableByHop := make(map[string]int, len(hops))
+			for i, h := range hops {
+				tid := 100 + i
+				tableByHop[h] = tid
+				nextTables[tid] = true
+				if h == "blackhole" {
+					cmds = append(cmds, fmt.Sprintf("ip route replace blackhole default table %d", tid))
+				} else {
+					cmds = append(cmds, fmt.Sprintf("ip route replace default via %s table %d", h, tid))
+				}
+			}
+
 			subCIDRs := make([]string, 0, len(desiredPolicy))
 			for sc := range desiredPolicy {
 				subCIDRs = append(subCIDRs, sc)
 			}
 			sort.Strings(subCIDRs)
-			defaultHop := ""
 			for _, sc := range subCIDRs {
-				hop := desiredPolicy[sc]
-				cmds = append(cmds, fmt.Sprintf("ip rule del from %s table 100 2>/dev/null || true", sc))
-				cmds = append(cmds, fmt.Sprintf("ip rule add from %s table 100", sc))
-				if defaultHop == "" {
-					defaultHop = hop
-				}
+				tid := tableByHop[desiredPolicy[sc]]
+				cmds = append(cmds, fmt.Sprintf("ip rule del pref 100 from %s 2>/dev/null || true", sc))
+				cmds = append(cmds, fmt.Sprintf("ip rule del pref 200 from %s 2>/dev/null || true", sc))
+				cmds = append(cmds, fmt.Sprintf("ip rule add pref 100 from %s lookup main suppress_prefixlength 0", sc))
+				cmds = append(cmds, fmt.Sprintf("ip rule add pref 200 from %s lookup %d", sc, tid))
 				nextPolicySet[sc] = true
 			}
-			if defaultHop == "blackhole" {
-				cmds = append(cmds, "ip route replace blackhole default table 100")
-			} else if defaultHop != "" {
-				cmds = append(cmds, fmt.Sprintf("ip route replace default via %s table 100", defaultHop))
+		}
+		staleTableIDs := make([]int, 0)
+		for oldTID := range prevTables {
+			if !nextTables[oldTID] {
+				staleTableIDs = append(staleTableIDs, oldTID)
 			}
+		}
+		sort.Ints(staleTableIDs)
+		for _, oldTID := range staleTableIDs {
+			cmds = append(cmds, fmt.Sprintf("ip route del default table %d 2>/dev/null || true", oldTID))
 		}
 
 		ok := true
@@ -446,6 +472,11 @@ func (r *Reconciler) reconcileTransitGateways(
 			delete(r.tgwPolicyRulesByVPC, key)
 		} else {
 			r.tgwPolicyRulesByVPC[key] = nextPolicySet
+		}
+		if len(nextTables) == 0 {
+			delete(r.tgwPolicyTablesByVPC, key)
+		} else {
+			r.tgwPolicyTablesByVPC[key] = nextTables
 		}
 		r.mu.Unlock()
 	}
