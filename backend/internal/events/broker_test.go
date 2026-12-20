@@ -295,3 +295,45 @@ func TestBrokerAuditEmptyAccountFailsClosedAndExpiredEvictsFullBuffer(t *testing
 		}
 	}
 }
+
+func TestBrokerCloseUnblocksSubscribers(t *testing.T) {
+	b := NewBroker()
+	ch1, unsub1 := b.Subscribe("s1", "111111111111")
+	defer unsub1()
+	ch2, unsub2 := b.Subscribe("s2", "")
+	defer unsub2()
+
+	var wg sync.WaitGroup
+	for _, ch := range []<-chan Envelope{ch1, ch2} {
+		wg.Add(1)
+		go func(c <-chan Envelope) {
+			defer wg.Done()
+			for range c {
+			}
+		}(ch)
+	}
+
+	b.Close()
+	// Calling Close and unsub repeatedly must be safe.
+	b.Close()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for broker subscribers to unblock on Close")
+	}
+
+	if got := b.SubscriberCount("s1"); got != 0 {
+		t.Fatalf("SubscriberCount(s1)=%d after Close, want 0", got)
+	}
+	ch3, unsub3 := b.Subscribe("s3", "111111111111")
+	defer unsub3()
+	if _, ok := <-ch3; ok {
+		t.Fatal("expected post-Close Subscribe channel to be closed immediately")
+	}
+}

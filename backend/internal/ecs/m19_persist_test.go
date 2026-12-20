@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 )
 
@@ -186,5 +187,61 @@ func TestM19ECSResumeSkipsMetaAndShipperWhenAssumeRoleFails(t *testing.T) {
 	svc.mu.RUnlock()
 	if hasShipper {
 		t.Fatalf("expected log shipper not to be started when AssumeRoleInternal fails")
+	}
+}
+
+func TestM19ECSResumeHandlesPendingAndProvisioningTasks(t *testing.T) {
+	svc, fake, _, _, _, _, caller := setupECS(t)
+	ctx := context.Background()
+	sid := caller.SessionID
+
+	// Seed a PENDING task with a paused container and a PROVISIONING task with no container.
+	cid := "ctr-pending-1"
+	fake.Containers[cid] = dockerctl.ContainerSpec{Name: "pending-ctr"}
+	fake.Running[cid] = true
+	if err := fake.PauseContainer(ctx, cid); err != nil {
+		t.Fatalf("PauseContainer: %v", err)
+	}
+	pendingARN := "arn:aws:ecs:us-east-1:" + caller.AccountID + ":task/app/pending-with-ctr"
+	provARN := "arn:aws:ecs:us-east-1:" + caller.AccountID + ":task/app/prov-no-ctr"
+	if err := svc.store.PutTask(ctx, sid, Task{
+		TaskArn:      pendingARN,
+		ClusterArn:   "arn:aws:ecs:us-east-1:" + caller.AccountID + ":cluster/app",
+		AccountID:    caller.AccountID,
+		Region:       "us-east-1",
+		LastStatus:   "PENDING",
+		ContainerIDs: []string{cid},
+	}); err != nil {
+		t.Fatalf("seed pending task: %v", err)
+	}
+	if err := svc.store.PutTask(ctx, sid, Task{
+		TaskArn:    provARN,
+		ClusterArn: "arn:aws:ecs:us-east-1:" + caller.AccountID + ":cluster/app",
+		AccountID:  caller.AccountID,
+		Region:     "us-east-1",
+		LastStatus: "PROVISIONING",
+	}); err != nil {
+		t.Fatalf("seed provisioning task: %v", err)
+	}
+
+	if err := svc.ResumeSession(ctx, sid); err != nil {
+		t.Fatalf("ResumeSession: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.StopSession(ctx, sid) })
+
+	info, err := fake.InspectContainer(ctx, cid)
+	if err != nil {
+		t.Fatalf("InspectContainer: %v", err)
+	}
+	if info.Paused {
+		t.Fatalf("expected PENDING task container to be unpaused on ResumeSession")
+	}
+
+	gotProv, ok, err := svc.store.GetTask(ctx, sid, provARN)
+	if err != nil || !ok {
+		t.Fatalf("load provisioning task: ok=%v err=%v", ok, err)
+	}
+	if gotProv.LastStatus != "STOPPED" {
+		t.Fatalf("expected containerless PROVISIONING task to be marked STOPPED, got %s", gotProv.LastStatus)
 	}
 }

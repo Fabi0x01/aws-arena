@@ -100,6 +100,7 @@ type SessionManager struct {
 	lifecycleMu sync.Mutex
 	mu          sync.RWMutex
 	active      *Session
+	closed      bool
 	subscribers map[chan SessionEvent]struct{}
 }
 
@@ -156,13 +157,32 @@ func (sm *SessionManager) emit(step, message, level string) {
 func (sm *SessionManager) Subscribe() (<-chan SessionEvent, func()) {
 	ch := make(chan SessionEvent, 64)
 	sm.mu.Lock()
+	if sm.closed {
+		sm.mu.Unlock()
+		close(ch)
+		return ch, func() {}
+	}
 	sm.subscribers[ch] = struct{}{}
 	sm.mu.Unlock()
 	return ch, func() {
 		sm.mu.Lock()
-		delete(sm.subscribers, ch)
+		if _, ok := sm.subscribers[ch]; ok {
+			delete(sm.subscribers, ch)
+			close(ch)
+		}
 		sm.mu.Unlock()
 	}
+}
+
+// CloseSubscribers closes all active SSE subscriber channels immediately and rejects new ones.
+func (sm *SessionManager) CloseSubscribers() {
+	sm.mu.Lock()
+	sm.closed = true
+	for ch := range sm.subscribers {
+		close(ch)
+		delete(sm.subscribers, ch)
+	}
+	sm.mu.Unlock()
 }
 
 // SetDefaultAccessKeyID persists the default caller access key ID for a session.
@@ -408,7 +428,16 @@ func (sm *SessionManager) StartSession(ctx context.Context, req StartSessionRequ
 			string(sess.Status), sess.ConsoleURL, sess.GatewayURL, sess.StartingPrincipalARN,
 			sess.StartedAt.Format(time.RFC3339), sess.PausedAt, sess.TunnelToken, sess.DefaultAccessKeyID,
 		); err != nil {
-			log.Printf("insert session %s: %v", sess.ID, err)
+			stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			_ = sm.emu.StopSession(stopCtx, sid)
+			cancel()
+			sm.mu.Lock()
+			if sm.active != nil && sm.active.ID == sid {
+				sm.active = nil
+			}
+			sm.mu.Unlock()
+			sm.emit("error", err.Error(), "error")
+			return nil, fmt.Errorf("persist session %s: %w", sid, err)
 		}
 	}
 
@@ -870,6 +899,22 @@ func (sm *SessionManager) StopSession(ctx context.Context) error {
 	return sm.stopSessionLocked(ctx)
 }
 
+// StopSessionChecked stops the active session atomically under lifecycleMu.
+// When allowPersistent is false and the active session is persistent, it returns ErrNotPersistent.
+func (sm *SessionManager) StopSessionChecked(ctx context.Context, allowPersistent bool) error {
+	sm.lifecycleMu.Lock()
+	defer sm.lifecycleMu.Unlock()
+	if !allowPersistent {
+		sm.mu.RLock()
+		isPers := sm.active != nil && sm.active.Persistent
+		sm.mu.RUnlock()
+		if isPers {
+			return ErrNotPersistent
+		}
+	}
+	return sm.stopSessionLocked(ctx)
+}
+
 // StopSessionIfID stops the active session only if its ID matches expectedID.
 func (sm *SessionManager) StopSessionIfID(ctx context.Context, expectedID string) error {
 	sm.lifecycleMu.Lock()
@@ -909,6 +954,13 @@ func (sm *SessionManager) stopSessionLocked(ctx context.Context) error {
 	}
 	for _, v := range vols {
 		_ = sm.docker.RemoveVolume(ctx, v)
+	}
+	if imgs, err := sm.docker.ListImagesByLabel(ctx, "aws-arena.session", sid); err == nil {
+		for _, id := range imgs {
+			if rErr := sm.docker.RemoveImage(ctx, id, true); rErr != nil && !isDockerNotFoundErr(rErr) {
+				log.Printf("stop session %s: remove image %s: %v", sid, id, rErr)
+			}
+		}
 	}
 
 	if sm.store != nil {

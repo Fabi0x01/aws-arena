@@ -453,37 +453,19 @@ func (sm *SessionManager) RestoreSnapshot(ctx context.Context, sid, snapID strin
 		}
 	}
 
-	sm.mu.RLock()
-	isActive := sm.active != nil && sm.active.ID == sid
-	sm.mu.RUnlock()
-
-	if isActive && sm.onBeforeRestore != nil {
-		if err := sm.onBeforeRestore(ctx, sid); err != nil {
-			return nil, fmt.Errorf("before restore hook: %w", err)
-		}
+	// Validate and materialize all rows BEFORE invoking onBeforeRestore or opening a write tx.
+	type preparedTableInsert struct {
+		table     string
+		insertSQL string
+		rows      [][]any
 	}
-
-	tx, err := sm.store.WriteDB().BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("begin restore tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	for _, tbl := range snapshotControlPlaneTables {
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE session_id = ?", tbl), sid); err != nil {
-			return nil, fmt.Errorf("clear table %s: %w", tbl, err)
-		}
-	}
-
-	restoredTables := 0
-	restoredRows := 0
+	var preparedInserts []preparedTableInsert
 	nowUnix := float64(time.Now().UTC().Unix())
 	for _, tbl := range snapshotControlPlaneTables {
 		td, ok := bundle.Tables[tbl]
 		if !ok || len(td.Rows) == 0 || len(td.Columns) == 0 {
 			continue
 		}
-		restoredTables++
 		// Derive BLOB columns strictly from PRAGMA table_info, never untrusted snapshot JSON.
 		blobSet := blobColsByTable[tbl]
 		kindIdx := slices.Index(td.Columns, "kind")
@@ -499,6 +481,7 @@ func (sm *SessionManager) RestoreSnapshot(ctx context.Context, sid, snapID strin
 		}
 		insertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", tbl, strings.Join(td.Columns, ", "), strings.Join(placeholders, ", "))
 
+		rows := make([][]any, 0, len(td.Rows))
 		for _, row := range td.Rows {
 			if len(row) != len(td.Columns) {
 				return nil, fmt.Errorf("%w: row width mismatch in table %s", ErrInvalidSnapshot, tbl)
@@ -559,8 +542,82 @@ func (sm *SessionManager) RestoreSnapshot(ctx context.Context, sid, snapID strin
 				}
 			}
 
-			if _, err := tx.ExecContext(ctx, insertSQL, args...); err != nil {
-				return nil, fmt.Errorf("restore row into %s: %w", tbl, err)
+			rows = append(rows, args)
+		}
+		preparedInserts = append(preparedInserts, preparedTableInsert{
+			table:     tbl,
+			insertSQL: insertSQL,
+			rows:      rows,
+		})
+	}
+
+	sm.mu.RLock()
+	isActive := sm.active != nil && sm.active.ID == sid
+	sm.mu.RUnlock()
+
+	markPausedForRecovery := func() {
+		pausedAt := time.Now().UTC().Format(time.RFC3339)
+		if sm.store != nil {
+			if _, uErr := sm.store.WriteDB().ExecContext(ctx,
+				`UPDATE sessions SET status='paused', paused_at=? WHERE id=?`,
+				pausedAt, sid,
+			); uErr != nil {
+				log.Printf("restore %s: mark session paused after failure: %v", sid, uErr)
+			}
+		}
+		sm.mu.Lock()
+		if sm.active != nil && sm.active.ID == sid {
+			sm.active = nil
+		}
+		sm.mu.Unlock()
+	}
+
+	beforeRestoreCalled := false
+	if isActive && sm.onBeforeRestore != nil {
+		if err := sm.onBeforeRestore(ctx, sid); err != nil {
+			return nil, fmt.Errorf("before restore hook: %w", err)
+		}
+		beforeRestoreCalled = true
+	}
+
+	failAfterPause := func(err error) (*RestoreResult, error) {
+		if beforeRestoreCalled {
+			markPausedForRecovery()
+			return nil, fmt.Errorf("restore failed after pausing active runtime (session marked paused for recovery): %w", err)
+		}
+		return nil, err
+	}
+
+	tx, err := sm.store.WriteDB().BeginTx(ctx, nil)
+	if err != nil {
+		return failAfterPause(fmt.Errorf("begin restore tx: %w", err))
+	}
+	txClosed := false
+	defer func() {
+		if !txClosed {
+			_ = tx.Rollback()
+		}
+	}()
+	rollbackAndFail := func(err error) (*RestoreResult, error) {
+		if !txClosed {
+			_ = tx.Rollback()
+			txClosed = true
+		}
+		return failAfterPause(err)
+	}
+
+	for _, tbl := range snapshotControlPlaneTables {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE session_id = ?", tbl), sid); err != nil {
+			return rollbackAndFail(fmt.Errorf("clear table %s: %w", tbl, err))
+		}
+	}
+
+	restoredTables := len(preparedInserts)
+	restoredRows := 0
+	for _, prep := range preparedInserts {
+		for _, args := range prep.rows {
+			if _, err := tx.ExecContext(ctx, prep.insertSQL, args...); err != nil {
+				return rollbackAndFail(fmt.Errorf("restore row into %s: %w", prep.table, err))
 			}
 			restoredRows++
 		}
@@ -568,20 +625,21 @@ func (sm *SessionManager) RestoreSnapshot(ctx context.Context, sid, snapID strin
 
 	if bundle.TunnelToken != "" {
 		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET tunnel_token=? WHERE id=?`, bundle.TunnelToken, sid); err != nil {
-			return nil, fmt.Errorf("restore tunnel_token: %w", err)
+			return rollbackAndFail(fmt.Errorf("restore tunnel_token: %w", err))
 		}
 		sess.TunnelToken = bundle.TunnelToken
 	}
 	if bundle.DefaultAKID != "" {
 		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET default_access_key_id=? WHERE id=?`, bundle.DefaultAKID, sid); err != nil {
-			return nil, fmt.Errorf("restore default_access_key_id: %w", err)
+			return rollbackAndFail(fmt.Errorf("restore default_access_key_id: %w", err))
 		}
 		sess.DefaultAccessKeyID = bundle.DefaultAKID
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit restore tx: %w", err)
+		return rollbackAndFail(fmt.Errorf("commit restore tx: %w", err))
 	}
+	txClosed = true
 
 	if isActive {
 		sm.mu.Lock()
@@ -614,20 +672,7 @@ func (sm *SessionManager) RestoreSnapshot(ctx context.Context, sid, snapID strin
 		afterWarnings, aErr := sm.onAfterRestore(ctx, *sess)
 		warnings = append(warnings, afterWarnings...)
 		if aErr != nil {
-			pausedAt := time.Now().UTC().Format(time.RFC3339)
-			if sm.store != nil {
-				if _, uErr := sm.store.WriteDB().ExecContext(ctx,
-					`UPDATE sessions SET status='paused', paused_at=? WHERE id=?`,
-					pausedAt, sid,
-				); uErr != nil {
-					log.Printf("restore %s: mark session paused after hook failure: %v", sid, uErr)
-				}
-			}
-			sm.mu.Lock()
-			if sm.active != nil && sm.active.ID == sid {
-				sm.active = nil
-			}
-			sm.mu.Unlock()
+			markPausedForRecovery()
 			return nil, fmt.Errorf("restore committed to SQLite, but failed to restart runtime (session marked paused for recovery): %w", aErr)
 		}
 	}

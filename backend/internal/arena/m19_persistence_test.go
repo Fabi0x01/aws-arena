@@ -770,3 +770,261 @@ func TestRestoreOnAfterRestoreErrorMarksPausedAndClearsActive(t *testing.T) {
 		t.Fatalf("expected status='paused' with paused_at set, got status=%q paused_at=%q", status, pausedAt)
 	}
 }
+
+func TestRestorePreHookValidationAndTxFailureRecovery(t *testing.T) {
+	ctx := context.Background()
+	fake := dockerctl.NewFakeClient()
+	sm, store := newTestSMWithStore(t, fake)
+
+	sess, err := sm.StartSession(ctx, StartSessionRequest{Name: "PreHook", Persistent: true})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	insertRawSnap := func(snapID string, bundle snapshotBundle) {
+		t.Helper()
+		raw, mErr := json.Marshal(bundle)
+		if mErr != nil {
+			t.Fatalf("marshal bundle: %v", mErr)
+		}
+		var gzBuf bytes.Buffer
+		gz := gzip.NewWriter(&gzBuf)
+		_, _ = gz.Write(raw)
+		_ = gz.Close()
+		if _, iErr := store.WriteDB().ExecContext(ctx,
+			`INSERT INTO session_snapshots (id, session_id, name, description, created_at, schema_version, resource_counts_json, size_bytes, payload_gz)
+			 VALUES (?, ?, ?, '', ?, ?, '{}', ?, ?)`,
+			snapID, sess.ID, snapID, now, SnapshotSchemaVersion, gzBuf.Len(), gzBuf.Bytes(),
+		); iErr != nil {
+			t.Fatalf("insert raw snapshot %s: %v", snapID, iErr)
+		}
+	}
+
+	var beforeCalls int
+	sm.SetOnBeforeRestore(func(_ context.Context, _ string) error {
+		beforeCalls++
+		return nil
+	})
+
+	// 1. Mismatched session_id must fail BEFORE onBeforeRestore.
+	insertRawSnap("snap-bad-sid", snapshotBundle{
+		SchemaVersion: SnapshotSchemaVersion,
+		Scope:         SnapshotScope,
+		CreatedAt:     now,
+		Tables: map[string]snapshotTableData{
+			"ec2_resources": {
+				Columns: []string{"session_id", "account_id", "region", "kind", "id", "data_json", "updated_at"},
+				Rows:    [][]any{{"other-session", "111111111111", "us-east-1", "vpc", "vpc-x", "{}", now}},
+			},
+		},
+	})
+	if _, err := sm.RestoreSnapshot(ctx, sess.ID, "snap-bad-sid"); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("expected ErrInvalidSnapshot for bad session_id, got %v", err)
+	}
+
+	// 2. Bad row width must fail BEFORE onBeforeRestore.
+	insertRawSnap("snap-bad-width", snapshotBundle{
+		SchemaVersion: SnapshotSchemaVersion,
+		Scope:         SnapshotScope,
+		CreatedAt:     now,
+		Tables: map[string]snapshotTableData{
+			"ec2_resources": {
+				Columns: []string{"session_id", "account_id", "region", "kind", "id", "data_json", "updated_at"},
+				Rows:    [][]any{{sess.ID, "111111111111"}},
+			},
+		},
+	})
+	if _, err := sm.RestoreSnapshot(ctx, sess.ID, "snap-bad-width"); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("expected ErrInvalidSnapshot for bad row width, got %v", err)
+	}
+
+	// 3. Invalid base64 for a real BLOB column (lambda_versions.zip_bytes) must fail BEFORE onBeforeRestore.
+	insertRawSnap("snap-bad-b64", snapshotBundle{
+		SchemaVersion: SnapshotSchemaVersion,
+		Scope:         SnapshotScope,
+		CreatedAt:     now,
+		Tables: map[string]snapshotTableData{
+			"lambda_versions": {
+				Columns: []string{"session_id", "zip_bytes"},
+				Rows:    [][]any{{sess.ID, "!!!not-base64!!!"}},
+			},
+		},
+	})
+	if _, err := sm.RestoreSnapshot(ctx, sess.ID, "snap-bad-b64"); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("expected ErrInvalidSnapshot for invalid base64 blob, got %v", err)
+	}
+
+	// 4. Missing session_id column must fail BEFORE onBeforeRestore.
+	insertRawSnap("snap-no-sid-col", snapshotBundle{
+		SchemaVersion: SnapshotSchemaVersion,
+		Scope:         SnapshotScope,
+		CreatedAt:     now,
+		Tables: map[string]snapshotTableData{
+			"ec2_resources": {
+				Columns: []string{"account_id", "region", "kind", "id", "data_json", "updated_at"},
+				Rows:    [][]any{{"111111111111", "us-east-1", "vpc", "vpc-x", "{}", now}},
+			},
+		},
+	})
+	if _, err := sm.RestoreSnapshot(ctx, sess.ID, "snap-no-sid-col"); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("expected ErrInvalidSnapshot for missing session_id col, got %v", err)
+	}
+
+	if beforeCalls != 0 {
+		t.Fatalf("expected onBeforeRestore NOT to be called on invalid snapshots, called %d times", beforeCalls)
+	}
+	if sm.Active() == nil {
+		t.Fatalf("expected session to remain active after pre-hook validation failures")
+	}
+
+	// 5. DB write failure AFTER onBeforeRestore must mark session paused and clear sm.active.
+	insertRawSnap("snap-tx-fail", snapshotBundle{
+		SchemaVersion: SnapshotSchemaVersion,
+		Scope:         SnapshotScope,
+		CreatedAt:     now,
+		Tables: map[string]snapshotTableData{
+			"ec2_resources": {
+				Columns: []string{"session_id", "account_id", "region", "kind", "id", "data_json", "updated_at"},
+				Rows:    [][]any{{sess.ID, "111111111111", "us-east-1", "vpc", "vpc-trigger", "{}", now}},
+			},
+		},
+	})
+	if _, err := store.WriteDB().ExecContext(ctx, `
+		CREATE TRIGGER fail_ec2_insert BEFORE INSERT ON ec2_resources
+		WHEN NEW.id = 'vpc-trigger'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated tx insert failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	if _, err := sm.RestoreSnapshot(ctx, sess.ID, "snap-tx-fail"); err == nil || !strings.Contains(err.Error(), "marked paused for recovery") {
+		t.Fatalf("expected recovery error on post-hook tx failure, got %v", err)
+	}
+	if beforeCalls != 1 {
+		t.Fatalf("expected onBeforeRestore called once, got %d", beforeCalls)
+	}
+	if sm.Active() != nil {
+		t.Fatalf("expected sm.active cleared on post-hook tx failure")
+	}
+	var status, pausedAt string
+	if err := store.ReadDB().QueryRowContext(ctx, `SELECT status, paused_at FROM sessions WHERE id=?`, sess.ID).Scan(&status, &pausedAt); err != nil {
+		t.Fatalf("query status: %v", err)
+	}
+	if status != "paused" || pausedAt == "" {
+		t.Fatalf("expected status='paused' with paused_at set, got status=%q paused_at=%q", status, pausedAt)
+	}
+}
+
+func TestStopSessionCheckedAndAPI409(t *testing.T) {
+	ctx := context.Background()
+	fake := dockerctl.NewFakeClient()
+	sm, _ := newTestSMWithStore(t, fake)
+
+	sess, err := sm.StartSession(ctx, StartSessionRequest{Name: "PersistGuard", Persistent: true})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+
+	if err := sm.StopSessionChecked(ctx, false); !errors.Is(err, ErrNotPersistent) {
+		t.Fatalf("expected ErrNotPersistent for persistent session with allowPersistent=false, got %v", err)
+	}
+	if sm.Active() == nil || sm.Active().ID != sess.ID {
+		t.Fatalf("expected active session preserved after refused StopSessionChecked")
+	}
+
+	h := NewAPIHandler(sm, nil, nil)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/arena/sessions/current", nil))
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict from DELETE /api/arena/sessions/current on persistent session, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	if err := sm.StopSessionChecked(ctx, true); err != nil {
+		t.Fatalf("StopSessionChecked(true): %v", err)
+	}
+	if sm.Active() != nil {
+		t.Fatalf("expected active session cleared after StopSessionChecked(true)")
+	}
+}
+
+func TestStartSessionFailsAndCleansUpWhenInsertFails(t *testing.T) {
+	ctx := context.Background()
+	fake := dockerctl.NewFakeClient()
+	sm, store := newTestSMWithStore(t, fake)
+
+	if _, err := store.WriteDB().ExecContext(ctx, `
+		CREATE TRIGGER fail_session_insert BEFORE INSERT ON sessions
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated session insert failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	if _, err := sm.StartSession(ctx, StartSessionRequest{Name: "InsertFail", Persistent: true}); err == nil || !strings.Contains(err.Error(), "simulated session insert failure") {
+		t.Fatalf("expected StartSession to fail on INSERT error, got %v", err)
+	}
+	if sm.Active() != nil {
+		t.Fatalf("expected sm.active cleared when INSERT fails")
+	}
+	if len(fake.Containers) != 0 {
+		t.Fatalf("expected emulator containers cleaned up when INSERT fails, got %d", len(fake.Containers))
+	}
+}
+
+func TestStopSessionRemovesLabeledImages(t *testing.T) {
+	ctx := context.Background()
+	fake := dockerctl.NewFakeClient()
+	sm, _ := newTestSMWithStore(t, fake)
+
+	sess, err := sm.StartSession(ctx, StartSessionRequest{Persistent: false})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	lbl := map[string]string{"aws-arena.session": sess.ID}
+	fake.Containers["c-ephem"] = dockerctl.ContainerSpec{Name: "c-ephem", Labels: lbl}
+	if _, err := fake.CommitContainer(ctx, "c-ephem", "ami-ephem:1", lbl); err != nil {
+		t.Fatalf("CommitContainer: %v", err)
+	}
+	if imgs, _ := fake.ListImagesByLabel(ctx, "aws-arena.session", sess.ID); len(imgs) != 1 {
+		t.Fatalf("expected 1 labeled image before stop, got %v", imgs)
+	}
+
+	if err := sm.StopSession(ctx); err != nil {
+		t.Fatalf("StopSession: %v", err)
+	}
+	if imgs, _ := fake.ListImagesByLabel(ctx, "aws-arena.session", sess.ID); len(imgs) != 0 {
+		t.Fatalf("expected labeled images removed on ephemeral stop, got %v", imgs)
+	}
+}
+
+func TestSessionManagerCloseSubscribersUnblocks(t *testing.T) {
+	fake := dockerctl.NewFakeClient()
+	sm, _ := newTestSMWithStore(t, fake)
+
+	ch, unsub := sm.Subscribe()
+	defer unsub()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range ch {
+		}
+	}()
+
+	sm.CloseSubscribers()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for subscriber channel to close")
+	}
+
+	ch2, unsub2 := sm.Subscribe()
+	defer unsub2()
+	if _, ok := <-ch2; ok {
+		t.Fatal("expected post-close Subscribe channel to be closed immediately")
+	}
+}

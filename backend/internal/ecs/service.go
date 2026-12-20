@@ -421,7 +421,7 @@ func (s *Service) ResumeSession(ctx context.Context, sid string) error {
 			break
 		}
 		t := &tasks[i]
-		if t.LastStatus != "RUNNING" {
+		if t.LastStatus == "STOPPED" {
 			continue
 		}
 		alive := len(t.ContainerIDs) > 0
@@ -444,8 +444,10 @@ func (s *Service) ResumeSession(ctx context.Context, sid string) error {
 				break
 			}
 		}
-		if !alive && len(t.ContainerIDs) > 0 {
-			_ = s.stopTaskInternal(ctx, sid, t, "Container exited while session was paused")
+		if !alive {
+			if len(t.ContainerIDs) > 0 || t.LastStatus != "RUNNING" {
+				_ = s.stopTaskInternal(ctx, sid, t, "Container missing or exited while session was paused")
+			}
 			continue
 		}
 

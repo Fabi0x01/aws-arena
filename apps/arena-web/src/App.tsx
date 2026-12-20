@@ -337,6 +337,7 @@ export default function App() {
                           actions={
                             <Button
                               loading={launching}
+                              disabled={launching || sandboxBusy}
                               onClick={() =>
                                 void handleStart("", {
                                   persistent,
@@ -440,14 +441,14 @@ export default function App() {
                                   <Button
                                     variant="primary"
                                     loading={resumingId === item.id}
-                                    disabled={sandboxBusy && resumingId !== item.id}
+                                    disabled={launching || (sandboxBusy && resumingId !== item.id)}
                                     onClick={() => void handleResume(item.id)}
                                   >
                                     Resume
                                   </Button>
                                 )}
                                 <Button
-                                  disabled={sandboxBusy}
+                                  disabled={launching || sandboxBusy}
                                   onClick={() => setPendingDeleteSandbox(item)}
                                 >
                                   Delete

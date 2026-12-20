@@ -1899,6 +1899,8 @@ func main() {
 		log.Printf("server error: %v; shutting down...", srvErr)
 	}
 	cancel()
+	eventBroker.Close()
+	sm.CloseSubscribers()
 
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutCancel()
@@ -1920,11 +1922,22 @@ func main() {
 		go func() {
 			defer close(drained)
 			// Drain background goroutines without destroying persistent session containers.
+			persCtx, persCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			persistent := isSessionPersistent(persCtx, store, sid)
+			persCancel()
 			if eventBridge != nil {
-				eventBridge.StopSession(sid)
+				if persistent {
+					eventBridge.PauseSession(sid)
+				} else {
+					eventBridge.StopSession(sid)
+				}
 			}
 			if ctDelivery != nil {
-				ctDelivery.StopSession(sid)
+				if persistent {
+					ctDelivery.PauseSession(sid)
+				} else {
+					ctDelivery.StopSession(sid)
+				}
 			}
 			if lambdaPoller != nil {
 				lambdaPoller.StopSession(sid)

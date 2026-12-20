@@ -87,7 +87,7 @@ type subscriber struct {
 	ch        chan Envelope
 	mu        sync.Mutex
 	dropped   bool
-	closeOnce sync.Once
+	closed    bool
 }
 
 func (s *subscriber) matches(sessionID, accountID string, allowWildcard bool) bool {
@@ -154,6 +154,7 @@ type Broker struct {
 	mu     sync.RWMutex
 	nextID uint64
 	seq    atomic.Int64
+	closed bool
 	subs   map[string]map[uint64]*subscriber
 }
 
@@ -177,6 +178,11 @@ func (b *Broker) Subscribe(sessionID, accountID string) (<-chan Envelope, func()
 		return ch, func() {}
 	}
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		close(ch)
+		return ch, func() {}
+	}
 	b.nextID++
 	id := b.nextID
 	sub := &subscriber{
@@ -192,8 +198,9 @@ func (b *Broker) Subscribe(sessionID, accountID string) (<-chan Envelope, func()
 	b.mu.Unlock()
 
 	unsub := func() {
-		sub.closeOnce.Do(func() {
-			b.mu.Lock()
+		b.mu.Lock()
+		if !sub.closed {
+			sub.closed = true
 			if m := b.subs[sessionID]; m != nil {
 				delete(m, id)
 				if len(m) == 0 {
@@ -201,10 +208,30 @@ func (b *Broker) Subscribe(sessionID, accountID string) (<-chan Envelope, func()
 				}
 			}
 			close(sub.ch)
-			b.mu.Unlock()
-		})
+		}
+		b.mu.Unlock()
 	}
 	return ch, unsub
+}
+
+// Close closes all active subscriber channels immediately and rejects future subscriptions.
+func (b *Broker) Close() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.closed = true
+	for sid, m := range b.subs {
+		for id, sub := range m {
+			if !sub.closed {
+				sub.closed = true
+				close(sub.ch)
+			}
+			delete(m, id)
+		}
+		delete(b.subs, sid)
+	}
+	b.mu.Unlock()
 }
 
 // PublishAudit fans out an audit event to matching subscribers without blocking.

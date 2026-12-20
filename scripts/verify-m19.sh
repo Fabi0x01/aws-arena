@@ -43,7 +43,8 @@ assert_zero_leaks() {
     vols=$(docker volume ls -q --filter "$filter_arg" | wc -l | tr -d ' ')
     imgs=$(docker images -q --filter "$filter_arg" | sort -u | wc -l | tr -d ' ')
     if [ -n "$sid_filter" ]; then
-      kinds=$(kind get clusters 2>/dev/null | grep -c "^arena-${sid_filter}" || true)
+      local short_sid="${sid_filter:0:8}"
+      kinds=$(kind get clusters 2>/dev/null | grep -c "^arena-${short_sid}-" || true)
     else
       kinds=$(kind get clusters 2>/dev/null | grep -c '^arena-' || true)
     fi

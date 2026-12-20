@@ -129,10 +129,12 @@ export function ActiveSessionView({
                 <Button onClick={onCheck}>Check</Button>
                 {isPersistent ? (
                   <>
-                    <Button loading={pausing} onClick={() => void handlePause()}>
+                    <Button loading={pausing} disabled={destroying} onClick={() => void handlePause()}>
                       Pause Sandbox
                     </Button>
-                    <Button onClick={() => setDestroyOpen(true)}>Destroy Sandbox</Button>
+                    <Button disabled={pausing || destroying} onClick={() => setDestroyOpen(true)}>
+                      Destroy Sandbox
+                    </Button>
                   </>
                 ) : (
                   <Button onClick={onStop}>Stop Session</Button>

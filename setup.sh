@@ -82,6 +82,7 @@ if [ "$MODE" = "stop" ]; then
     echo "[aws-arena] WARN: unable to query active session (HTTP ${curr_code:-unreachable}); skipping DELETE." >&2
     persistent_preserved=1
   fi
+  pers_unknown=0
   pers_resp="$(curl -sS -w "\n%{http_code}" "http://127.0.0.1:8080/api/arena/sessions/persistent" 2>/dev/null || true)"
   pers_code="$(printf '%s\n' "$pers_resp" | tail -n1)"
   pers_body="$(printf '%s\n' "$pers_resp" | sed '$d')"
@@ -89,9 +90,14 @@ if [ "$MODE" = "stop" ]; then
     if [ "$persistent_preserved" -eq 0 ] && printf '%s' "$pers_body" | grep -qE '"persistent"[[:space:]]*:[[:space:]]*true'; then
       persistent_preserved=1
     fi
-  elif [ "$pers_code" != "404" ] && [ -n "$pers_code" ] && [ "$pers_code" != "000" ]; then
+  elif [ "$pers_code" = "000" ] || [ -z "$pers_code" ]; then
+    echo "[aws-arena] WARN: unable to query persistent sessions (core unreachable); persistent sandboxes may exist on disk." >&2
+    pers_unknown=1
+  elif [ "$pers_code" != "404" ]; then
     echo "[aws-arena] WARN: unable to query persistent sessions (HTTP $pers_code)." >&2
+    pers_unknown=1
   fi
+  docker stop -t 15 aws-arena-core >/dev/null 2>&1 || true
   docker rm -f aws-arena-core >/dev/null 2>&1 || true
   ctrs=$(docker ps -aq --filter label=aws-arena.session | wc -l | tr -d ' ')
   nets=$(docker network ls -q --filter label=aws-arena.session | wc -l | tr -d ' ')
@@ -103,6 +109,10 @@ if [ "$MODE" = "stop" ]; then
     exit 0
   fi
   if [ "$ctrs" != "0" ] || [ "$nets" != "0" ] || [ "$vols" != "0" ] || [ "$kinds" != "0" ]; then
+    if [ "$pers_unknown" -eq 1 ]; then
+      echo "[aws-arena] WARN: leftover session resources detected, but persistent status could not be verified while core was unreachable." >&2
+      exit 0
+    fi
     echo "[aws-arena] WARN: leftover session resources detected." >&2
     exit 1
   fi
@@ -168,6 +178,7 @@ docker image inspect kindest/node:v1.32.2 >/dev/null 2>&1 || docker pull kindest
 docker network inspect aws-arena-mgmt >/dev/null 2>&1 || docker network create aws-arena-mgmt >/dev/null
 mkdir -p "$ROOT/data"
 
+docker stop -t 15 aws-arena-core >/dev/null 2>&1 || true
 docker rm -f aws-arena-core >/dev/null 2>&1 || true
 docker run -d --name aws-arena-core \
   --network aws-arena-mgmt \

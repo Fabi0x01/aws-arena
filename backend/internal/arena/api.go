@@ -224,13 +224,14 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 	})
 
 	mux.HandleFunc("DELETE /api/arena/sessions/current", func(w http.ResponseWriter, r *http.Request) {
-		if active := sm.Active(); active != nil && active.Persistent && r.URL.Query().Get("force") != "true" {
-			writeJSON(w, http.StatusConflict, map[string]string{
-				"error": "active session is persistent; pause it or destroy via /api/arena/sessions/{id} (or pass ?force=true)",
-			})
-			return
-		}
-		if err := sm.StopSession(r.Context()); err != nil {
+		allowPersistent := r.URL.Query().Get("force") == "true"
+		if err := sm.StopSessionChecked(r.Context(), allowPersistent); err != nil {
+			if errors.Is(err, ErrNotPersistent) {
+				writeJSON(w, http.StatusConflict, map[string]string{
+					"error": "active session is persistent; pause it or destroy via /api/arena/sessions/{id} (or pass ?force=true)",
+				})
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
@@ -403,7 +404,10 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 			select {
 			case <-r.Context().Done():
 				return
-			case ev := <-ch:
+			case ev, ok := <-ch:
+				if !ok {
+					return
+				}
 				b, _ := json.Marshal(ev)
 				_, _ = fmt.Fprintf(w, "data: %s\n\n", string(b))
 				flusher.Flush()
