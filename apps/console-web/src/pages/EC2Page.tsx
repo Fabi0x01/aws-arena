@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -162,6 +162,7 @@ export function EC2Page({
   });
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Launch Wizard state
@@ -226,6 +227,32 @@ export function EC2Page({
     setSelectedId(null);
     clearSplitPanel();
   }, [view, activeRegion, clearSplitPanel]);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${view}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    let matchedId: string | undefined;
+    if (view === "instances") {
+      matchedId = instances.find((i) => i.id === rid || i.tags?.Name === rid)?.id;
+    } else if (view === "volumes") {
+      matchedId = volumes.find((v) => v.id === rid)?.id;
+    } else if (view === "snapshots") {
+      matchedId = snapshots.find((s) => s.id === rid)?.id;
+    } else if (view === "key-pairs") {
+      matchedId = keyPairs.find((k) => k.id === rid || k.name === rid)?.id;
+    } else if (view === "amis") {
+      matchedId = images.find((a) => a.id === rid || a.name === rid)?.id;
+    }
+    if (matchedId) {
+      lastDeepLinkRef.current = key;
+      setSelectedId(matchedId);
+    }
+  }, [route.resourceId, view, activeRegion, instances, volumes, snapshots, keyPairs, images]);
 
   useEffect(() => {
     setVolAz(`${activeRegion}a`);

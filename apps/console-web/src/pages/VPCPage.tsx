@@ -69,7 +69,7 @@ const DEFAULT_VPCE_POLICY = prettyJson({
 });
 
 export function SecurityGroupsPanel() {
-  const { setSplitPanel, clearSplitPanel } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const { data, isLoading, refetch } = useVPCOverview();
@@ -82,6 +82,22 @@ export function SecurityGroupsPanel() {
     filterText: (g) => `${g.id} ${g.name} ${g.vpc_id} ${g.description || ""}`,
   });
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    const match = sgs.find((g) => g.id === rid || g.name === rid);
+    if (match) {
+      lastDeepLinkRef.current = key;
+      setSelectedId(match.id);
+    }
+  }, [route.resourceId, activeRegion, sgs]);
   const [createOpen, setCreateOpen] = useState(false);
   const [sgName, setSgName] = useState("");
   const [sgDesc, setSgDesc] = useState("Managed via Arena Console");
@@ -345,7 +361,7 @@ export function SecurityGroupsPanel() {
 }
 
 export function ElasticIPsPanel() {
-  const { activeRegion } = useConsole();
+  const { route, activeRegion } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const { data, isLoading, refetch } = useVPCOverview();
@@ -360,6 +376,21 @@ export function ElasticIPsPanel() {
     filterText: (e) => `${e.allocation_id} ${e.public_ip} ${e.instance_id || ""}`,
   });
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    const match = eips.find((e) => e.allocation_id === rid || e.public_ip === rid);
+    if (match) {
+      lastDeepLinkRef.current = key;
+      setSelectedId(match.allocation_id);
+    }
+  }, [route.resourceId, activeRegion, eips]);
   const [assocOpen, setAssocOpen] = useState(false);
   const [targetInst, setTargetInst] = useState("");
   const [busy, setBusy] = useState(false);
@@ -531,6 +562,7 @@ export function VPCPage() {
   });
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Flow Log & Tags & VPCE modify state
@@ -605,6 +637,40 @@ export function VPCPage() {
       clearSplitPanel();
     }
   }, [view, activeRegion, clearSplitPanel]);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${view}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    let matchedId: string | undefined;
+    if (view === "vpcs") {
+      matchedId = vpcs.find((x) => x.id === rid || x.tags?.Name === rid)?.id;
+    } else if (view === "subnets") {
+      matchedId = subnets.find((x) => x.id === rid || x.tags?.Name === rid)?.id;
+    } else if (view === "route-tables") {
+      matchedId = rtbs.find((x) => x.id === rid || x.tags?.Name === rid)?.id;
+    } else if (view === "igws") {
+      matchedId = igws.find((x) => x.id === rid)?.id;
+    } else if (view === "nats") {
+      matchedId = nats.find((x) => x.id === rid)?.id;
+    } else if (view === "peerings") {
+      matchedId = peerings.find((x) => x.id === rid)?.id;
+    } else if (view === "endpoints") {
+      matchedId = vpces.find((x) => x.id === rid)?.id;
+    } else if (view === "nacls") {
+      matchedId = nacls.find((x) => x.id === rid)?.id;
+    } else if (view === "flow-logs") {
+      matchedId = flowLogs.find((x) => x.id === rid)?.id;
+    }
+    if (matchedId) {
+      lastDeepLinkRef.current = key;
+      setSelectedId(matchedId);
+    }
+  }, [route.resourceId, view, activeRegion, vpcs, subnets, rtbs, igws, nats, peerings, vpces, nacls, flowLogs]);
 
   useEffect(() => {
     setSubAz(`${activeRegion}a`);

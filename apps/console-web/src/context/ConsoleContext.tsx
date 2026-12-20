@@ -109,10 +109,12 @@ function safeDecode(s: string): string {
 
 export function parseHashRoute(rawHash: string): ConsoleRoute {
   const cleaned = rawHash.replace(/^#\/?/, "").trim();
-  if (!cleaned || cleaned === "home") {
+  const qIdx = cleaned.indexOf("?");
+  const pathPart = qIdx === -1 ? cleaned : cleaned.slice(0, qIdx).trim();
+  if (!pathPart || pathPart === "home") {
     return { service: "home", view: "home" };
   }
-  const parts = cleaned.split("/").filter(Boolean);
+  const parts = pathPart.split("/").filter(Boolean);
   const first = safeDecode(parts[0]);
   if (first === "settings") {
     const tab = parts[1] ? safeDecode(parts[1]) : "user";
@@ -130,12 +132,57 @@ export function parseHashRoute(rawHash: string): ConsoleRoute {
   return { service: svc.id, view, resourceId };
 }
 
-export function formatHashRoute(route: ConsoleRoute): string {
-  if (route.service === "home") return "#home";
-  let h = `#${encodeURIComponent(route.service)}`;
-  if (route.view) h += `/${encodeURIComponent(route.view)}`;
-  if (route.resourceId) h += `/${encodeURIComponent(route.resourceId)}`;
-  return h;
+export function extractRegionFromHash(rawHash: string): string | undefined {
+  const qIdx = rawHash.indexOf("?");
+  if (qIdx === -1) return undefined;
+  const params = new URLSearchParams(rawHash.slice(qIdx + 1));
+  const region = params.get("region")?.trim();
+  return region || undefined;
+}
+
+function extractRegionFromLocation(): string | undefined {
+  const fromHash = extractRegionFromHash(window.location.hash);
+  if (fromHash) return fromHash;
+  const fromSearch = new URLSearchParams(window.location.search).get("region")?.trim();
+  return fromSearch || undefined;
+}
+
+function syncRegionInUrl(region: string): void {
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set("region", region);
+    const hash = url.hash;
+    const qIdx = hash.indexOf("?");
+    if (qIdx !== -1) {
+      const hashPath = hash.slice(0, qIdx);
+      const hashParams = new URLSearchParams(hash.slice(qIdx + 1));
+      if (hashParams.has("region")) {
+        hashParams.set("region", region);
+        url.hash = `${hashPath}?${hashParams.toString()}`;
+      }
+    }
+    const nextRelative = `${url.pathname}${url.search}${url.hash}`;
+    const curRelative = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextRelative !== curRelative) {
+      window.history.replaceState(null, "", nextRelative);
+    }
+  } catch {
+    // ignore invalid URL environments
+  }
+}
+
+export function formatHashRoute(route: ConsoleRoute, region?: string): string {
+  const base = (() => {
+    if (route.service === "home") return "#home";
+    let h = `#${encodeURIComponent(route.service)}`;
+    if (route.view) h += `/${encodeURIComponent(route.view)}`;
+    if (route.resourceId) h += `/${encodeURIComponent(route.resourceId)}`;
+    return h;
+  })();
+  if (region && region.trim()) {
+    return `${base}?region=${encodeURIComponent(region.trim())}`;
+  }
+  return base;
 }
 
 function readList(key: string, fallback: string[]): string[] {
@@ -193,9 +240,17 @@ export function ConsoleProvider({
   regions: string[];
   children: ReactNode;
 }) {
-  const [route, setRoute] = useState<ConsoleRoute>(() => parseHashRoute(window.location.hash));
+  const initialRouteRef = useRef<ConsoleRoute | null>(null);
+  if (initialRouteRef.current === null) {
+    initialRouteRef.current = parseHashRoute(window.location.hash);
+  }
+  const [route, setRoute] = useState<ConsoleRoute>(() => initialRouteRef.current!);
   const [activeRegion, setActiveRegionState] = useState(() => {
-    const initial = regions[0] || "us-east-1";
+    const urlRegion = extractRegionFromLocation();
+    const initial =
+      urlRegion && (regions.length === 0 || regions.includes(urlRegion))
+        ? urlRegion
+        : regions[0] || "us-east-1";
     setDefaultAwsRegion(initial);
     return initial;
   });
@@ -204,9 +259,19 @@ export function ConsoleProvider({
     setActiveRegionState(region);
     setSplitPanelState(null);
     setSplitPanelOpen(false);
+    syncRegionInUrl(region);
   }, []);
   const [favorites, setFavorites] = useState<string[]>(() => readList(FAV_KEY, DEFAULT_FAVS));
-  const [recentlyVisited, setRecentlyVisited] = useState<string[]>(() => readList(RECENT_KEY, DEFAULT_RECENT));
+  const [recentlyVisited, setRecentlyVisited] = useState<string[]>(() => {
+    const base = readList(RECENT_KEY, DEFAULT_RECENT);
+    const initialSvc = initialRouteRef.current!.service;
+    if (initialSvc && initialSvc !== "home" && initialSvc !== "settings") {
+      const updated = [initialSvc, ...base.filter((s) => s !== initialSvc)].slice(0, 8);
+      writeList(RECENT_KEY, updated);
+      return updated;
+    }
+    return base;
+  });
   const [themeState, setThemeState] = useState(() => initConsoleTheme());
   const [extraPrefs, setExtraPrefs] = useState<
     Omit<ConsolePreferences, "theme_mode" | "density_mode" | "favorites" | "recently_visited">
@@ -290,8 +355,13 @@ export function ConsoleProvider({
           writeList(FAV_KEY, data.favorites);
         }
         if (!dirty.has("recently_visited") && isStringArray(data.recently_visited)) {
-          setRecentlyVisited(data.recently_visited);
-          writeList(RECENT_KEY, data.recently_visited);
+          const initialSvc = initialRouteRef.current?.service;
+          const nextRecent =
+            initialSvc && initialSvc !== "home" && initialSvc !== "settings"
+              ? [initialSvc, ...data.recently_visited.filter((s) => s !== initialSvc)].slice(0, 8)
+              : data.recently_visited;
+          setRecentlyVisited(nextRecent);
+          writeList(RECENT_KEY, nextRecent);
         }
 
         setExtraPrefs((prev) => {
@@ -356,45 +426,64 @@ export function ConsoleProvider({
     }
   }, [regions, activeRegion, setActiveRegion]);
 
+  const recordRecentService = useCallback(
+    (service: string) => {
+      if (!service || service === "home" || service === "settings") return;
+      setRecentlyVisited((prev) => {
+        if (prev[0] === service) return prev;
+        const updated = [service, ...prev.filter((s) => s !== service)].slice(0, 8);
+        writeList(RECENT_KEY, updated);
+        scheduleSave({ recently_visited: updated });
+        return updated;
+      });
+    },
+    [scheduleSave],
+  );
+
   useEffect(() => {
     const onHashChange = () => {
-      setRoute(parseHashRoute(window.location.hash));
+      const next = parseHashRoute(window.location.hash);
+      setRoute(next);
+      const hashRegion = extractRegionFromHash(window.location.hash);
+      if (hashRegion && (regions.length === 0 || regions.includes(hashRegion))) {
+        setDefaultAwsRegion(hashRegion);
+        setActiveRegionState(hashRegion);
+        syncRegionInUrl(hashRegion);
+      }
       setSplitPanelState(null);
       setSplitPanelOpen(false);
       setHelpTopic(null);
+      recordRecentService(next.service);
     };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
-  }, []);
+  }, [regions, recordRecentService]);
 
   const navigate = useCallback(
     (target: string, view?: string, resourceId?: string) => {
       let next: ConsoleRoute;
-      if (view !== undefined) {
-        next = parseHashRoute(`#${target}/${view}${resourceId ? `/${encodeURIComponent(resourceId)}` : ""}`);
-      } else if (target.includes("/")) {
-        next = parseHashRoute(`#${target}`);
-      } else {
-        next = parseHashRoute(`#${target}`);
+      const rawForRegion =
+        view !== undefined
+          ? `#${target}/${view}${resourceId ? `/${encodeURIComponent(resourceId)}` : ""}`
+          : `#${target}`;
+      next = parseHashRoute(rawForRegion);
+      const targetRegion = extractRegionFromHash(rawForRegion);
+      if (targetRegion && (regions.length === 0 || regions.includes(targetRegion))) {
+        setDefaultAwsRegion(targetRegion);
+        setActiveRegionState(targetRegion);
+        syncRegionInUrl(targetRegion);
       }
       setRoute(next);
       setSplitPanelState(null);
       setSplitPanelOpen(false);
       setHelpTopic(null);
-      const nextHash = formatHashRoute(next);
+      const nextHash = formatHashRoute(next, targetRegion);
       if (window.location.hash !== nextHash) {
         window.location.hash = nextHash;
       }
-      if (next.service !== "home" && next.service !== "settings") {
-        setRecentlyVisited((prev) => {
-          const updated = [next.service, ...prev.filter((s) => s !== next.service)].slice(0, 8);
-          writeList(RECENT_KEY, updated);
-          scheduleSave({ recently_visited: updated });
-          return updated;
-        });
-      }
+      recordRecentService(next.service);
     },
-    [scheduleSave],
+    [regions, recordRecentService],
   );
 
   const toggleFavorite = useCallback(

@@ -75,6 +75,7 @@ export function ECSPage({
 
   const [selClusterArn, setSelClusterArn] = useState<string | null>(null);
   const [selServiceArn, setSelServiceArn] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   useEffect(() => {
     setSelClusterArn(null);
     setSelServiceArn(null);
@@ -177,6 +178,30 @@ export function ECSPage({
   const clusterServices = (data?.services ?? []).filter((s) => !activeCluster || s.clusterArn === activeCluster.clusterArn);
   const activeService: ECSServiceDef | null = selServiceArn ? clusterServices.find((s) => s.serviceArn === selServiceArn) ?? null : null;
   const clusterTasks = (data?.tasks ?? []).filter((t) => !activeCluster || t.clusterArn === activeCluster.clusterArn);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${view}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    if (view === "clusters" || !view) {
+      const matchedCluster = clusters.find((c) => c.clusterArn === rid || c.clusterName === rid);
+      if (matchedCluster) {
+        lastDeepLinkRef.current = key;
+        setSelClusterArn(matchedCluster.clusterArn);
+        return;
+      }
+      const matchedService = (data?.services ?? []).find((s) => s.serviceArn === rid || s.serviceName === rid);
+      if (matchedService) {
+        lastDeepLinkRef.current = key;
+        setSelClusterArn(matchedService.clusterArn);
+        setSelServiceArn(matchedService.serviceArn);
+      }
+    }
+  }, [route.resourceId, view, activeRegion, clusters, data?.services]);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["ecs-overview"] });
 

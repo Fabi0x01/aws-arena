@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -135,7 +135,7 @@ export function TCPProxySection({ kind }: { kind: "rds" | "elasticache" }) {
 }
 
 function RDSSnapshotsView() {
-  const { activeRegion } = useConsole();
+  const { route, activeRegion } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["rds-extras", activeRegion], queryFn: () => fetchRDSExtras(activeRegion) });
@@ -145,7 +145,23 @@ function RDSSnapshotsView() {
     filterText: (s) => `${s.DBSnapshotIdentifier || ""} ${s.DBInstanceIdentifier || ""} ${s.Status || ""}`,
   });
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    const match = snapshots.find((s) => s.DBSnapshotIdentifier === rid || s.DBInstanceIdentifier === rid);
+    if (match?.DBSnapshotIdentifier) {
+      lastDeepLinkRef.current = key;
+      setSelectedId(match.DBSnapshotIdentifier);
+    }
+  }, [route.resourceId, activeRegion, snapshots]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -368,6 +384,7 @@ export function RDSPage() {
     filterText: (d) => `${d.DBInstanceIdentifier || ""} ${d.Engine || ""} ${d.DBInstanceStatus || ""}`,
   });
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [panelTab, setPanelTab] = useState("overview");
   const [createOpen, setCreateOpen] = useState(false);
   const [dbId, setDbId] = useState("");
@@ -381,6 +398,22 @@ export function RDSPage() {
   useEffect(() => {
     setSelectedId(null);
   }, [activeRegion, route.view]);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    if (route.view === "proxies" || route.view === "snapshots" || route.view === "groups") return;
+    const key = `${activeRegion}:${route.view}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    const match = dbs.find((d) => d.DBInstanceIdentifier === rid);
+    if (match?.DBInstanceIdentifier) {
+      lastDeepLinkRef.current = key;
+      setSelectedId(match.DBInstanceIdentifier);
+    }
+  }, [route.resourceId, route.view, activeRegion, dbs]);
 
   useEffect(() => {
     if (selectedId && dbs.length > 0 && !dbs.some((d) => d.DBInstanceIdentifier === selectedId)) {

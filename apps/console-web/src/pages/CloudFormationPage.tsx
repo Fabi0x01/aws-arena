@@ -48,7 +48,7 @@ function cfnStatusType(status?: string): "success" | "error" | "in-progress" | "
 }
 
 export function CloudFormationPage() {
-  const { activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
 
@@ -72,6 +72,7 @@ export function CloudFormationPage() {
   });
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
@@ -80,6 +81,22 @@ export function CloudFormationPage() {
     ? stacks.find((s) => s.StackName === selectedName)
     : undefined;
   const detailLookupKey = selectedStack?.StackId || selectedName;
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    const match = stacks.find((s) => s.StackName === rid || s.StackId === rid);
+    if (match) {
+      lastDeepLinkRef.current = key;
+      setSelectedName(match.StackName);
+      setPanelOpenNonce((n) => n + 1);
+    }
+  }, [route.resourceId, activeRegion, stacks]);
 
   const detailQ = useQuery({
     queryKey: ["cfn-stack", activeRegion, detailLookupKey],

@@ -58,6 +58,7 @@ export function Route53Page() {
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
   const lastZoneRef = useRef<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
 
   const recQ = useQuery({
     queryKey: ["route53-records", selectedZoneId],
@@ -123,6 +124,34 @@ export function Route53Page() {
     lastZoneRef.current = null;
     clearSplitPanel();
   }, [view, activeRegion, clearSplitPanel]);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${view}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    if (view === "hosted-zones") {
+      const normalized = rid.replace(/^\/hostedzone\//, "");
+      const match = zones.find(
+        (z) => z.id === rid || z.id.replace(/^\/hostedzone\//, "") === normalized || z.name === rid || z.name.replace(/\.$/, "") === rid.replace(/\.$/, ""),
+      );
+      if (match) {
+        lastDeepLinkRef.current = key;
+        setSelectedZoneId(match.id);
+        setPanelOpenNonce((n) => n + 1);
+      }
+    } else if (view === "health-checks") {
+      const match = healthChecks.find((h) => h.id === rid || h.fqdn === rid);
+      if (match) {
+        lastDeepLinkRef.current = key;
+        setSelectedHCId(match.id);
+        setPanelOpenNonce((n) => n + 1);
+      }
+    }
+  }, [route.resourceId, view, zones, healthChecks]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);

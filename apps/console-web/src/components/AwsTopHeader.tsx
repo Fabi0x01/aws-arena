@@ -243,29 +243,29 @@ export function AwsTopHeader({
     const ec2Cache = qc.getQueryData<{ instances?: Array<{ id: string; state: string; private_ip: string }> }>(["ec2-instances", activeRegion]);
     for (const inst of ec2Cache?.instances ?? []) {
       if (inst.id.toLowerCase().includes(q) || inst.private_ip.includes(q)) {
-        resources.push({ label: inst.id, sub: `EC2 Instance (${inst.state})`, go: () => navigate("ec2", "instances") });
+        resources.push({ label: inst.id, sub: `EC2 Instance (${inst.state})`, go: () => navigate("ec2", "instances", inst.id) });
       }
     }
     const vpcCache = qc.getQueryData<{ vpcs?: Array<{ id: string; cidr_block: string }>; security_groups?: Array<{ id: string; name: string }> }>(["vpc", activeRegion]);
     for (const v of vpcCache?.vpcs ?? []) {
       if (v.id.toLowerCase().includes(q) || v.cidr_block.includes(q)) {
-        resources.push({ label: v.id, sub: `VPC (${v.cidr_block})`, go: () => navigate("vpc", "vpcs") });
+        resources.push({ label: v.id, sub: `VPC (${v.cidr_block})`, go: () => navigate("vpc", "vpcs", v.id) });
       }
     }
     for (const sg of vpcCache?.security_groups ?? []) {
       if (sg.id.toLowerCase().includes(q) || sg.name.toLowerCase().includes(q)) {
-        resources.push({ label: `${sg.name} (${sg.id})`, sub: "Security Group", go: () => navigate("vpc", "security-groups") });
+        resources.push({ label: `${sg.name} (${sg.id})`, sub: "Security Group", go: () => navigate("vpc", "security-groups", sg.id) });
       }
     }
     const iamCache = qc.getQueryData<{ roles?: Array<{ name: string }>; users?: Array<{ name: string }> }>(["iam"]);
     for (const r of iamCache?.roles ?? []) {
       if (r.name.toLowerCase().includes(q)) {
-        resources.push({ label: r.name, sub: "IAM Role", go: () => navigate("iam", "roles") });
+        resources.push({ label: r.name, sub: "IAM Role", go: () => navigate("iam", "roles", r.name) });
       }
     }
     for (const u of iamCache?.users ?? []) {
       if (u.name.toLowerCase().includes(q)) {
-        resources.push({ label: u.name, sub: "IAM User", go: () => navigate("iam", "users") });
+        resources.push({ label: u.name, sub: "IAM User", go: () => navigate("iam", "users", u.name) });
       }
     }
     return { services, features, resources: resources.slice(0, 6) };
@@ -518,11 +518,8 @@ export function AwsTopHeader({
                       aria-selected="false"
                       className="aws-search-result"
                       onClick={() => {
-                        if (lr.service === "s3" || lr.service === "lambda") {
-                          navigate(lr.service, lr.view, lr.name);
-                        } else {
-                          navigate(lr.service, lr.view);
-                        }
+                        const resourceId = lr.service === "s3" || lr.service === "lambda" ? lr.name : lr.id || lr.name;
+                        navigate(lr.service, lr.view, resourceId || undefined);
                         setSearchOpen(false);
                         setSearchTerm("");
                       }}

@@ -54,7 +54,7 @@ const MANAGED_ADDONS = [
 
 export function EKSPage() {
   const qc = useQueryClient();
-  const { activeRegion, notifySuccess, notifyError } = useConsole();
+  const { route, activeRegion, notifySuccess, notifyError } = useConsole();
   const { data, isLoading, refetch } = useQuery({
     queryKey: ["eks-overview", activeRegion],
     queryFn: () => fetchEKSOverview(activeRegion),
@@ -66,6 +66,7 @@ export function EKSPage() {
   });
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const podLogsReqRef = useRef(0);
   useEffect(() => {
     setSelectedName(null);
@@ -83,6 +84,21 @@ export function EKSPage() {
   }, [activeRegion]);
   const clusters = data?.clusters ?? [];
   const activeCluster: EKSCluster | null = selectedName ? clusters.find((c) => c.name === selectedName) ?? null : null;
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    const match = clusters.find((c) => c.name === rid || c.arn === rid);
+    if (match) {
+      lastDeepLinkRef.current = key;
+      setSelectedName(match.name);
+    }
+  }, [route.resourceId, activeRegion, clusters]);
 
   const workloadsQ = useQuery({
     queryKey: ["eks-workloads", activeRegion, activeCluster?.name],

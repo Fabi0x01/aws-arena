@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -36,6 +36,7 @@ export function DynamoDBPage() {
   });
 
   const [selectedTable, setSelectedTable] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [tblName, setTblName] = useState("");
   const [pkName, setPkName] = useState("pk");
@@ -92,6 +93,29 @@ export function DynamoDBPage() {
       setItems([]);
     }
   }, [view, clearSplitPanel]);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${view}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    if (view === "tables") {
+      const match = tables.find((t) => t === rid);
+      if (match) {
+        lastDeepLinkRef.current = key;
+        setSelectedTable(match);
+      }
+    } else if (view === "explore") {
+      const match = tables.find((t) => t === rid);
+      if (match) {
+        lastDeepLinkRef.current = key;
+        setExploreTable(match);
+      }
+    }
+  }, [route.resourceId, view, activeRegion, tables]);
 
   useEffect(() => {
     setItems([]);

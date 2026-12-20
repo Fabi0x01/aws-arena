@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -53,11 +53,12 @@ interface KMSKeyDetail {
 }
 
 export function KMSPage() {
-  const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
 
   const [selectedKeyId, setSelectedKeyId] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [desc, setDesc] = useState("");
   const [policyDraft, setPolicyDraft] = useState("");
@@ -90,6 +91,25 @@ export function KMSPage() {
   useEffect(() => {
     setSelectedKeyId(null);
   }, [activeRegion]);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    const keys = keysQ.data?.Keys ?? [];
+    const aliasMatch = allAliases.find((a) => a.AliasName === rid);
+    const match = keys.find(
+      (k) => k.KeyId === rid || k.KeyArn === rid || (aliasMatch && k.KeyId === aliasMatch.TargetKeyId),
+    );
+    if (match?.KeyId) {
+      lastDeepLinkRef.current = key;
+      setSelectedKeyId(match.KeyId);
+    }
+  }, [route.resourceId, activeRegion, keysQ.data?.Keys, allAliases]);
 
   useEffect(() => {
     setPolicyDraft("");
