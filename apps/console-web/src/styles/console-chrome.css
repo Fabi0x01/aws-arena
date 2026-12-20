@@ -781,6 +781,151 @@
   opacity: 0.2;
 }
 
+.vpc-map-edge-solid {
+  stroke-dasharray: none;
+}
+
+.vpc-map-edge-dotted {
+  stroke-dasharray: 5 4;
+}
+
+/* AWS-legend public (green) & private (blue) subnet node tints */
+.vpc-map-subnet-public {
+  border-left: 4px solid var(--color-border-status-success-606q8q, #037f0c);
+  background: var(--color-background-status-success-45h42a, #f2f8f0);
+}
+
+[data-arena-theme="dark"] .vpc-map-subnet-public {
+  border-left-color: var(--color-border-status-success-606q8q, #29ad32);
+  background: var(--color-background-status-success-45h42a, #122416);
+}
+
+.vpc-map-subnet-private {
+  border-left: 4px solid var(--color-border-status-info-3g397t, #006ce0);
+  background: var(--color-background-status-info-e95m9d, #f0fbff);
+}
+
+[data-arena-theme="dark"] .vpc-map-subnet-private {
+  border-left-color: var(--color-border-status-info-3g397t, #42b4ff);
+  background: var(--color-background-status-info-e95m9d, #112233);
+}
+
+.vpc-map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border-divider-default-diwd4w, #d5dbdb);
+  font-size: 11px;
+  color: var(--color-text-body-secondary-66ygbb, #5f6b7a);
+}
+
+[data-arena-theme="dark"] .vpc-map-legend {
+  border-top-color: var(--color-border-divider-default-diwd4w, #354150);
+  color: var(--color-text-body-secondary-66ygbb, #9ba7b6);
+}
+
+.vpc-map-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vpc-map-legend-swatch {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  border: 1px solid var(--color-border-divider-default-diwd4w, #b6bec9);
+}
+
+.vpc-map-legend-swatch-public {
+  border-left: 3px solid var(--color-border-status-success-606q8q, #037f0c);
+  background: var(--color-background-status-success-45h42a, #f2f8f0);
+}
+
+[data-arena-theme="dark"] .vpc-map-legend-swatch-public {
+  border-left-color: var(--color-border-status-success-606q8q, #29ad32);
+  background: var(--color-background-status-success-45h42a, #122416);
+}
+
+.vpc-map-legend-swatch-private {
+  border-left: 3px solid var(--color-border-status-info-3g397t, #006ce0);
+  background: var(--color-background-status-info-e95m9d, #f0fbff);
+}
+
+[data-arena-theme="dark"] .vpc-map-legend-swatch-private {
+  border-left-color: var(--color-border-status-info-3g397t, #42b4ff);
+  background: var(--color-background-status-info-e95m9d, #112233);
+}
+
+.vpc-map-legend-line {
+  display: inline-block;
+  width: 24px;
+  height: 0;
+  border-top: 2px solid var(--color-border-control-default-9qbus4, #8c9bab);
+}
+
+.vpc-map-legend-line-dotted {
+  border-top-style: dashed;
+}
+
+/* M16 CloudWatch Dashboard 24-column responsive canvas */
+.cw-dash-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cw-dash-grid {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 12px;
+  align-items: stretch;
+}
+
+.cw-dash-widget {
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .cw-dash-widget {
+    grid-column: span 24 !important;
+  }
+}
+
+.cw-dash-markdown {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--color-text-body-default-b2us04, #0f141a);
+}
+
+[data-arena-theme="dark"] .cw-dash-markdown {
+  color: var(--color-text-body-default-b2us04, #e9ebed);
+}
+
+.cw-dash-md-h {
+  margin: 6px 0 4px;
+  font-weight: 700;
+}
+
+.cw-dash-inline-code {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--color-background-cell-shaded-twxsbz, #f2f3f3);
+  border: 1px solid var(--color-border-divider-default-diwd4w, #d5dbdb);
+  font-size: 12px;
+}
+
+[data-arena-theme="dark"] .cw-dash-inline-code {
+  background: var(--color-background-cell-shaded-twxsbz, #1c242e);
+  border-color: var(--color-border-divider-default-diwd4w, #354150);
+}
+
 [data-arena-theme="dark"] .aws-service-dir-card {
   border-color: var(--color-border-divider-default-diwd4w, #414d5c);
 }

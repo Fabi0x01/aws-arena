@@ -28,28 +28,31 @@ import {
   type CWAlarm,
   type CWDashboardEntry,
 } from "../api";
-import { awsCloudWatchJson, awsJson, prettyJson } from "../awsClient";
+import { awsCloudWatchJson, awsJson } from "../awsClient";
+import { CloudWatchDashboardCanvas } from "../components/CloudWatchDashboardCanvas";
 import { MetricLineChart } from "../components/MetricLineChart";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
-const SAMPLE_DASHBOARD = JSON.stringify(
-  {
-    widgets: [
-      {
-        type: "metric",
-        x: 0,
-        y: 0,
-        width: 12,
-        height: 6,
-        properties: { metrics: [["Arena/App", "Requests"]], region: "us-east-1", title: "Requests" },
-      },
-    ],
-  },
-  null,
-  2,
-);
+function sampleDashboardBody(region: string): string {
+  return JSON.stringify(
+    {
+      widgets: [
+        {
+          type: "metric",
+          x: 0,
+          y: 0,
+          width: 12,
+          height: 6,
+          properties: { metrics: [["Arena/App", "Requests"]], region, title: "Requests" },
+        },
+      ],
+    },
+    null,
+    2,
+  );
+}
 
 function alarmStatusType(state?: string): "success" | "error" | "warning" | "info" {
   if (state === "OK") return "success";
@@ -155,7 +158,7 @@ export function CloudWatchPage() {
   const [selectedDash, setSelectedDash] = useState<CWDashboardEntry | null>(null);
   const [dashOpen, setDashOpen] = useState(false);
   const [dashName, setDashName] = useState("ops-overview");
-  const [dashBody, setDashBody] = useState(SAMPLE_DASHBOARD);
+  const [dashBody, setDashBody] = useState(() => sampleDashboardBody(activeRegion));
 
   const [busy, setBusy] = useState(false);
 
@@ -669,7 +672,7 @@ export function CloudWatchPage() {
                   >
                     Delete
                   </Button>
-                  <Button variant="primary" onClick={() => { setDashBody(SAMPLE_DASHBOARD); setDashOpen(true); }}>
+                  <Button variant="primary" onClick={() => { setDashBody(sampleDashboardBody(activeRegion)); setDashOpen(true); }}>
                     Create dashboard
                   </Button>
                 </SpaceBetween>
@@ -688,7 +691,7 @@ export function CloudWatchPage() {
               header: "Dashboard name",
               cell: (d) => (
                 <ResourceLabel type="dashboard">
-                  <Link onFollow={() => setSelectedDash(d)}>{d.DashboardName || "—"}</Link>
+                  <Link onFollow={(e) => { e.preventDefault(); setSelectedDash(d); }}>{d.DashboardName || "—"}</Link>
                 </ResourceLabel>
               ),
             },
@@ -705,9 +708,21 @@ export function CloudWatchPage() {
             ) : dashDetailQ.isLoading ? (
               <Box color="text-body-secondary">Loading…</Box>
             ) : (
-              <pre className="aws-mono" style={{ margin: 0, fontSize: 12, overflowX: "auto" }}>
-                {dashDetailQ.data?.DashboardBody ? prettyJson(dashDetailQ.data.DashboardBody) : "Empty dashboard body"}
-              </pre>
+              <CloudWatchDashboardCanvas
+                dashboardName={selectedDash.DashboardName || "dashboard"}
+                bodyJson={dashDetailQ.data?.DashboardBody ?? ""}
+                region={activeRegion}
+                onSaveBody={async (nextJson) => {
+                  if (!selectedDash.DashboardName) return;
+                  await run(`Saved dashboard ${selectedDash.DashboardName}`, () =>
+                    awsCloudWatchJson(
+                      "PutDashboard",
+                      { DashboardName: selectedDash.DashboardName, DashboardBody: nextJson },
+                      activeRegion,
+                    ),
+                  );
+                }}
+              />
             )}
           </Container>
         )}
