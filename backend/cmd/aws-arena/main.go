@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -165,6 +166,7 @@ func main() {
 	var ecsSvc *ecs.Service
 	var eksSvc *eks.Service
 	var route53Svc *route53.Service
+	var wafAssocSvc *wafassoc.Service
 	var sniCertMu sync.Mutex
 	sniCertCache := make(map[string]*tls.Certificate)
 
@@ -191,6 +193,9 @@ func main() {
 		}
 		if route53Svc != nil {
 			route53Svc.ClearSession(sid)
+		}
+		if wafAssocSvc != nil {
+			wafAssocSvc.ClearSession(sid)
 		}
 		elbv2Svc.ClearSession(sid)
 		sniCertMu.Lock()
@@ -308,7 +313,7 @@ func main() {
 	asgSvc.SetOnReconcile(func(sid string) {
 		go func() { _ = rec.ReconcileNow(ctx, sid) }()
 	})
-	wafAssocSvc := wafassoc.NewService(ec2Store)
+	wafAssocSvc = wafassoc.NewService(ec2Store)
 	efsmtSvc := efsmt.NewService(ec2Store)
 
 	services := map[string]gateway.ServiceHandler{
@@ -387,31 +392,338 @@ func main() {
 		return id
 	}
 
+	wafAssocSvc.SetWAFDataFetcher(func(fctx context.Context, sid, acctID, reg, webACLARN string) (*wafassoc.WebACLData, map[string]*wafassoc.IPSetData, error) {
+		caller := seedCaller(sid)
+		if caller == nil {
+			return nil, nil, nil
+		}
+		_, arnReg, scope, _, name, id, ok := wafassoc.ParseWAFARN(webACLARN)
+		if !ok {
+			return nil, nil, nil
+		}
+		if arnReg != "" {
+			reg = arnReg
+		}
+		if scope == "CLOUDFRONT" {
+			reg = "us-east-1"
+		}
+		doWAF := func(target string, payload any) ([]byte, int) {
+			raw, _ := json.Marshal(payload)
+			req, err := http.NewRequestWithContext(fctx, http.MethodPost, "/", bytes.NewReader(raw))
+			if err != nil {
+				return nil, 0
+			}
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			req.Header.Set("X-Amz-Target", target)
+			if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
+				req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+			}
+			gateway.SignRequestV4(req, raw, caller.AccessKeyID, caller.SecretAccessKey, reg, "wafv2", time.Now().UTC())
+			rec := httptest.NewRecorder()
+			gw.ServeHTTP(rec, req)
+			return rec.Body.Bytes(), rec.Code
+		}
+		body, code := doWAF("AWSWAF_20190729.GetWebACL", map[string]string{
+			"Scope": scope,
+			"Name":  name,
+			"Id":    id,
+		})
+		if code >= 400 || len(body) == 0 {
+			return nil, nil, nil
+		}
+		acl, err := wafassoc.ParseWebACLJSON(body)
+		if err != nil || acl == nil {
+			return nil, nil, err
+		}
+		ipSets := make(map[string]*wafassoc.IPSetData)
+		for _, ipARN := range wafassoc.CollectReferencedIPSetARNs(acl) {
+			_, ipReg, ipScope, _, ipName, ipID, ok := wafassoc.ParseWAFARN(ipARN)
+			if !ok {
+				continue
+			}
+			if ipReg == "" {
+				ipReg = reg
+			}
+			if ipScope == "CLOUDFRONT" {
+				ipReg = "us-east-1"
+			}
+			ipBody, ipCode := doWAF("AWSWAF_20190729.GetIPSet", map[string]string{
+				"Scope": ipScope,
+				"Name":  ipName,
+				"Id":    ipID,
+			})
+			if ipCode >= 400 || len(ipBody) == 0 {
+				continue
+			}
+			if parsedSet, pErr := wafassoc.ParseIPSetJSON(ipBody); pErr == nil && parsedSet != nil {
+				ipSets[ipARN] = parsedSet
+			}
+		}
+		return acl, ipSets, nil
+	})
+
 	edgeBridge = edge.NewBridge(lambdaSvc, elbv2Svc, gw, seedCaller, sm)
 	edgeBridge.SetAuth(stsSvc, eval)
 	edgeBridge.SetSCPLookup(scpLookup)
-	edgeBridge.SetALBProxy(func(pctx context.Context, routerName, targetIP string, port int, method, reqURI string) (int, string, []byte, error) {
+	edgeBridge.SetWAFEvaluator(wafAssocSvc.EvaluateRequest)
+	edgeBridge.SetLambdaPolicyChecker(func(pctx context.Context, sid, acctID, reg, fnARN, sourceARN string) bool {
+		dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
+			AccountID:    acctID,
+			PrincipalARN: "apigateway.amazonaws.com",
+			Action:       "lambda:InvokeFunction",
+			Resource:     fnARN,
+			Context: map[string]string{
+				"aws:SourceArn":     sourceARN,
+				"aws:SourceAccount": acctID,
+			},
+		})
+		return dec.Allowed
+	})
+	edgeBridge.SetS3PolicyEvaluator(func(pctx context.Context, sid, ownerAcct, bucket, key, distARN string, hasOACOrOAI bool) (bool, string) {
+		resARN := "arn:aws:s3:::" + bucket + "/" + strings.TrimPrefix(key, "/")
+		if hasOACOrOAI {
+			dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
+				AccountID:    ownerAcct,
+				PrincipalARN: "cloudfront.amazonaws.com",
+				Action:       "s3:GetObject",
+				Resource:     resARN,
+				Context: map[string]string{
+					"aws:SourceArn":     distARN,
+					"aws:SourceAccount": ownerAcct,
+				},
+			})
+			return dec.Allowed, dec.Reason
+		}
+		dec := eval.EvaluateAnonymousResource(pctx, sid, iam.EvalRequest{
+			AccountID: ownerAcct,
+			Action:    "s3:GetObject",
+			Resource:  resARN,
+		})
+		return dec.Allowed, dec.Reason
+	})
+	edgeBridge.SetAPIGWFetcher(func(fctx context.Context, sid, acctID, reg, apiID string) (*edge.APIGWConfig, error) {
+		caller := seedCaller(sid)
+		if caller == nil {
+			return nil, nil
+		}
+		doGet := func(path string) ([]byte, int) {
+			req, err := http.NewRequestWithContext(fctx, http.MethodGet, path, bytes.NewReader(nil))
+			if err != nil {
+				return nil, 0
+			}
+			if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
+				req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+			}
+			gateway.SignRequestV4(req, nil, caller.AccessKeyID, caller.SecretAccessKey, reg, "apigateway", time.Now().UTC())
+			rec := httptest.NewRecorder()
+			gw.ServeHTTP(rec, req)
+			return rec.Body.Bytes(), rec.Code
+		}
+		// 1. Try REST API (v1).
+		resBody, resCode := doGet("/restapis/" + apiID + "/resources")
+		if resCode == http.StatusOK && len(resBody) > 0 {
+			var resList struct {
+				Items []struct {
+					ID              string                     `json:"id"`
+					Path            string                     `json:"path"`
+					ResourceMethods map[string]json.RawMessage `json:"resourceMethods"`
+				} `json:"items"`
+			}
+			if json.Unmarshal(resBody, &resList) == nil && len(resList.Items) > 0 {
+				cfg := &edge.APIGWConfig{
+					APIID:     apiID,
+					AccountID: acctID,
+					Region:    reg,
+					Version:   "v1",
+					Stages:    make(map[string]bool),
+				}
+				if stBody, stCode := doGet("/restapis/" + apiID + "/stages"); stCode == http.StatusOK {
+					var stList struct {
+						Item []struct {
+							StageName string `json:"stageName"`
+						} `json:"item"`
+					}
+					if json.Unmarshal(stBody, &stList) == nil {
+						for _, st := range stList.Item {
+							if st.StageName != "" {
+								cfg.Stages[st.StageName] = true
+							}
+						}
+					}
+				}
+				for _, res := range resList.Items {
+					for meth := range res.ResourceMethods {
+						intBody, intCode := doGet("/restapis/" + apiID + "/resources/" + res.ID + "/methods/" + meth + "/integration")
+						if intCode != http.StatusOK || len(intBody) == 0 {
+							continue
+						}
+						var ig struct {
+							Type string `json:"type"`
+							URI  string `json:"uri"`
+						}
+						if json.Unmarshal(intBody, &ig) != nil || ig.Type == "" {
+							continue
+						}
+						cfg.Routes = append(cfg.Routes, edge.APIGWRouteDef{
+							Method: strings.ToUpper(meth),
+							Path:   res.Path,
+							Integration: &edge.APIGWIntegration{
+								Type:                 strings.ToUpper(ig.Type),
+								URI:                  ig.URI,
+								PayloadFormatVersion: "1.0",
+								StatusCode:           http.StatusOK,
+							},
+						})
+					}
+				}
+				return cfg, nil
+			}
+		}
+		// 2. Fallback to HTTP API (v2).
+		apiBody, apiCode := doGet("/v2/apis/" + apiID)
+		if apiCode != http.StatusOK || len(apiBody) == 0 {
+			return nil, nil
+		}
+		cfg := &edge.APIGWConfig{
+			APIID:     apiID,
+			AccountID: acctID,
+			Region:    reg,
+			Version:   "v2",
+			Stages:    make(map[string]bool),
+		}
+		var apiMeta struct {
+			CorsConfiguration *struct {
+				AllowOrigins     []string `json:"allowOrigins"`
+				AllowMethods     []string `json:"allowMethods"`
+				AllowHeaders     []string `json:"allowHeaders"`
+				ExposeHeaders    []string `json:"exposeHeaders"`
+				AllowCredentials bool     `json:"allowCredentials"`
+				MaxAge           int      `json:"maxAge"`
+			} `json:"corsConfiguration"`
+		}
+		if json.Unmarshal(apiBody, &apiMeta) == nil && apiMeta.CorsConfiguration != nil {
+			c := apiMeta.CorsConfiguration
+			cfg.CORS = &edge.APIGWCORSConfig{
+				AllowOrigins:     c.AllowOrigins,
+				AllowMethods:     c.AllowMethods,
+				AllowHeaders:     c.AllowHeaders,
+				ExposeHeaders:    c.ExposeHeaders,
+				AllowCredentials: c.AllowCredentials,
+				MaxAge:           c.MaxAge,
+			}
+		}
+		if stBody, stCode := doGet("/v2/apis/" + apiID + "/stages"); stCode == http.StatusOK {
+			var stList struct {
+				Items []struct {
+					StageName string `json:"stageName"`
+				} `json:"items"`
+			}
+			if json.Unmarshal(stBody, &stList) == nil {
+				for _, st := range stList.Items {
+					if st.StageName != "" {
+						cfg.Stages[st.StageName] = true
+					}
+				}
+			}
+		}
+		integMap := make(map[string]*edge.APIGWIntegration)
+		if igBody, igCode := doGet("/v2/apis/" + apiID + "/integrations"); igCode == http.StatusOK {
+			var igList struct {
+				Items []struct {
+					IntegrationID        string `json:"integrationId"`
+					IntegrationType      string `json:"integrationType"`
+					IntegrationURI       string `json:"integrationUri"`
+					PayloadFormatVersion string `json:"payloadFormatVersion"`
+				} `json:"items"`
+			}
+			if json.Unmarshal(igBody, &igList) == nil {
+				for _, ig := range igList.Items {
+					pfv := ig.PayloadFormatVersion
+					if pfv == "" {
+						pfv = "2.0"
+					}
+					integMap[ig.IntegrationID] = &edge.APIGWIntegration{
+						Type:                 strings.ToUpper(ig.IntegrationType),
+						URI:                  ig.IntegrationURI,
+						PayloadFormatVersion: pfv,
+						StatusCode:           http.StatusOK,
+					}
+				}
+			}
+		}
+		if rtBody, rtCode := doGet("/v2/apis/" + apiID + "/routes"); rtCode == http.StatusOK {
+			var rtList struct {
+				Items []struct {
+					RouteKey string `json:"routeKey"`
+					Target   string `json:"target"`
+				} `json:"items"`
+			}
+			if json.Unmarshal(rtBody, &rtList) == nil {
+				for _, rt := range rtList.Items {
+					igID := strings.TrimPrefix(strings.TrimSpace(rt.Target), "integrations/")
+					ig := integMap[igID]
+					if ig == nil {
+						continue
+					}
+					method := "ANY"
+					path := rt.RouteKey
+					if rt.RouteKey != "$default" {
+						if m, p, ok := strings.Cut(rt.RouteKey, " "); ok {
+							method = strings.ToUpper(strings.TrimSpace(m))
+							path = strings.TrimSpace(p)
+						}
+					}
+					cfg.Routes = append(cfg.Routes, edge.APIGWRouteDef{
+						Method:      method,
+						Path:        path,
+						Integration: ig,
+					})
+				}
+			}
+		}
+		return cfg, nil
+	})
+	edgeBridge.SetALBRequestProxy(func(pctx context.Context, routerName, targetIP string, port int, inReq *http.Request, body []byte, reqURI string) (int, http.Header, []byte, error) {
 		mgmtIP, token := rec.RouterTunnelByName(routerName)
 		if mgmtIP == "" || targetIP == "" {
-			return http.StatusBadGateway, "text/plain", []byte("upstream VPC router tunnel not ready"), nil
+			return http.StatusBadGateway, http.Header{"Content-Type": {"text/plain"}}, []byte("upstream VPC router tunnel not ready"), nil
 		}
-		req, err := http.NewRequestWithContext(pctx, method, "http://"+net.JoinHostPort(targetIP, strconv.Itoa(port))+reqURI, nil)
+		req, err := http.NewRequestWithContext(pctx, inReq.Method, "http://"+net.JoinHostPort(targetIP, strconv.Itoa(port))+reqURI, bytes.NewReader(body))
 		if err != nil {
-			return http.StatusBadGateway, "text/plain", []byte(err.Error()), nil
+			return http.StatusBadGateway, http.Header{"Content-Type": {"text/plain"}}, []byte(err.Error()), nil
+		}
+		for k, vs := range inReq.Header {
+			for _, v := range vs {
+				req.Header.Add(k, v)
+			}
 		}
 		rr := httptest.NewRecorder()
 		elbv2.NewStreamingReverseProxy(mgmtIP, token, targetIP, port, "http", 80).ServeHTTP(rr, req)
-		ct := rr.Header().Get("Content-Type")
-		if ct == "" {
-			ct = "text/plain"
+		hdrs := rr.Header().Clone()
+		if hdrs.Get("Content-Type") == "" {
+			hdrs.Set("Content-Type", "text/plain")
 		}
-		return rr.Code, ct, rr.Body.Bytes(), nil
+		return rr.Code, hdrs, rr.Body.Bytes(), nil
 	})
 	edgePostHook := func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int) {
 		if status >= 400 {
 			return
 		}
 		switch service {
+		case "wafv2":
+			switch op {
+			case "UpdateWebACL", "DeleteWebACL":
+				var req struct {
+					ARN string `json:"ARN"`
+				}
+				if json.Unmarshal(reqBody, &req) == nil && req.ARN != "" {
+					wafAssocSvc.InvalidateWebACL(sessID, req.ARN)
+				} else {
+					wafAssocSvc.InvalidateWebACL(sessID, "")
+				}
+			case "UpdateIPSet", "DeleteIPSet":
+				wafAssocSvc.InvalidateIPSet(sessID)
+			}
 		case "cloudfront":
 			segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 			if len(segs) < 3 || segs[1] != "distribution" {
@@ -420,6 +732,12 @@ func main() {
 			distID := segs[2]
 			if op == "DeleteDistribution" {
 				edgeBridge.RemoveCFOrigin(sessID, distID)
+				edgeBridge.InvalidateCFDistribution(sessID, distID)
+				edgeBridge.Invalidate(sessID, distID, "/")
+				return
+			}
+			if op == "UpdateDistribution" {
+				edgeBridge.InvalidateCFDistribution(sessID, distID)
 				edgeBridge.Invalidate(sessID, distID, "/")
 				return
 			}
@@ -432,12 +750,24 @@ func main() {
 		case "apigateway":
 			segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 			if op == "DeleteRestApi" && len(segs) >= 2 && segs[0] == "restapis" {
-				edgeBridge.RemoveAPIGWRoute(sessID, segs[1])
+				edgeBridge.DeleteAPIGWRoute(sessID, segs[1])
 				return
 			}
 			if op == "DeleteApi" && len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
-				edgeBridge.RemoveAPIGWRoute(sessID, segs[2])
+				edgeBridge.DeleteAPIGWRoute(sessID, segs[2])
 				return
+			}
+			if len(segs) >= 2 && segs[0] == "restapis" {
+				switch op {
+				case "PutIntegration", "DeleteIntegration", "CreateDeployment", "CreateStage", "DeleteStage", "PutMethod", "DeleteMethod", "DeleteResource":
+					edgeBridge.InvalidateAPIGW(sessID, segs[1])
+				}
+			}
+			if len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
+				switch op {
+				case "CreateIntegration", "UpdateIntegration", "DeleteIntegration", "CreateRoute", "UpdateRoute", "DeleteRoute", "CreateDeployment", "CreateStage", "DeleteStage":
+					edgeBridge.InvalidateAPIGW(sessID, segs[2])
+				}
 			}
 			if op == "PutIntegration" {
 				if len(segs) < 2 || segs[0] != "restapis" {
@@ -467,8 +797,14 @@ func main() {
 		case "apigatewayv2":
 			segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 			if op == "DeleteApi" && len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
-				edgeBridge.RemoveAPIGWRoute(sessID, segs[2])
+				edgeBridge.DeleteAPIGWRoute(sessID, segs[2])
 				return
+			}
+			if len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
+				switch op {
+				case "CreateIntegration", "UpdateIntegration", "DeleteIntegration", "CreateRoute", "UpdateRoute", "DeleteRoute", "CreateDeployment", "CreateStage", "DeleteStage":
+					edgeBridge.InvalidateAPIGW(sessID, segs[2])
+				}
 			}
 			if op == "CreateIntegration" {
 				if len(segs) < 3 || segs[0] != "v2" || segs[1] != "apis" {
@@ -695,6 +1031,21 @@ func main() {
 			if !res.Matched {
 				http.Error(w, "load balancer not found", http.StatusNotFound)
 				return
+			}
+			if res.LoadBalancer != nil && wafAssocSvc.HasAssociation(r.Context(), sess.ID, res.LoadBalancer.ARN) {
+				var rawBody []byte
+				if r.Body != nil {
+					rawBody, _ = io.ReadAll(io.LimitReader(r.Body, 4<<20))
+					r.Body = io.NopCloser(bytes.NewReader(rawBody))
+				}
+				if blocked, st, hdrs, rb := wafAssocSvc.EvaluateRequest(r.Context(), sess.ID, res.LoadBalancer.ARN, r, rawBody); blocked {
+					for k, v := range hdrs {
+						w.Header().Set(k, v)
+					}
+					w.WriteHeader(st)
+					_, _ = w.Write([]byte(rb))
+					return
+				}
 			}
 			if res.SetCookie != nil {
 				http.SetCookie(w, res.SetCookie)

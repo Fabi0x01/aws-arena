@@ -216,6 +216,26 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	return EvalDecision{Allowed: false, MatchedSource: "implicit_deny", Reason: "no matching allow statement"}
 }
 
+// EvaluateAnonymousResource evaluates resource-based policies strictly for an unauthenticated
+// anonymous caller (matching Principal: "*" or Principal: {"AWS": "*"} only, never service
+// principals or identity policies).
+func (e *Evaluator) EvaluateAnonymousResource(ctx context.Context, sessionID string, req EvalRequest) EvalDecision {
+	snap := e.snapshot(ctx, sessionID)
+	resDocs := collectResourcePolicies(snap.resourcePolicies, req.Resource, req.AccountID)
+	anonReq := req
+	anonReq.PrincipalARN = "anonymous"
+	vars := buildVars(anonReq, nil)
+	for _, doc := range resDocs {
+		if matchesEffect(doc, "Deny", anonReq, vars, true) {
+			return EvalDecision{Allowed: false, MatchedSource: "explicit_deny", Reason: "explicit deny in resource policy"}
+		}
+	}
+	if anyAllowDirect(resDocs, anonReq, vars) {
+		return EvalDecision{Allowed: true, MatchedSource: "resource_policy", Reason: "allowed by public resource policy"}
+	}
+	return EvalDecision{Allowed: false, MatchedSource: "implicit_deny", Reason: "no public allow in resource policy"}
+}
+
 // EvaluateTrustPolicy evaluates a role's AssumeRolePolicyDocument against a non-federated caller.
 func EvaluateTrustPolicy(trust *PolicyDoc, callerARN, action string, ctxMap map[string]string) bool {
 	return evalTrustPolicy(trust, callerARN, action, ctxMap, false)

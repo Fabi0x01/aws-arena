@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -23,10 +26,27 @@ type Association struct {
 
 type Service struct {
 	ec2Store *ec2cp.Store
+	fetcher  WAFDataFetcher
+	cacheTTL time.Duration
+
+	cacheMu  sync.RWMutex
+	aclCache map[string]cachedACL
+
+	rateMu      sync.Mutex
+	rateWindows map[string][]time.Time
+
+	regexMu    sync.RWMutex
+	regexCache map[string]*regexp.Regexp
 }
 
 func NewService(ec2Store *ec2cp.Store) *Service {
-	return &Service{ec2Store: ec2Store}
+	return &Service{
+		ec2Store:    ec2Store,
+		cacheTTL:    5 * time.Second,
+		aclCache:    make(map[string]cachedACL),
+		rateWindows: make(map[string][]time.Time),
+		regexCache:  make(map[string]*regexp.Regexp),
+	}
 }
 
 func parseARNAccountRegion(arn string) (acct, reg string, ok bool) {
@@ -37,8 +57,16 @@ func parseARNAccountRegion(arn string) (acct, reg string, ok bool) {
 	if len(parts) < 6 {
 		return "", "", false
 	}
+	service := parts[2]
 	reg = parts[3]
 	acct = parts[4]
+	if acct == "" && service == "apigateway" && reg != "" {
+		res := strings.Join(parts[5:], ":")
+		if strings.HasPrefix(res, "/restapis/") || strings.HasPrefix(res, "/apis/") {
+			return "", reg, true
+		}
+		return "", "", false
+	}
 	if len(acct) != 12 {
 		return "", "", false
 	}
@@ -55,7 +83,8 @@ func validateOwnedARN(arn, wantAcct, wantReg string) (int, string) {
 	if !ok {
 		return http.StatusBadRequest, "invalid ARN: " + arn
 	}
-	if acct != wantAcct {
+	isAPIGWEmptyAcct := acct == "" && strings.HasPrefix(arn, "arn:aws:apigateway:")
+	if !isAPIGWEmptyAcct && acct != wantAcct {
 		return http.StatusForbidden, "cross-account ARN denied"
 	}
 	if reg == "" {
