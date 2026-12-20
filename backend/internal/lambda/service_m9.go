@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
 func extractLambdaARNAccountRegion(arn string) (acct, reg string, ok bool) {
@@ -41,7 +42,7 @@ func (s *Service) resolveQualifiedFunction(ctx context.Context, sid, acct, reg, 
 	return s.store.GetVersion(ctx, sid, acct, reg, name, ver)
 }
 
-func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, sid, acct, reg string, writeJSON func(int, any), writeErr func(int, string, string)) bool {
+func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity, sid, acct, reg string, writeJSON func(int, any), writeErr func(int, string, string)) bool {
 	ctx := r.Context()
 
 	fnNameFromPrefix := func(prefix string) string {
@@ -447,7 +448,10 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 			Description        string   `json:"Description"`
 			CompatibleRuntimes []string `json:"CompatibleRuntimes"`
 			Content            struct {
-				ZipFile string `json:"ZipFile"`
+				ZipFile         string `json:"ZipFile"`
+				S3Bucket        string `json:"S3Bucket"`
+				S3Key           string `json:"S3Key"`
+				S3ObjectVersion string `json:"S3ObjectVersion"`
 			} `json:"Content"`
 		}
 		if err := json.Unmarshal(p.RawBody, &req); err != nil {
@@ -466,6 +470,13 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 				writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
 				return true
 			}
+		} else if req.Content.S3Bucket != "" {
+			fetched, err := s.fetchS3Zip(ctx, caller, reg, req.Content.S3Bucket, req.Content.S3Key, req.Content.S3ObjectVersion)
+			if err != nil {
+				writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
+				return true
+			}
+			zipBytes = fetched
 		}
 		sum := sha256.Sum256(zipBytes)
 		lv, err := s.store.PublishLayerVersion(ctx, sid, acct, reg, lName, LayerVersion{
@@ -553,6 +564,103 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 			return true
 		}
 		w.WriteHeader(http.StatusNoContent)
+		return true
+
+	case "PutFunctionEventInvokeConfig", "UpdateFunctionEventInvokeConfig":
+		name := fnNameFromPrefix("/2019-09-25/functions/")
+		qualifier := strings.TrimSpace(r.URL.Query().Get("Qualifier"))
+		if qualifier == "" {
+			qualifier = "$LATEST"
+		}
+		fn, _, _ := s.resolveQualifiedFunction(ctx, sid, acct, reg, name, qualifier)
+		if fn == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+name)
+			return true
+		}
+		var req EventInvokeConfig
+		if err := json.Unmarshal(p.RawBody, &req); err != nil {
+			writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
+			return true
+		}
+		if p.Operation == "UpdateFunctionEventInvokeConfig" {
+			if existing, _ := s.store.GetEventInvokeConfig(ctx, sid, acct, reg, name, qualifier); existing != nil {
+				if req.MaximumRetryAttempts == nil {
+					req.MaximumRetryAttempts = existing.MaximumRetryAttempts
+				}
+				if req.MaximumEventAgeInSeconds == nil {
+					req.MaximumEventAgeInSeconds = existing.MaximumEventAgeInSeconds
+				}
+				if req.DestinationConfig == nil {
+					req.DestinationConfig = existing.DestinationConfig
+				}
+			}
+		}
+		if req.MaximumRetryAttempts != nil && (*req.MaximumRetryAttempts < 0 || *req.MaximumRetryAttempts > 2) {
+			writeErr(http.StatusBadRequest, "InvalidParameterValueException", "MaximumRetryAttempts must be between 0 and 2")
+			return true
+		}
+		if req.MaximumEventAgeInSeconds != nil && (*req.MaximumEventAgeInSeconds < 60 || *req.MaximumEventAgeInSeconds > 21600) {
+			writeErr(http.StatusBadRequest, "InvalidParameterValueException", "MaximumEventAgeInSeconds must be between 60 and 21600")
+			return true
+		}
+		if req.DestinationConfig != nil {
+			if req.DestinationConfig.OnSuccess != nil && req.DestinationConfig.OnSuccess.Destination != "" {
+				if !validateDestinationARN(req.DestinationConfig.OnSuccess.Destination, acct, reg) {
+					writeErr(http.StatusBadRequest, "InvalidParameterValueException", "OnSuccess Destination must be a same-account/region SQS, SNS, Lambda, or EventBridge ARN")
+					return true
+				}
+			}
+			if req.DestinationConfig.OnFailure != nil && req.DestinationConfig.OnFailure.Destination != "" {
+				if !validateDestinationARN(req.DestinationConfig.OnFailure.Destination, acct, reg) {
+					writeErr(http.StatusBadRequest, "InvalidParameterValueException", "OnFailure Destination must be a same-account/region SQS, SNS, Lambda, or EventBridge ARN")
+					return true
+				}
+			}
+		}
+		req.FunctionArn = fn.FunctionArn
+		req.LastModified = time.Now().UTC().Format(time.RFC3339)
+		if err := s.store.PutEventInvokeConfig(ctx, sid, acct, reg, name, qualifier, req); err != nil {
+			writeErr(http.StatusInternalServerError, "ServiceException", err.Error())
+			return true
+		}
+		writeJSON(http.StatusOK, req)
+		return true
+
+	case "GetFunctionEventInvokeConfig":
+		name := fnNameFromPrefix("/2019-09-25/functions/")
+		qualifier := strings.TrimSpace(r.URL.Query().Get("Qualifier"))
+		if qualifier == "" {
+			qualifier = "$LATEST"
+		}
+		cfg, _ := s.store.GetEventInvokeConfig(ctx, sid, acct, reg, name, qualifier)
+		if cfg == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "The function "+name+" doesn't have an EventInvokeConfig")
+			return true
+		}
+		writeJSON(http.StatusOK, cfg)
+		return true
+
+	case "DeleteFunctionEventInvokeConfig":
+		name := fnNameFromPrefix("/2019-09-25/functions/")
+		qualifier := strings.TrimSpace(r.URL.Query().Get("Qualifier"))
+		if qualifier == "" {
+			qualifier = "$LATEST"
+		}
+		if err := s.store.DeleteEventInvokeConfig(ctx, sid, acct, reg, name, qualifier); err != nil {
+			writeErr(http.StatusInternalServerError, "ServiceException", err.Error())
+			return true
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return true
+
+	case "ListFunctionEventInvokeConfigs":
+		name := fnNameFromPrefix("/2019-09-25/functions/")
+		list, err := s.store.ListEventInvokeConfigs(ctx, sid, acct, reg, name)
+		if err != nil {
+			writeErr(http.StatusInternalServerError, "ServiceException", err.Error())
+			return true
+		}
+		writeJSON(http.StatusOK, map[string]any{"FunctionEventInvokeConfigs": list})
 		return true
 
 	case "TagResource":

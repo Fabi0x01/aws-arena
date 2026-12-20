@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"path/filepath"
+	"os"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +27,7 @@ import (
 
 const (
 	maxUnzipBytes = 50 << 20 // 50 MB zip-bomb cap
+	maxZipFiles   = 10000
 	defaultImage  = "aws-arena/lambda-runtime:local"
 	defaultIdle   = 5 * time.Minute
 )
@@ -43,6 +46,7 @@ type Pool struct {
 	ec2Store    *ec2cp.Store
 	rec         *reconciler.Reconciler
 	stsSvc      *sts.Service
+	layerLoader func(ctx context.Context, sid string, fn FunctionConfig) ([]LayerCode, error)
 	runtimeImg  string
 	mgmtNetwork string
 	idleTTL     time.Duration
@@ -51,6 +55,7 @@ type Pool struct {
 	mu         sync.RWMutex
 	entries    map[string]*warmEntry
 	stopped    map[string]bool
+	credCache  map[string]*sts.CallerIdentity
 	startingMu sync.Mutex
 	starting   map[string]*sync.Mutex
 }
@@ -70,8 +75,16 @@ func NewPool(docker dockerctl.Client, ec2Store *ec2cp.Store, rec *reconciler.Rec
 		httpClient:  &http.Client{Timeout: 60 * time.Second},
 		entries:     make(map[string]*warmEntry),
 		stopped:     make(map[string]bool),
+		credCache:   make(map[string]*sts.CallerIdentity),
 		starting:    make(map[string]*sync.Mutex),
 	}
+}
+
+// SetLayerLoader registers a callback to load attached Layer archives in order for /opt extraction.
+func (p *Pool) SetLayerLoader(fn func(ctx context.Context, sid string, fn FunctionConfig) ([]LayerCode, error)) {
+	p.mu.Lock()
+	p.layerLoader = fn
+	p.mu.Unlock()
 }
 
 func (p *Pool) keyLock(k string) *sync.Mutex {
@@ -91,9 +104,13 @@ func (p *Pool) isStopped(sessionID string) bool {
 	return p.stopped[sessionID]
 }
 
-// zipToTar safely converts a Lambda deployment zip into a tar stream for Docker CopyToContainer,
-// rejecting zip-slip traversal, absolute paths, symlinks escaping root, and >50MB payloads.
+// zipToTar safely converts a Lambda deployment or layer zip into a tar stream for Docker CopyToContainer,
+// rejecting zip-slip traversal, absolute paths, symlinks escaping root, too many entries, and >50MB payloads.
 func zipToTar(zipBytes []byte) ([]byte, error) {
+	return zipToTarWithLimits(zipBytes, maxUnzipBytes, maxZipFiles)
+}
+
+func zipToTarWithLimits(zipBytes []byte, maxBytes int64, maxFiles int) ([]byte, error) {
 	if len(zipBytes) == 0 {
 		return nil, errors.New("empty deployment package")
 	}
@@ -101,19 +118,30 @@ func zipToTar(zipBytes []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid zip archive: %w", err)
 	}
+	if maxFiles > 0 && len(zr.File) > maxFiles {
+		return nil, fmt.Errorf("zip archive exceeds maximum file count (%d)", maxFiles)
+	}
 	var out bytes.Buffer
 	tw := tar.NewWriter(&out)
 	var total int64
 
 	for _, f := range zr.File {
-		name := filepath.ToSlash(filepath.Clean(f.Name))
+		rawName := strings.ReplaceAll(f.Name, "\\", "/")
+		if strings.HasPrefix(rawName, "/") {
+			return nil, fmt.Errorf("zip-slip path rejected: %q", f.Name)
+		}
+		// Reject any Windows drive-letter prefix like C:/foo.
+		if len(rawName) >= 2 && rawName[1] == ':' && ((rawName[0] >= 'a' && rawName[0] <= 'z') || (rawName[0] >= 'A' && rawName[0] <= 'Z')) {
+			return nil, fmt.Errorf("zip-slip path rejected: %q", f.Name)
+		}
+		name := path.Clean(rawName)
 		if name == "." || name == "" {
 			continue
 		}
-		if strings.HasPrefix(name, "/") || strings.HasPrefix(name, "..") || strings.Contains(name, "/../") {
+		if strings.HasPrefix(name, "/") || name == ".." || strings.HasPrefix(name, "../") || strings.Contains(name, "/../") {
 			return nil, fmt.Errorf("zip-slip path rejected: %q", f.Name)
 		}
-		if f.Mode()&0o170000 == 0o120000 { // symlink
+		if f.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("symlink entry rejected in zip: %q", f.Name)
 		}
 		if f.FileInfo().IsDir() {
@@ -126,22 +154,22 @@ func zipToTar(zipBytes []byte) ([]byte, error) {
 			}
 			continue
 		}
-		if total+int64(f.UncompressedSize64) > maxUnzipBytes {
-			return nil, errors.New("deployment package exceeds 50MB uncompressed limit")
+		if total+int64(f.UncompressedSize64) > maxBytes {
+			return nil, fmt.Errorf("deployment package exceeds %d byte uncompressed limit", maxBytes)
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return nil, err
 		}
-		limited := io.LimitReader(rc, maxUnzipBytes-total+1)
+		limited := io.LimitReader(rc, maxBytes-total+1)
 		data, err := io.ReadAll(limited)
 		_ = rc.Close()
 		if err != nil {
 			return nil, err
 		}
 		total += int64(len(data))
-		if total > maxUnzipBytes {
-			return nil, errors.New("deployment package exceeds 50MB uncompressed limit")
+		if total > maxBytes {
+			return nil, fmt.Errorf("deployment package exceeds %d byte uncompressed limit", maxBytes)
 		}
 		mode := int64(f.Mode().Perm())
 		if mode == 0 {
@@ -192,6 +220,55 @@ func poolKey(sid, acct, reg, name, sha string) string {
 	return sid + "|" + acct + "|" + reg + "|" + name + "|" + sha
 }
 
+func poolKeyWithLayers(sid, acct, reg, name, sha string, layers []LayerCode) string {
+	base := poolKey(sid, acct, reg, name, sha)
+	if len(layers) == 0 {
+		return base
+	}
+	h := sha256.New()
+	for _, l := range layers {
+		h.Write([]byte(l.Arn))
+		h.Write([]byte{0})
+		if l.Sha256 != "" {
+			h.Write([]byte(l.Sha256))
+		} else {
+			sum := sha256.Sum256(l.ZipBytes)
+			h.Write(sum[:])
+		}
+		h.Write([]byte{0})
+	}
+	return base + "|layers:" + hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+func (p *Pool) assumeCreds(ctx context.Context, sid string, fn FunctionConfig) *sts.CallerIdentity {
+	if p.stsSvc == nil || fn.Role == "" || !roleBelongsToAccount(fn.Role, fn.AccountID) {
+		return nil
+	}
+	ck := sid + "|" + fn.AccountID + "|" + fn.Role
+	p.mu.RLock()
+	if c, ok := p.credCache[ck]; ok && time.Now().Add(60*time.Second).Before(c.ExpiresAt) {
+		p.mu.RUnlock()
+		return c
+	}
+	p.mu.RUnlock()
+
+	svcCaller := &sts.CallerIdentity{
+		SessionID:    sid,
+		AccountID:    fn.AccountID,
+		PrincipalARN: "lambda.amazonaws.com",
+	}
+	creds, err := p.stsSvc.AssumeRoleInternal(ctx, svcCaller, fn.Role, fn.FunctionName, "", "", 3600)
+	if err != nil || creds == nil {
+		return nil
+	}
+	p.mu.Lock()
+	if !p.stopped[sid] {
+		p.credCache[ck] = creds
+	}
+	p.mu.Unlock()
+	return creds
+}
+
 func shortRand(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
@@ -213,10 +290,25 @@ func (p *Pool) imageFor(fn FunctionConfig) string {
 }
 
 func (p *Pool) ensure(ctx context.Context, sid string, fn FunctionConfig, zipBytes []byte) (*warmEntry, error) {
+	var layers []LayerCode
+	p.mu.RLock()
+	loader := p.layerLoader
+	p.mu.RUnlock()
+	if loader != nil && len(fn.Layers) > 0 {
+		var err error
+		layers, err = loader(ctx, sid, fn)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return p.ensureWithLayers(ctx, sid, fn, zipBytes, layers)
+}
+
+func (p *Pool) ensureWithLayers(ctx context.Context, sid string, fn FunctionConfig, zipBytes []byte, layers []LayerCode) (*warmEntry, error) {
 	if p.isStopped(sid) {
 		return nil, fmt.Errorf("session %s stopped", sid)
 	}
-	key := poolKey(sid, fn.AccountID, fn.Region, fn.FunctionName, fn.CodeSha256)
+	key := poolKeyWithLayers(sid, fn.AccountID, fn.Region, fn.FunctionName, fn.CodeSha256, layers)
 	p.mu.RLock()
 	if e, ok := p.entries[key]; ok {
 		e.lastUsed = time.Now().UTC()
@@ -247,6 +339,18 @@ func (p *Pool) ensure(ctx context.Context, sid string, fn FunctionConfig, zipByt
 			return nil, err
 		}
 	}
+	// Validate and convert layer archives in order before launching a container.
+	var layerTars [][]byte
+	for _, l := range layers {
+		if len(l.ZipBytes) == 0 {
+			continue
+		}
+		lt, err := zipToTar(l.ZipBytes)
+		if err != nil {
+			return nil, fmt.Errorf("invalid layer %s: %w", l.Arn, err)
+		}
+		layerTars = append(layerTars, lt)
+	}
 
 	env := []string{
 		"AWS_REGION=" + fn.Region,
@@ -263,19 +367,12 @@ func (p *Pool) ensure(ctx context.Context, sid string, fn FunctionConfig, zipByt
 	}
 
 	// Inject temporary STS credentials for the Execution Role (strictly scoped to fn.AccountID).
-	if p.stsSvc != nil && fn.Role != "" && roleBelongsToAccount(fn.Role, fn.AccountID) {
-		svcCaller := &sts.CallerIdentity{
-			SessionID:    sid,
-			AccountID:    fn.AccountID,
-			PrincipalARN: "lambda.amazonaws.com",
-		}
-		if creds, err := p.stsSvc.AssumeRoleInternal(ctx, svcCaller, fn.Role, fn.FunctionName, "", "", 3600); err == nil && creds != nil {
-			env = append(env,
-				"AWS_ACCESS_KEY_ID="+creds.AccessKeyID,
-				"AWS_SECRET_ACCESS_KEY="+creds.SecretAccessKey,
-				"AWS_SESSION_TOKEN="+creds.SessionToken,
-			)
-		}
+	if creds := p.assumeCreds(ctx, sid, fn); creds != nil {
+		env = append(env,
+			"AWS_ACCESS_KEY_ID="+creds.AccessKeyID,
+			"AWS_SECRET_ACCESS_KEY="+creds.SecretAccessKey,
+			"AWS_SESSION_TOKEN="+creds.SessionToken,
+		)
 	}
 
 	network := p.mgmtNetwork
@@ -353,6 +450,12 @@ func (p *Pool) ensure(ctx context.Context, sid string, fn FunctionConfig, zipByt
 			return nil, fmt.Errorf("upload lambda code: %w", err)
 		}
 	}
+	for i, lt := range layerTars {
+		if err := p.docker.CopyToContainer(ctx, cid, "/opt", lt); err != nil {
+			_ = p.docker.StopRemoveContainer(context.Background(), cid)
+			return nil, fmt.Errorf("upload lambda layer %d: %w", i+1, err)
+		}
+	}
 
 	if ip == "" {
 		if cip, err := p.docker.ContainerIP(ctx, cid); err == nil && cip != "" {
@@ -389,14 +492,42 @@ func (p *Pool) ensure(ctx context.Context, sid string, fn FunctionConfig, zipByt
 	return entry, nil
 }
 
-// Invoke dispatches payload to a warm RIE container (via VPC router when VPC-attached).
+// Invoke dispatches payload to a warm RIE container (via VPC router when VPC-attached),
+// passing fresh STS credentials per invocation via X-Arena-Aws-* headers.
 func (p *Pool) Invoke(ctx context.Context, sid string, fn FunctionConfig, zipBytes, payload []byte) (*InvokeResult, error) {
-	entry, err := p.ensure(ctx, sid, fn, zipBytes)
+	var layers []LayerCode
+	p.mu.RLock()
+	loader := p.layerLoader
+	p.mu.RUnlock()
+	if loader != nil && len(fn.Layers) > 0 {
+		var err error
+		layers, err = loader(ctx, sid, fn)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return p.InvokeWithLayers(ctx, sid, fn, zipBytes, layers, payload)
+}
+
+func (p *Pool) InvokeWithLayers(ctx context.Context, sid string, fn FunctionConfig, zipBytes []byte, layers []LayerCode, payload []byte) (*InvokeResult, error) {
+	entry, err := p.ensureWithLayers(ctx, sid, fn, zipBytes, layers)
 	if err != nil {
 		return nil, err
 	}
 	if len(payload) == 0 {
 		payload = []byte("{}")
+	}
+
+	reqHeaders := map[string]string{
+		"Content-Type":       "application/json",
+		"X-Arena-Req-Id":     shortRand(8),
+		"X-Arena-Fn-Arn":     fn.FunctionArn,
+		"X-Arena-Aws-Region": fn.Region,
+	}
+	if creds := p.assumeCreds(ctx, sid, fn); creds != nil {
+		reqHeaders["X-Arena-Aws-Access-Key-Id"] = creds.AccessKeyID
+		reqHeaders["X-Arena-Aws-Secret-Access-Key"] = creds.SecretAccessKey
+		reqHeaders["X-Arena-Aws-Session-Token"] = creds.SessionToken
 	}
 
 	if entry.vpcID != "" && p.rec != nil {
@@ -417,14 +548,17 @@ func (p *Pool) Invoke(ctx context.Context, sid string, fn FunctionConfig, zipByt
 			_, _, _, _ = p.docker.Exec(context.Background(), router, []string{"rm", "-f", tmpPath})
 		}()
 		targetURL := fmt.Sprintf("http://%s:8080/2015-03-15/functions/function/invocations", entry.ip)
+		args := []string{"curl", "-sS", "-i", "-m", fmt.Sprintf("%d", max(fn.Timeout, 5)), "-X", "POST"}
+		for k, v := range reqHeaders {
+			if v != "" {
+				args = append(args, "-H", k+": "+v)
+			}
+		}
+		args = append(args, "--data-binary", "@"+tmpPath, targetURL)
 		deadline := time.Now().Add(8 * time.Second)
 		for {
 			// Argv-only execution (zero sh -c) to prevent shell injection.
-			stdout, stderr, code, execErr := p.docker.Exec(ctx, router, []string{
-				"curl", "-sS", "-i", "-m", fmt.Sprintf("%d", max(fn.Timeout, 5)),
-				"-X", "POST", "-H", "Content-Type: application/json",
-				"--data-binary", "@" + tmpPath, targetURL,
-			})
+			stdout, stderr, code, execErr := p.docker.Exec(ctx, router, args)
 			if execErr == nil && code == 0 {
 				return parseCurlHTTPResponse(stdout), nil
 			}
@@ -450,7 +584,11 @@ func (p *Pool) Invoke(ctx context.Context, sid string, fn FunctionConfig, zipByt
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Content-Type", "application/json")
+		for k, v := range reqHeaders {
+			if v != "" {
+				req.Header.Set(k, v)
+			}
+		}
 		resp, err := p.httpClient.Do(req)
 		if err == nil {
 			body, _ := io.ReadAll(resp.Body)
@@ -583,6 +721,11 @@ func (p *Pool) StopSession(ctx context.Context, sessionID string) error {
 			delete(p.entries, k)
 		}
 	}
+	for k := range p.credCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(p.credCache, k)
+		}
+	}
 	p.mu.Unlock()
 
 	p.startingMu.Lock()
@@ -604,6 +747,11 @@ func (p *Pool) StopSession(ctx context.Context, sessionID string) error {
 		if strings.HasPrefix(k, prefix) {
 			toStop = append(toStop, e)
 			delete(p.entries, k)
+		}
+	}
+	for k := range p.credCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(p.credCache, k)
 		}
 	}
 	p.mu.Unlock()

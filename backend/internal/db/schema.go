@@ -308,6 +308,17 @@ CREATE TABLE IF NOT EXISTS lambda_tags (
     PRIMARY KEY (session_id, resource_arn, key)
 );
 
+CREATE TABLE IF NOT EXISTS lambda_event_invoke_configs (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    function_name TEXT NOT NULL,
+    qualifier TEXT NOT NULL DEFAULT '$LATEST',
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, function_name, qualifier)
+);
+
 CREATE TABLE IF NOT EXISTS fsrs_cards (
     card_id TEXT PRIMARY KEY,
     stability REAL NOT NULL DEFAULT 0,

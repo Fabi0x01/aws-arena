@@ -464,6 +464,36 @@ func classifyLambda(r *http.Request, p *ParsedRequest) {
 		default:
 			p.Operation = m
 		}
+	case strings.HasPrefix(path, "/2019-09-25/functions/"):
+		rest := strings.TrimPrefix(path, "/2019-09-25/functions/")
+		segs := strings.Split(rest, "/")
+		fnName := segs[0]
+		if unesc, err := url.PathUnescape(fnName); err == nil {
+			fnName = unesc
+		}
+		if fnName != "" {
+			p.ResourceARNs = []string{fnName}
+		}
+		if len(segs) >= 2 && segs[1] == "event-invoke-config" {
+			switch m {
+			case http.MethodPut:
+				p.Operation = "PutFunctionEventInvokeConfig"
+			case http.MethodPost:
+				p.Operation = "UpdateFunctionEventInvokeConfig"
+			case http.MethodGet:
+				if len(segs) >= 3 && segs[2] == "list" {
+					p.Operation = "ListFunctionEventInvokeConfigs"
+				} else {
+					p.Operation = "GetFunctionEventInvokeConfig"
+				}
+			case http.MethodDelete:
+				p.Operation = "DeleteFunctionEventInvokeConfig"
+			default:
+				p.Operation = m
+			}
+		} else {
+			p.Operation = m
+		}
 	case strings.HasPrefix(path, "/2017-10-31/functions/"):
 		rest := strings.TrimPrefix(path, "/2017-10-31/functions/")
 		segs := strings.Split(rest, "/")

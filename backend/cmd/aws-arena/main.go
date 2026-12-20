@@ -938,6 +938,8 @@ func main() {
 	internalGW.AddPostResponseHook(edgePostHook)
 	internalGW.AddPostResponseHook(ctDelivery.HandlePostResponse)
 	internalGW.AddPostResponseHookFull(eventBridge.HandlePostResponse)
+	lambdaSvc.SetGateway(gw)
+	lambdaSvc.SetSTS(stsSvc)
 	lambdaPoller = lambda.NewPoller(lambdaSvc, gw, stsSvc)
 	shipCWLogs := func(lctx context.Context, sid, acct, reg, logGroup, streamName, message string) {
 		caller := seedCaller(sid)

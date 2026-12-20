@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
@@ -20,16 +21,32 @@ import (
 type LogSink func(ctx context.Context, sessionID, accountID, region, logGroup, message string)
 
 type Service struct {
-	store    *Store
-	pool     *Pool
-	iamStore *iam.Store
-	eval     *iam.Evaluator
-	ec2Store *ec2cp.Store
-	logSink  LogSink
+	store           *Store
+	pool            *Pool
+	iamStore        *iam.Store
+	eval            *iam.Evaluator
+	ec2Store        *ec2cp.Store
+	gw              *gateway.Gateway
+	stsSvc          *sts.Service
+	logSink         LogSink
+	concMu          sync.Mutex
+	inFlight        map[string]int
+	asyncRetryDelay time.Duration
 }
 
 func NewService(store *Store, pool *Pool, iamStore *iam.Store, eval *iam.Evaluator, ec2Store *ec2cp.Store) *Service {
-	return &Service{store: store, pool: pool, iamStore: iamStore, eval: eval, ec2Store: ec2Store}
+	svc := &Service{
+		store:    store,
+		pool:     pool,
+		iamStore: iamStore,
+		eval:     eval,
+		ec2Store: ec2Store,
+		inFlight: make(map[string]int),
+	}
+	if pool != nil {
+		pool.SetLayerLoader(svc.loadFunctionLayers)
+	}
+	return svc
 }
 
 func roleBelongsToAccount(roleARN, acct string) bool {
@@ -50,6 +67,10 @@ func (s *Service) Pool() *Pool          { return s.pool }
 func (s *Service) SetLogSink(fn LogSink) { s.logSink = fn }
 
 func (s *Service) CreateFunction(ctx context.Context, sid, acct, reg string, req map[string]any) (*FunctionConfig, error) {
+	return s.CreateFunctionWithCaller(ctx, sid, acct, reg, req, nil)
+}
+
+func (s *Service) CreateFunctionWithCaller(ctx context.Context, sid, acct, reg string, req map[string]any, caller *sts.CallerIdentity) (*FunctionConfig, error) {
 	str := func(k string) string {
 		if v, ok := req[k].(string); ok {
 			return v
@@ -84,6 +105,14 @@ func (s *Service) CreateFunction(ctx context.Context, sid, acct, reg string, req
 			// Validate zip immediately so zip-slip/zip-bomb fails at create time.
 			if _, err := zipToTar(zipBytes); err != nil {
 				return nil, fmt.Errorf("InvalidParameterValueException: %w", err)
+			}
+		} else if bucket, ok := code["S3Bucket"].(string); ok && bucket != "" {
+			key, _ := code["S3Key"].(string)
+			ver, _ := code["S3ObjectVersion"].(string)
+			var err error
+			zipBytes, err = s.fetchS3Zip(ctx, caller, reg, bucket, key, ver)
+			if err != nil {
+				return nil, err
 			}
 		}
 		if uri, ok := code["ImageUri"].(string); ok {
@@ -132,11 +161,26 @@ func (s *Service) CreateFunction(ctx context.Context, sid, acct, reg string, req
 		}
 	}
 
+	var dlqCfg *DeadLetterConfig
+	if rawDLQ, ok := req["DeadLetterConfig"].(map[string]any); ok {
+		if target, ok := rawDLQ["TargetArn"].(string); ok && strings.TrimSpace(target) != "" {
+			target = strings.TrimSpace(target)
+			if !validateDLQARN(target, acct, reg) {
+				return nil, fmt.Errorf("InvalidParameterValueException: DeadLetterConfig TargetArn must be a same-account/region SQS or SNS ARN")
+			}
+			dlqCfg = &DeadLetterConfig{TargetArn: target}
+		}
+	}
+
 	var layerRefs []LayerRef
 	if rawLayers, ok := req["Layers"].([]any); ok {
 		for _, x := range rawLayers {
 			if arn := strings.TrimSpace(fmt.Sprint(x)); arn != "" {
-				layerRefs = append(layerRefs, LayerRef{Arn: arn})
+				lr := LayerRef{Arn: arn}
+				if lv, _, err := s.store.GetLayerVersionByARN(ctx, sid, acct, reg, arn); err == nil && lv != nil {
+					lr.CodeSize = lv.CodeSize
+				}
+				layerRefs = append(layerRefs, lr)
 			}
 		}
 	}
@@ -170,9 +214,10 @@ func (s *Service) CreateFunction(ctx context.Context, sid, acct, reg string, req
 		Version:      "$LATEST",
 		State:        "Active",
 		LastModified: time.Now().UTC().Format(time.RFC3339),
-		Environment:  envCfg,
-		VpcConfig:    vpcCfg,
-		Layers:       layerRefs,
+		Environment:      envCfg,
+		VpcConfig:        vpcCfg,
+		DeadLetterConfig: dlqCfg,
+		Layers:           layerRefs,
 	}
 	if err := s.store.PutFunction(ctx, sid, acct, reg, fn, zipBytes); err != nil {
 		return nil, err
@@ -193,28 +238,33 @@ func (s *Service) InvokeQualified(ctx context.Context, sid, acct, reg, name, qua
 		return nil, fmt.Errorf("ResourceNotFoundException: function not found: %s", name)
 	}
 	// Check live function's reserved concurrency (even when invoking a published version/alias).
-	if liveFn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name); liveFn != nil && liveFn.ReservedConcurrentExecutions != nil && *liveFn.ReservedConcurrentExecutions == 0 {
-		return nil, fmt.Errorf("TooManyRequestsException: Rate Exceeded (ReservedConcurrentExecutions=0)")
+	var limit *int
+	if liveFn, _, _ := s.store.GetFunction(ctx, sid, acct, reg, name); liveFn != nil && liveFn.ReservedConcurrentExecutions != nil {
+		limit = liveFn.ReservedConcurrentExecutions
 	}
-	if fn.ReservedConcurrentExecutions != nil && *fn.ReservedConcurrentExecutions == 0 {
-		return nil, fmt.Errorf("TooManyRequestsException: Rate Exceeded (ReservedConcurrentExecutions=0)")
+	if fn.ReservedConcurrentExecutions != nil {
+		if limit == nil || *fn.ReservedConcurrentExecutions < *limit {
+			limit = fn.ReservedConcurrentExecutions
+		}
 	}
 	if invType == "DryRun" {
+		if limit != nil && *limit == 0 {
+			return nil, fmt.Errorf("TooManyRequestsException: Rate Exceeded (ReservedConcurrentExecutions=0)")
+		}
 		return &InvokeResult{StatusCode: http.StatusNoContent}, nil
 	}
+	release, ok := s.acquireConcurrency(sid, acct, reg, name, limit)
+	if !ok {
+		return nil, fmt.Errorf("TooManyRequestsException: Rate Exceeded (ReservedConcurrentExecutions=%d)", *limit)
+	}
 	if invType == "Event" {
-		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), time.Duration(max(fn.Timeout, 10))*time.Second)
-			defer cancel()
-			res, err := s.pool.Invoke(bgCtx, sid, *fn, zipBytes, payload)
-			if err == nil && s.logSink != nil && res.LogTail != "" {
-				if raw, e := base64.StdEncoding.DecodeString(res.LogTail); e == nil && len(raw) > 0 {
-					s.logSink(bgCtx, sid, acct, reg, "/aws/lambda/"+name, string(raw))
-				}
-			}
-		}()
+		fnCopy := *fn
+		zipCopy := append([]byte(nil), zipBytes...)
+		payloadCopy := append([]byte(nil), payload...)
+		go s.runAsyncInvoke(sid, acct, reg, name, qualifier, fnCopy, zipCopy, payloadCopy, release)
 		return &InvokeResult{StatusCode: http.StatusAccepted}, nil
 	}
+	defer release()
 	res, err := s.pool.Invoke(ctx, sid, *fn, zipBytes, payload)
 	if err != nil {
 		return nil, err
@@ -261,7 +311,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return name
 	}
 
-	if s.handleM9Op(w, r, p, sid, acct, reg, writeJSON, writeErr) {
+	if s.handleM9Op(w, r, p, caller, sid, acct, reg, writeJSON, writeErr) {
 		return true
 	}
 
@@ -272,7 +322,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
 			return true
 		}
-		fn, err := s.CreateFunction(ctx, sid, acct, reg, req)
+		fn, err := s.CreateFunctionWithCaller(ctx, sid, acct, reg, req, caller)
 		if err != nil {
 			code := http.StatusBadRequest
 			errType := "InvalidParameterValueException"
@@ -322,8 +372,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		var req struct {
-			ZipFile  string `json:"ZipFile"`
-			ImageUri string `json:"ImageUri"`
+			ZipFile         string `json:"ZipFile"`
+			ImageUri        string `json:"ImageUri"`
+			S3Bucket        string `json:"S3Bucket"`
+			S3Key           string `json:"S3Key"`
+			S3ObjectVersion string `json:"S3ObjectVersion"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		_, existingZip, _ := s.store.GetFunction(ctx, sid, acct, reg, name)
@@ -339,6 +392,14 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
 				return true
 			}
+			fn.CodeSize = int64(len(zipBytes))
+		} else if req.S3Bucket != "" {
+			fetched, err := s.fetchS3Zip(ctx, caller, reg, req.S3Bucket, req.S3Key, req.S3ObjectVersion)
+			if err != nil {
+				writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
+				return true
+			}
+			zipBytes = fetched
 			fn.CodeSize = int64(len(zipBytes))
 		}
 		if req.ImageUri != "" {
@@ -423,11 +484,27 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			}
 			fn.VpcConfig = newVPC
 		}
+		if rawDLQ, ok := req["DeadLetterConfig"].(map[string]any); ok {
+			if target, ok := rawDLQ["TargetArn"].(string); ok && strings.TrimSpace(target) != "" {
+				target = strings.TrimSpace(target)
+				if !validateDLQARN(target, acct, reg) {
+					writeErr(http.StatusBadRequest, "InvalidParameterValueException", "DeadLetterConfig TargetArn must be a same-account/region SQS or SNS ARN")
+					return true
+				}
+				fn.DeadLetterConfig = &DeadLetterConfig{TargetArn: target}
+			} else {
+				fn.DeadLetterConfig = nil
+			}
+		}
 		if rawLayers, ok := req["Layers"].([]any); ok {
 			layerRefs := make([]LayerRef, 0, len(rawLayers))
 			for _, x := range rawLayers {
 				if arn := strings.TrimSpace(fmt.Sprint(x)); arn != "" {
-					layerRefs = append(layerRefs, LayerRef{Arn: arn})
+					lr := LayerRef{Arn: arn}
+					if lv, _, err := s.store.GetLayerVersionByARN(ctx, sid, acct, reg, arn); err == nil && lv != nil {
+						lr.CodeSize = lv.CodeSize
+					}
+					layerRefs = append(layerRefs, lr)
 				}
 			}
 			fn.Layers = layerRefs
@@ -596,10 +673,14 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "CreateEventSourceMapping":
 		var req struct {
-			EventSourceArn string `json:"EventSourceArn"`
-			FunctionName   string `json:"FunctionName"`
-			BatchSize      int    `json:"BatchSize"`
-			Enabled        *bool  `json:"Enabled"`
+			EventSourceArn            string          `json:"EventSourceArn"`
+			FunctionName              string          `json:"FunctionName"`
+			BatchSize                 int             `json:"BatchSize"`
+			Enabled                   *bool           `json:"Enabled"`
+			StartingPosition          string          `json:"StartingPosition"`
+			StartingPositionTimestamp *float64        `json:"StartingPositionTimestamp"`
+			FilterCriteria            *FilterCriteria `json:"FilterCriteria"`
+			FunctionResponseTypes     []string        `json:"FunctionResponseTypes"`
 		}
 		if err := json.Unmarshal(p.RawBody, &req); err != nil {
 			writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
@@ -626,16 +707,24 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if bs <= 0 {
 			bs = 1
 		}
+		startPos := strings.ToUpper(strings.TrimSpace(req.StartingPosition))
+		if startPos == "" && (strings.Contains(req.EventSourceArn, ":kinesis:") || strings.Contains(req.EventSourceArn, ":dynamodb:")) {
+			startPos = "TRIM_HORIZON"
+		}
 		esm := EventSourceMapping{
-			UUID:           "esm-" + shortRand(6),
-			AccountID:      acct,
-			Region:         reg,
-			EventSourceArn: req.EventSourceArn,
-			FunctionArn:    fn.FunctionArn,
-			FunctionName:   fn.FunctionName,
-			BatchSize:      bs,
-			State:          state,
-			LastModified:   time.Now().UTC().Format(time.RFC3339),
+			UUID:                      "esm-" + shortRand(6),
+			AccountID:                 acct,
+			Region:                    reg,
+			EventSourceArn:            req.EventSourceArn,
+			FunctionArn:               fn.FunctionArn,
+			FunctionName:              fn.FunctionName,
+			BatchSize:                 bs,
+			State:                     state,
+			StartingPosition:          startPos,
+			StartingPositionTimestamp: req.StartingPositionTimestamp,
+			FilterCriteria:            req.FilterCriteria,
+			FunctionResponseTypes:     req.FunctionResponseTypes,
+			LastModified:              time.Now().UTC().Format(time.RFC3339),
 		}
 		_ = s.store.PutEventSource(ctx, sid, acct, esm)
 		writeJSON(http.StatusAccepted, esm)
@@ -667,8 +756,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		var req struct {
-			Enabled   *bool `json:"Enabled"`
-			BatchSize int   `json:"BatchSize"`
+			Enabled               *bool           `json:"Enabled"`
+			BatchSize             int             `json:"BatchSize"`
+			FilterCriteria        *FilterCriteria `json:"FilterCriteria"`
+			FunctionResponseTypes []string        `json:"FunctionResponseTypes"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		if req.Enabled != nil {
@@ -680,6 +771,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		if req.BatchSize > 0 {
 			esm.BatchSize = req.BatchSize
+		}
+		if req.FilterCriteria != nil {
+			esm.FilterCriteria = req.FilterCriteria
+		}
+		if req.FunctionResponseTypes != nil {
+			esm.FunctionResponseTypes = req.FunctionResponseTypes
 		}
 		esm.LastModified = time.Now().UTC().Format(time.RFC3339)
 		_ = s.store.PutEventSource(ctx, sid, acct, *esm)
