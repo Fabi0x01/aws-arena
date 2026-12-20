@@ -3,10 +3,14 @@ package iam
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/netip"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type sessionSnapshot struct {
@@ -87,9 +91,12 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	}
 	identityDocs, boundaryDoc, principal := collectIdentityDocs(snap, lookupARN)
 	resDocs := collectResourcePolicies(snap.resourcePolicies, req.Resource, req.AccountID)
-	vpceDoc := findVPCEPolicy(snap.resourcePolicies, req.SourceVpce)
+	var vpceDoc *PolicyDoc
+	if req.ViaVPCE {
+		vpceDoc = findVPCEPolicy(snap.resourcePolicies, req.SourceVpce)
+	}
 
-	vars := buildVars(req)
+	vars := buildVars(req, principal)
 
 	mgmtAcct := req.ManagementAccountID
 	if mgmtAcct == "" {
@@ -105,7 +112,17 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	if len(levels) == 0 && len(req.SCPs) > 0 {
 		levels = [][]PolicyDoc{req.SCPs}
 	}
-	scpsApply := len(levels) > 0 && req.AccountID != mgmtAcct
+	callerAcct := ""
+	if principal != nil {
+		callerAcct = principal.AccountID
+	} else if acct := extractARNAccount(req.PrincipalARN); acct != "" {
+		callerAcct = acct
+	}
+	scpAcct := callerAcct
+	if scpAcct == "" {
+		scpAcct = req.AccountID
+	}
+	scpsApply := len(levels) > 0 && scpAcct != mgmtAcct
 
 	// Step 1: Explicit Deny across all applicable policies.
 	// Identity, SCP, boundary, and session policies omit Principal; resource/VPCE policies scope Deny by Principal.
@@ -158,8 +175,10 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 		return EvalDecision{Allowed: true, MatchedSource: "root_allow", Reason: "allowed as account root"}
 	}
 
-	// Step 4: Resource-based policy check (can grant allow directly for same/cross-account).
-	resourceAllow := anyAllow(resDocs, req, vars, true)
+	// Step 4: Resource-based policy check.
+	// Split direct allows (specific principal ARN, "*", or NotPrincipal) from delegated allows (:root / bare account ID).
+	resourceAllowDirect := anyAllowDirect(resDocs, req, vars)
+	resourceAllowDelegated := anyAllow(resDocs, req, vars, true)
 
 	// Step 5: Permissions Boundary (if set on principal).
 	if boundaryDoc != nil {
@@ -178,15 +197,15 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	// Step 7: Identity-based policies (user/role inline + managed + groups).
 	identityAllow := anyAllow(identityDocs, req, vars, false)
 
-	// Same-account allow if either identity OR resource policy allows; cross-account needs both (except role trust handled in STS).
-	callerAcct := ""
-	if principal != nil {
-		callerAcct = principal.AccountID
-	} else if parts := strings.Split(req.PrincipalARN, ":"); len(parts) >= 5 {
-		callerAcct = parts[4]
-	}
+	// Same-account allow if identity policy allows OR resource policy directly allows.
+	// Delegated resource allow (:root / bare account ID) always requires identity allow for non-root callers.
+	// Cross-account requires both resource policy allow AND identity policy allow (except caller account :root).
 	sameAccount := callerAcct != "" && callerAcct == req.AccountID
-	if resourceAllow && (sameAccount || identityAllow) {
+	isCallerRoot := strings.HasSuffix(req.PrincipalARN, ":root") && callerAcct != "" && callerAcct == extractARNAccount(req.PrincipalARN)
+	if resourceAllowDirect && (sameAccount || identityAllow || isCallerRoot || isServicePrincipal(req.PrincipalARN)) {
+		return EvalDecision{Allowed: true, MatchedSource: "resource_policy", Reason: "allowed by resource-based policy"}
+	}
+	if resourceAllowDelegated && (identityAllow || isCallerRoot) {
 		return EvalDecision{Allowed: true, MatchedSource: "resource_policy", Reason: "allowed by resource-based policy"}
 	}
 	if identityAllow && sameAccount {
@@ -218,11 +237,11 @@ func evalTrustPolicy(trust *PolicyDoc, callerARN, action string, ctxMap map[stri
 		Resource:     "*",
 		Context:      ctxMap,
 	}
-	vars := buildVars(req)
-	if matchesEffectMode(*trust, "Deny", req, vars, true, federatedOnly) {
+	vars := buildVars(req, nil)
+	if matchesEffectMode(*trust, "Deny", req, vars, true, federatedOnly, true) {
 		return false
 	}
-	return matchesEffectMode(*trust, "Allow", req, vars, true, federatedOnly)
+	return matchesEffectMode(*trust, "Allow", req, vars, true, federatedOnly, true)
 }
 
 func extractARNAccount(arn string) string {
@@ -231,6 +250,20 @@ func extractARNAccount(arn string) string {
 		return parts[4]
 	}
 	return ""
+}
+
+func lookupPolicyDoc(snap *sessionSnapshot, acctID, polARN string) (PolicyDoc, bool) {
+	if IsAWSManagedPolicyARN(polARN) {
+		if mp, ok := LookupAWSManagedPolicy(polARN); ok {
+			return mp.Document, true
+		}
+		return PolicyDoc{}, false
+	}
+	if extractARNAccount(polARN) != acctID {
+		return PolicyDoc{}, false
+	}
+	d, ok := snap.policies[polARN]
+	return d, ok
 }
 
 func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDoc, *PolicyDoc, *Principal) {
@@ -244,10 +277,7 @@ func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDo
 		docs = append(docs, d)
 	}
 	for _, polARN := range p.AttachedPolicies {
-		if extractARNAccount(polARN) != p.AccountID {
-			continue
-		}
-		if d, ok := snap.policies[polARN]; ok {
+		if d, ok := lookupPolicyDoc(snap, p.AccountID, polARN); ok {
 			docs = append(docs, d)
 		}
 	}
@@ -257,10 +287,7 @@ func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDo
 				docs = append(docs, d)
 			}
 			for _, polARN := range g.AttachedPolicies {
-				if extractARNAccount(polARN) != p.AccountID {
-					continue
-				}
-				if d, ok := snap.policies[polARN]; ok {
+				if d, ok := lookupPolicyDoc(snap, p.AccountID, polARN); ok {
 					docs = append(docs, d)
 				}
 			}
@@ -268,9 +295,7 @@ func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDo
 	}
 	var boundary *PolicyDoc
 	if p.PermissionsBoundary != "" {
-		if extractARNAccount(p.PermissionsBoundary) != p.AccountID {
-			boundary = &PolicyDoc{}
-		} else if d, ok := snap.policies[p.PermissionsBoundary]; ok {
+		if d, ok := lookupPolicyDoc(snap, p.AccountID, p.PermissionsBoundary); ok {
 			b := d
 			boundary = &b
 		} else {
@@ -338,19 +363,59 @@ func findVPCEPolicy(all map[string]PolicyDoc, vpceID string) *PolicyDoc {
 	return nil
 }
 
-func buildVars(req EvalRequest) map[string]string {
+func buildVars(req EvalRequest, principal *Principal) map[string]string {
 	v := map[string]string{}
 	for k, val := range req.Context {
 		v[strings.ToLower(k)] = val
 	}
+	if principal != nil {
+		for k, val := range principal.Tags {
+			v["aws:principaltag/"+strings.ToLower(k)] = val
+		}
+	}
 	if req.PrincipalARN != "" {
 		v["aws:principalarn"] = req.PrincipalARN
 	}
-	if pa := extractARNAccount(req.PrincipalARN); pa != "" {
+	pa := extractARNAccount(req.PrincipalARN)
+	if pa != "" {
 		v["aws:principalaccount"] = pa
 	}
-	if idx := strings.LastIndex(req.PrincipalARN, ":user/"); idx >= 0 {
-		v["aws:username"] = req.PrincipalARN[idx+len(":user/"):]
+	switch {
+	case strings.HasSuffix(req.PrincipalARN, ":root") && pa != "":
+		v["aws:principaltype"] = "Account"
+		v["aws:userid"] = pa
+	case strings.Contains(req.PrincipalARN, ":user/"):
+		idx := strings.LastIndex(req.PrincipalARN, ":user/")
+		name := req.PrincipalARN[idx+len(":user/"):]
+		v["aws:username"] = name
+		v["aws:principaltype"] = "User"
+		v["aws:userid"] = name
+	case strings.Contains(req.PrincipalARN, ":assumed-role/"):
+		idx := strings.Index(req.PrincipalARN, ":assumed-role/")
+		rest := req.PrincipalARN[idx+len(":assumed-role/"):]
+		roleName, sessName, ok := strings.Cut(rest, "/")
+		v["aws:principaltype"] = "AssumedRole"
+		if ok {
+			v["aws:userid"] = roleName + ":" + sessName
+		} else {
+			v["aws:userid"] = roleName
+		}
+	case strings.Contains(req.PrincipalARN, ":role/"):
+		idx := strings.LastIndex(req.PrincipalARN, ":role/")
+		name := req.PrincipalARN[idx+len(":role/"):]
+		v["aws:principaltype"] = "Role"
+		v["aws:userid"] = name
+	case strings.Contains(req.PrincipalARN, ":federated-user/"):
+		idx := strings.LastIndex(req.PrincipalARN, ":federated-user/")
+		name := req.PrincipalARN[idx+len(":federated-user/"):]
+		v["aws:principaltype"] = "FederatedUser"
+		if pa != "" {
+			v["aws:userid"] = pa + ":" + name
+		} else {
+			v["aws:userid"] = name
+		}
+	case isServicePrincipal(req.PrincipalARN):
+		v["aws:principaltype"] = "AWSService"
 	}
 	return v
 }
@@ -364,17 +429,47 @@ func anyAllow(docs []PolicyDoc, req EvalRequest, vars map[string]string, checkPr
 	return false
 }
 
-func matchesEffect(doc PolicyDoc, effect string, req EvalRequest, vars map[string]string, checkPrincipal bool) bool {
-	return matchesEffectMode(doc, effect, req, vars, checkPrincipal, false)
+func anyAllowDirect(docs []PolicyDoc, req EvalRequest, vars map[string]string) bool {
+	for _, doc := range docs {
+		if matchesEffectMode(doc, "Allow", req, vars, true, false, false) {
+			return true
+		}
+	}
+	return false
 }
 
-func matchesEffectMode(doc PolicyDoc, effect string, req EvalRequest, vars map[string]string, checkPrincipal, federatedOnly bool) bool {
+func matchesEffect(doc PolicyDoc, effect string, req EvalRequest, vars map[string]string, checkPrincipal bool) bool {
+	return matchesEffectMode(doc, effect, req, vars, checkPrincipal, false, true)
+}
+
+func matchesEffectMode(doc PolicyDoc, effect string, req EvalRequest, vars map[string]string, checkPrincipal, federatedOnly, allowDelegation bool) bool {
 	for _, st := range doc.Statement {
 		if !strings.EqualFold(st.Effect, effect) {
 			continue
 		}
-		if checkPrincipal && st.Principal != nil && !matchPrincipalMode(st.Principal, req.PrincipalARN, req.AccountID, federatedOnly) {
-			continue
+		if checkPrincipal {
+			// Principal and NotPrincipal are mutually exclusive in AWS IAM; skip malformed statements containing both.
+			if st.Principal != nil && st.NotPrincipal != nil {
+				continue
+			}
+			if st.Principal != nil && !matchPrincipalMode(st.Principal, req.PrincipalARN, req.AccountID, federatedOnly, allowDelegation) {
+				continue
+			}
+			if st.NotPrincipal != nil {
+				if federatedOnly {
+					m, ok := st.NotPrincipal.(map[string]any)
+					if !ok {
+						continue
+					}
+					if _, hasFed := m["Federated"]; !hasFed {
+						continue
+					}
+				}
+				// NotPrincipal matches strictly the named principal(s); :root does NOT delegate to IAM users/roles.
+				if matchPrincipalMode(st.NotPrincipal, req.PrincipalARN, req.AccountID, federatedOnly, false) {
+					continue
+				}
+			}
 		}
 		if !matchAction(st, req.Action) {
 			continue
@@ -390,13 +485,13 @@ func matchesEffectMode(doc PolicyDoc, effect string, req EvalRequest, vars map[s
 	return false
 }
 
-func matchPrincipalMode(raw any, principalARN, accountID string, federatedOnly bool) bool {
+func matchPrincipalMode(raw any, principalARN, accountID string, federatedOnly, allowDelegation bool) bool {
 	switch p := raw.(type) {
 	case string:
 		if federatedOnly {
 			return false
 		}
-		return p == "*" || p == principalARN
+		return p == "*" || p == principalARN || p == normalizePrincipalARN(principalARN)
 	case map[string]any:
 		if federatedOnly {
 			if fedP, ok := p["Federated"]; ok && matchFederatedPrincipal(fedP, principalARN) {
@@ -404,11 +499,52 @@ func matchPrincipalMode(raw any, principalARN, accountID string, federatedOnly b
 			}
 			return false
 		}
-		if awsP, ok := p["AWS"]; ok && matchPrincipalValue(awsP, principalARN, accountID) {
+		if awsP, ok := p["AWS"]; ok && matchPrincipalValueMode(awsP, principalARN, accountID, allowDelegation) {
 			return true
 		}
-		if svcP, ok := p["Service"]; ok && matchPrincipalValue(svcP, principalARN, accountID) {
+		if svcP, ok := p["Service"]; ok && matchServicePrincipal(svcP, principalARN) {
 			return true
+		}
+	}
+	return false
+}
+
+func isServicePrincipal(s string) bool {
+	if s == "" || strings.HasPrefix(s, "arn:") || strings.ContainsAny(s, ":/") {
+		return false
+	}
+	lower := strings.ToLower(s)
+	for _, suffix := range []string{".amazonaws.com", ".amazonaws.com.cn"} {
+		if strings.HasSuffix(lower, suffix) {
+			prefix := strings.TrimSuffix(lower, suffix)
+			return prefix != "" && !strings.HasPrefix(prefix, ".") && !strings.HasSuffix(prefix, ".")
+		}
+	}
+	return false
+}
+
+func matchServicePrincipal(raw any, principalARN string) bool {
+	if !isServicePrincipal(principalARN) {
+		return false
+	}
+	pLower := strings.ToLower(principalARN)
+	switch v := raw.(type) {
+	case string:
+		if v == "*" {
+			return true
+		}
+		return isServicePrincipal(v) && wildcardMatch(strings.ToLower(v), pLower)
+	case []any:
+		for _, item := range v {
+			if matchServicePrincipal(item, principalARN) {
+				return true
+			}
+		}
+	case []string:
+		for _, item := range v {
+			if matchServicePrincipal(item, principalARN) {
+				return true
+			}
 		}
 	}
 	return false
@@ -434,25 +570,27 @@ func matchFederatedPrincipal(raw any, principalARN string) bool {
 	return false
 }
 
-func matchPrincipalValue(raw any, principalARN, accountID string) bool {
+func matchPrincipalValueMode(raw any, principalARN, accountID string, allowDelegation bool) bool {
 	switch v := raw.(type) {
 	case string:
 		if v == "*" || v == principalARN || v == normalizePrincipalARN(principalARN) {
 			return true
 		}
-		if callerAcct := extractARNAccount(principalARN); callerAcct != "" {
-			return v == callerAcct || v == "arn:aws:iam::"+callerAcct+":root"
+		if allowDelegation {
+			if callerAcct := extractARNAccount(principalARN); callerAcct != "" {
+				return v == callerAcct || v == "arn:aws:iam::"+callerAcct+":root"
+			}
 		}
 		return false
 	case []any:
 		for _, item := range v {
-			if matchPrincipalValue(item, principalARN, accountID) {
+			if matchPrincipalValueMode(item, principalARN, accountID, allowDelegation) {
 				return true
 			}
 		}
 	case []string:
 		for _, item := range v {
-			if matchPrincipalValue(item, principalARN, accountID) {
+			if matchPrincipalValueMode(item, principalARN, accountID, allowDelegation) {
 				return true
 			}
 		}
@@ -498,18 +636,26 @@ func matchResource(st Statement, resource string, vars map[string]string) bool {
 	return false
 }
 
+var policyVarRE = regexp.MustCompile(`\$\{([^}]+)\}`)
+
 func substVars(s string, vars map[string]string) string {
-	for k, v := range vars {
-		s = strings.ReplaceAll(s, "${"+k+"}", v)
+	if !strings.Contains(s, "${") {
+		return s
 	}
-	return s
+	return policyVarRE.ReplaceAllStringFunc(s, func(match string) string {
+		key := strings.ToLower(match[2 : len(match)-1])
+		if v, ok := vars[key]; ok {
+			return v
+		}
+		return match
+	})
 }
 
-func matchConditions(conds map[string]map[string]any, vars map[string]string, effect string) bool {
+func matchConditions(conds map[string]map[string]any, vars map[string]string, _ string) bool {
 	for op, kv := range conds {
 		for key, expected := range kv {
 			actual, exists := vars[strings.ToLower(key)]
-			if !evalConditionOp(op, actual, exists, expected, effect) {
+			if !evalConditionOp(op, actual, exists, expected, vars) {
 				return false
 			}
 		}
@@ -517,50 +663,34 @@ func matchConditions(conds map[string]map[string]any, vars map[string]string, ef
 	return true
 }
 
-func evalConditionOp(op, actual string, exists bool, expected any, effect string) bool {
-	vals := toStringSlice(expected)
-	switch op {
-	case "StringEquals":
-		if !exists {
-			return false
-		}
-		for _, v := range vals {
-			if actual == v {
-				return true
-			}
-		}
+func evalConditionOp(op, actual string, exists bool, expected any, vars map[string]string) bool {
+	setQuantifier := ""
+	switch {
+	case strings.HasPrefix(op, "ForAllValues:"):
+		setQuantifier = "all"
+		op = strings.TrimPrefix(op, "ForAllValues:")
+	case strings.HasPrefix(op, "ForAnyValue:"):
+		setQuantifier = "any"
+		op = strings.TrimPrefix(op, "ForAnyValue:")
+	}
+
+	ifExists := false
+	if strings.HasSuffix(op, "IfExists") {
+		ifExists = true
+		op = strings.TrimSuffix(op, "IfExists")
+	}
+
+	if !isKnownBaseConditionOp(op) {
 		return false
-	case "StringNotEquals":
-		if !exists {
-			return false
-		}
-		for _, v := range vals {
-			if actual == v {
-				return false
-			}
-		}
-		return true
-	case "StringLike", "ArnLike":
-		if !exists {
-			return false
-		}
-		for _, v := range vals {
-			if wildcardMatch(v, actual) {
-				return true
-			}
-		}
-		return false
-	case "Bool":
-		if !exists {
-			return false
-		}
-		for _, v := range vals {
-			if strings.EqualFold(actual, v) {
-				return true
-			}
-		}
-		return false
-	case "Null":
+	}
+
+	rawVals := toStringSlice(expected)
+	vals := make([]string, len(rawVals))
+	for i, rv := range rawVals {
+		vals[i] = substVars(rv, vars)
+	}
+
+	if op == "Null" {
 		isNull := !exists || actual == ""
 		for _, v := range vals {
 			if (strings.EqualFold(v, "true") && isNull) || (strings.EqualFold(v, "false") && !isNull) {
@@ -568,24 +698,268 @@ func evalConditionOp(op, actual string, exists bool, expected any, effect string
 			}
 		}
 		return false
-	case "IpAddress":
-		if !exists {
-			return false
+	}
+
+	if setQuantifier != "" {
+		if !exists && ifExists {
+			return true
 		}
+		items := splitMultiValue(actual)
+		if len(items) == 0 {
+			return setQuantifier == "all"
+		}
+		if setQuantifier == "all" {
+			for _, item := range items {
+				if !evalBaseConditionOp(op, item, vals) {
+					return false
+				}
+			}
+			return true
+		}
+		for _, item := range items {
+			if evalBaseConditionOp(op, item, vals) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !exists {
+		return ifExists
+	}
+	return evalBaseConditionOp(op, actual, vals)
+}
+
+func splitMultiValue(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func isKnownBaseConditionOp(op string) bool {
+	switch op {
+	case "StringEquals", "StringNotEquals",
+		"StringEqualsIgnoreCase", "StringNotEqualsIgnoreCase",
+		"StringLike", "StringNotLike",
+		"ArnEquals", "ArnNotEquals", "ArnLike", "ArnNotLike",
+		"Bool", "Null",
+		"IpAddress", "NotIpAddress",
+		"NumericEquals", "NumericNotEquals", "NumericLessThan", "NumericLessThanEquals", "NumericGreaterThan", "NumericGreaterThanEquals",
+		"DateEquals", "DateNotEquals", "DateLessThan", "DateLessThanEquals", "DateGreaterThan", "DateGreaterThanEquals":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchIPOrCIDR(addr netip.Addr, raw string) bool {
+	if p, err := netip.ParsePrefix(raw); err == nil {
+		return p.Contains(addr)
+	}
+	if ip, err := netip.ParseAddr(raw); err == nil {
+		return addr == ip
+	}
+	return false
+}
+
+func parseConditionNumber(s string) (float64, bool) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+func evalBaseConditionOp(op, actual string, vals []string) bool {
+	switch op {
+	case "StringEquals", "ArnEquals":
+		for _, v := range vals {
+			if actual == v {
+				return true
+			}
+		}
+		return false
+	case "StringNotEquals", "ArnNotEquals":
+		for _, v := range vals {
+			if actual == v {
+				return false
+			}
+		}
+		return true
+	case "StringEqualsIgnoreCase":
+		for _, v := range vals {
+			if strings.EqualFold(actual, v) {
+				return true
+			}
+		}
+		return false
+	case "StringNotEqualsIgnoreCase":
+		for _, v := range vals {
+			if strings.EqualFold(actual, v) {
+				return false
+			}
+		}
+		return true
+	case "StringLike", "ArnLike":
+		for _, v := range vals {
+			if wildcardMatch(v, actual) {
+				return true
+			}
+		}
+		return false
+	case "StringNotLike", "ArnNotLike":
+		for _, v := range vals {
+			if wildcardMatch(v, actual) {
+				return false
+			}
+		}
+		return true
+	case "Bool":
+		for _, v := range vals {
+			if strings.EqualFold(actual, v) {
+				return true
+			}
+		}
+		return false
+	case "IpAddress":
 		addr, err := netip.ParseAddr(actual)
 		if err != nil {
 			return false
 		}
 		for _, v := range vals {
-			if p, err := netip.ParsePrefix(v); err == nil && p.Contains(addr) {
+			if matchIPOrCIDR(addr, v) {
 				return true
 			}
 		}
 		return false
+	case "NotIpAddress":
+		addr, err := netip.ParseAddr(actual)
+		if err != nil {
+			return false
+		}
+		for _, v := range vals {
+			if matchIPOrCIDR(addr, v) {
+				return false
+			}
+		}
+		return true
+	case "NumericEquals", "NumericNotEquals", "NumericLessThan", "NumericLessThanEquals", "NumericGreaterThan", "NumericGreaterThanEquals":
+		a, ok := parseConditionNumber(actual)
+		if !ok {
+			return false
+		}
+		if op == "NumericNotEquals" {
+			for _, v := range vals {
+				if b, ok := parseConditionNumber(v); ok && a == b {
+					return false
+				}
+			}
+			return true
+		}
+		for _, v := range vals {
+			b, ok := parseConditionNumber(v)
+			if !ok {
+				continue
+			}
+			switch op {
+			case "NumericEquals":
+				if a == b {
+					return true
+				}
+			case "NumericLessThan":
+				if a < b {
+					return true
+				}
+			case "NumericLessThanEquals":
+				if a <= b {
+					return true
+				}
+			case "NumericGreaterThan":
+				if a > b {
+					return true
+				}
+			case "NumericGreaterThanEquals":
+				if a >= b {
+					return true
+				}
+			}
+		}
+		return false
+	case "DateEquals", "DateNotEquals", "DateLessThan", "DateLessThanEquals", "DateGreaterThan", "DateGreaterThanEquals":
+		a, ok := parseConditionTime(actual)
+		if !ok {
+			return false
+		}
+		if op == "DateNotEquals" {
+			for _, v := range vals {
+				if b, ok := parseConditionTime(v); ok && a.Equal(b) {
+					return false
+				}
+			}
+			return true
+		}
+		for _, v := range vals {
+			b, ok := parseConditionTime(v)
+			if !ok {
+				continue
+			}
+			switch op {
+			case "DateEquals":
+				if a.Equal(b) {
+					return true
+				}
+			case "DateLessThan":
+				if a.Before(b) {
+					return true
+				}
+			case "DateLessThanEquals":
+				if a.Before(b) || a.Equal(b) {
+					return true
+				}
+			case "DateGreaterThan":
+				if a.After(b) {
+					return true
+				}
+			case "DateGreaterThanEquals":
+				if a.After(b) || a.Equal(b) {
+					return true
+				}
+			}
+		}
+		return false
 	default:
-		// Fail closed on explicit Deny statements for unsupported condition operators.
-		return strings.EqualFold(effect, "Deny")
+		return false
 	}
+}
+
+func parseConditionTime(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, true
+	}
+	if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return time.Unix(secs, 0).UTC(), true
+	}
+	if secs, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) {
+		sec := int64(secs)
+		nsec := int64((secs - float64(sec)) * 1e9)
+		return time.Unix(sec, nsec).UTC(), true
+	}
+	return time.Time{}, false
 }
 
 func toStringSlice(raw any) []string {

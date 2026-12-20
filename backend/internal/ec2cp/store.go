@@ -30,6 +30,10 @@ func ownsAccount(resourceAcct, callerAcct string) bool {
 	return resourceAcct == "" || callerAcct == "" || resourceAcct == callerAcct
 }
 
+func sameRegion(resourceReg, reqReg string) bool {
+	return reqReg == "" || resourceReg == "" || resourceReg == reqReg
+}
+
 func (s *Store) Put(ctx context.Context, sessionID, accountID, region, kind, id string, val any) error {
 	raw, err := json.Marshal(val)
 	if err != nil {
@@ -39,14 +43,15 @@ func (s *Store) Put(ctx context.Context, sessionID, accountID, region, kind, id 
 		`INSERT INTO ec2_resources (session_id, account_id, region, kind, id, data_json, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(session_id, kind, id) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at
-		 WHERE ec2_resources.account_id = '' OR ec2_resources.account_id = excluded.account_id`,
+		 WHERE (ec2_resources.account_id = '' OR ec2_resources.account_id = excluded.account_id)
+		   AND (ec2_resources.region = '' OR ec2_resources.region = excluded.region)`,
 		sessionID, accountID, region, kind, id, string(raw), time.Now().UTC().Format(time.RFC3339),
 	)
 	if err != nil {
 		return err
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		return fmt.Errorf("cross-account resource overwrite denied for %s/%s", kind, id)
+		return fmt.Errorf("cross-account or cross-region resource overwrite denied for %s/%s", kind, id)
 	}
 	return nil
 }

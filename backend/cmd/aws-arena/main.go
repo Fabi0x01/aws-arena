@@ -295,8 +295,12 @@ func main() {
 	ecsSvc.SetSCPLookup(scpLookup)
 	eksSvc.SetSCPLookup(scpLookup)
 	acctValidator := func(vctx context.Context, sid, acctID string) bool {
-		return orgsStore.AccountExists(vctx, sid, acctID)
+		if sess := sm.Active(); sess != nil && sess.ID == sid && acctID == sess.AccountID {
+			return true
+		}
+		return orgsStore.AccountActive(vctx, sid, acctID)
 	}
+	stsSvc.SetAccountValidator(acctValidator)
 	respTransform := func(tctx context.Context, p *gateway.ParsedRequest, sid, acctID string, status int, body []byte) []byte {
 		body = route53.TransformACMResponse(tctx, route53Svc, p, sid, acctID, status, body)
 		body = efsmt.TransformEFSResponse(tctx, efsmtSvc, p, sid, acctID, status, body)
@@ -588,6 +592,16 @@ func main() {
 	arenaSPA := newSPAHandler(envOr("ARENA_WEB_DIST", "/app/web/arena"))
 	consoleSPA := newSPAHandler(envOr("CONSOLE_WEB_DIST", "/app/web/console"))
 
+	tlsDir := envOr("ARENA_TLS_DIR", filepath.Join(filepath.Dir(dbPath), "tls"))
+	tlsCertPath, tlsKeyPath, tlsCACertPath, err := gateway.EnsureLocalTLS(tlsDir)
+	if err != nil {
+		log.Fatalf("ensure local TLS: %v", err)
+	}
+	caCertPEM, err := os.ReadFile(tlsCACertPath)
+	if err != nil {
+		log.Fatalf("read local CA cert: %v", err)
+	}
+
 	hostRouter := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
 		if idx := strings.IndexByte(host, ':'); idx >= 0 {
@@ -667,6 +681,12 @@ func main() {
 			}
 			_, _ = w.Write([]byte(stdout))
 		default:
+			if r.Method == http.MethodGet && r.URL.Path == "/api/arena/ca.pem" {
+				w.Header().Set("Content-Type", "application/x-pem-file")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(caCertPEM)
+				return
+			}
 			if strings.HasPrefix(r.URL.Path, "/api/arena/") {
 				arenaAPI.ServeHTTP(w, r)
 				return
@@ -685,6 +705,11 @@ func main() {
 	go func() {
 		log.Printf("AWS API Gateway listening on :4566")
 		log.Fatal(http.ListenAndServe(":4566", gw))
+	}()
+	tlsAddr := envOr("ARENA_TLS_ADDR", ":4567")
+	go func() {
+		log.Printf("AWS API Gateway (HTTPS) listening on %s", tlsAddr)
+		log.Fatal(http.ListenAndServeTLS(tlsAddr, tlsCertPath, tlsKeyPath, gw))
 	}()
 	go func() {
 		log.Printf("Internal VPC/EKS/ECS listener on :4568")
@@ -1946,7 +1971,8 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				return false, "target group not found"
 			case "lambda_event_source":
 				fnName := fmt.Sprint(spec.Params["function_name"])
-				esms, _ := lambdaSvc.Store().ListEventSources(ctx, sess.ID, acctID)
+				reg := paramStr(spec.Params, "region")
+				esms, _ := lambdaSvc.Store().ListEventSources(ctx, sess.ID, acctID, reg)
 				for _, e := range esms {
 					if (fnName == "" || fnName == "<nil>" || e.FunctionName == fnName) && e.State == "Enabled" {
 						return true, "event source mapping enabled: " + e.UUID
@@ -2036,7 +2062,11 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				return false, fmt.Sprintf("ECS service %s has 0 running tasks", svName)
 			case "eks:cluster":
 				name := fmt.Sprint(spec.Params["name"])
-				cl, ok, _ := eksSvc.Store().GetCluster(ctx, sess.ID, name)
+				reg := paramStr(spec.Params, "region")
+				if reg == "" && len(sess.Regions) > 0 {
+					reg = sess.Regions[0]
+				}
+				cl, ok, _ := eksSvc.Store().GetCluster(ctx, sess.ID, acctID, reg, name)
 				if ok && cl.Status == "ACTIVE" {
 					return true, "EKS cluster ACTIVE: " + name
 				}

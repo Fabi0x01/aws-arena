@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS lambda_functions (
 CREATE TABLE IF NOT EXISTS lambda_event_sources (
     session_id TEXT NOT NULL,
     account_id TEXT NOT NULL,
+    region TEXT NOT NULL DEFAULT 'us-east-1',
     uuid TEXT NOT NULL,
     data_json TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -201,7 +202,7 @@ CREATE TABLE IF NOT EXISTS eks_resources (
     id TEXT NOT NULL,
     data_json TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (session_id, kind, id)
+    PRIMARY KEY (session_id, account_id, region, kind, id)
 );
 
 CREATE TABLE IF NOT EXISTS custom_scenarios (

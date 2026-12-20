@@ -408,7 +408,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 	case "GetPolicy":
 		polARN := r.Form.Get("PolicyArn")
 		pol, _ := s.store.GetPolicy(ctx, sid, polARN)
-		if pol == nil || pol.AccountID != accountID {
+		if pol == nil || !canReferencePolicy(accountID, pol.ARN) {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found")
 			return true
 		}
@@ -423,14 +423,15 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		}
 		attCount := s.countPolicyAttachments(ctx, sid, accountID, pol.ARN)
 		now := time.Now().UTC().Format(time.RFC3339)
-		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetPolicyResult><Policy><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>/</Path><DefaultVersionId>%s</DefaultVersionId><AttachmentCount>%d</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate><Tags/></Policy></GetPolicyResult></GetPolicyResponse>`, xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), defVer, attCount, now, now))
+		polPath := AWSManagedPolicyPath(pol.ARN)
+		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetPolicyResult><Policy><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>%s</Path><DefaultVersionId>%s</DefaultVersionId><AttachmentCount>%d</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate><Tags/></Policy></GetPolicyResult></GetPolicyResponse>`, xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), xmlEscape(polPath), defVer, attCount, now, now))
 		return true
 
 	case "GetPolicyVersion":
 		polARN := r.Form.Get("PolicyArn")
 		verID := r.Form.Get("VersionId")
 		pol, _ := s.store.GetPolicy(ctx, sid, polARN)
-		if pol == nil || pol.AccountID != accountID {
+		if pol == nil || !canReferencePolicy(accountID, pol.ARN) {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found")
 			return true
 		}
@@ -447,21 +448,39 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		return true
 
 	case "ListPolicies":
-		pols, _ := s.store.ListPoliciesByAccount(ctx, sid, accountID)
+		scope := r.Form.Get("Scope")
+		if scope == "" {
+			scope = "All"
+		}
+		if scope != "All" && scope != "AWS" && scope != "Local" {
+			writeIAMError(w, http.StatusBadRequest, "ValidationError", "Invalid Scope: "+scope)
+			return true
+		}
+		var pols []ManagedPolicy
+		if scope == "All" || scope == "Local" {
+			local, _ := s.store.ListPoliciesByAccount(ctx, sid, accountID)
+			pols = append(pols, local...)
+		}
+		if scope == "All" || scope == "AWS" {
+			pols = append(pols, ListAWSManagedPolicies()...)
+		}
 		attCounts := s.policyAttachmentCounts(ctx, sid, accountID)
 		now := time.Now().UTC().Format(time.RFC3339)
 		var items strings.Builder
 		for _, pol := range pols {
 			defVer := "v1"
-			if vers, _ := s.store.ListPolicyVersions(ctx, sid, pol.ARN); len(vers) > 0 {
-				for _, v := range vers {
-					if v.IsDefault {
-						defVer = v.VersionID
-						break
+			if !IsAWSManagedPolicyARN(pol.ARN) {
+				if vers, _ := s.store.ListPolicyVersions(ctx, sid, pol.ARN); len(vers) > 0 {
+					for _, v := range vers {
+						if v.IsDefault {
+							defVer = v.VersionID
+							break
+						}
 					}
 				}
 			}
-			fmt.Fprintf(&items, `<member><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>/</Path><DefaultVersionId>%s</DefaultVersionId><AttachmentCount>%d</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate></member>`, xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), defVer, attCounts[pol.ARN], now, now)
+			polPath := AWSManagedPolicyPath(pol.ARN)
+			fmt.Fprintf(&items, `<member><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>%s</Path><DefaultVersionId>%s</DefaultVersionId><AttachmentCount>%d</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate></member>`, xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), xmlEscape(polPath), defVer, attCounts[pol.ARN], now, now)
 		}
 		writeXML(w, http.StatusOK, fmt.Sprintf(`<ListPoliciesResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ListPoliciesResult><Policies>%s</Policies><IsTruncated>false</IsTruncated></ListPoliciesResult></ListPoliciesResponse>`, items.String()))
 		return true
@@ -469,7 +488,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 	case "ListPolicyVersions":
 		polARN := r.Form.Get("PolicyArn")
 		pol, _ := s.store.GetPolicy(ctx, sid, polARN)
-		if pol == nil || pol.AccountID != accountID {
+		if pol == nil || !canReferencePolicy(accountID, pol.ARN) {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found")
 			return true
 		}
@@ -483,6 +502,10 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 
 	case "DeletePolicy":
 		polARN := r.Form.Get("PolicyArn")
+		if IsAWSManagedPolicyARN(polARN) {
+			writeIAMError(w, http.StatusForbidden, "AccessDenied", "Cannot delete AWS-managed policy: "+polARN)
+			return true
+		}
 		if err := s.store.DeletePolicy(ctx, sid, accountID, polARN); err != nil {
 			if strings.HasPrefix(err.Error(), "DeleteConflict:") {
 				writeIAMError(w, http.StatusConflict, "DeleteConflict", strings.TrimPrefix(err.Error(), "DeleteConflict: "))
@@ -499,7 +522,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 	case "AttachUserPolicy":
 		uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, r.Form.Get("UserName"))
 		polARN := r.Form.Get("PolicyArn")
-		if extractARNAccount(polARN) != accountID {
+		if !canReferencePolicy(accountID, polARN) {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
 			return true
 		}
@@ -528,7 +551,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 	case "AttachRolePolicy":
 		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
 		polARN := r.Form.Get("PolicyArn")
-		if extractARNAccount(polARN) != accountID {
+		if !canReferencePolicy(accountID, polARN) {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
 			return true
 		}
@@ -569,6 +592,65 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		writeXML(w, http.StatusOK, `<PutUserPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 
+	case "GetUserPolicy":
+		uName := r.Form.Get("UserName")
+		pName := r.Form.Get("PolicyName")
+		uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, uName)
+		p, _ := s.store.GetPrincipal(ctx, sid, uARN)
+		if p == nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "User not found")
+			return true
+		}
+		doc, ok := p.InlinePolicies[pName]
+		if !ok {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Inline policy not found")
+			return true
+		}
+		docJSON, _ := json.Marshal(doc)
+		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetUserPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetUserPolicyResult><UserName>%s</UserName><PolicyName>%s</PolicyName><PolicyDocument>%s</PolicyDocument></GetUserPolicyResult></GetUserPolicyResponse>`, xmlEscape(uName), xmlEscape(pName), xmlEscape(url.QueryEscape(string(docJSON)))))
+		return true
+
+	case "CreateServiceLinkedRole":
+		svcName := strings.TrimSpace(r.Form.Get("AWSServiceName"))
+		if svcName == "" {
+			writeIAMError(w, http.StatusBadRequest, "InvalidInput", "AWSServiceName is required")
+			return true
+		}
+		customSuffix := strings.TrimSpace(r.Form.Get("CustomSuffix"))
+		if strings.Contains(svcName, "..") || strings.Contains(svcName, "/") ||
+			strings.Contains(customSuffix, "..") || strings.Contains(customSuffix, "/") {
+			writeIAMError(w, http.StatusBadRequest, "InvalidInput", "AWSServiceName and CustomSuffix must not contain path traversal characters")
+			return true
+		}
+		desc := r.Form.Get("Description")
+		roleName := serviceLinkedRoleName(svcName, customSuffix)
+		rolePath := "/aws-service-role/" + svcName + "/"
+		roleARN := fmt.Sprintf("arn:aws:iam::%s:role%s%s", accountID, rolePath, roleName)
+		if existing, _ := s.store.GetPrincipal(ctx, sid, roleARN); existing != nil {
+			writeIAMError(w, http.StatusBadRequest, "InvalidInput", fmt.Sprintf("Service role name %s has been taken in this account, please try a different suffix.", roleName))
+			return true
+		}
+		trust := PolicyDoc{
+			Version: "2012-10-17",
+			Statement: []Statement{{
+				Effect:    "Allow",
+				Principal: map[string]any{"Service": svcName},
+				Action:    StringOrSlice{"sts:AssumeRole"},
+			}},
+		}
+		if _, err := s.store.CreateRoleWithPath(ctx, sid, accountID, rolePath, roleName, trust); err != nil {
+			writeIAMError(w, http.StatusInternalServerError, "ServiceFailure", err.Error())
+			return true
+		}
+		s.eval.Invalidate(sid)
+		trustJSON, _ := json.Marshal(trust)
+		now := time.Now().UTC().Format(time.RFC3339)
+		writeXML(w, http.StatusOK, fmt.Sprintf(
+			`<CreateServiceLinkedRoleResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><CreateServiceLinkedRoleResult><Role><Path>%s</Path><RoleName>%s</RoleName><RoleId>AROA%s</RoleId><Arn>%s</Arn><CreateDate>%s</CreateDate><AssumeRolePolicyDocument>%s</AssumeRolePolicyDocument><Description>%s</Description></Role></CreateServiceLinkedRoleResult></CreateServiceLinkedRoleResponse>`,
+			xmlEscape(rolePath), xmlEscape(roleName), stableID(roleARN), xmlEscape(roleARN), now, xmlEscape(url.QueryEscape(string(trustJSON))), xmlEscape(desc),
+		))
+		return true
+
 	case "DeleteUserPolicy":
 		uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, r.Form.Get("UserName"))
 		if err := s.store.DeleteInlinePolicy(ctx, sid, uARN, r.Form.Get("PolicyName")); err != nil {
@@ -607,7 +689,7 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 	case "PutRolePermissionsBoundary":
 		rARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, r.Form.Get("RoleName"))
 		bARN := r.Form.Get("PermissionsBoundary")
-		if extractARNAccount(bARN) != accountID {
+		if !canReferencePolicy(accountID, bARN) {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+bARN)
 			return true
 		}
@@ -780,6 +862,51 @@ func (s *Service) policyAttachmentCounts(ctx context.Context, sid, accountID str
 
 func (s *Service) countPolicyAttachments(ctx context.Context, sid, accountID, policyARN string) int {
 	return s.policyAttachmentCounts(ctx, sid, accountID)[policyARN]
+}
+
+func canReferencePolicy(accountID, polARN string) bool {
+	return extractARNAccount(polARN) == accountID || IsAWSManagedPolicyARN(polARN)
+}
+
+func serviceLinkedRoleName(svcName, customSuffix string) string {
+	known := map[string]string{
+		"elasticloadbalancing.amazonaws.com": "AWSServiceRoleForElasticLoadBalancing",
+		"autoscaling.amazonaws.com":          "AWSServiceRoleForAutoScaling",
+		"ecs.amazonaws.com":                  "AWSServiceRoleForECS",
+		"eks.amazonaws.com":                  "AWSServiceRoleForAmazonEKS",
+		"eks-nodegroup.amazonaws.com":        "AWSServiceRoleForAmazonEKSNodegroup",
+		"rds.amazonaws.com":                  "AWSServiceRoleForRDS",
+		"opensearchservice.amazonaws.com":    "AWSServiceRoleForAmazonOpenSearchService",
+		"es.amazonaws.com":                   "AWSServiceRoleForAmazonElasticsearchService",
+		"spot.amazonaws.com":                 "AWSServiceRoleForEC2Spot",
+		"organizations.amazonaws.com":        "AWSServiceRoleForOrganizations",
+		"sso.amazonaws.com":                  "AWSServiceRoleForSSO",
+		"support.amazonaws.com":              "AWSServiceRoleForSupport",
+		"trustedadvisor.amazonaws.com":       "AWSServiceRoleForTrustedAdvisor",
+		"config.amazonaws.com":               "AWSServiceRoleForConfig",
+		"guardduty.amazonaws.com":            "AWSServiceRoleForAmazonGuardDuty",
+		"wafv2.amazonaws.com":                "AWSServiceRoleForWAFV2Logging",
+	}
+	base, ok := known[strings.ToLower(svcName)]
+	if !ok {
+		prefix := svcName
+		if idx := strings.IndexByte(prefix, '.'); idx > 0 {
+			prefix = prefix[:idx]
+		}
+		var b strings.Builder
+		b.WriteString("AWSServiceRoleFor")
+		for _, part := range strings.FieldsFunc(prefix, func(r rune) bool { return r == '-' || r == '_' }) {
+			if len(part) > 0 {
+				b.WriteString(strings.ToUpper(part[:1]))
+				b.WriteString(part[1:])
+			}
+		}
+		base = b.String()
+	}
+	if customSuffix != "" {
+		return base + "_" + customSuffix
+	}
+	return base
 }
 
 func stableID(s string) string {

@@ -193,7 +193,7 @@ func (h *Handler) registerM3Routes() {
 		if fns == nil {
 			fns = []lambda.FunctionConfig{}
 		}
-		esms, _ := h.deps.Lambda.Store().ListEventSources(r.Context(), sess.ID, acct)
+		esms, _ := h.deps.Lambda.Store().ListEventSources(r.Context(), sess.ID, acct, reg)
 		esms = filterRegionSlice(esms, reg, func(x lambda.EventSourceMapping) string { return x.Region })
 		writeJSON(w, http.StatusOK, map[string]any{"functions": fns, "event_sources": esms})
 	})

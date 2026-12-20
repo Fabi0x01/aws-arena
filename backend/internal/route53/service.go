@@ -22,6 +22,7 @@ const (
 	xmlNS      = "https://route53.amazonaws.com/doc/2013-04-01/"
 	zoneKind   = "r53_zone"
 	hcKind     = "r53_hc"
+	changeKind = "r53_change"
 	globalReg  = "global"
 	defaultTTL = int64(300)
 )
@@ -80,6 +81,13 @@ type HealthCheck struct {
 	Disabled                 bool   `json:"disabled"`
 	EnableSNI                bool   `json:"enable_sni"`
 	CreatedAt                string `json:"created_at"`
+}
+
+type ChangeRecord struct {
+	ID          string `json:"id"`
+	AccountID   string `json:"account_id"`
+	Status      string `json:"status"`
+	SubmittedAt string `json:"submitted_at"`
 }
 
 type VPCPrivateRecord struct {
@@ -287,6 +295,42 @@ func (s *Service) HasValidationCNAME(ctx context.Context, sessionID, accountID, 
 	return false
 }
 
+func (s *Service) recordChange(ctx context.Context, caller *sts.CallerIdentity, submittedAt string) (string, error) {
+	id := newChangeID()
+	rec := ChangeRecord{
+		ID:          id,
+		AccountID:   caller.AccountID,
+		Status:      "INSYNC",
+		SubmittedAt: submittedAt,
+	}
+	if err := s.ec2Store.Put(ctx, caller.SessionID, caller.AccountID, globalReg, changeKind, id, rec); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (s *Service) extractChangeIDFromPath(escapedPath string) (string, error) {
+	return gateway.ExtractRoute53ChangeID(escapedPath)
+}
+
+func (s *Service) getChange(w http.ResponseWriter, r *http.Request, _ *gateway.ParsedRequest, caller *sts.CallerIdentity) {
+	id, err := s.extractChangeIDFromPath(r.URL.EscapedPath())
+	if err != nil {
+		writeR53Error(w, http.StatusBadRequest, "InvalidInput", err.Error())
+		return
+	}
+	var rec ChangeRecord
+	ok, err := s.ec2Store.Get(r.Context(), caller.SessionID, changeKind, id, &rec)
+	if err != nil || !ok || rec.AccountID != caller.AccountID {
+		writeR53Error(w, http.StatusNotFound, "NoSuchChange", "No change found with ID: "+id)
+		return
+	}
+	writeR53XML(w, http.StatusOK, fmt.Sprintf(
+		`<GetChangeResponse xmlns="%s"><ChangeInfo><Id>/change/%s</Id><Status>%s</Status><SubmittedAt>%s</SubmittedAt></ChangeInfo></GetChangeResponse>`,
+		xmlNS, xmlEsc(rec.ID), xmlEsc(rec.Status), xmlEsc(rec.SubmittedAt),
+	))
+}
+
 func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
 	if s.ec2Store == nil || caller == nil || p == nil {
 		return false
@@ -335,6 +379,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		s.writeMu.Lock()
 		s.deleteHealthCheck(w, r, p, caller)
 		s.writeMu.Unlock()
+	case "GetChange":
+		s.getChange(w, r, p, caller)
 	default:
 		return false
 	}
@@ -446,10 +492,15 @@ func (s *Service) createHostedZone(w http.ResponseWriter, r *http.Request, p *ga
 		}
 		extra.WriteString(`</NameServers></DelegationSet>`)
 	}
+	changeID, err := s.recordChange(r.Context(), caller, now)
+	if err != nil {
+		writeR53Error(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+		return
+	}
 	w.Header().Set("Location", "/2013-04-01/hostedzone/"+z.ID)
 	writeR53XML(w, http.StatusCreated, fmt.Sprintf(
 		`<CreateHostedZoneResponse xmlns="%s">%s<ChangeInfo><Id>/change/%s</Id><Status>INSYNC</Status><SubmittedAt>%s</SubmittedAt></ChangeInfo>%s</CreateHostedZoneResponse>`,
-		xmlNS, hostedZoneXML(z), newChangeID(), now, extra.String(),
+		xmlNS, hostedZoneXML(z), changeID, now, extra.String(),
 	))
 }
 
@@ -521,9 +572,14 @@ func (s *Service) deleteHostedZone(w http.ResponseWriter, r *http.Request, _ *ga
 		s.notifyChange(caller.SessionID)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
+	changeID, err := s.recordChange(r.Context(), caller, now)
+	if err != nil {
+		writeR53Error(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+		return
+	}
 	writeR53XML(w, http.StatusOK, fmt.Sprintf(
 		`<DeleteHostedZoneResponse xmlns="%s"><ChangeInfo><Id>/change/%s</Id><Status>INSYNC</Status><SubmittedAt>%s</SubmittedAt></ChangeInfo></DeleteHostedZoneResponse>`,
-		xmlNS, newChangeID(), now,
+		xmlNS, changeID, now,
 	))
 }
 
@@ -632,9 +688,14 @@ func (s *Service) changeRRSets(w http.ResponseWriter, r *http.Request, p *gatewa
 		s.notifyChange(caller.SessionID)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
+	changeID, err := s.recordChange(r.Context(), caller, now)
+	if err != nil {
+		writeR53Error(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+		return
+	}
 	writeR53XML(w, http.StatusOK, fmt.Sprintf(
 		`<ChangeResourceRecordSetsResponse xmlns="%s"><ChangeInfo><Id>/change/%s</Id><Status>INSYNC</Status><SubmittedAt>%s</SubmittedAt></ChangeInfo></ChangeResourceRecordSetsResponse>`,
-		xmlNS, newChangeID(), now,
+		xmlNS, changeID, now,
 	))
 }
 
@@ -736,9 +797,14 @@ func (s *Service) associateVPC(w http.ResponseWriter, r *http.Request, p *gatewa
 		s.notifyChange(caller.SessionID)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
+	changeID, err := s.recordChange(r.Context(), caller, now)
+	if err != nil {
+		writeR53Error(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+		return
+	}
 	writeR53XML(w, http.StatusOK, fmt.Sprintf(
 		`<AssociateVPCWithHostedZoneResponse xmlns="%s"><ChangeInfo><Id>/change/%s</Id><Status>INSYNC</Status><SubmittedAt>%s</SubmittedAt></ChangeInfo></AssociateVPCWithHostedZoneResponse>`,
-		xmlNS, newChangeID(), now,
+		xmlNS, changeID, now,
 	))
 }
 
@@ -784,9 +850,14 @@ func (s *Service) disassociateVPC(w http.ResponseWriter, r *http.Request, p *gat
 	}
 	s.notifyChange(caller.SessionID)
 	now := time.Now().UTC().Format(time.RFC3339)
+	changeID, err := s.recordChange(r.Context(), caller, now)
+	if err != nil {
+		writeR53Error(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+		return
+	}
 	writeR53XML(w, http.StatusOK, fmt.Sprintf(
 		`<DisassociateVPCFromHostedZoneResponse xmlns="%s"><ChangeInfo><Id>/change/%s</Id><Status>INSYNC</Status><SubmittedAt>%s</SubmittedAt></ChangeInfo></DisassociateVPCFromHostedZoneResponse>`,
-		xmlNS, newChangeID(), now,
+		xmlNS, changeID, now,
 	))
 }
 

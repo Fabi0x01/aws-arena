@@ -125,7 +125,20 @@ func (s *Store) CreateGroup(ctx context.Context, sessionID, accountID, name stri
 }
 
 func (s *Store) CreateRole(ctx context.Context, sessionID, accountID, name string, trust PolicyDoc) (string, error) {
-	arn := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, name)
+	return s.CreateRoleWithPath(ctx, sessionID, accountID, "/", name, trust)
+}
+
+func (s *Store) CreateRoleWithPath(ctx context.Context, sessionID, accountID, rolePath, name string, trust PolicyDoc) (string, error) {
+	if rolePath == "" {
+		rolePath = "/"
+	}
+	if rolePath[0] != '/' {
+		rolePath = "/" + rolePath
+	}
+	if rolePath[len(rolePath)-1] != '/' {
+		rolePath += "/"
+	}
+	arn := fmt.Sprintf("arn:aws:iam::%s:role%s%s", accountID, rolePath, name)
 	t := trust
 	err := s.savePrincipal(ctx, sessionID, Principal{ARN: arn, AccountID: accountID, Kind: "role", Name: name, TrustPolicy: &t})
 	return arn, err
@@ -283,6 +296,10 @@ func (s *Store) CreatePolicy(ctx context.Context, sessionID, accountID, name str
 }
 
 func (s *Store) GetPolicy(ctx context.Context, sessionID, arn string) (*ManagedPolicy, error) {
+	if IsAWSManagedPolicyARN(arn) {
+		p, _ := LookupAWSManagedPolicy(arn)
+		return p, nil
+	}
 	var acct, name, raw string
 	err := s.db.DB().QueryRowContext(ctx,
 		`SELECT account_id, name, document_json FROM iam_policies WHERE session_id=? AND arn=?`, sessionID, arn,

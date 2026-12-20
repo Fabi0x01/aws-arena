@@ -169,7 +169,7 @@ func splitEscapedSegments(r *http.Request) []string {
 	return out
 }
 
-func (s *Service) syncClusterRBAC(ctx context.Context, sid, acct, clusterName, internalKC string) {
+func (s *Service) syncClusterRBAC(ctx context.Context, sid, acct, reg, clusterName, internalKC string) {
 	if s.driver == nil || strings.TrimSpace(internalKC) == "" {
 		return
 	}
@@ -177,12 +177,12 @@ func (s *Service) syncClusterRBAC(ctx context.Context, sid, acct, clusterName, i
 	policies, _ := ListTyped[AssociatedAccessPolicy](ctx, s.store, sid, acct, "access_policy")
 	var combined []AccessEntryWithPolicies
 	for _, e := range entries {
-		if e.ClusterName != clusterName {
+		if e.ClusterName != clusterName || (reg != "" && e.Region != "" && e.Region != reg) {
 			continue
 		}
 		var matched []AssociatedAccessPolicy
 		for _, p := range policies {
-			if p.ClusterName == clusterName && canonicalIAMPrincipal(p.PrincipalArn) == canonicalIAMPrincipal(e.PrincipalArn) {
+			if p.ClusterName == clusterName && (reg == "" || p.Region == "" || p.Region == reg) && canonicalIAMPrincipal(p.PrincipalArn) == canonicalIAMPrincipal(e.PrincipalArn) {
 				matched = append(matched, p)
 			}
 		}
@@ -219,7 +219,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "roleArn must be a valid IAM role in account "+acct)
 			return true
 		}
-		if _, exists, _ := s.store.GetCluster(ctx, sid, req.Name); exists {
+		if _, exists, _ := s.store.GetCluster(ctx, sid, acct, reg, req.Name); exists {
 			writeEKSError(w, http.StatusConflict, "ResourceInUseException", "Cluster already exists with name: "+req.Name)
 			return true
 		}
@@ -228,7 +228,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			for _, subID := range req.ResourcesVpcConfig.SubnetIds {
 				var sub ec2cp.Subnet
 				ok, _ := s.ec2Store.Get(ctx, sid, "subnet", subID, &sub)
-				if !ok || (sub.AccountID != "" && sub.AccountID != acct) {
+				if !ok || (sub.AccountID != "" && sub.AccountID != acct) || (reg != "" && sub.Region != "" && sub.Region != reg) {
 					writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "subnet not found or unauthorized: "+subID)
 					return true
 				}
@@ -239,7 +239,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			for _, sgID := range req.ResourcesVpcConfig.SecurityGroupIds {
 				var sg ec2cp.SecurityGroup
 				ok, _ := s.ec2Store.Get(ctx, sid, "sg", sgID, &sg)
-				if !ok || (sg.AccountID != "" && sg.AccountID != acct) {
+				if !ok || (sg.AccountID != "" && sg.AccountID != acct) || (reg != "" && sg.Region != "" && sg.Region != reg) {
 					writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "security group not found or unauthorized: "+sgID)
 					return true
 				}
@@ -346,7 +346,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				Region:       reg,
 			}
 			_ = s.store.Put(ctx, sid, acct, reg, "access_policy", accessPolicyID(req.Name, creatorARN, pol.PolicyArn), pol)
-			s.syncClusterRBAC(ctx, sid, acct, req.Name, cl.InternalKubeconfig)
+			s.syncClusterRBAC(ctx, sid, acct, reg, req.Name, cl.InternalKubeconfig)
 		}
 
 		writeEKSJSON(w, http.StatusOK, map[string]any{"cluster": cl})
@@ -357,8 +357,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
 			return true
 		}
-		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
+		cl, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, segs[1])
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "No cluster found for name: "+segs[1])
 			return true
 		}
@@ -369,6 +369,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		all, _ := s.store.ListClusters(ctx, sid, acct)
 		names := make([]string, 0, len(all))
 		for _, c := range all {
+			if reg != "" && c.Region != "" && c.Region != reg {
+				continue
+			}
 			names = append(names, c.Name)
 		}
 		writeEKSJSON(w, http.StatusOK, map[string]any{"clusters": names})
@@ -379,8 +382,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
 			return true
 		}
-		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
+		cl, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, segs[1])
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "No cluster found for name: "+segs[1])
 			return true
 		}
@@ -389,29 +392,29 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		ngs, _ := ListTyped[Nodegroup](ctx, s.store, sid, acct, "nodegroup")
 		for _, ng := range ngs {
-			if ng.ClusterName == cl.Name {
-				_ = s.store.Delete(ctx, sid, "nodegroup", nodegroupID(cl.Name, ng.NodegroupName))
+			if ng.ClusterName == cl.Name && ng.Region == cl.Region {
+				_ = s.store.Delete(ctx, sid, acct, cl.Region, "nodegroup", nodegroupID(cl.Name, ng.NodegroupName))
 			}
 		}
 		aes, _ := ListTyped[AccessEntry](ctx, s.store, sid, acct, "access_entry")
 		for _, ae := range aes {
-			if ae.ClusterName == cl.Name {
-				_ = s.store.Delete(ctx, sid, "access_entry", accessEntryID(cl.Name, ae.PrincipalArn))
+			if ae.ClusterName == cl.Name && ae.Region == cl.Region {
+				_ = s.store.Delete(ctx, sid, acct, cl.Region, "access_entry", accessEntryID(cl.Name, ae.PrincipalArn))
 			}
 		}
 		aps, _ := ListTyped[AssociatedAccessPolicy](ctx, s.store, sid, acct, "access_policy")
 		for _, ap := range aps {
-			if ap.ClusterName == cl.Name {
-				_ = s.store.Delete(ctx, sid, "access_policy", accessPolicyID(cl.Name, ap.PrincipalArn, ap.PolicyArn))
+			if ap.ClusterName == cl.Name && ap.Region == cl.Region {
+				_ = s.store.Delete(ctx, sid, acct, cl.Region, "access_policy", accessPolicyID(cl.Name, ap.PrincipalArn, ap.PolicyArn))
 			}
 		}
 		addons, _ := ListTyped[Addon](ctx, s.store, sid, acct, "addon")
 		for _, ad := range addons {
-			if ad.ClusterName == cl.Name {
-				_ = s.store.Delete(ctx, sid, "addon", cl.Name+"/"+ad.AddonName)
+			if ad.ClusterName == cl.Name && ad.Region == cl.Region {
+				_ = s.store.Delete(ctx, sid, acct, cl.Region, "addon", cl.Name+"/"+ad.AddonName)
 			}
 		}
-		_ = s.store.Delete(ctx, sid, "cluster", cl.Name)
+		_ = s.store.Delete(ctx, sid, acct, cl.Region, "cluster", cl.Name)
 		cl.Status = "DELETING"
 		writeEKSJSON(w, http.StatusOK, map[string]any{"cluster": cl})
 		return true
@@ -421,8 +424,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
 			return true
 		}
-		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
+		cl, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, segs[1])
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "No cluster found for name: "+segs[1])
 			return true
 		}
@@ -476,7 +479,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		all, _ := ListTyped[Nodegroup](ctx, s.store, sid, acct, "nodegroup")
 		names := make([]string, 0)
 		for _, ng := range all {
-			if ng.ClusterName == segs[1] {
+			if ng.ClusterName == segs[1] && (reg == "" || ng.Region == "" || ng.Region == reg) {
 				names = append(names, ng.NodegroupName)
 			}
 		}
@@ -489,8 +492,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		var ng Nodegroup
-		a, _, ok, _ := s.store.GetJSON(ctx, sid, "nodegroup", nodegroupID(segs[1], segs[3]), &ng)
-		if !ok || a != acct {
+		_, _, ok, _ := s.store.GetJSON(ctx, sid, acct, reg, "nodegroup", nodegroupID(segs[1], segs[3]), &ng)
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "nodegroup not found")
 			return true
 		}
@@ -503,12 +506,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		var ng Nodegroup
-		a, _, ok, _ := s.store.GetJSON(ctx, sid, "nodegroup", nodegroupID(segs[1], segs[3]), &ng)
-		if !ok || a != acct {
+		_, _, ok, _ := s.store.GetJSON(ctx, sid, acct, reg, "nodegroup", nodegroupID(segs[1], segs[3]), &ng)
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "nodegroup not found")
 			return true
 		}
-		_ = s.store.Delete(ctx, sid, "nodegroup", nodegroupID(segs[1], segs[3]))
+		_ = s.store.Delete(ctx, sid, acct, reg, "nodegroup", nodegroupID(segs[1], segs[3]))
 		ng.Status = "DELETING"
 		writeEKSJSON(w, http.StatusOK, map[string]any{"nodegroup": ng})
 		return true
@@ -518,8 +521,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
 			return true
 		}
-		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct {
+		cl, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, segs[1])
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
 			return true
 		}
@@ -569,7 +572,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			Region:           reg,
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "access_entry", accessEntryID(cl.Name, ae.PrincipalArn), ae)
-		s.syncClusterRBAC(ctx, sid, acct, cl.Name, cl.InternalKubeconfig)
+		s.syncClusterRBAC(ctx, sid, acct, reg, cl.Name, cl.InternalKubeconfig)
 		writeEKSJSON(w, http.StatusOK, map[string]any{"accessEntry": ae})
 		return true
 
@@ -581,7 +584,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		all, _ := ListTyped[AccessEntry](ctx, s.store, sid, acct, "access_entry")
 		arns := make([]string, 0)
 		for _, ae := range all {
-			if ae.ClusterName == segs[1] {
+			if ae.ClusterName == segs[1] && (reg == "" || ae.Region == "" || ae.Region == reg) {
 				arns = append(arns, ae.PrincipalArn)
 			}
 		}
@@ -594,8 +597,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		var ae AccessEntry
-		a, _, ok, _ := s.store.GetJSON(ctx, sid, "access_entry", accessEntryID(segs[1], segs[3]), &ae)
-		if !ok || a != acct {
+		_, _, ok, _ := s.store.GetJSON(ctx, sid, acct, reg, "access_entry", accessEntryID(segs[1], segs[3]), &ae)
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "access entry not found")
 			return true
 		}
@@ -607,19 +610,19 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster and principalArn required")
 			return true
 		}
-		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct {
+		cl, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, segs[1])
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
 			return true
 		}
-		_ = s.store.Delete(ctx, sid, "access_entry", accessEntryID(segs[1], segs[3]))
+		_ = s.store.Delete(ctx, sid, acct, reg, "access_entry", accessEntryID(segs[1], segs[3]))
 		aps, _ := ListTyped[AssociatedAccessPolicy](ctx, s.store, sid, acct, "access_policy")
 		for _, ap := range aps {
-			if ap.ClusterName == segs[1] && ap.PrincipalArn == segs[3] {
-				_ = s.store.Delete(ctx, sid, "access_policy", accessPolicyID(ap.ClusterName, ap.PrincipalArn, ap.PolicyArn))
+			if ap.ClusterName == segs[1] && ap.PrincipalArn == segs[3] && (reg == "" || ap.Region == "" || ap.Region == reg) {
+				_ = s.store.Delete(ctx, sid, acct, ap.Region, "access_policy", accessPolicyID(ap.ClusterName, ap.PrincipalArn, ap.PolicyArn))
 			}
 		}
-		s.syncClusterRBAC(ctx, sid, acct, cl.Name, cl.InternalKubeconfig)
+		s.syncClusterRBAC(ctx, sid, acct, reg, cl.Name, cl.InternalKubeconfig)
 		writeEKSJSON(w, http.StatusOK, map[string]any{})
 		return true
 
@@ -628,8 +631,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster and principalArn required")
 			return true
 		}
-		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct {
+		cl, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, segs[1])
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
 			return true
 		}
@@ -672,7 +675,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			Region:       reg,
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "access_policy", accessPolicyID(cl.Name, segs[3], req.PolicyArn), pol)
-		s.syncClusterRBAC(ctx, sid, acct, cl.Name, cl.InternalKubeconfig)
+		s.syncClusterRBAC(ctx, sid, acct, reg, cl.Name, cl.InternalKubeconfig)
 		writeEKSJSON(w, http.StatusOK, map[string]any{
 			"clusterName":            cl.Name,
 			"principalArn":           segs[3],
@@ -688,7 +691,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		all, _ := ListTyped[AssociatedAccessPolicy](ctx, s.store, sid, acct, "access_policy")
 		out := make([]AssociatedAccessPolicy, 0)
 		for _, ap := range all {
-			if ap.ClusterName == segs[1] && ap.PrincipalArn == segs[3] {
+			if ap.ClusterName == segs[1] && ap.PrincipalArn == segs[3] && (reg == "" || ap.Region == "" || ap.Region == reg) {
 				out = append(out, ap)
 			}
 		}
@@ -704,13 +707,13 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster, principalArn, and policyArn required")
 			return true
 		}
-		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct {
+		cl, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, segs[1])
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
 			return true
 		}
-		_ = s.store.Delete(ctx, sid, "access_policy", accessPolicyID(segs[1], segs[3], segs[5]))
-		s.syncClusterRBAC(ctx, sid, acct, cl.Name, cl.InternalKubeconfig)
+		_ = s.store.Delete(ctx, sid, acct, reg, "access_policy", accessPolicyID(segs[1], segs[3], segs[5]))
+		s.syncClusterRBAC(ctx, sid, acct, reg, cl.Name, cl.InternalKubeconfig)
 		writeEKSJSON(w, http.StatusOK, map[string]any{})
 		return true
 
@@ -726,8 +729,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "version is required")
 			return true
 		}
-		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
+		cl, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, segs[1])
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
 			return true
 		}
@@ -766,8 +769,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
 			return true
 		}
-		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
+		cl, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, segs[1])
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
 			return true
 		}
@@ -816,7 +819,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		var ng Nodegroup
 		id := nodegroupID(segs[1], segs[3])
-		if ok, _ := s.store.Get(ctx, sid, "nodegroup", id, &ng); !ok || ng.AccountID != acct || (p.Region != "" && ng.Region != "" && ng.Region != p.Region) {
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, "nodegroup", id, &ng); !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "nodegroup not found")
 			return true
 		}
@@ -858,7 +861,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		_ = json.Unmarshal(p.RawBody, &req)
 		var ng Nodegroup
 		id := nodegroupID(segs[1], segs[3])
-		if ok, _ := s.store.Get(ctx, sid, "nodegroup", id, &ng); !ok || ng.AccountID != acct || (p.Region != "" && ng.Region != "" && ng.Region != p.Region) {
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, "nodegroup", id, &ng); !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "nodegroup not found")
 			return true
 		}
@@ -880,8 +883,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
 			return true
 		}
-		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
+		cl, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, segs[1])
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
 			return true
 		}
@@ -898,7 +901,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		addonKey := cl.Name + "/" + req.AddonName
 		var existing Addon
-		if exists, _ := s.store.Get(ctx, sid, "addon", addonKey, &existing); exists {
+		if exists, _ := s.store.Get(ctx, sid, acct, reg, "addon", addonKey, &existing); exists {
 			writeEKSError(w, http.StatusConflict, "ResourceInUseException", "Addon already exists: "+req.AddonName)
 			return true
 		}
@@ -950,15 +953,15 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
 			return true
 		}
-		cl, ok, _ := s.store.GetCluster(ctx, sid, segs[1])
-		if !ok || cl.AccountID != acct || (p.Region != "" && cl.Region != "" && cl.Region != p.Region) {
+		cl, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, segs[1])
+		if !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found")
 			return true
 		}
 		all, _ := ListTyped[Addon](ctx, s.store, sid, acct, "addon")
 		names := make([]string, 0)
 		for _, a := range all {
-			if a.ClusterName == cl.Name {
+			if a.ClusterName == cl.Name && (reg == "" || a.Region == "" || a.Region == reg) {
 				names = append(names, a.AddonName)
 			}
 		}
@@ -971,7 +974,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		var addon Addon
-		if ok, _ := s.store.Get(ctx, sid, "addon", segs[1]+"/"+segs[3], &addon); !ok || addon.AccountID != acct || (p.Region != "" && addon.Region != "" && addon.Region != p.Region) {
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, "addon", segs[1]+"/"+segs[3], &addon); !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "addon not found")
 			return true
 		}
@@ -985,7 +988,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		var addon Addon
 		id := segs[1] + "/" + segs[3]
-		if ok, _ := s.store.Get(ctx, sid, "addon", id, &addon); !ok || addon.AccountID != acct || (p.Region != "" && addon.Region != "" && addon.Region != p.Region) {
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, "addon", id, &addon); !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "addon not found")
 			return true
 		}
@@ -1027,11 +1030,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		var addon Addon
 		id := segs[1] + "/" + segs[3]
-		if ok, _ := s.store.Get(ctx, sid, "addon", id, &addon); !ok || addon.AccountID != acct || (p.Region != "" && addon.Region != "" && addon.Region != p.Region) {
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, "addon", id, &addon); !ok {
 			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "addon not found")
 			return true
 		}
-		if err := s.store.Delete(ctx, sid, "addon", id); err != nil {
+		if err := s.store.Delete(ctx, sid, acct, reg, "addon", id); err != nil {
 			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
 			return true
 		}
@@ -1166,11 +1169,11 @@ func (s *Service) GetPodLogs(ctx context.Context, sid, acct, clusterName, namesp
 }
 
 func (s *Service) GetPodLogsInRegion(ctx context.Context, sid, acct, reg, clusterName, namespace, pod string, tail int) (string, error) {
-	cl, ok, err := s.store.GetCluster(ctx, sid, clusterName)
+	cl, ok, err := s.findCluster(ctx, sid, acct, reg, clusterName)
 	if err != nil {
 		return "", err
 	}
-	if !ok || cl.AccountID != acct || (reg != "" && cl.Region != "" && cl.Region != reg) {
+	if !ok {
 		return "", fmt.Errorf("cluster not found: %s", clusterName)
 	}
 	if s.driver == nil {
@@ -1179,14 +1182,34 @@ func (s *Service) GetPodLogsInRegion(ctx context.Context, sid, acct, reg, cluste
 	return s.driver.GetPodLogs(ctx, cl.InternalKubeconfig, namespace, pod, tail)
 }
 
+func (s *Service) findCluster(ctx context.Context, sid, acct, reg, name string) (Cluster, bool, error) {
+	if reg != "" {
+		return s.store.GetCluster(ctx, sid, acct, reg, name)
+	}
+	clusters, err := s.store.ListClusters(ctx, sid, acct)
+	if err != nil {
+		return Cluster{}, false, err
+	}
+	for _, c := range clusters {
+		if c.Name == name {
+			return c, true, nil
+		}
+	}
+	return Cluster{}, false, nil
+}
+
 // GetClusterKubeconfig returns an IAM exec-plugin kubeconfig (never static admin client cert/key)
 // and aws eks update-kubeconfig command for BFF.
 func (s *Service) GetClusterKubeconfig(ctx context.Context, sid, acct, name string) (execKC, endpoint, cmd string, err error) {
-	cl, ok, err := s.store.GetCluster(ctx, sid, name)
+	return s.GetClusterKubeconfigInRegion(ctx, sid, acct, "", name)
+}
+
+func (s *Service) GetClusterKubeconfigInRegion(ctx context.Context, sid, acct, reg, name string) (execKC, endpoint, cmd string, err error) {
+	cl, ok, err := s.findCluster(ctx, sid, acct, reg, name)
 	if err != nil {
 		return "", "", "", err
 	}
-	if !ok || cl.AccountID != acct {
+	if !ok {
 		return "", "", "", fmt.Errorf("cluster not found: %s", name)
 	}
 	cmd = fmt.Sprintf("aws --endpoint-url http://127.0.0.1:4566 eks update-kubeconfig --name %s --region %s", cl.Name, cl.Region)
@@ -1224,11 +1247,15 @@ users:
 
 // GetClusterWorkloads queries live Kubernetes nodes/pods/services for Console UI.
 func (s *Service) GetClusterWorkloads(ctx context.Context, sid, acct, name string) (*WorkloadsSnapshot, error) {
-	cl, ok, err := s.store.GetCluster(ctx, sid, name)
+	return s.GetClusterWorkloadsInRegion(ctx, sid, acct, "", name)
+}
+
+func (s *Service) GetClusterWorkloadsInRegion(ctx context.Context, sid, acct, reg, name string) (*WorkloadsSnapshot, error) {
+	cl, ok, err := s.findCluster(ctx, sid, acct, reg, name)
 	if err != nil {
 		return nil, err
 	}
-	if !ok || cl.AccountID != acct {
+	if !ok {
 		return nil, fmt.Errorf("cluster not found: %s", name)
 	}
 	if s.driver == nil {

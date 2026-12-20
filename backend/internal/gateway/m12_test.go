@@ -83,8 +83,12 @@ func TestM12GuardDutyXRayAndJSONARNs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s %s: %v", tc.svc, tc.target, err)
 		}
-		if p.Operation != tc.wantOp || p.Action != tc.svc+":"+tc.wantOp {
-			t.Fatalf("%s %s: got op=%s action=%s, want %s/%s:%s", tc.svc, tc.target, p.Operation, p.Action, tc.wantOp, tc.svc, tc.wantOp)
+		wantActionSvc := tc.svc
+		if tc.svc == "monitoring" {
+			wantActionSvc = "cloudwatch"
+		}
+		if p.Operation != tc.wantOp || p.Action != wantActionSvc+":"+tc.wantOp {
+			t.Fatalf("%s %s: got op=%s action=%s, want %s/%s:%s", tc.svc, tc.target, p.Operation, p.Action, tc.wantOp, wantActionSvc, tc.wantOp)
 		}
 		if len(p.ResourceARNs) == 0 || p.ResourceARNs[0] != tc.wantARN {
 			t.Fatalf("%s %s: got arns=%v, want %s", tc.svc, tc.target, p.ResourceARNs, tc.wantARN)

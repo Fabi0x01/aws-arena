@@ -51,44 +51,15 @@ func formatTagSet(tags map[string]string) string {
 }
 
 func parseListParams(f url.Values, prefix string) []string {
-	prefix = strings.TrimSuffix(prefix, ".")
-	var out []string
-	for i := 1; i <= 100; i++ {
-		v := f.Get(fmt.Sprintf("%s.%d", prefix, i))
-		if v == "" {
-			break
-		}
-		out = append(out, v)
-	}
-	return out
+	return parseListParam(f, prefix)
 }
 
 func parseFilters(f url.Values) map[string][]string {
-	out := map[string][]string{}
-	for i := 1; i <= 50; i++ {
-		name := f.Get(fmt.Sprintf("Filter.%d.Name", i))
-		if name == "" {
-			break
-		}
-		vals := parseListParams(f, fmt.Sprintf("Filter.%d.Value", i))
-		if len(vals) > 0 {
-			out[name] = append(out[name], vals...)
-		}
-	}
-	return out
+	return parseEC2Filters(f)
 }
 
 func matchTagFilter(filters map[string][]string, tags map[string]string) bool {
-	for k, vals := range filters {
-		if strings.HasPrefix(k, "tag:") {
-			tk := strings.TrimPrefix(k, "tag:")
-			tv, exists := tags[tk]
-			if !exists || !slices.Contains(vals, tv) {
-				return false
-			}
-		}
-	}
-	return true
+	return matchTagFilters(filters, tags)
 }
 
 func boolVal(p *bool, def bool) bool {
@@ -123,6 +94,13 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 					writeEC2Error(w, http.StatusBadRequest, "InvalidVpcRange", fmt.Sprintf("CIDR %s overlaps host Docker network %s", cidr, b))
 					return true
 				}
+			}
+		}
+		existingVPCs, _ := ListTyped[VPC](ctx, s.store, sid, "vpc")
+		for _, ev := range existingVPCs {
+			if ev.CidrBlock != "" && Overlaps(cidr, ev.CidrBlock) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidVpcRange", fmt.Sprintf("CIDR %s overlaps existing VPC %s (%s)", cidr, ev.ID, ev.CidrBlock))
+				return true
 			}
 		}
 		v := VPC{
@@ -161,44 +139,53 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeVpcs":
 		vpcs, _ := ListTypedByAccount[VPC](ctx, s.store, sid, acct, "vpc")
-		ids := parseListParams(f, "VpcId")
-		filters := parseFilters(f)
-		var items strings.Builder
+		ids := parseListParam(f, "VpcId")
+		filters := parseEC2Filters(f)
+		matched := make([]VPC, 0, len(vpcs))
 		for _, v := range vpcs {
+			if !sameRegion(v.Region, reg) {
+				continue
+			}
 			if len(ids) > 0 && !slices.Contains(ids, v.ID) {
-				continue
-			}
-			if fv, ok := filters["vpc-id"]; ok && !slices.Contains(fv, v.ID) {
-				continue
-			}
-			if fv, ok := filters["cidr"]; ok && !slices.Contains(fv, v.CidrBlock) {
-				continue
-			}
-			if fv, ok := filters["cidr-block"]; ok && !slices.Contains(fv, v.CidrBlock) {
-				continue
-			}
-			if fv, ok := filters["is-default"]; ok && !slices.Contains(fv, "false") {
-				continue
-			}
-			if fv, ok := filters["state"]; ok && !slices.Contains(fv, v.State) {
-				continue
-			}
-			if !matchTagFilter(filters, v.Tags) {
 				continue
 			}
 			owner := v.AccountID
 			if owner == "" {
 				owner = acct
 			}
+			if !matchFilter(filters, "vpc-id", v.ID) ||
+				!matchFilter(filters, "cidr", v.CidrBlock) ||
+				!matchFilter(filters, "cidr-block", v.CidrBlock) ||
+				!matchFilter(filters, "is-default", "false") ||
+				!matchFilter(filters, "state", v.State) ||
+				!matchFilter(filters, "owner-id", owner) ||
+				!matchFilter(filters, "dhcp-options-id", "dopt-arena") ||
+				!matchTagFilters(filters, v.Tags) {
+				continue
+			}
+			matched = append(matched, v)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, v := range page {
+			owner := v.AccountID
+			if owner == "" {
+				owner = acct
+			}
 			fmt.Fprintf(&items, `<item><vpcId>%s</vpcId><ownerId>%s</ownerId><state>%s</state><cidrBlock>%s</cidrBlock><dhcpOptionsId>dopt-arena</dhcpOptionsId><instanceTenancy>default</instanceTenancy><isDefault>false</isDefault>%s</item>`, v.ID, xmlEsc(owner), v.State, xmlEsc(v.CidrBlock), formatTagSet(v.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcSet>%s</vpcSet></DescribeVpcsResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcSet>%s</vpcSet>%s</DescribeVpcsResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DescribeVpcAttribute":
 		id := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+id)
 			return true
 		}
@@ -218,7 +205,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "ModifyVpcAttribute":
 		id := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+id)
 			return true
 		}
@@ -240,7 +227,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteVpc":
 		id := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+id)
 			return true
 		}
@@ -252,7 +239,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "CreateSubnet":
 		vpcID := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
 			return true
 		}
@@ -274,43 +261,49 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeSubnets":
 		subs, _ := ListTypedByAccount[Subnet](ctx, s.store, sid, acct, "subnet")
-		ids := parseListParams(f, "SubnetId")
-		filters := parseFilters(f)
-		var items strings.Builder
+		ids := parseListParam(f, "SubnetId")
+		filters := parseEC2Filters(f)
+		matched := make([]Subnet, 0, len(subs))
 		for _, sub := range subs {
+			if !sameRegion(sub.Region, reg) {
+				continue
+			}
 			if len(ids) > 0 && !slices.Contains(ids, sub.ID) {
 				continue
 			}
-			if fv, ok := filters["subnet-id"]; ok && !slices.Contains(fv, sub.ID) {
+			if !matchFilter(filters, "subnet-id", sub.ID) ||
+				!matchFilter(filters, "vpc-id", sub.VpcID) ||
+				!matchFilter(filters, "cidr-block", sub.CidrBlock) ||
+				!matchFilter(filters, "cidr", sub.CidrBlock) ||
+				!matchFilter(filters, "availability-zone", sub.AvailabilityZone) ||
+				!matchFilter(filters, "state", "available") ||
+				!matchFilter(filters, "map-public-ip-on-launch", strconv.FormatBool(sub.MapPublicIPOnLaunch)) ||
+				!matchFilter(filters, "default-for-az", "false") ||
+				!matchTagFilters(filters, sub.Tags) {
 				continue
 			}
-			if fv, ok := filters["vpc-id"]; ok && !slices.Contains(fv, sub.VpcID) {
-				continue
-			}
-			if fv, ok := filters["cidr-block"]; ok && !slices.Contains(fv, sub.CidrBlock) {
-				continue
-			}
-			if fv, ok := filters["cidr"]; ok && !slices.Contains(fv, sub.CidrBlock) {
-				continue
-			}
-			if fv, ok := filters["availability-zone"]; ok && !slices.Contains(fv, sub.AvailabilityZone) {
-				continue
-			}
-			if !matchTagFilter(filters, sub.Tags) {
-				continue
-			}
+			matched = append(matched, sub)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, sub := range page {
 			owner := sub.AccountID
 			if owner == "" {
 				owner = acct
 			}
 			fmt.Fprintf(&items, `<item><subnetId>%s</subnetId><ownerId>%s</ownerId><vpcId>%s</vpcId><cidrBlock>%s</cidrBlock><availabilityZone>%s</availabilityZone><mapPublicIpOnLaunch>%t</mapPublicIpOnLaunch><state>available</state>%s</item>`, sub.ID, xmlEsc(owner), sub.VpcID, xmlEsc(sub.CidrBlock), xmlEsc(sub.AvailabilityZone), sub.MapPublicIPOnLaunch, formatTagSet(sub.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSubnetsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><subnetSet>%s</subnetSet></DescribeSubnetsResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSubnetsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><subnetSet>%s</subnetSet>%s</DescribeSubnetsResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "ModifySubnetAttribute":
 		var sub Subnet
-		if ok, _ := s.store.Get(ctx, sid, "subnet", f.Get("SubnetId"), &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "subnet", f.Get("SubnetId"), &sub); !ok || !ownsAccount(sub.AccountID, acct) || !sameRegion(sub.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+f.Get("SubnetId"))
 			return true
 		}
@@ -325,7 +318,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteSubnet":
 		id := f.Get("SubnetId")
 		var sub Subnet
-		if ok, _ := s.store.Get(ctx, sid, "subnet", id, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "subnet", id, &sub); !ok || !ownsAccount(sub.AccountID, acct) || !sameRegion(sub.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+id)
 			return true
 		}
@@ -343,12 +336,12 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "AttachInternetGateway":
 		var igw InternetGateway
-		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); !ok || !ownsAccount(igw.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); !ok || !ownsAccount(igw.AccountID, acct) || !sameRegion(igw.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidInternetGatewayID.NotFound", "internet gateway not found: "+f.Get("InternetGatewayId"))
 			return true
 		}
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", f.Get("VpcId"), &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", f.Get("VpcId"), &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+f.Get("VpcId"))
 			return true
 		}
@@ -360,7 +353,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DetachInternetGateway":
 		var igw InternetGateway
-		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); !ok || !ownsAccount(igw.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); !ok || !ownsAccount(igw.AccountID, acct) || !sameRegion(igw.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidInternetGatewayID.NotFound", "internet gateway not found: "+f.Get("InternetGatewayId"))
 			return true
 		}
@@ -373,7 +366,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteInternetGateway":
 		id := f.Get("InternetGatewayId")
 		var igw InternetGateway
-		if ok, _ := s.store.Get(ctx, sid, "igw", id, &igw); !ok || !ownsAccount(igw.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "igw", id, &igw); !ok || !ownsAccount(igw.AccountID, acct) || !sameRegion(igw.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidInternetGatewayID.NotFound", "internet gateway not found: "+id)
 			return true
 		}
@@ -388,22 +381,45 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeInternetGateways":
 		igws, _ := ListTypedByAccount[InternetGateway](ctx, s.store, sid, acct, "igw")
-		ids := parseListParams(f, "InternetGatewayId")
-		filters := parseFilters(f)
-		var items strings.Builder
+		ids := parseListParam(f, "InternetGatewayId")
+		filters := parseEC2Filters(f)
+		matched := make([]InternetGateway, 0, len(igws))
 		for _, g := range igws {
+			if !sameRegion(g.Region, reg) {
+				continue
+			}
 			if len(ids) > 0 && !slices.Contains(ids, g.ID) {
 				continue
 			}
-			if fv, ok := filters["internet-gateway-id"]; ok && !slices.Contains(fv, g.ID) {
+			owner := g.AccountID
+			if owner == "" {
+				owner = acct
+			}
+			if !matchFilter(filters, "internet-gateway-id", g.ID) ||
+				!matchFilter(filters, "owner-id", owner) ||
+				!matchTagFilters(filters, g.Tags) {
 				continue
 			}
-			if fv, ok := filters["attachment.vpc-id"]; ok && !slices.Contains(fv, g.VpcID) {
-				continue
+			if _, ok := filters["attachment.vpc-id"]; ok {
+				if g.VpcID == "" || !matchFilter(filters, "attachment.vpc-id", g.VpcID) {
+					continue
+				}
 			}
-			if !matchTagFilter(filters, g.Tags) {
-				continue
+			if _, ok := filters["attachment.state"]; ok {
+				if g.VpcID == "" || !matchFilter(filters, "attachment.state", "available") {
+					continue
+				}
 			}
+			matched = append(matched, g)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, g := range page {
 			att := ""
 			if g.VpcID != "" {
 				att = fmt.Sprintf(`<item><vpcId>%s</vpcId><state>available</state></item>`, xmlEsc(g.VpcID))
@@ -414,7 +430,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 			fmt.Fprintf(&items, `<item><internetGatewayId>%s</internetGatewayId><ownerId>%s</ownerId><attachmentSet>%s</attachmentSet>%s</item>`, g.ID, xmlEsc(owner), att, formatTagSet(g.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeInternetGatewaysResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><internetGatewaySet>%s</internetGatewaySet></DescribeInternetGatewaysResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeInternetGatewaysResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><internetGatewaySet>%s</internetGatewaySet>%s</DescribeInternetGatewaysResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "AllocateAddress":
@@ -436,10 +452,10 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeAddresses":
 		eips, _ := ListTypedByAccount[ElasticIP](ctx, s.store, sid, acct, "eip")
-		allocIDs := parseListParams(f, "AllocationId")
-		pubIPs := parseListParams(f, "PublicIp")
-		filters := parseFilters(f)
-		var items strings.Builder
+		allocIDs := parseListParam(f, "AllocationId")
+		pubIPs := parseListParam(f, "PublicIp")
+		filters := parseEC2Filters(f)
+		matched := make([]ElasticIP, 0, len(eips))
 		for _, e := range eips {
 			if reg != "" && e.Region != "" && e.Region != reg {
 				continue
@@ -450,15 +466,30 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			if len(pubIPs) > 0 && !slices.Contains(pubIPs, e.PublicIP) {
 				continue
 			}
-			if fv, ok := filters["allocation-id"]; ok && !slices.Contains(fv, e.AllocationID) {
+			if _, ok := filters["instance-id"]; ok && e.InstanceID == "" {
 				continue
 			}
-			if fv, ok := filters["instance-id"]; ok && !slices.Contains(fv, e.InstanceID) {
+			if _, ok := filters["association-id"]; ok && e.AssociationID == "" {
 				continue
 			}
-			if !matchTagFilter(filters, e.Tags) {
+			if !matchFilter(filters, "allocation-id", e.AllocationID) ||
+				!matchFilter(filters, "public-ip", e.PublicIP) ||
+				!matchFilter(filters, "instance-id", e.InstanceID) ||
+				!matchFilter(filters, "association-id", e.AssociationID) ||
+				!matchFilter(filters, "domain", "vpc") ||
+				!matchTagFilters(filters, e.Tags) {
 				continue
 			}
+			matched = append(matched, e)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].AllocationID < matched[j].AllocationID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, e := range page {
 			instXML := ""
 			if e.InstanceID != "" {
 				instXML = fmt.Sprintf(`<instanceId>%s</instanceId>`, xmlEsc(e.InstanceID))
@@ -470,7 +501,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			fmt.Fprintf(&items, `<item><allocationId>%s</allocationId><publicIp>%s</publicIp><domain>vpc</domain>%s%s%s</item>`,
 				e.AllocationID, e.PublicIP, instXML, assocXML, formatTagSet(e.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeAddressesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><addressesSet>%s</addressesSet></DescribeAddressesResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeAddressesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><addressesSet>%s</addressesSet>%s</DescribeAddressesResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "AssociateAddress":
@@ -648,20 +679,42 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeNatGateways":
 		nats, _ := ListTypedByAccount[NatGateway](ctx, s.store, sid, acct, "nat")
-		var items strings.Builder
+		ids := parseListParam(f, "NatGatewayId")
+		filters := parseEC2Filters(f)
+		matched := make([]NatGateway, 0, len(nats))
 		for _, n := range nats {
 			if reg != "" && n.Region != "" && n.Region != reg {
 				continue
 			}
+			if len(ids) > 0 && !slices.Contains(ids, n.ID) {
+				continue
+			}
+			if !matchFilter(filters, "nat-gateway-id", n.ID) ||
+				!matchFilter(filters, "vpc-id", n.VpcID) ||
+				!matchFilter(filters, "subnet-id", n.SubnetID) ||
+				!matchFilter(filters, "state", n.State) ||
+				!matchTagFilters(filters, n.Tags) {
+				continue
+			}
+			matched = append(matched, n)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, n := range page {
 			fmt.Fprintf(&items, `<item><natGatewayId>%s</natGatewayId><vpcId>%s</vpcId><subnetId>%s</subnetId><state>%s</state>%s</item>`, n.ID, n.VpcID, n.SubnetID, n.State, formatTagSet(n.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeNatGatewaysResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><natGatewaySet>%s</natGatewaySet></DescribeNatGatewaysResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeNatGatewaysResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><natGatewaySet>%s</natGatewaySet>%s</DescribeNatGatewaysResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DeleteNatGateway":
 		id := f.Get("NatGatewayId")
 		var nat NatGateway
-		if ok, _ := s.store.Get(ctx, sid, "nat", id, &nat); !ok || !ownsAccount(nat.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nat", id, &nat); !ok || !ownsAccount(nat.AccountID, acct) || !sameRegion(nat.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "NatGatewayNotFound", "nat gateway not found: "+id)
 			return true
 		}
@@ -673,7 +726,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "CreateRouteTable":
 		vpcID := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
 			return true
 		}
@@ -692,7 +745,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		var rtb RouteTable
-		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); !ok || !ownsAccount(rtb.AccountID, acct) || !sameRegion(rtb.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+f.Get("RouteTableId"))
 			return true
 		}
@@ -730,7 +783,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DeleteRoute":
 		var rtb RouteTable
-		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); !ok || !ownsAccount(rtb.AccountID, acct) || !sameRegion(rtb.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+f.Get("RouteTableId"))
 			return true
 		}
@@ -751,19 +804,22 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		subID := f.Get("SubnetId")
 		rtbID := f.Get("RouteTableId")
 		var rtb RouteTable
-		if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) || !sameRegion(rtb.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+rtbID)
 			return true
 		}
 		if subID != "" {
 			var sub Subnet
-			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) || !sameRegion(sub.Region, reg) {
 				writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+subID)
 				return true
 			}
 		}
 		rtbs, _ := ListTypedByAccount[RouteTable](ctx, s.store, sid, acct, "rtb")
 		for _, rt := range rtbs {
+			if !sameRegion(rt.Region, reg) {
+				continue
+			}
 			changed := false
 			filtered := rt.SubnetIDs[:0]
 			for _, x := range rt.SubnetIDs {
@@ -798,7 +854,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		var rtb RouteTable
-		if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) || !sameRegion(rtb.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidAssociationID.NotFound", "route table association not found: "+assocID)
 			return true
 		}
@@ -828,7 +884,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteRouteTable":
 		id := f.Get("RouteTableId")
 		var rtb RouteTable
-		if ok, _ := s.store.Get(ctx, sid, "rtb", id, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "rtb", id, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) || !sameRegion(rtb.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+id)
 			return true
 		}
@@ -847,40 +903,78 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeRouteTables":
 		rtbs, _ := ListTypedByAccount[RouteTable](ctx, s.store, sid, acct, "rtb")
-		ids := parseListParams(f, "RouteTableId")
-		filters := parseFilters(f)
-		var items strings.Builder
+		ids := parseListParam(f, "RouteTableId")
+		filters := parseEC2Filters(f)
+		matched := make([]RouteTable, 0, len(rtbs))
 		for _, rt := range rtbs {
+			if !sameRegion(rt.Region, reg) {
+				continue
+			}
 			if len(ids) > 0 && !slices.Contains(ids, rt.ID) {
 				continue
 			}
-			if fv, ok := filters["route-table-id"]; ok && !slices.Contains(fv, rt.ID) {
+			if !matchFilter(filters, "route-table-id", rt.ID) ||
+				!matchFilter(filters, "vpc-id", rt.VpcID) ||
+				!matchFilter(filters, "association.main", strconv.FormatBool(rt.IsMain)) ||
+				!matchFilterAny(filters, "association.subnet-id", rt.SubnetIDs) ||
+				!matchTagFilters(filters, rt.Tags) {
 				continue
 			}
-			if fv, ok := filters["vpc-id"]; ok && !slices.Contains(fv, rt.VpcID) {
-				continue
-			}
-			if fv, ok := filters["association.main"]; ok {
-				want := strconv.FormatBool(rt.IsMain)
-				if !slices.Contains(fv, want) {
+			if _, ok := filters["association.route-table-association-id"]; ok {
+				assocIDs := make([]string, 0, len(rt.SubnetIDs)+1)
+				if rt.IsMain {
+					assocIDs = append(assocIDs, fmt.Sprintf("rtbassoc-%s-main", rt.ID))
+				}
+				for _, sub := range rt.SubnetIDs {
+					assocIDs = append(assocIDs, fmt.Sprintf("rtbassoc-%s-%s", rt.ID, sub))
+				}
+				if !matchFilterAny(filters, "association.route-table-association-id", assocIDs) {
 					continue
 				}
 			}
-			if fv, ok := filters["association.subnet-id"]; ok {
-				hit := false
-				for _, sID := range rt.SubnetIDs {
-					if slices.Contains(fv, sID) {
-						hit = true
-						break
+			if _, ok := filters["route.gateway-id"]; ok {
+				var gws []string
+				for _, r := range rt.Routes {
+					if r.GatewayID != "" {
+						gws = append(gws, r.GatewayID)
 					}
 				}
-				if !hit {
+				if !matchFilterAny(filters, "route.gateway-id", gws) {
 					continue
 				}
 			}
-			if !matchTagFilter(filters, rt.Tags) {
-				continue
+			if _, ok := filters["route.nat-gateway-id"]; ok {
+				var nats []string
+				for _, r := range rt.Routes {
+					if r.NatGatewayID != "" {
+						nats = append(nats, r.NatGatewayID)
+					}
+				}
+				if !matchFilterAny(filters, "route.nat-gateway-id", nats) {
+					continue
+				}
 			}
+			if _, ok := filters["route.destination-cidr-block"]; ok {
+				var cidrs []string
+				for _, r := range rt.Routes {
+					if r.DestinationCidrBlock != "" {
+						cidrs = append(cidrs, r.DestinationCidrBlock)
+					}
+				}
+				if !matchFilterAny(filters, "route.destination-cidr-block", cidrs) {
+					continue
+				}
+			}
+			matched = append(matched, rt)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, rt := range page {
 			var routes strings.Builder
 			for _, r := range rt.Routes {
 				tgwXML := ""
@@ -902,13 +996,13 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 			fmt.Fprintf(&items, `<item><routeTableId>%s</routeTableId><ownerId>%s</ownerId><vpcId>%s</vpcId><routeSet>%s</routeSet><associationSet>%s</associationSet>%s</item>`, rt.ID, xmlEsc(owner), rt.VpcID, routes.String(), assocs.String(), formatTagSet(rt.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeRouteTablesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><routeTableSet>%s</routeTableSet></DescribeRouteTablesResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeRouteTablesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><routeTableSet>%s</routeTableSet>%s</DescribeRouteTablesResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "CreateVpcPeeringConnection":
 		reqVPCID := f.Get("VpcId")
 		var rv VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", reqVPCID, &rv); !ok || !ownsAccount(rv.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", reqVPCID, &rv); !ok || !ownsAccount(rv.AccountID, acct) || !sameRegion(rv.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+reqVPCID)
 			return true
 		}
@@ -936,21 +1030,50 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		if ownerAcct == "" {
 			ownerAcct = reqV.AccountID
 		}
-		_ = s.store.Put(ctx, sid, ownerAcct, reg, "peering", pcx.ID, pcx)
+		pcxReg := pcx.Region
+		if pcxReg == "" {
+			pcxReg = reg
+		}
+		if err := s.store.Put(ctx, sid, ownerAcct, pcxReg, "peering", pcx.ID, pcx); err != nil {
+			writeEC2Error(w, http.StatusInternalServerError, "InternalError", err.Error())
+			return true
+		}
 		s.emit(sid, "peering", pcx.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AcceptVpcPeeringConnectionResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnection><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><status><code>active</code></status></vpcPeeringConnection></AcceptVpcPeeringConnectionResponse>`, pcx.ID))
 		return true
 
 	case "DescribeVpcPeeringConnections":
 		pcxs, _ := ListTypedByAccount[VpcPeering](ctx, s.store, sid, acct, "peering")
-		var items strings.Builder
+		ids := parseListParam(f, "VpcPeeringConnectionId")
+		filters := parseEC2Filters(f)
+		matched := make([]VpcPeering, 0, len(pcxs))
 		for _, x := range pcxs {
 			if reg != "" && x.Region != "" && x.Region != reg {
 				continue
 			}
+			if len(ids) > 0 && !slices.Contains(ids, x.ID) {
+				continue
+			}
+			if !matchFilter(filters, "vpc-peering-connection-id", x.ID) ||
+				!matchFilter(filters, "status-code", x.Status) ||
+				!matchFilter(filters, "requester-vpc-info.vpc-id", x.RequesterVpcID) ||
+				!matchFilter(filters, "accepter-vpc-info.vpc-id", x.AccepterVpcID) ||
+				!matchTagFilters(filters, x.Tags) {
+				continue
+			}
+			matched = append(matched, x)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, x := range page {
 			fmt.Fprintf(&items, `<item><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><requesterVpcInfo><vpcId>%s</vpcId></requesterVpcInfo><accepterVpcInfo><vpcId>%s</vpcId></accepterVpcInfo><status><code>%s</code></status>%s</item>`, x.ID, xmlEsc(x.RequesterVpcID), xmlEsc(x.AccepterVpcID), x.Status, formatTagSet(x.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcPeeringConnectionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnectionSet>%s</vpcPeeringConnectionSet></DescribeVpcPeeringConnectionsResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcPeeringConnectionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcPeeringConnectionSet>%s</vpcPeeringConnectionSet>%s</DescribeVpcPeeringConnectionsResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DeleteVpcPeeringConnection":
@@ -975,7 +1098,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "CreateSecurityGroup":
 		vpcID := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
 			return true
 		}
@@ -992,9 +1115,9 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeSecurityGroups":
 		sgs, _ := ListTypedByAccount[SecurityGroup](ctx, s.store, sid, acct, "sg")
-		ids := parseListParams(f, "GroupId")
-		names := parseListParams(f, "GroupName")
-		filters := parseFilters(f)
+		ids := parseListParam(f, "GroupId")
+		names := parseListParam(f, "GroupName")
+		filters := parseEC2Filters(f)
 		formatRules := func(rules []SGRule) string {
 			var rb strings.Builder
 			for _, rl := range rules {
@@ -1010,26 +1133,39 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 			return rb.String()
 		}
-		var items strings.Builder
+		matched := make([]SecurityGroup, 0, len(sgs))
 		for _, g := range sgs {
+			if !sameRegion(g.Region, reg) {
+				continue
+			}
 			if len(ids) > 0 && !slices.Contains(ids, g.ID) {
 				continue
 			}
 			if len(names) > 0 && !slices.Contains(names, g.Name) {
 				continue
 			}
-			if fv, ok := filters["group-id"]; ok && !slices.Contains(fv, g.ID) {
+			owner := g.AccountID
+			if owner == "" {
+				owner = acct
+			}
+			if !matchFilter(filters, "group-id", g.ID) ||
+				!matchFilter(filters, "group-name", g.Name) ||
+				!matchFilter(filters, "vpc-id", g.VpcID) ||
+				!matchFilter(filters, "description", g.Description) ||
+				!matchFilter(filters, "owner-id", owner) ||
+				!matchTagFilters(filters, g.Tags) {
 				continue
 			}
-			if fv, ok := filters["group-name"]; ok && !slices.Contains(fv, g.Name) {
-				continue
-			}
-			if fv, ok := filters["vpc-id"]; ok && !slices.Contains(fv, g.VpcID) {
-				continue
-			}
-			if !matchTagFilter(filters, g.Tags) {
-				continue
-			}
+			matched = append(matched, g)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, g := range page {
 			owner := g.AccountID
 			if owner == "" {
 				owner = acct
@@ -1037,55 +1173,71 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			fmt.Fprintf(&items, `<item><groupId>%s</groupId><ownerId>%s</ownerId><groupName>%s</groupName><vpcId>%s</vpcId><groupDescription>%s</groupDescription><ipPermissions>%s</ipPermissions><ipPermissionsEgress>%s</ipPermissionsEgress>%s</item>`,
 				g.ID, xmlEsc(owner), xmlEsc(g.Name), g.VpcID, xmlEsc(g.Description), formatRules(g.Ingress), formatRules(g.Egress), formatTagSet(g.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSecurityGroupsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><securityGroupInfo>%s</securityGroupInfo></DescribeSecurityGroupsResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSecurityGroupsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><securityGroupInfo>%s</securityGroupInfo>%s</DescribeSecurityGroupsResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DescribeSecurityGroupRules":
 		sgs, _ := ListTypedByAccount[SecurityGroup](ctx, s.store, sid, acct, "sg")
-		ids := parseListParams(f, "SecurityGroupRuleId")
-		filters := parseFilters(f)
-		var items strings.Builder
-		emitRule := func(g SecurityGroup, owner string, isEgress bool, idx int, rl SGRule) {
+		ids := parseListParam(f, "SecurityGroupRuleId")
+		filters := parseEC2Filters(f)
+		type ruleItem struct {
+			id       string
+			sgID     string
+			owner    string
+			isEgress bool
+			rule     SGRule
+		}
+		var matched []ruleItem
+		addRule := func(g SecurityGroup, owner string, isEgress bool, idx int, rl SGRule) {
 			rid := fmt.Sprintf("sgr-%s-%d-%t", strings.TrimPrefix(g.ID, "sg-"), idx, isEgress)
 			if len(ids) > 0 && !slices.Contains(ids, rid) {
 				return
 			}
-			if fv, ok := filters["security-group-rule-id"]; ok && !slices.Contains(fv, rid) {
+			if !matchFilter(filters, "security-group-rule-id", rid) {
 				return
 			}
-			cidrTag := ""
-			if rl.CidrIP != "" {
-				cidrTag = fmt.Sprintf("<cidrIpv4>%s</cidrIpv4>", xmlEsc(rl.CidrIP))
-			}
-			refTag := ""
-			if rl.SourceSecurityGroupID != "" {
-				refTag = fmt.Sprintf("<referencedGroupInfo><groupId>%s</groupId><userId>%s</userId></referencedGroupInfo>", xmlEsc(rl.SourceSecurityGroupID), xmlEsc(owner))
-			}
-			fmt.Fprintf(&items, `<item><securityGroupRuleId>%s</securityGroupRuleId><groupId>%s</groupId><groupOwnerId>%s</groupOwnerId><isEgress>%t</isEgress><ipProtocol>%s</ipProtocol><fromPort>%d</fromPort><toPort>%d</toPort>%s%s</item>`,
-				xmlEsc(rid), xmlEsc(g.ID), xmlEsc(owner), isEgress, xmlEsc(rl.Protocol), rl.FromPort, rl.ToPort, cidrTag, refTag)
+			matched = append(matched, ruleItem{id: rid, sgID: g.ID, owner: owner, isEgress: isEgress, rule: rl})
 		}
 		for _, g := range sgs {
+			if !sameRegion(g.Region, reg) {
+				continue
+			}
 			owner := g.AccountID
 			if owner == "" {
 				owner = acct
 			}
-			if fv, ok := filters["group-id"]; ok && !slices.Contains(fv, g.ID) {
-				continue
-			}
-			if fv, ok := filters["group-owner-id"]; ok && !slices.Contains(fv, owner) {
-				continue
-			}
-			if !matchTagFilter(filters, g.Tags) {
+			if !matchFilter(filters, "group-id", g.ID) ||
+				!matchFilter(filters, "group-owner-id", owner) ||
+				!matchTagFilters(filters, g.Tags) {
 				continue
 			}
 			for i, rl := range g.Ingress {
-				emitRule(g, owner, false, i, rl)
+				addRule(g, owner, false, i, rl)
 			}
 			for i, rl := range g.Egress {
-				emitRule(g, owner, true, i, rl)
+				addRule(g, owner, true, i, rl)
 			}
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSecurityGroupRulesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><securityGroupRuleSet>%s</securityGroupRuleSet></DescribeSecurityGroupRulesResponse>`, items.String()))
+		sort.Slice(matched, func(i, j int) bool { return matched[i].id < matched[j].id })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, ri := range page {
+			cidrTag := ""
+			if ri.rule.CidrIP != "" {
+				cidrTag = fmt.Sprintf("<cidrIpv4>%s</cidrIpv4>", xmlEsc(ri.rule.CidrIP))
+			}
+			refTag := ""
+			if ri.rule.SourceSecurityGroupID != "" {
+				refTag = fmt.Sprintf("<referencedGroupInfo><groupId>%s</groupId><userId>%s</userId></referencedGroupInfo>", xmlEsc(ri.rule.SourceSecurityGroupID), xmlEsc(ri.owner))
+			}
+			fmt.Fprintf(&items, `<item><securityGroupRuleId>%s</securityGroupRuleId><groupId>%s</groupId><groupOwnerId>%s</groupOwnerId><isEgress>%t</isEgress><ipProtocol>%s</ipProtocol><fromPort>%d</fromPort><toPort>%d</toPort>%s%s</item>`,
+				xmlEsc(ri.id), xmlEsc(ri.sgID), xmlEsc(ri.owner), ri.isEgress, xmlEsc(ri.rule.Protocol), ri.rule.FromPort, ri.rule.ToPort, cidrTag, refTag)
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSecurityGroupRulesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><securityGroupRuleSet>%s</securityGroupRuleSet>%s</DescribeSecurityGroupRulesResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "AuthorizeSecurityGroupIngress", "AuthorizeSecurityGroupEgress":
@@ -1117,7 +1269,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		var sg SecurityGroup
-		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); !ok || !ownsAccount(sg.AccountID, acct) || !sameRegion(sg.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+f.Get("GroupId"))
 			return true
 		}
@@ -1133,7 +1285,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "RevokeSecurityGroupIngress", "RevokeSecurityGroupEgress":
 		var sg SecurityGroup
-		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); !ok || !ownsAccount(sg.AccountID, acct) || !sameRegion(sg.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+f.Get("GroupId"))
 			return true
 		}
@@ -1166,7 +1318,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteSecurityGroup":
 		id := f.Get("GroupId")
 		var sg SecurityGroup
-		if ok, _ := s.store.Get(ctx, sid, "sg", id, &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "sg", id, &sg); !ok || !ownsAccount(sg.AccountID, acct) || !sameRegion(sg.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+id)
 			return true
 		}
@@ -1182,7 +1334,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "CreateNetworkAcl":
 		vpcID := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
 			return true
 		}
@@ -1223,7 +1375,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		var acl NetworkAcl
-		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); !ok || !ownsAccount(acl.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); !ok || !ownsAccount(acl.AccountID, acct) || !sameRegion(acl.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkAclID.NotFound", "network ACL not found: "+f.Get("NetworkAclId"))
 			return true
 		}
@@ -1254,7 +1406,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DeleteNetworkAclEntry":
 		var acl NetworkAcl
-		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); !ok || !ownsAccount(acl.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); !ok || !ownsAccount(acl.AccountID, acct) || !sameRegion(acl.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkAclID.NotFound", "network ACL not found: "+f.Get("NetworkAclId"))
 			return true
 		}
@@ -1276,19 +1428,22 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		aclID := f.Get("NetworkAclId")
 		subID := f.Get("SubnetId")
 		var acl NetworkAcl
-		if ok, _ := s.store.Get(ctx, sid, "nacl", aclID, &acl); !ok || !ownsAccount(acl.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nacl", aclID, &acl); !ok || !ownsAccount(acl.AccountID, acct) || !sameRegion(acl.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkAclID.NotFound", "network ACL not found: "+aclID)
 			return true
 		}
 		if subID != "" {
 			var sub Subnet
-			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) || !sameRegion(sub.Region, reg) {
 				writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+subID)
 				return true
 			}
 		}
 		acls, _ := ListTypedByAccount[NetworkAcl](ctx, s.store, sid, acct, "nacl")
 		for _, a := range acls {
+			if !sameRegion(a.Region, reg) {
+				continue
+			}
 			changed := false
 			filtered := make([]string, 0, len(a.SubnetIDs))
 			for _, x := range a.SubnetIDs {
@@ -1313,37 +1468,33 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeNetworkAcls":
 		acls, _ := ListTypedByAccount[NetworkAcl](ctx, s.store, sid, acct, "nacl")
-		ids := parseListParams(f, "NetworkAclId")
-		filters := parseFilters(f)
-		var items strings.Builder
+		ids := parseListParam(f, "NetworkAclId")
+		filters := parseEC2Filters(f)
+		matched := make([]NetworkAcl, 0, len(acls))
 		for _, a := range acls {
+			if !sameRegion(a.Region, reg) {
+				continue
+			}
 			if len(ids) > 0 && !slices.Contains(ids, a.ID) {
 				continue
 			}
-			if fv, ok := filters["network-acl-id"]; ok && !slices.Contains(fv, a.ID) {
+			if !matchFilter(filters, "network-acl-id", a.ID) ||
+				!matchFilter(filters, "vpc-id", a.VpcID) ||
+				!matchFilter(filters, "default", strconv.FormatBool(a.IsDefault)) ||
+				!matchFilterAny(filters, "association.subnet-id", a.SubnetIDs) ||
+				!matchTagFilters(filters, a.Tags) {
 				continue
 			}
-			if fv, ok := filters["vpc-id"]; ok && !slices.Contains(fv, a.VpcID) {
-				continue
-			}
-			if fv, ok := filters["default"]; ok && !slices.Contains(fv, strconv.FormatBool(a.IsDefault)) {
-				continue
-			}
-			if fv, ok := filters["association.subnet-id"]; ok {
-				matched := false
-				for _, subID := range a.SubnetIDs {
-					if slices.Contains(fv, subID) {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					continue
-				}
-			}
-			if !matchTagFilter(filters, a.Tags) {
-				continue
-			}
+			matched = append(matched, a)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, a := range page {
 			var entries strings.Builder
 			for _, e := range a.Entries {
 				portXML := ""
@@ -1364,13 +1515,13 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			fmt.Fprintf(&items, `<item><networkAclId>%s</networkAclId><ownerId>%s</ownerId><vpcId>%s</vpcId><default>%t</default><entrySet>%s</entrySet><associationSet>%s</associationSet>%s</item>`,
 				a.ID, xmlEsc(owner), a.VpcID, a.IsDefault, entries.String(), assocs.String(), formatTagSet(a.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeNetworkAclsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><networkAclSet>%s</networkAclSet></DescribeNetworkAclsResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeNetworkAclsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><networkAclSet>%s</networkAclSet>%s</DescribeNetworkAclsResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DeleteNetworkAcl":
 		id := f.Get("NetworkAclId")
 		var acl NetworkAcl
-		if ok, _ := s.store.Get(ctx, sid, "nacl", id, &acl); !ok || !ownsAccount(acl.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nacl", id, &acl); !ok || !ownsAccount(acl.AccountID, acct) || !sameRegion(acl.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkAclID.NotFound", "network ACL not found: "+id)
 			return true
 		}

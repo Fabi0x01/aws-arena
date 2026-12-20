@@ -501,10 +501,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		var req struct {
-			StatementId string `json:"StatementId"`
-			Action      string `json:"Action"`
-			Principal   string `json:"Principal"`
-			SourceArn   string `json:"SourceArn"`
+			StatementId   string `json:"StatementId"`
+			Action        string `json:"Action"`
+			Principal     string `json:"Principal"`
+			SourceArn     string `json:"SourceArn"`
+			SourceAccount string `json:"SourceAccount"`
 		}
 		if err := json.Unmarshal(p.RawBody, &req); err != nil {
 			writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
@@ -526,6 +527,16 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		if strings.HasPrefix(req.Principal, "arn:") || len(req.Principal) == 12 {
 			st.Principal = map[string]any{"AWS": req.Principal}
+		}
+		cond := map[string]map[string]any{}
+		if req.SourceArn != "" {
+			cond["ArnLike"] = map[string]any{"AWS:SourceArn": req.SourceArn}
+		}
+		if req.SourceAccount != "" {
+			cond["StringEquals"] = map[string]any{"AWS:SourceAccount": req.SourceAccount}
+		}
+		if len(cond) > 0 {
+			st.Condition = cond
 		}
 		doc.Statement = append(doc.Statement, st)
 		if s.iamStore != nil {
@@ -631,7 +642,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "ListEventSourceMappings":
-		list, _ := s.store.ListEventSources(ctx, sid, acct)
+		list, _ := s.store.ListEventSources(ctx, sid, acct, reg)
 		if list == nil {
 			list = []EventSourceMapping{}
 		}
@@ -640,7 +651,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "GetEventSourceMapping":
 		id := strings.TrimPrefix(r.URL.Path, "/2015-03-31/event-source-mappings/")
-		esm, _ := s.store.GetEventSource(ctx, sid, acct, id)
+		esm, _ := s.store.GetEventSource(ctx, sid, acct, reg, id)
 		if esm == nil {
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "EventSourceMapping not found: "+id)
 			return true
@@ -650,7 +661,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "UpdateEventSourceMapping":
 		id := strings.TrimPrefix(r.URL.Path, "/2015-03-31/event-source-mappings/")
-		esm, _ := s.store.GetEventSource(ctx, sid, acct, id)
+		esm, _ := s.store.GetEventSource(ctx, sid, acct, reg, id)
 		if esm == nil {
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "EventSourceMapping not found: "+id)
 			return true
@@ -677,12 +688,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "DeleteEventSourceMapping":
 		id := strings.TrimPrefix(r.URL.Path, "/2015-03-31/event-source-mappings/")
-		esm, _ := s.store.GetEventSource(ctx, sid, acct, id)
+		esm, _ := s.store.GetEventSource(ctx, sid, acct, reg, id)
 		if esm == nil {
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "EventSourceMapping not found: "+id)
 			return true
 		}
-		_ = s.store.DeleteEventSource(ctx, sid, acct, id)
+		_ = s.store.DeleteEventSource(ctx, sid, acct, reg, id)
 		writeJSON(http.StatusOK, esm)
 		return true
 	}

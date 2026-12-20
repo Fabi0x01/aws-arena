@@ -36,6 +36,8 @@ services:
       - { name: CreateAccessKey, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: SimulatePrincipalPolicy, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
       - { name: GetUser, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetUserPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateServiceLinkedRole, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: ListUserPolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: ListAttachedUserPolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: ListGroupsForUser, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
@@ -256,6 +258,9 @@ services:
       - { name: HeadBucket, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: HeadObject, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteObject, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteObjects, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutBucketNotificationConfiguration, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetBucketNotificationConfiguration, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: PutBucketPolicy, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
       - { name: GetBucketPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteBucketPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
@@ -1057,6 +1062,7 @@ services:
       - { name: ListHealthChecks, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: GetHealthCheck, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteHealthCheck, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetChange, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: acm
     display_name: Certificate Manager

@@ -190,6 +190,59 @@ func DetectTerraformBin() string {
 	return ""
 }
 
+// arenaTerraformEndpoints lists canonical Terraform AWS Provider (v5/v6) endpoints block keys
+// covering every supported AWS Arena service in registry/capabilities.yaml.
+// (vpc/vpce/ebs route through ec2; elasticloadbalancing shares elbv2; dynamodbstreams has no TF endpoint attribute.)
+var arenaTerraformEndpoints = []string{
+	"acm",
+	"apigateway",
+	"apigatewayv2",
+	"athena",
+	"autoscaling",
+	"backup",
+	"cloudformation",
+	"cloudfront",
+	"cloudtrail",
+	"cloudwatch",
+	"codebuild",
+	"codecommit",
+	"codepipeline",
+	"cognitoidp",
+	"configservice",
+	"controltower",
+	"dynamodb",
+	"ec2",
+	"ecr",
+	"ecs",
+	"efs",
+	"eks",
+	"elasticache",
+	"elbv2",
+	"events",
+	"firehose",
+	"glue",
+	"guardduty",
+	"iam",
+	"kinesis",
+	"kms",
+	"lambda",
+	"logs",
+	"opensearch",
+	"organizations",
+	"rds",
+	"route53",
+	"s3",
+	"scheduler",
+	"secretsmanager",
+	"sfn",
+	"sns",
+	"sqs",
+	"ssm",
+	"sts",
+	"wafv2",
+	"xray",
+}
+
 func buildArenaProviderTF(gatewayURL, region, accessKey, secretKey string) string {
 	gw := strings.TrimRight(gatewayURL, "/")
 	if gw == "" {
@@ -197,6 +250,10 @@ func buildArenaProviderTF(gatewayURL, region, accessKey, secretKey string) strin
 	}
 	if region == "" {
 		region = "us-east-1"
+	}
+	var ep strings.Builder
+	for _, svc := range arenaTerraformEndpoints {
+		fmt.Fprintf(&ep, "    %-14s = %q\n", svc, gw)
 	}
 	return fmt.Sprintf(`terraform {
   required_providers {
@@ -216,29 +273,9 @@ provider "aws" {
   skip_requesting_account_id  = true
 
   endpoints {
-    ec2            = %q
-    iam            = %q
-    sts            = %q
-    s3             = %q
-    kms            = %q
-    dynamodb       = %q
-    sqs            = %q
-    sns            = %q
-    lambda         = %q
-    elbv2          = %q
-    ecr            = %q
-    ecs            = %q
-    eks            = %q
-    logs           = %q
-    ssm            = %q
-    secretsmanager = %q
-    events         = %q
-    kinesis        = %q
-    apigateway     = %q
-  }
+%s  }
 }
-`, region, accessKey, secretKey,
-		gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw, gw)
+`, region, accessKey, secretKey, ep.String())
 }
 
 // RunTerraformSetup validates HCL, runs init + apply against gatewayURL in a temp dir

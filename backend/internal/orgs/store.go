@@ -177,6 +177,12 @@ func (s *Store) AccountExists(ctx context.Context, sessionID, accountID string) 
 	return err == nil && a != nil
 }
 
+// AccountActive returns true only if the account exists and is not SUSPENDED.
+func (s *Store) AccountActive(ctx context.Context, sessionID, accountID string) bool {
+	a, err := s.GetAccount(ctx, sessionID, accountID)
+	return err == nil && a != nil && !strings.EqualFold(a.Status, "SUSPENDED")
+}
+
 func (s *Store) ListAllAccounts(ctx context.Context, sessionID string) ([]Account, error) {
 	return s.ListAccountsForParent(ctx, sessionID, "")
 }
@@ -388,6 +394,14 @@ func (s *Store) ResolveSCPChain(ctx context.Context, sessionID, accountID string
 	if accountID == org.MasterAccountID {
 		return org.MasterAccountID, nil, nil
 	}
+	acct, err := s.GetAccount(ctx, sessionID, accountID)
+	if err != nil {
+		return org.MasterAccountID, nil, err
+	}
+	if acct == nil {
+		// Fail closed for unknown non-management accounts via a synthetic empty SCP level.
+		return org.MasterAccountID, [][]iam.PolicyDoc{{}}, nil
+	}
 	if root, _ := s.GetRoot(ctx, sessionID); root != nil {
 		scpEnabled := false
 		for _, pt := range root.PolicyTypes {
@@ -399,10 +413,6 @@ func (s *Store) ResolveSCPChain(ctx context.Context, sessionID, accountID string
 		if !scpEnabled {
 			return org.MasterAccountID, nil, nil
 		}
-	}
-	acct, err := s.GetAccount(ctx, sessionID, accountID)
-	if err != nil || acct == nil {
-		return org.MasterAccountID, nil, err
 	}
 
 	// Build ancestry chain from account -> parent OU(s) -> root, then reverse so Root is index 0.

@@ -64,7 +64,7 @@ func (r *Reconciler) reconcileVPCs(
 			return err
 		}
 		r.mu.Lock()
-		r.routerByVPC[v.ID] = routerName
+		r.routerByVPC[sessionID+"|"+v.ID] = routerName
 		r.mu.Unlock()
 
 		for _, s := range vpcSubs[1:] {

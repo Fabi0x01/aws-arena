@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -215,7 +216,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	parsed, err := ClassifyRequest(r, body)
 	if err != nil {
-		writeProtocolError(w, "query", http.StatusForbidden, "InvalidSignature", err.Error())
+		var ce *classifyError
+		if errors.As(err, &ce) {
+			writeProtocolError(w, ce.protocol, ce.status, ce.code, ce.message)
+			return
+		}
+		errProto := "query"
+		if isSmithyRPCV2CBOR(r) {
+			errProto = smithyRPCV2CBORProtocol
+		}
+		writeProtocolError(w, errProto, http.StatusForbidden, "InvalidSignature", err.Error())
 		return
 	}
 
@@ -261,7 +271,25 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		parsed.RawBody = body
 	}
 
-	// Normalize bare KMS KeyId, Lambda function name, and wildcard-account ARNs once AccountID is known.
+	// Normalize bare KMS KeyId, Lambda function name, SQS QueueUrl, and wildcard-account ARNs once AccountID is known.
+	if parsed.Service == "sqs" {
+		if qURL := extractSQSQueueURLFromBody(parsed, r); qURL != "" {
+			qReg, qAcct, qName := parseSQSQueueURL(qURL, parsed.Region, caller.AccountID)
+			if qName != "" {
+				qARN := fmt.Sprintf("arn:aws:sqs:%s:%s:%s", qReg, qAcct, qName)
+				replaced := false
+				for i, resARN := range parsed.ResourceARNs {
+					if strings.HasPrefix(resARN, "arn:aws:sqs:") && strings.HasSuffix(resARN, ":"+qName) {
+						parsed.ResourceARNs[i] = qARN
+						replaced = true
+					}
+				}
+				if !replaced {
+					parsed.ResourceARNs = []string{qARN}
+				}
+			}
+		}
+	}
 	for i, resARN := range parsed.ResourceARNs {
 		if parsed.Service == "kms" && resARN != "*" && !strings.HasPrefix(resARN, "arn:") {
 			parsed.ResourceARNs[i] = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", parsed.Region, caller.AccountID, resARN)
@@ -272,9 +300,26 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Undeclared-region guard (exempt global Route 53 and WAFv2 CLOUDFRONT signed in us-east-1).
-	wafCloudFront := parsed.Service == "wafv2" && parsed.Region == "us-east-1" && strings.Contains(string(parsed.RawBody), `"CLOUDFRONT"`)
-	if parsed.Region != "" && !slices.Contains(sess.Regions, parsed.Region) && !(parsed.Service == "route53" && parsed.Region == "us-east-1") && !wafCloudFront {
+	// Reject calls from suspended/inactive member accounts.
+	g.mu.RLock()
+	acctValFn := g.accountValidator
+	g.mu.RUnlock()
+	if acctValFn != nil && caller.AccountID != "" && caller.AccountID != sess.AccountID && !acctValFn(r.Context(), sess.ID, caller.AccountID) {
+		errCode := "AccessDenied"
+		if parsed.Protocol == "json-1.1" || parsed.Protocol == smithyRPCV2CBORProtocol {
+			errCode = "AccessDeniedException"
+		}
+		recordAudit(r.Context(), g.store, AuditEvent{
+			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
+			SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+		})
+		writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "Account "+caller.AccountID+" is suspended or inactive")
+		return
+	}
+
+	// Undeclared-region guard (exempt global services and WAFv2 CLOUDFRONT signed in us-east-1).
+	if parsed.Region != "" && !slices.Contains(sess.Regions, parsed.Region) && !isGlobalService(parsed.Service) && !isWAFv2CloudFront(parsed, r) {
 		recordAudit(r.Context(), g.store, AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
@@ -306,9 +351,35 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		isS3PolicyCRUD := parsed.Service == "s3" && (parsed.Operation == "PutBucketPolicy" || parsed.Operation == "GetBucketPolicy" || parsed.Operation == "DeleteBucketPolicy")
+		var s3OwnerFn func(bucket string) string
+		if parsed.Service == "s3" && !isS3PolicyCRUD {
+			s3OwnerFn = func(bucket string) string {
+				return g.lookupS3BucketOwner(r.Context(), sess.ID, caller.AccountID, bucket)
+			}
+		}
 		for _, resARN := range parsed.ResourceARNs {
+			targetAcct := extractTargetAccount(resARN, caller.AccountID, s3OwnerFn)
+			if acctValFn != nil && parsed.Service != "organizations" && parsed.Service != "controltower" &&
+				targetAcct != "" && targetAcct != sess.AccountID && targetAcct != caller.AccountID && !acctValFn(r.Context(), sess.ID, targetAcct) {
+				errCode := "AccessDenied"
+				if parsed.Protocol == "json-1.1" || parsed.Protocol == smithyRPCV2CBORProtocol {
+					errCode = "AccessDeniedException"
+				}
+				recordAudit(r.Context(), g.store, AuditEvent{
+					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
+					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+				})
+				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "Target account "+targetAcct+" is suspended or inactive")
+				return
+			}
+			evalAcct := targetAcct
+			if parsed.Service == "sts" && parsed.Operation == "AssumeRole" {
+				evalAcct = caller.AccountID
+			}
 			dec := g.eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
-				AccountID:           caller.AccountID,
+				AccountID:           evalAcct,
 				ManagementAccountID: mgmtAcct,
 				PrincipalARN:        caller.PrincipalARN,
 				ParentPrincipalARN:  caller.ParentPrincipalARN,
@@ -322,7 +393,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			if !dec.Allowed {
 				errCode := "AccessDenied"
-				if parsed.Protocol == "json-1.1" {
+				if parsed.Protocol == "json-1.1" || parsed.Protocol == smithyRPCV2CBORProtocol {
 					errCode = "AccessDeniedException"
 				} else if parsed.Service == "ec2" {
 					errCode = "UnauthorizedOperation"
@@ -369,7 +440,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			if !dec.Allowed {
 				errCode := "AccessDenied"
-				if parsed.Protocol == "json-1.1" {
+				if parsed.Protocol == "json-1.1" || parsed.Protocol == smithyRPCV2CBORProtocol {
 					errCode = "AccessDeniedException"
 				}
 				recordAudit(r.Context(), g.store, AuditEvent{
@@ -410,8 +481,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Intercept Go-authoritative resource policy overlay mutations.
-	if g.interceptResourcePolicy(sw, r, parsed, sess.ID, caller.AccountID) {
+	// Deferred commitPolicy runs LIFO before the audit/postResponseHook defer,
+	// persisting SQS/SNS policy overlays only when the handler/emulator returns < 400.
+	handled, commitPolicy := g.interceptResourcePolicy(sw, r, parsed, sess.ID, caller.AccountID)
+	if handled {
 		return
+	}
+	if commitPolicy != nil {
+		defer func() {
+			if sw.code < 400 {
+				commitPolicy()
+			}
+		}()
 	}
 
 	// Dispatch to Go-authoritative STS / IAM / registered extra services.
@@ -432,7 +513,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.proxyToEmulator(sw, r, parsed, sess.ID, caller.AccountID, body, isChunked)
 }
 
-func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request, p *ParsedRequest, sid, accountID string) bool {
+func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request, p *ParsedRequest, sid, accountID string) (bool, func()) {
 	if p.Service == "s3" {
 		arn := fmt.Sprintf("arn:aws:s3::%s:%s", accountID, p.Bucket)
 		switch p.Operation {
@@ -440,34 +521,34 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			var doc iam.PolicyDoc
 			if err := json.Unmarshal(p.RawBody, &doc); err != nil {
 				writeProtocolError(w, "rest-xml", http.StatusBadRequest, "MalformedPolicy", err.Error())
-				return true
+				return true, nil
 			}
 			if err := g.iamStore.SetResourcePolicy(r.Context(), sid, arn, doc); err != nil {
 				writeProtocolError(w, "rest-xml", http.StatusInternalServerError, "InternalError", err.Error())
-				return true
+				return true, nil
 			}
 			g.eval.Invalidate(sid)
 			g.mirrorBucketPolicyToEmulatorRegion(r.Context(), sid, accountID, p.Region, p.Bucket)
 			w.WriteHeader(http.StatusNoContent)
-			return true
+			return true, nil
 		case "GetBucketPolicy":
 			doc, _ := g.iamStore.GetResourcePolicy(r.Context(), sid, arn)
 			if doc == nil {
 				writeProtocolError(w, "rest-xml", http.StatusNotFound, "NoSuchBucketPolicy", "The bucket policy does not exist")
-				return true
+				return true, nil
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(doc)
-			return true
+			return true, nil
 		case "DeleteBucketPolicy":
 			if err := g.iamStore.DeleteResourcePolicy(r.Context(), sid, arn); err != nil {
 				writeProtocolError(w, "rest-xml", http.StatusInternalServerError, "InternalError", err.Error())
-				return true
+				return true, nil
 			}
 			g.eval.Invalidate(sid)
 			g.mirrorBucketPolicyToEmulatorRegion(r.Context(), sid, accountID, p.Region, p.Bucket)
 			w.WriteHeader(http.StatusNoContent)
-			return true
+			return true, nil
 		}
 	}
 	if p.Service == "kms" {
@@ -479,32 +560,32 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			}
 			if err := json.Unmarshal(p.RawBody, &payload); err != nil {
 				writeProtocolError(w, "json-1.1", http.StatusBadRequest, "MalformedPolicyDocumentException", err.Error())
-				return true
+				return true, nil
 			}
 			var doc iam.PolicyDoc
 			if err := json.Unmarshal([]byte(payload.Policy), &doc); err != nil {
 				writeProtocolError(w, "json-1.1", http.StatusBadRequest, "MalformedPolicyDocumentException", err.Error())
-				return true
+				return true, nil
 			}
 			keyARN := payload.KeyId
 			if strings.HasPrefix(keyARN, "arn:") {
 				parts := strings.Split(keyARN, ":")
-				if len(parts) >= 5 && parts[4] != "" && parts[4] != accountID {
+				if len(parts) < 5 || parts[4] == "" || parts[4] != accountID {
 					writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account KMS key policy modification is not allowed")
-					return true
+					return true, nil
 				}
 			} else {
 				keyARN = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", p.Region, accountID, payload.KeyId)
 			}
 			if err := g.iamStore.SetResourcePolicy(r.Context(), sid, keyARN, doc); err != nil {
 				writeProtocolError(w, "json-1.1", http.StatusInternalServerError, "InternalError", err.Error())
-				return true
+				return true, nil
 			}
 			g.eval.Invalidate(sid)
 			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{}`))
-			return true
+			return true, nil
 		case "GetKeyPolicy":
 			var payload struct {
 				KeyId string `json:"KeyId"`
@@ -513,9 +594,9 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			keyARN := payload.KeyId
 			if strings.HasPrefix(keyARN, "arn:") {
 				parts := strings.Split(keyARN, ":")
-				if len(parts) >= 5 && parts[4] != "" && parts[4] != accountID {
+				if len(parts) < 5 || parts[4] == "" || parts[4] != accountID {
 					writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account KMS key policy access is not allowed")
-					return true
+					return true, nil
 				}
 			} else {
 				keyARN = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", p.Region, accountID, payload.KeyId)
@@ -527,11 +608,11 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			raw, _ := json.Marshal(doc)
 			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 			_ = json.NewEncoder(w).Encode(map[string]string{"Policy": string(raw)})
-			return true
+			return true, nil
 		}
 	}
-	// Mirror SQS / SNS resource policies into Go's authoritative resource policy overlay,
-	// returning false so the emulator still persists the queue/topic attributes.
+	// Mirror SQS / SNS resource policies into Go's authoritative resource policy overlay
+	// only after the emulator/handler succeeds (HTTP < 400).
 	if p.Service == "sqs" && p.Operation == "SetQueueAttributes" {
 		var polStr, qURL string
 		var hasPol bool
@@ -544,9 +625,9 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 				qURL = body.QueueUrl
 				polStr, hasPol = body.Attributes["Policy"]
 			}
-		} else if vals, err := url.ParseQuery(string(p.RawBody)); err == nil {
+		} else if vals, err := parseFormOrQuery(p, r); err == nil {
 			qURL = vals.Get("QueueUrl")
-			for i := 1; i <= 10; i++ {
+			for i := 1; i <= 100; i++ {
 				if vals.Get(fmt.Sprintf("Attribute.%d.Name", i)) == "Policy" {
 					polStr = vals.Get(fmt.Sprintf("Attribute.%d.Value", i))
 					hasPol = true
@@ -555,44 +636,391 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			}
 		}
 		if hasPol && qURL != "" {
-			qName := qURL[strings.LastIndex(qURL, "/")+1:]
-			arn := fmt.Sprintf("arn:aws:sqs:%s:%s:%s", p.Region, accountID, qName)
-			if strings.TrimSpace(polStr) == "" {
-				_ = g.iamStore.DeleteResourcePolicy(r.Context(), sid, arn)
-				g.eval.Invalidate(sid)
-			} else {
+			qRegion, qAcct, qName := parseSQSQueueURL(qURL, p.Region, accountID)
+			if qName != "" {
+				arn := fmt.Sprintf("arn:aws:sqs:%s:%s:%s", qRegion, qAcct, qName)
+				if strings.TrimSpace(polStr) == "" {
+					ctx := r.Context()
+					return false, func() {
+						_ = g.iamStore.DeleteResourcePolicy(ctx, sid, arn)
+						g.eval.Invalidate(sid)
+					}
+				}
 				var doc iam.PolicyDoc
 				if json.Unmarshal([]byte(polStr), &doc) == nil {
-					_ = g.iamStore.SetResourcePolicy(r.Context(), sid, arn, doc)
-					g.eval.Invalidate(sid)
-				}
-			}
-		}
-	}
-	if p.Service == "sns" && p.Operation == "SetTopicAttributes" {
-		if vals, err := url.ParseQuery(string(p.RawBody)); err == nil && vals.Get("AttributeName") == "Policy" {
-			topicARN := vals.Get("TopicArn")
-			polStr := vals.Get("AttributeValue")
-			if topicARN != "" {
-				parts := strings.Split(topicARN, ":")
-				if len(parts) >= 5 {
-					parts[4] = accountID
-					topicARN = strings.Join(parts, ":")
-				}
-				if strings.TrimSpace(polStr) == "" {
-					_ = g.iamStore.DeleteResourcePolicy(r.Context(), sid, topicARN)
-					g.eval.Invalidate(sid)
-				} else {
-					var doc iam.PolicyDoc
-					if json.Unmarshal([]byte(polStr), &doc) == nil {
-						_ = g.iamStore.SetResourcePolicy(r.Context(), sid, topicARN, doc)
+					ctx := r.Context()
+					return false, func() {
+						_ = g.iamStore.SetResourcePolicy(ctx, sid, arn, doc)
 						g.eval.Invalidate(sid)
 					}
 				}
 			}
 		}
 	}
-	return false
+	if p.Service == "sns" && p.Operation == "SetTopicAttributes" {
+		if vals, err := parseFormOrQuery(p, r); err == nil && vals.Get("AttributeName") == "Policy" {
+			topicARN := vals.Get("TopicArn")
+			polStr := vals.Get("AttributeValue")
+			if topicARN != "" {
+				parts := strings.Split(topicARN, ":")
+				if len(parts) >= 5 && (parts[4] == "" || parts[4] == "*") {
+					parts[4] = accountID
+					topicARN = strings.Join(parts, ":")
+				}
+				if strings.TrimSpace(polStr) == "" {
+					ctx := r.Context()
+					return false, func() {
+						_ = g.iamStore.DeleteResourcePolicy(ctx, sid, topicARN)
+						g.eval.Invalidate(sid)
+					}
+				}
+				var doc iam.PolicyDoc
+				if json.Unmarshal([]byte(polStr), &doc) == nil {
+					ctx := r.Context()
+					return false, func() {
+						_ = g.iamStore.SetResourcePolicy(ctx, sid, topicARN, doc)
+						g.eval.Invalidate(sid)
+					}
+				}
+			}
+		}
+	}
+	if p.Service == "secretsmanager" {
+		switch p.Operation {
+		case "PutResourcePolicy":
+			var body struct {
+				SecretId       string `json:"SecretId"`
+				ResourcePolicy string `json:"ResourcePolicy"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil && body.SecretId != "" && body.ResourcePolicy != "" {
+				secARN := body.SecretId
+				if strings.HasPrefix(secARN, "arn:") {
+					parts := strings.Split(secARN, ":")
+					if len(parts) < 5 || parts[4] == "" || parts[4] != accountID {
+						writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account Secrets Manager resource policy modification is not allowed")
+						return true, nil
+					}
+				} else {
+					secARN = fmt.Sprintf("arn:aws:secretsmanager:%s:%s:secret:%s", p.Region, accountID, body.SecretId)
+				}
+				var doc iam.PolicyDoc
+				if json.Unmarshal([]byte(body.ResourcePolicy), &doc) == nil {
+					ctx := r.Context()
+					return false, func() {
+						_ = g.iamStore.SetResourcePolicy(ctx, sid, secARN, doc)
+						g.eval.Invalidate(sid)
+					}
+				}
+			}
+		case "DeleteResourcePolicy":
+			var body struct {
+				SecretId string `json:"SecretId"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil && body.SecretId != "" {
+				secARN := body.SecretId
+				if strings.HasPrefix(secARN, "arn:") {
+					parts := strings.Split(secARN, ":")
+					if len(parts) < 5 || parts[4] == "" || parts[4] != accountID {
+						writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account Secrets Manager resource policy modification is not allowed")
+						return true, nil
+					}
+				} else {
+					secARN = fmt.Sprintf("arn:aws:secretsmanager:%s:%s:secret:%s", p.Region, accountID, body.SecretId)
+				}
+				ctx := r.Context()
+				return false, func() {
+					_ = g.iamStore.DeleteResourcePolicy(ctx, sid, secARN)
+					g.eval.Invalidate(sid)
+				}
+			}
+		}
+	}
+	if p.Service == "events" {
+		switch p.Operation {
+		case "PutPermission":
+			var body struct {
+				EventBusName string `json:"EventBusName"`
+				Policy       string `json:"Policy"`
+				StatementId  string `json:"StatementId"`
+				Action       string `json:"Action"`
+				Principal    string `json:"Principal"`
+				Condition    struct {
+					Type  string `json:"Type"`
+					Key   string `json:"Key"`
+					Value string `json:"Value"`
+				} `json:"Condition"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil {
+				busName := body.EventBusName
+				if busName == "" {
+					busName = "default"
+				}
+				busARN := busName
+				if strings.HasPrefix(busARN, "arn:") {
+					parts := strings.Split(busARN, ":")
+					if len(parts) < 5 || parts[4] == "" || parts[4] != accountID {
+						writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account EventBridge bus permission modification is not allowed")
+						return true, nil
+					}
+				} else {
+					busARN = fmt.Sprintf("arn:aws:events:%s:%s:event-bus/%s", p.Region, accountID, busName)
+				}
+				if body.Policy != "" {
+					var doc iam.PolicyDoc
+					if json.Unmarshal([]byte(body.Policy), &doc) == nil {
+						ctx := r.Context()
+						return false, func() {
+							_ = g.iamStore.SetResourcePolicy(ctx, sid, busARN, doc)
+							g.eval.Invalidate(sid)
+						}
+					}
+				} else if body.StatementId != "" {
+					if strings.TrimSpace(body.Principal) == "" {
+						writeProtocolError(w, "json-1.1", http.StatusBadRequest, "InvalidParameterException", "Principal is required when Policy is not provided")
+						return true, nil
+					}
+					act := body.Action
+					if act == "" {
+						act = "events:PutEvents"
+					}
+					st := iam.Statement{
+						Sid:       body.StatementId,
+						Effect:    "Allow",
+						Principal: map[string]any{"AWS": body.Principal},
+						Action:    iam.StringOrSlice{act},
+						Resource:  iam.StringOrSlice{busARN},
+					}
+					if body.Condition.Type != "" && body.Condition.Key != "" {
+						st.Condition = map[string]map[string]any{
+							body.Condition.Type: {body.Condition.Key: body.Condition.Value},
+						}
+					}
+					ctx := r.Context()
+					return false, func() {
+						doc, _ := g.iamStore.GetResourcePolicy(ctx, sid, busARN)
+						if doc == nil {
+							doc = &iam.PolicyDoc{Version: "2012-10-17"}
+						}
+						kept := make([]iam.Statement, 0, len(doc.Statement)+1)
+						for _, existing := range doc.Statement {
+							if existing.Sid != st.Sid {
+								kept = append(kept, existing)
+							}
+						}
+						doc.Statement = append(kept, st)
+						_ = g.iamStore.SetResourcePolicy(ctx, sid, busARN, *doc)
+						g.eval.Invalidate(sid)
+					}
+				}
+			}
+		case "RemovePermission":
+			var body struct {
+				EventBusName         string `json:"EventBusName"`
+				StatementId          string `json:"StatementId"`
+				RemoveAllPermissions bool   `json:"RemoveAllPermissions"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil {
+				busName := body.EventBusName
+				if busName == "" {
+					busName = "default"
+				}
+				busARN := busName
+				if strings.HasPrefix(busARN, "arn:") {
+					parts := strings.Split(busARN, ":")
+					if len(parts) < 5 || parts[4] == "" || parts[4] != accountID {
+						writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account EventBridge bus permission modification is not allowed")
+						return true, nil
+					}
+				} else {
+					busARN = fmt.Sprintf("arn:aws:events:%s:%s:event-bus/%s", p.Region, accountID, busName)
+				}
+				ctx := r.Context()
+				if body.RemoveAllPermissions {
+					return false, func() {
+						_ = g.iamStore.DeleteResourcePolicy(ctx, sid, busARN)
+						g.eval.Invalidate(sid)
+					}
+				}
+				if body.StatementId != "" {
+					return false, func() {
+						doc, _ := g.iamStore.GetResourcePolicy(ctx, sid, busARN)
+						if doc == nil {
+							return
+						}
+						kept := make([]iam.Statement, 0, len(doc.Statement))
+						for _, existing := range doc.Statement {
+							if existing.Sid != body.StatementId {
+								kept = append(kept, existing)
+							}
+						}
+						if len(kept) == 0 {
+							_ = g.iamStore.DeleteResourcePolicy(ctx, sid, busARN)
+						} else {
+							doc.Statement = kept
+							_ = g.iamStore.SetResourcePolicy(ctx, sid, busARN, *doc)
+						}
+						g.eval.Invalidate(sid)
+					}
+				}
+			}
+		}
+	}
+	if p.Service == "logs" {
+		switch p.Operation {
+		case "PutResourcePolicy":
+			var body struct {
+				PolicyName     string `json:"policyName"`
+				PolicyDocument string `json:"policyDocument"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil && body.PolicyName != "" && body.PolicyDocument != "" {
+				polARN := fmt.Sprintf("arn:aws:logs:%s:%s:resource-policy:%s", p.Region, accountID, body.PolicyName)
+				var doc iam.PolicyDoc
+				if json.Unmarshal([]byte(body.PolicyDocument), &doc) == nil {
+					ctx := r.Context()
+					return false, func() {
+						_ = g.iamStore.SetResourcePolicy(ctx, sid, polARN, doc)
+						g.eval.Invalidate(sid)
+					}
+				}
+			}
+		case "DeleteResourcePolicy":
+			var body struct {
+				PolicyName string `json:"policyName"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil && body.PolicyName != "" {
+				polARN := fmt.Sprintf("arn:aws:logs:%s:%s:resource-policy:%s", p.Region, accountID, body.PolicyName)
+				ctx := r.Context()
+				return false, func() {
+					_ = g.iamStore.DeleteResourcePolicy(ctx, sid, polARN)
+					g.eval.Invalidate(sid)
+				}
+			}
+		}
+	}
+	return false, nil
+}
+
+func isAWSAccountID(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	for i := 0; i < 12; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseFormOrQuery(p *ParsedRequest, r *http.Request) (url.Values, error) {
+	if len(bytes.TrimSpace(p.RawBody)) > 0 {
+		return url.ParseQuery(string(p.RawBody))
+	}
+	return url.ParseQuery(r.URL.RawQuery)
+}
+
+func extractSQSQueueURLFromBody(p *ParsedRequest, r *http.Request) string {
+	if p.Protocol == "json-1.1" {
+		var body struct {
+			QueueUrl string `json:"QueueUrl"`
+		}
+		if json.Unmarshal(p.RawBody, &body) == nil {
+			return body.QueueUrl
+		}
+		return ""
+	}
+	if vals, err := parseFormOrQuery(p, r); err == nil {
+		return vals.Get("QueueUrl")
+	}
+	return ""
+}
+
+func parseSQSQueueURL(qURL, fallbackRegion, fallbackAccount string) (region, accountID, queueName string) {
+	region = fallbackRegion
+	accountID = fallbackAccount
+	u, err := url.Parse(qURL)
+	if err != nil {
+		queueName = qURL[strings.LastIndex(qURL, "/")+1:]
+		return
+	}
+	host := u.Hostname()
+	if strings.HasPrefix(host, "sqs.") && strings.Contains(host, ".amazonaws.com") {
+		rest := strings.TrimPrefix(host, "sqs.")
+		if r, _, ok := strings.Cut(rest, "."); ok && r != "" {
+			region = r
+		}
+	}
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(segs) == 0 || segs[len(segs)-1] == "" {
+		return
+	}
+	queueName = segs[len(segs)-1]
+	if len(segs) >= 2 && isAWSAccountID(segs[len(segs)-2]) {
+		accountID = segs[len(segs)-2]
+	}
+	if len(segs) >= 4 && segs[0] == "queue" && segs[1] != "" {
+		region = segs[1]
+	}
+	return
+}
+
+func extractTargetAccount(resARN, fallbackAccount string, s3OwnerLookup func(bucket string) string) string {
+	if strings.HasPrefix(resARN, "arn:aws:s3:::") && s3OwnerLookup != nil {
+		rest := strings.TrimPrefix(resARN, "arn:aws:s3:::")
+		bucket, _, _ := strings.Cut(rest, "/")
+		if bucket != "" {
+			if owner := s3OwnerLookup(bucket); owner != "" {
+				return owner
+			}
+		}
+		return fallbackAccount
+	}
+	if strings.HasPrefix(resARN, "arn:") {
+		parts := strings.Split(resARN, ":")
+		if len(parts) >= 5 && parts[4] != "" && parts[4] != "*" && parts[4] != "aws" {
+			return parts[4]
+		}
+	}
+	return fallbackAccount
+}
+
+func (g *Gateway) lookupS3BucketOwner(ctx context.Context, sid, callerAcct, bucket string) string {
+	if g.iamStore == nil || bucket == "" {
+		return callerAcct
+	}
+	if callerAcct != "" {
+		if doc, _ := g.iamStore.GetResourcePolicy(ctx, sid, fmt.Sprintf("arn:aws:s3::%s:%s", callerAcct, bucket)); doc != nil {
+			return callerAcct
+		}
+	}
+	all, err := g.iamStore.ListResourcePolicies(ctx, sid)
+	if err != nil {
+		return callerAcct
+	}
+	suffix := ":" + bucket
+	owner := ""
+	for arn := range all {
+		if !strings.HasPrefix(arn, "arn:aws:s3::") || strings.HasPrefix(arn, "arn:aws:s3:::") {
+			continue
+		}
+		if !strings.HasSuffix(arn, suffix) {
+			continue
+		}
+		rest := strings.TrimPrefix(arn, "arn:aws:s3::")
+		acct, b, ok := strings.Cut(rest, ":")
+		if !ok || b != bucket || acct == "" {
+			continue
+		}
+		if owner != "" && owner != acct {
+			// Ambiguous across multiple accounts; fall back to caller account.
+			return callerAcct
+		}
+		owner = acct
+	}
+	if owner != "" {
+		return owner
+	}
+	return callerAcct
 }
 
 func isS3ObjectDataOp(p *ParsedRequest) bool {
@@ -636,11 +1064,42 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	g.syncExecutionRolesToEmulator(r.Context(), r, inst, p, sid, accountID, body)
 	g.syncBucketPoliciesToEmulator(r.Context(), inst, p, sid, accountID, body)
 	skipRewrite := isS3ObjectDataOp(p)
+	isCBOR := p.Protocol == smithyRPCV2CBORProtocol
 	normBody := body
-	if !skipRewrite {
-		normBody = NormalizeAccountID(normBody, r.Header.Get("Content-Type"), accountID, emulatorDefaultAccount)
+	reqCT := r.Header.Get("Content-Type")
+	if isCBOR {
+		jsonBody, err := marshalCBORPayloadAsJSON(body)
+		if err != nil {
+			writeCBORError(w, http.StatusBadRequest, "SerializationException", err.Error())
+			return
+		}
+		normBody = jsonBody
+		reqCT = "application/x-amz-json-1.0"
 	}
-	targetURL := strings.TrimRight(inst.BaseURL, "/") + r.URL.RequestURI()
+	if !skipRewrite {
+		normBody = NormalizeAccountID(normBody, reqCT, accountID, emulatorDefaultAccount)
+	}
+
+	reqPath := r.URL.EscapedPath()
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	rawQuery := stripSigV4QueryParams(r.URL.RawQuery)
+	if isCBOR {
+		reqPath = "/"
+		rawQuery = ""
+	} else if p.Service == "s3" && p.IsVirtualHosted && p.Bucket != "" {
+		if !strings.HasPrefix(reqPath, "/") {
+			reqPath = "/" + reqPath
+		}
+		reqPath = "/" + url.PathEscape(p.Bucket) + reqPath
+	}
+	reqURI := reqPath
+	if rawQuery != "" {
+		reqURI += "?" + rawQuery
+	}
+
+	targetURL := strings.TrimRight(inst.BaseURL, "/") + reqURI
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(normBody))
 	if err != nil {
 		writeProtocolError(w, p.Protocol, http.StatusInternalServerError, "InternalError", err.Error())
@@ -648,17 +1107,35 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	}
 	outReq.ContentLength = int64(len(normBody))
 	for k, vals := range r.Header {
-		switch strings.ToLower(k) {
+		lk := strings.ToLower(k)
+		switch lk {
 		case "authorization", "host", "content-length", "x-amz-date", "x-amz-security-token", "x-amz-content-sha256", "x-arena-session", "x-arena-source-vpce":
 			continue
-		case "content-encoding", "x-amz-decoded-content-length", "x-amz-trailer", "x-amz-sdk-checksum-algorithm", "transfer-encoding":
+		case "smithy-protocol", "content-type", "accept", "x-amz-target", "x-amzn-query-mode",
+			"content-md5", "x-amz-crc32", "x-amz-sdk-checksum-algorithm":
+			if isCBOR {
+				continue
+			}
+			if lk == "x-amz-sdk-checksum-algorithm" && isChunked {
+				continue
+			}
+		case "content-encoding", "x-amz-decoded-content-length", "x-amz-trailer", "transfer-encoding":
 			if isChunked {
 				continue
 			}
 		}
+		if isCBOR && strings.HasPrefix(lk, "x-amz-checksum-") {
+			continue
+		}
 		for _, v := range vals {
 			outReq.Header.Add(k, v)
 		}
+	}
+	if isCBOR {
+		outReq.Header.Set("X-Amz-Target", p.TargetPrefix+"."+p.Operation)
+		outReq.Header.Set("Content-Type", "application/x-amz-json-1.0")
+		outReq.Header.Set("X-Amzn-Query-Mode", "true")
+		outReq.Header.Set("Accept", "application/json")
 	}
 	SignRequestV4(outReq, normBody, inst.AccessKeyID, inst.SecretAccessKey, p.Region, p.Service, time.Now().UTC())
 
@@ -690,6 +1167,22 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 			respBody = transformed
 		}
 	}
+	if isCBOR {
+		cborResp, err := transcodeJSONToCBOR(respBody)
+		if err != nil {
+			if resp.StatusCode >= 400 {
+				writeCBORError(w, resp.StatusCode, "InternalFailure", truncateCBORErrorMessage(respBody))
+				return
+			}
+			writeCBORError(w, http.StatusBadGateway, "SerializationException", "failed encoding emulator response as CBOR: "+err.Error())
+			return
+		}
+		resp.Header.Del("X-Amz-Crc32")
+		resp.Header.Del("Content-Md5")
+		resp.Header.Set("Content-Type", "application/cbor")
+		resp.Header.Set("Smithy-Protocol", "rpc-v2-cbor")
+		respBody = cborResp
+	}
 
 	for k, vals := range resp.Header {
 		switch strings.ToLower(k) {
@@ -715,7 +1208,34 @@ func writeProtocolError(w http.ResponseWriter, protocol string, status int, code
 	writeServiceProtocolError(w, "", protocol, status, code, message)
 }
 
+func stripSigV4QueryParams(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return rawQuery
+	}
+	removed := false
+	for k := range q {
+		switch strings.ToLower(k) {
+		case "x-amz-algorithm", "x-amz-credential", "x-amz-date", "x-amz-expires",
+			"x-amz-signedheaders", "x-amz-signature", "x-amz-security-token":
+			delete(q, k)
+			removed = true
+		}
+	}
+	if !removed {
+		return rawQuery
+	}
+	return q.Encode()
+}
+
 func writeServiceProtocolError(w http.ResponseWriter, service, protocol string, status int, code, message string) {
+	if protocol == smithyRPCV2CBORProtocol {
+		writeCBORError(w, status, code, message)
+		return
+	}
 	if protocol == "json-1.1" || protocol == "rest-json" {
 		ct := "application/x-amz-json-1.1"
 		if protocol == "rest-json" {
@@ -743,4 +1263,26 @@ func writeServiceProtocolError(w http.ResponseWriter, service, protocol string, 
 		return
 	}
 	_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>%s</Message><RequestId>req-arena</RequestId></Error>`, code, b.String())
+}
+
+func isGlobalService(service string) bool {
+	switch service {
+	case "iam", "sts", "organizations", "cloudfront", "route53", "controltower":
+		return true
+	default:
+		return false
+	}
+}
+
+func isWAFv2CloudFront(parsed *ParsedRequest, r *http.Request) bool {
+	if parsed == nil || parsed.Service != "wafv2" || parsed.Region != "us-east-1" {
+		return false
+	}
+	var wf struct {
+		Scope string `json:"Scope"`
+	}
+	if len(parsed.RawBody) > 0 && json.Unmarshal(parsed.RawBody, &wf) == nil && wf.Scope != "" {
+		return strings.EqualFold(wf.Scope, "CLOUDFRONT")
+	}
+	return r != nil && strings.EqualFold(r.URL.Query().Get("Scope"), "CLOUDFRONT")
 }

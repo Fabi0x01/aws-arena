@@ -151,7 +151,28 @@ func (s *Service) HandleTokenReview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	cl, exists, _ := s.store.GetCluster(ctx, sid, clusterName)
+	credReg := credParts[2]
+	var cl Cluster
+	exists := false
+	if credReg != "" {
+		cl, exists, _ = s.store.GetCluster(ctx, sid, caller.AccountID, credReg, clusterName)
+	} else {
+		all, _ := s.store.ListClusters(ctx, sid, caller.AccountID)
+		for _, c := range all {
+			if c.Name != clusterName {
+				continue
+			}
+			if hookSecret != "" && c.WebhookSecret != "" && hmac.Equal([]byte(hookSecret), []byte(c.WebhookSecret)) {
+				cl = c
+				exists = true
+				break
+			}
+			if !exists {
+				cl = c
+				exists = true
+			}
+		}
+	}
 	if !exists || cl.AccountID != caller.AccountID {
 		writeTokenReview(w, apiVer, false, "", nil, "cluster not found or account mismatch")
 		return
@@ -164,10 +185,10 @@ func (s *Service) HandleTokenReview(w http.ResponseWriter, r *http.Request) {
 	canonARN := canonicalIAMPrincipal(caller.PrincipalARN)
 	entryID := accessEntryID(clusterName, canonARN)
 	var entry AccessEntry
-	_, _, foundEntry, _ := s.store.GetJSON(ctx, sid, "access_entry", entryID, &entry)
+	_, _, foundEntry, _ := s.store.GetJSON(ctx, sid, cl.AccountID, cl.Region, "access_entry", entryID, &entry)
 	if !foundEntry {
 		// Also check exact ARN in case an entry was registered with a specific assumed-role ARN.
-		_, _, foundEntry, _ = s.store.GetJSON(ctx, sid, "access_entry", accessEntryID(clusterName, caller.PrincipalARN), &entry)
+		_, _, foundEntry, _ = s.store.GetJSON(ctx, sid, cl.AccountID, cl.Region, "access_entry", accessEntryID(clusterName, caller.PrincipalARN), &entry)
 		if !foundEntry {
 			writeTokenReview(w, apiVer, false, "", nil, "no EKS access entry for principal "+canonARN)
 			return
@@ -191,7 +212,7 @@ func (s *Service) HandleTokenReview(w http.ResponseWriter, r *http.Request) {
 
 	policies, _ := ListTyped[AssociatedAccessPolicy](ctx, s.store, sid, cl.AccountID, "access_policy")
 	for _, pol := range policies {
-		if pol.ClusterName != clusterName || canonicalIAMPrincipal(pol.PrincipalArn) != canonicalIAMPrincipal(entry.PrincipalArn) {
+		if pol.ClusterName != clusterName || (cl.Region != "" && pol.Region != "" && pol.Region != cl.Region) || canonicalIAMPrincipal(pol.PrincipalArn) != canonicalIAMPrincipal(entry.PrincipalArn) {
 			continue
 		}
 		if pol.PolicyArn == "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy" && pol.AccessScope.Type == "cluster" {

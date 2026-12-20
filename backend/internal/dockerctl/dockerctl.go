@@ -51,6 +51,8 @@ type Client interface {
 	EnsureVolume(ctx context.Context, name string, labels map[string]string) error
 	RemoveVolume(ctx context.Context, name string) error
 	Exec(ctx context.Context, containerID string, cmd []string) (stdout, stderr string, code int, err error)
+	ExecInteractive(ctx context.Context, containerID string, cmd, env []string, rows, cols int) (PTYSession, error)
+	ResizeExec(ctx context.Context, execID string, rows, cols int) error
 	ListByLabel(ctx context.Context, key, val string) (containers, networks, volumes []string, err error)
 	HostBridgeCIDRs(ctx context.Context) ([]string, error)
 	ContainerPID(ctx context.Context, idOrName string) (int, error)
@@ -73,8 +75,14 @@ type MobyClient struct {
 // NewMobyClient connects to DOCKER_HOST (unix://...) or /var/run/docker.sock.
 func NewMobyClient() (*MobyClient, error) {
 	sock := "/var/run/docker.sock"
-	if dh := strings.TrimSpace(os.Getenv("DOCKER_HOST")); strings.HasPrefix(dh, "unix://") {
+	if dh := strings.TrimSpace(os.Getenv("DOCKER_HOST")); dh != "" {
+		if !strings.HasPrefix(dh, "unix://") {
+			return nil, fmt.Errorf("unsupported DOCKER_HOST %q: only unix:// sockets are supported", dh)
+		}
 		sock = strings.TrimPrefix(dh, "unix://")
+		if sock == "" {
+			return nil, fmt.Errorf("invalid DOCKER_HOST %q: empty unix socket path", dh)
+		}
 	}
 	dialer := &net.Dialer{}
 	tr := &http.Transport{

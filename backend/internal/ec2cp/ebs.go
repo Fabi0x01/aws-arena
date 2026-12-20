@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -301,11 +302,43 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 
 	case "DescribeVolumes":
 		vols, _ := ListTypedByAccount[Volume](ctx, s.store, sid, acct, "volume")
-		var items strings.Builder
+		ids := parseListParam(f, "VolumeId")
+		filters := parseEC2Filters(f)
+		matched := make([]Volume, 0, len(vols))
 		for _, v := range vols {
 			if reg != "" && v.Region != "" && v.Region != reg {
 				continue
 			}
+			if len(ids) > 0 && !slices.Contains(ids, v.ID) {
+				continue
+			}
+			vt := v.VolumeType
+			if vt == "" {
+				vt = "gp3"
+			}
+			if !matchFilter(filters, "volume-id", v.ID) ||
+				!matchFilter(filters, "status", v.State) ||
+				!matchFilter(filters, "size", strconv.Itoa(v.SizeGB)) ||
+				!matchFilter(filters, "volume-type", vt) ||
+				!matchFilter(filters, "availability-zone", v.AvailabilityZone) ||
+				!matchTagFilters(filters, v.Tags) {
+				continue
+			}
+			if _, ok := filters["attachment.instance-id"]; ok {
+				if v.InstanceID == "" || !matchFilter(filters, "attachment.instance-id", v.InstanceID) {
+					continue
+				}
+			}
+			matched = append(matched, v)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 500)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, v := range page {
 			vt := v.VolumeType
 			if vt == "" {
 				vt = "gp3"
@@ -317,7 +350,7 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 			fmt.Fprintf(&items, `<item><volumeId>%s</volumeId><size>%d</size><volumeType>%s</volumeType><iops>%d</iops><availabilityZone>%s</availabilityZone><status>%s</status><encrypted>%t</encrypted><kmsKeyId>%s</kmsKeyId><attachmentSet>%s</attachmentSet>%s</item>`,
 				v.ID, v.SizeGB, xmlEsc(vt), v.Iops, xmlEsc(v.AvailabilityZone), v.State, v.Encrypted, xmlEsc(v.KmsKeyID), attXML, formatTagSet(v.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVolumesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><volumeSet>%s</volumeSet></DescribeVolumesResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVolumesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><volumeSet>%s</volumeSet>%s</DescribeVolumesResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DeleteVolume":
@@ -398,15 +431,55 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 
 	case "DescribeSnapshots":
 		snaps, _ := ListTypedByAccount[Snapshot](ctx, s.store, sid, acct, "snapshot")
-		var items strings.Builder
+		ids := parseListParam(f, "SnapshotId")
+		owners := parseListParam(f, "Owner")
+		filters := parseEC2Filters(f)
+		matched := make([]Snapshot, 0, len(snaps))
 		for _, sn := range snaps {
 			if reg != "" && sn.Region != "" && sn.Region != reg {
 				continue
 			}
+			if len(ids) > 0 && !slices.Contains(ids, sn.ID) {
+				continue
+			}
+			owner := sn.AccountID
+			if owner == "" {
+				owner = acct
+			}
+			if len(owners) > 0 {
+				okOwner := false
+				for _, ow := range owners {
+					if ow == owner || (ow == "self" && owner == acct) {
+						okOwner = true
+						break
+					}
+				}
+				if !okOwner {
+					continue
+				}
+			}
+			if !matchFilter(filters, "snapshot-id", sn.ID) ||
+				!matchFilter(filters, "volume-id", sn.VolumeID) ||
+				!matchFilter(filters, "status", sn.State) ||
+				!matchFilter(filters, "owner-id", owner) ||
+				!matchFilter(filters, "description", sn.Description) ||
+				!matchTagFilters(filters, sn.Tags) {
+				continue
+			}
+			matched = append(matched, sn)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, sn := range page {
 			fmt.Fprintf(&items, `<item><snapshotId>%s</snapshotId><volumeId>%s</volumeId><volumeSize>%d</volumeSize><status>%s</status><encrypted>%t</encrypted><description>%s</description>%s</item>`,
 				sn.ID, sn.VolumeID, sn.SizeGB, sn.State, sn.Encrypted, xmlEsc(sn.Description), formatTagSet(sn.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSnapshotsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><snapshotSet>%s</snapshotSet></DescribeSnapshotsResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeSnapshotsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><snapshotSet>%s</snapshotSet>%s</DescribeSnapshotsResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DeleteSnapshot":

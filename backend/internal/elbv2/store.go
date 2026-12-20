@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -29,18 +30,34 @@ func ownsAccount(resAcct, callerAcct string) bool {
 	return resAcct == "" || callerAcct == "" || resAcct == callerAcct
 }
 
+func sameRegion(itemReg, reqReg string) bool {
+	return reqReg == "" || itemReg == "" || itemReg == reqReg
+}
+
 func (s *Store) Put(ctx context.Context, sid, acct, reg, kind, id string, val any) error {
 	raw, err := json.Marshal(val)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.DB().ExecContext(ctx,
+	res, err := s.db.DB().ExecContext(ctx,
 		`INSERT INTO elbv2_resources (session_id, account_id, region, kind, id, data_json, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(session_id, kind, id) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at`,
+		 ON CONFLICT(session_id, kind, id) DO UPDATE SET
+		   account_id=CASE WHEN elbv2_resources.account_id='' THEN excluded.account_id ELSE elbv2_resources.account_id END,
+		   region=CASE WHEN elbv2_resources.region='' THEN excluded.region ELSE elbv2_resources.region END,
+		   data_json=excluded.data_json,
+		   updated_at=excluded.updated_at
+		 WHERE (elbv2_resources.account_id = '' OR elbv2_resources.account_id = excluded.account_id)
+		   AND (elbv2_resources.region = '' OR elbv2_resources.region = excluded.region)`,
 		sid, acct, reg, kind, id, string(raw), time.Now().UTC().Format(time.RFC3339),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("cross-account or cross-region resource overwrite denied for %s/%s", kind, id)
+	}
+	return nil
 }
 
 func (s *Store) Get(ctx context.Context, sid, kind, id string, out any) (bool, error) {

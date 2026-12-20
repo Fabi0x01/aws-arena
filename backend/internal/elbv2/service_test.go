@@ -130,8 +130,8 @@ func TestELBv2HealthCheckRoutingIsolationAndTCPProxy(t *testing.T) {
 	// Cross-account CreateListener pointing to Account 1 TargetGroup must be rejected.
 	_ = ec2Store.Put(ctx, sid, acct2, "us-east-1", "vpc", "vpc-2", ec2cp.VPC{ID: "vpc-2", AccountID: acct2, Region: "us-east-1", CidrBlock: "10.2.0.0/16"})
 	_ = ec2Store.Put(ctx, sid, acct2, "us-east-1", "subnet", "sub-2", ec2cp.Subnet{ID: "sub-2", VpcID: "vpc-2", AccountID: acct2, Region: "us-east-1", CidrBlock: "10.2.1.0/24"})
-	if dupLB := call(c2, url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"web"}, "Subnets.member.1": {"sub-2"}}); dupLB.Code != http.StatusBadRequest {
-		t.Fatalf("expected cross-account duplicate DNSName rejected, got %d", dupLB.Code)
+	if dupLB := call(c1, url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"web"}, "Subnets.member.1": {"sub-1"}}); dupLB.Code != http.StatusBadRequest {
+		t.Fatalf("expected same-account same-region duplicate DNSName rejected, got %d", dupLB.Code)
 	}
 	lb2Rec := call(c2, url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"evil"}, "Subnets.member.1": {"sub-2"}})
 	lb2ARN := extractTag(lb2Rec.Body.String(), "LoadBalancerArn")

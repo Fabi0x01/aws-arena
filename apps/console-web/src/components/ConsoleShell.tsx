@@ -88,6 +88,7 @@ export function ConsoleShell({
   const {
     route,
     navigate,
+    activeRegion,
     flashItems,
     splitPanel,
     splitPanelOpen,
@@ -96,6 +97,29 @@ export function ConsoleShell({
     setToolsOpen,
     helpTopic,
   } = useConsole();
+
+  const isCloudShellTarget = Boolean(
+    shellTarget &&
+      (shellTarget.path === "/ws/terminal/cloudshell" ||
+        shellTarget.path.startsWith("/ws/terminal/cloudshell?")),
+  );
+  const drawerTargetPath = (() => {
+    if (!shellTarget) return "";
+    if (!isCloudShellTarget) return shellTarget.path;
+    const qIdx = shellTarget.path.indexOf("?");
+    const basePath = qIdx === -1 ? shellTarget.path : shellTarget.path.slice(0, qIdx);
+    const params = new URLSearchParams(qIdx === -1 ? "" : shellTarget.path.slice(qIdx + 1));
+    if (activeRegion) {
+      params.set("region", activeRegion);
+    }
+    const qs = params.toString();
+    return qs ? `${basePath}?${qs}` : basePath;
+  })();
+  const drawerKey = shellTarget
+    ? isCloudShellTarget
+      ? `${drawerTargetPath}|${session.principal_arn}`
+      : drawerTargetPath
+    : "closed";
 
   const [switchOpen, setSwitchOpen] = useState(false);
   const [navOpen, setNavOpen] = useState(true);
@@ -134,7 +158,12 @@ export function ConsoleShell({
         manifest={manifest}
         onRoleChanged={onRoleChanged}
         onOpenSwitchRole={() => setSwitchOpen(true)}
-        onOpenCloudShell={() => onOpenShell({ path: "/ws/terminal/cloudshell", title: "CloudShell" })}
+        onOpenCloudShell={() =>
+          onOpenShell({
+            path: `/ws/terminal/cloudshell?region=${encodeURIComponent(activeRegion)}`,
+            title: "CloudShell",
+          })
+        }
       />
       <AppLayoutToolbar
         headerSelector="#aws-arena-top-chrome"
@@ -219,8 +248,9 @@ export function ConsoleShell({
         }
       />
       <CloudShellDrawer
+        key={drawerKey}
         open={Boolean(shellTarget)}
-        targetPath={shellTarget?.path || ""}
+        targetPath={drawerTargetPath}
         title={shellTarget?.title || "CloudShell"}
         onClose={() => onOpenShell(null)}
       />
