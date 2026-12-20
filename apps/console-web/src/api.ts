@@ -1,10 +1,36 @@
 import type { CapabilityManifest } from "./capabilities";
 
 export class SessionExpiredError extends Error {
+  status = 410;
   constructor() {
     super("session_expired");
   }
 }
+
+export class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  if (error instanceof SessionExpiredError) return false;
+  if (error && typeof error === "object" && "status" in error) {
+    const status = (error as { status?: unknown }).status;
+    if (status === 401 || status === 403 || status === 404 || status === 410) {
+      return false;
+    }
+  }
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  if (/\b(API|HTTP)\s+(401|403|404|410)\b/i.test(msg)) return false;
+  return failureCount < 1;
+}
+
+export type HomeCounts = Record<string, number | Record<string, string> | undefined> & {
+  errors?: Record<string, string>;
+};
 
 export interface AccountOption {
   id: string;
@@ -140,7 +166,7 @@ export interface CTOverview {
 export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(path, { credentials: "same-origin", signal });
   if (res.status === 410) throw new SessionExpiredError();
-  if (!res.ok) throw new Error(`API ${res.status}: ${await res.text()}`);
+  if (!res.ok) throw new HttpError(res.status, `API ${res.status}: ${await res.text()}`);
   return (await res.json()) as T;
 }
 
@@ -153,7 +179,7 @@ export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
   });
   if (res.status === 410) throw new SessionExpiredError();
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error((data as { error?: string })?.error || `HTTP ${res.status}`);
+  if (!res.ok) throw new HttpError(res.status, (data as { error?: string })?.error || `HTTP ${res.status}`);
   return data as T;
 }
 
@@ -166,7 +192,7 @@ export async function apiPut<T>(path: string, body?: unknown): Promise<T> {
   });
   if (res.status === 410) throw new SessionExpiredError();
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error((data as { error?: string })?.error || `HTTP ${res.status}`);
+  if (!res.ok) throw new HttpError(res.status, (data as { error?: string })?.error || `HTTP ${res.status}`);
   return data as T;
 }
 
@@ -178,7 +204,7 @@ function withRegion(path: string, region?: string): string {
 
 export const fetchCapabilities = () => apiGet<CapabilityManifest>("/api/console/capabilities");
 export const fetchSession = (region?: string) => apiGet<SessionInfo>(withRegion("/api/console/session", region));
-export const fetchHomeCounts = (region?: string) => apiGet<Record<string, number>>(withRegion("/api/console/home", region));
+export const fetchHomeCounts = (region?: string) => apiGet<HomeCounts>(withRegion("/api/console/home", region));
 export const searchResources = (q: string, region?: string, signal?: AbortSignal) =>
   apiGet<{ items: SearchResultItem[]; region: string }>(
     withRegion(`/api/console/search?q=${encodeURIComponent(q)}`, region),
@@ -260,6 +286,7 @@ export interface ECROverview {
   policies: Record<string, string>;
   lifecycle_policies?: Record<string, string>;
   tags?: Record<string, Record<string, string>>;
+  errors?: Record<string, string>;
 }
 
 export interface ECSTag {
@@ -339,6 +366,7 @@ export interface ECSOverview {
   tasks: ECSTask[];
   task_definitions: ECSTaskDef[];
   families?: string[];
+  errors?: Record<string, string>;
 }
 
 export interface EKSCluster {
@@ -405,6 +433,7 @@ export interface EKSOverview {
   access_entries: EKSAccessEntry[];
   policies: EKSPolicyAssoc[];
   addons?: EKSAddon[];
+  errors?: Record<string, string>;
 }
 
 export interface EKSWorkloads {
@@ -457,6 +486,7 @@ export interface EventSourceMapping {
 export interface LambdaOverview {
   functions: LambdaFunction[];
   event_sources: EventSourceMapping[];
+  errors?: Record<string, string>;
 }
 
 export interface LoadBalancer {
@@ -518,6 +548,7 @@ export interface ELBv2Overview {
   target_groups: TargetGroup[];
   listeners: ELBListener[];
   rules: ELBRule[];
+  errors?: Record<string, string>;
 }
 
 export interface EdgeOverview {

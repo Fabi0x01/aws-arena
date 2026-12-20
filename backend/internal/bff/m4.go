@@ -21,50 +21,110 @@ func (h *Handler) registerM4Routes() {
 			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
 			return
 		}
-		acct := h.activeAccountID(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
 		reg := h.resolveRegion(r, sess)
-		if h.deps.ECR == nil {
+		endpoint := "127.0.0.1:5000"
+		if h.deps.ECR != nil && h.deps.ECR.Endpoint() != "" {
+			endpoint = h.deps.ECR.Endpoint()
+		}
+		errs := map[string]string{}
+		repos := []ecr.Repository{}
+		images := map[string][]ecr.ImageRecord{}
+		policies := map[string]string{}
+		lifecyclePolicies := map[string]string{}
+		tags := map[string]map[string]string{}
+		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusOK, map[string]any{
-				"registry_endpoint":  "127.0.0.1:5000",
-				"repositories":       []any{},
-				"images":             map[string]any{},
-				"policies":           map[string]string{},
-				"lifecycle_policies": map[string]string{},
-				"tags":               map[string]map[string]string{},
+				"registry_endpoint":  endpoint,
+				"repositories":       repos,
+				"images":             images,
+				"policies":           policies,
+				"lifecycle_policies": lifecyclePolicies,
+				"tags":               tags,
+				"errors":             errs,
 			})
 			return
 		}
-		repos, _ := h.deps.ECR.Store().ListRepos(r.Context(), sess.ID, acct, reg)
-		if repos == nil {
-			repos = []ecr.Repository{}
+		ctx := r.Context()
+		if code, body := h.ecrCall(ctx, caller, reg, "DescribeRepositories", map[string]any{}); code < 400 {
+			var parsed struct {
+				Repositories []ecr.Repository `json:"repositories"`
+			}
+			if json.Unmarshal([]byte(body), &parsed) == nil && parsed.Repositories != nil {
+				repos = parsed.Repositories
+			}
+		} else {
+			errs["repositories"] = body
 		}
-		images := make(map[string][]ecr.ImageRecord, len(repos))
-		policies := make(map[string]string, len(repos))
-		lifecyclePolicies := make(map[string]string, len(repos))
-		tags := make(map[string]map[string]string, len(repos))
 		for _, repo := range repos {
-			imgs, _ := h.deps.ECR.Store().ListImagesGrouped(r.Context(), sess.ID, acct, reg, repo.RepositoryName)
-			if imgs == nil {
-				imgs = []ecr.ImageRecord{}
+			imgs := []ecr.ImageRecord{}
+			if code, body := h.ecrCall(ctx, caller, reg, "DescribeImages", map[string]any{"repositoryName": repo.RepositoryName}); code < 400 {
+				var parsed struct {
+					ImageDetails []ecr.ImageRecord `json:"imageDetails"`
+				}
+				if json.Unmarshal([]byte(body), &parsed) == nil && parsed.ImageDetails != nil {
+					imgs = parsed.ImageDetails
+				}
+			} else if _, exists := errs["images"]; !exists {
+				errs["images"] = body
 			}
 			images[repo.RepositoryName] = imgs
-			if p := h.deps.ECR.GetRepositoryPolicyText(r.Context(), sess.ID, repo.RepositoryArn); p != "" {
-				policies[repo.RepositoryName] = p
+
+			if code, body := h.ecrCall(ctx, caller, reg, "GetRepositoryPolicy", map[string]any{"repositoryName": repo.RepositoryName}); code < 400 {
+				var parsed struct {
+					PolicyText string `json:"policyText"`
+				}
+				if json.Unmarshal([]byte(body), &parsed) == nil && parsed.PolicyText != "" {
+					policies[repo.RepositoryName] = parsed.PolicyText
+				}
+			} else if !isAWSErrorCode(body, "RepositoryPolicyNotFoundException") {
+				if _, exists := errs["policies"]; !exists {
+					errs["policies"] = body
+				}
 			}
-			if repo.LifecyclePolicyText != "" {
-				lifecyclePolicies[repo.RepositoryName] = repo.LifecyclePolicyText
+
+			if code, body := h.ecrCall(ctx, caller, reg, "GetLifecyclePolicy", map[string]any{"repositoryName": repo.RepositoryName}); code < 400 {
+				var parsed struct {
+					LifecyclePolicyText string `json:"lifecyclePolicyText"`
+				}
+				if json.Unmarshal([]byte(body), &parsed) == nil && parsed.LifecyclePolicyText != "" {
+					lifecyclePolicies[repo.RepositoryName] = parsed.LifecyclePolicyText
+				}
+			} else if !isAWSErrorCode(body, "LifecyclePolicyNotFoundException") {
+				if _, exists := errs["lifecycle_policies"]; !exists {
+					errs["lifecycle_policies"] = body
+				}
 			}
-			if len(repo.Tags) > 0 {
-				tags[repo.RepositoryName] = repo.Tags
+
+			if repo.RepositoryArn != "" {
+				if code, body := h.ecrCall(ctx, caller, reg, "ListTagsForResource", map[string]any{"resourceArn": repo.RepositoryArn}); code < 400 {
+					var parsed struct {
+						Tags []ecr.Tag `json:"tags"`
+					}
+					if json.Unmarshal([]byte(body), &parsed) == nil && len(parsed.Tags) > 0 {
+						tm := make(map[string]string, len(parsed.Tags))
+						for _, t := range parsed.Tags {
+							if t.Key != "" {
+								tm[t.Key] = t.Value
+							}
+						}
+						if len(tm) > 0 {
+							tags[repo.RepositoryName] = tm
+						}
+					}
+				} else if _, exists := errs["tags"]; !exists {
+					errs["tags"] = body
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"registry_endpoint":  h.deps.ECR.Endpoint(),
+			"registry_endpoint":  endpoint,
 			"repositories":       repos,
 			"images":             images,
 			"policies":           policies,
 			"lifecycle_policies": lifecyclePolicies,
 			"tags":               tags,
+			"errors":             errs,
 		})
 	})
 
@@ -75,89 +135,144 @@ func (h *Handler) registerM4Routes() {
 			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
 			return
 		}
-		acct := h.activeAccountID(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
 		reg := h.resolveRegion(r, sess)
-		if h.deps.ECS == nil {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"clusters":         []any{},
-				"services":         []any{},
-				"tasks":            []any{},
-				"task_definitions": []any{},
-				"families":         []string{},
-			})
-			return
-		}
-		ctx := r.Context()
-		clusters, _ := ecs.ListTyped[ecs.Cluster](ctx, h.deps.ECS.Store(), sess.ID, acct, "cluster")
-		services, _ := ecs.ListTyped[ecs.ServiceDef](ctx, h.deps.ECS.Store(), sess.ID, acct, "service")
-		tasks, _ := h.deps.ECS.Store().ListTasks(ctx, sess.ID, acct)
-		taskDefs, _ := ecs.ListTyped[ecs.TaskDefinition](ctx, h.deps.ECS.Store(), sess.ID, acct, "taskdef")
-		clusters = filterRegionSlice(clusters, reg, func(x ecs.Cluster) string { return x.Region })
-		services = filterRegionSlice(services, reg, func(x ecs.ServiceDef) string { return x.Region })
-		tasks = filterRegionSlice(tasks, reg, func(x ecs.Task) string { return x.Region })
-		taskDefs = filterRegionSlice(taskDefs, reg, func(x ecs.TaskDefinition) string { return x.Region })
-		if clusters == nil {
-			clusters = []ecs.Cluster{}
-		}
-		if services == nil {
-			services = []ecs.ServiceDef{}
-		}
-		if tasks == nil {
-			tasks = []ecs.Task{}
-		}
-		if taskDefs == nil {
-			taskDefs = []ecs.TaskDefinition{}
-		}
-		famSet := map[string]bool{}
-		families := make([]string, 0)
-		for _, td := range taskDefs {
-			if td.Family != "" && !famSet[td.Family] {
-				famSet[td.Family] = true
-				families = append(families, td.Family)
-			}
-		}
-		sort.Strings(families)
+		errs := map[string]string{}
 		type taskView struct {
 			ecs.Task
 			PrivateIP string `json:"privateIp,omitempty"`
 		}
-		tViews := make([]taskView, 0, len(tasks))
-		for _, t := range tasks {
-			tViews = append(tViews, taskView{Task: t, PrivateIP: t.PrivateIP})
+		clusters := []ecs.Cluster{}
+		services := []ecs.ServiceDef{}
+		tViews := []taskView{}
+		taskDefs := []ecs.TaskDefinition{}
+		families := []string{}
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"clusters":         clusters,
+				"services":         services,
+				"tasks":            tViews,
+				"task_definitions": taskDefs,
+				"families":         families,
+				"errors":           errs,
+			})
+			return
 		}
-		for i := range clusters {
-			for _, sv := range services {
-				if sv.ClusterArn == clusters[i].ClusterArn && sv.Status == "ACTIVE" {
-					clusters[i].ActiveServicesCount++
+		ctx := r.Context()
+		if code, body := h.ecsCall(ctx, caller, reg, "ListClusters", map[string]any{}); code < 400 {
+			var listResp struct {
+				ClusterArns []string `json:"clusterArns"`
+			}
+			if json.Unmarshal([]byte(body), &listResp) == nil && len(listResp.ClusterArns) > 0 {
+				if dCode, dBody := h.ecsCall(ctx, caller, reg, "DescribeClusters", map[string]any{"clusters": listResp.ClusterArns}); dCode < 400 {
+					var descResp struct {
+						Clusters []ecs.Cluster `json:"clusters"`
+					}
+					if json.Unmarshal([]byte(dBody), &descResp) == nil && descResp.Clusters != nil {
+						clusters = descResp.Clusters
+					}
+				} else {
+					errs["clusters"] = dBody
 				}
 			}
-			for _, t := range tasks {
-				if t.ClusterArn == clusters[i].ClusterArn {
-					if t.LastStatus == "RUNNING" {
-						clusters[i].RunningTasksCount++
-					} else if t.LastStatus == "PENDING" || t.LastStatus == "PROVISIONING" {
-						clusters[i].PendingTasksCount++
+		} else {
+			errs["clusters"] = body
+		}
+
+		for _, cl := range clusters {
+			if sCode, sBody := h.ecsCall(ctx, caller, reg, "ListServices", map[string]any{"cluster": cl.ClusterArn}); sCode < 400 {
+				var listResp struct {
+					ServiceArns []string `json:"serviceArns"`
+				}
+				if json.Unmarshal([]byte(sBody), &listResp) == nil && len(listResp.ServiceArns) > 0 {
+					if dCode, dBody := h.ecsCall(ctx, caller, reg, "DescribeServices", map[string]any{"cluster": cl.ClusterArn, "services": listResp.ServiceArns}); dCode < 400 {
+						var descResp struct {
+							Services []ecs.ServiceDef `json:"services"`
+						}
+						if json.Unmarshal([]byte(dBody), &descResp) == nil {
+							services = append(services, descResp.Services...)
+						}
+					} else if _, exists := errs["services"]; !exists {
+						errs["services"] = dBody
+					}
+				}
+			} else if _, exists := errs["services"]; !exists {
+				errs["services"] = sBody
+			}
+
+			if tCode, tBody := h.ecsCall(ctx, caller, reg, "ListTasks", map[string]any{"cluster": cl.ClusterArn}); tCode < 400 {
+				var listResp struct {
+					TaskArns []string `json:"taskArns"`
+				}
+				if json.Unmarshal([]byte(tBody), &listResp) == nil && len(listResp.TaskArns) > 0 {
+					if dCode, dBody := h.ecsCall(ctx, caller, reg, "DescribeTasks", map[string]any{"cluster": cl.ClusterArn, "tasks": listResp.TaskArns}); dCode < 400 {
+						var descResp struct {
+							Tasks []ecs.Task `json:"tasks"`
+						}
+						if json.Unmarshal([]byte(dBody), &descResp) == nil {
+							for _, t := range descResp.Tasks {
+								tViews = append(tViews, taskView{Task: t, PrivateIP: t.PrivateIP})
+							}
+						}
+					} else if _, exists := errs["tasks"]; !exists {
+						errs["tasks"] = dBody
+					}
+				}
+			} else if _, exists := errs["tasks"]; !exists {
+				errs["tasks"] = tBody
+			}
+		}
+
+		if tdCode, tdBody := h.ecsCall(ctx, caller, reg, "ListTaskDefinitions", map[string]any{}); tdCode < 400 {
+			var listResp struct {
+				TaskDefinitionArns []string `json:"taskDefinitionArns"`
+			}
+			if json.Unmarshal([]byte(tdBody), &listResp) == nil {
+				for _, arn := range listResp.TaskDefinitionArns {
+					if dCode, dBody := h.ecsCall(ctx, caller, reg, "DescribeTaskDefinition", map[string]any{"taskDefinition": arn}); dCode < 400 {
+						var descResp struct {
+							TaskDefinition ecs.TaskDefinition `json:"taskDefinition"`
+						}
+						if json.Unmarshal([]byte(dBody), &descResp) == nil && descResp.TaskDefinition.TaskDefinitionArn != "" {
+							taskDefs = append(taskDefs, descResp.TaskDefinition)
+						}
+					} else if _, exists := errs["task_definitions"]; !exists {
+						errs["task_definitions"] = dBody
 					}
 				}
 			}
+		} else {
+			errs["task_definitions"] = tdBody
 		}
-		for i := range services {
-			for _, t := range tasks {
-				if t.ClusterArn == services[i].ClusterArn && t.ServiceName == services[i].ServiceName {
-					if t.LastStatus == "RUNNING" {
-						services[i].RunningCount++
-					} else if t.LastStatus == "PENDING" || t.LastStatus == "PROVISIONING" {
-						services[i].PendingCount++
-					}
+
+		if fCode, fBody := h.ecsCall(ctx, caller, reg, "ListTaskDefinitionFamilies", map[string]any{}); fCode < 400 {
+			var famResp struct {
+				Families []string `json:"families"`
+			}
+			if json.Unmarshal([]byte(fBody), &famResp) == nil && famResp.Families != nil {
+				families = famResp.Families
+			}
+		} else {
+			errs["families"] = fBody
+		}
+		if len(families) == 0 && len(taskDefs) > 0 {
+			famSet := map[string]bool{}
+			for _, td := range taskDefs {
+				if td.Family != "" && !famSet[td.Family] {
+					famSet[td.Family] = true
+					families = append(families, td.Family)
 				}
 			}
+			sort.Strings(families)
 		}
+
 		writeJSON(w, http.StatusOK, map[string]any{
 			"clusters":         clusters,
 			"services":         services,
 			"tasks":            tViews,
 			"task_definitions": taskDefs,
 			"families":         families,
+			"errors":           errs,
 		})
 	})
 
@@ -170,6 +285,17 @@ func (h *Handler) registerM4Routes() {
 		acct := h.activeAccountID(r, sess)
 		reg := h.resolveRegion(r, sess)
 		id := r.PathValue("id")
+		if h.deps.Gateway != nil {
+			caller := h.resolveCaller(r, sess.ID)
+			if caller == nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
+				return
+			}
+			if code, respBody := h.ecsCall(r.Context(), caller, reg, "DescribeTasks", map[string]any{"tasks": []string{id}}); code >= 400 {
+				writeJSON(w, code, map[string]string{"error": respBody})
+				return
+			}
+		}
 		if h.deps.ECS == nil {
 			writeJSON(w, http.StatusOK, map[string]string{"logs": ""})
 			return
@@ -178,22 +304,6 @@ func (h *Handler) registerM4Routes() {
 		if err != nil || (reg != "" && t.Region != "" && t.Region != reg) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "task not found"})
 			return
-		}
-		if h.deps.Gateway != nil {
-			caller := h.resolveCaller(r, sess.ID)
-			if caller == nil {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
-				return
-			}
-			body, _ := json.Marshal(map[string]any{"cluster": t.ClusterArn, "tasks": []string{t.TaskArn}})
-			hdrs := map[string]string{
-				"Content-Type": "application/x-amz-json-1.1",
-				"X-Amz-Target": "AmazonEC2ContainerServiceV20141113.DescribeTasks",
-			}
-			if code, respBody := h.callGateway(r.Context(), caller, reg, "ecs", http.MethodPost, "/", hdrs, body); code >= 400 {
-				writeJSON(w, code, map[string]string{"error": respBody})
-				return
-			}
 		}
 		logs, err := h.deps.ECS.GetTaskLogs(r.Context(), sess.ID, acct, id, 200)
 		if err != nil {
@@ -210,43 +320,126 @@ func (h *Handler) registerM4Routes() {
 			writeJSON(w, http.StatusGone, map[string]string{"error": "session_expired"})
 			return
 		}
-		acct := h.activeAccountID(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
 		reg := h.resolveRegion(r, sess)
-		if h.deps.EKS == nil {
+		errs := map[string]string{}
+		clusters := []eks.Cluster{}
+		nodegroups := []eks.Nodegroup{}
+		entries := []eks.AccessEntry{}
+		policies := []eks.AssociatedAccessPolicy{}
+		addons := []eks.Addon{}
+		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusOK, map[string]any{
-				"clusters":       []any{},
-				"nodegroups":     []any{},
-				"access_entries": []any{},
-				"policies":       []any{},
-				"addons":         []any{},
+				"clusters":       clusters,
+				"nodegroups":     nodegroups,
+				"access_entries": entries,
+				"policies":       policies,
+				"addons":         addons,
+				"errors":         errs,
 			})
 			return
 		}
 		ctx := r.Context()
-		clusters, _ := h.deps.EKS.Store().ListClusters(ctx, sess.ID, acct)
-		nodegroups, _ := eks.ListTyped[eks.Nodegroup](ctx, h.deps.EKS.Store(), sess.ID, acct, "nodegroup")
-		entries, _ := eks.ListTyped[eks.AccessEntry](ctx, h.deps.EKS.Store(), sess.ID, acct, "access_entry")
-		policies, _ := eks.ListTyped[eks.AssociatedAccessPolicy](ctx, h.deps.EKS.Store(), sess.ID, acct, "access_policy")
-		addons, _ := eks.ListTyped[eks.Addon](ctx, h.deps.EKS.Store(), sess.ID, acct, "addon")
-		clusters = filterRegionSlice(clusters, reg, func(x eks.Cluster) string { return x.Region })
-		nodegroups = filterRegionSlice(nodegroups, reg, func(x eks.Nodegroup) string { return x.Region })
-		entries = filterRegionSlice(entries, reg, func(x eks.AccessEntry) string { return x.Region })
-		policies = filterRegionSlice(policies, reg, func(x eks.AssociatedAccessPolicy) string { return x.Region })
-		addons = filterRegionSlice(addons, reg, func(x eks.Addon) string { return x.Region })
-		if clusters == nil {
-			clusters = []eks.Cluster{}
+		var clusterNames []string
+		if code, body := h.callGateway(ctx, caller, reg, "eks", http.MethodGet, "/clusters", nil, nil); code < 400 {
+			var listResp struct {
+				Clusters []string `json:"clusters"`
+			}
+			if json.Unmarshal([]byte(body), &listResp) == nil {
+				clusterNames = listResp.Clusters
+			}
+		} else {
+			errs["clusters"] = body
 		}
-		if nodegroups == nil {
-			nodegroups = []eks.Nodegroup{}
-		}
-		if entries == nil {
-			entries = []eks.AccessEntry{}
-		}
-		if policies == nil {
-			policies = []eks.AssociatedAccessPolicy{}
-		}
-		if addons == nil {
-			addons = []eks.Addon{}
+		for _, name := range clusterNames {
+			escName := url.PathEscape(name)
+			if code, body := h.callGateway(ctx, caller, reg, "eks", http.MethodGet, "/clusters/"+escName, nil, nil); code < 400 {
+				var descResp struct {
+					Cluster eks.Cluster `json:"cluster"`
+				}
+				if json.Unmarshal([]byte(body), &descResp) == nil && descResp.Cluster.Name != "" {
+					clusters = append(clusters, descResp.Cluster)
+				}
+			} else if _, exists := errs["clusters"]; !exists {
+				errs["clusters"] = body
+			}
+
+			if code, body := h.callGateway(ctx, caller, reg, "eks", http.MethodGet, "/clusters/"+escName+"/node-groups", nil, nil); code < 400 {
+				var listResp struct {
+					Nodegroups []string `json:"nodegroups"`
+				}
+				if json.Unmarshal([]byte(body), &listResp) == nil {
+					for _, ngName := range listResp.Nodegroups {
+						if dCode, dBody := h.callGateway(ctx, caller, reg, "eks", http.MethodGet, "/clusters/"+escName+"/node-groups/"+url.PathEscape(ngName), nil, nil); dCode < 400 {
+							var descResp struct {
+								Nodegroup eks.Nodegroup `json:"nodegroup"`
+							}
+							if json.Unmarshal([]byte(dBody), &descResp) == nil && descResp.Nodegroup.NodegroupName != "" {
+								nodegroups = append(nodegroups, descResp.Nodegroup)
+							}
+						} else if _, exists := errs["nodegroups"]; !exists {
+							errs["nodegroups"] = dBody
+						}
+					}
+				}
+			} else if _, exists := errs["nodegroups"]; !exists {
+				errs["nodegroups"] = body
+			}
+
+			if code, body := h.callGateway(ctx, caller, reg, "eks", http.MethodGet, "/clusters/"+escName+"/access-entries", nil, nil); code < 400 {
+				var listResp struct {
+					AccessEntries []string `json:"accessEntries"`
+				}
+				if json.Unmarshal([]byte(body), &listResp) == nil {
+					for _, pARN := range listResp.AccessEntries {
+						escARN := url.PathEscape(pARN)
+						if dCode, dBody := h.callGateway(ctx, caller, reg, "eks", http.MethodGet, "/clusters/"+escName+"/access-entries/"+escARN, nil, nil); dCode < 400 {
+							var descResp struct {
+								AccessEntry eks.AccessEntry `json:"accessEntry"`
+							}
+							if json.Unmarshal([]byte(dBody), &descResp) == nil && descResp.AccessEntry.PrincipalArn != "" {
+								entries = append(entries, descResp.AccessEntry)
+							}
+						} else if _, exists := errs["access_entries"]; !exists {
+							errs["access_entries"] = dBody
+						}
+						if pCode, pBody := h.callGateway(ctx, caller, reg, "eks", http.MethodGet, "/clusters/"+escName+"/access-entries/"+escARN+"/access-policies", nil, nil); pCode < 400 {
+							var polResp struct {
+								AssociatedAccessPolicies []eks.AssociatedAccessPolicy `json:"associatedAccessPolicies"`
+							}
+							if json.Unmarshal([]byte(pBody), &polResp) == nil {
+								policies = append(policies, polResp.AssociatedAccessPolicies...)
+							}
+						} else if _, exists := errs["policies"]; !exists {
+							errs["policies"] = pBody
+						}
+					}
+				}
+			} else if _, exists := errs["access_entries"]; !exists {
+				errs["access_entries"] = body
+			}
+
+			if code, body := h.callGateway(ctx, caller, reg, "eks", http.MethodGet, "/clusters/"+escName+"/addons", nil, nil); code < 400 {
+				var listResp struct {
+					Addons []string `json:"addons"`
+				}
+				if json.Unmarshal([]byte(body), &listResp) == nil {
+					for _, adName := range listResp.Addons {
+						if dCode, dBody := h.callGateway(ctx, caller, reg, "eks", http.MethodGet, "/clusters/"+escName+"/addons/"+url.PathEscape(adName), nil, nil); dCode < 400 {
+							var descResp struct {
+								Addon eks.Addon `json:"addon"`
+							}
+							if json.Unmarshal([]byte(dBody), &descResp) == nil && descResp.Addon.AddonName != "" {
+								addons = append(addons, descResp.Addon)
+							}
+						} else if _, exists := errs["addons"]; !exists {
+							errs["addons"] = dBody
+						}
+					}
+				}
+			} else if _, exists := errs["addons"]; !exists {
+				errs["addons"] = body
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"clusters":       clusters,
@@ -254,6 +447,7 @@ func (h *Handler) registerM4Routes() {
 			"access_entries": entries,
 			"policies":       policies,
 			"addons":         addons,
+			"errors":         errs,
 		})
 	})
 

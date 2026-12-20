@@ -24,6 +24,7 @@ import {
 } from "../api";
 import { awsQuery } from "../awsClient";
 import type { CapabilityManifest } from "../capabilities";
+import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -472,6 +473,7 @@ export function LoadBalancersPage({
 
   return (
     <SpaceBetween size="l">
+      <AccessDeniedAlert error={elbQ.error} errors={elbQ.data?.errors} />
       {view === "load-balancers" ? (
         <Table
           loading={elbQ.isLoading}

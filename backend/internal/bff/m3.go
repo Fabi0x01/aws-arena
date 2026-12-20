@@ -17,7 +17,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
@@ -183,19 +182,36 @@ func (h *Handler) registerM3Routes() {
 	// --- Lambda ---
 	h.mux.HandleFunc("GET /api/console/lambda/functions", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := h.activeAccountID(r, sess)
-		if h.deps.Lambda == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"functions": []any{}, "event_sources": []any{}})
+		caller := h.resolveCaller(r, sess.ID)
+		errs := map[string]string{}
+		fns := []lambda.FunctionConfig{}
+		esms := []lambda.EventSourceMapping{}
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"functions": fns, "event_sources": esms, "errors": errs})
 			return
 		}
 		reg := h.resolveRegion(r, sess)
-		fns, _ := h.deps.Lambda.Store().ListFunctions(r.Context(), sess.ID, acct, reg)
-		if fns == nil {
-			fns = []lambda.FunctionConfig{}
+		if code, body := h.callGateway(r.Context(), caller, reg, "lambda", http.MethodGet, "/2015-03-31/functions", nil, nil); code < 400 {
+			var parsed struct {
+				Functions []lambda.FunctionConfig `json:"Functions"`
+			}
+			if json.Unmarshal([]byte(body), &parsed) == nil && parsed.Functions != nil {
+				fns = parsed.Functions
+			}
+		} else {
+			errs["functions"] = body
 		}
-		esms, _ := h.deps.Lambda.Store().ListEventSources(r.Context(), sess.ID, acct, reg)
-		esms = filterRegionSlice(esms, reg, func(x lambda.EventSourceMapping) string { return x.Region })
-		writeJSON(w, http.StatusOK, map[string]any{"functions": fns, "event_sources": esms})
+		if code, body := h.callGateway(r.Context(), caller, reg, "lambda", http.MethodGet, "/2015-03-31/event-source-mappings/", nil, nil); code < 400 {
+			var parsed struct {
+				EventSourceMappings []lambda.EventSourceMapping `json:"EventSourceMappings"`
+			}
+			if json.Unmarshal([]byte(body), &parsed) == nil && parsed.EventSourceMappings != nil {
+				esms = filterRegionSlice(parsed.EventSourceMappings, reg, func(x lambda.EventSourceMapping) string { return x.Region })
+			}
+		} else {
+			errs["event_sources"] = body
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"functions": fns, "event_sources": esms, "errors": errs})
 	})
 
 	h.mux.HandleFunc("POST /api/console/lambda/functions", func(w http.ResponseWriter, r *http.Request) {
@@ -495,12 +511,20 @@ func (h *Handler) registerM3Routes() {
 			var err error
 			if req.Files != nil || len(req.DeletedFiles) > 0 {
 				var existingZip []byte
-				if !req.ReplaceAll && h.deps.Lambda != nil {
-					if _, zb, gerr := h.deps.Lambda.Store().GetFunction(r.Context(), sess.ID, acct, reg, name); gerr == nil {
-						existingZip = zb
-					} else if !errors.Is(gerr, sql.ErrNoRows) {
-						writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load existing function code: " + gerr.Error()})
+				if !req.ReplaceAll {
+					gCode, gBody := h.callGateway(r.Context(), caller, reg, "lambda", http.MethodGet,
+						"/2015-03-31/functions/"+url.PathEscape(name), nil, nil)
+					if gCode >= 400 && gCode != http.StatusNotFound {
+						writeJSON(w, gCode, map[string]string{"error": gBody})
 						return
+					}
+					if gCode < 400 && h.deps.Lambda != nil {
+						if _, zb, gerr := h.deps.Lambda.Store().GetFunction(r.Context(), sess.ID, acct, reg, name); gerr == nil {
+							existingZip = zb
+						} else if !errors.Is(gerr, sql.ErrNoRows) {
+							writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load existing function code: " + gerr.Error()})
+							return
+						}
 					}
 				}
 				z, err = zipMergedFiles(existingZip, req.Files, req.DeletedFiles)
@@ -533,45 +557,69 @@ func (h *Handler) registerM3Routes() {
 	// --- ELBv2 ---
 	h.mux.HandleFunc("GET /api/console/elbv2/overview", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := h.activeAccountID(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
 		reg := h.resolveRegion(r, sess)
-		if h.deps.ELBv2 == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"load_balancers": []any{}, "target_groups": []any{}, "listeners": []any{}, "rules": []any{}})
-			return
-		}
-		lbs, _ := elbv2.ListByAccount[elbv2.LoadBalancer](r.Context(), h.deps.ELBv2.Store(), sess.ID, acct, "lb")
-		tgs, _ := elbv2.ListByAccount[elbv2.TargetGroup](r.Context(), h.deps.ELBv2.Store(), sess.ID, acct, "tg")
-		listeners, _ := elbv2.ListByAccount[elbv2.Listener](r.Context(), h.deps.ELBv2.Store(), sess.ID, acct, "listener")
-		rules, _ := elbv2.ListByAccount[elbv2.Rule](r.Context(), h.deps.ELBv2.Store(), sess.ID, acct, "rule")
-		lbs = filterRegionSlice(lbs, reg, func(x elbv2.LoadBalancer) string { return x.Region })
-		tgs = filterRegionSlice(tgs, reg, func(x elbv2.TargetGroup) string { return x.Region })
-		listeners = filterRegionSlice(listeners, reg, func(x elbv2.Listener) string { return x.Region })
-		rules = filterRegionSlice(rules, reg, func(x elbv2.Rule) string { return x.Region })
+		errs := map[string]string{}
 		type tgView struct {
 			elbv2.TargetGroup
 			Health []elbv2.TargetHealthDesc `json:"health"`
 		}
-		tgViews := make([]tgView, 0, len(tgs))
-		for _, tg := range tgs {
-			tgViews = append(tgViews, tgView{
-				TargetGroup: tg,
-				Health:      h.deps.ELBv2.EvaluateTargetHealth(r.Context(), sess.ID, tg),
+		lbs := []elbv2.LoadBalancer{}
+		tgViews := []tgView{}
+		listeners := []elbv2.Listener{}
+		rules := []elbv2.Rule{}
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"load_balancers": lbs,
+				"target_groups":  tgViews,
+				"listeners":      listeners,
+				"rules":          rules,
+				"errors":         errs,
 			})
+			return
 		}
-		if lbs == nil {
-			lbs = []elbv2.LoadBalancer{}
+		ctx := r.Context()
+		if code, body := h.elbCall(ctx, caller, reg, "DescribeLoadBalancers"); code < 400 {
+			lbs = parseELBLoadBalancers(body, reg)
+		} else {
+			errs["load_balancers"] = body
 		}
-		if listeners == nil {
-			listeners = []elbv2.Listener{}
+		if code, body := h.elbCall(ctx, caller, reg, "DescribeTargetGroups"); code < 400 {
+			tgs := parseELBTargetGroups(body, reg)
+			tgViews = make([]tgView, 0, len(tgs))
+			for _, tg := range tgs {
+				health := []elbv2.TargetHealthDesc{}
+				if hCode, hBody := h.elbCallForm(ctx, caller, reg, "DescribeTargetHealth", url.Values{"TargetGroupArn": {tg.ARN}}); hCode < 400 {
+					health = parseELBTargetHealth(hBody)
+				} else if _, exists := errs["target_health"]; !exists {
+					errs["target_health"] = hBody
+				}
+				tgViews = append(tgViews, tgView{
+					TargetGroup: tg,
+					Health:      health,
+				})
+			}
+		} else {
+			errs["target_groups"] = body
 		}
-		if rules == nil {
-			rules = []elbv2.Rule{}
+		if code, body := h.elbCall(ctx, caller, reg, "DescribeListeners"); code < 400 {
+			listeners = parseELBListeners(body, reg)
+			for _, ls := range listeners {
+				if rCode, rBody := h.elbCallForm(ctx, caller, reg, "DescribeRules", url.Values{"ListenerArn": {ls.ARN}}); rCode < 400 {
+					rules = append(rules, parseELBRules(rBody, ls.ARN, reg)...)
+				} else if _, exists := errs["rules"]; !exists {
+					errs["rules"] = rBody
+				}
+			}
+		} else {
+			errs["listeners"] = body
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"load_balancers": lbs,
 			"target_groups":  tgViews,
 			"listeners":      listeners,
 			"rules":          rules,
+			"errors":         errs,
 		})
 	})
 
@@ -778,7 +826,9 @@ func (h *Handler) registerM3Routes() {
 
 	h.mux.HandleFunc("POST /api/console/data/tcp-proxy/attach", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
 		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
 		if h.deps.TCPProxies == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "tcp proxy manager unavailable"})
 			return
@@ -796,7 +846,41 @@ func (h *Handler) registerM3Routes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		rec, err := h.deps.TCPProxies.Attach(r.Context(), sess.ID, acct, h.resolveRegion(r, sess), req.Kind, req.ResourceID, req.SubnetID, req.SecurityGroupIDs, req.ListenPort, req.UpstreamAddr, req.HostPort)
+		if h.deps.Gateway != nil {
+			if caller == nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
+				return
+			}
+			extra := url.Values{}
+			if strings.TrimSpace(req.SubnetID) != "" {
+				extra.Set("SubnetId.1", strings.TrimSpace(req.SubnetID))
+			}
+			if code, body := h.ec2Call(r.Context(), caller, reg, "DescribeSubnets", extra); code >= 400 {
+				writeJSON(w, code, map[string]string{"error": body})
+				return
+			}
+			switch strings.ToLower(strings.TrimSpace(req.Kind)) {
+			case "rds":
+				form := url.Values{"Action": {"DescribeDBInstances"}}
+				if strings.TrimSpace(req.ResourceID) != "" {
+					form.Set("DBInstanceIdentifier", strings.TrimSpace(req.ResourceID))
+				}
+				if code, body := h.callGateway(r.Context(), caller, reg, "rds", http.MethodPost, "/", gwFormHeaders(), []byte(form.Encode())); code >= 400 {
+					writeJSON(w, code, map[string]string{"error": body})
+					return
+				}
+			case "elasticache":
+				form := url.Values{"Action": {"DescribeCacheClusters"}, "ShowCacheNodeInfo": {"true"}}
+				if strings.TrimSpace(req.ResourceID) != "" {
+					form.Set("CacheClusterId", strings.TrimSpace(req.ResourceID))
+				}
+				if code, body := h.callGateway(r.Context(), caller, reg, "elasticache", http.MethodPost, "/", gwFormHeaders(), []byte(form.Encode())); code >= 400 {
+					writeJSON(w, code, map[string]string{"error": body})
+					return
+				}
+			}
+		}
+		rec, err := h.deps.TCPProxies.Attach(r.Context(), sess.ID, acct, reg, req.Kind, req.ResourceID, req.SubnetID, req.SecurityGroupIDs, req.ListenPort, req.UpstreamAddr, req.HostPort)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
@@ -806,10 +890,22 @@ func (h *Handler) registerM3Routes() {
 
 	h.mux.HandleFunc("POST /api/console/data/tcp-proxy/host-port", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
+		caller := h.resolveCaller(r, sess.ID)
 		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
 		if h.deps.TCPProxies == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "tcp proxy manager unavailable"})
 			return
+		}
+		if h.deps.Gateway != nil {
+			if caller == nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
+				return
+			}
+			if code, body := h.ec2Call(r.Context(), caller, reg, "DescribeSubnets", nil); code >= 400 {
+				writeJSON(w, code, map[string]string{"error": body})
+				return
+			}
 		}
 		var req struct {
 			ID       string `json:"id"`
@@ -843,23 +939,7 @@ func (h *Handler) registerM3Routes() {
 			SSMReason string `json:"ssm_reason"`
 		}
 		reg := h.resolveRegion(r, sess)
-		insts, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](r.Context(), h.deps.EC2Store, sess.ID, acct, "instance")
-		insts = filterRegionSlice(insts, reg, func(x ec2cp.Instance) string { return x.Region })
-		instViews := make([]instView, 0, len(insts))
-		for _, inst := range insts {
-			ready := false
-			reason := "SSM readiness checker unavailable"
-			if h.deps.Terminal != nil {
-				st, msg := h.deps.Terminal.CheckSSMReadiness(r.Context(), sess.ID, acct, inst.ID)
-				ready = st == http.StatusOK
-				reason = msg
-			}
-			instViews = append(instViews, instView{
-				ID: inst.ID, State: inst.State, PrivateIP: inst.PrivateIP, SubnetID: inst.SubnetID,
-				SSMReady: ready, SSMReason: reason,
-			})
-		}
-
+		instViews := make([]instView, 0)
 		out := map[string]any{
 			"secrets":      []any{},
 			"parameters":   []any{},
@@ -869,16 +949,54 @@ func (h *Handler) registerM3Routes() {
 			"instances":    instViews,
 			"errors":       errs,
 		}
-		if h.deps.CloudTrail != nil {
-			svcF := r.URL.Query().Get("service")
-			actF := r.URL.Query().Get("action")
-			if evs, err := h.deps.CloudTrail.QueryAuditEvents(r.Context(), sess.ID, acct, svcF, actF, "", 50); err == nil {
-				out["audit_events"] = evs
-			}
-		}
 		if h.deps.Gateway == nil || caller == nil {
 			writeJSON(w, http.StatusOK, out)
 			return
+		}
+
+		if code, body := h.ec2Call(r.Context(), caller, reg, "DescribeInstances", nil); code < 400 {
+			insts := parseEC2Instances(body, acct, reg)
+			instViews = make([]instView, 0, len(insts))
+			for _, inst := range insts {
+				ready := false
+				reason := "SSM readiness checker unavailable"
+				if h.deps.Terminal != nil {
+					st, msg := h.deps.Terminal.CheckSSMReadiness(r.Context(), sess.ID, acct, inst.ID)
+					ready = st == http.StatusOK
+					reason = msg
+				}
+				instViews = append(instViews, instView{
+					ID: inst.ID, State: inst.State, PrivateIP: inst.PrivateIP, SubnetID: inst.SubnetID,
+					SSMReady: ready, SSMReason: reason,
+				})
+			}
+			out["instances"] = instViews
+		} else {
+			errs["ec2"] = body
+		}
+
+		svcF := r.URL.Query().Get("service")
+		actF := r.URL.Query().Get("action")
+		ctPayload := map[string]any{"MaxResults": 50}
+		var attrs []map[string]string
+		if svcF != "" {
+			attrs = append(attrs, map[string]string{"AttributeKey": "EventSource", "AttributeValue": svcF})
+		}
+		if actF != "" {
+			attrs = append(attrs, map[string]string{"AttributeKey": "EventName", "AttributeValue": actF})
+		}
+		if len(attrs) > 0 {
+			ctPayload["LookupAttributes"] = attrs
+		}
+		ctRaw, _ := json.Marshal(ctPayload)
+		if code, body := h.callGateway(r.Context(), caller, reg, "cloudtrail", http.MethodPost, "/", gwJSONHeaders(ctEventsTarget), ctRaw); code < 400 {
+			if h.deps.CloudTrail != nil {
+				if evs, err := h.deps.CloudTrail.QueryAuditEvents(r.Context(), sess.ID, acct, svcF, actF, "", 50); err == nil {
+					out["audit_events"] = evs
+				}
+			}
+		} else {
+			errs["cloudtrail"] = body
 		}
 
 		if code, body := h.callGateway(r.Context(), caller, reg, "secretsmanager", http.MethodPost, "/",

@@ -21,6 +21,7 @@ import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { apiGet } from "../api";
 import { awsQuery, extractXmlBlocks, extractXmlFirst, prettyJson } from "../awsClient";
+import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { OIDCProvidersView, STSDecoderView, VisualPolicyBuilder, type OIDCPrincipal } from "../components/IAMExtras";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
@@ -75,6 +76,7 @@ interface IAMOverview {
   oidc_providers?: OIDCPrincipal[];
   policies: IAMPolicy[];
   account_summary?: Record<string, number>;
+  errors?: Record<string, string>;
 }
 
 const TRUST_PRESETS: Record<string, string> = {
@@ -103,7 +105,7 @@ export function IAMPage() {
   const qc = useQueryClient();
   const view = route.view || "dashboard";
 
-  const { data, isLoading, refetch } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["iam"],
     queryFn: () => apiGet<IAMOverview>("/api/console/iam/overview"),
   });
@@ -866,6 +868,7 @@ export function IAMPage() {
 
   return (
     <SpaceBetween size="l">
+      <AccessDeniedAlert error={error} errors={data?.errors} />
       {view === "dashboard" && (
         <>
           <Header variant="h1" actions={<Button iconName="refresh" onClick={() => refetch()}>Refresh</Button>}>

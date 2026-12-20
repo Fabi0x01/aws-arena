@@ -41,6 +41,7 @@ import {
 } from "../api";
 import { awsRest, prettyJson } from "../awsClient";
 import type { CapabilityManifest } from "../capabilities";
+import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { CodeEditorPanel, inferCodeLanguage } from "../components/CodeEditorPanel";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
@@ -1249,6 +1250,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
 
   return (
     <SpaceBetween size="l">
+      <AccessDeniedAlert error={listQ.error} errors={listQ.data?.errors} />
       {view === "dashboard" && (
         <>
           <Header variant="h1" actions={<Button variant="primary" onClick={() => { setFnRole(roles[0]?.arn || ""); setCreateOpen(true); }}>Create function</Button>}>
@@ -1463,7 +1465,10 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
             </FormField>
             <FormField label="Handler"><Input value={fnHandler} onChange={({ detail }) => setFnHandler(detail.value)} /></FormField>
           </ColumnLayout>
-          <FormField label="Execution role ARN">
+          <FormField
+            label="Execution role ARN"
+            description={iamQ.isError ? "IAM roles unavailable (access denied or error); you can enter a role ARN once access is granted." : undefined}
+          >
             <Select
               selectedOption={fnRole ? { value: fnRole, label: fnRole } : null}
               onChange={({ detail }) => setFnRole(detail.selectedOption.value || "")}

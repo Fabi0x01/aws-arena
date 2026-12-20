@@ -29,6 +29,7 @@ import {
   colorTextBodyDefault,
 } from "@cloudscape-design/design-tokens";
 import { awsJson } from "../awsClient";
+import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -51,7 +52,7 @@ export function ECSPage({
   const { route, activeRegion, notifySuccess, notifyError } = useConsole();
   const view = route.view || "clusters";
 
-  const { data, isLoading, refetch } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["ecs-overview", activeRegion],
     queryFn: () => fetchECSOverview(activeRegion),
     refetchInterval: 4000,
@@ -581,6 +582,7 @@ export function ECSPage({
 
   return (
     <SpaceBetween size="l">
+      <AccessDeniedAlert error={error} errors={data?.errors} />
       <Table<ECSCluster>
         header={
           <Header

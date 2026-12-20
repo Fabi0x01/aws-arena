@@ -24,6 +24,7 @@ import Wizard from "@cloudscape-design/components/wizard";
 import { apiGet } from "../api";
 import { awsQuery, extractXmlFirst, utf8ToBase64 } from "../awsClient";
 import type { CapabilityManifest } from "../capabilities";
+import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -160,11 +161,12 @@ export function EC2Page({
         key_pairs?: EC2KeyPair[];
         images?: EC2Image[];
         availability_zones?: string[];
+        errors?: Record<string, string>;
       }>(`/api/console/ec2/instances?region=${encodeURIComponent(activeRegion)}`),
   });
   const volQ = useQuery({
     queryKey: ["ec2-volumes", activeRegion],
-    queryFn: () => apiGet<{ volumes: EBSVolume[] | null; snapshots: EBSSnapshot[] | null }>(`/api/console/ec2/volumes?region=${encodeURIComponent(activeRegion)}`),
+    queryFn: () => apiGet<{ volumes: EBSVolume[] | null; snapshots: EBSSnapshot[] | null; errors?: Record<string, string> }>(`/api/console/ec2/volumes?region=${encodeURIComponent(activeRegion)}`),
   });
   const vpcQ = useVPCOverview();
   const iamQ = useQuery({
@@ -692,7 +694,10 @@ export function EC2Page({
             content: (
               <Container>
                 <SpaceBetween size="m">
-                  <FormField label="IAM instance profile">
+                  <FormField
+                    label="IAM instance profile"
+                    description={iamQ.isError ? "IAM instance profiles unavailable (access denied or error); continuing without selection." : undefined}
+                  >
                     <Select
                       selectedOption={launchProfile ? { value: launchProfile, label: launchProfile } : { value: "", label: "None" }}
                       onChange={({ detail }) => setLaunchProfile(detail.selectedOption.value || "")}
@@ -752,6 +757,10 @@ export function EC2Page({
 
   return (
     <SpaceBetween size="l">
+      <AccessDeniedAlert
+        error={instQ.error || volQ.error}
+        errors={{ ...(instQ.data?.errors ?? {}), ...(volQ.data?.errors ?? {}) }}
+      />
       {view === "dashboard" && (
         <>
           <Header variant="h1" actions={<Button variant="primary" onClick={() => navigate("ec2", "launch")}>Launch instance</Button>}>

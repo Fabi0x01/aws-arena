@@ -34,6 +34,7 @@ import {
   type EKSNodegroup,
 } from "../api";
 import { awsRest } from "../awsClient";
+import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -55,7 +56,7 @@ const MANAGED_ADDONS = [
 export function EKSPage() {
   const qc = useQueryClient();
   const { route, activeRegion, notifySuccess, notifyError } = useConsole();
-  const { data, isLoading, refetch } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["eks-overview", activeRegion],
     queryFn: () => fetchEKSOverview(activeRegion),
   });
@@ -309,6 +310,7 @@ export function EKSPage() {
 
   return (
     <SpaceBetween size="l">
+      <AccessDeniedAlert error={error} errors={data?.errors} />
       <Table<EKSCluster>
         header={
           <Header

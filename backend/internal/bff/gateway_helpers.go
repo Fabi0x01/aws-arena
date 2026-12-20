@@ -78,8 +78,52 @@ func (h *Handler) iamCall(ctx context.Context, caller *sts.CallerIdentity, reg, 
 }
 
 func (h *Handler) elbCall(ctx context.Context, caller *sts.CallerIdentity, reg, action string) (int, string) {
-	form := url.Values{"Action": {action}, "Version": {"2015-12-01"}}
+	return h.elbCallForm(ctx, caller, reg, action, nil)
+}
+
+func (h *Handler) elbCallForm(ctx context.Context, caller *sts.CallerIdentity, reg, action string, extra url.Values) (int, string) {
+	form := url.Values{}
+	for k, vs := range extra {
+		for _, v := range vs {
+			form.Add(k, v)
+		}
+	}
+	form.Set("Action", action)
+	form.Set("Version", "2015-12-01")
 	return h.callGateway(ctx, caller, reg, "elasticloadbalancing", http.MethodPost, "/", gwFormHeaders(), []byte(form.Encode()))
+}
+
+func (h *Handler) ecrCall(ctx context.Context, caller *sts.CallerIdentity, reg, op string, payload any) (int, string) {
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	raw, _ := json.Marshal(payload)
+	return h.callGateway(ctx, caller, reg, "ecr", http.MethodPost, "/", gwJSONHeaders(ecrTargetPrefix+op), raw)
+}
+
+func (h *Handler) ecsCall(ctx context.Context, caller *sts.CallerIdentity, reg, op string, payload any) (int, string) {
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	raw, _ := json.Marshal(payload)
+	return h.callGateway(ctx, caller, reg, "ecs", http.MethodPost, "/", gwJSONHeaders(ecsTargetPrefix+op), raw)
+}
+
+func isAWSErrorCode(body, errCode string) bool {
+	if errCode == "" {
+		return false
+	}
+	var parsed struct {
+		Type    string `json:"__type"`
+		Code    string `json:"Code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal([]byte(body), &parsed) == nil {
+		if strings.Contains(parsed.Type, errCode) || strings.Contains(parsed.Code, errCode) {
+			return true
+		}
+	}
+	return strings.Contains(body, errCode)
 }
 
 func decodeIAMDoc(encoded string) (iam.PolicyDoc, bool) {
@@ -1147,23 +1191,220 @@ func parseELBLoadBalancers(body, reg string) []elbv2.LoadBalancer {
 func parseELBTargetGroups(body, reg string) []elbv2.TargetGroup {
 	var resp struct {
 		Items []struct {
-			ARN      string `xml:"TargetGroupArn"`
-			Name     string `xml:"TargetGroupName"`
-			Protocol string `xml:"Protocol"`
-			Port     int    `xml:"Port"`
-			VpcID    string `xml:"VpcId"`
+			ARN             string `xml:"TargetGroupArn"`
+			Name            string `xml:"TargetGroupName"`
+			Protocol        string `xml:"Protocol"`
+			Port            int    `xml:"Port"`
+			VpcID           string `xml:"VpcId"`
+			TargetType      string `xml:"TargetType"`
+			HealthCheckPath string `xml:"HealthCheckPath"`
 		} `xml:"DescribeTargetGroupsResult>TargetGroups>member"`
 	}
 	_ = xml.Unmarshal([]byte(body), &resp)
 	out := make([]elbv2.TargetGroup, 0, len(resp.Items))
 	for _, it := range resp.Items {
 		out = append(out, elbv2.TargetGroup{
-			ARN:      it.ARN,
-			Name:     it.Name,
-			Protocol: it.Protocol,
-			Port:     it.Port,
-			VpcID:    it.VpcID,
-			Region:   reg,
+			ARN:             it.ARN,
+			Name:            it.Name,
+			Protocol:        it.Protocol,
+			Port:            it.Port,
+			VpcID:           it.VpcID,
+			TargetType:      it.TargetType,
+			HealthCheckPath: it.HealthCheckPath,
+			Region:          reg,
+		})
+	}
+	return out
+}
+
+type xmlELBAction struct {
+	Type           string `xml:"Type"`
+	TargetGroupARN string `xml:"TargetGroupArn"`
+	ForwardConfig  *struct {
+		TargetGroups []struct {
+			TargetGroupARN string `xml:"TargetGroupArn"`
+			Weight         int    `xml:"Weight"`
+		} `xml:"TargetGroups>member"`
+		Stickiness struct {
+			Enabled         bool `xml:"Enabled"`
+			DurationSeconds int  `xml:"DurationSeconds"`
+		} `xml:"TargetGroupStickinessConfig"`
+	} `xml:"ForwardConfig"`
+	FixedResponseConfig *struct {
+		StatusCode  int    `xml:"StatusCode"`
+		ContentType string `xml:"ContentType"`
+		MessageBody string `xml:"MessageBody"`
+	} `xml:"FixedResponseConfig"`
+	RedirectConfig *struct {
+		Protocol   string `xml:"Protocol"`
+		Host       string `xml:"Host"`
+		Port       string `xml:"Port"`
+		Path       string `xml:"Path"`
+		Query      string `xml:"Query"`
+		StatusCode string `xml:"StatusCode"`
+	} `xml:"RedirectConfig"`
+}
+
+func convertELBActions(raw []xmlELBAction) []elbv2.ListenerAction {
+	out := make([]elbv2.ListenerAction, 0, len(raw))
+	for _, a := range raw {
+		act := elbv2.ListenerAction{
+			Type:           a.Type,
+			TargetGroupARN: a.TargetGroupARN,
+		}
+		if a.ForwardConfig != nil {
+			fc := &elbv2.ForwardConfig{
+				StickinessEnabled:     a.ForwardConfig.Stickiness.Enabled,
+				StickinessDurationSec: a.ForwardConfig.Stickiness.DurationSeconds,
+			}
+			for _, t := range a.ForwardConfig.TargetGroups {
+				fc.TargetGroups = append(fc.TargetGroups, elbv2.TargetGroupTuple{
+					TargetGroupARN: t.TargetGroupARN,
+					Weight:         t.Weight,
+				})
+			}
+			act.ForwardConfig = fc
+		}
+		if a.FixedResponseConfig != nil {
+			act.StatusCode = a.FixedResponseConfig.StatusCode
+			act.ContentType = a.FixedResponseConfig.ContentType
+			act.MessageBody = a.FixedResponseConfig.MessageBody
+		}
+		if a.RedirectConfig != nil {
+			act.RedirectConfig = &elbv2.RedirectConfig{
+				Protocol:   a.RedirectConfig.Protocol,
+				Host:       a.RedirectConfig.Host,
+				Port:       a.RedirectConfig.Port,
+				Path:       a.RedirectConfig.Path,
+				Query:      a.RedirectConfig.Query,
+				StatusCode: a.RedirectConfig.StatusCode,
+			}
+		}
+		out = append(out, act)
+	}
+	return out
+}
+
+func parseELBListeners(body, reg string) []elbv2.Listener {
+	var resp struct {
+		Items []struct {
+			ARN             string   `xml:"ListenerArn"`
+			LoadBalancerARN string   `xml:"LoadBalancerArn"`
+			Port            int      `xml:"Port"`
+			Protocol        string   `xml:"Protocol"`
+			SslPolicy       string   `xml:"SslPolicy"`
+			AlpnPolicies    []string `xml:"AlpnPolicy>PolicyName>member"`
+			Certificates    []struct {
+				CertificateARN string `xml:"CertificateArn"`
+				IsDefault      bool   `xml:"IsDefault"`
+			} `xml:"Certificates>member"`
+			DefaultActions []xmlELBAction `xml:"DefaultActions>member"`
+		} `xml:"DescribeListenersResult>Listeners>member"`
+	}
+	_ = xml.Unmarshal([]byte(body), &resp)
+	out := make([]elbv2.Listener, 0, len(resp.Items))
+	for _, it := range resp.Items {
+		var alpn string
+		if len(it.AlpnPolicies) > 0 {
+			alpn = it.AlpnPolicies[0]
+		}
+		var certs []elbv2.ListenerCertificate
+		for _, c := range it.Certificates {
+			certs = append(certs, elbv2.ListenerCertificate{
+				CertificateARN: c.CertificateARN,
+				IsDefault:      c.IsDefault,
+			})
+		}
+		out = append(out, elbv2.Listener{
+			ARN:             it.ARN,
+			LoadBalancerARN: it.LoadBalancerARN,
+			Region:          reg,
+			Protocol:        it.Protocol,
+			Port:            it.Port,
+			SslPolicy:       it.SslPolicy,
+			AlpnPolicy:      alpn,
+			Certificates:    certs,
+			DefaultActions:  convertELBActions(it.DefaultActions),
+		})
+	}
+	return out
+}
+
+func parseELBRules(body, listenerARN, reg string) []elbv2.Rule {
+	var resp struct {
+		Items []struct {
+			ARN        string `xml:"RuleArn"`
+			Priority   int    `xml:"Priority"`
+			Conditions []struct {
+				Field            string   `xml:"Field"`
+				Values           []string `xml:"Values>member"`
+				HTTPHeaderConfig *struct {
+					Name   string   `xml:"HttpHeaderName"`
+					Values []string `xml:"Values>member"`
+				} `xml:"HttpHeaderConfig"`
+				QueryStringConfig *struct {
+					Values []struct {
+						Key   string `xml:"Key"`
+						Value string `xml:"Value"`
+					} `xml:"Values>member"`
+				} `xml:"QueryStringConfig"`
+			} `xml:"Conditions>member"`
+			Actions []xmlELBAction `xml:"Actions>member"`
+		} `xml:"DescribeRulesResult>Rules>member"`
+	}
+	_ = xml.Unmarshal([]byte(body), &resp)
+	out := make([]elbv2.Rule, 0, len(resp.Items))
+	for _, it := range resp.Items {
+		conds := make([]elbv2.RuleCondition, 0, len(it.Conditions))
+		for _, c := range it.Conditions {
+			rc := elbv2.RuleCondition{
+				Field:  c.Field,
+				Values: c.Values,
+			}
+			if c.HTTPHeaderConfig != nil {
+				rc.HTTPHeaderName = c.HTTPHeaderConfig.Name
+				if len(rc.Values) == 0 {
+					rc.Values = c.HTTPHeaderConfig.Values
+				}
+			}
+			if c.QueryStringConfig != nil {
+				for _, q := range c.QueryStringConfig.Values {
+					rc.QueryString = append(rc.QueryString, elbv2.QueryStringPair{Key: q.Key, Value: q.Value})
+				}
+			}
+			conds = append(conds, rc)
+		}
+		out = append(out, elbv2.Rule{
+			ARN:         it.ARN,
+			ListenerARN: listenerARN,
+			Region:      reg,
+			Priority:    it.Priority,
+			Conditions:  conds,
+			Actions:     convertELBActions(it.Actions),
+		})
+	}
+	return out
+}
+
+func parseELBTargetHealth(body string) []elbv2.TargetHealthDesc {
+	var resp struct {
+		Items []struct {
+			TargetID    string `xml:"Target>Id"`
+			Port        int    `xml:"Target>Port"`
+			State       string `xml:"TargetHealth>State"`
+			Reason      string `xml:"TargetHealth>Reason"`
+			Description string `xml:"TargetHealth>Description"`
+		} `xml:"DescribeTargetHealthResult>TargetHealthDescriptions>member"`
+	}
+	_ = xml.Unmarshal([]byte(body), &resp)
+	out := make([]elbv2.TargetHealthDesc, 0, len(resp.Items))
+	for _, it := range resp.Items {
+		out = append(out, elbv2.TargetHealthDesc{
+			TargetID:    it.TargetID,
+			Port:        it.Port,
+			State:       it.State,
+			Reason:      it.Reason,
+			Description: it.Description,
 		})
 	}
 	return out
