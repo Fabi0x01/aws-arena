@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,7 +15,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const basePragmasQuery = "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=wal_autocheckpoint(1000)"
+const (
+	writerPragmasQuery = "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=wal_autocheckpoint(1000)"
+	readerPragmasQuery = "_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=query_only(ON)"
+)
 
 // sessionScopedEphemeralTables lists all tables deleted by PurgeSessionData.
 // Explicitly excludes scenario_runs (solved progress) and sessions (metadata row).
@@ -62,13 +66,33 @@ type Store struct {
 }
 
 func isMemoryPath(path string) bool {
-	return path == ":memory:" || strings.Contains(path, "mode=memory")
+	if path == ":memory:" {
+		return true
+	}
+	if !strings.HasPrefix(path, "file:") {
+		return false
+	}
+	rest := strings.TrimPrefix(path, "file:")
+	_, q, hasQ := strings.Cut(rest, "?")
+	if !hasQ {
+		return false
+	}
+	if idx := strings.IndexByte(q, '#'); idx >= 0 {
+		q = q[:idx]
+	}
+	vals, err := url.ParseQuery(q)
+	return err == nil && vals.Get("mode") == "memory"
+}
+
+func escapeSQLiteURIPath(p string) string {
+	r := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
+	return r.Replace(p)
 }
 
 func buildDSN(path, query string) string {
 	base := path
 	if !strings.HasPrefix(base, "file:") {
-		base = "file:" + base
+		base = "file:" + escapeSQLiteURIPath(base)
 	}
 	sep := "?"
 	if strings.Contains(base, "?") {
@@ -83,16 +107,25 @@ func buildDSN(path, query string) string {
 func Open(path string) (*Store, error) {
 	isMem := isMemoryPath(path)
 	if !isMem {
-		cleanPath := strings.TrimPrefix(path, "file:")
-		if idx := strings.IndexByte(cleanPath, '?'); idx >= 0 {
-			cleanPath = cleanPath[:idx]
+		cleanPath := path
+		if strings.HasPrefix(cleanPath, "file:") {
+			cleanPath = strings.TrimPrefix(cleanPath, "file:")
+			if idx := strings.IndexByte(cleanPath, '?'); idx >= 0 {
+				cleanPath = cleanPath[:idx]
+			}
+			if idx := strings.IndexByte(cleanPath, '#'); idx >= 0 {
+				cleanPath = cleanPath[:idx]
+			}
+			if unesc, err := url.PathUnescape(cleanPath); err == nil {
+				cleanPath = unesc
+			}
 		}
 		if err := os.MkdirAll(filepath.Dir(cleanPath), 0o755); err != nil {
 			return nil, fmt.Errorf("create db dir: %w", err)
 		}
 	}
 
-	writerDSN := buildDSN(path, basePragmasQuery)
+	writerDSN := buildDSN(path, writerPragmasQuery)
 	writer, err := sql.Open("sqlite", writerDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite writer: %w", err)
@@ -100,17 +133,9 @@ func Open(path string) (*Store, error) {
 	writer.SetMaxOpenConns(1)
 	writer.SetMaxIdleConns(1)
 
-	writerPragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA busy_timeout=5000;",
-		"PRAGMA foreign_keys=ON;",
-	}
-	for _, p := range writerPragmas {
-		if _, err := writer.Exec(p); err != nil {
-			_ = writer.Close()
-			return nil, fmt.Errorf("apply writer pragma %q: %w", p, err)
-		}
+	if err := writer.Ping(); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("ping sqlite writer: %w", err)
 	}
 
 	// Refuse newer schema versions BEFORE executing schemaSQL or mutating the DB.
@@ -128,7 +153,7 @@ func Open(path string) (*Store, error) {
 		}, nil
 	}
 
-	readerDSN := buildDSN(path, basePragmasQuery+"&_pragma=query_only(ON)")
+	readerDSN := buildDSN(path, readerPragmasQuery)
 	reader, err := sql.Open("sqlite", readerDSN)
 	if err != nil {
 		_ = writer.Close()
@@ -144,18 +169,11 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("ping sqlite reader: %w", err)
 	}
 
-	readerPragmas := []string{
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA busy_timeout=5000;",
-		"PRAGMA foreign_keys=ON;",
-		"PRAGMA query_only=ON;",
-	}
-	for _, p := range readerPragmas {
-		if _, err := reader.Exec(p); err != nil {
-			_ = reader.Close()
-			_ = writer.Close()
-			return nil, fmt.Errorf("apply reader pragma %q: %w", p, err)
-		}
+	var qOnly int
+	if err := reader.QueryRow("PRAGMA query_only;").Scan(&qOnly); err != nil || qOnly != 1 {
+		_ = reader.Close()
+		_ = writer.Close()
+		return nil, fmt.Errorf("verify sqlite reader query_only=1: got %d, err=%v", qOnly, err)
 	}
 
 	return &Store{
@@ -227,8 +245,11 @@ func (s *Store) Close() error {
 		}
 	}
 	if !s.isMemory && s.writer != nil {
-		if _, err := s.writer.Exec("PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
+		var busy, logFrames, ckpt int
+		if err := s.writer.QueryRow("PRAGMA wal_checkpoint(TRUNCATE);").Scan(&busy, &logFrames, &ckpt); err != nil {
 			log.Printf("db: wal_checkpoint(TRUNCATE) on close failed: %v", err)
+		} else if busy != 0 {
+			log.Printf("db: wal_checkpoint(TRUNCATE) on close busy=%d log=%d checkpointed=%d", busy, logFrames, ckpt)
 		}
 	}
 	if s.writer != nil {

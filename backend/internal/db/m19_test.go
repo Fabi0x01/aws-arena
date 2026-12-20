@@ -486,3 +486,35 @@ func TestM19CloseTruncatesWALFile(t *testing.T) {
 		t.Fatalf("expected %s to be truncated to 0 bytes after Close(), got %d bytes", walPath, info.Size())
 	}
 }
+
+func TestM19OpenSpecialPathsAndMemoryDetection(t *testing.T) {
+	if !isMemoryPath(":memory:") {
+		t.Fatal("expected :memory: to be detected as memory")
+	}
+	if !isMemoryPath("file:testdb?mode=memory&cache=shared") {
+		t.Fatal("expected file URI mode=memory to be detected as memory")
+	}
+	if isMemoryPath("/tmp/mode=memory/arena.db") {
+		t.Fatal("expected filesystem path containing mode=memory NOT to be detected as memory")
+	}
+
+	base := t.TempDir()
+	for _, dir := range []string{"lab#1", "q?1", "run%201", "mode=memory"} {
+		t.Run(dir, func(t *testing.T) {
+			p := filepath.Join(base, dir, "aws_arena.db")
+			st, err := Open(p)
+			if err != nil {
+				t.Fatalf("Open(%q): %v", p, err)
+			}
+			if st.ReadDB() == st.WriteDB() {
+				t.Fatalf("expected distinct reader/writer pools for file path %q", p)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatalf("Close(%q): %v", p, err)
+			}
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("expected db file at %q: %v", p, err)
+			}
+		})
+	}
+}
