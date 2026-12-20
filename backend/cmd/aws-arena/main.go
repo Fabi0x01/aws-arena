@@ -1568,11 +1568,12 @@ func main() {
 
 func isSessionPersistent(ctx context.Context, store *db.Store, sid string) bool {
 	if store == nil || sid == "" {
-		return false
+		return true
 	}
 	var persistent int
 	if err := store.ReadDB().QueryRowContext(ctx, `SELECT persistent FROM sessions WHERE id = ?`, sid).Scan(&persistent); err != nil {
-		return false
+		log.Printf("check session persistence (%s): %v; preserving data", sid, err)
+		return true
 	}
 	return persistent != 0
 }

@@ -156,6 +156,7 @@ type AuditWriter struct {
 	stateMu   sync.RWMutex
 	closed    bool
 	closeOnce sync.Once
+	closeErr  error
 
 	onAudit         atomic.Pointer[func(AuditEvent)]
 	dropped         atomic.Uint64
@@ -216,6 +217,14 @@ func (w *AuditWriter) Enqueue(ctx context.Context, ev AuditEvent) {
 		return
 	}
 	ev = normalizeAuditEvent(ev)
+
+	w.stateMu.RLock()
+	isClosed := w.closed
+	w.stateMu.RUnlock()
+	if isClosed {
+		w.recordDrop("writer closed")
+		return
+	}
 
 	if cbPtr := w.onAudit.Load(); cbPtr != nil && *cbPtr != nil {
 		evCopy := ev
@@ -302,7 +311,7 @@ func (w *AuditWriter) Close(ctx context.Context) error {
 	})
 	select {
 	case <-w.done:
-		return nil
+		return w.closeErr
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -320,9 +329,33 @@ func (w *AuditWriter) run() {
 			return nil
 		}
 		err := w.flushBatch(batch)
+		if err != nil {
+			w.dropped.Add(uint64(len(batch)))
+		}
 		clear(batch)
 		batch = batch[:0]
 		return err
+	}
+	drainSnapshot := func() error {
+		var firstErr error
+		remaining := len(w.ch)
+		for i := 0; i < remaining; i++ {
+			select {
+			case ev := <-w.ch:
+				batch = append(batch, ev)
+				if len(batch) >= w.batchSize {
+					if err := flush(); err != nil && firstErr == nil {
+						firstErr = err
+					}
+				}
+			default:
+				i = remaining
+			}
+		}
+		if err := flush(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return firstErr
 	}
 	drainAll := func() error {
 		var firstErr error
@@ -354,9 +387,9 @@ func (w *AuditWriter) run() {
 		case <-ticker.C:
 			_ = flush()
 		case reply := <-w.flushCh:
-			reply <- drainAll()
+			reply <- drainSnapshot()
 		case <-w.stopCh:
-			_ = drainAll()
+			w.closeErr = drainAll()
 			return
 		}
 	}
