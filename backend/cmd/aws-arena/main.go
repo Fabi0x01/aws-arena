@@ -413,11 +413,16 @@ func main() {
 		})
 	})
 
-	if n, err := sm.SweepOrphans(ctx); err == nil && n > 0 {
-		log.Printf("swept %d orphan session Docker resources", n)
-	}
-	if n := eksSvc.SweepOrphans(ctx, ""); n > 0 {
-		log.Printf("swept %d orphan kind clusters", n)
+	protectedSIDs, pErr := sm.ProtectedSessionIDs(ctx)
+	if pErr != nil {
+		log.Printf("skipping startup orphan sweep: %v", pErr)
+	} else {
+		if n, err := sm.SweepOrphans(ctx); err == nil && n > 0 {
+			log.Printf("swept %d orphan session Docker resources", n)
+		}
+		if err := eksSvc.SweepOrphansProtected(ctx, protectedSIDs); err != nil {
+			log.Printf("sweep orphan kind clusters: %v", err)
+		}
 	}
 	rec.Start(ctx, ec2Svc.Events())
 
@@ -1099,6 +1104,8 @@ func main() {
 		AccountRegions:      accountRegionsFn,
 		S3PutPolicyEval:     newCloudTrailS3PutPolicyEval(iamStore, eval, orgsStore),
 	})
+	eventBridge.SetStore(store)
+	ctDelivery.SetStore(store)
 	ctDelivery.SetBeforeReadHook(auditWriter.Flush)
 	eventBridge.SetOnStateChange(func(sid, acct, reg, svc, op string) {
 		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
@@ -1231,10 +1238,261 @@ func main() {
 	gw.RegisterService("ssm", ssmSvc)
 	internalGW.RegisterService("ssm", ssmSvc)
 
+	cliEnvForSession := func(sess *arena.Session) string {
+		reg := ""
+		if len(sess.Regions) > 0 {
+			reg = sess.Regions[0]
+		}
+		id := seedCaller(sess.ID)
+		if id == nil {
+			return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, reg)
+		}
+		return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s",
+			sess.GatewayURL, reg, id.AccessKeyID, id.SecretAccessKey)
+	}
+
+	rehydrateSessionCaller := func(rctx context.Context, sess arena.Session) ([]string, error) {
+		var warnings []string
+		if err := stsSvc.LoadSession(rctx, sess.ID); err != nil {
+			return nil, fmt.Errorf("load sts session: %w", err)
+		}
+		if sess.DefaultAccessKeyID != "" {
+			if err := stsSvc.ExtendExpiry(rctx, sess.ID, sess.DefaultAccessKeyID, time.Now().UTC().Add(24*time.Hour)); err != nil {
+				warnings = append(warnings, fmt.Sprintf("could not extend default access key expiry: %v", err))
+			}
+			if id, ok := stsSvc.ResolveAccessKey(sess.DefaultAccessKeyID); ok && id.SessionID == sess.ID {
+				defaultCallersMu.Lock()
+				defaultCallers[sess.ID] = id
+				defaultCallersMu.Unlock()
+			} else {
+				warnings = append(warnings, "default access key was not found in STS vault after load")
+			}
+		}
+		return warnings, nil
+	}
+
+	sm.SetOnPause(func(pctx context.Context, sess arena.Session) error {
+		sid := sess.ID
+		eventBroker.BroadcastSessionExpired(sid, "paused")
+		_ = auditWriter.Flush(pctx)
+		if eventBridge != nil {
+			eventBridge.PauseSession(sid)
+		}
+		if ctDelivery != nil {
+			ctDelivery.PauseSession(sid)
+		}
+		if lambdaPoller != nil {
+			lambdaPoller.StopSession(sid)
+		}
+		lambdaSvc.StopSession(sid)
+		_ = lambdaPool.StopSession(pctx, sid)
+		if asgSvc != nil {
+			asgSvc.StopSession(sid)
+		}
+		r53Prober.Stop(sid)
+		var firstErr error
+		if ecsSvc != nil {
+			if err := ecsSvc.PauseSession(pctx, sid); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if err := tcpProxies.PauseSession(pctx, sid); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if nlb := elbv2Svc.NLBListeners(); nlb != nil {
+			nlb.StopSession(sid)
+		}
+		if ecrSvc != nil {
+			ecrSvc.PauseSession(sid)
+		}
+		if err := rec.PauseSession(pctx, sid); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if err := emu.PauseSession(pctx, sid); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		defaultCallersMu.Lock()
+		delete(defaultCallers, sid)
+		defaultCallersMu.Unlock()
+		eval.Invalidate(sid)
+		return firstErr
+	})
+
+	sm.SetOnResume(func(rctx context.Context, sess arena.Session) ([]string, error) {
+		sid := sess.ID
+		warnings, err := rehydrateSessionCaller(rctx, sess)
+		if err != nil {
+			return warnings, err
+		}
+		if sess.TunnelToken != "" {
+			rec.SetTunnelToken(sid, sess.TunnelToken)
+		}
+		rec.SetAirGapped(sess.AirGapped)
+		ecsSvc.SetAirGapped(sess.AirGapped)
+		recreated, emuErr := emu.ResumeOrReattachSession(rctx, sid)
+		if emuErr != nil {
+			return warnings, fmt.Errorf("resume emulator: %w", emuErr)
+		}
+		if recreated {
+			warnings = append(warnings, "aws-emulator container was missing or exited and was recreated; in-memory S3/DynamoDB/SQS/KMS state was reset.")
+		}
+		if gw != nil {
+			gw.ResetClients()
+		}
+		if internalGW != nil {
+			internalGW.ResetClients()
+		}
+		if err := rec.ResumeSession(rctx, sid); err != nil {
+			warnings = append(warnings, fmt.Sprintf("reconciler resume warning: %v", err))
+		}
+		if err := rec.ReconcileNow(rctx, sid); err != nil {
+			warnings = append(warnings, fmt.Sprintf("reconcile warning: %v", err))
+		}
+		if route53Svc != nil {
+			if err := route53Svc.LoadSession(rctx, sid); err != nil {
+				warnings = append(warnings, fmt.Sprintf("route53 reload warning: %v", err))
+			}
+		}
+		if err := tcpProxies.ResumeSession(rctx, sid); err != nil {
+			warnings = append(warnings, fmt.Sprintf("tcp proxy resume warning: %v", err))
+		}
+		if ecsSvc != nil {
+			if err := ecsSvc.ResumeSession(rctx, sid); err != nil {
+				warnings = append(warnings, fmt.Sprintf("ecs resume warning: %v", err))
+			}
+		}
+		if eksSvc != nil {
+			eksSvc.ClearStopped(sid)
+		}
+		lambdaPool.ClearStopped(sid)
+		lambdaSvc.ClearStopped(sid)
+		if lambdaPoller != nil {
+			lambdaPoller.StartSession(sid)
+		}
+		if asgSvc != nil {
+			asgSvc.StartSession(sid)
+		}
+		r53Prober.Start(ctx, sid)
+		if eventBridge != nil {
+			eventBridge.StartSession(sid)
+		}
+		if ctDelivery != nil {
+			ctDelivery.StartSession(sid)
+		}
+		return warnings, nil
+	})
+
+	sm.SetOnBeforeRestore(func(bctx context.Context, sid string) error {
+		if eventBridge != nil {
+			eventBridge.PauseSession(sid)
+		}
+		if ctDelivery != nil {
+			_ = auditWriter.Flush(bctx)
+			ctDelivery.PauseSession(sid)
+		}
+		if lambdaPoller != nil {
+			lambdaPoller.StopSession(sid)
+		}
+		lambdaSvc.StopSession(sid)
+		_ = lambdaPool.StopSession(bctx, sid)
+		if asgSvc != nil {
+			asgSvc.StopSession(sid)
+		}
+		r53Prober.Stop(sid)
+		if ecsSvc != nil {
+			_ = ecsSvc.StopSession(bctx, sid)
+		}
+		_ = tcpProxies.StopSession(bctx, sid)
+		if nlb := elbv2Svc.NLBListeners(); nlb != nil {
+			nlb.StopSession(sid)
+		}
+		_ = rec.PauseSession(bctx, sid)
+		if ctrs, _, _, err := docker.ListResourcesByLabel(bctx, "aws-arena.session", sid); err == nil {
+			for _, ctr := range ctrs {
+				if ctr.Labels["aws-arena.role"] == "ec2" {
+					_ = docker.StopRemoveContainer(bctx, ctr.ID)
+				}
+			}
+		}
+		defaultCallersMu.Lock()
+		delete(defaultCallers, sid)
+		defaultCallersMu.Unlock()
+		stsSvc.PurgeSession(sid)
+		eval.Invalidate(sid)
+		if route53Svc != nil {
+			route53Svc.ClearSession(sid)
+		}
+		if wafAssocSvc != nil {
+			wafAssocSvc.ClearSession(sid)
+		}
+		if edgeBridge != nil {
+			edgeBridge.ClearSession(sid)
+		}
+		elbv2Svc.ClearSession(sid)
+		return nil
+	})
+
+	sm.SetOnAfterRestore(func(actx context.Context, sess arena.Session) ([]string, error) {
+		sid := sess.ID
+		warnings, err := rehydrateSessionCaller(actx, sess)
+		if err != nil {
+			return warnings, err
+		}
+		if sess.TunnelToken != "" {
+			rec.SetTunnelToken(sid, sess.TunnelToken)
+		}
+		rec.SetAirGapped(sess.AirGapped)
+		ecsSvc.SetAirGapped(sess.AirGapped)
+		if err := rec.ResumeSession(actx, sid); err != nil {
+			warnings = append(warnings, fmt.Sprintf("reconciler resume warning after restore: %v", err))
+		}
+		tcpProxies.ClearStopped(sid)
+		if err := rec.ReconcileNow(actx, sid); err != nil {
+			warnings = append(warnings, fmt.Sprintf("reconcile warning after restore: %v", err))
+		}
+		if route53Svc != nil {
+			if err := route53Svc.LoadSession(actx, sid); err != nil {
+				warnings = append(warnings, fmt.Sprintf("route53 reload warning: %v", err))
+			}
+		}
+		if ecsSvc != nil {
+			if err := ecsSvc.ResumeSession(actx, sid); err != nil {
+				warnings = append(warnings, fmt.Sprintf("ecs resume warning after restore: %v", err))
+			}
+		}
+		if eksSvc != nil {
+			eksSvc.ClearStopped(sid)
+		}
+		lambdaPool.ClearStopped(sid)
+		lambdaSvc.ClearStopped(sid)
+		if lambdaPoller != nil {
+			lambdaPoller.StartSession(sid)
+		}
+		if asgSvc != nil {
+			asgSvc.StartSession(sid)
+		}
+		r53Prober.Start(ctx, sid)
+		if eventBridge != nil {
+			eventBridge.StartSession(sid)
+		}
+		if ctDelivery != nil {
+			ctDelivery.StartSession(sid)
+		}
+		return warnings, nil
+	})
+
+	if err := sm.ReattachOrPauseOnBoot(ctx); err != nil {
+		log.Printf("boot reattach/pause: %v", err)
+	}
+
 	runner := &arena.Runner{
 		Exec: buildActionExecutor(gw, stsSvc, seedCaller, sm, ec2Store, docker),
 		Deps: buildCheckDeps(sm, ec2Store, iamStore, eval, gw, stsSvc, orgsStore, ctSvc, lambdaSvc, elbv2Svc, ctTrailSvc, ecrSvc, ecsSvc, eksSvc, route53Svc, termHandler, seedCaller),
 		OnSessionStarted: func(sess *arena.Session) string {
+			rec.SetAirGapped(sess.AirGapped)
+			if err := sm.SetTunnelToken(ctx, sess.ID, rec.TunnelToken(sess.ID)); err != nil {
+				log.Printf("persist tunnel token (%s): %v", sess.ID, err)
+			}
 			ecsSvc.SetAirGapped(sess.AirGapped)
 			ecsSvc.StartSession(sess.ID)
 			if asgSvc != nil {
@@ -1252,6 +1510,9 @@ func main() {
 			if id == nil {
 				return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, sess.Regions[0])
 			}
+			if err := sm.SetDefaultAccessKeyID(ctx, sess.ID, id.AccessKeyID); err != nil {
+				log.Printf("persist default access key (%s): %v", sess.ID, err)
+			}
 			return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s",
 				sess.GatewayURL, sess.Regions[0], id.AccessKeyID, id.SecretAccessKey)
 		},
@@ -1261,6 +1522,7 @@ func main() {
 		CustomStore: arena.NewCustomScenarioStore(store),
 		Progress:    arena.NewProgressStore(store),
 		Study:       study.NewService(store),
+		CLIEnv:      cliEnvForSession,
 	})
 	bffHandler := bff.New(bff.Deps{
 		Store:         store,

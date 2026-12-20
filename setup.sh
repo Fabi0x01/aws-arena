@@ -55,13 +55,31 @@ fi
 
 if [ "$MODE" = "stop" ]; then
   echo "[aws-arena] Stopping active session and aws-arena-core..."
-  curl -fsS -X DELETE "http://127.0.0.1:8080/api/arena/sessions/current" >/dev/null 2>&1 || true
+  curr=$(curl -fsS "http://127.0.0.1:8080/api/arena/sessions/current" 2>/dev/null || true)
+  persistent_preserved=0
+  if printf '%s' "$curr" | grep -q '"persistent"[[:space:]]*:[[:space:]]*true'; then
+    echo "[aws-arena] Active session is persistent; pausing instead of destroying..."
+    if ! curl -fsS -X POST "http://127.0.0.1:8080/api/arena/sessions/current/pause" >/dev/null 2>&1; then
+      echo "[aws-arena] WARN: failed to pause active persistent session before stopping core." >&2
+    fi
+    persistent_preserved=1
+  else
+    curl -fsS -X DELETE "http://127.0.0.1:8080/api/arena/sessions/current" >/dev/null 2>&1 || true
+  fi
+  pers_list=$(curl -fsS "http://127.0.0.1:8080/api/arena/sessions/persistent" 2>/dev/null || true)
+  if [ "$persistent_preserved" -eq 0 ] && printf '%s' "$pers_list" | grep -q '"persistent"[[:space:]]*:[[:space:]]*true'; then
+    persistent_preserved=1
+  fi
   docker rm -f aws-arena-core >/dev/null 2>&1 || true
   ctrs=$(docker ps -aq --filter label=aws-arena.session | wc -l | tr -d ' ')
   nets=$(docker network ls -q --filter label=aws-arena.session | wc -l | tr -d ' ')
   vols=$(docker volume ls -q --filter label=aws-arena.session | wc -l | tr -d ' ')
   kinds=$(kind get clusters 2>/dev/null | grep -c '^arena-' || true)
   echo "[aws-arena] Stopped (remaining: containers=$ctrs networks=$nets volumes=$vols kind_clusters=$kinds)."
+  if [ "$persistent_preserved" -eq 1 ]; then
+    echo "[aws-arena] Persistent sandbox resources preserved."
+    exit 0
+  fi
   if [ "$ctrs" != "0" ] || [ "$nets" != "0" ] || [ "$vols" != "0" ] || [ "$kinds" != "0" ]; then
     echo "[aws-arena] WARN: leftover session resources detected." >&2
     exit 1

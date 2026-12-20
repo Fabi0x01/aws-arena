@@ -24,6 +24,7 @@ type APIOptions struct {
 	Progress    *ProgressStore
 	Study       *study.Service
 	LLMFactory  func(StudioGenerateRequest) (LLMProvider, error)
+	CLIEnv      func(*Session) string
 }
 
 func NewAPIHandler(sm *SessionManager, scenarios []ScenarioEnvelope, runner *Runner) http.Handler {
@@ -116,6 +117,20 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 		writeJSON(w, http.StatusOK, map[string]any{"progress": prog})
 	})
 
+	resolveCLIEnv := func(sess *Session) string {
+		if opts.CLIEnv != nil {
+			return opts.CLIEnv(sess)
+		}
+		if runner != nil && runner.OnSessionStarted != nil {
+			return runner.OnSessionStarted(sess)
+		}
+		reg := ""
+		if len(sess.Regions) > 0 {
+			reg = sess.Regions[0]
+		}
+		return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, reg)
+	}
+
 	mux.HandleFunc("GET /api/arena/sessions/current", func(w http.ResponseWriter, r *http.Request) {
 		sess := sm.Active()
 		if sess == nil {
@@ -127,15 +142,21 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 			cp := s
 			sc = &cp
 		}
-		cliEnv := fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, sess.Regions[0])
-		if runner != nil && runner.OnSessionStarted != nil {
-			cliEnv = runner.OnSessionStarted(sess)
-		}
+		cliEnv := resolveCLIEnv(sess)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"session":  sess,
 			"scenario": sc,
 			"cli_env":  cliEnv,
 		})
+	})
+
+	mux.HandleFunc("GET /api/arena/sessions/persistent", func(w http.ResponseWriter, r *http.Request) {
+		list, err := sm.ListPersistentSessions(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
 	})
 
 	mux.HandleFunc("POST /api/arena/sessions", func(w http.ResponseWriter, r *http.Request) {
@@ -208,6 +229,157 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "stopped"})
+	})
+
+	mux.HandleFunc("POST /api/arena/sessions/current/pause", func(w http.ResponseWriter, r *http.Request) {
+		sess, err := sm.PauseActiveSession(r.Context())
+		if errors.Is(err, ErrNoActiveSession) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, ErrNotPersistent) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"session": sess})
+	})
+
+	mux.HandleFunc("POST /api/arena/sessions/{id}/resume", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("id"))
+		if id == "" || id == "current" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid session id"})
+			return
+		}
+		var req struct {
+			Replace bool `json:"replace"`
+		}
+		if r.Body != nil {
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		if IsProveOutRunning() {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "cannot resume session while Live Prove-Out is running"})
+			return
+		}
+		sess, warnings, err := sm.ResumeSession(r.Context(), id, req.Replace)
+		if errors.Is(err, ErrSessionNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, ErrNotPersistent) || errors.Is(err, ErrSessionNotPaused) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, ErrSessionActive) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session":  sess,
+			"cli_env":  resolveCLIEnv(sess),
+			"warnings": warnings,
+		})
+	})
+
+	mux.HandleFunc("DELETE /api/arena/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("id"))
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid session id"})
+			return
+		}
+		if err := sm.DestroySavedSession(r.Context(), id); err != nil {
+			if errors.Is(err, ErrSessionNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "destroyed"})
+	})
+
+	mux.HandleFunc("GET /api/arena/sessions/{id}/snapshots", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("id"))
+		list, err := sm.ListSnapshots(r.Context(), id)
+		if errors.Is(err, ErrSessionNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"snapshots": list})
+	})
+
+	mux.HandleFunc("POST /api/arena/sessions/{id}/snapshots", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("id"))
+		var req struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		meta, err := sm.CreateSnapshot(r.Context(), id, req.Name, req.Description)
+		if errors.Is(err, ErrSessionNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, ErrNotPersistent) || errors.Is(err, ErrInvalidSnapshot) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"snapshot": meta})
+	})
+
+	mux.HandleFunc("POST /api/arena/sessions/{id}/snapshots/{snapId}/restore", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("id"))
+		snapID := strings.TrimSpace(r.PathValue("snapId"))
+		res, err := sm.RestoreSnapshot(r.Context(), id, snapID)
+		if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrSnapshotNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, ErrNotPersistent) || errors.Is(err, ErrInvalidSnapshot) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("DELETE /api/arena/sessions/{id}/snapshots/{snapId}", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("id"))
+		snapID := strings.TrimSpace(r.PathValue("snapId"))
+		err := sm.DeleteSnapshot(r.Context(), id, snapID)
+		if errors.Is(err, ErrSnapshotNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 	})
 
 	mux.HandleFunc("GET /api/arena/sessions/events", func(w http.ResponseWriter, r *http.Request) {
