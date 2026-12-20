@@ -376,6 +376,8 @@ export function CloudWatchDashboardCanvas({
     try {
       await onSaveBody(draft);
       setEditMode(false);
+    } catch {
+      // Keep edit mode open with the user's draft intact; caller reports the error.
     } finally {
       setSaving(false);
     }

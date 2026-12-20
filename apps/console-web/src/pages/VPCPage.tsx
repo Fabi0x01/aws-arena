@@ -1889,7 +1889,7 @@ export function VPCPage() {
                 const nextVpc = detail.selectedOption.value || "";
                 setNatVpc(nextVpc);
                 const firstSub = subnets.find((s) => !nextVpc || s.vpc_id === nextVpc);
-                if (firstSub) setNatSubnet(firstSub.id);
+                setNatSubnet(firstSub?.id || "");
               }}
               options={[{ value: "", label: "All VPCs" }, ...vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))]}
             />

@@ -713,14 +713,25 @@ export function CloudWatchPage() {
                 bodyJson={dashDetailQ.data?.DashboardBody ?? ""}
                 region={activeRegion}
                 onSaveBody={async (nextJson) => {
-                  if (!selectedDash.DashboardName) return;
-                  await run(`Saved dashboard ${selectedDash.DashboardName}`, () =>
-                    awsCloudWatchJson(
+                  const name = selectedDash.DashboardName;
+                  if (!name) return;
+                  const label = `Saved dashboard ${name}`;
+                  setBusy(true);
+                  try {
+                    await awsCloudWatchJson(
                       "PutDashboard",
-                      { DashboardName: selectedDash.DashboardName, DashboardBody: nextJson },
+                      { DashboardName: name, DashboardBody: nextJson },
                       activeRegion,
-                    ),
-                  );
+                    );
+                    notifySuccess(label);
+                    await qc.invalidateQueries({ queryKey: ["cw-overview"] });
+                    await qc.invalidateQueries({ queryKey: ["cw-dash-detail"] });
+                  } catch (e) {
+                    notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
+                    throw e;
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
               />
             )}

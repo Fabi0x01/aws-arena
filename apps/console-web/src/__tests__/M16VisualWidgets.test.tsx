@@ -309,6 +309,50 @@ describe("M16 Visual Widgets: CloudWatch Dashboards, VPC Resource Map & VPC-and-
     expect(await screen.findByRole("button", { name: "Edit JSON" })).toBeTruthy();
   });
 
+  it("CloudWatchPage dashboards view keeps edit mode and JSON draft intact when PutDashboard fails", async () => {
+    let putCalled = false;
+    const baseFetch = globalThis.fetch as ReturnType<typeof vi.fn>;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        if (String(input).includes("/api/console/proxy") && bodyText.includes("PutDashboard")) {
+          putCalled = true;
+          return {
+            ok: false,
+            status: 500,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            json: async () => ({ message: "PutDashboard backend error" }),
+            text: async () => JSON.stringify({ message: "PutDashboard backend error" }),
+          };
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    wrap(<CloudWatchPage />, "#cloudwatch/dashboards");
+    await waitFor(() => expect(screen.getByText("ops-dash")).toBeTruthy());
+    fireEvent.click(screen.getByText("ops-dash"));
+
+    expect(await screen.findByText("Live Ops Notes")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Edit JSON" }));
+
+    const editor = (await screen.findByLabelText("Dashboard body JSON editor")) as HTMLTextAreaElement;
+    const modifiedDraft = '{"widgets":[{"type":"text","width":12,"height":4,"properties":{"markdown":"Unsaved draft"}}]}';
+    fireEvent.change(editor, { target: { value: modifiedDraft } });
+    fireEvent.click(screen.getByRole("button", { name: "Save JSON" }));
+
+    await waitFor(() => expect(putCalled).toBe(true));
+    // Wait a tick for the rejected save promise to settle and confirm edit mode stays open
+    await waitFor(() => {
+      const saveBtn = screen.getByRole("button", { name: "Save JSON" });
+      expect(saveBtn.hasAttribute("disabled")).toBe(false);
+    });
+    const stillOpen = screen.getByLabelText("Dashboard body JSON editor") as HTMLTextAreaElement;
+    expect(stillOpen.value).toBe(modifiedDraft);
+    expect(screen.getByRole("button", { name: "Visual view" })).toBeTruthy();
+  });
+
   it("VPCPage NAT gateway modal lists subnets without leaking assocSubModal filter", async () => {
     wrap(<VPCPage />, "#vpc/nats");
     await waitFor(() => expect(screen.getAllByRole("button", { name: "Create NAT gateway" }).length).toBeGreaterThanOrEqual(1));
