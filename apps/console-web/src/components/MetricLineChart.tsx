@@ -1,4 +1,15 @@
 import { useId, useState } from "react";
+import {
+  colorBackgroundContainerContent,
+  colorBorderControlDefault,
+  colorBorderDividerDefault,
+  colorChartsBlue2800,
+  colorChartsLineGrid,
+  colorChartsThresholdInfo,
+  colorChartsThresholdNegative,
+  colorTextBodyDefault,
+  colorTextBodySecondary,
+} from "@cloudscape-design/design-tokens";
 import type { CWDatapoint } from "../api";
 
 interface MetricLineChartProps {
@@ -59,9 +70,9 @@ export function MetricLineChart({
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
-          border: "1px dashed #aab7b8",
+          border: `1px dashed ${colorBorderControlDefault}`,
           borderRadius: 6,
-          color: "#5f6b7a",
+          color: colorTextBodySecondary,
           fontSize: 13,
         }}
       >
@@ -134,14 +145,14 @@ export function MetricLineChart({
       >
         <defs>
           <linearGradient id={`area-${gradId}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#0972d3" stopOpacity="0.28" />
-            <stop offset="100%" stopColor="#0972d3" stopOpacity="0.02" />
+            <stop offset="0%" stopColor={colorChartsThresholdInfo} stopOpacity="0.28" />
+            <stop offset="100%" stopColor={colorChartsThresholdInfo} stopOpacity="0.02" />
           </linearGradient>
         </defs>
         {ticks.map((t, i) => (
           <g key={i}>
-            <line x1={padL} y1={t.y} x2={width - padR} y2={t.y} stroke="#d5dbdb" strokeWidth="1" />
-            <text x={padL - 6} y={t.y + 4} textAnchor="end" fontSize="10" fill="#5f6b7a">
+            <line x1={padL} y1={t.y} x2={width - padR} y2={t.y} stroke={colorChartsLineGrid} strokeWidth="1" />
+            <text x={padL - 6} y={t.y + 4} textAnchor="end" fontSize="10" fill={colorTextBodySecondary}>
               {t.label}
             </text>
           </g>
@@ -153,35 +164,35 @@ export function MetricLineChart({
               y1={yOf(threshold)}
               x2={width - padR}
               y2={yOf(threshold)}
-              stroke="#d91515"
+              stroke={colorChartsThresholdNegative}
               strokeWidth="1.5"
               strokeDasharray="5 4"
             />
-            <text x={width - padR} y={yOf(threshold) - 4} textAnchor="end" fontSize="10" fill="#d91515">
+            <text x={width - padR} y={yOf(threshold) - 4} textAnchor="end" fontSize="10" fill={colorChartsThresholdNegative}>
               Threshold: {threshold}
             </text>
           </g>
         )}
         {areaPath && <path d={areaPath} fill={`url(#area-${gradId})`} />}
-        <path d={linePath} fill="none" stroke="#0972d3" strokeWidth="2.2" strokeLinejoin="round" />
+        <path d={linePath} fill="none" stroke={colorChartsThresholdInfo} strokeWidth="2.2" strokeLinejoin="round" />
         {pts.map((p, i) => (
           <circle
             key={i}
             cx={xOf(i)}
             cy={yOf(p.val)}
             r={hoverIdx === i ? 5 : 3.2}
-            fill={hoverIdx === i ? "#033160" : "#0972d3"}
-            stroke="#ffffff"
+            fill={hoverIdx === i ? colorChartsBlue2800 : colorChartsThresholdInfo}
+            stroke={colorBackgroundContainerContent}
             strokeWidth="1.2"
             onMouseEnter={() => setHoverIdx(i)}
             style={{ cursor: "pointer" }}
           />
         ))}
-        <text x={padL} y={height - 8} fontSize="10" fill="#5f6b7a" textAnchor="start">
+        <text x={padL} y={height - 8} fontSize="10" fill={colorTextBodySecondary} textAnchor="start">
           {fmtTime(pts[0].ts)}
         </text>
         {pts.length > 1 && (
-          <text x={width - padR} y={height - 8} fontSize="10" fill="#5f6b7a" textAnchor="end">
+          <text x={width - padR} y={height - 8} fontSize="10" fill={colorTextBodySecondary} textAnchor="end">
             {fmtTime(pts[pts.length - 1].ts)}
           </text>
         )}
@@ -192,8 +203,9 @@ export function MetricLineChart({
             position: "absolute",
             top: 8,
             right: 12,
-            background: "#0f141a",
-            color: "#ffffff",
+            background: colorBackgroundContainerContent,
+            color: colorTextBodyDefault,
+            border: `1px solid ${colorBorderDividerDefault}`,
             fontSize: 11,
             padding: "4px 8px",
             borderRadius: 4,

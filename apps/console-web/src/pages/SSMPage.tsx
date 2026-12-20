@@ -17,6 +17,11 @@ import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { apiGet, fetchOpsOverview } from "../api";
+import {
+  colorBackgroundCellShaded,
+  colorBorderDividerDefault,
+  colorTextBodyDefault,
+} from "@cloudscape-design/design-tokens";
 import { awsJson } from "../awsClient";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
@@ -164,7 +169,17 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
                     Reveal decrypted value
                   </Button>
                   {revealedVal !== null && (
-                    <pre className="aws-mono" style={{ margin: 0, padding: 8, background: "rgba(15,20,26,0.06)", borderRadius: 6 }}>
+                    <pre
+                      className="aws-mono"
+                      style={{
+                        margin: 0,
+                        padding: 8,
+                        background: colorBackgroundCellShaded,
+                        color: colorTextBodyDefault,
+                        border: `1px solid ${colorBorderDividerDefault}`,
+                        borderRadius: 6,
+                      }}
+                    >
                       {revealedVal}
                     </pre>
                   )}

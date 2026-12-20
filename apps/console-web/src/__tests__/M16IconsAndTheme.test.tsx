@@ -4,8 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 // @ts-expect-error @types/node is not installed in console-web devDependencies
 import { fileURLToPath } from "node:url";
-import { render } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AWS_OFFICIAL_RESOURCE_SVGS,
   AWS_OFFICIAL_SERVICE_SVGS,
@@ -14,8 +15,25 @@ import {
 import { ResourceIcon } from "../icons/ResourceIcons";
 import { ServiceIcon } from "../icons/ServiceIcons";
 import { SERVICE_CATALOG } from "../serviceCatalog";
+import { ConsoleShell } from "../components/ConsoleShell";
+import { ConsoleProvider, useConsole } from "../context/ConsoleContext";
+import { applyAwsConsoleTheme, resolveEffectiveMode } from "../theme";
+import { getHelpContent } from "../helpContent";
+import type { CapabilityManifest } from "../capabilities";
+import type { SessionInfo } from "../api";
 // @ts-expect-error ESM script without .d.ts
 import { sanitizeAwsSvg } from "../../../../scripts/sync-aws-icons.mjs";
+
+const mockReset = vi.hoisted(() => vi.fn());
+const mockApplyTheme = vi.hoisted(() =>
+  vi.fn((_params: { theme: { tokens: Record<string, { light: string; dark: string }> } }) => ({
+    reset: mockReset,
+  })),
+);
+
+vi.mock("@cloudscape-design/components/theming", () => ({
+  applyTheme: mockApplyTheme,
+}));
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OFFICIAL_ICONS_DIR = path.resolve(__dirname, "../icons/aws-official");
@@ -266,5 +284,196 @@ describe("Milestone 16 Official AWS Architecture Icons (07312026)", () => {
     expect(unknownSvg).toHaveAttribute("role", "img");
     expect(unknownSvg).toHaveAttribute("aria-label", "Unknown");
     unknownSvc.unmount();
+  });
+});
+
+interface MockMediaQueryList {
+  matches: boolean;
+  media: string;
+  onchange: ((e: MediaQueryListEvent) => void) | null;
+  addEventListener: (type: string, listener: (e: MediaQueryListEvent) => void) => void;
+  removeEventListener: (type: string, listener: (e: MediaQueryListEvent) => void) => void;
+  addListener: (listener: (e: MediaQueryListEvent) => void) => void;
+  removeListener: (listener: (e: MediaQueryListEvent) => void) => void;
+  dispatchEvent: () => boolean;
+  fireChange: (nextMatches: boolean) => void;
+}
+
+function installMatchMediaMock(initialDark: boolean): MockMediaQueryList {
+  const listeners = new Set<(e: MediaQueryListEvent) => void>();
+  const mql: MockMediaQueryList = {
+    matches: initialDark,
+    media: "(prefers-color-scheme: dark)",
+    onchange: null,
+    addEventListener: (_type, listener) => {
+      listeners.add(listener);
+    },
+    removeEventListener: (_type, listener) => {
+      listeners.delete(listener);
+    },
+    addListener: (listener) => {
+      listeners.add(listener);
+    },
+    removeListener: (listener) => {
+      listeners.delete(listener);
+    },
+    dispatchEvent: () => true,
+    fireChange: (nextMatches: boolean) => {
+      mql.matches = nextMatches;
+      const evt = { matches: nextMatches, media: mql.media } as MediaQueryListEvent;
+      for (const listener of Array.from(listeners)) {
+        listener(evt);
+      }
+      mql.onchange?.(evt);
+    },
+  };
+  Object.defineProperty(window, "matchMedia", {
+    writable: true,
+    configurable: true,
+    value: vi.fn((query: string) => (query === "(prefers-color-scheme: dark)" ? mql : mql)),
+  });
+  return mql;
+}
+
+const TEST_SESSION: SessionInfo = {
+  session_id: "s-m16",
+  account_id: "111122223333",
+  management_account_id: "111122223333",
+  regions: ["us-east-1"],
+  air_gapped: false,
+  principal_arn: "arn:aws:iam::111122223333:role/ArenaAdmin",
+  expires_at: "2027-01-01T00:00:00Z",
+  cli_env: "export AWS_ENDPOINT_URL=http://localhost:8080",
+};
+
+const TEST_MANIFEST: CapabilityManifest = {
+  version: 1,
+  services: [
+    { id: "ec2", display_name: "EC2", protocol: "query", tier: "go-authoritative", operations: [] },
+  ],
+};
+
+function HelpTriggerHarness() {
+  const { openHelp, toggleThemeMode, themeMode, effectiveThemeMode } = useConsole();
+  return (
+    <div>
+      <button type="button" onClick={() => openHelp("ec2", "instances")}>
+        Open EC2 Help
+      </button>
+      <button type="button" onClick={() => toggleThemeMode("system")}>
+        Use System Theme
+      </button>
+      <span data-testid="theme-state">
+        {themeMode}:{effectiveThemeMode}
+      </span>
+    </div>
+  );
+}
+
+describe("Milestone 16 Theme, AppLayoutToolbar & Contextual Help Drawer", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.location.hash = "#ec2/instances";
+    mockApplyTheme.mockClear();
+    mockReset.mockClear();
+  });
+
+  afterEach(() => {
+    delete document.documentElement.dataset.arenaTheme;
+  });
+
+  it("resolves system theme mode via matchMedia and reacts to live OS changes", () => {
+    const mql = installMatchMediaMock(true);
+    expect(resolveEffectiveMode("system")).toBe("dark");
+    expect(resolveEffectiveMode("light")).toBe("light");
+    expect(resolveEffectiveMode("dark")).toBe("dark");
+
+    mql.matches = false;
+    expect(resolveEffectiveMode("system")).toBe("light");
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ConsoleProvider regions={["us-east-1"]}>
+          <HelpTriggerHarness />
+        </ConsoleProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Use System Theme" }));
+    expect(document.documentElement.dataset.arenaTheme).toBe("light");
+    expect(screen.getByTestId("theme-state")).toHaveTextContent("system:light");
+
+    act(() => {
+      mql.fireChange(true);
+    });
+    expect(document.documentElement.dataset.arenaTheme).toBe("dark");
+    expect(screen.getByTestId("theme-state")).toHaveTextContent("system:dark");
+
+    act(() => {
+      mql.fireChange(false);
+    });
+    expect(document.documentElement.dataset.arenaTheme).toBe("light");
+    expect(screen.getByTestId("theme-state")).toHaveTextContent("system:light");
+  });
+
+  it("applies AWS Visual Refresh primary orange button tokens via Cloudscape applyTheme", () => {
+    const cleanup = applyAwsConsoleTheme();
+    expect(mockApplyTheme).toHaveBeenCalledTimes(1);
+    const callArg = mockApplyTheme.mock.calls[0][0];
+    expect(callArg.theme.tokens.colorBackgroundButtonPrimaryDefault).toEqual({
+      light: "#ec7211",
+      dark: "#ec7211",
+    });
+    expect(callArg.theme.tokens.colorBackgroundButtonPrimaryHover).toEqual({
+      light: "#eb5f07",
+      dark: "#eb5f07",
+    });
+    expect(callArg.theme.tokens.colorBackgroundButtonPrimaryActive).toEqual({
+      light: "#d55805",
+      dark: "#d55805",
+    });
+    cleanup();
+    expect(mockReset).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns structured contextual help content for known and unknown routes", () => {
+    const ec2Help = getHelpContent("ec2", "instances");
+    expect(ec2Help.title.length).toBeGreaterThan(0);
+    expect(ec2Help.summary.length).toBeGreaterThan(0);
+    expect(ec2Help.sections.length).toBeGreaterThan(0);
+    expect(ec2Help.sections[0].heading.length).toBeGreaterThan(0);
+    expect(ec2Help.sections[0].body.length).toBeGreaterThan(0);
+    expect(Array.isArray(ec2Help.links)).toBe(true);
+
+    const fallbackHelp = getHelpContent("unknown", "view");
+    expect(fallbackHelp.title.length).toBeGreaterThan(0);
+    expect(fallbackHelp.summary.length).toBeGreaterThan(0);
+    expect(fallbackHelp.sections.length).toBeGreaterThan(0);
+  });
+
+  it("renders HelpPanel drawer inside ConsoleShell AppLayoutToolbar when openHelp is called", () => {
+    installMatchMediaMock(false);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ConsoleProvider regions={["us-east-1"]}>
+          <ConsoleShell
+            session={TEST_SESSION}
+            manifest={TEST_MANIFEST}
+            onRoleChanged={() => {}}
+            shellTarget={null}
+            onOpenShell={() => {}}
+          >
+            <HelpTriggerHarness />
+          </ConsoleShell>
+        </ConsoleProvider>
+      </QueryClientProvider>,
+    );
+
+    const ec2Help = getHelpContent("ec2", "instances");
+    fireEvent.click(screen.getByRole("button", { name: "Open EC2 Help" }));
+    expect(screen.getByRole("heading", { name: ec2Help.title })).toBeInTheDocument();
+    expect(screen.getByText(ec2Help.summary)).toBeInTheDocument();
   });
 });

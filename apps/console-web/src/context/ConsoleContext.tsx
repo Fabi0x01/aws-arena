@@ -3,10 +3,13 @@ import type { FlashbarProps } from "@cloudscape-design/components/flashbar";
 import { setDefaultAwsRegion } from "../awsClient";
 import { findService } from "../serviceCatalog";
 import {
+  applyEffectiveTheme,
   initConsoleTheme,
   setDensityMode,
   setThemeMode,
+  subscribeSystemTheme,
   type ConsoleDensityMode,
+  type ConsoleEffectiveThemeMode,
   type ConsoleThemeMode,
 } from "../theme";
 
@@ -32,6 +35,7 @@ interface ConsoleContextValue {
   toggleFavorite: (serviceId: string) => void;
   recentlyVisited: string[];
   themeMode: ConsoleThemeMode;
+  effectiveThemeMode: ConsoleEffectiveThemeMode;
   toggleThemeMode: (mode: ConsoleThemeMode) => void;
   densityMode: ConsoleDensityMode;
   toggleDensityMode: (density: ConsoleDensityMode) => void;
@@ -45,6 +49,10 @@ interface ConsoleContextValue {
   setSplitPanel: (payload: SplitPanelPayload | null) => void;
   setSplitPanelOpen: (open: boolean) => void;
   clearSplitPanel: () => void;
+  toolsOpen: boolean;
+  setToolsOpen: (open: boolean) => void;
+  helpTopic: { service: string; view: string } | null;
+  openHelp: (service?: string, view?: string) => void;
 }
 
 const ConsoleContext = createContext<ConsoleContextValue | null>(null);
@@ -140,6 +148,20 @@ export function ConsoleProvider({
   const [flashItems, setFlashItems] = useState<FlashbarProps.MessageDefinition[]>([]);
   const [splitPanel, setSplitPanelState] = useState<SplitPanelPayload | null>(null);
   const [splitPanelOpen, setSplitPanelOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [helpTopic, setHelpTopic] = useState<{ service: string; view: string } | null>(null);
+
+  useEffect(() => {
+    if (themeState.mode !== "system") return;
+    return subscribeSystemTheme((effectiveMode) => {
+      applyEffectiveTheme(effectiveMode);
+      setThemeState((prev) =>
+        prev.mode === "system" && prev.effectiveMode !== effectiveMode
+          ? { ...prev, effectiveMode }
+          : prev,
+      );
+    });
+  }, [themeState.mode]);
 
   useEffect(() => {
     setDefaultAwsRegion(activeRegion);
@@ -160,6 +182,7 @@ export function ConsoleProvider({
       setRoute(parseHashRoute(window.location.hash));
       setSplitPanelState(null);
       setSplitPanelOpen(false);
+      setHelpTopic(null);
     };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
@@ -177,6 +200,7 @@ export function ConsoleProvider({
     setRoute(next);
     setSplitPanelState(null);
     setSplitPanelOpen(false);
+    setHelpTopic(null);
     const nextHash = formatHashRoute(next);
     if (window.location.hash !== nextHash) {
       window.location.hash = nextHash;
@@ -201,8 +225,8 @@ export function ConsoleProvider({
   }, []);
 
   const toggleThemeMode = useCallback((mode: ConsoleThemeMode) => {
-    setThemeMode(mode);
-    setThemeState((prev) => ({ ...prev, mode }));
+    const effectiveMode = setThemeMode(mode);
+    setThemeState((prev) => ({ ...prev, mode, effectiveMode }));
   }, []);
 
   const toggleDensityMode = useCallback((density: ConsoleDensityMode) => {
@@ -250,6 +274,15 @@ export function ConsoleProvider({
     setSplitPanelOpen(false);
   }, []);
 
+  const openHelp = useCallback((service?: string, view?: string) => {
+    if (service !== undefined) {
+      setHelpTopic({ service, view: view ?? "overview" });
+    } else {
+      setHelpTopic(null);
+    }
+    setToolsOpen(true);
+  }, []);
+
   const value = useMemo<ConsoleContextValue>(
     () => ({
       route,
@@ -261,6 +294,7 @@ export function ConsoleProvider({
       toggleFavorite,
       recentlyVisited,
       themeMode: themeState.mode,
+      effectiveThemeMode: themeState.effectiveMode,
       toggleThemeMode,
       densityMode: themeState.density,
       toggleDensityMode,
@@ -274,6 +308,10 @@ export function ConsoleProvider({
       setSplitPanel,
       setSplitPanelOpen,
       clearSplitPanel,
+      toolsOpen,
+      setToolsOpen,
+      helpTopic,
+      openHelp,
     }),
     [
       route,
@@ -295,6 +333,9 @@ export function ConsoleProvider({
       splitPanelOpen,
       setSplitPanel,
       clearSplitPanel,
+      toolsOpen,
+      helpTopic,
+      openHelp,
     ],
   );
 

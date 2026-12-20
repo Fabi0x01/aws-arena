@@ -19,6 +19,11 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import {
+  colorBackgroundCellShaded,
+  colorBorderDividerDefault,
+  colorTextBodyDefault,
+} from "@cloudscape-design/design-tokens";
+import {
   fetchEKSKubeconfig,
   fetchEKSOverview,
   fetchEKSPodLogs,
@@ -946,7 +951,17 @@ export function EKSPage() {
           </SpaceBetween>
           <pre
             className="aws-mono"
-            style={{ margin: 0, padding: 12, maxHeight: 420, overflow: "auto", background: "rgba(15,20,26,0.06)", borderRadius: 6, whiteSpace: "pre-wrap" }}
+            style={{
+              margin: 0,
+              padding: 12,
+              maxHeight: 420,
+              overflow: "auto",
+              background: colorBackgroundCellShaded,
+              color: colorTextBodyDefault,
+              border: `1px solid ${colorBorderDividerDefault}`,
+              borderRadius: 6,
+              whiteSpace: "pre-wrap",
+            }}
           >
             {podLogsModal.loading ? "Loading logs..." : podLogsModal.logs}
           </pre>

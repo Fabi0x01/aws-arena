@@ -23,6 +23,11 @@ import {
   type ECSTask,
   type ECSTaskDef,
 } from "../api";
+import {
+  colorBackgroundCellShaded,
+  colorBorderDividerDefault,
+  colorTextBodyDefault,
+} from "@cloudscape-design/design-tokens";
 import { awsJson } from "../awsClient";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole } from "../context/ConsoleContext";
@@ -887,7 +892,17 @@ export function ECSPage({
       >
         <pre
           className="aws-mono"
-          style={{ margin: 0, padding: 12, maxHeight: 420, overflow: "auto", background: "rgba(15,20,26,0.06)", borderRadius: 6, whiteSpace: "pre-wrap" }}
+          style={{
+            margin: 0,
+            padding: 12,
+            maxHeight: 420,
+            overflow: "auto",
+            background: colorBackgroundCellShaded,
+            color: colorTextBodyDefault,
+            border: `1px solid ${colorBorderDividerDefault}`,
+            borderRadius: 6,
+            whiteSpace: "pre-wrap",
+          }}
         >
           {logsModal.loading ? "Loading logs..." : logsModal.logs}
         </pre>
