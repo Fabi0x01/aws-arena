@@ -122,7 +122,7 @@ func timeToEpochNumber(t time.Time) any {
 	if t.Nanosecond() == 0 {
 		return t.Unix()
 	}
-	return float64(t.UnixNano()) / 1e9
+	return float64(t.Unix()) + float64(t.Nanosecond())/1e9
 }
 
 func normalizeCBORValueForJSON(v any) any {
@@ -130,9 +130,6 @@ func normalizeCBORValueForJSON(v any) any {
 	case time.Time:
 		return timeToEpochNumber(tv)
 	case cbor.Tag:
-		if tv.Number == 1 {
-			return normalizeCBORValueForJSON(tv.Content)
-		}
 		return normalizeCBORValueForJSON(tv.Content)
 	case map[string]any:
 		out := make(map[string]any, len(tv))
@@ -260,6 +257,18 @@ func transcodeJSONToCBOR(jsonBody []byte) ([]byte, error) {
 		return nil, err
 	}
 	return cborEncMode.Marshal(tagTimestampsForCBOR(parsed))
+}
+
+func truncateCBORErrorMessage(raw []byte) string {
+	msg := strings.TrimSpace(string(raw))
+	const maxLen = 512
+	if len(msg) > maxLen {
+		return msg[:maxLen] + "..."
+	}
+	if msg == "" {
+		return "upstream emulator returned an error"
+	}
+	return msg
 }
 
 func writeCBORError(w http.ResponseWriter, status int, code, message string) {

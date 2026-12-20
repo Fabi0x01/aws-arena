@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -215,7 +216,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	parsed, err := ClassifyRequest(r, body)
 	if err != nil {
-		writeProtocolError(w, "query", http.StatusForbidden, "InvalidSignature", err.Error())
+		var ce *classifyError
+		if errors.As(err, &ce) {
+			writeProtocolError(w, ce.protocol, ce.status, ce.code, ce.message)
+			return
+		}
+		errProto := "query"
+		if isSmithyRPCV2CBOR(r) {
+			errProto = smithyRPCV2CBORProtocol
+		}
+		writeProtocolError(w, errProto, http.StatusForbidden, "InvalidSignature", err.Error())
 		return
 	}
 
@@ -1097,17 +1107,25 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	}
 	outReq.ContentLength = int64(len(normBody))
 	for k, vals := range r.Header {
-		switch strings.ToLower(k) {
+		lk := strings.ToLower(k)
+		switch lk {
 		case "authorization", "host", "content-length", "x-amz-date", "x-amz-security-token", "x-amz-content-sha256", "x-arena-session", "x-arena-source-vpce":
 			continue
-		case "smithy-protocol", "content-type", "accept", "x-amz-target", "x-amzn-query-mode":
+		case "smithy-protocol", "content-type", "accept", "x-amz-target", "x-amzn-query-mode",
+			"content-md5", "x-amz-crc32", "x-amz-sdk-checksum-algorithm":
 			if isCBOR {
 				continue
 			}
-		case "content-encoding", "x-amz-decoded-content-length", "x-amz-trailer", "x-amz-sdk-checksum-algorithm", "transfer-encoding":
+			if lk == "x-amz-sdk-checksum-algorithm" && isChunked {
+				continue
+			}
+		case "content-encoding", "x-amz-decoded-content-length", "x-amz-trailer", "transfer-encoding":
 			if isChunked {
 				continue
 			}
+		}
+		if isCBOR && strings.HasPrefix(lk, "x-amz-checksum-") {
+			continue
 		}
 		for _, v := range vals {
 			outReq.Header.Add(k, v)
@@ -1152,6 +1170,10 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	if isCBOR {
 		cborResp, err := transcodeJSONToCBOR(respBody)
 		if err != nil {
+			if resp.StatusCode >= 400 {
+				writeCBORError(w, resp.StatusCode, "InternalFailure", truncateCBORErrorMessage(respBody))
+				return
+			}
 			writeCBORError(w, http.StatusBadGateway, "SerializationException", "failed encoding emulator response as CBOR: "+err.Error())
 			return
 		}

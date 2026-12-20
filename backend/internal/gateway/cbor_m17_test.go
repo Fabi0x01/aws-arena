@@ -84,6 +84,7 @@ func TestSmithyRPCV2CBORGetMetricStatisticsRoundTrip(t *testing.T) {
 
 	var (
 		gotMethod, gotPath, gotTarget, gotCT, gotQM, gotAccept, gotSmithy string
+		gotHeaders                                                        http.Header
 		gotBody                                                           []byte
 	)
 	attachMockEmulatorTLS(t, gw, sess, caller.AccountID, "us-east-1", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -94,13 +95,14 @@ func TestSmithyRPCV2CBORGetMetricStatisticsRoundTrip(t *testing.T) {
 		gotQM = r.Header.Get("X-Amzn-Query-Mode")
 		gotAccept = r.Header.Get("Accept")
 		gotSmithy = r.Header.Get("Smithy-Protocol")
+		gotHeaders = r.Header.Clone()
 		gotBody, _ = io.ReadAll(r.Body)
 
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"Label": "CPUUtilization",
 			"AlarmArn": "arn:aws:cloudwatch:us-east-1:000000000000:alarm:high-cpu",
-			"AlarmConfigurationUpdatedTimestamp": "2025-01-15T12:00:00Z",
+			"AlarmConfigurationUpdatedTimestamp": "2025-01-15T12:00:00.123Z",
 			"Datapoints": [
 				{"Timestamp": 1700000060, "Average": 42.5, "Unit": "Percent"}
 			]
@@ -115,7 +117,7 @@ func TestSmithyRPCV2CBORGetMetricStatisticsRoundTrip(t *testing.T) {
 		"Namespace":  "AWS/EC2",
 		"MetricName": "CPUUtilization",
 		"StartTime":  cbor.Tag{Number: 1, Content: int64(1700000000)},
-		"EndTime":    cbor.Tag{Number: 1, Content: float64(1700003600.5)},
+		"EndTime":    cbor.Tag{Number: 1, Content: float64(1700003600.123)},
 		"Period":     60,
 		"AccountId":  "111111111111",
 	}
@@ -128,6 +130,10 @@ func TestSmithyRPCV2CBORGetMetricStatisticsRoundTrip(t *testing.T) {
 	req.Header.Set("Smithy-Protocol", "rpc-v2-cbor")
 	req.Header.Set("Content-Type", "application/cbor")
 	req.Header.Set("Accept", "application/cbor")
+	req.Header.Set("Content-Md5", "stale-md5==")
+	req.Header.Set("X-Amz-Crc32", "stale-crc32")
+	req.Header.Set("X-Amz-Sdk-Checksum-Algorithm", "CRC32")
+	req.Header.Set("X-Amz-Checksum-Crc32c", "stale-crc32c")
 	SignRequestV4(req, cborReqBody, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "monitoring", time.Now().UTC())
 
 	rec := httptest.NewRecorder()
@@ -155,6 +161,11 @@ func TestSmithyRPCV2CBORGetMetricStatisticsRoundTrip(t *testing.T) {
 	if gotSmithy != "" {
 		t.Fatalf("Smithy-Protocol should be stripped before emulator, got %q", gotSmithy)
 	}
+	for _, h := range []string{"Content-Md5", "X-Amz-Crc32", "X-Amz-Sdk-Checksum-Algorithm", "X-Amz-Checksum-Crc32c"} {
+		if v := gotHeaders.Get(h); v != "" {
+			t.Fatalf("checksum header %s should be stripped on CBOR->JSON transcode, got %q", h, v)
+		}
+	}
 
 	var emuReq map[string]any
 	if err := json.Unmarshal(gotBody, &emuReq); err != nil {
@@ -163,8 +174,8 @@ func TestSmithyRPCV2CBORGetMetricStatisticsRoundTrip(t *testing.T) {
 	if st, ok := emuReq["StartTime"].(float64); !ok || st != 1700000000 {
 		t.Fatalf("StartTime = %#v, want 1700000000", emuReq["StartTime"])
 	}
-	if et, ok := emuReq["EndTime"].(float64); !ok || et != 1700003600.5 {
-		t.Fatalf("EndTime = %#v, want 1700003600.5", emuReq["EndTime"])
+	if et, ok := emuReq["EndTime"].(float64); !ok || et != 1700003600.123 {
+		t.Fatalf("EndTime = %#v, want 1700003600.123", emuReq["EndTime"])
 	}
 	if acct, ok := emuReq["AccountId"].(string); !ok || acct != "000000000000" {
 		t.Fatalf("AccountId = %#v, want 000000000000", emuReq["AccountId"])
@@ -198,13 +209,13 @@ func TestSmithyRPCV2CBORGetMetricStatisticsRoundTrip(t *testing.T) {
 	if updatedTag.Number != 1 {
 		t.Fatalf("AlarmConfigurationUpdatedTimestamp tag = %d, want 1", updatedTag.Number)
 	}
-	var updatedSec int64
+	var updatedSec float64
 	if err := cbor.Unmarshal(updatedTag.Content, &updatedSec); err != nil {
 		t.Fatalf("decode AlarmConfigurationUpdatedTimestamp content: %v", err)
 	}
-	wantUpdated := time.Date(2025, 1, 15, 12, 0, 0, 0, time.UTC).Unix()
+	wantUpdated := float64(time.Date(2025, 1, 15, 12, 0, 0, 123000000, time.UTC).Unix()) + 0.123
 	if updatedSec != wantUpdated {
-		t.Fatalf("AlarmConfigurationUpdatedTimestamp = %d, want %d", updatedSec, wantUpdated)
+		t.Fatalf("AlarmConfigurationUpdatedTimestamp = %v, want %v", updatedSec, wantUpdated)
 	}
 
 	var dps []map[string]cbor.RawMessage
@@ -351,5 +362,69 @@ func TestSmithyRPCV2CBORPreservesJSON10AndQuery(t *testing.T) {
 	qp, err := ClassifyRequest(qReq, qBody)
 	if err != nil || qp.Protocol != "query" || qp.Operation != "ListMetrics" {
 		t.Fatalf("query broken: %+v err=%v", qp, err)
+	}
+}
+
+func TestSmithyRPCV2CBORNonJSONEmulatorErrorPreservesStatus(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
+		gw, _, sess, caller, iamStore, eval := setupTestGateway(t)
+		allowMonitoring(t, sess, caller, iamStore, eval)
+
+		attachMockEmulatorTLS(t, gw, sess, caller.AccountID, "us-east-1", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte("plain upstream error"))
+		}))
+
+		body, _ := cbor.Marshal(map[string]any{})
+		req := httptest.NewRequest(http.MethodPost, "/service/GraniteServiceVersion20100801/operation/ListMetrics", bytes.NewReader(body))
+		req.Header.Set("Smithy-Protocol", "rpc-v2-cbor")
+		req.Header.Set("Content-Type", "application/cbor")
+		SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "monitoring", time.Now().UTC())
+
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("status=%d: expected preserved status %d, got %d (%q)", status, status, rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/cbor" {
+			t.Fatalf("expected application/cbor, got %q", ct)
+		}
+		var errResp map[string]string
+		if err := cbor.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("expected valid CBOR error: %v", err)
+		}
+		if errResp["__type"] != "InternalFailure" || errResp["message"] != "plain upstream error" {
+			t.Fatalf("unexpected CBOR error: %#v", errResp)
+		}
+	}
+}
+
+func TestSmithyRPCV2CBORMalformedPathReturnsCBORError(t *testing.T) {
+	gw, _, _, caller, _, _ := setupTestGateway(t)
+
+	body, _ := cbor.Marshal(map[string]any{})
+	req := httptest.NewRequest(http.MethodPost, "/bad-path", bytes.NewReader(body))
+	req.Header.Set("Smithy-Protocol", "rpc-v2-cbor")
+	req.Header.Set("Content-Type", "application/cbor")
+	SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "monitoring", time.Now().UTC())
+
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/cbor" {
+		t.Fatalf("expected application/cbor error, got %q", ct)
+	}
+	if sp := rec.Header().Get("Smithy-Protocol"); sp != "rpc-v2-cbor" {
+		t.Fatalf("expected Smithy-Protocol: rpc-v2-cbor, got %q", sp)
+	}
+	var errResp map[string]string
+	if err := cbor.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("expected valid CBOR error body: %v (%q)", err, rec.Body.String())
+	}
+	if errResp["__type"] == "" || errResp["message"] == "" {
+		t.Fatalf("unexpected CBOR error: %#v", errResp)
 	}
 }

@@ -121,6 +121,22 @@ func TestS3DeleteObjectsClassificationAndPerKeyIAMDeny(t *testing.T) {
 	if bp.Operation != "DeleteObjects" || len(bp.ResourceARNs) != 1 || bp.ResourceARNs[0] != "arn:aws:s3:::my-bucket/*" {
 		t.Fatalf("unexpected fallback parsed: %+v", bp)
 	}
+
+	// More than 1000 keys must be rejected with 400 MalformedXML.
+	var sb strings.Builder
+	sb.WriteString(`<Delete>`)
+	for i := 0; i < 1001; i++ {
+		sb.WriteString(`<Object><Key>k</Key></Object>`)
+	}
+	sb.WriteString(`</Delete>`)
+	tooManyXML := sb.String()
+	overReq := httptest.NewRequest(http.MethodPost, "/my-bucket?delete", strings.NewReader(tooManyXML))
+	SignRequestV4(overReq, []byte(tooManyXML), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	overRec := httptest.NewRecorder()
+	gw.ServeHTTP(overRec, overReq)
+	if overRec.Code != http.StatusBadRequest || !strings.Contains(overRec.Body.String(), "<Code>MalformedXML</Code>") {
+		t.Fatalf("expected 400 MalformedXML for >1000 keys, got %d: %s", overRec.Code, overRec.Body.String())
+	}
 }
 
 func TestS3NotificationClassification(t *testing.T) {

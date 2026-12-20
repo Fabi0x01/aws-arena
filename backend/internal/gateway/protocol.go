@@ -10,6 +10,15 @@ import (
 	"strings"
 )
 
+type classifyError struct {
+	protocol string
+	status   int
+	code     string
+	message  string
+}
+
+func (e *classifyError) Error() string { return e.message }
+
 // ParsedRequest captures the normalized AWS API intent extracted from any wire protocol.
 type ParsedRequest struct {
 	Service         string
@@ -91,7 +100,9 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	// S3 REST-XML (path-style: /<bucket> or /<bucket>/<key>).
 	if svc == "s3" {
 		p.Protocol = "rest-xml"
-		classifyS3(r, p)
+		if err := classifyS3(r, p); err != nil {
+			return nil, err
+		}
 		return p, nil
 	}
 
@@ -1446,7 +1457,7 @@ func extractS3VirtualHostBucket(host string) (string, bool) {
 	}
 }
 
-func parseS3DeleteObjectsARNs(bucket string, body []byte) []string {
+func parseS3DeleteObjectsARNs(bucket string, body []byte) ([]string, error) {
 	var del struct {
 		Objects []struct {
 			Key string `xml:"Key"`
@@ -1454,24 +1465,29 @@ func parseS3DeleteObjectsARNs(bucket string, body []byte) []string {
 	}
 	const maxKeys = 1000
 	if len(body) > 0 && xml.Unmarshal(body, &del) == nil && len(del.Objects) > 0 {
-		arns := make([]string, 0, min(len(del.Objects), maxKeys))
+		if len(del.Objects) > maxKeys {
+			return nil, &classifyError{
+				protocol: "rest-xml",
+				status:   http.StatusBadRequest,
+				code:     "MalformedXML",
+				message:  "The XML you provided was not well-formed or did not validate against our published schema (more than 1000 objects).",
+			}
+		}
+		arns := make([]string, 0, len(del.Objects))
 		for _, obj := range del.Objects {
 			if obj.Key == "" {
 				continue
 			}
 			arns = append(arns, "arn:aws:s3:::"+bucket+"/"+obj.Key)
-			if len(arns) >= maxKeys {
-				break
-			}
 		}
 		if len(arns) > 0 {
-			return arns
+			return arns, nil
 		}
 	}
-	return []string{"arn:aws:s3:::" + bucket + "/*"}
+	return []string{"arn:aws:s3:::" + bucket + "/*"}, nil
 }
 
-func classifyS3(r *http.Request, p *ParsedRequest) {
+func classifyS3(r *http.Request, p *ParsedRequest) error {
 	escaped := strings.TrimPrefix(r.URL.EscapedPath(), "/")
 	q := r.URL.Query()
 	var bucket, rawKey string
@@ -1487,7 +1503,7 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 			p.Operation = "ListBuckets"
 			p.Action = "s3:ListAllMyBuckets"
 			p.ResourceARNs = []string{"*"}
-			return
+			return nil
 		}
 		var rawBucket string
 		rawBucket, rawKey, hasKey = strings.Cut(escaped, "/")
@@ -1506,10 +1522,14 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 
 	if !hasKey || key == "" {
 		if q.Has("delete") && r.Method == http.MethodPost {
+			arns, err := parseS3DeleteObjectsARNs(bucket, p.RawBody)
+			if err != nil {
+				return err
+			}
 			p.Operation = "DeleteObjects"
 			p.Action = "s3:DeleteObject"
-			p.ResourceARNs = parseS3DeleteObjectsARNs(bucket, p.RawBody)
-			return
+			p.ResourceARNs = arns
+			return nil
 		}
 		if q.Has("notification") {
 			if r.Method == http.MethodPut {
@@ -1518,7 +1538,7 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 				p.Operation, p.Action = "GetBucketNotificationConfiguration", "s3:GetBucketNotification"
 			}
 			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
-			return
+			return nil
 		}
 		if _, ok := q["policy"]; ok {
 			switch r.Method {
@@ -1533,7 +1553,7 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 				p.Action = "s3:DeleteBucketPolicy"
 			}
 			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
-			return
+			return nil
 		}
 		switch {
 		case q.Has("versioning"):
@@ -1543,11 +1563,11 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 				p.Operation, p.Action = "GetBucketVersioning", "s3:GetBucketVersioning"
 			}
 			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
-			return
+			return nil
 		case q.Has("versions"):
 			p.Operation, p.Action = "ListObjectVersions", "s3:ListBucketVersions"
 			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
-			return
+			return nil
 		case q.Has("encryption"):
 			switch r.Method {
 			case http.MethodPut:
@@ -1558,7 +1578,7 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 				p.Operation, p.Action = "GetBucketEncryption", "s3:GetEncryptionConfiguration"
 			}
 			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
-			return
+			return nil
 		case q.Has("publicAccessBlock"):
 			switch r.Method {
 			case http.MethodPut:
@@ -1569,7 +1589,7 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 				p.Operation, p.Action = "GetPublicAccessBlock", "s3:GetBucketPublicAccessBlock"
 			}
 			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
-			return
+			return nil
 		case q.Has("cors"):
 			switch r.Method {
 			case http.MethodPut:
@@ -1580,7 +1600,7 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 				p.Operation, p.Action = "GetBucketCors", "s3:GetBucketCORS"
 			}
 			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
-			return
+			return nil
 		case q.Has("lifecycle"):
 			switch r.Method {
 			case http.MethodPut:
@@ -1591,7 +1611,7 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 				p.Operation, p.Action = "GetBucketLifecycleConfiguration", "s3:GetLifecycleConfiguration"
 			}
 			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
-			return
+			return nil
 		case q.Has("tagging"):
 			switch r.Method {
 			case http.MethodPut:
@@ -1602,7 +1622,7 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 				p.Operation, p.Action = "GetBucketTagging", "s3:GetBucketTagging"
 			}
 			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
-			return
+			return nil
 		}
 		switch r.Method {
 		case http.MethodPut:
@@ -1619,7 +1639,7 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 			p.Action = "s3:ListBucket"
 		}
 		p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
-		return
+		return nil
 	}
 
 	p.ResourceARNs = []string{"arn:aws:s3:::" + bucket + "/" + key}
@@ -1633,10 +1653,10 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 		default:
 			p.Operation, p.Action = "GetObjectTagging", "s3:GetObjectTagging"
 		}
-		return
+		return nil
 	case q.Has("uploads") && r.Method == http.MethodPost:
 		p.Operation, p.Action = "CreateMultipartUpload", "s3:PutObject"
-		return
+		return nil
 	case q.Has("uploadId"):
 		switch r.Method {
 		case http.MethodPut:
@@ -1648,7 +1668,7 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 		default:
 			p.Operation, p.Action = "ListParts", "s3:ListMultipartUploadParts"
 		}
-		return
+		return nil
 	}
 	switch r.Method {
 	case http.MethodPut:
@@ -1667,6 +1687,7 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 		p.Operation = r.Method
 		p.Action = "s3:" + r.Method
 	}
+	return nil
 }
 
 func classifyRoute53(r *http.Request, p *ParsedRequest) {

@@ -30,6 +30,15 @@ func TestEnsureLocalTLSGeneratesValidCertsAndReuses(t *testing.T) {
 			t.Fatalf("%s mode = %o, want 0600", kp, fi.Mode().Perm())
 		}
 	}
+	for _, cp := range []string{certPath, caPath} {
+		fi, err := os.Stat(cp)
+		if err != nil {
+			t.Fatalf("stat %s: %v", cp, err)
+		}
+		if fi.Mode().Perm() != 0o644 {
+			t.Fatalf("%s mode = %o, want 0644", cp, fi.Mode().Perm())
+		}
+	}
 
 	origCert, _ := os.ReadFile(certPath)
 	origKey, _ := os.ReadFile(keyPath)
