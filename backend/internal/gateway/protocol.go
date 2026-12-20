@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -10,18 +12,20 @@ import (
 
 // ParsedRequest captures the normalized AWS API intent extracted from any wire protocol.
 type ParsedRequest struct {
-	Service      string
-	Action       string // IAM-style "svc:Action", e.g. "s3:PutObject"
-	Operation    string // Bare action name, e.g. "PutObject"
-	Region       string
-	ResourceARNs []string
-	Context      map[string]string
-	AccessKeyID  string
-	IsPresigned  bool
-	Protocol     string // query, json-1.1, rest-xml, rest-json
-	RawBody      []byte
-	Bucket       string
-	ObjectKey    string
+	Service         string
+	Action          string // IAM-style "svc:Action", e.g. "s3:PutObject"
+	Operation       string // Bare action name, e.g. "PutObject"
+	TargetPrefix    string // Smithy RPC v2 CBOR or X-Amz-Target prefix
+	Region          string
+	ResourceARNs    []string
+	Context         map[string]string
+	AccessKeyID     string
+	IsPresigned     bool
+	IsVirtualHosted bool
+	Protocol        string // query, json-1.1, rest-xml, rest-json, smithy-rpc-v2-cbor
+	RawBody         []byte
+	Bucket          string
+	ObjectKey       string
 }
 
 func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
@@ -39,6 +43,27 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		RawBody:     body,
 	}
 
+	// Smithy RPC v2 CBOR (e.g., CloudWatch GraniteServiceVersion20100801).
+	if isSmithyRPCV2CBOR(r) {
+		tp, op, ok := parseSmithyRPCV2Path(r.URL.EscapedPath())
+		if !ok {
+			return nil, errors.New("malformed Smithy RPC v2 CBOR path")
+		}
+		mappedSvc := targetPrefixToService(tp, svc)
+		p.Protocol = smithyRPCV2CBORProtocol
+		p.TargetPrefix = tp
+		p.Service = mappedSvc
+		p.Operation = op
+		p.Action = mappedSvc + ":" + op
+		if payload, err := decodeCBORPayload(body); err == nil {
+			extractJSONPayloadARNs(p, mappedSvc, region, payload)
+		}
+		if len(p.ResourceARNs) == 0 {
+			p.ResourceARNs = []string{"*"}
+		}
+		return p, nil
+	}
+
 	// JSON 1.0 / 1.1 (e.g., KMS TrentService.Decrypt, DynamoDB, SQS, Organizations).
 	if target := r.Header.Get("X-Amz-Target"); target != "" {
 		p.Protocol = "json-1.1"
@@ -50,299 +75,12 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		if strings.ContainsAny(op, " \t\r\n") {
 			return nil, errors.New("malformed X-Amz-Target operation")
 		}
+		p.TargetPrefix = target[:idx]
 		p.Operation = op
 		p.Action = svc + ":" + op
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
-			for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "StreamArn"} {
-				if v, ok := payload[key].(string); ok && v != "" {
-					p.ResourceARNs = append(p.ResourceARNs, v)
-				}
-			}
-			if svc == "states" {
-				for _, key := range []string{"stateMachineArn", "executionArn"} {
-					if v, ok := payload[key].(string); ok && v != "" {
-						p.ResourceARNs = append(p.ResourceARNs, v)
-					}
-				}
-			}
-			if dn, ok := payload["DeliveryStreamName"].(string); ok && dn != "" && svc == "firehose" {
-				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:firehose:"+region+":*:deliverystream/"+dn)
-			}
-			if svc == "events" {
-				busName, _ := payload["EventBusName"].(string)
-				ruleName, _ := payload["Rule"].(string)
-				if ruleName == "" && (p.Operation == "PutRule" || p.Operation == "DeleteRule" || p.Operation == "EnableRule" || p.Operation == "DisableRule" || p.Operation == "DescribeRule") {
-					ruleName, _ = payload["Name"].(string)
-				}
-				switch p.Operation {
-				case "CreateEventBus", "DeleteEventBus", "DescribeEventBus":
-					if busName == "" {
-						busName, _ = payload["Name"].(string)
-					}
-					if busName != "" {
-						if strings.HasPrefix(busName, "arn:") {
-							p.ResourceARNs = append(p.ResourceARNs, busName)
-						} else {
-							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:event-bus/"+busName)
-						}
-					}
-				case "PutEvents":
-					if entries, ok := payload["Entries"].([]any); ok {
-						seen := map[string]bool{}
-						for _, e := range entries {
-							if m, ok := e.(map[string]any); ok {
-								bn, _ := m["EventBusName"].(string)
-								if bn == "" {
-									bn = "default"
-								}
-								arn := bn
-								if !strings.HasPrefix(bn, "arn:") {
-									arn = "arn:aws:events:" + region + ":*:event-bus/" + bn
-								}
-								if !seen[arn] {
-									seen[arn] = true
-									p.ResourceARNs = append(p.ResourceARNs, arn)
-								}
-							}
-						}
-					}
-				default:
-					if ruleName != "" {
-						if busName != "" && busName != "default" && !strings.HasPrefix(busName, "arn:") {
-							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:rule/"+busName+"/"+ruleName)
-						} else {
-							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:rule/"+ruleName)
-						}
-					} else if busName != "" {
-						if strings.HasPrefix(busName, "arn:") {
-							p.ResourceARNs = append(p.ResourceARNs, busName)
-						} else {
-							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:event-bus/"+busName)
-						}
-					}
-				}
-			}
-			if qURL, ok := payload["QueueUrl"].(string); ok && qURL != "" {
-				qName := qURL[strings.LastIndex(qURL, "/")+1:]
-				if qName != "" {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:sqs:"+region+":*:"+qName)
-				}
-			}
-			if svc == "dynamodb" {
-				if tn, ok := payload["TableName"].(string); ok && tn != "" {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:dynamodb:"+region+":*:table/"+tn)
-				}
-			}
-			if sn, ok := payload["StreamName"].(string); ok && sn != "" {
-				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:kinesis:"+region+":*:stream/"+sn)
-			}
-			if qn, ok := payload["QueueName"].(string); ok && qn != "" {
-				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:sqs:"+region+":*:"+qn)
-			}
-			if sec, ok := payload["SecretId"].(string); ok && sec != "" {
-				if strings.HasPrefix(sec, "arn:") {
-					p.ResourceARNs = append(p.ResourceARNs, sec)
-				} else {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:secretsmanager:"+region+":*:secret:"+sec)
-				}
-			}
-			if nm, ok := payload["Name"].(string); ok && nm != "" && svc == "ssm" {
-				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ssm:"+region+":*:parameter/"+strings.TrimPrefix(nm, "/"))
-			}
-			if lg, ok := payload["logGroupName"].(string); ok && lg != "" && svc == "logs" {
-				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:logs:"+region+":*:log-group:"+lg)
-			}
-			if svc == "monitoring" {
-				if an, ok := payload["AlarmName"].(string); ok && an != "" {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudwatch:"+region+":*:alarm:"+an)
-				}
-				if ans, ok := payload["AlarmNames"].([]any); ok {
-					for _, raw := range ans {
-						if an, ok := raw.(string); ok && an != "" {
-							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudwatch:"+region+":*:alarm:"+an)
-						}
-					}
-				}
-				if dn, ok := payload["DashboardName"].(string); ok && dn != "" {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudwatch::*:dashboard/"+dn)
-				}
-				if dns, ok := payload["DashboardNames"].([]any); ok {
-					for _, raw := range dns {
-						if dn, ok := raw.(string); ok && dn != "" {
-							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudwatch::*:dashboard/"+dn)
-						}
-					}
-				}
-			}
-			if svc == "cloudtrail" {
-				for _, key := range []string{"Name", "TrailName"} {
-					if tn, ok := payload[key].(string); ok && tn != "" {
-						if strings.HasPrefix(tn, "arn:") {
-							p.ResourceARNs = append(p.ResourceARNs, tn)
-						} else {
-							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudtrail:"+region+":*:trail/"+tn)
-						}
-					}
-				}
-			}
-			if svc == "config" {
-				if rn, ok := payload["ConfigRuleName"].(string); ok && rn != "" {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:config:"+region+":*:config-rule/"+rn)
-				}
-				if cr, ok := payload["ConfigRule"].(map[string]any); ok {
-					if rn, ok := cr["ConfigRuleName"].(string); ok && rn != "" {
-						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:config:"+region+":*:config-rule/"+rn)
-					}
-				}
-				if crn, ok := payload["ConfigurationRecorderName"].(string); ok && crn != "" {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:config:"+region+":*:configuration-recorder/"+crn)
-				}
-				if rec, ok := payload["ConfigurationRecorder"].(map[string]any); ok {
-					if crn, ok := rec["name"].(string); ok && crn != "" {
-						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:config:"+region+":*:configuration-recorder/"+crn)
-					}
-				}
-			}
-			if svc == "acm" {
-				if ca, ok := payload["CertificateArn"].(string); ok && ca != "" {
-					p.ResourceARNs = append(p.ResourceARNs, ca)
-				}
-			}
-			if svc == "wafv2" {
-				for _, k := range []string{"ARN", "WebACLArn"} {
-					if v, ok := payload[k].(string); ok && v != "" {
-						p.ResourceARNs = append(p.ResourceARNs, v)
-					}
-				}
-			}
-			if svc == "ecr" {
-				if rn, ok := payload["repositoryName"].(string); ok && rn != "" {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ecr:"+region+":*:repository/"+rn)
-				}
-				if ra, ok := payload["resourceArn"].(string); ok && ra != "" {
-					p.ResourceARNs = append(p.ResourceARNs, ra)
-				}
-			}
-			if svc == "ecs" {
-				if cl, ok := payload["cluster"].(string); ok && cl != "" {
-					if strings.HasPrefix(cl, "arn:") {
-						p.ResourceARNs = append(p.ResourceARNs, cl)
-					} else {
-						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ecs:"+region+":*:cluster/"+cl)
-					}
-				}
-				if sv, ok := payload["service"].(string); ok && sv != "" {
-					if strings.HasPrefix(sv, "arn:") {
-						p.ResourceARNs = append(p.ResourceARNs, sv)
-					} else if cl, ok := payload["cluster"].(string); ok && cl != "" && !strings.HasPrefix(cl, "arn:") {
-						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ecs:"+region+":*:service/"+cl+"/"+sv)
-					}
-				}
-				if td, ok := payload["taskDefinition"].(string); ok && td != "" && strings.HasPrefix(td, "arn:") {
-					p.ResourceARNs = append(p.ResourceARNs, td)
-				}
-				if tk, ok := payload["task"].(string); ok && tk != "" && strings.HasPrefix(tk, "arn:") {
-					p.ResourceARNs = append(p.ResourceARNs, tk)
-				}
-				if ra, ok := payload["resourceArn"].(string); ok && ra != "" {
-					p.ResourceARNs = append(p.ResourceARNs, ra)
-				}
-			}
-			if svc == "glue" {
-				dbName, _ := payload["DatabaseName"].(string)
-				if dbName != "" {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:database/"+dbName)
-					if tbl, ok := payload["TableName"].(string); ok && tbl != "" {
-						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:table/"+dbName+"/"+tbl)
-					} else if tbl, ok := payload["Name"].(string); ok && tbl != "" && strings.Contains(p.Operation, "Table") {
-						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:table/"+dbName+"/"+tbl)
-					} else if ti, ok := payload["TableInput"].(map[string]any); ok {
-						if tbl, ok := ti["Name"].(string); ok && tbl != "" {
-							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:table/"+dbName+"/"+tbl)
-						}
-					}
-				}
-				if di, ok := payload["DatabaseInput"].(map[string]any); ok {
-					if nm, ok := di["Name"].(string); ok && nm != "" {
-						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:database/"+nm)
-					}
-				}
-				switch p.Operation {
-				case "GetDatabase", "DeleteDatabase", "UpdateDatabase":
-					if nm, ok := payload["Name"].(string); ok && nm != "" {
-						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:database/"+nm)
-					}
-				case "CreateCrawler", "UpdateCrawler", "DeleteCrawler", "GetCrawler", "StartCrawler", "StopCrawler":
-					if nm, ok := payload["Name"].(string); ok && nm != "" {
-						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:crawler/"+nm)
-					}
-				case "CreateJob", "UpdateJob", "DeleteJob", "GetJob", "StartJobRun", "GetJobRuns":
-					nm, _ := payload["Name"].(string)
-					if nm == "" {
-						nm, _ = payload["JobName"].(string)
-					}
-					if nm != "" {
-						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:job/"+nm)
-					}
-				}
-			}
-			if svc == "athena" {
-				wg, _ := payload["WorkGroup"].(string)
-				if wg == "" && strings.Contains(p.Operation, "WorkGroup") {
-					wg, _ = payload["Name"].(string)
-				}
-				if wg == "" && (p.Operation == "StartQueryExecution" || p.Operation == "CreateNamedQuery" || p.Operation == "ListNamedQueries" || p.Operation == "ListQueryExecutions") {
-					wg = "primary"
-				}
-				if wg != "" {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:athena:"+region+":*:workgroup/"+wg)
-				}
-			}
-			if svc == "codecommit" {
-				if rn, ok := payload["repositoryName"].(string); ok && rn != "" {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codecommit:"+region+":*:"+rn)
-				}
-				if rns, ok := payload["repositoryNames"].([]any); ok {
-					for _, raw := range rns {
-						if rn, ok := raw.(string); ok && rn != "" {
-							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codecommit:"+region+":*:"+rn)
-						}
-					}
-				}
-			}
-			if svc == "codebuild" {
-				nm, _ := payload["name"].(string)
-				if nm == "" {
-					nm, _ = payload["projectName"].(string)
-				}
-				if nm != "" {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codebuild:"+region+":*:project/"+nm)
-				}
-				if p.Operation == "BatchGetProjects" {
-					if names, ok := payload["names"].([]any); ok {
-						for _, raw := range names {
-							if n, ok := raw.(string); ok && n != "" {
-								p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codebuild:"+region+":*:project/"+n)
-							}
-						}
-					}
-				}
-			}
-			if svc == "codepipeline" {
-				nm, _ := payload["name"].(string)
-				if nm == "" {
-					nm, _ = payload["pipelineName"].(string)
-				}
-				if nm == "" {
-					if pl, ok := payload["pipeline"].(map[string]any); ok {
-						nm, _ = pl["name"].(string)
-					}
-				}
-				if nm != "" {
-					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codepipeline:"+region+":*:"+nm)
-				}
-			}
+			extractJSONPayloadARNs(p, svc, region, payload)
 		}
 		if len(p.ResourceARNs) == 0 {
 			p.ResourceARNs = []string{"*"}
@@ -1384,19 +1122,380 @@ func classifyXRay(r *http.Request, p *ParsedRequest) {
 	}
 }
 
+func extractJSONPayloadARNs(p *ParsedRequest, svc, region string, payload map[string]any) {
+	if payload == nil {
+		return
+	}
+	for _, key := range []string{"KeyId", "TargetKeyId", "ResourceArn", "StreamARN", "StreamArn"} {
+		if v, ok := payload[key].(string); ok && v != "" {
+			p.ResourceARNs = append(p.ResourceARNs, v)
+		}
+	}
+	if svc == "states" {
+		for _, key := range []string{"stateMachineArn", "executionArn"} {
+			if v, ok := payload[key].(string); ok && v != "" {
+				p.ResourceARNs = append(p.ResourceARNs, v)
+			}
+		}
+	}
+	if dn, ok := payload["DeliveryStreamName"].(string); ok && dn != "" && svc == "firehose" {
+		p.ResourceARNs = append(p.ResourceARNs, "arn:aws:firehose:"+region+":*:deliverystream/"+dn)
+	}
+	if svc == "events" {
+		busName, _ := payload["EventBusName"].(string)
+		ruleName, _ := payload["Rule"].(string)
+		if ruleName == "" && (p.Operation == "PutRule" || p.Operation == "DeleteRule" || p.Operation == "EnableRule" || p.Operation == "DisableRule" || p.Operation == "DescribeRule") {
+			ruleName, _ = payload["Name"].(string)
+		}
+		switch p.Operation {
+		case "CreateEventBus", "DeleteEventBus", "DescribeEventBus":
+			if busName == "" {
+				busName, _ = payload["Name"].(string)
+			}
+			if busName != "" {
+				if strings.HasPrefix(busName, "arn:") {
+					p.ResourceARNs = append(p.ResourceARNs, busName)
+				} else {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:event-bus/"+busName)
+				}
+			}
+		case "PutEvents":
+			if entries, ok := payload["Entries"].([]any); ok {
+				seen := map[string]bool{}
+				for _, e := range entries {
+					if m, ok := e.(map[string]any); ok {
+						bn, _ := m["EventBusName"].(string)
+						if bn == "" {
+							bn = "default"
+						}
+						arn := bn
+						if !strings.HasPrefix(bn, "arn:") {
+							arn = "arn:aws:events:" + region + ":*:event-bus/" + bn
+						}
+						if !seen[arn] {
+							seen[arn] = true
+							p.ResourceARNs = append(p.ResourceARNs, arn)
+						}
+					}
+				}
+			}
+		default:
+			if ruleName != "" {
+				if busName != "" && busName != "default" && !strings.HasPrefix(busName, "arn:") {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:rule/"+busName+"/"+ruleName)
+				} else {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:rule/"+ruleName)
+				}
+			} else if busName != "" {
+				if strings.HasPrefix(busName, "arn:") {
+					p.ResourceARNs = append(p.ResourceARNs, busName)
+				} else {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:events:"+region+":*:event-bus/"+busName)
+				}
+			}
+		}
+	}
+	if qURL, ok := payload["QueueUrl"].(string); ok && qURL != "" {
+		qName := qURL[strings.LastIndex(qURL, "/")+1:]
+		if qName != "" {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:sqs:"+region+":*:"+qName)
+		}
+	}
+	if svc == "dynamodb" {
+		if tn, ok := payload["TableName"].(string); ok && tn != "" {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:dynamodb:"+region+":*:table/"+tn)
+		}
+	}
+	if sn, ok := payload["StreamName"].(string); ok && sn != "" {
+		p.ResourceARNs = append(p.ResourceARNs, "arn:aws:kinesis:"+region+":*:stream/"+sn)
+	}
+	if qn, ok := payload["QueueName"].(string); ok && qn != "" {
+		p.ResourceARNs = append(p.ResourceARNs, "arn:aws:sqs:"+region+":*:"+qn)
+	}
+	if sec, ok := payload["SecretId"].(string); ok && sec != "" {
+		if strings.HasPrefix(sec, "arn:") {
+			p.ResourceARNs = append(p.ResourceARNs, sec)
+		} else {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:secretsmanager:"+region+":*:secret:"+sec)
+		}
+	}
+	if nm, ok := payload["Name"].(string); ok && nm != "" && svc == "ssm" {
+		p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ssm:"+region+":*:parameter/"+strings.TrimPrefix(nm, "/"))
+	}
+	if lg, ok := payload["logGroupName"].(string); ok && lg != "" && svc == "logs" {
+		p.ResourceARNs = append(p.ResourceARNs, "arn:aws:logs:"+region+":*:log-group:"+lg)
+	}
+	if svc == "monitoring" {
+		if an, ok := payload["AlarmName"].(string); ok && an != "" {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudwatch:"+region+":*:alarm:"+an)
+		}
+		if ans, ok := payload["AlarmNames"].([]any); ok {
+			for _, raw := range ans {
+				if an, ok := raw.(string); ok && an != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudwatch:"+region+":*:alarm:"+an)
+				}
+			}
+		}
+		if dn, ok := payload["DashboardName"].(string); ok && dn != "" {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudwatch::*:dashboard/"+dn)
+		}
+		if dns, ok := payload["DashboardNames"].([]any); ok {
+			for _, raw := range dns {
+				if dn, ok := raw.(string); ok && dn != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudwatch::*:dashboard/"+dn)
+				}
+			}
+		}
+	}
+	if svc == "cloudtrail" {
+		for _, key := range []string{"Name", "TrailName"} {
+			if tn, ok := payload[key].(string); ok && tn != "" {
+				if strings.HasPrefix(tn, "arn:") {
+					p.ResourceARNs = append(p.ResourceARNs, tn)
+				} else {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudtrail:"+region+":*:trail/"+tn)
+				}
+			}
+		}
+	}
+	if svc == "config" {
+		if rn, ok := payload["ConfigRuleName"].(string); ok && rn != "" {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:config:"+region+":*:config-rule/"+rn)
+		}
+		if cr, ok := payload["ConfigRule"].(map[string]any); ok {
+			if rn, ok := cr["ConfigRuleName"].(string); ok && rn != "" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:config:"+region+":*:config-rule/"+rn)
+			}
+		}
+		if crn, ok := payload["ConfigurationRecorderName"].(string); ok && crn != "" {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:config:"+region+":*:configuration-recorder/"+crn)
+		}
+		if rec, ok := payload["ConfigurationRecorder"].(map[string]any); ok {
+			if crn, ok := rec["name"].(string); ok && crn != "" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:config:"+region+":*:configuration-recorder/"+crn)
+			}
+		}
+	}
+	if svc == "acm" {
+		if ca, ok := payload["CertificateArn"].(string); ok && ca != "" {
+			p.ResourceARNs = append(p.ResourceARNs, ca)
+		}
+	}
+	if svc == "wafv2" {
+		for _, k := range []string{"ARN", "WebACLArn"} {
+			if v, ok := payload[k].(string); ok && v != "" {
+				p.ResourceARNs = append(p.ResourceARNs, v)
+			}
+		}
+	}
+	if svc == "ecr" {
+		if rn, ok := payload["repositoryName"].(string); ok && rn != "" {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ecr:"+region+":*:repository/"+rn)
+		}
+		if ra, ok := payload["resourceArn"].(string); ok && ra != "" {
+			p.ResourceARNs = append(p.ResourceARNs, ra)
+		}
+	}
+	if svc == "ecs" {
+		if cl, ok := payload["cluster"].(string); ok && cl != "" {
+			if strings.HasPrefix(cl, "arn:") {
+				p.ResourceARNs = append(p.ResourceARNs, cl)
+			} else {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ecs:"+region+":*:cluster/"+cl)
+			}
+		}
+		if sv, ok := payload["service"].(string); ok && sv != "" {
+			if strings.HasPrefix(sv, "arn:") {
+				p.ResourceARNs = append(p.ResourceARNs, sv)
+			} else if cl, ok := payload["cluster"].(string); ok && cl != "" && !strings.HasPrefix(cl, "arn:") {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ecs:"+region+":*:service/"+cl+"/"+sv)
+			}
+		}
+		if td, ok := payload["taskDefinition"].(string); ok && td != "" && strings.HasPrefix(td, "arn:") {
+			p.ResourceARNs = append(p.ResourceARNs, td)
+		}
+		if tk, ok := payload["task"].(string); ok && tk != "" && strings.HasPrefix(tk, "arn:") {
+			p.ResourceARNs = append(p.ResourceARNs, tk)
+		}
+		if ra, ok := payload["resourceArn"].(string); ok && ra != "" {
+			p.ResourceARNs = append(p.ResourceARNs, ra)
+		}
+	}
+	if svc == "glue" {
+		dbName, _ := payload["DatabaseName"].(string)
+		if dbName != "" {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:database/"+dbName)
+			if tbl, ok := payload["TableName"].(string); ok && tbl != "" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:table/"+dbName+"/"+tbl)
+			} else if tbl, ok := payload["Name"].(string); ok && tbl != "" && strings.Contains(p.Operation, "Table") {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:table/"+dbName+"/"+tbl)
+			} else if ti, ok := payload["TableInput"].(map[string]any); ok {
+				if tbl, ok := ti["Name"].(string); ok && tbl != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:table/"+dbName+"/"+tbl)
+				}
+			}
+		}
+		if di, ok := payload["DatabaseInput"].(map[string]any); ok {
+			if nm, ok := di["Name"].(string); ok && nm != "" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:database/"+nm)
+			}
+		}
+		switch p.Operation {
+		case "GetDatabase", "DeleteDatabase", "UpdateDatabase":
+			if nm, ok := payload["Name"].(string); ok && nm != "" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:database/"+nm)
+			}
+		case "CreateCrawler", "UpdateCrawler", "DeleteCrawler", "GetCrawler", "StartCrawler", "StopCrawler":
+			if nm, ok := payload["Name"].(string); ok && nm != "" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:crawler/"+nm)
+			}
+		case "CreateJob", "UpdateJob", "DeleteJob", "GetJob", "StartJobRun", "GetJobRuns":
+			nm, _ := payload["Name"].(string)
+			if nm == "" {
+				nm, _ = payload["JobName"].(string)
+			}
+			if nm != "" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:job/"+nm)
+			}
+		}
+	}
+	if svc == "athena" {
+		wg, _ := payload["WorkGroup"].(string)
+		if wg == "" && strings.Contains(p.Operation, "WorkGroup") {
+			wg, _ = payload["Name"].(string)
+		}
+		if wg == "" && (p.Operation == "StartQueryExecution" || p.Operation == "CreateNamedQuery" || p.Operation == "ListNamedQueries" || p.Operation == "ListQueryExecutions") {
+			wg = "primary"
+		}
+		if wg != "" {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:athena:"+region+":*:workgroup/"+wg)
+		}
+	}
+	if svc == "codecommit" {
+		if rn, ok := payload["repositoryName"].(string); ok && rn != "" {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codecommit:"+region+":*:"+rn)
+		}
+		if rns, ok := payload["repositoryNames"].([]any); ok {
+			for _, raw := range rns {
+				if rn, ok := raw.(string); ok && rn != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codecommit:"+region+":*:"+rn)
+				}
+			}
+		}
+	}
+	if svc == "codebuild" {
+		nm, _ := payload["name"].(string)
+		if nm == "" {
+			nm, _ = payload["projectName"].(string)
+		}
+		if nm != "" {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codebuild:"+region+":*:project/"+nm)
+		}
+		if p.Operation == "BatchGetProjects" {
+			if names, ok := payload["names"].([]any); ok {
+				for _, raw := range names {
+					if n, ok := raw.(string); ok && n != "" {
+						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codebuild:"+region+":*:project/"+n)
+					}
+				}
+			}
+		}
+	}
+	if svc == "codepipeline" {
+		nm, _ := payload["name"].(string)
+		if nm == "" {
+			nm, _ = payload["pipelineName"].(string)
+		}
+		if nm == "" {
+			if pl, ok := payload["pipeline"].(map[string]any); ok {
+				nm, _ = pl["name"].(string)
+			}
+		}
+		if nm != "" {
+			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codepipeline:"+region+":*:"+nm)
+		}
+	}
+}
+
+func extractS3VirtualHostBucket(host string) (string, bool) {
+	h := host
+	if stripped, _, err := net.SplitHostPort(h); err == nil {
+		h = stripped
+	}
+	h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+	idx := strings.LastIndex(h, ".s3.")
+	if idx <= 0 {
+		return "", false
+	}
+	bucket := h[:idx]
+	rest := h[idx+len(".s3."):]
+	if bucket == "" || rest == "" {
+		return "", false
+	}
+	switch {
+	case rest == "amazonaws.com", rest == "localhost":
+		return bucket, true
+	case strings.HasSuffix(rest, ".amazonaws.com"):
+		reg := strings.TrimSuffix(rest, ".amazonaws.com")
+		return bucket, reg != "" && !strings.Contains(reg, ".")
+	case strings.HasSuffix(rest, ".localhost"):
+		reg := strings.TrimSuffix(rest, ".localhost")
+		return bucket, reg != "" && !strings.Contains(reg, ".")
+	default:
+		return "", false
+	}
+}
+
+func parseS3DeleteObjectsARNs(bucket string, body []byte) []string {
+	var del struct {
+		Objects []struct {
+			Key string `xml:"Key"`
+		} `xml:"Object"`
+	}
+	const maxKeys = 1000
+	if len(body) > 0 && xml.Unmarshal(body, &del) == nil && len(del.Objects) > 0 {
+		arns := make([]string, 0, min(len(del.Objects), maxKeys))
+		for _, obj := range del.Objects {
+			if obj.Key == "" {
+				continue
+			}
+			arns = append(arns, "arn:aws:s3:::"+bucket+"/"+obj.Key)
+			if len(arns) >= maxKeys {
+				break
+			}
+		}
+		if len(arns) > 0 {
+			return arns
+		}
+	}
+	return []string{"arn:aws:s3:::" + bucket + "/*"}
+}
+
 func classifyS3(r *http.Request, p *ParsedRequest) {
 	escaped := strings.TrimPrefix(r.URL.EscapedPath(), "/")
 	q := r.URL.Query()
-	if escaped == "" {
-		p.Operation = "ListBuckets"
-		p.Action = "s3:ListAllMyBuckets"
-		p.ResourceARNs = []string{"*"}
-		return
-	}
-	rawBucket, rawKey, hasKey := strings.Cut(escaped, "/")
-	bucket, err := url.PathUnescape(rawBucket)
-	if err != nil {
-		bucket = rawBucket
+	var bucket, rawKey string
+	var hasKey bool
+
+	if vhBucket, ok := extractS3VirtualHostBucket(r.Host); ok {
+		p.IsVirtualHosted = true
+		bucket = vhBucket
+		rawKey = escaped
+		hasKey = rawKey != ""
+	} else {
+		if escaped == "" {
+			p.Operation = "ListBuckets"
+			p.Action = "s3:ListAllMyBuckets"
+			p.ResourceARNs = []string{"*"}
+			return
+		}
+		var rawBucket string
+		rawBucket, rawKey, hasKey = strings.Cut(escaped, "/")
+		var err error
+		bucket, err = url.PathUnescape(rawBucket)
+		if err != nil {
+			bucket = rawBucket
+		}
 	}
 	key, err := url.PathUnescape(rawKey)
 	if err != nil {
@@ -1406,6 +1505,21 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 	p.ObjectKey = key
 
 	if !hasKey || key == "" {
+		if q.Has("delete") && r.Method == http.MethodPost {
+			p.Operation = "DeleteObjects"
+			p.Action = "s3:DeleteObject"
+			p.ResourceARNs = parseS3DeleteObjectsARNs(bucket, p.RawBody)
+			return
+		}
+		if q.Has("notification") {
+			if r.Method == http.MethodPut {
+				p.Operation, p.Action = "PutBucketNotificationConfiguration", "s3:PutBucketNotification"
+			} else {
+				p.Operation, p.Action = "GetBucketNotificationConfiguration", "s3:GetBucketNotification"
+			}
+			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
+			return
+		}
 		if _, ok := q["policy"]; ok {
 			switch r.Method {
 			case http.MethodPut:

@@ -258,6 +258,9 @@ services:
       - { name: HeadBucket, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: HeadObject, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteObject, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteObjects, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutBucketNotificationConfiguration, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetBucketNotificationConfiguration, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: PutBucketPolicy, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
       - { name: GetBucketPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteBucketPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }

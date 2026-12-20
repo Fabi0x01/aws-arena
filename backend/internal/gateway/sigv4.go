@@ -57,7 +57,7 @@ func DecodeAWSChunked(body []byte) []byte {
 // from Authorization header (SigV4) or query-string presigned URLs (incl. AWS CLI v2 variants).
 func ParseSigV4(r *http.Request) (accessKey, region, service, payloadHash string, presigned bool, err error) {
 	q := r.URL.Query()
-	if q.Get("X-Amz-Algorithm") == "AWS4-HMAC-SHA256" && q.Get("X-Amz-Credential") != "" {
+	if q.Get("X-Amz-Algorithm") == "AWS4-HMAC-SHA256" && q.Get("X-Amz-Credential") != "" && q.Get("X-Amz-Signature") != "" {
 		cred := q.Get("X-Amz-Credential")
 		if unesc, e := url.QueryUnescape(cred); e == nil {
 			cred = unesc
@@ -103,7 +103,7 @@ func VerifySigV4(r *http.Request, body []byte, caller *sts.CallerIdentity) error
 		return errors.New("missing caller identity")
 	}
 	q := r.URL.Query()
-	isPresigned := q.Get("X-Amz-Algorithm") == "AWS4-HMAC-SHA256" && q.Get("X-Amz-Credential") != ""
+	isPresigned := q.Get("X-Amz-Algorithm") == "AWS4-HMAC-SHA256" && q.Get("X-Amz-Credential") != "" && q.Get("X-Amz-Signature") != ""
 
 	if strings.HasPrefix(caller.AccessKeyID, "ASIA") {
 		tok := r.Header.Get("X-Amz-Security-Token")
@@ -174,6 +174,11 @@ func VerifySigV4(r *http.Request, body []byte, caller *sts.CallerIdentity) error
 		if payloadHash == "" {
 			sum := sha256.Sum256(body)
 			payloadHash = hex.EncodeToString(sum[:])
+		} else if payloadHash != "UNSIGNED-PAYLOAD" && !strings.HasPrefix(payloadHash, "STREAMING-") {
+			sum := sha256.Sum256(body)
+			if !hmac.Equal([]byte(strings.ToLower(payloadHash)), []byte(hex.EncodeToString(sum[:]))) {
+				return errors.New("The request signature we calculated does not match the signature you provided.")
+			}
 		}
 		queryForCanon = q
 	}

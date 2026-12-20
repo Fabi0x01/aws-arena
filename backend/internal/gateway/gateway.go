@@ -296,7 +296,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.mu.RUnlock()
 	if acctValFn != nil && caller.AccountID != "" && caller.AccountID != sess.AccountID && !acctValFn(r.Context(), sess.ID, caller.AccountID) {
 		errCode := "AccessDenied"
-		if parsed.Protocol == "json-1.1" {
+		if parsed.Protocol == "json-1.1" || parsed.Protocol == smithyRPCV2CBORProtocol {
 			errCode = "AccessDeniedException"
 		}
 		recordAudit(r.Context(), g.store, AuditEvent{
@@ -353,7 +353,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if acctValFn != nil && parsed.Service != "organizations" && parsed.Service != "controltower" &&
 				targetAcct != "" && targetAcct != sess.AccountID && targetAcct != caller.AccountID && !acctValFn(r.Context(), sess.ID, targetAcct) {
 				errCode := "AccessDenied"
-				if parsed.Protocol == "json-1.1" {
+				if parsed.Protocol == "json-1.1" || parsed.Protocol == smithyRPCV2CBORProtocol {
 					errCode = "AccessDeniedException"
 				}
 				recordAudit(r.Context(), g.store, AuditEvent{
@@ -383,7 +383,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			if !dec.Allowed {
 				errCode := "AccessDenied"
-				if parsed.Protocol == "json-1.1" {
+				if parsed.Protocol == "json-1.1" || parsed.Protocol == smithyRPCV2CBORProtocol {
 					errCode = "AccessDeniedException"
 				} else if parsed.Service == "ec2" {
 					errCode = "UnauthorizedOperation"
@@ -430,7 +430,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			if !dec.Allowed {
 				errCode := "AccessDenied"
-				if parsed.Protocol == "json-1.1" {
+				if parsed.Protocol == "json-1.1" || parsed.Protocol == smithyRPCV2CBORProtocol {
 					errCode = "AccessDeniedException"
 				}
 				recordAudit(r.Context(), g.store, AuditEvent{
@@ -1054,11 +1054,42 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	g.syncExecutionRolesToEmulator(r.Context(), r, inst, p, sid, accountID, body)
 	g.syncBucketPoliciesToEmulator(r.Context(), inst, p, sid, accountID, body)
 	skipRewrite := isS3ObjectDataOp(p)
+	isCBOR := p.Protocol == smithyRPCV2CBORProtocol
 	normBody := body
-	if !skipRewrite {
-		normBody = NormalizeAccountID(normBody, r.Header.Get("Content-Type"), accountID, emulatorDefaultAccount)
+	reqCT := r.Header.Get("Content-Type")
+	if isCBOR {
+		jsonBody, err := marshalCBORPayloadAsJSON(body)
+		if err != nil {
+			writeCBORError(w, http.StatusBadRequest, "SerializationException", err.Error())
+			return
+		}
+		normBody = jsonBody
+		reqCT = "application/x-amz-json-1.0"
 	}
-	targetURL := strings.TrimRight(inst.BaseURL, "/") + r.URL.RequestURI()
+	if !skipRewrite {
+		normBody = NormalizeAccountID(normBody, reqCT, accountID, emulatorDefaultAccount)
+	}
+
+	reqPath := r.URL.EscapedPath()
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	rawQuery := stripSigV4QueryParams(r.URL.RawQuery)
+	if isCBOR {
+		reqPath = "/"
+		rawQuery = ""
+	} else if p.Service == "s3" && p.IsVirtualHosted && p.Bucket != "" {
+		if !strings.HasPrefix(reqPath, "/") {
+			reqPath = "/" + reqPath
+		}
+		reqPath = "/" + url.PathEscape(p.Bucket) + reqPath
+	}
+	reqURI := reqPath
+	if rawQuery != "" {
+		reqURI += "?" + rawQuery
+	}
+
+	targetURL := strings.TrimRight(inst.BaseURL, "/") + reqURI
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(normBody))
 	if err != nil {
 		writeProtocolError(w, p.Protocol, http.StatusInternalServerError, "InternalError", err.Error())
@@ -1069,6 +1100,10 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 		switch strings.ToLower(k) {
 		case "authorization", "host", "content-length", "x-amz-date", "x-amz-security-token", "x-amz-content-sha256", "x-arena-session", "x-arena-source-vpce":
 			continue
+		case "smithy-protocol", "content-type", "accept", "x-amz-target", "x-amzn-query-mode":
+			if isCBOR {
+				continue
+			}
 		case "content-encoding", "x-amz-decoded-content-length", "x-amz-trailer", "x-amz-sdk-checksum-algorithm", "transfer-encoding":
 			if isChunked {
 				continue
@@ -1077,6 +1112,12 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 		for _, v := range vals {
 			outReq.Header.Add(k, v)
 		}
+	}
+	if isCBOR {
+		outReq.Header.Set("X-Amz-Target", p.TargetPrefix+"."+p.Operation)
+		outReq.Header.Set("Content-Type", "application/x-amz-json-1.0")
+		outReq.Header.Set("X-Amzn-Query-Mode", "true")
+		outReq.Header.Set("Accept", "application/json")
 	}
 	SignRequestV4(outReq, normBody, inst.AccessKeyID, inst.SecretAccessKey, p.Region, p.Service, time.Now().UTC())
 
@@ -1108,6 +1149,18 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 			respBody = transformed
 		}
 	}
+	if isCBOR {
+		cborResp, err := transcodeJSONToCBOR(respBody)
+		if err != nil {
+			writeCBORError(w, http.StatusBadGateway, "SerializationException", "failed encoding emulator response as CBOR: "+err.Error())
+			return
+		}
+		resp.Header.Del("X-Amz-Crc32")
+		resp.Header.Del("Content-Md5")
+		resp.Header.Set("Content-Type", "application/cbor")
+		resp.Header.Set("Smithy-Protocol", "rpc-v2-cbor")
+		respBody = cborResp
+	}
 
 	for k, vals := range resp.Header {
 		switch strings.ToLower(k) {
@@ -1133,7 +1186,34 @@ func writeProtocolError(w http.ResponseWriter, protocol string, status int, code
 	writeServiceProtocolError(w, "", protocol, status, code, message)
 }
 
+func stripSigV4QueryParams(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return rawQuery
+	}
+	removed := false
+	for k := range q {
+		switch strings.ToLower(k) {
+		case "x-amz-algorithm", "x-amz-credential", "x-amz-date", "x-amz-expires",
+			"x-amz-signedheaders", "x-amz-signature", "x-amz-security-token":
+			delete(q, k)
+			removed = true
+		}
+	}
+	if !removed {
+		return rawQuery
+	}
+	return q.Encode()
+}
+
 func writeServiceProtocolError(w http.ResponseWriter, service, protocol string, status int, code, message string) {
+	if protocol == smithyRPCV2CBORProtocol {
+		writeCBORError(w, status, code, message)
+		return
+	}
 	if protocol == "json-1.1" || protocol == "rest-json" {
 		ct := "application/x-amz-json-1.1"
 		if protocol == "rest-json" {
