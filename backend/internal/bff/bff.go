@@ -430,15 +430,26 @@ func (h *Handler) routes() {
 			return nil
 		})
 		g.Go(func() error {
-			code, body := h.callGateway(gctx, caller, reg, "cloudtrail", http.MethodPost, "/", gwJSONHeaders(ctEventsTarget), []byte(`{"MaxResults":50}`))
+			reqBody := []byte(`{"MaxResults":50}`)
+			if h.deps.CloudTrail != nil {
+				reqBody = []byte(`{"MaxResults":1}`)
+			}
+			code, body := h.callGateway(gctx, caller, reg, "cloudtrail", http.MethodPost, "/", gwJSONHeaders(ctEventsTarget), reqBody)
 			if code < 400 {
-				var resp struct {
-					Events []any `json:"Events"`
-				}
-				if json.Unmarshal([]byte(body), &resp) == nil {
+				if h.deps.CloudTrail != nil {
+					n := h.deps.CloudTrail.CountAuditEvents(gctx, sess.ID, caller.AccountID)
 					mu.Lock()
-					counts["audit_events"] = len(resp.Events)
+					counts["audit_events"] = n
 					mu.Unlock()
+				} else {
+					var resp struct {
+						Events []any `json:"Events"`
+					}
+					if json.Unmarshal([]byte(body), &resp) == nil {
+						mu.Lock()
+						counts["audit_events"] = len(resp.Events)
+						mu.Unlock()
+					}
 				}
 			} else {
 				recordErr("audit_events", body)
@@ -828,24 +839,26 @@ func (h *Handler) routes() {
 			} else {
 				errs["flow_logs"] = b
 			}
-			vpcSet := make(map[string]bool, len(vpcs))
-			for _, v := range vpcs {
-				vpcSet[v.ID] = true
-			}
-			filteredNats := make([]ec2cp.NatGateway, 0, len(nats))
-			for _, n := range nats {
-				if n.VpcID != "" && vpcSet[n.VpcID] {
-					filteredNats = append(filteredNats, n)
+			if errs["vpcs"] == "" {
+				vpcSet := make(map[string]bool, len(vpcs))
+				for _, v := range vpcs {
+					vpcSet[v.ID] = true
 				}
-			}
-			nats = filteredNats
-			filteredPeerings := make([]ec2cp.VpcPeering, 0, len(peerings))
-			for _, p := range peerings {
-				if vpcSet[p.RequesterVpcID] || vpcSet[p.AccepterVpcID] {
-					filteredPeerings = append(filteredPeerings, p)
+				filteredNats := make([]ec2cp.NatGateway, 0, len(nats))
+				for _, n := range nats {
+					if n.VpcID != "" && vpcSet[n.VpcID] {
+						filteredNats = append(filteredNats, n)
+					}
 				}
+				nats = filteredNats
+				filteredPeerings := make([]ec2cp.VpcPeering, 0, len(peerings))
+				for _, p := range peerings {
+					if vpcSet[p.RequesterVpcID] || vpcSet[p.AccepterVpcID] {
+						filteredPeerings = append(filteredPeerings, p)
+					}
+				}
+				peerings = filteredPeerings
 			}
-			peerings = filteredPeerings
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"region": reg,
@@ -1100,6 +1113,9 @@ func (h *Handler) routes() {
 						clName := policyNameFromARN(clArn)
 						if match(clName, clArn) {
 							add(searchItem{ID: clArn, Name: clName, Service: "ecs", View: "clusters", ResourceType: "cluster", Region: reg, Detail: "ACTIVE"})
+						}
+						if len(items) >= maxResults {
+							break
 						}
 						raw, _ := json.Marshal(map[string]string{"cluster": clArn})
 						if sc, sb := h.callGateway(ctx, caller, reg, "ecs", http.MethodPost, "/", gwJSONHeaders(ecsTargetPrefix+"ListServices"), raw); sc < 400 {

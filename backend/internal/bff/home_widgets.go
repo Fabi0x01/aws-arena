@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 )
 
@@ -73,6 +74,7 @@ type HomeWidgetsResponse struct {
 	Security     HomeSecuritySummary `json:"security"`
 	Alarms       HomeAlarmsSummary   `json:"alarms"`
 	DeniedEvents []HomeDeniedEvent   `json:"denied_events"`
+	Errors       map[string]string   `json:"errors,omitempty"`
 }
 
 var ec2HourlyRates = map[string]float64{
@@ -278,11 +280,13 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 			resp.Cost.ForecastedUSD = resp.Cost.CurrentMonthUSD
 		}
 
+		errs := map[string]string{}
 		severityByID := map[string]string{}
 		for _, def := range controltower.BuiltInCatalog() {
 			severityByID[def.Identifier] = strings.ToUpper(def.Severity)
 		}
 		var enabled []controltower.EnabledControl
+		ctErr := false
 		if c, b := h.ctCall(ctx, caller, primaryRegion(sess), "/list-enabled-controls", nil); c < 400 {
 			var parsed struct {
 				EnabledControls []controltower.EnabledControl `json:"enabledControls"`
@@ -290,6 +294,9 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 			if json.Unmarshal([]byte(b), &parsed) == nil {
 				enabled = parsed.EnabledControls
 			}
+		} else {
+			ctErr = true
+			errs["enabled_controls"] = b
 		}
 		var findings []controltower.ComplianceFinding
 		if c, b := h.ctCall(ctx, caller, primaryRegion(sess), "/list-compliance-findings", nil); c < 400 {
@@ -299,6 +306,9 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 			if json.Unmarshal([]byte(b), &parsed) == nil {
 				findings = parsed.Findings
 			}
+		} else {
+			ctErr = true
+			errs["compliance_findings"] = b
 		}
 		failedSet := map[string]bool{}
 		for _, f := range findings {
@@ -318,7 +328,9 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 		}
 		resp.Security.TotalControls = totalControls
 		resp.Security.FailedControls = len(failedSet)
-		if totalControls > 0 {
+		if ctErr {
+			resp.Security.ScorePercent = 0
+		} else if totalControls > 0 {
 			passed := totalControls - len(failedSet)
 			if passed < 0 {
 				passed = 0
@@ -328,53 +340,94 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 			resp.Security.ScorePercent = 100
 		}
 
+		lookupBody := []byte(`{"MaxResults":50}`)
+		if h.deps.CloudTrail != nil {
+			lookupBody = []byte(`{"MaxResults":1}`)
+		}
 		if c, b := h.callGateway(ctx, caller, reg, "cloudtrail", http.MethodPost, "/",
-			gwJSONHeaders(ctEventsTarget), []byte(`{"MaxResults":50}`)); c < 400 {
-			var parsed struct {
-				Events []struct {
-					EventId         string `json:"EventId"`
-					EventName       string `json:"EventName"`
-					EventSource     string `json:"EventSource"`
-					CloudTrailEvent string `json:"CloudTrailEvent"`
-				} `json:"Events"`
-			}
-			if json.Unmarshal([]byte(b), &parsed) == nil {
-				for _, ev := range parsed.Events {
-					var detail struct {
-						EventTime        string `json:"eventTime"`
-						EventSource      string `json:"eventSource"`
-						EventName        string `json:"eventName"`
-						ErrorCode        string `json:"errorCode"`
-						UserIdentity     struct {
-							ARN string `json:"arn"`
-						} `json:"userIdentity"`
-						ResponseElements struct {
-							Allowed *bool `json:"allowed"`
-						} `json:"responseElements"`
+			gwJSONHeaders(ctEventsTarget), lookupBody); c < 400 {
+			if h.deps.CloudTrail != nil {
+				evs, err := h.deps.CloudTrail.QueryAuditEventsFiltered(ctx, sess.ID, caller.AccountID, cloudtrail.AuditQueryFilter{
+					Status: "denied",
+					Limit:  50,
+				})
+				if err != nil {
+					errs["denied_events"] = err.Error()
+				} else {
+					for _, ev := range evs {
+						if ev.ErrorCode == "HTTP_404" || ev.ErrorCode == "HTTP_400" {
+							continue
+						}
+						action := ev.Action
+						if _, after, ok := strings.Cut(ev.Action, ":"); ok {
+							action = after
+						}
+						svc := strings.TrimSuffix(ev.Service, ".amazonaws.com")
+						resp.DeniedEvents = append(resp.DeniedEvents, HomeDeniedEvent{
+							ID:           ev.ID,
+							Service:      svc,
+							Action:       action,
+							PrincipalARN: ev.PrincipalARN,
+							ErrorCode:    ev.ErrorCode,
+							Timestamp:    ev.Timestamp,
+						})
+						if len(resp.DeniedEvents) >= 10 {
+							break
+						}
 					}
-					if json.Unmarshal([]byte(ev.CloudTrailEvent), &detail) != nil {
-						continue
-					}
-					if detail.ResponseElements.Allowed == nil || *detail.ResponseElements.Allowed {
-						continue
-					}
-					if detail.ErrorCode == "HTTP_404" || detail.ErrorCode == "HTTP_400" {
-						continue
-					}
-					svc := strings.TrimSuffix(ev.EventSource, ".amazonaws.com")
-					resp.DeniedEvents = append(resp.DeniedEvents, HomeDeniedEvent{
-						ID:           parseAuditEventID(ev.EventId),
-						Service:      svc,
-						Action:       ev.EventName,
-						PrincipalARN: detail.UserIdentity.ARN,
-						ErrorCode:    detail.ErrorCode,
-						Timestamp:    detail.EventTime,
-					})
-					if len(resp.DeniedEvents) >= 10 {
-						break
+				}
+			} else {
+				var parsed struct {
+					Events []struct {
+						EventId         string `json:"EventId"`
+						EventName       string `json:"EventName"`
+						EventSource     string `json:"EventSource"`
+						CloudTrailEvent string `json:"CloudTrailEvent"`
+					} `json:"Events"`
+				}
+				if json.Unmarshal([]byte(b), &parsed) == nil {
+					for _, ev := range parsed.Events {
+						var detail struct {
+							EventTime        string `json:"eventTime"`
+							EventSource      string `json:"eventSource"`
+							EventName        string `json:"eventName"`
+							ErrorCode        string `json:"errorCode"`
+							UserIdentity     struct {
+								ARN string `json:"arn"`
+							} `json:"userIdentity"`
+							ResponseElements struct {
+								Allowed *bool `json:"allowed"`
+							} `json:"responseElements"`
+						}
+						if json.Unmarshal([]byte(ev.CloudTrailEvent), &detail) != nil {
+							continue
+						}
+						if detail.ResponseElements.Allowed == nil || *detail.ResponseElements.Allowed {
+							continue
+						}
+						if detail.ErrorCode == "HTTP_404" || detail.ErrorCode == "HTTP_400" {
+							continue
+						}
+						svc := strings.TrimSuffix(ev.EventSource, ".amazonaws.com")
+						resp.DeniedEvents = append(resp.DeniedEvents, HomeDeniedEvent{
+							ID:           parseAuditEventID(ev.EventId),
+							Service:      svc,
+							Action:       ev.EventName,
+							PrincipalARN: detail.UserIdentity.ARN,
+							ErrorCode:    detail.ErrorCode,
+							Timestamp:    detail.EventTime,
+						})
+						if len(resp.DeniedEvents) >= 10 {
+							break
+						}
 					}
 				}
 			}
+		} else {
+			errs["denied_events"] = b
+		}
+		if len(errs) > 0 {
+			resp.Errors = errs
 		}
 
 		writeJSON(w, http.StatusOK, resp)

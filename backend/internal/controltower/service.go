@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ var (
 	ErrControlNotFound = errors.New("ResourceNotFoundException: control identifier not in catalog")
 	ErrLZNotFound      = errors.New("ResourceNotFoundException: landing zone not found")
 	ErrInvalidTarget   = errors.New("ValidationException: missing targetIdentifier or controlIdentifier")
+	awsRegionRe        = regexp.MustCompile(`^[a-z]{2}(?:-[a-z]+)+-\d+$`)
 )
 
 type Service struct {
@@ -379,11 +381,18 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			Regions []string `json:"regions"`
 		}
 		if len(p.RawBody) > 0 {
-			_ = json.Unmarshal(p.RawBody, &lzReq)
+			if err := json.Unmarshal(p.RawBody, &lzReq); err != nil {
+				writeErr(http.StatusBadRequest, "ValidationException", "invalid JSON request body: "+err.Error())
+				return true
+			}
 		}
 		regions := make([]string, 0, len(lzReq.Regions))
 		for _, reg := range lzReq.Regions {
 			if t := strings.TrimSpace(reg); t != "" {
+				if !awsRegionRe.MatchString(t) {
+					writeErr(http.StatusBadRequest, "ValidationException", fmt.Sprintf("invalid region %q", t))
+					return true
+				}
 				regions = append(regions, t)
 			}
 		}

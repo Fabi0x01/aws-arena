@@ -66,3 +66,44 @@ func TestCreateLandingZoneHonorsExplicitRegions(t *testing.T) {
 		t.Fatalf("missing arn/operationIdentifier in response: %+v", resp)
 	}
 }
+
+func TestCreateLandingZoneRejectsInvalidJSONAndRegion(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "ct-regions-bad.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	orgsSvc := orgs.NewService(orgs.NewStore(d), eval)
+	ctSvc := NewService(d, orgsSvc, ec2cp.NewStore(d))
+	caller := &sts.CallerIdentity{SessionID: "sess-bad", AccountID: "111111111111", PrincipalARN: "arn:aws:iam::111111111111:root"}
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"malformed JSON", `{not-json`},
+		{"invalid region path traversal", `{"regions":["../bad"]}`},
+		{"invalid region mixed", `{"regions":["us-east-1","INVALID"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/create-landing-zone", nil)
+			rec := httptest.NewRecorder()
+			ctSvc.HandleAWS(rec, req, &gateway.ParsedRequest{
+				Service: "controltower", Operation: "CreateLandingZone", Region: "us-east-1", RawBody: []byte(tc.raw),
+			}, caller)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for %s, got %d: %s", tc.name, rec.Code, rec.Body.String())
+			}
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal error body: %v", err)
+			}
+			if body["__type"] != "ValidationException" {
+				t.Fatalf("expected ValidationException, got %+v", body)
+			}
+		})
+	}
+}

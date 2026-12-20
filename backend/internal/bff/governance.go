@@ -20,23 +20,35 @@ func (h *Handler) activeAccountID(r *http.Request, sess *arena.Session) string {
 	return sess.AccountID
 }
 
+const (
+	maxOrgsOUs      = 200
+	maxOrgsOUDepth  = 10
+)
+
 func (h *Handler) listOrgsOUsBFS(ctx context.Context, caller *sts.CallerIdentity, reg string, roots []orgs.Root) ([]orgs.OrganizationalUnit, map[string]string) {
 	errs := map[string]string{}
-	queue := make([]string, 0, len(roots))
+	type queueItem struct {
+		id    string
+		depth int
+	}
+	queue := make([]queueItem, 0, len(roots))
 	visited := make(map[string]bool, len(roots))
 	for _, rt := range roots {
 		if rt.ID != "" && !visited[rt.ID] {
 			visited[rt.ID] = true
-			queue = append(queue, rt.ID)
+			queue = append(queue, queueItem{id: rt.ID, depth: 0})
 		}
 	}
 	out := make([]orgs.OrganizationalUnit, 0)
-	for len(queue) > 0 {
-		parentID := queue[0]
+	for len(queue) > 0 && len(out) < maxOrgsOUs {
+		item := queue[0]
 		queue = queue[1:]
-		code, body := h.orgsCall(ctx, caller, reg, "ListOrganizationalUnitsForParent", map[string]string{"ParentId": parentID})
+		if item.depth >= maxOrgsOUDepth {
+			continue
+		}
+		code, body := h.orgsCall(ctx, caller, reg, "ListOrganizationalUnitsForParent", map[string]string{"ParentId": item.id})
 		if code >= 400 {
-			errs["ous:"+parentID] = body
+			errs["ous:"+item.id] = body
 			continue
 		}
 		var resp struct {
@@ -44,13 +56,16 @@ func (h *Handler) listOrgsOUsBFS(ctx context.Context, caller *sts.CallerIdentity
 		}
 		_ = json.Unmarshal([]byte(body), &resp)
 		for _, ou := range resp.OrganizationalUnits {
+			if len(out) >= maxOrgsOUs {
+				break
+			}
 			if ou.ParentID == "" {
-				ou.ParentID = parentID
+				ou.ParentID = item.id
 			}
 			out = append(out, ou)
-			if ou.ID != "" && !visited[ou.ID] {
+			if ou.ID != "" && !visited[ou.ID] && item.depth+1 < maxOrgsOUDepth {
 				visited[ou.ID] = true
-				queue = append(queue, ou.ID)
+				queue = append(queue, queueItem{id: ou.ID, depth: item.depth + 1})
 			}
 		}
 	}
@@ -127,6 +142,36 @@ func (h *Handler) registerGovernanceRoutes() {
 			ouList = append(ouList, ouDTO{ID: o.ID, Arn: o.Arn, Name: o.Name, ParentID: o.ParentID})
 		}
 
+		parentByAcct := map[string]string{}
+		parentIDs := make([]string, 0, len(roots)+len(ous))
+		for _, rt := range roots {
+			if rt.ID != "" {
+				parentIDs = append(parentIDs, rt.ID)
+			}
+		}
+		for _, o := range ous {
+			if o.ID != "" {
+				parentIDs = append(parentIDs, o.ID)
+			}
+		}
+		for _, pid := range parentIDs {
+			pc, pb := h.orgsCall(ctx, caller, reg, "ListAccountsForParent", map[string]string{"ParentId": pid})
+			if pc >= 400 {
+				errs["accounts_for_parent:"+pid] = pb
+				continue
+			}
+			var pr struct {
+				Accounts []orgs.Account `json:"Accounts"`
+			}
+			if json.Unmarshal([]byte(pb), &pr) == nil {
+				for _, pa := range pr.Accounts {
+					if pa.ID != "" {
+						parentByAcct[pa.ID] = pid
+					}
+				}
+			}
+		}
+
 		type acctDTO struct {
 			ID       string `json:"id"`
 			Arn      string `json:"arn"`
@@ -145,7 +190,11 @@ func (h *Handler) registerGovernanceRoutes() {
 			rawAccts = resp.Accounts
 			acctList = make([]acctDTO, 0, len(rawAccts))
 			for _, a := range rawAccts {
-				acctList = append(acctList, acctDTO{ID: a.ID, Arn: a.Arn, Name: a.Name, Email: a.Email, Status: a.Status, ParentID: a.ParentID})
+				pid := parentByAcct[a.ID]
+				if pid == "" {
+					pid = a.ParentID
+				}
+				acctList = append(acctList, acctDTO{ID: a.ID, Arn: a.Arn, Name: a.Name, Email: a.Email, Status: a.Status, ParentID: pid})
 			}
 		} else {
 			errs["accounts"] = b

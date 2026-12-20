@@ -667,11 +667,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !allowed {
 			errCode = fmt.Sprintf("HTTP_%d", sw.code)
 		}
-		g.emitAudit(r.Context(), AuditEvent{
-			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
-			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-			SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: allowed, ErrorCode: errCode,
-		})
+		if !(allowed && parsed.Service == "cloudtrail" && parsed.Operation == "LookupEvents") {
+			g.emitAudit(r.Context(), AuditEvent{
+				SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+				Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
+				SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: allowed, ErrorCode: errCode,
+			})
+		}
 		g.mu.RLock()
 		legacyHook := g.postResponseHook
 		var hooks []PostResponseHook
