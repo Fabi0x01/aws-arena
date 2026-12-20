@@ -389,12 +389,20 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 	mux.HandleFunc("GET /api/arena/packs/export", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		format := strings.ToLower(strings.TrimSpace(q.Get("format")))
-		if format != "yaml" && format != "yml" {
+		if format == "" {
 			format = "json"
+		}
+		if format != "json" && format != "yaml" && format != "yml" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "format must be json or yaml"})
+			return
 		}
 		scope := strings.ToLower(strings.TrimSpace(q.Get("scope")))
 		if scope == "" {
 			scope = "custom"
+		}
+		if scope != "custom" && scope != "curated" && scope != "all" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "scope must be custom, curated, or all"})
+			return
 		}
 		track := strings.TrimSpace(q.Get("track"))
 		var ids []string
@@ -403,12 +411,15 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 		}
 		var customEnvs []ScenarioEnvelope
 		if opts.CustomStore != nil && (scope == "custom" || scope == "all") {
-			if recs, err := opts.CustomStore.List(r.Context()); err == nil {
-				for _, rec := range recs {
-					env := rec.Envelope
-					env.RawYAML = rec.YAMLText
-					customEnvs = append(customEnvs, env)
-				}
+			recs, err := opts.CustomStore.List(r.Context())
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed loading custom scenarios: " + err.Error()})
+				return
+			}
+			for _, rec := range recs {
+				env := rec.Envelope
+				env.RawYAML = rec.YAMLText
+				customEnvs = append(customEnvs, env)
 			}
 		}
 		pack := BuildScenarioPack(scenarios, customEnvs, scope, track, ids)
@@ -434,24 +445,45 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 	mux.HandleFunc("POST /api/arena/packs/import", func(w http.ResponseWriter, r *http.Request) {
 		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request body too large or unreadable: " + err.Error()})
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "pack payload exceeds 4 MiB limit"})
+				return
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request body unreadable: " + err.Error()})
 			return
 		}
-		var envelopeReq struct {
-			Format    string `json:"format"`
-			Content   string `json:"content"`
-			Overwrite bool   `json:"overwrite"`
-			DryRun    bool   `json:"dry_run"`
-		}
+		var rawObj map[string]json.RawMessage
 		var pack ScenarioPack
 		overwrite := false
 		dryRun := false
-		if strings.HasPrefix(strings.TrimSpace(string(rawBody)), "{") && json.Unmarshal(rawBody, &envelopeReq) == nil && envelopeReq.Content != "" {
-			overwrite = envelopeReq.Overwrite
-			dryRun = envelopeReq.DryRun
-			pack, err = ParseScenarioPack([]byte(envelopeReq.Content), envelopeReq.Format)
+		ct := strings.ToLower(r.Header.Get("Content-Type"))
+		trimmed := strings.TrimSpace(string(rawBody))
+		if strings.HasPrefix(trimmed, "{") && json.Unmarshal(rawBody, &rawObj) == nil {
+			_, hasContent := rawObj["content"]
+			_, hasScenarios := rawObj["scenarios"]
+			if hasContent && !hasScenarios {
+				var envelopeReq struct {
+					Format    string `json:"format"`
+					Content   string `json:"content"`
+					Overwrite bool   `json:"overwrite"`
+					DryRun    bool   `json:"dry_run"`
+				}
+				if err := json.Unmarshal(rawBody, &envelopeReq); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid import envelope JSON: " + err.Error()})
+					return
+				}
+				if strings.TrimSpace(envelopeReq.Content) == "" {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pack content is empty"})
+					return
+				}
+				overwrite = envelopeReq.Overwrite
+				dryRun = envelopeReq.DryRun
+				pack, err = ParseScenarioPack([]byte(envelopeReq.Content), envelopeReq.Format)
+			} else {
+				pack, err = ParseScenarioPack(rawBody, "json")
+			}
 		} else {
-			ct := r.Header.Get("Content-Type")
 			hint := ""
 			if strings.Contains(ct, "yaml") {
 				hint = "yaml"
@@ -483,6 +515,8 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 		switch {
 		case dryRun:
 			status = http.StatusOK
+		case len(res.Imported) > 0 && len(res.Errors) > 0:
+			status = http.StatusMultiStatus
 		case len(res.Imported) > 0:
 			status = http.StatusCreated
 		case len(res.Errors) > 0:

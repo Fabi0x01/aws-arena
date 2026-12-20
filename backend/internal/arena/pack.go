@@ -15,7 +15,7 @@ import (
 
 const (
 	ScenarioPackSchemaV1 = "aws-arena/pack/v1"
-	MaxPackScenarios     = 50
+	MaxPackScenarios     = 100
 )
 
 type ScenarioPackItem struct {
@@ -121,9 +121,17 @@ func ParseScenarioPack(raw []byte, formatHint string) (ScenarioPack, error) {
 	hint := strings.ToLower(strings.TrimSpace(formatHint))
 	var pack ScenarioPack
 	parsed := false
-	if hint == "json" || (hint == "" && strings.HasPrefix(trimmed, "{")) {
+	if hint == "json" {
 		if err := json.Unmarshal([]byte(trimmed), &pack); err != nil {
 			return ScenarioPack{}, fmt.Errorf("parse JSON pack: %w", err)
+		}
+		parsed = true
+	} else if hint == "" && strings.HasPrefix(trimmed, "{") {
+		if err := json.Unmarshal([]byte(trimmed), &pack); err != nil {
+			// Fallback to YAML for flow-style YAML documents starting with '{'.
+			if yErr := yaml.Unmarshal([]byte(trimmed), &pack); yErr != nil {
+				return ScenarioPack{}, fmt.Errorf("parse JSON pack: %w", err)
+			}
 		}
 		parsed = true
 	} else {
@@ -145,7 +153,7 @@ func ParseScenarioPack(raw []byte, formatHint string) (ScenarioPack, error) {
 		}
 		return ScenarioPack{}, fmt.Errorf("invalid pack: missing schema_version %q and scenarios array", ScenarioPackSchemaV1)
 	}
-	if pack.SchemaVersion != "" && pack.SchemaVersion != ScenarioPackSchemaV1 {
+	if pack.SchemaVersion != ScenarioPackSchemaV1 {
 		return ScenarioPack{}, fmt.Errorf("unsupported pack schema_version %q (expected %q)", pack.SchemaVersion, ScenarioPackSchemaV1)
 	}
 	return pack, nil

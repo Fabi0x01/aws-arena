@@ -3,6 +3,7 @@ package study
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -79,7 +80,11 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) {
 			CardID string `json:"card_id,omitempty"`
 		}
 		if r.Body != nil {
-			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req)
+			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+			if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid reset payload: " + err.Error()})
+				return
+			}
 		}
 		if err := s.ResetProgress(r.Context(), req.Track, req.CardID); err != nil {
 			switch {
@@ -149,6 +154,10 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) {
 			return
 		}
 		if errors.Is(err, ErrAlreadySubmitted) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, ErrExamExpired) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 			return
 		}

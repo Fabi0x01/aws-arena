@@ -120,11 +120,31 @@ describe("M15 Study Guides, FSRS, Exam Simulator & Scenario Packs", () => {
     fireEvent.click(screen.getByRole("button", { name: /submit exam/i }));
     await waitFor(() => expect(screen.getByText(/PASSED — 100%/i)).toBeInTheDocument());
     expect(screen.getByText(/Transit Gateway is a transitive L3 hub/i)).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: /import \/ export packs/i }));
     await waitFor(() => expect(screen.getByRole("button", { name: /validate \(dry run\)/i })).toBeInTheDocument());
     fireEvent.change(screen.getByPlaceholderText(/Paste aws-arena\/pack\/v1/i), { target: { value: "id: demo-pack-lab" } });
     fireEvent.click(screen.getByRole("button", { name: /validate \(dry run\)/i }));
     await waitFor(() => expect(screen.getByText(/Dry-run validation complete — 1 valid \/ 1 total/i)).toBeInTheDocument());
+  });
+
+  it("handles non-JSON import errors cleanly and preserves tab when scenario launch fails", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/arena/scenarios") return { ok: true, json: async () => ({ scenarios: [], solved_ids: [] }) };
+      if (url === "/api/arena/sessions/current") return { ok: true, json: async () => ({ session: null }) };
+      if (url === "/api/arena/packs/import" && init?.method === "POST") {
+        return { ok: false, status: 502, json: async () => { throw new SyntaxError("bad json"); } };
+      }
+      return { ok: true, json: async () => ({}) };
+    }));
+    stubEventSource();
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("tab", { name: /import \/ export packs/i }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /validate \(dry run\)/i })).toBeInTheDocument());
+    fireEvent.change(screen.getByPlaceholderText(/Paste aws-arena\/pack\/v1/i), { target: { value: "bad" } });
+    fireEvent.click(screen.getByRole("button", { name: /validate \(dry run\)/i }));
+    await waitFor(() => expect(screen.getByText(/Import failed: Error: HTTP 502/i)).toBeInTheDocument());
   });
 });

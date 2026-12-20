@@ -419,9 +419,18 @@ export async function importScenarioPack(req: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(req),
   });
-  const data = await res.json();
-  if (!res.ok && !("total" in data)) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+  let data: unknown = null;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error(`HTTP ${res.status}`);
   }
-  return data as PackImportResult;
+  if (!data || typeof data !== "object") {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const obj = data as Record<string, unknown>;
+  if (!res.ok && !("total" in obj)) {
+    throw new Error(typeof obj.error === "string" ? obj.error : `HTTP ${res.status}`);
+  }
+  return obj as unknown as PackImportResult;
 }

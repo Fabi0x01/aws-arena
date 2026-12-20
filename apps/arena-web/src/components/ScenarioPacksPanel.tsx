@@ -44,7 +44,7 @@ export function ScenarioPacksPanel({ onImported }: ScenarioPacksPanelProps) {
       a.href = url;
       a.download = res.filename;
       a.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) {
       setErrMsg(`Export failed: ${String(e)}`);
     } finally {
@@ -55,11 +55,20 @@ export function ScenarioPacksPanel({ onImported }: ScenarioPacksPanelProps) {
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.name.endsWith(".json")) setImportFormat("json");
-    else if (file.name.endsWith(".yaml") || file.name.endsWith(".yml")) setImportFormat("yaml");
+    if (file.size > 4 * 1024 * 1024) {
+      setErrMsg("Pack file exceeds the 4 MiB upload limit.");
+      e.target.value = "";
+      return;
+    }
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith(".json")) setImportFormat("json");
+    else if (lower.endsWith(".yaml") || lower.endsWith(".yml")) setImportFormat("yaml");
+    else setImportFormat("");
     const reader = new FileReader();
     reader.onload = () => setImportText(String(reader.result ?? ""));
+    reader.onerror = () => setErrMsg(`Failed to read file "${file.name}".`);
     reader.readAsText(file);
+    e.target.value = "";
   };
 
   const runImport = async (dryRun: boolean) => {
@@ -196,7 +205,7 @@ export function ScenarioPacksPanel({ onImported }: ScenarioPacksPanelProps) {
           </SpaceBetween>
           {importResult && (
             <Alert
-              type={(importResult.errors?.length ?? 0) > 0 ? "warning" : "success"}
+              type={(importResult.errors?.length ?? 0) > 0 ? ((importResult.imported?.length ?? 0) > 0 ? "warning" : "error") : "success"}
               header={`${importResult.dry_run ? "Dry-run validation" : "Import"} complete — ${importResult.imported?.length ?? 0} ${importResult.dry_run ? "valid" : "imported"} / ${importResult.total} total`}
             >
               <SpaceBetween size="xs">

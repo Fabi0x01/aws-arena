@@ -111,7 +111,7 @@ export default function App() {
     });
   }, [scenarios, search, selectedTrack, domainFilter, diffFilter, statusFilter, solvedSet]);
 
-  const handleStart = async (scenarioId: string) => {
+  const handleStart = async (scenarioId: string): Promise<boolean> => {
     setLaunching(true);
     setErrMsg(null);
     setResults([]);
@@ -126,8 +126,10 @@ export default function App() {
         found = refreshed.find((s) => s.id === scenarioId);
       }
       setActiveScenario(found);
+      return true;
     } catch (e) {
       setErrMsg(String(e));
+      return false;
     } finally {
       setLaunching(false);
     }
@@ -320,8 +322,7 @@ export default function App() {
                 content: (
                   <StudyGuidesPanel
                     onLaunchScenario={async (id) => {
-                      setActiveTab("bank");
-                      await handleStart(id);
+                      if (await handleStart(id)) setActiveTab("bank");
                     }}
                   />
                 ),
@@ -332,8 +333,7 @@ export default function App() {
                 content: (
                   <ExamSimulatorPanel
                     onLaunchScenario={async (id) => {
-                      setActiveTab("bank");
-                      await handleStart(id);
+                      if (await handleStart(id)) setActiveTab("bank");
                     }}
                   />
                 ),

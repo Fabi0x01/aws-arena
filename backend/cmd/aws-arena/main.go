@@ -1155,6 +1155,7 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 		if step.Service == "cloudformation" && (step.Action == "CreateStack" || step.Action == "ExecuteChangeSet" || step.Action == "UpdateStack") {
 			sn := paramStr(step.Params, "StackName")
 			if sn != "" {
+				settled := false
 				for i := 0; i < 40; i++ {
 					pollBody := []byte(url.Values{"Action": {"DescribeStacks"}, "StackName": {sn}}.Encode())
 					pr, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(pollBody))
@@ -1165,15 +1166,32 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 					gateway.SignRequestV4(pr, pollBody, caller.AccessKeyID, caller.SecretAccessKey, signReg, "cloudformation", time.Now().UTC())
 					prec := httptest.NewRecorder()
 					gw.ServeHTTP(prec, pr)
-					ps := prec.Body.String()
-					if !strings.Contains(ps, "_IN_PROGRESS") {
-						break
+					if prec.Code >= 400 {
+						return out, fmt.Errorf("cloudformation:DescribeStacks poll failed (%d): %s", prec.Code, prec.Body.String())
+					}
+					var stResp struct {
+						Stacks []struct {
+							StackStatus string `xml:"StackStatus"`
+						} `xml:"DescribeStacksResult>Stacks>member"`
+					}
+					if err := xml.Unmarshal(prec.Body.Bytes(), &stResp); err == nil && len(stResp.Stacks) > 0 {
+						st := stResp.Stacks[0].StackStatus
+						if !strings.HasSuffix(st, "_IN_PROGRESS") {
+							if strings.HasSuffix(st, "_FAILED") {
+								return out, fmt.Errorf("cloudformation stack %s entered failure state %s", sn, st)
+							}
+							settled = true
+							break
+						}
 					}
 					select {
 					case <-ctx.Done():
 						return out, ctx.Err()
 					case <-time.After(250 * time.Millisecond):
 					}
+				}
+				if !settled {
+					return out, fmt.Errorf("timed out waiting for cloudformation stack %s to settle", sn)
 				}
 			}
 		}
@@ -1182,6 +1200,7 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 			sn := paramStr(step.Params, "StackName")
 			csn := paramStr(step.Params, "ChangeSetName")
 			if sn != "" && csn != "" {
+				settled := false
 				for i := 0; i < 40; i++ {
 					pollBody := []byte(url.Values{"Action": {"DescribeChangeSet"}, "StackName": {sn}, "ChangeSetName": {csn}}.Encode())
 					pr, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(pollBody))
@@ -1192,9 +1211,20 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 					gateway.SignRequestV4(pr, pollBody, caller.AccessKeyID, caller.SecretAccessKey, signReg, "cloudformation", time.Now().UTC())
 					prec := httptest.NewRecorder()
 					gw.ServeHTTP(prec, pr)
-					ps := prec.Body.String()
-					if !strings.Contains(ps, "CREATE_PENDING") && !strings.Contains(ps, "CREATE_IN_PROGRESS") {
-						break
+					if prec.Code >= 400 {
+						return out, fmt.Errorf("cloudformation:DescribeChangeSet poll failed (%d): %s", prec.Code, prec.Body.String())
+					}
+					var csResp struct {
+						Status string `xml:"DescribeChangeSetResult>Status"`
+					}
+					if err := xml.Unmarshal(prec.Body.Bytes(), &csResp); err == nil && csResp.Status != "" {
+						if csResp.Status != "CREATE_PENDING" && csResp.Status != "CREATE_IN_PROGRESS" {
+							if csResp.Status == "FAILED" {
+								return out, fmt.Errorf("cloudformation change set %s entered FAILED state", csn)
+							}
+							settled = true
+							break
+						}
 					}
 					select {
 					case <-ctx.Done():
@@ -1202,11 +1232,15 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 					case <-time.After(250 * time.Millisecond):
 					}
 				}
+				if !settled {
+					return out, fmt.Errorf("timed out waiting for cloudformation change set %s to settle", csn)
+				}
 			}
 		}
 		// Wait briefly for async EFS filesystem creation so CreateAccessPoint/CreateMountTarget see "available".
 		if step.Service == "elasticfilesystem" && step.Action == "CreateFileSystem" {
 			if fsID, ok := out["FileSystemId"].(string); ok && fsID != "" {
+				settled := false
 				for i := 0; i < 40; i++ {
 					pr, _ := http.NewRequestWithContext(ctx, http.MethodGet, "/2015-02-01/file-systems?FileSystemId="+url.QueryEscape(fsID), http.NoBody)
 					if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
@@ -1215,15 +1249,32 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 					gateway.SignRequestV4(pr, nil, caller.AccessKeyID, caller.SecretAccessKey, signReg, "elasticfilesystem", time.Now().UTC())
 					prec := httptest.NewRecorder()
 					gw.ServeHTTP(prec, pr)
-					ps := prec.Body.String()
-					if strings.Contains(ps, `"available"`) && !strings.Contains(ps, `"creating"`) {
-						break
+					if prec.Code >= 400 {
+						return out, fmt.Errorf("elasticfilesystem:DescribeFileSystems poll failed (%d): %s", prec.Code, prec.Body.String())
+					}
+					var fsResp struct {
+						FileSystems []struct {
+							LifeCycleState string `json:"LifeCycleState"`
+						} `json:"FileSystems"`
+					}
+					if err := json.Unmarshal(prec.Body.Bytes(), &fsResp); err == nil && len(fsResp.FileSystems) > 0 {
+						st := fsResp.FileSystems[0].LifeCycleState
+						if st == "available" {
+							settled = true
+							break
+						}
+						if st == "error" || st == "deleted" || st == "deleting" {
+							return out, fmt.Errorf("EFS filesystem %s entered state %s", fsID, st)
+						}
 					}
 					select {
 					case <-ctx.Done():
 						return out, ctx.Err()
 					case <-time.After(250 * time.Millisecond):
 					}
+				}
+				if !settled {
+					return out, fmt.Errorf("timed out waiting for EFS filesystem %s to become available", fsID)
 				}
 			}
 		}
@@ -2201,7 +2252,10 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			}
 			if route53Svc != nil && vpcID != "" {
 				for _, rr := range route53Svc.RecordsForVPC(ctx, sess.ID, acctID, vpcID) {
-					if strings.TrimSuffix(strings.ToLower(rr.Name), ".") == host && len(rr.Values) > 0 {
+					if strings.EqualFold(rr.Type, "TXT") {
+						continue
+					}
+					if strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rr.Name)), ".") == host && len(rr.Values) > 0 {
 						return true, fmt.Sprintf("%s -> %s (Route 53 PHZ)", host, rr.Values[0])
 					}
 				}

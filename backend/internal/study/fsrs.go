@@ -212,9 +212,6 @@ func Schedule(card CardState, rating int, now time.Time) (CardState, string, err
 		out.Difficulty = d
 		switch rating {
 		case RatingAgain:
-			if out.State == StateRelearning {
-				out.Lapses++
-			}
 			out.Stability = math.Max(initStability(RatingAgain), 0.1)
 			dur = time.Minute
 			out.ScheduledDays = dur.Hours() / 24.0

@@ -197,3 +197,54 @@ func TestExamSimulatorAntiCheatGradingAndHTTP(t *testing.T) {
 		t.Fatalf("expected graded review after submit, status=%d", revRec.Code)
 	}
 }
+
+func TestRemediationGuardsAndBalancedAnswers(t *testing.T) {
+	// 1. Answer distribution is evenly balanced across A/B/C/D (18 each across 72 Qs).
+	dist := [4]int{}
+	for _, q := range questionsForTrack("All") {
+		dist[q.CorrectIndex]++
+	}
+	if dist != [4]int{18, 18, 18, 18} {
+		t.Fatalf("expected balanced A-D distribution [18 18 18 18], got %v", dist)
+	}
+
+	st, _ := openTestDB(t)
+	svc := NewService(st)
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	// 2. Review a card, verify malformed JSON on /reset returns 400 and does NOT wipe progress.
+	if _, err := svc.ReviewCard(ctx, "fc-saa-01", RatingGood, now); err != nil {
+		t.Fatal(err)
+	}
+	badReset := httptest.NewRequest(http.MethodPost, "/api/arena/study/reset", bytes.NewBufferString(`{"track":"SAA-C03"`))
+	badRec := httptest.NewRecorder()
+	mux.ServeHTTP(badRec, badReset)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed reset JSON, got %d", badRec.Code)
+	}
+	qAfterBad, _ := svc.GetQueue(ctx, "SAA-C03", 50, now)
+	if qAfterBad.Stats.DueCount != 11 || qAfterBad.Stats.ReviewedToday != 1 {
+		t.Fatalf("malformed reset wiped progress: %+v", qAfterBad.Stats)
+	}
+
+	// 3. Valid reset also clears fsrs_review_logs so reviewed_today returns to 0.
+	if err := svc.ResetProgress(ctx, "SAA-C03", ""); err != nil {
+		t.Fatal(err)
+	}
+	qAfterReset, _ := svc.GetQueue(ctx, "SAA-C03", 50, now)
+	if qAfterReset.Stats.DueCount != 12 || qAfterReset.Stats.ReviewedToday != 0 {
+		t.Fatalf("expected due=12 reviewed_today=0 after reset, got %+v", qAfterReset.Stats)
+	}
+
+	// 4. Timed exam deadline enforced server-side.
+	ex, err := svc.StartExam(ctx, StartExamRequest{Track: "SAA-C03", Mode: "timed", QuestionCount: 6, TimeLimitMinutes: 5}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SubmitExam(ctx, ex.Attempt.ID, map[string]int{}, now.Add(6*time.Minute)); err != ErrExamExpired {
+		t.Fatalf("expected ErrExamExpired past deadline, got %v", err)
+	}
+}

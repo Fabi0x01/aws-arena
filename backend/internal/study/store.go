@@ -20,8 +20,11 @@ var (
 	ErrCardNotFound     = errors.New("flashcard not found")
 	ErrExamNotFound     = errors.New("exam attempt not found")
 	ErrAlreadySubmitted = errors.New("exam attempt already submitted")
+	ErrExamExpired      = errors.New("timed exam deadline expired")
 	ErrInvalidTrack     = errors.New("invalid certification track")
 )
+
+const timedExamGrace = 30 * time.Second
 
 type QueueItem struct {
 	Card             Flashcard      `json:"card"`
@@ -178,7 +181,7 @@ func (s *Service) computeStats(ctx context.Context, track string, states map[str
 				isDue = !due.After(nowUTC)
 			}
 		}
-		isMastered := cs.State == StateReview && cs.Stability >= 2.0
+		isMastered := cs.State == StateReview && cs.Reps >= 2 && cs.Stability >= 2.0
 		if ts != nil {
 			if isDue {
 				ts.Due++
@@ -225,8 +228,10 @@ func (s *Service) GetQueue(ctx context.Context, track string, limit int, now tim
 	if track != "" && track != "All" && !ValidTrack(track) {
 		return QueueResponse{}, ErrInvalidTrack
 	}
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 {
 		limit = 50
+	} else if limit > 200 {
+		limit = 200
 	}
 	nowUTC := now.UTC()
 	states, err := s.loadAllCardStates(ctx)
@@ -269,6 +274,9 @@ func (s *Service) GetQueue(ctx context.Context, track string, limit int, now tim
 }
 
 func (s *Service) ReviewCard(ctx context.Context, cardID string, rating int, now time.Time) (ReviewResponse, error) {
+	if s == nil || s.db == nil {
+		return ReviewResponse{}, fmt.Errorf("study store unavailable")
+	}
 	card, ok := findFlashcard(cardID)
 	if !ok {
 		return ReviewResponse{}, ErrCardNotFound
@@ -345,12 +353,28 @@ func (s *Service) ReviewCard(ctx context.Context, cardID string, rating int, now
 }
 
 func (s *Service) ResetProgress(ctx context.Context, track, cardID string) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("study store unavailable")
+	}
 	if cardID != "" {
 		if _, ok := findFlashcard(cardID); !ok {
 			return ErrCardNotFound
 		}
-		_, err := s.db.DB().ExecContext(ctx, `DELETE FROM fsrs_cards WHERE card_id=?`, cardID)
-		return err
+		if track != "" && track != "All" && !ValidTrack(track) {
+			return ErrInvalidTrack
+		}
+		tx, err := s.db.DB().BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, `DELETE FROM fsrs_cards WHERE card_id=?`, cardID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM fsrs_review_logs WHERE card_id=?`, cardID); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	if track != "" && track != "All" {
 		if !ValidTrack(track) {
@@ -365,11 +389,24 @@ func (s *Service) ResetProgress(ctx context.Context, track, cardID string) error
 			if _, err := tx.ExecContext(ctx, `DELETE FROM fsrs_cards WHERE card_id=?`, c.ID); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM fsrs_review_logs WHERE card_id=?`, c.ID); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	}
-	_, err := s.db.DB().ExecContext(ctx, `DELETE FROM fsrs_cards`)
-	return err
+	tx, err := s.db.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM fsrs_cards`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM fsrs_review_logs`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Service) ListExamTracks(ctx context.Context) ([]TrackExamInfo, []ExamAttemptSummary, error) {
@@ -411,6 +448,9 @@ func shuffleQuestions(qs []ExamQuestion) {
 }
 
 func (s *Service) StartExam(ctx context.Context, req StartExamRequest, now time.Time) (ExamDetailResponse, error) {
+	if s == nil || s.db == nil {
+		return ExamDetailResponse{}, fmt.Errorf("study store unavailable")
+	}
 	track := req.Track
 	if track == "" {
 		track = "All"
@@ -478,6 +518,9 @@ func (s *Service) StartExam(ctx context.Context, req StartExamRequest, now time.
 }
 
 func (s *Service) GetExam(ctx context.Context, id string) (ExamDetailResponse, error) {
+	if s == nil || s.db == nil {
+		return ExamDetailResponse{}, fmt.Errorf("study store unavailable")
+	}
 	var att ExamAttemptSummary
 	var qidsJSON, answersJSON, domainJSON string
 	var passedInt int
@@ -496,7 +539,9 @@ func (s *Service) GetExam(ctx context.Context, id string) (ExamDetailResponse, e
 	att.PassingPercent = PassingPercentForTrack(att.Track)
 
 	var qids []string
-	_ = json.Unmarshal([]byte(qidsJSON), &qids)
+	if err := json.Unmarshal([]byte(qidsJSON), &qids); err != nil {
+		return ExamDetailResponse{}, fmt.Errorf("corrupt question_ids_json: %w", err)
+	}
 
 	if att.Status != "submitted" {
 		pub := make([]PublicQuestion, 0, len(qids))
@@ -509,9 +554,13 @@ func (s *Service) GetExam(ctx context.Context, id string) (ExamDetailResponse, e
 	}
 
 	var answers map[string]int
-	_ = json.Unmarshal([]byte(answersJSON), &answers)
+	if err := json.Unmarshal([]byte(answersJSON), &answers); err != nil {
+		return ExamDetailResponse{}, fmt.Errorf("corrupt answers_json: %w", err)
+	}
 	var domainScores map[string]DomainScore
-	_ = json.Unmarshal([]byte(domainJSON), &domainScores)
+	if err := json.Unmarshal([]byte(domainJSON), &domainScores); err != nil {
+		return ExamDetailResponse{}, fmt.Errorf("corrupt domain_scores_json: %w", err)
+	}
 	graded := buildGradedQuestions(qids, answers)
 	return ExamDetailResponse{
 		Attempt:         att,
@@ -553,6 +602,9 @@ func buildGradedQuestions(qids []string, answers map[string]int) []GradedQuestio
 }
 
 func (s *Service) SubmitExam(ctx context.Context, id string, answers map[string]int, now time.Time) (ExamDetailResponse, error) {
+	if s == nil || s.db == nil {
+		return ExamDetailResponse{}, fmt.Errorf("study store unavailable")
+	}
 	if answers == nil {
 		answers = map[string]int{}
 	}
@@ -576,6 +628,14 @@ func (s *Service) SubmitExam(ctx context.Context, id string, answers map[string]
 	}
 	if att.Status == "submitted" {
 		return ExamDetailResponse{}, ErrAlreadySubmitted
+	}
+	if att.Mode == "timed" {
+		if started, pErr := time.Parse(time.RFC3339, att.StartedAt); pErr == nil {
+			deadline := started.Add(time.Duration(att.TimeLimitMinutes)*time.Minute + timedExamGrace)
+			if now.UTC().After(deadline) {
+				return ExamDetailResponse{}, ErrExamExpired
+			}
+		}
 	}
 
 	var qids []string
@@ -659,8 +719,13 @@ func (s *Service) SubmitExam(ctx context.Context, id string, answers map[string]
 }
 
 func (s *Service) ListExamAttempts(ctx context.Context, limit int) ([]ExamAttemptSummary, error) {
-	if limit <= 0 || limit > 100 {
+	if s == nil || s.db == nil {
+		return []ExamAttemptSummary{}, nil
+	}
+	if limit <= 0 {
 		limit = 25
+	} else if limit > 100 {
+		limit = 100
 	}
 	rows, err := s.db.DB().QueryContext(ctx,
 		`SELECT id, track, mode, time_limit_minutes, status, score_percent, correct_count, total_count, passed, started_at, submitted_at

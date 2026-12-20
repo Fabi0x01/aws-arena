@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Alert from "@cloudscape-design/components/alert";
 import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
@@ -49,6 +49,19 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
   const [remainingSec, setRemainingSec] = useState(0);
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const answersRef = useRef<Record<string, number>>({});
+  const busyRef = useRef(false);
+  const activeExamRef = useRef<ExamDetailResponse | null>(null);
+
+  useEffect(() => {
+    answersRef.current = answers;
+  }, [answers]);
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+  useEffect(() => {
+    activeExamRef.current = activeExam;
+  }, [activeExam]);
 
   const loadMeta = async () => {
     try {
@@ -69,20 +82,51 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
       return;
     }
     const iv = window.setInterval(() => {
-      setRemainingSec((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(iv);
-          void handleSubmit();
-          return 0;
-        }
-        return prev - 1;
-      });
+      setRemainingSec((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
     return () => window.clearInterval(iv);
-  }, [activeExam?.attempt.id, activeExam?.attempt.status]);
+  }, [activeExam?.attempt.id, activeExam?.attempt.status, activeExam?.attempt.mode]);
+
+  const submitCurrent = async () => {
+    const cur = activeExamRef.current;
+    if (!cur || cur.attempt.status !== "in_progress" || busyRef.current) return;
+    setBusy(true);
+    busyRef.current = true;
+    setErrMsg(null);
+    try {
+      const graded = await submitExam(cur.attempt.id, answersRef.current);
+      setActiveExam(graded);
+      setAnswers({});
+      setFlagged({});
+      await loadMeta();
+    } catch (e) {
+      setErrMsg(`Failed to submit exam: ${String(e)}`);
+    } finally {
+      setBusy(false);
+      busyRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    if (
+      activeExam &&
+      activeExam.attempt.status === "in_progress" &&
+      activeExam.attempt.mode === "timed" &&
+      remainingSec === 0
+    ) {
+      void submitCurrent();
+    }
+  }, [remainingSec, activeExam?.attempt.id, activeExam?.attempt.status, activeExam?.attempt.mode]);
+
+  const computeRemaining = (att: ExamAttemptSummary) => {
+    const deadlineMs = Date.parse(att.started_at) + att.time_limit_minutes * 60_000;
+    if (Number.isNaN(deadlineMs)) return att.time_limit_minutes * 60;
+    return Math.max(0, Math.floor((deadlineMs - Date.now()) / 1000));
+  };
 
   const handleStart = async () => {
     setBusy(true);
+    busyRef.current = true;
     setErrMsg(null);
     try {
       const resp = await startExam({
@@ -94,44 +138,40 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
       setActiveExam(resp);
       setCurIdx(0);
       setAnswers({});
+      answersRef.current = {};
       setFlagged({});
       setRemainingSec(resp.attempt.time_limit_minutes * 60);
     } catch (e) {
       setErrMsg(`Failed to start exam: ${String(e)}`);
     } finally {
       setBusy(false);
+      busyRef.current = false;
     }
   };
 
   const handleSubmit = async () => {
-    if (!activeExam || activeExam.attempt.status !== "in_progress" || busy) return;
-    setBusy(true);
-    setErrMsg(null);
-    try {
-      const graded = await submitExam(activeExam.attempt.id, answers);
-      setActiveExam(graded);
-      await loadMeta();
-    } catch (e) {
-      setErrMsg(`Failed to submit exam: ${String(e)}`);
-    } finally {
-      setBusy(false);
-    }
+    await submitCurrent();
   };
 
   const handleReviewAttempt = async (id: string) => {
     setBusy(true);
+    busyRef.current = true;
     setErrMsg(null);
+    setAnswers({});
+    answersRef.current = {};
+    setFlagged({});
     try {
       const detail = await getExam(id);
       setActiveExam(detail);
       setCurIdx(0);
       if (detail.attempt.status === "in_progress") {
-        setRemainingSec(detail.attempt.time_limit_minutes * 60);
+        setRemainingSec(computeRemaining(detail.attempt));
       }
     } catch (e) {
       setErrMsg(`Failed to load attempt: ${String(e)}`);
     } finally {
       setBusy(false);
+      busyRef.current = false;
     }
   };
 
@@ -227,7 +267,7 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
           header={
             <Header
               variant="h2"
-              actions={<Button onClick={() => setActiveExam(null)}>Back to Exam Setup</Button>}
+              actions={<Button onClick={() => { setActiveExam(null); setAnswers({}); setFlagged({}); setErrMsg(null); }}>Back to Exam Setup</Button>}
             >
               Domain Score Breakdown
             </Header>
@@ -235,13 +275,20 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
         >
           <SpaceBetween size="s">
             {doms.map((ds) => (
-              <ProgressBar
-                key={ds.domain}
-                label={ds.domain}
-                value={ds.percent}
-                description={`${ds.correct}/${ds.total} correct`}
-                status={ds.percent >= att.passing_percent ? "success" : "error"}
-              />
+              <div key={ds.domain}>
+                <SpaceBetween direction="horizontal" size="xs">
+                  <StatusIndicator type={ds.percent >= att.passing_percent ? "success" : "error"}>
+                    {ds.domain}
+                  </StatusIndicator>
+                  <Badge color={ds.percent >= att.passing_percent ? "green" : "red"}>
+                    {ds.correct}/{ds.total} ({ds.percent}%)
+                  </Badge>
+                </SpaceBetween>
+                <ProgressBar
+                  value={ds.percent}
+                  description={`${ds.correct}/${ds.total} correct (target ${att.passing_percent}%)`}
+                />
+              </div>
             ))}
           </SpaceBetween>
         </Container>
@@ -275,7 +322,7 @@ export function ExamSimulatorPanel({ onLaunchScenario }: ExamSimulatorPanelProps
                 <Box>
                   Your answer:{" "}
                   <strong>
-                    {gq.user_answer === null
+                    {gq.user_answer == null
                       ? "Unanswered"
                       : `${String.fromCharCode(65 + gq.user_answer)}. ${gq.options[gq.user_answer]}`}
                   </strong>

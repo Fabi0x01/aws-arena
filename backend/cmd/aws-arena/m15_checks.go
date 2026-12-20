@@ -150,10 +150,18 @@ func buildM15ActionRequest(ctx context.Context, step arena.ActionStep, defaultRe
 	case "guardduty":
 		params := cloneParams(step.Params)
 		path := "/detector"
-		if step.Action == "UpdateDetector" {
+		switch step.Action {
+		case "CreateDetector":
+			path = "/detector"
+		case "UpdateDetector":
 			id := paramStr(params, "DetectorId")
+			if id == "" {
+				return nil, nil, signSvc, signReg, true, fmt.Errorf("guardduty:UpdateDetector requires DetectorId")
+			}
 			delete(params, "DetectorId")
 			path = "/detector/" + url.PathEscape(id)
+		default:
+			return nil, nil, signSvc, signReg, true, fmt.Errorf("unsupported guardduty action %q", step.Action)
 		}
 		b, _ := json.Marshal(params)
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(string(b)))
@@ -171,9 +179,14 @@ func buildM15ActionRequest(ctx context.Context, step arena.ActionStep, defaultRe
 		params := cloneParams(step.Params)
 		name := paramStr(params, "Name")
 		delete(params, "Name")
-		path := "/schedules/" + url.PathEscape(name)
-		if step.Action == "CreateScheduleGroup" {
+		var path string
+		switch step.Action {
+		case "CreateSchedule":
+			path = "/schedules/" + url.PathEscape(name)
+		case "CreateScheduleGroup":
 			path = "/schedule-groups/" + url.PathEscape(name)
+		default:
+			return nil, nil, signSvc, signReg, true, fmt.Errorf("unsupported scheduler action %q", step.Action)
 		}
 		b, _ := json.Marshal(params)
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(string(b)))
@@ -182,11 +195,16 @@ func buildM15ActionRequest(ctx context.Context, step arena.ActionStep, defaultRe
 
 	case "es":
 		params := cloneParams(step.Params)
-		path := "/2021-01-01/opensearch/domain"
-		if step.Action == "UpdateDomainConfig" {
+		var path string
+		switch step.Action {
+		case "CreateDomain":
+			path = "/2021-01-01/opensearch/domain"
+		case "UpdateDomainConfig":
 			dn := paramStr(params, "DomainName")
 			delete(params, "DomainName")
 			path = "/2021-01-01/opensearch/domain/" + url.PathEscape(dn) + "/config"
+		default:
+			return nil, nil, signSvc, signReg, true, fmt.Errorf("unsupported es action %q", step.Action)
 		}
 		b, _ := json.Marshal(params)
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(string(b)))
@@ -321,9 +339,10 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 	switch kind {
 	case "route53_record":
 		zID := stripHostedZonePrefix(paramStr(spec.Params, "hosted_zone_id"))
-		wantName := strings.TrimSuffix(strings.ToLower(name), ".")
-		wantType := strings.ToUpper(paramStr(spec.Params, "record_type"))
-		wantVal := paramStr(spec.Params, "value")
+		wantName := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
+		wantType := strings.ToUpper(strings.TrimSpace(paramStr(spec.Params, "record_type")))
+		wantVal := strings.TrimSpace(paramStr(spec.Params, "value"))
+		wantValNorm := strings.TrimSuffix(strings.ToLower(wantVal), ".")
 		code, body, err := doCall(ctx, sess, acctID, "route53", http.MethodGet, "/2013-04-01/hostedzone/"+url.PathEscape(zID)+"/rrset", nil, nil)
 		if err != nil {
 			return false, err.Error(), true
@@ -342,15 +361,24 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 			return false, "invalid route53 XML", true
 		}
 		for _, rr := range out.Records {
-			rn := strings.TrimSuffix(strings.ToLower(rr.Name), ".")
+			rn := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rr.Name)), ".")
 			if rn != wantName {
 				continue
 			}
 			if wantType != "" && !strings.EqualFold(rr.Type, wantType) {
 				continue
 			}
-			if wantVal != "" && !slices.Contains(rr.Records, wantVal) {
-				continue
+			if wantVal != "" {
+				matched := false
+				for _, rv := range rr.Records {
+					if rv == wantVal || (strings.EqualFold(rr.Type, "CNAME") && strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rv)), ".") == wantValNorm) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
 			}
 			return true, fmt.Sprintf("Route 53 %s %s found in zone %s", rr.Type, rr.Name, zID), true
 		}
@@ -379,7 +407,10 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 		dst := paramStr(spec.Params, "destination_cidr")
 		wantType := strings.ToLower(paramStr(spec.Params, "route_type")) // blackhole | active | static
 		wantAttach := paramStr(spec.Params, "attachment_id")
-		rtbs, _ := ec2cp.ListTypedByAccount[ec2cp.TransitGatewayRouteTable](ctx, ec2Store, sess.ID, acctID, "tgw_rtb")
+		rtbs, err := ec2cp.ListTypedByAccount[ec2cp.TransitGatewayRouteTable](ctx, ec2Store, sess.ID, acctID, "tgw_rtb")
+		if err != nil {
+			return false, fmt.Sprintf("list TGW route tables failed: %v", err), true
+		}
 		for _, rt := range rtbs {
 			if rtbID != "" && rt.ID != rtbID {
 				continue
@@ -388,15 +419,27 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 				if dst != "" && sr.DestinationCidrBlock != dst {
 					continue
 				}
-				if wantType == "blackhole" && sr.State == "blackhole" {
-					return true, fmt.Sprintf("TGW blackhole route %s on %s", sr.DestinationCidrBlock, rt.ID), true
+				if wantAttach != "" && (sr.AttachmentID != wantAttach || sr.State == "blackhole") {
+					continue
 				}
-				if wantAttach != "" && sr.AttachmentID == wantAttach && sr.State != "blackhole" {
-					return true, fmt.Sprintf("TGW route %s -> %s on %s", sr.DestinationCidrBlock, sr.AttachmentID, rt.ID), true
+				switch wantType {
+				case "blackhole":
+					if sr.State != "blackhole" {
+						continue
+					}
+				case "active":
+					if sr.State != "active" {
+						continue
+					}
+				case "static":
+					if sr.Type != "static" {
+						continue
+					}
+				case "":
+				default:
+					return false, fmt.Sprintf("unsupported tgw_route route_type %q", wantType), true
 				}
-				if wantType == "" && wantAttach == "" {
-					return true, fmt.Sprintf("TGW route %s on %s", sr.DestinationCidrBlock, rt.ID), true
-				}
+				return true, fmt.Sprintf("TGW route %s state=%s type=%s on %s", sr.DestinationCidrBlock, sr.State, sr.Type, rt.ID), true
 			}
 		}
 		return false, fmt.Sprintf("matching TGW route %s not found", dst), true
@@ -449,7 +492,10 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 			_, _ = fmt.Sscanf(raw, "%d", &minDesired)
 		}
 		wantTG := paramStr(spec.Params, "target_group_arn")
-		groups, _ := ec2cp.ListTypedByAccount[autoscaling.Group](ctx, ec2Store, sess.ID, acctID, "asg")
+		groups, err := ec2cp.ListTypedByAccount[autoscaling.Group](ctx, ec2Store, sess.ID, acctID, "asg")
+		if err != nil {
+			return false, fmt.Sprintf("list ASGs failed: %v", err), true
+		}
 		for _, g := range groups {
 			if g.Name != name {
 				continue
@@ -469,7 +515,10 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 		if raw := paramStr(spec.Params, "min_version"); raw != "" {
 			_, _ = fmt.Sscanf(raw, "%d", &minVer)
 		}
-		lts, _ := ec2cp.ListTypedByAccount[ec2cp.LaunchTemplate](ctx, ec2Store, sess.ID, acctID, "launch_template")
+		lts, err := ec2cp.ListTypedByAccount[ec2cp.LaunchTemplate](ctx, ec2Store, sess.ID, acctID, "launch_template")
+		if err != nil {
+			return false, fmt.Sprintf("list launch templates failed: %v", err), true
+		}
 		for _, lt := range lts {
 			if lt.Name == name && lt.LatestVersionNumber >= minVer {
 				return true, fmt.Sprintf("Launch template %s at version %d", lt.Name, lt.LatestVersionNumber), true
@@ -494,7 +543,9 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 		}
 		if code == 200 &&
 			strings.Contains(body, "<BlockPublicAcls>true</BlockPublicAcls>") &&
-			strings.Contains(body, "<BlockPublicPolicy>true</BlockPublicPolicy>") {
+			strings.Contains(body, "<IgnorePublicAcls>true</IgnorePublicAcls>") &&
+			strings.Contains(body, "<BlockPublicPolicy>true</BlockPublicPolicy>") &&
+			strings.Contains(body, "<RestrictPublicBuckets>true</RestrictPublicBuckets>") {
 			return true, "S3 Block Public Access enabled on " + name, true
 		}
 		return false, fmt.Sprintf("S3 Block Public Access incomplete on %s (HTTP %d)", name, code), true
@@ -587,7 +638,8 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 		}
 		if code == 200 && xml.Unmarshal([]byte(body), &out) == nil {
 			for _, st := range out.Stacks {
-				if st.StackName == name && (st.StackStatus == wantStatus || (wantStatus == "COMPLETE" && strings.HasSuffix(st.StackStatus, "_COMPLETE"))) {
+				okStatus := st.StackStatus == wantStatus || (wantStatus == "COMPLETE" && (st.StackStatus == "CREATE_COMPLETE" || st.StackStatus == "UPDATE_COMPLETE" || st.StackStatus == "IMPORT_COMPLETE"))
+				if st.StackName == name && okStatus {
 					return true, fmt.Sprintf("CloudFormation stack %s is %s", st.StackName, st.StackStatus), true
 				}
 			}
@@ -634,7 +686,7 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 		}
 		if code == 200 && json.Unmarshal([]byte(body), &out) == nil {
 			for _, g := range out.LogGroups {
-				if g.LogGroupName == name && g.RetentionInDays == minDays {
+				if g.LogGroupName == name && g.RetentionInDays >= minDays {
 					return true, fmt.Sprintf("log group %s retention=%dd", g.LogGroupName, g.RetentionInDays), true
 				}
 			}
@@ -769,7 +821,10 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 		if err != nil {
 			return false, err.Error(), true
 		}
-		if code == 200 && strings.Contains(body, name) {
+		var out struct {
+			Name string `json:"Name"`
+		}
+		if code == 200 && json.Unmarshal([]byte(body), &out) == nil && out.Name == name {
 			return true, fmt.Sprintf("Lambda alias %s exists on %s", name, fn), true
 		}
 		return false, fmt.Sprintf("Lambda alias %s not found on %s (HTTP %d)", name, fn, code), true
@@ -807,7 +862,10 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 		if err != nil {
 			return false, err.Error(), true
 		}
-		if code == 200 && strings.Contains(body, name) {
+		var out struct {
+			Name string `json:"Name"`
+		}
+		if code == 200 && json.Unmarshal([]byte(body), &out) == nil && out.Name == name {
 			return true, "EventBridge Schedule exists: " + name, true
 		}
 		return false, "EventBridge Schedule not found: " + name, true
@@ -887,7 +945,12 @@ func evaluateM15ResourceAssert(ctx context.Context, sess *arena.Session, acctID 
 		if err != nil {
 			return false, err.Error(), true
 		}
-		if code == 200 && strings.Contains(body, name) {
+		var out struct {
+			DomainStatus struct {
+				DomainName string `json:"DomainName"`
+			} `json:"DomainStatus"`
+		}
+		if code == 200 && json.Unmarshal([]byte(body), &out) == nil && out.DomainStatus.DomainName == name {
 			return true, "OpenSearch domain exists: " + name, true
 		}
 		return false, "OpenSearch domain not found: " + name, true

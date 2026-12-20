@@ -882,3 +882,18 @@ func questionByID(id string) (ExamQuestion, bool) {
 	}
 	return ExamQuestion{}, false
 }
+
+func init() {
+	// Deterministically distribute correct answers evenly across options A–D (0..3).
+	for i := range curatedQuestions {
+		q := &curatedQuestions[i]
+		if len(q.Options) != 4 {
+			continue
+		}
+		target := i % 4
+		if q.CorrectIndex != target {
+			q.Options[q.CorrectIndex], q.Options[target] = q.Options[target], q.Options[q.CorrectIndex]
+			q.CorrectIndex = target
+		}
+	}
+}

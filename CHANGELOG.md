@@ -4,7 +4,7 @@ All notable milestones delivered in AWS Arena leading up to `v1.0.0`.
 
 ## v1.0.0 — Milestone 15: Certification Mastery Arena & Study Guides
 - Expanded curated scenario bank from **30 → 62** scenarios (`scenarios/m15/`) covering all 6 certification tracks (`SAA-C03`, `SOA-C02`, `DVA-C02`, `SAP-C02`, `SCS-C02`, `ANS-C01`) and exercising M7–M14 services with 5-stage Live Prove-Out.
-- Added **Study Guides & FSRS-4.5 Spaced Repetition** (`backend/internal/study/` + SQLite `fsrs_cards`/`fsrs_review_logs`): 6 track guides (20 chapters with architecture decision tables, CLI cheatsheets, and linked labs) and 72 curated flashcards.
+- Added **Study Guides & FSRS-4.5 Spaced Repetition** (`backend/internal/study/` + SQLite `fsrs_cards`/`fsrs_review_logs`): 6 track guides (19 chapters with architecture decision tables, CLI cheatsheets, and linked labs) and 72 curated flashcards.
 - Added **Timed Exam Simulator** (`exam_attempts` SQLite persistence, 72 curated questions, server-side grading, anti-cheat answer withholding while `in_progress`, `409 Conflict` duplicate-submit guard, domain score breakdown, and review mode).
 - Added **Validated Scenario Pack Import/Export** (`aws-arena/pack/v1` JSON/YAML bundles, dry-run validation, curated overwrite protection, duplicate/50-item/4 MiB guards, strict Capability Registry & Terraform HCL allowlist validation).
 - Extended Arena setup/solution runner (`m15_checks.go`) and check engine with 35+ new `aws_resource_assert` kinds, Route 53 private DNS resolution checks, and Transit Gateway route assertions.

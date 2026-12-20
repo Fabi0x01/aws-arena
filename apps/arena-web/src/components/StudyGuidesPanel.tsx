@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Alert from "@cloudscape-design/components/alert";
 import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
@@ -36,21 +36,29 @@ export function StudyGuidesPanel({ onLaunchScenario, onStatsUpdated }: StudyGuid
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [stats, setStats] = useState<StudyStats | null>(null);
   const [showBack, setShowBack] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const reqGenRef = useRef(0);
 
   const loadData = async (track: string) => {
+    const gen = ++reqGenRef.current;
+    setLoading(true);
+    setShowBack(false);
     setErrMsg(null);
     try {
       const [g, q] = await Promise.all([fetchStudyGuides(track), fetchStudyQueue(track, 72)]);
+      if (gen !== reqGenRef.current) return;
       setGuides(g);
       setQueue(q.items ?? []);
       setStats(q.stats ?? null);
-      setShowBack(false);
       if (q.stats && onStatsUpdated) onStatsUpdated(q.stats);
     } catch (e) {
+      if (gen !== reqGenRef.current) return;
       setErrMsg(`Failed to load study data: ${String(e)}`);
+    } finally {
+      if (gen === reqGenRef.current) setLoading(false);
     }
   };
 
@@ -62,18 +70,22 @@ export function StudyGuidesPanel({ onLaunchScenario, onStatsUpdated }: StudyGuid
 
   const handleRate = async (rating: 1 | 2 | 3 | 4) => {
     if (!activeItem || busy) return;
+    const gen = ++reqGenRef.current;
     setBusy(true);
     setErrMsg(null);
     setNotice(null);
     try {
       const resp = await submitFSRSReview(activeItem.card.id, rating);
+      if (gen !== reqGenRef.current) return;
       setNotice(`Scheduled "${activeItem.card.id}" in ${resp.interval_label} (state: ${resp.card.state}, reps: ${resp.card.reps}).`);
       const q = await fetchStudyQueue(selectedTrack, 72);
+      if (gen !== reqGenRef.current) return;
       setQueue(q.items ?? []);
       setStats(q.stats ?? null);
       setShowBack(false);
       if (q.stats && onStatsUpdated) onStatsUpdated(q.stats);
     } catch (e) {
+      if (gen !== reqGenRef.current) return;
       setErrMsg(`Failed to save review: ${String(e)}`);
     } finally {
       setBusy(false);
@@ -119,6 +131,7 @@ export function StudyGuidesPanel({ onLaunchScenario, onStatsUpdated }: StudyGuid
             {TRACKS.map((t) => (
               <Button
                 key={t}
+                disabled={busy}
                 variant={selectedTrack === t ? "primary" : "normal"}
                 onClick={() => setSelectedTrack(t)}
               >
@@ -144,7 +157,7 @@ export function StudyGuidesPanel({ onLaunchScenario, onStatsUpdated }: StudyGuid
                 <ProgressBar
                   value={stats.mastery_percent}
                   label="Mastery"
-                  description={`New ${stats.new_count} · Learning ${stats.learning_count} · Review ${stats.review_count}`}
+                  description={`New ${stats.new_count} · Learning ${stats.learning_count} · Relearning ${stats.relearning_count} · Review ${stats.review_count}`}
                 />
               </div>
             </ColumnLayout>
@@ -159,7 +172,13 @@ export function StudyGuidesPanel({ onLaunchScenario, onStatsUpdated }: StudyGuid
           {
             id: "review",
             label: `Daily FSRS Queue (${queue.length} due)`,
-            content: activeItem ? (
+            content: loading ? (
+              <Container>
+                <Box textAlign="center" padding="l" color="text-body-secondary">
+                  Loading flashcards...
+                </Box>
+              </Container>
+            ) : activeItem ? (
               <Container
                 header={
                   <Header

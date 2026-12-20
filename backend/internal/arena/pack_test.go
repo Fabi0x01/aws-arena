@@ -150,13 +150,13 @@ func TestScenarioPackExportImportRoundTripAndGuards(t *testing.T) {
 		t.Fatalf("overwrite import failed: %d %s", owRec.Code, owRec.Body.String())
 	}
 
-	// 7. Reject pack > 50 scenarios.
+	// 7. Reject pack > MaxPackScenarios (100).
 	big := ScenarioPack{SchemaVersion: ScenarioPackSchemaV1, Name: "big"}
 	for i := 0; i <= MaxPackScenarios; i++ {
 		big.Scenarios = append(big.Scenarios, ScenarioPackItem{ID: fmt.Sprintf("s-%d", i), YAMLText: sampleValidYAML})
 	}
 	if _, err := ImportScenarioPack(context.Background(), big, PackImportOptions{Registry: reg}); err == nil {
-		t.Fatalf("expected >50 pack rejection")
+		t.Fatalf("expected >%d pack rejection", MaxPackScenarios)
 	}
 
 	// 8. Reject duplicate IDs and unsupported operations.
@@ -177,5 +177,44 @@ func TestScenarioPackExportImportRoundTripAndGuards(t *testing.T) {
 	badRes, err := ImportScenarioPack(context.Background(), badOpPack, PackImportOptions{Registry: reg})
 	if err != nil || len(badRes.Errors) == 0 {
 		t.Fatalf("expected unsupported op rejection, got %+v err=%v", badRes, err)
+	}
+
+	// 9. Missing schema_version on multi-item pack must be rejected.
+	if _, err := ParseScenarioPack([]byte(`{"scenarios":[{"id":"x","yaml_text":"id: x"}]}`), "json"); err == nil {
+		t.Fatalf("expected error for missing schema_version")
+	}
+
+	// 10. Empty envelope content returns 400 with clear message.
+	emptyEnv := httptest.NewRequest(http.MethodPost, "/api/arena/packs/import", bytes.NewBufferString(`{"format":"yaml","content":"","dry_run":true}`))
+	emptyRec := httptest.NewRecorder()
+	h.ServeHTTP(emptyRec, emptyEnv)
+	if emptyRec.Code != http.StatusBadRequest || !strings.Contains(emptyRec.Body.String(), "empty") {
+		t.Fatalf("expected 400 empty content, got %d %s", emptyRec.Code, emptyRec.Body.String())
+	}
+
+	// 11. Partial failure pack returns 207 Multi-Status.
+	partialJSON, _ := json.Marshal(ScenarioPack{
+		SchemaVersion: ScenarioPackSchemaV1,
+		Name:          "partial",
+		Scenarios: []ScenarioPackItem{
+			{ID: "custom-pack-s3-demo", YAMLText: sampleValidYAML},
+			{ID: "bad-id", YAMLText: badOp},
+		},
+	})
+	partBody, _ := json.Marshal(map[string]any{"format": "json", "content": string(partialJSON), "overwrite": true})
+	partReq := httptest.NewRequest(http.MethodPost, "/api/arena/packs/import", bytes.NewReader(partBody))
+	partRec := httptest.NewRecorder()
+	h.ServeHTTP(partRec, partReq)
+	if partRec.Code != http.StatusMultiStatus {
+		t.Fatalf("expected 207 Multi-Status on partial failure, got %d %s", partRec.Code, partRec.Body.String())
+	}
+
+	// 12. >4 MiB payload returns 413.
+	huge := bytes.Repeat([]byte("a"), (4<<20)+10)
+	hugeReq := httptest.NewRequest(http.MethodPost, "/api/arena/packs/import", bytes.NewReader(huge))
+	hugeRec := httptest.NewRecorder()
+	h.ServeHTTP(hugeRec, hugeReq)
+	if hugeRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for >4 MiB payload, got %d", hugeRec.Code)
 	}
 }
