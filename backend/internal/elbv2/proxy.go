@@ -60,6 +60,12 @@ func tunnelEndpoint(routerMgmtIP string) (string, error) {
 // X-Arena-Tunnel-Token.
 func TunnelDialer(routerMgmtIP, tunnelToken string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if strings.ContainsAny(addr, "\r\n") {
+			return nil, fmt.Errorf("invalid CONNECT target address: contains CR/LF")
+		}
+		if strings.ContainsAny(tunnelToken, "\r\n") {
+			return nil, fmt.Errorf("invalid tunnel token: contains CR/LF")
+		}
 		endpoint, err := tunnelEndpoint(routerMgmtIP)
 		if err != nil {
 			return nil, err

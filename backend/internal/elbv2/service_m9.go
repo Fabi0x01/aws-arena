@@ -496,7 +496,7 @@ func (s *Service) parseActions(ctx context.Context, sid, acct, reg string, f url
 		}
 		// RedirectConfig
 		if strings.EqualFold(typ, "redirect") || f.Get(base+"RedirectConfig.StatusCode") != "" {
-			a.RedirectConfig = &RedirectConfig{
+			rc := &RedirectConfig{
 				Protocol:   f.Get(base + "RedirectConfig.Protocol"),
 				Host:       f.Get(base + "RedirectConfig.Host"),
 				Port:       f.Get(base + "RedirectConfig.Port"),
@@ -504,6 +504,10 @@ func (s *Service) parseActions(ctx context.Context, sid, acct, reg string, f url
 				Query:      f.Get(base + "RedirectConfig.Query"),
 				StatusCode: f.Get(base + "RedirectConfig.StatusCode"),
 			}
+			if err := validateRedirectConfig(rc); err != nil {
+				return nil, http.StatusBadRequest, "ValidationError", err.Error()
+			}
+			a.RedirectConfig = rc
 		}
 		acts = append(acts, a)
 	}

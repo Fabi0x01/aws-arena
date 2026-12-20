@@ -26,6 +26,8 @@ type targetHCState struct {
 	healthy     bool
 	consecOK    int
 	consecFail  int
+	lastChecked time.Time
+	desc        TargetHealthDesc
 }
 
 type Service struct {
@@ -122,6 +124,20 @@ func (s *Service) resolveRouterTunnel(sid, vpcID string) (mgmtIP, token string) 
 		return "", ""
 	}
 	return ip, s.rec.TunnelToken(sid)
+}
+
+func (s *Service) deleteRRBySubstr(sid, substr string) {
+	if substr == "" {
+		return
+	}
+	prefix := sid + "|"
+	s.rrMu.Lock()
+	for k := range s.rrIdx {
+		if strings.HasPrefix(k, prefix) && strings.Contains(k, substr) {
+			delete(s.rrIdx, k)
+		}
+	}
+	s.rrMu.Unlock()
 }
 
 func (s *Service) ClearSession(sid string) {
@@ -385,11 +401,13 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				if s.nlb != nil {
 					s.nlb.StopListener(sid, ls.ARN)
 				}
+				s.deleteRRBySubstr(sid, ls.ARN)
 				_ = s.store.Delete(ctx, sid, "listener", ls.ARN)
 			}
 		}
 		for _, rl := range rules {
 			if deletedLS[rl.ListenerARN] {
+				s.deleteRRBySubstr(sid, rl.ARN)
 				_ = s.store.Delete(ctx, sid, "rule", rl.ARN)
 			}
 		}
@@ -651,9 +669,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		rules, _ := ListByAccount[Rule](ctx, s.store, sid, acct, "rule")
 		for _, rl := range rules {
 			if rl.ListenerARN == arn {
+				s.deleteRRBySubstr(sid, rl.ARN)
 				_ = s.store.Delete(ctx, sid, "rule", rl.ARN)
 			}
 		}
+		s.deleteRRBySubstr(sid, arn)
 		_ = s.store.Delete(ctx, sid, "listener", arn)
 		writeELBXML(w, http.StatusOK, `<DeleteListenerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DeleteListenerResult/></DeleteListenerResponse>`)
 		return true
@@ -704,6 +724,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeELBError(w, http.StatusBadRequest, "RuleNotFound", "rule not found")
 			return true
 		}
+		s.deleteRRBySubstr(sid, arn)
 		_ = s.store.Delete(ctx, sid, "rule", arn)
 		writeELBXML(w, http.StatusOK, `<DeleteRuleResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DeleteRuleResult/></DeleteRuleResponse>`)
 		return true

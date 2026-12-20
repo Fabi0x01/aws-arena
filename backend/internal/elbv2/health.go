@@ -112,31 +112,35 @@ func (s *Service) recordProbeResult(sid string, tg TargetGroup, targetID string,
 	healthy := st.healthy
 	initialized := st.initialized
 	consecOK := st.consecOK
-	s.hcMu.Unlock()
 
+	var desc TargetHealthDesc
 	if healthy {
-		return TargetHealthDesc{
+		desc = TargetHealthDesc{
 			TargetID: targetID, Port: port, State: "healthy",
 			Reason: "", Description: "Target is healthy",
 		}
-	}
-	if !initialized && probeOK {
-		return TargetHealthDesc{
+	} else if !initialized && probeOK {
+		desc = TargetHealthDesc{
 			TargetID: targetID, Port: port, State: "initial",
-			Reason: "Elb.RegistrationInProgress",
+			Reason:      "Elb.RegistrationInProgress",
 			Description: fmt.Sprintf("Health check pending (%d/%d consecutive successes)", consecOK, healthyThresh),
 		}
+	} else {
+		if failReason == "" {
+			failReason = "Target.FailedHealthChecks"
+		}
+		if failDesc == "" {
+			failDesc = "Target failed health checks"
+		}
+		desc = TargetHealthDesc{
+			TargetID: targetID, Port: port, State: "unhealthy",
+			Reason: failReason, Description: failDesc,
+		}
 	}
-	if failReason == "" {
-		failReason = "Target.FailedHealthChecks"
-	}
-	if failDesc == "" {
-		failDesc = "Target failed health checks"
-	}
-	return TargetHealthDesc{
-		TargetID: targetID, Port: port, State: "unhealthy",
-		Reason: failReason, Description: failDesc,
-	}
+	st.lastChecked = time.Now()
+	st.desc = desc
+	s.hcMu.Unlock()
+	return desc
 }
 
 func (s *Service) probeTarget(ctx context.Context, sid string, tg TargetGroup, targetIP string, hcPort int) (ok bool, reason, desc string, probed bool) {
@@ -189,7 +193,7 @@ func (s *Service) probeTarget(ctx context.Context, sid string, tg TargetGroup, t
 
 	// Legacy docker.Exec fallback only when tunnelDialer == nil.
 	if dialFactory == nil && s.rec != nil && s.docker != nil {
-		if router := s.rec.RouterForVPC(tg.VpcID); router != "" {
+		if router := s.rec.RouterForVPCSession(sid, tg.VpcID); router != "" {
 			hp := tg.HealthCheckPath
 			if hp == "" || !validHealthCheckPath(hp) {
 				hp = "/"
@@ -283,6 +287,7 @@ func (s *Service) EvaluateTargetHealth(ctx context.Context, sid string, tg Targe
 				running, sgIDs, managed := resolver(ctx, sid, tg.AccountID, tg.VpcID, addr.String())
 				if managed {
 					if !running {
+						s.deleteTargetHealthState(sid, tg.ARN, t.ID, port)
 						out = append(out, TargetHealthDesc{
 							TargetID: t.ID, Port: port, State: "unhealthy",
 							Reason: "Target.InvalidState", Description: "Target task is not running",
@@ -290,6 +295,7 @@ func (s *Service) EvaluateTargetHealth(ctx context.Context, sid string, tg Targe
 						continue
 					}
 					if !sgAllowsPort(sgIDs, sgByID, lbSGs, hcPort) {
+						s.deleteTargetHealthState(sid, tg.ARN, t.ID, port)
 						out = append(out, TargetHealthDesc{
 							TargetID: t.ID, Port: port, State: "unhealthy",
 							Reason: "Target.Timeout", Description: fmt.Sprintf("Security group blocks TCP/%d health check", hcPort),
@@ -312,6 +318,7 @@ func (s *Service) EvaluateTargetHealth(ctx context.Context, sid string, tg Targe
 		var inst ec2cp.Instance
 		ok, _ := s.ec2Store.Get(ctx, sid, "instance", t.ID, &inst)
 		if !ok || !ownsAccount(inst.AccountID, tg.AccountID) || inst.State != "running" {
+			s.deleteTargetHealthState(sid, tg.ARN, t.ID, port)
 			out = append(out, TargetHealthDesc{
 				TargetID: t.ID, Port: port, State: "unhealthy",
 				Reason: "Target.InvalidState", Description: "Target instance is not running",
@@ -319,6 +326,7 @@ func (s *Service) EvaluateTargetHealth(ctx context.Context, sid string, tg Targe
 			continue
 		}
 		if !sgAllowsPort(inst.SecurityGroupIDs, sgByID, lbSGs, hcPort) {
+			s.deleteTargetHealthState(sid, tg.ARN, t.ID, port)
 			out = append(out, TargetHealthDesc{
 				TargetID: t.ID, Port: port, State: "unhealthy",
 				Reason: "Target.Timeout", Description: fmt.Sprintf("Security group blocks TCP/%d health check", hcPort),
@@ -419,9 +427,41 @@ func findCookie(cookies []*http.Cookie, name string) string {
 	return ""
 }
 
-func buildRedirectLocation(rc *RedirectConfig, req RouteReq, cleanHost string) (int, string) {
+func validateRedirectConfig(rc *RedirectConfig) error {
+	if rc == nil {
+		return fmt.Errorf("redirect config missing")
+	}
+	for _, field := range []struct {
+		name, val string
+	}{
+		{"Protocol", rc.Protocol},
+		{"Host", rc.Host},
+		{"Port", rc.Port},
+		{"Path", rc.Path},
+		{"Query", rc.Query},
+		{"StatusCode", rc.StatusCode},
+	} {
+		if strings.ContainsAny(field.val, "\r\n") {
+			return fmt.Errorf("RedirectConfig.%s must not contain CR/LF", field.name)
+		}
+	}
+	if rc.Protocol != "" && rc.Protocol != "#{protocol}" {
+		if !strings.EqualFold(rc.Protocol, "http") && !strings.EqualFold(rc.Protocol, "https") {
+			return fmt.Errorf("RedirectConfig.Protocol must be HTTP or HTTPS")
+		}
+	}
+	if rc.StatusCode != "" && !strings.EqualFold(rc.StatusCode, "HTTP_301") && !strings.EqualFold(rc.StatusCode, "HTTP_302") {
+		return fmt.Errorf("RedirectConfig.StatusCode must be HTTP_301 or HTTP_302")
+	}
+	return nil
+}
+
+func buildRedirectLocation(rc *RedirectConfig, req RouteReq, cleanHost string) (int, string, error) {
+	if err := validateRedirectConfig(rc); err != nil {
+		return 0, "", err
+	}
 	status := http.StatusMovedPermanently
-	if rc != nil && strings.EqualFold(rc.StatusCode, "HTTP_302") {
+	if strings.EqualFold(rc.StatusCode, "HTTP_302") {
 		status = http.StatusFound
 	}
 	inProto := strings.ToLower(req.Protocol)
@@ -461,6 +501,9 @@ func buildRedirectLocation(rc *RedirectConfig, req RouteReq, cleanHost string) (
 		}
 	}
 	proto := strings.ToLower(repl(rc.Protocol, inProto))
+	if proto != "http" && proto != "https" {
+		return 0, "", fmt.Errorf("invalid redirect scheme %q", proto)
+	}
 	host := repl(rc.Host, cleanHost)
 	port := repl(rc.Port, "")
 	path := repl(rc.Path, inPath)
@@ -477,7 +520,46 @@ func buildRedirectLocation(rc *RedirectConfig, req RouteReq, cleanHost string) (
 	if query != "" {
 		loc += "?" + query
 	}
-	return status, loc
+	if strings.ContainsAny(loc, "\r\n") {
+		return 0, "", fmt.Errorf("redirect location contains CR/LF")
+	}
+	return status, loc, nil
+}
+
+// cachedTargetHealth returns cached target health snapshots for RouteRequest so
+// routed client traffic does not run a live probe or advance threshold counters
+// on every request. When no fresh live probe is cached, it delegates to EvaluateTargetHealth.
+func (s *Service) cachedTargetHealth(ctx context.Context, sid string, tg TargetGroup) []TargetHealthDesc {
+	if tg.TargetType == "lambda" {
+		return s.EvaluateTargetHealth(ctx, sid, tg)
+	}
+	dialFactory := s.getTunnelDialer()
+	mgmtIP, _ := s.resolveRouterTunnel(sid, tg.VpcID)
+	hasLiveProbe := (dialFactory != nil && mgmtIP != "") || (dialFactory == nil && s.rec != nil && s.docker != nil && s.rec.RouterForVPCSession(sid, tg.VpcID) != "")
+	if !hasLiveProbe {
+		return s.EvaluateTargetHealth(ctx, sid, tg)
+	}
+	ttl := time.Duration(tg.HealthCheckIntervalSeconds) * time.Second
+	if ttl <= 0 {
+		ttl = 5 * time.Second
+	}
+	now := time.Now()
+	out := make([]TargetHealthDesc, 0, len(tg.Targets))
+	s.hcMu.Lock()
+	for _, t := range tg.Targets {
+		port := t.Port
+		if port <= 0 {
+			port = tg.Port
+		}
+		st := s.hcState[s.hcKey(sid, tg.ARN, t.ID, port)]
+		if st == nil || st.lastChecked.IsZero() || now.Sub(st.lastChecked) >= ttl {
+			s.hcMu.Unlock()
+			return s.EvaluateTargetHealth(ctx, sid, tg)
+		}
+		out = append(out, st.desc)
+	}
+	s.hcMu.Unlock()
+	return out
 }
 
 // RouteRequest resolves an incoming HTTP/HTTPS/TCP request against ELBv2 listeners, rules,
@@ -559,11 +641,11 @@ func (s *Service) RouteRequest(ctx context.Context, sid string, req RouteReq) Ro
 	sort.Slice(lRules, func(i, j int) bool { return lRules[i].Priority < lRules[j].Priority })
 
 	actions := chosen.DefaultActions
-	ownerKey := sid + "|ls|" + chosen.ARN
+	fwdKey := sid + "|fwd|ls|" + chosen.ARN
 	for _, r := range lRules {
 		if ruleMatchesReq(r, req, cleanHost) && len(r.Actions) > 0 {
 			actions = r.Actions
-			ownerKey = sid + "|rl|" + r.ARN
+			fwdKey = sid + "|fwd|rl|" + r.ARN
 			break
 		}
 	}
@@ -582,10 +664,10 @@ func (s *Service) RouteRequest(ctx context.Context, sid string, req RouteReq) Ro
 			FixedStatus: st, FixedContentType: act.ContentType, FixedBody: act.MessageBody,
 		}
 	case "redirect":
-		if act.RedirectConfig == nil {
-			return RouteResult{Matched: true, LoadBalancer: matched, Listener: chosen, FixedStatus: 500, FixedBody: "redirect config missing"}
+		st, loc, err := buildRedirectLocation(act.RedirectConfig, req, cleanHost)
+		if err != nil {
+			return RouteResult{Matched: true, LoadBalancer: matched, Listener: chosen, FixedStatus: 500, FixedBody: err.Error()}
 		}
-		st, loc := buildRedirectLocation(act.RedirectConfig, req, cleanHost)
 		return RouteResult{
 			Matched: true, LoadBalancer: matched, Listener: chosen,
 			RedirectStatus: st, RedirectLocation: loc,
@@ -601,7 +683,7 @@ func (s *Service) RouteRequest(ctx context.Context, sid string, req RouteReq) Ro
 		if act.ForwardConfig.StickinessEnabled {
 			if tok := findCookie(req.Cookies, "AWSALBTG"); tok != "" {
 				for _, t := range tuples {
-					if stickyToken(ownerKey, t.TargetGroupARN, 0) == tok {
+					if stickyToken(fwdKey, t.TargetGroupARN, 0) == tok {
 						pickedTG = t.TargetGroupARN
 						break
 					}
@@ -618,8 +700,8 @@ func (s *Service) RouteRequest(ctx context.Context, sid string, req RouteReq) Ro
 				total += w
 			}
 			s.rrMu.Lock()
-			slot := s.rrIdx["fwd|"+ownerKey] % total
-			s.rrIdx["fwd|"+ownerKey] = slot + 1
+			slot := s.rrIdx[fwdKey] % total
+			s.rrIdx[fwdKey] = slot + 1
 			s.rrMu.Unlock()
 			cum := 0
 			for _, t := range tuples {
@@ -642,7 +724,7 @@ func (s *Service) RouteRequest(ctx context.Context, sid string, req RouteReq) Ro
 					maxAge = 86400
 				}
 				tgCookie = &http.Cookie{
-					Name: "AWSALBTG", Value: stickyToken(ownerKey, tgARN, 0),
+					Name: "AWSALBTG", Value: stickyToken(fwdKey, tgARN, 0),
 					Path: "/", HttpOnly: true, MaxAge: maxAge,
 				}
 			}
@@ -654,7 +736,7 @@ func (s *Service) RouteRequest(ctx context.Context, sid string, req RouteReq) Ro
 	if !found || !ownsAccount(tg.AccountID, matched.AccountID) {
 		return RouteResult{Matched: true, LoadBalancer: matched, Listener: chosen, FixedStatus: 503, FixedBody: "target group not found"}
 	}
-	healths := s.EvaluateTargetHealth(ctx, sid, tg)
+	healths := s.cachedTargetHealth(ctx, sid, tg)
 	var healthy []TargetHealthDesc
 	for _, h := range healths {
 		if h.State == "healthy" {
@@ -729,7 +811,7 @@ func (s *Service) RouteRequest(ctx context.Context, sid string, req RouteReq) Ro
 		res.TargetIP = inst.PrivateIP
 	}
 	if s.rec != nil && res.VpcID != "" {
-		res.RouterName = s.rec.RouterForVPC(res.VpcID)
+		res.RouterName = s.rec.RouterForVPCSession(sid, res.VpcID)
 	}
 	res.RouterMgmtIP, res.TunnelToken = s.resolveRouterTunnel(sid, res.VpcID)
 	return res

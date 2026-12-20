@@ -52,22 +52,30 @@ func ProxyNLBTCP(ctx context.Context, clientConn net.Conn, routerMgmtIP, tunnelT
 	return nil
 }
 
+type managedNLBListener struct {
+	ln     net.Listener
+	cancel context.CancelFunc
+}
+
 // NLBListenerManager manages local L4 TCP listeners forwarding NLB traffic through vpc-agent tunnels.
 type NLBListenerManager struct {
 	svc *Service
 
 	mu        sync.Mutex
-	listeners map[string]net.Listener // key: sessionID|listenerARN
+	listeners map[string]managedNLBListener // key: sessionID|listenerARN
 }
 
 func NewNLBListenerManager(svc *Service) *NLBListenerManager {
 	return &NLBListenerManager{
 		svc:       svc,
-		listeners: make(map[string]net.Listener),
+		listeners: make(map[string]managedNLBListener),
 	}
 }
 
 func (m *NLBListenerManager) StartListener(ctx context.Context, sid, lbDNS, listenerARN, listenAddr string, targetPort int) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if listenAddr == "" {
 		listenAddr = "127.0.0.1:0"
 	}
@@ -75,13 +83,20 @@ func (m *NLBListenerManager) StartListener(ctx context.Context, sid, lbDNS, list
 	if err != nil {
 		return "", err
 	}
+	lctx, cancel := context.WithCancel(ctx)
 	key := sid + "|" + listenerARN
+	var prev *managedNLBListener
 	m.mu.Lock()
-	if prev, ok := m.listeners[key]; ok {
-		_ = prev.Close()
+	if p, ok := m.listeners[key]; ok {
+		cp := p
+		prev = &cp
 	}
-	m.listeners[key] = ln
+	m.listeners[key] = managedNLBListener{ln: ln, cancel: cancel}
 	m.mu.Unlock()
+	if prev != nil {
+		prev.cancel()
+		_ = prev.ln.Close()
+	}
 
 	go func() {
 		for {
@@ -91,7 +106,7 @@ func (m *NLBListenerManager) StartListener(ctx context.Context, sid, lbDNS, list
 			}
 			go func(conn net.Conn) {
 				defer conn.Close()
-				res := m.svc.RouteRequest(ctx, sid, RouteReq{
+				res := m.svc.RouteRequest(lctx, sid, RouteReq{
 					Host:     lbDNS,
 					Port:     targetPort,
 					Protocol: "TCP",
@@ -100,7 +115,7 @@ func (m *NLBListenerManager) StartListener(ctx context.Context, sid, lbDNS, list
 				if !res.Matched || res.TargetIP == "" || res.RouterMgmtIP == "" {
 					return
 				}
-				_ = ProxyNLBTCP(ctx, conn, res.RouterMgmtIP, res.TunnelToken, res.TargetIP, res.TargetPort)
+				_ = ProxyNLBTCP(lctx, conn, res.RouterMgmtIP, res.TunnelToken, res.TargetIP, res.TargetPort)
 			}(c)
 		}
 	}()
@@ -110,37 +125,39 @@ func (m *NLBListenerManager) StartListener(ctx context.Context, sid, lbDNS, list
 func (m *NLBListenerManager) StopListener(sid, listenerARN string) {
 	key := sid + "|" + listenerARN
 	m.mu.Lock()
-	ln, ok := m.listeners[key]
+	entry, ok := m.listeners[key]
 	if ok {
 		delete(m.listeners, key)
 	}
 	m.mu.Unlock()
 	if ok {
-		_ = ln.Close()
+		entry.cancel()
+		_ = entry.ln.Close()
 	}
 }
 
 func (m *NLBListenerManager) StopSession(sid string) {
 	prefix := sid + "|"
-	var toClose []net.Listener
+	var toClose []managedNLBListener
 	m.mu.Lock()
-	for k, ln := range m.listeners {
+	for k, entry := range m.listeners {
 		if strings.HasPrefix(k, prefix) {
-			toClose = append(toClose, ln)
+			toClose = append(toClose, entry)
 			delete(m.listeners, k)
 		}
 	}
 	m.mu.Unlock()
-	for _, ln := range toClose {
-		_ = ln.Close()
+	for _, entry := range toClose {
+		entry.cancel()
+		_ = entry.ln.Close()
 	}
 }
 
 func (m *NLBListenerManager) Addr(sid, listenerARN string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if ln, ok := m.listeners[sid+"|"+listenerARN]; ok {
-		return ln.Addr().String()
+	if entry, ok := m.listeners[sid+"|"+listenerARN]; ok {
+		return entry.ln.Addr().String()
 	}
 	return ""
 }

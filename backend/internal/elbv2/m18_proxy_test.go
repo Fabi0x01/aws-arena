@@ -40,7 +40,9 @@ func startMockConnectServer(t *testing.T, expectedToken string) (addr string, cl
 		t.Fatalf("listen mock connect: %v", err)
 	}
 	var wg sync.WaitGroup
+	acceptDone := make(chan struct{})
 	go func() {
+		defer close(acceptDone)
 		for {
 			c, err := ln.Accept()
 			if err != nil {
@@ -96,6 +98,7 @@ func startMockConnectServer(t *testing.T, expectedToken string) (addr string, cl
 	}()
 	return ln.Addr().String(), func() {
 		_ = ln.Close()
+		<-acceptDone
 		wg.Wait()
 	}
 }
@@ -644,5 +647,216 @@ func TestIssueLeafCertACMDomainsAndSNIHandshake(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if string(body) != "tls-ok:app.example.test" {
 		t.Fatalf("unexpected TLS body: %q", string(body))
+	}
+}
+
+func TestM18ReviewFixes(t *testing.T) {
+	// 1. TunnelDialer rejects CR/LF in addr and tunnelToken.
+	d1 := TunnelDialer("127.0.0.1:15001", "tok")
+	if _, err := d1(context.Background(), "tcp", "127.0.0.1:80\r\nX-Injected: 1"); err == nil {
+		t.Fatalf("expected error for CRLF in CONNECT addr")
+	}
+	d2 := TunnelDialer("127.0.0.1:15001", "tok\r\nEvil: 1")
+	if _, err := d2(context.Background(), "tcp", "127.0.0.1:80"); err == nil {
+		t.Fatalf("expected error for CRLF in tunnelToken")
+	}
+
+	// 2. bufferedConn preserves pipelined bytes written right after HTTP/1.1 200 Connection Established.
+	pipeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen pipeLn: %v", err)
+	}
+	defer pipeLn.Close()
+	go func() {
+		c, err := pipeLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		br := bufio.NewReader(c)
+		_, _ = http.ReadRequest(br)
+		_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\nPIPELINED-PAYLOAD")
+	}()
+	pd := TunnelDialer(pipeLn.Addr().String(), "tok")
+	pconn, err := pd(context.Background(), "tcp", "10.0.0.1:9000")
+	if err != nil {
+		t.Fatalf("TunnelDialer pipelined: %v", err)
+	}
+	defer pconn.Close()
+	piped, err := io.ReadAll(pconn)
+	if err != nil {
+		t.Fatalf("read pipelined: %v", err)
+	}
+	if string(piped) != "PIPELINED-PAYLOAD" {
+		t.Fatalf("expected pipelined bytes preserved, got %q", string(piped))
+	}
+
+	// 3. Redirect validation rejects javascript: and CRLF injection.
+	if _, _, err := buildRedirectLocation(&RedirectConfig{Protocol: "javascript", Path: "/alert(1)", StatusCode: "HTTP_301"}, RouteReq{Host: "a.test"}, "a.test"); err == nil {
+		t.Fatalf("expected javascript: redirect rejected")
+	}
+	if _, _, err := buildRedirectLocation(&RedirectConfig{Protocol: "HTTPS", Host: "a.test\r\nSet-Cookie: x=1", StatusCode: "HTTP_301"}, RouteReq{Host: "a.test"}, "a.test"); err == nil {
+		t.Fatalf("expected CRLF redirect rejected")
+	}
+	if _, _, err := buildRedirectLocation(nil, RouteReq{Host: "a.test"}, "a.test"); err == nil {
+		t.Fatalf("expected nil RedirectConfig error without panic")
+	}
+
+	// Setup ELBv2 service for caching, rrIdx cleanup, redirect API validation, and NLB StopListener tests.
+	d, err := db.Open(filepath.Join(t.TempDir(), "elb-rev.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	ec2Store := ec2cp.NewStore(d)
+	rec := reconciler.New(fake, ec2Store, reconciler.Config{RouterImage: "aws-arena/vpc-router:local"})
+	svc := NewService(NewStore(d), ec2Store, rec, fake)
+
+	ctx := context.Background()
+	sid := "s-rev"
+	acct := "111111111111"
+	caller := &sts.CallerIdentity{SessionID: sid, AccountID: acct}
+	_ = ec2Store.Put(ctx, sid, acct, "us-east-1", "vpc", "vpc-1", ec2cp.VPC{ID: "vpc-1", AccountID: acct, Region: "us-east-1", CidrBlock: "10.0.0.0/16"})
+	_ = ec2Store.Put(ctx, sid, acct, "us-east-1", "subnet", "sub-1", ec2cp.Subnet{ID: "sub-1", VpcID: "vpc-1", AccountID: acct, Region: "us-east-1", CidrBlock: "10.0.1.0/24"})
+
+	call := func(vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		p := &gateway.ParsedRequest{Service: "elasticloadbalancing", Operation: vals.Get("Action"), Region: "us-east-1", Protocol: "query"}
+		svc.HandleAWS(rr, req, p, caller)
+		return rr
+	}
+
+	lbARN := extractTag(call(url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"rev"}, "Subnets.member.1": {"sub-1"}}).Body.String(), "LoadBalancerArn")
+	if r := call(url.Values{
+		"Action":                                           {"CreateListener"},
+		"LoadBalancerArn":                                  {lbARN},
+		"Port":                                             {"80"},
+		"Protocol":                                         {"HTTP"},
+		"DefaultActions.member.1.Type":                     {"redirect"},
+		"DefaultActions.member.1.RedirectConfig.Protocol":  {"javascript"},
+		"DefaultActions.member.1.RedirectConfig.StatusCode": {"HTTP_301"},
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected API CreateListener to reject javascript: redirect, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 4. RouteRequest caches target health and does NOT advance threshold counters on every request.
+	var probeHits atomic.Int32
+	hcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probeHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hcSrv.Close()
+	hcHost, hcPortStr, _ := net.SplitHostPort(hcSrv.Listener.Addr().String())
+	var hcPort int
+	_, _ = fmt.Sscanf(hcPortStr, "%d", &hcPort)
+
+	const tok = "rev-tok"
+	tunnelAddr, stopTunnel := startMockConnectServer(t, tok)
+	defer stopTunnel()
+	svc.SetTunnelDialer(func(_, _ string) DialContextFunc { return TunnelDialer(tunnelAddr, tok) })
+	svc.SetRouterMgmtIPResolver(func(_, _ string) (string, string) { return tunnelAddr, tok })
+
+	tgARN := "arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/tg-cache/1234"
+	tgModel := TargetGroup{
+		ARN: tgARN, Name: "tg-cache", AccountID: acct, Region: "us-east-1", Protocol: "HTTP", Port: hcPort,
+		VpcID: "vpc-1", TargetType: "ip", HealthCheckPath: "/hc", HealthCheckPort: hcPort,
+		HealthCheckIntervalSeconds: 30, HealthCheckTimeoutSeconds: 2,
+		HealthyThresholdCount: 2, UnhealthyThresholdCount: 2,
+		Targets: []Target{{ID: hcHost, Port: hcPort}},
+	}
+	_ = svc.Store().Put(ctx, sid, acct, "us-east-1", "tg", tgARN, tgModel)
+	_ = call(url.Values{
+		"Action":                                                              {"CreateListener"},
+		"LoadBalancerArn":                                                     {lbARN},
+		"Port":                                                                {"80"},
+		"Protocol":                                                            {"HTTP"},
+		"DefaultActions.member.1.Type":                                        {"forward"},
+		"DefaultActions.member.1.ForwardConfig.TargetGroups.member.1.TargetGroupArn": {tgARN},
+		"DefaultActions.member.1.ForwardConfig.TargetGroups.member.1.Weight":  {"1"},
+	})
+	for i := 0; i < 4; i++ {
+		_ = svc.RouteRequest(ctx, sid, RouteReq{Host: "rev.alb.ingress.localhost", Port: 80, Protocol: "HTTP", Method: "GET", Path: "/"})
+	}
+	if got := probeHits.Load(); got != 1 {
+		t.Fatalf("expected RouteRequest to reuse cached health (1 probe), got %d probes", got)
+	}
+
+	// Verify fwd rrIdx key exists and ClearSession cleans it completely.
+	svc.rrMu.Lock()
+	beforeRR := len(svc.rrIdx)
+	svc.rrMu.Unlock()
+	if beforeRR == 0 {
+		t.Fatalf("expected rrIdx populated by weighted forward")
+	}
+	svc.ClearSession(sid)
+	svc.rrMu.Lock()
+	afterRR := len(svc.rrIdx)
+	svc.rrMu.Unlock()
+	if afterRR != 0 {
+		t.Fatalf("expected ClearSession to clear all rrIdx entries including fwd|, remaining=%d", afterRR)
+	}
+
+	// 5. StopListener cancels active NLB relayed TCP connections promptly.
+	nlbHoldLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen nlbHoldLn: %v", err)
+	}
+	defer nlbHoldLn.Close()
+	go func() {
+		for {
+			c, err := nlbHoldLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+	holdHost, holdPortStr, _ := net.SplitHostPort(nlbHoldLn.Addr().String())
+	var holdPort int
+	_, _ = fmt.Sscanf(holdPortStr, "%d", &holdPort)
+
+	nlbARN := extractTag(call(url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"nlbrev"}, "Type": {"network"}, "Subnets.member.1": {"sub-1"}}).Body.String(), "LoadBalancerArn")
+	tgTCPARN := "arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/tg-tcp/5678"
+	tgTCP := TargetGroup{
+		ARN: tgTCPARN, Name: "tg-tcp", AccountID: acct, Region: "us-east-1", Protocol: "TCP", Port: holdPort,
+		VpcID: "vpc-1", TargetType: "ip", HealthCheckPort: holdPort, HealthCheckIntervalSeconds: 30,
+		Targets: []Target{{ID: holdHost, Port: holdPort}},
+	}
+	_ = svc.Store().Put(ctx, sid, acct, "us-east-1", "tg", tgTCPARN, tgTCP)
+	lsTCP := extractTag(call(url.Values{
+		"Action":                                 {"CreateListener"},
+		"LoadBalancerArn":                        {nlbARN},
+		"Port":                                   {holdPortStr},
+		"Protocol":                               {"TCP"},
+		"DefaultActions.member.1.Type":           {"forward"},
+		"DefaultActions.member.1.TargetGroupArn": {tgTCPARN},
+	}).Body.String(), "ListenerArn")
+	// Prime health cache.
+	_ = svc.EvaluateTargetHealth(ctx, sid, tgTCP)
+
+	nlbAddr, err := svc.NLBListeners().StartListener(ctx, sid, "nlbrev.nlb.ingress.localhost", lsTCP, "127.0.0.1:0", holdPort)
+	if err != nil {
+		t.Fatalf("StartListener: %v", err)
+	}
+	activeConn, err := net.Dial("tcp", nlbAddr)
+	if err != nil {
+		t.Fatalf("dial NLB listener: %v", err)
+	}
+	defer activeConn.Close()
+	if _, err := activeConn.Write([]byte("hello")); err != nil {
+		t.Fatalf("write to NLB conn: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	svc.NLBListeners().StopListener(sid, lsTCP)
+	_ = activeConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 16)
+	if _, err := activeConn.Read(buf); err == nil {
+		t.Fatalf("expected active NLB connection closed after StopListener")
 	}
 }

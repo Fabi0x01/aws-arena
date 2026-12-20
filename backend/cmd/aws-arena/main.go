@@ -165,6 +165,8 @@ func main() {
 	var ecsSvc *ecs.Service
 	var eksSvc *eks.Service
 	var route53Svc *route53.Service
+	var sniCertMu sync.Mutex
+	sniCertCache := make(map[string]*tls.Certificate)
 
 	sm := arena.NewSessionManager(store, docker, emu, func(ctx context.Context, sid string) error {
 		defaultCallersMu.Lock()
@@ -191,6 +193,13 @@ func main() {
 			route53Svc.ClearSession(sid)
 		}
 		elbv2Svc.ClearSession(sid)
+		sniCertMu.Lock()
+		for k := range sniCertCache {
+			if strings.HasPrefix(k, sid+"|") {
+				delete(sniCertCache, k)
+			}
+		}
+		sniCertMu.Unlock()
 		stsSvc.PurgeSession(sid)
 		eval.Invalidate(sid)
 		if gw != nil {
@@ -708,7 +717,16 @@ func main() {
 					http.Error(w, "lambda target error: "+err.Error(), http.StatusBadGateway)
 					return
 				}
+				status := lresp.StatusCode
+				if status < 100 || status > 599 {
+					status = http.StatusBadGateway
+				}
 				for k, v := range lresp.Headers {
+					switch strings.ToLower(strings.TrimSpace(k)) {
+					case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+						"te", "trailer", "transfer-encoding", "upgrade", "content-length":
+						continue
+					}
 					w.Header().Set(k, v)
 				}
 				body := []byte(lresp.Body)
@@ -717,7 +735,7 @@ func main() {
 						body = dec
 					}
 				}
-				w.WriteHeader(lresp.StatusCode)
+				w.WriteHeader(status)
 				_, _ = w.Write(body)
 				return
 			}
@@ -737,7 +755,12 @@ func main() {
 		case strings.HasSuffix(host, ".cf.ingress.localhost"):
 			edgeBridge.ServeCloudFront(w, r)
 		case strings.HasSuffix(host, ".ingress.localhost"):
-			routerName, targetIP, port, ok := rec.ResolveIngressTarget(host)
+			sess := sm.Active()
+			if sess == nil {
+				http.Error(w, "no active session", http.StatusServiceUnavailable)
+				return
+			}
+			routerName, targetIP, port, ok := rec.ResolveIngressTargetForSession(sess.ID, host)
 			if !ok {
 				http.Error(w, "ingress target not found", http.StatusNotFound)
 				return
@@ -804,8 +827,6 @@ func main() {
 	}()
 	tlsCAKeyPath := filepath.Join(tlsDir, "ca-key.pem")
 	ingressTLSAddr := envOr("ARENA_INGRESS_TLS_ADDR", ":8443")
-	var sniCertMu sync.Mutex
-	sniCertCache := make(map[string]*tls.Certificate)
 	defaultIngressDomains := []string{
 		"localhost",
 		"127.0.0.1",
@@ -831,9 +852,11 @@ func main() {
 				}
 			}
 			matchedPattern := ""
+			isDefaultIngress := false
 			for _, pat := range defaultIngressDomains {
 				if matchTLSDomain(pat, sni) {
 					matchedPattern = pat
+					isDefaultIngress = true
 					break
 				}
 			}
@@ -850,7 +873,7 @@ func main() {
 			}
 			cacheKey := sessID + "|" + matchedPattern
 			names := []string{matchedPattern}
-			if matchedPattern == "localhost" || matchedPattern == "127.0.0.1" || strings.HasSuffix(matchedPattern, ".ingress.localhost") {
+			if isDefaultIngress {
 				names = defaultIngressDomains
 				cacheKey = "__default_ingress__"
 			} else if sni != matchedPattern {
