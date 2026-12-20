@@ -289,6 +289,13 @@ func (f *FakeClient) PauseContainer(_ context.Context, idOrName string) error {
 	if _, ok := f.Containers[idOrName]; !ok {
 		return nil
 	}
+	running := true
+	if r, has := f.Running[idOrName]; has {
+		running = r
+	}
+	if !running {
+		return fmt.Errorf("container %s is not running", idOrName)
+	}
 	if f.Paused == nil {
 		f.Paused = make(map[string]bool)
 	}
@@ -301,7 +308,7 @@ func (f *FakeClient) UnpauseContainer(_ context.Context, idOrName string) error 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, ok := f.Containers[idOrName]; !ok {
-		return nil
+		return fmt.Errorf("container not found (404): %s", idOrName)
 	}
 	if f.Paused != nil {
 		delete(f.Paused, idOrName)

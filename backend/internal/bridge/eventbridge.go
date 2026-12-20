@@ -133,41 +133,85 @@ func (s *ebSchedule) FiredOnceOrFalse() bool {
 	return s.firedOnce
 }
 
-func (m *Manager) persistBridgeState(sid, kind, key string, val any) {
+func (m *Manager) persistBridgeState(sid string, expectedGen, expectedKeyGen uint64, kind, key string, val any) {
 	store := m.getStore()
 	if store == nil || sid == "" {
 		return
 	}
 	raw, err := json.Marshal(val)
 	if err != nil {
+		log.Printf("bridge persist %s %s/%s: marshal: %v", sid, kind, key, err)
 		return
 	}
-	_, _ = store.DB().Exec(
+	pmu := m.persistLock(sid)
+	pmu.Lock()
+	defer pmu.Unlock()
+
+	m.mu.Lock()
+	stale := m.sessionGen[sid] != expectedGen || m.keyGen[kind+"|"+key] != expectedKeyGen
+	m.mu.Unlock()
+	if stale {
+		return
+	}
+	if _, err := store.DB().Exec(
 		`INSERT INTO bridge_state (session_id, kind, key, data_json, updated_at)
 		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(session_id, kind, key) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at`,
 		sid, kind, key, string(raw), m.now().Format(time.RFC3339),
-	)
+	); err != nil {
+		log.Printf("bridge persist %s %s/%s: exec: %v", sid, kind, key, err)
+	}
 }
 
-func (m *Manager) deleteBridgeState(sid, kind, key string) {
+func (m *Manager) deleteBridgeState(sid string, expectedGen, expectedKeyGen uint64, kind, key string) {
 	store := m.getStore()
 	if store == nil || sid == "" {
 		return
 	}
-	_, _ = store.DB().Exec(`DELETE FROM bridge_state WHERE session_id = ? AND kind = ? AND key = ?`, sid, kind, key)
+	pmu := m.persistLock(sid)
+	pmu.Lock()
+	defer pmu.Unlock()
+
+	m.mu.Lock()
+	stale := m.sessionGen[sid] != expectedGen || m.keyGen[kind+"|"+key] != expectedKeyGen
+	m.mu.Unlock()
+	if stale {
+		return
+	}
+	if _, err := store.DB().Exec(`DELETE FROM bridge_state WHERE session_id = ? AND kind = ? AND key = ?`, sid, kind, key); err != nil {
+		log.Printf("bridge delete %s %s/%s: exec: %v", sid, kind, key, err)
+	}
 }
 
-func (m *Manager) loadSessionState(sid string) {
+func (m *Manager) loadSessionState(sid string, ss *sessionState, expectedGen uint64) {
 	store := m.getStore()
 	if store == nil || sid == "" {
 		return
 	}
+	pmu := m.persistLock(sid)
+	pmu.Lock()
+	defer pmu.Unlock()
+
+	m.mu.Lock()
+	if ss.stopped || m.sessions[sid] != ss || m.sessionGen[sid] != expectedGen {
+		m.mu.Unlock()
+		return
+	}
+	snapKeyGen := make(map[string]uint64)
+	prefix := sid + "|"
+	for kk, g := range m.keyGen {
+		if strings.HasPrefix(kk, "eb_rule|"+prefix) || strings.HasPrefix(kk, "eb_schedule|"+prefix) {
+			snapKeyGen[kk] = g
+		}
+	}
+	m.mu.Unlock()
+
 	rows, err := store.ReadDB().Query(
 		`SELECT kind, key, data_json FROM bridge_state WHERE session_id = ?`,
 		sid,
 	)
 	if err != nil {
+		log.Printf("bridge loadSessionState %s: query: %v", sid, err)
 		return
 	}
 	defer rows.Close()
@@ -177,12 +221,14 @@ func (m *Manager) loadSessionState(sid string) {
 	for rows.Next() {
 		var kind, key, raw string
 		if err := rows.Scan(&kind, &key, &raw); err != nil {
+			log.Printf("bridge loadSessionState %s: scan: %v", sid, err)
 			continue
 		}
 		switch kind {
 		case "eb_rule":
 			var p persistedEBRule
-			if json.Unmarshal([]byte(raw), &p) != nil {
+			if err := json.Unmarshal([]byte(raw), &p); err != nil {
+				log.Printf("bridge loadSessionState %s: unmarshal eb_rule %s: %v", sid, key, err)
 				continue
 			}
 			targets := p.Targets
@@ -209,7 +255,8 @@ func (m *Manager) loadSessionState(sid string) {
 			}
 		case "eb_schedule":
 			var p persistedEBSchedule
-			if json.Unmarshal([]byte(raw), &p) != nil {
+			if err := json.Unmarshal([]byte(raw), &p); err != nil {
+				log.Printf("bridge loadSessionState %s: unmarshal eb_schedule %s: %v", sid, key, err)
 				continue
 			}
 			var lf time.Time
@@ -232,19 +279,32 @@ func (m *Manager) loadSessionState(sid string) {
 			}
 		}
 	}
+	if err := rows.Err(); err != nil {
+		log.Printf("bridge loadSessionState %s: rows: %v", sid, err)
+		return
+	}
 
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ss.stopped || m.sessions[sid] != ss || m.sessionGen[sid] != expectedGen {
+		return
+	}
 	for k, r := range rules {
+		if m.keyGen["eb_rule|"+k] != snapKeyGen["eb_rule|"+k] {
+			continue
+		}
 		if _, exists := m.ebRules[k]; !exists {
 			m.ebRules[k] = r
 		}
 	}
 	for k, s := range scheds {
+		if m.keyGen["eb_schedule|"+k] != snapKeyGen["eb_schedule|"+k] {
+			continue
+		}
 		if _, exists := m.ebSchedules[k]; !exists {
 			m.ebSchedules[k] = s
 		}
 	}
-	m.mu.Unlock()
 }
 
 func ebRuleKey(sid, acct, reg, bus, name string) string {
@@ -341,9 +401,11 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 			lastFired:          lastFired,
 		}
 		m.ebRules[key] = rule
+		gen := m.sessionGen[sid]
+		kgen := m.bumpKeyGenLocked("eb_rule", key)
 		snap := cloneEBRule(rule)
 		m.mu.Unlock()
-		m.persistBridgeState(sid, "eb_rule", key, snap)
+		m.persistBridgeState(sid, gen, kgen, "eb_rule", key, snap)
 
 	case "DeleteRule":
 		var req struct {
@@ -356,8 +418,10 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 		key := ebRuleKey(sid, acct, reg, normalizeBusName(req.EventBusName), req.Name)
 		m.mu.Lock()
 		delete(m.ebRules, key)
+		gen := m.sessionGen[sid]
+		kgen := m.bumpKeyGenLocked("eb_rule", key)
 		m.mu.Unlock()
-		m.deleteBridgeState(sid, "eb_rule", key)
+		m.deleteBridgeState(sid, gen, kgen, "eb_rule", key)
 
 	case "EnableRule", "DisableRule":
 		var req struct {
@@ -373,15 +437,18 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 		}
 		key := ebRuleKey(sid, acct, reg, normalizeBusName(req.EventBusName), req.Name)
 		var snap *persistedEBRule
+		var gen, kgen uint64
 		m.mu.Lock()
 		if rule, ok := m.ebRules[key]; ok {
 			rule.State = state
+			gen = m.sessionGen[sid]
+			kgen = m.bumpKeyGenLocked("eb_rule", key)
 			cp := cloneEBRule(rule)
 			snap = &cp
 		}
 		m.mu.Unlock()
 		if snap != nil {
-			m.persistBridgeState(sid, "eb_rule", key, *snap)
+			m.persistBridgeState(sid, gen, kgen, "eb_rule", key, *snap)
 		}
 
 	case "PutTargets":
@@ -417,9 +484,11 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 				rule.Targets[t.ID] = t
 			}
 		}
+		gen := m.sessionGen[sid]
+		kgen := m.bumpKeyGenLocked("eb_rule", key)
 		snap := cloneEBRule(rule)
 		m.mu.Unlock()
-		m.persistBridgeState(sid, "eb_rule", key, snap)
+		m.persistBridgeState(sid, gen, kgen, "eb_rule", key, snap)
 
 	case "RemoveTargets":
 		var req struct {
@@ -432,17 +501,20 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 		}
 		key := ebRuleKey(sid, acct, reg, normalizeBusName(req.EventBusName), req.Rule)
 		var snap *persistedEBRule
+		var gen, kgen uint64
 		m.mu.Lock()
 		if rule, ok := m.ebRules[key]; ok {
 			for _, id := range req.Ids {
 				delete(rule.Targets, id)
 			}
+			gen = m.sessionGen[sid]
+			kgen = m.bumpKeyGenLocked("eb_rule", key)
 			cp := cloneEBRule(rule)
 			snap = &cp
 		}
 		m.mu.Unlock()
 		if snap != nil {
-			m.persistBridgeState(sid, "eb_rule", key, *snap)
+			m.persistBridgeState(sid, gen, kgen, "eb_rule", key, *snap)
 		}
 
 	case "PutEvents":
@@ -616,16 +688,20 @@ func (m *Manager) handleSchedulerPostResponse(ev gateway.PostResponseEvent) {
 			firedOnce: firedOnce,
 		}
 		m.ebSchedules[key] = sched
+		gen := m.sessionGen[sid]
+		kgen := m.bumpKeyGenLocked("eb_schedule", key)
 		snap := cloneEBSchedule(sched)
 		m.mu.Unlock()
-		m.persistBridgeState(sid, "eb_schedule", key, snap)
+		m.persistBridgeState(sid, gen, kgen, "eb_schedule", key, snap)
 
 	case "DeleteSchedule":
 		key := ebScheduleKey(sid, acct, reg, group, name)
 		m.mu.Lock()
 		delete(m.ebSchedules, key)
+		gen := m.sessionGen[sid]
+		kgen := m.bumpKeyGenLocked("eb_schedule", key)
 		m.mu.Unlock()
-		m.deleteBridgeState(sid, "eb_schedule", key)
+		m.deleteBridgeState(sid, gen, kgen, "eb_schedule", key)
 	}
 }
 
@@ -703,6 +779,8 @@ func (m *Manager) TickSchedules(ctx context.Context, sid string, now time.Time) 
 	}
 	var jobs []fireJob
 	type stateSnap struct {
+		gen  uint64
+		kgen uint64
 		kind string
 		key  string
 		val  any
@@ -710,6 +788,7 @@ func (m *Manager) TickSchedules(ctx context.Context, sid string, now time.Time) 
 	var snaps []stateSnap
 
 	m.mu.Lock()
+	gen := m.sessionGen[sid]
 	prefix := sid + "|"
 	for k, rule := range m.ebRules {
 		if !strings.HasPrefix(k, prefix) || rule.State != "ENABLED" || strings.TrimSpace(rule.ScheduleExpression) == "" || len(rule.Targets) == 0 {
@@ -721,7 +800,8 @@ func (m *Manager) TickSchedules(ctx context.Context, sid string, now time.Time) 
 		}
 		_ = oneShot
 		rule.lastFired = now
-		snaps = append(snaps, stateSnap{kind: "eb_rule", key: k, val: cloneEBRule(rule)})
+		kgen := m.bumpKeyGenLocked("eb_rule", k)
+		snaps = append(snaps, stateSnap{gen: gen, kgen: kgen, kind: "eb_rule", key: k, val: cloneEBRule(rule)})
 		targets := make([]ebTarget, 0, len(rule.Targets))
 		for _, t := range rule.Targets {
 			targets = append(targets, t)
@@ -759,7 +839,8 @@ func (m *Manager) TickSchedules(ctx context.Context, sid string, now time.Time) 
 		if oneShot {
 			sched.firedOnce = true
 		}
-		snaps = append(snaps, stateSnap{kind: "eb_schedule", key: k, val: cloneEBSchedule(sched)})
+		kgen := m.bumpKeyGenLocked("eb_schedule", k)
+		snaps = append(snaps, stateSnap{gen: gen, kgen: kgen, kind: "eb_schedule", key: k, val: cloneEBSchedule(sched)})
 		payload, _ := json.Marshal(map[string]any{
 			"version":     "0",
 			"id":          newEventID(),
@@ -784,7 +865,7 @@ func (m *Manager) TickSchedules(ctx context.Context, sid string, now time.Time) 
 	m.mu.Unlock()
 
 	for _, sn := range snaps {
-		m.persistBridgeState(sid, sn.kind, sn.key, sn.val)
+		m.persistBridgeState(sid, sn.gen, sn.kgen, sn.kind, sn.key, sn.val)
 	}
 
 	for _, j := range jobs {

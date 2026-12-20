@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 )
 
 func TestM19ECSPauseResumeRehydratesTokens(t *testing.T) {
@@ -90,5 +92,99 @@ func TestM19ECSPauseResumeRehydratesTokens(t *testing.T) {
 	svc.HandleTaskMetadataV4(metaRR, metaReq)
 	if metaRR.Code != http.StatusOK {
 		t.Fatalf("expected 200 from rehydrated metadata endpoint, got %d %s", metaRR.Code, metaRR.Body.String())
+	}
+}
+
+func TestM19ECSResumeSkipsMetaAndShipperWhenAssumeRoleFails(t *testing.T) {
+	svc, _, _, _, iamStore, eval, caller := setupECS(t)
+	ctx := context.Background()
+	sid := caller.SessionID
+
+	_ = iamStore.PutInlinePolicy(ctx, sid, "arn:aws:iam::"+caller.AccountID+":role/ExecRole", "AllowLogs", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"logs:*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sid)
+
+	var logCalls int
+	svc.SetLogSink(func(context.Context, string, string, string, string, string, string) {
+		logCalls++
+	})
+
+	callECS(svc, caller, "CreateCluster", map[string]any{"clusterName": "app"})
+	rr := callECS(svc, caller, "RegisterTaskDefinition", map[string]any{
+		"family":           "web",
+		"networkMode":      "awsvpc",
+		"executionRoleArn": "arn:aws:iam::" + caller.AccountID + ":role/ExecRole",
+		"taskRoleArn":      "arn:aws:iam::" + caller.AccountID + ":role/TaskRole",
+		"containerDefinitions": []map[string]any{
+			{
+				"name":  "nginx",
+				"image": "nginx:alpine",
+				"logConfiguration": map[string]any{
+					"logDriver": "awslogs",
+					"options": map[string]any{
+						"awslogs-group":         "/ecs/web",
+						"awslogs-stream-prefix": "ecs",
+					},
+				},
+			},
+		},
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("RegisterTaskDefinition failed: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = callECS(svc, caller, "RunTask", map[string]any{
+		"cluster":        "app",
+		"taskDefinition": "web:1",
+		"networkConfiguration": map[string]any{
+			"awsvpcConfiguration": map[string]any{
+				"subnets":        []string{"sub-1"},
+				"securityGroups": []string{"sg-app"},
+			},
+		},
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("RunTask failed: %d %s", rr.Code, rr.Body.String())
+	}
+	tasks, err := svc.store.ListTasks(ctx, sid, caller.AccountID)
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("ListTasks: len=%d err=%v", len(tasks), err)
+	}
+	task := tasks[0]
+	if task.LastStatus != "RUNNING" || task.LogGroup == "" || task.CredToken == "" {
+		t.Fatalf("expected RUNNING task with log group and cred token, got status=%q logGroup=%q cred=%q reason=%q",
+			task.LastStatus, task.LogGroup, task.CredToken, task.StoppedReason)
+	}
+	if err := svc.PauseSession(ctx, sid); err != nil {
+		t.Fatalf("PauseSession: %v", err)
+	}
+
+	// Delete the task role so AssumeRoleInternal fails on resume.
+	if err := iamStore.DeletePrincipal(ctx, sid, task.TaskRoleArn); err != nil {
+		t.Fatalf("DeletePrincipal: %v", err)
+	}
+
+	if err := svc.ResumeSession(ctx, sid); err == nil {
+		t.Fatalf("expected ResumeSession to return error when AssumeRoleInternal fails")
+	}
+	t.Cleanup(func() { _ = svc.StopSession(ctx, sid) })
+
+	svc.credsMu.RLock()
+	_, hasMeta := svc.taskMeta[task.MetaToken]
+	_, hasCred := svc.taskCreds[task.CredToken]
+	svc.credsMu.RUnlock()
+	if hasMeta {
+		t.Fatalf("expected taskMeta to be skipped/deleted when AssumeRoleInternal fails")
+	}
+	if hasCred {
+		t.Fatalf("expected taskCreds to be absent when AssumeRoleInternal fails")
+	}
+
+	svc.mu.RLock()
+	_, hasShipper := svc.shippers[sid+"|"+task.TaskArn]
+	svc.mu.RUnlock()
+	if hasShipper {
+		t.Fatalf("expected log shipper not to be started when AssumeRoleInternal fails")
 	}
 }

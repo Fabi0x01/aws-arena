@@ -85,4 +85,56 @@ func TestM19STSPersistStatusParentAndExtendExpiry(t *testing.T) {
 	if !ok || !got3.ExpiresAt.Equal(newExp) || got3.ParentPrincipalARN != parentARN {
 		t.Fatalf("expected persisted expiry %v & parent %q, got ok=%v id=%+v", newExp, parentARN, ok, got3)
 	}
+
+	// ExtendExpiry must reject missing key and wrong sessionID.
+	if err := svc3.ExtendExpiry(ctx, sid, "MISSINGKEY", newExp); err == nil {
+		t.Fatalf("expected ExtendExpiry to fail for missing key")
+	}
+	if err := svc3.ExtendExpiry(ctx, "wrong-session", "ASIATEST5678", newExp.Add(time.Hour)); err == nil {
+		t.Fatalf("expected ExtendExpiry to fail for wrong sessionID")
+	}
+}
+
+func TestM19STSLoadSessionFailClosedAndNoOverwriteLiveVault(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(filepath.Join(t.TempDir(), "sts_failclosed.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	svc := NewService(d, iamStore, eval)
+
+	sid := "s-sts-fc"
+	acct := "111111111111"
+	if err := svc.RegisterAccessKey(ctx, sid, acct, "arn:aws:iam::111111111111:user/bob", "AKIABOB1", "SECRETBOB"); err != nil {
+		t.Fatalf("RegisterAccessKey: %v", err)
+	}
+
+	// Live vault mutation must NOT be overwritten by stale DB row in LoadSession.
+	svc.mu.Lock()
+	svc.vault["AKIABOB1"].Inactive = true
+	svc.mu.Unlock()
+	if err := svc.LoadSession(ctx, sid); err != nil {
+		t.Fatalf("LoadSession live vault: %v", err)
+	}
+	if _, ok := svc.ResolveAccessKey("AKIABOB1"); ok {
+		t.Fatalf("expected LoadSession not to overwrite live vault inactive flag")
+	}
+
+	// Malformed session_policy_json must fail closed.
+	_, err = d.DB().ExecContext(ctx,
+		`INSERT INTO sts_sessions (access_key_id, session_id, account_id, principal_arn, secret_access_key, session_token, session_policy_json, is_root, expires_at, inactive, parent_principal_arn)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 0, '')`,
+		"ASIABADPOL", sid, acct, "arn:aws:sts::111111111111:assumed-role/R/s", "sec", "tok", "{not-json", time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+	)
+	if err != nil {
+		t.Fatalf("insert malformed policy row: %v", err)
+	}
+	svc2 := NewService(d, iamStore, eval)
+	if err := svc2.LoadSession(ctx, sid); err == nil {
+		t.Fatalf("expected LoadSession to fail closed on malformed session_policy_json")
+	}
 }

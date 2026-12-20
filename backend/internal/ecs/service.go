@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -292,12 +293,23 @@ func (s *Service) RunTaskFromBridge(ctx context.Context, sid, acct, reg string, 
 
 // StartSession launches the background ECS service reconciler loop for sid.
 func (s *Service) StartSession(sid string) {
+	lk := s.sessionRecLock(sid)
+	lk.Lock()
+	defer lk.Unlock()
+	s.startSessionLocked(sid, true)
+}
+
+func (s *Service) startSessionLocked(sid string, clearStopped bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if clearStopped {
+		delete(s.stopped, sid)
+	} else if s.stopped[sid] {
+		return
+	}
 	if _, exists := s.reconciler[sid]; exists {
 		return
 	}
-	delete(s.stopped, sid)
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan struct{}, 1)
 	s.reconciler[sid] = cancel
@@ -394,15 +406,20 @@ func (s *Service) PauseSession(ctx context.Context, sid string) error {
 // rehydrates taskMeta and taskCreds for RUNNING tasks, restarts log shippers, and restarts
 // the service reconciler loop.
 func (s *Service) ResumeSession(ctx context.Context, sid string) error {
+	lk := s.sessionRecLock(sid)
+	lk.Lock()
+	defer lk.Unlock()
+
 	s.mu.Lock()
 	delete(s.stopped, sid)
 	s.mu.Unlock()
 
-	lk := s.sessionRecLock(sid)
-	lk.Lock()
 	tasks, _ := s.store.ListTasks(ctx, sid, "")
 	var firstErr error
 	for i := range tasks {
+		if s.isStopped(sid) || ctx.Err() != nil {
+			break
+		}
 		t := &tasks[i]
 		if t.LastStatus != "RUNNING" {
 			continue
@@ -430,6 +447,38 @@ func (s *Service) ResumeSession(ctx context.Context, sid string) error {
 		if !alive && len(t.ContainerIDs) > 0 {
 			_ = s.stopTaskInternal(ctx, sid, t, "Container exited while session was paused")
 			continue
+		}
+
+		if s.isStopped(sid) || ctx.Err() != nil {
+			break
+		}
+
+		// Rehydrate TaskRoleArn credentials first so we skip taskMeta & log shipper if AssumeRole fails.
+		var rehydratedCreds *sts.CallerIdentity
+		if t.CredToken != "" && t.TaskRoleArn != "" && s.stsSvc != nil {
+			taskID := t.TaskArn
+			if idx := strings.LastIndex(taskID, "/"); idx >= 0 {
+				taskID = taskID[idx+1:]
+			}
+			svcCaller := &sts.CallerIdentity{
+				SessionID:    sid,
+				AccountID:    t.AccountID,
+				PrincipalARN: "ecs-tasks.amazonaws.com",
+			}
+			creds, err := s.stsSvc.AssumeRoleInternal(ctx, svcCaller, t.TaskRoleArn, taskID, "", "", 3600)
+			if err != nil {
+				log.Printf("ecs ResumeSession %s: failed re-assuming taskRoleArn %s for task %s: %v", sid, t.TaskRoleArn, taskID, err)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("re-assume taskRoleArn %s for task %s: %w", t.TaskRoleArn, taskID, err)
+				}
+				s.dropMetaToken(t.TaskArn, t.MetaToken)
+				continue
+			}
+			rehydratedCreds = creds
+		}
+
+		if s.isStopped(sid) || ctx.Err() != nil {
+			break
 		}
 
 		// Rehydrate metadata v4 entry.
@@ -468,49 +517,37 @@ func (s *Service) ResumeSession(ctx context.Context, sid string) error {
 			s.credsMu.Unlock()
 		}
 
-		// Rehydrate TaskRoleArn credentials under the persisted cred token.
-		if t.CredToken != "" && t.TaskRoleArn != "" && s.stsSvc != nil {
-			taskID := t.TaskArn
-			if idx := strings.LastIndex(taskID, "/"); idx >= 0 {
-				taskID = taskID[idx+1:]
+		if rehydratedCreds != nil {
+			exp := rehydratedCreds.ExpiresAt
+			if exp.IsZero() {
+				exp = time.Now().UTC().Add(time.Hour)
 			}
-			svcCaller := &sts.CallerIdentity{
-				SessionID:    sid,
-				AccountID:    t.AccountID,
-				PrincipalARN: "ecs-tasks.amazonaws.com",
+			s.credsMu.Lock()
+			s.taskCreds[t.CredToken] = taskCredEntry{
+				SessionID:  sid,
+				TaskARN:    t.TaskArn,
+				TaskIP:     t.PrivateIP,
+				RoleARN:    t.TaskRoleArn,
+				Creds:      rehydratedCreds,
+				Expiration: exp.Format(time.RFC3339),
+				ExpiresAt:  exp,
 			}
-			creds, err := s.stsSvc.AssumeRoleInternal(ctx, svcCaller, t.TaskRoleArn, taskID, "", "", 3600)
-			if err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("re-assume taskRoleArn %s for task %s: %w", t.TaskRoleArn, taskID, err)
-				}
-			} else if creds != nil {
-				exp := creds.ExpiresAt
-				if exp.IsZero() {
-					exp = time.Now().UTC().Add(time.Hour)
-				}
-				s.credsMu.Lock()
-				s.taskCreds[t.CredToken] = taskCredEntry{
-					SessionID:  sid,
-					TaskARN:    t.TaskArn,
-					TaskIP:     t.PrivateIP,
-					RoleARN:    t.TaskRoleArn,
-					Creds:      creds,
-					Expiration: exp.Format(time.RFC3339),
-					ExpiresAt:  exp,
-				}
-				s.taskCredToken[t.TaskArn] = t.CredToken
-				s.credsMu.Unlock()
-			}
+			s.taskCredToken[t.TaskArn] = t.CredToken
+			s.credsMu.Unlock()
 		}
 
+		if s.isStopped(sid) || ctx.Err() != nil {
+			break
+		}
 		if t.LogGroup != "" && len(t.ContainerIDs) > 0 && s.getLogSink() != nil {
 			s.startLogShipper(sid, *t)
 		}
 	}
-	lk.Unlock()
 
-	s.StartSession(sid)
+	if s.isStopped(sid) || ctx.Err() != nil {
+		return firstErr
+	}
+	s.startSessionLocked(sid, false)
 	return firstErr
 }
 
@@ -561,6 +598,11 @@ func (s *Service) startLogShipper(sid string, task Task) {
 	ctx, cancel := context.WithCancel(context.Background())
 	key := sid + "|" + task.TaskArn
 	s.mu.Lock()
+	if s.stopped[sid] {
+		s.mu.Unlock()
+		cancel()
+		return
+	}
 	s.shippers[key] = cancel
 	s.mu.Unlock()
 	go func() {

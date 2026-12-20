@@ -335,6 +335,9 @@ func (r *Reconciler) instanceContainerSpec(sessionID string, inst ec2cp.Instance
 }
 
 func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, inst ec2cp.Instance) error {
+	if r.isStopped(sessionID) {
+		return nil
+	}
 	name := instanceContainerName(sessionID, inst.ID)
 	key := sessionID + "|" + inst.ID
 
@@ -371,6 +374,9 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 		bindsChanged := hasPrevBinds && !slices.Equal(prevBinds, binds)
 		if !bindsChanged {
 			if paused {
+				if r.isStopped(sessionID) {
+					return nil
+				}
 				if err := r.docker.UnpauseContainer(ctx, name); err != nil {
 					if !strings.Contains(err.Error(), "404") && !strings.Contains(err.Error(), "not found") {
 						return err
@@ -378,6 +384,9 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 					exists = false
 				}
 			} else if !running {
+				if r.isStopped(sessionID) {
+					return nil
+				}
 				if err := r.docker.StartContainer(ctx, name); err != nil {
 					if !strings.Contains(err.Error(), "404") && !strings.Contains(err.Error(), "not found") {
 						return err

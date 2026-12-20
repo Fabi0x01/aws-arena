@@ -315,65 +315,92 @@ func (m *Manager) ResumeOrReattachSession(ctx context.Context, sessionID string)
 		if acct == "" || reg == "" {
 			continue
 		}
-		info, iErr := m.docker.InspectContainer(ctx, ctr.ID)
-		if iErr != nil {
-			if _, sErr := m.Start(ctx, sessionID, acct, reg); sErr != nil {
-				return recreated, sErr
-			}
+		didRecreate, rErr := m.reattachContainer(ctx, sessionID, acct, reg, ctr.ID)
+		if didRecreate {
 			recreated = true
-			continue
 		}
-		if info.Paused {
-			if uErr := m.docker.UnpauseContainer(ctx, ctr.ID); uErr != nil {
-				return recreated, uErr
-			}
-		} else if !info.Running {
-			_ = m.docker.StopRemoveContainer(ctx, ctr.ID)
-			if _, sErr := m.Start(ctx, sessionID, acct, reg); sErr != nil {
-				return recreated, sErr
-			}
-			recreated = true
-			continue
+		if rErr != nil {
+			return recreated, rErr
 		}
-
-		ca, creds, wErr := m.waitForBootstrapFiles(ctx, ctr.ID)
-		if wErr != nil {
-			return recreated, wErr
-		}
-		ak, sk := parseCredentialsINI(creds)
-		if ak == "" || sk == "" {
-			return recreated, fmt.Errorf("emulator credentials missing access key or secret key for %s", ctr.ID)
-		}
-		ip, ipErr := m.docker.ContainerIP(ctx, ctr.ID)
-		if ipErr != nil || ip == "" {
-			for _, nip := range info.Networks {
-				if nip != "" {
-					ip = nip
-					break
-				}
-			}
-		}
-		if ip == "" {
-			if info.Name != "" {
-				ip = info.Name
-			} else {
-				ip = ctr.ID
-			}
-		}
-		inst := &Instance{
-			AccountID:       acct,
-			Region:          reg,
-			ContainerID:     ctr.ID,
-			BaseURL:         "https://" + ip + ":9297",
-			AccessKeyID:     ak,
-			SecretAccessKey: sk,
-			CAPEM:           ca,
-		}
-		m.mu.Lock()
-		m.instances[instanceKey(sessionID, acct, reg)] = inst
-		m.mu.Unlock()
 	}
 	return recreated, nil
+}
+
+func (m *Manager) reattachContainer(ctx context.Context, sessionID, acct, reg, ctrID string) (recreated bool, err error) {
+	key := instanceKey(sessionID, acct, reg)
+	lk := m.keyLock(key)
+	lk.Lock()
+	defer lk.Unlock()
+
+	if m.isStopped(sessionID) {
+		return false, fmt.Errorf("session %s stopped", sessionID)
+	}
+	info, iErr := m.docker.InspectContainer(ctx, ctrID)
+	if iErr != nil {
+		if _, sErr := m.Start(ctx, sessionID, acct, reg); sErr != nil {
+			return false, sErr
+		}
+		return true, nil
+	}
+	if info.Paused {
+		if m.isStopped(sessionID) {
+			return false, fmt.Errorf("session %s stopped", sessionID)
+		}
+		if uErr := m.docker.UnpauseContainer(ctx, ctrID); uErr != nil {
+			return false, uErr
+		}
+	} else if !info.Running {
+		if m.isStopped(sessionID) {
+			return false, fmt.Errorf("session %s stopped", sessionID)
+		}
+		_ = m.docker.StopRemoveContainer(ctx, ctrID)
+		if _, sErr := m.Start(ctx, sessionID, acct, reg); sErr != nil {
+			return false, sErr
+		}
+		return true, nil
+	}
+
+	ca, creds, wErr := m.waitForBootstrapFiles(ctx, ctrID)
+	if wErr != nil {
+		return false, wErr
+	}
+	ak, sk := parseCredentialsINI(creds)
+	if ak == "" || sk == "" {
+		return false, fmt.Errorf("emulator credentials missing access key or secret key for %s", ctrID)
+	}
+	ip, ipErr := m.docker.ContainerIP(ctx, ctrID)
+	if ipErr != nil || ip == "" {
+		for _, nip := range info.Networks {
+			if nip != "" {
+				ip = nip
+				break
+			}
+		}
+	}
+	if ip == "" {
+		if info.Name != "" {
+			ip = info.Name
+		} else {
+			ip = ctrID
+		}
+	}
+	inst := &Instance{
+		AccountID:       acct,
+		Region:          reg,
+		ContainerID:     ctrID,
+		BaseURL:         "https://" + ip + ":9297",
+		AccessKeyID:     ak,
+		SecretAccessKey: sk,
+		CAPEM:           ca,
+	}
+	m.mu.Lock()
+	if m.stopped[sessionID] {
+		m.mu.Unlock()
+		return false, fmt.Errorf("session %s stopped", sessionID)
+	}
+	m.instances[key] = inst
+	m.mu.Unlock()
+	return false, nil
 }
 
 // StopSession stops and removes all emulator instances for sessionID and blocks late Ensure/Start races.

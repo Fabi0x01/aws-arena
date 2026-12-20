@@ -147,6 +147,12 @@ func (r *Reconciler) ClearStopped(sessionID string) {
 	r.mu.Unlock()
 }
 
+func (r *Reconciler) isStopped(sessionID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.stopped[sessionID]
+}
+
 func isPausableRole(role string) bool {
 	return role == "vpc-router" || role == "router" || role == "ec2"
 }
@@ -179,9 +185,9 @@ func (r *Reconciler) PauseSession(ctx context.Context, sessionID string) error {
 // ResumeSession clears the stopped guard for sessionID and unpauses or starts existing
 // vpc-router and ec2 containers belonging to sessionID.
 func (r *Reconciler) ResumeSession(ctx context.Context, sessionID string) error {
-	r.ClearStopped(sessionID)
 	r.reconcileMu.Lock()
 	defer r.reconcileMu.Unlock()
+	r.ClearStopped(sessionID)
 
 	ctrs, _, _, err := r.docker.ListResourcesByLabel(ctx, "aws-arena.session", sessionID)
 	if err != nil {

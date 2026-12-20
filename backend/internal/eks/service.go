@@ -1317,27 +1317,26 @@ func (s *Service) SweepOrphansProtected(ctx context.Context, protectedSIDs map[s
 	if err != nil {
 		return err
 	}
-	keepPrefixes := make([]string, 0, len(protectedSIDs))
-	for sid, keep := range protectedSIDs {
-		if !keep || sid == "" {
-			continue
+	keepExact := make(map[string]bool)
+	if s.store != nil {
+		for sid, keep := range protectedSIDs {
+			if !keep || sid == "" {
+				continue
+			}
+			clusters, err := s.store.ListClusters(ctx, sid, "")
+			if err != nil {
+				return fmt.Errorf("list clusters for protected session %s: %w", sid, err)
+			}
+			for _, cl := range clusters {
+				if cl.KindClusterName != "" {
+					keepExact[cl.KindClusterName] = true
+				}
+			}
 		}
-		shortSID := sanitizeDNSLabel(sid)
-		if len(shortSID) > 8 {
-			shortSID = shortSID[:8]
-		}
-		keepPrefixes = append(keepPrefixes, "arena-"+shortSID+"-")
 	}
 	var firstErr error
 	for _, k := range managed {
-		skip := false
-		for _, pfx := range keepPrefixes {
-			if strings.HasPrefix(k, pfx) {
-				skip = true
-				break
-			}
-		}
-		if skip {
+		if keepExact[k] {
 			continue
 		}
 		if dErr := s.driver.DeleteCluster(ctx, k); dErr != nil && firstErr == nil {
@@ -1352,25 +1351,16 @@ func (s *Service) StopSession(ctx context.Context, sid string) error {
 	s.mu.Lock()
 	s.stopped[sid] = true
 	s.mu.Unlock()
-	clusters, _ := s.store.ListClusters(ctx, sid, "")
 	var firstErr error
-	for _, cl := range clusters {
-		if cl.KindClusterName != "" && s.driver != nil {
-			if err := s.driver.DeleteCluster(ctx, cl.KindClusterName); err != nil && firstErr == nil {
-				firstErr = err
-			}
+	if s.store != nil {
+		clusters, err := s.store.ListClusters(ctx, sid, "")
+		if err != nil {
+			firstErr = err
 		}
-	}
-	shortSID := sanitizeDNSLabel(sid)
-	if len(shortSID) > 8 {
-		shortSID = shortSID[:8]
-	}
-	if s.driver != nil {
-		if managed, err := s.driver.ListManagedClusters(ctx); err == nil {
-			prefix := "arena-" + shortSID + "-"
-			for _, k := range managed {
-				if strings.HasPrefix(k, prefix) {
-					_ = s.driver.DeleteCluster(ctx, k)
+		for _, cl := range clusters {
+			if cl.KindClusterName != "" && s.driver != nil {
+				if err := s.driver.DeleteCluster(ctx, cl.KindClusterName); err != nil && firstErr == nil {
+					firstErr = err
 				}
 			}
 		}

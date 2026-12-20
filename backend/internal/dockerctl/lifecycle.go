@@ -79,7 +79,10 @@ func (c *MobyClient) UnpauseContainer(ctx context.Context, idOrName string) erro
 	if err != nil {
 		return err
 	}
-	if code == http.StatusNotModified || code == http.StatusNotFound || (code >= 200 && code < 300) {
+	if code == http.StatusNotFound {
+		return fmt.Errorf("container not found (404): %s", idOrName)
+	}
+	if code == http.StatusNotModified || (code >= 200 && code < 300) {
 		return nil
 	}
 	if strings.Contains(strings.ToLower(string(raw)), "is not paused") {

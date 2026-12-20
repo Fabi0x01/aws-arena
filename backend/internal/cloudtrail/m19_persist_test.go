@@ -113,3 +113,57 @@ func TestM19DeliveryWatermarksSurvivePauseAndReload(t *testing.T) {
 		t.Fatalf("expected zero duplicate deliveries after PauseSession + reload, got %d total", c2)
 	}
 }
+
+func TestM19DeliveryStopClearsWatermarksAndBlocksStalePersist(t *testing.T) {
+	ctx := context.Background()
+	acct := "111111111111"
+	reg := "us-east-1"
+
+	env := newCTTestEnv(t, acct, []string{reg}, nil, nil)
+	m := NewDeliveryManager(DeliveryConfig{
+		Store:          env.store,
+		Gateway:        env.gw,
+		CallerProvider: func(string) *sts.CallerIdentity { return env.caller },
+		AccountRegions: func(string) []string { return []string{reg} },
+		Interval:       10 * time.Second,
+	})
+	m.StartSession(env.sid)
+
+	tKey := "arn:aws:cloudtrail:" + reg + ":" + acct + ":trail/main"
+	fullKey := env.sid + "|" + tKey
+	m.mu.Lock()
+	ss := m.sessions[env.sid]
+	oldGen := m.sessionGen[env.sid]
+	m.wmKeyGen[fullKey]++
+	oldKGen := m.wmKeyGen[fullKey]
+	m.mu.Unlock()
+
+	// Seed a persisted watermark, then StopSession.
+	m.persistWatermark(env.sid, tKey, 42, oldGen, oldKGen)
+	m.StopSession(env.sid)
+
+	var cnt int
+	if err := env.store.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM cloudtrail_delivery_watermarks WHERE session_id = ?`, env.sid).Scan(&cnt); err != nil {
+		t.Fatalf("count watermarks: %v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("expected watermarks deleted on StopSession, got %d", cnt)
+	}
+
+	// Stale persistWatermark and loadWatermarks captured before StopSession must be no-ops.
+	m.persistWatermark(env.sid, tKey, 99, oldGen, oldKGen)
+	m.loadWatermarks(ctx, env.sid, ss, nil, oldGen)
+
+	if err := env.store.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM cloudtrail_delivery_watermarks WHERE session_id = ?`, env.sid).Scan(&cnt); err != nil {
+		t.Fatalf("count watermarks after stale persist: %v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("expected 0 watermarks after stale persistWatermark, got %d", cnt)
+	}
+	m.mu.Lock()
+	gotWM := m.watermarks[fullKey]
+	m.mu.Unlock()
+	if gotWM != 0 {
+		t.Fatalf("expected in-memory watermark 0 after stale loadWatermarks, got %d", gotWM)
+	}
+}

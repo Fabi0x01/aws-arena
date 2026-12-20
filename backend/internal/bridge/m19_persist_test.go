@@ -137,3 +137,45 @@ func TestM19BridgePersistsRulesAndSchedulesAcrossPauseReload(t *testing.T) {
 		t.Fatalf("expected bridge_state cleared on StopSession, got %d rows", cnt)
 	}
 }
+
+func TestM19BridgeStalePersistAndLoadDoNotResurrectAfterStop(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "bridge_stale.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+
+	sid := "s-bridge-stale"
+	m := NewManager(Config{ScheduleInterval: 10 * time.Second, AlarmInterval: 10 * time.Second})
+	m.SetStore(d)
+	m.StartSession(sid)
+
+	m.mu.Lock()
+	ss := m.sessions[sid]
+	oldGen := m.sessionGen[sid]
+	key := ebRuleKey(sid, "111111111111", "us-east-1", "default", "ghost")
+	oldKGen := m.bumpKeyGenLocked("eb_rule", key)
+	m.mu.Unlock()
+
+	m.StopSession(sid)
+
+	// Stale write captured before StopSession must not resurrect row in bridge_state.
+	m.persistBridgeState(sid, oldGen, oldKGen, "eb_rule", key, persistedEBRule{Name: "ghost", State: "ENABLED"})
+
+	// Stale loadSessionState with old ss/gen must not populate m.ebRules.
+	m.loadSessionState(sid, ss, oldGen)
+
+	var cnt int
+	if err := d.ReadDB().QueryRow(`SELECT COUNT(*) FROM bridge_state WHERE session_id = ?`, sid).Scan(&cnt); err != nil {
+		t.Fatalf("count bridge_state: %v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("expected 0 rows after stale persistBridgeState, got %d", cnt)
+	}
+	m.mu.Lock()
+	_, exists := m.ebRules[key]
+	m.mu.Unlock()
+	if exists {
+		t.Fatalf("expected stopped session rule not to be resurrected by stale loadSessionState")
+	}
+}

@@ -100,6 +100,9 @@ type Manager struct {
 	onStateChange  func(sessionID, accountID, region, service, op string)
 	sessions       map[string]*sessionState
 	stopping       map[string]*sessionState
+	sessionGen     map[string]uint64
+	keyGen         map[string]uint64
+	persistLocks   map[string]*sync.Mutex
 	s3Notifs       map[string]*s3NotifEntry   // key: sid|acct|reg|bucket
 	ebRules        map[string]*ebRule         // key: sid|acct|reg|bus|name
 	ebSchedules    map[string]*ebSchedule     // key: sid|acct|reg|group|name
@@ -140,6 +143,9 @@ func NewManager(cfg Config) *Manager {
 		nowFn:               nowFn,
 		sessions:            make(map[string]*sessionState),
 		stopping:            make(map[string]*sessionState),
+		sessionGen:          make(map[string]uint64),
+		keyGen:              make(map[string]uint64),
+		persistLocks:        make(map[string]*sync.Mutex),
 		s3Notifs:            make(map[string]*s3NotifEntry),
 		ebRules:             make(map[string]*ebRule),
 		ebSchedules:         make(map[string]*ebSchedule),
@@ -165,6 +171,23 @@ func (m *Manager) getStore() *db.Store {
 	return m.store
 }
 
+func (m *Manager) persistLock(sid string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lk, ok := m.persistLocks[sid]
+	if !ok {
+		lk = &sync.Mutex{}
+		m.persistLocks[sid] = lk
+	}
+	return lk
+}
+
+func (m *Manager) bumpKeyGenLocked(kind, key string) uint64 {
+	kk := kind + "|" + key
+	m.keyGen[kk]++
+	return m.keyGen[kk]
+}
+
 // SetOnStateChange registers an optional callback invoked outside locks when an alarm changes state or S3/EventBridge dispatches.
 func (m *Manager) SetOnStateChange(fn func(sessionID, accountID, region, service, op string)) {
 	m.mu.Lock()
@@ -187,12 +210,13 @@ func (m *Manager) StartSession(sid string) {
 	if sid == "" {
 		return
 	}
-	m.loadSessionState(sid)
 	m.mu.Lock()
 	if existing, ok := m.sessions[sid]; ok && !existing.stopped {
 		m.mu.Unlock()
 		return
 	}
+	m.sessionGen[sid]++
+	gen := m.sessionGen[sid]
 	ctx, cancel := context.WithCancel(context.Background())
 	ss := &sessionState{
 		id:            sid,
@@ -203,8 +227,20 @@ func (m *Manager) StartSession(sid string) {
 		knownAcctRegs: make(map[string]struct{}),
 	}
 	m.sessions[sid] = ss
+	ss.wg.Add(1) // tracks loadSessionState until goroutines are registered
+	m.mu.Unlock()
+
+	m.loadSessionState(sid, ss, gen)
+
+	m.mu.Lock()
+	if ss.stopped || m.sessions[sid] != ss || m.sessionGen[sid] != gen {
+		m.mu.Unlock()
+		ss.wg.Done()
+		return
+	}
 	ss.wg.Add(3)
 	m.mu.Unlock()
+	ss.wg.Done()
 
 	go func() {
 		defer ss.wg.Done()
@@ -256,6 +292,7 @@ func (m *Manager) PauseSession(sid string) {
 		return
 	}
 	m.mu.Lock()
+	m.sessionGen[sid]++
 	ss := m.sessions[sid]
 	if ss != nil {
 		ss.stopped = true
@@ -288,6 +325,7 @@ func (m *Manager) StopSession(sid string) {
 		return
 	}
 	m.mu.Lock()
+	m.sessionGen[sid]++
 	ss := m.sessions[sid]
 	if ss != nil {
 		ss.stopped = true
@@ -323,12 +361,13 @@ func (m *Manager) StopSession(sid string) {
 			delete(m.dispatchLimits, k)
 		}
 	}
+	for k := range m.keyGen {
+		if strings.HasPrefix(k, "eb_rule|"+prefix) || strings.HasPrefix(k, "eb_schedule|"+prefix) {
+			delete(m.keyGen, k)
+		}
+	}
 	store := m.store
 	m.mu.Unlock()
-
-	if store != nil {
-		_, _ = store.DB().Exec(`DELETE FROM bridge_state WHERE session_id = ?`, sid)
-	}
 
 	if ss != nil {
 		ss.stopOnce.Do(func() {
@@ -341,6 +380,15 @@ func (m *Manager) StopSession(sid string) {
 			m.mu.Unlock()
 		})
 		<-ss.done
+	}
+
+	if store != nil {
+		pmu := m.persistLock(sid)
+		pmu.Lock()
+		if _, err := store.DB().Exec(`DELETE FROM bridge_state WHERE session_id = ?`, sid); err != nil {
+			log.Printf("bridge StopSession %s: delete bridge_state: %v", sid, err)
+		}
+		pmu.Unlock()
 	}
 }
 

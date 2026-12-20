@@ -212,9 +212,10 @@ func (s *Service) LoadSession(ctx context.Context, sessionID string) error {
 		id.ParentPrincipalARN = parentARN
 		if spJSON != nil && strings.TrimSpace(*spJSON) != "" {
 			var doc iam.PolicyDoc
-			if err := json.Unmarshal([]byte(*spJSON), &doc); err == nil {
-				id.SessionPolicy = &doc
+			if err := json.Unmarshal([]byte(*spJSON), &doc); err != nil {
+				return fmt.Errorf("sts LoadSession %s key %s: invalid session_policy_json: %w", sessionID, id.AccessKeyID, err)
 			}
+			id.SessionPolicy = &doc
 		}
 		if expStr != "" {
 			if t, err := time.Parse(time.RFC3339, expStr); err == nil {
@@ -230,27 +231,47 @@ func (s *Service) LoadSession(ctx context.Context, sessionID string) error {
 
 	s.mu.Lock()
 	for _, id := range loaded {
-		s.vault[id.AccessKeyID] = id
+		if _, exists := s.vault[id.AccessKeyID]; !exists {
+			s.vault[id.AccessKeyID] = id
+		}
 	}
 	s.mu.Unlock()
 	return nil
 }
 
-// ExtendExpiry updates the expiration timestamp of an access key in both memory and SQLite.
+// ExtendExpiry updates the expiration timestamp of an access key in both SQLite and memory.
 func (s *Service) ExtendExpiry(ctx context.Context, sessionID, accessKeyID string, newExp time.Time) error {
 	expUTC := newExp.UTC()
+	if s.db != nil {
+		res, err := s.db.DB().ExecContext(ctx,
+			`UPDATE sts_sessions SET expires_at = ? WHERE session_id = ? AND access_key_id = ?`,
+			expUTC.Format(time.RFC3339), sessionID, accessKeyID,
+		)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return fmt.Errorf("sts access key %s not found for session %s", accessKeyID, sessionID)
+		}
+	} else {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		id, ok := s.vault[accessKeyID]
+		if !ok || id.SessionID != sessionID {
+			return fmt.Errorf("sts access key %s not found for session %s", accessKeyID, sessionID)
+		}
+		id.ExpiresAt = expUTC
+		return nil
+	}
 	s.mu.Lock()
 	if id, ok := s.vault[accessKeyID]; ok && id.SessionID == sessionID {
 		id.ExpiresAt = expUTC
 	}
 	s.mu.Unlock()
-	if s.db != nil {
-		_, err := s.db.DB().ExecContext(ctx,
-			`UPDATE sts_sessions SET expires_at = ? WHERE session_id = ? AND access_key_id = ?`,
-			expUTC.Format(time.RFC3339), sessionID, accessKeyID,
-		)
-		return err
-	}
 	return nil
 }
 

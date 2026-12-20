@@ -2,6 +2,7 @@ package dockerctl
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -57,12 +58,19 @@ func TestM19FakeClientPauseUnpauseInspectAndLabels(t *testing.T) {
 		t.Fatalf("expected unpaused, got info=%+v err=%v", info, err)
 	}
 
-	// Tolerate non-existent container on pause/unpause.
+	// Tolerate non-existent container on pause, but return 404 on unpause.
 	if err := f.PauseContainer(ctx, "missing"); err != nil {
 		t.Fatalf("PauseContainer missing: %v", err)
 	}
-	if err := f.UnpauseContainer(ctx, "missing"); err != nil {
-		t.Fatalf("UnpauseContainer missing: %v", err)
+	if err := f.UnpauseContainer(ctx, "missing"); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected UnpauseContainer missing to return 404 error, got %v", err)
+	}
+	// Reject pausing a stopped (non-running) container.
+	if err := f.StopContainer(ctx, cid); err != nil {
+		t.Fatalf("StopContainer: %v", err)
+	}
+	if err := f.PauseContainer(ctx, cid); err == nil {
+		t.Fatalf("expected PauseContainer on stopped container to fail")
 	}
 
 	ctrs, nets, vols, err := f.ListResourcesByLabel(ctx, "aws-arena.session", "s1")
