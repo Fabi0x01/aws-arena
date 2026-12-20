@@ -1522,7 +1522,8 @@ func writeServiceProtocolError(w http.ResponseWriter, service, protocol string, 
 
 func isGlobalService(service string) bool {
 	switch service {
-	case "iam", "sts", "organizations", "cloudfront", "route53", "controltower":
+	case "iam", "sts", "organizations", "cloudfront", "route53", "controltower",
+		"ce", "budgets", "billing", "freetier":
 		return true
 	default:
 		return false

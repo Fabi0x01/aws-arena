@@ -1712,7 +1712,7 @@ func (h *Handler) routes() {
 		if svcLower == "s3" || svcLower == "cloudfront" {
 			// Global emulator-backed services always execute in the session's primary region.
 			reg = primaryRegion(sess)
-		} else if svcLower == "route53" {
+		} else if svcLower == "route53" || svcLower == "ce" || svcLower == "budgets" || svcLower == "billing" || svcLower == "freetier" {
 			reg = "us-east-1"
 		} else if svcLower == "wafv2" && reg == "us-east-1" && strings.Contains(req.Body, `"CLOUDFRONT"`) {
 			reg = "us-east-1"
@@ -1780,6 +1780,21 @@ func (h *Handler) routes() {
 		}
 		if !supported && classified.Service == "ec2" {
 			supported = h.deps.Registry.IsSupported("vpc", classified.Operation) || h.deps.Registry.IsSupported("vpce", classified.Operation) || h.deps.Registry.IsSupported("ebs", classified.Operation)
+		}
+		if !supported && classified.Service == "kafka" {
+			supported = h.deps.Registry.IsSupported("msk", classified.Operation)
+		}
+		if !supported && classified.Service == "ses" {
+			supported = h.deps.Registry.IsSupported("sesv2", classified.Operation)
+		}
+		if !supported && classified.Service == "tagging" {
+			supported = h.deps.Registry.IsSupported("resourcegroupstaggingapi", classified.Operation) || h.deps.Registry.IsSupported("resource-groups", classified.Operation)
+		}
+		if !supported && (classified.Service == "identitystore" || classified.Service == "sso") {
+			supported = h.deps.Registry.IsSupported("sso", classified.Operation) || h.deps.Registry.IsSupported("identitystore", classified.Operation)
+		}
+		if !supported && (classified.Service == "ce" || classified.Service == "budgets" || classified.Service == "billing" || classified.Service == "freetier") {
+			supported = h.deps.Registry.IsSupported("billing", classified.Operation)
 		}
 		if !supported {
 			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "operation not verified in Capability Registry"})
@@ -1883,6 +1898,16 @@ func mapSigV4Service(svc string) string {
 		return "es"
 	case "efs":
 		return "elasticfilesystem"
+	case "msk":
+		return "kafka"
+	case "sesv2":
+		return "ses"
+	case "identitycenter":
+		return "sso"
+	case "billing":
+		return "ce"
+	case "resourcegroupstaggingapi":
+		return "tagging"
 	default:
 		return strings.ToLower(svc)
 	}

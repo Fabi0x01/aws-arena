@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     paused_at TEXT NOT NULL DEFAULT '',
     tunnel_token TEXT NOT NULL DEFAULT '',
     default_access_key_id TEXT NOT NULL DEFAULT '',
-    runner_vars_json TEXT NOT NULL DEFAULT '{}'
+    runner_vars_json TEXT NOT NULL DEFAULT '{}',
+    bootstrap_org INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS iam_principals (
@@ -405,5 +406,127 @@ CREATE TABLE IF NOT EXISTS bridge_state (
     data_json TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (session_id, kind, key)
+);
+
+CREATE TABLE IF NOT EXISTS sso_instances (
+    session_id TEXT NOT NULL,
+    instance_arn TEXT NOT NULL,
+    identity_store_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, instance_arn)
+);
+
+CREATE TABLE IF NOT EXISTS sso_identities (
+    session_id TEXT NOT NULL,
+    identity_store_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, identity_store_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_sso_identities_kind_name ON sso_identities(session_id, identity_store_id, kind, name);
+
+CREATE TABLE IF NOT EXISTS sso_memberships (
+    session_id TEXT NOT NULL,
+    identity_store_id TEXT NOT NULL,
+    membership_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    member_user_id TEXT NOT NULL,
+    PRIMARY KEY (session_id, identity_store_id, membership_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sso_memberships_group ON sso_memberships(session_id, identity_store_id, group_id);
+CREATE INDEX IF NOT EXISTS idx_sso_memberships_user ON sso_memberships(session_id, identity_store_id, member_user_id);
+
+CREATE TABLE IF NOT EXISTS sso_permission_sets (
+    session_id TEXT NOT NULL,
+    instance_arn TEXT NOT NULL,
+    permission_set_arn TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, permission_set_arn)
+);
+
+CREATE TABLE IF NOT EXISTS sso_account_assignments (
+    session_id TEXT NOT NULL,
+    instance_arn TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    permission_set_arn TEXT NOT NULL,
+    principal_type TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    role_arn TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, instance_arn, account_id, permission_set_arn, principal_type, principal_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sso_assignments_acct_ps ON sso_account_assignments(session_id, account_id, permission_set_arn);
+
+CREATE TABLE IF NOT EXISTS billing_budgets (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    budget_name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    notifications_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, budget_name)
+);
+
+CREATE TABLE IF NOT EXISTS resource_groups (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    name TEXT NOT NULL,
+    arn TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, arn)
+);
+CREATE INDEX IF NOT EXISTS idx_resource_groups_acct_reg ON resource_groups(session_id, account_id, region);
+
+CREATE TABLE IF NOT EXISTS resource_tags_overlay (
+    session_id TEXT NOT NULL,
+    resource_arn TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, resource_arn, key)
+);
+
+CREATE TABLE IF NOT EXISTS ram_resource_shares (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    share_arn TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, share_arn)
+);
+CREATE INDEX IF NOT EXISTS idx_ram_shares_acct_reg ON ram_resource_shares(session_id, account_id, region);
+
+CREATE TABLE IF NOT EXISTS ram_associations (
+    session_id TEXT NOT NULL,
+    share_arn TEXT NOT NULL,
+    association_type TEXT NOT NULL,
+    associated_entity TEXT NOT NULL,
+    resource_type TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ASSOCIATED',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, share_arn, association_type, associated_entity)
+);
+CREATE INDEX IF NOT EXISTS idx_ram_assoc_entity ON ram_associations(session_id, association_type, associated_entity);
+
+CREATE TABLE IF NOT EXISTS sechub_state (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, key)
 );
 `
