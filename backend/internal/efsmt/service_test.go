@@ -142,3 +142,61 @@ func TestEFSMountTargetLifecycleAndGuards(t *testing.T) {
 		t.Fatalf("expected DeleteFileSystem to fall through after last MT removed")
 	}
 }
+
+func TestEFSMountTargetRemediationCases(t *testing.T) {
+	svc, ec2Store := setupEFSMT(t)
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "111111111111"}
+
+	// Create on 2019-07-01 version prefix
+	rCreate := callEFS(svc, caller, "CreateMountTarget", http.MethodPost, "/2019-07-01/mount-targets", `{"FileSystemId":"fs-2019aa","SubnetId":"subnet-a"}`)
+	if rCreate.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d %s", rCreate.Code, rCreate.Body.String())
+	}
+	var mt MountTarget
+	_ = json.Unmarshal(rCreate.Body.Bytes(), &mt)
+
+	// ec2Store.UsedSubnetIPs must include the EFS mount target IP (cross-feature collision fix).
+	used := ec2Store.UsedSubnetIPs(context.Background(), "s1", "subnet-a")
+	if !used[mt.IpAddress] {
+		t.Fatalf("expected ec2Store.UsedSubnetIPs to include EFS MT IP %s, got %v", mt.IpAddress, used)
+	}
+
+	// Empty SecurityGroups rejected on ModifyMountTargetSecurityGroups.
+	rEmpty := callEFS(svc, caller, "ModifyMountTargetSecurityGroups", http.MethodPut, "/2019-07-01/mount-targets/"+mt.MountTargetId+"/security-groups", `{}`)
+	if rEmpty.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty SecurityGroups, got %d %s", rEmpty.Code, rEmpty.Body.String())
+	}
+
+	// /2019-07-01/ parity for DescribeSG, ModifySG, DeleteFS, DeleteMT.
+	rSG := callEFS(svc, caller, "DescribeMountTargetSecurityGroups", http.MethodGet, "/2019-07-01/mount-targets/"+mt.MountTargetId+"/security-groups", "")
+	if rSG.Code != http.StatusOK {
+		t.Fatalf("expected 200 on 2019-07-01 DescribeSG, got %d %s", rSG.Code, rSG.Body.String())
+	}
+	rMod := callEFS(svc, caller, "ModifyMountTargetSecurityGroups", http.MethodPut, "/2019-07-01/mount-targets/"+mt.MountTargetId+"/security-groups", `{"SecurityGroups":["sg-nfs"]}`)
+	if rMod.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 on 2019-07-01 ModifySG, got %d %s", rMod.Code, rMod.Body.String())
+	}
+	rInUse := callEFS(svc, caller, "DeleteFileSystem", http.MethodDelete, "/2019-07-01/file-systems/fs-2019aa", "")
+	if rInUse.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on 2019-07-01 DeleteFS, got %d %s", rInUse.Code, rInUse.Body.String())
+	}
+	rDel := callEFS(svc, caller, "DeleteMountTarget", http.MethodDelete, "/2019-07-01/mount-targets/"+mt.MountTargetId, "")
+	if rDel.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 on 2019-07-01 DeleteMT, got %d %s", rDel.Code, rDel.Body.String())
+	}
+
+	// Region-aware azIDFromName.
+	if got := azIDFromName("us-west-2", "us-west-2b"); got != "usw2-az2" {
+		t.Fatalf("azIDFromName(us-west-2, us-west-2b) = %q, want usw2-az2", got)
+	}
+
+	// IPv4-mapped IPv6 and reserved IP rejected.
+	rMapped := callEFS(svc, caller, "CreateMountTarget", http.MethodPost, "/2015-02-01/mount-targets", `{"FileSystemId":"fs-2019aa","SubnetId":"subnet-a","IpAddress":"::ffff:10.0.1.20"}`)
+	if rMapped.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for IPv4-mapped IPv6, got %d", rMapped.Code)
+	}
+	rResv := callEFS(svc, caller, "CreateMountTarget", http.MethodPost, "/2015-02-01/mount-targets", `{"FileSystemId":"fs-2019aa","SubnetId":"subnet-a","IpAddress":"10.0.1.1"}`)
+	if rResv.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for reserved router IP, got %d", rResv.Code)
+	}
+}

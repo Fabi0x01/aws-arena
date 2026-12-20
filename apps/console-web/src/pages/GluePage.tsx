@@ -155,7 +155,7 @@ export function GluePage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedTableKey, tables, panelOpenNonce]);
+  }, [selectedTableKey, tables, panelOpenNonce, activeRegion, view]);
 
   const errors = Object.entries(q.data?.errors ?? {});
 

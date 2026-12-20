@@ -375,4 +375,82 @@ describe("M14 Analytics, DevOps & IaC", () => {
       expect(text).toContain("B2");
     });
   });
+
+  it("renders CodePipeline safely when a stage omits actions", async () => {
+    fetchMock.mockImplementationOnce(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "Content-Type": "application/json" }),
+      json: async () => ({
+        pipelines: [
+          {
+            summary: { name: "empty-stage-pipe", version: 1 },
+            definition: { name: "empty-stage-pipe", stages: [{ name: "Placeholder" }] },
+            state: null,
+            executions: [],
+          },
+        ],
+        errors: {},
+      }),
+      text: async () => "{}",
+    }));
+    wrap(<CodePipelinePage />, "#codepipeline/pipelines");
+    const link = await screen.findByText("empty-stage-pipe");
+    fireEvent.click(link);
+    await waitFor(() =>
+      expect(screen.getByTestId("split-panel").textContent).toContain("Placeholder"),
+    );
+  });
+
+  it("shows error alerts in CodeCommit and CloudFormation SplitPanels when detail APIs return errors", async () => {
+    const orig = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.includes("/api/console/codecommit/repo")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "application/json" }),
+          json: async () => ({ repository: { repositoryName: "app-repo" }, branches: [], active_branch: "", commit: null, folder: null, errors: { folder: "AccessDenied" } }),
+          text: async () => "{}",
+        };
+      }
+      if (url.includes("/api/console/cloudformation/stack")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "application/json" }),
+          json: async () => ({ stack: null, resources: [], events: [], template_body: "", change_sets: [], errors: { template: "AccessDenied" } }),
+          text: async () => "{}",
+        };
+      }
+      return orig(url, init);
+    });
+    wrap(<CodeCommitPage />, "#codecommit/repositories");
+    fireEvent.click(await screen.findByText("app-repo"));
+    await waitFor(() => expect(screen.getByTestId("split-panel").textContent).toContain("AccessDenied"));
+    cleanup();
+    wrap(<CloudFormationPage />, "#cloudformation/stacks");
+    fireEvent.click(await screen.findByText("m14-stack"));
+    await waitFor(() => expect(screen.getByTestId("split-panel").textContent).toContain("AccessDenied"));
+  });
+
+  it("renders Athena result errors banner instead of silently succeeding", async () => {
+    const orig = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.includes("/api/console/athena/results")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "application/json" }),
+          json: async () => ({ execution: { QueryExecutionId: "qe-1", Status: { State: "SUCCEEDED" } }, columns: [], rows: [], errors: { results: "AccessDeniedException" } }),
+          text: async () => "{}",
+        };
+      }
+      return orig(url, init);
+    });
+    wrap(<AthenaPage />, "#athena/editor");
+    await waitFor(() => expect(screen.getByText("Query editor")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    await waitFor(() => expect(screen.getByText(/AccessDeniedException/)).toBeTruthy());
+  });
 });

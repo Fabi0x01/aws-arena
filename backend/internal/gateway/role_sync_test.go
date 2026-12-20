@@ -131,10 +131,52 @@ func TestExtractExecutionRoleARNs(t *testing.T) {
 			body: "Action=CreateStack&StackName=s1&RoleARN=arn%3Aaws%3Aiam%3A%3A111111111111%3Arole%2FCfnRole",
 			want: []string{"arn:aws:iam::111111111111:role/CfnRole"},
 		},
+		{
+			name: "codebuild start build serviceRoleOverride",
+			svc:  "codebuild",
+			op:   "StartBuild",
+			body: `{"projectName":"p1","serviceRoleOverride":"arn:aws:iam::111111111111:role/OverrideRole"}`,
+			want: []string{"arn:aws:iam::111111111111:role/OverrideRole"},
+		},
+		{
+			name: "glue create job ignores Tags.Role",
+			svc:  "glue",
+			op:   "CreateJob",
+			body: `{"Name":"j1","Role":"arn:aws:iam::111111111111:role/RealRole","Tags":{"Role":"etl"}}`,
+			want: []string{"arn:aws:iam::111111111111:role/RealRole"},
+		},
+		{
+			name: "glue update job nested JobUpdate.Role",
+			svc:  "glue",
+			op:   "UpdateJob",
+			body: `{"JobName":"j1","JobUpdate":{"Role":"UpdRole"}}`,
+			want: []string{"arn:aws:iam::111111111111:role/UpdRole"},
+		},
+		{
+			name: "codepipeline update pipeline",
+			svc:  "codepipeline",
+			op:   "UpdatePipeline",
+			body: `{"pipeline":{"name":"cp1","roleArn":"arn:aws:iam::111111111111:role/PipeUpd"}}`,
+			want: []string{"arn:aws:iam::111111111111:role/PipeUpd"},
+		},
+		{
+			name: "backup create selection",
+			svc:  "backup",
+			op:   "CreateBackupSelection",
+			body: `{"BackupSelection":{"SelectionName":"s1","IamRoleArn":"arn:aws:iam::111111111111:role/BkSel"}}`,
+			want: []string{"arn:aws:iam::111111111111:role/BkSel"},
+		},
+		{
+			name: "backup start restore job",
+			svc:  "backup",
+			op:   "StartRestoreJob",
+			body: `{"IamRoleArn":"arn:aws:iam::111111111111:role/BkRes"}`,
+			want: []string{"arn:aws:iam::111111111111:role/BkRes"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := extractExecutionRoleARNs(&ParsedRequest{Service: tc.svc, Operation: tc.op}, "111111111111", []byte(tc.body))
+			got := extractExecutionRoleARNs(nil, &ParsedRequest{Service: tc.svc, Operation: tc.op}, "111111111111", []byte(tc.body))
 			if len(got) != len(tc.want) {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
@@ -204,7 +246,7 @@ func TestSyncExecutionRolesToEmulator(t *testing.T) {
 	body := []byte(`{"Target":{"Arn":"arn:aws:sqs:us-east-1:` + acct + `:q","RoleArn":"` + roleARN + `"}}`)
 
 	// First call creates the role in emulator.
-	gw.syncExecutionRolesToEmulator(ctx, inst, p, sid, acct, body)
+	gw.syncExecutionRolesToEmulator(ctx, nil, inst, p, sid, acct, body)
 	mu.Lock()
 	if len(actions) != 1 || actions[0] != "CreateRole" {
 		t.Fatalf("first sync actions=%v, want [CreateRole]", actions)
@@ -216,7 +258,7 @@ func TestSyncExecutionRolesToEmulator(t *testing.T) {
 	mu.Unlock()
 
 	// Second call hits EntityAlreadyExists and updates trust policy.
-	gw.syncExecutionRolesToEmulator(ctx, inst, p, sid, acct, body)
+	gw.syncExecutionRolesToEmulator(ctx, nil, inst, p, sid, acct, body)
 	mu.Lock()
 	if len(actions) != 2 || actions[0] != "CreateRole" || actions[1] != "UpdateAssumeRolePolicy" {
 		t.Fatalf("second sync actions=%v, want [CreateRole UpdateAssumeRolePolicy]", actions)
@@ -228,7 +270,7 @@ func TestSyncExecutionRolesToEmulator(t *testing.T) {
 	actions = nil
 	mu.Unlock()
 	missingBody := []byte(`{"Target":{"Arn":"arn:aws:sqs:us-east-1:` + acct + `:q","RoleArn":"arn:aws:iam::` + acct + `:role/DoesNotExist"}}`)
-	gw.syncExecutionRolesToEmulator(ctx, inst, p, sid, acct, missingBody)
+	gw.syncExecutionRolesToEmulator(ctx, nil, inst, p, sid, acct, missingBody)
 	mu.Lock()
 	if len(actions) != 0 {
 		t.Fatalf("missing role should not sync, got actions=%v", actions)
@@ -237,7 +279,7 @@ func TestSyncExecutionRolesToEmulator(t *testing.T) {
 
 	// Cross-account role ARN must NOT be synced into this account's emulator.
 	crossBody := []byte(`{"Target":{"Arn":"arn:aws:sqs:us-east-1:` + acct + `:q","RoleArn":"arn:aws:iam::222222222222:role/Other"}}`)
-	gw.syncExecutionRolesToEmulator(ctx, inst, p, sid, acct, crossBody)
+	gw.syncExecutionRolesToEmulator(ctx, nil, inst, p, sid, acct, crossBody)
 	mu.Lock()
 	if len(actions) != 0 {
 		t.Fatalf("cross-account role should not sync, got actions=%v", actions)
@@ -250,7 +292,7 @@ func TestSyncExecutionRolesToEmulator(t *testing.T) {
 		t.Fatalf("CreateRole empty: %v", err)
 	}
 	emptyBody := []byte(`{"Target":{"Arn":"arn:aws:sqs:us-east-1:` + acct + `:q","RoleArn":"` + emptyARN + `"}}`)
-	gw.syncExecutionRolesToEmulator(ctx, inst, p, sid, acct, emptyBody)
+	gw.syncExecutionRolesToEmulator(ctx, nil, inst, p, sid, acct, emptyBody)
 	mu.Lock()
 	if len(actions) != 0 {
 		t.Fatalf("empty trust policy role should not sync, got actions=%v", actions)
@@ -258,7 +300,7 @@ func TestSyncExecutionRolesToEmulator(t *testing.T) {
 	mu.Unlock()
 
 	// Empty accountID must NOT make any HTTP calls.
-	gw.syncExecutionRolesToEmulator(ctx, inst, p, sid, "", body)
+	gw.syncExecutionRolesToEmulator(ctx, nil, inst, p, sid, "", body)
 	mu.Lock()
 	if len(actions) != 0 {
 		t.Fatalf("empty accountID should not sync, got actions=%v", actions)
@@ -574,9 +616,15 @@ func TestSyncBucketPoliciesToEmulator(t *testing.T) {
 
 func TestExtractExecutionRoleARNsDuplicateKeys(t *testing.T) {
 	body := []byte(`{"ConfigurationRecorder":{"roleARN":"arn:aws:iam::111111111111:role/Victim","RoleARN":"arn:aws:iam::111111111111:role/Allowed"}}`)
-	got := extractExecutionRoleARNs(&ParsedRequest{Service: "config", Operation: "PutConfigurationRecorder"}, "111111111111", body)
+	got := extractExecutionRoleARNs(nil, &ParsedRequest{Service: "config", Operation: "PutConfigurationRecorder"}, "111111111111", body)
 	if len(got) != 2 || got[0] != "arn:aws:iam::111111111111:role/Victim" || got[1] != "arn:aws:iam::111111111111:role/Allowed" {
 		t.Fatalf("expected both duplicate-key role ARNs, got %v", got)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/?RoleARN=arn%3Aaws%3Aiam%3A%3A111111111111%3Arole%2FQueryRole", nil)
+	cfnBody := []byte("Action=CreateStack&RoleARN=arn%3Aaws%3Aiam%3A%3A111111111111%3Arole%2FFormA&RoleARN=arn%3Aaws%3Aiam%3A%3A111111111111%3Arole%2FFormB")
+	gotCFN := extractExecutionRoleARNs(req, &ParsedRequest{Service: "cloudformation", Operation: "CreateStack"}, "111111111111", cfnBody)
+	if len(gotCFN) != 3 {
+		t.Fatalf("expected all 3 CFN RoleARNs (2 form + 1 query), got %v", gotCFN)
 	}
 }
 

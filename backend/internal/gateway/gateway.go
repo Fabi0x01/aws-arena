@@ -348,7 +348,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// Enforce iam:PassRole for execution roles referenced by scheduler/firehose/states/events/config/m14 services.
-		for _, roleARN := range extractExecutionRoleARNs(parsed, caller.AccountID, body) {
+		for _, roleARN := range extractExecutionRoleARNs(r, parsed, caller.AccountID, body) {
 			passCtx := map[string]string{}
 			for k, v := range parsed.Context {
 				passCtx[k] = v
@@ -633,7 +633,7 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 		writeProtocolError(w, p.Protocol, http.StatusBadGateway, "EmulatorUnavailable", "managed aws-emulator instance not running")
 		return
 	}
-	g.syncExecutionRolesToEmulator(r.Context(), inst, p, sid, accountID, body)
+	g.syncExecutionRolesToEmulator(r.Context(), r, inst, p, sid, accountID, body)
 	g.syncBucketPoliciesToEmulator(r.Context(), inst, p, sid, accountID, body)
 	skipRewrite := isS3ObjectDataOp(p)
 	normBody := body

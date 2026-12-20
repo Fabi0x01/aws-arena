@@ -129,8 +129,10 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:sqs:"+region+":*:"+qName)
 				}
 			}
-			if tn, ok := payload["TableName"].(string); ok && tn != "" {
-				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:dynamodb:"+region+":*:table/"+tn)
+			if svc == "dynamodb" {
+				if tn, ok := payload["TableName"].(string); ok && tn != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:dynamodb:"+region+":*:table/"+tn)
+				}
 			}
 			if sn, ok := payload["StreamName"].(string); ok && sn != "" {
 				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:kinesis:"+region+":*:stream/"+sn)
@@ -267,6 +269,10 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 					}
 				}
 				switch p.Operation {
+				case "GetDatabase", "DeleteDatabase", "UpdateDatabase":
+					if nm, ok := payload["Name"].(string); ok && nm != "" {
+						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:database/"+nm)
+					}
 				case "CreateCrawler", "UpdateCrawler", "DeleteCrawler", "GetCrawler", "StartCrawler", "StopCrawler":
 					if nm, ok := payload["Name"].(string); ok && nm != "" {
 						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:crawler/"+nm)
@@ -285,6 +291,9 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 				wg, _ := payload["WorkGroup"].(string)
 				if wg == "" && strings.Contains(p.Operation, "WorkGroup") {
 					wg, _ = payload["Name"].(string)
+				}
+				if wg == "" && (p.Operation == "StartQueryExecution" || p.Operation == "CreateNamedQuery" || p.Operation == "ListNamedQueries" || p.Operation == "ListQueryExecutions") {
+					wg = "primary"
 				}
 				if wg != "" {
 					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:athena:"+region+":*:workgroup/"+wg)
@@ -377,14 +386,30 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 				}
 			}
 			if svc == "cloudformation" {
-				if sn := vals.Get("StackName"); sn != "" {
-					if strings.HasPrefix(sn, "arn:") {
-						p.ResourceARNs = append(p.ResourceARNs, sn)
-					} else {
-						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudformation:"+region+":*:stack/"+sn+"/*")
+				addCFN := func(vals url.Values) {
+					for k, vs := range vals {
+						if strings.EqualFold(k, "StackName") {
+							for _, sn := range vs {
+								if sn == "" {
+									continue
+								}
+								if strings.HasPrefix(sn, "arn:") {
+									p.ResourceARNs = append(p.ResourceARNs, sn)
+								} else {
+									p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudformation:"+region+":*:stack/"+sn+"/*")
+								}
+							}
+						}
 					}
-				} else if cs := vals.Get("ChangeSetName"); cs != "" && strings.HasPrefix(cs, "arn:") {
-					p.ResourceARNs = append(p.ResourceARNs, cs)
+				}
+				addCFN(vals)
+				addCFN(r.URL.Query())
+				if len(p.ResourceARNs) == 0 {
+					if cs := vals.Get("ChangeSetName"); cs != "" && strings.HasPrefix(cs, "arn:") {
+						p.ResourceARNs = append(p.ResourceARNs, cs)
+					} else if cs := r.URL.Query().Get("ChangeSetName"); cs != "" && strings.HasPrefix(cs, "arn:") {
+						p.ResourceARNs = append(p.ResourceARNs, cs)
+					}
 				}
 			}
 		}
@@ -392,17 +417,6 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 			for _, k := range []string{"RoleArn", "PolicySourceArn", "TopicArn", "ResourceArn", "SubscriptionArn"} {
 				if v := r.URL.Query().Get(k); v != "" {
 					p.ResourceARNs = append(p.ResourceARNs, v)
-				}
-			}
-			if svc == "cloudformation" {
-				if sn := r.URL.Query().Get("StackName"); sn != "" {
-					if strings.HasPrefix(sn, "arn:") {
-						p.ResourceARNs = append(p.ResourceARNs, sn)
-					} else {
-						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudformation:"+region+":*:stack/"+sn+"/*")
-					}
-				} else if cs := r.URL.Query().Get("ChangeSetName"); cs != "" && strings.HasPrefix(cs, "arn:") {
-					p.ResourceARNs = append(p.ResourceARNs, cs)
 				}
 			}
 		}
@@ -502,17 +516,23 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	}
 	if svc == "es" {
 		p.Protocol = "rest-json"
-		classifyOpenSearch(r, p)
+		if err := classifyOpenSearch(r, p); err != nil {
+			return nil, err
+		}
 		return p, nil
 	}
 	if svc == "backup" {
 		p.Protocol = "rest-json"
-		classifyBackup(r, p)
+		if err := classifyBackup(r, p); err != nil {
+			return nil, err
+		}
 		return p, nil
 	}
 	if svc == "elasticfilesystem" {
 		p.Protocol = "rest-json"
-		classifyEFS(r, p)
+		if err := classifyEFS(r, p); err != nil {
+			return nil, err
+		}
 		return p, nil
 	}
 
@@ -1633,7 +1653,20 @@ func safeUnescapeSegment(seg string) string {
 	return seg
 }
 
-func classifyOpenSearch(r *http.Request, p *ParsedRequest) {
+func rejectEncodedSlash(seg string) (string, error) {
+	if strings.Contains(strings.ToLower(seg), "%2f") {
+		return "", errors.New("invalid percent-encoded slash in resource path")
+	}
+	if unesc, err := url.PathUnescape(seg); err == nil {
+		seg = unesc
+	}
+	if strings.Contains(seg, "/") {
+		return "", errors.New("invalid slash in resource identifier")
+	}
+	return seg, nil
+}
+
+func classifyOpenSearch(r *http.Request, p *ParsedRequest) error {
 	path := strings.TrimRight(r.URL.EscapedPath(), "/")
 	if path == "" {
 		path = "/"
@@ -1672,7 +1705,10 @@ func classifyOpenSearch(r *http.Request, p *ParsedRequest) {
 	case strings.HasPrefix(path, "/2021-01-01/opensearch/domain/"):
 		rest := strings.TrimPrefix(path, "/2021-01-01/opensearch/domain/")
 		segs := strings.Split(rest, "/")
-		dn := safeUnescapeSegment(segs[0])
+		dn, err := rejectEncodedSlash(segs[0])
+		if err != nil {
+			return err
+		}
 		if dn != "" {
 			p.ResourceARNs = []string{"arn:aws:es:" + reg + ":*:domain/" + dn}
 		} else {
@@ -1706,23 +1742,42 @@ func classifyOpenSearch(r *http.Request, p *ParsedRequest) {
 	case path == "/2021-01-01/tags":
 		if m == http.MethodGet {
 			p.Operation = "ListTags"
+			if arn := strings.TrimSpace(r.URL.Query().Get("arn")); strings.HasPrefix(arn, "arn:") {
+				p.ResourceARNs = []string{arn}
+			}
 		} else if m == http.MethodPost {
 			p.Operation = "AddTags"
+			var body struct {
+				ARN string `json:"ARN"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil && strings.HasPrefix(body.ARN, "arn:") {
+				p.ResourceARNs = []string{body.ARN}
+			}
 		} else {
 			p.Operation = m
 		}
-		p.ResourceARNs = []string{"*"}
+		if len(p.ResourceARNs) == 0 {
+			p.ResourceARNs = []string{"*"}
+		}
 	case path == "/2021-01-01/tags-removal" && m == http.MethodPost:
 		p.Operation = "RemoveTags"
-		p.ResourceARNs = []string{"*"}
+		var body struct {
+			ARN string `json:"ARN"`
+		}
+		if json.Unmarshal(p.RawBody, &body) == nil && strings.HasPrefix(body.ARN, "arn:") {
+			p.ResourceARNs = []string{body.ARN}
+		} else {
+			p.ResourceARNs = []string{"*"}
+		}
 	default:
 		p.Operation = m
 		p.ResourceARNs = []string{"*"}
 	}
 	p.Action = "es:" + p.Operation
+	return nil
 }
 
-func classifyBackup(r *http.Request, p *ParsedRequest) {
+func classifyBackup(r *http.Request, p *ParsedRequest) error {
 	path := strings.TrimRight(r.URL.EscapedPath(), "/")
 	if path == "" {
 		path = "/"
@@ -1740,7 +1795,10 @@ func classifyBackup(r *http.Request, p *ParsedRequest) {
 			}
 			p.ResourceARNs = []string{"*"}
 		} else {
-			vault := safeUnescapeSegment(segs[1])
+			vault, err := rejectEncodedSlash(segs[1])
+			if err != nil {
+				return err
+			}
 			if vault != "" {
 				p.ResourceARNs = []string{"arn:aws:backup:" + reg + ":*:backup-vault:" + vault}
 			} else {
@@ -1794,7 +1852,10 @@ func classifyBackup(r *http.Request, p *ParsedRequest) {
 			}
 			p.ResourceARNs = []string{"*"}
 		} else {
-			planID := safeUnescapeSegment(segs[2])
+			planID, err := rejectEncodedSlash(segs[2])
+			if err != nil {
+				return err
+			}
 			if planID != "" {
 				p.ResourceARNs = []string{"arn:aws:backup:" + reg + ":*:backup-plan:" + planID}
 			} else {
@@ -1870,17 +1931,22 @@ func classifyBackup(r *http.Request, p *ParsedRequest) {
 			p.Operation = "DescribeRestoreJob"
 		}
 		p.ResourceARNs = []string{"*"}
-	case segs[0] == "tags" && len(segs) >= 2:
-		if m == http.MethodGet {
+	case (segs[0] == "tags" || segs[0] == "untag") && len(segs) >= 2:
+		if segs[0] == "untag" {
+			p.Operation = "UntagResource"
+		} else if m == http.MethodGet {
 			p.Operation = "ListTags"
 		} else if m == http.MethodPost {
 			p.Operation = "TagResource"
 		} else {
 			p.Operation = m
 		}
-		resARN := safeUnescapeSegment(strings.Join(segs[1:], "/"))
-		if strings.HasPrefix(resARN, "arn:") {
-			p.ResourceARNs = []string{resARN}
+		rawARN := strings.Join(segs[1:], "/")
+		if unesc, err := url.PathUnescape(rawARN); err == nil {
+			rawARN = unesc
+		}
+		if strings.HasPrefix(rawARN, "arn:") && !strings.Contains(rawARN, "..") {
+			p.ResourceARNs = []string{rawARN}
 		} else {
 			p.ResourceARNs = []string{"*"}
 		}
@@ -1889,9 +1955,10 @@ func classifyBackup(r *http.Request, p *ParsedRequest) {
 		p.ResourceARNs = []string{"*"}
 	}
 	p.Action = "backup:" + p.Operation
+	return nil
 }
 
-func classifyEFS(r *http.Request, p *ParsedRequest) {
+func classifyEFS(r *http.Request, p *ParsedRequest) error {
 	path := strings.TrimRight(r.URL.EscapedPath(), "/")
 	if path == "" {
 		path = "/"
@@ -1919,7 +1986,10 @@ func classifyEFS(r *http.Request, p *ParsedRequest) {
 				}
 			}
 		} else {
-			fsID := safeUnescapeSegment(segs[1])
+			fsID, err := rejectEncodedSlash(segs[1])
+			if err != nil {
+				return err
+			}
 			if fsID != "" {
 				p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:file-system/" + fsID}
 			} else {
@@ -1983,6 +2053,9 @@ func classifyEFS(r *http.Request, p *ParsedRequest) {
 				}
 			}
 		} else {
+			if _, err := rejectEncodedSlash(segs[1]); err != nil {
+				return err
+			}
 			p.ResourceARNs = []string{"*"}
 			if len(segs) == 2 {
 				if m == http.MethodDelete {
@@ -2014,10 +2087,19 @@ func classifyEFS(r *http.Request, p *ParsedRequest) {
 				}
 			} else {
 				p.Operation = "DescribeAccessPoints"
-				p.ResourceARNs = []string{"*"}
+				if fsID := strings.TrimSpace(r.URL.Query().Get("FileSystemId")); fsID != "" {
+					p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:file-system/" + fsID}
+				} else if apID := strings.TrimSpace(r.URL.Query().Get("AccessPointId")); apID != "" {
+					p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:access-point/" + apID}
+				} else {
+					p.ResourceARNs = []string{"*"}
+				}
 			}
 		} else {
-			apID := safeUnescapeSegment(segs[1])
+			apID, err := rejectEncodedSlash(segs[1])
+			if err != nil {
+				return err
+			}
 			if apID != "" {
 				p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:access-point/" + apID}
 			} else {
@@ -2040,10 +2122,26 @@ func classifyEFS(r *http.Request, p *ParsedRequest) {
 		default:
 			p.Operation = m
 		}
-		p.ResourceARNs = []string{"*"}
+		if len(segs) >= 2 {
+			resID, err := rejectEncodedSlash(segs[1])
+			if err != nil {
+				return err
+			}
+			switch {
+			case strings.HasPrefix(resID, "fs-"):
+				p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:file-system/" + resID}
+			case strings.HasPrefix(resID, "fsap-"):
+				p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:access-point/" + resID}
+			default:
+				p.ResourceARNs = []string{"*"}
+			}
+		} else {
+			p.ResourceARNs = []string{"*"}
+		}
 	default:
 		p.Operation = m
 		p.ResourceARNs = []string{"*"}
 	}
 	p.Action = "elasticfilesystem:" + p.Operation
+	return nil
 }

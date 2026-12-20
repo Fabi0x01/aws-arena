@@ -70,6 +70,7 @@ export function AthenaPage() {
   const [workGroup, setWorkGroup] = useState("primary");
   const [database, setDatabase] = useState("");
   const [outputLoc, setOutputLoc] = useState("");
+  const outputDirtyRef = useRef(false);
   const [sql, setSql] = useState("SELECT 1 AS ok");
   const [running, setRunning] = useState(false);
   const [resultResp, setResultResp] = useState<AthenaResultsResp | null>(null);
@@ -92,12 +93,11 @@ export function AthenaPage() {
   splitOpenRef.current = splitPanelOpen;
 
   useEffect(() => {
-    if (!outputLoc) {
-      const wgObj = workGroups.find((w) => w.Name === workGroup);
-      const wgLoc = wgObj?.Configuration?.ResultConfiguration?.OutputLocation;
-      if (wgLoc) setOutputLoc(wgLoc);
-      else if (buckets.length > 0) setOutputLoc(`s3://${buckets[0]}/athena-results/`);
-    }
+    if (outputDirtyRef.current) return;
+    const wgObj = workGroups.find((w) => w.Name === workGroup);
+    const wgLoc = wgObj?.Configuration?.ResultConfiguration?.OutputLocation;
+    if (wgLoc) setOutputLoc(wgLoc);
+    else if (buckets.length > 0 && !outputLoc) setOutputLoc(`s3://${buckets[0]}/athena-results/`);
   }, [workGroups, workGroup, buckets, outputLoc]);
 
   const nqCol = useResourceCollection({
@@ -152,7 +152,7 @@ export function AthenaPage() {
               try {
                 const res = await fetchAthenaResults(selectedExec.QueryExecutionId, activeRegion);
                 setResultResp(res);
-                setSql(selectedExec.Query || sql);
+                setSql(selectedExec.Query ?? "");
                 navigate("athena", "editor");
               } catch (e) {
                 notifyError("Failed to load results", (e as Error).message);
@@ -165,7 +165,7 @@ export function AthenaPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedExecId, executions, panelOpenNonce]);
+  }, [selectedExecId, executions, panelOpenNonce, activeRegion, view]);
 
   const handleRunQuery = async () => {
     if (!sql.trim()) return;
@@ -203,9 +203,10 @@ export function AthenaPage() {
       const res = await fetchAthenaResults(qid, activeRegion);
       setResultResp(res);
       await refresh();
+      const hasErrs = res.errors && Object.keys(res.errors).length > 0;
       if (res.execution?.Status?.State === "FAILED") {
         notifyError("Query failed", res.execution.Status.StateChangeReason || "See details");
-      } else {
+      } else if (!hasErrs) {
         notifySuccess(`Query ${res.execution?.Status?.State || "completed"}`);
       }
     } catch (e) {
@@ -361,7 +362,10 @@ export function AthenaPage() {
                 <FormField label="Output location (S3)">
                   <Input
                     value={outputLoc}
-                    onChange={({ detail }) => setOutputLoc(detail.value)}
+                    onChange={({ detail }) => {
+                      outputDirtyRef.current = true;
+                      setOutputLoc(detail.value);
+                    }}
                     placeholder="s3://bucket/athena-results/"
                   />
                 </FormField>
@@ -396,23 +400,54 @@ export function AthenaPage() {
               <Box color="text-body-secondary">Run a SQL query above to inspect results.</Box>
             ) : (
               <SpaceBetween size="m">
+                {resultResp.errors && Object.keys(resultResp.errors).length > 0 && (
+                  <Alert type="warning" header="Some Athena result calls returned errors">
+                    {Object.entries(resultResp.errors).map(([k, v]) => (
+                      <div key={k}>
+                        <strong>{k}:</strong> {v}
+                      </div>
+                    ))}
+                  </Alert>
+                )}
+                {resultResp.execution?.Status?.StateChangeReason && (
+                  <Alert type={resultResp.execution.Status.State === "FAILED" ? "error" : "info"}>
+                    {resultResp.execution.Status.StateChangeReason}
+                  </Alert>
+                )}
                 {resultResp.execution && (
-                  <KeyValuePairs
-                    columns={4}
-                    items={[
-                      {
-                        label: "Status",
-                        value: (
-                          <StatusIndicator type={stateType(resultResp.execution.Status?.State)}>
-                            {resultResp.execution.Status?.State || "UNKNOWN"}
-                          </StatusIndicator>
-                        ),
-                      },
-                      { label: "Data scanned", value: `${resultResp.execution.Statistics?.DataScannedInBytes ?? 0} bytes` },
-                      { label: "Run time", value: `${resultResp.execution.Statistics?.EngineExecutionTimeInMillis ?? 0} ms` },
-                      { label: "Output", value: resultResp.execution.ResultConfiguration?.OutputLocation || "—" },
-                    ]}
-                  />
+                  <SpaceBetween size="xs">
+                    <KeyValuePairs
+                      columns={4}
+                      items={[
+                        {
+                          label: "Status",
+                          value: (
+                            <StatusIndicator type={stateType(resultResp.execution.Status?.State)}>
+                              {resultResp.execution.Status?.State || "UNKNOWN"}
+                            </StatusIndicator>
+                          ),
+                        },
+                        { label: "Data scanned", value: `${resultResp.execution.Statistics?.DataScannedInBytes ?? 0} bytes` },
+                        { label: "Run time", value: `${resultResp.execution.Statistics?.EngineExecutionTimeInMillis ?? 0} ms` },
+                        { label: "Output", value: resultResp.execution.ResultConfiguration?.OutputLocation || "—" },
+                      ]}
+                    />
+                    {(resultResp.execution.Status?.State === "RUNNING" || resultResp.execution.Status?.State === "QUEUED") && (
+                      <Button
+                        iconName="refresh"
+                        onClick={async () => {
+                          try {
+                            const updated = await fetchAthenaResults(resultResp.execution!.QueryExecutionId, activeRegion);
+                            setResultResp(updated);
+                          } catch (e) {
+                            notifyError("Failed to refresh results", (e as Error).message);
+                          }
+                        }}
+                      >
+                        Refresh results
+                      </Button>
+                    )}
+                  </SpaceBetween>
                 )}
                 <Table
                   variant="embedded"

@@ -211,7 +211,7 @@ export function BackupPage() {
       clearSplitPanel();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedVaultName, selectedPlanId, vaults, plans, recoveryPoints, roles, panelOpenNonce, busy]);
+  }, [selectedVaultName, selectedPlanId, vaults, plans, recoveryPoints, roles, panelOpenNonce, busy, activeRegion, view]);
 
   const handleCreateVault = async () => {
     setBusy(true);

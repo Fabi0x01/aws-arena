@@ -389,16 +389,22 @@ func (h *Handler) registerM14Routes() {
 			names = names[:25]
 			out["truncated"] = true
 		}
-		if len(names) > 0 {
-			dc, db := h.callGateway(r.Context(), caller, reg, "es", http.MethodPost, "/2021-01-01/opensearch/domain-info", map[string]string{"Content-Type": "application/json"}, mustJSON(map[string]any{"DomainNames": names}))
+		for i := 0; i < len(names); i += 5 {
+			if r.Context().Err() != nil {
+				out["truncated"] = true
+				break
+			}
+			end := i + 5
+			if end > len(names) {
+				end = len(names)
+			}
+			dc, db := h.callGateway(r.Context(), caller, reg, "es", http.MethodPost, "/2021-01-01/opensearch/domain-info", map[string]string{"Content-Type": "application/json"}, mustJSON(map[string]any{"DomainNames": names[i:end]}))
 			if dc < 400 {
 				var desc struct {
 					DomainStatusList []map[string]any `json:"DomainStatusList"`
 				}
 				_ = json.Unmarshal([]byte(db), &desc)
-				if desc.DomainStatusList != nil {
-					domains = desc.DomainStatusList
-				}
+				domains = append(domains, desc.DomainStatusList...)
 			} else {
 				errs["domain_info"] = db
 			}
@@ -939,6 +945,8 @@ func (h *Handler) registerM14Routes() {
 							}
 							_ = json.Unmarshal([]byte(sb), &sgr)
 							mt["SecurityGroups"] = sgr.SecurityGroups
+						} else {
+							errs["sg:"+mtID] = sb
 						}
 					}
 					mountTargets = append(mountTargets, mt)
@@ -983,7 +991,11 @@ func (h *Handler) registerM14Routes() {
 		includeDeleted := r.URL.Query().Get("includeDeleted") == "true"
 		seen := map[string]bool{}
 		if c, b := h.callGateway(r.Context(), caller, reg, "cloudformation", http.MethodPost, "/", cfnFormHeaders(), cfnFormBody("DescribeStacks", nil)); c < 400 {
-			for _, st := range parseCFNDescribeStacksXML(b) {
+			list, perr := parseCFNDescribeStacksXML(b)
+			if perr != nil {
+				errs["stacks"] = "invalid XML response: " + perr.Error()
+			}
+			for _, st := range list {
 				if id, _ := st["StackId"].(string); id != "" {
 					seen[id] = true
 				}
@@ -994,7 +1006,11 @@ func (h *Handler) registerM14Routes() {
 		}
 		if includeDeleted {
 			if c, b := h.callGateway(r.Context(), caller, reg, "cloudformation", http.MethodPost, "/", cfnFormHeaders(), cfnFormBody("ListStacks", nil)); c < 400 {
-				for _, st := range parseCFNListStacksXML(b) {
+				list, perr := parseCFNListStacksXML(b)
+				if perr != nil {
+					errs["list_stacks"] = "invalid XML response: " + perr.Error()
+				}
+				for _, st := range list {
 					if id, _ := st["StackId"].(string); id != "" && seen[id] {
 						continue
 					}
@@ -1033,41 +1049,72 @@ func (h *Handler) registerM14Routes() {
 		templateBody := ""
 		changeSets := make([]map[string]any, 0)
 		params := map[string]string{"StackName": name}
+		truncated := false
 
 		if c, b := h.callGateway(r.Context(), caller, reg, "cloudformation", http.MethodPost, "/", cfnFormHeaders(), cfnFormBody("DescribeStacks", params)); c < 400 {
-			if list := parseCFNDescribeStacksXML(b); len(list) > 0 {
+			list, perr := parseCFNDescribeStacksXML(b)
+			if perr != nil {
+				errs["stack"] = "invalid XML response: " + perr.Error()
+			} else if len(list) > 0 {
 				stack = list[0]
 			}
 		} else {
 			errs["stack"] = b
 		}
 		if c, b := h.callGateway(r.Context(), caller, reg, "cloudformation", http.MethodPost, "/", cfnFormHeaders(), cfnFormBody("DescribeStackResources", params)); c < 400 {
-			resources = parseCFNStackResourcesXML(b)
+			list, perr := parseCFNStackResourcesXML(b)
+			if perr != nil {
+				errs["resources"] = "invalid XML response: " + perr.Error()
+			} else {
+				resources = list
+			}
 		} else {
 			errs["resources"] = b
 		}
 		if c, b := h.callGateway(r.Context(), caller, reg, "cloudformation", http.MethodPost, "/", cfnFormHeaders(), cfnFormBody("DescribeStackEvents", params)); c < 400 {
-			events = parseCFNStackEventsXML(b)
+			list, perr := parseCFNStackEventsXML(b)
+			if perr != nil {
+				errs["events"] = "invalid XML response: " + perr.Error()
+			} else {
+				events = list
+			}
 		} else {
 			errs["events"] = b
 		}
 		if c, b := h.callGateway(r.Context(), caller, reg, "cloudformation", http.MethodPost, "/", cfnFormHeaders(), cfnFormBody("GetTemplate", params)); c < 400 {
-			templateBody = parseCFNGetTemplateXML(b)
+			tpl, perr := parseCFNGetTemplateXML(b)
+			if perr != nil {
+				errs["template"] = "invalid XML response: " + perr.Error()
+			} else {
+				templateBody = tpl
+			}
 		} else {
 			errs["template"] = b
 		}
 		if c, b := h.callGateway(r.Context(), caller, reg, "cloudformation", http.MethodPost, "/", cfnFormHeaders(), cfnFormBody("ListChangeSets", params)); c < 400 {
-			summaries := parseCFNListChangeSetsXML(b)
+			summaries, perr := parseCFNListChangeSetsXML(b)
+			if perr != nil {
+				errs["change_sets"] = "invalid XML response: " + perr.Error()
+			}
 			for i, cs := range summaries {
 				if i >= 10 || r.Context().Err() != nil {
+					truncated = true
 					break
 				}
 				csID, _ := cs["ChangeSetId"].(string)
 				csName, _ := cs["ChangeSetName"].(string)
 				if csID != "" {
 					dp := map[string]string{"ChangeSetName": csID}
+					if !strings.HasPrefix(csID, "arn:") {
+						dp["StackName"] = name
+					}
 					if dc, db := h.callGateway(r.Context(), caller, reg, "cloudformation", http.MethodPost, "/", cfnFormHeaders(), cfnFormBody("DescribeChangeSet", dp)); dc < 400 {
-						cs = parseCFNDescribeChangeSetXML(db)
+						parsedCS, derr := parseCFNDescribeChangeSetXML(db)
+						if derr != nil {
+							errs["change_set:"+csName] = "invalid XML response: " + derr.Error()
+						} else {
+							cs = parsedCS
+						}
 					} else if csName != "" {
 						errs["change_set:"+csName] = db
 					}
@@ -1077,20 +1124,27 @@ func (h *Handler) registerM14Routes() {
 		} else {
 			errs["change_sets"] = b
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"stack":         stack,
 			"resources":     resources,
 			"events":        events,
 			"template_body": templateBody,
 			"change_sets":   changeSets,
 			"errors":        errs,
-		})
+		}
+		if truncated {
+			resp["truncated"] = true
+		}
+		writeJSON(w, http.StatusOK, resp)
 	})
 }
 
 func decodeCodeCommitFileContent(b64 string) (string, bool) {
 	if b64 == "" {
 		return "", false
+	}
+	if len(b64) > (512*1024*4)/3+4 {
+		return "", true
 	}
 	raw, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
@@ -1110,7 +1164,7 @@ func decodeCodeCommitFileContent(b64 string) (string, bool) {
 	return string(raw), false
 }
 
-func parseCFNDescribeStacksXML(raw string) []map[string]any {
+func parseCFNDescribeStacksXML(raw string) ([]map[string]any, error) {
 	var parsed struct {
 		Stacks []struct {
 			StackId           string `xml:"StackId"`
@@ -1134,8 +1188,8 @@ func parseCFNDescribeStacksXML(raw string) []map[string]any {
 			} `xml:"Outputs>member"`
 		} `xml:"DescribeStacksResult>Stacks>member"`
 	}
-	if xml.Unmarshal([]byte(raw), &parsed) != nil {
-		return []map[string]any{}
+	if err := xml.Unmarshal([]byte(raw), &parsed); err != nil {
+		return []map[string]any{}, err
 	}
 	out := make([]map[string]any, 0, len(parsed.Stacks))
 	for _, st := range parsed.Stacks {
@@ -1173,10 +1227,10 @@ func parseCFNDescribeStacksXML(raw string) []map[string]any {
 			"Outputs":           outputs,
 		})
 	}
-	return out
+	return out, nil
 }
 
-func parseCFNListStacksXML(raw string) []map[string]any {
+func parseCFNListStacksXML(raw string) ([]map[string]any, error) {
 	var parsed struct {
 		Summaries []struct {
 			StackId             string `xml:"StackId"`
@@ -1188,8 +1242,8 @@ func parseCFNListStacksXML(raw string) []map[string]any {
 			LastUpdatedTime     string `xml:"LastUpdatedTime"`
 		} `xml:"ListStacksResult>StackSummaries>member"`
 	}
-	if xml.Unmarshal([]byte(raw), &parsed) != nil {
-		return []map[string]any{}
+	if err := xml.Unmarshal([]byte(raw), &parsed); err != nil {
+		return []map[string]any{}, err
 	}
 	out := make([]map[string]any, 0, len(parsed.Summaries))
 	for _, st := range parsed.Summaries {
@@ -1205,10 +1259,10 @@ func parseCFNListStacksXML(raw string) []map[string]any {
 			"Outputs":           []map[string]string{},
 		})
 	}
-	return out
+	return out, nil
 }
 
-func parseCFNStackResourcesXML(raw string) []map[string]any {
+func parseCFNStackResourcesXML(raw string) ([]map[string]any, error) {
 	var parsed struct {
 		Resources []struct {
 			LogicalResourceId    string `xml:"LogicalResourceId"`
@@ -1219,8 +1273,8 @@ func parseCFNStackResourcesXML(raw string) []map[string]any {
 			Timestamp            string `xml:"Timestamp"`
 		} `xml:"DescribeStackResourcesResult>StackResources>member"`
 	}
-	if xml.Unmarshal([]byte(raw), &parsed) != nil {
-		return []map[string]any{}
+	if err := xml.Unmarshal([]byte(raw), &parsed); err != nil {
+		return []map[string]any{}, err
 	}
 	out := make([]map[string]any, 0, len(parsed.Resources))
 	for _, r := range parsed.Resources {
@@ -1233,10 +1287,10 @@ func parseCFNStackResourcesXML(raw string) []map[string]any {
 			"Timestamp":            r.Timestamp,
 		})
 	}
-	return out
+	return out, nil
 }
 
-func parseCFNStackEventsXML(raw string) []map[string]any {
+func parseCFNStackEventsXML(raw string) ([]map[string]any, error) {
 	var parsed struct {
 		Events []struct {
 			EventId              string `xml:"EventId"`
@@ -1248,8 +1302,8 @@ func parseCFNStackEventsXML(raw string) []map[string]any {
 			ResourceStatusReason string `xml:"ResourceStatusReason"`
 		} `xml:"DescribeStackEventsResult>StackEvents>member"`
 	}
-	if xml.Unmarshal([]byte(raw), &parsed) != nil {
-		return []map[string]any{}
+	if err := xml.Unmarshal([]byte(raw), &parsed); err != nil {
+		return []map[string]any{}, err
 	}
 	out := make([]map[string]any, 0, len(parsed.Events))
 	for _, e := range parsed.Events {
@@ -1263,20 +1317,20 @@ func parseCFNStackEventsXML(raw string) []map[string]any {
 			"ResourceStatusReason": e.ResourceStatusReason,
 		})
 	}
-	return out
+	return out, nil
 }
 
-func parseCFNGetTemplateXML(raw string) string {
+func parseCFNGetTemplateXML(raw string) (string, error) {
 	var parsed struct {
 		TemplateBody string `xml:"GetTemplateResult>TemplateBody"`
 	}
-	if xml.Unmarshal([]byte(raw), &parsed) != nil {
-		return ""
+	if err := xml.Unmarshal([]byte(raw), &parsed); err != nil {
+		return "", err
 	}
-	return parsed.TemplateBody
+	return parsed.TemplateBody, nil
 }
 
-func parseCFNListChangeSetsXML(raw string) []map[string]any {
+func parseCFNListChangeSetsXML(raw string) ([]map[string]any, error) {
 	var parsed struct {
 		Summaries []struct {
 			ChangeSetId     string `xml:"ChangeSetId"`
@@ -1290,8 +1344,8 @@ func parseCFNListChangeSetsXML(raw string) []map[string]any {
 			CreationTime    string `xml:"CreationTime"`
 		} `xml:"ListChangeSetsResult>Summaries>member"`
 	}
-	if xml.Unmarshal([]byte(raw), &parsed) != nil {
-		return []map[string]any{}
+	if err := xml.Unmarshal([]byte(raw), &parsed); err != nil {
+		return []map[string]any{}, err
 	}
 	out := make([]map[string]any, 0, len(parsed.Summaries))
 	for _, cs := range parsed.Summaries {
@@ -1308,10 +1362,10 @@ func parseCFNListChangeSetsXML(raw string) []map[string]any {
 			"Changes":         []map[string]any{},
 		})
 	}
-	return out
+	return out, nil
 }
 
-func parseCFNDescribeChangeSetXML(raw string) map[string]any {
+func parseCFNDescribeChangeSetXML(raw string) (map[string]any, error) {
 	var parsed struct {
 		Res struct {
 			ChangeSetId     string `xml:"ChangeSetId"`
@@ -1335,8 +1389,8 @@ func parseCFNDescribeChangeSetXML(raw string) map[string]any {
 			} `xml:"Changes>member"`
 		} `xml:"DescribeChangeSetResult"`
 	}
-	if xml.Unmarshal([]byte(raw), &parsed) != nil {
-		return map[string]any{}
+	if err := xml.Unmarshal([]byte(raw), &parsed); err != nil {
+		return map[string]any{}, err
 	}
 	changes := make([]map[string]any, 0, len(parsed.Res.Changes))
 	for _, ch := range parsed.Res.Changes {
@@ -1360,5 +1414,5 @@ func parseCFNDescribeChangeSetXML(raw string) map[string]any {
 		"Description":     parsed.Res.Description,
 		"CreationTime":    parsed.Res.CreationTime,
 		"Changes":         changes,
-	}
+	}, nil
 }

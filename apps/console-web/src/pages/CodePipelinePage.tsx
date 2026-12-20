@@ -128,7 +128,7 @@ export function CodePipelinePage() {
                           <div key={stg.name} style={{ display: "flex", alignItems: "center", gap: 12 }}>
                             <Container header={<Header variant="h3">{stg.name}</Header>}>
                               <SpaceBetween size="xs">
-                                {stg.actions.map((act) => {
+                                {(stg.actions ?? []).map((act) => {
                                   const aState = stState?.actionStates?.find((a) => a.actionName === act.name);
                                   const status = aState?.latestExecution?.status;
                                   return (
@@ -196,7 +196,7 @@ export function CodePipelinePage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedName, pipelines, panelOpenNonce, busy]);
+  }, [selectedName, pipelines, panelOpenNonce, busy, activeRegion]);
 
   const handleCreate = async () => {
     setBusy(true);

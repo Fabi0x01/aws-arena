@@ -131,6 +131,8 @@ export function ConsoleProvider({
   const setActiveRegion = useCallback((region: string) => {
     setDefaultAwsRegion(region);
     setActiveRegionState(region);
+    setSplitPanelState(null);
+    setSplitPanelOpen(false);
   }, []);
   const [favorites, setFavorites] = useState<string[]>(() => readList(FAV_KEY, DEFAULT_FAVS));
   const [recentlyVisited, setRecentlyVisited] = useState<string[]>(() => readList(RECENT_KEY, ["ec2", "vpc", "iam", "s3"]));

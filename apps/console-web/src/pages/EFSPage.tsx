@@ -214,7 +214,7 @@ export function EFSPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedFSId, fileSystems, mountTargets, accessPoints, subnets, panelOpenNonce, busy]);
+  }, [selectedFSId, fileSystems, mountTargets, accessPoints, subnets, panelOpenNonce, busy, activeRegion]);
 
   const handleCreateFS = async () => {
     setBusy(true);
@@ -330,8 +330,8 @@ export function EFSPage() {
         body: {
           FileSystemId: selectedFSId,
           PosixUser: {
-            Uid: Number.parseInt(apUid, 10) || 1000,
-            Gid: Number.parseInt(apGid, 10) || 1000,
+            Uid: Number.isNaN(Number.parseInt(apUid, 10)) ? 1000 : Number.parseInt(apUid, 10),
+            Gid: Number.isNaN(Number.parseInt(apGid, 10)) ? 1000 : Number.parseInt(apGid, 10),
           },
           RootDirectory: { Path: apPath.trim() || "/" },
         },

@@ -19,7 +19,9 @@ func TestClassifyM14Services(t *testing.T) {
 		body       string
 		wantAction string
 		wantARN    string
+		forbidARN  string
 		wantProto  string
+		wantErr    bool
 	}{
 		{
 			name:       "glue create table",
@@ -30,6 +32,29 @@ func TestClassifyM14Services(t *testing.T) {
 			body:       `{"DatabaseName":"analytics","TableInput":{"Name":"events"}}`,
 			wantAction: "glue:CreateTable",
 			wantARN:    "arn:aws:glue:us-east-1:*:table/analytics/events",
+			wantProto:  "json-1.1",
+		},
+		{
+			name:       "glue table op with TableName does NOT inject dynamodb ARN",
+			svc:        "glue",
+			method:     http.MethodPost,
+			targetPath: "/",
+			headers:    map[string]string{"X-Amz-Target": "AWSGlue.GetPartitions", "Content-Type": "application/x-amz-json-1.1"},
+			body:       `{"DatabaseName":"analytics","TableName":"events"}`,
+			wantAction: "glue:GetPartitions",
+			wantARN:    "arn:aws:glue:us-east-1:*:table/analytics/events",
+			forbidARN:  "arn:aws:dynamodb:",
+			wantProto:  "json-1.1",
+		},
+		{
+			name:       "glue delete database extracts Name",
+			svc:        "glue",
+			method:     http.MethodPost,
+			targetPath: "/",
+			headers:    map[string]string{"X-Amz-Target": "AWSGlue.DeleteDatabase", "Content-Type": "application/x-amz-json-1.1"},
+			body:       `{"Name":"analytics"}`,
+			wantAction: "glue:DeleteDatabase",
+			wantARN:    "arn:aws:glue:us-east-1:*:database/analytics",
 			wantProto:  "json-1.1",
 		},
 		{
@@ -55,14 +80,14 @@ func TestClassifyM14Services(t *testing.T) {
 			wantProto:  "json-1.1",
 		},
 		{
-			name:       "athena start query",
+			name:       "athena start query default primary",
 			svc:        "athena",
 			method:     http.MethodPost,
 			targetPath: "/",
 			headers:    map[string]string{"X-Amz-Target": "AmazonAthena.StartQueryExecution", "Content-Type": "application/x-amz-json-1.1"},
-			body:       `{"QueryString":"SELECT 1","WorkGroup":"wg1"}`,
+			body:       `{"QueryString":"SELECT 1"}`,
 			wantAction: "athena:StartQueryExecution",
-			wantARN:    "arn:aws:athena:us-east-1:*:workgroup/wg1",
+			wantARN:    "arn:aws:athena:us-east-1:*:workgroup/primary",
 			wantProto:  "json-1.1",
 		},
 		{
@@ -121,13 +146,22 @@ func TestClassifyM14Services(t *testing.T) {
 			wantProto:  "rest-json",
 		},
 		{
-			name:       "opensearch percent-2f cut",
+			name:       "opensearch add tags extracts ARN",
+			svc:        "es",
+			method:     http.MethodPost,
+			targetPath: "/2021-01-01/tags",
+			headers:    map[string]string{"Content-Type": "application/json"},
+			body:       `{"ARN":"arn:aws:es:us-east-1:111111111111:domain/logs-dom"}`,
+			wantAction: "es:AddTags",
+			wantARN:    "arn:aws:es:us-east-1:111111111111:domain/logs-dom",
+			wantProto:  "rest-json",
+		},
+		{
+			name:       "opensearch percent-2f rejected",
 			svc:        "es",
 			method:     http.MethodDelete,
-			targetPath: "/2021-01-01/opensearch/domain/prod%2Fextra",
-			wantAction: "es:DeleteDomain",
-			wantARN:    "arn:aws:es:us-east-1:*:domain/prod",
-			wantProto:  "rest-json",
+			targetPath: "/2021-01-01/opensearch/domain/prod%2Fconfig",
+			wantErr:    true,
 		},
 		{
 			name:       "backup create vault",
@@ -139,13 +173,29 @@ func TestClassifyM14Services(t *testing.T) {
 			wantProto:  "rest-json",
 		},
 		{
-			name:       "backup percent-2f cut",
+			name:       "backup tags preserves slash in ARN",
+			svc:        "backup",
+			method:     http.MethodPost,
+			targetPath: "/tags/arn%3Aaws%3Aelasticfilesystem%3Aus-east-1%3A111111111111%3Afile-system%2Ffs-1234",
+			wantAction: "backup:TagResource",
+			wantARN:    "arn:aws:elasticfilesystem:us-east-1:111111111111:file-system/fs-1234",
+			wantProto:  "rest-json",
+		},
+		{
+			name:       "backup untag classifies UntagResource",
+			svc:        "backup",
+			method:     http.MethodPost,
+			targetPath: "/untag/arn%3Aaws%3Abackup%3Aus-east-1%3A111111111111%3Abackup-vault%3Av1",
+			wantAction: "backup:UntagResource",
+			wantARN:    "arn:aws:backup:us-east-1:111111111111:backup-vault:v1",
+			wantProto:  "rest-json",
+		},
+		{
+			name:       "backup percent-2f rejected",
 			svc:        "backup",
 			method:     http.MethodDelete,
 			targetPath: "/backup/plans/plan-1%2Ffoo",
-			wantAction: "backup:DeleteBackupPlan",
-			wantARN:    "arn:aws:backup:us-east-1:*:backup-plan:plan-1",
-			wantProto:  "rest-json",
+			wantErr:    true,
 		},
 		{
 			name:       "efs create mount target",
@@ -159,13 +209,20 @@ func TestClassifyM14Services(t *testing.T) {
 			wantProto:  "rest-json",
 		},
 		{
-			name:       "efs percent-2f cut",
+			name:       "efs 2019-07-01 resource-tags extracts fs ARN",
+			svc:        "elasticfilesystem",
+			method:     http.MethodGet,
+			targetPath: "/2019-07-01/resource-tags/fs-1234",
+			wantAction: "elasticfilesystem:ListTagsForResource",
+			wantARN:    "arn:aws:elasticfilesystem:us-east-1:*:file-system/fs-1234",
+			wantProto:  "rest-json",
+		},
+		{
+			name:       "efs percent-2f rejected",
 			svc:        "elasticfilesystem",
 			method:     http.MethodDelete,
 			targetPath: "/2015-02-01/file-systems/fs-9999%2Fevil",
-			wantAction: "elasticfilesystem:DeleteFileSystem",
-			wantARN:    "arn:aws:elasticfilesystem:us-east-1:*:file-system/fs-9999",
-			wantProto:  "rest-json",
+			wantErr:    true,
 		},
 	}
 
@@ -177,6 +234,12 @@ func TestClassifyM14Services(t *testing.T) {
 			}
 			SignRequestV4(req, []byte(tc.body), "AKIAIOSFODNN7EXAMPLE", "secret", "us-east-1", tc.svc, now)
 			p, err := ClassifyRequest(req, []byte(tc.body))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %s, got %+v", tc.name, p)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("ClassifyRequest error: %v", err)
 			}
@@ -187,6 +250,9 @@ func TestClassifyM14Services(t *testing.T) {
 			for _, a := range p.ResourceARNs {
 				if a == tc.wantARN {
 					found = true
+				}
+				if tc.forbidARN != "" && strings.Contains(a, tc.forbidARN) {
+					t.Fatalf("ARNs=%v unexpectedly contained %q", p.ResourceARNs, tc.forbidARN)
 				}
 			}
 			if !found {

@@ -164,7 +164,7 @@ export function CodeBuildPage() {
       clearSplitPanel();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedProjName, selectedBuildId, projects, builds, panelOpenNonce, busy]);
+  }, [selectedProjName, selectedBuildId, projects, builds, panelOpenNonce, busy, activeRegion, view]);
 
   const handleCreate = async () => {
     setBusy(true);
@@ -266,6 +266,9 @@ export function CodeBuildPage() {
                     setProjName("");
                     setSourceType("NO_SOURCE");
                     setSourceLoc("");
+                    setBuildspec("version: 0.2\nphases:\n  build:\n    commands:\n      - echo Hello AWS Arena\n");
+                    setImage("aws/codebuild/standard:7.0");
+                    setCompute("BUILD_GENERAL1_SMALL");
                     setRoleArn(roles[0]?.arn ?? "");
                     setCreateOpen(true);
                   }}

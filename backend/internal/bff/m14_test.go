@@ -71,6 +71,14 @@ func TestDecodeCodeCommitFileContent(t *testing.T) {
 	if !bin2 {
 		t.Fatalf("expected binary=true for nul/invalid utf8 bytes")
 	}
+	// Oversized base64 string rejected before full decode.
+	huge := make([]byte, (512*1024*4)/3+100)
+	for i := range huge {
+		huge[i] = 'A'
+	}
+	if _, bin3 := decodeCodeCommitFileContent(string(huge)); !bin3 {
+		t.Fatalf("expected oversized base64 to return isBinary=true")
+	}
 }
 
 func TestCFNXMLParsers(t *testing.T) {
@@ -80,39 +88,42 @@ func TestCFNXMLParsers(t *testing.T) {
 		<Parameters><member><ParameterKey>Env</ParameterKey><ParameterValue>dev</ParameterValue></member></Parameters>
 		<Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>bkt-1</OutputValue></member></Outputs>
 	</member></Stacks></DescribeStacksResult></DescribeStacksResponse>`
-	stacks := parseCFNDescribeStacksXML(stacksXML)
-	if len(stacks) != 1 || stacks[0]["StackName"] != "demo" || stacks[0]["StackStatus"] != "CREATE_COMPLETE" {
-		t.Fatalf("unexpected stacks: %+v", stacks)
+	stacks, err := parseCFNDescribeStacksXML(stacksXML)
+	if err != nil || len(stacks) != 1 || stacks[0]["StackName"] != "demo" || stacks[0]["StackStatus"] != "CREATE_COMPLETE" {
+		t.Fatalf("unexpected stacks: %+v err=%v", stacks, err)
+	}
+	if _, err := parseCFNDescribeStacksXML("<broken"); err == nil {
+		t.Fatalf("expected error on malformed stacks XML")
 	}
 
 	evXML := `<DescribeStackEventsResponse><DescribeStackEventsResult><StackEvents><member>
 		<EventId>e1</EventId><LogicalResourceId>B1</LogicalResourceId><ResourceType>AWS::S3::Bucket</ResourceType><ResourceStatus>CREATE_COMPLETE</ResourceStatus>
 	</member></StackEvents></DescribeStackEventsResult></DescribeStackEventsResponse>`
-	evs := parseCFNStackEventsXML(evXML)
-	if len(evs) != 1 || evs[0]["LogicalResourceId"] != "B1" {
-		t.Fatalf("unexpected events: %+v", evs)
+	evs, err := parseCFNStackEventsXML(evXML)
+	if err != nil || len(evs) != 1 || evs[0]["LogicalResourceId"] != "B1" {
+		t.Fatalf("unexpected events: %+v err=%v", evs, err)
 	}
 
 	resXML := `<DescribeStackResourcesResponse><DescribeStackResourcesResult><StackResources><member>
 		<LogicalResourceId>B1</LogicalResourceId><PhysicalResourceId>my-bkt</PhysicalResourceId><ResourceType>AWS::S3::Bucket</ResourceType><ResourceStatus>CREATE_COMPLETE</ResourceStatus>
 	</member></StackResources></DescribeStackResourcesResult></DescribeStackResourcesResponse>`
-	ress := parseCFNStackResourcesXML(resXML)
-	if len(ress) != 1 || ress[0]["PhysicalResourceId"] != "my-bkt" {
-		t.Fatalf("unexpected resources: %+v", ress)
+	ress, err := parseCFNStackResourcesXML(resXML)
+	if err != nil || len(ress) != 1 || ress[0]["PhysicalResourceId"] != "my-bkt" {
+		t.Fatalf("unexpected resources: %+v err=%v", ress, err)
 	}
 
 	csXML := `<DescribeChangeSetResponse><DescribeChangeSetResult>
 		<ChangeSetId>cs-id</ChangeSetId><ChangeSetName>cs-1</ChangeSetName><Status>CREATE_COMPLETE</Status>
 		<Changes><member><Type>Resource</Type><ResourceChange><Action>Add</Action><LogicalResourceId>B2</LogicalResourceId><ResourceType>AWS::S3::Bucket</ResourceType><Replacement>False</Replacement></ResourceChange></member></Changes>
 	</DescribeChangeSetResult></DescribeChangeSetResponse>`
-	cs := parseCFNDescribeChangeSetXML(csXML)
+	cs, err := parseCFNDescribeChangeSetXML(csXML)
 	changes, _ := cs["Changes"].([]map[string]any)
-	if cs["ChangeSetName"] != "cs-1" || len(changes) != 1 || changes[0]["Action"] != "Add" || changes[0]["LogicalResourceId"] != "B2" {
-		t.Fatalf("unexpected changeset: %+v", cs)
+	if err != nil || cs["ChangeSetName"] != "cs-1" || len(changes) != 1 || changes[0]["Action"] != "Add" || changes[0]["LogicalResourceId"] != "B2" {
+		t.Fatalf("unexpected changeset: %+v err=%v", cs, err)
 	}
 
 	tplXML := `<GetTemplateResponse><GetTemplateResult><TemplateBody>AWSTemplateFormatVersion: '2010-09-09'</TemplateBody></GetTemplateResult></GetTemplateResponse>`
-	if got := parseCFNGetTemplateXML(tplXML); got != "AWSTemplateFormatVersion: '2010-09-09'" {
-		t.Fatalf("unexpected template: %q", got)
+	if got, err := parseCFNGetTemplateXML(tplXML); err != nil || got != "AWSTemplateFormatVersion: '2010-09-09'" {
+		t.Fatalf("unexpected template: %q err=%v", got, err)
 	}
 }

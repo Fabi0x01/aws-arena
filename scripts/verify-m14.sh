@@ -224,6 +224,17 @@ SG0=$(aws --endpoint-url "$GW" --region us-east-1 ec2 create-security-group --gr
 FSID=$(aws --endpoint-url "$GW" --region us-east-1 efs create-file-system --creation-token m14-tok --performance-mode generalPurpose --encrypted --tags Key=Name,Value=shared-efs --query FileSystemId --output text)
 MT_JSON=$(aws --endpoint-url "$GW" --region us-east-1 efs create-mount-target --file-system-id "$FSID" --subnet-id "$SUB0" --security-groups "$SG0")
 MTID=$(python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["LifeCycleState"]=="available" and d["IpAddress"].startswith("10.80.1."); print(d["MountTargetId"])' <<<"$MT_JSON")
+MT_IP=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["IpAddress"])' <<<"$MT_JSON")
+# Verify ec2cp.UsedSubnetIPs avoids collision with EFS mount target IP
+EFS_EC2_ID=$(aws --endpoint-url "$GW" --region us-east-1 ec2 run-instances --image-id ami-arena-al2023 --instance-type t3.micro --subnet-id "$SUB0" --security-group-ids "$SG0" --query 'Instances[0].InstanceId' --output text)
+EFS_EC2_IP=$(aws --endpoint-url "$GW" --region us-east-1 ec2 describe-instances --instance-ids "$EFS_EC2_ID" --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)
+[ "$EFS_EC2_IP" != "$MT_IP" ] || { echo "FAIL: EC2 IP $EFS_EC2_IP collided with EFS MT IP $MT_IP"; exit 1; }
+aws --endpoint-url "$GW" --region us-east-1 ec2 terminate-instances --instance-ids "$EFS_EC2_ID" >/dev/null
+# Verify empty ModifyMountTargetSecurityGroups rejected
+if aws --endpoint-url "$GW" --region us-east-1 efs modify-mount-target-security-groups --mount-target-id "$MTID" --security-groups >/dev/null 2>&1; then
+  echo "FAIL: empty modify-mount-target-security-groups should fail" >&2
+  exit 1
+fi
 aws --endpoint-url "$GW" --region us-east-1 efs describe-file-systems --file-system-id "$FSID" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
@@ -342,6 +353,14 @@ if AWS_ACCESS_KEY_ID="$LIM_AK" AWS_SECRET_ACCESS_KEY="$LIM_SK" AWS_SESSION_TOKEN
 fi
 if AWS_ACCESS_KEY_ID="$LIM_AK" AWS_SECRET_ACCESS_KEY="$LIM_SK" AWS_SESSION_TOKEN="" aws --endpoint-url "$GW" --region us-east-1 codebuild create-project --name denied-cb --source '{"type":"NO_SOURCE","buildspec":"version: 0.2"}' --artifacts '{"type":"NO_ARTIFACTS"}' --environment '{"type":"LINUX_CONTAINER","image":"aws/codebuild/standard:7.0","computeType":"BUILD_GENERAL1_SMALL"}' --service-role "$ROLE_ARN" >/dev/null 2>&1; then
   echo "FAIL: explicit Deny on iam:PassRole was bypassed" >&2
+  exit 1
+fi
+if AWS_ACCESS_KEY_ID="$LIM_AK" AWS_SECRET_ACCESS_KEY="$LIM_SK" AWS_SESSION_TOKEN="" aws --endpoint-url "$GW" --region us-east-1 codebuild start-build --project-name app-build --service-role-override "$ROLE_ARN" >/dev/null 2>&1; then
+  echo "FAIL: explicit Deny on iam:PassRole via codebuild StartBuild serviceRoleOverride was bypassed" >&2
+  exit 1
+fi
+if AWS_ACCESS_KEY_ID="$LIM_AK" AWS_SECRET_ACCESS_KEY="$LIM_SK" AWS_SESSION_TOKEN="" aws --endpoint-url "$GW" --region us-east-1 glue create-job --name denied-job --role "$ROLE_ARN" --command '{"Name":"glueetl","ScriptLocation":"s3://m14-artifacts/job.py"}' >/dev/null 2>&1; then
+  echo "FAIL: explicit Deny on iam:PassRole via glue CreateJob was bypassed" >&2
   exit 1
 fi
 if AWS_ACCESS_KEY_ID="$LIM_AK" AWS_SECRET_ACCESS_KEY="$LIM_SK" AWS_SESSION_TOKEN="" aws --endpoint-url "$GW" --region us-east-1 efs create-mount-target --file-system-id fs-00000000 --subnet-id "$SUB0" >/dev/null 2>&1; then

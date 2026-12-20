@@ -125,7 +125,7 @@ export function OpenSearchPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedName, domains, panelOpenNonce, busy]);
+  }, [selectedName, domains, panelOpenNonce, busy, activeRegion]);
 
   const handleCreate = async () => {
     setBusy(true);

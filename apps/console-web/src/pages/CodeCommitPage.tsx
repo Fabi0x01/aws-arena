@@ -107,6 +107,18 @@ export function CodeCommitPage() {
       open: splitOpenRef.current || panelOpenNonce > 0,
       content: (
         <SpaceBetween size="m">
+          {repoDetailQ.isError && (
+            <Alert type="error">Failed to load repository details: {(repoDetailQ.error as Error)?.message}</Alert>
+          )}
+          {repoDetailQ.data?.errors && Object.keys(repoDetailQ.data.errors).length > 0 && (
+            <Alert type="warning" header="Some CodeCommit detail calls returned errors">
+              {Object.entries(repoDetailQ.data.errors).map(([k, v]) => (
+                <div key={k}>
+                  <strong>{k}:</strong> {v}
+                </div>
+              ))}
+            </Alert>
+          )}
           <KeyValuePairs
             columns={2}
             items={[
@@ -221,6 +233,8 @@ export function CodeCommitPage() {
               </Header>
               {fileQ.isLoading ? (
                 <Box color="text-body-secondary">Loading file...</Box>
+              ) : fileQ.isError ? (
+                <Alert type="error">Failed to load file: {(fileQ.error as Error)?.message}</Alert>
               ) : fileQ.data?.is_binary ? (
                 <Alert type="info">Binary or large file cannot be previewed.</Alert>
               ) : (
@@ -236,7 +250,7 @@ export function CodeCommitPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedRepoName, repos, repoDetailQ.data, repoDetailQ.isLoading, fileQ.data, fileQ.isLoading, selectedFilePath, folderPath, activeBranch, headCommitId, panelOpenNonce, busy]);
+  }, [selectedRepoName, repos, repoDetailQ.data, repoDetailQ.isLoading, repoDetailQ.isError, fileQ.data, fileQ.isLoading, fileQ.isError, selectedFilePath, folderPath, activeBranch, headCommitId, panelOpenNonce, busy, activeRegion]);
 
   const handleCreateRepo = async () => {
     setBusy(true);
@@ -295,17 +309,32 @@ export function CodeCommitPage() {
     if (!selectedRepoName) return;
     setBusy(true);
     try {
+      const targetBranch = commitBranch.trim() || "main";
       const payload: Record<string, string> = {
         repositoryName: selectedRepoName,
-        branchName: commitBranch.trim() || "main",
+        branchName: targetBranch,
         fileContent: utf8ToBase64(commitContent),
         filePath: commitPath.trim(),
         commitMessage: commitMsg.trim() || "Update file",
         name: "AWS Arena Console",
         email: "console@aws-arena.local",
       };
-      if (headCommitId && (commitBranch.trim() || "main") === activeBranch) {
+      if (headCommitId && targetBranch === activeBranch) {
         payload.parentCommitId = headCommitId;
+      } else {
+        try {
+          const br = await awsJson<{ branch?: { commitId?: string } }>(
+            "codecommit",
+            "CodeCommit_20150413",
+            "GetBranch",
+            { repositoryName: selectedRepoName, branchName: targetBranch },
+            "1.1",
+            activeRegion,
+          );
+          if (br.branch?.commitId) payload.parentCommitId = br.branch.commitId;
+        } catch {
+          // Brand-new branch has no parentCommitId yet.
+        }
       }
       await awsJson("codecommit", "CodeCommit_20150413", "PutFile", payload, "1.1", activeRegion);
       notifySuccess(`Committed ${commitPath.trim()}`);

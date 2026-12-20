@@ -76,10 +76,15 @@ export function CloudFormationPage() {
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
 
+  const selectedStack: CFNStack | undefined = selectedName
+    ? stacks.find((s) => s.StackName === selectedName)
+    : undefined;
+  const detailLookupKey = selectedStack?.StackId || selectedName;
+
   const detailQ = useQuery({
-    queryKey: ["cfn-stack", activeRegion, selectedName],
-    queryFn: () => fetchCFNStackDetail(selectedName!, activeRegion),
-    enabled: Boolean(selectedName),
+    queryKey: ["cfn-stack", activeRegion, detailLookupKey],
+    queryFn: () => fetchCFNStackDetail(detailLookupKey!, activeRegion),
+    enabled: Boolean(detailLookupKey),
   });
 
   // Create Stack modal
@@ -101,10 +106,6 @@ export function CloudFormationPage() {
     qc.invalidateQueries({ queryKey: ["cfn-stack"] });
   };
 
-  const selectedStack: CFNStack | undefined = selectedName
-    ? stacks.find((s) => s.StackName === selectedName)
-    : undefined;
-
   useEffect(() => {
     if (!selectedStack) {
       clearSplitPanel();
@@ -122,6 +123,18 @@ export function CloudFormationPage() {
       open: splitOpenRef.current || panelOpenNonce > 0,
       content: (
         <SpaceBetween size="m">
+          {detailQ.isError && (
+            <Alert type="error">Failed to load stack details: {(detailQ.error as Error)?.message}</Alert>
+          )}
+          {det?.errors && Object.keys(det.errors).length > 0 && (
+            <Alert type="warning" header="Some CloudFormation detail calls returned errors">
+              {Object.entries(det.errors).map(([k, v]) => (
+                <div key={k}>
+                  <strong>{k}:</strong> {v}
+                </div>
+              ))}
+            </Alert>
+          )}
           <SpaceBetween direction="horizontal" size="xs">
             <Button
               disabled={stackObj.StackStatus === "DELETE_COMPLETE"}
@@ -241,9 +254,16 @@ export function CloudFormationPage() {
                 content: (
                   <SpaceBetween size="xs">
                     <Button
-                      onClick={() => {
-                        navigator.clipboard?.writeText(tpl).catch(() => {});
-                        notifySuccess("Copied template to clipboard");
+                      onClick={async () => {
+                        try {
+                          if (!navigator.clipboard?.writeText) {
+                            throw new Error("Clipboard API unavailable");
+                          }
+                          await navigator.clipboard.writeText(tpl);
+                          notifySuccess("Copied template to clipboard");
+                        } catch (e) {
+                          notifyError("Copy failed", (e as Error).message);
+                        }
                       }}
                     >
                       Copy template
@@ -316,7 +336,7 @@ export function CloudFormationPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedName, stacks, detailQ.data, panelOpenNonce, busy]);
+  }, [selectedName, stacks, detailQ.data, detailQ.isError, panelOpenNonce, busy, activeRegion]);
 
   const handleValidate = async () => {
     setBusy(true);
@@ -350,11 +370,13 @@ export function CloudFormationPage() {
         .split("\n")
         .map((l) => l.trim())
         .filter(Boolean);
-      lines.forEach((line, idx) => {
+      let paramIdx = 1;
+      lines.forEach((line) => {
         const eq = line.indexOf("=");
         if (eq > 0) {
-          params[`Parameters.member.${idx + 1}.ParameterKey`] = line.slice(0, eq).trim();
-          params[`Parameters.member.${idx + 1}.ParameterValue`] = line.slice(eq + 1).trim();
+          params[`Parameters.member.${paramIdx}.ParameterKey`] = line.slice(0, eq).trim();
+          params[`Parameters.member.${paramIdx}.ParameterValue`] = line.slice(eq + 1).trim();
+          paramIdx += 1;
         }
       });
       await awsQuery("cloudformation", "CreateStack", params, activeRegion);

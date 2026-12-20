@@ -94,26 +94,40 @@ func extractEscapedID(rawPath, prefix string) (string, bool) {
 	return unesc, true
 }
 
-func azIDFromName(az string) string {
+func stripEFSVersionPrefix(rawPath string) string {
+	if strings.HasPrefix(rawPath, "/2015-02-01/") {
+		return strings.TrimPrefix(rawPath, "/2015-02-01")
+	}
+	if strings.HasPrefix(rawPath, "/2019-07-01/") {
+		return strings.TrimPrefix(rawPath, "/2019-07-01")
+	}
+	return rawPath
+}
+
+func azIDFromName(region, az string) string {
+	shortReg := "use1"
+	if parts := strings.Split(region, "-"); len(parts) >= 3 && len(parts[0]) >= 2 && len(parts[1]) >= 1 {
+		shortReg = parts[0][:2] + parts[1][:1] + parts[2]
+	}
 	if az == "" {
-		return "use1-az1"
+		return shortReg + "-az1"
 	}
 	suffix := az[len(az)-1:]
 	switch suffix {
 	case "a":
-		return "use1-az1"
+		return shortReg + "-az1"
 	case "b":
-		return "use1-az2"
+		return shortReg + "-az2"
 	case "c":
-		return "use1-az3"
+		return shortReg + "-az3"
 	case "d":
-		return "use1-az4"
+		return shortReg + "-az4"
 	case "e":
-		return "use1-az5"
+		return shortReg + "-az5"
 	case "f":
-		return "use1-az6"
+		return shortReg + "-az6"
 	default:
-		return "use1-az1"
+		return shortReg + "-az1"
 	}
 }
 
@@ -125,7 +139,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	sid := caller.SessionID
 	acct := caller.AccountID
 	reg := p.Region
-	rawPath := strings.TrimRight(r.URL.EscapedPath(), "/")
+	rawPath := stripEFSVersionPrefix(strings.TrimRight(r.URL.EscapedPath(), "/"))
 
 	switch p.Operation {
 	case "CreateMountTarget":
@@ -135,7 +149,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		s.handleDescribeMountTargets(w, r, sid, acct, reg)
 		return true
 	case "DeleteMountTarget":
-		mtID, ok := extractEscapedID(rawPath, "/2015-02-01/mount-targets/")
+		mtID, ok := extractEscapedID(rawPath, "/mount-targets/")
 		if !ok || !validMTIDRe.MatchString(mtID) {
 			writeEFSError(w, http.StatusBadRequest, "BadRequest", "invalid mount target ID")
 			return true
@@ -159,7 +173,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		w.WriteHeader(http.StatusNoContent)
 		return true
 	case "DescribeMountTargetSecurityGroups":
-		mtID, ok := extractEscapedID(strings.TrimSuffix(rawPath, "/security-groups"), "/2015-02-01/mount-targets/")
+		mtID, ok := extractEscapedID(strings.TrimSuffix(rawPath, "/security-groups"), "/mount-targets/")
 		if !ok || !validMTIDRe.MatchString(mtID) {
 			writeEFSError(w, http.StatusBadRequest, "BadRequest", "invalid mount target ID")
 			return true
@@ -181,7 +195,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		writeJSON(w, http.StatusOK, map[string]any{"SecurityGroups": sgs})
 		return true
 	case "ModifyMountTargetSecurityGroups":
-		mtID, ok := extractEscapedID(strings.TrimSuffix(rawPath, "/security-groups"), "/2015-02-01/mount-targets/")
+		mtID, ok := extractEscapedID(strings.TrimSuffix(rawPath, "/security-groups"), "/mount-targets/")
 		if !ok || !validMTIDRe.MatchString(mtID) {
 			writeEFSError(w, http.StatusBadRequest, "BadRequest", "invalid mount target ID")
 			return true
@@ -191,6 +205,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		if err := json.Unmarshal(p.RawBody, &req); err != nil {
 			writeEFSError(w, http.StatusBadRequest, "BadRequest", "invalid request body")
+			return true
+		}
+		if len(req.SecurityGroups) < 1 || len(req.SecurityGroups) > 5 {
+			writeEFSError(w, http.StatusBadRequest, "InvalidParameter", "SecurityGroups must contain between 1 and 5 security group IDs")
 			return true
 		}
 		s.writeMu.Lock()
@@ -217,12 +235,14 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		w.WriteHeader(http.StatusNoContent)
 		return true
 	case "DeleteFileSystem":
-		fsID, ok := extractEscapedID(rawPath, "/2015-02-01/file-systems/")
+		fsID, ok := extractEscapedID(rawPath, "/file-systems/")
 		if !ok {
 			writeEFSError(w, http.StatusBadRequest, "BadRequest", "invalid file system ID")
 			return true
 		}
+		s.writeMu.Lock()
 		all, err := ec2cp.ListTypedByAccount[storedMountTarget](ctx, s.ec2Store, sid, acct, mtKind)
+		s.writeMu.Unlock()
 		if err != nil {
 			writeEFSError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 			return true
@@ -315,12 +335,16 @@ func (s *Service) handleCreateMountTarget(w http.ResponseWriter, r *http.Request
 	ipAddr := strings.TrimSpace(req.IpAddress)
 	if ipAddr != "" {
 		parsedIP, err := netip.ParseAddr(ipAddr)
-		if err != nil || !parsedIP.Is4() {
+		if err != nil || !parsedIP.Is4() || parsedIP.Is4In6() {
 			writeEFSError(w, http.StatusBadRequest, "BadRequest", "invalid IPv4 IpAddress")
 			return
 		}
 		prefix, err := netip.ParsePrefix(sub.CidrBlock)
-		if err != nil || !prefix.Contains(parsedIP) {
+		if err != nil || !prefix.Addr().Is4() || prefix.Bits() < 1 || prefix.Bits() > 30 {
+			writeEFSError(w, http.StatusBadRequest, "BadRequest", "invalid or unusable subnet CIDR "+sub.CidrBlock)
+			return
+		}
+		if !prefix.Contains(parsedIP) {
 			writeEFSError(w, http.StatusBadRequest, "BadRequest", "IpAddress is outside subnet CIDR "+sub.CidrBlock)
 			return
 		}
@@ -328,18 +352,16 @@ func (s *Service) handleCreateMountTarget(w http.ResponseWriter, r *http.Request
 			writeEFSError(w, http.StatusBadRequest, "BadRequest", "IpAddress is reserved by VPC subnet")
 			return
 		}
-		if prefix.Bits() >= 1 && prefix.Bits() <= 30 {
-			masked := prefix.Masked().Addr().As4()
-			hostBits := uint32(32 - prefix.Bits())
-			base := uint32(masked[0])<<24 | uint32(masked[1])<<16 | uint32(masked[2])<<8 | uint32(masked[3])
-			bcast := base | ((uint32(1) << hostBits) - 1)
-			gw := bcast - 1
-			gwStr := netip.AddrFrom4([4]byte{byte(gw >> 24), byte(gw >> 16), byte(gw >> 8), byte(gw)}).String()
-			bcastStr := netip.AddrFrom4([4]byte{byte(bcast >> 24), byte(bcast >> 16), byte(bcast >> 8), byte(bcast)}).String()
-			if ipAddr == prefix.Masked().Addr().String() || ipAddr == bcastStr || ipAddr == gwStr {
-				writeEFSError(w, http.StatusBadRequest, "BadRequest", "IpAddress is reserved by VPC subnet")
-				return
-			}
+		masked := prefix.Masked().Addr().As4()
+		hostBits := uint32(32 - prefix.Bits())
+		base := uint32(masked[0])<<24 | uint32(masked[1])<<16 | uint32(masked[2])<<8 | uint32(masked[3])
+		bcast := base | ((uint32(1) << hostBits) - 1)
+		gw := bcast - 1
+		gwStr := netip.AddrFrom4([4]byte{byte(gw >> 24), byte(gw >> 16), byte(gw >> 8), byte(gw)}).String()
+		bcastStr := netip.AddrFrom4([4]byte{byte(bcast >> 24), byte(bcast >> 16), byte(bcast >> 8), byte(bcast)}).String()
+		if ipAddr == prefix.Masked().Addr().String() || ipAddr == bcastStr || ipAddr == gwStr {
+			writeEFSError(w, http.StatusBadRequest, "BadRequest", "IpAddress is reserved by VPC subnet")
+			return
 		}
 		if used[ipAddr] {
 			writeEFSError(w, http.StatusBadRequest, "IpAddressInUse", "IP address "+ipAddr+" is already in use")
@@ -361,7 +383,11 @@ func (s *Service) handleCreateMountTarget(w http.ResponseWriter, r *http.Request
 			return
 		}
 	} else {
-		allSGs, _ := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, s.ec2Store, sid, acct, "sg")
+		allSGs, err := ec2cp.ListTypedByAccount[ec2cp.SecurityGroup](ctx, s.ec2Store, sid, acct, "sg")
+		if err != nil {
+			writeEFSError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+			return
+		}
 		for _, sg := range allSGs {
 			if sg.Region == reg && sg.VpcID == sub.VpcID && sg.Name == "default" {
 				sgs = []string{sg.ID}
@@ -383,7 +409,7 @@ func (s *Service) handleCreateMountTarget(w http.ResponseWriter, r *http.Request
 			LifeCycleState:       "available",
 			IpAddress:            ipAddr,
 			NetworkInterfaceId:   newID("eni"),
-			AvailabilityZoneId:   azIDFromName(sub.AvailabilityZone),
+			AvailabilityZoneId:   azIDFromName(reg, sub.AvailabilityZone),
 			AvailabilityZoneName: sub.AvailabilityZone,
 			VpcId:                sub.VpcID,
 		},
@@ -429,21 +455,21 @@ func (s *Service) handleDescribeMountTargets(w http.ResponseWriter, r *http.Requ
 }
 
 // MountTargetCounts returns mount target counts per FileSystemId for (sid, accountID, region).
-func (s *Service) MountTargetCounts(ctx context.Context, sid, accountID, region string) map[string]int {
+func (s *Service) MountTargetCounts(ctx context.Context, sid, accountID, region string) (map[string]int, error) {
 	counts := map[string]int{}
 	if s == nil || s.ec2Store == nil {
-		return counts
+		return counts, nil
 	}
 	all, err := ec2cp.ListTypedByAccount[storedMountTarget](ctx, s.ec2Store, sid, accountID, mtKind)
 	if err != nil {
-		return counts
+		return nil, err
 	}
 	for _, mt := range all {
 		if mt.Region == region {
 			counts[mt.FileSystemId]++
 		}
 	}
-	return counts
+	return counts, nil
 }
 
 // TransformEFSResponse injects accurate NumberOfMountTargets from Go's efsmt overlay
@@ -460,7 +486,10 @@ func TransformEFSResponse(ctx context.Context, s *Service, p *gateway.ParsedRequ
 	if !ok {
 		return body
 	}
-	counts := s.MountTargetCounts(ctx, sid, accountID, p.Region)
+	counts, err := s.MountTargetCounts(ctx, sid, accountID, p.Region)
+	if err != nil {
+		return body
+	}
 	changed := false
 	for _, item := range rawList {
 		fs, ok := item.(map[string]any)
