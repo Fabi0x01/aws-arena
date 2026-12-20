@@ -138,7 +138,7 @@ echo "[verify-m19] 1. Building and starting stack via setup.sh -y..."
 "$ROOT/setup.sh" -y
 wait_for_stack 45
 
-echo "[verify-m19] 2. Verifying SQLite WAL mode, user_version=2, and query index plans..."
+echo "[verify-m19] 2. Verifying SQLite WAL mode, user_version>=2, and query index plans..."
 if [ ! -f "$DB_PATH" ]; then
   echo "FAIL: expected SQLite database at $DB_PATH" >&2
   exit 1
@@ -155,7 +155,7 @@ try:
     assert str(journal_mode).lower() == "wal", f"expected journal_mode=wal, got {journal_mode!r}"
 
     user_version = conn.execute("PRAGMA user_version;").fetchone()[0]
-    assert int(user_version) == 2, f"expected user_version=2, got {user_version!r}"
+    assert int(user_version) >= 2, f"expected user_version>=2, got {user_version!r}"
 
     plans = [
         (

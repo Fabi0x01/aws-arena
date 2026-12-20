@@ -38,10 +38,14 @@ type ParsedRequest struct {
 }
 
 func iamActionPrefix(svc string) string {
-	if svc == "monitoring" {
+	switch svc {
+	case "monitoring":
 		return "cloudwatch"
+	case "tagging":
+		return "tag"
+	default:
+		return svc
 	}
-	return svc
 }
 
 func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
@@ -291,6 +295,9 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		if err := classifyEFS(r, p); err != nil {
 			return nil, err
 		}
+		return p, nil
+	}
+	if classifyM20REST(svc, r, p) {
 		return p, nil
 	}
 

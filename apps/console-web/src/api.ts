@@ -44,6 +44,8 @@ export interface SessionInfo {
   session_id: string;
   account_id: string;
   management_account_id?: string;
+  organization_id?: string;
+  access_portal?: boolean;
   accounts?: AccountOption[];
   regions: string[];
   active_region?: string;
@@ -51,6 +53,55 @@ export interface SessionInfo {
   principal_arn: string;
   expires_at: string;
   cli_env: string;
+}
+
+export interface AccessPortalProfile {
+  role_name: string;
+  display_name: string;
+  role_arn: string;
+  source: "management" | "org" | "sso" | "iam" | string;
+  permission_set_arn?: string;
+  managed_policies?: string[];
+}
+
+export interface AccessPortalAccount {
+  id: string;
+  name: string;
+  email: string;
+  status: string;
+  parent_id?: string;
+  ou_path: string;
+  control_tower_governed: boolean;
+  enabled_controls_count: number;
+  scps: string[];
+  profiles: AccessPortalProfile[];
+}
+
+export interface AccessPortalData {
+  organization: {
+    id: string;
+    arn: string;
+    master_account_id: string;
+    feature_set: string;
+  } | null;
+  identity_store_id: string;
+  portal_user: string;
+  landing_zone: {
+    status: string;
+    regions: string[];
+  } | null;
+  accounts: AccessPortalAccount[];
+}
+
+export interface AccessPortalCredentials {
+  account_id: string;
+  principal_arn: string;
+  access_key_id: string;
+  secret_access_key: string;
+  session_token?: string;
+  expires_at?: string;
+  cli_env: string;
+  credentials_ini: string;
 }
 
 export interface SearchResultItem {
@@ -1823,3 +1874,12 @@ export function formatAuditAction(ev: { service?: string; action?: string }): st
 
 export const fetchHomeWidgets = (region?: string) =>
   apiGet<HomeWidgetsResponse>(withRegion("/api/console/home-widgets", region));
+
+export const fetchAccessPortal = () =>
+  apiGet<AccessPortalData>("/api/console/access-portal");
+
+export const fetchAccessPortalCredentials = (body: {
+  account_id: string;
+  role_arn?: string;
+  role_name?: string;
+}) => apiPost<AccessPortalCredentials>("/api/console/access-portal/credentials", body);

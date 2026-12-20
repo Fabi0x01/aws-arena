@@ -6,7 +6,7 @@ import (
 )
 
 // CurrentSchemaVersion is the monotonic PRAGMA user_version targeted by this binary.
-const CurrentSchemaVersion = 2
+const CurrentSchemaVersion = 3
 
 var v1IndexStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_audit_events_session_acct_id ON audit_events(session_id, account_id, id DESC)`,
@@ -81,6 +81,130 @@ CREATE TABLE IF NOT EXISTS bridge_state (
 );
 `
 
+var v3TablesSQL = `
+CREATE TABLE IF NOT EXISTS sso_instances (
+    session_id TEXT NOT NULL,
+    instance_arn TEXT NOT NULL,
+    identity_store_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, instance_arn)
+);
+
+CREATE TABLE IF NOT EXISTS sso_identities (
+    session_id TEXT NOT NULL,
+    identity_store_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, identity_store_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_sso_identities_kind_name ON sso_identities(session_id, identity_store_id, kind, name);
+
+CREATE TABLE IF NOT EXISTS sso_memberships (
+    session_id TEXT NOT NULL,
+    identity_store_id TEXT NOT NULL,
+    membership_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    member_user_id TEXT NOT NULL,
+    PRIMARY KEY (session_id, identity_store_id, membership_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sso_memberships_group ON sso_memberships(session_id, identity_store_id, group_id);
+CREATE INDEX IF NOT EXISTS idx_sso_memberships_user ON sso_memberships(session_id, identity_store_id, member_user_id);
+
+CREATE TABLE IF NOT EXISTS sso_permission_sets (
+    session_id TEXT NOT NULL,
+    instance_arn TEXT NOT NULL,
+    permission_set_arn TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, permission_set_arn)
+);
+
+CREATE TABLE IF NOT EXISTS sso_account_assignments (
+    session_id TEXT NOT NULL,
+    instance_arn TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    permission_set_arn TEXT NOT NULL,
+    principal_type TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    role_arn TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, instance_arn, account_id, permission_set_arn, principal_type, principal_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sso_assignments_acct_ps ON sso_account_assignments(session_id, account_id, permission_set_arn);
+
+CREATE TABLE IF NOT EXISTS billing_budgets (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    budget_name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    notifications_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, budget_name)
+);
+
+CREATE TABLE IF NOT EXISTS resource_groups (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    name TEXT NOT NULL,
+    arn TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, arn)
+);
+CREATE INDEX IF NOT EXISTS idx_resource_groups_acct_reg ON resource_groups(session_id, account_id, region);
+
+CREATE TABLE IF NOT EXISTS resource_tags_overlay (
+    session_id TEXT NOT NULL,
+    resource_arn TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, resource_arn, key)
+);
+
+CREATE TABLE IF NOT EXISTS ram_resource_shares (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    share_arn TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, share_arn)
+);
+CREATE INDEX IF NOT EXISTS idx_ram_shares_acct_reg ON ram_resource_shares(session_id, account_id, region);
+
+CREATE TABLE IF NOT EXISTS ram_associations (
+    session_id TEXT NOT NULL,
+    share_arn TEXT NOT NULL,
+    association_type TEXT NOT NULL,
+    associated_entity TEXT NOT NULL,
+    resource_type TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ASSOCIATED',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, share_arn, association_type, associated_entity)
+);
+CREATE INDEX IF NOT EXISTS idx_ram_assoc_entity ON ram_associations(session_id, association_type, associated_entity);
+
+CREATE TABLE IF NOT EXISTS sechub_state (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, key)
+);
+`
+
 func runMigrations(sqldb *sql.DB) error {
 	var ver int
 	if err := sqldb.QueryRow(`PRAGMA user_version;`).Scan(&ver); err != nil {
@@ -104,6 +228,13 @@ func runMigrations(sqldb *sql.DB) error {
 	if ver < 2 {
 		if err := migrateV1ToV2(sqldb); err != nil {
 			return fmt.Errorf("migrate v1->v2: %w", err)
+		}
+		ver = 2
+	}
+
+	if ver < 3 {
+		if err := migrateV2ToV3(sqldb); err != nil {
+			return fmt.Errorf("migrate v2->v3: %w", err)
 		}
 	}
 
@@ -145,6 +276,19 @@ func migrateV1ToV2(sqldb *sql.DB) error {
 	}
 	if _, err := sqldb.Exec(`PRAGMA user_version = 2;`); err != nil {
 		return fmt.Errorf("set user_version=2: %w", err)
+	}
+	return nil
+}
+
+func migrateV2ToV3(sqldb *sql.DB) error {
+	if err := addColumnIfMissing(sqldb, "sessions", "bootstrap_org", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if _, err := sqldb.Exec(v3TablesSQL); err != nil {
+		return fmt.Errorf("create v3 tables: %w", err)
+	}
+	if _, err := sqldb.Exec(`PRAGMA user_version = 3;`); err != nil {
+		return fmt.Errorf("set user_version=3: %w", err)
 	}
 	return nil
 }

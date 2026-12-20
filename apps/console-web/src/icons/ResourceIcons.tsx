@@ -90,6 +90,9 @@ export type ResourceIconType =
   | "access-point"
   | "cfn-stack"
   | "cfn-changeset"
+  | "reachability-analyzer"
+  | "mq-broker"
+  | "redshift-cluster"
   | string;
 
 const RES_COLORS: Record<string, string> = {
@@ -138,6 +141,9 @@ const RES_COLORS: Record<string, string> = {
   "event-bus": "#E7157B",
   rule: "#E7157B",
   "state-machine": "#E7157B",
+  "reachability-analyzer": "#8C4FFF",
+  "mq-broker": "#E7157B",
+  "redshift-cluster": "#8C4FFF",
   account: "#E7157B",
   ou: "#E7157B",
   parameter: "#E7157B",

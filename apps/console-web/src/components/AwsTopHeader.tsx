@@ -1111,6 +1111,16 @@ export function AwsTopHeader({
                   type="button"
                   className="aws-popover-item"
                   onClick={() => {
+                    navigate("portal", "accounts");
+                    setOpenPopover(null);
+                  }}
+                >
+                  <span>AWS access portal</span>
+                </button>
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => {
                     onOpenSwitchRole();
                     setOpenPopover(null);
                   }}

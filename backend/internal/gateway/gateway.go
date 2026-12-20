@@ -117,6 +117,9 @@ type Gateway struct {
 
 	clientMu sync.RWMutex
 	clients  map[string]*http.Client
+
+	netSyncMu sync.Mutex
+	netMaps   map[string]*emuNetMap
 }
 
 func New(cfg Config, sm *arena.SessionManager, stsSvc *sts.Service, iamSvc *iam.Service, iamStore *iam.Store, eval *iam.Evaluator, emu *emulator.Manager, store *db.Store, extra map[string]ServiceHandler) *Gateway {
@@ -229,11 +232,15 @@ func (g *Gateway) RegisterService(service string, h ServiceHandler) {
 
 func (g *Gateway) ResetClients() {
 	g.clientMu.Lock()
-	defer g.clientMu.Unlock()
 	for id, c := range g.clients {
 		c.CloseIdleConnections()
 		delete(g.clients, id)
 	}
+	g.clientMu.Unlock()
+
+	g.netSyncMu.Lock()
+	g.netMaps = nil
+	g.netSyncMu.Unlock()
 }
 
 // SetAuditWriter registers an asynchronous AuditWriter batcher for gateway audit events.
@@ -1333,6 +1340,11 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	}
 	if !skipRewrite {
 		normBody = NormalizeAccountID(normBody, reqCT, accountID, emulatorDefaultAccount)
+		if p.Service == "sqs" && accountID != "" && accountID != emulatorDefaultAccount {
+			normBody = bytes.ReplaceAll(normBody, []byte("/"+accountID+"/"), []byte("/"+emulatorDefaultAccount+"/"))
+			normBody = bytes.ReplaceAll(normBody, []byte("%2F"+accountID+"%2F"), []byte("%2F"+emulatorDefaultAccount+"%2F"))
+		}
+		normBody = g.syncAndRewriteNetworkRequest(r.Context(), inst, p, sid, normBody)
 	}
 
 	reqPath := r.URL.EscapedPath()
@@ -1405,6 +1417,10 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	if !skipRewrite {
 		origLen := len(respBody)
 		rewritten := NormalizeAccountID(respBody, resp.Header.Get("Content-Type"), emulatorDefaultAccount, accountID)
+		if p.Service == "sqs" && accountID != "" && accountID != emulatorDefaultAccount {
+			rewritten = bytes.ReplaceAll(rewritten, []byte("/"+emulatorDefaultAccount+"/"), []byte("/"+accountID+"/"))
+		}
+		rewritten = g.rewriteNetworkResponse(inst, p, rewritten)
 		if !bytes.Equal(rewritten, respBody) || len(rewritten) != origLen {
 			resp.Header.Del("X-Amz-Crc32")
 			resp.Header.Del("Content-Md5")
@@ -1522,7 +1538,8 @@ func writeServiceProtocolError(w http.ResponseWriter, service, protocol string, 
 
 func isGlobalService(service string) bool {
 	switch service {
-	case "iam", "sts", "organizations", "cloudfront", "route53", "controltower":
+	case "iam", "sts", "organizations", "cloudfront", "route53", "controltower",
+		"ce", "budgets", "billing", "freetier":
 		return true
 	default:
 		return false

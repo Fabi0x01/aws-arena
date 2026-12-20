@@ -60,6 +60,28 @@ func (s *Store) GetPrincipal(ctx context.Context, sessionID, arn string) (*Princ
 	return &p, nil
 }
 
+// ResolveRoleARN returns the exact ARN for roleName in accountID, falling back
+// to path-qualified roles (e.g., /aws-reserved/sso.amazonaws.com/AWSReservedSSO_...)
+// when the root-path ARN does not exist.
+func (s *Store) ResolveRoleARN(ctx context.Context, sessionID, accountID, roleName string) string {
+	exact := fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, roleName)
+	var arn string
+	err := s.db.ReadDB().QueryRowContext(ctx,
+		`SELECT arn FROM iam_principals WHERE session_id=? AND arn=?`, sessionID, exact,
+	).Scan(&arn)
+	if err == nil && arn != "" {
+		return arn
+	}
+	err = s.db.ReadDB().QueryRowContext(ctx,
+		`SELECT arn FROM iam_principals WHERE session_id=? AND account_id=? AND kind='role' AND name=? LIMIT 1`,
+		sessionID, accountID, roleName,
+	).Scan(&arn)
+	if err == nil && arn != "" {
+		return arn
+	}
+	return exact
+}
+
 func (s *Store) ListPrincipalsByAccount(ctx context.Context, sessionID, accountID, kind string) ([]Principal, error) {
 	q := `SELECT data_json FROM iam_principals WHERE session_id=? AND account_id=?`
 	args := []any{sessionID, accountID}

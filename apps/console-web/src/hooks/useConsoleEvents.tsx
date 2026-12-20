@@ -85,7 +85,7 @@ export function isWriteAction(action: string): boolean {
 export const SERVICE_QUERY_KEYS: Record<string, string[]> = {
   ec2: ["ec2-instances", "ec2-launch-templates", "ec2-volumes", "vpc", "tgw-overview", "home-counts", "home-widgets"],
   vpc: ["vpc", "tgw-overview", "home-counts", "home-widgets"],
-  iam: ["iam", "iam-policy-detail", "iam-roles", "home-counts", "home-widgets"],
+  iam: ["iam", "iam-policy-detail", "iam-roles", "home-counts", "home-widgets", "console/access-portal"],
   sts: ["session", "iam", "home-widgets"],
   ecs: ["ecs-overview", "home-counts", "home-widgets"],
   eks: ["eks-overview", "eks-workloads", "home-counts", "home-widgets"],
@@ -129,8 +129,11 @@ export const SERVICE_QUERY_KEYS: Record<string, string[]> = {
   ],
   logs: ["cw-overview", "cw-events", "cw-mf", "cw-streams", "lambda-logs"],
   cloudtrail: ["cloudtrail-trails", "cloudtrail-detail", "cloudtrail-events"],
-  organizations: ["organizations", "home-counts", "home-widgets"],
-  controltower: ["controltower", "organizations", "home-widgets"],
+  organizations: ["organizations", "home-counts", "home-widgets", "console/access-portal"],
+  controltower: ["controltower", "organizations", "home-widgets", "console/access-portal"],
+  sso: ["sso", "console/access-portal", "iam-roles"],
+  "sso-admin": ["sso", "console/access-portal", "iam-roles"],
+  identitystore: ["sso", "console/access-portal"],
   rds: ["data", "rds-extras", "home-counts", "home-widgets"],
   elasticache: ["data", "elasticache-extras", "home-counts", "home-widgets"],
   dynamodb: ["data", "ddb-detail", "ddb-backups", "home-counts", "home-widgets"],
@@ -166,6 +169,29 @@ export const SERVICE_QUERY_KEYS: Record<string, string[]> = {
   ssm: ["ops", "ssm-commands", "ssm-param-hist", "home-counts", "home-widgets"],
   secretsmanager: ["ops", "secret-detail", "home-counts", "home-widgets"],
   kms: ["kms-keys", "kms-key", "home-counts", "home-widgets"],
+  // M20 services & aliases
+  appsync: ["appsync", "home-counts", "home-widgets"],
+  pipes: ["eventbridge-pipes", "eventbridge-rules", "home-widgets"],
+  ses: ["ses", "home-counts", "home-widgets"],
+  sesv2: ["ses", "home-counts", "home-widgets"],
+  kafka: ["msk", "home-counts", "home-widgets"],
+  msk: ["msk", "home-counts", "home-widgets"],
+  mq: ["mq", "home-counts", "home-widgets"],
+  route53resolver: ["route53-resolver", "route53-overview", "home-widgets"],
+  codedeploy: ["codedeploy", "home-counts", "home-widgets"],
+  batch: ["batch", "home-counts", "home-widgets"],
+  redshift: ["redshift", "home-counts", "home-widgets"],
+  appconfig: ["appconfig", "home-counts", "home-widgets"],
+  identitycenter: ["sso", "console/access-portal", "iam-roles"],
+  ce: ["billing", "home-widgets"],
+  budgets: ["billing", "home-widgets"],
+  billing: ["billing", "home-widgets"],
+  freetier: ["billing", "home-widgets"],
+  tagging: ["resource-groups", "home-widgets"],
+  resourcegroupstaggingapi: ["resource-groups", "home-widgets"],
+  "resource-groups": ["resource-groups", "home-widgets"],
+  ram: ["ram", "vpc", "tgw-overview", "home-widgets"],
+  securityhub: ["securityhub", "home-widgets"],
 };
 
 const DEFAULT_CONTEXT: ConsoleEventsContextValue = {
@@ -281,7 +307,7 @@ export function ConsoleEventsProvider({
         const toInvalidate = Array.from(pendingPrefixes);
         pendingPrefixes.clear();
         for (const prefix of toInvalidate) {
-          qc.invalidateQueries({ queryKey: [prefix] });
+          qc.invalidateQueries({ queryKey: prefix.includes("/") ? prefix.split("/") : [prefix] });
         }
       }, INVALIDATE_DEBOUNCE_MS);
     };

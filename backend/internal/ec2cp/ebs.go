@@ -48,6 +48,14 @@ func resourceKindFromID(resID string) (kind, resType string, ok bool) {
 		return "image", "image", true
 	case strings.HasPrefix(resID, "fl-"):
 		return "flowlog", "vpc-flow-log", true
+	case strings.HasPrefix(resID, "tgw-attach-"):
+		return "tgw_attach", "transit-gateway-attachment", true
+	case strings.HasPrefix(resID, "tgw-rtb-"):
+		return "tgw_rtb", "transit-gateway-route-table", true
+	case strings.HasPrefix(resID, "tgw-"):
+		return "tgw", "transit-gateway", true
+	case strings.HasPrefix(resID, "lt-"):
+		return "launch_template", "launch-template", true
 	default:
 		return "", "", false
 	}
@@ -174,6 +182,30 @@ func (s *Service) mutateResourceTags(ctx context.Context, sid, acct, fallbackReg
 		}
 	case "flowlog":
 		var v FlowLog
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
+			applyTagUpdate(&v.Tags, setTags, delKeys)
+			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
+		}
+	case "tgw":
+		var v TransitGateway
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
+			applyTagUpdate(&v.Tags, setTags, delKeys)
+			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
+		}
+	case "tgw_attach":
+		var v TransitGatewayVpcAttachment
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
+			applyTagUpdate(&v.Tags, setTags, delKeys)
+			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
+		}
+	case "tgw_rtb":
+		var v TransitGatewayRouteTable
+		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
+			applyTagUpdate(&v.Tags, setTags, delKeys)
+			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
+		}
+	case "launch_template":
+		var v LaunchTemplate
 		if ok, _ := s.store.Get(ctx, sid, kind, resID, &v); ok && ownsAccount(v.AccountID, acct) && sameReg(v.Region) {
 			applyTagUpdate(&v.Tags, setTags, delKeys)
 			_ = s.store.Put(ctx, sid, acct, keepReg(v.Region), kind, v.ID, v)
@@ -698,6 +730,26 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 		if list, err := ListTypedByAccount[FlowLog](ctx, s.store, sid, acct, "flowlog"); err == nil {
 			for _, x := range list {
 				emitTags(x.ID, "vpc-flow-log", x.Region, x.Tags)
+			}
+		}
+		if list, err := ListTypedByAccount[TransitGateway](ctx, s.store, sid, acct, "tgw"); err == nil {
+			for _, x := range list {
+				emitTags(x.ID, "transit-gateway", x.Region, x.Tags)
+			}
+		}
+		if list, err := ListTypedByAccount[TransitGatewayVpcAttachment](ctx, s.store, sid, acct, "tgw_attach"); err == nil {
+			for _, x := range list {
+				emitTags(x.ID, "transit-gateway-attachment", x.Region, x.Tags)
+			}
+		}
+		if list, err := ListTypedByAccount[TransitGatewayRouteTable](ctx, s.store, sid, acct, "tgw_rtb"); err == nil {
+			for _, x := range list {
+				emitTags(x.ID, "transit-gateway-route-table", x.Region, x.Tags)
+			}
+		}
+		if list, err := ListTypedByAccount[LaunchTemplate](ctx, s.store, sid, acct, "launch_template"); err == nil {
+			for _, x := range list {
+				emitTags(x.ID, "launch-template", x.Region, x.Tags)
 			}
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeTagsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><tagSet>%s</tagSet></DescribeTagsResponse>`, items.String()))

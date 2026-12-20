@@ -183,8 +183,8 @@ func TestM19MigrationsFromLegacyV0AndRejectsFutureVersion(t *testing.T) {
 	if err := st.ReadDB().QueryRow(`PRAGMA user_version;`).Scan(&ver); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if ver != 2 {
-		t.Fatalf("expected migrated user_version=2, got %d", ver)
+	if ver != CurrentSchemaVersion {
+		t.Fatalf("expected migrated user_version=%d, got %d", CurrentSchemaVersion, ver)
 	}
 
 	// Verify preserved rows + new columns have defaults.

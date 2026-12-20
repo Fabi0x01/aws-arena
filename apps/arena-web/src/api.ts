@@ -24,6 +24,7 @@ export interface Session {
   regions: string[];
   air_gapped?: boolean;
   persistent?: boolean;
+  bootstrap_org?: boolean;
   paused_at?: string;
   started_at?: string;
 }
@@ -143,7 +144,7 @@ export async function startSession(
   scenarioId: string,
   airGapped: boolean,
   replace = true,
-  options?: { persistent?: boolean; name?: string },
+  options?: { persistent?: boolean; name?: string; bootstrap_org?: boolean },
 ) {
   const body: Record<string, unknown> = {
     scenario_id: scenarioId,
@@ -156,6 +157,9 @@ export async function startSession(
     if (trimmedName) {
       body.name = trimmedName;
     }
+  }
+  if (options?.bootstrap_org !== undefined) {
+    body.bootstrap_org = options.bootstrap_org;
   }
   const res = await checkOK(await fetch("/api/arena/sessions", {
     method: "POST",

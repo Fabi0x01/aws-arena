@@ -53,6 +53,17 @@ var sessionScopedEphemeralTables = []string{
 	"cloudtrail_delivery_watermarks",
 	"bridge_state",
 	"session_snapshots",
+	"sso_instances",
+	"sso_identities",
+	"sso_memberships",
+	"sso_permission_sets",
+	"sso_account_assignments",
+	"billing_budgets",
+	"resource_groups",
+	"resource_tags_overlay",
+	"ram_resource_shares",
+	"ram_associations",
+	"sechub_state",
 }
 
 // Store wraps the local SQLite WAL database used by aws-arena-core with

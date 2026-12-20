@@ -35,7 +35,9 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
+	"github.com/Fabi0x01/aws-arena/backend/internal/securityhub"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sso"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
 	"golang.org/x/sync/errgroup"
@@ -105,6 +107,8 @@ type Deps struct {
 	Edge          *edge.Bridge
 	Terminal      *terminal.Handler
 	SSM           *ssm.Service
+	SSO           *sso.Service
+	SecurityHub   *securityhub.Service
 	Events        *events.Broker
 	DefaultCaller func(sessionID string) *sts.CallerIdentity
 }
@@ -123,6 +127,7 @@ func New(deps Deps) *Handler {
 
 func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /api/console/events", h.handleEventsSSE)
+	h.registerAccessPortalRoutes()
 
 	h.mux.HandleFunc("GET /api/console/capabilities", func(w http.ResponseWriter, _ *http.Request) {
 		raw, err := h.deps.Registry.MarshalJSON()
@@ -184,10 +189,18 @@ func (h *Handler) routes() {
 		if caller != nil && strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
 			cliEnv += " AWS_SESSION_TOKEN=" + caller.SessionToken
 		}
+		orgID := ""
+		if h.deps.Orgs != nil {
+			if org, err := h.deps.Orgs.Store().GetOrganization(r.Context(), sess.ID); err == nil && org != nil {
+				orgID = org.ID
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"session_id":            sess.ID,
 			"account_id":            activeAcct,
 			"management_account_id": sess.AccountID,
+			"organization_id":       orgID,
+			"access_portal":         sess.BootstrapOrg,
 			"accounts":              accounts,
 			"regions":               sess.Regions,
 			"active_region":         activeReg,
@@ -1712,7 +1725,7 @@ func (h *Handler) routes() {
 		if svcLower == "s3" || svcLower == "cloudfront" {
 			// Global emulator-backed services always execute in the session's primary region.
 			reg = primaryRegion(sess)
-		} else if svcLower == "route53" {
+		} else if svcLower == "route53" || svcLower == "ce" || svcLower == "budgets" || svcLower == "billing" || svcLower == "freetier" {
 			reg = "us-east-1"
 		} else if svcLower == "wafv2" && reg == "us-east-1" && strings.Contains(req.Body, `"CLOUDFRONT"`) {
 			reg = "us-east-1"
@@ -1780,6 +1793,21 @@ func (h *Handler) routes() {
 		}
 		if !supported && classified.Service == "ec2" {
 			supported = h.deps.Registry.IsSupported("vpc", classified.Operation) || h.deps.Registry.IsSupported("vpce", classified.Operation) || h.deps.Registry.IsSupported("ebs", classified.Operation)
+		}
+		if !supported && classified.Service == "kafka" {
+			supported = h.deps.Registry.IsSupported("msk", classified.Operation)
+		}
+		if !supported && classified.Service == "ses" {
+			supported = h.deps.Registry.IsSupported("sesv2", classified.Operation)
+		}
+		if !supported && classified.Service == "tagging" {
+			supported = h.deps.Registry.IsSupported("resourcegroupstaggingapi", classified.Operation) || h.deps.Registry.IsSupported("resource-groups", classified.Operation)
+		}
+		if !supported && (classified.Service == "identitystore" || classified.Service == "sso") {
+			supported = h.deps.Registry.IsSupported("sso", classified.Operation) || h.deps.Registry.IsSupported("identitystore", classified.Operation)
+		}
+		if !supported && (classified.Service == "ce" || classified.Service == "budgets" || classified.Service == "billing" || classified.Service == "freetier") {
+			supported = h.deps.Registry.IsSupported("billing", classified.Operation)
 		}
 		if !supported {
 			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "operation not verified in Capability Registry"})
@@ -1883,6 +1911,14 @@ func mapSigV4Service(svc string) string {
 		return "es"
 	case "efs":
 		return "elasticfilesystem"
+	case "msk":
+		return "kafka"
+	case "sesv2":
+		return "ses"
+	case "identitycenter":
+		return "sso"
+	case "resourcegroupstaggingapi":
+		return "tagging"
 	default:
 		return strings.ToLower(svc)
 	}

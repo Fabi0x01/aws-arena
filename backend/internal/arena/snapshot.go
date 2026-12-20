@@ -20,7 +20,7 @@ import (
 
 const (
 	// SnapshotSchemaVersion is the current snapshot bundle format version.
-	SnapshotSchemaVersion = 2
+	SnapshotSchemaVersion = 3
 	// SnapshotScope honestly documents what is captured in control-plane snapshots.
 	SnapshotScope = "control-plane-sqlite"
 	// maxSnapshotUncompressedBytes bounds snapshot decompression against gzip bombs.
@@ -39,7 +39,7 @@ var snapshotExcluded = []string{
 	"EKS kind cluster etcd",
 }
 
-// snapshotControlPlaneTables lists all 28 session-scoped control-plane SQLite tables.
+// snapshotControlPlaneTables lists all 39 session-scoped control-plane SQLite tables.
 // Explicitly excludes scenario_runs (user progress) and audit_events (append-only audit trail).
 var snapshotControlPlaneTables = []string{
 	"iam_principals",
@@ -70,6 +70,17 @@ var snapshotControlPlaneTables = []string{
 	"ssm_commands",
 	"bridge_state",
 	"cloudtrail_delivery_watermarks",
+	"sso_instances",
+	"sso_identities",
+	"sso_memberships",
+	"sso_permission_sets",
+	"sso_account_assignments",
+	"billing_budgets",
+	"resource_groups",
+	"resource_tags_overlay",
+	"ram_resource_shares",
+	"ram_associations",
+	"sechub_state",
 }
 
 var snapshotAllowedTableSet = func() map[string]bool {

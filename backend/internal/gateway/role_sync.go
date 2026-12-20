@@ -205,6 +205,37 @@ func extractExecutionRoleARNs(r *http.Request, p *ParsedRequest, accountID strin
 			return nil
 		}
 		jsonKey = "iamrolearn"
+	case "pipes":
+		if p.Operation != "CreatePipe" && p.Operation != "UpdatePipe" {
+			return nil
+		}
+		jsonKey = "rolearn"
+	case "codedeploy":
+		if p.Operation != "CreateDeploymentGroup" && p.Operation != "UpdateDeploymentGroup" {
+			return nil
+		}
+		jsonKey = "servicerolearn"
+	case "appsync":
+		if p.Operation != "CreateDataSource" && p.Operation != "UpdateDataSource" {
+			return nil
+		}
+		jsonKey = "servicerolearn"
+	case "batch":
+		if p.Operation != "CreateComputeEnvironment" && p.Operation != "RegisterJobDefinition" {
+			return nil
+		}
+		var out []string
+		seen := map[string]bool{}
+		for _, k := range []string{"servicerole", "jobrolearn", "executionrolearn"} {
+			for _, arn := range extractAllJSONStringsByKey(body, k) {
+				arn = strings.TrimSpace(arn)
+				if arn != "" && !seen[arn] {
+					seen[arn] = true
+					out = append(out, arn)
+				}
+			}
+		}
+		return out
 	case "cloudformation":
 		if p.Operation != "CreateStack" && p.Operation != "UpdateStack" && p.Operation != "CreateChangeSet" {
 			return nil

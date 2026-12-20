@@ -261,6 +261,25 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeSubnets":
 		subs, _ := ListTypedByAccount[Subnet](ctx, s.store, sid, acct, "subnet")
+		if r := s.ramResolver(); r != nil {
+			seen := make(map[string]bool, len(subs))
+			for _, sub := range subs {
+				seen[sub.ID] = true
+			}
+			for _, arn := range r.SharedResourceARNs(ctx, sid, acct, reg, "subnet") {
+				if idx := strings.LastIndex(arn, "/"); idx >= 0 {
+					id := arn[idx+1:]
+					if seen[id] {
+						continue
+					}
+					var sharedSub Subnet
+					if ok, _ := s.store.Get(ctx, sid, "subnet", id, &sharedSub); ok {
+						seen[id] = true
+						subs = append(subs, sharedSub)
+					}
+				}
+			}
+		}
 		ids := parseListParam(f, "SubnetId")
 		filters := parseEC2Filters(f)
 		matched := make([]Subnet, 0, len(subs))
@@ -752,7 +771,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		tgwID := f.Get("TransitGatewayId")
 		if tgwID != "" {
 			var tgw TransitGateway
-			if ok, _ := s.store.Get(ctx, sid, "tgw", tgwID, &tgw); !ok || tgw.State == "deleted" || !ownsAccount(tgw.AccountID, acct) || (tgw.Region != "" && reg != "" && tgw.Region != reg) {
+			if ok, _ := s.store.Get(ctx, sid, "tgw", tgwID, &tgw); !ok || tgw.State == "deleted" || (!ownsAccount(tgw.AccountID, acct) && !s.isResourceSharedWith(ctx, sid, ec2ARN(tgw.Region, tgw.AccountID, "transit-gateway", tgw.ID), acct)) || (tgw.Region != "" && reg != "" && tgw.Region != reg) {
 				writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayID.NotFound", "transit gateway not found: "+tgwID)
 				return true
 			}

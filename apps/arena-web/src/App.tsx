@@ -57,6 +57,7 @@ export default function App() {
   const [cliEnv, setCliEnv] = useState("");
   const [airGapped, setAirGapped] = useState(false);
   const [persistent, setPersistent] = useState(false);
+  const [bootstrapOrg, setBootstrapOrg] = useState(true);
   const [sandboxName, setSandboxName] = useState("");
   const [launching, setLaunching] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -146,7 +147,7 @@ export default function App() {
 
   const handleStart = async (
     scenarioId: string,
-    opts?: { persistent?: boolean; name?: string },
+    opts?: { persistent?: boolean; name?: string; bootstrap_org?: boolean },
   ): Promise<boolean> => {
     setLaunching(true);
     setErrMsg(null);
@@ -342,6 +343,7 @@ export default function App() {
                                 void handleStart("", {
                                   persistent,
                                   name: persistent ? sandboxName : undefined,
+                                  bootstrap_org: bootstrapOrg,
                                 })
                               }
                             >
@@ -359,6 +361,9 @@ export default function App() {
                         </Checkbox>
                         <Checkbox checked={persistent} onChange={({ detail }) => setPersistent(detail.checked)}>
                           Persistent sandbox (pause/resume &amp; control-plane snapshots)
+                        </Checkbox>
+                        <Checkbox checked={bootstrapOrg} onChange={({ detail }) => setBootstrapOrg(detail.checked)}>
+                          Initialize AWS Organization &amp; Access Portal
                         </Checkbox>
                         {persistent && (
                           <FormField label="Sandbox name (optional)">

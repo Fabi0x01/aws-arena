@@ -14,11 +14,19 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
+// RAMShareResolver allows ec2cp to resolve cross-account RAM-shared Subnets and Transit Gateways.
+type RAMShareResolver interface {
+	SharedResourceARNs(ctx context.Context, sid, callerAcct, region, resourceType string) []string
+	IsSharedWith(ctx context.Context, sid, resourceARN, callerAcct string) bool
+}
+
 type Service struct {
 	store     *Store
 	iamStore  *iam.Store
 	eval      *iam.Evaluator
 	hostCIDRs func(ctx context.Context) ([]string, error)
+	ramMu     sync.RWMutex
+	ram       RAMShareResolver
 	events    chan ReconcileEvent
 	mu        sync.Mutex
 
@@ -40,6 +48,30 @@ func NewService(store *Store, iamStore *iam.Store, eval *iam.Evaluator, hostCIDR
 		hostCIDRs: hostCIDRs,
 		events:    make(chan ReconcileEvent, 256),
 	}
+}
+
+func (s *Service) SetRAMShareResolver(r RAMShareResolver) {
+	s.ramMu.Lock()
+	defer s.ramMu.Unlock()
+	s.ram = r
+}
+
+func (s *Service) ramResolver() RAMShareResolver {
+	s.ramMu.RLock()
+	defer s.ramMu.RUnlock()
+	return s.ram
+}
+
+func (s *Service) isResourceSharedWith(ctx context.Context, sid, arn, callerAcct string) bool {
+	r := s.ramResolver()
+	if r == nil || arn == "" || callerAcct == "" {
+		return false
+	}
+	return r.IsSharedWith(ctx, sid, arn, callerAcct)
+}
+
+func ec2ARN(region, accountID, resourceType, id string) string {
+	return fmt.Sprintf("arn:aws:ec2:%s:%s:%s/%s", region, accountID, resourceType, id)
 }
 
 func (s *Service) SetRebootHook(fn func(ctx context.Context, sessionID string, inst Instance) error) {
@@ -124,6 +156,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 	}
 	if s.handleTransitGateway(w, r, p, caller) {
+		return true
+	}
+	if s.handleNetworkInsights(w, r, p, caller) {
 		return true
 	}
 	return false

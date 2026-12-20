@@ -127,6 +127,9 @@ export function parseHashRoute(rawHash: string): ConsoleRoute {
     const tab = parts[1] ? safeDecode(parts[1]) : "user";
     return { service: "settings", view: tab === "account" ? "account" : "user" };
   }
+  if (first === "portal") {
+    return { service: "portal", view: "accounts" };
+  }
   if (LEGACY_ALIASES[first]) {
     return LEGACY_ALIASES[first];
   }
@@ -272,7 +275,7 @@ export function ConsoleProvider({
   const [recentlyVisited, setRecentlyVisited] = useState<string[]>(() => {
     const base = readList(RECENT_KEY, DEFAULT_RECENT);
     const initialSvc = initialRouteRef.current!.service;
-    if (initialSvc && initialSvc !== "home" && initialSvc !== "settings") {
+    if (initialSvc && initialSvc !== "home" && initialSvc !== "settings" && initialSvc !== "portal") {
       const updated = [initialSvc, ...base.filter((s) => s !== initialSvc)].slice(0, 8);
       writeList(RECENT_KEY, updated);
       return updated;
@@ -383,7 +386,7 @@ export function ConsoleProvider({
         if (!dirty.has("recently_visited") && isStringArray(data.recently_visited)) {
           const initialSvc = initialRouteRef.current?.service;
           const nextRecent =
-            initialSvc && initialSvc !== "home" && initialSvc !== "settings"
+            initialSvc && initialSvc !== "home" && initialSvc !== "settings" && initialSvc !== "portal"
               ? [initialSvc, ...data.recently_visited.filter((s) => s !== initialSvc)].slice(0, 8)
               : data.recently_visited;
           recentlyVisitedRef.current = nextRecent;
@@ -461,7 +464,7 @@ export function ConsoleProvider({
 
   const recordRecentService = useCallback(
     (service: string) => {
-      if (!service || service === "home" || service === "settings") return;
+      if (!service || service === "home" || service === "settings" || service === "portal") return;
       const prev = recentlyVisitedRef.current;
       if (prev[0] === service) return;
       const updated = [service, ...prev.filter((s) => s !== service)].slice(0, 8);

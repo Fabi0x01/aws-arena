@@ -67,6 +67,20 @@ const SERVICE_COLORS: Record<string, string> = {
   codecommit: "#3B48CC",
   codebuild: "#3B48CC",
   codepipeline: "#3B48CC",
+  // M20 services
+  appsync: "#E7157B",
+  ses: "#DD344C",
+  msk: "#8C4FFF",
+  mq: "#E7157B",
+  codedeploy: "#3B48CC",
+  batch: "#ED7100",
+  redshift: "#8C4FFF",
+  appconfig: "#E7157B",
+  sso: "#DD344C",
+  billing: "#3F8624",
+  "resource-groups": "#E7157B",
+  ram: "#DD344C",
+  securityhub: "#DD344C",
 };
 
 function renderGlyph(id: string): ReactNode {

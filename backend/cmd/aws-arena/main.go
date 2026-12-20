@@ -30,6 +30,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/autoscaling"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bff"
+	"github.com/Fabi0x01/aws-arena/backend/internal/billing"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bridge"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
@@ -50,10 +51,14 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/imds"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ram"
 	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
+	"github.com/Fabi0x01/aws-arena/backend/internal/resgroups"
 	"github.com/Fabi0x01/aws-arena/backend/internal/route53"
+	"github.com/Fabi0x01/aws-arena/backend/internal/securityhub"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sso"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"github.com/Fabi0x01/aws-arena/backend/internal/study"
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
@@ -1238,6 +1243,40 @@ func main() {
 	gw.RegisterService("ssm", ssmSvc)
 	internalGW.RegisterService("ssm", ssmSvc)
 
+	ssoSvc := sso.NewService(store, iamStore, eval, orgsStore)
+	gw.RegisterService("sso", ssoSvc)
+	gw.RegisterService("identitystore", ssoSvc)
+	internalGW.RegisterService("sso", ssoSvc)
+	internalGW.RegisterService("identitystore", ssoSvc)
+
+	billingEst := billing.NewEstimator(store)
+	billingSvc := billing.NewService(store, billingEst)
+	for _, bSvc := range []string{"ce", "budgets", "billing", "freetier"} {
+		gw.RegisterService(bSvc, billingSvc)
+		internalGW.RegisterService(bSvc, billingSvc)
+	}
+
+	resgroupsSvc := resgroups.NewService(store, eval)
+	gw.RegisterService("tagging", resgroupsSvc)
+	gw.RegisterService("resource-groups", resgroupsSvc)
+	internalGW.RegisterService("tagging", resgroupsSvc)
+	internalGW.RegisterService("resource-groups", resgroupsSvc)
+
+	ramSvc := ram.NewService(store, orgsStore)
+	ec2Svc.SetRAMShareResolver(ramSvc.Resolver())
+	gw.RegisterService("ram", ramSvc)
+	internalGW.RegisterService("ram", ramSvc)
+
+	sechubSvc := securityhub.NewService(store, iamStore, eval)
+	sechubSvc.SetExtraCheck(func(ctx context.Context, sid, acct, reg string) (bool, []securityhub.Finding) {
+		if ctDelivery == nil {
+			return false, nil
+		}
+		return ctDelivery.HasActiveTrail(ctx, sid, acct, reg), nil
+	})
+	gw.RegisterService("securityhub", sechubSvc)
+	internalGW.RegisterService("securityhub", sechubSvc)
+
 	cliEnvForSession := func(sess *arena.Session) string {
 		reg := ""
 		if len(sess.Regions) > 0 {
@@ -1516,6 +1555,14 @@ func main() {
 			}
 			lambdaPoller.StartSession(sess.ID)
 			r53Prober.Start(ctx, sess.ID)
+			if sess.BootstrapOrg {
+				if _, err := orgsSvc.CreateOrganization(ctx, sess.ID, sess.AccountID, "ALL"); err != nil {
+					log.Printf("bootstrap org (%s): %v", sess.ID, err)
+				}
+				if _, _, err := ssoSvc.SeedPortalDefaults(ctx, sess.ID, sess.AccountID); err != nil {
+					log.Printf("bootstrap sso (%s): %v", sess.ID, err)
+				}
+			}
 			id := seedCaller(sess.ID)
 			if id == nil {
 				return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, sess.Regions[0])
@@ -1554,6 +1601,8 @@ func main() {
 		Edge:          edgeBridge,
 		Terminal:      termHandler,
 		SSM:           ssmSvc,
+		SSO:           ssoSvc,
+		SecurityHub:   sechubSvc,
 		Events:        eventBroker,
 		DefaultCaller: seedCaller,
 	})

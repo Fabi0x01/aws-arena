@@ -375,6 +375,14 @@ export function HomeBoardWidgets({
                 </Box>
               }
             />
+            <SpaceBetween direction="horizontal" size="m">
+              <Link onFollow={(e) => { e.preventDefault(); onNavigate("billing", "cost-explorer"); }}>
+                Cost Explorer
+              </Link>
+              <Link onFollow={(e) => { e.preventDefault(); onNavigate("billing", "budgets"); }}>
+                Budgets
+              </Link>
+            </SpaceBetween>
           </SpaceBetween>
         );
       }
@@ -398,6 +406,9 @@ export function HomeBoardWidgets({
                 { label: "Critical findings", value: <Box fontWeight="bold">{sec?.critical_findings ?? 0}</Box> },
               ]}
             />
+            <Link onFollow={(e) => { e.preventDefault(); onNavigate("securityhub", "findings"); }}>
+              Go to Security Hub
+            </Link>
           </SpaceBetween>
         );
       }
