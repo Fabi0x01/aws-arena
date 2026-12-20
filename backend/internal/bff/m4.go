@@ -265,13 +265,13 @@ func (h *Handler) registerM4Routes() {
 		}
 		acct := h.activeAccountID(r, sess)
 		name := strings.TrimSpace(r.PathValue("name"))
+		reg := h.resolveRegion(r, sess)
 		if h.deps.Gateway != nil {
 			caller := h.resolveCaller(r, sess.ID)
 			if caller == nil {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
 				return
 			}
-			reg := h.resolveRegion(r, sess)
 			if code, body := h.callGateway(r.Context(), caller, reg, "eks", http.MethodGet, "/clusters/"+url.PathEscape(name), nil, nil); code >= 400 {
 				writeJSON(w, code, map[string]string{"error": body})
 				return
@@ -281,7 +281,7 @@ func (h *Handler) registerM4Routes() {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "EKS unavailable"})
 			return
 		}
-		kc, ep, cmd, err := h.deps.EKS.GetClusterKubeconfig(r.Context(), sess.ID, acct, name)
+		kc, ep, cmd, err := h.deps.EKS.GetClusterKubeconfigInRegion(r.Context(), sess.ID, acct, reg, name)
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 			return
@@ -301,13 +301,13 @@ func (h *Handler) registerM4Routes() {
 		}
 		acct := h.activeAccountID(r, sess)
 		name := strings.TrimSpace(r.PathValue("name"))
+		reg := h.resolveRegion(r, sess)
 		if h.deps.Gateway != nil {
 			caller := h.resolveCaller(r, sess.ID)
 			if caller == nil {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
 				return
 			}
-			reg := h.resolveRegion(r, sess)
 			if code, body := h.callGateway(r.Context(), caller, reg, "eks", http.MethodGet, "/clusters/"+url.PathEscape(name), nil, nil); code >= 400 {
 				writeJSON(w, code, map[string]string{"error": body})
 				return
@@ -317,7 +317,7 @@ func (h *Handler) registerM4Routes() {
 			writeJSON(w, http.StatusOK, eks.WorkloadsSnapshot{Nodes: []eks.K8sNodeSummary{}, Pods: []eks.K8sPodSummary{}, Services: []eks.K8sServiceSummary{}})
 			return
 		}
-		snap, err := h.deps.EKS.GetClusterWorkloads(r.Context(), sess.ID, acct, name)
+		snap, err := h.deps.EKS.GetClusterWorkloadsInRegion(r.Context(), sess.ID, acct, reg, name)
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 			return

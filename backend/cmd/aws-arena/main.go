@@ -1950,7 +1950,8 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				return false, "target group not found"
 			case "lambda_event_source":
 				fnName := fmt.Sprint(spec.Params["function_name"])
-				esms, _ := lambdaSvc.Store().ListEventSources(ctx, sess.ID, acctID)
+				reg := paramStr(spec.Params, "region")
+				esms, _ := lambdaSvc.Store().ListEventSources(ctx, sess.ID, acctID, reg)
 				for _, e := range esms {
 					if (fnName == "" || fnName == "<nil>" || e.FunctionName == fnName) && e.State == "Enabled" {
 						return true, "event source mapping enabled: " + e.UUID
@@ -2040,7 +2041,11 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				return false, fmt.Sprintf("ECS service %s has 0 running tasks", svName)
 			case "eks:cluster":
 				name := fmt.Sprint(spec.Params["name"])
-				cl, ok, _ := eksSvc.Store().GetCluster(ctx, sess.ID, name)
+				reg := paramStr(spec.Params, "region")
+				if reg == "" && len(sess.Regions) > 0 {
+					reg = sess.Regions[0]
+				}
+				cl, ok, _ := eksSvc.Store().GetCluster(ctx, sess.ID, acctID, reg, name)
 				if ok && cl.Status == "ACTIVE" {
 					return true, "EKS cluster ACTIVE: " + name
 				}

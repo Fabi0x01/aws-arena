@@ -228,7 +228,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			if subID := f.Get(fmt.Sprintf("Subnets.member.%d", i)); subID != "" {
 				var sub ec2cp.Subnet
 				ok, _ := s.ec2Store.Get(ctx, sid, "subnet", subID, &sub)
-				if !ok || !ownsAccount(sub.AccountID, acct) {
+				if !ok || !ownsAccount(sub.AccountID, acct) || !sameRegion(sub.Region, reg) {
 					writeELBError(w, http.StatusBadRequest, "SubnetNotFound", "subnet not found: "+subID)
 					return true
 				}
@@ -240,7 +240,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			if sgID := f.Get(fmt.Sprintf("SecurityGroups.member.%d", i)); sgID != "" {
 				var sg ec2cp.SecurityGroup
 				ok, _ := s.ec2Store.Get(ctx, sid, "sg", sgID, &sg)
-				if !ok || !ownsAccount(sg.AccountID, acct) {
+				if !ok || !ownsAccount(sg.AccountID, acct) || !sameRegion(sg.Region, reg) {
 					writeELBError(w, http.StatusBadRequest, "SecurityGroupNotFound", "security group not found: "+sgID)
 					return true
 				}
@@ -252,9 +252,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			suffix = "nlb"
 		}
 		dnsName := fmt.Sprintf("%s.%s.ingress.localhost", strings.ToLower(name), suffix)
-		existingLBs, _ := ListByAccount[LoadBalancer](ctx, s.store, sid, "", "lb")
+		existingLBs, _ := ListByAccount[LoadBalancer](ctx, s.store, sid, acct, "lb")
 		for _, ex := range existingLBs {
-			if strings.EqualFold(ex.DNSName, dnsName) {
+			if sameRegion(ex.Region, reg) && strings.EqualFold(ex.DNSName, dnsName) {
 				writeELBError(w, http.StatusBadRequest, "DuplicateLoadBalancerName", "a load balancer with DNS name "+dnsName+" already exists")
 				return true
 			}
@@ -275,6 +275,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		lbs, _ := ListByAccount[LoadBalancer](ctx, s.store, sid, acct, "lb")
 		var items strings.Builder
 		for _, lb := range lbs {
+			if !sameRegion(lb.Region, reg) {
+				continue
+			}
 			fmt.Fprintf(&items, `<member><LoadBalancerArn>%s</LoadBalancerArn><DNSName>%s</DNSName><LoadBalancerName>%s</LoadBalancerName><Scheme>%s</Scheme><VpcId>%s</VpcId><Type>%s</Type><State><Code>%s</Code></State></member>`,
 				xmlEsc(lb.ARN), xmlEsc(lb.DNSName), xmlEsc(lb.Name), xmlEsc(lb.Scheme), xmlEsc(lb.VpcID), xmlEsc(lb.Type), xmlEsc(lb.State))
 		}
@@ -284,7 +287,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	case "DeleteLoadBalancer":
 		arn := f.Get("LoadBalancerArn")
 		var lb LoadBalancer
-		if ok, _ := s.store.Get(ctx, sid, "lb", arn, &lb); !ok || !ownsAccount(lb.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "lb", arn, &lb); !ok || !ownsAccount(lb.AccountID, acct) || !sameRegion(lb.Region, reg) {
 			writeELBError(w, http.StatusBadRequest, "LoadBalancerNotFound", "load balancer not found")
 			return true
 		}
@@ -300,7 +303,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		var v ec2cp.VPC
-		if ok, _ := s.ec2Store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.ec2Store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeELBError(w, http.StatusBadRequest, "ValidationError", "vpc not found: "+vpcID)
 			return true
 		}
@@ -346,6 +349,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		tgs, _ := ListByAccount[TargetGroup](ctx, s.store, sid, acct, "tg")
 		var items strings.Builder
 		for _, tg := range tgs {
+			if !sameRegion(tg.Region, reg) {
+				continue
+			}
 			tt := tg.TargetType
 			if tt == "" {
 				tt = "instance"
@@ -359,7 +365,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	case "DeleteTargetGroup":
 		arn := f.Get("TargetGroupArn")
 		var tg TargetGroup
-		if ok, _ := s.store.Get(ctx, sid, "tg", arn, &tg); !ok || !ownsAccount(tg.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "tg", arn, &tg); !ok || !ownsAccount(tg.AccountID, acct) || !sameRegion(tg.Region, reg) {
 			writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found")
 			return true
 		}
@@ -372,7 +378,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		s.tgMu.Lock()
 		defer s.tgMu.Unlock()
 		var tg TargetGroup
-		if ok, _ := s.store.Get(ctx, sid, "tg", arn, &tg); !ok || !ownsAccount(tg.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "tg", arn, &tg); !ok || !ownsAccount(tg.AccountID, acct) || !sameRegion(tg.Region, reg) {
 			writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found")
 			return true
 		}
@@ -396,7 +402,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				}
 			} else {
 				var inst ec2cp.Instance
-				if ok, _ := s.ec2Store.Get(ctx, sid, "instance", id, &inst); !ok || !ownsAccount(inst.AccountID, acct) {
+				if ok, _ := s.ec2Store.Get(ctx, sid, "instance", id, &inst); !ok || !ownsAccount(inst.AccountID, acct) || !sameRegion(inst.Region, reg) {
 					writeELBError(w, http.StatusBadRequest, "InvalidTarget", "instance not found: "+id)
 					return true
 				}
@@ -425,7 +431,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		s.tgMu.Lock()
 		defer s.tgMu.Unlock()
 		var tg TargetGroup
-		if ok, _ := s.store.Get(ctx, sid, "tg", arn, &tg); !ok || !ownsAccount(tg.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "tg", arn, &tg); !ok || !ownsAccount(tg.AccountID, acct) || !sameRegion(tg.Region, reg) {
 			writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found")
 			return true
 		}
@@ -449,7 +455,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	case "DescribeTargetHealth":
 		arn := f.Get("TargetGroupArn")
 		var tg TargetGroup
-		if ok, _ := s.store.Get(ctx, sid, "tg", arn, &tg); !ok || !ownsAccount(tg.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "tg", arn, &tg); !ok || !ownsAccount(tg.AccountID, acct) || !sameRegion(tg.Region, reg) {
 			writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found")
 			return true
 		}
@@ -465,7 +471,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	case "CreateListener":
 		lbARN := f.Get("LoadBalancerArn")
 		var lb LoadBalancer
-		if ok, _ := s.store.Get(ctx, sid, "lb", lbARN, &lb); !ok || !ownsAccount(lb.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "lb", lbARN, &lb); !ok || !ownsAccount(lb.AccountID, acct) || !sameRegion(lb.Region, reg) {
 			writeELBError(w, http.StatusBadRequest, "LoadBalancerNotFound", "load balancer not found")
 			return true
 		}
@@ -486,7 +492,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			tgARN := f.Get(fmt.Sprintf("DefaultActions.member.%d.TargetGroupArn", i))
 			if tgARN != "" {
 				var tg TargetGroup
-				if ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg); !ok || !ownsAccount(tg.AccountID, acct) {
+				if ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg); !ok || !ownsAccount(tg.AccountID, acct) || !sameRegion(tg.Region, reg) {
 					writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found or unauthorized")
 					return true
 				}
@@ -512,6 +518,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		all, _ := ListByAccount[Listener](ctx, s.store, sid, acct, "listener")
 		var items strings.Builder
 		for _, ls := range all {
+			if !sameRegion(ls.Region, reg) {
+				continue
+			}
 			if lbARN != "" && ls.LoadBalancerARN != lbARN {
 				continue
 			}
@@ -523,7 +532,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	case "DeleteListener":
 		arn := f.Get("ListenerArn")
 		var ls Listener
-		if ok, _ := s.store.Get(ctx, sid, "listener", arn, &ls); !ok || !ownsAccount(ls.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "listener", arn, &ls); !ok || !ownsAccount(ls.AccountID, acct) || !sameRegion(ls.Region, reg) {
 			writeELBError(w, http.StatusBadRequest, "ListenerNotFound", "listener not found")
 			return true
 		}
@@ -534,7 +543,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	case "CreateRule":
 		lsARN := f.Get("ListenerArn")
 		var ls Listener
-		if ok, _ := s.store.Get(ctx, sid, "listener", lsARN, &ls); !ok || !ownsAccount(ls.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "listener", lsARN, &ls); !ok || !ownsAccount(ls.AccountID, acct) || !sameRegion(ls.Region, reg) {
 			writeELBError(w, http.StatusBadRequest, "ListenerNotFound", "listener not found")
 			return true
 		}
@@ -565,7 +574,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			tgARN := f.Get(fmt.Sprintf("Actions.member.%d.TargetGroupArn", i))
 			if tgARN != "" {
 				var tg TargetGroup
-				if ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg); !ok || !ownsAccount(tg.AccountID, acct) {
+				if ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg); !ok || !ownsAccount(tg.AccountID, acct) || !sameRegion(tg.Region, reg) {
 					writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found or unauthorized")
 					return true
 				}
@@ -591,6 +600,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		all, _ := ListByAccount[Rule](ctx, s.store, sid, acct, "rule")
 		var items strings.Builder
 		for _, rl := range all {
+			if !sameRegion(rl.Region, reg) {
+				continue
+			}
 			if lsARN != "" && rl.ListenerARN != lsARN {
 				continue
 			}
@@ -602,7 +614,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	case "DeleteRule":
 		arn := f.Get("RuleArn")
 		var rl Rule
-		if ok, _ := s.store.Get(ctx, sid, "rule", arn, &rl); !ok || !ownsAccount(rl.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "rule", arn, &rl); !ok || !ownsAccount(rl.AccountID, acct) || !sameRegion(rl.Region, reg) {
 			writeELBError(w, http.StatusBadRequest, "RuleNotFound", "rule not found")
 			return true
 		}

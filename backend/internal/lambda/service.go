@@ -642,7 +642,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 
 	case "ListEventSourceMappings":
-		list, _ := s.store.ListEventSources(ctx, sid, acct)
+		list, _ := s.store.ListEventSources(ctx, sid, acct, reg)
 		if list == nil {
 			list = []EventSourceMapping{}
 		}
@@ -651,7 +651,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "GetEventSourceMapping":
 		id := strings.TrimPrefix(r.URL.Path, "/2015-03-31/event-source-mappings/")
-		esm, _ := s.store.GetEventSource(ctx, sid, acct, id)
+		esm, _ := s.store.GetEventSource(ctx, sid, acct, reg, id)
 		if esm == nil {
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "EventSourceMapping not found: "+id)
 			return true
@@ -661,7 +661,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "UpdateEventSourceMapping":
 		id := strings.TrimPrefix(r.URL.Path, "/2015-03-31/event-source-mappings/")
-		esm, _ := s.store.GetEventSource(ctx, sid, acct, id)
+		esm, _ := s.store.GetEventSource(ctx, sid, acct, reg, id)
 		if esm == nil {
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "EventSourceMapping not found: "+id)
 			return true
@@ -688,12 +688,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "DeleteEventSourceMapping":
 		id := strings.TrimPrefix(r.URL.Path, "/2015-03-31/event-source-mappings/")
-		esm, _ := s.store.GetEventSource(ctx, sid, acct, id)
+		esm, _ := s.store.GetEventSource(ctx, sid, acct, reg, id)
 		if esm == nil {
 			writeErr(http.StatusNotFound, "ResourceNotFoundException", "EventSourceMapping not found: "+id)
 			return true
 		}
-		_ = s.store.DeleteEventSource(ctx, sid, acct, id)
+		_ = s.store.DeleteEventSource(ctx, sid, acct, reg, id)
 		writeJSON(http.StatusOK, esm)
 		return true
 	}

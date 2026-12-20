@@ -125,6 +125,13 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 				}
 			}
 		}
+		existingVPCs, _ := ListTyped[VPC](ctx, s.store, sid, "vpc")
+		for _, ev := range existingVPCs {
+			if ev.CidrBlock != "" && Overlaps(cidr, ev.CidrBlock) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidVpcRange", fmt.Sprintf("CIDR %s overlaps existing VPC %s (%s)", cidr, ev.ID, ev.CidrBlock))
+				return true
+			}
+		}
 		v := VPC{
 			ID: newID("vpc"), AccountID: acct, Region: reg, CidrBlock: cidr, State: "available",
 			EnableDnsSupport: boolPtr(true), EnableDnsHostnames: boolPtr(true),
@@ -165,6 +172,9 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		filters := parseFilters(f)
 		var items strings.Builder
 		for _, v := range vpcs {
+			if !sameRegion(v.Region, reg) {
+				continue
+			}
 			if len(ids) > 0 && !slices.Contains(ids, v.ID) {
 				continue
 			}
@@ -252,7 +262,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "CreateSubnet":
 		vpcID := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
 			return true
 		}
@@ -278,6 +288,9 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		filters := parseFilters(f)
 		var items strings.Builder
 		for _, sub := range subs {
+			if !sameRegion(sub.Region, reg) {
+				continue
+			}
 			if len(ids) > 0 && !slices.Contains(ids, sub.ID) {
 				continue
 			}
@@ -343,12 +356,12 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "AttachInternetGateway":
 		var igw InternetGateway
-		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); !ok || !ownsAccount(igw.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); !ok || !ownsAccount(igw.AccountID, acct) || !sameRegion(igw.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidInternetGatewayID.NotFound", "internet gateway not found: "+f.Get("InternetGatewayId"))
 			return true
 		}
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", f.Get("VpcId"), &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", f.Get("VpcId"), &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+f.Get("VpcId"))
 			return true
 		}
@@ -392,6 +405,9 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		filters := parseFilters(f)
 		var items strings.Builder
 		for _, g := range igws {
+			if !sameRegion(g.Region, reg) {
+				continue
+			}
 			if len(ids) > 0 && !slices.Contains(ids, g.ID) {
 				continue
 			}
@@ -673,7 +689,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "CreateRouteTable":
 		vpcID := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
 			return true
 		}
@@ -692,7 +708,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		var rtb RouteTable
-		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); !ok || !ownsAccount(rtb.AccountID, acct) || !sameRegion(rtb.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+f.Get("RouteTableId"))
 			return true
 		}
@@ -751,19 +767,22 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		subID := f.Get("SubnetId")
 		rtbID := f.Get("RouteTableId")
 		var rtb RouteTable
-		if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) || !sameRegion(rtb.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+rtbID)
 			return true
 		}
 		if subID != "" {
 			var sub Subnet
-			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) || !sameRegion(sub.Region, reg) {
 				writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+subID)
 				return true
 			}
 		}
 		rtbs, _ := ListTypedByAccount[RouteTable](ctx, s.store, sid, acct, "rtb")
 		for _, rt := range rtbs {
+			if !sameRegion(rt.Region, reg) {
+				continue
+			}
 			changed := false
 			filtered := rt.SubnetIDs[:0]
 			for _, x := range rt.SubnetIDs {
@@ -851,6 +870,9 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		filters := parseFilters(f)
 		var items strings.Builder
 		for _, rt := range rtbs {
+			if !sameRegion(rt.Region, reg) {
+				continue
+			}
 			if len(ids) > 0 && !slices.Contains(ids, rt.ID) {
 				continue
 			}
@@ -908,7 +930,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "CreateVpcPeeringConnection":
 		reqVPCID := f.Get("VpcId")
 		var rv VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", reqVPCID, &rv); !ok || !ownsAccount(rv.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", reqVPCID, &rv); !ok || !ownsAccount(rv.AccountID, acct) || !sameRegion(rv.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+reqVPCID)
 			return true
 		}
@@ -975,7 +997,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "CreateSecurityGroup":
 		vpcID := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
 			return true
 		}
@@ -1012,6 +1034,9 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		}
 		var items strings.Builder
 		for _, g := range sgs {
+			if !sameRegion(g.Region, reg) {
+				continue
+			}
 			if len(ids) > 0 && !slices.Contains(ids, g.ID) {
 				continue
 			}
@@ -1065,6 +1090,9 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 				xmlEsc(rid), xmlEsc(g.ID), xmlEsc(owner), isEgress, xmlEsc(rl.Protocol), rl.FromPort, rl.ToPort, cidrTag, refTag)
 		}
 		for _, g := range sgs {
+			if !sameRegion(g.Region, reg) {
+				continue
+			}
 			owner := g.AccountID
 			if owner == "" {
 				owner = acct
@@ -1182,7 +1210,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "CreateNetworkAcl":
 		vpcID := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
 			return true
 		}
@@ -1276,19 +1304,22 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		aclID := f.Get("NetworkAclId")
 		subID := f.Get("SubnetId")
 		var acl NetworkAcl
-		if ok, _ := s.store.Get(ctx, sid, "nacl", aclID, &acl); !ok || !ownsAccount(acl.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nacl", aclID, &acl); !ok || !ownsAccount(acl.AccountID, acct) || !sameRegion(acl.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkAclID.NotFound", "network ACL not found: "+aclID)
 			return true
 		}
 		if subID != "" {
 			var sub Subnet
-			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) || !sameRegion(sub.Region, reg) {
 				writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+subID)
 				return true
 			}
 		}
 		acls, _ := ListTypedByAccount[NetworkAcl](ctx, s.store, sid, acct, "nacl")
 		for _, a := range acls {
+			if !sameRegion(a.Region, reg) {
+				continue
+			}
 			changed := false
 			filtered := make([]string, 0, len(a.SubnetIDs))
 			for _, x := range a.SubnetIDs {
@@ -1317,6 +1348,9 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		filters := parseFilters(f)
 		var items strings.Builder
 		for _, a := range acls {
+			if !sameRegion(a.Region, reg) {
+				continue
+			}
 			if len(ids) > 0 && !slices.Contains(ids, a.ID) {
 				continue
 			}

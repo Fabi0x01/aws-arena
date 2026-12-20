@@ -110,7 +110,7 @@ func (p *Poller) PollOnce(ctx context.Context, sessionID string) {
 	if p.svc == nil || p.gw == nil || p.stsSvc == nil {
 		return
 	}
-	esms, err := p.svc.store.ListEventSources(ctx, sessionID, "")
+	esms, err := p.svc.store.ListEventSources(ctx, sessionID, "", "")
 	if err != nil {
 		return
 	}

@@ -147,7 +147,7 @@ func reviewTokenWithSecret(svc *Service, sid, cluster, secret, tok string) (bool
 }
 
 func reviewToken(svc *Service, sid, cluster, tok string) (bool, []string) {
-	cl, ok, _ := svc.Store().GetCluster(context.Background(), sid, cluster)
+	cl, ok, _ := svc.Store().GetCluster(context.Background(), sid, "111111111111", "us-east-1", cluster)
 	secret := ""
 	if ok {
 		secret = cl.WebhookSecret
@@ -178,7 +178,7 @@ func TestEKSClusterAccessEntriesTokenReviewAndStopSession(t *testing.T) {
 	if !okAdmin || !strings.Contains(strings.Join(grpAdmin, ","), "system:masters") {
 		t.Fatalf("expected creator authenticated as system:masters, got ok=%v groups=%v", okAdmin, grpAdmin)
 	}
-	clRec, _, _ := svc.Store().GetCluster(ctx, admin.SessionID, "demo-eks")
+	clRec, _, _ := svc.Store().GetCluster(ctx, admin.SessionID, acct, "us-east-1", "demo-eks")
 	pathBody, _ := json.Marshal(map[string]any{
 		"apiVersion": "authentication.k8s.io/v1",
 		"kind":       "TokenReview",

@@ -121,7 +121,7 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 		}
 	}
 	r.mu.Lock()
-	r.ec2Containers[inst.ID] = cid
+	r.ec2Containers[sessionID+"|"+inst.ID] = cid
 	r.mu.Unlock()
 	return nil
 }

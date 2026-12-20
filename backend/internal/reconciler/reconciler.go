@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"log"
+	"strings"
 	"sync"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
@@ -25,9 +26,9 @@ type Reconciler struct {
 	reconcileMu    sync.Mutex
 	mu             sync.RWMutex
 	stopped        map[string]bool
-	ingressTargets map[string]ingressEntry // key: public IP / EIP
-	routerByVPC    map[string]string       // key: vpcID -> container name
-	ec2Containers  map[string]string       // key: instanceID -> container ID
+	ingressTargets map[string]ingressEntry // key: sessionID|publicIP-or-dashed
+	routerByVPC    map[string]string       // key: sessionID|vpcID -> container name
+	ec2Containers  map[string]string       // key: sessionID|instanceID -> container ID
 	extraSGMembers  func(ctx context.Context, sessionID, accountID string) map[string][]string
 	route53Resolver func(ctx context.Context, sessionID, accountID, vpcID string) []Route53Record
 	tgwRoutesByVPC  map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed CIDRs
@@ -87,11 +88,24 @@ func (r *Reconciler) SetPostReconcileHook(fn func(ctx context.Context, sessionID
 	r.postReconcile = fn
 }
 
+// RouterForVPCSession returns the vpc-router container name for (sessionID, vpcID), if reconciled.
+func (r *Reconciler) RouterForVPCSession(sessionID, vpcID string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.routerByVPC[sessionID+"|"+vpcID]
+}
+
 // RouterForVPC returns the vpc-router container name for vpcID, if reconciled.
 func (r *Reconciler) RouterForVPC(vpcID string) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.routerByVPC[vpcID]
+	suffix := "|" + vpcID
+	for k, v := range r.routerByVPC {
+		if strings.HasSuffix(k, suffix) {
+			return v
+		}
+	}
+	return ""
 }
 
 func (r *Reconciler) Start(ctx context.Context, events <-chan ec2cp.ReconcileEvent) {
@@ -142,12 +156,14 @@ func (r *Reconciler) ReconcileNow(ctx context.Context, sessionID string) error {
 	tgws, _ := ec2cp.ListTyped[ec2cp.TransitGateway](ctx, r.store, sessionID, "tgw")
 	tgwAtts, _ := ec2cp.ListTyped[ec2cp.TransitGatewayVpcAttachment](ctx, r.store, sessionID, "tgw_attach")
 	tgwRTBs, _ := ec2cp.ListTyped[ec2cp.TransitGatewayRouteTable](ctx, r.store, sessionID, "tgw_rtb")
-	r.reconcileTransitGateways(ctx, sessionID, vpcs, rtbs, tgws, tgwAtts, tgwRTBs)
+	if err := r.reconcileTransitGateways(ctx, sessionID, vpcs, rtbs, tgws, tgwAtts, tgwRTBs); err != nil {
+		return err
+	}
 	for i := range insts {
 		_ = r.ReconcileInstance(ctx, sessionID, insts[i])
 	}
 	insts, _ = ec2cp.ListTyped[ec2cp.Instance](ctx, r.store, sessionID, "instance")
-	r.updateIngressMap(vpcs, insts)
+	r.updateIngressMap(sessionID, vpcs, insts)
 	_ = r.reconcileSGs(ctx, sessionID, sgs, insts)
 	r.mu.RLock()
 	hook := r.postReconcile
@@ -177,14 +193,43 @@ func (r *Reconciler) TeardownSession(ctx context.Context, sessionID string) erro
 	for _, v := range vols {
 		_ = r.docker.RemoveVolume(ctx, v)
 	}
+	prefix := sessionID + "|"
 	r.mu.Lock()
-	r.ingressTargets = make(map[string]ingressEntry)
-	r.routerByVPC = make(map[string]string)
-	r.ec2Containers = make(map[string]string)
-	r.tgwRoutesByVPC = make(map[string]map[string]bool)
-	r.tgwAttIP = make(map[string]string)
-	r.tgwSlot = make(map[string]int)
-	r.tgwConnected = make(map[string]map[string]string)
+	for k := range r.ingressTargets {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.ingressTargets, k)
+		}
+	}
+	for k := range r.routerByVPC {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.routerByVPC, k)
+		}
+	}
+	for k := range r.ec2Containers {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.ec2Containers, k)
+		}
+	}
+	for k := range r.tgwRoutesByVPC {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.tgwRoutesByVPC, k)
+		}
+	}
+	for k := range r.tgwAttIP {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.tgwAttIP, k)
+		}
+	}
+	for k := range r.tgwSlot {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.tgwSlot, k)
+		}
+	}
+	for k := range r.tgwConnected {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.tgwConnected, k)
+		}
+	}
 	r.mu.Unlock()
 	return nil
 }

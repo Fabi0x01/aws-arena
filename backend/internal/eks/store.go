@@ -27,9 +27,7 @@ func (s *Store) Put(ctx context.Context, sid, acct, reg, kind, id string, val an
 	_, err = s.db.DB().ExecContext(ctx, `
 		INSERT INTO eks_resources (session_id, account_id, region, kind, id, data_json, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(session_id, kind, id) DO UPDATE SET
-			account_id=excluded.account_id,
-			region=excluded.region,
+		ON CONFLICT(session_id, account_id, region, kind, id) DO UPDATE SET
 			data_json=excluded.data_json,
 			updated_at=excluded.updated_at`,
 		sid, acct, reg, kind, id, string(raw), now,
@@ -37,8 +35,8 @@ func (s *Store) Put(ctx context.Context, sid, acct, reg, kind, id string, val an
 	return err
 }
 
-func (s *Store) Delete(ctx context.Context, sid, kind, id string) error {
-	_, err := s.db.DB().ExecContext(ctx, `DELETE FROM eks_resources WHERE session_id=? AND kind=? AND id=?`, sid, kind, id)
+func (s *Store) Delete(ctx context.Context, sid, acct, reg, kind, id string) error {
+	_, err := s.db.DB().ExecContext(ctx, `DELETE FROM eks_resources WHERE session_id=? AND account_id=? AND region=? AND kind=? AND id=?`, sid, acct, reg, kind, id)
 	return err
 }
 
@@ -46,11 +44,11 @@ func (s *Store) PutCluster(ctx context.Context, sid string, c Cluster) error {
 	return s.Put(ctx, sid, c.AccountID, c.Region, "cluster", c.Name, fromCluster(c))
 }
 
-func (s *Store) GetCluster(ctx context.Context, sid, name string) (Cluster, bool, error) {
-	var acct, reg, raw string
+func (s *Store) GetCluster(ctx context.Context, sid, acct, reg, name string) (Cluster, bool, error) {
+	var a, r, raw string
 	err := s.db.DB().QueryRowContext(ctx, `
 		SELECT account_id, region, data_json FROM eks_resources
-		WHERE session_id=? AND kind='cluster' AND id=?`, sid, name).Scan(&acct, &reg, &raw)
+		WHERE session_id=? AND account_id=? AND region=? AND kind='cluster' AND id=?`, sid, acct, reg, name).Scan(&a, &r, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Cluster{}, false, nil
 	}
@@ -62,7 +60,7 @@ func (s *Store) GetCluster(ctx context.Context, sid, name string) (Cluster, bool
 		return Cluster{}, false, err
 	}
 	c := pc.toCluster()
-	c.AccountID, c.Region = acct, reg
+	c.AccountID, c.Region = a, r
 	return c, true, nil
 }
 
@@ -142,11 +140,11 @@ func ListTyped[T any](ctx context.Context, s *Store, sid, acct, kind string) ([]
 	return out, rows.Err()
 }
 
-func (s *Store) GetJSON(ctx context.Context, sid, kind, id string, out any) (string, string, bool, error) {
-	var acct, reg, raw string
+func (s *Store) GetJSON(ctx context.Context, sid, acct, reg, kind, id string, out any) (string, string, bool, error) {
+	var a, r, raw string
 	err := s.db.DB().QueryRowContext(ctx, `
 		SELECT account_id, region, data_json FROM eks_resources
-		WHERE session_id=? AND kind=? AND id=?`, sid, kind, id).Scan(&acct, &reg, &raw)
+		WHERE session_id=? AND account_id=? AND region=? AND kind=? AND id=?`, sid, acct, reg, kind, id).Scan(&a, &r, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", false, nil
 	}
@@ -156,23 +154,23 @@ func (s *Store) GetJSON(ctx context.Context, sid, kind, id string, out any) (str
 	if err := json.Unmarshal([]byte(raw), out); err != nil {
 		return "", "", false, err
 	}
-	return acct, reg, true, nil
+	return a, r, true, nil
 }
 
-func (s *Store) Get(ctx context.Context, sid, kind, id string, out any) (bool, error) {
-	acct, reg, ok, err := s.GetJSON(ctx, sid, kind, id, out)
+func (s *Store) Get(ctx context.Context, sid, acct, reg, kind, id string, out any) (bool, error) {
+	a, r, ok, err := s.GetJSON(ctx, sid, acct, reg, kind, id, out)
 	if !ok || err != nil {
 		return ok, err
 	}
 	switch v := out.(type) {
 	case *Nodegroup:
-		v.AccountID, v.Region = acct, reg
+		v.AccountID, v.Region = a, r
 	case *AccessEntry:
-		v.AccountID, v.Region = acct, reg
+		v.AccountID, v.Region = a, r
 	case *AssociatedAccessPolicy:
-		v.AccountID, v.Region = acct, reg
+		v.AccountID, v.Region = a, r
 	case *Addon:
-		v.AccountID, v.Region = acct, reg
+		v.AccountID, v.Region = a, r
 	}
 	return true, nil
 }

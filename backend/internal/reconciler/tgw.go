@@ -27,7 +27,7 @@ func (r *Reconciler) reconcileTransitGateways(
 	tgws []ec2cp.TransitGateway,
 	atts []ec2cp.TransitGatewayVpcAttachment,
 	tgwRTBs []ec2cp.TransitGatewayRouteTable,
-) {
+) error {
 	activeTGWs := make([]ec2cp.TransitGateway, 0, len(tgws))
 	for _, t := range tgws {
 		if t.State == "available" {
@@ -51,6 +51,18 @@ func (r *Reconciler) reconcileTransitGateways(
 		rtbByID[rt.ID] = rt
 	}
 
+	var hostCIDRs []string
+	if r.docker != nil {
+		hostCIDRs, _ = r.docker.HostBridgeCIDRs(ctx)
+	}
+	existingCIDRs := make([]string, 0, len(hostCIDRs)+len(vpcs))
+	existingCIDRs = append(existingCIDRs, hostCIDRs...)
+	for _, v := range vpcs {
+		if v.CidrBlock != "" {
+			existingCIDRs = append(existingCIDRs, v.CidrBlock)
+		}
+	}
+
 	desiredByVPC := make(map[string]map[string]string) // vpcID -> destCIDR -> nextHopIP
 	activeSlotKeys := make(map[string]bool, len(activeTGWs))
 
@@ -61,19 +73,29 @@ func (r *Reconciler) reconcileTransitGateways(
 		slot, hasSlot := r.tgwSlot[slotKey]
 		if !hasSlot {
 			usedSlots := make(map[int]bool)
-			for k, s := range r.tgwSlot {
-				if strings.HasPrefix(k, sessionID+"|") {
-					usedSlots[s] = true
-				}
+			for _, s := range r.tgwSlot {
+				usedSlots[s] = true
 			}
 			for cand := 1; cand <= 250; cand++ {
-				if !usedSlots[cand] {
+				if usedSlots[cand] {
+					continue
+				}
+				candCIDR := fmt.Sprintf("100.64.%d.0/24", cand)
+				collides := false
+				for _, ec := range existingCIDRs {
+					if ec2cp.Overlaps(candCIDR, ec) {
+						collides = true
+						break
+					}
+				}
+				if !collides {
 					slot = cand
 					break
 				}
 			}
 			if slot == 0 {
-				slot = 1
+				r.mu.Unlock()
+				return fmt.Errorf("transit gateway CIDR pool exhausted (100.64.1.0/24–100.64.250.0/24)")
 			}
 			r.tgwSlot[slotKey] = slot
 		}
@@ -169,7 +191,7 @@ func (r *Reconciler) reconcileTransitGateways(
 			}
 		}
 		for _, att := range tgwAtts {
-			if rn := r.routerByVPC[att.VpcID]; rn != "" {
+			if rn := r.routerByVPC[sessionID+"|"+att.VpcID]; rn != "" {
 				nextConn[rn] = att.ID
 			}
 		}
@@ -181,7 +203,7 @@ func (r *Reconciler) reconcileTransitGateways(
 			if ip == "" {
 				continue
 			}
-			routerName := r.RouterForVPC(att.VpcID)
+			routerName := r.RouterForVPCSession(sessionID, att.VpcID)
 			if routerName != "" {
 				_ = r.docker.ConnectNetwork(ctx, tgwNet, routerName, ip)
 			}
@@ -298,7 +320,7 @@ func (r *Reconciler) reconcileTransitGateways(
 	r.mu.RUnlock()
 
 	for vpcID := range seenVPCs {
-		routerName := r.RouterForVPC(vpcID)
+		routerName := r.RouterForVPCSession(sessionID, vpcID)
 		if routerName == "" {
 			continue
 		}
@@ -347,4 +369,5 @@ func (r *Reconciler) reconcileTransitGateways(
 		r.mu.Unlock()
 	}
 	_ = vpcByID
+	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -24,17 +25,25 @@ func (s *Store) Put(ctx context.Context, sid, acct, reg, kind, id string, val an
 		return err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err = s.db.DB().ExecContext(ctx, `
+	res, err := s.db.DB().ExecContext(ctx, `
 		INSERT INTO ecs_resources (session_id, account_id, region, kind, id, data_json, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_id, kind, id) DO UPDATE SET
-			account_id=excluded.account_id,
-			region=excluded.region,
+			account_id=CASE WHEN ecs_resources.account_id='' THEN excluded.account_id ELSE ecs_resources.account_id END,
+			region=CASE WHEN ecs_resources.region='' THEN excluded.region ELSE ecs_resources.region END,
 			data_json=excluded.data_json,
-			updated_at=excluded.updated_at`,
+			updated_at=excluded.updated_at
+		WHERE (ecs_resources.account_id = '' OR ecs_resources.account_id = excluded.account_id)
+		  AND (ecs_resources.region = '' OR ecs_resources.region = excluded.region)`,
 		sid, acct, reg, kind, id, string(raw), now,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("cross-account or cross-region resource overwrite denied for %s/%s", kind, id)
+	}
+	return nil
 }
 
 func (s *Store) Get(ctx context.Context, sid, kind, id string, out any) (bool, error) {
@@ -91,10 +100,10 @@ func (s *Store) ListTasks(ctx context.Context, sid, acct string) ([]Task, error)
 	)
 	if acct != "" {
 		rows, err = s.db.DB().QueryContext(ctx, `
-			SELECT data_json FROM ecs_resources WHERE session_id=? AND account_id=? AND kind='task' ORDER BY updated_at DESC`, sid, acct)
+			SELECT account_id, region, data_json FROM ecs_resources WHERE session_id=? AND account_id=? AND kind='task' ORDER BY updated_at DESC`, sid, acct)
 	} else {
 		rows, err = s.db.DB().QueryContext(ctx, `
-			SELECT data_json FROM ecs_resources WHERE session_id=? AND kind='task' ORDER BY updated_at DESC`, sid)
+			SELECT account_id, region, data_json FROM ecs_resources WHERE session_id=? AND kind='task' ORDER BY updated_at DESC`, sid)
 	}
 	if err != nil {
 		return nil, err
@@ -102,13 +111,16 @@ func (s *Store) ListTasks(ctx context.Context, sid, acct string) ([]Task, error)
 	defer rows.Close()
 	out := make([]Task, 0)
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		var a, r, raw string
+		if err := rows.Scan(&a, &r, &raw); err != nil {
 			return nil, err
 		}
 		var pt persistedTask
 		if json.Unmarshal([]byte(raw), &pt) == nil {
-			out = append(out, pt.toTask())
+			t := pt.toTask()
+			t.AccountID = a
+			t.Region = r
+			out = append(out, t)
 		}
 	}
 	return out, rows.Err()

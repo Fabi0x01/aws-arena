@@ -514,6 +514,10 @@ func (s *Service) HandleContainerCredentials(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+func sameRegion(itemReg, reqReg string) bool {
+	return reqReg == "" || itemReg == "" || itemReg == reqReg
+}
+
 func (s *Service) resolveCluster(ctx context.Context, sid, acct, reg, nameOrARN string) (Cluster, bool, error) {
 	if nameOrARN == "" {
 		nameOrARN = "default"
@@ -524,7 +528,7 @@ func (s *Service) resolveCluster(ctx context.Context, sid, acct, reg, nameOrARN 
 	}
 	var cl Cluster
 	ok, err := s.store.Get(ctx, sid, "cluster", arn, &cl)
-	if err != nil || !ok || cl.AccountID != acct {
+	if err != nil || !ok || cl.AccountID != acct || !sameRegion(cl.Region, reg) {
 		return Cluster{}, false, err
 	}
 	return cl, true, nil
@@ -534,7 +538,7 @@ func (s *Service) resolveTaskDef(ctx context.Context, sid, acct, reg, ref string
 	if strings.HasPrefix(ref, "arn:") {
 		var td TaskDefinition
 		ok, err := s.store.Get(ctx, sid, "taskdef", ref, &td)
-		if err != nil || !ok || td.AccountID != acct {
+		if err != nil || !ok || td.AccountID != acct || !sameRegion(td.Region, reg) {
 			return TaskDefinition{}, false, err
 		}
 		return td, true, nil
@@ -543,12 +547,12 @@ func (s *Service) resolveTaskDef(ctx context.Context, sid, acct, reg, ref string
 		arn := fmt.Sprintf("arn:aws:ecs:%s:%s:task-definition/%s", reg, acct, ref)
 		var td TaskDefinition
 		ok, err := s.store.Get(ctx, sid, "taskdef", arn, &td)
-		if err != nil || !ok || td.AccountID != acct {
+		if err != nil || !ok || td.AccountID != acct || !sameRegion(td.Region, reg) {
 			return TaskDefinition{}, false, err
 		}
 		return td, true, nil
 	}
-	// Latest active revision for family.
+	// Latest active revision for family in region.
 	all, err := ListTyped[TaskDefinition](ctx, s.store, sid, acct, "taskdef")
 	if err != nil {
 		return TaskDefinition{}, false, err
@@ -556,7 +560,7 @@ func (s *Service) resolveTaskDef(ctx context.Context, sid, acct, reg, ref string
 	var best TaskDefinition
 	found := false
 	for _, td := range all {
-		if td.Family == ref && td.Status == "ACTIVE" && (!found || td.Revision > best.Revision) {
+		if td.Family == ref && td.Status == "ACTIVE" && sameRegion(td.Region, reg) && (!found || td.Revision > best.Revision) {
 			best = td
 			found = true
 		}
@@ -643,10 +647,15 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		_ = json.Unmarshal(p.RawBody, &req)
 		if len(req.Clusters) == 0 {
 			all, _ := ListTyped[Cluster](ctx, s.store, sid, acct, "cluster")
+			clusters := make([]Cluster, 0, len(all))
 			for i := range all {
+				if !sameRegion(all[i].Region, reg) {
+					continue
+				}
 				s.enrichClusterCounts(ctx, sid, acct, &all[i])
+				clusters = append(clusters, all[i])
 			}
-			writeECSJSON(w, http.StatusOK, map[string]any{"clusters": all, "failures": []any{}})
+			writeECSJSON(w, http.StatusOK, map[string]any{"clusters": clusters, "failures": []any{}})
 			return true
 		}
 		clusters := make([]Cluster, 0)
@@ -667,6 +676,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		all, _ := ListTyped[Cluster](ctx, s.store, sid, acct, "cluster")
 		arns := make([]string, 0, len(all))
 		for _, cl := range all {
+			if !sameRegion(cl.Region, reg) {
+				continue
+			}
 			arns = append(arns, cl.ClusterArn)
 		}
 		writeECSJSON(w, http.StatusOK, map[string]any{"clusterArns": arns})
@@ -731,7 +743,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		existing, _ := ListTyped[TaskDefinition](ctx, s.store, sid, acct, "taskdef")
 		maxRev := 0
 		for _, td := range existing {
-			if td.Family == req.Family && td.Revision > maxRev {
+			if td.Family == req.Family && sameRegion(td.Region, reg) && td.Revision > maxRev {
 				maxRev = td.Revision
 			}
 		}
@@ -779,6 +791,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			wantStatus = "ACTIVE"
 		}
 		for _, td := range all {
+			if !sameRegion(td.Region, reg) {
+				continue
+			}
 			if req.FamilyPrefix != "" && !strings.HasPrefix(td.Family, req.FamilyPrefix) {
 				continue
 			}
@@ -1084,6 +1099,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		tasks, _ := s.store.ListTasks(ctx, sid, acct)
 		for i := range tasks {
 			t := &tasks[i]
+			if !sameRegion(t.Region, reg) {
+				continue
+			}
 			if t.TaskArn == req.Task || strings.HasSuffix(t.TaskArn, "/"+req.Task) {
 				reason := req.Reason
 				if reason == "" {
@@ -1109,6 +1127,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		for _, ref := range req.Tasks {
 			found := false
 			for _, t := range all {
+				if !sameRegion(t.Region, reg) {
+					continue
+				}
 				if t.TaskArn == ref || strings.HasSuffix(t.TaskArn, "/"+ref) {
 					out = append(out, t)
 					found = true
@@ -1139,6 +1160,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		arns := make([]string, 0)
 		want := strings.ToUpper(req.DesiredStatus)
 		for _, t := range all {
+			if !sameRegion(t.Region, reg) {
+				continue
+			}
 			if clARN != "" && t.ClusterArn != clARN {
 				continue
 			}

@@ -308,9 +308,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Undeclared-region guard (exempt global Route 53 and WAFv2 CLOUDFRONT signed in us-east-1).
-	wafCloudFront := parsed.Service == "wafv2" && parsed.Region == "us-east-1" && strings.Contains(string(parsed.RawBody), `"CLOUDFRONT"`)
-	if parsed.Region != "" && !slices.Contains(sess.Regions, parsed.Region) && !(parsed.Service == "route53" && parsed.Region == "us-east-1") && !wafCloudFront {
+	// Undeclared-region guard (exempt global services and WAFv2 CLOUDFRONT signed in us-east-1).
+	if parsed.Region != "" && !slices.Contains(sess.Regions, parsed.Region) && !isGlobalService(parsed.Service) && !isWAFv2CloudFront(parsed, r) {
 		recordAudit(r.Context(), g.store, AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
@@ -365,8 +364,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "Target account "+targetAcct+" is suspended or inactive")
 				return
 			}
+			evalAcct := targetAcct
+			if parsed.Service == "sts" && parsed.Operation == "AssumeRole" {
+				evalAcct = caller.AccountID
+			}
 			dec := g.eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
-				AccountID:           targetAcct,
+				AccountID:           evalAcct,
 				ManagementAccountID: mgmtAcct,
 				PrincipalARN:        caller.PrincipalARN,
 				ParentPrincipalARN:  caller.ParentPrincipalARN,
@@ -1158,4 +1161,29 @@ func writeServiceProtocolError(w http.ResponseWriter, service, protocol string, 
 		return
 	}
 	_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>%s</Message><RequestId>req-arena</RequestId></Error>`, code, b.String())
+}
+
+func isGlobalService(service string) bool {
+	switch service {
+	case "iam", "sts", "organizations", "cloudfront", "route53", "controltower":
+		return true
+	default:
+		return false
+	}
+}
+
+func isWAFv2CloudFront(parsed *ParsedRequest, r *http.Request) bool {
+	if parsed == nil || parsed.Service != "wafv2" || parsed.Region != "us-east-1" {
+		return false
+	}
+	if r != nil && strings.EqualFold(r.URL.Query().Get("Scope"), "CLOUDFRONT") {
+		return true
+	}
+	var wf struct {
+		Scope string `json:"Scope"`
+	}
+	if len(parsed.RawBody) > 0 && json.Unmarshal(parsed.RawBody, &wf) == nil {
+		return strings.EqualFold(wf.Scope, "CLOUDFRONT")
+	}
+	return false
 }

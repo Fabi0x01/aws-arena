@@ -20,7 +20,7 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 	case "RunInstances":
 		subID := f.Get("SubnetId")
 		var sub Subnet
-		if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) || !sameRegion(sub.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+subID)
 			return true
 		}
@@ -45,7 +45,7 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 		for i := 1; i <= 10; i++ {
 			if sgID := f.Get(fmt.Sprintf("SecurityGroupId.%d", i)); sgID != "" {
 				var sg SecurityGroup
-				if ok, _ := s.store.Get(ctx, sid, "sg", sgID, &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+				if ok, _ := s.store.Get(ctx, sid, "sg", sgID, &sg); !ok || !ownsAccount(sg.AccountID, acct) || !sameRegion(sg.Region, reg) {
 					writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+sgID)
 					return true
 				}
@@ -55,7 +55,7 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 		if len(sgs) == 0 {
 			allSGs, _ := ListTypedByAccount[SecurityGroup](ctx, s.store, sid, acct, "sg")
 			for _, g := range allSGs {
-				if g.VpcID == sub.VpcID && g.Name == "default" {
+				if g.VpcID == sub.VpcID && g.Name == "default" && sameRegion(g.Region, reg) {
 					sgs = []string{g.ID}
 					break
 				}

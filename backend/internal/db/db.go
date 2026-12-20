@@ -47,7 +47,115 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("run schema migrations: %w", err)
 	}
 
+	if err := migrateSchema(sqldb); err != nil {
+		_ = sqldb.Close()
+		return nil, fmt.Errorf("run incremental schema migrations: %w", err)
+	}
+
 	return &Store{db: sqldb}, nil
+}
+
+// migrateSchema idempotently upgrades legacy SQLite tables to the M17 multi-region schema.
+func migrateSchema(sqldb *sql.DB) error {
+	if err := migrateEKSResourcesPK(sqldb); err != nil {
+		return err
+	}
+	if err := migrateLambdaEventSourcesRegion(sqldb); err != nil {
+		return err
+	}
+	return nil
+}
+
+func migrateEKSResourcesPK(sqldb *sql.DB) error {
+	rows, err := sqldb.Query(`PRAGMA table_info(eks_resources)`)
+	if err != nil {
+		return fmt.Errorf("inspect eks_resources: %w", err)
+	}
+	defer rows.Close()
+	pkCols := make(map[string]int)
+	hasTable := false
+	for rows.Next() {
+		hasTable = true
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan eks_resources pragma: %w", err)
+		}
+		if pk > 0 {
+			pkCols[name] = pk
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasTable {
+		return nil
+	}
+	if pkCols["session_id"] == 1 && pkCols["account_id"] == 2 && pkCols["region"] == 3 && pkCols["kind"] == 4 && pkCols["id"] == 5 {
+		return nil
+	}
+	tx, err := sqldb.Begin()
+	if err != nil {
+		return fmt.Errorf("begin eks_resources migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmts := []string{
+		`CREATE TABLE eks_resources_new (
+			session_id TEXT NOT NULL,
+			account_id TEXT NOT NULL,
+			region TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			id TEXT NOT NULL,
+			data_json TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (session_id, account_id, region, kind, id)
+		)`,
+		`INSERT INTO eks_resources_new (session_id, account_id, region, kind, id, data_json, updated_at)
+		 SELECT session_id, account_id, region, kind, id, data_json, updated_at FROM eks_resources`,
+		`DROP TABLE eks_resources`,
+		`ALTER TABLE eks_resources_new RENAME TO eks_resources`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate eks_resources: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+func migrateLambdaEventSourcesRegion(sqldb *sql.DB) error {
+	rows, err := sqldb.Query(`PRAGMA table_info(lambda_event_sources)`)
+	if err != nil {
+		return fmt.Errorf("inspect lambda_event_sources: %w", err)
+	}
+	defer rows.Close()
+	hasTable := false
+	hasRegion := false
+	for rows.Next() {
+		hasTable = true
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan lambda_event_sources pragma: %w", err)
+		}
+		if name == "region" {
+			hasRegion = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasTable || hasRegion {
+		return nil
+	}
+	if _, err := sqldb.Exec(`ALTER TABLE lambda_event_sources ADD COLUMN region TEXT NOT NULL DEFAULT 'us-east-1'`); err != nil {
+		return fmt.Errorf("add lambda_event_sources.region: %w", err)
+	}
+	return nil
 }
 
 // DB returns the underlying *sql.DB handle.

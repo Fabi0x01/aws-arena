@@ -30,6 +30,10 @@ func ownsAccount(resourceAcct, callerAcct string) bool {
 	return resourceAcct == "" || callerAcct == "" || resourceAcct == callerAcct
 }
 
+func sameRegion(resourceReg, reqReg string) bool {
+	return reqReg == "" || resourceReg == "" || resourceReg == reqReg
+}
+
 func (s *Store) Put(ctx context.Context, sessionID, accountID, region, kind, id string, val any) error {
 	raw, err := json.Marshal(val)
 	if err != nil {
