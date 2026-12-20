@@ -240,6 +240,10 @@ export function ConsoleEventsProvider({
     : "";
 
   useEffect(() => {
+    seenIdsRef.current.clear();
+    eventsRef.current = [];
+    setEvents([]);
+    setUnreadDeniedCount(0);
     if (!sessionKey || typeof EventSource === "undefined") {
       setStatus("connecting");
       return;

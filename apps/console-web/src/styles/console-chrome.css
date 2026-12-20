@@ -1190,7 +1190,7 @@
 
 .aws-activity-drawer {
   position: fixed;
-  top: 48px;
+  top: var(--aws-top-chrome-height, 80px);
   right: 0;
   bottom: 0;
   width: min(460px, 95vw);
@@ -1202,6 +1202,12 @@
   box-shadow: -10px 0 28px rgba(0, 7, 22, 0.22);
   z-index: 1550;
   box-sizing: border-box;
+}
+
+@media (min-width: 768px) {
+  body.aws-activity-drawer-open .aws-cloudshell-overlay {
+    right: min(460px, 95vw);
+  }
 }
 
 [data-arena-theme="dark"] .aws-activity-drawer {

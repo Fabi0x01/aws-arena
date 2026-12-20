@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Button from "@cloudscape-design/components/button";
 import { formatAuditAction } from "../api";
 import { useConsole } from "../context/ConsoleContext";
@@ -55,6 +55,29 @@ export function CloudTrailActivityDrawer() {
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [searchTerm, setSearchTerm] = useState("");
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    if (!drawerOpen) {
+      document.body.classList.remove("aws-activity-drawer-open");
+      return;
+    }
+    const headerEl = document.getElementById("aws-arena-top-chrome");
+    const height = headerEl?.getBoundingClientRect().height || 80;
+    document.documentElement.style.setProperty("--aws-top-chrome-height", `${Math.max(48, Math.round(height))}px`);
+    document.body.classList.add("aws-activity-drawer-open");
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.body.classList.remove("aws-activity-drawer-open");
+    };
+  }, [drawerOpen, setDrawerOpen]);
 
   const filteredEvents = useMemo(() => {
     const q = searchTerm.trim();

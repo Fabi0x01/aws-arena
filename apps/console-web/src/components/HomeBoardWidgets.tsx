@@ -416,7 +416,7 @@ export function HomeBoardWidgets({
                   <Box variant="awsui-key-label">{t.label}</Box>
                   <ResourceIcon type={t.resType} size={17} />
                 </div>
-                <Box variant="awsui-value-large">{typeof counts?.[t.key] === "number" ? counts[t.key] : 0}</Box>
+                <Box variant="awsui-value-large">{(() => { const v = counts?.[t.key]; return typeof v === "number" ? v : 0; })()}</Box>
               </button>
             ))}
           </div>
