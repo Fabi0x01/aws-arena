@@ -2,12 +2,14 @@ package terminal
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
@@ -17,6 +19,106 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"github.com/coder/websocket"
 )
+
+const (
+	wsReadLimitBytes = 64 * 1024
+	defaultPTYRows   = 24
+	defaultPTYCols   = 80
+	maxPTYRows       = 500
+	maxPTYCols       = 1000
+)
+
+type resizeControlMsg struct {
+	Type string `json:"type"`
+	Cols int    `json:"cols"`
+	Rows int    `json:"rows"`
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func initialPTYSize(r *http.Request) (rows, cols int) {
+	rows, cols = defaultPTYRows, defaultPTYCols
+	if v, err := strconv.Atoi(r.URL.Query().Get("rows")); err == nil && v > 0 {
+		rows = clampInt(v, 1, maxPTYRows)
+	}
+	if v, err := strconv.Atoi(r.URL.Query().Get("cols")); err == nil && v > 0 {
+		cols = clampInt(v, 1, maxPTYCols)
+	}
+	return rows, cols
+}
+
+func parseResizeMessage(data []byte) (cols, rows int, ok bool) {
+	var msg resizeControlMsg
+	if err := json.Unmarshal(data, &msg); err != nil || msg.Type != "resize" {
+		return 0, 0, false
+	}
+	return clampInt(msg.Cols, 1, maxPTYCols), clampInt(msg.Rows, 1, maxPTYRows), true
+}
+
+func bridgePTY(ctx context.Context, conn *websocket.Conn, ptySess dockerctl.PTYSession) {
+	conn.SetReadLimit(wsReadLimitBytes)
+	bridgeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Unblock any pending ptySess.Read when the WebSocket or request context terminates.
+	stopClose := context.AfterFunc(bridgeCtx, func() {
+		_ = ptySess.Close()
+	})
+	defer func() {
+		stopClose()
+		_ = ptySess.Close()
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		buf := make([]byte, 4096)
+		for {
+			n, err := ptySess.Read(buf)
+			if n > 0 {
+				if wErr := conn.Write(bridgeCtx, websocket.MessageBinary, buf[:n]); wErr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	for {
+		msgType, data, err := conn.Read(bridgeCtx)
+		if err != nil {
+			break
+		}
+		if msgType == websocket.MessageText {
+			if cols, rows, ok := parseResizeMessage(data); ok {
+				_ = ptySess.Resize(bridgeCtx, rows, cols)
+				continue
+			}
+			// Backward compatibility: non-resize text frames are forwarded as raw stdin.
+		}
+		if len(data) > 0 {
+			if _, err := ptySess.Write(data); err != nil {
+				break
+			}
+		}
+	}
+
+	cancel()
+	_ = ptySess.Close()
+	wg.Wait()
+}
 
 type Handler struct {
 	docker         dockerctl.Client
@@ -94,6 +196,14 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close(websocket.StatusNormalClosure, "bye")
 
 	ctx := r.Context()
+	region := ""
+	if len(sess.Regions) > 0 {
+		region = sess.Regions[0]
+	}
+	if qReg := strings.TrimSpace(r.URL.Query().Get("region")); qReg != "" && slices.Contains(sess.Regions, qReg) {
+		region = qReg
+	}
+
 	csName := "aws-arena-cloudshell-" + sess.ID
 	csNet := "aws-arena-cs-" + sess.ID
 	labels := map[string]string{
@@ -105,6 +215,17 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 	} else {
 		csNet = "aws-arena-mgmt"
 	}
+
+	homeVol := "aws-arena-cs-home-" + sess.ID
+	homeVolLabels := map[string]string{
+		"aws-arena.session": sess.ID,
+		"aws-arena.role":    "cloudshell-home",
+	}
+	if err := h.docker.EnsureVolume(ctx, homeVol, homeVolLabels); err != nil {
+		_ = conn.Write(ctx, websocket.MessageText, []byte("CloudShell volume failed: "+err.Error()+"\r\n"))
+		return
+	}
+
 	var caller *sts.CallerIdentity
 	if h.callerResolver != nil {
 		caller = h.callerResolver(r, sess.ID)
@@ -113,7 +234,10 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 	}
 	env := []string{
 		"AWS_ENDPOINT_URL=http://aws-arena-core:4566",
-		"AWS_DEFAULT_REGION=" + sess.Regions[0],
+		"AWS_DEFAULT_REGION=" + region,
+		"AWS_REGION=" + region,
+		"TERM=xterm-256color",
+		"HOME=/root",
 	}
 	if caller != nil {
 		env = append(env, "AWS_ACCESS_KEY_ID="+caller.AccessKeyID, "AWS_SECRET_ACCESS_KEY="+caller.SecretAccessKey)
@@ -128,6 +252,7 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 		CapDrop:     []string{"ALL"},
 		SecurityOpt: []string{"no-new-privileges"},
 		PidsLimit:   256,
+		Binds:       []string{homeVol + ":/root"},
 		Env:         env,
 		Labels:      labels,
 	}); err != nil && !strings.Contains(err.Error(), "already in use") {
@@ -135,41 +260,13 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	execEnvCmd := []string{"env"}
-	if caller == nil || caller.SessionToken == "" {
-		execEnvCmd = append(execEnvCmd, "-u", "AWS_SESSION_TOKEN")
+	rows, cols := initialPTYSize(r)
+	ptySess, err := h.docker.ExecInteractive(ctx, csName, []string{"/bin/bash", "-l"}, env, rows, cols)
+	if err != nil {
+		_ = conn.Write(ctx, websocket.MessageText, []byte("CloudShell PTY failed: "+err.Error()+"\r\n"))
+		return
 	}
-	execEnvCmd = append(execEnvCmd, "AWS_ENDPOINT_URL=http://aws-arena-core:4566", "AWS_DEFAULT_REGION="+sess.Regions[0])
-	welcomePrin := ""
-	if caller != nil {
-		execEnvCmd = append(execEnvCmd, "AWS_ACCESS_KEY_ID="+caller.AccessKeyID, "AWS_SECRET_ACCESS_KEY="+caller.SecretAccessKey)
-		if caller.SessionToken != "" {
-			execEnvCmd = append(execEnvCmd, "AWS_SESSION_TOKEN="+caller.SessionToken)
-		}
-		welcomePrin = " [" + caller.PrincipalARN + " @ " + caller.AccountID + "]"
-	}
-	welcome := "AWS Arena CloudShell — session " + sess.ID + " (" + sess.Regions[0] + ")" + welcomePrin + "\r\n$ "
-	_ = conn.Write(ctx, websocket.MessageText, []byte(welcome))
-	for {
-		_, data, err := conn.Read(ctx)
-		if err != nil {
-			return
-		}
-		line := strings.TrimSpace(string(data))
-		if line == "" {
-			_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n$ "))
-			continue
-		}
-		execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		cmd := append(append([]string(nil), execEnvCmd...), "bash", "-c", line)
-		stdout, stderr, _, execErr := h.docker.Exec(execCtx, csName, cmd)
-		cancel()
-		out := stdout + stderr
-		if execErr != nil {
-			out += "\r\nerror: " + execErr.Error()
-		}
-		_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n"+out+"\r\n$ "))
-	}
+	bridgePTY(ctx, conn, ptySess)
 }
 
 func (h *Handler) ServeEC2(w http.ResponseWriter, r *http.Request, instanceID string) {
@@ -179,8 +276,22 @@ func (h *Handler) ServeEC2(w http.ResponseWriter, r *http.Request, instanceID st
 	}
 	var inst ec2cp.Instance
 	found, err := h.ec2Store.Get(r.Context(), sess.ID, "instance", instanceID, &inst)
-	if err != nil || !found || inst.ContainerID == "" {
-		http.Error(w, "instance not running", http.StatusNotFound)
+	if err != nil || !found {
+		http.Error(w, "instance not found", http.StatusNotFound)
+		return
+	}
+	var caller *sts.CallerIdentity
+	if h.callerResolver != nil {
+		caller = h.callerResolver(r, sess.ID)
+	} else if h.defaultCaller != nil {
+		caller = h.defaultCaller(sess.ID)
+	}
+	if caller != nil && inst.AccountID != "" && caller.AccountID != "" && inst.AccountID != caller.AccountID {
+		http.Error(w, "forbidden: instance belongs to another account", http.StatusForbidden)
+		return
+	}
+	if inst.State != "running" || inst.ContainerID == "" {
+		http.Error(w, "instance not running", http.StatusConflict)
 		return
 	}
 	conn, err := websocket.Accept(w, r, nil)
@@ -190,26 +301,13 @@ func (h *Handler) ServeEC2(w http.ResponseWriter, r *http.Request, instanceID st
 	defer conn.Close(websocket.StatusNormalClosure, "bye")
 
 	ctx := r.Context()
-	_ = conn.Write(ctx, websocket.MessageText, []byte("Connected to "+instanceID+" ("+inst.PrivateIP+")\r\n$ "))
-	for {
-		_, data, err := conn.Read(ctx)
-		if err != nil {
-			return
-		}
-		cmd := strings.TrimSpace(string(data))
-		if cmd == "" {
-			_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n$ "))
-			continue
-		}
-		execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		stdout, stderr, _, execErr := h.docker.Exec(execCtx, inst.ContainerID, []string{"bash", "-c", cmd})
-		cancel()
-		out := stdout + stderr
-		if execErr != nil {
-			out += "\r\nerror: " + execErr.Error()
-		}
-		_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n"+out+"\r\n$ "))
+	rows, cols := initialPTYSize(r)
+	ptySess, err := h.docker.ExecInteractive(ctx, inst.ContainerID, []string{"/bin/bash", "-l"}, []string{"TERM=xterm-256color"}, rows, cols)
+	if err != nil {
+		_ = conn.Write(ctx, websocket.MessageText, []byte("EC2 PTY failed: "+err.Error()+"\r\n"))
+		return
 	}
+	bridgePTY(ctx, conn, ptySess)
 }
 
 // CheckSSMReadiness verifies that instanceID belongs to callerAcct, has an Instance Profile
@@ -412,25 +510,11 @@ func (h *Handler) ServeECSExec(w http.ResponseWriter, r *http.Request, taskID st
 	defer conn.Close(websocket.StatusNormalClosure, "bye")
 
 	ctx := r.Context()
-	shortID := task.TaskArn[strings.LastIndex(task.TaskArn, "/")+1:]
-	_ = conn.Write(ctx, websocket.MessageText, []byte("Connected to ECS task "+shortID+"\r\n$ "))
-	for {
-		_, data, err := conn.Read(ctx)
-		if err != nil {
-			return
-		}
-		cmd := strings.TrimSpace(string(data))
-		if cmd == "" {
-			_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n$ "))
-			continue
-		}
-		execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		stdout, stderr, _, execErr := h.docker.Exec(execCtx, task.ContainerIDs[targetIdx], []string{"sh", "-c", cmd})
-		cancel()
-		out := stdout + stderr
-		if execErr != nil {
-			out += "\r\nerror: " + execErr.Error()
-		}
-		_ = conn.Write(ctx, websocket.MessageText, []byte("\r\n"+out+"\r\n$ "))
+	rows, cols := initialPTYSize(r)
+	ptySess, err := h.docker.ExecInteractive(ctx, task.ContainerIDs[targetIdx], []string{"/bin/sh", "-i"}, []string{"TERM=xterm-256color"}, rows, cols)
+	if err != nil {
+		_ = conn.Write(ctx, websocket.MessageText, []byte("ECS Exec PTY failed: "+err.Error()+"\r\n"))
+		return
 	}
+	bridgePTY(ctx, conn, ptySess)
 }

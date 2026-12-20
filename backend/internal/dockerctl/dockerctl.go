@@ -51,6 +51,8 @@ type Client interface {
 	EnsureVolume(ctx context.Context, name string, labels map[string]string) error
 	RemoveVolume(ctx context.Context, name string) error
 	Exec(ctx context.Context, containerID string, cmd []string) (stdout, stderr string, code int, err error)
+	ExecInteractive(ctx context.Context, containerID string, cmd, env []string, rows, cols int) (PTYSession, error)
+	ResizeExec(ctx context.Context, execID string, rows, cols int) error
 	ListByLabel(ctx context.Context, key, val string) (containers, networks, volumes []string, err error)
 	HostBridgeCIDRs(ctx context.Context) ([]string, error)
 	ContainerPID(ctx context.Context, idOrName string) (int, error)

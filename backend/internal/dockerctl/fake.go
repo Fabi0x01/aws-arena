@@ -1,20 +1,175 @@
 package dockerctl
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 )
 
+// FakeInteractiveExec records an ExecInteractive invocation on FakeClient.
+type FakeInteractiveExec struct {
+	ContainerID string
+	Cmd         []string
+	Env         []string
+	Rows        int
+	Cols        int
+	ExecID      string
+}
+
+// FakeResize records a ResizeExec / PTYSession.Resize invocation.
+type FakeResize struct {
+	ExecID string
+	Rows   int
+	Cols   int
+}
+
+type condBuffer struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	buf    bytes.Buffer
+	closed bool
+}
+
+func newCondBuffer() *condBuffer {
+	cb := &condBuffer{}
+	cb.cond = sync.NewCond(&cb.mu)
+	return cb
+}
+
+func (b *condBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return 0, io.ErrClosedPipe
+	}
+	n, err := b.buf.Write(p)
+	b.cond.Broadcast()
+	return n, err
+}
+
+func (b *condBuffer) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for b.buf.Len() == 0 && !b.closed {
+		b.cond.Wait()
+	}
+	if b.buf.Len() > 0 {
+		return b.buf.Read(p)
+	}
+	return 0, io.EOF
+}
+
+func (b *condBuffer) Close() {
+	b.mu.Lock()
+	b.closed = true
+	b.cond.Broadcast()
+	b.mu.Unlock()
+}
+
+// FakePTYSession is an in-memory, race-free PTYSession for unit tests.
+type FakePTYSession struct {
+	id        string
+	in        *condBuffer
+	out       *condBuffer
+	done      chan struct{}
+	closeOnce sync.Once
+
+	mu       sync.Mutex
+	client   *FakeClient
+	exitCode int
+	resizes  []FakeResize
+}
+
+// NewFakePTYSession constructs an in-memory FakePTYSession.
+func NewFakePTYSession(id string) *FakePTYSession {
+	return &FakePTYSession{
+		id:   id,
+		in:   newCondBuffer(),
+		out:  newCondBuffer(),
+		done: make(chan struct{}),
+	}
+}
+
+func (s *FakePTYSession) ID() string { return s.id }
+
+func (s *FakePTYSession) Read(p []byte) (int, error)  { return s.out.Read(p) }
+func (s *FakePTYSession) Write(p []byte) (int, error) { return s.in.Write(p) }
+
+// ReadInput reads bytes written by the PTY client (simulating shell stdin).
+func (s *FakePTYSession) ReadInput(p []byte) (int, error) { return s.in.Read(p) }
+
+// WriteOutput writes bytes to be read by the PTY client (simulating shell stdout).
+func (s *FakePTYSession) WriteOutput(p []byte) (int, error) { return s.out.Write(p) }
+
+func (s *FakePTYSession) Resize(_ context.Context, rows, cols int) error {
+	if rows < 1 {
+		rows = 1
+	}
+	if cols < 1 {
+		cols = 1
+	}
+	rec := FakeResize{ExecID: s.id, Rows: rows, Cols: cols}
+	s.mu.Lock()
+	s.resizes = append(s.resizes, rec)
+	cli := s.client
+	s.mu.Unlock()
+	if cli != nil {
+		cli.mu.Lock()
+		cli.Resizes = append(cli.Resizes, rec)
+		cli.mu.Unlock()
+	}
+	return nil
+}
+
+// Resizes returns a snapshot of resize events recorded on this session.
+func (s *FakePTYSession) Resizes() []FakeResize {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]FakeResize(nil), s.resizes...)
+}
+
+// Exit sets the exit code and closes the session.
+func (s *FakePTYSession) Exit(code int) {
+	s.mu.Lock()
+	s.exitCode = code
+	s.mu.Unlock()
+	_ = s.Close()
+}
+
+func (s *FakePTYSession) Wait(ctx context.Context) (int, error) {
+	select {
+	case <-s.done:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.exitCode, nil
+	case <-ctx.Done():
+		return -1, ctx.Err()
+	}
+}
+
+func (s *FakePTYSession) Close() error {
+	s.closeOnce.Do(func() {
+		s.in.Close()
+		s.out.Close()
+		close(s.done)
+	})
+	return nil
+}
+
 // FakeClient is an in-memory Client for unit tests.
 type FakeClient struct {
-	mu          sync.Mutex
-	Containers  map[string]ContainerSpec
-	Networks    map[string]FakeNetwork
-	Volumes     map[string]map[string]string
-	Files       map[string][]byte // key: containerID + ":" + path
-	ExecFn      func(ctx context.Context, containerID string, cmd []string) (string, string, int, error)
+	mu                sync.Mutex
+	Containers        map[string]ContainerSpec
+	Networks          map[string]FakeNetwork
+	Volumes           map[string]map[string]string
+	Files             map[string][]byte // key: containerID + ":" + path
+	ExecFn            func(ctx context.Context, containerID string, cmd []string) (string, string, int, error)
+	ExecInteractiveFn func(ctx context.Context, containerID string, cmd, env []string, rows, cols int) (PTYSession, error)
+	InteractiveExecs  []FakeInteractiveExec
+	Resizes           []FakeResize
 	BridgeCIDRs []string
 	Removed     []string
 	Waited      []string
@@ -139,6 +294,54 @@ func (f *FakeClient) Exec(ctx context.Context, containerID string, cmd []string)
 		return f.ExecFn(ctx, containerID, cmd)
 	}
 	return "", "", 0, nil
+}
+
+func (f *FakeClient) ExecInteractive(ctx context.Context, containerID string, cmd, env []string, rows, cols int) (PTYSession, error) {
+	f.mu.Lock()
+	f.Seq++
+	execID := fmt.Sprintf("exec-%d", f.Seq)
+	fn := f.ExecInteractiveFn
+	rec := FakeInteractiveExec{
+		ContainerID: containerID,
+		Cmd:         append([]string(nil), cmd...),
+		Env:         append([]string(nil), env...),
+		Rows:        rows,
+		Cols:        cols,
+		ExecID:      execID,
+	}
+	f.InteractiveExecs = append(f.InteractiveExecs, rec)
+	f.mu.Unlock()
+
+	if fn != nil {
+		sess, err := fn(ctx, containerID, cmd, env, rows, cols)
+		if err != nil {
+			return nil, err
+		}
+		if fs, ok := sess.(*FakePTYSession); ok {
+			fs.mu.Lock()
+			if fs.client == nil {
+				fs.client = f
+			}
+			fs.mu.Unlock()
+		}
+		return sess, nil
+	}
+	sess := NewFakePTYSession(execID)
+	sess.client = f
+	return sess, nil
+}
+
+func (f *FakeClient) ResizeExec(_ context.Context, execID string, rows, cols int) error {
+	if rows < 1 {
+		rows = 1
+	}
+	if cols < 1 {
+		cols = 1
+	}
+	f.mu.Lock()
+	f.Resizes = append(f.Resizes, FakeResize{ExecID: execID, Rows: rows, Cols: cols})
+	f.mu.Unlock()
+	return nil
 }
 
 func (f *FakeClient) ListByLabel(_ context.Context, key, val string) ([]string, []string, []string, error) {
