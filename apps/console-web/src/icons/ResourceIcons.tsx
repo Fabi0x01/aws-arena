@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { AWS_OFFICIAL_RESOURCE_SVGS, parseSanitizedSvg } from "./awsOfficialRegistry";
 
 export type ResourceIconType =
   | "vpc"
@@ -713,6 +714,21 @@ export interface ResourceIconProps {
 }
 
 export function ResourceIcon({ type, size = 18, color }: ResourceIconProps) {
+  const officialRaw = AWS_OFFICIAL_RESOURCE_SVGS[type];
+  if (officialRaw) {
+    const { viewBox, innerHtml } = parseSanitizedSvg(officialRaw);
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox={viewBox}
+        className="aws-res-icon"
+        aria-hidden="true"
+        style={{ flexShrink: 0, display: "inline-block", verticalAlign: "middle" }}
+        dangerouslySetInnerHTML={{ __html: innerHtml }}
+      />
+    );
+  }
   const stroke = color || RES_COLORS[type] || "#5F6B7A";
   return (
     <svg
