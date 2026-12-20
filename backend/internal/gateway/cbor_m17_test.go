@@ -16,8 +16,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
@@ -71,9 +73,9 @@ func attachMockEmulatorTLS(t *testing.T, gw *Gateway, sess *arena.Session, accou
 
 func allowMonitoring(t *testing.T, sess *arena.Session, caller *sts.CallerIdentity, iamStore *iam.Store, eval *iam.Evaluator) {
 	t.Helper()
-	_ = iamStore.PutInlinePolicy(context.Background(), sess.ID, caller.PrincipalARN, "AllowMonitoring", iam.PolicyDoc{
+	_ = iamStore.PutInlinePolicy(context.Background(), sess.ID, caller.PrincipalARN, "AllowCloudWatch", iam.PolicyDoc{
 		Version:   "2012-10-17",
-		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"monitoring:*", "cloudwatch:*"}, Resource: iam.StringOrSlice{"*"}}},
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"cloudwatch:*"}, Resource: iam.StringOrSlice{"*"}}},
 	})
 	eval.Invalidate(sess.ID)
 }
@@ -259,7 +261,7 @@ func TestSmithyRPCV2CBORContentTypeOnlyDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClassifyRequest: %v", err)
 	}
-	if parsed.Protocol != "smithy-rpc-v2-cbor" || parsed.Service != "monitoring" || parsed.Operation != "ListMetrics" {
+	if parsed.Protocol != "smithy-rpc-v2-cbor" || parsed.Service != "monitoring" || parsed.Operation != "ListMetrics" || parsed.Action != "cloudwatch:ListMetrics" {
 		t.Fatalf("unexpected parsed: %+v", parsed)
 	}
 
@@ -314,7 +316,7 @@ func TestSmithyRPCV2CBORIAMDenyExtractsAlarmARN(t *testing.T) {
 		Version: "2012-10-17",
 		Statement: []iam.Statement{{
 			Effect:   "Deny",
-			Action:   iam.StringOrSlice{"cloudwatch:DeleteAlarms", "monitoring:DeleteAlarms"},
+			Action:   iam.StringOrSlice{"cloudwatch:DeleteAlarms"},
 			Resource: iam.StringOrSlice{"arn:aws:cloudwatch:us-east-1:111111111111:alarm:protected"},
 		}},
 	})
@@ -351,7 +353,7 @@ func TestSmithyRPCV2CBORPreservesJSON10AndQuery(t *testing.T) {
 	jsonReq.Header.Set("Content-Type", "application/x-amz-json-1.0")
 	SignRequestV4(jsonReq, []byte(`{}`), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "monitoring", time.Now().UTC())
 	jp, err := ClassifyRequest(jsonReq, []byte(`{}`))
-	if err != nil || jp.Protocol != "json-1.1" || jp.Operation != "ListMetrics" {
+	if err != nil || jp.Protocol != "json-1.1" || jp.Operation != "ListMetrics" || jp.Action != "cloudwatch:ListMetrics" {
 		t.Fatalf("json-1.0 broken: %+v err=%v", jp, err)
 	}
 
@@ -360,7 +362,7 @@ func TestSmithyRPCV2CBORPreservesJSON10AndQuery(t *testing.T) {
 	qReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	SignRequestV4(qReq, qBody, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "monitoring", time.Now().UTC())
 	qp, err := ClassifyRequest(qReq, qBody)
-	if err != nil || qp.Protocol != "query" || qp.Operation != "ListMetrics" {
+	if err != nil || qp.Protocol != "query" || qp.Operation != "ListMetrics" || qp.Action != "cloudwatch:ListMetrics" {
 		t.Fatalf("query broken: %+v err=%v", qp, err)
 	}
 }
@@ -426,5 +428,25 @@ func TestSmithyRPCV2CBORMalformedPathReturnsCBORError(t *testing.T) {
 	}
 	if errResp["__type"] == "" || errResp["message"] == "" {
 		t.Fatalf("unexpected CBOR error: %#v", errResp)
+	}
+}
+
+func TestTruncateCBORErrorMessageUTF8Boundary(t *testing.T) {
+	// 508 ASCII bytes + 3-byte euro sign puts the rune across the 509-byte prefix boundary.
+	raw := []byte(strings.Repeat("a", 508) + "€" + strings.Repeat("b", 50))
+	got := truncateCBORErrorMessage(raw)
+	if len(got) > 512 {
+		t.Fatalf("len(got) = %d, want <= 512", len(got))
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncated message is not valid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "...") {
+		t.Fatalf("expected ellipsis suffix, got %q", got[len(got)-10:])
+	}
+	// Multi-byte repeated characters must also remain valid UTF-8 and <= 512 bytes.
+	gotMB := truncateCBORErrorMessage([]byte(strings.Repeat("é", 400)))
+	if len(gotMB) > 512 || !utf8.ValidString(gotMB) || !strings.HasSuffix(gotMB, "...") {
+		t.Fatalf("multibyte truncation invalid: len=%d valid=%v", len(gotMB), utf8.ValidString(gotMB))
 	}
 }

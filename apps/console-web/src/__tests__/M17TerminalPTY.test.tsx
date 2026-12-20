@@ -74,9 +74,10 @@ class MockWebSocket {
   binaryType = "blob";
   readyState = MockWebSocket.CONNECTING;
   sent: Array<string | Uint8Array | ArrayBuffer> = [];
-  close = vi.fn(() => {
+  close = vi.fn((_code?: number) => {
     this.readyState = MockWebSocket.CLOSED;
   });
+  onopen: (() => void) | null = null;
   onmessage: ((ev: { data: unknown }) => void) | null = null;
   onerror: (() => void) | null = null;
   onclose: ((ev: { code: number }) => void) | null = null;
@@ -262,7 +263,7 @@ describe("M17 CloudShellDrawer binary PTY & FitAddon", () => {
     expect(ws.sent).toContainEqual(JSON.stringify({ type: "resize", cols: 160, rows: 44 }));
   });
 
-  it("closes WebSocket and disconnects ResizeObserver on unmount", () => {
+  it("clears handlers, closes WebSocket with 1000, and disconnects ResizeObserver on unmount", () => {
     const { unmount } = render(
       <CloudShellDrawer
         open
@@ -275,12 +276,45 @@ describe("M17 CloudShellDrawer binary PTY & FitAddon", () => {
     const ws = MockWebSocket.instances[0];
     const ro = MockResizeObserver.instances[0];
     const term = fakeTerminals[0];
+    ws.onopen = () => {};
 
     unmount();
 
+    expect(ws.onopen).toBeNull();
+    expect(ws.onmessage).toBeNull();
+    expect(ws.onerror).toBeNull();
+    expect(ws.onclose).toBeNull();
     expect(ws.close).toHaveBeenCalledTimes(1);
+    expect(ws.close).toHaveBeenCalledWith(1000);
     expect(ro.disconnect).toHaveBeenCalledTimes(1);
     expect(term.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not crash when fitAddon.fit() throws during mount, resize, or maximize", () => {
+    const { unmount } = render(
+      <CloudShellDrawer
+        open
+        targetPath="/ws/terminal/cloudshell"
+        title="CloudShell"
+        onClose={() => {}}
+      />,
+    );
+
+    const fitMock = fakeFitCalls[0];
+    fitMock.mockImplementation(() => {
+      throw new Error("layout unavailable");
+    });
+
+    const ro = MockResizeObserver.instances[0];
+    expect(() => {
+      act(() => {
+        ro.trigger();
+      });
+    }).not.toThrow();
+    expect(() => {
+      fireEvent.click(screen.getByRole("button", { name: /maximize/i }));
+    }).not.toThrow();
+    unmount();
   });
 
   it("ConsoleShell passes ?region=<activeRegion> and reconnects on region or role change", () => {

@@ -458,3 +458,42 @@ func TestAcceptVpcPeeringConnectionCrossRegion(t *testing.T) {
 		t.Fatalf("expected stored peering region=us-east-1, got %q", stored.Region)
 	}
 }
+
+func TestDescribeAddressesWildcardExcludesUnassociatedEIPs(t *testing.T) {
+	svc, _, _, _, caller := newTestEC2(t, nil)
+	call := func(vals url.Values) string {
+		rec := callEC2Region(svc, caller, "us-east-1", vals)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s failed: %d %s", vals.Get("Action"), rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	vpcID := extractXMLTag(call(url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.40.0.0/16"}}), "vpcId")
+	subID := extractXMLTag(call(url.Values{"Action": {"CreateSubnet"}, "VpcId": {vpcID}, "CidrBlock": {"10.40.1.0/24"}}), "subnetId")
+	instID := extractXMLTag(call(url.Values{"Action": {"RunInstances"}, "SubnetId": {subID}}), "instanceId")
+
+	eipUnassoc := extractXMLTag(call(url.Values{"Action": {"AllocateAddress"}}), "allocationId")
+	eipAssoc := extractXMLTag(call(url.Values{"Action": {"AllocateAddress"}}), "allocationId")
+	call(url.Values{"Action": {"AssociateAddress"}, "AllocationId": {eipAssoc}, "InstanceId": {instID}})
+
+	// Wildcard instance-id=* must only match associated EIPs.
+	byInst := extractAllXMLTags(call(url.Values{
+		"Action":           {"DescribeAddresses"},
+		"Filter.1.Name":    {"instance-id"},
+		"Filter.1.Value.1": {"*"},
+	}), "allocationId")
+	if !slices.Equal(byInst, []string{eipAssoc}) {
+		t.Fatalf("DescribeAddresses instance-id=* got %v, want [%s] (unassociated %s must be excluded)", byInst, eipAssoc, eipUnassoc)
+	}
+
+	// Wildcard association-id=* must only match associated EIPs.
+	byAssoc := extractAllXMLTags(call(url.Values{
+		"Action":           {"DescribeAddresses"},
+		"Filter.1.Name":    {"association-id"},
+		"Filter.1.Value.1": {"*"},
+	}), "allocationId")
+	if !slices.Equal(byAssoc, []string{eipAssoc}) {
+		t.Fatalf("DescribeAddresses association-id=* got %v, want [%s] (unassociated %s must be excluded)", byAssoc, eipAssoc, eipUnassoc)
+	}
+}

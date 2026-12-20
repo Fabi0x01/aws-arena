@@ -165,3 +165,62 @@ func TestGatewayClassifyRoute53GetChange(t *testing.T) {
 		t.Fatalf("got ResourceARNs=%v, want [%s]", p.ResourceARNs, wantARN)
 	}
 }
+
+func TestRoute53GetChangeRejectsEncodedSlashAndAllowsSingleChangePrefix(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "r53-change-bypass.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ec2Store := ec2cp.NewStore(st)
+	sid := "s-r53-bypass"
+	acct := "111111111111"
+	_ = ec2Store.Put(ctx, sid, acct, globalReg, changeKind, "C123", ChangeRecord{
+		ID:          "C123",
+		AccountID:   acct,
+		Status:      "INSYNC",
+		SubmittedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+
+	svc := NewService(ec2Store)
+	caller := &sts.CallerIdentity{SessionID: sid, AccountID: acct}
+
+	badPaths := []string{
+		"/2013-04-01/change/%2Fchange%2FC123",
+		"/2013-04-01/change/change%2FC123",
+		"/2013-04-01/change/change/change/C123",
+		"/2013-04-01/change/",
+	}
+	for _, bp := range badPaths {
+		req := httptest.NewRequest(http.MethodGet, bp, nil)
+		req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261220/us-east-1/route53/aws4_request, SignedHeaders=host, Signature=deadbeef")
+		if _, err := gateway.ClassifyRequest(req, nil); err == nil {
+			t.Errorf("ClassifyRequest(%q) expected error, got nil", bp)
+		}
+		// Direct call to getChange (bypassing HandleAWS) must also reject with 400 InvalidInput.
+		rec := httptest.NewRecorder()
+		svc.getChange(rec, req, &gateway.ParsedRequest{Service: "route53", Operation: "GetChange"}, caller)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "<Code>InvalidInput</Code>") {
+			t.Errorf("getChange(%q) got %d %s, want 400 InvalidInput", bp, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Single literal /change/ prefix classifies cleanly to arn:aws:route53:::change/C123 and serves C123.
+	okReq := httptest.NewRequest(http.MethodGet, "/2013-04-01/change/change/C123", nil)
+	okReq.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261220/us-east-1/route53/aws4_request, SignedHeaders=host, Signature=deadbeef")
+	p, err := gateway.ClassifyRequest(okReq, nil)
+	if err != nil {
+		t.Fatalf("ClassifyRequest(/change/change/C123): %v", err)
+	}
+	if len(p.ResourceARNs) != 1 || p.ResourceARNs[0] != "arn:aws:route53:::change/C123" {
+		t.Fatalf("got ResourceARNs=%v, want [arn:aws:route53:::change/C123]", p.ResourceARNs)
+	}
+	rec := httptest.NewRecorder()
+	if !svc.HandleAWS(rec, okReq, p, caller) {
+		t.Fatal("HandleAWS returned false for /change/change/C123")
+	}
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<Id>/change/C123</Id>") {
+		t.Fatalf("got %d %s, want 200 with /change/C123", rec.Code, rec.Body.String())
+	}
+}

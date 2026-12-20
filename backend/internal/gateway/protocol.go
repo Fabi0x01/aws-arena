@@ -37,6 +37,13 @@ type ParsedRequest struct {
 	ObjectKey       string
 }
 
+func iamActionPrefix(svc string) string {
+	if svc == "monitoring" {
+		return "cloudwatch"
+	}
+	return svc
+}
+
 func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	ak, region, svc, _, presigned, err := ParseSigV4(r)
 	if err != nil {
@@ -63,7 +70,7 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		p.TargetPrefix = tp
 		p.Service = mappedSvc
 		p.Operation = op
-		p.Action = mappedSvc + ":" + op
+		p.Action = iamActionPrefix(mappedSvc) + ":" + op
 		if payload, err := decodeCBORPayload(body); err == nil {
 			extractJSONPayloadARNs(p, mappedSvc, region, payload)
 		}
@@ -86,7 +93,7 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		}
 		p.TargetPrefix = target[:idx]
 		p.Operation = op
-		p.Action = svc + ":" + op
+		p.Action = iamActionPrefix(svc) + ":" + op
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
 			extractJSONPayloadARNs(p, svc, region, payload)
@@ -170,7 +177,7 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 			}
 		}
 		p.Operation = op
-		p.Action = svc + ":" + op
+		p.Action = iamActionPrefix(svc) + ":" + op
 		if len(p.ResourceARNs) == 0 {
 			p.ResourceARNs = []string{"*"}
 		}
@@ -260,7 +267,9 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	}
 	if svc == "route53" {
 		p.Protocol = "rest-xml"
-		classifyRoute53(r, p)
+		if err := classifyRoute53(r, p); err != nil {
+			return nil, err
+		}
 		return p, nil
 	}
 	if svc == "es" {
@@ -287,7 +296,7 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 
 	p.Protocol = "rest-json"
 	p.Operation = r.Method
-	p.Action = svc + ":" + r.Method
+	p.Action = iamActionPrefix(svc) + ":" + r.Method
 	p.ResourceARNs = []string{"*"}
 	return p, nil
 }
@@ -1464,7 +1473,15 @@ func parseS3DeleteObjectsARNs(bucket string, body []byte) ([]string, error) {
 		} `xml:"Object"`
 	}
 	const maxKeys = 1000
-	if len(body) > 0 && xml.Unmarshal(body, &del) == nil && len(del.Objects) > 0 {
+	if len(body) > 0 {
+		if err := xml.Unmarshal(body, &del); err != nil {
+			return nil, &classifyError{
+				protocol: "rest-xml",
+				status:   http.StatusBadRequest,
+				code:     "MalformedXML",
+				message:  "The XML you provided was not well-formed or did not validate against our published schema.",
+			}
+		}
 		if len(del.Objects) > maxKeys {
 			return nil, &classifyError{
 				protocol: "rest-xml",
@@ -1690,7 +1707,39 @@ func classifyS3(r *http.Request, p *ParsedRequest) error {
 	return nil
 }
 
-func classifyRoute53(r *http.Request, p *ParsedRequest) {
+// ExtractRoute53ChangeID extracts a Route 53 change ID strictly from an HTTP escaped path.
+// It rejects percent-encoded slashes, embedded slashes, multiple change/ prefixes, and empty IDs.
+func ExtractRoute53ChangeID(escapedPath string) (string, error) {
+	if strings.Contains(strings.ToLower(escapedPath), "%2f") {
+		return "", errors.New("encoded slash is not allowed in Route 53 change path")
+	}
+	path := strings.TrimSuffix(escapedPath, "/")
+	var rest string
+	switch {
+	case strings.HasPrefix(path, "/2013-04-01/change/"):
+		rest = strings.TrimPrefix(path, "/2013-04-01/change/")
+	case strings.HasPrefix(path, "/change/"):
+		rest = strings.TrimPrefix(path, "/change/")
+	default:
+		return "", errors.New("invalid Route 53 change path")
+	}
+	// Allow at most a single literal "change/" prefix.
+	rest = strings.TrimPrefix(rest, "change/")
+	if rest == "" || strings.Contains(rest, "/") {
+		return "", errors.New("invalid Route 53 change ID")
+	}
+	id, err := url.PathUnescape(rest)
+	if err != nil {
+		return "", errors.New("invalid Route 53 change ID encoding")
+	}
+	id = strings.TrimSpace(id)
+	if id == "" || strings.Contains(id, "/") {
+		return "", errors.New("invalid Route 53 change ID")
+	}
+	return id, nil
+}
+
+func classifyRoute53(r *http.Request, p *ParsedRequest) error {
 	path := strings.TrimPrefix(r.URL.EscapedPath(), "/2013-04-01")
 	path = strings.TrimRight(path, "/")
 	if path == "" {
@@ -1771,14 +1820,24 @@ func classifyRoute53(r *http.Request, p *ParsedRequest) {
 			}
 		}
 	case "change":
-		if len(segs) >= 2 && m == http.MethodGet {
-			rawID := segs[1]
-			if rawID == "change" && len(segs) >= 3 {
-				rawID = segs[2]
+		if m == http.MethodGet {
+			raw := strings.TrimPrefix(r.URL.EscapedPath(), "/2013-04-01")
+			if raw == "/change" || strings.HasPrefix(raw, "/change/") {
+				cid, err := ExtractRoute53ChangeID(r.URL.EscapedPath())
+				if err != nil {
+					return &classifyError{
+						protocol: "rest-xml",
+						status:   http.StatusBadRequest,
+						code:     "InvalidInput",
+						message:  err.Error(),
+					}
+				}
+				p.Operation = "GetChange"
+				p.ResourceARNs = []string{"arn:aws:route53:::change/" + cid}
+			} else {
+				p.Operation = m
+				p.ResourceARNs = []string{"*"}
 			}
-			cid := safeUnescapeSegment(rawID)
-			p.Operation = "GetChange"
-			p.ResourceARNs = []string{"arn:aws:route53:::change/" + cid}
 		} else {
 			p.Operation = m
 			p.ResourceARNs = []string{"*"}
@@ -1788,6 +1847,7 @@ func classifyRoute53(r *http.Request, p *ParsedRequest) {
 		p.ResourceARNs = []string{"*"}
 	}
 	p.Action = "route53:" + p.Operation
+	return nil
 }
 
 func safeUnescapeSegment(seg string) string {

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fxamacker/cbor/v2"
 )
@@ -262,8 +263,13 @@ func transcodeJSONToCBOR(jsonBody []byte) ([]byte, error) {
 func truncateCBORErrorMessage(raw []byte) string {
 	msg := strings.TrimSpace(string(raw))
 	const maxLen = 512
+	const ellipsis = "..."
 	if len(msg) > maxLen {
-		return msg[:maxLen] + "..."
+		cut := maxLen - len(ellipsis)
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		return msg[:cut] + ellipsis
 	}
 	if msg == "" {
 		return "upstream emulator returned an error"

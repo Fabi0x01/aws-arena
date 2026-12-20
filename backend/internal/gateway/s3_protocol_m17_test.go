@@ -111,15 +111,27 @@ func TestS3DeleteObjectsClassificationAndPerKeyIAMDeny(t *testing.T) {
 		t.Fatalf("expected 403 AccessDenied, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// Empty or malformed DeleteObjects body falls back to arn:aws:s3:::<bucket>/*.
+	// Malformed non-empty DeleteObjects XML must fail closed with 400 MalformedXML.
 	badReq := httptest.NewRequest(http.MethodPost, "/my-bucket?delete", strings.NewReader("<not-xml"))
 	SignRequestV4(badReq, []byte("<not-xml"), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
-	bp, err := ClassifyRequest(badReq, []byte("<not-xml"))
-	if err != nil {
-		t.Fatalf("ClassifyRequest malformed: %v", err)
+	if _, err := ClassifyRequest(badReq, []byte("<not-xml")); err == nil {
+		t.Fatal("expected ClassifyRequest to reject malformed DeleteObjects XML")
 	}
-	if bp.Operation != "DeleteObjects" || len(bp.ResourceARNs) != 1 || bp.ResourceARNs[0] != "arn:aws:s3:::my-bucket/*" {
-		t.Fatalf("unexpected fallback parsed: %+v", bp)
+	badRec := httptest.NewRecorder()
+	gw.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), "<Code>MalformedXML</Code>") {
+		t.Fatalf("expected 400 MalformedXML for malformed DeleteObjects XML, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// Empty DeleteObjects body falls back to arn:aws:s3:::<bucket>/*.
+	emptyReq := httptest.NewRequest(http.MethodPost, "/my-bucket?delete", nil)
+	SignRequestV4(emptyReq, nil, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	ep, err := ClassifyRequest(emptyReq, nil)
+	if err != nil {
+		t.Fatalf("ClassifyRequest empty delete: %v", err)
+	}
+	if ep.Operation != "DeleteObjects" || len(ep.ResourceARNs) != 1 || ep.ResourceARNs[0] != "arn:aws:s3:::my-bucket/*" {
+		t.Fatalf("unexpected empty fallback parsed: %+v", ep)
 	}
 
 	// More than 1000 keys must be rejected with 400 MalformedXML.

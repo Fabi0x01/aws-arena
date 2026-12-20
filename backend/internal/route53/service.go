@@ -309,16 +309,16 @@ func (s *Service) recordChange(ctx context.Context, caller *sts.CallerIdentity, 
 	return id, nil
 }
 
-func (s *Service) extractChangeIDFromPath(path string) string {
-	trimmed := strings.TrimPrefix(path, "/2013-04-01/change/")
-	trimmed = strings.TrimPrefix(trimmed, "/change/")
-	trimmed = strings.TrimPrefix(trimmed, "change/")
-	id, _, _ := strings.Cut(trimmed, "/")
-	return strings.TrimSpace(id)
+func (s *Service) extractChangeIDFromPath(escapedPath string) (string, error) {
+	return gateway.ExtractRoute53ChangeID(escapedPath)
 }
 
 func (s *Service) getChange(w http.ResponseWriter, r *http.Request, _ *gateway.ParsedRequest, caller *sts.CallerIdentity) {
-	id := s.extractChangeIDFromPath(r.URL.Path)
+	id, err := s.extractChangeIDFromPath(r.URL.EscapedPath())
+	if err != nil {
+		writeR53Error(w, http.StatusBadRequest, "InvalidInput", err.Error())
+		return
+	}
 	var rec ChangeRecord
 	ok, err := s.ec2Store.Get(r.Context(), caller.SessionID, changeKind, id, &rec)
 	if err != nil || !ok || rec.AccountID != caller.AccountID {

@@ -386,11 +386,8 @@ RO_SK=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["AccessKey"]["Se
   aws iam list-users >/dev/null
   aws s3api list-buckets >/dev/null
   echo "  [OK] ReadOnlyAccess user allowed iam:ListUsers and s3:ListAllMyBuckets"
-  if aws cloudwatch list-metrics --region us-east-1 >/dev/null 2>&1; then
-    echo "  [OK] ReadOnlyAccess user also allowed cloudwatch:ListMetrics"
-  else
-    echo "  [NOTE] ReadOnlyAccess cloudwatch:ListMetrics denied (known monitoring: vs cloudwatch: prefix mismatch)"
-  fi
+  aws cloudwatch list-metrics --region us-east-1 >/dev/null
+  echo "  [OK] ReadOnlyAccess user allowed cloudwatch:ListMetrics"
 )
 
 echo "[verify-m17] 6. Verifying global services & multi-region EC2 isolation..."

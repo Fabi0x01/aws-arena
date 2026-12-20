@@ -93,4 +93,21 @@ func TestM17AccountActiveAndResolveSCPChainFailClosed(t *testing.T) {
 	if dec.Allowed || dec.MatchedSource != "scp_deny" {
 		t.Fatalf("expected unknown account denied by fail-closed SCP chain, got %+v", dec)
 	}
+
+	// Unknown non-management account MUST STILL fail closed even when SCPs are disabled on root.
+	root, err := st.GetRoot(ctx, sid)
+	if err != nil || root == nil {
+		t.Fatalf("GetRoot failed: %v", err)
+	}
+	root.PolicyTypes = nil
+	if err := st.putEntity(ctx, sid, "root", root.ID, "", *root); err != nil {
+		t.Fatalf("putEntity root failed: %v", err)
+	}
+	_, levelsDisabled, err := st.ResolveSCPChain(ctx, sid, "999999999999")
+	if err != nil {
+		t.Fatalf("unexpected error from ResolveSCPChain with SCP disabled: %v", err)
+	}
+	if len(levelsDisabled) == 0 {
+		t.Fatalf("expected non-empty fail-closed SCP levels for unknown account when SCPs are disabled on root")
+	}
 }

@@ -108,7 +108,13 @@ export function CloudShellDrawer({ open, targetPath, title, onClose }: CloudShel
     return () => {
       ro?.disconnect();
       dataDisposable.dispose();
-      ws.close();
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+        ws.close(1000);
+      }
       wsRef.current = null;
       fitAddonRef.current = null;
       term.dispose();

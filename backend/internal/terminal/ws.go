@@ -445,9 +445,12 @@ func (h *Handler) ServeSSM(w http.ResponseWriter, r *http.Request, instanceID st
 	}
 	acct := sess.AccountID
 	if h.callerResolver != nil {
-		if c := h.callerResolver(r, sess.ID); c != nil {
-			acct = c.AccountID
+		c := h.callerResolver(r, sess.ID)
+		if c == nil {
+			http.Error(w, "no active caller identity", http.StatusUnauthorized)
+			return
 		}
+		acct = c.AccountID
 	}
 	if status, msg := h.CheckSSMReadiness(r.Context(), sess.ID, acct, instanceID); status != http.StatusOK {
 		http.Error(w, msg, status)

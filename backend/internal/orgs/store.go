@@ -394,6 +394,14 @@ func (s *Store) ResolveSCPChain(ctx context.Context, sessionID, accountID string
 	if accountID == org.MasterAccountID {
 		return org.MasterAccountID, nil, nil
 	}
+	acct, err := s.GetAccount(ctx, sessionID, accountID)
+	if err != nil {
+		return org.MasterAccountID, nil, err
+	}
+	if acct == nil {
+		// Fail closed for unknown non-management accounts via a synthetic empty SCP level.
+		return org.MasterAccountID, [][]iam.PolicyDoc{{}}, nil
+	}
 	if root, _ := s.GetRoot(ctx, sessionID); root != nil {
 		scpEnabled := false
 		for _, pt := range root.PolicyTypes {
@@ -405,14 +413,6 @@ func (s *Store) ResolveSCPChain(ctx context.Context, sessionID, accountID string
 		if !scpEnabled {
 			return org.MasterAccountID, nil, nil
 		}
-	}
-	acct, err := s.GetAccount(ctx, sessionID, accountID)
-	if err != nil {
-		return org.MasterAccountID, nil, err
-	}
-	if acct == nil {
-		// Fail closed for unknown non-management accounts via a synthetic empty SCP level.
-		return org.MasterAccountID, [][]iam.PolicyDoc{{}}, nil
 	}
 
 	// Build ancestry chain from account -> parent OU(s) -> root, then reverse so Root is index 0.

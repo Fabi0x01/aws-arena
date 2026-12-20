@@ -478,3 +478,21 @@ func TestServeECSExecPTY(t *testing.T) {
 		t.Fatalf("unexpected ECS output: type=%v data=%q", mt, data)
 	}
 }
+
+func TestServeSSMRejectsNilCallerBeforeReadinessCheck(t *testing.T) {
+	sess, _, _, h, _ := setupTerminalTestEnv(t, []string{"us-east-1"})
+	h.SetCallerResolver(func(_ *http.Request, _ string) *sts.CallerIdentity { return nil })
+
+	req := httptest.NewRequest(http.MethodGet, "/ws/terminal/ssm/i-nonexistent", nil)
+	req.Host = sess.ID + ".console.localhost:8080"
+	req.Header.Set("Origin", "http://"+req.Host)
+	rec := httptest.NewRecorder()
+	h.ServeSSM(rec, req, "i-nonexistent")
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized when callerResolver returns nil, got %d: %q", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "no active caller identity") {
+		t.Fatalf("expected auth error body without readiness leak, got %q", rec.Body.String())
+	}
+}

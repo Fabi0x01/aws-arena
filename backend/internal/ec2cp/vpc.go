@@ -466,6 +466,12 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			if len(pubIPs) > 0 && !slices.Contains(pubIPs, e.PublicIP) {
 				continue
 			}
+			if _, ok := filters["instance-id"]; ok && e.InstanceID == "" {
+				continue
+			}
+			if _, ok := filters["association-id"]; ok && e.AssociationID == "" {
+				continue
+			}
 			if !matchFilter(filters, "allocation-id", e.AllocationID) ||
 				!matchFilter(filters, "public-ip", e.PublicIP) ||
 				!matchFilter(filters, "instance-id", e.InstanceID) ||
