@@ -29,6 +29,7 @@ import { ResourceLabel, useResourceCollection } from "../components/ResourceTabl
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
+import { Route53ResolverPanel } from "../components/Route53ResolverPanel";
 
 const RECORD_TYPES = ["A", "AAAA", "CNAME", "TXT", "MX"].map((t) => ({ label: t, value: t }));
 const HC_TYPES = ["HTTP", "HTTPS", "TCP"].map((t) => ({ label: t, value: t }));
@@ -41,7 +42,7 @@ export function Route53Page() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const view = route.view === "health-checks" ? "health-checks" : "hosted-zones";
+  const view = route.view === "health-checks" ? "health-checks" : route.view === "resolver" ? "resolver" : "hosted-zones";
 
   const ovQ = useQuery({
     queryKey: ["route53-overview"],
@@ -417,6 +418,10 @@ export function Route53Page() {
       )}
     </>
   );
+
+  if (view === "resolver") {
+    return <Route53ResolverPanel />;
+  }
 
   if (view === "health-checks") {
     return (

@@ -19,12 +19,13 @@ import { awsJson, awsRest } from "../awsClient";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+import { EventBridgePipesPanel } from "../components/EventBridgePipesPanel";
 
 export function EventBridgePage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const view = route.view === "rules" ? "rules" : route.view === "schedules" ? "schedules" : "buses";
+  const view = route.view === "rules" ? "rules" : route.view === "schedules" ? "schedules" : route.view === "pipes" ? "pipes" : "buses";
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const [activeBus, setActiveBus] = useState("default");
   const rulesQ = useQuery({
@@ -266,6 +267,10 @@ export function EventBridgePage() {
         </Modal>
       </SpaceBetween>
     );
+  }
+
+  if (view === "pipes") {
+    return <EventBridgePipesPanel />;
   }
 
   return (

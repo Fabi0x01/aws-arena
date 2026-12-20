@@ -52,6 +52,14 @@ import { CodePipelinePage } from "./pages/CodePipelinePage";
 import { BackupPage } from "./pages/BackupPage";
 import { EFSPage } from "./pages/EFSPage";
 import { CloudFormationPage } from "./pages/CloudFormationPage";
+import { AppSyncPage } from "./pages/AppSyncPage";
+import { SESPage } from "./pages/SESPage";
+import { MSKPage } from "./pages/MSKPage";
+import { MQPage } from "./pages/MQPage";
+import { CodeDeployPage } from "./pages/CodeDeployPage";
+import { BatchPage } from "./pages/BatchPage";
+import { RedshiftPage } from "./pages/RedshiftPage";
+import { AppConfigPage } from "./pages/AppConfigPage";
 import { UnifiedSettingsPage } from "./pages/UnifiedSettingsPage";
 import { AccessPortalPage } from "./pages/AccessPortalPage";
 import type { CapabilityManifest } from "./capabilities";
@@ -223,6 +231,30 @@ function ConsoleRouter({
       break;
     case "cloudformation":
       body = <CloudFormationPage />;
+      break;
+    case "appsync":
+      body = <AppSyncPage />;
+      break;
+    case "ses":
+      body = <SESPage />;
+      break;
+    case "msk":
+      body = <MSKPage />;
+      break;
+    case "mq":
+      body = <MQPage />;
+      break;
+    case "codedeploy":
+      body = <CodeDeployPage />;
+      break;
+    case "batch":
+      body = <BatchPage />;
+      break;
+    case "redshift":
+      body = <RedshiftPage />;
+      break;
+    case "appconfig":
+      body = <AppConfigPage />;
       break;
     case "settings":
       body = <UnifiedSettingsPage accountId={session.account_id} />;
