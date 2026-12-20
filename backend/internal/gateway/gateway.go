@@ -261,7 +261,25 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		parsed.RawBody = body
 	}
 
-	// Normalize bare KMS KeyId, Lambda function name, and wildcard-account ARNs once AccountID is known.
+	// Normalize bare KMS KeyId, Lambda function name, SQS QueueUrl, and wildcard-account ARNs once AccountID is known.
+	if parsed.Service == "sqs" {
+		if qURL := extractSQSQueueURLFromBody(parsed); qURL != "" {
+			qReg, qAcct, qName := parseSQSQueueURL(qURL, parsed.Region, caller.AccountID)
+			if qName != "" {
+				qARN := fmt.Sprintf("arn:aws:sqs:%s:%s:%s", qReg, qAcct, qName)
+				replaced := false
+				for i, resARN := range parsed.ResourceARNs {
+					if strings.HasPrefix(resARN, "arn:aws:sqs:") && strings.HasSuffix(resARN, ":"+qName) {
+						parsed.ResourceARNs[i] = qARN
+						replaced = true
+					}
+				}
+				if !replaced {
+					parsed.ResourceARNs = []string{qARN}
+				}
+			}
+		}
+	}
 	for i, resARN := range parsed.ResourceARNs {
 		if parsed.Service == "kms" && resARN != "*" && !strings.HasPrefix(resARN, "arn:") {
 			parsed.ResourceARNs[i] = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", parsed.Region, caller.AccountID, resARN)
@@ -306,9 +324,17 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		isS3PolicyCRUD := parsed.Service == "s3" && (parsed.Operation == "PutBucketPolicy" || parsed.Operation == "GetBucketPolicy" || parsed.Operation == "DeleteBucketPolicy")
+		var s3OwnerFn func(bucket string) string
+		if parsed.Service == "s3" && !isS3PolicyCRUD {
+			s3OwnerFn = func(bucket string) string {
+				return g.lookupS3BucketOwner(r.Context(), sess.ID, caller.AccountID, bucket)
+			}
+		}
 		for _, resARN := range parsed.ResourceARNs {
+			targetAcct := extractTargetAccount(resARN, caller.AccountID, s3OwnerFn)
 			dec := g.eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
-				AccountID:           caller.AccountID,
+				AccountID:           targetAcct,
 				ManagementAccountID: mgmtAcct,
 				PrincipalARN:        caller.PrincipalARN,
 				ParentPrincipalARN:  caller.ParentPrincipalARN,
@@ -410,8 +436,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Intercept Go-authoritative resource policy overlay mutations.
-	if g.interceptResourcePolicy(sw, r, parsed, sess.ID, caller.AccountID) {
+	// Deferred commitPolicy runs LIFO before the audit/postResponseHook defer,
+	// persisting SQS/SNS policy overlays only when the handler/emulator returns < 400.
+	handled, commitPolicy := g.interceptResourcePolicy(sw, r, parsed, sess.ID, caller.AccountID)
+	if handled {
 		return
+	}
+	if commitPolicy != nil {
+		defer func() {
+			if sw.code < 400 {
+				commitPolicy()
+			}
+		}()
 	}
 
 	// Dispatch to Go-authoritative STS / IAM / registered extra services.
@@ -432,7 +468,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.proxyToEmulator(sw, r, parsed, sess.ID, caller.AccountID, body, isChunked)
 }
 
-func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request, p *ParsedRequest, sid, accountID string) bool {
+func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request, p *ParsedRequest, sid, accountID string) (bool, func()) {
 	if p.Service == "s3" {
 		arn := fmt.Sprintf("arn:aws:s3::%s:%s", accountID, p.Bucket)
 		switch p.Operation {
@@ -440,34 +476,34 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			var doc iam.PolicyDoc
 			if err := json.Unmarshal(p.RawBody, &doc); err != nil {
 				writeProtocolError(w, "rest-xml", http.StatusBadRequest, "MalformedPolicy", err.Error())
-				return true
+				return true, nil
 			}
 			if err := g.iamStore.SetResourcePolicy(r.Context(), sid, arn, doc); err != nil {
 				writeProtocolError(w, "rest-xml", http.StatusInternalServerError, "InternalError", err.Error())
-				return true
+				return true, nil
 			}
 			g.eval.Invalidate(sid)
 			g.mirrorBucketPolicyToEmulatorRegion(r.Context(), sid, accountID, p.Region, p.Bucket)
 			w.WriteHeader(http.StatusNoContent)
-			return true
+			return true, nil
 		case "GetBucketPolicy":
 			doc, _ := g.iamStore.GetResourcePolicy(r.Context(), sid, arn)
 			if doc == nil {
 				writeProtocolError(w, "rest-xml", http.StatusNotFound, "NoSuchBucketPolicy", "The bucket policy does not exist")
-				return true
+				return true, nil
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(doc)
-			return true
+			return true, nil
 		case "DeleteBucketPolicy":
 			if err := g.iamStore.DeleteResourcePolicy(r.Context(), sid, arn); err != nil {
 				writeProtocolError(w, "rest-xml", http.StatusInternalServerError, "InternalError", err.Error())
-				return true
+				return true, nil
 			}
 			g.eval.Invalidate(sid)
 			g.mirrorBucketPolicyToEmulatorRegion(r.Context(), sid, accountID, p.Region, p.Bucket)
 			w.WriteHeader(http.StatusNoContent)
-			return true
+			return true, nil
 		}
 	}
 	if p.Service == "kms" {
@@ -479,32 +515,32 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			}
 			if err := json.Unmarshal(p.RawBody, &payload); err != nil {
 				writeProtocolError(w, "json-1.1", http.StatusBadRequest, "MalformedPolicyDocumentException", err.Error())
-				return true
+				return true, nil
 			}
 			var doc iam.PolicyDoc
 			if err := json.Unmarshal([]byte(payload.Policy), &doc); err != nil {
 				writeProtocolError(w, "json-1.1", http.StatusBadRequest, "MalformedPolicyDocumentException", err.Error())
-				return true
+				return true, nil
 			}
 			keyARN := payload.KeyId
 			if strings.HasPrefix(keyARN, "arn:") {
 				parts := strings.Split(keyARN, ":")
 				if len(parts) >= 5 && parts[4] != "" && parts[4] != accountID {
 					writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account KMS key policy modification is not allowed")
-					return true
+					return true, nil
 				}
 			} else {
 				keyARN = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", p.Region, accountID, payload.KeyId)
 			}
 			if err := g.iamStore.SetResourcePolicy(r.Context(), sid, keyARN, doc); err != nil {
 				writeProtocolError(w, "json-1.1", http.StatusInternalServerError, "InternalError", err.Error())
-				return true
+				return true, nil
 			}
 			g.eval.Invalidate(sid)
 			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{}`))
-			return true
+			return true, nil
 		case "GetKeyPolicy":
 			var payload struct {
 				KeyId string `json:"KeyId"`
@@ -515,7 +551,7 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 				parts := strings.Split(keyARN, ":")
 				if len(parts) >= 5 && parts[4] != "" && parts[4] != accountID {
 					writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account KMS key policy access is not allowed")
-					return true
+					return true, nil
 				}
 			} else {
 				keyARN = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", p.Region, accountID, payload.KeyId)
@@ -527,11 +563,11 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			raw, _ := json.Marshal(doc)
 			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 			_ = json.NewEncoder(w).Encode(map[string]string{"Policy": string(raw)})
-			return true
+			return true, nil
 		}
 	}
-	// Mirror SQS / SNS resource policies into Go's authoritative resource policy overlay,
-	// returning false so the emulator still persists the queue/topic attributes.
+	// Mirror SQS / SNS resource policies into Go's authoritative resource policy overlay
+	// only after the emulator/handler succeeds (HTTP < 400).
 	if p.Service == "sqs" && p.Operation == "SetQueueAttributes" {
 		var polStr, qURL string
 		var hasPol bool
@@ -546,7 +582,7 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			}
 		} else if vals, err := url.ParseQuery(string(p.RawBody)); err == nil {
 			qURL = vals.Get("QueueUrl")
-			for i := 1; i <= 10; i++ {
+			for i := 1; i <= 100; i++ {
 				if vals.Get(fmt.Sprintf("Attribute.%d.Name", i)) == "Policy" {
 					polStr = vals.Get(fmt.Sprintf("Attribute.%d.Value", i))
 					hasPol = true
@@ -555,16 +591,23 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			}
 		}
 		if hasPol && qURL != "" {
-			qName := qURL[strings.LastIndex(qURL, "/")+1:]
-			arn := fmt.Sprintf("arn:aws:sqs:%s:%s:%s", p.Region, accountID, qName)
-			if strings.TrimSpace(polStr) == "" {
-				_ = g.iamStore.DeleteResourcePolicy(r.Context(), sid, arn)
-				g.eval.Invalidate(sid)
-			} else {
+			qRegion, qAcct, qName := parseSQSQueueURL(qURL, p.Region, accountID)
+			if qName != "" {
+				arn := fmt.Sprintf("arn:aws:sqs:%s:%s:%s", qRegion, qAcct, qName)
+				if strings.TrimSpace(polStr) == "" {
+					ctx := r.Context()
+					return false, func() {
+						_ = g.iamStore.DeleteResourcePolicy(ctx, sid, arn)
+						g.eval.Invalidate(sid)
+					}
+				}
 				var doc iam.PolicyDoc
 				if json.Unmarshal([]byte(polStr), &doc) == nil {
-					_ = g.iamStore.SetResourcePolicy(r.Context(), sid, arn, doc)
-					g.eval.Invalidate(sid)
+					ctx := r.Context()
+					return false, func() {
+						_ = g.iamStore.SetResourcePolicy(ctx, sid, arn, doc)
+						g.eval.Invalidate(sid)
+					}
 				}
 			}
 		}
@@ -575,24 +618,145 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			polStr := vals.Get("AttributeValue")
 			if topicARN != "" {
 				parts := strings.Split(topicARN, ":")
-				if len(parts) >= 5 {
+				if len(parts) >= 5 && (parts[4] == "" || parts[4] == "*") {
 					parts[4] = accountID
 					topicARN = strings.Join(parts, ":")
 				}
 				if strings.TrimSpace(polStr) == "" {
-					_ = g.iamStore.DeleteResourcePolicy(r.Context(), sid, topicARN)
-					g.eval.Invalidate(sid)
-				} else {
-					var doc iam.PolicyDoc
-					if json.Unmarshal([]byte(polStr), &doc) == nil {
-						_ = g.iamStore.SetResourcePolicy(r.Context(), sid, topicARN, doc)
+					ctx := r.Context()
+					return false, func() {
+						_ = g.iamStore.DeleteResourcePolicy(ctx, sid, topicARN)
+						g.eval.Invalidate(sid)
+					}
+				}
+				var doc iam.PolicyDoc
+				if json.Unmarshal([]byte(polStr), &doc) == nil {
+					ctx := r.Context()
+					return false, func() {
+						_ = g.iamStore.SetResourcePolicy(ctx, sid, topicARN, doc)
 						g.eval.Invalidate(sid)
 					}
 				}
 			}
 		}
 	}
-	return false
+	return false, nil
+}
+
+func isAWSAccountID(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	for i := 0; i < 12; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func extractSQSQueueURLFromBody(p *ParsedRequest) string {
+	if p.Protocol == "json-1.1" {
+		var body struct {
+			QueueUrl string `json:"QueueUrl"`
+		}
+		if json.Unmarshal(p.RawBody, &body) == nil {
+			return body.QueueUrl
+		}
+		return ""
+	}
+	if vals, err := url.ParseQuery(string(p.RawBody)); err == nil {
+		return vals.Get("QueueUrl")
+	}
+	return ""
+}
+
+func parseSQSQueueURL(qURL, fallbackRegion, fallbackAccount string) (region, accountID, queueName string) {
+	region = fallbackRegion
+	accountID = fallbackAccount
+	u, err := url.Parse(qURL)
+	if err != nil {
+		queueName = qURL[strings.LastIndex(qURL, "/")+1:]
+		return
+	}
+	host := u.Hostname()
+	if strings.HasPrefix(host, "sqs.") && strings.Contains(host, ".amazonaws.com") {
+		rest := strings.TrimPrefix(host, "sqs.")
+		if r, _, ok := strings.Cut(rest, "."); ok && r != "" {
+			region = r
+		}
+	}
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(segs) == 0 || segs[len(segs)-1] == "" {
+		return
+	}
+	queueName = segs[len(segs)-1]
+	if len(segs) >= 2 && isAWSAccountID(segs[len(segs)-2]) {
+		accountID = segs[len(segs)-2]
+	}
+	if len(segs) >= 4 && segs[0] == "queue" && segs[1] != "" {
+		region = segs[1]
+	}
+	return
+}
+
+func extractTargetAccount(resARN, fallbackAccount string, s3OwnerLookup func(bucket string) string) string {
+	if strings.HasPrefix(resARN, "arn:aws:s3:::") && s3OwnerLookup != nil {
+		rest := strings.TrimPrefix(resARN, "arn:aws:s3:::")
+		bucket, _, _ := strings.Cut(rest, "/")
+		if bucket != "" {
+			if owner := s3OwnerLookup(bucket); owner != "" {
+				return owner
+			}
+		}
+		return fallbackAccount
+	}
+	if strings.HasPrefix(resARN, "arn:") {
+		parts := strings.Split(resARN, ":")
+		if len(parts) >= 5 && parts[4] != "" && parts[4] != "*" && parts[4] != "aws" {
+			return parts[4]
+		}
+	}
+	return fallbackAccount
+}
+
+func (g *Gateway) lookupS3BucketOwner(ctx context.Context, sid, callerAcct, bucket string) string {
+	if g.iamStore == nil || bucket == "" {
+		return callerAcct
+	}
+	if callerAcct != "" {
+		if doc, _ := g.iamStore.GetResourcePolicy(ctx, sid, fmt.Sprintf("arn:aws:s3::%s:%s", callerAcct, bucket)); doc != nil {
+			return callerAcct
+		}
+	}
+	all, err := g.iamStore.ListResourcePolicies(ctx, sid)
+	if err != nil {
+		return callerAcct
+	}
+	suffix := ":" + bucket
+	owner := ""
+	for arn := range all {
+		if !strings.HasPrefix(arn, "arn:aws:s3::") || strings.HasPrefix(arn, "arn:aws:s3:::") {
+			continue
+		}
+		if !strings.HasSuffix(arn, suffix) {
+			continue
+		}
+		rest := strings.TrimPrefix(arn, "arn:aws:s3::")
+		acct, b, ok := strings.Cut(rest, ":")
+		if !ok || b != bucket || acct == "" {
+			continue
+		}
+		if owner != "" && owner != acct {
+			// Ambiguous across multiple accounts; fall back to caller account.
+			return callerAcct
+		}
+		owner = acct
+	}
+	if owner != "" {
+		return owner
+	}
+	return callerAcct
 }
 
 func isS3ObjectDataOp(p *ParsedRequest) bool {

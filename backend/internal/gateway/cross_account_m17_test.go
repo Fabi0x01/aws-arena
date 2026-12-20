@@ -1,0 +1,221 @@
+package gateway
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+func TestM17CrossAccountKMSAndS3EvalAccountID(t *testing.T) {
+	gw, _, sess, _, iamStore, eval := setupTestGateway(t)
+	ctx := context.Background()
+
+	acctA := "111111111111"
+	acctB := "222222222222"
+	roleBWithPol := "arn:aws:iam::" + acctB + ":role/Reader"
+	roleBNoPol := "arn:aws:iam::" + acctB + ":role/NoPol"
+	_, _ = iamStore.CreateRole(ctx, sess.ID, acctB, "Reader", iam.PolicyDoc{})
+	_, _ = iamStore.CreateRole(ctx, sess.ID, acctB, "NoPol", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, roleBWithPol, "AllowAll", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"kms:Decrypt", "s3:GetObject"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	callerB, _ := gw.stsSvc.SeedPrincipal(ctx, sess.ID, acctB, roleBWithPol, false)
+	callerBNoPol, _ := gw.stsSvc.SeedPrincipal(ctx, sess.ID, acctB, roleBNoPol, false)
+
+	// 1. KMS key owned by acctA allowing roleBWithPol AND roleBNoPol.
+	keyA := "arn:aws:kms:us-east-1:" + acctA + ":key/shared-k"
+	_ = iamStore.SetResourcePolicy(ctx, sess.ID, keyA, iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"AWS": []string{roleBWithPol, roleBNoPol}},
+			Action:    iam.StringOrSlice{"kms:Decrypt"},
+			Resource:  iam.StringOrSlice{"*"},
+		}},
+	})
+	// 2. KMS key owned by acctA without resource policy allowing acctB.
+	privateKeyA := "arn:aws:kms:us-east-1:" + acctA + ":key/private-k"
+	// 3. S3 bucket owned by acctA allowing acctB Reader, denying acctB on secret bucket.
+	_ = iamStore.SetResourcePolicy(ctx, sess.ID, "arn:aws:s3::"+acctA+":cross-shared", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"AWS": roleBWithPol},
+			Action:    iam.StringOrSlice{"s3:GetObject"},
+			Resource:  iam.StringOrSlice{"arn:aws:s3:::cross-shared/*"},
+		}},
+	})
+	_ = iamStore.SetResourcePolicy(ctx, sess.ID, "arn:aws:s3::"+acctA+":cross-deny", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Deny",
+			Principal: map[string]any{"AWS": roleBWithPol},
+			Action:    iam.StringOrSlice{"s3:GetObject"},
+			Resource:  iam.StringOrSlice{"arn:aws:s3:::cross-deny/*"},
+		}},
+	})
+	eval.Invalidate(sess.ID)
+
+	gw.RegisterService("kms", handlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+		return true
+	}))
+	gw.RegisterService("s3", handlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.WriteHeader(http.StatusOK)
+		return true
+	}))
+
+	callKMS := func(c *sts.CallerIdentity, keyARN string) int {
+		body := `{"KeyId":"` + keyARN + `","CiphertextBlob":"AAAA"}`
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("X-Amz-Target", "TrentService.Decrypt")
+		req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		SignRequestV4(req, []byte(body), c.AccessKeyID, c.SecretAccessKey, "us-east-1", "kms", time.Now().UTC())
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	callS3Get := func(c *sts.CallerIdentity, bucket string) int {
+		req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/obj.txt", nil)
+		SignRequestV4(req, nil, c.AccessKeyID, c.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if code := callKMS(callerB, keyA); code != http.StatusOK {
+		t.Fatalf("expected cross-account KMS Decrypt with both policies allowed (200), got %d", code)
+	}
+	if code := callKMS(callerBNoPol, keyA); code != http.StatusForbidden {
+		t.Fatalf("expected cross-account KMS Decrypt without identity policy denied (403), got %d", code)
+	}
+	if code := callKMS(callerB, privateKeyA); code != http.StatusForbidden {
+		t.Fatalf("expected cross-account KMS Decrypt without resource policy denied (403), got %d", code)
+	}
+	if code := callS3Get(callerB, "cross-shared"); code != http.StatusOK {
+		t.Fatalf("expected cross-account S3 GetObject allowed (200), got %d", code)
+	}
+	if code := callS3Get(callerB, "cross-deny"); code != http.StatusForbidden {
+		t.Fatalf("expected cross-account S3 GetObject denied by owner bucket policy (403), got %d", code)
+	}
+}
+
+func TestM17ResourcePolicyInterceptionBugsAndPostSuccessCommit(t *testing.T) {
+	gw, _, sess, caller, iamStore, eval := setupTestGateway(t)
+	ctx := context.Background()
+
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, caller.PrincipalARN, "AllowAll", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"sqs:*", "sns:*", "kms:*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	// Allow cross-account SQS/SNS target resource policy evaluation for this test.
+	_ = iamStore.SetResourcePolicy(ctx, sess.ID, "arn:aws:sqs:us-west-2:222222222222:attr12", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"AWS": caller.PrincipalARN}, Action: iam.StringOrSlice{"sqs:SetQueueAttributes"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	_ = iamStore.SetResourcePolicy(ctx, sess.ID, "arn:aws:sns:us-east-1:222222222222:alerts", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"AWS": caller.PrincipalARN}, Action: iam.StringOrSlice{"sns:SetTopicAttributes"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
+
+	var sqsStatus, snsStatus int = http.StatusOK, http.StatusOK
+	gw.RegisterService("sqs", handlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.WriteHeader(sqsStatus)
+		return true
+	}))
+	gw.RegisterService("sns", handlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.WriteHeader(snsStatus)
+		return true
+	}))
+
+	polJSON := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sqs:SendMessage","Resource":"*"}]}`
+
+	// 1. SQS SetQueueAttributes with Attribute.12 (beyond old limit of 10) and QueueUrl carrying target region/account.
+	sqsForm := url.Values{
+		"Action":            {"SetQueueAttributes"},
+		"QueueUrl":          {"https://sqs.us-west-2.amazonaws.com/222222222222/attr12"},
+		"Attribute.12.Name": {"Policy"},
+		"Attribute.12.Value": {polJSON},
+	}.Encode()
+	sqsReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(sqsForm))
+	sqsReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	SignRequestV4(sqsReq, []byte(sqsForm), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "sqs", time.Now().UTC())
+	sqsRec := httptest.NewRecorder()
+	gw.ServeHTTP(sqsRec, sqsReq)
+	if sqsRec.Code != http.StatusOK {
+		t.Fatalf("expected SQS SetQueueAttributes 200, got %d: %s", sqsRec.Code, sqsRec.Body.String())
+	}
+	if pol, _ := iamStore.GetResourcePolicy(ctx, sess.ID, "arn:aws:sqs:us-west-2:222222222222:attr12"); pol == nil || len(pol.Statement) != 1 || pol.Statement[0].Action[0] != "sqs:SendMessage" {
+		t.Fatalf("expected SQS Attribute.12 policy stored under target region/account ARN, got %+v", pol)
+	}
+
+	// 2. SQS failure (400) MUST NOT overwrite/persist a ghost policy.
+	sqsStatus = http.StatusBadRequest
+	failForm := url.Values{
+		"Action":           {"SetQueueAttributes"},
+		"QueueUrl":         {"http://127.0.0.1:4566/111111111111/ghost-q"},
+		"Attribute.1.Name": {"Policy"},
+		"Attribute.1.Value": {polJSON},
+	}.Encode()
+	failReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(failForm))
+	failReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	SignRequestV4(failReq, []byte(failForm), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "sqs", time.Now().UTC())
+	failRec := httptest.NewRecorder()
+	gw.ServeHTTP(failRec, failReq)
+	if failRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 from mock SQS, got %d", failRec.Code)
+	}
+	if pol, _ := iamStore.GetResourcePolicy(ctx, sess.ID, "arn:aws:sqs:us-east-1:111111111111:ghost-q"); pol != nil {
+		t.Fatalf("expected failed SQS SetQueueAttributes NOT to persist ghost policy, got %+v", pol)
+	}
+
+	// 3. SNS SetTopicAttributes preserves target account ID in TopicArn.
+	snsPolJSON := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sns:Publish","Resource":"*"}]}`
+	snsForm := url.Values{
+		"Action":         {"SetTopicAttributes"},
+		"TopicArn":       {"arn:aws:sns:us-east-1:222222222222:alerts"},
+		"AttributeName":  {"Policy"},
+		"AttributeValue": {snsPolJSON},
+	}.Encode()
+	snsReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(snsForm))
+	snsReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	SignRequestV4(snsReq, []byte(snsForm), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "sns", time.Now().UTC())
+	snsRec := httptest.NewRecorder()
+	gw.ServeHTTP(snsRec, snsReq)
+	if snsRec.Code != http.StatusOK {
+		t.Fatalf("expected SNS SetTopicAttributes 200, got %d: %s", snsRec.Code, snsRec.Body.String())
+	}
+	if pol, _ := iamStore.GetResourcePolicy(ctx, sess.ID, "arn:aws:sns:us-east-1:222222222222:alerts"); pol == nil || len(pol.Statement) != 1 || pol.Statement[0].Action[0] != "sns:Publish" {
+		t.Fatalf("expected SNS policy stored under target account 222222222222, got %+v", pol)
+	}
+
+	// 4. SNS failure (404) MUST NOT persist ghost policy.
+	snsStatus = http.StatusNotFound
+	snsFailForm := url.Values{
+		"Action":         {"SetTopicAttributes"},
+		"TopicArn":       {"arn:aws:sns:us-east-1:111111111111:ghost-topic"},
+		"AttributeName":  {"Policy"},
+		"AttributeValue": {snsPolJSON},
+	}.Encode()
+	snsFailReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(snsFailForm))
+	snsFailReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	SignRequestV4(snsFailReq, []byte(snsFailForm), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "sns", time.Now().UTC())
+	snsFailRec := httptest.NewRecorder()
+	gw.ServeHTTP(snsFailRec, snsFailReq)
+	if snsFailRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 from mock SNS, got %d", snsFailRec.Code)
+	}
+	if pol, _ := iamStore.GetResourcePolicy(ctx, sess.ID, "arn:aws:sns:us-east-1:111111111111:ghost-topic"); pol != nil {
+		t.Fatalf("expected failed SNS SetTopicAttributes NOT to persist ghost policy, got %+v", pol)
+	}
+}

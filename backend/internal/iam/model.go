@@ -24,14 +24,15 @@ func (s *StringOrSlice) UnmarshalJSON(data []byte) error {
 
 // Statement models an AWS IAM policy statement.
 type Statement struct {
-	Sid          string                       `json:"Sid,omitempty"`
-	Effect       string                       `json:"Effect"`
-	Principal    any                          `json:"Principal,omitempty"`
-	Action       StringOrSlice                `json:"Action,omitempty"`
-	NotAction    StringOrSlice                `json:"NotAction,omitempty"`
-	Resource     StringOrSlice                `json:"Resource,omitempty"`
-	NotResource  StringOrSlice                `json:"NotResource,omitempty"`
-	Condition    map[string]map[string]any    `json:"Condition,omitempty"`
+	Sid          string                    `json:"Sid,omitempty"`
+	Effect       string                    `json:"Effect"`
+	Principal    any                       `json:"Principal,omitempty"`
+	NotPrincipal any                       `json:"NotPrincipal,omitempty"`
+	Action       StringOrSlice             `json:"Action,omitempty"`
+	NotAction    StringOrSlice             `json:"NotAction,omitempty"`
+	Resource     StringOrSlice             `json:"Resource,omitempty"`
+	NotResource  StringOrSlice             `json:"NotResource,omitempty"`
+	Condition    map[string]map[string]any `json:"Condition,omitempty"`
 }
 
 // PolicyDoc models an AWS IAM policy document.
