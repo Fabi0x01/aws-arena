@@ -53,6 +53,7 @@ import { BackupPage } from "./pages/BackupPage";
 import { EFSPage } from "./pages/EFSPage";
 import { CloudFormationPage } from "./pages/CloudFormationPage";
 import { UnifiedSettingsPage } from "./pages/UnifiedSettingsPage";
+import { AccessPortalPage } from "./pages/AccessPortalPage";
 import type { CapabilityManifest } from "./capabilities";
 import type { SessionInfo } from "./api";
 
@@ -67,6 +68,20 @@ function ConsoleRouter({
 }) {
   const { route, clearSplitPanel } = useConsole();
   const [shellTarget, setShellTarget] = useState<{ path: string; title: string } | null>(null);
+
+  const rawHash = typeof window !== "undefined" ? window.location.hash : "";
+  const isEmptyHash = rawHash === "" || rawHash === "#";
+  if (route.service === "portal" || (isEmptyHash && session.access_portal === true)) {
+    return (
+      <AccessPortalPage
+        session={session}
+        onRoleChanged={() => {
+          clearSplitPanel();
+          return onRoleChanged();
+        }}
+      />
+    );
+  }
 
   let body = <HomePage session={session} manifest={manifest} />;
   switch (route.service) {

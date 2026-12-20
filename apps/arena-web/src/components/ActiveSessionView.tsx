@@ -124,7 +124,7 @@ export function ActiveSessionView({
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button href={session.console_url} target="_blank" variant="primary">
-                  Open Cloud Console
+                  {session.bootstrap_org ? "Open AWS Access Portal" : "Open Cloud Console"}
                 </Button>
                 <Button onClick={onCheck}>Check</Button>
                 {isPersistent ? (
@@ -147,8 +147,9 @@ export function ActiveSessionView({
         }
       >
         <SpaceBetween size="m">
-          {(scenario || isPersistent) && (
+          {(scenario || isPersistent || session.bootstrap_org) && (
             <SpaceBetween direction="horizontal" size="xs">
+              {session.bootstrap_org && <Badge color="blue">AWS Access Portal</Badge>}
               {isPersistent && <Badge color="green">Persistent</Badge>}
               {isPersistent && session.name && <Badge color="blue">{session.name}</Badge>}
               {scenario && (

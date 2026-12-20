@@ -85,7 +85,7 @@ export function isWriteAction(action: string): boolean {
 export const SERVICE_QUERY_KEYS: Record<string, string[]> = {
   ec2: ["ec2-instances", "ec2-launch-templates", "ec2-volumes", "vpc", "tgw-overview", "home-counts", "home-widgets"],
   vpc: ["vpc", "tgw-overview", "home-counts", "home-widgets"],
-  iam: ["iam", "iam-policy-detail", "iam-roles", "home-counts", "home-widgets"],
+  iam: ["iam", "iam-policy-detail", "iam-roles", "home-counts", "home-widgets", "console/access-portal"],
   sts: ["session", "iam", "home-widgets"],
   ecs: ["ecs-overview", "home-counts", "home-widgets"],
   eks: ["eks-overview", "eks-workloads", "home-counts", "home-widgets"],
@@ -129,8 +129,11 @@ export const SERVICE_QUERY_KEYS: Record<string, string[]> = {
   ],
   logs: ["cw-overview", "cw-events", "cw-mf", "cw-streams", "lambda-logs"],
   cloudtrail: ["cloudtrail-trails", "cloudtrail-detail", "cloudtrail-events"],
-  organizations: ["organizations", "home-counts", "home-widgets"],
-  controltower: ["controltower", "organizations", "home-widgets"],
+  organizations: ["organizations", "home-counts", "home-widgets", "console/access-portal"],
+  controltower: ["controltower", "organizations", "home-widgets", "console/access-portal"],
+  sso: ["sso", "console/access-portal", "iam-roles"],
+  "sso-admin": ["sso", "console/access-portal", "iam-roles"],
+  identitystore: ["sso", "console/access-portal"],
   rds: ["data", "rds-extras", "home-counts", "home-widgets"],
   elasticache: ["data", "elasticache-extras", "home-counts", "home-widgets"],
   dynamodb: ["data", "ddb-detail", "ddb-backups", "home-counts", "home-widgets"],
@@ -281,7 +284,7 @@ export function ConsoleEventsProvider({
         const toInvalidate = Array.from(pendingPrefixes);
         pendingPrefixes.clear();
         for (const prefix of toInvalidate) {
-          qc.invalidateQueries({ queryKey: [prefix] });
+          qc.invalidateQueries({ queryKey: prefix.includes("/") ? prefix.split("/") : [prefix] });
         }
       }, INVALIDATE_DEBOUNCE_MS);
     };

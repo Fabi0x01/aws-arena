@@ -67,6 +67,7 @@ describe("M19 Persistent Sandboxes & State Snapshots", () => {
         replace: true,
         persistent: true,
         name: "multi-vpc-lab",
+        bootstrap_org: true,
       });
     });
 

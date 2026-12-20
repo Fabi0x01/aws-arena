@@ -52,6 +52,7 @@ type Session struct {
 	Regions              []string      `json:"regions"`
 	AirGapped            bool          `json:"air_gapped"`
 	Persistent           bool          `json:"persistent"`
+	BootstrapOrg         bool          `json:"bootstrap_org"`
 	Status               SessionStatus `json:"status"`
 	ConsoleURL           string        `json:"console_url"`
 	GatewayURL           string        `json:"gateway_url"`
@@ -82,6 +83,7 @@ type StartSessionRequest struct {
 	Regions              []string `json:"regions"`
 	AirGapped            bool     `json:"air_gapped"`
 	Persistent           bool     `json:"persistent,omitempty"`
+	BootstrapOrg         bool     `json:"bootstrap_org,omitempty"`
 	StartingPrincipalARN string   `json:"starting_principal_arn"`
 	Replace              bool     `json:"replace"`
 }
@@ -377,6 +379,7 @@ func (sm *SessionManager) StartSession(ctx context.Context, req StartSessionRequ
 		Regions:              regions,
 		AirGapped:            req.AirGapped,
 		Persistent:           req.Persistent,
+		BootstrapOrg:         req.BootstrapOrg,
 		Status:               StatusStarting,
 		ConsoleURL:           fmt.Sprintf("http://%s.console.localhost:8080", sid),
 		GatewayURL:           "http://127.0.0.1:4566",
@@ -418,13 +421,17 @@ func (sm *SessionManager) StartSession(ctx context.Context, req StartSessionRequ
 		if sess.Persistent {
 			pers = 1
 		}
+		bootOrg := 0
+		if sess.BootstrapOrg {
+			bootOrg = 1
+		}
 		if _, err := sm.store.WriteDB().ExecContext(ctx,
 			`INSERT INTO sessions (
-				id, name, scenario_id, account_id, regions_json, air_gapped, persistent,
+				id, name, scenario_id, account_id, regions_json, air_gapped, persistent, bootstrap_org,
 				status, console_url, gateway_url, starting_principal_arn, started_at,
 				paused_at, tunnel_token, default_access_key_id
-			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			sess.ID, sess.Name, sess.ScenarioID, sess.AccountID, string(rj), ag, pers,
+			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sess.ID, sess.Name, sess.ScenarioID, sess.AccountID, string(rj), ag, pers, bootOrg,
 			string(sess.Status), sess.ConsoleURL, sess.GatewayURL, sess.StartingPrincipalARN,
 			sess.StartedAt.Format(time.RFC3339), sess.PausedAt, sess.TunnelToken, sess.DefaultAccessKeyID,
 		); err != nil {
@@ -677,7 +684,7 @@ func (sm *SessionManager) ListPersistentSessions(ctx context.Context) ([]Persist
 	}
 	rows, err := sm.store.ReadDB().QueryContext(ctx, `
 		SELECT s.id, s.name, s.scenario_id, s.account_id, s.regions_json, s.air_gapped,
-		       s.persistent, s.status, s.console_url, s.gateway_url, s.starting_principal_arn,
+		       s.persistent, s.bootstrap_org, s.status, s.console_url, s.gateway_url, s.starting_principal_arn,
 		       s.started_at, s.paused_at, COUNT(sn.id)
 		FROM sessions s
 		LEFT JOIN session_snapshots sn ON sn.session_id = s.id
@@ -696,18 +703,20 @@ func (sm *SessionManager) ListPersistentSessions(ctx context.Context) ([]Persist
 			sum        PersistentSessionSummary
 			regionsStr string
 			ag, pers   int
+			bootOrg    int
 			statusStr  string
 			startedStr string
 		)
 		if err := rows.Scan(
 			&sum.ID, &sum.Name, &sum.ScenarioID, &sum.AccountID, &regionsStr,
-			&ag, &pers, &statusStr, &sum.ConsoleURL, &sum.GatewayURL,
+			&ag, &pers, &bootOrg, &statusStr, &sum.ConsoleURL, &sum.GatewayURL,
 			&sum.StartingPrincipalARN, &startedStr, &sum.PausedAt, &sum.SnapshotCount,
 		); err != nil {
 			return nil, fmt.Errorf("scan persistent session: %w", err)
 		}
 		sum.AirGapped = ag != 0
 		sum.Persistent = pers != 0
+		sum.BootstrapOrg = bootOrg != 0
 		sum.Status = SessionStatus(statusStr)
 		_ = json.Unmarshal([]byte(regionsStr), &sum.Regions)
 		if t, pErr := time.Parse(time.RFC3339, startedStr); pErr == nil {
@@ -743,7 +752,7 @@ func (sm *SessionManager) ReattachOrPauseOnBoot(ctx context.Context) error {
 	}
 
 	rows, err := sm.store.ReadDB().QueryContext(ctx, `
-		SELECT id, name, scenario_id, account_id, regions_json, air_gapped, persistent,
+		SELECT id, name, scenario_id, account_id, regions_json, air_gapped, persistent, bootstrap_org,
 		       status, console_url, gateway_url, starting_principal_arn, started_at,
 		       paused_at, tunnel_token, default_access_key_id
 		FROM sessions
@@ -847,7 +856,7 @@ func (sm *SessionManager) loadSession(ctx context.Context, sid string) (*Session
 		return nil, ErrSessionNotFound
 	}
 	row := sm.store.ReadDB().QueryRowContext(ctx, `
-		SELECT id, name, scenario_id, account_id, regions_json, air_gapped, persistent,
+		SELECT id, name, scenario_id, account_id, regions_json, air_gapped, persistent, bootstrap_org,
 		       status, console_url, gateway_url, starting_principal_arn, started_at,
 		       paused_at, tunnel_token, default_access_key_id
 		FROM sessions
@@ -872,12 +881,13 @@ func scanFullSession(rs rowScanner) (Session, error) {
 		sess       Session
 		regionsStr string
 		ag, pers   int
+		bootOrg    int
 		statusStr  string
 		startedStr string
 	)
 	if err := rs.Scan(
 		&sess.ID, &sess.Name, &sess.ScenarioID, &sess.AccountID, &regionsStr,
-		&ag, &pers, &statusStr, &sess.ConsoleURL, &sess.GatewayURL,
+		&ag, &pers, &bootOrg, &statusStr, &sess.ConsoleURL, &sess.GatewayURL,
 		&sess.StartingPrincipalARN, &startedStr, &sess.PausedAt,
 		&sess.TunnelToken, &sess.DefaultAccessKeyID,
 	); err != nil {
@@ -885,6 +895,7 @@ func scanFullSession(rs rowScanner) (Session, error) {
 	}
 	sess.AirGapped = ag != 0
 	sess.Persistent = pers != 0
+	sess.BootstrapOrg = bootOrg != 0
 	sess.Status = SessionStatus(statusStr)
 	_ = json.Unmarshal([]byte(regionsStr), &sess.Regions)
 	if t, err := time.Parse(time.RFC3339, startedStr); err == nil {

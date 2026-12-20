@@ -36,6 +36,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sso"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
 	"golang.org/x/sync/errgroup"
@@ -105,6 +106,7 @@ type Deps struct {
 	Edge          *edge.Bridge
 	Terminal      *terminal.Handler
 	SSM           *ssm.Service
+	SSO           *sso.Service
 	Events        *events.Broker
 	DefaultCaller func(sessionID string) *sts.CallerIdentity
 }
@@ -123,6 +125,7 @@ func New(deps Deps) *Handler {
 
 func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /api/console/events", h.handleEventsSSE)
+	h.registerAccessPortalRoutes()
 
 	h.mux.HandleFunc("GET /api/console/capabilities", func(w http.ResponseWriter, _ *http.Request) {
 		raw, err := h.deps.Registry.MarshalJSON()
@@ -184,10 +187,18 @@ func (h *Handler) routes() {
 		if caller != nil && strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
 			cliEnv += " AWS_SESSION_TOKEN=" + caller.SessionToken
 		}
+		orgID := ""
+		if h.deps.Orgs != nil {
+			if org, err := h.deps.Orgs.Store().GetOrganization(r.Context(), sess.ID); err == nil && org != nil {
+				orgID = org.ID
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"session_id":            sess.ID,
 			"account_id":            activeAcct,
 			"management_account_id": sess.AccountID,
+			"organization_id":       orgID,
+			"access_portal":         sess.BootstrapOrg,
 			"accounts":              accounts,
 			"regions":               sess.Regions,
 			"active_region":         activeReg,

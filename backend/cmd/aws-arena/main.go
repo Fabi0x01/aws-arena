@@ -1523,6 +1523,14 @@ func main() {
 			}
 			lambdaPoller.StartSession(sess.ID)
 			r53Prober.Start(ctx, sess.ID)
+			if sess.BootstrapOrg {
+				if _, err := orgsSvc.CreateOrganization(ctx, sess.ID, sess.AccountID, "ALL"); err != nil {
+					log.Printf("bootstrap org (%s): %v", sess.ID, err)
+				}
+				if _, _, err := ssoSvc.SeedPortalDefaults(ctx, sess.ID, sess.AccountID); err != nil {
+					log.Printf("bootstrap sso (%s): %v", sess.ID, err)
+				}
+			}
 			id := seedCaller(sess.ID)
 			if id == nil {
 				return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, sess.Regions[0])
@@ -1561,6 +1569,7 @@ func main() {
 		Edge:          edgeBridge,
 		Terminal:      termHandler,
 		SSM:           ssmSvc,
+		SSO:           ssoSvc,
 		Events:        eventBroker,
 		DefaultCaller: seedCaller,
 	})
