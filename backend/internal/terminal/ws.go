@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,12 +23,20 @@ import (
 )
 
 const (
-	wsReadLimitBytes = 64 * 1024
-	defaultPTYRows   = 24
-	defaultPTYCols   = 80
-	maxPTYRows       = 500
-	maxPTYCols       = 1000
+	wsReadLimitBytes       = 64 * 1024
+	defaultPTYRows         = 24
+	defaultPTYCols         = 80
+	maxPTYRows             = 500
+	maxPTYCols             = 1000
+	defaultCloudShellImage = "aws-arena/cloudshell:local"
 )
+
+func cloudShellImage() string {
+	if img := strings.TrimSpace(os.Getenv("ARENA_CLOUDSHELL_IMAGE")); img != "" {
+		return img
+	}
+	return defaultCloudShellImage
+}
 
 type resizeControlMsg struct {
 	Type string `json:"type"`
@@ -254,7 +263,7 @@ func (h *Handler) ServeCloudShell(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := h.docker.RunContainer(ctx, dockerctl.ContainerSpec{
 		Name:        csName,
-		Image:       "aws-arena/ec2-al2023:local",
+		Image:       cloudShellImage(),
 		Network:     csNet,
 		CapDrop:     []string{"ALL"},
 		SecurityOpt: []string{"no-new-privileges"},

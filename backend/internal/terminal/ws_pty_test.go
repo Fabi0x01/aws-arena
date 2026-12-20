@@ -172,6 +172,9 @@ func TestCloudShellPTYStreamingResizeRegionAndHomeVolume(t *testing.T) {
 		t.Fatalf("unexpected volume labels: %v", volLabels)
 	}
 	ctrSpec := fake.Containers["aws-arena-cloudshell-"+sess.ID]
+	if ctrSpec.Image != "aws-arena/cloudshell:local" {
+		t.Fatalf("expected default CloudShell image aws-arena/cloudshell:local, got %q", ctrSpec.Image)
+	}
 	if !slices.Contains(ctrSpec.Binds, volName+":/root") {
 		t.Fatalf("expected volume bind %s:/root, got %v", volName, ctrSpec.Binds)
 	}
@@ -231,6 +234,34 @@ func TestCloudShellInvalidRegionFallsBackToPrimary(t *testing.T) {
 	}
 	if !slices.Contains(fake.InteractiveExecs[0].Env, "AWS_DEFAULT_REGION=us-east-1") {
 		t.Fatalf("expected fallback to us-east-1, got %v", fake.InteractiveExecs[0].Env)
+	}
+}
+
+func TestCloudShellImageEnvOverride(t *testing.T) {
+	t.Setenv("ARENA_CLOUDSHELL_IMAGE", "")
+	if got := cloudShellImage(); got != "aws-arena/cloudshell:local" {
+		t.Fatalf("expected default image when env empty, got %q", got)
+	}
+	t.Setenv("ARENA_CLOUDSHELL_IMAGE", "custom-reg/cloudshell:v2")
+	if got := cloudShellImage(); got != "custom-reg/cloudshell:v2" {
+		t.Fatalf("expected env override image, got %q", got)
+	}
+
+	sess, fake, _, h, _ := setupTerminalTestEnv(t, []string{"us-east-1"})
+	ptySess := dockerctl.NewFakePTYSession("exec-cs-img")
+	fake.ExecInteractiveFn = func(_ context.Context, _ string, _, _ []string, _, _ int) (dockerctl.PTYSession, error) {
+		return ptySess, nil
+	}
+	srv := httptest.NewServer(http.HandlerFunc(h.ServeCloudShell))
+	defer srv.Close()
+
+	conn := dialWS(t, srv.URL, "/ws/terminal/cloudshell", sess.ID+".console.localhost:8080")
+	_ = conn.Close(websocket.StatusNormalClosure, "bye")
+	time.Sleep(30 * time.Millisecond)
+
+	ctrSpec := fake.Containers["aws-arena-cloudshell-"+sess.ID]
+	if ctrSpec.Image != "custom-reg/cloudshell:v2" {
+		t.Fatalf("expected overridden image custom-reg/cloudshell:v2, got %q", ctrSpec.Image)
 	}
 }
 
