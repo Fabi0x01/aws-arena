@@ -56,6 +56,10 @@ export function CloudFormationPage() {
   const q = useQuery({
     queryKey: ["cfn-overview", activeRegion, includeDeleted],
     queryFn: () => fetchCFNOverview(includeDeleted, activeRegion),
+    refetchInterval: (query) => {
+      const list = query.state.data?.stacks ?? [];
+      return list.some((s) => (s.StackStatus || "").endsWith("_IN_PROGRESS")) ? 2000 : false;
+    },
   });
   const iamQ = useQuery({
     queryKey: ["iam-roles"],

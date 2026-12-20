@@ -1148,3 +1148,371 @@
   cursor: pointer;
   align-self: flex-start;
 }
+
+/* M19 Live SSE Activity Drawer & Status Dot */
+.aws-activity-btn-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.aws-sse-dot {
+  position: absolute;
+  bottom: -1px;
+  right: -2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  border: 1px solid #0f141a;
+  background-color: #8d99a6;
+}
+
+.aws-sse-dot.inline {
+  position: static;
+  width: 8px;
+  height: 8px;
+  border: none;
+  flex-shrink: 0;
+}
+
+.aws-sse-dot.connected {
+  background-color: #2ea043;
+}
+
+.aws-sse-dot.reconnecting {
+  background-color: #f5b400;
+}
+
+.aws-sse-dot.connecting {
+  background-color: #8d99a6;
+}
+
+.aws-activity-drawer {
+  position: fixed;
+  top: 48px;
+  right: 0;
+  bottom: 0;
+  width: min(460px, 95vw);
+  display: flex;
+  flex-direction: column;
+  background-color: var(--color-background-container-content-mjfil9, #ffffff);
+  color: var(--color-text-body-default-b2us04, #0f141a);
+  border-left: 1px solid var(--color-border-divider-default-diwd4w, #c6c6cd);
+  box-shadow: -10px 0 28px rgba(0, 7, 22, 0.22);
+  z-index: 1550;
+  box-sizing: border-box;
+}
+
+[data-arena-theme="dark"] .aws-activity-drawer {
+  background-color: var(--color-background-container-content-mjfil9, #0f141a);
+  color: var(--color-text-body-default-b2us04, #e9ebed);
+  border-left-color: var(--color-border-divider-default-diwd4w, #414d5c);
+  box-shadow: -10px 0 28px rgba(0, 7, 22, 0.5);
+}
+
+.aws-activity-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--color-border-divider-default-diwd4w, #d5dbdb);
+  background-color: var(--color-background-cell-shaded-twxsbz, #f6f6f9);
+  flex-shrink: 0;
+}
+
+[data-arena-theme="dark"] .aws-activity-header {
+  border-bottom-color: var(--color-border-divider-default-diwd4w, #2a3441);
+  background-color: var(--color-background-cell-shaded-twxsbz, #161d26);
+}
+
+.aws-activity-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.aws-activity-title {
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.aws-activity-status {
+  font-size: 11px;
+  color: var(--color-text-body-secondary-66ygbb, #5f6b7a);
+}
+
+[data-arena-theme="dark"] .aws-activity-status {
+  color: var(--color-text-body-secondary-66ygbb, #9ba7b6);
+}
+
+.aws-activity-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.aws-activity-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--color-border-divider-default-diwd4w, #eaeded);
+  flex-shrink: 0;
+}
+
+[data-arena-theme="dark"] .aws-activity-filters {
+  border-bottom-color: var(--color-border-divider-default-diwd4w, #2a3441);
+}
+
+.aws-activity-segmented {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border: 1px solid var(--color-border-control-default-9qbus4, #8c9bab);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.aws-activity-seg-btn {
+  border: none;
+  border-right: 1px solid var(--color-border-control-default-9qbus4, #8c9bab);
+  background: transparent;
+  color: inherit;
+  padding: 5px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.aws-activity-seg-btn:last-child {
+  border-right: none;
+}
+
+.aws-activity-seg-btn.active {
+  background-color: var(--color-background-control-checked-87k459, #006ce0);
+  color: #ffffff;
+}
+
+.aws-activity-search {
+  width: 100%;
+  box-sizing: border-box;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--color-border-input-default-f265s7, #8c9bab);
+  border-radius: 6px;
+  background-color: var(--color-background-input-default-f4z3o2, #ffffff);
+  color: inherit;
+  font-size: 12px;
+}
+
+[data-arena-theme="dark"] .aws-activity-search {
+  background-color: var(--color-background-input-default-f4z3o2, #161d26);
+  border-color: var(--color-border-input-default-f265s7, #414d5c);
+}
+
+.aws-activity-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aws-activity-banner {
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #f5b400;
+  background-color: rgba(245, 180, 0, 0.12);
+}
+
+.aws-activity-empty {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--color-text-body-secondary-66ygbb, #5f6b7a);
+}
+
+[data-arena-theme="dark"] .aws-activity-empty {
+  color: var(--color-text-body-secondary-66ygbb, #9ba7b6);
+}
+
+.aws-activity-item {
+  border: 1px solid var(--color-border-divider-default-diwd4w, #d5dbdb);
+  border-radius: 6px;
+  overflow: hidden;
+  background-color: var(--color-background-container-content-mjfil9, #ffffff);
+}
+
+.aws-activity-item.deny {
+  border-left: 3px solid #d91515;
+}
+
+.aws-activity-item.allow {
+  border-left: 3px solid #037f0c;
+}
+
+[data-arena-theme="dark"] .aws-activity-item {
+  border-color: var(--color-border-divider-default-diwd4w, #2a3441);
+  background-color: var(--color-background-container-content-mjfil9, #131920);
+}
+
+[data-arena-theme="dark"] .aws-activity-item.deny {
+  border-left-color: #ff7a7a;
+}
+
+[data-arena-theme="dark"] .aws-activity-item.allow {
+  border-left-color: #2ea043;
+}
+
+.aws-activity-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 8px 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.aws-activity-row:hover {
+  background-color: var(--color-background-dropdown-item-hover-pvfsrg, rgba(0, 108, 224, 0.05));
+}
+
+.aws-activity-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.aws-activity-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.aws-activity-badge.allow {
+  background-color: rgba(3, 127, 12, 0.14);
+  color: #037f0c;
+}
+
+.aws-activity-badge.deny {
+  background-color: rgba(217, 21, 21, 0.14);
+  color: #d91515;
+}
+
+[data-arena-theme="dark"] .aws-activity-badge.allow {
+  background-color: rgba(46, 160, 67, 0.22);
+  color: #56d364;
+}
+
+[data-arena-theme="dark"] .aws-activity-badge.deny {
+  background-color: rgba(255, 122, 122, 0.2);
+  color: #ff9a9a;
+}
+
+.aws-activity-action {
+  font-size: 12px;
+  font-weight: 600;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aws-activity-time {
+  font-size: 11px;
+  color: var(--color-text-body-secondary-66ygbb, #5f6b7a);
+  flex-shrink: 0;
+}
+
+[data-arena-theme="dark"] .aws-activity-time {
+  color: var(--color-text-body-secondary-66ygbb, #9ba7b6);
+}
+
+.aws-activity-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--color-text-body-secondary-66ygbb, #5f6b7a);
+  min-width: 0;
+}
+
+[data-arena-theme="dark"] .aws-activity-row-meta {
+  color: var(--color-text-body-secondary-66ygbb, #9ba7b6);
+}
+
+.aws-activity-principal {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aws-activity-err-code {
+  color: #d91515;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+[data-arena-theme="dark"] .aws-activity-err-code {
+  color: #ff9a9a;
+}
+
+.aws-activity-detail {
+  padding: 10px 12px;
+  border-top: 1px solid var(--color-border-divider-default-diwd4w, #eaeded);
+  background-color: var(--color-background-cell-shaded-twxsbz, #f6f6f9);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+[data-arena-theme="dark"] .aws-activity-detail {
+  border-top-color: var(--color-border-divider-default-diwd4w, #2a3441);
+  background-color: var(--color-background-cell-shaded-twxsbz, #161d26);
+}
+
+.aws-activity-dl {
+  display: grid;
+  grid-template-columns: 108px 1fr;
+  gap: 4px 8px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.aws-activity-dl dt {
+  font-weight: 600;
+  color: var(--color-text-body-secondary-66ygbb, #5f6b7a);
+}
+
+[data-arena-theme="dark"] .aws-activity-dl dt {
+  color: var(--color-text-body-secondary-66ygbb, #9ba7b6);
+}
+
+.aws-activity-dl dd {
+  margin: 0;
+  word-break: break-all;
+}
+
+.aws-activity-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

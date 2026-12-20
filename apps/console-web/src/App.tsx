@@ -4,6 +4,7 @@ import Spinner from "@cloudscape-design/components/spinner";
 import Box from "@cloudscape-design/components/box";
 import { fetchCapabilities, fetchSession, SessionExpiredError } from "./api";
 import { ConsoleProvider, useConsole } from "./context/ConsoleContext";
+import { ConsoleEventsProvider } from "./hooks/useConsoleEvents";
 import { ConsoleShell } from "./components/ConsoleShell";
 import { SessionExpired } from "./components/SessionExpired";
 import { HomePage } from "./pages/HomePage";
@@ -259,11 +260,13 @@ export default function App() {
 
   return (
     <ConsoleProvider key={sessQ.data.session_id} regions={sessQ.data.regions}>
-      <ConsoleRouter
-        session={sessQ.data}
-        manifest={capQ.data}
-        onRoleChanged={() => qc.invalidateQueries()}
-      />
+      <ConsoleEventsProvider session={sessQ.data} onSessionExpired={() => setExpired(true)}>
+        <ConsoleRouter
+          session={sessQ.data}
+          manifest={capQ.data}
+          onRoleChanged={() => qc.invalidateQueries()}
+        />
+      </ConsoleEventsProvider>
     </ConsoleProvider>
   );
 }

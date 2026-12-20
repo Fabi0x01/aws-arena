@@ -32,6 +32,7 @@ import { awsJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole } from "../context/ConsoleContext";
+import { useConsoleEvents } from "../hooks/useConsoleEvents";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 const TARGET = "AmazonEC2ContainerServiceV20141113";
@@ -50,12 +51,13 @@ export function ECSPage({
 } = {}) {
   const qc = useQueryClient();
   const { route, activeRegion, notifySuccess, notifyError } = useConsole();
+  const { status: sseStatus } = useConsoleEvents();
   const view = route.view || "clusters";
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["ecs-overview", activeRegion],
     queryFn: () => fetchECSOverview(activeRegion),
-    refetchInterval: 4000,
+    refetchInterval: sseStatus === "connected" ? false : 8000,
   });
 
   const [familyFilter, setFamilyFilter] = useState("ALL");
