@@ -43,6 +43,7 @@ type Reconciler struct {
 	tunnelTokens        map[string]string            // key: sessionID -> hex tunnel token
 	routerMgmtIP        map[string]string            // key: sessionID|vpcID -> aws-arena-mgmt IP
 	naclTablesByVPC     map[string]map[string]bool   // key: sessionID|vpcID -> set of active arena_nacl_* tables
+	efsDNSByVPC         map[string]bool              // key: sessionID|vpcID -> true if EFS DNS records were written
 	pcxSlot             map[string]int               // key: sessionID|pcxID -> stable slot (1..250)
 	pcxConnected        map[string]map[string]string // key: sessionID|pcxID -> routerName -> ip
 	pcxRoutesByVPC      map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed peering CIDRs
@@ -74,6 +75,7 @@ func New(docker dockerctl.Client, store *ec2cp.Store, cfg Config) *Reconciler {
 		tunnelTokens:        make(map[string]string),
 		routerMgmtIP:        make(map[string]string),
 		naclTablesByVPC:     make(map[string]map[string]bool),
+		efsDNSByVPC:         make(map[string]bool),
 		pcxSlot:             make(map[string]int),
 		pcxConnected:        make(map[string]map[string]string),
 		pcxRoutesByVPC:      make(map[string]map[string]bool),
@@ -325,6 +327,11 @@ func (r *Reconciler) TeardownSession(ctx context.Context, sessionID string) erro
 	for k := range r.naclTablesByVPC {
 		if strings.HasPrefix(k, prefix) {
 			delete(r.naclTablesByVPC, k)
+		}
+	}
+	for k := range r.efsDNSByVPC {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.efsDNSByVPC, k)
 		}
 	}
 	for k := range r.pcxSlot {

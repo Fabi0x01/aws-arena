@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -125,7 +126,10 @@ func (sm *SessionManager) SweepOrphans(ctx context.Context) (int, error) {
 			removed++
 		}
 	}
-	if imgs, err := sm.docker.ListImagesByLabel(ctx, "aws-arena.session", ""); err == nil {
+	imgs, err := sm.docker.ListImagesByLabel(ctx, "aws-arena.session", "")
+	if err != nil {
+		log.Printf("sweep orphans: list images by label: %v", err)
+	} else {
 		for _, id := range imgs {
 			if err := sm.docker.RemoveImage(ctx, id, true); err == nil {
 				removed++

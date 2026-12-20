@@ -32,7 +32,7 @@ func parseBlockDeviceMappings(f url.Values, prefix string) []BlockDeviceMapping 
 		sz, _ := strconv.Atoi(szStr)
 		iops, _ := strconv.Atoi(strings.TrimSpace(f.Get(base + "Ebs.Iops")))
 		delOnTerm := strings.EqualFold(strings.TrimSpace(f.Get(base+"Ebs.DeleteOnTermination")), "true")
-		if f.Get(base+"Ebs.DeleteOnTermination") == "" {
+		if strings.TrimSpace(f.Get(base+"Ebs.DeleteOnTermination")) == "" {
 			delOnTerm = true // AWS defaults EBS root/BDM DeleteOnTermination to true unless explicitly false.
 		}
 		out = append(out, BlockDeviceMapping{

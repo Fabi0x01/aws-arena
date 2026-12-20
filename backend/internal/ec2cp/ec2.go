@@ -146,6 +146,20 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 		if imgID == "" {
 			imgID = "ami-arena-al2023"
 		}
+		isBuiltInAMI := false
+		for _, bi := range BuiltInImages(reg) {
+			if bi.ID == imgID {
+				isBuiltInAMI = true
+				break
+			}
+		}
+		if !isBuiltInAMI {
+			var img Image
+			if ok, _ := s.store.Get(ctx, sid, "image", imgID, &img); !ok || !ownsAccount(img.AccountID, acct) || !sameRegion(img.Region, reg) || img.State == "deregistered" {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidAMIID.NotFound", "image not found: "+imgID)
+				return true
+			}
+		}
 		tokens := f.Get("MetadataOptions.HttpTokens")
 		if tokens == "" {
 			tokens = "required"
@@ -245,6 +259,11 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 		launchTime := time.Now().UTC().Format(time.RFC3339Nano)
 		var launched []Instance
 		var createdVolIDs []string
+		type pendingEvent struct {
+			kind string
+			id   string
+		}
+		var pendingEvents []pendingEvent
 		for idx := 0; idx < maxCount; idx++ {
 			privIP, err := AllocateNextIP(sub.CidrBlock, usedPriv)
 			if err != nil {
@@ -351,9 +370,12 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 				} else if volEnsureHook != nil {
 					_ = volEnsureHook(ctx, sid, vol.ID)
 				}
-				s.emit(sid, "volume", vol.ID)
+				pendingEvents = append(pendingEvents, pendingEvent{"volume", vol.ID})
 			}
-			s.emit(sid, "instance", inst.ID)
+			pendingEvents = append(pendingEvents, pendingEvent{"instance", inst.ID})
+		}
+		for _, ev := range pendingEvents {
+			s.emit(sid, ev.kind, ev.id)
 		}
 
 		var items strings.Builder
@@ -453,8 +475,12 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 				writeEC2Error(w, http.StatusBadRequest, "InvalidInstanceID.NotFound", "instance not found: "+id)
 				return true
 			}
-			if p.Operation == "StartInstances" && inst.State == "terminated" {
-				writeEC2Error(w, http.StatusBadRequest, "IncorrectInstanceState", fmt.Sprintf("instance %s is terminated and cannot be started", id))
+			if (p.Operation == "StartInstances" || p.Operation == "StopInstances") && inst.State == "terminated" {
+				action := "started"
+				if p.Operation == "StopInstances" {
+					action = "stopped"
+				}
+				writeEC2Error(w, http.StatusBadRequest, "IncorrectInstanceState", fmt.Sprintf("instance %s is terminated and cannot be %s", id, action))
 				return true
 			}
 			if p.Operation == "TerminateInstances" && inst.DisableApiTermination {

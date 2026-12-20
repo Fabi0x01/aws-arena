@@ -2,6 +2,7 @@ package ec2cp
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"strings"
 	"testing"
@@ -196,5 +197,97 @@ func TestM18RunInstancesFullLifecycleAndHooks(t *testing.T) {
 	// CreateImage on terminated instance rejected.
 	if rec := callEC2(t, svc, caller, url.Values{"Action": {"CreateImage"}, "InstanceId": {instIDs[0]}, "Name": {"bad-ami"}}); rec.Code != 400 || !strings.Contains(rec.Body.String(), "IncorrectInstanceState") {
 		t.Fatalf("expected IncorrectInstanceState on CreateImage of terminated instance, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestM18AMIValidationTerminatedStopAndRollbackEmits(t *testing.T) {
+	svc, store, _, _, caller := newTestEC2(t, nil)
+	events := svc.Events()
+	ctx := context.Background()
+
+	vpcID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateVpc"}, "CidrBlock": {"10.89.0.0/16"}}).Body.String(), "vpcId")
+	subA := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateSubnet"}, "VpcId": {vpcID}, "CidrBlock": {"10.89.1.0/24"}, "AvailabilityZone": {"us-east-1a"}}).Body.String(), "subnetId")
+
+	// Drain setup events.
+drainSetup:
+	for {
+		select {
+		case <-events:
+		default:
+			break drainSetup
+		}
+	}
+
+	// Unknown custom AMI rejected.
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"RunInstances"}, "SubnetId": {subA}, "ImageId": {"ami-does-not-exist"}}); rec.Code != 400 || !strings.Contains(rec.Body.String(), "InvalidAMIID.NotFound") {
+		t.Fatalf("expected InvalidAMIID.NotFound for unknown AMI, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Cross-account AMI rejected.
+	_ = store.Put(ctx, caller.SessionID, "222222222222", "us-east-1", "image", "ami-otheracct", Image{
+		ID: "ami-otheracct", AccountID: "222222222222", Region: "us-east-1", State: "available",
+	})
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"RunInstances"}, "SubnetId": {subA}, "ImageId": {"ami-otheracct"}}); rec.Code != 400 || !strings.Contains(rec.Body.String(), "InvalidAMIID.NotFound") {
+		t.Fatalf("expected InvalidAMIID.NotFound for cross-account AMI, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Deregistered same-account AMI rejected.
+	_ = store.Put(ctx, caller.SessionID, caller.AccountID, "us-east-1", "image", "ami-dereg", Image{
+		ID: "ami-dereg", AccountID: caller.AccountID, Region: "us-east-1", State: "deregistered",
+	})
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"RunInstances"}, "SubnetId": {subA}, "ImageId": {"ami-dereg"}}); rec.Code != 400 || !strings.Contains(rec.Body.String(), "InvalidAMIID.NotFound") {
+		t.Fatalf("expected InvalidAMIID.NotFound for deregistered AMI, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Launch valid instance, terminate it, verify StopInstances rejects terminated.
+	runRec := callEC2(t, svc, caller, url.Values{"Action": {"RunInstances"}, "SubnetId": {subA}})
+	if runRec.Code != 200 {
+		t.Fatalf("RunInstances failed: %d %s", runRec.Code, runRec.Body.String())
+	}
+	instID := extractXMLTag(runRec.Body.String(), "instanceId")
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"TerminateInstances"}, "InstanceId.1": {instID}}); rec.Code != 200 {
+		t.Fatalf("TerminateInstances failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callEC2(t, svc, caller, url.Values{"Action": {"StopInstances"}, "InstanceId.1": {instID}}); rec.Code != 400 || !strings.Contains(rec.Body.String(), "IncorrectInstanceState") {
+		t.Fatalf("expected IncorrectInstanceState stopping terminated instance, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// RunInstances rollback emits 0 events.
+	srcVol := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateVolume"}, "AvailabilityZone": {"us-east-1a"}, "Size": {"4"}}).Body.String(), "volumeId")
+	snapID := extractXMLTag(callEC2(t, svc, caller, url.Values{"Action": {"CreateSnapshot"}, "VolumeId": {srcVol}}).Body.String(), "snapshotId")
+drainBeforeRollback:
+	for {
+		select {
+		case <-events:
+		default:
+			break drainBeforeRollback
+		}
+	}
+	svc.SetSnapshotRestoreHook(func(_ context.Context, _, _, _ string) error {
+		return errors.New("restore boom")
+	})
+	rec := callEC2(t, svc, caller, url.Values{
+		"Action":                              {"RunInstances"},
+		"SubnetId":                            {subA},
+		"MinCount":                            {"1"},
+		"MaxCount":                            {"2"},
+		"BlockDeviceMapping.1.DeviceName":     {"/dev/xvdf"},
+		"BlockDeviceMapping.1.Ebs.SnapshotId": {snapID},
+	})
+	if rec.Code != 500 {
+		t.Fatalf("expected 500 on snapshot restore failure, got %d %s", rec.Code, rec.Body.String())
+	}
+	select {
+	case ev := <-events:
+		t.Fatalf("expected 0 reconcile events on rolled-back RunInstances, got %+v", ev)
+	default:
+	}
+
+	// Whitespace-only DeleteOnTermination defaults to true.
+	bdms := parseBlockDeviceMappings(url.Values{
+		"BlockDeviceMapping.1.DeviceName":              {"/dev/xvdg"},
+		"BlockDeviceMapping.1.Ebs.VolumeSize":          {"10"},
+		"BlockDeviceMapping.1.Ebs.DeleteOnTermination": {"   "},
+	}, "BlockDeviceMapping")
+	if len(bdms) != 1 || !bdms[0].DeleteOnTermination {
+		t.Fatalf("expected whitespace-only DeleteOnTermination to default true, got %+v", bdms)
 	}
 }

@@ -76,7 +76,7 @@ func (s *Service) SetPoller(p *Poller)   { s.poller = p }
 
 func parseEFSFileSystemARN(rawARN, acct, reg string) (string, error) {
 	parts := strings.Split(strings.TrimSpace(rawARN), ":")
-	if len(parts) != 6 || parts[0] != "arn" || parts[2] != "elasticfilesystem" {
+	if len(parts) != 6 || parts[0] != "arn" || (parts[1] != "aws" && parts[1] != "aws-cn" && parts[1] != "aws-us-gov") || parts[2] != "elasticfilesystem" {
 		return "", fmt.Errorf("InvalidParameterValueException: invalid EFS ARN: %s", rawARN)
 	}
 	if parts[4] != acct || parts[3] != reg {
@@ -138,6 +138,7 @@ func (s *Service) parseAndValidateFileSystemConfigs(ctx context.Context, sid, ac
 		return nil, fmt.Errorf("InvalidParameterValueException: FileSystemConfigs must be a list")
 	}
 	out := make([]FileSystemConfig, 0, len(list))
+	seenPaths := make(map[string]bool, len(list))
 	for _, item := range list {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -153,6 +154,10 @@ func (s *Service) parseAndValidateFileSystemConfigs(ctx context.Context, sid, ac
 		if err != nil {
 			return nil, err
 		}
+		if seenPaths[mountPath] {
+			return nil, fmt.Errorf("InvalidParameterValueException: duplicate LocalMountPath: %s", mountPath)
+		}
+		seenPaths[mountPath] = true
 		if s.ec2Store != nil && !efsMountTargetExists(ctx, s.ec2Store, sid, acct, reg, fsID) {
 			return nil, fmt.Errorf("InvalidParameterValueException: EFS file system %s has no mount target in account %s region %s", fsID, acct, reg)
 		}

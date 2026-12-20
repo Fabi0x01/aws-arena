@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -214,5 +215,240 @@ func TestM18EFSSGGatingAndDNSRecords(t *testing.T) {
 	wantBind := efsVolumeName(sid, "fs-1111aaaa") + ":/mnt/arena-efs/fs-1111aaaa"
 	if !slices.Contains(fake.Containers[instanceContainerName(sid, inst.ID)].Binds, wantBind) {
 		t.Fatalf("expected EFS bind %s when SG allows 2049, got %v", wantBind, fake.Containers[instanceContainerName(sid, inst.ID)].Binds)
+	}
+}
+
+type hookFakeDocker struct {
+	*dockerctl.FakeClient
+	onRun        func(ctx context.Context, spec dockerctl.ContainerSpec) (string, error)
+	onStopRemove func(ctx context.Context, idOrName string) error
+}
+
+func (h *hookFakeDocker) RunContainer(ctx context.Context, spec dockerctl.ContainerSpec) (string, error) {
+	if h.onRun != nil {
+		return h.onRun(ctx, spec)
+	}
+	return h.FakeClient.RunContainer(ctx, spec)
+}
+
+func (h *hookFakeDocker) StopRemoveContainer(ctx context.Context, idOrName string) error {
+	if h.onStopRemove != nil {
+		return h.onStopRemove(ctx, idOrName)
+	}
+	return h.FakeClient.StopRemoveContainer(ctx, idOrName)
+}
+
+func TestM18RebindFailurePreservesTmpImgAndUsesLatestInst(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "m18rebind.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	store := ec2cp.NewStore(d)
+	ctx := context.Background()
+	sid := "s-rebind"
+	acct := "111111111111"
+	reg := "us-east-1"
+
+	_ = store.Put(ctx, sid, acct, reg, "vpc", "vpc-1", ec2cp.VPC{ID: "vpc-1", AccountID: acct, Region: reg, CidrBlock: "10.2.0.0/16"})
+	_ = store.Put(ctx, sid, acct, reg, "subnet", "subnet-1", ec2cp.Subnet{ID: "subnet-1", VpcID: "vpc-1", AccountID: acct, Region: reg, CidrBlock: "10.2.1.0/24", RouterIP: "10.2.1.1"})
+	inst := ec2cp.Instance{
+		ID: "i-rb", AccountID: acct, Region: reg, VpcID: "vpc-1", SubnetID: "subnet-1",
+		InstanceType: "t3.micro", ImageID: "ami-arena-al2023", PrivateIP: "10.2.1.10", State: "running",
+	}
+	_ = store.Put(ctx, sid, acct, reg, "instance", inst.ID, inst)
+
+	base := dockerctl.NewFakeClient()
+	hf := &hookFakeDocker{FakeClient: base}
+	r := New(hf, store, Config{EC2AL2023Image: "aws-arena/ec2-al2023:local", RouterImage: "aws-arena/vpc-router:local"})
+
+	if err := r.ReconcileInstance(ctx, sid, inst); err != nil {
+		t.Fatalf("initial ReconcileInstance: %v", err)
+	}
+
+	// Trigger hot-attach with a volume, update instance type in store (stale caller struct),
+	// and fail RunContainer -> tmpImg must remain preserved and error must mention recovery image.
+	_ = store.Put(ctx, sid, acct, reg, "volume", "vol-1", ec2cp.Volume{
+		ID: "vol-1", AccountID: acct, Region: reg, State: "in-use", InstanceID: inst.ID,
+	})
+	latestInst := inst
+	latestInst.InstanceType = "t3.small"
+	_ = store.Put(ctx, sid, acct, reg, "instance", inst.ID, latestInst)
+
+	hf.onStopRemove = func(_ context.Context, _ string) error {
+		return errors.New("stop remove boom")
+	}
+	err = r.ReconcileInstance(ctx, sid, inst)
+	if err == nil || !strings.Contains(err.Error(), "stop remove boom") {
+		t.Fatalf("expected StopRemoveContainer error, got %v", err)
+	}
+	if len(base.Commits) != 1 {
+		t.Fatalf("expected 1 commit, got %d", len(base.Commits))
+	}
+	tmpImg1 := base.Commits[0].ImageID
+	if !base.Images[tmpImg1] || slices.Contains(base.RemovedImages, tmpImg1) {
+		t.Fatalf("expected recovery image %s preserved after StopRemoveContainer failure", tmpImg1)
+	}
+
+	hf.onStopRemove = nil
+	var sawMem int64
+	hf.onRun = func(_ context.Context, spec dockerctl.ContainerSpec) (string, error) {
+		sawMem = spec.MemoryBytes
+		return "", errors.New("run boom")
+	}
+	err = r.ReconcileInstance(ctx, sid, inst)
+	if err == nil || len(base.Commits) != 2 {
+		t.Fatalf("expected RunContainer failure with 2 commits, got err=%v commits=%d", err, len(base.Commits))
+	}
+	tmpImg2 := base.Commits[1].ImageID
+	if !strings.Contains(err.Error(), tmpImg2) {
+		t.Fatalf("expected error to include recovery image %s, got %v", tmpImg2, err)
+	}
+	if !base.Images[tmpImg2] || slices.Contains(base.RemovedImages, tmpImg2) {
+		t.Fatalf("expected recovery image %s preserved after RunContainer failure", tmpImg2)
+	}
+	if sawMem != limitsForType("t3.small").mem {
+		t.Fatalf("expected hot-rebind to use latest inst type t3.small mem=%d, got %d", limitsForType("t3.small").mem, sawMem)
+	}
+}
+
+func TestM18ConcurrentStoppedRacePersistsContainerIDAndBinds(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "m18race.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	store := ec2cp.NewStore(d)
+	ctx := context.Background()
+	sid := "s-race"
+	acct := "111111111111"
+	reg := "us-east-1"
+
+	_ = store.Put(ctx, sid, acct, reg, "vpc", "vpc-1", ec2cp.VPC{ID: "vpc-1", AccountID: acct, Region: reg, CidrBlock: "10.3.0.0/16"})
+	_ = store.Put(ctx, sid, acct, reg, "subnet", "subnet-1", ec2cp.Subnet{ID: "subnet-1", VpcID: "vpc-1", AccountID: acct, Region: reg, CidrBlock: "10.3.1.0/24", RouterIP: "10.3.1.1"})
+	inst := ec2cp.Instance{
+		ID: "i-race", AccountID: acct, Region: reg, VpcID: "vpc-1", SubnetID: "subnet-1",
+		InstanceType: "t3.micro", ImageID: "ami-arena-al2023", PrivateIP: "10.3.1.10", State: "running",
+	}
+	_ = store.Put(ctx, sid, acct, reg, "instance", inst.ID, inst)
+	_ = store.Put(ctx, sid, acct, reg, "volume", "vol-a", ec2cp.Volume{
+		ID: "vol-a", AccountID: acct, Region: reg, State: "in-use", InstanceID: inst.ID,
+	})
+
+	base := dockerctl.NewFakeClient()
+	hf := &hookFakeDocker{FakeClient: base}
+	r := New(hf, store, Config{EC2AL2023Image: "aws-arena/ec2-al2023:local", RouterImage: "aws-arena/vpc-router:local"})
+
+	// 1. Launch path concurrent stop race.
+	hf.onRun = func(c context.Context, spec dockerctl.ContainerSpec) (string, error) {
+		cid, err := base.RunContainer(c, spec)
+		stopped := inst
+		stopped.State = "stopped"
+		_ = store.Put(c, sid, acct, reg, "instance", inst.ID, stopped)
+		return cid, err
+	}
+	if err := r.ReconcileInstance(ctx, sid, inst); err != nil {
+		t.Fatalf("launch race ReconcileInstance: %v", err)
+	}
+	ctrName := instanceContainerName(sid, inst.ID)
+	var got ec2cp.Instance
+	if ok, _ := store.Get(ctx, sid, "instance", inst.ID, &got); !ok || got.ContainerID != ctrName {
+		t.Fatalf("expected ContainerID %s persisted on launch stop race, got ok=%v cid=%q", ctrName, ok, got.ContainerID)
+	}
+	key := sid + "|" + inst.ID
+	wantBind := ebsVolumeName(sid, "vol-a") + ":/mnt/arena-ebs/vol-a"
+	r.mu.RLock()
+	gotCID := r.ec2Containers[key]
+	gotBinds := slices.Clone(r.ec2Binds[key])
+	r.mu.RUnlock()
+	if gotCID != ctrName || !slices.Contains(gotBinds, wantBind) {
+		t.Fatalf("expected ec2Containers=%s ec2Binds=%v on launch stop race, got cid=%s binds=%v", ctrName, wantBind, gotCID, gotBinds)
+	}
+
+	// 2. Hot-rebind path concurrent stop race.
+	_ = store.Put(ctx, sid, acct, reg, "instance", inst.ID, inst)
+	_ = store.Put(ctx, sid, acct, reg, "volume", "vol-b", ec2cp.Volume{
+		ID: "vol-b", AccountID: acct, Region: reg, State: "in-use", InstanceID: inst.ID,
+	})
+	hf.onRun = func(c context.Context, spec dockerctl.ContainerSpec) (string, error) {
+		cid, err := base.RunContainer(c, spec)
+		stopped := inst
+		stopped.State = "stopped"
+		stopped.ContainerID = ""
+		_ = store.Put(c, sid, acct, reg, "instance", inst.ID, stopped)
+		return cid, err
+	}
+	if err := r.ReconcileInstance(ctx, sid, inst); err != nil {
+		t.Fatalf("rebind race ReconcileInstance: %v", err)
+	}
+	got = ec2cp.Instance{}
+	if ok, _ := store.Get(ctx, sid, "instance", inst.ID, &got); !ok || got.ContainerID != ctrName {
+		t.Fatalf("expected ContainerID %s persisted on rebind stop race, got ok=%v cid=%q", ctrName, ok, got.ContainerID)
+	}
+	wantBindB := ebsVolumeName(sid, "vol-b") + ":/mnt/arena-ebs/vol-b"
+	r.mu.RLock()
+	gotCID = r.ec2Containers[key]
+	gotBinds = slices.Clone(r.ec2Binds[key])
+	r.mu.RUnlock()
+	if gotCID != ctrName || !slices.Contains(gotBinds, wantBindB) {
+		t.Fatalf("expected ec2Containers=%s ec2Binds containing %s on rebind stop race, got cid=%s binds=%v", ctrName, wantBindB, gotCID, gotBinds)
+	}
+}
+
+func TestM18ImageTagsBoundedSnapshotCleanupAndEBSScoping(t *testing.T) {
+	long := strings.Repeat("a1b2c3d4", 30)
+	amiRef := sanitizeAMIImageTag(long, "ami-"+long)
+	rebindRef := sanitizeTempRebindTag(long, "i-"+long, "nonce-"+long)
+	for _, ref := range []string{amiRef, rebindRef} {
+		if len(ref) > 128 {
+			t.Fatalf("image ref exceeds 128 chars (%d): %s", len(ref), ref)
+		}
+		if !strings.HasSuffix(ref, ":latest") {
+			t.Fatalf("expected :latest suffix, got %s", ref)
+		}
+	}
+
+	// Failed snapshot copy cleans up dstVol in both CreateEBSSnapshot and RestoreEBSSnapshot.
+	fake := dockerctl.NewFakeClient()
+	fake.CopyVolumeFn = func(_ context.Context, _, _, _, _ string) error {
+		return errors.New("copy failed")
+	}
+	r := New(fake, nil, Config{RouterImage: "aws-arena/vpc-router:local"})
+	ctx := context.Background()
+	if err := r.CreateEBSSnapshot(ctx, "s-snap", "vol-src", "snap-dst"); err == nil {
+		t.Fatalf("expected CreateEBSSnapshot error")
+	}
+	if _, exists := fake.Volumes[ebsSnapshotVolumeName("s-snap", "snap-dst")]; exists {
+		t.Fatalf("expected snapshot dstVol removed on CopyVolume failure")
+	}
+	if err := r.RestoreEBSSnapshot(ctx, "s-snap", "snap-src", "vol-dst"); err == nil {
+		t.Fatalf("expected RestoreEBSSnapshot error")
+	}
+	if _, exists := fake.Volumes[ebsVolumeName("s-snap", "vol-dst")]; exists {
+		t.Fatalf("expected restored vol dstVol removed on CopyVolume failure")
+	}
+
+	// EBS loop scoping by AccountID / Region in computeInstanceBindsAndDNS.
+	d, err := db.Open(filepath.Join(t.TempDir(), "m18scope.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	store := ec2cp.NewStore(d)
+	r2 := New(dockerctl.NewFakeClient(), store, Config{})
+	_ = store.Put(ctx, "s-sc", "111111111111", "us-east-1", "volume", "vol-ok", ec2cp.Volume{
+		ID: "vol-ok", AccountID: "111111111111", Region: "us-east-1", State: "in-use", InstanceID: "i-1",
+	})
+	_ = store.Put(ctx, "s-sc", "222222222222", "us-east-1", "volume", "vol-other-acct", ec2cp.Volume{
+		ID: "vol-other-acct", AccountID: "222222222222", Region: "us-east-1", State: "in-use", InstanceID: "i-1",
+	})
+	_ = store.Put(ctx, "s-sc", "111111111111", "us-west-2", "volume", "vol-other-reg", ec2cp.Volume{
+		ID: "vol-other-reg", AccountID: "111111111111", Region: "us-west-2", State: "in-use", InstanceID: "i-1",
+	})
+	binds, _ := r2.computeInstanceBindsAndDNS(ctx, "s-sc", ec2cp.Instance{
+		ID: "i-1", AccountID: "111111111111", Region: "us-east-1", SubnetID: "sub-1",
+	})
+	if len(binds) != 1 || !strings.Contains(binds[0], "vol-ok") {
+		t.Fatalf("expected only same-account/same-region vol-ok mounted, got %v", binds)
 	}
 }

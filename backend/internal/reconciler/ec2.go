@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -33,12 +34,37 @@ func sanitizeDockerTagPart(s string) string {
 	return s
 }
 
+const maxDockerImageRefLen = 128
+
+func boundedImageRef(prefix, tag string, rawParts ...string) string {
+	sanitized := make([]string, len(rawParts))
+	for i, p := range rawParts {
+		sanitized[i] = sanitizeDockerTagPart(p)
+	}
+	body := strings.Join(sanitized, "-")
+	ref := prefix + body + ":" + tag
+	if len(ref) <= maxDockerImageRefLen {
+		return ref
+	}
+	sum := sha256.Sum256([]byte(strings.Join(rawParts, "|")))
+	hash := hex.EncodeToString(sum[:])[:12]
+	maxBody := maxDockerImageRefLen - len(prefix) - len(tag) - 1 - 1 - len(hash)
+	if maxBody < 1 {
+		return prefix + hash + ":" + tag
+	}
+	trunc := strings.TrimRight(body[:maxBody], "-._")
+	if trunc == "" {
+		return prefix + hash + ":" + tag
+	}
+	return prefix + trunc + "-" + hash + ":" + tag
+}
+
 func sanitizeAMIImageTag(sessionID, amiID string) string {
-	return fmt.Sprintf("aws-arena/ami-%s-%s:latest", sanitizeDockerTagPart(sessionID), sanitizeDockerTagPart(amiID))
+	return boundedImageRef("aws-arena/ami-", "latest", sessionID, amiID)
 }
 
 func sanitizeTempRebindTag(sessionID, instID, nonce string) string {
-	return fmt.Sprintf("aws-arena/rebind-%s-%s-%s:latest", sanitizeDockerTagPart(sessionID), sanitizeDockerTagPart(instID), sanitizeDockerTagPart(nonce))
+	return boundedImageRef("aws-arena/rebind-", "latest", sessionID, instID, nonce)
 }
 
 func instanceContainerName(sessionID, instID string) string {
@@ -97,7 +123,11 @@ func (r *Reconciler) CreateEBSSnapshot(ctx context.Context, sessionID, volID, sn
 	}); err != nil {
 		return err
 	}
-	return r.docker.CopyVolume(ctx, sessionID, srcVol, dstVol, r.cfg.RouterImage)
+	if err := r.docker.CopyVolume(ctx, sessionID, srcVol, dstVol, r.cfg.RouterImage); err != nil {
+		_ = r.docker.RemoveVolume(context.Background(), dstVol)
+		return err
+	}
+	return nil
 }
 
 func (r *Reconciler) RestoreEBSSnapshot(ctx context.Context, sessionID, snapID, volID string) error {
@@ -106,7 +136,11 @@ func (r *Reconciler) RestoreEBSSnapshot(ctx context.Context, sessionID, snapID, 
 	if err := r.EnsureEBSVolume(ctx, sessionID, volID); err != nil {
 		return err
 	}
-	return r.docker.CopyVolume(ctx, sessionID, srcVol, dstVol, r.cfg.RouterImage)
+	if err := r.docker.CopyVolume(ctx, sessionID, srcVol, dstVol, r.cfg.RouterImage); err != nil {
+		_ = r.docker.RemoveVolume(context.Background(), dstVol)
+		return err
+	}
+	return nil
 }
 
 func (r *Reconciler) RemoveEBSSnapshot(ctx context.Context, sessionID, snapID string) error {
@@ -227,10 +261,17 @@ func (r *Reconciler) computeInstanceBindsAndDNS(ctx context.Context, sessionID s
 	// Attached EBS volumes currently in-use on this instance.
 	vols, _ := ec2cp.ListTyped[ec2cp.Volume](ctx, r.store, sessionID, "volume")
 	for _, v := range vols {
-		if v.InstanceID == inst.ID && v.State == "in-use" {
-			_ = r.EnsureEBSVolume(ctx, sessionID, v.ID)
-			binds = append(binds, fmt.Sprintf("%s:/mnt/arena-ebs/%s", ebsVolumeName(sessionID, v.ID), v.ID))
+		if v.InstanceID != inst.ID || v.State != "in-use" {
+			continue
 		}
+		if inst.AccountID != "" && v.AccountID != "" && v.AccountID != inst.AccountID {
+			continue
+		}
+		if inst.Region != "" && v.Region != "" && v.Region != inst.Region {
+			continue
+		}
+		_ = r.EnsureEBSVolume(ctx, sessionID, v.ID)
+		binds = append(binds, fmt.Sprintf("%s:/mnt/arena-ebs/%s", ebsVolumeName(sessionID, v.ID), v.ID))
 	}
 	// Shared EFS volumes with a mount target in the instance's VPC allowed by SG TCP/2049.
 	if inst.VpcID != "" {
@@ -350,16 +391,13 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 			}); err != nil {
 				return fmt.Errorf("commit instance %s for rebind: %w", inst.ID, err)
 			}
-			defer func() {
-				_ = r.docker.RemoveImage(context.Background(), tmpImg, true)
-			}()
-
 			// Re-check latest state before replacing the container.
 			if r.store != nil {
 				var latest ec2cp.Instance
 				if ok, _ := r.store.Get(ctx, sessionID, "instance", inst.ID, &latest); ok {
 					if latest.State == "terminated" {
 						_ = r.docker.StopRemoveContainer(ctx, name)
+						_ = r.docker.RemoveImage(context.Background(), tmpImg, true)
 						r.mu.Lock()
 						delete(r.ec2Containers, key)
 						delete(r.ec2Binds, key)
@@ -368,17 +406,25 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 					}
 					if latest.State == "stopped" {
 						_ = r.docker.StopContainer(ctx, name)
+						_ = r.docker.RemoveImage(context.Background(), tmpImg, true)
 						return nil
 					}
+					inst = latest
+					binds, dnsServers = r.computeInstanceBindsAndDNS(ctx, sessionID, inst)
 				}
 			}
 
-			_ = r.docker.StopRemoveContainer(ctx, name)
+			if err := r.docker.StopRemoveContainer(ctx, name); err != nil {
+				return fmt.Errorf("remove instance %s container for rebind (recovery image %s): %w", inst.ID, tmpImg, err)
+			}
 			spec := r.instanceContainerSpec(sessionID, inst, tmpImg, binds, dnsServers)
 			cid, err := r.docker.RunContainer(ctx, spec)
 			if err != nil {
-				return err
+				return fmt.Errorf("recreate instance %s container for rebind (recovery image %s): %w", inst.ID, tmpImg, err)
 			}
+			defer func() {
+				_ = r.docker.RemoveImage(context.Background(), tmpImg, true)
+			}()
 			if r.store != nil {
 				var latest ec2cp.Instance
 				if ok, _ := r.store.Get(ctx, sessionID, "instance", inst.ID, &latest); ok {
@@ -392,6 +438,12 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 					}
 					if latest.State == "stopped" {
 						_ = r.docker.StopContainer(ctx, cid)
+						latest.ContainerID = cid
+						_ = r.store.Put(ctx, sessionID, latest.AccountID, latest.Region, "instance", latest.ID, latest)
+						r.mu.Lock()
+						r.ec2Containers[key] = cid
+						r.ec2Binds[key] = slices.Clone(binds)
+						r.mu.Unlock()
 						return nil
 					}
 					latest.ContainerID = cid
@@ -440,6 +492,12 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 			}
 			if latest.State == "stopped" {
 				_ = r.docker.StopContainer(ctx, cid)
+				latest.ContainerID = cid
+				_ = r.store.Put(ctx, sessionID, latest.AccountID, latest.Region, "instance", latest.ID, latest)
+				r.mu.Lock()
+				r.ec2Containers[key] = cid
+				r.ec2Binds[key] = slices.Clone(binds)
+				r.mu.Unlock()
 				return nil
 			}
 			latest.ContainerID = cid

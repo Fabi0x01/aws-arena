@@ -214,9 +214,19 @@ func (r *Reconciler) reconcileVPCs(
 		if len(efsRecs) > 0 {
 			dnsRecords = append(dnsRecords, efsRecs...)
 		}
-		if r53Fn != nil || len(efsRecs) > 0 {
+		r.mu.RLock()
+		hadEFSDNS := r.efsDNSByVPC[vpcKey]
+		r.mu.RUnlock()
+		if r53Fn != nil || len(efsRecs) > 0 || hadEFSDNS {
 			dnsScript := buildRoute53DNSScript(dnsRecords)
 			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", dnsScript})
+			r.mu.Lock()
+			if len(efsRecs) > 0 {
+				r.efsDNSByVPC[vpcKey] = true
+			} else {
+				delete(r.efsDNSByVPC, vpcKey)
+			}
+			r.mu.Unlock()
 		}
 	}
 

@@ -90,6 +90,33 @@ func TestM18LambdaFileSystemConfigsValidationAndMount(t *testing.T) {
 		t.Fatalf("expected missing EFS mount target rejected")
 	}
 
+	// Invalid partition and duplicate LocalMountPath rejected.
+	if _, err := svc.CreateFunction(ctx, sid, acct, reg, map[string]any{
+		"FunctionName": "bad-partition",
+		"Role":         roleARN,
+		"Runtime":      "python3.12",
+		"Handler":      "handler.handler",
+		"Code":         map[string]any{"ZipFile": zipB64},
+		"FileSystemConfigs": []any{
+			map[string]any{"Arn": "arn:aws-evil:elasticfilesystem:" + reg + ":" + acct + ":file-system/" + fsID, "LocalMountPath": "/mnt/efs"},
+		},
+	}); err == nil {
+		t.Fatalf("expected invalid ARN partition rejected")
+	}
+	if _, err := svc.CreateFunction(ctx, sid, acct, reg, map[string]any{
+		"FunctionName": "bad-dup-mount",
+		"Role":         roleARN,
+		"Runtime":      "python3.12",
+		"Handler":      "handler.handler",
+		"Code":         map[string]any{"ZipFile": zipB64},
+		"FileSystemConfigs": []any{
+			map[string]any{"Arn": fsARN, "LocalMountPath": "/mnt/dup"},
+			map[string]any{"Arn": fsARN, "LocalMountPath": "/mnt/dup/"},
+		},
+	}); err == nil {
+		t.Fatalf("expected duplicate LocalMountPath rejected")
+	}
+
 	// Valid CreateFunction persists FileSystemConfigs and binds canonical EFS volume in Pool.
 	fn, err := svc.CreateFunction(ctx, sid, acct, reg, map[string]any{
 		"FunctionName": "ok-efs",
