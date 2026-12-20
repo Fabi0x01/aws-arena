@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Badge from "@cloudscape-design/components/badge";
@@ -31,9 +31,113 @@ import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function OrganizationsPage() {
   const qc = useQueryClient();
-  const { route, navigate } = useConsole();
+  const { route, navigate, setSplitPanel, clearSplitPanel } = useConsole();
   const q = useQuery({ queryKey: ["organizations"], queryFn: fetchOrgsOverview });
   const activeView = route.view === "policies" ? "policies" : route.view === "hierarchy" ? "hierarchy" : route.view === "delegated" ? "delegated" : "accounts";
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setSelectedId(null);
+    clearSplitPanel();
+  }, [activeView, clearSplitPanel]);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeView}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    if (activeView === "policies") {
+      const match = (q.data?.policies ?? []).find(
+        (p) => p.PolicySummary?.Id === rid || p.PolicySummary?.Name === rid,
+      );
+      if (match?.PolicySummary?.Id) {
+        lastDeepLinkRef.current = key;
+        setSelectedId(match.PolicySummary.Id);
+      }
+    } else if (activeView === "accounts" || activeView === "hierarchy") {
+      const acct = (q.data?.accounts ?? []).find((a) => a.id === rid || a.name === rid);
+      if (acct) {
+        lastDeepLinkRef.current = key;
+        setSelectedId(acct.id);
+        return;
+      }
+      const ou = (q.data?.ous ?? []).find((o) => o.id === rid || o.name === rid);
+      if (ou) {
+        lastDeepLinkRef.current = key;
+        setSelectedId(ou.id);
+      }
+    }
+  }, [route.resourceId, activeView, q.data]);
+
+  useEffect(() => {
+    if (!selectedId || !q.data) {
+      clearSplitPanel();
+      return;
+    }
+    if (activeView === "policies") {
+      const p = (q.data.policies ?? []).find((x) => x.PolicySummary?.Id === selectedId);
+      if (!p) {
+        clearSplitPanel();
+        return;
+      }
+      const attachedTargets = (q.data.attachments ?? [])
+        .filter((a) => a.policy_id === p.PolicySummary.Id)
+        .map((a) => a.target_id);
+      setSplitPanel({
+        header: `SCP: ${p.PolicySummary.Name} (${p.PolicySummary.Id})`,
+        content: (
+          <KeyValuePairs
+            columns={2}
+            items={[
+              { label: "Policy ID", value: <span className="aws-mono">{p.PolicySummary.Id}</span> },
+              { label: "Type", value: p.PolicySummary.Type || "SERVICE_CONTROL_POLICY" },
+              { label: "Managed", value: p.PolicySummary.AwsManaged ? "AWS" : "Customer" },
+              { label: "Attached Targets", value: attachedTargets.length ? attachedTargets.join(", ") : "None" },
+            ]}
+          />
+        ),
+      });
+      return;
+    }
+    const acct = (q.data.accounts ?? []).find((a) => a.id === selectedId);
+    if (acct) {
+      setSplitPanel({
+        header: `Account: ${acct.name} (${acct.id})`,
+        content: (
+          <KeyValuePairs
+            columns={2}
+            items={[
+              { label: "Account ID", value: <span className="aws-mono">{acct.id}</span> },
+              { label: "Email", value: acct.email },
+              { label: "Parent", value: <span className="aws-mono">{acct.parent_id}</span> },
+              { label: "Status", value: acct.status },
+            ]}
+          />
+        ),
+      });
+      return;
+    }
+    const ou = (q.data.ous ?? []).find((o) => o.id === selectedId);
+    if (ou) {
+      setSplitPanel({
+        header: `OU: ${ou.name} (${ou.id})`,
+        content: (
+          <KeyValuePairs
+            columns={2}
+            items={[
+              { label: "OU ID", value: <span className="aws-mono">{ou.id}</span> },
+              { label: "Name", value: ou.name },
+              { label: "Parent", value: <span className="aws-mono">{ou.parent_id}</span> },
+            ]}
+          />
+        ),
+      });
+    }
+  }, [selectedId, activeView, q.data, setSplitPanel, clearSplitPanel]);
   const acctCol = useResourceCollection({
     items: q.data?.accounts ?? [],
     filterText: (a) => `${a.id} ${a.name} ${a.email} ${a.parent_id} ${a.status}`,
@@ -193,6 +297,10 @@ export function OrganizationsPage() {
         filter={acctCol.filterControl("Filter accounts")}
         pagination={acctCol.paginationControl()}
         preferences={acctCol.preferencesControl()}
+        selectionType="single"
+        trackBy="id"
+        selectedItems={data.accounts.filter((a) => a.id === selectedId)}
+        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id ?? null)}
         items={acctCol.pageItems}
         columnDefinitions={[
           { id: "id", header: "Account ID", cell: (a) => <ResourceLabel type="account" name={a.id} /> },
@@ -229,6 +337,10 @@ export function OrganizationsPage() {
         filter={ouCol.filterControl("Filter OUs")}
         pagination={ouCol.paginationControl()}
         preferences={ouCol.preferencesControl()}
+        selectionType="single"
+        trackBy="id"
+        selectedItems={data.ous.filter((o) => o.id === selectedId)}
+        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id ?? null)}
         items={ouCol.pageItems}
         columnDefinitions={[
           { id: "id", header: "OU ID", cell: (o) => <ResourceLabel type="ou" name={o.id} /> },
@@ -387,6 +499,10 @@ export function OrganizationsPage() {
         filter={scpCol.filterControl("Filter policies")}
         pagination={scpCol.paginationControl()}
         preferences={scpCol.preferencesControl()}
+        selectionType="single"
+        trackBy={(p) => p.PolicySummary.Id}
+        selectedItems={data.policies.filter((p) => p.PolicySummary.Id === selectedId)}
+        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.PolicySummary.Id ?? null)}
         items={scpCol.pageItems}
         columnDefinitions={[
           { id: "id", header: "Policy ID", cell: (p) => <ResourceLabel type="scp" name={p.PolicySummary.Id} /> },

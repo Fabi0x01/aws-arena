@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -27,7 +27,7 @@ interface SQSMsg {
 }
 
 export function SQSPage() {
-  const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
@@ -39,6 +39,7 @@ export function SQSPage() {
   });
 
   const [selectedUrl, setSelectedUrl] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [queueName, setQueueName] = useState("");
   const [isFifo, setIsFifo] = useState(false);
@@ -64,6 +65,21 @@ export function SQSPage() {
     setMessages([]);
     clearSplitPanel();
   }, [activeRegion, clearSplitPanel]);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    const match = queues.find((u) => u === rid || (u.split("/").pop() || u) === rid);
+    if (match) {
+      lastDeepLinkRef.current = key;
+      setSelectedUrl(match);
+    }
+  }, [route.resourceId, activeRegion, queues]);
 
   const [hydratedUrl, setHydratedUrl] = useState<string | null>(null);
   useEffect(() => {

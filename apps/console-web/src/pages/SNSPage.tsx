@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -21,7 +21,7 @@ import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function SNSPage() {
-  const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
@@ -33,6 +33,7 @@ export function SNSPage() {
   });
 
   const [selectedArn, setSelectedArn] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [topicName, setTopicName] = useState("");
   const [subProto, setSubProto] = useState("sqs");
@@ -55,6 +56,21 @@ export function SNSPage() {
     setFilterSubArn("");
     clearSplitPanel();
   }, [activeRegion, clearSplitPanel]);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    const match = topics.find((arn) => arn === rid || (arn.split(":").pop() || arn) === rid);
+    if (match) {
+      lastDeepLinkRef.current = key;
+      setSelectedArn(match);
+    }
+  }, [route.resourceId, activeRegion, topics]);
 
   useEffect(() => {
     setFilterSubArn("");

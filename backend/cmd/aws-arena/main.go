@@ -557,6 +557,7 @@ func main() {
 		Study:       study.NewService(store),
 	})
 	bffHandler := bff.New(bff.Deps{
+		Store:         store,
 		Sessions:      sm,
 		Registry:      reg,
 		IAMStore:      iamStore,

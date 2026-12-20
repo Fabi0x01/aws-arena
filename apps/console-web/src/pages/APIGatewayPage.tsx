@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -46,6 +46,7 @@ export function APIGatewayPage() {
   const q = useQuery({ queryKey: ["edge", activeRegion], queryFn: () => fetchEdgeOverview(activeRegion) });
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");
@@ -142,6 +143,29 @@ export function APIGatewayPage() {
     setLinkKeyId("");
     clearSplitPanel();
   }, [view, activeRegion, clearSplitPanel]);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${view}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    if (view === "rest") {
+      const match = restApis.find((a) => a.id === rid || a.name === rid);
+      if (match?.id) {
+        lastDeepLinkRef.current = key;
+        setSelectedId(match.id);
+      }
+    } else if (view === "http") {
+      const match = httpApis.find((a) => a.apiId === rid || a.name === rid);
+      if (match?.apiId) {
+        lastDeepLinkRef.current = key;
+        setSelectedId(match.apiId);
+      }
+    }
+  }, [route.resourceId, view, activeRegion, restApis, httpApis]);
 
   useEffect(() => {
     setResParentId("");

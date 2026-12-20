@@ -347,4 +347,10 @@ CREATE TABLE IF NOT EXISTS exam_attempts (
     submitted_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_exam_attempts_started ON exam_attempts(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS console_preferences (
+    scope TEXT PRIMARY KEY,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 `

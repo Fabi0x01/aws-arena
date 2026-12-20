@@ -11,6 +11,11 @@ import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import Textarea from "@cloudscape-design/components/textarea";
+import {
+  colorBackgroundCellShaded,
+  colorBorderDividerDefault,
+  colorTextBodyDefault,
+} from "@cloudscape-design/design-tokens";
 import { awsQuery, extractXmlFirst, prettyJson } from "../awsClient";
 import { useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -151,7 +156,22 @@ export function STSDecoderView() {
             <Textarea rows={4} className="aws-code-editor" value={encoded} onChange={({ detail }) => setEncoded(detail.value)} placeholder="Paste the encoded message from an AccessDenied error..." />
           </FormField>
           <Button variant="primary" loading={busy} disabled={!encoded.trim()} onClick={decode}>Decode message</Button>
-          {decoded && <pre className="aws-mono" style={{ margin: 0, padding: 10, background: "rgba(15,20,26,0.06)", borderRadius: 6, fontSize: 12 }}>{decoded}</pre>}
+          {decoded && (
+            <pre
+              className="aws-mono"
+              style={{
+                margin: 0,
+                padding: 10,
+                background: colorBackgroundCellShaded,
+                color: colorTextBodyDefault,
+                border: `1px solid ${colorBorderDividerDefault}`,
+                borderRadius: 6,
+                fontSize: 12,
+              }}
+            >
+              {decoded}
+            </pre>
+          )}
         </SpaceBetween>
       </Container>
 
@@ -160,7 +180,22 @@ export function STSDecoderView() {
           <FormField label="Role ARN"><Input value={roleArn} onChange={({ detail }) => setRoleArn(detail.value)} placeholder="arn:aws:iam::111111111111:role/GHDeploy" /></FormField>
           <FormField label="Web Identity JWT"><Textarea rows={3} className="aws-code-editor" value={jwt} onChange={({ detail }) => setJwt(detail.value)} /></FormField>
           <Button loading={busy} disabled={!roleArn.trim() || !jwt.trim()} onClick={assumeWI}>Test AssumeRoleWithWebIdentity</Button>
-          {wiResult && <pre className="aws-mono" style={{ margin: 0, padding: 10, background: "rgba(15,20,26,0.06)", borderRadius: 6, fontSize: 12 }}>{wiResult}</pre>}
+          {wiResult && (
+            <pre
+              className="aws-mono"
+              style={{
+                margin: 0,
+                padding: 10,
+                background: colorBackgroundCellShaded,
+                color: colorTextBodyDefault,
+                border: `1px solid ${colorBorderDividerDefault}`,
+                borderRadius: 6,
+                fontSize: 12,
+              }}
+            >
+              {wiResult}
+            </pre>
+          )}
         </SpaceBetween>
       </Container>
     </SpaceBetween>

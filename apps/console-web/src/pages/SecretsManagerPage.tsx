@@ -36,7 +36,7 @@ interface SecretDetailResp {
 }
 
 export function SecretsManagerPage() {
-  const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["ops", activeRegion], queryFn: () => fetchOpsOverview("", "", activeRegion) });
@@ -48,6 +48,7 @@ export function SecretsManagerPage() {
   });
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [revealed, setRevealed] = useState<string | null>(null);
   const [editVal, setEditVal] = useState("");
   const [editDesc, setEditDesc] = useState("");
@@ -88,6 +89,21 @@ export function SecretsManagerPage() {
   useEffect(() => {
     setSelectedName(null);
   }, [activeRegion]);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    const match = secrets.find((s) => s.Name === rid || s.ARN === rid);
+    if (match?.Name) {
+      lastDeepLinkRef.current = key;
+      setSelectedName(match.Name);
+    }
+  }, [route.resourceId, activeRegion, secrets]);
 
   useEffect(() => {
     activeSelRef.current = `${activeRegion}:${selectedName || ""}`;

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
+import type { TGWAttachment, TGWSummary } from "../api";
 import { ResourceIcon } from "../icons/ResourceIcons";
 import type {
   IGWItem,
@@ -20,13 +21,15 @@ export interface VpcResourceMapProps {
   nats: NATItem[];
   vpces: VPCEItem[];
   peerings: PeeringItem[];
+  transitGateways?: TGWSummary[];
+  tgwAttachments?: TGWAttachment[];
   onNavigate?: (view: string, id?: string) => void;
 }
 
 interface NetConn {
   id: string;
   label: string;
-  kind: "igw" | "nat" | "vpce" | "peering";
+  kind: "igw" | "nat" | "vpce" | "peering" | "tgw";
   subtext: string;
   view: string;
 }
@@ -39,6 +42,8 @@ export function VpcResourceMap({
   nats,
   vpces,
   peerings,
+  transitGateways = [],
+  tgwAttachments = [],
   onNavigate,
 }: VpcResourceMapProps) {
   const [hovered, setHovered] = useState<{ kind: string; id: string } | null>(null);
@@ -93,8 +98,22 @@ export function VpcResourceMap({
         out.push({ id: p.id, label: p.id, kind: "peering", subtext: `Peer · ${peer} (${p.status})`, view: "peerings" });
       }
     }
+    const seenTgw = new Set<string>();
+    for (const att of tgwAttachments) {
+      if (att.vpcId === vpc.id && !seenTgw.has(att.transitGatewayId)) {
+        seenTgw.add(att.transitGatewayId);
+        const tgw = transitGateways.find((t) => t.id === att.transitGatewayId);
+        out.push({
+          id: att.transitGatewayId,
+          label: att.transitGatewayId,
+          kind: "tgw",
+          subtext: `TGW · ${tgw?.description || att.id} (${att.state})`,
+          view: "gateways",
+        });
+      }
+    }
     return out;
-  }, [vpc.id, igws, nats, vpces, peerings]);
+  }, [vpc.id, igws, nats, vpces, peerings, transitGateways, tgwAttachments]);
 
   // Determine route table associated with each subnet (explicit else main).
   const rtbForSubnet = (subnetId: string): RouteTableItem | undefined =>
@@ -131,6 +150,7 @@ export function VpcResourceMap({
           if (r.nat_gateway_id) connSet.add(r.nat_gateway_id);
           if (r.vpc_endpoint_id) connSet.add(r.vpc_endpoint_id);
           if (r.vpc_peering_connection_id) connSet.add(r.vpc_peering_connection_id);
+          if (r.transit_gateway_id) connSet.add(r.transit_gateway_id);
         }
       }
     } else if (hovered.kind === "rtb") {
@@ -145,6 +165,7 @@ export function VpcResourceMap({
           if (r.nat_gateway_id) connSet.add(r.nat_gateway_id);
           if (r.vpc_endpoint_id) connSet.add(r.vpc_endpoint_id);
           if (r.vpc_peering_connection_id) connSet.add(r.vpc_peering_connection_id);
+          if (r.transit_gateway_id) connSet.add(r.transit_gateway_id);
         }
       }
     } else {
@@ -155,7 +176,8 @@ export function VpcResourceMap({
             r.gateway_id === hovered.id ||
             r.nat_gateway_id === hovered.id ||
             r.vpc_endpoint_id === hovered.id ||
-            r.vpc_peering_connection_id === hovered.id,
+            r.vpc_peering_connection_id === hovered.id ||
+            r.transit_gateway_id === hovered.id,
         );
         if (hits) {
           rtbSet.add(rt.id);
@@ -212,6 +234,7 @@ export function VpcResourceMap({
         r.nat_gateway_id ||
         r.vpc_endpoint_id ||
         r.vpc_peering_connection_id ||
+        r.transit_gateway_id ||
         "";
       if (!target) continue;
       const edgeKey = `${rt.id}->${target}`;
@@ -229,10 +252,11 @@ export function VpcResourceMap({
     }
   });
 
-  const cardClass = (kind: string, id: string, isHot: boolean) => {
-    if (!highlight.active) return "vpc-map-node";
-    if (isHot || (hovered?.kind === kind && hovered?.id === id)) return "vpc-map-node hot";
-    return "vpc-map-node dim";
+  const cardClass = (kind: string, id: string, isHot: boolean, extra?: string) => {
+    const base = extra ? `vpc-map-node ${extra}` : "vpc-map-node";
+    if (!highlight.active) return base;
+    if (isHot || (hovered?.kind === kind && hovered?.id === id)) return `${base} hot`;
+    return `${base} dim`;
   };
 
   return (
@@ -278,7 +302,7 @@ export function VpcResourceMap({
               <path
                 key={i}
                 d={e.d}
-                className={e.hot ? "vpc-map-edge hot" : highlight.active ? "vpc-map-edge dim" : "vpc-map-edge"}
+                className={e.hot ? "vpc-map-edge vpc-map-edge-solid hot" : highlight.active ? "vpc-map-edge vpc-map-edge-solid dim" : "vpc-map-edge vpc-map-edge-solid"}
                 vectorEffect="non-scaling-stroke"
               />
             ))}
@@ -300,7 +324,12 @@ export function VpcResourceMap({
                     <button
                       key={s.id}
                       type="button"
-                      className={cardClass("subnet", s.id, highlight.subSet.has(s.id))}
+                      className={cardClass(
+                        "subnet",
+                        s.id,
+                        highlight.subSet.has(s.id),
+                        pub ? "vpc-map-subnet-public" : "vpc-map-subnet-private",
+                      )}
                       onMouseEnter={() => setHovered({ kind: "subnet", id: s.id })}
                       onMouseLeave={() => setHovered(null)}
                       onFocus={() => setHovered({ kind: "subnet", id: s.id })}
@@ -330,7 +359,7 @@ export function VpcResourceMap({
               <path
                 key={i}
                 d={e.d}
-                className={e.hot ? "vpc-map-edge hot" : highlight.active ? "vpc-map-edge dim" : "vpc-map-edge"}
+                className={e.hot ? "vpc-map-edge vpc-map-edge-solid hot" : highlight.active ? "vpc-map-edge vpc-map-edge-solid dim" : "vpc-map-edge vpc-map-edge-solid"}
                 vectorEffect="non-scaling-stroke"
               />
             ))}
@@ -359,7 +388,7 @@ export function VpcResourceMap({
                   <div className="vpc-map-node-title">
                     {rt.tags?.Name || rt.id} {rt.is_main && <Badge color="grey">Main</Badge>}
                   </div>
-                  <div className="vpc-map-node-sub aws-mono">
+                  <div className="vpc-map-node-sub aws-mono" style={{ whiteSpace: "nowrap" }}>
                     {rt.routes?.length || 0} routes · {rt.subnet_ids?.length || 0} assoc
                   </div>
                 </div>
@@ -375,7 +404,8 @@ export function VpcResourceMap({
               <path
                 key={i}
                 d={e.d}
-                className={e.hot ? "vpc-map-edge hot" : highlight.active ? "vpc-map-edge dim" : "vpc-map-edge"}
+                strokeDasharray="5 4"
+                className={e.hot ? "vpc-map-edge vpc-map-edge-dotted hot" : highlight.active ? "vpc-map-edge vpc-map-edge-dotted dim" : "vpc-map-edge vpc-map-edge-dotted"}
                 vectorEffect="non-scaling-stroke"
               />
             ))}
@@ -408,6 +438,25 @@ export function VpcResourceMap({
             ))
           )}
         </div>
+      </div>
+
+      <div className="vpc-map-legend" aria-label="Resource map legend">
+        <span className="vpc-map-legend-item">
+          <span className="vpc-map-legend-swatch vpc-map-legend-swatch-public" aria-hidden="true" />
+          Public subnet (route to IGW)
+        </span>
+        <span className="vpc-map-legend-item">
+          <span className="vpc-map-legend-swatch vpc-map-legend-swatch-private" aria-hidden="true" />
+          Private subnet
+        </span>
+        <span className="vpc-map-legend-item">
+          <span className="vpc-map-legend-line" aria-hidden="true" />
+          Association
+        </span>
+        <span className="vpc-map-legend-item">
+          <span className="vpc-map-legend-line vpc-map-legend-line-dotted" aria-hidden="true" />
+          Traffic route
+        </span>
       </div>
     </div>
   );

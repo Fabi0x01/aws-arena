@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { AWS_OFFICIAL_RESOURCE_SVGS, parseSanitizedSvg } from "./awsOfficialRegistry";
 
 export type ResourceIconType =
   | "vpc"
@@ -713,6 +714,21 @@ export interface ResourceIconProps {
 }
 
 export function ResourceIcon({ type, size = 18, color }: ResourceIconProps) {
+  const officialRaw = AWS_OFFICIAL_RESOURCE_SVGS[type];
+  if (officialRaw) {
+    const { viewBox, innerHtml } = parseSanitizedSvg(officialRaw);
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox={viewBox}
+        className="aws-res-icon"
+        aria-hidden="true"
+        style={{ flexShrink: 0, display: "inline-block", verticalAlign: "middle" }}
+        dangerouslySetInnerHTML={{ __html: innerHtml }}
+      />
+    );
+  }
   const stroke = color || RES_COLORS[type] || "#5F6B7A";
   return (
     <svg
@@ -788,6 +804,16 @@ export function ChevronDownSvg({ size = 12 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M4 6l4 4 4-4" />
+    </svg>
+  );
+}
+
+export function HelpSvg({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="10" cy="10" r="7.5" />
+      <path d="M7.6 7.8a2.5 2.5 0 0 1 4.8.8c0 1.6-2.4 2-2.4 3.4" />
+      <circle cx="10" cy="14.7" r="0.6" fill="currentColor" stroke="none" />
     </svg>
   );
 }

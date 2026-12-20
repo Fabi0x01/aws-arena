@@ -19,6 +19,11 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import {
+  colorBackgroundCellShaded,
+  colorBorderDividerDefault,
+  colorTextBodyDefault,
+} from "@cloudscape-design/design-tokens";
+import {
   fetchEKSKubeconfig,
   fetchEKSOverview,
   fetchEKSPodLogs,
@@ -49,7 +54,7 @@ const MANAGED_ADDONS = [
 
 export function EKSPage() {
   const qc = useQueryClient();
-  const { activeRegion, notifySuccess, notifyError } = useConsole();
+  const { route, activeRegion, notifySuccess, notifyError } = useConsole();
   const { data, isLoading, refetch } = useQuery({
     queryKey: ["eks-overview", activeRegion],
     queryFn: () => fetchEKSOverview(activeRegion),
@@ -61,6 +66,7 @@ export function EKSPage() {
   });
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const podLogsReqRef = useRef(0);
   useEffect(() => {
     setSelectedName(null);
@@ -78,6 +84,21 @@ export function EKSPage() {
   }, [activeRegion]);
   const clusters = data?.clusters ?? [];
   const activeCluster: EKSCluster | null = selectedName ? clusters.find((c) => c.name === selectedName) ?? null : null;
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    const match = clusters.find((c) => c.name === rid || c.arn === rid);
+    if (match) {
+      lastDeepLinkRef.current = key;
+      setSelectedName(match.name);
+    }
+  }, [route.resourceId, activeRegion, clusters]);
 
   const workloadsQ = useQuery({
     queryKey: ["eks-workloads", activeRegion, activeCluster?.name],
@@ -946,7 +967,17 @@ export function EKSPage() {
           </SpaceBetween>
           <pre
             className="aws-mono"
-            style={{ margin: 0, padding: 12, maxHeight: 420, overflow: "auto", background: "rgba(15,20,26,0.06)", borderRadius: 6, whiteSpace: "pre-wrap" }}
+            style={{
+              margin: 0,
+              padding: 12,
+              maxHeight: 420,
+              overflow: "auto",
+              background: colorBackgroundCellShaded,
+              color: colorTextBodyDefault,
+              border: `1px solid ${colorBorderDividerDefault}`,
+              borderRadius: 6,
+              whiteSpace: "pre-wrap",
+            }}
           >
             {podLogsModal.loading ? "Loading logs..." : podLogsModal.logs}
           </pre>

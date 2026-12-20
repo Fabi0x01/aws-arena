@@ -48,7 +48,7 @@ function cfnStatusType(status?: string): "success" | "error" | "in-progress" | "
 }
 
 export function CloudFormationPage() {
-  const { activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
 
@@ -72,6 +72,8 @@ export function CloudFormationPage() {
   });
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
+  const forceOpenRef = useRef(false);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
@@ -80,6 +82,23 @@ export function CloudFormationPage() {
     ? stacks.find((s) => s.StackName === selectedName)
     : undefined;
   const detailLookupKey = selectedStack?.StackId || selectedName;
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    const match = stacks.find((s) => s.StackName === rid || s.StackId === rid);
+    if (match) {
+      lastDeepLinkRef.current = key;
+      forceOpenRef.current = true;
+      setSelectedName(match.StackName);
+      setPanelOpenNonce((n) => n + 1);
+    }
+  }, [route.resourceId, activeRegion, stacks]);
 
   const detailQ = useQuery({
     queryKey: ["cfn-stack", activeRegion, detailLookupKey],
@@ -118,9 +137,12 @@ export function CloudFormationPage() {
     const tpl = det?.template_body ?? "";
     const changeSets = det?.change_sets ?? [];
 
+    const shouldOpen = splitOpenRef.current || forceOpenRef.current;
+    forceOpenRef.current = false;
+
     setSplitPanel({
       header: stackObj.StackName,
-      open: splitOpenRef.current || panelOpenNonce > 0,
+      open: shouldOpen,
       content: (
         <SpaceBetween size="m">
           {detailQ.isError && (
@@ -500,7 +522,10 @@ export function CloudFormationPage() {
         onSelectionChange={({ detail }) => {
           const s = detail.selectedItems[0];
           setSelectedName(s?.StackName ?? null);
-          if (s) setPanelOpenNonce((n) => n + 1);
+          if (s) {
+            forceOpenRef.current = true;
+            setPanelOpenNonce((n) => n + 1);
+          }
         }}
         header={
           <Header
@@ -538,6 +563,7 @@ export function CloudFormationPage() {
                 href={`#cloudformation/stacks/${encodeURIComponent(s.StackName)}`}
                 onFollow={(e) => {
                   e.preventDefault();
+                  forceOpenRef.current = true;
                   setSelectedName(s.StackName);
                   setPanelOpenNonce((n) => n + 1);
                 }}

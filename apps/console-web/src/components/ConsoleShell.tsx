@@ -1,12 +1,16 @@
 import { useState, type ReactNode } from "react";
-import AppLayout from "@cloudscape-design/components/app-layout";
+import AppLayoutToolbar from "@cloudscape-design/components/app-layout-toolbar";
 import BreadcrumbGroup, { type BreadcrumbGroupProps } from "@cloudscape-design/components/breadcrumb-group";
 import Flashbar from "@cloudscape-design/components/flashbar";
+import HelpPanel from "@cloudscape-design/components/help-panel";
+import Link from "@cloudscape-design/components/link";
 import SideNavigation from "@cloudscape-design/components/side-navigation";
+import SpaceBetween from "@cloudscape-design/components/space-between";
 import SplitPanel from "@cloudscape-design/components/split-panel";
 import type { CapabilityManifest } from "../capabilities";
 import type { SessionInfo } from "../api";
 import { useConsole } from "../context/ConsoleContext";
+import { getHelpContent } from "../helpContent";
 import { ServiceIcon } from "../icons/ServiceIcons";
 import { findService } from "../serviceCatalog";
 import { AwsTopHeader } from "./AwsTopHeader";
@@ -88,12 +92,16 @@ export function ConsoleShell({
     splitPanel,
     splitPanelOpen,
     setSplitPanelOpen,
+    toolsOpen,
+    setToolsOpen,
+    helpTopic,
   } = useConsole();
 
   const [switchOpen, setSwitchOpen] = useState(false);
   const [navOpen, setNavOpen] = useState(true);
 
   const currentService = route.service !== "home" ? findService(route.service) : undefined;
+  const activeHelp = getHelpContent(helpTopic?.service ?? route.service, helpTopic?.view ?? route.view);
   const mgmtID = session.management_account_id || session.account_id;
   const memberAccounts = (session.accounts || []).filter((a) => a.id !== mgmtID);
 
@@ -128,7 +136,7 @@ export function ConsoleShell({
         onOpenSwitchRole={() => setSwitchOpen(true)}
         onOpenCloudShell={() => onOpenShell({ path: "/ws/terminal/cloudshell", title: "CloudShell" })}
       />
-      <AppLayout
+      <AppLayoutToolbar
         headerSelector="#aws-arena-top-chrome"
         navigationHide={!currentService}
         navigationOpen={Boolean(currentService) && navOpen}
@@ -176,7 +184,39 @@ export function ConsoleShell({
             </SplitPanel>
           ) : undefined
         }
-        toolsHide
+        toolsOpen={toolsOpen}
+        onToolsChange={({ detail }) => setToolsOpen(detail.open)}
+        tools={
+          <HelpPanel
+            header={<h2>{activeHelp.title}</h2>}
+            footer={
+              activeHelp.links.length > 0 ? (
+                <div>
+                  <h3>Learn more</h3>
+                  <ul>
+                    {activeHelp.links.map((link) => (
+                      <li key={link.href}>
+                        <Link external href={link.href}>
+                          {link.label}
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : undefined
+            }
+          >
+            <SpaceBetween size="m">
+              <p>{activeHelp.summary}</p>
+              {activeHelp.sections.map((section) => (
+                <div key={section.heading}>
+                  <h3>{section.heading}</h3>
+                  <p>{section.body}</p>
+                </div>
+              ))}
+            </SpaceBetween>
+          </HelpPanel>
+        }
       />
       <CloudShellDrawer
         open={Boolean(shellTarget)}

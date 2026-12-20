@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { AWS_OFFICIAL_SERVICE_SVGS, parseSanitizedSvg } from "./awsOfficialRegistry";
 
 export type ServiceIconSize = "xs" | "sm" | "md" | "lg";
 
@@ -359,6 +360,23 @@ export interface ServiceIconProps {
 
 export function ServiceIcon({ id, size = "md", className, label }: ServiceIconProps) {
   const px = SIZE_PX[size];
+  const officialRaw = AWS_OFFICIAL_SERVICE_SVGS[id];
+  if (officialRaw) {
+    const { viewBox, innerHtml } = parseSanitizedSvg(officialRaw);
+    return (
+      <svg
+        width={px}
+        height={px}
+        viewBox={viewBox}
+        className={`aws-svc-icon ${size}${className ? ` ${className}` : ""}`}
+        role={label ? "img" : undefined}
+        aria-label={label || undefined}
+        aria-hidden={label ? undefined : "true"}
+        style={{ flexShrink: 0, display: "inline-block", verticalAlign: "middle" }}
+        dangerouslySetInnerHTML={{ __html: innerHtml }}
+      />
+    );
+  }
   const bg = SERVICE_COLORS[id] || "#5F6B7A";
   return (
     <svg

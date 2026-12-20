@@ -2,7 +2,7 @@
 
 Independent, local-first, open-source cloud simulation platform, Cloudscape Web Console, hands-on certification Arena, FSRS spaced-repetition Study Guides, and Timed Exam Simulator powered by [`aws/aws-emulator`](https://github.com/aws/aws-emulator) and a Go control plane.
 
-> **Independence & Trademark Disclaimer:** AWS Arena is an independent open-source study and local simulation tool. It is **not** affiliated with, sponsored by, or endorsed by Amazon Web Services, Inc. "AWS" and AWS service names are trademarks of Amazon.com, Inc. or its affiliates. The console UI legally uses the Apache 2.0-licensed [Cloudscape Design System](https://cloudscape.design/) with original geometric SVG icons and zero AWS proprietary logos or brand assets.
+> **Independence, Trademark & Icon Assets Disclaimer:** AWS Arena is an independent open-source study and local simulation tool. It is **not** affiliated with, sponsored by, or endorsed by Amazon Web Services, Inc. "AWS" and AWS service names are trademarks of Amazon.com, Inc. or its affiliates. The console UI uses the Apache 2.0-licensed [Cloudscape Design System](https://cloudscape.design/). Per **Decision `1a`**, official AWS Architecture Icons (`Icon-package_07312026`, sanitized via `scripts/sync-aws-icons.mjs`) are embedded locally in `apps/console-web/src/icons/aws-official/` for local/private study use. Those official AWS icon SVGs are **not** MIT-licensed and remain subject to AWS Architecture Icons / Trademark Guidelines; if this repository is redistributed publicly as pure open source, replace them with Apache 2.0 fallback icons or remove the embedded bundle.
 
 ## Platform Snapshot (M1 – M15 Complete)
 

@@ -157,6 +157,19 @@ export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
   return data as T;
 }
 
+export async function apiPut<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 410) throw new SessionExpiredError();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((data as { error?: string })?.error || `HTTP ${res.status}`);
+  return data as T;
+}
+
 function withRegion(path: string, region?: string): string {
   if (!region) return path;
   const sep = path.includes("?") ? "&" : "?";
@@ -176,14 +189,24 @@ export const switchRole = (
   role_arn: string,
   session_name = "console-user",
   external_id = "",
-  from_management = false
-) =>
-  apiPost<{ principal_arn: string; account_id: string }>("/api/console/switch-role", {
+  from_management = false,
+  policy = "",
+  duration_seconds?: number,
+) => {
+  const payload: Record<string, unknown> = {
     role_arn,
     session_name,
     external_id,
     from_management,
-  });
+  };
+  if (policy.trim()) {
+    payload.policy = policy.trim();
+  }
+  if (duration_seconds !== undefined) {
+    payload.duration_seconds = duration_seconds;
+  }
+  return apiPost<{ principal_arn: string; account_id: string; expires_at?: string }>("/api/console/switch-role", payload);
+};
 export const switchBack = () => apiPost<{ status: string }>("/api/console/switch-back");
 
 export const fetchOrgsOverview = () => apiGet<OrgsOverview>("/api/console/organizations/overview");
@@ -575,7 +598,7 @@ export const createLambdaFunction = (
   region?: string,
 ) => apiPost<LambdaFunction>(withRegion("/api/console/lambda/functions", region), body);
 export const invokeLambdaFunction = (name: string, payload: string, region?: string, qualifier?: string) =>
-  apiPost<{ status_code: number; payload: string }>(
+  apiPost<{ status_code: number; payload: string; function_error?: string; log_result?: string }>(
     withRegion(`/api/console/lambda/functions/${encodeURIComponent(name)}/invoke`, region),
     qualifier ? { payload, qualifier } : { payload },
   );
@@ -937,13 +960,24 @@ export const fetchCWDashboard = (name: string, region?: string) =>
   apiGet<{ DashboardName?: string; DashboardArn?: string; DashboardBody?: string }>(
     withRegion(`/api/console/cloudwatch/dashboard?name=${encodeURIComponent(name)}`, region),
   );
-export const fetchCWMetricStats = (ns: string, mn: string, stat = "Average", period = 60, minutes = 60, region?: string) =>
-  apiGet<{ label?: string; stat: string; datapoints: CWDatapoint[] }>(
+export const fetchCWMetricStats = (
+  ns: string,
+  mn: string,
+  stat = "Average",
+  period = 60,
+  minutes = 60,
+  region?: string,
+  dimensions?: Array<{ Name: string; Value: string }>,
+) => {
+  const dimsParam =
+    dimensions && dimensions.length > 0 ? `&dimensions=${encodeURIComponent(JSON.stringify(dimensions))}` : "";
+  return apiGet<{ label?: string; stat: string; datapoints: CWDatapoint[] }>(
     withRegion(
-      `/api/console/cloudwatch/metric-stats?namespace=${encodeURIComponent(ns)}&metricName=${encodeURIComponent(mn)}&stat=${encodeURIComponent(stat)}&period=${period}&minutes=${minutes}`,
+      `/api/console/cloudwatch/metric-stats?namespace=${encodeURIComponent(ns)}&metricName=${encodeURIComponent(mn)}&stat=${encodeURIComponent(stat)}&period=${period}&minutes=${minutes}${dimsParam}`,
       region,
     ),
   );
+};
 export const fetchLogsMetricFilters = (logGroupName: string, region?: string) =>
   apiGet<{ metricFilters?: Array<{ filterName?: string; filterPattern?: string; metricTransformations?: Array<{ metricName?: string; metricNamespace?: string; metricValue?: string }> }> }>(
     withRegion(`/api/console/logs/metric-filters?logGroupName=${encodeURIComponent(logGroupName)}`, region),
@@ -1651,3 +1685,110 @@ export const fetchCFNOverview = (includeDeleted = false, region?: string) =>
   apiGet<CFNOverview>(withRegion(`/api/console/cloudformation/overview${includeDeleted ? "?includeDeleted=true" : ""}`, region));
 export const fetchCFNStackDetail = (name: string, region?: string) =>
   apiGet<CFNStackDetail>(withRegion(`/api/console/cloudformation/stack?name=${encodeURIComponent(name)}`, region));
+
+// --- Milestone 16: Server-Persisted Console Preferences ---
+export type ConsoleFavoritesDisplay = "icon-and-text" | "icon-only";
+export type ConsoleFavoritesSize = "small" | "large";
+export type ConsoleAccountColor =
+  | "none"
+  | "pink"
+  | "purple"
+  | "dark-blue"
+  | "light-blue"
+  | "teal"
+  | "green"
+  | "yellow"
+  | "orange"
+  | "red";
+
+export interface HomeWidgetLayout {
+  id: string;
+  columnSpan: number;
+  rowSpan: number;
+}
+
+export interface RoleHistoryEntry {
+  role_arn: string;
+  account_id?: string;
+  display_name?: string;
+  color?: ConsoleAccountColor;
+}
+
+export interface ConsolePreferences {
+  theme_mode: "light" | "dark" | "system";
+  density_mode: "comfortable" | "compact";
+  favorites: string[];
+  favorites_display: ConsoleFavoritesDisplay;
+  favorites_size: ConsoleFavoritesSize;
+  recently_visited: string[];
+  account_colors: Record<string, ConsoleAccountColor>;
+  home_layout: HomeWidgetLayout[];
+  hidden_regions: string[];
+  default_region: string;
+  role_history: RoleHistoryEntry[];
+}
+
+export const fetchConsolePreferences = () => apiGet<ConsolePreferences>("/api/console/preferences");
+export const saveConsolePreferences = (patch: Partial<ConsolePreferences>) =>
+  apiPut<ConsolePreferences>("/api/console/preferences", patch);
+
+export const ACCOUNT_COLOR_OPTIONS: Array<{ value: ConsoleAccountColor; label: string; hex: string }> = [
+  { value: "none", label: "None", hex: "transparent" },
+  { value: "pink", label: "Pink", hex: "#e762a3" },
+  { value: "purple", label: "Purple", hex: "#8c4fff" },
+  { value: "dark-blue", label: "Dark blue", hex: "#0972d3" },
+  { value: "light-blue", label: "Light blue", hex: "#38b2e3" },
+  { value: "teal", label: "Teal", hex: "#00a1c9" },
+  { value: "green", label: "Green", hex: "#1d8102" },
+  { value: "yellow", label: "Yellow", hex: "#d49b00" },
+  { value: "orange", label: "Orange", hex: "#ec7211" },
+  { value: "red", label: "Red", hex: "#d91515" },
+];
+
+export const ACCOUNT_COLOR_HEX: Record<ConsoleAccountColor, string> = Object.fromEntries(
+  ACCOUNT_COLOR_OPTIONS.map((o) => [o.value, o.hex]),
+) as Record<ConsoleAccountColor, string>;
+
+export interface HomeWidgetsResponse {
+  region: string;
+  cost: {
+    current_month_usd: number;
+    forecasted_usd: number;
+    by_service: Array<{ service: string; usd: number }>;
+  };
+  health: {
+    open_issues: number;
+    scheduled_changes: number;
+    other_notifications: number;
+    items: Array<{ id?: string; title?: string; status?: string; detail?: string }>;
+  };
+  security: {
+    score_percent: number;
+    failed_controls: number;
+    total_controls: number;
+    high_findings: number;
+    critical_findings: number;
+  };
+  alarms: {
+    alarm: number;
+    ok: number;
+    insufficient_data: number;
+  };
+  denied_events: Array<{
+    id?: number;
+    service?: string;
+    action?: string;
+    principal_arn?: string;
+    error_code?: string;
+    timestamp?: string;
+  }>;
+}
+
+export function formatAuditAction(ev: { service?: string; action?: string }): string {
+  const action = ev.action ?? "";
+  if (action.includes(":")) return action;
+  return ev.service ? `${ev.service}:${action}` : action;
+}
+
+export const fetchHomeWidgets = (region?: string) =>
+  apiGet<HomeWidgetsResponse>(withRegion("/api/console/home-widgets", region));

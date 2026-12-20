@@ -28,28 +28,31 @@ import {
   type CWAlarm,
   type CWDashboardEntry,
 } from "../api";
-import { awsCloudWatchJson, awsJson, prettyJson } from "../awsClient";
+import { awsCloudWatchJson, awsJson } from "../awsClient";
+import { CloudWatchDashboardCanvas } from "../components/CloudWatchDashboardCanvas";
 import { MetricLineChart } from "../components/MetricLineChart";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
-const SAMPLE_DASHBOARD = JSON.stringify(
-  {
-    widgets: [
-      {
-        type: "metric",
-        x: 0,
-        y: 0,
-        width: 12,
-        height: 6,
-        properties: { metrics: [["Arena/App", "Requests"]], region: "us-east-1", title: "Requests" },
-      },
-    ],
-  },
-  null,
-  2,
-);
+function sampleDashboardBody(region: string): string {
+  return JSON.stringify(
+    {
+      widgets: [
+        {
+          type: "metric",
+          x: 0,
+          y: 0,
+          width: 12,
+          height: 6,
+          properties: { metrics: [["Arena/App", "Requests"]], region, title: "Requests" },
+        },
+      ],
+    },
+    null,
+    2,
+  );
+}
 
 function alarmStatusType(state?: string): "success" | "error" | "warning" | "info" {
   if (state === "OK") return "success";
@@ -62,6 +65,27 @@ function formatEpochMs(ts?: number): string {
   if (typeof ts !== "number" || !Number.isFinite(ts)) return "—";
   const d = new Date(ts);
   return Number.isNaN(d.getTime()) ? "—" : d.toISOString();
+}
+
+export function formatDashboardTimestamp(val?: number | string | null): string {
+  if (val === undefined || val === null || val === "") return "—";
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) return "—";
+    const ms = val < 1e12 ? val * 1000 : val;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
+  }
+  const s = String(val).trim();
+  if (!s) return "—";
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n)) return "—";
+    const ms = n < 1e12 ? n * 1000 : n;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
+  }
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
 }
 
 export function CloudWatchPage() {
@@ -155,7 +179,7 @@ export function CloudWatchPage() {
   const [selectedDash, setSelectedDash] = useState<CWDashboardEntry | null>(null);
   const [dashOpen, setDashOpen] = useState(false);
   const [dashName, setDashName] = useState("ops-overview");
-  const [dashBody, setDashBody] = useState(SAMPLE_DASHBOARD);
+  const [dashBody, setDashBody] = useState(() => sampleDashboardBody(activeRegion));
 
   const [busy, setBusy] = useState(false);
 
@@ -669,7 +693,7 @@ export function CloudWatchPage() {
                   >
                     Delete
                   </Button>
-                  <Button variant="primary" onClick={() => { setDashBody(SAMPLE_DASHBOARD); setDashOpen(true); }}>
+                  <Button variant="primary" onClick={() => { setDashBody(sampleDashboardBody(activeRegion)); setDashOpen(true); }}>
                     Create dashboard
                   </Button>
                 </SpaceBetween>
@@ -688,12 +712,12 @@ export function CloudWatchPage() {
               header: "Dashboard name",
               cell: (d) => (
                 <ResourceLabel type="dashboard">
-                  <Link onFollow={() => setSelectedDash(d)}>{d.DashboardName || "—"}</Link>
+                  <Link onFollow={(e) => { e.preventDefault(); setSelectedDash(d); }}>{d.DashboardName || "—"}</Link>
                 </ResourceLabel>
               ),
             },
             { id: "size", header: "Size (bytes)", cell: (d) => d.Size ?? "—" },
-            { id: "mod", header: "Last modified", cell: (d) => (d.LastModified ? String(d.LastModified) : "—") },
+            { id: "mod", header: "Last modified", cell: (d) => formatDashboardTimestamp(d.LastModified) },
           ]}
           empty={<Box textAlign="center">No CloudWatch dashboards created.</Box>}
         />
@@ -705,9 +729,32 @@ export function CloudWatchPage() {
             ) : dashDetailQ.isLoading ? (
               <Box color="text-body-secondary">Loading…</Box>
             ) : (
-              <pre className="aws-mono" style={{ margin: 0, fontSize: 12, overflowX: "auto" }}>
-                {dashDetailQ.data?.DashboardBody ? prettyJson(dashDetailQ.data.DashboardBody) : "Empty dashboard body"}
-              </pre>
+              <CloudWatchDashboardCanvas
+                dashboardName={selectedDash.DashboardName || "dashboard"}
+                bodyJson={dashDetailQ.data?.DashboardBody ?? ""}
+                region={activeRegion}
+                onSaveBody={async (nextJson) => {
+                  const name = selectedDash.DashboardName;
+                  if (!name) return;
+                  const label = `Saved dashboard ${name}`;
+                  setBusy(true);
+                  try {
+                    await awsCloudWatchJson(
+                      "PutDashboard",
+                      { DashboardName: name, DashboardBody: nextJson },
+                      activeRegion,
+                    );
+                    notifySuccess(label);
+                    await qc.invalidateQueries({ queryKey: ["cw-overview"] });
+                    await qc.invalidateQueries({ queryKey: ["cw-dash-detail"] });
+                  } catch (e) {
+                    notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
+                    throw e;
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              />
             )}
           </Container>
         )}

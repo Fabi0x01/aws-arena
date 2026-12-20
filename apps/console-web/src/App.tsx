@@ -51,6 +51,7 @@ import { CodePipelinePage } from "./pages/CodePipelinePage";
 import { BackupPage } from "./pages/BackupPage";
 import { EFSPage } from "./pages/EFSPage";
 import { CloudFormationPage } from "./pages/CloudFormationPage";
+import { UnifiedSettingsPage } from "./pages/UnifiedSettingsPage";
 import type { CapabilityManifest } from "./capabilities";
 import type { SessionInfo } from "./api";
 
@@ -66,7 +67,7 @@ function ConsoleRouter({
   const { route, clearSplitPanel } = useConsole();
   const [shellTarget, setShellTarget] = useState<{ path: string; title: string } | null>(null);
 
-  let body = <HomePage session={session} />;
+  let body = <HomePage session={session} manifest={manifest} />;
   switch (route.service) {
     case "iam":
       body = <IAMPage />;
@@ -207,8 +208,11 @@ function ConsoleRouter({
     case "cloudformation":
       body = <CloudFormationPage />;
       break;
+    case "settings":
+      body = <UnifiedSettingsPage accountId={session.account_id} />;
+      break;
     default:
-      body = <HomePage session={session} />;
+      body = <HomePage session={session} manifest={manifest} />;
   }
 
   return (

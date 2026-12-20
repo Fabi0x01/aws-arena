@@ -5,11 +5,22 @@ import Pagination from "@cloudscape-design/components/pagination";
 import TextFilter from "@cloudscape-design/components/text-filter";
 import { ResourceIcon, type ResourceIconType } from "../icons/ResourceIcons";
 
+export interface ResourceColumnPreferenceOption {
+  id: string;
+  label: string;
+  alwaysVisible?: boolean;
+}
+
 export interface UseResourceCollectionOptions<T> {
   items: T[];
   filterText: (item: T) => string;
   initialPageSize?: number;
   resetKey?: string;
+  columnDefinitions?: ReadonlyArray<{ id?: string; header?: ReactNode }>;
+  visibleContentOptions?: ReadonlyArray<ResourceColumnPreferenceOption>;
+  initialVisibleContent?: ReadonlyArray<string>;
+  initialWrapLines?: boolean;
+  initialStripedRows?: boolean;
 }
 
 export function useResourceCollection<T>({
@@ -17,12 +28,48 @@ export function useResourceCollection<T>({
   filterText,
   initialPageSize = 10,
   resetKey,
+  columnDefinitions,
+  visibleContentOptions,
+  initialVisibleContent,
+  initialWrapLines = false,
+  initialStripedRows = false,
 }: UseResourceCollectionOptions<T>) {
   const [filteringText, setFilteringTextState] = useState("");
   const [currentPageIndex, setCurrentPageIndex] = useState(1);
   const [pageSize, setPageSizeState] = useState(initialPageSize);
+  const [wrapLines, setWrapLines] = useState(initialWrapLines);
+  const [stripedRows, setStripedRows] = useState(initialStripedRows);
+  const derivedVisibleOptions = useMemo<ResourceColumnPreferenceOption[]>(() => {
+    if (visibleContentOptions && visibleContentOptions.length > 0) {
+      return [...visibleContentOptions];
+    }
+    if (columnDefinitions && columnDefinitions.length > 0) {
+      return columnDefinitions
+        .filter(
+          (col): col is { id: string; header?: ReactNode } =>
+            typeof col.id === "string" && col.id.length > 0 && col.header !== undefined,
+        )
+        .map((col, idx) => ({
+          id: col.id,
+          label: typeof col.header === "string" ? col.header : col.id,
+          ...(idx === 0 ? { alwaysVisible: true } : {}),
+        }));
+    }
+    return [];
+  }, [visibleContentOptions, columnDefinitions]);
+  const [visibleContent, setVisibleContent] = useState<string[]>(() =>
+    initialVisibleContent ? [...initialVisibleContent] : derivedVisibleOptions.map((o) => o.id),
+  );
   const filterTextRef = useRef(filterText);
   filterTextRef.current = filterText;
+
+  useEffect(() => {
+    if (derivedVisibleOptions.length === 0) return;
+    setVisibleContent((prev) => {
+      if (prev.length > 0) return prev;
+      return initialVisibleContent ? [...initialVisibleContent] : derivedVisibleOptions.map((o) => o.id);
+    });
+  }, [derivedVisibleOptions, initialVisibleContent]);
 
   useEffect(() => {
     setCurrentPageIndex(1);
@@ -58,6 +105,12 @@ export function useResourceCollection<T>({
     setCurrentPageIndex,
     pageSize,
     setPageSize,
+    wrapLines,
+    setWrapLines,
+    stripedRows,
+    setStripedRows,
+    visibleContent,
+    setVisibleContent,
     filteredItems,
     pageItems,
     pagesCount,
@@ -90,7 +143,12 @@ export function useResourceCollection<T>({
         title="Preferences"
         confirmLabel="Confirm"
         cancelLabel="Cancel"
-        preferences={{ pageSize }}
+        preferences={{
+          pageSize,
+          wrapLines,
+          stripedRows,
+          ...(derivedVisibleOptions.length > 0 ? { visibleContent } : {}),
+        }}
         pageSizePreference={{
           title: "Page size",
           options: [
@@ -99,10 +157,40 @@ export function useResourceCollection<T>({
             { value: 50, label: "50 resources" },
           ],
         }}
+        wrapLinesPreference={{
+          label: "Wrap lines",
+          description: "Select to see all the text and wrap the lines",
+        }}
+        stripedRowsPreference={{
+          label: "Striped rows",
+          description: "Select to add alternating shaded rows",
+        }}
+        {...(derivedVisibleOptions.length > 0
+          ? {
+              visibleContentPreference: {
+                title: "Select visible columns",
+                options: [
+                  {
+                    label: "Table properties",
+                    options: derivedVisibleOptions,
+                  },
+                ],
+              },
+            }
+          : {})}
         onConfirm={({ detail }) => {
           if (detail.pageSize) {
             setPageSize(detail.pageSize);
             setCurrentPageIndex(1);
+          }
+          if (typeof detail.wrapLines === "boolean") {
+            setWrapLines(detail.wrapLines);
+          }
+          if (typeof detail.stripedRows === "boolean") {
+            setStripedRows(detail.stripedRows);
+          }
+          if (detail.visibleContent) {
+            setVisibleContent([...detail.visibleContent]);
           }
         }}
       />

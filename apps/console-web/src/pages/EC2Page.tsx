@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -19,6 +19,7 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
+import Tiles from "@cloudscape-design/components/tiles";
 import Wizard from "@cloudscape-design/components/wizard";
 import { apiGet } from "../api";
 import { awsQuery, extractXmlFirst, utf8ToBase64 } from "../awsClient";
@@ -88,6 +89,57 @@ interface EBSSnapshot {
   state: string;
 }
 
+interface EC2LaunchTemplateSummary {
+  id: string;
+  name: string;
+  latestVersion: string;
+}
+
+const EC2_INSTANCE_TYPES = [
+  { value: "t3.nano", label: "t3.nano (2 vCPU, 0.5 GiB)" },
+  { value: "t3.micro", label: "t3.micro (2 vCPU, 1 GiB)" },
+  { value: "t3.small", label: "t3.small (2 vCPU, 2 GiB)" },
+  { value: "t3.medium", label: "t3.medium (2 vCPU, 4 GiB)" },
+  { value: "t3.large", label: "t3.large (2 vCPU, 8 GiB)" },
+  { value: "t4g.micro", label: "t4g.micro (2 vCPU ARM, 1 GiB)" },
+  { value: "m6i.large", label: "m6i.large (2 vCPU, 8 GiB)" },
+  { value: "c6i.large", label: "c6i.large (2 vCPU, 4 GiB)" },
+];
+
+export function ec2StateIndicatorType(state: string): "success" | "pending" | "in-progress" | "stopped" | "info" {
+  switch ((state || "").toLowerCase()) {
+    case "running":
+      return "success";
+    case "pending":
+      return "pending";
+    case "stopping":
+    case "shutting-down":
+      return "in-progress";
+    case "stopped":
+    case "terminated":
+      return "stopped";
+    default:
+      return "info";
+  }
+}
+
+function parseLaunchTemplatesXml(xml: string): EC2LaunchTemplateSummary[] {
+  if (!xml) return [];
+  try {
+    const doc = new DOMParser().parseFromString(xml, "application/xml");
+    const items = Array.from(doc.getElementsByTagName("item"));
+    return items
+      .map((el) => ({
+        id: el.getElementsByTagName("launchTemplateId")[0]?.textContent?.trim() || "",
+        name: el.getElementsByTagName("launchTemplateName")[0]?.textContent?.trim() || "",
+        latestVersion: el.getElementsByTagName("latestVersionNumber")[0]?.textContent?.trim() || "1",
+      }))
+      .filter((t) => Boolean(t.id));
+  } catch {
+    return [];
+  }
+}
+
 export function EC2Page({
   manifest,
   onConnect,
@@ -123,6 +175,15 @@ export function EC2Page({
     queryKey: ["kms-keys", activeRegion],
     queryFn: () => apiGet<{ Keys?: Array<{ KeyId: string; KeyArn: string }> }>(`/api/console/kms/keys?region=${encodeURIComponent(activeRegion)}`),
   });
+  const ltQ = useQuery({
+    queryKey: ["ec2-launch-templates", activeRegion],
+    queryFn: async () => {
+      const xml = await awsQuery("ec2", "DescribeLaunchTemplates", {}, activeRegion);
+      return parseLaunchTemplatesXml(xml);
+    },
+    enabled: view === "launch",
+    retry: false,
+  });
 
   const instances = instQ.data?.instances ?? [];
   const keyPairs = instQ.data?.key_pairs ?? [];
@@ -137,6 +198,7 @@ export function EC2Page({
   const sgs = vpcQ.data?.security_groups ?? [];
   const profiles = iamQ.data?.instance_profiles ?? [];
   const kmsKeys = kmsQ.data?.Keys ?? [];
+  const launchTemplates = ltQ.data ?? [];
 
   const instCol = useResourceCollection({
     items: instances,
@@ -162,21 +224,28 @@ export function EC2Page({
   });
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Launch Wizard state
   const [wizStep, setWizStep] = useState(0);
   const [instName, setInstName] = useState("");
+  const [launchTemplateId, setLaunchTemplateId] = useState("");
   const [ami, setAmi] = useState("ami-arena-al2023");
   const [instType, setInstType] = useState("t3.micro");
+  const [launchCount, setLaunchCount] = useState("1");
   const [launchVpc, setLaunchVpc] = useState("");
   const [launchSub, setLaunchSub] = useState("");
   const [launchPubIp, setLaunchPubIp] = useState(false);
   const [launchSgs, setLaunchSgs] = useState<string[]>([]);
+  const [rootVolSize, setRootVolSize] = useState("8");
+  const [rootVolType, setRootVolType] = useState("gp3");
+  const [rootVolEncrypted, setRootVolEncrypted] = useState(false);
   const [launchProfile, setLaunchProfile] = useState("");
   const [launchKeyName, setLaunchKeyName] = useState("");
   const [launchHttpTokens, setLaunchHttpTokens] = useState("required");
   const [launchUserData, setLaunchUserData] = useState("");
+  const [terminateModalInst, setTerminateModalInst] = useState<EC2Instance | null>(null);
 
   // M7 Parity Modals: KeyPairs, AMI, ModifyInstance, ModifyVolume, CopySnapshot
   const [kpOpen, setKpOpen] = useState(false);
@@ -228,13 +297,45 @@ export function EC2Page({
   }, [view, activeRegion, clearSplitPanel]);
 
   useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${activeRegion}:${view}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    let matchedId: string | undefined;
+    if (view === "instances") {
+      matchedId = instances.find((i) => i.id === rid || i.tags?.Name === rid)?.id;
+    } else if (view === "volumes") {
+      matchedId = volumes.find((v) => v.id === rid)?.id;
+    } else if (view === "snapshots") {
+      matchedId = snapshots.find((s) => s.id === rid)?.id;
+    } else if (view === "key-pairs") {
+      matchedId = keyPairs.find((k) => k.id === rid || k.name === rid)?.id;
+    } else if (view === "amis") {
+      matchedId = images.find((a) => a.id === rid || a.name === rid)?.id;
+    }
+    if (matchedId) {
+      lastDeepLinkRef.current = key;
+      setSelectedId(matchedId);
+    }
+  }, [route.resourceId, view, activeRegion, instances, volumes, snapshots, keyPairs, images]);
+
+  useEffect(() => {
     setVolAz(`${activeRegion}a`);
+    setLaunchTemplateId("");
+    setLaunchCount("1");
+    setRootVolSize("8");
+    setRootVolType("gp3");
+    setRootVolEncrypted(false);
     setLaunchVpc("");
     setLaunchSub("");
     setLaunchSgs([]);
     setLaunchKeyName("");
     setInstName("");
     setLaunchUserData("");
+    setTerminateModalInst(null);
     setWizStep(0);
   }, [activeRegion]);
 
@@ -270,7 +371,7 @@ export function EC2Page({
                   columns={3}
                   items={[
                     { label: "Instance ID", value: <span className="aws-mono">{inst.id}</span> },
-                    { label: "State", value: <StatusIndicator type={inst.state === "running" ? "success" : "stopped"}>{inst.state}</StatusIndicator> },
+                    { label: "State", value: <StatusIndicator type={ec2StateIndicatorType(inst.state)}>{inst.state}</StatusIndicator> },
                     { label: "Instance type", value: inst.instance_type },
                     {
                       label: "Public IP / Ingress URL",
@@ -409,13 +510,22 @@ export function EC2Page({
         isLoadingNextStep={busy}
         onSubmit={async () => {
           await run("Launched EC2 instance", async () => {
+            const countNum = Math.max(1, Number.parseInt(launchCount, 10) || 1);
+            const sizeNum = Math.max(1, Number.parseInt(rootVolSize, 10) || 8);
             const params: Record<string, string | boolean> = {
               ImageId: ami,
               InstanceType: instType,
+              MinCount: String(countNum),
+              MaxCount: String(countNum),
               SubnetId: launchSub,
               AssociatePublicIpAddress: launchPubIp,
               "MetadataOptions.HttpTokens": launchHttpTokens,
+              "BlockDeviceMapping.1.DeviceName": "/dev/xvda",
+              "BlockDeviceMapping.1.Ebs.VolumeSize": String(sizeNum),
+              "BlockDeviceMapping.1.Ebs.VolumeType": rootVolType,
+              "BlockDeviceMapping.1.Ebs.Encrypted": rootVolEncrypted,
             };
+            if (launchTemplateId) params["LaunchTemplate.LaunchTemplateId"] = launchTemplateId;
             launchSgs.forEach((id, idx) => { params[`SecurityGroupId.${idx + 1}`] = id; });
             if (launchProfile) params["IamInstanceProfile.Arn"] = launchProfile;
             if (launchKeyName) params.KeyName = launchKeyName;
@@ -434,14 +544,50 @@ export function EC2Page({
             content: (
               <Container>
                 <SpaceBetween size="m">
-                  <FormField label="Name tag (optional)">
-                    <Input value={instName} onChange={({ detail }) => setInstName(detail.value)} placeholder="web-server-1" />
-                  </FormField>
+                  <ColumnLayout columns={2}>
+                    <FormField label="Name tag (optional)">
+                      <Input value={instName} onChange={({ detail }) => setInstName(detail.value)} placeholder="web-server-1" />
+                    </FormField>
+                    <FormField label="Number of instances (MinCount / MaxCount)">
+                      <Input
+                        type="number"
+                        value={launchCount}
+                        onChange={({ detail }) => setLaunchCount(detail.value)}
+                      />
+                    </FormField>
+                  </ColumnLayout>
+                  {launchTemplates.length > 0 && (
+                    <FormField label="Launch template (optional)">
+                      <Select
+                        selectedOption={
+                          launchTemplateId
+                            ? (() => {
+                                const lt = launchTemplates.find((x) => x.id === launchTemplateId);
+                                return lt ? { value: lt.id, label: `${lt.name} (${lt.id}, v${lt.latestVersion})` } : { value: launchTemplateId, label: launchTemplateId };
+                              })()
+                            : { value: "", label: "None — configure manually" }
+                        }
+                        onChange={({ detail }) => setLaunchTemplateId(detail.selectedOption.value || "")}
+                        options={[
+                          { value: "", label: "None — configure manually" },
+                          ...launchTemplates.map((lt) => ({
+                            value: lt.id,
+                            label: `${lt.name} (${lt.id}, v${lt.latestVersion})`,
+                          })),
+                        ]}
+                      />
+                    </FormField>
+                  )}
                   <FormField label="Application and OS Images (AMI)">
-                    <Select
-                      selectedOption={{ value: ami, label: images.find((im) => im.id === ami)?.name ? `${images.find((im) => im.id === ami)!.name} (${ami})` : ami }}
-                      onChange={({ detail }) => setAmi(detail.selectedOption.value || "ami-arena-al2023")}
-                      options={images.map((im) => ({ value: im.id, label: `${im.name} (${im.id})` }))}
+                    <Tiles
+                      value={ami}
+                      onChange={({ detail }) => setAmi(detail.value)}
+                      columns={2}
+                      items={images.map((im) => ({
+                        value: im.id,
+                        label: im.name,
+                        description: `${im.id} · ${im.architecture} · ${im.owner_id}`,
+                      }))}
                     />
                   </FormField>
                   <FormField label="Key pair (login)">
@@ -453,13 +599,9 @@ export function EC2Page({
                   </FormField>
                   <FormField label="Instance type">
                     <Select
-                      selectedOption={{ value: instType, label: instType }}
+                      selectedOption={EC2_INSTANCE_TYPES.find((o) => o.value === instType) || { value: instType, label: instType }}
                       onChange={({ detail }) => setInstType(detail.selectedOption.value || "t3.micro")}
-                      options={[
-                        { value: "t3.micro", label: "t3.micro (2 vCPU, 1 GiB)" },
-                        { value: "t3.small", label: "t3.small (2 vCPU, 2 GiB)" },
-                        { value: "t3.medium", label: "t3.medium (2 vCPU, 4 GiB)" },
-                      ]}
+                      options={EC2_INSTANCE_TYPES}
                     />
                   </FormField>
                 </SpaceBetween>
@@ -501,6 +643,45 @@ export function EC2Page({
                       options={vpcSgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))}
                     />
                   </FormField>
+                </SpaceBetween>
+              </Container>
+            ),
+          },
+          {
+            title: "Configure storage",
+            content: (
+              <Container header={<Header variant="h2">Root volume (EBS)</Header>}>
+                <SpaceBetween size="m">
+                  <ColumnLayout columns={2}>
+                    <FormField label="Root volume size (GiB)">
+                      <Input
+                        type="number"
+                        value={rootVolSize}
+                        onChange={({ detail }) => setRootVolSize(detail.value)}
+                      />
+                    </FormField>
+                    <FormField label="Volume type">
+                      {(() => {
+                        const volOpts = [
+                          { value: "gp3", label: "gp3 (General Purpose SSD)" },
+                          { value: "gp2", label: "gp2 (General Purpose SSD)" },
+                          { value: "io2", label: "io2 (Provisioned IOPS SSD)" },
+                        ];
+                        return (
+                          <Select
+                            selectedOption={
+                              volOpts.find((o) => o.value === rootVolType) ?? { value: rootVolType, label: rootVolType }
+                            }
+                            onChange={({ detail }) => setRootVolType(detail.selectedOption.value || "gp3")}
+                            options={volOpts}
+                          />
+                        );
+                      })()}
+                    </FormField>
+                  </ColumnLayout>
+                  <Checkbox checked={rootVolEncrypted} onChange={({ detail }) => setRootVolEncrypted(detail.checked)}>
+                    Encrypt root volume
+                  </Checkbox>
                 </SpaceBetween>
               </Container>
             ),
@@ -549,10 +730,13 @@ export function EC2Page({
                   columns={2}
                   items={[
                     { label: "Name", value: instName || "—" },
+                    { label: "Launch template", value: launchTemplateId || "—" },
                     { label: "AMI", value: ami },
                     { label: "Instance type", value: instType },
+                    { label: "Number of instances", value: String(Math.max(1, Number.parseInt(launchCount, 10) || 1)) },
                     { label: "Subnet", value: launchSub || "—" },
                     { label: "Auto-assign public IP", value: String(launchPubIp) },
+                    { label: "Root storage", value: `${rootVolSize || "8"} GiB ${rootVolType}${rootVolEncrypted ? " (Encrypted)" : ""}` },
                     { label: "IMDSv2 HttpTokens", value: launchHttpTokens },
                   ]}
                 />
@@ -611,7 +795,7 @@ export function EC2Page({
                       if (detail.id === "start") run("Started instance", () => awsQuery("ec2", "StartInstances", { "InstanceId.1": selectedInst.id }));
                       if (detail.id === "stop") run("Stopped instance", () => awsQuery("ec2", "StopInstances", { "InstanceId.1": selectedInst.id }));
                       if (detail.id === "reboot") run("Rebooted instance", () => awsQuery("ec2", "RebootInstances", { "InstanceId.1": selectedInst.id }, activeRegion));
-                      if (detail.id === "terminate") run("Terminated instance", () => awsQuery("ec2", "TerminateInstances", { "InstanceId.1": selectedInst.id }));
+                      if (detail.id === "terminate") setTerminateModalInst(selectedInst);
                     }}
                     items={[
                       { id: "start", text: "Start instance" },
@@ -635,7 +819,7 @@ export function EC2Page({
           columnDefinitions={[
             { id: "name", header: "Name", cell: (i) => i.tags?.Name || "—" },
             { id: "id", header: "Instance ID", cell: (i) => <Link onFollow={() => setSelectedId(i.id)}><ResourceLabel type="instance" name={<span className="aws-mono">{i.id}</span>} /></Link> },
-            { id: "state", header: "Instance state", cell: (i) => <StatusIndicator type={i.state === "running" ? "success" : "stopped"}>{i.state}</StatusIndicator> },
+            { id: "state", header: "Instance state", cell: (i) => <StatusIndicator type={ec2StateIndicatorType(i.state)}>{i.state}</StatusIndicator> },
             { id: "type", header: "Type", cell: (i) => i.instance_type },
             { id: "priv", header: "Private IPv4", cell: (i) => <span className="aws-mono">{i.private_ip}</span> },
             {
@@ -920,6 +1104,42 @@ export function EC2Page({
 
       <Modal visible={copySnapModal !== null} onDismiss={() => setCopySnapModal(null)} header={`Copy snapshot: ${copySnapModal?.id}`} footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setCopySnapModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => copySnapModal && run("Copied snapshot", async () => { await awsQuery("ec2", "CopySnapshot", { SourceSnapshotId: copySnapModal.id, Description: copySnapModal.desc }, activeRegion); setCopySnapModal(null); })}>Copy</Button></SpaceBetween></Box>}>
         <FormField label="Description"><Input value={copySnapModal?.desc || ""} onChange={({ detail }) => setCopySnapModal((c) => c ? { ...c, desc: detail.value } : null)} /></FormField>
+      </Modal>
+
+      <Modal
+        visible={terminateModalInst !== null}
+        onDismiss={() => setTerminateModalInst(null)}
+        header="Terminate instance?"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setTerminateModalInst(null)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={() =>
+                  terminateModalInst &&
+                  run("Terminated instance", async () => {
+                    await awsQuery("ec2", "TerminateInstances", { "InstanceId.1": terminateModalInst.id }, activeRegion);
+                    setTerminateModalInst(null);
+                  })
+                }
+              >
+                Terminate
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="s">
+          <Box>
+            Are you sure you want to terminate instance <span className="aws-mono">{terminateModalInst?.id}</span>
+            {terminateModalInst?.tags?.Name ? ` (${terminateModalInst.tags.Name})` : ""}?
+          </Box>
+          <Box color="text-status-warning">
+            Terminating an instance is irreversible. Any attached EBS volumes configured with delete on termination will also be removed.
+          </Box>
+        </SpaceBetween>
       </Modal>
     </SpaceBetween>
   );

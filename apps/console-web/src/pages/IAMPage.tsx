@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
@@ -109,6 +109,7 @@ export function IAMPage() {
   });
 
   const [selectedArn, setSelectedArn] = useState<string | null>(null);
+  const lastDeepLinkRef = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Create modals
@@ -215,6 +216,32 @@ export function IAMPage() {
     policiesCol.setFilteringText("");
     profilesCol.setFilteringText("");
   }, [view, clearSplitPanel]);
+
+  useEffect(() => {
+    const rid = route.resourceId;
+    if (!rid) {
+      lastDeepLinkRef.current = null;
+      return;
+    }
+    const key = `${view}:${rid}`;
+    if (lastDeepLinkRef.current === key) return;
+    let matchedArn: string | undefined;
+    if (view === "users") {
+      matchedArn = users.find((x) => x.arn === rid || x.name === rid)?.arn;
+    } else if (view === "groups") {
+      matchedArn = groups.find((x) => x.arn === rid || x.name === rid)?.arn;
+    } else if (view === "roles") {
+      matchedArn = roles.find((x) => x.arn === rid || x.name === rid)?.arn;
+    } else if (view === "policies") {
+      matchedArn = policies.find((x) => x.arn === rid || x.name === rid)?.arn;
+    } else if (view === "instance-profiles") {
+      matchedArn = profiles.find((x) => x.arn === rid || x.name === rid)?.arn;
+    }
+    if (matchedArn) {
+      lastDeepLinkRef.current = key;
+      setSelectedArn(matchedArn);
+    }
+  }, [route.resourceId, view, users, groups, roles, policies, profiles]);
 
   useEffect(() => {
     setTagKey("");

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
+	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ecr"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ecs"
@@ -83,6 +85,7 @@ func filterRegionSlice[T any](items []T, reg string, regionOf func(T) string) []
 }
 
 type Deps struct {
+	Store         *db.Store
 	Sessions      *arena.SessionManager
 	Registry      *registry.Registry
 	IAMStore      *iam.Store
@@ -105,8 +108,9 @@ type Deps struct {
 }
 
 type Handler struct {
-	deps Deps
-	mux  *http.ServeMux
+	deps    Deps
+	mux     *http.ServeMux
+	prefsMu sync.Mutex
 }
 
 func New(deps Deps) *Handler {
@@ -204,15 +208,24 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /api/console/switch-role", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
 		var req struct {
-			RoleARN        string `json:"role_arn"`
-			SessionName    string `json:"session_name"`
-			ExternalID     string `json:"external_id"`
-			Policy         string `json:"policy"`
-			FromManagement bool   `json:"from_management"`
+			RoleARN         string `json:"role_arn"`
+			SessionName     string `json:"session_name"`
+			ExternalID      string `json:"external_id"`
+			Policy          string `json:"policy"`
+			FromManagement  bool   `json:"from_management"`
+			DurationSeconds int    `json:"duration_seconds"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
+		}
+		duration := req.DurationSeconds
+		if duration <= 0 {
+			duration = 3600
+		} else if duration < 900 {
+			duration = 900
+		} else if duration > 43200 {
+			duration = 43200
 		}
 		var caller *sts.CallerIdentity
 		if req.FromManagement && h.deps.DefaultCaller != nil {
@@ -235,7 +248,7 @@ func (h *Handler) routes() {
 				"Action":          {"AssumeRole"},
 				"RoleArn":         {req.RoleARN},
 				"RoleSessionName": {sessName},
-				"DurationSeconds": {"3600"},
+				"DurationSeconds": {strconv.Itoa(duration)},
 			}
 			if req.ExternalID != "" {
 				form.Set("ExternalId", req.ExternalID)
@@ -262,7 +275,7 @@ func (h *Handler) routes() {
 			}
 		} else {
 			var err error
-			newID, err = h.deps.STS.AssumeRoleInternal(r.Context(), caller, req.RoleARN, req.SessionName, req.ExternalID, req.Policy, 3600)
+			newID, err = h.deps.STS.AssumeRoleInternal(r.Context(), caller, req.RoleARN, req.SessionName, req.ExternalID, req.Policy, duration)
 			if err != nil {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 				return
@@ -885,6 +898,8 @@ func (h *Handler) routes() {
 	h.registerM12Routes()
 	h.registerM13Routes()
 	h.registerM14Routes()
+	h.registerPreferenceRoutes()
+	h.registerHomeWidgetsRoutes()
 
 	h.mux.HandleFunc("GET /api/console/s3/buckets", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
@@ -1310,6 +1325,10 @@ func (h *Handler) routes() {
 		payload, _ := json.Marshal(map[string]any{"logGroupName": lg, "orderBy": "LastEventTime", "descending": true, "limit": 50})
 		hdrs := map[string]string{"X-Amz-Target": "Logs_20140328.DescribeLogStreams", "Content-Type": "application/x-amz-json-1.1"}
 		code, body := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "logs", http.MethodPost, "/", hdrs, payload)
+		if code == http.StatusBadRequest && strings.Contains(body, "ResourceNotFoundException") {
+			writeJSON(w, http.StatusOK, map[string]any{"logStreams": []any{}})
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		_, _ = w.Write([]byte(body))
@@ -1331,6 +1350,10 @@ func (h *Handler) routes() {
 		payload, _ := json.Marshal(map[string]any{"logGroupName": lg, "logStreamName": ls, "startFromHead": true, "limit": 200})
 		hdrs := map[string]string{"X-Amz-Target": "Logs_20140328.GetLogEvents", "Content-Type": "application/x-amz-json-1.1"}
 		code, body := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "logs", http.MethodPost, "/", hdrs, payload)
+		if code == http.StatusBadRequest && strings.Contains(body, "ResourceNotFoundException") {
+			writeJSON(w, http.StatusOK, map[string]any{"events": []any{}})
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		_, _ = w.Write([]byte(body))

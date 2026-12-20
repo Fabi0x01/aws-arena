@@ -3,14 +3,18 @@ package bff
 import (
 	"archive/zip"
 	"bytes"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"html"
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
@@ -19,20 +23,149 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
 )
 
-func zipSingleFile(filename, content string) (string, error) {
+const (
+	maxLambdaZipFiles = 200
+	maxLambdaZipBytes = 4 * 1024 * 1024 // 4 MiB
+)
+
+func validateLambdaZipPath(p string) error {
+	if p == "" || strings.TrimSpace(p) == "" {
+		return errors.New("file path must not be empty")
+	}
+	if strings.HasPrefix(p, "/") {
+		return errors.New("file path must not start with /")
+	}
+	if strings.Contains(p, "\\") {
+		return errors.New("file path must not contain backslashes")
+	}
+	if strings.ContainsRune(p, 0) {
+		return errors.New("file path must not contain null bytes")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return errors.New("invalid file path segment in " + p)
+		}
+	}
+	return nil
+}
+
+func zipMergedFiles(existingZip []byte, updates map[string]string, deleted []string) (string, error) {
+	deletedSet := make(map[string]struct{}, len(deleted))
+	for _, p := range deleted {
+		if err := validateLambdaZipPath(p); err != nil {
+			return "", err
+		}
+		deletedSet[p] = struct{}{}
+	}
+	for k := range updates {
+		if err := validateLambdaZipPath(k); err != nil {
+			return "", err
+		}
+	}
+
+	merged := make(map[string][]byte, len(updates))
+	if len(existingZip) > 0 {
+		zr, err := zip.NewReader(bytes.NewReader(existingZip), int64(len(existingZip)))
+		if err != nil {
+			return "", err
+		}
+		var existingTotal int64
+		for _, zf := range zr.File {
+			if zf.FileInfo().IsDir() {
+				continue
+			}
+			if _, skip := deletedSet[zf.Name]; skip {
+				continue
+			}
+			if _, overwritten := updates[zf.Name]; overwritten {
+				continue
+			}
+			rc, err := zf.Open()
+			if err != nil {
+				return "", err
+			}
+			remaining := int64(maxLambdaZipBytes) - existingTotal
+			if remaining < 0 {
+				_ = rc.Close()
+				return "", errors.New("total file size exceeds 4 MiB limit")
+			}
+			data, err := io.ReadAll(io.LimitReader(rc, remaining+1))
+			_ = rc.Close()
+			if err != nil {
+				return "", err
+			}
+			if int64(len(data)) > remaining {
+				return "", errors.New("total file size exceeds 4 MiB limit")
+			}
+			existingTotal += int64(len(data))
+			merged[zf.Name] = data
+		}
+	}
+
+	for k, v := range updates {
+		merged[k] = []byte(v)
+	}
+
+	if len(merged) == 0 {
+		return "", errors.New("files map must not be empty")
+	}
+	if len(merged) > maxLambdaZipFiles {
+		return "", errors.New("too many files (max 200)")
+	}
+	keys := make([]string, 0, len(merged))
+	totalBytes := 0
+	for k, v := range merged {
+		if err := validateLambdaZipPath(k); err != nil {
+			return "", err
+		}
+		totalBytes += len(v)
+		if totalBytes > maxLambdaZipBytes {
+			return "", errors.New("total file size exceeds 4 MiB limit")
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
-	w, err := zw.Create(filename)
-	if err != nil {
-		return "", err
-	}
-	if _, err := w.Write([]byte(content)); err != nil {
-		return "", err
+	for _, k := range keys {
+		hdr := &zip.FileHeader{
+			Name:     k,
+			Method:   zip.Deflate,
+			Modified: time.Time{},
+		}
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			return "", err
+		}
+		if _, err := w.Write(merged[k]); err != nil {
+			return "", err
+		}
 	}
 	if err := zw.Close(); err != nil {
 		return "", err
 	}
 	return base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+}
+
+func zipFiles(files map[string]string) (string, error) {
+	return zipMergedFiles(nil, files, nil)
+}
+
+func decodeLogResultHeader(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return raw
+	}
+	return string(decoded)
+}
+
+func zipSingleFile(filename, content string) (string, error) {
+	return zipFiles(map[string]string{filename: content})
 }
 
 func defaultFilenameForRuntime(rt string) string {
@@ -156,7 +289,7 @@ func (h *Handler) registerM3Routes() {
 		if q := strings.TrimSpace(req.Qualifier); q != "" {
 			invPath += "?Qualifier=" + url.QueryEscape(q)
 		}
-		code, respBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "lambda", http.MethodPost,
+		code, respHdr, respBody := h.callGatewayWithHeaders(r.Context(), caller, h.resolveRegion(r, sess), "lambda", http.MethodPost,
 			invPath,
 			map[string]string{"Content-Type": "application/json", "X-Amz-Log-Type": "Tail"},
 			[]byte(req.Payload))
@@ -165,8 +298,10 @@ func (h *Handler) registerM3Routes() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status_code": code,
-			"payload":     respBody,
+			"status_code":    code,
+			"payload":        respBody,
+			"function_error": respHdr.Get("X-Amz-Function-Error"),
+			"log_result":     decodeLogResultHeader(respHdr.Get("X-Amz-Log-Result")),
 		})
 	})
 
@@ -216,31 +351,48 @@ func (h *Handler) registerM3Routes() {
 			}
 		}
 		codeFiles := map[string]string{}
+		codeFilesTruncated := false
 		if h.deps.Lambda != nil {
 			if _, zipBytes, err := h.deps.Lambda.Store().GetFunction(r.Context(), sess.ID, acct, h.resolveRegion(r, sess), name); err == nil && len(zipBytes) > 0 {
 				if zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes))); err == nil {
 					const maxTotalBytes = 2 * 1024 * 1024
 					const maxFiles = 50
+					const maxSingleFile = 256 * 1024
 					totalBytes := 0
 					fileCount := 0
 					for _, zf := range zr.File {
+						if zf.FileInfo().IsDir() {
+							continue
+						}
 						if fileCount >= maxFiles || totalBytes >= maxTotalBytes {
+							codeFilesTruncated = true
 							break
 						}
-						if zf.FileInfo().IsDir() || zf.UncompressedSize64 > 256*1024 {
+						if zf.UncompressedSize64 > maxSingleFile {
+							codeFilesTruncated = true
 							continue
 						}
 						rc, err := zf.Open()
 						if err != nil {
+							codeFilesTruncated = true
 							continue
 						}
 						remaining := maxTotalBytes - totalBytes
-						if remaining > 256*1024 {
-							remaining = 256 * 1024
+						if remaining > maxSingleFile {
+							remaining = maxSingleFile
 						}
-						data, _ := io.ReadAll(io.LimitReader(rc, int64(remaining)))
+						data, err := io.ReadAll(io.LimitReader(rc, int64(remaining)+1))
 						_ = rc.Close()
+						if err != nil {
+							codeFilesTruncated = true
+							continue
+						}
+						if len(data) > remaining {
+							codeFilesTruncated = true
+							continue
+						}
 						if !utf8.Valid(data) {
+							codeFilesTruncated = true
 							continue
 						}
 						totalBytes += len(data)
@@ -302,14 +454,15 @@ func (h *Handler) registerM3Routes() {
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"detail":       detail,
-			"policy":       policyStr,
-			"code_files":   codeFiles,
-			"versions":     versions,
-			"aliases":      aliases,
-			"function_url": fnURL,
-			"concurrency":  concurrency,
-			"tags":         tags,
+			"detail":               detail,
+			"policy":               policyStr,
+			"code_files":           codeFiles,
+			"code_files_truncated": codeFilesTruncated,
+			"versions":             versions,
+			"aliases":              aliases,
+			"function_url":         fnURL,
+			"concurrency":          concurrency,
+			"tags":                 tags,
 		})
 	})
 
@@ -322,22 +475,42 @@ func (h *Handler) registerM3Routes() {
 		}
 		name := r.PathValue("name")
 		var req struct {
-			CodeText  string `json:"code_text"`
-			Filename  string `json:"filename"`
-			Runtime   string `json:"runtime"`
-			ZipBase64 string `json:"zip_base64"`
+			Files        map[string]string `json:"files"`
+			DeletedFiles []string          `json:"deleted_files"`
+			ReplaceAll   bool              `json:"replace_all"`
+			CodeText     string            `json:"code_text"`
+			Filename     string            `json:"filename"`
+			Runtime      string            `json:"runtime"`
+			ZipBase64    string            `json:"zip_base64"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		acct := h.activeAccountID(r, sess)
+		reg := h.resolveRegion(r, sess)
 		zipB64 := req.ZipBase64
 		if zipB64 == "" {
-			fname := req.Filename
-			if fname == "" {
-				fname = defaultFilenameForRuntime(req.Runtime)
+			var z string
+			var err error
+			if req.Files != nil || len(req.DeletedFiles) > 0 {
+				var existingZip []byte
+				if !req.ReplaceAll && h.deps.Lambda != nil {
+					if _, zb, gerr := h.deps.Lambda.Store().GetFunction(r.Context(), sess.ID, acct, reg, name); gerr == nil {
+						existingZip = zb
+					} else if !errors.Is(gerr, sql.ErrNoRows) {
+						writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load existing function code: " + gerr.Error()})
+						return
+					}
+				}
+				z, err = zipMergedFiles(existingZip, req.Files, req.DeletedFiles)
+			} else {
+				fname := req.Filename
+				if fname == "" {
+					fname = defaultFilenameForRuntime(req.Runtime)
+				}
+				z, err = zipSingleFile(fname, req.CodeText)
 			}
-			z, err := zipSingleFile(fname, req.CodeText)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
@@ -345,7 +518,7 @@ func (h *Handler) registerM3Routes() {
 			zipB64 = z
 		}
 		raw, _ := json.Marshal(map[string]string{"ZipFile": zipB64})
-		code, respBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "lambda", http.MethodPut,
+		code, respBody := h.callGateway(r.Context(), caller, reg, "lambda", http.MethodPut,
 			"/2015-03-31/functions/"+url.PathEscape(name)+"/code",
 			map[string]string{"Content-Type": "application/json"}, raw)
 		if code >= 400 {

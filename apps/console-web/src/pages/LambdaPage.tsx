@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
@@ -9,6 +10,7 @@ import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
+import LineChart from "@cloudscape-design/components/line-chart";
 import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import Multiselect from "@cloudscape-design/components/multiselect";
@@ -19,16 +21,27 @@ import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import {
+  colorBackgroundContainerContent,
+  colorBackgroundContainerHeader,
+  colorBackgroundItemSelected,
+  colorBorderDividerDefault,
+  colorTextAccent,
+  colorTextBodyDefault,
+  colorTextBodySecondary,
+} from "@cloudscape-design/design-tokens";
+import {
   apiGet,
   apiPost,
   createLambdaFunction,
   deleteLambdaFunction,
+  fetchCWMetricStats,
   fetchLambdaFunctions,
   fetchLambdaLayers,
   invokeLambdaFunction,
 } from "../api";
 import { awsRest, prettyJson } from "../awsClient";
 import type { CapabilityManifest } from "../capabilities";
+import { CodeEditorPanel, inferCodeLanguage } from "../components/CodeEditorPanel";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -37,6 +50,147 @@ import { useVPCOverview } from "./VPCPage";
 
 const STARTER_PY = `def handler(event, context):\n    return {"statusCode": 200, "body": f"Hello {event.get('name', 'AWS Arena')}!"}\n`;
 const STARTER_JS = `export const handler = async (event) => {\n  return { statusCode: 200, body: "Hello from Node.js!" };\n};\n`;
+
+export interface LambdaEventTemplate {
+  id: string;
+  label: string;
+  description: string;
+  payload: Record<string, unknown>;
+}
+
+export const LAMBDA_EVENT_TEMPLATES: LambdaEventTemplate[] = [
+  {
+    id: "apigw-proxy",
+    label: "apigw-proxy — API Gateway Proxy",
+    description: "HTTP REST/v2 proxy integration request event",
+    payload: {
+      resource: "/items",
+      path: "/items",
+      httpMethod: "GET",
+      headers: { "Content-Type": "application/json" },
+      queryStringParameters: { limit: "10" },
+      requestContext: { accountId: "111111111111", stage: "prod", httpMethod: "GET" },
+      body: null,
+      isBase64Encoded: false,
+    },
+  },
+  {
+    id: "s3-put",
+    label: "s3-put — S3 Put",
+    description: "Amazon S3 ObjectCreated:Put event notification",
+    payload: {
+      Records: [
+        {
+          eventVersion: "2.1",
+          eventSource: "aws:s3",
+          awsRegion: "us-east-1",
+          eventName: "ObjectCreated:Put",
+          s3: {
+            bucket: { name: "example-bucket" },
+            object: { key: "uploads/sample.json", size: 1024 },
+          },
+        },
+      ],
+    },
+  },
+  {
+    id: "sqs-batch",
+    label: "sqs-batch — SQS Batch",
+    description: "Amazon SQS queue batch message delivery",
+    payload: {
+      Records: [
+        {
+          messageId: "msg-0001",
+          receiptHandle: "handle-0001",
+          body: JSON.stringify({ orderId: "ord-123", status: "PENDING" }),
+          eventSource: "aws:sqs",
+          eventSourceARN: "arn:aws:sqs:us-east-1:111111111111:orders-queue",
+          awsRegion: "us-east-1",
+        },
+      ],
+    },
+  },
+  {
+    id: "sns-notification",
+    label: "sns-notification — SNS Notification",
+    description: "Amazon SNS topic publish notification",
+    payload: {
+      Records: [
+        {
+          EventSource: "aws:sns",
+          EventVersion: "1.0",
+          Sns: {
+            TopicArn: "arn:aws:sns:us-east-1:111111111111:alerts-topic",
+            Subject: "Deployment complete",
+            Message: JSON.stringify({ service: "api", version: "1.4.2" }),
+            Timestamp: "2026-12-20T09:00:00.000Z",
+          },
+        },
+      ],
+    },
+  },
+  {
+    id: "eventbridge-scheduled",
+    label: "eventbridge-scheduled — EventBridge Scheduled",
+    description: "Scheduled EventBridge rule trigger event",
+    payload: {
+      version: "0",
+      id: "evt-scheduled-001",
+      "detail-type": "Scheduled Event",
+      source: "aws.events",
+      account: "111111111111",
+      time: "2026-12-20T09:00:00Z",
+      region: "us-east-1",
+      resources: ["arn:aws:events:us-east-1:111111111111:rule/nightly-job"],
+      detail: {},
+    },
+  },
+  {
+    id: "dynamodb-stream",
+    label: "dynamodb-stream — DynamoDB Stream",
+    description: "Amazon DynamoDB Streams INSERT record event",
+    payload: {
+      Records: [
+        {
+          eventID: "ddb-0001",
+          eventName: "INSERT",
+          eventSource: "aws:dynamodb",
+          awsRegion: "us-east-1",
+          dynamodb: {
+            Keys: { pk: { S: "USER#123" } },
+            NewImage: { pk: { S: "USER#123" }, email: { S: "alice@example.com" } },
+            SequenceNumber: "100",
+            StreamViewType: "NEW_AND_OLD_IMAGES",
+          },
+        },
+      ],
+    },
+  },
+];
+
+function recordsEqual(a: Record<string, string>, b: Record<string, string>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+function validateNewLambdaPath(raw: string, existing: Record<string, string>): string | null {
+  const path = raw.trim();
+  if (!path) return "File path is required.";
+  if (path.startsWith("/")) return "File path must not start with '/'.";
+  if (path.includes("\\")) return "File path must not contain '\\'.";
+  if (path.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
+    return "File path contains an invalid segment.";
+  }
+  if (Object.prototype.hasOwnProperty.call(existing, path)) {
+    return "A file with this path already exists.";
+  }
+  return null;
+}
 
 interface LambdaDetailResp {
   detail?: {
@@ -56,6 +210,7 @@ interface LambdaDetailResp {
   };
   policy?: string;
   code_files?: Record<string, string>;
+  code_files_truncated?: boolean;
   versions?: Array<{ Version: string; Description?: string; LastModified?: string; CodeSize?: number }>;
   aliases?: Array<{ AliasArn?: string; Name: string; FunctionVersion: string; Description?: string }>;
   function_url?: { FunctionUrl: string; AuthType: string; UrlId?: string; Cors?: { AllowOrigins?: string[]; AllowMethods?: string[] } } | null;
@@ -129,10 +284,30 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
     retry: false,
   });
 
-  const [codeDraft, setCodeDraft] = useState("");
+  const [codeFiles, setCodeFiles] = useState<Record<string, string>>({});
+  const codeFilesRef = useRef<Record<string, string>>({});
+  const [serverCodeFiles, setServerCodeFiles] = useState<Record<string, string>>({});
   const [activeFilename, setActiveFilename] = useState("");
+  const [newFilename, setNewFilename] = useState("");
+  const [newFileError, setNewFileError] = useState<string | null>(null);
+  const codeDirtyRef = useRef(false);
+  const updateCodeFiles = (updater: Record<string, string> | ((prev: Record<string, string>) => Record<string, string>)) => {
+    const next = typeof updater === "function" ? updater(codeFilesRef.current) : updater;
+    codeFilesRef.current = next;
+    setCodeFiles(next);
+  };
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
   const [testPayload, setTestPayload] = useState('{"name":"Fabio"}');
-  const [testResult, setTestResult] = useState<{ status: number; body: string } | null>(null);
+  const [testResult, setTestResult] = useState<{ status: number; body: string; functionError?: string; logResult?: string } | null>(null);
+  const metricsQ = useQuery({
+    queryKey: ["lambda-metrics", activeRegion, activeFnName],
+    queryFn: () =>
+      fetchCWMetricStats("AWS/Lambda", "Invocations", "Sum", 60, 60, activeRegion, [
+        { Name: "FunctionName", Value: activeFnName! },
+      ]),
+    enabled: Boolean(activeFnName),
+    retry: false,
+  });
   const [cfgHandler, setCfgHandler] = useState("index.handler");
   const [cfgTimeout, setCfgTimeout] = useState("3");
   const [cfgMem, setCfgMem] = useState("128");
@@ -181,8 +356,13 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   }, [activeRegion]);
 
   useEffect(() => {
-    setCodeDraft("");
+    updateCodeFiles({});
+    setServerCodeFiles({});
     setActiveFilename("");
+    setNewFilename("");
+    setNewFileError(null);
+    codeDirtyRef.current = false;
+    setSelectedTemplateId("");
     setTestResult(null);
     setTestQualifier("$LATEST");
     setCfgHandler("index.handler");
@@ -221,10 +401,11 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
       setUrlMethods((detailQ.data.function_url.Cors?.AllowMethods || ["GET", "POST"]).join(","));
     }
     const files = detailQ.data?.code_files || {};
-    const firstEntry = Object.entries(files)[0];
-    if (firstEntry) {
-      setActiveFilename(firstEntry[0]);
-      setCodeDraft(firstEntry[1]);
+    const keys = Object.keys(files).sort();
+    setServerCodeFiles(files);
+    if (!codeDirtyRef.current) {
+      updateCodeFiles({ ...files });
+      setActiveFilename((prev) => (prev && Object.prototype.hasOwnProperty.call(files, prev) ? prev : keys[0] || ""));
     }
   }, [detailQ.data]);
 
@@ -298,36 +479,178 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
             {
               id: "code",
               label: "Code",
-              content: (
-                <Container
-                  header={
-                    <Header
-                      variant="h2"
-                      actions={
-                        <Button
-                          variant="primary"
-                          loading={busy}
-                          onClick={() =>
-                            run("Deployed updated code", () =>
-                              apiPost(`/api/console/lambda/functions/${encodeURIComponent(activeFnName)}/code?region=${encodeURIComponent(activeRegion)}`, {
-                                code_text: codeDraft,
-                                filename: activeFilename || undefined,
-                                runtime: cfg?.Runtime || fn?.Runtime || "python3.12",
-                              }),
-                            )
-                          }
-                        >
-                          Deploy
-                        </Button>
-                      }
-                    >
-                      Code source
-                    </Header>
+              content: (() => {
+                const sortedFiles = Object.keys(codeFiles).sort();
+                const currentFile = activeFilename && Object.prototype.hasOwnProperty.call(codeFiles, activeFilename)
+                  ? activeFilename
+                  : sortedFiles[0] || "";
+                const currentContent = currentFile ? (codeFiles[currentFile] ?? "") : "";
+                const currentLang = inferCodeLanguage(currentFile, cfg?.Runtime || fn?.Runtime);
+                const handleAddFile = () => {
+                  const err = validateNewLambdaPath(newFilename, codeFiles);
+                  if (err) {
+                    setNewFileError(err);
+                    return;
                   }
-                >
-                  <Textarea rows={16} className="aws-code-editor" value={codeDraft} onChange={({ detail }) => setCodeDraft(detail.value)} />
-                </Container>
-              ),
+                  const trimmed = newFilename.trim();
+                  setNewFileError(null);
+                  setNewFilename("");
+                  codeDirtyRef.current = true;
+                  updateCodeFiles((prev) => ({ ...prev, [trimmed]: "" }));
+                  setActiveFilename(trimmed);
+                };
+                const handleDeleteFile = (fname: string) => {
+                  if (sortedFiles.length <= 1) return;
+                  codeDirtyRef.current = true;
+                  updateCodeFiles((prev) => {
+                    const next = { ...prev };
+                    delete next[fname];
+                    return next;
+                  });
+                  if (currentFile === fname) {
+                    const remaining = sortedFiles.filter((f) => f !== fname);
+                    setActiveFilename(remaining[0] || "");
+                  }
+                };
+                const hasAnyChanges = sortedFiles.some((f) => codeFiles[f] !== serverCodeFiles[f])
+                  || Object.keys(serverCodeFiles).some((f) => !Object.prototype.hasOwnProperty.call(codeFiles, f));
+                return (
+                  <Container
+                    header={
+                      <Header
+                        variant="h2"
+                        description={hasAnyChanges ? "Unsaved changes — deploy to update function package." : "All files match the last deployed package."}
+                        actions={
+                          <Button
+                            variant="primary"
+                            loading={busy}
+                            disabled={sortedFiles.length === 0}
+                            onClick={() =>
+                              run("Deployed updated code", async () => {
+                                const deployedFiles = { ...codeFilesRef.current };
+                                const deletedFiles = Object.keys(serverCodeFiles).filter(
+                                  (f) => !Object.prototype.hasOwnProperty.call(deployedFiles, f),
+                                );
+                                await apiPost(`/api/console/lambda/functions/${encodeURIComponent(activeFnName)}/code?region=${encodeURIComponent(activeRegion)}`, {
+                                  files: deployedFiles,
+                                  ...(deletedFiles.length > 0 ? { deleted_files: deletedFiles } : {}),
+                                  runtime: cfg?.Runtime || fn?.Runtime || "python3.12",
+                                });
+                                setServerCodeFiles(deployedFiles);
+                                codeDirtyRef.current = !recordsEqual(codeFilesRef.current, deployedFiles);
+                              })
+                            }
+                          >
+                            Deploy
+                          </Button>
+                        }
+                      >
+                        Code source ({sortedFiles.length} {sortedFiles.length === 1 ? "file" : "files"})
+                      </Header>
+                    }
+                  >
+                    <SpaceBetween size="m">
+                      {detailQ.data?.code_files_truncated && (
+                        <Alert type="warning" header="Some package files are hidden">
+                          This function contains binary, oversized, or additional files beyond the browser editor limit. Untouched hidden files are preserved on deploy unless explicitly deleted.
+                        </Alert>
+                      )}
+                    <div style={{ display: "grid", gridTemplateColumns: "240px 1fr", gap: 16, alignItems: "start" }}>
+                      <div
+                        style={{
+                          border: `1px solid ${colorBorderDividerDefault}`,
+                          borderRadius: 8,
+                          background: colorBackgroundContainerContent,
+                          overflow: "hidden",
+                        }}
+                      >
+                        <div
+                          style={{
+                            padding: "8px 10px",
+                            background: colorBackgroundContainerHeader,
+                            borderBottom: `1px solid ${colorBorderDividerDefault}`,
+                            fontSize: 12,
+                            fontWeight: 700,
+                            color: colorTextBodySecondary,
+                          }}
+                        >
+                          Package files
+                        </div>
+                        <div style={{ padding: 6, display: "flex", flexDirection: "column", gap: 4 }}>
+                          {sortedFiles.length === 0 ? (
+                            <Box color="text-body-secondary" fontSize="body-s" padding="xs">No files yet. Add one below.</Box>
+                          ) : (
+                            sortedFiles.map((fname) => {
+                              const isActive = fname === currentFile;
+                              const isDirty = codeFiles[fname] !== serverCodeFiles[fname];
+                              return (
+                                <div key={fname} style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveFilename(fname)}
+                                    className="aws-mono"
+                                    style={{
+                                      flex: 1,
+                                      textAlign: "left",
+                                      padding: "6px 8px",
+                                      borderRadius: 4,
+                                      border: "none",
+                                      cursor: "pointer",
+                                      fontSize: 12,
+                                      wordBreak: "break-all",
+                                      background: isActive ? colorBackgroundItemSelected : "transparent",
+                                      color: isActive ? colorTextAccent : colorTextBodyDefault,
+                                      fontWeight: isActive ? 700 : 400,
+                                    }}
+                                  >
+                                    {fname}{isDirty ? " •" : ""}
+                                  </button>
+                                  {sortedFiles.length > 1 && (
+                                    <Button
+                                      iconName="close"
+                                      variant="icon"
+                                      ariaLabel={`Delete ${fname}`}
+                                      onClick={() => handleDeleteFile(fname)}
+                                    />
+                                  )}
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                        <div style={{ padding: 8, borderTop: `1px solid ${colorBorderDividerDefault}` }}>
+                          <SpaceBetween size="xs">
+                            <FormField errorText={newFileError || undefined}>
+                              <Input
+                                value={newFilename}
+                                placeholder="utils.py"
+                                ariaLabel="New file path"
+                                onChange={({ detail }) => {
+                                  setNewFilename(detail.value);
+                                  if (newFileError) setNewFileError(null);
+                                }}
+                              />
+                            </FormField>
+                            <Button fullWidth onClick={handleAddFile}>Add file</Button>
+                          </SpaceBetween>
+                        </div>
+                      </div>
+                      <CodeEditorPanel
+                        filename={currentFile || undefined}
+                        language={currentLang}
+                        value={currentContent}
+                        ariaLabel="Code editor"
+                        onChange={(nextVal) => {
+                          if (!currentFile) return;
+                          codeDirtyRef.current = true;
+                          updateCodeFiles((prev) => ({ ...prev, [currentFile]: nextVal }));
+                        }}
+                      />
+                    </div>
+                    </SpaceBetween>
+                  </Container>
+                );
+              })(),
             },
             {
               id: "test",
@@ -345,7 +668,12 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                             setBusy(true);
                             try {
                               const res = await invokeLambdaFunction(activeFnName, testPayload, activeRegion, testQualifier === "$LATEST" ? undefined : testQualifier);
-                              setTestResult({ status: res.status_code, body: res.payload });
+                              setTestResult({
+                                status: res.status_code,
+                                body: res.payload,
+                                functionError: res.function_error || undefined,
+                                logResult: res.log_result || undefined,
+                              });
                               notifySuccess(`Invoked ${activeFnName} (HTTP ${res.status_code})`);
                               logsQ.refetch();
                             } catch (e) {
@@ -364,15 +692,80 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                   }
                 >
                   <SpaceBetween size="m">
-                    <FormField label="Qualifier (version or alias)">
-                      <Select selectedOption={{ value: testQualifier, label: testQualifier }} onChange={({ detail }) => setTestQualifier(detail.selectedOption.value || "$LATEST")} options={qualifierOptions} />
-                    </FormField>
+                    <ColumnLayout columns={2}>
+                      <FormField label="Test event template">
+                        <Select
+                          placeholder="Choose a template"
+                          selectedOption={
+                            selectedTemplateId
+                              ? (() => {
+                                  const t = LAMBDA_EVENT_TEMPLATES.find((x) => x.id === selectedTemplateId);
+                                  return t ? { value: t.id, label: t.label } : null;
+                                })()
+                              : null
+                          }
+                          onChange={({ detail }) => {
+                            const id = detail.selectedOption.value || "";
+                            setSelectedTemplateId(id);
+                            const tpl = LAMBDA_EVENT_TEMPLATES.find((x) => x.id === id);
+                            if (tpl) setTestPayload(JSON.stringify(tpl.payload, null, 2));
+                          }}
+                          options={LAMBDA_EVENT_TEMPLATES.map((t) => ({
+                            value: t.id,
+                            label: t.label,
+                            description: t.description,
+                          }))}
+                        />
+                      </FormField>
+                      <FormField label="Qualifier (version or alias)">
+                        <Select selectedOption={{ value: testQualifier, label: testQualifier }} onChange={({ detail }) => setTestQualifier(detail.selectedOption.value || "$LATEST")} options={qualifierOptions} />
+                      </FormField>
+                    </ColumnLayout>
                     <FormField label="Event JSON">
-                      <Textarea rows={6} className="aws-code-editor" value={testPayload} onChange={({ detail }) => setTestPayload(detail.value)} />
+                      <Textarea rows={8} className="aws-code-editor" value={testPayload} onChange={({ detail }) => setTestPayload(detail.value)} />
                     </FormField>
                     {testResult && (
-                      <Container header={<Header variant="h3">Execution result (HTTP {testResult.status})</Header>}>
-                        <pre className="aws-mono" style={{ margin: 0, fontSize: 12, whiteSpace: "pre-wrap" }}>{prettyJson(testResult.body)}</pre>
+                      <Container
+                        header={
+                          <Header
+                            variant="h3"
+                            actions={
+                              testResult.functionError ? (
+                                <StatusIndicator type="error">{testResult.functionError}</StatusIndicator>
+                              ) : (
+                                <StatusIndicator type="success">Succeeded</StatusIndicator>
+                              )
+                            }
+                          >
+                            Execution result (HTTP {testResult.status})
+                          </Header>
+                        }
+                      >
+                        <SpaceBetween size="m">
+                          <div>
+                            <Box variant="awsui-key-label" margin={{ bottom: "xxs" }}>Response payload</Box>
+                            <pre className="aws-mono" style={{ margin: 0, fontSize: 12, whiteSpace: "pre-wrap" }}>{prettyJson(testResult.body)}</pre>
+                          </div>
+                          {testResult.logResult && (
+                            <div>
+                              <Box variant="awsui-key-label" margin={{ bottom: "xxs" }}>Log output</Box>
+                              <pre
+                                className="aws-mono"
+                                style={{
+                                  margin: 0,
+                                  padding: 10,
+                                  fontSize: 12,
+                                  whiteSpace: "pre-wrap",
+                                  background: colorBackgroundContainerHeader,
+                                  border: `1px solid ${colorBorderDividerDefault}`,
+                                  borderRadius: 6,
+                                }}
+                              >
+                                {testResult.logResult}
+                              </pre>
+                            </div>
+                          )}
+                        </SpaceBetween>
                       </Container>
                     )}
                   </SpaceBetween>
@@ -382,30 +775,74 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
             {
               id: "monitor",
               label: "Monitor",
-              content: (
-                <Container
-                  header={
-                    <Header variant="h2" actions={<Button iconName="refresh" onClick={() => logsQ.refetch()}>Refresh logs</Button>}>
-                      CloudWatch Logs (/aws/lambda/{activeFnName})
-                    </Header>
-                  }
-                >
-                  {logsQ.isError ? (
-                    <Box color="text-body-secondary">No log stream yet or logs unavailable. Invoke the function to emit logs.</Box>
-                  ) : (logsQ.data?.events ?? []).length === 0 ? (
-                    <Box color="text-body-secondary">No log events recorded yet.</Box>
-                  ) : (
-                    <Table
-                      variant="embedded"
-                      items={logsQ.data?.events ?? []}
-                      columnDefinitions={[
-                        { id: "ts", header: "Timestamp", cell: (e) => e.timestamp ? new Date(e.timestamp).toISOString() : "—" },
-                        { id: "msg", header: "Message", cell: (e) => <span className="aws-mono">{e.message}</span> },
-                      ]}
-                    />
-                  )}
-                </Container>
-              ),
+              content: (() => {
+                const metricSeriesData = (metricsQ.data?.datapoints ?? [])
+                  .map((dp) => {
+                    const x = dp.Timestamp ? new Date(dp.Timestamp) : null;
+                    const y = typeof dp.Sum === "number" ? dp.Sum : (typeof dp.Average === "number" ? dp.Average : dp.SampleCount);
+                    if (!x || Number.isNaN(x.getTime()) || typeof y !== "number" || !Number.isFinite(y)) return null;
+                    return { x, y };
+                  })
+                  .filter((p): p is { x: Date; y: number } => p !== null)
+                  .sort((a, b) => a.x.getTime() - b.x.getTime());
+                return (
+                  <SpaceBetween size="l">
+                    <Container header={<Header variant="h2">Invocations (CloudWatch)</Header>}>
+                      <LineChart
+                        series={
+                          metricSeriesData.length > 0
+                            ? [{ title: "Invocations", type: "line", data: metricSeriesData }]
+                            : []
+                        }
+                        xScaleType="time"
+                        xTitle="Time (UTC)"
+                        yTitle="Count"
+                        height={220}
+                        hideFilter
+                        statusType={metricsQ.isLoading ? "loading" : metricsQ.isError ? "error" : "finished"}
+                        loadingText="Loading invocations…"
+                        errorText="Unable to load CloudWatch metrics."
+                        empty={<Box textAlign="center" color="text-body-secondary">No invocation metrics recorded in the last hour.</Box>}
+                        noMatch={<Box textAlign="center" color="text-body-secondary">No matching series.</Box>}
+                        i18nStrings={{
+                          filterLabel: "Filter displayed data",
+                          filterPlaceholder: "Filter data",
+                          filterSelectedAriaLabel: "selected",
+                          legendAriaLabel: "Legend",
+                          chartAriaRoleDescription: "line chart",
+                          xTickFormatter: (d) =>
+                            d instanceof Date
+                              ? `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`
+                              : String(d),
+                          yTickFormatter: (n) => (Number.isFinite(n) ? n.toFixed(0) : ""),
+                        }}
+                      />
+                    </Container>
+                    <Container
+                      header={
+                        <Header variant="h2" actions={<Button iconName="refresh" onClick={() => logsQ.refetch()}>Refresh logs</Button>}>
+                          CloudWatch Logs (/aws/lambda/{activeFnName})
+                        </Header>
+                      }
+                    >
+                      {logsQ.isError ? (
+                        <Box color="text-body-secondary">No log stream yet or logs unavailable. Invoke the function to emit logs.</Box>
+                      ) : (logsQ.data?.events ?? []).length === 0 ? (
+                        <Box color="text-body-secondary">No log events recorded yet.</Box>
+                      ) : (
+                        <Table
+                          variant="embedded"
+                          items={logsQ.data?.events ?? []}
+                          columnDefinitions={[
+                            { id: "ts", header: "Timestamp", cell: (e) => e.timestamp ? new Date(e.timestamp).toISOString() : "—" },
+                            { id: "msg", header: "Message", cell: (e) => <span className="aws-mono">{e.message}</span> },
+                          ]}
+                        />
+                      )}
+                    </Container>
+                  </SpaceBetween>
+                );
+              })(),
             },
             {
               id: "versions",
