@@ -84,23 +84,29 @@ export function BatchPage() {
 
   const [createOpen, setCreateOpen] = useState(false);
   const [ceName, setCEName] = useState("");
+  const [serviceRole, setServiceRole] = useState("");
   const [busy, setBusy] = useState(false);
 
   const handleCreateCE = async () => {
     setBusy(true);
     try {
+      const payload: Record<string, unknown> = {
+        computeEnvironmentName: ceName.trim(),
+        type: "UNMANAGED",
+        state: "ENABLED",
+      };
+      if (serviceRole.trim()) {
+        payload.serviceRole = serviceRole.trim();
+      }
       await awsRest("batch", "CreateComputeEnvironment", "POST", "/v1/createcomputeenvironment", {
-        body: {
-          computeEnvironmentName: ceName.trim(),
-          type: "UNMANAGED",
-          state: "ENABLED",
-        },
+        body: payload,
         region: activeRegion,
         parseJson: true,
       });
       notifySuccess(`Created compute environment ${ceName.trim()}`);
       setCreateOpen(false);
       setCEName("");
+      setServiceRole("");
       qc.invalidateQueries({ queryKey: ["batch"] });
     } catch (e) {
       notifyError("Create compute environment failed", e instanceof Error ? e.message : String(e));
@@ -213,9 +219,14 @@ export function BatchPage() {
             </Box>
           }
         >
-          <FormField label="Compute environment name">
-            <Input value={ceName} onChange={({ detail }) => setCEName(detail.value)} placeholder="batch-ce-1" />
-          </FormField>
+          <SpaceBetween size="m">
+            <FormField label="Compute environment name">
+              <Input value={ceName} onChange={({ detail }) => setCEName(detail.value)} placeholder="batch-ce-1" />
+            </FormField>
+            <FormField label="Service role ARN">
+              <Input value={serviceRole} onChange={({ detail }) => setServiceRole(detail.value)} placeholder="arn:aws:iam::111111111111:role/AWSBatchServiceRole" />
+            </FormField>
+          </SpaceBetween>
         </Modal>
       )}
     </SpaceBetween>

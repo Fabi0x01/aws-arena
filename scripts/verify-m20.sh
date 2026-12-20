@@ -283,7 +283,10 @@ aws deploy create-application --application-name m20-app --compute-platform Serv
 aws deploy list-applications --query 'applications[]' --output text | grep -q "m20-app"
 echo "  [OK] deploy/codedeploy (m20-app)"
 
-aws batch create-compute-environment --compute-environment-name m20-ce --type UNMANAGED --state ENABLED >/dev/null
+BATCH_ROLE_ARN=$(aws iam create-role --role-name m20-batch-role \
+  --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"batch.amazonaws.com"},"Action":"sts:AssumeRole"}]}' \
+  --query 'Role.Arn' --output text)
+aws batch create-compute-environment --compute-environment-name m20-ce --type UNMANAGED --state ENABLED --service-role "$BATCH_ROLE_ARN" >/dev/null
 aws batch describe-compute-environments --query 'computeEnvironments[].computeEnvironmentName' --output text | grep -q "m20-ce"
 echo "  [OK] batch (m20-ce)"
 
