@@ -28,9 +28,15 @@ type Service struct {
 	ec2Store        *ec2cp.Store
 	gw              *gateway.Gateway
 	stsSvc          *sts.Service
+	poller          *Poller
 	logSink         LogSink
 	concMu          sync.Mutex
 	inFlight        map[string]int
+	asyncMu         sync.Mutex
+	sessionCtxs     map[string]context.Context
+	sessionKills    map[string]context.CancelFunc
+	sessionWGs      map[string]*sync.WaitGroup
+	stoppedSessions map[string]bool
 	asyncRetryDelay time.Duration
 }
 
@@ -65,6 +71,7 @@ func eventSourceBelongsToAccount(arn, acct string) bool {
 func (s *Service) Store() *Store        { return s.store }
 func (s *Service) Pool() *Pool          { return s.pool }
 func (s *Service) SetLogSink(fn LogSink) { s.logSink = fn }
+func (s *Service) SetPoller(p *Poller)   { s.poller = p }
 
 func (s *Service) CreateFunction(ctx context.Context, sid, acct, reg string, req map[string]any) (*FunctionConfig, error) {
 	return s.CreateFunctionWithCaller(ctx, sid, acct, reg, req, nil)
@@ -258,10 +265,19 @@ func (s *Service) InvokeQualified(ctx context.Context, sid, acct, reg, name, qua
 		return nil, fmt.Errorf("TooManyRequestsException: Rate Exceeded (ReservedConcurrentExecutions=%d)", *limit)
 	}
 	if invType == "Event" {
+		sessCtx, wg, active := s.acquireSessionAsync(sid)
+		if !active {
+			release()
+			return nil, fmt.Errorf("ServiceException: session %s stopped", sid)
+		}
 		fnCopy := *fn
 		zipCopy := append([]byte(nil), zipBytes...)
 		payloadCopy := append([]byte(nil), payload...)
-		go s.runAsyncInvoke(sid, acct, reg, name, qualifier, fnCopy, zipCopy, payloadCopy, release)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.runAsyncInvokeWithCtx(sessCtx, sid, acct, reg, name, qualifier, fnCopy, zipCopy, payloadCopy, release)
+		}()
 		return &InvokeResult{StatusCode: http.StatusAccepted}, nil
 	}
 	defer release()
@@ -276,7 +292,15 @@ func (s *Service) InvokeQualified(ctx context.Context, sid, acct, reg, name, qua
 				msg = string(raw)
 			}
 		}
-		go s.logSink(context.Background(), sid, acct, reg, "/aws/lambda/"+name, msg)
+		if sessCtx, wg, active := s.acquireSessionAsync(sid); active {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				logCtx, cancel := context.WithTimeout(sessCtx, asyncSideEffectLimit)
+				defer cancel()
+				s.logSink(logCtx, sid, acct, reg, "/aws/lambda/"+name, msg)
+			}()
+		}
 	}
 	if logType != "Tail" {
 		res.LogTail = ""
@@ -791,6 +815,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		_ = s.store.DeleteEventSource(ctx, sid, acct, reg, id)
+		if s.poller != nil {
+			s.poller.ForgetEventSource(sid, id)
+		}
 		writeJSON(http.StatusOK, esm)
 		return true
 	}

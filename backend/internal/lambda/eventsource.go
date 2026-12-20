@@ -26,6 +26,7 @@ type Poller struct {
 
 	mu        sync.Mutex
 	cancels   map[string]context.CancelFunc
+	dones     map[string]chan struct{}
 	stopped   map[string]bool
 	credCache map[string]*sts.CallerIdentity
 	shardIter map[string]string
@@ -37,6 +38,7 @@ func NewPoller(svc *Service, gw *gateway.Gateway, stsSvc *sts.Service) *Poller {
 		gw:        gw,
 		stsSvc:    stsSvc,
 		cancels:   make(map[string]context.CancelFunc),
+		dones:     make(map[string]chan struct{}),
 		stopped:   make(map[string]bool),
 		credCache: make(map[string]*sts.CallerIdentity),
 		shardIter: make(map[string]string),
@@ -51,10 +53,13 @@ func (p *Poller) StartSession(sessionID string) {
 	}
 	delete(p.stopped, sessionID)
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	p.cancels[sessionID] = cancel
+	p.dones[sessionID] = done
 	p.mu.Unlock()
 
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -75,12 +80,29 @@ func (p *Poller) StopSession(sessionID string) {
 		cancel()
 		delete(p.cancels, sessionID)
 	}
+	done := p.dones[sessionID]
+	delete(p.dones, sessionID)
 	prefix := sessionID + "|"
 	for k := range p.credCache {
 		if strings.HasPrefix(k, prefix) {
 			delete(p.credCache, k)
 		}
 	}
+	for k := range p.shardIter {
+		if strings.HasPrefix(k, prefix) {
+			delete(p.shardIter, k)
+		}
+	}
+	p.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+// ForgetEventSource removes cached shard iterators for a deleted event source mapping.
+func (p *Poller) ForgetEventSource(sid, uuid string) {
+	prefix := sid + "|" + uuid + "|"
+	p.mu.Lock()
 	for k := range p.shardIter {
 		if strings.HasPrefix(k, prefix) {
 			delete(p.shardIter, k)
@@ -95,6 +117,10 @@ func (p *Poller) cachedCreds(ctx context.Context, sessionID string, fn FunctionC
 	}
 	key := sessionID + "|" + fn.AccountID + "|" + fn.Role
 	p.mu.Lock()
+	if p.stopped[sessionID] {
+		p.mu.Unlock()
+		return nil, false
+	}
 	if c, ok := p.credCache[key]; ok && time.Now().Add(60*time.Second).Before(c.ExpiresAt) {
 		p.mu.Unlock()
 		return c, true
@@ -107,7 +133,9 @@ func (p *Poller) cachedCreds(ctx context.Context, sessionID string, fn FunctionC
 		return nil, false
 	}
 	p.mu.Lock()
-	p.credCache[key] = creds
+	if !p.stopped[sessionID] {
+		p.credCache[key] = creds
+	}
 	p.mu.Unlock()
 	return creds, true
 }
@@ -308,7 +336,12 @@ func (p *Poller) pollSQS(ctx context.Context, sid string, fn FunctionConfig, zip
 		return
 	}
 	if p.svc.logSink != nil && res.LogTail != "" {
-		go p.svc.logSink(context.Background(), sid, fn.AccountID, fn.Region, "/aws/lambda/"+fn.FunctionName, res.LogTail)
+		logTail := res.LogTail
+		go func() {
+			logCtx, cancel := context.WithTimeout(ctx, asyncSideEffectLimit)
+			defer cancel()
+			p.svc.logSink(logCtx, sid, fn.AccountID, fn.Region, "/aws/lambda/"+fn.FunctionName, logTail)
+		}()
 	}
 	if res.FunctionError != "" {
 		return
@@ -378,7 +411,11 @@ func (p *Poller) shipDecodedLogs(sid string, fn FunctionConfig, logTail string) 
 	if decoded, decErr := base64.StdEncoding.DecodeString(logTail); decErr == nil {
 		logMsg = string(decoded)
 	}
-	go p.svc.logSink(context.Background(), sid, fn.AccountID, fn.Region, "/aws/lambda/"+fn.FunctionName, logMsg)
+	go func() {
+		logCtx, cancel := context.WithTimeout(context.Background(), asyncSideEffectLimit)
+		defer cancel()
+		p.svc.logSink(logCtx, sid, fn.AccountID, fn.Region, "/aws/lambda/"+fn.FunctionName, logMsg)
+	}()
 }
 
 func (p *Poller) pollKinesis(ctx context.Context, sid string, fn FunctionConfig, zipBytes []byte, esm EventSourceMapping, creds *sts.CallerIdentity) {

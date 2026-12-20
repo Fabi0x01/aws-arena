@@ -141,8 +141,8 @@ func zipToTarWithLimits(zipBytes []byte, maxBytes int64, maxFiles int) ([]byte, 
 		if strings.HasPrefix(name, "/") || name == ".." || strings.HasPrefix(name, "../") || strings.Contains(name, "/../") {
 			return nil, fmt.Errorf("zip-slip path rejected: %q", f.Name)
 		}
-		if f.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("symlink entry rejected in zip: %q", f.Name)
+		if modeType := f.Mode() & os.ModeType; modeType != 0 && modeType != os.ModeDir {
+			return nil, fmt.Errorf("unsupported file mode rejected in zip: %q (%v)", f.Name, modeType)
 		}
 		if f.FileInfo().IsDir() {
 			if err := tw.WriteHeader(&tar.Header{
@@ -154,7 +154,7 @@ func zipToTarWithLimits(zipBytes []byte, maxBytes int64, maxFiles int) ([]byte, 
 			}
 			continue
 		}
-		if total+int64(f.UncompressedSize64) > maxBytes {
+		if f.UncompressedSize64 > uint64(maxBytes-total) {
 			return nil, fmt.Errorf("deployment package exceeds %d byte uncompressed limit", maxBytes)
 		}
 		rc, err := f.Open()
@@ -196,6 +196,23 @@ func zipToTarWithLimits(zipBytes []byte, maxBytes int64, maxFiles int) ([]byte, 
 	return out.Bytes(), nil
 }
 
+func buildCurlHeaderFile(headers map[string]string) ([]byte, error) {
+	var hdrBuf bytes.Buffer
+	for k, v := range headers {
+		if v == "" {
+			continue
+		}
+		if strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+			return nil, fmt.Errorf("invalid header containing newline: %q", k)
+		}
+		hdrBuf.WriteString(k)
+		hdrBuf.WriteString(": ")
+		hdrBuf.WriteString(v)
+		hdrBuf.WriteByte('\n')
+	}
+	return hdrBuf.Bytes(), nil
+}
+
 func singleFileTar(name string, content []byte) ([]byte, error) {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -216,8 +233,13 @@ func singleFileTar(name string, content []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func escapeKeyPart(s string) string {
+	s = strings.ReplaceAll(s, "%", "%25")
+	return strings.ReplaceAll(s, "|", "%7C")
+}
+
 func poolKey(sid, acct, reg, name, sha string) string {
-	return sid + "|" + acct + "|" + reg + "|" + name + "|" + sha
+	return escapeKeyPart(sid) + "|" + escapeKeyPart(acct) + "|" + escapeKeyPart(reg) + "|" + escapeKeyPart(name) + "|" + escapeKeyPart(sha)
 }
 
 func poolKeyWithLayers(sid, acct, reg, name, sha string, layers []LayerCode) string {
@@ -237,7 +259,7 @@ func poolKeyWithLayers(sid, acct, reg, name, sha string, layers []LayerCode) str
 		}
 		h.Write([]byte{0})
 	}
-	return base + "|layers:" + hex.EncodeToString(h.Sum(nil)[:8])
+	return base + "|layers:" + hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 func (p *Pool) assumeCreds(ctx context.Context, sid string, fn FunctionConfig) *sts.CallerIdentity {
@@ -535,6 +557,10 @@ func (p *Pool) InvokeWithLayers(ctx context.Context, sid string, fn FunctionConf
 		if router == "" {
 			return nil, fmt.Errorf("VPC router not ready for %s", entry.vpcID)
 		}
+		hdrBytes, err := buildCurlHeaderFile(reqHeaders)
+		if err != nil {
+			return nil, err
+		}
 		tmpName := "inv-" + shortRand(4) + ".json"
 		tarPayload, err := singleFileTar(tmpName, payload)
 		if err != nil {
@@ -544,17 +570,23 @@ func (p *Pool) InvokeWithLayers(ctx context.Context, sid string, fn FunctionConf
 			return nil, fmt.Errorf("stage payload on router: %w", err)
 		}
 		tmpPath := "/tmp/" + tmpName
+		staged := []string{tmpPath}
 		defer func() {
-			_, _, _, _ = p.docker.Exec(context.Background(), router, []string{"rm", "-f", tmpPath})
+			rmArgs := append([]string{"rm", "-f"}, staged...)
+			_, _, _, _ = p.docker.Exec(context.Background(), router, rmArgs)
 		}()
-		targetURL := fmt.Sprintf("http://%s:8080/2015-03-15/functions/function/invocations", entry.ip)
-		args := []string{"curl", "-sS", "-i", "-m", fmt.Sprintf("%d", max(fn.Timeout, 5)), "-X", "POST"}
-		for k, v := range reqHeaders {
-			if v != "" {
-				args = append(args, "-H", k+": "+v)
-			}
+		hdrName := "hdr-" + shortRand(4) + ".txt"
+		tarHdr, err := singleFileTar(hdrName, hdrBytes)
+		if err != nil {
+			return nil, err
 		}
-		args = append(args, "--data-binary", "@"+tmpPath, targetURL)
+		if err := p.docker.CopyToContainer(ctx, router, "/tmp", tarHdr); err != nil {
+			return nil, fmt.Errorf("stage headers on router: %w", err)
+		}
+		hdrPath := "/tmp/" + hdrName
+		staged = append(staged, hdrPath)
+		targetURL := fmt.Sprintf("http://%s:8080/2015-03-15/functions/function/invocations", entry.ip)
+		args := []string{"curl", "-sS", "-i", "-m", fmt.Sprintf("%d", max(fn.Timeout, 5)), "-X", "POST", "-H", "@" + hdrPath, "--data-binary", "@" + tmpPath, targetURL}
 		deadline := time.Now().Add(8 * time.Second)
 		for {
 			// Argv-only execution (zero sh -c) to prevent shell injection.
@@ -663,7 +695,7 @@ func parseCurlHTTPResponse(raw string) *InvokeResult {
 // InvalidateFunction stops and removes any cached warm container for the named function,
 // draining any in-flight ensure calls for matching keys.
 func (p *Pool) InvalidateFunction(ctx context.Context, sid, acct, reg, name string) {
-	prefix := sid + "|" + acct + "|" + reg + "|" + name + "|"
+	prefix := escapeKeyPart(sid) + "|" + escapeKeyPart(acct) + "|" + escapeKeyPart(reg) + "|" + escapeKeyPart(name) + "|"
 	p.startingMu.Lock()
 	var locks []*sync.Mutex
 	for k, lk := range p.starting {
@@ -711,7 +743,7 @@ func (p *Pool) EvictIdle(ctx context.Context) int {
 
 // StopSession stops and removes all warm Lambda containers for sessionID and blocks late ensure races.
 func (p *Pool) StopSession(ctx context.Context, sessionID string) error {
-	prefix := sessionID + "|"
+	prefix := escapeKeyPart(sessionID) + "|"
 	p.mu.Lock()
 	p.stopped[sessionID] = true
 	var toStop []*warmEntry

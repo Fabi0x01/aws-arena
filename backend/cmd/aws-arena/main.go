@@ -219,6 +219,7 @@ func main() {
 		if lambdaPoller != nil {
 			lambdaPoller.StopSession(sid)
 		}
+		lambdaSvc.StopSession(sid)
 		_ = lambdaPool.StopSession(ctx, sid)
 		if ecsSvc != nil {
 			_ = ecsSvc.StopSession(ctx, sid)
@@ -941,6 +942,7 @@ func main() {
 	lambdaSvc.SetGateway(gw)
 	lambdaSvc.SetSTS(stsSvc)
 	lambdaPoller = lambda.NewPoller(lambdaSvc, gw, stsSvc)
+	lambdaSvc.SetPoller(lambdaPoller)
 	shipCWLogs := func(lctx context.Context, sid, acct, reg, logGroup, streamName, message string) {
 		caller := seedCaller(sid)
 		if caller == nil || gw == nil {

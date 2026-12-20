@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -22,7 +25,55 @@ const (
 	maxS3ZipBytes        = 50 << 20 // 50 MiB bounded download
 	defaultAsyncRetries  = 2
 	defaultAsyncRetryGap = 25 * time.Millisecond
+	asyncSideEffectLimit = 15 * time.Second
 )
+
+var (
+	validS3BucketRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+	validAWSRegionRe = regexp.MustCompile(`^[a-z0-9-]+$`)
+)
+
+func (s *Service) acquireSessionAsync(sid string) (context.Context, *sync.WaitGroup, bool) {
+	s.asyncMu.Lock()
+	defer s.asyncMu.Unlock()
+	if s.stoppedSessions != nil && s.stoppedSessions[sid] {
+		return nil, nil, false
+	}
+	if s.sessionCtxs == nil {
+		s.sessionCtxs = make(map[string]context.Context)
+		s.sessionKills = make(map[string]context.CancelFunc)
+		s.sessionWGs = make(map[string]*sync.WaitGroup)
+	}
+	ctx, ok := s.sessionCtxs[sid]
+	if !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(context.Background())
+		s.sessionCtxs[sid] = ctx
+		s.sessionKills[sid] = cancel
+		s.sessionWGs[sid] = &sync.WaitGroup{}
+	}
+	return ctx, s.sessionWGs[sid], true
+}
+
+// StopSession cancels all in-flight async Lambda invocations and waits for them to drain.
+func (s *Service) StopSession(sid string) {
+	s.asyncMu.Lock()
+	if s.stoppedSessions == nil {
+		s.stoppedSessions = make(map[string]bool)
+	}
+	s.stoppedSessions[sid] = true
+	if cancel, ok := s.sessionKills[sid]; ok {
+		cancel()
+		delete(s.sessionKills, sid)
+	}
+	delete(s.sessionCtxs, sid)
+	wg := s.sessionWGs[sid]
+	delete(s.sessionWGs, sid)
+	s.asyncMu.Unlock()
+	if wg != nil {
+		wg.Wait()
+	}
+}
 
 func (s *Service) SetGateway(gw *gateway.Gateway) {
 	s.gw = gw
@@ -108,8 +159,14 @@ func (s *Service) fetchS3Zip(ctx context.Context, caller *sts.CallerIdentity, re
 	if bucket == "" || key == "" {
 		return nil, fmt.Errorf("InvalidParameterValueException: S3Bucket and S3Key are required")
 	}
+	if !validS3BucketRe.MatchString(bucket) || strings.Contains(bucket, "..") {
+		return nil, fmt.Errorf("InvalidParameterValueException: invalid S3Bucket name: %q", bucket)
+	}
 	if reg == "" {
 		reg = "us-east-1"
+	}
+	if !validAWSRegionRe.MatchString(reg) {
+		return nil, fmt.Errorf("InvalidParameterValueException: invalid region: %q", reg)
 	}
 	escKey := strings.ReplaceAll(url.PathEscape(key), "%2F", "/")
 	rawURL := fmt.Sprintf("http://%s.s3.%s.localhost:4566/%s", bucket, reg, escKey)
@@ -150,7 +207,7 @@ func (s *Service) fetchS3Zip(ctx context.Context, caller *sts.CallerIdentity, re
 
 func parseTargetARN(arn string) (svc, reg, acct, resource string, ok bool) {
 	parts := strings.SplitN(arn, ":", 6)
-	if len(parts) < 6 || parts[0] != "arn" {
+	if len(parts) < 6 || parts[0] != "arn" || parts[1] != "aws" || strings.TrimSpace(parts[5]) == "" {
 		return "", "", "", "", false
 	}
 	return parts[2], parts[3], parts[4], parts[5], true
@@ -183,15 +240,19 @@ func (s *Service) effectiveEventInvokeConfig(ctx context.Context, sid, acct, reg
 }
 
 func (s *Service) runAsyncInvoke(sid, acct, reg, name, qualifier string, fn FunctionConfig, zipBytes, payload []byte, release func()) {
+	s.runAsyncInvokeWithCtx(context.Background(), sid, acct, reg, name, qualifier, fn, zipBytes, payload, release)
+}
+
+func (s *Service) runAsyncInvokeWithCtx(sessCtx context.Context, sid, acct, reg, name, qualifier string, fn FunctionConfig, zipBytes, payload []byte, release func()) {
 	defer release()
-	if s.pool == nil || s.pool.isStopped(sid) {
+	if sessCtx.Err() != nil || s.pool == nil || s.pool.isStopped(sid) {
 		return
 	}
 	if len(payload) == 0 {
 		payload = []byte("{}")
 	}
 	enqueuedAt := time.Now().UTC()
-	cfg := s.effectiveEventInvokeConfig(context.Background(), sid, acct, reg, name, qualifier)
+	cfg := s.effectiveEventInvokeConfig(sessCtx, sid, acct, reg, name, qualifier)
 
 	maxRetries := defaultAsyncRetries
 	var maxAge time.Duration
@@ -219,7 +280,7 @@ func (s *Service) runAsyncInvoke(sid, acct, reg, name, qualifier string, fn Func
 		condition   string
 	)
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if s.pool.isStopped(sid) {
+		if sessCtx.Err() != nil || s.pool.isStopped(sid) {
 			return
 		}
 		if maxAge > 0 && time.Since(enqueuedAt) > maxAge {
@@ -230,18 +291,25 @@ func (s *Service) runAsyncInvoke(sid, acct, reg, name, qualifier string, fn Func
 			break
 		}
 		approxCount = attempt + 1
-		attemptCtx, cancel := context.WithTimeout(context.Background(), time.Duration(max(fn.Timeout, 10))*time.Second)
+		attemptCtx, cancel := context.WithTimeout(sessCtx, time.Duration(max(fn.Timeout, 10))*time.Second)
 		res, err := s.pool.Invoke(attemptCtx, sid, fn, zipBytes, payload)
 		cancel()
+		if sessCtx.Err() != nil || s.pool.isStopped(sid) {
+			return
+		}
 		if err == nil && s.logSink != nil && res.LogTail != "" {
 			if raw, e := base64.StdEncoding.DecodeString(res.LogTail); e == nil && len(raw) > 0 {
-				s.logSink(context.Background(), sid, acct, reg, "/aws/lambda/"+name, string(raw))
+				logCtx, logCancel := context.WithTimeout(sessCtx, asyncSideEffectLimit)
+				s.logSink(logCtx, sid, acct, reg, "/aws/lambda/"+name, string(raw))
+				logCancel()
 			}
 		}
 		if err == nil && res.FunctionError == "" {
 			if cfg != nil && cfg.DestinationConfig != nil && cfg.DestinationConfig.OnSuccess != nil && cfg.DestinationConfig.OnSuccess.Destination != "" {
 				env := buildAsyncEnvelope(reqID, fn.FunctionArn, fn.Version, "Success", "", approxCount, payload, res.Payload)
-				s.deliverDestination(context.Background(), sid, fn, cfg.DestinationConfig.OnSuccess.Destination, env)
+				destCtx, destCancel := context.WithTimeout(sessCtx, asyncSideEffectLimit)
+				s.deliverDestination(destCtx, sid, fn, cfg.DestinationConfig.OnSuccess.Destination, env)
+				destCancel()
 			}
 			return
 		}
@@ -260,16 +328,27 @@ func (s *Service) runAsyncInvoke(sid, acct, reg, name, qualifier string, fn Func
 			if delay <= 0 {
 				delay = defaultAsyncRetryGap
 			}
-			time.Sleep(delay)
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-sessCtx.Done():
+				timer.Stop()
+				return
+			}
 		}
 	}
 
-	if s.pool.isStopped(sid) {
+	if sessCtx.Err() != nil || s.pool.isStopped(sid) {
 		return
 	}
 	// Deliver to DLQ and/or OnFailure destination on final failure.
 	if fn.DeadLetterConfig != nil && fn.DeadLetterConfig.TargetArn != "" {
-		s.deliverDLQ(context.Background(), sid, fn, fn.DeadLetterConfig.TargetArn, payload, errMsg)
+		dlqCtx, dlqCancel := context.WithTimeout(sessCtx, asyncSideEffectLimit)
+		s.deliverDLQ(dlqCtx, sid, fn, fn.DeadLetterConfig.TargetArn, payload, errMsg)
+		dlqCancel()
+	}
+	if sessCtx.Err() != nil || s.pool.isStopped(sid) {
+		return
 	}
 	if cfg != nil && cfg.DestinationConfig != nil && cfg.DestinationConfig.OnFailure != nil && cfg.DestinationConfig.OnFailure.Destination != "" {
 		var respPayload []byte
@@ -279,7 +358,9 @@ func (s *Service) runAsyncInvoke(sid, acct, reg, name, qualifier string, fn Func
 			respPayload, _ = json.Marshal(map[string]string{"errorMessage": lastErr.Error(), "errorType": errType})
 		}
 		env := buildAsyncEnvelope(reqID, fn.FunctionArn, fn.Version, condition, errType, approxCount, payload, respPayload)
-		s.deliverDestination(context.Background(), sid, fn, cfg.DestinationConfig.OnFailure.Destination, env)
+		destCtx, destCancel := context.WithTimeout(sessCtx, asyncSideEffectLimit)
+		s.deliverDestination(destCtx, sid, fn, cfg.DestinationConfig.OnFailure.Destination, env)
+		destCancel()
 	}
 }
 
@@ -381,10 +462,13 @@ func (s *Service) deliverDLQ(ctx context.Context, sid string, fn FunctionConfig,
 				"RequestID":    map[string]string{"DataType": "String", "StringValue": shortRand(8)},
 			},
 		})
-		_, _, _ = s.callGatewayAsFn(ctx, sid, fn, "sqs", http.MethodPost, "/", map[string]string{
+		status, _, err := s.callGatewayAsFn(ctx, sid, fn, "sqs", http.MethodPost, "/", map[string]string{
 			"X-Amz-Target": "AmazonSQS.SendMessage",
 			"Content-Type": "application/x-amz-json-1.0",
 		}, body)
+		if err != nil || status >= 400 {
+			log.Printf("lambda deliverDLQ(%s) failed for %s: status=%d err=%v", targetARN, fn.FunctionName, status, err)
+		}
 	case "sns":
 		form := url.Values{}
 		form.Set("Action", "Publish")
@@ -397,9 +481,12 @@ func (s *Service) deliverDLQ(ctx context.Context, sid string, fn FunctionConfig,
 		form.Set("MessageAttributes.entry.2.Name", "Region")
 		form.Set("MessageAttributes.entry.2.Value.DataType", "String")
 		form.Set("MessageAttributes.entry.2.Value.StringValue", reg)
-		_, _, _ = s.callGatewayAsFn(ctx, sid, fn, "sns", http.MethodPost, "/", map[string]string{
+		status, _, err := s.callGatewayAsFn(ctx, sid, fn, "sns", http.MethodPost, "/", map[string]string{
 			"Content-Type": "application/x-www-form-urlencoded",
 		}, []byte(form.Encode()))
+		if err != nil || status >= 400 {
+			log.Printf("lambda deliverDLQ(%s) failed for %s: status=%d err=%v", targetARN, fn.FunctionName, status, err)
+		}
 	}
 }
 
@@ -407,7 +494,7 @@ func (s *Service) deliverDestination(ctx context.Context, sid string, fn Functio
 	if !validateDestinationARN(destARN, fn.AccountID, fn.Region) {
 		return
 	}
-	svc, reg, acct, res, ok := parseTargetARN(destARN)
+	svc, _, acct, res, ok := parseTargetARN(destARN)
 	if !ok {
 		return
 	}
@@ -422,19 +509,25 @@ func (s *Service) deliverDestination(ctx context.Context, sid string, fn Functio
 			"QueueUrl":    qURL,
 			"MessageBody": string(raw),
 		})
-		_, _, _ = s.callGatewayAsFn(ctx, sid, fn, "sqs", http.MethodPost, "/", map[string]string{
+		status, _, err := s.callGatewayAsFn(ctx, sid, fn, "sqs", http.MethodPost, "/", map[string]string{
 			"X-Amz-Target": "AmazonSQS.SendMessage",
 			"Content-Type": "application/x-amz-json-1.0",
 		}, body)
+		if err != nil || status >= 400 {
+			log.Printf("lambda deliverDestination(%s) failed for %s: status=%d err=%v", destARN, fn.FunctionName, status, err)
+		}
 	case "sns":
 		form := url.Values{}
 		form.Set("Action", "Publish")
 		form.Set("Version", "2010-03-31")
 		form.Set("TopicArn", destARN)
 		form.Set("Message", string(raw))
-		_, _, _ = s.callGatewayAsFn(ctx, sid, fn, "sns", http.MethodPost, "/", map[string]string{
+		status, _, err := s.callGatewayAsFn(ctx, sid, fn, "sns", http.MethodPost, "/", map[string]string{
 			"Content-Type": "application/x-www-form-urlencoded",
 		}, []byte(form.Encode()))
+		if err != nil || status >= 400 {
+			log.Printf("lambda deliverDestination(%s) failed for %s: status=%d err=%v", destARN, fn.FunctionName, status, err)
+		}
 	case "events":
 		busName := strings.TrimPrefix(res, "event-bus/")
 		if busName == "" {
@@ -453,23 +546,30 @@ func (s *Service) deliverDestination(ctx context.Context, sid string, fn Functio
 				"Detail":       string(raw),
 			}},
 		})
-		_, _, _ = s.callGatewayAsFn(ctx, sid, fn, "events", http.MethodPost, "/", map[string]string{
+		status, _, err := s.callGatewayAsFn(ctx, sid, fn, "events", http.MethodPost, "/", map[string]string{
 			"X-Amz-Target": "AWSEvents.PutEvents",
 			"Content-Type": "application/x-amz-json-1.1",
 		}, body)
+		if err != nil || status >= 400 {
+			log.Printf("lambda deliverDestination(%s) failed for %s: status=%d err=%v", destARN, fn.FunctionName, status, err)
+		}
 	case "lambda":
-		targetName := strings.TrimPrefix(res, "function:")
-		targetName = strings.Split(targetName, ":")[0]
+		afterFn := strings.TrimPrefix(res, "function:")
+		targetName, qualifier, _ := strings.Cut(afterFn, ":")
 		if targetName == "" || targetName == fn.FunctionName {
 			// Avoid infinite self-invocation destination loops.
 			return
 		}
-		targetFn, targetZip, err := s.store.GetFunction(ctx, sid, acct, reg, targetName)
-		if err != nil || targetFn == nil || s.pool == nil {
-			return
+		invPath := "/2015-03-31/functions/" + url.PathEscape(targetName) + "/invocations"
+		if qualifier != "" {
+			invPath += "?Qualifier=" + url.QueryEscape(qualifier)
 		}
-		invCtx, cancel := context.WithTimeout(ctx, time.Duration(max(targetFn.Timeout, 10))*time.Second)
-		defer cancel()
-		_, _ = s.pool.Invoke(invCtx, sid, *targetFn, targetZip, raw)
+		status, _, err := s.callGatewayAsFn(ctx, sid, fn, "lambda", http.MethodPost, invPath, map[string]string{
+			"Content-Type":          "application/json",
+			"X-Amz-Invocation-Type": "RequestResponse",
+		}, raw)
+		if err != nil || status >= 400 {
+			log.Printf("lambda deliverDestination(%s) failed for %s: status=%d err=%v", destARN, fn.FunctionName, status, err)
+		}
 	}
 }

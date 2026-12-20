@@ -474,23 +474,21 @@ func classifyLambda(r *http.Request, p *ParsedRequest) {
 		if fnName != "" {
 			p.ResourceARNs = []string{fnName}
 		}
-		if len(segs) >= 2 && segs[1] == "event-invoke-config" {
+		if len(segs) == 2 && segs[1] == "event-invoke-config" {
 			switch m {
 			case http.MethodPut:
 				p.Operation = "PutFunctionEventInvokeConfig"
 			case http.MethodPost:
 				p.Operation = "UpdateFunctionEventInvokeConfig"
 			case http.MethodGet:
-				if len(segs) >= 3 && segs[2] == "list" {
-					p.Operation = "ListFunctionEventInvokeConfigs"
-				} else {
-					p.Operation = "GetFunctionEventInvokeConfig"
-				}
+				p.Operation = "GetFunctionEventInvokeConfig"
 			case http.MethodDelete:
 				p.Operation = "DeleteFunctionEventInvokeConfig"
 			default:
 				p.Operation = m
 			}
+		} else if len(segs) == 3 && segs[1] == "event-invoke-config" && segs[2] == "list" && m == http.MethodGet {
+			p.Operation = "ListFunctionEventInvokeConfigs"
 		} else {
 			p.Operation = m
 		}

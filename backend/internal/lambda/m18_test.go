@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -716,4 +717,342 @@ func TestMultiShardESMStartingPositionFilterAndPartialBatchFailure(t *testing.T)
 	if len(afterSeqCalls) != 1 || afterSeqCalls[0] != "shard-1:s1-1" {
 		t.Fatalf("expected AFTER_SEQUENCE_NUMBER checkpoint shard-1:s1-1, got %v", afterSeqCalls)
 	}
+}
+
+func makeModeZip(t *testing.T, name string, mode os.FileMode) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	hdr := &zip.FileHeader{Name: name, Method: zip.Store}
+	hdr.SetMode(mode)
+	w, err := zw.CreateHeader(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestM18HardeningRegressions(t *testing.T) {
+	t.Run("fetchS3Zip rejects invalid bucket and region", func(t *testing.T) {
+		env := newM18Env(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			t.Fatal("upstream S3 should not be called for invalid bucket/region")
+		}))
+		for _, badBucket := range []string{"BAD_BUCKET", "a..b", "x", "b/evil", "b:123"} {
+			if _, err := env.svc.fetchS3Zip(context.Background(), env.caller, "us-east-1", badBucket, "code.zip", ""); err == nil {
+				t.Fatalf("expected bucket %q rejected", badBucket)
+			}
+		}
+		for _, badReg := range []string{"us-east-1/evil", "US_EAST_1", "us east 1", "us-east-1@host"} {
+			if _, err := env.svc.fetchS3Zip(context.Background(), env.caller, badReg, "valid-bucket", "code.zip", ""); err == nil {
+				t.Fatalf("expected region %q rejected", badReg)
+			}
+		}
+	})
+
+	t.Run("parseTargetARN validates partition and non-empty resource", func(t *testing.T) {
+		if _, _, _, _, ok := parseTargetARN("arn:aws-cn:sqs:us-east-1:111111111111:q"); ok {
+			t.Fatal("expected non-aws partition rejected")
+		}
+		if _, _, _, _, ok := parseTargetARN("arn:aws:sqs:us-east-1:111111111111:"); ok {
+			t.Fatal("expected empty resource rejected")
+		}
+		svc, reg, acct, res, ok := parseTargetARN("arn:aws:lambda:us-east-1:111111111111:function:dest:prod")
+		if !ok || svc != "lambda" || reg != "us-east-1" || acct != "111111111111" || res != "function:dest:prod" {
+			t.Fatalf("unexpected parseTargetARN result: ok=%v svc=%s reg=%s acct=%s res=%s", ok, svc, reg, acct, res)
+		}
+	})
+
+	t.Run("runAsyncInvoke StopSession cancels sleep and drains", func(t *testing.T) {
+		var attempts atomic.Int32
+		rie := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Amz-Function-Error", "Unhandled")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"errorMessage":"fail"}`))
+		}))
+		defer rie.Close()
+		env := newM18Env(t, nil)
+		env.svc.asyncRetryDelay = 10 * time.Second
+		env.pool.httpClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				u, _ := url.Parse(rie.URL + req.URL.Path)
+				cp := req.Clone(req.Context())
+				cp.URL = u
+				cp.Host = u.Host
+				return http.DefaultTransport.RoundTrip(cp)
+			}),
+		}
+		zipBytes := makeZip(t, map[string]string{"index.py": "def handler(e,c): return {}"})
+		fn, err := env.svc.CreateFunction(context.Background(), env.sid, env.acct, env.reg, map[string]any{
+			"FunctionName": "drain-fn",
+			"Runtime":      "python3.12",
+			"Handler":      "index.handler",
+			"Role":         env.roleARN,
+			"Code":         map[string]any{"ZipFile": base64.StdEncoding.EncodeToString(zipBytes)},
+		})
+		if err != nil {
+			t.Fatalf("CreateFunction: %v", err)
+		}
+		key := poolKey(env.sid, env.acct, env.reg, fn.FunctionName, fn.CodeSha256)
+		env.pool.entries[key] = &warmEntry{key: key, sessionID: env.sid, containerID: "mock-drain", ip: "127.0.0.1", lastUsed: time.Now()}
+
+		if _, err := env.svc.InvokeQualified(context.Background(), env.sid, env.acct, env.reg, "drain-fn", "", []byte(`{}`), "Event", "None"); err != nil {
+			t.Fatalf("async invoke: %v", err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for attempts.Load() == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("expected 1 attempt before stop, got %d", attempts.Load())
+		}
+		start := time.Now()
+		env.svc.StopSession(env.sid)
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("StopSession did not cancel retry sleep promptly: %v", time.Since(start))
+		}
+		if _, err := env.svc.InvokeQualified(context.Background(), env.sid, env.acct, env.reg, "drain-fn", "", []byte(`{}`), "Event", "None"); err == nil {
+			t.Fatal("expected async invoke after StopSession rejected")
+		}
+	})
+
+	t.Run("deliverDestination lambda routes through gateway preserving qualifier", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			gotPath   string
+			gotQuery  string
+			gotAction string
+			gotBody   string
+		)
+		d, err := db.Open(filepath.Join(t.TempDir(), "dest.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = d.Close() }()
+		fake := dockerctl.NewFakeClient()
+		fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
+			line := strings.Join(cmd, " ")
+			if strings.Contains(line, "ca.pem") {
+				return "FAKECA", "", 0, nil
+			}
+			if strings.Contains(line, "emulator_credentials") {
+				return "[default]\naws_access_key_id = emuak\naws_secret_access_key = emusk\n", "", 0, nil
+			}
+			return "", "", 0, nil
+		}
+		ec2Store := ec2cp.NewStore(d)
+		iamStore := iam.NewStore(d)
+		eval := iam.NewEvaluator(iamStore)
+		iamSvc := iam.NewService(iamStore, eval)
+		stsSvc := sts.NewService(d, iamStore, eval)
+		emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+		sm := arena.NewSessionManager(d, fake, emu, nil)
+		rec := reconciler.New(fake, ec2Store, reconciler.Config{RouterImage: "aws-arena/vpc-router:local"})
+		pool := NewPool(fake, ec2Store, rec, stsSvc, "aws-arena/lambda-runtime:local")
+		store := NewStore(d)
+		svc := NewService(store, pool, iamStore, eval, ec2Store)
+		svc.SetSTS(stsSvc)
+
+		ctx := context.Background()
+		acct, reg := "111111111111", "us-east-1"
+		sess, err := sm.StartSession(ctx, arena.StartSessionRequest{
+			AccountID:            acct,
+			Regions:              []string{reg},
+			StartingPrincipalARN: "arn:aws:iam::" + acct + ":role/SrcRole",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		roleARN, err := iamStore.CreateRole(ctx, sess.ID, acct, "SrcRole", iam.PolicyDoc{
+			Version:   "2012-10-17",
+			Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"Service": "lambda.amazonaws.com"}, Action: iam.StringOrSlice{"sts:AssumeRole"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = iamStore.PutInlinePolicy(ctx, sess.ID, roleARN, "AllowLambda", iam.PolicyDoc{
+			Version:   "2012-10-17",
+			Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"lambda:InvokeFunction"}, Resource: iam.StringOrSlice{"*"}}},
+		})
+		eval.Invalidate(sess.ID)
+		gwLambda := funcHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+			mu.Lock()
+			gotPath = r.URL.Path
+			gotQuery = r.URL.RawQuery
+			gotAction = p.Action
+			gotBody = string(p.RawBody)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return true
+		})
+		gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, map[string]gateway.ServiceHandler{"lambda": gwLambda})
+		svc.SetGateway(gw)
+
+		srcFn := FunctionConfig{
+			FunctionName: "src-fn",
+			FunctionArn:  "arn:aws:lambda:us-east-1:111111111111:function:src-fn",
+			AccountID:    acct,
+			Region:       reg,
+			Role:         roleARN,
+		}
+		svc.deliverDestination(ctx, sess.ID, srcFn, "arn:aws:lambda:us-east-1:111111111111:function:dest-fn:prod", map[string]any{"hello": "world"})
+		mu.Lock()
+		defer mu.Unlock()
+		if gotAction != "lambda:InvokeFunction" || gotPath != "/2015-03-31/functions/dest-fn/invocations" || gotQuery != "Qualifier=prod" {
+			t.Fatalf("expected lambda dest via gateway with Qualifier=prod, got action=%q path=%q query=%q body=%q", gotAction, gotPath, gotQuery, gotBody)
+		}
+		if !strings.Contains(gotBody, `"hello":"world"`) {
+			t.Fatalf("expected envelope body delivered, got %q", gotBody)
+		}
+	})
+
+	t.Run("poller ForgetEventSource stopped credCache race and StopSession wait", func(t *testing.T) {
+		env := newM18Env(t, nil)
+		poller := NewPoller(env.svc, env.gw, env.stsSvc)
+		env.svc.SetPoller(poller)
+
+		poller.mu.Lock()
+		poller.shardIter[env.sid+"|esm-1|shard-0"] = "it-0"
+		poller.shardIter[env.sid+"|esm-2|shard-0"] = "it-1"
+		poller.mu.Unlock()
+		poller.ForgetEventSource(env.sid, "esm-1")
+		poller.mu.Lock()
+		_, kept1 := poller.shardIter[env.sid+"|esm-1|shard-0"]
+		_, kept2 := poller.shardIter[env.sid+"|esm-2|shard-0"]
+		poller.mu.Unlock()
+		if kept1 || !kept2 {
+			t.Fatalf("expected esm-1 removed and esm-2 kept, got kept1=%v kept2=%v", kept1, kept2)
+		}
+
+		// DeleteEventSourceMapping also calls ForgetEventSource.
+		esm := EventSourceMapping{
+			UUID:           "esm-del",
+			AccountID:      env.acct,
+			Region:         env.reg,
+			EventSourceArn: "arn:aws:kinesis:us-east-1:111111111111:stream/s",
+			FunctionName:   "fn",
+			State:          "Enabled",
+		}
+		_ = env.store.PutEventSource(context.Background(), env.sid, env.acct, esm)
+		poller.mu.Lock()
+		poller.shardIter[env.sid+"|esm-del|shard-0"] = "it-del"
+		poller.mu.Unlock()
+		rDel := env.call(t, http.MethodDelete, "/2015-03-31/event-source-mappings/esm-del", "DeleteEventSourceMapping", nil)
+		if rDel.Code != http.StatusOK {
+			t.Fatalf("DeleteEventSourceMapping: %d %s", rDel.Code, rDel.Body.String())
+		}
+		poller.mu.Lock()
+		_, delKept := poller.shardIter[env.sid+"|esm-del|shard-0"]
+		poller.mu.Unlock()
+		if delKept {
+			t.Fatal("expected DeleteEventSourceMapping to clear cached shardIter")
+		}
+
+		// StartSession + StopSession stops cleanly and cachedCreds won't cache after stop.
+		poller.StartSession(env.sid)
+		poller.StopSession(env.sid)
+		fn := FunctionConfig{FunctionName: "f", AccountID: env.acct, Role: env.roleARN}
+		if _, ok := poller.cachedCreds(context.Background(), env.sid, fn); ok {
+			t.Fatal("expected cachedCreds false after StopSession")
+		}
+		poller.mu.Lock()
+		if len(poller.credCache) != 0 {
+			t.Fatalf("expected credCache empty after StopSession, got %v", poller.credCache)
+		}
+		poller.mu.Unlock()
+	})
+
+	t.Run("zipToTarWithLimits rejects overflow size and non-regular modes", func(t *testing.T) {
+		fifoZip := makeModeZip(t, "pipe", os.ModeNamedPipe|0o644)
+		if _, err := zipToTar(fifoZip); err == nil {
+			t.Fatal("expected named pipe zip entry rejected")
+		}
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create("a.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("hello"))
+		_ = zw.Close()
+		raw := buf.Bytes()
+		if _, err := zipToTarWithLimits(raw, 4, 10); err == nil {
+			t.Fatal("expected size > maxBytes rejected")
+		}
+		// Patch central-directory uncompressed size to 0xffffffff (no ZIP64 extra) to verify uint64 compare catches huge sizes.
+		patched := append([]byte(nil), raw...)
+		if idx := bytes.Index(patched, []byte{0x50, 0x4b, 0x01, 0x02}); idx >= 0 && idx+28 <= len(patched) {
+			binary.LittleEndian.PutUint32(patched[idx+24:idx+28], 0xfffffffe)
+			if _, err := zipToTarWithLimits(patched, 100, 10); err == nil {
+				t.Fatal("expected patched huge uncompressed size rejected")
+			}
+		}
+	})
+
+	t.Run("buildCurlHeaderFile rejects CRLF and formats clean header lines", func(t *testing.T) {
+		if _, err := buildCurlHeaderFile(map[string]string{"X-Test": "ok\r\nEvil: injected"}); err == nil {
+			t.Fatal("expected CRLF in header value rejected")
+		}
+		if _, err := buildCurlHeaderFile(map[string]string{"X-Bad\nKey": "ok"}); err == nil {
+			t.Fatal("expected LF in header key rejected")
+		}
+		raw, err := buildCurlHeaderFile(map[string]string{
+			"X-Arena-Aws-Secret-Access-Key": "secret123",
+			"X-Empty":                       "",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if string(raw) != "X-Arena-Aws-Secret-Access-Key: secret123\n" {
+			t.Fatalf("unexpected header file content: %q", string(raw))
+		}
+	})
+
+	t.Run("poolKey escapes pipe and poolKeyWithLayers uses 16-byte hash", func(t *testing.T) {
+		k1 := poolKey("s1", "111", "us-east-1", "a|b", "sha")
+		k2 := poolKey("s1", "111", "us-east-1|a", "b", "sha")
+		if k1 == k2 {
+			t.Fatalf("expected distinct escaped pool keys, both %q", k1)
+		}
+		kl := poolKeyWithLayers("s1", "111", "us-east-1", "fn", "sha", []LayerCode{{Arn: "arn:aws:lambda:us-east-1:111:layer:l:1", Sha256: "abc"}})
+		idx := strings.LastIndex(kl, "|layers:")
+		if idx < 0 || len(kl[idx+len("|layers:"):]) < 32 {
+			t.Fatalf("expected at least 32 hex chars (16-byte hash) in layer key, got %q", kl)
+		}
+	})
+
+	t.Run("gateway event-invoke-config rejects extra path segments", func(t *testing.T) {
+		reqExtra := httptest.NewRequest(http.MethodGet, "/2019-09-25/functions/myfn/event-invoke-config/unknown", nil)
+		gateway.SignRequestV4(reqExtra, nil, "AKIAEXAMPLE", "SECRETEXAMPLE", "us-east-1", "lambda", time.Now().UTC())
+		pExtra, err := gateway.ClassifyRequest(reqExtra, nil)
+		if err != nil {
+			t.Fatalf("ClassifyRequest: %v", err)
+		}
+		if pExtra.Operation == "GetFunctionEventInvokeConfig" || pExtra.Operation == "ListFunctionEventInvokeConfigs" {
+			t.Fatalf("expected unknown extra segment not to match event-invoke-config op, got %q", pExtra.Operation)
+		}
+
+		reqValid := httptest.NewRequest(http.MethodGet, "/2019-09-25/functions/myfn/event-invoke-config", nil)
+		gateway.SignRequestV4(reqValid, nil, "AKIAEXAMPLE", "SECRETEXAMPLE", "us-east-1", "lambda", time.Now().UTC())
+		pValid, err := gateway.ClassifyRequest(reqValid, nil)
+		if err != nil || pValid.Operation != "GetFunctionEventInvokeConfig" {
+			t.Fatalf("expected GetFunctionEventInvokeConfig, got %+v err=%v", pValid, err)
+		}
+
+		reqList := httptest.NewRequest(http.MethodGet, "/2019-09-25/functions/myfn/event-invoke-config/list", nil)
+		gateway.SignRequestV4(reqList, nil, "AKIAEXAMPLE", "SECRETEXAMPLE", "us-east-1", "lambda", time.Now().UTC())
+		pList, err := gateway.ClassifyRequest(reqList, nil)
+		if err != nil || pList.Operation != "ListFunctionEventInvokeConfigs" {
+			t.Fatalf("expected ListFunctionEventInvokeConfigs, got %+v err=%v", pList, err)
+		}
+	})
 }
