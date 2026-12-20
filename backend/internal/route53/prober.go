@@ -25,12 +25,14 @@ var (
 		netip.MustParsePrefix("::/128"),
 	}
 	blockedAPIControlPorts = map[int]bool{
-		4566: true,
-		4567: true,
-		4568: true,
-		4569: true,
-		5000: true,
-		2375: true,
+		4566:  true,
+		4567:  true,
+		4568:  true,
+		4569:  true,
+		5000:  true,
+		2375:  true,
+		8443:  true,
+		15001: true,
 	}
 	blockedProbeOnlyPorts = map[int]bool{
 		8080: true,
@@ -52,9 +54,10 @@ type HealthCheckProber struct {
 	interval time.Duration
 	timeout  time.Duration
 
-	mu            sync.RWMutex
-	allowLoopback bool
-	stopEpoch     uint64
+	mu             sync.RWMutex
+	allowLoopback  bool
+	airGappedCheck func(sessionID string) bool
+	stopEpoch      uint64
 	generations   map[string]uint64
 	statuses      map[string]map[string]HealthCheckStatus // sessionID -> hcID -> status
 	cancels       map[string]context.CancelFunc
@@ -81,6 +84,14 @@ func (p *HealthCheckProber) SetAllowLoopbackForTest(allow bool) {
 	p.mu.Unlock()
 }
 
+// SetAirGappedCheck registers a callback indicating whether a session is air-gapped.
+// Air-gapped sessions skip external health check probing cleanly.
+func (p *HealthCheckProber) SetAirGappedCheck(fn func(sessionID string) bool) {
+	p.mu.Lock()
+	p.airGappedCheck = fn
+	p.mu.Unlock()
+}
+
 func (p *HealthCheckProber) allowLoopbackEnabled() bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -91,7 +102,7 @@ func isBlockedIP(addr netip.Addr, allowLoopback bool) bool {
 	if !addr.IsValid() {
 		return true
 	}
-	a := addr.Unmap()
+	a := addr.Unmap().WithZone("")
 	if a.IsUnspecified() || a.IsMulticast() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() {
 		return true
 	}
@@ -272,7 +283,11 @@ func (p *HealthCheckProber) ProbeNow(ctx context.Context, sessionID string) {
 	p.mu.RLock()
 	startGen := p.generations[sessionID]
 	startEpoch := p.stopEpoch
+	airGappedFn := p.airGappedCheck
 	p.mu.RUnlock()
+	if airGappedFn != nil && airGappedFn(sessionID) {
+		return
+	}
 
 	hcs, err := ec2cp.ListTyped[HealthCheck](ctx, p.svc.ec2Store, sessionID, hcKind)
 	if err != nil {
@@ -460,7 +475,7 @@ func (p *HealthCheckProber) probeOne(ctx context.Context, hc HealthCheck) (bool,
 			}
 		}
 	default:
-		return true, "Unsupported probe type " + hcType
+		return false, "Unsupported probe type " + hcType
 	}
 
 	if hc.Inverted {

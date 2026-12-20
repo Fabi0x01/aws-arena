@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/netip"
 	"sort"
 	"strconv"
@@ -25,6 +26,7 @@ func (r *Reconciler) reconcileVPCs(
 	pcxs []ec2cp.VpcPeering,
 	sgs []ec2cp.SecurityGroup,
 	insts []ec2cp.Instance,
+	tgwAtts []ec2cp.TransitGatewayVpcAttachment,
 ) error {
 	labels := map[string]string{"aws-arena.session": sessionID, "aws-arena.role": "vpc"}
 
@@ -91,6 +93,7 @@ func (r *Reconciler) reconcileVPCs(
 			CapAdd:  []string{"NET_ADMIN"},
 			Env: []string{
 				"ARENA_TUNNEL_TOKEN=" + tunnelTok,
+				"ARENA_VPC_ID=" + v.ID,
 				"ARENA_GATEWAY_INTERNAL_URL=" + gwURL,
 				"ARENA_IMDS_UPSTREAM=" + imdsURL,
 			},
@@ -163,8 +166,12 @@ func (r *Reconciler) reconcileVPCs(
 				tbl := naclTableNameForSubnet(subID)
 				script := r.BuildNACLScriptForSubnet(acl, subID, cidr)
 				if script != "" {
-					activeNACLTables[tbl] = true
-					_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", script})
+					_, stderr, code, err := r.docker.Exec(ctx, routerName, []string{"bash", "-c", script})
+					if err != nil || code != 0 {
+						log.Printf("reconciler/vpc: failed applying NACL table %s on %s (exit=%d err=%v): %s", tbl, routerName, code, err, strings.TrimSpace(stderr))
+					} else {
+						activeNACLTables[tbl] = true
+					}
 				}
 			}
 		}
@@ -196,7 +203,32 @@ func (r *Reconciler) reconcileVPCs(
 				}
 			}
 		}
-		natCmd := buildNATScript(v.CidrBlock, hasValidNAT, gwHost)
+		var spokeCIDRs []string
+		if hasValidNAT && len(tgwAtts) > 0 {
+			vpcCIDRByID := make(map[string]string, len(vpcs))
+			for _, ov := range vpcs {
+				vpcCIDRByID[ov.ID] = ov.CidrBlock
+			}
+			myTGWs := map[string]bool{}
+			for _, att := range tgwAtts {
+				if att.VpcID == v.ID && att.State == "available" {
+					myTGWs[att.TransitGatewayID] = true
+				}
+			}
+			seenCIDR := map[string]bool{v.CidrBlock: true}
+			for _, att := range tgwAtts {
+				if att.State != "available" || !myTGWs[att.TransitGatewayID] || att.VpcID == v.ID {
+					continue
+				}
+				sc := vpcCIDRByID[att.VpcID]
+				if sc != "" && !seenCIDR[sc] && ec2cp.ValidateCIDR(sc) == nil {
+					seenCIDR[sc] = true
+					spokeCIDRs = append(spokeCIDRs, sc)
+				}
+			}
+			sort.Strings(spokeCIDRs)
+		}
+		natCmd := buildNATScriptWithExtra(v.CidrBlock, spokeCIDRs, hasValidNAT, gwHost)
 		_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", natCmd})
 
 		// Configure Gateway & Interface VPC Endpoints, private DNS, SG rules, and vpc-agent JSON config.
@@ -312,11 +344,22 @@ func subnetHasIGWDefaultRoute(vpcID, subnetID string, rtbs []ec2cp.RouteTable, v
 }
 
 func buildNATScript(vpcCIDR string, active bool, gwHost string) string {
+	return buildNATScriptWithExtra(vpcCIDR, nil, active, gwHost)
+}
+
+func buildNATScriptWithExtra(vpcCIDR string, extraCIDRs []string, active bool, gwHost string) string {
 	if !active || ec2cp.ValidateCIDR(vpcCIDR) != nil {
 		return "nft delete table ip arena_nat 2>/dev/null || true"
 	}
 	if gwHost == "" || !safeGWHostRe.MatchString(gwHost) {
 		gwHost = "aws-arena-core"
+	}
+	var rules strings.Builder
+	fmt.Fprintf(&rules, "  nft add rule ip arena_nat postrouting oifname \"$EGRESS_IF\" ip saddr %s masquerade\n", vpcCIDR)
+	for _, sc := range extraCIDRs {
+		if ec2cp.ValidateCIDR(sc) == nil {
+			fmt.Fprintf(&rules, "  nft add rule ip arena_nat postrouting oifname \"$EGRESS_IF\" ip saddr %s masquerade\n", sc)
+		}
 	}
 	return fmt.Sprintf(`MGMT_IP=$(getent hosts %s 2>/dev/null | awk '{print $1; exit}' || true)
 MGMT_IF=""
@@ -328,11 +371,10 @@ if [ -n "$EGRESS_IF" ] && [ "$EGRESS_IF" != "lo" ] && [ "$EGRESS_IF" != "$MGMT_I
   nft add table ip arena_nat 2>/dev/null || true
   nft flush table ip arena_nat
   nft add chain ip arena_nat postrouting '{ type nat hook postrouting priority 100 ; }'
-  nft add rule ip arena_nat postrouting oifname "$EGRESS_IF" ip saddr %s masquerade
-else
+%selse
   nft delete table ip arena_nat 2>/dev/null || true
 fi
-`, gwHost, vpcCIDR)
+`, gwHost, rules.String())
 }
 
 func (r *Reconciler) reconcilePeerings(

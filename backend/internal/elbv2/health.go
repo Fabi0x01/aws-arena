@@ -910,6 +910,7 @@ func ruleMatchesReq(r Rule, req RouteReq, cleanHost string) bool {
 				rawIP = h
 			}
 			if addr, err := netip.ParseAddr(rawIP); err == nil {
+				addr = addr.Unmap()
 				for _, v := range c.Values {
 					if pfx, pErr := netip.ParsePrefix(strings.TrimSpace(v)); pErr == nil && pfx.Contains(addr) {
 						hit = true

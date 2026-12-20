@@ -217,13 +217,13 @@ func (r *Reconciler) ReconcileNow(ctx context.Context, sessionID string) error {
 	pcxs, _ := ec2cp.ListTyped[ec2cp.VpcPeering](ctx, r.store, sessionID, "peering")
 	insts, _ := ec2cp.ListTyped[ec2cp.Instance](ctx, r.store, sessionID, "instance")
 	sgs, _ := ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, r.store, sessionID, "sg")
-
-	if err := r.reconcileVPCs(ctx, sessionID, vpcs, subnets, igws, nats, rtbs, acls, vpces, pcxs, sgs, insts); err != nil {
-		return err
-	}
 	tgws, _ := ec2cp.ListTyped[ec2cp.TransitGateway](ctx, r.store, sessionID, "tgw")
 	tgwAtts, _ := ec2cp.ListTyped[ec2cp.TransitGatewayVpcAttachment](ctx, r.store, sessionID, "tgw_attach")
 	tgwRTBs, _ := ec2cp.ListTyped[ec2cp.TransitGatewayRouteTable](ctx, r.store, sessionID, "tgw_rtb")
+
+	if err := r.reconcileVPCs(ctx, sessionID, vpcs, subnets, igws, nats, rtbs, acls, vpces, pcxs, sgs, insts, tgwAtts); err != nil {
+		return err
+	}
 	if err := r.reconcileTransitGateways(ctx, sessionID, vpcs, subnets, rtbs, tgws, tgwAtts, tgwRTBs); err != nil {
 		return err
 	}

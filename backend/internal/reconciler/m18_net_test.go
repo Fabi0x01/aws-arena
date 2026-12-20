@@ -551,3 +551,33 @@ func TestM18MalformedGatewayURLPortRangeRegionAndSelfPeering(t *testing.T) {
 		t.Fatalf("self-peering network must NOT be created")
 	}
 }
+
+func TestM18VPCE443MappingAndSharedRouterIPCollision(t *testing.T) {
+	r := New(dockerctl.NewFakeClient(), nil, Config{GatewayInternalAddr: "aws-arena-core:4568"})
+	vpc := ec2cp.VPC{ID: "vpc-1", Region: "us-east-1"}
+	subs := []ec2cp.Subnet{{ID: "sub-1", VpcID: "vpc-1", CidrBlock: "10.0.1.0/24", RouterIP: "10.0.1.1"}}
+	rtbs := []ec2cp.RouteTable{{ID: "rtb-1", VpcID: "vpc-1", IsMain: true, Routes: []ec2cp.Route{{DestinationCidrBlock: "pl-1", VpcEndpointID: "vpce-gw"}}}}
+	sgs := []ec2cp.SecurityGroup{
+		{ID: "sg-a", Ingress: []ec2cp.SGRule{{Protocol: "tcp", FromPort: 443, ToPort: 443, CidrIP: "10.0.1.0/24"}}},
+		{ID: "sg-b", Ingress: []ec2cp.SGRule{{Protocol: "tcp", FromPort: 443, ToPort: 443, CidrIP: "10.0.2.0/24"}}},
+	}
+
+	// Gateway VPCE + single Interface VPCE with TCP/443 SG must NOT mask the Interface VPCE SG,
+	// and TCP/443 rule must map to RouterIP:4568.
+	script, _ := r.buildVPCEScript(vpc, subs, rtbs, []ec2cp.VpcEndpoint{
+		{ID: "vpce-gw", VpcID: "vpc-1", ServiceName: "com.amazonaws.us-east-1.s3", Type: "Gateway"},
+		{ID: "vpce-if1", VpcID: "vpc-1", ServiceName: "com.amazonaws.us-east-1.kms", Type: "Interface", SubnetIDs: []string{"sub-1"}, SecurityGroupIDs: []string{"sg-a"}, ENIIP: "10.0.1.25"},
+	}, sgs, nil)
+	if !strings.Contains(script, "ip daddr 10.0.1.1 tcp dport 4568 ip saddr 10.0.1.0/24 accept") {
+		t.Fatalf("expected TCP/443 SG rule mapped to RouterIP:4568 without Gateway masking:\n%s", script)
+	}
+
+	// Two Interface VPCEs with distinct SGs sharing RouterIP:4568 must fail closed (drop without accept).
+	collScript, _ := r.buildVPCEScript(vpc, subs, nil, []ec2cp.VpcEndpoint{
+		{ID: "vpce-if1", VpcID: "vpc-1", ServiceName: "com.amazonaws.us-east-1.kms", Type: "Interface", SubnetIDs: []string{"sub-1"}, SecurityGroupIDs: []string{"sg-a"}, ENIIP: "10.0.1.25"},
+		{ID: "vpce-if2", VpcID: "vpc-1", ServiceName: "com.amazonaws.us-east-1.sqs", Type: "Interface", SubnetIDs: []string{"sub-1"}, SecurityGroupIDs: []string{"sg-b"}, ENIIP: "10.0.1.26"},
+	}, sgs, nil)
+	if strings.Contains(collScript, "ip daddr 10.0.1.1 tcp dport 4568 ip saddr") || !strings.Contains(collScript, "ip daddr 10.0.1.1 tcp dport 4568 drop") {
+		t.Fatalf("expected shared RouterIP:4568 with distinct SGs to fail closed:\n%s", collScript)
+	}
+}

@@ -506,7 +506,8 @@ func (s *Service) EvaluateRequestForAccount(ctx context.Context, sessionID, acco
 	}
 	acl, ipSets := s.getWebACL(ctx, sessionID, assoc.AccountID, assoc.Region, assoc.WebACLARN)
 	if acl == nil {
-		return false, 0, nil, ""
+		log.Printf("wafassoc: failing closed for %s (webACL=%s session=%s account=%s region=%s): WebACL unavailable", resourceARN, assoc.WebACLARN, sessionID, assoc.AccountID, assoc.Region)
+		return true, http.StatusServiceUnavailable, map[string]string{"Content-Type": "text/plain"}, "Service Unavailable: WAF evaluation unavailable"
 	}
 	rules := make([]Rule, len(acl.Rules))
 	copy(rules, acl.Rules)

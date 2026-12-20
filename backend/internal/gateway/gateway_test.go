@@ -616,3 +616,55 @@ func TestWriteServiceProtocolErrorAndUnsignedWebIdentity(t *testing.T) {
 		t.Fatalf("unsigned AssumeRoleWithWebIdentity GET failed: %d %s", getRec.Code, getRec.Body.String())
 	}
 }
+
+func TestInternalGatewayAuthenticatesVPCEAndRealSourceIPHeaders(t *testing.T) {
+	gw, _, sess, caller, _, _ := setupTestGateway(t)
+	gw.cfg.TrustInternalVPCE = true
+	gw.SetTunnelTokenFunc(func(sid string) string {
+		if sid == sess.ID {
+			return "tunnel-secret-xyz"
+		}
+		return ""
+	})
+	var gotVpce, gotIP string
+	gw.RegisterService("s3", handlerFunc(func(w http.ResponseWriter, r *http.Request, p *ParsedRequest, _ *sts.CallerIdentity) bool {
+		gotVpce = p.Context["aws:SourceVpce"]
+		gotIP = p.Context["aws:SourceIp"]
+		w.WriteHeader(http.StatusOK)
+		return true
+	}))
+
+	// 1. Missing tunnel token with X-Arena-Source-Vpce -> 403 AccessDenied.
+	reqNoTok := httptest.NewRequest(http.MethodGet, "/ok-bucket/obj", nil)
+	SignRequestV4(reqNoTok, nil, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	reqNoTok.Header.Set("X-Arena-Source-Vpce", "vpce-123")
+	recNoTok := httptest.NewRecorder()
+	gw.ServeHTTP(recNoTok, reqNoTok)
+	if recNoTok.Code != http.StatusForbidden || !strings.Contains(recNoTok.Body.String(), "AccessDenied") {
+		t.Fatalf("expected 403 AccessDenied without tunnel token, got %d: %s", recNoTok.Code, recNoTok.Body.String())
+	}
+
+	// 2. Wrong tunnel token with X-Arena-Real-Source-IP -> 403 AccessDenied.
+	reqBadTok := httptest.NewRequest(http.MethodGet, "/ok-bucket/obj", nil)
+	SignRequestV4(reqBadTok, nil, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	reqBadTok.Header.Set("X-Arena-Real-Source-IP", "10.0.1.50")
+	reqBadTok.Header.Set("X-Arena-Tunnel-Token", "wrong-token")
+	recBadTok := httptest.NewRecorder()
+	gw.ServeHTTP(recBadTok, reqBadTok)
+	if recBadTok.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 with wrong tunnel token, got %d: %s", recBadTok.Code, recBadTok.Body.String())
+	}
+
+	// 3. Valid tunnel token -> trusts X-Arena-Source-Vpce and unmapped X-Arena-Real-Source-IP.
+	reqOK := httptest.NewRequest(http.MethodGet, "/ok-bucket/obj", nil)
+	reqOK.RemoteAddr = "172.30.0.9:50000"
+	SignRequestV4(reqOK, nil, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "s3", time.Now().UTC())
+	reqOK.Header.Set("X-Arena-Source-Vpce", "vpce-123")
+	reqOK.Header.Set("X-Arena-Real-Source-IP", "::ffff:10.0.1.50")
+	reqOK.Header.Set("X-Arena-Tunnel-Token", "tunnel-secret-xyz")
+	recOK := httptest.NewRecorder()
+	gw.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK || gotVpce != "vpce-123" || gotIP != "10.0.1.50" {
+		t.Fatalf("expected 200 with vpce-123 & 10.0.1.50, got code=%d vpce=%q ip=%q", recOK.Code, gotVpce, gotIP)
+	}
+}

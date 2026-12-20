@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -389,5 +390,63 @@ func TestRoute53HealthCheckProberClearSessionMidFlightNoResurrect(t *testing.T) 
 	}
 	if notified.Load() {
 		t.Fatalf("expected no stale notifyChange after ClearSession mid-flight")
+	}
+}
+
+func TestRoute53ProberZonedIPv6PortsUnsupportedAndUpdatePortValidation(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "r53-fixes.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ec2Store := ec2cp.NewStore(st)
+	sid := "s-r53-fixes"
+	acct := "111111111111"
+
+	svc := NewService(ec2Store)
+	prober := NewHealthCheckProber(svc, time.Hour)
+	defer prober.StopAll()
+	svc.SetProber(prober)
+	c := &sts.CallerIdentity{SessionID: sid, AccountID: acct}
+
+	// Zoned IPv6 link-local / IMDS must be blocked.
+	for _, raw := range []string{"fe80::1%eth0", "fd00:ec2::254%eth0"} {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", raw, err)
+		}
+		if !isBlockedIP(addr, false) {
+			t.Fatalf("expected zoned IPv6 %q blocked", raw)
+		}
+	}
+
+	// Ports 8443 and 15001 must be blocked.
+	for _, port := range []int{8443, 15001} {
+		if err := validateHealthCheckConfig(HealthCheck{IPAddress: "10.0.1.10", Port: port, Type: "HTTP"}, false, true); err == nil {
+			t.Fatalf("expected port %d rejected", port)
+		}
+	}
+
+	// Unsupported probe types must NOT silently report healthy.
+	if ok, msg := prober.probeOne(ctx, HealthCheck{IPAddress: "10.0.1.10", Type: "CALCULATED"}); ok {
+		t.Fatalf("expected CALCULATED probe type not marked healthy, got ok=true (%s)", msg)
+	}
+
+	// updateHealthCheck must reject Port <= 0 with 400 InvalidInput.
+	createBody := `<CreateHealthCheckRequest><CallerReference>ref-upd</CallerReference><HealthCheckConfig><IPAddress>10.0.1.10</IPAddress><Port>8081</Port><Type>HTTP</Type></HealthCheckConfig></CreateHealthCheckRequest>`
+	cRec := httptest.NewRecorder()
+	svc.HandleAWS(cRec, httptest.NewRequest(http.MethodPost, "/2013-04-01/healthcheck", strings.NewReader(createBody)), &gateway.ParsedRequest{Service: "route53", Operation: "CreateHealthCheck", RawBody: []byte(createBody)}, c)
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("CreateHealthCheck: %d %s", cRec.Code, cRec.Body.String())
+	}
+	hcID := strings.TrimPrefix(cRec.Header().Get("Location"), "/2013-04-01/healthcheck/")
+	for _, badPort := range []string{"0", "-1"} {
+		updBody := `<UpdateHealthCheckRequest><Port>` + badPort + `</Port></UpdateHealthCheckRequest>`
+		uRec := httptest.NewRecorder()
+		svc.HandleAWS(uRec, httptest.NewRequest(http.MethodPost, "/2013-04-01/healthcheck/"+hcID, strings.NewReader(updBody)), &gateway.ParsedRequest{Service: "route53", Operation: "UpdateHealthCheck", RawBody: []byte(updBody)}, c)
+		if uRec.Code != http.StatusBadRequest || !strings.Contains(uRec.Body.String(), "InvalidInput") {
+			t.Fatalf("expected 400 InvalidInput for Port=%s, got %d %s", badPort, uRec.Code, uRec.Body.String())
+		}
 	}
 }

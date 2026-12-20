@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -14,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -101,6 +103,7 @@ type Gateway struct {
 	emu              *emulator.Manager
 	store            *db.Store
 	vpceLookup       func(vpceID string) *iam.PolicyDoc
+	tunnelTokenFn    func(sessionID string) string
 	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
 	accountValidator func(ctx context.Context, sessionID, accountID string) bool
 	postResponseHook      PostResponseHook
@@ -238,6 +241,14 @@ func (g *Gateway) SetVPCEPolicyLookup(fn func(vpceID string) *iam.PolicyDoc) {
 	g.vpceLookup = fn
 }
 
+// SetTunnelTokenFunc registers a per-session tunnel token lookup used to authenticate
+// X-Arena-Source-Vpce and X-Arena-Real-Source-IP headers on the internal VPC-facing listener.
+func (g *Gateway) SetTunnelTokenFunc(fn func(sessionID string) string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.tunnelTokenFn = fn
+}
+
 func (g *Gateway) SetSCPLookup(fn func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -360,18 +371,40 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Only trust X-Arena-Source-Vpce on the internal VPC-facing listener.
+	// Only trust X-Arena-Source-Vpce and X-Arena-Real-Source-IP on the internal VPC-facing listener,
+	// and authenticate them via X-Arena-Tunnel-Token when a tunnel token lookup is configured.
 	sourceVpce := ""
+	sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if g.cfg.TrustInternalVPCE {
 		sourceVpce = strings.TrimSpace(r.Header.Get("X-Arena-Source-Vpce"))
-		if sourceVpce != "" {
-			parsed.Context["aws:SourceVpce"] = sourceVpce
+		realIPRaw := strings.TrimSpace(r.Header.Get("X-Arena-Real-Source-IP"))
+		if sourceVpce != "" || realIPRaw != "" {
+			g.mu.RLock()
+			tokFn := g.tunnelTokenFn
+			g.mu.RUnlock()
+			if tokFn != nil {
+				expected := tokFn(sess.ID)
+				got := r.Header.Get("X-Arena-Tunnel-Token")
+				if expected == "" || got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+					writeProtocolError(w, parsed.Protocol, http.StatusForbidden, "AccessDenied", "missing or invalid tunnel token for internal VPC headers")
+					return
+				}
+			}
+			if sourceVpce != "" {
+				parsed.Context["aws:SourceVpce"] = sourceVpce
+			}
+			if realIPRaw != "" {
+				if addr, parseErr := netip.ParseAddr(realIPRaw); parseErr == nil {
+					sourceIP = addr.Unmap().String()
+				}
+			}
 		}
 	} else {
 		r.Header.Del("X-Arena-Source-Vpce")
+		r.Header.Del("X-Arena-Real-Source-IP")
+		r.Header.Del("X-Arena-Tunnel-Token")
 	}
 
-	sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if sourceIP != "" {
 		parsed.Context["aws:SourceIp"] = sourceIP
 	}

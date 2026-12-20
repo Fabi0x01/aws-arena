@@ -1285,7 +1285,11 @@ func (s *Service) updateHealthCheck(w http.ResponseWriter, r *http.Request, p *g
 	if req.FullyQualifiedDomainName != nil {
 		hc.FullyQualifiedDomainName = strings.TrimSpace(*req.FullyQualifiedDomainName)
 	}
-	if req.Port != nil && *req.Port > 0 {
+	if req.Port != nil {
+		if *req.Port <= 0 {
+			writeR53Error(w, http.StatusBadRequest, "InvalidInput", "invalid health check port")
+			return
+		}
 		hc.Port = *req.Port
 	}
 	if req.ResourcePath != nil {

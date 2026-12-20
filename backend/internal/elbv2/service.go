@@ -363,7 +363,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			suffix = "nlb"
 		}
 		dnsName := fmt.Sprintf("%s.%s.ingress.localhost", strings.ToLower(name), suffix)
-		existingLBs, _ := ListByAccount[LoadBalancer](ctx, s.store, sid, acct, "lb")
+		existingLBs, _ := ListByAccount[LoadBalancer](ctx, s.store, sid, "", "lb")
 		for _, ex := range existingLBs {
 			if sameRegion(ex.Region, reg) && strings.EqualFold(ex.DNSName, dnsName) {
 				writeELBError(w, http.StatusBadRequest, "DuplicateLoadBalancerName", "a load balancer with DNS name "+dnsName+" already exists")

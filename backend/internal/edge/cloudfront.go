@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -451,26 +453,41 @@ func (b *Bridge) fetchCFOrigin(ctx context.Context, sess *arena.Session, dist *C
 
 	switch origin.Kind {
 	case "s3":
+		bucket := strings.TrimSpace(origin.Target)
+		if bucket == "" || strings.ContainsAny(bucket, `/\`) || strings.Contains(bucket, "..") {
+			h := http.Header{"Content-Type": {"application/xml"}}
+			return http.StatusBadRequest, h, []byte(`<Error><Code>InvalidRequest</Code><Message>invalid S3 origin bucket</Message></Error>`), nil
+		}
+		rawKeyPath, rawQuery, hasQuery := strings.Cut(p, "?")
+		if hasTraversalOrBackslash(rawKeyPath) {
+			h := http.Header{"Content-Type": {"application/xml"}}
+			return http.StatusBadRequest, h, []byte(`<Error><Code>InvalidRequest</Code><Message>invalid S3 object path</Message></Error>`), nil
+		}
+		hadTrailingSlash := strings.HasSuffix(rawKeyPath, "/")
+		cleanKey := path.Clean("/" + rawKeyPath)
+		if hadTrailingSlash && cleanKey != "/" {
+			cleanKey += "/"
+		}
+		normP := cleanKey
+		if hasQuery {
+			normP += "?" + rawQuery
+		}
+		ownerAcct := sess.AccountID
+		distARN := ""
+		if dist != nil {
+			distARN = dist.ARN
+			if dist.AccountID != "" {
+				ownerAcct = dist.AccountID
+			}
+		}
 		// Enforce real OAC/OAI or anonymous bucket policy when S3PolicyEvaluator is wired.
 		b.mu.RLock()
 		s3Eval := b.s3PolicyEval
 		s3Override := b.s3FetchOverride
 		b.mu.RUnlock()
 		if s3Eval != nil {
-			distARN := ""
-			ownerAcct := sess.AccountID
-			if dist != nil {
-				distARN = dist.ARN
-				if dist.AccountID != "" {
-					ownerAcct = dist.AccountID
-				}
-			}
 			hasOACOrOAI := origin.OriginAccessControlID != "" || origin.OriginAccessIdentity != ""
-			keyPath := p
-			if idx := strings.IndexByte(keyPath, '?'); idx >= 0 {
-				keyPath = keyPath[:idx]
-			}
-			allowed, reason := s3Eval(ctx, sess.ID, ownerAcct, origin.Target, keyPath, distARN, hasOACOrOAI)
+			allowed, reason := s3Eval(ctx, sess.ID, ownerAcct, bucket, cleanKey, distARN, hasOACOrOAI)
 			if !allowed {
 				var esc bytes.Buffer
 				_ = xml.EscapeText(&esc, []byte(reason))
@@ -480,20 +497,20 @@ func (b *Bridge) fetchCFOrigin(ctx context.Context, sess *arena.Session, dist *C
 			}
 		}
 		if s3Override != nil {
-			return s3Override(ctx, sess, origin.Target, p)
+			return s3Override(ctx, sess, bucket, normP)
 		}
 		if b.gw == nil || b.getCaller == nil {
-			return http.StatusOK, http.Header{"Content-Type": {"text/plain"}}, []byte("origin:" + origin.Target + p), nil
+			return http.StatusOK, http.Header{"Content-Type": {"text/plain"}}, []byte("origin:" + bucket + normP), nil
 		}
-		caller := b.getCaller(sess.ID)
-		if caller == nil {
-			return http.StatusForbidden, http.Header{"Content-Type": {"text/plain"}}, nil, nil
+		caller, err := b.callerForAccount(ctx, sess.ID, sess.AccountID, ownerAcct)
+		if err != nil || caller == nil {
+			return http.StatusForbidden, http.Header{"Content-Type": {"text/plain"}}, []byte("cross-account origin read denied"), nil
 		}
 		reg := "us-east-1"
 		if dist != nil && dist.Region != "" {
 			reg = dist.Region
 		}
-		s3Path := "/" + strings.TrimPrefix(origin.Target, "/") + p
+		s3Path := "/" + bucket + normP
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, s3Path, bytes.NewReader(nil))
 		if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
 			req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
@@ -569,4 +586,27 @@ func buildCustomOriginURL(origin CFOriginDef, r *http.Request, p string) string 
 		host = fmt.Sprintf("%s:%d", target, port)
 	}
 	return scheme + "://" + host + p
+}
+
+func hasTraversalOrBackslash(rawPath string) bool {
+	check := func(s string) bool {
+		if strings.ContainsRune(s, '\\') {
+			return true
+		}
+		for _, seg := range strings.Split(s, "/") {
+			if seg == ".." {
+				return true
+			}
+		}
+		return false
+	}
+	if check(rawPath) {
+		return true
+	}
+	if dec, err := url.PathUnescape(rawPath); err == nil && dec != rawPath {
+		if check(dec) {
+			return true
+		}
+	}
+	return false
 }

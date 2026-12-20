@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -541,7 +542,7 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 				}
 			}
 		}
-		if s.rec != nil && s.rec.RouterForVPC(vpcID) == "" {
+		if s.rec != nil && s.rec.RouterForVPCSession(sid, vpcID) == "" {
 			_ = s.rec.ReconcileNow(ctx, sid)
 		}
 		s.ipMu.Lock()
@@ -867,7 +868,15 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 				}
 			}
 			if vpcID != "" && s.rec != nil && len(sgIDs) > 0 {
-				_ = s.rec.ApplyECSTaskSecurityGroups(ctx, sid, acct, cid, routerIP, sgIDs, allowRouterPorts)
+				if err := s.rec.ApplyECSTaskSecurityGroups(ctx, sid, acct, cid, routerIP, sgIDs, allowRouterPorts); err != nil {
+					log.Printf("ecs: failed applying security groups for task %s: %v", taskID, err)
+					for _, old := range task.ContainerIDs {
+						_ = s.docker.StopRemoveContainer(context.Background(), old)
+					}
+					_ = s.docker.StopRemoveContainer(context.Background(), cid)
+					s.dropCredToken(taskARN, credToken)
+					return failTask("CannotStartContainerError: failed applying security groups: " + err.Error())
+				}
 			}
 		}
 		task.ContainerIDs = append(task.ContainerIDs, cid)

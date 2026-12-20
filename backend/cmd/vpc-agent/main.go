@@ -36,6 +36,7 @@ const (
 type Config struct {
 	TunnelAddr          string
 	TunnelToken         string
+	VPCID               string
 	VPCEConfigPath      string
 	GatewayUpstream     string
 	IMDSAddr            string
@@ -333,6 +334,7 @@ func (a *Agent) startMetaProxy(addr, upstreamRaw string) (net.Listener, *http.Se
 		return nil, nil, err
 	}
 	token := a.cfg.TunnelToken
+	vpcID := a.cfg.VPCID
 	proxy := &httputil.ReverseProxy{
 		Transport: a.transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -342,9 +344,13 @@ func (a *Agent) startMetaProxy(addr, upstreamRaw string) (net.Listener, *http.Se
 			pr.Out.Header.Del("X-Arena-Real-Source-IP")
 			pr.Out.Header.Del("X-Arena-Tunnel-Token")
 			pr.Out.Header.Del("X-Arena-Source-Vpce")
+			pr.Out.Header.Del("X-Arena-Vpc-Id")
 			pr.Out.Header.Set("X-Arena-Real-Source-IP", peerIP)
 			if token != "" {
 				pr.Out.Header.Set("X-Arena-Tunnel-Token", token)
+			}
+			if vpcID != "" {
+				pr.Out.Header.Set("X-Arena-Vpc-Id", vpcID)
 			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -442,6 +448,7 @@ func (a *Agent) reloadVPCELocked() error {
 				pr.Out.Header.Del("X-Arena-Source-Vpce")
 				pr.Out.Header.Del("X-Arena-Tunnel-Token")
 				pr.Out.Header.Del("X-Arena-Real-Source-IP")
+				pr.Out.Header.Del("X-Arena-Vpc-Id")
 				if cur.vpceID != "" {
 					pr.Out.Header.Set("X-Arena-Source-Vpce", cur.vpceID)
 				}
@@ -489,6 +496,7 @@ func main() {
 	cfg := Config{
 		TunnelAddr:          envDefault("ARENA_TUNNEL_ADDR", defaultTunnelAddr),
 		TunnelToken:         os.Getenv("ARENA_TUNNEL_TOKEN"),
+		VPCID:               strings.TrimSpace(os.Getenv("ARENA_VPC_ID")),
 		VPCEConfigPath:      envDefault("ARENA_VPCE_CONFIG", defaultVPCEConfigPath),
 		GatewayUpstream:     envDefault("ARENA_GATEWAY_INTERNAL_URL", defaultGatewayUpstream),
 		IMDSAddr:            envDefault("ARENA_IMDS_ADDR", defaultIMDSAddr),

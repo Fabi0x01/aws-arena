@@ -303,3 +303,65 @@ func TestIMDSv2FullMetadataPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestIMDSv2VPCDisambiguationAndClearSession(t *testing.T) {
+	srv, sid, inst := setupM18IMDSFixture(t)
+	ctx := context.Background()
+
+	// Insert another running instance with the SAME PrivateIP in a different VPC/account.
+	_ = srv.ec2Store.Put(ctx, sid, "222222222222", "us-west-2", "instance", "i-other-vpc", ec2cp.Instance{
+		ID:         "i-other-vpc",
+		AccountID:  "222222222222",
+		Region:     "us-west-2",
+		VpcID:      "vpc-9999",
+		SubnetID:   "subnet-9999",
+		PrivateIP:  inst.PrivateIP,
+		HttpTokens: "optional",
+		State:      "running",
+	})
+
+	getID := func(vpcID string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/latest/meta-data/instance-id", nil)
+		req.RemoteAddr = "172.20.0.5:42000"
+		req.Header.Set("X-Arena-Real-Source-IP", inst.PrivateIP)
+		req.Header.Set("X-Arena-Tunnel-Token", "secret-tunnel-token-m18")
+		req.Header.Set("X-Arena-Vpc-Id", vpcID)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Scoped to vpc-9999 must resolve to i-other-vpc, NOT inst (vpc-1234).
+	if rec := getID("vpc-9999"); rec.Code != http.StatusOK || rec.Body.String() != "i-other-vpc" {
+		t.Fatalf("expected vpc-9999 -> i-other-vpc, got %d %q", rec.Code, rec.Body.String())
+	}
+	// Scoped to unknown vpc-0000 -> 403.
+	if rec := getID("vpc-0000"); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected vpc-0000 -> 403, got %d", rec.Code)
+	}
+
+	// ClearSession drops issued IMDSv2 tokens for sid.
+	tokReq := httptest.NewRequest(http.MethodPut, "/latest/api/token", nil)
+	tokReq.RemoteAddr = "172.20.0.5:42001"
+	tokReq.Header.Set("X-Arena-Real-Source-IP", inst.PrivateIP)
+	tokReq.Header.Set("X-Arena-Tunnel-Token", "secret-tunnel-token-m18")
+	tokReq.Header.Set("X-Arena-Vpc-Id", inst.VpcID)
+	tokReq.Header.Set("X-aws-ec2-metadata-token-ttl-seconds", "300")
+	tokRec := httptest.NewRecorder()
+	srv.ServeHTTP(tokRec, tokReq)
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("token fetch failed: %d %s", tokRec.Code, tokRec.Body.String())
+	}
+	srv.ClearSession(sid)
+	checkReq := httptest.NewRequest(http.MethodGet, "/latest/meta-data/instance-id", nil)
+	checkReq.RemoteAddr = "172.20.0.5:42002"
+	checkReq.Header.Set("X-Arena-Real-Source-IP", inst.PrivateIP)
+	checkReq.Header.Set("X-Arena-Tunnel-Token", "secret-tunnel-token-m18")
+	checkReq.Header.Set("X-Arena-Vpc-Id", inst.VpcID)
+	checkReq.Header.Set("X-aws-ec2-metadata-token", strings.TrimSpace(tokRec.Body.String()))
+	checkRec := httptest.NewRecorder()
+	srv.ServeHTTP(checkRec, checkReq)
+	if checkRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after ClearSession purged IMDSv2 token, got %d", checkRec.Code)
+	}
+}

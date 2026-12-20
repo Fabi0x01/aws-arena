@@ -3,6 +3,7 @@ package reconciler
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"net/url"
@@ -121,6 +122,8 @@ func (r *Reconciler) buildVPCEScript(
 	}
 	loIPs := map[string]bool{}
 	routesByKey := map[string]vpceRouteJSON{}
+	routeIsInterface := map[string]bool{}
+	vpceIDsByKey := map[string][]string{}
 	gwURL, _, _, upstreamOK := gatewayURLAndHost(r.cfg.GatewayInternalAddr)
 	validRegion := vpc.Region != "" && safeRegionRe.MatchString(vpc.Region)
 
@@ -139,18 +142,22 @@ func (r *Reconciler) buildVPCEScript(
 		}
 	}
 
-	addRoute := func(bindIP string, port int, vpceID string) {
+	addRoute := func(bindIP string, port int, vpceID string, isInterface bool) {
 		if !upstreamOK || bindIP == "" {
 			return
 		}
 		key := fmt.Sprintf("%s:%d", bindIP, port)
-		if _, exists := routesByKey[key]; !exists {
+		if !slices.Contains(vpceIDsByKey[key], vpceID) {
+			vpceIDsByKey[key] = append(vpceIDsByKey[key], vpceID)
+		}
+		if _, exists := routesByKey[key]; !exists || (isInterface && !routeIsInterface[key]) {
 			routesByKey[key] = vpceRouteJSON{
 				BindIP:   bindIP,
 				Port:     port,
 				VPCEID:   vpceID,
 				Upstream: gwURL,
 			}
+			routeIsInterface[key] = isInterface
 		}
 	}
 
@@ -203,10 +210,10 @@ func (r *Reconciler) buildVPCEScript(
 				continue
 			}
 			loIPs["169.254.169.253"] = true
-			addRoute("169.254.169.253", 4568, vpce.ID)
+			addRoute("169.254.169.253", 4568, vpce.ID, false)
 			sort.Strings(subIPs)
 			for _, ip := range subIPs {
-				addRoute(ip, 4568, vpce.ID)
+				addRoute(ip, 4568, vpce.ID, false)
 			}
 			if len(fqdns) > 0 {
 				var gwDNS []string
@@ -225,7 +232,7 @@ func (r *Reconciler) buildVPCEScript(
 			}
 			eniIP := addr.String()
 			loIPs[eniIP] = true
-			addRoute(eniIP, 4568, vpce.ID)
+			addRoute(eniIP, 4568, vpce.ID, true)
 			var subIPs []string
 			if len(vpce.SubnetIDs) == 0 {
 				for _, sub := range vpcSubs {
@@ -244,7 +251,7 @@ func (r *Reconciler) buildVPCEScript(
 			}
 			sort.Strings(subIPs)
 			for _, ip := range subIPs {
-				addRoute(ip, 4568, vpce.ID)
+				addRoute(ip, 4568, vpce.ID, true)
 			}
 			if vpce.PrivateDNSEnabled && len(fqdns) > 0 {
 				for _, d := range fqdns {
@@ -309,22 +316,58 @@ fi
 	// Build SG target list covering BOTH each Interface VPCE's ENI IP AND any sub.RouterIP:4568
 	// listener routed to that Interface VPCE (scoped to tcp dport <port> on RouterIP so DNS/other ports keep working).
 	type sgTarget struct {
-		bindIP  string
-		port    int
-		isENI   bool
-		sgs     []ec2cp.SecurityGroup
+		bindIP     string
+		port       int
+		isENI      bool
+		failClosed bool
+		sgs        []ec2cp.SecurityGroup
+	}
+	sgSignature := func(list []ec2cp.SecurityGroup) string {
+		ids := make([]string, 0, len(list))
+		for _, sg := range list {
+			ids = append(ids, sg.ID)
+		}
+		sort.Strings(ids)
+		return strings.Join(ids, ",")
 	}
 	var sgTargets []sgTarget
 	for _, rt := range routeList {
-		meta, ok := vpceSGByID[rt.VPCEID]
-		if !ok {
+		key := fmt.Sprintf("%s:%d", rt.BindIP, rt.Port)
+		if meta, ok := vpceSGByID[rt.VPCEID]; ok && rt.BindIP == meta.eniIP {
+			sgTargets = append(sgTargets, sgTarget{
+				bindIP: rt.BindIP,
+				port:   rt.Port,
+				isENI:  true,
+				sgs:    meta.sgs,
+			})
+			continue
+		}
+		var sgMetas []vpceSGMeta
+		sigs := map[string]bool{}
+		for _, id := range vpceIDsByKey[key] {
+			if meta, ok := vpceSGByID[id]; ok {
+				sgMetas = append(sgMetas, meta)
+				sigs[sgSignature(meta.sgs)] = true
+			}
+		}
+		if len(sgMetas) == 0 {
+			continue
+		}
+		if len(sigs) > 1 {
+			log.Printf("reconciler/vpce: multiple Interface VPCEs with distinct security groups share %s in %s; failing closed on shared listener", key, vpc.ID)
+			sgTargets = append(sgTargets, sgTarget{
+				bindIP:     rt.BindIP,
+				port:       rt.Port,
+				isENI:      false,
+				failClosed: true,
+			})
 			continue
 		}
 		sgTargets = append(sgTargets, sgTarget{
 			bindIP: rt.BindIP,
 			port:   rt.Port,
-			isENI:  rt.BindIP == meta.eniIP,
-			sgs:    meta.sgs,
+			isENI:  false,
+			sgs:    sgMetas[0].sgs,
 		})
 	}
 
@@ -336,6 +379,10 @@ fi
 		b.WriteString("nft flush table inet arena_vpce_sg\n")
 		declared := map[string]bool{}
 		for _, tgt := range sgTargets {
+			if tgt.failClosed {
+				fmt.Fprintf(&b, "nft add rule inet arena_vpce_sg input ip daddr %s tcp dport %d drop\n", tgt.bindIP, tgt.port)
+				continue
+			}
 			for _, sg := range tgt.sgs {
 				for _, rule := range sg.Ingress {
 					if rule.SourceSecurityGroupID == "" || declared[rule.SourceSecurityGroupID] || ec2cp.ValidateSafeID(rule.SourceSecurityGroupID) != nil {
@@ -360,6 +407,10 @@ fi
 		b.WriteString("nft add rule inet arena_vpce_sg input iif lo accept\n")
 		b.WriteString("nft add rule inet arena_vpce_sg input ct state established,related accept\n")
 		for _, tgt := range sgTargets {
+			if tgt.failClosed {
+				fmt.Fprintf(&b, "nft add rule inet arena_vpce_sg input ip daddr %s tcp dport %d drop\n", tgt.bindIP, tgt.port)
+				continue
+			}
 			for _, sg := range tgt.sgs {
 				for _, rule := range sg.Ingress {
 					if ec2cp.ValidateProtocol(rule.Protocol) != nil || ec2cp.ValidatePort(rule.FromPort) != nil || ec2cp.ValidatePort(rule.ToPort) != nil {
@@ -378,7 +429,7 @@ fi
 						srcMatch = fmt.Sprintf("ip saddr %s ", rule.CidrIP)
 					}
 					if !tgt.isENI {
-						if !ruleCoversTCPPort(rule, tgt.port) {
+						if !ruleCoversTCPPort(rule, tgt.port) && !ruleCoversTCPPort(rule, 443) {
 							continue
 						}
 						fmt.Fprintf(&b, "nft add rule inet arena_vpce_sg input ip daddr %s tcp dport %d %saccept\n", tgt.bindIP, tgt.port, srcMatch)

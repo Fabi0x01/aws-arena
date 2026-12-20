@@ -597,7 +597,7 @@ func (p *Pool) InvokeWithLayers(ctx context.Context, sid string, fn FunctionConf
 	}
 
 	if entry.vpcID != "" && p.rec != nil {
-		router := p.rec.RouterForVPC(entry.vpcID)
+		router := p.rec.RouterForVPCSession(sid, entry.vpcID)
 		if router == "" {
 			return nil, fmt.Errorf("VPC router not ready for %s", entry.vpcID)
 		}

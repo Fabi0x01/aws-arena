@@ -162,6 +162,14 @@ func (s *Service) fetchS3Zip(ctx context.Context, caller *sts.CallerIdentity, re
 	if !validS3BucketRe.MatchString(bucket) || strings.Contains(bucket, "..") {
 		return nil, fmt.Errorf("InvalidParameterValueException: invalid S3Bucket name: %q", bucket)
 	}
+	if strings.Contains(key, `\`) {
+		return nil, fmt.Errorf("InvalidParameterValueException: invalid S3Key: %q", key)
+	}
+	for _, seg := range strings.Split(key, "/") {
+		if seg == ".." {
+			return nil, fmt.Errorf("InvalidParameterValueException: invalid S3Key path segment: %q", key)
+		}
+	}
 	if reg == "" {
 		reg = "us-east-1"
 	}

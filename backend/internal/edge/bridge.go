@@ -62,9 +62,10 @@ type Bridge struct {
 	cfFetcher         CFFetcher
 	s3PolicyEval      S3PolicyEvaluator
 	s3FetchOverride   func(ctx context.Context, sess *arena.Session, bucket, path string) (int, http.Header, []byte, error)
-	albOriginOverride func(ctx context.Context, sess *arena.Session, target string, r *http.Request, body []byte, reqURI string) (int, http.Header, []byte, error)
-	getCaller         func(sessionID string) *sts.CallerIdentity
-	sm                *arena.SessionManager
+	albOriginOverride   func(ctx context.Context, sess *arena.Session, target string, r *http.Request, body []byte, reqURI string) (int, http.Header, []byte, error)
+	getCaller           func(sessionID string) *sts.CallerIdentity
+	assumeAccountCaller func(ctx context.Context, sessionID, accountID string) (*sts.CallerIdentity, error)
+	sm                  *arena.SessionManager
 	ttl               time.Duration
 
 	mu          sync.RWMutex
@@ -102,6 +103,36 @@ func (b *Bridge) SetSCPLookup(fn func(ctx context.Context, sessionID, accountID 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.scpLookup = fn
+}
+
+func (b *Bridge) SetAssumeAccountCaller(fn func(ctx context.Context, sessionID, accountID string) (*sts.CallerIdentity, error)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.assumeAccountCaller = fn
+}
+
+func (b *Bridge) callerForAccount(ctx context.Context, sid, sessionAcct, targetAcct string) (*sts.CallerIdentity, error) {
+	if targetAcct != "" && targetAcct != sessionAcct {
+		b.mu.RLock()
+		assumeFn := b.assumeAccountCaller
+		b.mu.RUnlock()
+		if assumeFn == nil {
+			return nil, fmt.Errorf("cross-account caller unavailable for account %s", targetAcct)
+		}
+		caller, err := assumeFn(ctx, sid, targetAcct)
+		if err != nil || caller == nil {
+			return nil, fmt.Errorf("assume caller for account %s: %w", targetAcct, err)
+		}
+		return caller, nil
+	}
+	if b.getCaller == nil {
+		return nil, fmt.Errorf("caller provider unavailable")
+	}
+	caller := b.getCaller(sid)
+	if caller == nil {
+		return nil, fmt.Errorf("no caller for session %s", sid)
+	}
+	return caller, nil
 }
 
 func (b *Bridge) SetALBProxy(fn ALBProxyFunc) {
@@ -284,7 +315,7 @@ func (b *Bridge) ServeAPIGW(w http.ResponseWriter, r *http.Request) {
 	if polFn != nil {
 		fnARN := fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", reg, acct, fnName)
 		sourceARN := fmt.Sprintf("arn:aws:execute-api:%s:%s:%s/%s/%s%s", reg, acct, apiID, stage, strings.ToUpper(r.Method), routePath)
-		if !polFn(r.Context(), sess.ID, acct, reg, fnARN, sourceARN) {
+		if !polFn(r.Context(), sess.ID, acct, reg, fnARN, sourceARN, acct) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"message":"Internal server error"}`))

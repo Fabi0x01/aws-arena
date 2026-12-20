@@ -188,7 +188,7 @@ func TestM18APIGWServeMultiRoutePolicyCORSAndWAF(t *testing.T) {
 	}
 
 	// 4. Lambda resource policy denied returns 500.
-	br.SetLambdaPolicyChecker(func(_ context.Context, _, _, _, gotFN, gotSrc string) bool {
+	br.SetLambdaPolicyChecker(func(_ context.Context, _, _, _, gotFN, gotSrc, _ string) bool {
 		return gotFN == fnARN && strings.Contains(gotSrc, "allowed-only")
 	})
 	reqDen := httptest.NewRequest(http.MethodGet, "http://orders.apigw.ingress.localhost/prod/orders/9", nil)
@@ -200,7 +200,7 @@ func TestM18APIGWServeMultiRoutePolicyCORSAndWAF(t *testing.T) {
 	}
 
 	// 5. Lambda resource policy allowed passes policy check (and hits Lambda service which returns 404 for missing fn).
-	br.SetLambdaPolicyChecker(func(_ context.Context, _, _, _, gotFN, gotSrc string) bool {
+	br.SetLambdaPolicyChecker(func(_ context.Context, _, _, _, gotFN, gotSrc, _ string) bool {
 		return gotFN == fnARN && gotSrc == "arn:aws:execute-api:us-east-1:111111111111:orders/prod/GET/orders/9"
 	})
 	rrAllow := httptest.NewRecorder()
@@ -528,7 +528,7 @@ func TestM18EdgeSecurityRegressions(t *testing.T) {
 		return false, 0, nil, ""
 	})
 	var gotPolARN, gotPolSrc string
-	br.SetLambdaPolicyChecker(func(_ context.Context, _, acctID, reg, fnARN, sourceARN string) bool {
+	br.SetLambdaPolicyChecker(func(_ context.Context, _, acctID, reg, fnARN, sourceARN, _ string) bool {
 		gotPolARN = fnARN
 		gotPolSrc = sourceARN
 		return false
@@ -608,5 +608,72 @@ func TestM18EdgeSecurityRegressions(t *testing.T) {
 	}
 	if isValidRedirectHost("evil.com\r\nX-Injected: 1") || isValidRedirectHost("evil.com/path") {
 		t.Fatalf("expected invalid redirect hosts rejected")
+	}
+}
+
+func TestM18CrossAccountAPIGWLambdaAndCFPathTraversal(t *testing.T) {
+	sess, _, _, _, _, _, br := setupM18EdgeEnv(t)
+	ctx := context.Background()
+
+	// 1. APIGW in account 111111111111 invoking Lambda ARN in account 222222222222 / eu-west-1
+	// passes (fnAcct=222222222222, fnReg=eu-west-1, sourceAccount=111111111111).
+	crossFN := "arn:aws:lambda:eu-west-1:222222222222:function:remote-fn"
+	br.SetAPIGWFetcher(func(_ context.Context, _, _, _, apiID string) (*APIGWConfig, error) {
+		if apiID == "xacct" {
+			return &APIGWConfig{
+				APIID:     "xacct",
+				AccountID: sess.AccountID,
+				Region:    "us-east-1",
+				Version:   "v2",
+				Stages:    map[string]bool{"$default": true},
+				Routes: []APIGWRouteDef{{
+					Method: "GET",
+					Path:   "/go",
+					Integration: &APIGWIntegration{
+						Type:                 "AWS_PROXY",
+						URI:                  "arn:aws:apigateway:eu-west-1:lambda:path/2015-03-31/functions/" + crossFN + "/invocations",
+						PayloadFormatVersion: "2.0",
+					},
+				}},
+			}, nil
+		}
+		return nil, nil
+	})
+	var gotAcct, gotReg, gotSrcAcct string
+	br.SetLambdaPolicyChecker(func(_ context.Context, _, fnAcct, fnReg, fnARN, _, srcAcct string) bool {
+		gotAcct, gotReg, gotSrcAcct = fnAcct, fnReg, srcAcct
+		return fnARN == crossFN
+	})
+	req := httptest.NewRequest(http.MethodGet, "http://xacct.apigw.ingress.localhost/go", nil)
+	req.Host = "xacct.apigw.ingress.localhost:8080"
+	rr := httptest.NewRecorder()
+	br.ServeAPIGW(rr, req)
+	if gotAcct != "222222222222" || gotReg != "eu-west-1" || gotSrcAcct != sess.AccountID {
+		t.Fatalf("expected cross-account policy check (222222222222, eu-west-1, %s), got (%s, %s, %s)", sess.AccountID, gotAcct, gotReg, gotSrcAcct)
+	}
+
+	// 2. CloudFront S3 origin rejects '..' and '\' and normalizes clean path before s3Eval.
+	var evalKey string
+	br.SetS3PolicyEvaluator(func(_ context.Context, _, _, _, key, _ string, _ bool) (bool, string) {
+		evalKey = key
+		return true, ""
+	})
+	dist := &CFDistribution{ID: "ETRAV", AccountID: sess.AccountID, Region: "us-east-1"}
+	br.s3FetchOverride = func(_ context.Context, _ *arena.Session, _, p string) (int, http.Header, []byte, error) {
+		return http.StatusOK, http.Header{"Content-Type": {"text/plain"}}, []byte("ok:" + p), nil
+	}
+	for _, bad := range []string{"/a/../secret", `/a\secret`, "/%2e%2e/secret"} {
+		st, _, _, _ := br.fetchCFOrigin(ctx, sess, dist, CFOriginDef{Kind: "s3", Target: "my-bucket"}, httptest.NewRequest(http.MethodGet, "/", nil), nil, bad)
+		if st != http.StatusBadRequest {
+			t.Fatalf("expected 400 for traversal/backslash path %q, got %d", bad, st)
+		}
+	}
+	st, _, body, _ := br.fetchCFOrigin(ctx, sess, dist, CFOriginDef{Kind: "s3", Target: "my-bucket"}, httptest.NewRequest(http.MethodGet, "/", nil), nil, "/dir//file.txt")
+	if st != http.StatusOK || evalKey != "/dir/file.txt" || string(body) != "ok:/dir/file.txt" {
+		t.Fatalf("expected normalized /dir/file.txt, got status=%d evalKey=%q body=%q", st, evalKey, string(body))
+	}
+	stBadBkt, _, _, _ := br.fetchCFOrigin(ctx, sess, dist, CFOriginDef{Kind: "s3", Target: "../bad"}, httptest.NewRequest(http.MethodGet, "/", nil), nil, "/ok")
+	if stBadBkt != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid S3 bucket, got %d", stBadBkt)
 	}
 }

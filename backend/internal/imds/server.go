@@ -22,6 +22,7 @@ import (
 )
 
 type tokenEntry struct {
+	sessionID  string
 	instanceID string
 	expiresAt  time.Time
 }
@@ -49,11 +50,23 @@ func NewServer(ec2Store *ec2cp.Store, iamStore *iam.Store, stsSvc *sts.Service, 
 }
 
 // SetTunnelTokenFunc registers a per-session token lookup used to authenticate
-// X-Arena-Real-Source-IP forwarded by vpc-agent over X-Arena-Tunnel-Token.
+// X-Arena-Real-Source-IP and X-Arena-Vpc-Id forwarded by vpc-agent over X-Arena-Tunnel-Token.
 func (s *Server) SetTunnelTokenFunc(fn func(sessionID string) string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tunnelTokenFn = fn
+}
+
+// ClearSession removes all IMDSv2 tokens issued for sid (and any expired tokens).
+func (s *Server) ClearSession(sid string) {
+	now := time.Now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for tok, ent := range s.tokens {
+		if ent.sessionID == sid || now.After(ent.expiresAt) {
+			delete(s.tokens, tok)
+		}
+	}
 }
 
 func (s *Server) lookupCallerInstance(r *http.Request) (string, *ec2cp.Instance) {
@@ -68,6 +81,7 @@ func (s *Server) lookupCallerInstance(r *http.Request) (string, *ec2cp.Instance)
 	if err != nil {
 		ip = r.RemoteAddr
 	}
+	vpcID := ""
 	s.mu.RLock()
 	tokFn := s.tunnelTokenFn
 	s.mu.RUnlock()
@@ -80,11 +94,12 @@ func (s *Server) lookupCallerInstance(r *http.Request) (string, *ec2cp.Instance)
 					ip = addr.Unmap().String()
 				}
 			}
+			vpcID = strings.TrimSpace(r.Header.Get("X-Arena-Vpc-Id"))
 		}
 	}
 	insts, _ := ec2cp.ListTyped[ec2cp.Instance](r.Context(), s.ec2Store, sid, "instance")
 	for _, i := range insts {
-		if i.PrivateIP == ip && i.State == "running" {
+		if i.PrivateIP == ip && i.State == "running" && (vpcID == "" || i.VpcID == vpcID) {
 			cp := i
 			return sid, &cp
 		}
@@ -109,7 +124,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = rand.Read(b[:])
 		tok := hex.EncodeToString(b[:])
 		s.mu.Lock()
-		s.tokens[tok] = tokenEntry{instanceID: inst.ID, expiresAt: time.Now().UTC().Add(time.Duration(ttl) * time.Second)}
+		s.tokens[tok] = tokenEntry{sessionID: sid, instanceID: inst.ID, expiresAt: time.Now().UTC().Add(time.Duration(ttl) * time.Second)}
 		s.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(tok))

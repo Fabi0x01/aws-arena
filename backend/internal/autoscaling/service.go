@@ -1092,7 +1092,16 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		g.DesiredCapacity = 0
 		_ = s.reconcileCapacity(ctx, sid, g, "Deleting AutoScalingGroup.")
+		var alarmsToDelete []string
+		for _, pol := range g.Policies {
+			if pol.AlarmARN != "" {
+				alarmsToDelete = append(alarmsToDelete, pol.AlarmARN)
+			}
+		}
 		_ = s.ec2Store.Delete(ctx, sid, asgKind, asgKey(acct, reg, g.Name))
+		for _, alarmARN := range alarmsToDelete {
+			s.deleteTargetTrackingAlarm(ctx, reg, caller, alarmARN)
+		}
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<DeleteAutoScalingGroupResponse xmlns="%s"></DeleteAutoScalingGroupResponse>`, xmlNS))
 		return true
 

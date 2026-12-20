@@ -212,6 +212,7 @@ func main() {
 	var asgSvc *autoscaling.Service
 	var route53Svc *route53.Service
 	var wafAssocSvc *wafassoc.Service
+	var imdsSrv *imds.Server
 	var sniCertMu sync.Mutex
 	sniCertCache := make(map[string]*tls.Certificate)
 
@@ -251,6 +252,9 @@ func main() {
 		}
 		if wafAssocSvc != nil {
 			wafAssocSvc.ClearSession(sid)
+		}
+		if imdsSrv != nil {
+			imdsSrv.ClearSession(sid)
 		}
 		elbv2Svc.ClearSession(sid)
 		sniCertMu.Lock()
@@ -417,6 +421,13 @@ func main() {
 	internalGW.SetSCPLookup(scpLookup)
 	internalGW.SetAccountValidator(acctValidator)
 	internalGW.SetResponseTransform(respTransform)
+	internalGW.SetTunnelTokenFunc(rec.TunnelToken)
+	r53Prober.SetAirGappedCheck(func(sid string) bool {
+		if sess := sm.Active(); sess != nil && sess.ID == sid {
+			return sess.AirGapped
+		}
+		return false
+	})
 	ecsSvc.SetGateway(gw)
 	ecsSvc.SetTunnelTokenFunc(rec.TunnelToken)
 	asgSvc.SetGateway(gw)
@@ -454,15 +465,34 @@ func main() {
 		defaultCallersMu.Unlock()
 		return id
 	}
+	assumeAccountCaller := func(actx context.Context, sid, acct string) (*sts.CallerIdentity, error) {
+		caller := seedCaller(sid)
+		if caller == nil {
+			return nil, fmt.Errorf("no seed caller for session %s", sid)
+		}
+		roleARN := fmt.Sprintf("arn:aws:iam::%s:role/OrganizationAccountAccessRole", acct)
+		assumed, err := stsSvc.AssumeRoleInternal(actx, caller, roleARN, "arena-bridge", "", "", 900)
+		if err != nil || assumed == nil {
+			return nil, fmt.Errorf("failed assuming %s for session %s: %w", roleARN, sid, err)
+		}
+		return assumed, nil
+	}
 
 	wafAssocSvc.SetWAFDataFetcher(func(fctx context.Context, sid, acctID, reg, webACLARN string) (*wafassoc.WebACLData, map[string]*wafassoc.IPSetData, error) {
 		caller := seedCaller(sid)
 		if caller == nil {
-			return nil, nil, nil
+			return nil, nil, fmt.Errorf("no seed caller for session %s", sid)
+		}
+		if acctID != "" && acctID != caller.AccountID {
+			var err error
+			caller, err = assumeAccountCaller(fctx, sid, acctID)
+			if err != nil || caller == nil {
+				return nil, nil, fmt.Errorf("assume caller for WAF account %s: %w", acctID, err)
+			}
 		}
 		_, arnReg, scope, _, name, id, ok := wafassoc.ParseWAFARN(webACLARN)
 		if !ok {
-			return nil, nil, nil
+			return nil, nil, fmt.Errorf("invalid WebACL ARN: %s", webACLARN)
 		}
 		if arnReg != "" {
 			reg = arnReg
@@ -470,39 +500,48 @@ func main() {
 		if scope == "CLOUDFRONT" {
 			reg = "us-east-1"
 		}
-		doWAF := func(target string, payload any) ([]byte, int) {
-			raw, _ := json.Marshal(payload)
+		doWAF := func(c *sts.CallerIdentity, targetRegion, target string, payload any) ([]byte, int, error) {
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				return nil, 0, err
+			}
 			req, err := http.NewRequestWithContext(fctx, http.MethodPost, "/", bytes.NewReader(raw))
 			if err != nil {
-				return nil, 0
+				return nil, 0, err
 			}
 			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
 			req.Header.Set("X-Amz-Target", target)
-			if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
-				req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+			if strings.HasPrefix(c.AccessKeyID, "ASIA") && c.SessionToken != "" {
+				req.Header.Set("X-Amz-Security-Token", c.SessionToken)
 			}
-			gateway.SignRequestV4(req, raw, caller.AccessKeyID, caller.SecretAccessKey, reg, "wafv2", time.Now().UTC())
+			gateway.SignRequestV4(req, raw, c.AccessKeyID, c.SecretAccessKey, targetRegion, "wafv2", time.Now().UTC())
 			rec := httptest.NewRecorder()
 			gw.ServeHTTP(rec, req)
-			return rec.Body.Bytes(), rec.Code
+			return rec.Body.Bytes(), rec.Code, nil
 		}
-		body, code := doWAF("AWSWAF_20190729.GetWebACL", map[string]string{
+		body, code, err := doWAF(caller, reg, "AWSWAF_20190729.GetWebACL", map[string]string{
 			"Scope": scope,
 			"Name":  name,
 			"Id":    id,
 		})
-		if code >= 400 || len(body) == 0 {
-			return nil, nil, nil
+		if err != nil {
+			return nil, nil, fmt.Errorf("GetWebACL %s: %w", webACLARN, err)
+		}
+		if code < 200 || code >= 300 || len(body) == 0 {
+			return nil, nil, fmt.Errorf("GetWebACL %s failed with HTTP %d", webACLARN, code)
 		}
 		acl, err := wafassoc.ParseWebACLJSON(body)
 		if err != nil || acl == nil {
-			return nil, nil, err
+			if err == nil {
+				err = fmt.Errorf("empty WebACL payload")
+			}
+			return nil, nil, fmt.Errorf("parse WebACL %s: %w", webACLARN, err)
 		}
 		ipSets := make(map[string]*wafassoc.IPSetData)
 		for _, ipARN := range wafassoc.CollectReferencedIPSetARNs(acl) {
-			_, ipReg, ipScope, _, ipName, ipID, ok := wafassoc.ParseWAFARN(ipARN)
+			ipAcct, ipReg, ipScope, _, ipName, ipID, ok := wafassoc.ParseWAFARN(ipARN)
 			if !ok {
-				continue
+				return nil, nil, fmt.Errorf("invalid referenced IPSet ARN: %s", ipARN)
 			}
 			if ipReg == "" {
 				ipReg = reg
@@ -510,17 +549,33 @@ func main() {
 			if ipScope == "CLOUDFRONT" {
 				ipReg = "us-east-1"
 			}
-			ipBody, ipCode := doWAF("AWSWAF_20190729.GetIPSet", map[string]string{
+			ipCaller := caller
+			if ipAcct != "" && ipAcct != caller.AccountID {
+				var aErr error
+				ipCaller, aErr = assumeAccountCaller(fctx, sid, ipAcct)
+				if aErr != nil || ipCaller == nil {
+					return nil, nil, fmt.Errorf("assume caller for IPSet account %s: %w", ipAcct, aErr)
+				}
+			}
+			ipBody, ipCode, ipErr := doWAF(ipCaller, ipReg, "AWSWAF_20190729.GetIPSet", map[string]string{
 				"Scope": ipScope,
 				"Name":  ipName,
 				"Id":    ipID,
 			})
-			if ipCode >= 400 || len(ipBody) == 0 {
-				continue
+			if ipErr != nil {
+				return nil, nil, fmt.Errorf("GetIPSet %s: %w", ipARN, ipErr)
 			}
-			if parsedSet, pErr := wafassoc.ParseIPSetJSON(ipBody); pErr == nil && parsedSet != nil {
-				ipSets[ipARN] = parsedSet
+			if ipCode < 200 || ipCode >= 300 || len(ipBody) == 0 {
+				return nil, nil, fmt.Errorf("GetIPSet %s failed with HTTP %d", ipARN, ipCode)
 			}
+			parsedSet, pErr := wafassoc.ParseIPSetJSON(ipBody)
+			if pErr != nil || parsedSet == nil {
+				if pErr == nil {
+					pErr = fmt.Errorf("empty IPSet payload")
+				}
+				return nil, nil, fmt.Errorf("parse IPSet %s: %w", ipARN, pErr)
+			}
+			ipSets[ipARN] = parsedSet
 		}
 		return acl, ipSets, nil
 	})
@@ -528,8 +583,9 @@ func main() {
 	edgeBridge = edge.NewBridge(lambdaSvc, elbv2Svc, gw, seedCaller, sm)
 	edgeBridge.SetAuth(stsSvc, eval)
 	edgeBridge.SetSCPLookup(scpLookup)
+	edgeBridge.SetAssumeAccountCaller(assumeAccountCaller)
 	edgeBridge.SetWAFEvaluator(wafAssocSvc.EvaluateRequestForAccount)
-	edgeBridge.SetLambdaPolicyChecker(func(pctx context.Context, sid, acctID, reg, fnARN, sourceARN string) bool {
+	edgeBridge.SetLambdaPolicyChecker(func(pctx context.Context, sid, acctID, reg, fnARN, sourceARN, sourceAccount string) bool {
 		dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
 			AccountID:    acctID,
 			PrincipalARN: "apigateway.amazonaws.com",
@@ -537,7 +593,7 @@ func main() {
 			Resource:     fnARN,
 			Context: map[string]string{
 				"aws:SourceArn":     sourceARN,
-				"aws:SourceAccount": acctID,
+				"aws:SourceAccount": sourceAccount,
 			},
 		})
 		return dec.Allowed
@@ -567,7 +623,14 @@ func main() {
 	edgeBridge.SetAPIGWFetcher(func(fctx context.Context, sid, acctID, reg, apiID string) (*edge.APIGWConfig, error) {
 		caller := seedCaller(sid)
 		if caller == nil {
-			return nil, nil
+			return nil, fmt.Errorf("no seed caller for session %s", sid)
+		}
+		if acctID != "" && acctID != caller.AccountID {
+			var err error
+			caller, err = assumeAccountCaller(fctx, sid, acctID)
+			if err != nil || caller == nil {
+				return nil, fmt.Errorf("assume caller for APIGW account %s: %w", acctID, err)
+			}
 		}
 		doGet := func(path string) ([]byte, int) {
 			req, err := http.NewRequestWithContext(fctx, http.MethodGet, path, bytes.NewReader(nil))
@@ -895,18 +958,6 @@ func main() {
 			}
 		}
 	}
-	assumeAccountCaller := func(actx context.Context, sid, acct string) (*sts.CallerIdentity, error) {
-		caller := seedCaller(sid)
-		if caller == nil {
-			return nil, fmt.Errorf("no seed caller for session %s", sid)
-		}
-		roleARN := fmt.Sprintf("arn:aws:iam::%s:role/OrganizationAccountAccessRole", acct)
-		assumed, err := stsSvc.AssumeRoleInternal(actx, caller, roleARN, "arena-bridge", "", "", 900)
-		if err != nil || assumed == nil {
-			return nil, fmt.Errorf("failed assuming %s for session %s: %w", roleARN, sid, err)
-		}
-		return assumed, nil
-	}
 	accountRegionsFn := func(sid string) []string {
 		if sess := sm.Active(); sess != nil && sess.ID == sid {
 			return sess.Regions
@@ -1096,7 +1147,7 @@ func main() {
 		SSM:           ssmSvc,
 		DefaultCaller: seedCaller,
 	})
-	imdsSrv := imds.NewServer(ec2Store, iamStore, stsSvc, func() string {
+	imdsSrv = imds.NewServer(ec2Store, iamStore, stsSvc, func() string {
 		if s := sm.Active(); s != nil {
 			return s.ID
 		}
@@ -1420,7 +1471,7 @@ func main() {
 	}
 	go func() {
 		log.Printf("Ingress HTTPS listener (local CA + ACM SNI) on %s", ingressTLSAddr)
-		srv := &http.Server{Addr: ingressTLSAddr, Handler: hostRouter, TLSConfig: ingressTLSConfig}
+		srv := &http.Server{Addr: ingressTLSAddr, Handler: hostRouter, TLSConfig: ingressTLSConfig, ReadHeaderTimeout: 10 * time.Second}
 		log.Fatal(srv.ListenAndServeTLS("", ""))
 	}()
 	log.Printf("AWS Arena Portal & Console router listening on :8080")

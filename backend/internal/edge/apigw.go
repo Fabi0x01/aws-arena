@@ -53,7 +53,7 @@ type APIGWConfig struct {
 }
 
 type APIGWFetcher func(ctx context.Context, sessionID, accountID, region, apiID string) (*APIGWConfig, error)
-type LambdaPolicyChecker func(ctx context.Context, sessionID, accountID, region, fnARN, sourceARN string) bool
+type LambdaPolicyChecker func(ctx context.Context, sessionID, accountID, region, fnARN, sourceARN, sourceAccount string) bool
 type WAFEvaluator func(ctx context.Context, sessionID, accountID, resourceARN string, r *http.Request, body []byte) (blocked bool, status int, headers map[string]string, respBody string)
 
 type cachedAPIGW struct {
@@ -405,12 +405,12 @@ func ExtractLambdaARNOrName(uri string) (fnARN, fnName string) {
 	return fnARN, fnName
 }
 
-func extractARNAccountID(arn string) string {
+func extractARNRegionAccount(arn string) (reg, acct string) {
 	parts := strings.Split(arn, ":")
-	if len(parts) >= 5 && parts[0] == "arn" && parts[4] != "" {
-		return parts[4]
+	if len(parts) >= 5 && parts[0] == "arn" {
+		return parts[3], parts[4]
 	}
-	return ""
+	return "", ""
 }
 
 func isValidHeaderKV(k, v string) bool {
@@ -569,13 +569,16 @@ func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, se
 		if fnARN == "" {
 			fnARN = fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", reg, acct, fnName)
 		}
+		fnReg, fnAcct := extractARNRegionAccount(fnARN)
+		if fnReg == "" {
+			fnReg = reg
+		}
+		if fnAcct == "" {
+			fnAcct = acct
+		}
 		if polFn != nil {
-			fnAcct := extractARNAccountID(fnARN)
-			if fnAcct == "" {
-				fnAcct = acct
-			}
 			sourceARN := fmt.Sprintf("arn:aws:execute-api:%s:%s:%s/%s/%s%s", reg, acct, apiID, stage, strings.ToUpper(r.Method), routePath)
-			if !polFn(r.Context(), sess.ID, fnAcct, reg, fnARN, sourceARN) {
+			if !polFn(r.Context(), sess.ID, fnAcct, fnReg, fnARN, sourceARN, acct) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = w.Write([]byte(`{"message":"Internal server error"}`))
@@ -591,7 +594,7 @@ func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, se
 			}
 		}
 		event := buildAPIGWEvent(formatVer, apiID, acct, stage, rt.Path, routePath, r, rawBody, params)
-		res, err := b.lambdaSvc.Invoke(r.Context(), sess.ID, acct, reg, fnName, event, "RequestResponse", "")
+		res, err := b.lambdaSvc.Invoke(r.Context(), sess.ID, fnAcct, fnReg, fnName, event, "RequestResponse", "")
 		if err != nil {
 			status := http.StatusBadGateway
 			if strings.Contains(err.Error(), "ResourceNotFoundException") {

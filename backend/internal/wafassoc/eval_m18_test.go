@@ -496,4 +496,13 @@ func TestM18WAFSecurityHardening(t *testing.T) {
 	if b, _, _, _ := svc.EvaluateRequestForAccount(ctx, callerA.SessionID, callerA.AccountID, albStale, req, nil); !b {
 		t.Fatalf("expected stale cached ACL preserved on transient fetch error")
 	}
+
+	// 5. Cold cache + fetch failure fails closed with 503.
+	albCold := "arn:aws:elasticloadbalancing:us-east-1:111111111111:loadbalancer/app/cold/5"
+	aclCold := "arn:aws:wafv2:us-east-1:111111111111:regional/webacl/cold/5"
+	_ = associate(t, svc, callerA, aclCold, albCold, "us-east-1")
+	blockedCold, statusCold, _, _ := svc.EvaluateRequestForAccount(ctx, callerA.SessionID, callerA.AccountID, albCold, req, nil)
+	if !blockedCold || statusCold != http.StatusServiceUnavailable {
+		t.Fatalf("expected cold-cache fetch failure to fail closed with 503, got blocked=%v status=%d", blockedCold, statusCold)
+	}
 }
