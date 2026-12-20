@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -691,7 +692,7 @@ func (s *Service) ensureTargetTrackingAlarm(ctx context.Context, sid, acct, reg 
 	body := []byte(form.Encode())
 	req, err := http.NewRequestWithContext(gateway.WithInternalCall(ctx), http.MethodPost, "/", bytes.NewReader(body))
 	if err != nil {
-		return alarmARN, err
+		return "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	if caller.SessionToken != "" {
@@ -700,7 +701,52 @@ func (s *Service) ensureTargetTrackingAlarm(ctx context.Context, sid, acct, reg 
 	gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, reg, "monitoring", time.Now().UTC())
 	rr := httptest.NewRecorder()
 	gw.ServeHTTP(rr, req)
+	if rr.Code < 200 || rr.Code >= 300 {
+		msg := strings.TrimSpace(rr.Body.String())
+		if len(msg) > 256 {
+			msg = msg[:256]
+		}
+		return "", fmt.Errorf("PutMetricAlarm failed with status %d: %s", rr.Code, msg)
+	}
 	return alarmARN, nil
+}
+
+func (s *Service) deleteTargetTrackingAlarm(ctx context.Context, reg string, caller *sts.CallerIdentity, alarmARN string) {
+	if alarmARN == "" {
+		return
+	}
+	s.cbMu.RLock()
+	gw := s.gw
+	s.cbMu.RUnlock()
+	if gw == nil || caller == nil || caller.AccessKeyID == "" {
+		return
+	}
+	const marker = ":alarm:"
+	idx := strings.Index(alarmARN, marker)
+	if idx < 0 {
+		return
+	}
+	alarmName := alarmARN[idx+len(marker):]
+	if alarmName == "" {
+		return
+	}
+	form := url.Values{
+		"Action":              {"DeleteAlarms"},
+		"Version":             {"2010-08-01"},
+		"AlarmNames.member.1": {alarmName},
+	}
+	body := []byte(form.Encode())
+	req, err := http.NewRequestWithContext(gateway.WithInternalCall(ctx), http.MethodPost, "/", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if caller.SessionToken != "" {
+		req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+	}
+	gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, reg, "monitoring", time.Now().UTC())
+	rr := httptest.NewRecorder()
+	gw.ServeHTTP(rr, req)
 }
 
 func (s *Service) checkCooldown(g *Group, pol *ScalingPolicy) error {
@@ -1122,8 +1168,13 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			}
 		}
 		if pType == "TargetTrackingScaling" {
-			alarmARN, _ := s.ensureTargetTrackingAlarm(ctx, sid, acct, reg, caller, g, &pol)
-			pol.AlarmARN = alarmARN
+			alarmARN, err := s.ensureTargetTrackingAlarm(ctx, sid, acct, reg, caller, g, &pol)
+			if err != nil {
+				log.Printf("autoscaling: failed to ensure target tracking alarm for %s/%s: %v", g.Name, pol.PolicyName, err)
+				pol.AlarmARN = ""
+			} else {
+				pol.AlarmARN = alarmARN
+			}
 			if replaced {
 				for i := range g.Policies {
 					if g.Policies[i].PolicyName == pName {
@@ -1241,6 +1292,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeASGError(w, http.StatusBadRequest, "ValidationError", "Instance "+instID+" is not part of an Auto Scaling group in this account/region")
 			return true
 		}
+		if shouldDecrement && g.DesiredCapacity <= g.MinSize {
+			writeASGError(w, http.StatusBadRequest, "ValidationError", fmt.Sprintf("Cannot decrement desired capacity below MinSize (%d) for AutoScalingGroup %s", g.MinSize, g.Name))
+			return true
+		}
 		var inst ec2cp.Instance
 		if iok, _ := s.ec2Store.Get(ctx, sid, "instance", instID, &inst); iok {
 			inst.State = "terminated"
@@ -1259,7 +1314,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		g.InstanceIDs = nextIDs
 		delete(g.UnhealthyInstances, instID)
-		if shouldDecrement && g.DesiredCapacity > g.MinSize {
+		if shouldDecrement {
 			g.DesiredCapacity--
 		}
 		cause := fmt.Sprintf("Instance %s terminated via TerminateInstanceInAutoScalingGroup (decrement=%t).", instID, shouldDecrement)
@@ -1267,6 +1322,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		act := g.Activities[0]
 		if !shouldDecrement {
 			if err := s.reconcileCapacity(ctx, sid, g, "Replacing terminated instance: "+instID); err != nil {
+				_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
 				writeASGError(w, http.StatusBadRequest, "ValidationError", err.Error())
 				return true
 			}
@@ -1308,14 +1364,20 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeASGError(w, http.StatusBadRequest, "ValidationError", "AutoScalingGroup name not found: "+name)
 			return true
 		}
+		var removedAlarms []string
 		next := make([]ScalingPolicy, 0, len(g.Policies))
 		for _, pol := range g.Policies {
 			if pol.PolicyName != pName {
 				next = append(next, pol)
+			} else if pol.AlarmARN != "" {
+				removedAlarms = append(removedAlarms, pol.AlarmARN)
 			}
 		}
 		g.Policies = next
 		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
+		for _, alarmARN := range removedAlarms {
+			s.deleteTargetTrackingAlarm(ctx, reg, caller, alarmARN)
+		}
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<DeletePolicyResponse xmlns="%s"></DeletePolicyResponse>`, xmlNS))
 		return true
 

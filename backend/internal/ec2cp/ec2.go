@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
@@ -107,6 +108,7 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 			UserData:              f.Get("UserData"),
 			HttpTokens:            tokens,
 			State:                 "running",
+			LaunchTime:            time.Now().UTC().Format(time.RFC3339Nano),
 			Tags:                  parseTagSpecs(f),
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "instance", inst.ID, inst)

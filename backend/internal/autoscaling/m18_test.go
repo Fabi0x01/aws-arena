@@ -12,9 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
@@ -204,21 +208,18 @@ func TestM18ASGTerminateSetHealthCooldownAndTargetTracking(t *testing.T) {
 		t.Fatalf("expected desired=1 len=1, got desired=%d ids=%v", g.DesiredCapacity, g.InstanceIDs)
 	}
 
-	// Decrementing when already at MinSize clamps desired at MinSize (1).
+	// Decrementing when already at MinSize returns 400 ValidationError and keeps the instance.
 	remID := g.InstanceIDs[0]
-	callASGAs(t, svc, c1, "TerminateInstanceInAutoScalingGroup", url.Values{
+	minRec := callASGAs(t, svc, c1, "TerminateInstanceInAutoScalingGroup", url.Values{
 		"InstanceId":                     {remID},
 		"ShouldDecrementDesiredCapacity": {"true"},
 	})
-	g, _ = svc.loadOwnedGroup(ctx, sid, c1.AccountID, "us-east-1", "ops-asg")
-	if g.DesiredCapacity != 1 {
-		t.Fatalf("expected DesiredCapacity clamped at MinSize=1, got %d", g.DesiredCapacity)
+	if minRec.Code != http.StatusBadRequest || !strings.Contains(minRec.Body.String(), "ValidationError") {
+		t.Fatalf("expected 400 ValidationError when decrementing at MinSize, got %d %s", minRec.Code, minRec.Body.String())
 	}
-	// Self-healing restores MinSize=1 instance.
-	svc.ReconcileNow(ctx, sid)
 	g, _ = svc.loadOwnedGroup(ctx, sid, c1.AccountID, "us-east-1", "ops-asg")
-	if len(g.InstanceIDs) != 1 {
-		t.Fatalf("expected MinSize=1 restored, got %v", g.InstanceIDs)
+	if g.DesiredCapacity != 1 || len(g.InstanceIDs) != 1 || g.InstanceIDs[0] != remID {
+		t.Fatalf("expected group unchanged after MinSize ValidationError, got desired=%d ids=%v", g.DesiredCapacity, g.InstanceIDs)
 	}
 
 	// ShouldDecrementDesiredCapacity=false replaces immediately without decrementing desired.
@@ -285,5 +286,173 @@ func TestM18ASGStopSessionDrainNoLeak(t *testing.T) {
 	}
 	if got := runtime.NumGoroutine(); got > base {
 		t.Fatalf("expected goroutines drained to <=%d, got %d", base, got)
+	}
+}
+
+type funcMonHandler func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool
+
+func (f funcMonHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+	return f(w, r, p, caller)
+}
+
+func TestM18ASGAlarmFailureDeleteAndTerminatePersistOnReconcileErr(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "asg-m18-alarm.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	store := ec2cp.NewStore(st)
+	iamStore := iam.NewStore(st)
+	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
+	stsSvc := sts.NewService(st, iamStore, eval)
+	fake := dockerctl.NewFakeClient()
+	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
+		line := strings.Join(cmd, " ")
+		if strings.Contains(line, "ca.pem") {
+			return "FAKECA", "", 0, nil
+		}
+		if strings.Contains(line, "emulator_credentials") {
+			return "[default]\naws_access_key_id = emuak\naws_secret_access_key = emusk\n", "", 0, nil
+		}
+		return "200", "", 0, nil
+	}
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(st, fake, emu, nil)
+	acct := "111111111111"
+	reg := "us-east-1"
+	sess, err := sm.StartSession(ctx, arena.StartSessionRequest{
+		AccountID:            acct,
+		Regions:              []string{reg},
+		StartingPrincipalARN: "arn:aws:iam::" + acct + ":role/Admin",
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	sid := sess.ID
+
+	putStatus := http.StatusForbidden
+	var deletedAlarms []string
+	monHandler := funcMonHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+		_ = r.ParseForm()
+		switch p.Operation {
+		case "PutMetricAlarm":
+			w.WriteHeader(putStatus)
+			if putStatus >= 400 {
+				_, _ = w.Write([]byte(`<ErrorResponse><Error><Code>AccessDenied</Code><Message>denied</Message></Error></ErrorResponse>`))
+			} else {
+				_, _ = w.Write([]byte(`<PutMetricAlarmResponse/>`))
+			}
+			return true
+		case "DeleteAlarms":
+			if n := r.Form.Get("AlarmNames.member.1"); n != "" {
+				deletedAlarms = append(deletedAlarms, n)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<DeleteAlarmsResponse/>`))
+			return true
+		}
+		return false
+	})
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, st, map[string]gateway.ServiceHandler{
+		"monitoring": monHandler,
+	})
+	svc := NewService(store, &fakeTGReg{})
+	svc.SetGateway(gw)
+
+	_, _ = iamStore.CreateRole(ctx, sid, acct, "Admin", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"AWS": "arn:aws:iam::" + acct + ":root"},
+			Action:    iam.StringOrSlice{"sts:AssumeRole"},
+		}},
+	})
+	_ = iamStore.PutInlinePolicy(ctx, sid, "arn:aws:iam::"+acct+":role/Admin", "AllowCW", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"cloudwatch:*", "sts:AssumeRole"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sid)
+	caller, err := stsSvc.AssumeRoleInternal(ctx, &sts.CallerIdentity{SessionID: sid, AccountID: acct, PrincipalARN: "arn:aws:iam::" + acct + ":root"}, "arn:aws:iam::"+acct+":role/Admin", "asg-test", "", "", 3600)
+	if err != nil {
+		t.Fatalf("AssumeRoleInternal: %v", err)
+	}
+
+	_ = store.Put(ctx, sid, acct, reg, "subnet", "sub-1", ec2cp.Subnet{
+		ID: "sub-1", VpcID: "vpc-1", AccountID: acct, Region: reg, CidrBlock: "10.0.1.0/24", AvailabilityZone: "us-east-1a",
+	})
+	_ = store.Put(ctx, sid, acct, reg, "launch_template", "lt-1", ec2cp.LaunchTemplate{
+		ID: "lt-1", Name: "web-lt", AccountID: acct, Region: reg, DefaultVersionNumber: 1, LatestVersionNumber: 1,
+		Versions: []ec2cp.LaunchTemplateVersion{{VersionNumber: 1, ImageID: "ami-arena-al2023", InstanceType: "t3.micro"}},
+	})
+	callASGAs(t, svc, caller, "CreateAutoScalingGroup", url.Values{
+		"AutoScalingGroupName":            {"alarm-asg"},
+		"LaunchTemplate.LaunchTemplateId": {"lt-1"},
+		"VPCZoneIdentifier":               {"sub-1"},
+		"MinSize":                         {"1"},
+		"MaxSize":                         {"3"},
+		"DesiredCapacity":                 {"1"},
+	})
+
+	// 1. ensureTargetTrackingAlarm returns error and PutScalingPolicy omits phantom AlarmARN on 403.
+	g, _ := svc.loadOwnedGroup(ctx, sid, acct, reg, "alarm-asg")
+	pol := ScalingPolicy{
+		PolicyName: "tt-403",
+		PolicyARN:  "arn:aws:autoscaling:" + reg + ":" + acct + ":scalingPolicy:p1:autoScalingGroupName/alarm-asg:policyName/tt-403",
+		PolicyType: "TargetTrackingScaling",
+		TargetTrackingConfiguration: &TargetTrackingConfig{
+			TargetValue:                   60,
+			PredefinedMetricSpecification: &TargetTrackingMetricSpec{PredefinedMetricType: "ASGAverageCPUUtilization"},
+		},
+	}
+	if gotARN, err := svc.ensureTargetTrackingAlarm(ctx, sid, acct, reg, caller, g, &pol); err == nil || gotARN != "" {
+		t.Fatalf("expected error and empty ARN on 403 PutMetricAlarm, got arn=%q err=%v", gotARN, err)
+	}
+	ttFail := callASGAs(t, svc, caller, "PutScalingPolicy", url.Values{
+		"AutoScalingGroupName": {"alarm-asg"},
+		"PolicyName":           {"tt-403"},
+		"PolicyType":           {"TargetTrackingScaling"},
+		"TargetTrackingConfiguration.TargetValue":                                      {"60"},
+		"TargetTrackingConfiguration.PredefinedMetricSpecification.PredefinedMetricType": {"ASGAverageCPUUtilization"},
+	})
+	if ttFail.Code != http.StatusOK || strings.Contains(ttFail.Body.String(), "<Alarms>") {
+		t.Fatalf("expected PutScalingPolicy to omit phantom <Alarms> on 403, got %d %s", ttFail.Code, ttFail.Body.String())
+	}
+
+	// 2. When PutMetricAlarm returns 200, AlarmARN is stored and DeletePolicy best-effort deletes it.
+	putStatus = http.StatusOK
+	ttOK := callASGAs(t, svc, caller, "PutScalingPolicy", url.Values{
+		"AutoScalingGroupName": {"alarm-asg"},
+		"PolicyName":           {"tt-ok"},
+		"PolicyType":           {"TargetTrackingScaling"},
+		"TargetTrackingConfiguration.TargetValue":                                      {"70"},
+		"TargetTrackingConfiguration.PredefinedMetricSpecification.PredefinedMetricType": {"ASGAverageCPUUtilization"},
+	})
+	if ttOK.Code != http.StatusOK || !strings.Contains(ttOK.Body.String(), "<AlarmARN>") {
+		t.Fatalf("expected AlarmARN on 200 PutMetricAlarm, got %d %s", ttOK.Code, ttOK.Body.String())
+	}
+	callASGAs(t, svc, caller, "DeletePolicy", url.Values{
+		"AutoScalingGroupName": {"alarm-asg"},
+		"PolicyName":           {"tt-ok"},
+	})
+	if len(deletedAlarms) != 1 || deletedAlarms[0] != "TargetTracking-alarm-asg-AlarmHigh-tt-ok" {
+		t.Fatalf("expected DeleteAlarms called for managed alarm, got %v", deletedAlarms)
+	}
+
+	// 3. TerminateInstanceInAutoScalingGroup(false) persists removed instance even if reconcileCapacity fails.
+	g, _ = svc.loadOwnedGroup(ctx, sid, acct, reg, "alarm-asg")
+	instID := g.InstanceIDs[0]
+	_ = store.Delete(ctx, sid, "launch_template", "lt-1")
+	tFail := callASGAs(t, svc, caller, "TerminateInstanceInAutoScalingGroup", url.Values{
+		"InstanceId":                     {instID},
+		"ShouldDecrementDesiredCapacity": {"false"},
+	})
+	if tFail.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when reconcileCapacity fails, got %d %s", tFail.Code, tFail.Body.String())
+	}
+	g, _ = svc.loadOwnedGroup(ctx, sid, acct, reg, "alarm-asg")
+	if len(g.InstanceIDs) != 0 {
+		t.Fatalf("expected terminated instance %s removed from persisted group even on reconcile failure, got %v", instID, g.InstanceIDs)
 	}
 }

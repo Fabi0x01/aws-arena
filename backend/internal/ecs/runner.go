@@ -259,6 +259,44 @@ func allocateECSPublicIP(used map[string]bool) string {
 	return ""
 }
 
+func (s *Service) allocateUniquePublicIPLocked(ctx context.Context, sid string, existingTasks []Task) string {
+	usedPub := map[string]bool{}
+	for _, t := range existingTasks {
+		if t.LastStatus != "STOPPED" && t.PublicIP != "" {
+			usedPub[t.PublicIP] = true
+		}
+	}
+	if s.ec2Store != nil {
+		eips, _ := ec2cp.ListTyped[ec2cp.ElasticIP](ctx, s.ec2Store, sid, "eip")
+		for _, e := range eips {
+			if e.PublicIP != "" {
+				usedPub[e.PublicIP] = true
+			}
+		}
+		insts, _ := ec2cp.ListTyped[ec2cp.Instance](ctx, s.ec2Store, sid, "instance")
+		for _, inst := range insts {
+			if inst.State != "terminated" && inst.PublicIP != "" {
+				usedPub[inst.PublicIP] = true
+			}
+		}
+	}
+	return allocateECSPublicIP(usedPub)
+}
+
+func validateSecretEnvName(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("secret entry missing name")
+	}
+	if strings.ContainsAny(name, "=\x00\r\n") {
+		return fmt.Errorf("invalid secret env var name %q", name)
+	}
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "ECS_CONTAINER_METADATA_URI_V4":
+		return fmt.Errorf("secret cannot override protected env var %s", name)
+	}
+	return nil
+}
+
 func (s *Service) callGatewaySigned(ctx context.Context, gw *gateway.Gateway, creds *sts.CallerIdentity, reg, service, target string, body []byte) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(gateway.WithInternalCall(ctx), http.MethodPost, "/", bytes.NewReader(body))
 	if err != nil {
@@ -304,13 +342,16 @@ func (s *Service) resolveContainerSecrets(ctx context.Context, sid, acct, reg, t
 
 	out := make([]string, 0, len(secrets))
 	for _, sec := range secrets {
-		if strings.TrimSpace(sec.Name) == "" || strings.TrimSpace(sec.ValueFrom) == "" {
+		if err := validateSecretEnvName(sec.Name); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(sec.ValueFrom) == "" {
 			return nil, fmt.Errorf("secret entry missing name or valueFrom")
 		}
 		vf := strings.TrimSpace(sec.ValueFrom)
 		if strings.HasPrefix(vf, "arn:aws:secretsmanager:") || strings.HasPrefix(vf, "arn:aws-us-gov:secretsmanager:") {
 			parts := strings.Split(vf, ":")
-			if len(parts) < 7 {
+			if len(parts) < 7 || len(parts) > 10 || parts[5] != "secret" || strings.TrimSpace(parts[6]) == "" {
 				return nil, fmt.Errorf("invalid Secrets Manager ARN for secret %s", sec.Name)
 			}
 			secReg := parts[3]
@@ -398,8 +439,10 @@ func (s *Service) resolveContainerSecrets(ctx context.Context, sid, acct, reg, t
 				}
 				if secReg == "" {
 					secReg = reg
+					paramARN = fmt.Sprintf("%s:%s:%s:%s:%s:%s", parts[0], parts[1], parts[2], secReg, secAcct, parts[5])
+				} else {
+					paramARN = vf
 				}
-				paramARN = vf
 				paramName = strings.TrimPrefix(parts[5], "parameter/")
 				if !strings.HasPrefix(paramName, "/") && strings.Contains(paramName, "/") {
 					paramName = "/" + paramName
@@ -504,24 +547,14 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		s.ipMu.Lock()
 		used := s.ec2Store.UsedSubnetIPs(ctx, sid, subID)
 		existingTasks, _ := s.store.ListTasks(ctx, sid, "")
-		usedPub := map[string]bool{}
 		for _, t := range existingTasks {
 			if t.SubnetID == subID && t.LastStatus != "STOPPED" && t.PrivateIP != "" {
 				used[t.PrivateIP] = true
 			}
-			if t.LastStatus != "STOPPED" && t.PublicIP != "" {
-				usedPub[t.PublicIP] = true
-			}
 		}
 		allocIP, err := ec2cp.AllocateNextIP(sub.CidrBlock, used)
 		if err == nil && strings.EqualFold(netCfg.AwsvpcConfiguration.AssignPublicIp, "ENABLED") {
-			eips, _ := ec2cp.ListTyped[ec2cp.ElasticIP](ctx, s.ec2Store, sid, "eip")
-			for _, e := range eips {
-				if e.PublicIP != "" {
-					usedPub[e.PublicIP] = true
-				}
-			}
-			pubIP = allocateECSPublicIP(usedPub)
+			pubIP = s.allocateUniquePublicIPLocked(ctx, sid, existingTasks)
 		}
 		s.ipMu.Unlock()
 		if err != nil {
@@ -551,13 +584,7 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 	} else if netCfg.AwsvpcConfiguration != nil && strings.EqualFold(netCfg.AwsvpcConfiguration.AssignPublicIp, "ENABLED") {
 		s.ipMu.Lock()
 		existingTasks, _ := s.store.ListTasks(ctx, sid, "")
-		usedPub := map[string]bool{}
-		for _, t := range existingTasks {
-			if t.LastStatus != "STOPPED" && t.PublicIP != "" {
-				usedPub[t.PublicIP] = true
-			}
-		}
-		pubIP = allocateECSPublicIP(usedPub)
+		pubIP = s.allocateUniquePublicIPLocked(ctx, sid, existingTasks)
 		s.ipMu.Unlock()
 		task.PublicIP = pubIP
 		if pubIP != "" {
@@ -922,20 +949,31 @@ func (s *Service) stopTaskInternal(ctx context.Context, sid string, task *Task, 
 	if task.LastStatus == "STOPPED" {
 		return nil
 	}
+	var lbs []LoadBalancerConfig
+	if s.elbv2 != nil && task.ServiceName != "" && task.PrivateIP != "" {
+		svcs, _ := ListTyped[ServiceDef](ctx, s.store, sid, task.AccountID, "service")
+		for _, sv := range svcs {
+			if sv.ClusterArn == task.ClusterArn && sv.ServiceName == task.ServiceName {
+				lbs = append(lbs, sv.LoadBalancers...)
+			}
+		}
+	}
+	return s.stopTaskInternalWithLBs(ctx, sid, task, reason, lbs)
+}
+
+func (s *Service) stopTaskInternalWithLBs(ctx context.Context, sid string, task *Task, reason string, lbs []LoadBalancerConfig) error {
+	if task.LastStatus == "STOPPED" {
+		return nil
+	}
 	s.stopLogShipper(task.TaskArn)
 	s.dropCredToken(task.TaskArn, "")
 	for _, cid := range task.ContainerIDs {
 		_ = s.docker.StopRemoveContainer(ctx, cid)
 	}
 	if s.elbv2 != nil && task.ServiceName != "" && task.PrivateIP != "" {
-		svcs, _ := ListTyped[ServiceDef](ctx, s.store, sid, task.AccountID, "service")
-		for _, sv := range svcs {
-			if sv.ClusterArn == task.ClusterArn && sv.ServiceName == task.ServiceName {
-				for _, lb := range sv.LoadBalancers {
-					if lb.TargetGroupArn != "" {
-						_ = s.elbv2.DeregisterIPTarget(ctx, sid, task.AccountID, task.Region, lb.TargetGroupArn, task.PrivateIP)
-					}
-				}
+		for _, lb := range lbs {
+			if lb.TargetGroupArn != "" {
+				_ = s.elbv2.DeregisterIPTarget(ctx, sid, task.AccountID, task.Region, lb.TargetGroupArn, task.PrivateIP)
 			}
 		}
 	}

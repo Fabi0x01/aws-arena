@@ -498,6 +498,29 @@ func TestM18ECSMetadataV4CredsAndTunnelAuth(t *testing.T) {
 		t.Fatalf("expected 403 for bad tunnel token on v4 metadata, got %d", mtBadRec.Code)
 	}
 
+	// Direct calls omitting X-Arena-Real-Source-IP must fail closed on mismatched or unparseable RemoteAddr.
+	directBad := httptest.NewRequest(http.MethodGet, credURI, nil)
+	directBad.RemoteAddr = "10.0.1.99:54321"
+	directBadRec := httptest.NewRecorder()
+	svc.HandleContainerCredentials(directBadRec, directBad)
+	if directBadRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for direct cred call with mismatched RemoteAddr, got %d", directBadRec.Code)
+	}
+	directInvalid := httptest.NewRequest(http.MethodGet, metaPath, nil)
+	directInvalid.RemoteAddr = "not-an-ip"
+	directInvalidRec := httptest.NewRecorder()
+	svc.HandleTaskMetadataV4(directInvalidRec, directInvalid)
+	if directInvalidRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for direct metadata call with unparseable RemoteAddr, got %d", directInvalidRec.Code)
+	}
+	directOK := httptest.NewRequest(http.MethodGet, credURI, nil)
+	directOK.RemoteAddr = taskIP + ":54321"
+	directOKRec := httptest.NewRecorder()
+	svc.HandleContainerCredentials(directOKRec, directOK)
+	if directOKRec.Code != http.StatusOK || !strings.Contains(directOKRec.Body.String(), `"AccessKeyId":"ASIA`) {
+		t.Fatalf("expected 200 for direct cred call with matching RemoteAddr, got %d %s", directOKRec.Code, directOKRec.Body.String())
+	}
+
 	// StopTask cleans up both cred and metadata tokens.
 	callECS(svc, caller, "StopTask", map[string]any{"cluster": "meta-cl", "task": task.TaskArn})
 	rrAfter := httptest.NewRecorder()
@@ -601,5 +624,144 @@ func TestM18ECSEFSVolumesAndPathGuards(t *testing.T) {
 		if !strings.Contains(res.Body.String(), `"lastStatus":"STOPPED"`) || !strings.Contains(res.Body.String(), tc.expect) {
 			t.Fatalf("%s: expected STOPPED with %q, got %s", tc.name, tc.expect, res.Body.String())
 		}
+	}
+}
+
+func TestM18ECSRollingUpdateLBDeregisterRollbackAndSecretValidation(t *testing.T) {
+	var sawSSMRegion string
+	handler := funcGWHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+		if p.Service == "ssm" {
+			sawSSMRegion = p.Region
+			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+			_ = json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]any{"Value": "val"}})
+			return true
+		}
+		return false
+	})
+	svc, fake, _, _, elbSvc, _, _, caller, _ := setupECSM18(t, handler)
+	ctx := context.Background()
+	sid := caller.SessionID
+	acct := caller.AccountID
+
+	callECS(svc, caller, "CreateCluster", map[string]any{"clusterName": "lb-roll"})
+	tgOldARN := "arn:aws:elasticloadbalancing:us-east-1:" + acct + ":targetgroup/tg-old/111"
+	tgNewARN := "arn:aws:elasticloadbalancing:us-east-1:" + acct + ":targetgroup/tg-new/222"
+	_ = elbSvc.Store().Put(ctx, sid, acct, "us-east-1", "tg", tgOldARN, elbv2.TargetGroup{
+		ARN: tgOldARN, Name: "tg-old", AccountID: acct, Region: "us-east-1",
+		Protocol: "HTTP", Port: 80, VpcID: "vpc-1", TargetType: "ip", HealthCheckPath: "/", HealthCheckPort: 80,
+	})
+	_ = elbSvc.Store().Put(ctx, sid, acct, "us-east-1", "tg", tgNewARN, elbv2.TargetGroup{
+		ARN: tgNewARN, Name: "tg-new", AccountID: acct, Region: "us-east-1",
+		Protocol: "HTTP", Port: 80, VpcID: "vpc-1", TargetType: "ip", HealthCheckPath: "/", HealthCheckPort: 80,
+	})
+
+	callECS(svc, caller, "RegisterTaskDefinition", map[string]any{
+		"family":               "lb-app",
+		"containerDefinitions": []map[string]any{{"name": "web", "image": "app:v1"}},
+	})
+	callECS(svc, caller, "RegisterTaskDefinition", map[string]any{
+		"family":               "lb-app",
+		"containerDefinitions": []map[string]any{{"name": "web", "image": "app:v2"}},
+	})
+	callECS(svc, caller, "RegisterTaskDefinition", map[string]any{
+		"family":               "lb-app",
+		"containerDefinitions": []map[string]any{{"name": "web", "image": "app:broken"}},
+	})
+
+	csRec := callECS(svc, caller, "CreateService", map[string]any{
+		"cluster":        "lb-roll",
+		"serviceName":    "svc",
+		"taskDefinition": "lb-app:1",
+		"desiredCount":   1,
+		"networkConfiguration": map[string]any{
+			"awsvpcConfiguration": map[string]any{"subnets": []string{"sub-1"}},
+		},
+		"loadBalancers": []map[string]any{{"targetGroupArn": tgOldARN, "containerName": "web", "containerPort": 80}},
+	})
+	if csRec.Code != http.StatusOK || !strings.Contains(csRec.Body.String(), `"runningCount":1`) {
+		t.Fatalf("CreateService failed: %d %s", csRec.Code, csRec.Body.String())
+	}
+	var tgOld elbv2.TargetGroup
+	_, _ = elbSvc.Store().Get(ctx, sid, "tg", tgOldARN, &tgOld)
+	if len(tgOld.Targets) != 1 {
+		t.Fatalf("expected 1 target in tg-old, got %+v", tgOld.Targets)
+	}
+	oldIP := tgOld.Targets[0].ID
+
+	// 1. Rolling UpdateService changing loadBalancers deregisters old task from tg-old (not tg-new).
+	upRec := callECS(svc, caller, "UpdateService", map[string]any{
+		"cluster":        "lb-roll",
+		"service":        "svc",
+		"taskDefinition": "lb-app:2",
+		"loadBalancers":  []map[string]any{{"targetGroupArn": tgNewARN, "containerName": "web", "containerPort": 80}},
+	})
+	if upRec.Code != http.StatusOK {
+		t.Fatalf("UpdateService failed: %d %s", upRec.Code, upRec.Body.String())
+	}
+	var tgOld2, tgNew2 elbv2.TargetGroup
+	_, _ = elbSvc.Store().Get(ctx, sid, "tg", tgOldARN, &tgOld2)
+	_, _ = elbSvc.Store().Get(ctx, sid, "tg", tgNewARN, &tgNew2)
+	if len(tgOld2.Targets) != 0 {
+		t.Fatalf("expected old task %s deregistered from tg-old, got %+v", oldIP, tgOld2.Targets)
+	}
+	if len(tgNew2.Targets) != 1 || tgNew2.Targets[0].ID == oldIP {
+		t.Fatalf("expected new task registered in tg-new, got %+v", tgNew2.Targets)
+	}
+
+	// 2. Rolling UpdateService rollback restores prevSV.TaskDefinition in SQLite.
+	fake.failOn = func(spec dockerctl.ContainerSpec) error {
+		if spec.Image == "app:broken" {
+			return fmt.Errorf("simulated crash")
+		}
+		return nil
+	}
+	rbRec := callECS(svc, caller, "UpdateService", map[string]any{
+		"cluster":        "lb-roll",
+		"service":        "svc",
+		"taskDefinition": "lb-app:3",
+	})
+	fake.failOn = nil
+	if rbRec.Code != http.StatusOK {
+		t.Fatalf("rollback UpdateService returned unexpected status: %d %s", rbRec.Code, rbRec.Body.String())
+	}
+	svARN := fmt.Sprintf("arn:aws:ecs:us-east-1:%s:service/lb-roll/svc", acct)
+	var persisted ServiceDef
+	ok, _ := svc.Store().Get(ctx, sid, "service", svARN, &persisted)
+	if !ok {
+		t.Fatalf("expected persisted service in SQLite")
+	}
+	wantTD := fmt.Sprintf("arn:aws:ecs:us-east-1:%s:task-definition/lb-app:2", acct)
+	if persisted.TaskDefinition != wantTD {
+		t.Fatalf("expected rollback to restore TaskDefinition %s in SQLite, got %s", wantTD, persisted.TaskDefinition)
+	}
+	if len(persisted.Events) == 0 || !strings.Contains(persisted.Events[0].Message, "rolling deployment failed") {
+		t.Fatalf("expected rollback event recorded, got %+v", persisted.Events)
+	}
+
+	// 3. resolveContainerSecrets validates malformed secret ARNs, protected env var names, and normalizes empty SSM region.
+	execTD := TaskDefinition{ExecutionRoleArn: "arn:aws:iam::" + acct + ":role/ExecRole"}
+	badSecrets := []struct {
+		name string
+		sec  Secret
+	}{
+		{"wrong-sm-resource", Secret{Name: "S1", ValueFrom: "arn:aws:secretsmanager:us-east-1:" + acct + ":notsecret:db"}},
+		{"too-many-sm-segments", Secret{Name: "S2", ValueFrom: "arn:aws:secretsmanager:us-east-1:" + acct + ":secret:db:k:AWSCURRENT:v1:extra"}},
+		{"empty-name", Secret{Name: "  ", ValueFrom: "/app/k"}},
+		{"equals-in-name", Secret{Name: "FOO=BAR", ValueFrom: "/app/k"}},
+		{"newline-in-name", Secret{Name: "FOO\nBAR", ValueFrom: "/app/k"}},
+		{"nul-in-name", Secret{Name: "FOO\x00BAR", ValueFrom: "/app/k"}},
+		{"protected-cred-uri", Secret{Name: "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", ValueFrom: "/app/k"}},
+		{"protected-meta-uri", Secret{Name: "ECS_CONTAINER_METADATA_URI_V4", ValueFrom: "/app/k"}},
+	}
+	for _, tc := range badSecrets {
+		if _, err := svc.resolveContainerSecrets(ctx, sid, acct, "us-east-1", "task-1", execTD, []Secret{tc.sec}); err == nil {
+			t.Fatalf("%s: expected error for secret %+v, got nil", tc.name, tc.sec)
+		}
+	}
+	vals, err := svc.resolveContainerSecrets(ctx, sid, acct, "us-east-1", "task-1", execTD, []Secret{
+		{Name: "EMPTY_REG_SSM", ValueFrom: "arn:aws:ssm::" + acct + ":parameter/app/k"},
+	})
+	if err != nil || len(vals) != 1 || vals[0] != "EMPTY_REG_SSM=val" || sawSSMRegion != "us-east-1" {
+		t.Fatalf("expected empty-region SSM ARN normalized to us-east-1, got vals=%v err=%v sawRegion=%q", vals, err, sawSSMRegion)
 	}
 }

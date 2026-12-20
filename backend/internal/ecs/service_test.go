@@ -199,6 +199,7 @@ func TestECSServiceALBLogsAndRoles(t *testing.T) {
 		t.Fatalf("expected AWS_CONTAINER_CREDENTIALS_RELATIVE_URI injected into ECS task container")
 	}
 	credReq := httptest.NewRequest(http.MethodGet, credURI, nil)
+	credReq.RemoteAddr = tg.Targets[0].ID + ":12345"
 	credRec := httptest.NewRecorder()
 	svc.HandleContainerCredentials(credRec, credReq)
 	if credRec.Code != http.StatusOK || !strings.Contains(credRec.Body.String(), `"AccessKeyId":"ASIA`) {

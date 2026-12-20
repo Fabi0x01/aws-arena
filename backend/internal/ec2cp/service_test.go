@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -263,6 +264,9 @@ func TestEC2ValidationNACLAssociationDescribeAndVPCECleanup(t *testing.T) {
 	_, _ = store.Get(context.Background(), caller.SessionID, "instance", instID, &inst)
 	if len(inst.SecurityGroupIDs) != 1 {
 		t.Fatalf("expected default SG attached on RunInstances, got %v", inst.SecurityGroupIDs)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, inst.LaunchTime); err != nil {
+		t.Fatalf("expected valid RFC3339Nano LaunchTime on RunInstances, got %q (err=%v)", inst.LaunchTime, err)
 	}
 	di := callEC2(t, svc, caller, url.Values{"Action": {"DescribeInstances"}}).Body.String()
 	if !strings.Contains(di, "<groupSet>") || !strings.Contains(di, "<metadataOptions>") {

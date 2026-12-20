@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/netip"
 	"sort"
@@ -312,6 +313,23 @@ func (s *Service) nudge(sid string) {
 	}
 }
 
+func (s *Service) clearSessionTokens(sid string) {
+	s.credsMu.Lock()
+	for k, v := range s.taskCreds {
+		if v.SessionID == sid {
+			delete(s.taskCredToken, v.TaskARN)
+			delete(s.taskCreds, k)
+		}
+	}
+	for k, v := range s.taskMeta {
+		if v.SessionID == sid {
+			delete(s.taskMetaToken, v.TaskARN)
+			delete(s.taskMeta, k)
+		}
+	}
+	s.credsMu.Unlock()
+}
+
 // StopSession cancels reconciler/log shippers and removes every tracked ECS container for sid.
 func (s *Service) StopSession(ctx context.Context, sid string) error {
 	s.mu.Lock()
@@ -333,23 +351,12 @@ func (s *Service) StopSession(ctx context.Context, sid string) error {
 	for _, c := range shipCancels {
 		c()
 	}
-	s.credsMu.Lock()
-	for k, v := range s.taskCreds {
-		if v.SessionID == sid {
-			delete(s.taskCredToken, v.TaskARN)
-			delete(s.taskCreds, k)
-		}
-	}
-	for k, v := range s.taskMeta {
-		if v.SessionID == sid {
-			delete(s.taskMetaToken, v.TaskARN)
-			delete(s.taskMeta, k)
-		}
-	}
-	s.credsMu.Unlock()
+	s.clearSessionTokens(sid)
 	lk := s.sessionRecLock(sid)
 	lk.Lock()
 	defer lk.Unlock()
+	// Clear again after acquiring recLock so a concurrent UpdateService cannot leak a dead entry.
+	s.clearSessionTokens(sid)
 
 	tasks, _ := s.store.ListTasks(ctx, sid, "")
 	var firstErr error
@@ -634,6 +641,20 @@ func (s *Service) verifyMetadataCaller(r *http.Request, sessionID, expectedTaskI
 		}
 		realIP := addr.Unmap().String()
 		if expectedTaskIP != "" && realIP != expectedTaskIP {
+			return http.StatusForbidden, `{"message":"source IP does not match task"}`
+		}
+		return 0, ""
+	}
+	if expectedTaskIP != "" {
+		remoteHost, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+		if err != nil {
+			remoteHost = strings.TrimSpace(r.RemoteAddr)
+		}
+		addr, err := netip.ParseAddr(remoteHost)
+		if err != nil {
+			return http.StatusForbidden, `{"message":"invalid remote address"}`
+		}
+		if addr.Unmap().String() != expectedTaskIP {
 			return http.StatusForbidden, `{"message":"source IP does not match task"}`
 		}
 	}
@@ -1162,6 +1183,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeECSError(w, http.StatusBadRequest, "ServiceNotFoundException", "Service not found.")
 			return true
 		}
+		prevSV := cloneServiceDef(sv)
+		oldLoadBalancers := append([]LoadBalancerConfig(nil), sv.LoadBalancers...)
 		rolling := req.ForceNewDeployment
 		if req.DesiredCount != nil {
 			if *req.DesiredCount < 0 || *req.DesiredCount > 10 {
@@ -1199,6 +1222,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if rolling && sv.DesiredCount > 0 && sv.Status == "ACTIVE" {
 			td, ok, _ := s.resolveTaskDef(ctx, sid, acct, reg, sv.TaskDefinition)
 			if ok {
+				newLoadBalancers := append([]LoadBalancerConfig(nil), sv.LoadBalancers...)
 				existing, _ := s.store.ListTasks(ctx, sid, acct)
 				var oldTasks []Task
 				for _, t := range existing {
@@ -1228,14 +1252,15 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				if launchFailed {
 					for i := range newTasks {
 						if newTasks[i].LastStatus != "STOPPED" {
-							_ = s.stopTaskInternal(ctx, sid, &newTasks[i], "Rolling deployment rolled back")
+							_ = s.stopTaskInternalWithLBs(ctx, sid, &newTasks[i], "Rolling deployment rolled back", newLoadBalancers)
 						}
 					}
+					sv = prevSV
 					appendServiceEvent(&sv, fmt.Sprintf("(service %s) rolling deployment failed; kept existing task(s).", sv.ServiceName))
 					_ = s.store.Put(ctx, sid, acct, reg, "service", sv.ServiceArn, sv)
 				} else {
 					for i := range oldTasks {
-						_ = s.stopTaskInternal(ctx, sid, &oldTasks[i], "Scaling activity initiated by deployment")
+						_ = s.stopTaskInternalWithLBs(ctx, sid, &oldTasks[i], "Scaling activity initiated by deployment", oldLoadBalancers)
 					}
 					appendServiceEvent(&sv, fmt.Sprintf("(service %s) rolling deployment replaced %d task(s) with %d new task(s).", sv.ServiceName, len(oldTasks), len(newTasks)))
 					_ = s.store.Put(ctx, sid, acct, reg, "service", sv.ServiceArn, sv)
@@ -1677,6 +1702,20 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 	}
 	return false
+}
+
+func cloneServiceDef(sv ServiceDef) ServiceDef {
+	cp := sv
+	if sv.NetworkConfiguration.AwsvpcConfiguration != nil {
+		ac := *sv.NetworkConfiguration.AwsvpcConfiguration
+		ac.Subnets = append([]string(nil), ac.Subnets...)
+		ac.SecurityGroups = append([]string(nil), ac.SecurityGroups...)
+		cp.NetworkConfiguration.AwsvpcConfiguration = &ac
+	}
+	cp.LoadBalancers = append([]LoadBalancerConfig(nil), sv.LoadBalancers...)
+	cp.Events = append([]ServiceEvent(nil), sv.Events...)
+	cp.Tags = append([]Tag(nil), sv.Tags...)
+	return cp
 }
 
 func appendServiceEvent(sv *ServiceDef, msg string) {
