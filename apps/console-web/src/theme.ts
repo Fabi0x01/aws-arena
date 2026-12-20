@@ -74,6 +74,9 @@ export function applyAwsConsoleTheme(): () => void {
         colorBackgroundButtonPrimaryDefault: { light: "#ec7211", dark: "#ec7211" },
         colorBackgroundButtonPrimaryHover: { light: "#eb5f07", dark: "#eb5f07" },
         colorBackgroundButtonPrimaryActive: { light: "#d55805", dark: "#d55805" },
+        colorTextButtonPrimaryDefault: { light: "#0f141a", dark: "#0f141a" },
+        colorTextButtonPrimaryHover: { light: "#0f141a", dark: "#0f141a" },
+        colorTextButtonPrimaryActive: { light: "#0f141a", dark: "#0f141a" },
       },
     },
   });

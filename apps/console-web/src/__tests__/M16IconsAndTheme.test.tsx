@@ -433,6 +433,18 @@ describe("Milestone 16 Theme, AppLayoutToolbar & Contextual Help Drawer", () => 
       light: "#d55805",
       dark: "#d55805",
     });
+    expect(callArg.theme.tokens.colorTextButtonPrimaryDefault).toEqual({
+      light: "#0f141a",
+      dark: "#0f141a",
+    });
+    expect(callArg.theme.tokens.colorTextButtonPrimaryHover).toEqual({
+      light: "#0f141a",
+      dark: "#0f141a",
+    });
+    expect(callArg.theme.tokens.colorTextButtonPrimaryActive).toEqual({
+      light: "#0f141a",
+      dark: "#0f141a",
+    });
     cleanup();
     expect(mockReset).toHaveBeenCalledTimes(1);
   });
