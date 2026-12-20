@@ -1,13 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { CapabilityManifest } from "../capabilities";
-import { searchResources, switchBack, switchRole, type CTOverview, type OpsOverview, type SearchResultItem, type SessionInfo } from "../api";
+import {
+  ACCOUNT_COLOR_HEX,
+  fetchHomeWidgets,
+  searchResources,
+  switchBack,
+  switchRole,
+  type ConsoleAccountColor,
+  type SearchResultItem,
+  type SessionInfo,
+} from "../api";
 import { formatAccountId } from "../awsClient";
 import { useConsole } from "../context/ConsoleContext";
 import {
   BellSvg,
   ChevronDownSvg,
   GlobeSvg,
+  HelpSvg,
   ResourceIcon,
   SearchSvg,
   SettingsSvg,
@@ -19,7 +29,7 @@ import {
   availableServices,
   FEATURE_SEARCH_INDEX,
   findService,
-  REGION_LABELS,
+  REGION_GROUPS,
   regionDisplayName,
   SERVICE_CATEGORIES,
 } from "../serviceCatalog";
@@ -61,6 +71,17 @@ export function ServiceTile({ id, size = "md" }: { id: string; size?: ServiceIco
   return <ServiceIcon id={id} size={size} />;
 }
 
+function extractAccountIdFromArn(arn: string): string {
+  const parts = arn.split(":");
+  return parts.length >= 5 ? parts[4] : "";
+}
+
+function extractRoleLabelFromArn(arn: string): string {
+  const idx = arn.indexOf(":role/");
+  if (idx !== -1) return arn.slice(idx + 6);
+  return arn.split("/").pop() || arn;
+}
+
 export function AwsTopHeader({
   session,
   manifest,
@@ -75,10 +96,13 @@ export function AwsTopHeader({
     setActiveRegion,
     favorites,
     toggleFavorite,
+    recentlyVisited,
     themeMode,
     toggleThemeMode,
     densityMode,
     toggleDensityMode,
+    preferences,
+    openHelp,
     notifySuccess,
     notifyError,
   } = useConsole();
@@ -90,7 +114,13 @@ export function AwsTopHeader({
   const [searchTerm, setSearchTerm] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [liveResults, setLiveResults] = useState<SearchResultItem[]>([]);
-  const [openPopover, setOpenPopover] = useState<"notif" | "settings" | "region" | "account" | null>(null);
+  const [openPopover, setOpenPopover] = useState<"notif" | "help" | "settings" | "region" | "account" | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   useEffect(() => {
     const q = searchTerm.trim();
@@ -121,7 +151,7 @@ export function AwsTopHeader({
   const headerRef = useRef<HTMLElement | null>(null);
 
   const svcs = useMemo(() => availableServices(manifest), [manifest]);
-  const currentService = route.service !== "home" ? findService(route.service) : undefined;
+  const currentService = route.service !== "home" && route.service !== "settings" ? findService(route.service) : undefined;
   const isGlobalView = Boolean(currentService?.isGlobal);
 
   // Keyboard shortcuts: Alt+S / Option+S or "/" focuses Unified Search; Escape closes overlays
@@ -174,6 +204,14 @@ export function AwsTopHeader({
       );
     });
   }, [svcs, activeCat, megaFilter]);
+
+  const recentServices = useMemo(
+    () =>
+      recentlyVisited
+        .map((id) => svcs.find((s) => s.id === id))
+        .filter((s): s is NonNullable<typeof s> => Boolean(s)),
+    [recentlyVisited, svcs],
+  );
 
   // Unified search results: Services + Feature deep-links + cached live resources
   const searchResults = useMemo(() => {
@@ -233,17 +271,74 @@ export function AwsTopHeader({
     return { services, features, resources: resources.slice(0, 6) };
   }, [searchTerm, svcs, qc, navigate, activeRegion]);
 
-  // Pull cached findings & denied CloudTrail events for the Notifications bell
-  const ctCache = qc.getQueryData<CTOverview>(["controltower"]);
-  const opsCache = qc.getQueryData<OpsOverview>(["ops", activeRegion]);
-  const nonCompliant = (ctCache?.findings ?? []).filter((f) => f.status === "NON_COMPLIANT");
-  const deniedEvents = (opsCache?.audit_events ?? []).filter((e) => !e.allowed).slice(0, 5);
-  const notifCount = nonCompliant.length + deniedEvents.length;
+  // Reactive Notifications bell backed by GET /api/console/home-widgets
+  const homeWidgetsQ = useQuery({
+    queryKey: ["home-widgets", activeRegion],
+    queryFn: () => fetchHomeWidgets(activeRegion),
+    retry: false,
+  });
+  const hw = homeWidgetsQ.data;
+  const healthIssues = hw?.health?.open_issues ?? 0;
+  const healthItems = hw?.health?.items ?? [];
+  const securityFailed = hw?.security?.failed_controls ?? 0;
+  const alarmCount = hw?.alarms?.alarm ?? 0;
+  const deniedEvents = hw?.denied_events ?? [];
+  const notifCount = healthIssues + securityFailed + alarmCount + deniedEvents.length;
 
   const mgmtID = session.management_account_id || session.account_id;
   const memberAccounts = (session.accounts || []).filter((a) => a.id !== mgmtID);
   const isSwitched = session.account_id !== mgmtID || session.principal_arn.includes(":assumed-role/");
   const roleShort = session.principal_arn.split("/").pop() || session.principal_arn;
+
+  // Account Color strip from server-persisted preferences
+  const configuredColor: ConsoleAccountColor | undefined = preferences.account_colors[session.account_id];
+  const accountColorKey: ConsoleAccountColor = configuredColor ?? (isSwitched ? "orange" : "green");
+  const accountColorHex =
+    configuredColor === "none"
+      ? undefined
+      : configuredColor
+        ? ACCOUNT_COLOR_HEX[configuredColor]
+        : isSwitched
+          ? "#ff9900"
+          : "#2ea043";
+
+  // Session expiration countdown (< 15 minutes remaining)
+  const expiresMs = Date.parse(session.expires_at);
+  const remainingMs = Number.isFinite(expiresMs) ? expiresMs - nowMs : Infinity;
+  const remainingMinutes =
+    remainingMs > 0 && remainingMs < 15 * 60 * 1000 ? Math.max(1, Math.ceil(remainingMs / 60_000)) : null;
+
+  // Grouped region visibility calculations
+  const hiddenSet = useMemo(() => new Set(preferences.hidden_regions), [preferences.hidden_regions]);
+  const sessionSet = useMemo(() => new Set(session.regions), [session.regions]);
+  const groupedEnabledRegions = useMemo(
+    () =>
+      REGION_GROUPS.map((g) => ({
+        group: g.group,
+        regions: g.regions.filter((r) => sessionSet.has(r.code) && !hiddenSet.has(r.code)),
+      })).filter((g) => g.regions.length > 0),
+    [sessionSet, hiddenSet],
+  );
+  const extraSessionRegions = useMemo(
+    () => {
+      const catalogSet = new Set(REGION_GROUPS.flatMap((g) => g.regions.map((r) => r.code)));
+      return session.regions.filter((r) => !catalogSet.has(r) && !hiddenSet.has(r));
+    },
+    [session.regions, hiddenSet],
+  );
+  const disabledOrOptInRegions = useMemo(
+    () =>
+      REGION_GROUPS.flatMap((g) =>
+        g.regions
+          .filter((r) => !sessionSet.has(r.code) || hiddenSet.has(r.code))
+          .map((r) => ({
+            ...r,
+            group: g.group,
+            statusLabel: hiddenSet.has(r.code) && sessionSet.has(r.code) ? "Hidden" : r.optIn ? "Opt-in" : "Disabled",
+          })),
+      ),
+    [sessionSet, hiddenSet],
+  );
 
   const copyText = async (text: string, label: string) => {
     try {
@@ -265,6 +360,17 @@ export function AwsTopHeader({
     }
   };
 
+  const handleAssumeRoleArn = async (roleArn: string) => {
+    try {
+      const res = await switchRole(roleArn, "console-user", "", isSwitched);
+      onRoleChanged(res.principal_arn);
+      setOpenPopover(null);
+      notifySuccess(`Switched to ${res.principal_arn}`);
+    } catch (e) {
+      notifyError("Failed to switch role", e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const handleSwitchBack = async () => {
     try {
       await switchBack();
@@ -279,6 +385,10 @@ export function AwsTopHeader({
   const favServices = favorites
     .map((id) => svcs.find((s) => s.id === id))
     .filter((s): s is NonNullable<typeof s> => Boolean(s));
+
+  const favDisplay = preferences.favorites_display;
+  const favSize = preferences.favorites_size;
+  const favIconSize: ServiceIconSize = favSize === "large" ? "md" : "sm";
 
   return (
     <header id="aws-arena-top-chrome" ref={headerRef}>
@@ -464,8 +574,14 @@ export function AwsTopHeader({
           )}
         </div>
 
-        {/* Right utilities: CloudShell, Notifications, Settings, Region, Account */}
+        {/* Right utilities: CloudShell, Notifications, Help, Settings, Region, Account */}
         <div className="aws-global-right">
+          {remainingMinutes !== null && (
+            <span className="aws-expiry-pill" title={`Session expires at ${session.expires_at}`}>
+              Expires in {remainingMinutes}m
+            </span>
+          )}
+
           <button
             type="button"
             className="aws-bar-btn"
@@ -495,12 +611,26 @@ export function AwsTopHeader({
               <div className="aws-popover-panel" role="dialog" aria-label="Notifications">
                 <div style={{ fontWeight: 700, marginBottom: 8 }}>Notifications ({notifCount})</div>
                 {notifCount === 0 ? (
-                  <div style={{ fontSize: 12, color: "#9ba7b6" }}>No active compliance findings or denied API calls loaded.</div>
+                  <div style={{ fontSize: 12, color: "#9ba7b6" }}>No active health issues, alarms, findings, or denied API calls.</div>
                 ) : (
                   <>
-                    {nonCompliant.slice(0, 4).map((f, i) => (
+                    {healthIssues > 0 && (
                       <button
-                        key={`ct-${i}`}
+                        type="button"
+                        className="aws-popover-item"
+                        onClick={() => {
+                          navigate("home");
+                          setOpenPopover(null);
+                        }}
+                      >
+                        <span style={{ color: "#ff9900" }}>
+                          ● {healthItems[0]?.title || `${healthIssues} open issue${healthIssues === 1 ? "" : "s"}`}
+                        </span>
+                        <span style={{ fontSize: 11, color: "#9ba7b6" }}>Health ({healthIssues})</span>
+                      </button>
+                    )}
+                    {securityFailed > 0 && (
+                      <button
                         type="button"
                         className="aws-popover-item"
                         onClick={() => {
@@ -508,13 +638,26 @@ export function AwsTopHeader({
                           setOpenPopover(null);
                         }}
                       >
-                        <span style={{ color: "#ff7a7a" }}>● {f.control_name}</span>
-                        <span style={{ fontSize: 11, color: "#9ba7b6" }}>{f.account_id}</span>
+                        <span style={{ color: "#ff7a7a" }}>● {securityFailed} failed controls</span>
+                        <span style={{ fontSize: 11, color: "#9ba7b6" }}>Security</span>
                       </button>
-                    ))}
-                    {deniedEvents.map((ev) => (
+                    )}
+                    {alarmCount > 0 && (
                       <button
-                        key={`ev-${ev.id}`}
+                        type="button"
+                        className="aws-popover-item"
+                        onClick={() => {
+                          navigate("cloudwatch", "alarms");
+                          setOpenPopover(null);
+                        }}
+                      >
+                        <span style={{ color: "#ff7a7a" }}>● {alarmCount} alarms in ALARM state</span>
+                        <span style={{ fontSize: 11, color: "#9ba7b6" }}>CloudWatch</span>
+                      </button>
+                    )}
+                    {deniedEvents.slice(0, 5).map((ev, idx) => (
+                      <button
+                        key={`ev-${ev.id ?? idx}`}
                         type="button"
                         className="aws-popover-item"
                         onClick={() => {
@@ -528,6 +671,77 @@ export function AwsTopHeader({
                     ))}
                   </>
                 )}
+              </div>
+            )}
+          </div>
+
+          <div className="aws-popover-anchor">
+            <button
+              type="button"
+              className={`aws-bar-btn ${openPopover === "help" ? "active" : ""}`}
+              aria-label="Help"
+              title="Support & help"
+              onClick={() => {
+                setOpenPopover((p) => (p === "help" ? null : "help"));
+                setMegaOpen(false);
+              }}
+            >
+              <HelpSvg />
+            </button>
+            {openPopover === "help" && (
+              <div className="aws-popover-panel" role="dialog" aria-label="Help and support">
+                <div style={{ fontWeight: 700, marginBottom: 8 }}>Support &amp; Help</div>
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => {
+                    openHelp(currentService?.id, route.view);
+                    setOpenPopover(null);
+                  }}
+                >
+                  <span>Contextual help panel</span>
+                </button>
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => {
+                    navigate("iam", "sts");
+                    setOpenPopover(null);
+                  }}
+                >
+                  <span>STS Decoder</span>
+                </button>
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => {
+                    navigate("iam", "simulator");
+                    setOpenPopover(null);
+                  }}
+                >
+                  <span>IAM Policy Simulator</span>
+                </button>
+                <div className="aws-popover-sep" />
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => {
+                    onOpenCloudShell();
+                    setOpenPopover(null);
+                  }}
+                >
+                  <span>Open CloudShell</span>
+                </button>
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => {
+                    navigate("settings", "user");
+                    setOpenPopover(null);
+                  }}
+                >
+                  <span>Unified Settings</span>
+                </button>
               </div>
             )}
           </div>
@@ -564,6 +778,14 @@ export function AwsTopHeader({
                   <span>Dark mode</span>
                   <span>{themeMode === "dark" ? "✓" : ""}</span>
                 </button>
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => toggleThemeMode("system")}
+                >
+                  <span>Browser default</span>
+                  <span>{themeMode === "system" ? "✓" : ""}</span>
+                </button>
                 <div className="aws-popover-sep" />
                 <div style={{ fontWeight: 700, marginBottom: 8 }}>Information density</div>
                 <button
@@ -581,6 +803,17 @@ export function AwsTopHeader({
                 >
                   <span>Compact</span>
                   <span>{densityMode === "compact" ? "✓" : ""}</span>
+                </button>
+                <div className="aws-popover-sep" />
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => {
+                    navigate("settings", "user");
+                    setOpenPopover(null);
+                  }}
+                >
+                  <span style={{ color: "#539fe5", fontWeight: 600 }}>See all user settings</span>
                 </button>
               </div>
             )}
@@ -604,7 +837,7 @@ export function AwsTopHeader({
               <ChevronDownSvg />
             </button>
             {openPopover === "region" && (
-              <div className="aws-popover-panel" role="menu" aria-label="Regions">
+              <div className="aws-popover-panel aws-region-panel" role="menu" aria-label="Regions">
                 <div style={{ fontWeight: 700, marginBottom: 4 }}>
                   {isGlobalView ? "Global service" : "Session regions"}
                 </div>
@@ -613,51 +846,96 @@ export function AwsTopHeader({
                     ? `${currentService?.name} does not require region selection.`
                     : "Locked to regions enabled for this session."}
                 </div>
-                {session.regions.map((r) => (
-                  <button
-                    key={r}
-                    type="button"
-                    role="menuitem"
-                    className="aws-popover-item"
-                    onClick={() => {
-                      setActiveRegion(r);
-                      setOpenPopover(null);
-                    }}
-                  >
-                    <span>
-                      {regionDisplayName(r)}{" "}
-                      <span className="aws-mono" style={{ color: "#9ba7b6" }}>{r}</span>
-                    </span>
-                    <span>{r === activeRegion ? "✓" : ""}</span>
-                  </button>
+
+                {groupedEnabledRegions.map((g) => (
+                  <div key={g.group} className="aws-region-group">
+                    <div className="aws-region-group-label">{g.group}</div>
+                    {g.regions.map((r) => (
+                      <button
+                        key={r.code}
+                        type="button"
+                        role="menuitem"
+                        className="aws-popover-item"
+                        onClick={() => {
+                          setActiveRegion(r.code);
+                          setOpenPopover(null);
+                        }}
+                      >
+                        <span>
+                          {r.label}{" "}
+                          <span className="aws-mono" style={{ color: "#9ba7b6" }}>{r.code}</span>
+                        </span>
+                        <span>{r.code === activeRegion ? "✓" : ""}</span>
+                      </button>
+                    ))}
+                  </div>
                 ))}
-                {Object.keys(REGION_LABELS).some((r) => !session.regions.includes(r)) && (
+
+                {extraSessionRegions.length > 0 && (
+                  <div className="aws-region-group">
+                    <div className="aws-region-group-label">Other session regions</div>
+                    {extraSessionRegions.map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        role="menuitem"
+                        className="aws-popover-item"
+                        onClick={() => {
+                          setActiveRegion(r);
+                          setOpenPopover(null);
+                        }}
+                      >
+                        <span>
+                          {regionDisplayName(r)}{" "}
+                          <span className="aws-mono" style={{ color: "#9ba7b6" }}>{r}</span>
+                        </span>
+                        <span>{r === activeRegion ? "✓" : ""}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {disabledOrOptInRegions.length > 0 && (
                   <>
                     <div className="aws-popover-sep" />
                     <div style={{ fontSize: 11, fontWeight: 700, color: "#9ba7b6", marginBottom: 4 }}>
-                      Other AWS regions
+                      Disabled / Opt-in ({disabledOrOptInRegions.length})
                     </div>
-                    {Object.keys(REGION_LABELS)
-                      .filter((r) => !session.regions.includes(r))
-                      .map((r) => (
-                        <button
-                          key={r}
-                          type="button"
-                          className="aws-popover-item"
-                          disabled
-                          aria-disabled="true"
-                          title="Start a session with this region enabled to use it"
-                          style={{ opacity: 0.45, cursor: "not-allowed" }}
-                        >
-                          <span>
-                            {regionDisplayName(r)}{" "}
-                            <span className="aws-mono" style={{ color: "#9ba7b6" }}>{r}</span>
-                          </span>
-                          <span style={{ fontSize: 10, color: "#9ba7b6" }}>Disabled</span>
-                        </button>
-                      ))}
+                    {disabledOrOptInRegions.map((r) => (
+                      <button
+                        key={r.code}
+                        type="button"
+                        className="aws-popover-item"
+                        disabled
+                        aria-disabled="true"
+                        title={
+                          r.statusLabel === "Hidden"
+                            ? "Hidden in Account settings"
+                            : "Start a session with this region enabled to use it"
+                        }
+                        style={{ opacity: 0.45, cursor: "not-allowed" }}
+                      >
+                        <span>
+                          {r.label}{" "}
+                          <span className="aws-mono" style={{ color: "#9ba7b6" }}>{r.code}</span>
+                        </span>
+                        <span style={{ fontSize: 10, color: "#9ba7b6" }}>{r.statusLabel}</span>
+                      </button>
+                    ))}
                   </>
                 )}
+
+                <div className="aws-popover-sep" />
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => {
+                    navigate("settings", "account");
+                    setOpenPopover(null);
+                  }}
+                >
+                  <span style={{ color: "#539fe5", fontWeight: 600 }}>Manage region visibility</span>
+                </button>
               </div>
             )}
           </div>
@@ -666,17 +944,25 @@ export function AwsTopHeader({
           <div className="aws-popover-anchor">
             <button
               type="button"
-              className={`aws-bar-btn ${openPopover === "account" ? "active" : ""}`}
+              className={`aws-bar-btn aws-acct-btn ${openPopover === "account" ? "active" : ""}`}
               aria-label="Account menu"
+              data-account-color={accountColorKey}
+              style={
+                accountColorHex
+                  ? { borderBottomWidth: 3, borderBottomStyle: "solid", borderBottomColor: accountColorHex }
+                  : undefined
+              }
               onClick={() => {
                 setOpenPopover((p) => (p === "account" ? null : "account"));
                 setMegaOpen(false);
               }}
             >
-              <span
-                className="aws-acct-swatch"
-                style={{ backgroundColor: isSwitched ? "#ff9900" : "#2ea043" }}
-              />
+              {accountColorHex && (
+                <span
+                  className="aws-acct-swatch"
+                  style={{ backgroundColor: accountColorHex }}
+                />
+              )}
               <span>
                 {roleShort} @ {formatAccountId(session.account_id)}
               </span>
@@ -684,6 +970,13 @@ export function AwsTopHeader({
             </button>
             {openPopover === "account" && (
               <div className="aws-popover-panel" role="menu" aria-label="Account details">
+                {accountColorHex && (
+                  <div
+                    className="aws-acct-strip"
+                    style={{ backgroundColor: accountColorHex }}
+                    aria-hidden="true"
+                  />
+                )}
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
                   <span style={{ fontSize: 11, color: "#9ba7b6" }}>Account ID</span>
                   <button
@@ -698,9 +991,14 @@ export function AwsTopHeader({
                 <div className="aws-mono" style={{ fontWeight: 700, fontSize: 13, marginBottom: 6 }}>
                   {formatAccountId(session.account_id)}
                 </div>
-                <div style={{ fontSize: 11, color: "#9ba7b6", wordBreak: "break-all", marginBottom: 8 }}>
+                <div style={{ fontSize: 11, color: "#9ba7b6", wordBreak: "break-all", marginBottom: 6 }}>
                   {session.principal_arn}
                 </div>
+                {remainingMinutes !== null && (
+                  <div style={{ fontSize: 11, color: "#ff9900", marginBottom: 8 }}>
+                    Session expires in {remainingMinutes}m
+                  </div>
+                )}
                 <button
                   type="button"
                   className="aws-popover-item"
@@ -712,7 +1010,7 @@ export function AwsTopHeader({
                   }
                 >
                   <span>Copy CLI environment exports</span>
-                  <span>⎘</span>
+                  <span>Copy</span>
                 </button>
                 {memberAccounts.length > 0 && (
                   <>
@@ -738,6 +1036,35 @@ export function AwsTopHeader({
                     ))}
                   </>
                 )}
+                {preferences.role_history.length > 0 && (
+                  <>
+                    <div className="aws-popover-sep" />
+                    <div style={{ fontSize: 11, fontWeight: 700, color: "#9ba7b6", marginBottom: 4 }}>
+                      Role history
+                    </div>
+                    {preferences.role_history.slice(0, 5).map((entry) => {
+                      const entryAcct = entry.account_id || extractAccountIdFromArn(entry.role_arn);
+                      const swatchHex = entry.color && entry.color !== "none" ? ACCOUNT_COLOR_HEX[entry.color] : "#8d99a6";
+                      return (
+                        <button
+                          key={entry.role_arn}
+                          type="button"
+                          className="aws-popover-item"
+                          onClick={() => handleAssumeRoleArn(entry.role_arn)}
+                        >
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <span className="aws-acct-swatch" style={{ backgroundColor: swatchHex }} />
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {entry.display_name || extractRoleLabelFromArn(entry.role_arn)}
+                              {entryAcct ? ` (${formatAccountId(entryAcct)})` : ""}
+                            </span>
+                          </span>
+                          <span style={{ fontSize: 11, color: "#539fe5" }}>Switch</span>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
                 <div className="aws-popover-sep" />
                 <button
                   type="button"
@@ -748,6 +1075,16 @@ export function AwsTopHeader({
                   }}
                 >
                   <span>Switch role...</span>
+                </button>
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => {
+                    navigate("settings", "account");
+                    setOpenPopover(null);
+                  }}
+                >
+                  <span>Account settings</span>
                 </button>
                 {isSwitched && (
                   <button
@@ -766,8 +1103,11 @@ export function AwsTopHeader({
         </div>
       </div>
 
-      {/* 32px Favorites Bar */}
-      <nav className="aws-favorites-bar" aria-label="Favorite services">
+      {/* Favorites Bar (supports icon-and-text / icon-only and small / large) */}
+      <nav
+        className={`aws-favorites-bar display-${favDisplay} size-${favSize}`}
+        aria-label="Favorite services"
+      >
         {favServices.length === 0 ? (
           <span className="aws-fav-empty">
             Star services inside the Services menu to pin shortcuts here.
@@ -778,14 +1118,16 @@ export function AwsTopHeader({
               key={s.id}
               type="button"
               className={`aws-fav-chip ${route.service === s.id ? "active" : ""}`}
+              title={s.name}
+              aria-label={s.name}
               onClick={() => {
                 setOpenPopover(null);
                 setMegaOpen(false);
                 navigate(s.id, s.defaultView);
               }}
             >
-              <ServiceTile id={s.id} size="sm" />
-              <span>{s.shortName}</span>
+              <ServiceTile id={s.id} size={favIconSize} />
+              {favDisplay !== "icon-only" && <span>{s.shortName}</span>}
             </button>
           ))
         )}
@@ -809,6 +1151,28 @@ export function AwsTopHeader({
               ))}
             </div>
             <div className="aws-megamenu-services">
+              {recentServices.length > 0 && !megaFilter.trim() && activeCat === "All" && (
+                <section className="aws-megamenu-recent" aria-label="Recently visited services">
+                  <div className="aws-megamenu-section-title">Recently visited</div>
+                  <div className="aws-megamenu-recent-row">
+                    {recentServices.slice(0, 6).map((s) => (
+                      <button
+                        key={`recent-${s.id}`}
+                        type="button"
+                        className="aws-megamenu-recent-chip"
+                        onClick={() => {
+                          navigate(s.id, s.defaultView);
+                          setMegaOpen(false);
+                        }}
+                      >
+                        <ServiceTile id={s.id} size="sm" />
+                        <span>{s.shortName}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
                 <div style={{ fontWeight: 700, fontSize: 15 }}>
                   {activeCat === "All" ? "All services" : activeCat} ({megaServices.length})

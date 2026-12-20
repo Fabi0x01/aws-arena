@@ -189,14 +189,24 @@ export const switchRole = (
   role_arn: string,
   session_name = "console-user",
   external_id = "",
-  from_management = false
-) =>
-  apiPost<{ principal_arn: string; account_id: string }>("/api/console/switch-role", {
+  from_management = false,
+  policy = "",
+  duration_seconds?: number,
+) => {
+  const payload: Record<string, unknown> = {
     role_arn,
     session_name,
     external_id,
     from_management,
-  });
+  };
+  if (policy.trim()) {
+    payload.policy = policy.trim();
+  }
+  if (duration_seconds !== undefined) {
+    payload.duration_seconds = duration_seconds;
+  }
+  return apiPost<{ principal_arn: string; account_id: string; expires_at?: string }>("/api/console/switch-role", payload);
+};
 export const switchBack = () => apiPost<{ status: string }>("/api/console/switch-back");
 
 export const fetchOrgsOverview = () => apiGet<OrgsOverview>("/api/console/organizations/overview");
@@ -1710,3 +1720,58 @@ export interface ConsolePreferences {
 export const fetchConsolePreferences = () => apiGet<ConsolePreferences>("/api/console/preferences");
 export const saveConsolePreferences = (patch: Partial<ConsolePreferences>) =>
   apiPut<ConsolePreferences>("/api/console/preferences", patch);
+
+export const ACCOUNT_COLOR_OPTIONS: Array<{ value: ConsoleAccountColor; label: string; hex: string }> = [
+  { value: "none", label: "None", hex: "transparent" },
+  { value: "pink", label: "Pink", hex: "#e762a3" },
+  { value: "purple", label: "Purple", hex: "#8c4fff" },
+  { value: "dark-blue", label: "Dark blue", hex: "#0972d3" },
+  { value: "light-blue", label: "Light blue", hex: "#38b2e3" },
+  { value: "teal", label: "Teal", hex: "#00a1c9" },
+  { value: "green", label: "Green", hex: "#1d8102" },
+  { value: "yellow", label: "Yellow", hex: "#d49b00" },
+  { value: "orange", label: "Orange", hex: "#ec7211" },
+  { value: "red", label: "Red", hex: "#d91515" },
+];
+
+export const ACCOUNT_COLOR_HEX: Record<ConsoleAccountColor, string> = Object.fromEntries(
+  ACCOUNT_COLOR_OPTIONS.map((o) => [o.value, o.hex]),
+) as Record<ConsoleAccountColor, string>;
+
+export interface HomeWidgetsResponse {
+  region: string;
+  cost: {
+    current_month_usd: number;
+    forecasted_usd: number;
+    by_service: Array<{ service: string; usd: number }>;
+  };
+  health: {
+    open_issues: number;
+    scheduled_changes: number;
+    other_notifications: number;
+    items: Array<{ id?: string; title?: string; status?: string; detail?: string }>;
+  };
+  security: {
+    score_percent: number;
+    failed_controls: number;
+    total_controls: number;
+    high_findings: number;
+    critical_findings: number;
+  };
+  alarms: {
+    alarm: number;
+    ok: number;
+    insufficient_data: number;
+  };
+  denied_events: Array<{
+    id?: number;
+    service?: string;
+    action?: string;
+    principal_arn?: string;
+    error_code?: string;
+    timestamp?: string;
+  }>;
+}
+
+export const fetchHomeWidgets = (region?: string) =>
+  apiGet<HomeWidgetsResponse>(withRegion("/api/console/home-widgets", region));

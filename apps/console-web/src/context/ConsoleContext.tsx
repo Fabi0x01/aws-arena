@@ -10,7 +10,7 @@ import {
   type HomeWidgetLayout,
   type RoleHistoryEntry,
 } from "../api";
-import { setDefaultAwsRegion } from "../awsClient";
+import { parseDecodedAccessDenied, setDefaultAwsRegion } from "../awsClient";
 import { findService } from "../serviceCatalog";
 import {
   applyEffectiveTheme,
@@ -501,7 +501,50 @@ export function ConsoleProvider({
   }, []);
 
   const notifySuccess = useCallback((header: string, content?: ReactNode) => pushFlash("success", header, content), [pushFlash]);
-  const notifyError = useCallback((header: string, content?: ReactNode) => pushFlash("error", header, content), [pushFlash]);
+  const notifyError = useCallback(
+    (header: string, content?: ReactNode) => {
+      const rawText = typeof content === "string" ? content : typeof header === "string" ? header : "";
+      const decoded = rawText ? parseDecodedAccessDenied(rawText) : null;
+      if (decoded) {
+        pushFlash(
+          "error",
+          header,
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <div>
+              <strong>Action:</strong> {decoded.action || "—"}
+              {decoded.resource ? (
+                <>
+                  {" · "}
+                  <strong>Resource:</strong> <span className="aws-mono">{decoded.resource}</span>
+                </>
+              ) : null}
+            </div>
+            <div>
+              {decoded.source ? (
+                <>
+                  <strong>Source:</strong> {decoded.source}
+                  {" · "}
+                </>
+              ) : null}
+              <strong>Reason:</strong> {decoded.reason || "Access denied"}
+            </div>
+            <div>
+              <button
+                type="button"
+                className="aws-flash-link-btn"
+                onClick={() => navigate("iam", "sts")}
+              >
+                Decode in STS Decoder
+              </button>
+            </div>
+          </div>,
+        );
+        return;
+      }
+      pushFlash("error", header, content);
+    },
+    [pushFlash, navigate],
+  );
   const notifyInfo = useCallback((header: string, content?: ReactNode) => pushFlash("info", header, content), [pushFlash]);
 
   const setSplitPanel = useCallback((payload: SplitPanelPayload | null) => {
@@ -596,6 +639,10 @@ export function useConsole(): ConsoleContextValue {
   const ctx = useContext(ConsoleContext);
   if (!ctx) throw new Error("useConsole must be used inside ConsoleProvider");
   return ctx;
+}
+
+export function useOptionalConsole(): ConsoleContextValue | null {
+  return useContext(ConsoleContext);
 }
 
 export function useFlash() {

@@ -834,3 +834,107 @@
   border-color: var(--color-border-divider-default-diwd4w, #354150);
   background: var(--color-background-cell-shaded-twxsbz, #131920);
 }
+
+/* M16 Top Nav Bar parity additions */
+.aws-favorites-bar.size-large {
+  height: 42px;
+}
+
+.aws-favorites-bar.size-large .aws-fav-chip {
+  height: 36px;
+  padding: 0 10px;
+  font-size: 13px;
+}
+
+.aws-favorites-bar.display-icon-only .aws-fav-chip {
+  padding: 0 6px;
+}
+
+.aws-megamenu-recent {
+  padding-bottom: 10px;
+  border-bottom: 1px solid #2a3441;
+}
+
+.aws-megamenu-section-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #9ba7b6;
+  margin-bottom: 8px;
+}
+
+.aws-megamenu-recent-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.aws-megamenu-recent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid #354150;
+  border-radius: 6px;
+  background-color: #161d26;
+  color: #e9ebed;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.aws-megamenu-recent-chip:hover {
+  background-color: #232f3e;
+  border-color: #539fe5;
+}
+
+.aws-region-panel {
+  max-height: 460px;
+  overflow-y: auto;
+  min-width: 310px;
+}
+
+.aws-region-group {
+  margin-bottom: 8px;
+}
+
+.aws-region-group-label {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #9ba7b6;
+  padding: 4px 8px 2px;
+}
+
+.aws-acct-strip {
+  height: 4px;
+  border-radius: 2px;
+  margin: -4px 0 8px;
+}
+
+.aws-expiry-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: rgba(255, 153, 0, 0.18);
+  border: 1px solid #ff9900;
+  color: #ffbd59;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.aws-flash-link-btn {
+  border: none;
+  background: transparent;
+  color: #ffffff;
+  text-decoration: underline;
+  font-weight: 600;
+  font-size: inherit;
+  padding: 0;
+  cursor: pointer;
+  align-self: flex-start;
+}

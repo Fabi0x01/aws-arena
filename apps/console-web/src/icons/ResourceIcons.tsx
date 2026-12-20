@@ -807,3 +807,13 @@ export function ChevronDownSvg({ size = 12 }: { size?: number }) {
     </svg>
   );
 }
+
+export function HelpSvg({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="10" cy="10" r="7.5" />
+      <path d="M7.6 7.8a2.5 2.5 0 0 1 4.8.8c0 1.6-2.4 2-2.4 3.4" />
+      <circle cx="10" cy="14.7" r="0.6" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}

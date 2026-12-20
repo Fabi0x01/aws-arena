@@ -241,6 +241,53 @@ export function base64ToUtf8(b64: string): string {
   return new TextDecoder().decode(bytes);
 }
 
+export interface DecodedAuthFailure {
+  allowed: boolean;
+  account: string;
+  principal: string;
+  action: string;
+  resource: string;
+  source: string;
+  reason: string;
+  region: string;
+}
+
+const ENCODED_AUTH_MARKER = "Encoded authorization failure message:";
+
+export function parseDecodedAccessDenied(errText: string): DecodedAuthFailure | null {
+  if (!errText) return null;
+  const idx = errText.indexOf(ENCODED_AUTH_MARKER);
+  if (idx === -1) return null;
+  const rest = errText.slice(idx + ENCODED_AUTH_MARKER.length).trim();
+  const b64 = rest.split(/[\s<"'.,;]+/)[0];
+  if (!b64 || b64.length < 4) return null;
+  try {
+    const jsonStr = base64ToUtf8(b64);
+    const parsed = JSON.parse(jsonStr) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (
+      typeof obj.action !== "string" &&
+      typeof obj.reason !== "string" &&
+      typeof obj.allowed !== "boolean"
+    ) {
+      return null;
+    }
+    return {
+      allowed: Boolean(obj.allowed),
+      account: typeof obj.account === "string" ? obj.account : "",
+      principal: typeof obj.principal === "string" ? obj.principal : "",
+      action: typeof obj.action === "string" ? obj.action : "",
+      resource: typeof obj.resource === "string" ? obj.resource : "",
+      source: typeof obj.source === "string" ? obj.source : "",
+      reason: typeof obj.reason === "string" ? obj.reason : "",
+      region: typeof obj.region === "string" ? obj.region : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function prettyJson(val: unknown): string {
   if (typeof val === "string") {
     try {
