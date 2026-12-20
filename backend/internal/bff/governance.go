@@ -1,12 +1,16 @@
 package bff
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
+	"strings"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
 func (h *Handler) activeAccountID(r *http.Request, sess *arena.Session) string {
@@ -16,21 +20,102 @@ func (h *Handler) activeAccountID(r *http.Request, sess *arena.Session) string {
 	return sess.AccountID
 }
 
+func (h *Handler) listOrgsOUsBFS(ctx context.Context, caller *sts.CallerIdentity, reg string, roots []orgs.Root) ([]orgs.OrganizationalUnit, map[string]string) {
+	errs := map[string]string{}
+	queue := make([]string, 0, len(roots))
+	visited := make(map[string]bool, len(roots))
+	for _, rt := range roots {
+		if rt.ID != "" && !visited[rt.ID] {
+			visited[rt.ID] = true
+			queue = append(queue, rt.ID)
+		}
+	}
+	out := make([]orgs.OrganizationalUnit, 0)
+	for len(queue) > 0 {
+		parentID := queue[0]
+		queue = queue[1:]
+		code, body := h.orgsCall(ctx, caller, reg, "ListOrganizationalUnitsForParent", map[string]string{"ParentId": parentID})
+		if code >= 400 {
+			errs["ous:"+parentID] = body
+			continue
+		}
+		var resp struct {
+			OrganizationalUnits []orgs.OrganizationalUnit `json:"OrganizationalUnits"`
+		}
+		_ = json.Unmarshal([]byte(body), &resp)
+		for _, ou := range resp.OrganizationalUnits {
+			if ou.ParentID == "" {
+				ou.ParentID = parentID
+			}
+			out = append(out, ou)
+			if ou.ID != "" && !visited[ou.ID] {
+				visited[ou.ID] = true
+				queue = append(queue, ou.ID)
+			}
+		}
+	}
+	return out, errs
+}
+
 func (h *Handler) registerGovernanceRoutes() {
 	h.mux.HandleFunc("GET /api/console/organizations/overview", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		if h.deps.Orgs == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"organization": nil, "roots": []any{}, "ous": []any{}, "accounts": []any{}, "policies": []any{}, "attachments": []any{}})
+		caller := h.resolveCaller(r, sess.ID)
+		errs := map[string]string{}
+		empty := map[string]any{
+			"organization":     nil,
+			"roots":            []orgs.Root{},
+			"ous":              []any{},
+			"accounts":         []any{},
+			"policies":         []orgs.Policy{},
+			"attachments":      []orgs.Attachment{},
+			"delegated_admins": []orgs.DelegatedAdministrator{},
+			"tags":             map[string][]orgs.Tag{},
+			"errors":           errs,
+		}
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusOK, empty)
 			return
 		}
 		ctx := r.Context()
-		st := h.deps.Orgs.Store()
-		org, _ := st.GetOrganization(ctx, sess.ID)
-		roots, _ := st.ListRoots(ctx, sess.ID)
-		ous, _ := st.ListOUs(ctx, sess.ID, "")
-		accts, _ := st.ListAllAccounts(ctx, sess.ID)
-		pols, _ := st.ListPolicies(ctx, sess.ID, "")
-		atts, _ := st.ListAttachments(ctx, sess.ID)
+		reg := primaryRegion(sess)
+
+		code, body := h.orgsCall(ctx, caller, reg, "DescribeOrganization", nil)
+		if code == http.StatusForbidden {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": body})
+			return
+		}
+		if code >= 400 {
+			if strings.Contains(body, "AWSOrganizationsNotInUseException") {
+				writeJSON(w, http.StatusOK, empty)
+				return
+			}
+			errs["organization"] = body
+		}
+		var orgResp struct {
+			Organization *orgs.Organization `json:"Organization"`
+		}
+		if code < 400 {
+			_ = json.Unmarshal([]byte(body), &orgResp)
+		}
+
+		roots := []orgs.Root{}
+		if c, b := h.orgsCall(ctx, caller, reg, "ListRoots", nil); c < 400 {
+			var resp struct {
+				Roots []orgs.Root `json:"Roots"`
+			}
+			_ = json.Unmarshal([]byte(b), &resp)
+			if resp.Roots != nil {
+				roots = resp.Roots
+			}
+		} else {
+			errs["roots"] = b
+		}
+
+		ous, ouErrs := h.listOrgsOUsBFS(ctx, caller, reg, roots)
+		for k, v := range ouErrs {
+			errs[k] = v
+		}
 		type ouDTO struct {
 			ID       string `json:"id"`
 			Arn      string `json:"arn"`
@@ -41,6 +126,7 @@ func (h *Handler) registerGovernanceRoutes() {
 		for _, o := range ous {
 			ouList = append(ouList, ouDTO{ID: o.ID, Arn: o.Arn, Name: o.Name, ParentID: o.ParentID})
 		}
+
 		type acctDTO struct {
 			ID       string `json:"id"`
 			Arn      string `json:"arn"`
@@ -49,29 +135,104 @@ func (h *Handler) registerGovernanceRoutes() {
 			Status   string `json:"status"`
 			ParentID string `json:"parent_id"`
 		}
-		acctList := make([]acctDTO, 0, len(accts))
-		for _, a := range accts {
-			acctList = append(acctList, acctDTO{ID: a.ID, Arn: a.Arn, Name: a.Name, Email: a.Email, Status: a.Status, ParentID: a.ParentID})
+		acctList := []acctDTO{}
+		var rawAccts []orgs.Account
+		if c, b := h.orgsCall(ctx, caller, reg, "ListAccounts", nil); c < 400 {
+			var resp struct {
+				Accounts []orgs.Account `json:"Accounts"`
+			}
+			_ = json.Unmarshal([]byte(b), &resp)
+			rawAccts = resp.Accounts
+			acctList = make([]acctDTO, 0, len(rawAccts))
+			for _, a := range rawAccts {
+				acctList = append(acctList, acctDTO{ID: a.ID, Arn: a.Arn, Name: a.Name, Email: a.Email, Status: a.Status, ParentID: a.ParentID})
+			}
+		} else {
+			errs["accounts"] = b
 		}
-		if roots == nil {
-			roots = []orgs.Root{}
+
+		pols := []orgs.Policy{}
+		atts := []orgs.Attachment{}
+		if c, b := h.orgsCall(ctx, caller, reg, "ListPolicies", map[string]string{"Filter": "SERVICE_CONTROL_POLICY"}); c < 400 {
+			var resp struct {
+				Policies []orgs.PolicySummary `json:"Policies"`
+			}
+			_ = json.Unmarshal([]byte(b), &resp)
+			for _, ps := range resp.Policies {
+				if dc, db := h.orgsCall(ctx, caller, reg, "DescribePolicy", map[string]string{"PolicyId": ps.ID}); dc < 400 {
+					var pr struct {
+						Policy orgs.Policy `json:"Policy"`
+					}
+					if json.Unmarshal([]byte(db), &pr) == nil {
+						pols = append(pols, pr.Policy)
+					}
+				} else {
+					errs["policy:"+ps.ID] = db
+					pols = append(pols, orgs.Policy{PolicySummary: ps})
+				}
+				if tc, tb := h.orgsCall(ctx, caller, reg, "ListTargetsForPolicy", map[string]string{"PolicyId": ps.ID}); tc < 400 {
+					var tr struct {
+						Targets []orgs.PolicyTargetSummary `json:"Targets"`
+					}
+					if json.Unmarshal([]byte(tb), &tr) == nil {
+						for _, t := range tr.Targets {
+							atts = append(atts, orgs.Attachment{PolicyID: ps.ID, TargetID: t.TargetID})
+						}
+					}
+				} else {
+					errs["attachments:"+ps.ID] = tb
+				}
+			}
+		} else {
+			errs["policies"] = b
 		}
-		if pols == nil {
-			pols = []orgs.Policy{}
+
+		delegated := []orgs.DelegatedAdministrator{}
+		if c, b := h.orgsCall(ctx, caller, reg, "ListDelegatedAdministrators", nil); c < 400 {
+			var resp struct {
+				DelegatedAdministrators []orgs.DelegatedAdministrator `json:"DelegatedAdministrators"`
+			}
+			_ = json.Unmarshal([]byte(b), &resp)
+			if resp.DelegatedAdministrators != nil {
+				delegated = resp.DelegatedAdministrators
+			}
+		} else {
+			errs["delegated_admins"] = b
 		}
-		if atts == nil {
-			atts = []orgs.Attachment{}
+
+		tagsMap := map[string][]orgs.Tag{}
+		tagIDs := make([]string, 0, len(roots)+len(ous)+len(rawAccts)+len(pols))
+		for _, rt := range roots {
+			tagIDs = append(tagIDs, rt.ID)
 		}
-		delegated, _ := st.ListDelegatedAdmins(ctx, sess.ID, "")
-		tagsMap, _ := st.ListAllTags(ctx, sess.ID)
-		if delegated == nil {
-			delegated = []orgs.DelegatedAdministrator{}
+		for _, ou := range ous {
+			tagIDs = append(tagIDs, ou.ID)
 		}
-		if tagsMap == nil {
-			tagsMap = map[string][]orgs.Tag{}
+		for _, a := range rawAccts {
+			tagIDs = append(tagIDs, a.ID)
 		}
+		for _, p := range pols {
+			tagIDs = append(tagIDs, p.PolicySummary.ID)
+		}
+		for _, id := range tagIDs {
+			if id == "" {
+				continue
+			}
+			tc, tb := h.orgsCall(ctx, caller, reg, "ListTagsForResource", map[string]string{"ResourceId": id})
+			if tc < 400 {
+				var tr struct {
+					Tags []orgs.Tag `json:"Tags"`
+				}
+				if json.Unmarshal([]byte(tb), &tr) == nil && len(tr.Tags) > 0 {
+					tagsMap[id] = tr.Tags
+				}
+			} else if tc == http.StatusForbidden {
+				errs["tags:"+id] = tb
+			}
+		}
+
 		writeJSON(w, http.StatusOK, map[string]any{
-			"organization":     org,
+			"organization":     orgResp.Organization,
 			"roots":            roots,
 			"ous":              ouList,
 			"accounts":         acctList,
@@ -79,27 +240,36 @@ func (h *Handler) registerGovernanceRoutes() {
 			"attachments":      atts,
 			"delegated_admins": delegated,
 			"tags":             tagsMap,
+			"errors":           errs,
 		})
 	})
 
 	h.mux.HandleFunc("POST /api/console/organizations/setup", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := h.activeAccountID(r, sess)
-		if h.deps.Orgs == nil {
-			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "organizations unavailable"})
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
 			return
 		}
-		org, err := h.deps.Orgs.CreateOrganization(r.Context(), sess.ID, acct, "ALL")
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		code, body := h.orgsCall(r.Context(), caller, primaryRegion(sess), "CreateOrganization", map[string]string{"FeatureSet": "ALL"})
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": body})
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"organization": org})
+		var resp struct {
+			Organization *orgs.Organization `json:"Organization"`
+		}
+		_ = json.Unmarshal([]byte(body), &resp)
+		writeJSON(w, http.StatusCreated, map[string]any{"organization": resp.Organization})
 	})
 
 	h.mux.HandleFunc("POST /api/console/organizations/ous", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := h.activeAccountID(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
 		var req struct {
 			ParentID string `json:"parent_id"`
 			Name     string `json:"name"`
@@ -108,17 +278,28 @@ func (h *Handler) registerGovernanceRoutes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		ou, err := h.deps.Orgs.CreateOrganizationalUnit(r.Context(), sess.ID, acct, req.ParentID, req.Name)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		code, body := h.orgsCall(r.Context(), caller, primaryRegion(sess), "CreateOrganizationalUnit", map[string]string{
+			"ParentId": req.ParentID,
+			"Name":     req.Name,
+		})
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": body})
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"ou": ou})
+		var resp struct {
+			OrganizationalUnit *orgs.OrganizationalUnit `json:"OrganizationalUnit"`
+		}
+		_ = json.Unmarshal([]byte(body), &resp)
+		writeJSON(w, http.StatusCreated, map[string]any{"ou": resp.OrganizationalUnit})
 	})
 
 	h.mux.HandleFunc("POST /api/console/organizations/accounts", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := h.activeAccountID(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
 		var req struct {
 			Name  string `json:"name"`
 			Email string `json:"email"`
@@ -127,17 +308,40 @@ func (h *Handler) registerGovernanceRoutes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		st, created, err := h.deps.Orgs.CreateAccount(r.Context(), sess.ID, acct, req.Name, req.Email, "OrganizationAccountAccessRole")
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		reg := primaryRegion(sess)
+		code, body := h.orgsCall(r.Context(), caller, reg, "CreateAccount", map[string]string{
+			"AccountName": req.Name,
+			"Email":       req.Email,
+			"RoleName":    "OrganizationAccountAccessRole",
+		})
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": body})
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"status": st, "account": created})
+		var resp struct {
+			CreateAccountStatus *orgs.CreateAccountStatus `json:"CreateAccountStatus"`
+		}
+		_ = json.Unmarshal([]byte(body), &resp)
+		var created *orgs.Account
+		if resp.CreateAccountStatus != nil && resp.CreateAccountStatus.AccountID != "" {
+			if dc, db := h.orgsCall(r.Context(), caller, reg, "DescribeAccount", map[string]string{"AccountId": resp.CreateAccountStatus.AccountID}); dc < 400 {
+				var ar struct {
+					Account *orgs.Account `json:"Account"`
+				}
+				_ = json.Unmarshal([]byte(db), &ar)
+				created = ar.Account
+			}
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"status": resp.CreateAccountStatus, "account": created})
 	})
 
 	h.mux.HandleFunc("POST /api/console/organizations/move-account", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := h.activeAccountID(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
 		var req struct {
 			AccountID           string `json:"account_id"`
 			DestinationParentID string `json:"destination_parent_id"`
@@ -146,8 +350,12 @@ func (h *Handler) registerGovernanceRoutes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if err := h.deps.Orgs.MoveAccount(r.Context(), sess.ID, acct, req.AccountID, req.DestinationParentID); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		code, body := h.orgsCall(r.Context(), caller, primaryRegion(sess), "MoveAccount", map[string]string{
+			"AccountId":           req.AccountID,
+			"DestinationParentId": req.DestinationParentID,
+		})
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": body})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "moved"})
@@ -155,7 +363,11 @@ func (h *Handler) registerGovernanceRoutes() {
 
 	h.mux.HandleFunc("POST /api/console/organizations/policies", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := h.activeAccountID(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
 		var req struct {
 			Name        string `json:"name"`
 			Description string `json:"description"`
@@ -165,17 +377,30 @@ func (h *Handler) registerGovernanceRoutes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		pol, err := h.deps.Orgs.CreatePolicy(r.Context(), sess.ID, acct, req.Name, req.Description, "SERVICE_CONTROL_POLICY", req.Content)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		code, body := h.orgsCall(r.Context(), caller, primaryRegion(sess), "CreatePolicy", map[string]string{
+			"Name":        req.Name,
+			"Description": req.Description,
+			"Type":        "SERVICE_CONTROL_POLICY",
+			"Content":     req.Content,
+		})
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": body})
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"policy": pol})
+		var resp struct {
+			Policy *orgs.Policy `json:"Policy"`
+		}
+		_ = json.Unmarshal([]byte(body), &resp)
+		writeJSON(w, http.StatusCreated, map[string]any{"policy": resp.Policy})
 	})
 
 	h.mux.HandleFunc("POST /api/console/organizations/attachments", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := h.activeAccountID(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
 		var req struct {
 			Action   string `json:"action"` // attach | detach
 			PolicyID string `json:"policy_id"`
@@ -185,14 +410,16 @@ func (h *Handler) registerGovernanceRoutes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		var err error
+		op := "AttachPolicy"
 		if req.Action == "detach" {
-			err = h.deps.Orgs.DetachPolicy(r.Context(), sess.ID, acct, req.PolicyID, req.TargetID)
-		} else {
-			err = h.deps.Orgs.AttachPolicy(r.Context(), sess.ID, acct, req.PolicyID, req.TargetID)
+			op = "DetachPolicy"
 		}
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		code, body := h.orgsCall(r.Context(), caller, primaryRegion(sess), op, map[string]string{
+			"PolicyId": req.PolicyID,
+			"TargetId": req.TargetID,
+		})
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": body})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -200,54 +427,138 @@ func (h *Handler) registerGovernanceRoutes() {
 
 	h.mux.HandleFunc("GET /api/console/controltower/overview", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		if h.deps.ControlTower == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"landing_zone": nil, "catalog": []any{}, "enabled_controls": []any{}, "findings": []any{}, "ous": []any{}})
+		caller := h.resolveCaller(r, sess.ID)
+		errs := map[string]string{}
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"landing_zone":     nil,
+				"catalog":          controltower.BuiltInCatalog(),
+				"enabled_controls": []controltower.EnabledControl{},
+				"findings":         []controltower.ComplianceFinding{},
+				"ous":              []orgs.OrganizationalUnit{},
+				"errors":           errs,
+			})
 			return
 		}
 		ctx := r.Context()
-		lz, _ := h.deps.ControlTower.GetLandingZone(ctx, sess.ID)
-		enabled, _ := h.deps.ControlTower.ListEnabledControls(ctx, sess.ID)
-		findings, _ := h.deps.ControlTower.EvaluateCompliance(ctx, sess.ID)
-		var ous []orgs.OrganizationalUnit
-		if h.deps.Orgs != nil {
-			ous, _ = h.deps.Orgs.Store().ListOUs(ctx, sess.ID, "")
+		reg := primaryRegion(sess)
+
+		var lz *controltower.LandingZone
+		lzCode, lzBody := h.ctCall(ctx, caller, reg, "/get-landing-zone", nil)
+		if lzCode == http.StatusForbidden {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": lzBody})
+			return
 		}
-		if enabled == nil {
-			enabled = []controltower.EnabledControl{}
+		if lzCode < 400 {
+			var resp struct {
+				LandingZone *controltower.LandingZone `json:"landingZone"`
+			}
+			_ = json.Unmarshal([]byte(lzBody), &resp)
+			lz = resp.LandingZone
+		} else if lzCode != http.StatusNotFound {
+			errs["landing_zone"] = lzBody
 		}
-		if findings == nil {
-			findings = []controltower.ComplianceFinding{}
+
+		enabled := []controltower.EnabledControl{}
+		if c, b := h.ctCall(ctx, caller, reg, "/list-enabled-controls", nil); c < 400 {
+			var resp struct {
+				EnabledControls []controltower.EnabledControl `json:"enabledControls"`
+			}
+			_ = json.Unmarshal([]byte(b), &resp)
+			if resp.EnabledControls != nil {
+				enabled = resp.EnabledControls
+			}
+		} else {
+			errs["enabled_controls"] = b
 		}
-		if ous == nil {
-			ous = []orgs.OrganizationalUnit{}
+
+		findings := []controltower.ComplianceFinding{}
+		if c, b := h.ctCall(ctx, caller, reg, "/list-compliance-findings", nil); c < 400 {
+			var resp struct {
+				Findings []controltower.ComplianceFinding `json:"findings"`
+			}
+			_ = json.Unmarshal([]byte(b), &resp)
+			if resp.Findings != nil {
+				findings = resp.Findings
+			}
+		} else {
+			errs["findings"] = b
 		}
+
+		ous := []orgs.OrganizationalUnit{}
+		if rc, rb := h.orgsCall(ctx, caller, reg, "ListRoots", nil); rc < 400 {
+			var rResp struct {
+				Roots []orgs.Root `json:"Roots"`
+			}
+			_ = json.Unmarshal([]byte(rb), &rResp)
+			var ouErrs map[string]string
+			ous, ouErrs = h.listOrgsOUsBFS(ctx, caller, reg, rResp.Roots)
+			for k, v := range ouErrs {
+				errs[k] = v
+			}
+		} else if !strings.Contains(rb, "AWSOrganizationsNotInUseException") {
+			errs["ous"] = rb
+		}
+
 		writeJSON(w, http.StatusOK, map[string]any{
 			"landing_zone":     lz,
 			"catalog":          controltower.BuiltInCatalog(),
 			"enabled_controls": enabled,
 			"findings":         findings,
 			"ous":              ous,
+			"errors":           errs,
 		})
 	})
 
 	h.mux.HandleFunc("POST /api/console/controltower/landing-zone", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := h.activeAccountID(r, sess)
-		if h.deps.ControlTower == nil {
-			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "control tower unavailable"})
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
 			return
 		}
-		lz, opID, err := h.deps.ControlTower.CreateLandingZone(r.Context(), sess.ID, acct, sess.Regions)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		var req struct {
+			Regions []string `json:"regions"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&req)
+		}
+		if r.Body != nil {
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+		regions := req.Regions
+		if len(regions) == 0 {
+			regions = sess.Regions
+		}
+		reg := primaryRegion(sess)
+		code, body := h.ctCall(r.Context(), caller, reg, "/create-landing-zone", map[string]any{"regions": regions})
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": body})
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"landing_zone": lz, "operation_identifier": opID})
+		var resp struct {
+			Arn                 string `json:"arn"`
+			OperationIdentifier string `json:"operationIdentifier"`
+		}
+		_ = json.Unmarshal([]byte(body), &resp)
+		var lz *controltower.LandingZone
+		if lc, lb := h.ctCall(r.Context(), caller, reg, "/get-landing-zone", nil); lc < 400 {
+			var lr struct {
+				LandingZone *controltower.LandingZone `json:"landingZone"`
+			}
+			_ = json.Unmarshal([]byte(lb), &lr)
+			lz = lr.LandingZone
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"landing_zone": lz, "operation_identifier": resp.OperationIdentifier})
 	})
 
 	h.mux.HandleFunc("POST /api/console/controltower/controls", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := h.activeAccountID(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
 		var req struct {
 			Action            string `json:"action"` // enable | disable
 			ControlIdentifier string `json:"control_identifier"`
@@ -257,26 +568,54 @@ func (h *Handler) registerGovernanceRoutes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		reg := primaryRegion(sess)
+		payload := map[string]string{
+			"controlIdentifier": req.ControlIdentifier,
+			"targetIdentifier":  req.TargetIdentifier,
+		}
 		if req.Action == "disable" {
-			opID, err := h.deps.ControlTower.DisableControl(r.Context(), sess.ID, acct, req.ControlIdentifier, req.TargetIdentifier)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			code, body := h.ctCall(r.Context(), caller, reg, "/disable-control", payload)
+			if code >= 400 {
+				writeJSON(w, code, map[string]string{"error": body})
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"operation_identifier": opID})
+			var resp struct {
+				OperationIdentifier string `json:"operationIdentifier"`
+			}
+			_ = json.Unmarshal([]byte(body), &resp)
+			writeJSON(w, http.StatusOK, map[string]any{"operation_identifier": resp.OperationIdentifier})
 			return
 		}
-		ec, opID, err := h.deps.ControlTower.EnableControl(r.Context(), sess.ID, acct, req.ControlIdentifier, req.TargetIdentifier)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		code, body := h.ctCall(r.Context(), caller, reg, "/enable-control", payload)
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": body})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"enabled_control": ec, "operation_identifier": opID})
+		var resp struct {
+			Arn                 string `json:"arn"`
+			OperationIdentifier string `json:"operationIdentifier"`
+		}
+		_ = json.Unmarshal([]byte(body), &resp)
+		var ec *controltower.EnabledControl
+		if resp.Arn != "" {
+			if gc, gb := h.ctCall(r.Context(), caller, reg, "/get-enabled-control", map[string]string{"enabledControlIdentifier": resp.Arn}); gc < 400 {
+				var gr struct {
+					EnabledControlDetails *controltower.EnabledControl `json:"enabledControlDetails"`
+				}
+				_ = json.Unmarshal([]byte(gb), &gr)
+				ec = gr.EnabledControlDetails
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"enabled_control": ec, "operation_identifier": resp.OperationIdentifier})
 	})
 
 	h.mux.HandleFunc("POST /api/console/controltower/provision-account", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
-		acct := h.activeAccountID(r, sess)
+		caller := h.resolveCaller(r, sess.ID)
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
 		var req struct {
 			Name       string `json:"name"`
 			Email      string `json:"email"`
@@ -286,11 +625,19 @@ func (h *Handler) registerGovernanceRoutes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		created, err := h.deps.ControlTower.ProvisionAccount(r.Context(), sess.ID, acct, req.Name, req.Email, req.TargetOUID, h.resolveRegion(r, sess))
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		code, body := h.ctCall(r.Context(), caller, h.resolveRegion(r, sess), "/provision-account", map[string]string{
+			"AccountName": req.Name,
+			"Email":       req.Email,
+			"TargetOUId":  req.TargetOUID,
+		})
+		if code >= 400 {
+			writeJSON(w, code, map[string]string{"error": body})
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"account": created})
+		var resp struct {
+			Account *orgs.Account `json:"Account"`
+		}
+		_ = json.Unmarshal([]byte(body), &resp)
+		writeJSON(w, http.StatusCreated, map[string]any{"account": resp.Account})
 	})
 }

@@ -317,8 +317,12 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 			if v.PolicyDocument != "" {
 				polXML = fmt.Sprintf(`<policyDocument>%s</policyDocument>`, xmlEsc(v.PolicyDocument))
 			}
-			fmt.Fprintf(&items, `<item><vpcEndpointId>%s</vpcEndpointId><vpcId>%s</vpcId><vpcEndpointType>%s</vpcEndpointType><serviceName>%s</serviceName><state>%s</state><privateDnsEnabled>%t</privateDnsEnabled><subnetIdSet>%s</subnetIdSet><routeTableIdSet>%s</routeTableIdSet><groupSet>%s</groupSet>%s%s</item>`,
-				v.ID, v.VpcID, v.Type, xmlEsc(v.ServiceName), v.State, v.PrivateDNSEnabled, subSet.String(), rtbSet.String(), sgSet.String(), polXML, formatTagSet(v.Tags))
+			eniXML := ""
+			if v.ENIIP != "" {
+				eniXML = fmt.Sprintf(`<eniIp>%s</eniIp>`, xmlEsc(v.ENIIP))
+			}
+			fmt.Fprintf(&items, `<item><vpcEndpointId>%s</vpcEndpointId><vpcId>%s</vpcId><vpcEndpointType>%s</vpcEndpointType><serviceName>%s</serviceName><state>%s</state><privateDnsEnabled>%t</privateDnsEnabled><subnetIdSet>%s</subnetIdSet><routeTableIdSet>%s</routeTableIdSet><groupSet>%s</groupSet>%s%s%s</item>`,
+				v.ID, v.VpcID, v.Type, xmlEsc(v.ServiceName), v.State, v.PrivateDNSEnabled, subSet.String(), rtbSet.String(), sgSet.String(), eniXML, polXML, formatTagSet(v.Tags))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcEndpointsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcEndpointSet>%s</vpcEndpointSet>%s</DescribeVpcEndpointsResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true

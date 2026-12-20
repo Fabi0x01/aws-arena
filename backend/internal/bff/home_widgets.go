@@ -8,10 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
-	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
-	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 )
 
 const (
@@ -145,6 +142,11 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 			DeniedEvents: []HomeDeniedEvent{},
 		}
 
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+
 		now := time.Now().UTC()
 		daysInMonth := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
 		daysElapsed := now.Day()
@@ -168,51 +170,37 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 			forecastByService[service] += forecast
 		}
 
-		if h.deps.EC2Store != nil {
-			vpcs, _ := ec2cp.ListTypedByAccount[ec2cp.VPC](ctx, h.deps.EC2Store, sess.ID, acct, "vpc")
-			vpcs = filterRegionSlice(vpcs, reg, func(v ec2cp.VPC) string { return v.Region })
-			vpcSet := make(map[string]bool, len(vpcs))
-			for _, v := range vpcs {
-				vpcSet[v.ID] = true
-			}
-
-			insts, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](ctx, h.deps.EC2Store, sess.ID, acct, "instance")
-			for _, inst := range filterRegionSlice(insts, reg, func(i ec2cp.Instance) string { return i.Region }) {
+		if code, body := h.ec2Call(ctx, caller, reg, "DescribeInstances", nil); code < 400 {
+			for _, inst := range parseEC2Instances(body, acct, reg) {
 				if strings.EqualFold(inst.State, "terminated") || strings.EqualFold(inst.State, "stopped") {
 					continue
 				}
 				rate := ec2HourlyRate(inst.InstanceType)
 				addCost("EC2", rate*hoursElapsed, rate*hoursInMonth)
 			}
+		}
 
-			vols, _ := ec2cp.ListTypedByAccount[ec2cp.Volume](ctx, h.deps.EC2Store, sess.ID, acct, "volume")
-			for _, vol := range filterRegionSlice(vols, reg, func(v ec2cp.Volume) string { return v.Region }) {
+		if code, body := h.ec2Call(ctx, caller, reg, "DescribeVolumes", nil); code < 400 {
+			for _, vol := range parseEC2Volumes(body, acct, reg) {
 				if strings.EqualFold(vol.State, "deleted") || vol.SizeGB <= 0 {
 					continue
 				}
 				monthly := float64(vol.SizeGB) * ebsMonthlyRatePerGB(vol.VolumeType)
 				addCost("EC2", monthly*fractionElapsed, monthly)
 			}
+		}
 
-			nats, _ := ec2cp.ListTypedByAccount[ec2cp.NatGateway](ctx, h.deps.EC2Store, sess.ID, acct, "nat")
-			for _, nat := range nats {
+		if code, body := h.ec2Call(ctx, caller, reg, "DescribeNatGateways", nil); code < 400 {
+			for _, nat := range parseEC2NATs(body, acct, reg) {
 				if strings.EqualFold(nat.State, "deleted") {
-					continue
-				}
-				if nat.Region != "" {
-					if !inRegion(nat.Region, reg) {
-						continue
-					}
-				} else if nat.VpcID != "" && !vpcSet[nat.VpcID] {
 					continue
 				}
 				addCost("VPC", natGatewayHourlyRate*hoursElapsed, natGatewayHourlyRate*hoursInMonth)
 			}
 		}
 
-		if h.deps.ELBv2 != nil {
-			lbs, _ := elbv2.ListByAccount[elbv2.LoadBalancer](ctx, h.deps.ELBv2.Store(), sess.ID, acct, "lb")
-			for _, lb := range filterRegionSlice(lbs, reg, func(x elbv2.LoadBalancer) string { return x.Region }) {
+		if code, body := h.elbCall(ctx, caller, reg, "DescribeLoadBalancers"); code < 400 {
+			for _, lb := range parseELBLoadBalancers(body, reg) {
 				if strings.EqualFold(lb.State, "deleted") {
 					continue
 				}
@@ -220,50 +208,46 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 			}
 		}
 
-		if h.deps.Gateway != nil && caller != nil {
-			if code, body := h.callGateway(ctx, caller, reg, "rds", http.MethodPost, "/",
-				map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
-				[]byte("Action=DescribeDBInstances")); code < 400 {
-				n := strings.Count(body, "<DBInstance>")
-				if n > 0 {
-					addCost("RDS", float64(n)*rdsHourlyRate*hoursElapsed, float64(n)*rdsHourlyRate*hoursInMonth)
-				}
+		if code, body := h.callGateway(ctx, caller, reg, "rds", http.MethodPost, "/",
+			gwFormHeaders(), []byte("Action=DescribeDBInstances")); code < 400 {
+			n := strings.Count(body, "<DBInstance>")
+			if n > 0 {
+				addCost("RDS", float64(n)*rdsHourlyRate*hoursElapsed, float64(n)*rdsHourlyRate*hoursInMonth)
 			}
+		}
 
-			if code, body := h.callGateway(ctx, caller, reg, "elasticache", http.MethodPost, "/",
-				map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
-				[]byte("Action=DescribeCacheClusters&ShowCacheNodeInfo=true")); code < 400 {
-				n := strings.Count(body, "<CacheCluster>")
-				if n > 0 {
-					addCost("ElastiCache", float64(n)*elasticacheHourlyRate*hoursElapsed, float64(n)*elasticacheHourlyRate*hoursInMonth)
-				}
+		if code, body := h.callGateway(ctx, caller, reg, "elasticache", http.MethodPost, "/",
+			gwFormHeaders(), []byte("Action=DescribeCacheClusters&ShowCacheNodeInfo=true")); code < 400 {
+			n := strings.Count(body, "<CacheCluster>")
+			if n > 0 {
+				addCost("ElastiCache", float64(n)*elasticacheHourlyRate*hoursElapsed, float64(n)*elasticacheHourlyRate*hoursInMonth)
 			}
+		}
 
-			if code, body := h.callGateway(ctx, caller, reg, "monitoring", http.MethodPost, "/", cwHeaders("DescribeAlarms"), []byte("{}")); code < 400 {
-				var parsed struct {
-					MetricAlarms []struct {
-						AlarmName   string `json:"AlarmName"`
-						StateValue  string `json:"StateValue"`
-						StateReason string `json:"StateReason"`
-					} `json:"MetricAlarms"`
-				}
-				if json.Unmarshal([]byte(body), &parsed) == nil {
-					for _, a := range parsed.MetricAlarms {
-						switch strings.ToUpper(a.StateValue) {
-						case "ALARM":
-							resp.Alarms.Alarm++
-							resp.Health.OpenIssues++
-							resp.Health.Items = append(resp.Health.Items, HomeHealthItem{
-								ID:     a.AlarmName,
-								Title:  "CloudWatch alarm in ALARM: " + a.AlarmName,
-								Status: "ALARM",
-								Detail: a.StateReason,
-							})
-						case "OK":
-							resp.Alarms.OK++
-						default:
-							resp.Alarms.InsufficientData++
-						}
+		if code, body := h.callGateway(ctx, caller, reg, "monitoring", http.MethodPost, "/", cwHeaders("DescribeAlarms"), []byte("{}")); code < 400 {
+			var parsed struct {
+				MetricAlarms []struct {
+					AlarmName   string `json:"AlarmName"`
+					StateValue  string `json:"StateValue"`
+					StateReason string `json:"StateReason"`
+				} `json:"MetricAlarms"`
+			}
+			if json.Unmarshal([]byte(body), &parsed) == nil {
+				for _, a := range parsed.MetricAlarms {
+					switch strings.ToUpper(a.StateValue) {
+					case "ALARM":
+						resp.Alarms.Alarm++
+						resp.Health.OpenIssues++
+						resp.Health.Items = append(resp.Health.Items, HomeHealthItem{
+							ID:     a.AlarmName,
+							Title:  "CloudWatch alarm in ALARM: " + a.AlarmName,
+							Status: "ALARM",
+							Detail: a.StateReason,
+						})
+					case "OK":
+						resp.Alarms.OK++
+					default:
+						resp.Alarms.InsufficientData++
 					}
 				}
 			}
@@ -294,60 +278,97 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 			resp.Cost.ForecastedUSD = resp.Cost.CurrentMonthUSD
 		}
 
-		if h.deps.ControlTower != nil {
-			severityByID := map[string]string{}
-			for _, def := range controltower.BuiltInCatalog() {
-				severityByID[def.Identifier] = strings.ToUpper(def.Severity)
+		severityByID := map[string]string{}
+		for _, def := range controltower.BuiltInCatalog() {
+			severityByID[def.Identifier] = strings.ToUpper(def.Severity)
+		}
+		var enabled []controltower.EnabledControl
+		if c, b := h.ctCall(ctx, caller, primaryRegion(sess), "/list-enabled-controls", nil); c < 400 {
+			var parsed struct {
+				EnabledControls []controltower.EnabledControl `json:"enabledControls"`
 			}
-			enabled, _ := h.deps.ControlTower.ListEnabledControls(ctx, sess.ID)
-			findings, _ := h.deps.ControlTower.EvaluateCompliance(ctx, sess.ID)
-
-			failedSet := map[string]bool{}
-			for _, f := range findings {
-				if strings.EqualFold(f.Status, "NON_COMPLIANT") {
-					failedSet[f.ControlIdentifier] = true
-					switch severityByID[f.ControlIdentifier] {
-					case "CRITICAL":
-						resp.Security.CriticalFindings++
-					case "HIGH":
-						resp.Security.HighFindings++
-					}
-				}
-			}
-			totalControls := len(enabled)
-			if len(failedSet) > totalControls {
-				totalControls = len(failedSet)
-			}
-			resp.Security.TotalControls = totalControls
-			resp.Security.FailedControls = len(failedSet)
-			if totalControls > 0 {
-				passed := totalControls - len(failedSet)
-				if passed < 0 {
-					passed = 0
-				}
-				resp.Security.ScorePercent = (passed * 100) / totalControls
-			} else {
-				resp.Security.ScorePercent = 100
+			if json.Unmarshal([]byte(b), &parsed) == nil {
+				enabled = parsed.EnabledControls
 			}
 		}
+		var findings []controltower.ComplianceFinding
+		if c, b := h.ctCall(ctx, caller, primaryRegion(sess), "/list-compliance-findings", nil); c < 400 {
+			var parsed struct {
+				Findings []controltower.ComplianceFinding `json:"findings"`
+			}
+			if json.Unmarshal([]byte(b), &parsed) == nil {
+				findings = parsed.Findings
+			}
+		}
+		failedSet := map[string]bool{}
+		for _, f := range findings {
+			if strings.EqualFold(f.Status, "NON_COMPLIANT") {
+				failedSet[f.ControlIdentifier] = true
+				switch severityByID[f.ControlIdentifier] {
+				case "CRITICAL":
+					resp.Security.CriticalFindings++
+				case "HIGH":
+					resp.Security.HighFindings++
+				}
+			}
+		}
+		totalControls := len(enabled)
+		if len(failedSet) > totalControls {
+			totalControls = len(failedSet)
+		}
+		resp.Security.TotalControls = totalControls
+		resp.Security.FailedControls = len(failedSet)
+		if totalControls > 0 {
+			passed := totalControls - len(failedSet)
+			if passed < 0 {
+				passed = 0
+			}
+			resp.Security.ScorePercent = (passed * 100) / totalControls
+		} else {
+			resp.Security.ScorePercent = 100
+		}
 
-		if h.deps.CloudTrail != nil {
-			events, err := h.deps.CloudTrail.QueryAuditEventsFiltered(ctx, sess.ID, acct, cloudtrail.AuditQueryFilter{
-				Status: "denied",
-				Limit:  50,
-			})
-			if err == nil {
-				for _, ev := range events {
-					if ev.ErrorCode == "HTTP_404" || ev.ErrorCode == "HTTP_400" {
+		if c, b := h.callGateway(ctx, caller, reg, "cloudtrail", http.MethodPost, "/",
+			gwJSONHeaders(ctEventsTarget), []byte(`{"MaxResults":50}`)); c < 400 {
+			var parsed struct {
+				Events []struct {
+					EventId         string `json:"EventId"`
+					EventName       string `json:"EventName"`
+					EventSource     string `json:"EventSource"`
+					CloudTrailEvent string `json:"CloudTrailEvent"`
+				} `json:"Events"`
+			}
+			if json.Unmarshal([]byte(b), &parsed) == nil {
+				for _, ev := range parsed.Events {
+					var detail struct {
+						EventTime        string `json:"eventTime"`
+						EventSource      string `json:"eventSource"`
+						EventName        string `json:"eventName"`
+						ErrorCode        string `json:"errorCode"`
+						UserIdentity     struct {
+							ARN string `json:"arn"`
+						} `json:"userIdentity"`
+						ResponseElements struct {
+							Allowed *bool `json:"allowed"`
+						} `json:"responseElements"`
+					}
+					if json.Unmarshal([]byte(ev.CloudTrailEvent), &detail) != nil {
 						continue
 					}
+					if detail.ResponseElements.Allowed == nil || *detail.ResponseElements.Allowed {
+						continue
+					}
+					if detail.ErrorCode == "HTTP_404" || detail.ErrorCode == "HTTP_400" {
+						continue
+					}
+					svc := strings.TrimSuffix(ev.EventSource, ".amazonaws.com")
 					resp.DeniedEvents = append(resp.DeniedEvents, HomeDeniedEvent{
-						ID:           ev.ID,
-						Service:      ev.Service,
-						Action:       ev.Action,
-						PrincipalARN: ev.PrincipalARN,
-						ErrorCode:    ev.ErrorCode,
-						Timestamp:    ev.Timestamp,
+						ID:           parseAuditEventID(ev.EventId),
+						Service:      svc,
+						Action:       ev.EventName,
+						PrincipalARN: detail.UserIdentity.ARN,
+						ErrorCode:    detail.ErrorCode,
+						Timestamp:    detail.EventTime,
 					})
 					if len(resp.DeniedEvents) >= 10 {
 						break

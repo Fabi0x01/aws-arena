@@ -375,7 +375,22 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	switch p.Operation {
 	case "CreateLandingZone":
-		lz, opID, err := s.CreateLandingZone(ctx, sid, acct, []string{p.Region})
+		var lzReq struct {
+			Regions []string `json:"regions"`
+		}
+		if len(p.RawBody) > 0 {
+			_ = json.Unmarshal(p.RawBody, &lzReq)
+		}
+		regions := make([]string, 0, len(lzReq.Regions))
+		for _, reg := range lzReq.Regions {
+			if t := strings.TrimSpace(reg); t != "" {
+				regions = append(regions, t)
+			}
+		}
+		if len(regions) == 0 && p.Region != "" {
+			regions = []string{p.Region}
+		}
+		lz, opID, err := s.CreateLandingZone(ctx, sid, acct, regions)
 		if err != nil {
 			if errors.Is(err, orgs.ErrMgmtAccountOnly) {
 				writeErr(http.StatusForbidden, "AccessDeniedException", err.Error())
