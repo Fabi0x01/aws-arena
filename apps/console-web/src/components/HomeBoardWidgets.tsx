@@ -15,7 +15,7 @@ import Link from "@cloudscape-design/components/link";
 import ProgressBar from "@cloudscape-design/components/progress-bar";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
-import type { HomeWidgetLayout, HomeWidgetsResponse, SessionInfo } from "../api";
+import { formatAuditAction, type HomeWidgetLayout, type HomeWidgetsResponse, type SessionInfo } from "../api";
 import { formatAccountId } from "../awsClient";
 import { ServiceTile } from "./AwsTopHeader";
 import { ResourceIcon, type ResourceIconType } from "../icons/ResourceIcons";
@@ -43,7 +43,7 @@ export const HOME_WIDGET_CATALOG: HomeWidgetDef[] = [
     title: "Recently visited",
     description: "Shortcuts to services you opened recently",
     defaultColumnSpan: 2,
-    defaultRowSpan: 2,
+    defaultRowSpan: 3,
     minColumnSpan: 1,
     minRowSpan: 2,
     defaultVisible: true,
@@ -53,7 +53,7 @@ export const HOME_WIDGET_CATALOG: HomeWidgetDef[] = [
     title: "AWS Health",
     description: "Open issues, scheduled changes, and notifications",
     defaultColumnSpan: 2,
-    defaultRowSpan: 2,
+    defaultRowSpan: 3,
     minColumnSpan: 1,
     minRowSpan: 2,
     defaultVisible: true,
@@ -73,7 +73,7 @@ export const HOME_WIDGET_CATALOG: HomeWidgetDef[] = [
     title: "Security",
     description: "Control Tower posture score and high/critical findings",
     defaultColumnSpan: 2,
-    defaultRowSpan: 2,
+    defaultRowSpan: 3,
     minColumnSpan: 1,
     minRowSpan: 2,
     defaultVisible: true,
@@ -93,7 +93,7 @@ export const HOME_WIDGET_CATALOG: HomeWidgetDef[] = [
     title: "Explore AWS",
     description: "Quick solutions and common workflows",
     defaultColumnSpan: 2,
-    defaultRowSpan: 2,
+    defaultRowSpan: 3,
     minColumnSpan: 1,
     minRowSpan: 2,
     defaultVisible: true,
@@ -536,7 +536,7 @@ export function HomeBoardWidgets({
             {denied.slice(0, 6).map((ev, idx) => (
               <div key={ev.id ?? idx} style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                 <span className="aws-mono">
-                  {ev.service}:{ev.action}
+                  {formatAuditAction(ev)}
                 </span>
                 <StatusIndicator type="error">{ev.error_code || "Denied"}</StatusIndicator>
               </div>
@@ -655,18 +655,20 @@ export function HomeWidgetPalette({
           const isAdded = activeIds.has(w.id);
           return (
             <div key={w.id} className="aws-home-palette-row">
-              <div>
+              <div className="aws-home-palette-info">
                 <Box variant="strong">{w.title}</Box>
                 <Box variant="small" color="text-body-secondary">
                   {w.description}
                 </Box>
               </div>
-              <Button
-                ariaLabel={isAdded ? `Remove ${w.title}` : `Add ${w.title}`}
-                onClick={() => onToggleWidget(w, !isAdded)}
-              >
-                {isAdded ? "Remove" : "Add"}
-              </Button>
+              <div className="aws-home-palette-action">
+                <Button
+                  ariaLabel={isAdded ? `Remove ${w.title}` : `Add ${w.title}`}
+                  onClick={() => onToggleWidget(w, !isAdded)}
+                >
+                  {isAdded ? "Remove" : "Add"}
+                </Button>
+              </div>
             </div>
           );
         })}

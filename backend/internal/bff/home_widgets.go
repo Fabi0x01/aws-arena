@@ -334,10 +334,13 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 		if h.deps.CloudTrail != nil {
 			events, err := h.deps.CloudTrail.QueryAuditEventsFiltered(ctx, sess.ID, acct, cloudtrail.AuditQueryFilter{
 				Status: "denied",
-				Limit:  10,
+				Limit:  50,
 			})
 			if err == nil {
 				for _, ev := range events {
+					if ev.ErrorCode == "HTTP_404" || ev.ErrorCode == "HTTP_400" {
+						continue
+					}
 					resp.DeniedEvents = append(resp.DeniedEvents, HomeDeniedEvent{
 						ID:           ev.ID,
 						Service:      ev.Service,
@@ -346,6 +349,9 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 						ErrorCode:    ev.ErrorCode,
 						Timestamp:    ev.Timestamp,
 					})
+					if len(resp.DeniedEvents) >= 10 {
+						break
+					}
 				}
 			}
 		}

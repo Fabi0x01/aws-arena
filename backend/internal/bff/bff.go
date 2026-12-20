@@ -108,8 +108,9 @@ type Deps struct {
 }
 
 type Handler struct {
-	deps Deps
-	mux  *http.ServeMux
+	deps    Deps
+	mux     *http.ServeMux
+	prefsMu sync.Mutex
 }
 
 func New(deps Deps) *Handler {
@@ -1324,6 +1325,10 @@ func (h *Handler) routes() {
 		payload, _ := json.Marshal(map[string]any{"logGroupName": lg, "orderBy": "LastEventTime", "descending": true, "limit": 50})
 		hdrs := map[string]string{"X-Amz-Target": "Logs_20140328.DescribeLogStreams", "Content-Type": "application/x-amz-json-1.1"}
 		code, body := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "logs", http.MethodPost, "/", hdrs, payload)
+		if code == http.StatusBadRequest && strings.Contains(body, "ResourceNotFoundException") {
+			writeJSON(w, http.StatusOK, map[string]any{"logStreams": []any{}})
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		_, _ = w.Write([]byte(body))
@@ -1345,6 +1350,10 @@ func (h *Handler) routes() {
 		payload, _ := json.Marshal(map[string]any{"logGroupName": lg, "logStreamName": ls, "startFromHead": true, "limit": 200})
 		hdrs := map[string]string{"X-Amz-Target": "Logs_20140328.GetLogEvents", "Content-Type": "application/x-amz-json-1.1"}
 		code, body := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "logs", http.MethodPost, "/", hdrs, payload)
+		if code == http.StatusBadRequest && strings.Contains(body, "ResourceNotFoundException") {
+			writeJSON(w, http.StatusOK, map[string]any{"logStreams": []any{}})
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		_, _ = w.Write([]byte(body))

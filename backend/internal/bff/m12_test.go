@@ -3,8 +3,11 @@ package bff
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -224,5 +227,144 @@ func TestM12LogsFilterRejectsOversizedBody(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on oversized logs/filter body, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLogsStreamsReturnsEmptyOnResourceNotFoundException(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(filepath.Join(t.TempDir(), "bff-logs-404.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	sess, err := sm.StartSession(ctx, arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1"}})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	caller, err := stsSvc.SeedPrincipal(ctx, sess.ID, "111111111111", sess.StartingPrincipalARN, false)
+	if err != nil {
+		t.Fatalf("SeedPrincipal: %v", err)
+	}
+	_, _ = iamStore.CreateRole(ctx, sess.ID, "111111111111", "ArenaAdmin", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"AWS": "*"}, Action: iam.StringOrSlice{"sts:AssumeRole"}}},
+	})
+	if err := iamStore.PutInlinePolicy(ctx, sess.ID, caller.PrincipalARN, "AllowAll", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	}); err != nil {
+		t.Fatalf("PutInlinePolicy: %v", err)
+	}
+	eval.Invalidate(sess.ID)
+	logsHandler := staticAWSHandler{fn: func(w http.ResponseWriter, _ *http.Request, _ *gateway.ParsedRequest) bool {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"__type":"ResourceNotFoundException","message":"The specified log group does not exist."}`))
+		return true
+	}}
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, map[string]gateway.ServiceHandler{"logs": logsHandler})
+	h := New(Deps{Sessions: sm, IAMStore: iamStore, STS: stsSvc, Gateway: gw, DefaultCaller: func(string) *sts.CallerIdentity { return caller }})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/console/logs/streams?logGroupName=/aws/lambda/missing", nil)
+	req.Host = sess.ID + ".console.localhost:8080"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on ResourceNotFoundException, got %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		LogStreams []any `json:"logStreams"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.LogStreams == nil || len(out.LogStreams) != 0 {
+		t.Fatalf("expected empty logStreams array, got %+v", out)
+	}
+}
+
+func TestM12MetricStatsDimensionsParam(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(filepath.Join(t.TempDir(), "bff-cw-dims.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	sm := arena.NewSessionManager(d, fake, emu, nil)
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
+	stsSvc := sts.NewService(d, iamStore, eval)
+	sess, err := sm.StartSession(ctx, arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1"}})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	caller, err := stsSvc.SeedPrincipal(ctx, sess.ID, "111111111111", sess.StartingPrincipalARN, false)
+	if err != nil {
+		t.Fatalf("SeedPrincipal: %v", err)
+	}
+	_, _ = iamStore.CreateRole(ctx, sess.ID, "111111111111", "ArenaAdmin", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"AWS": "*"}, Action: iam.StringOrSlice{"sts:AssumeRole"}}},
+	})
+	if err := iamStore.PutInlinePolicy(ctx, sess.ID, caller.PrincipalARN, "AllowAll", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	}); err != nil {
+		t.Fatalf("PutInlinePolicy: %v", err)
+	}
+	eval.Invalidate(sess.ID)
+	var capturedBody []byte
+	cwHandler := staticAWSHandler{fn: func(w http.ResponseWriter, r *http.Request, _ *gateway.ParsedRequest) bool {
+		capturedBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Label":"Invocations","Datapoints":[]}`))
+		return true
+	}}
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, map[string]gateway.ServiceHandler{"monitoring": cwHandler})
+	h := New(Deps{Sessions: sm, IAMStore: iamStore, STS: stsSvc, Gateway: gw, DefaultCaller: func(string) *sts.CallerIdentity { return caller }})
+
+	// Invalid JSON returns 400.
+	badReq := httptest.NewRequest(http.MethodGet, "/api/console/cloudwatch/metric-stats?namespace=AWS/Lambda&metricName=Invocations&dimensions=not-json", nil)
+	badReq.Host = sess.ID + ".console.localhost:8080"
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid dimensions JSON, got %d %s", badRec.Code, badRec.Body.String())
+	}
+
+	// Valid JSON forwards Dimensions.
+	dims := url.QueryEscape(`[{"Name":"FunctionName","Value":"my-fn"}]`)
+	req := httptest.NewRequest(http.MethodGet, "/api/console/cloudwatch/metric-stats?namespace=AWS/Lambda&metricName=Invocations&dimensions="+dims, nil)
+	req.Host = sess.ID + ".console.localhost:8080"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Dimensions []struct {
+			Name  string `json:"Name"`
+			Value string `json:"Value"`
+		} `json:"Dimensions"`
+	}
+	if err := json.Unmarshal(capturedBody, &payload); err != nil {
+		t.Fatalf("unmarshal captured payload %q: %v", string(capturedBody), err)
+	}
+	if len(payload.Dimensions) != 1 || payload.Dimensions[0].Name != "FunctionName" || payload.Dimensions[0].Value != "my-fn" {
+		t.Fatalf("unexpected Dimensions sent to monitoring: %+v", payload.Dimensions)
 	}
 }

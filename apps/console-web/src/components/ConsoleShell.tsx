@@ -210,7 +210,7 @@ export function ConsoleShell({
               <p>{activeHelp.summary}</p>
               {activeHelp.sections.map((section) => (
                 <div key={section.heading}>
-                  <h4>{section.heading}</h4>
+                  <h3>{section.heading}</h3>
                   <p>{section.body}</p>
                 </div>
               ))}

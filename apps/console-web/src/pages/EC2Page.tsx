@@ -661,15 +661,22 @@ export function EC2Page({
                       />
                     </FormField>
                     <FormField label="Volume type">
-                      <Select
-                        selectedOption={{ value: rootVolType, label: rootVolType }}
-                        onChange={({ detail }) => setRootVolType(detail.selectedOption.value || "gp3")}
-                        options={[
+                      {(() => {
+                        const volOpts = [
                           { value: "gp3", label: "gp3 (General Purpose SSD)" },
                           { value: "gp2", label: "gp2 (General Purpose SSD)" },
                           { value: "io2", label: "io2 (Provisioned IOPS SSD)" },
-                        ]}
-                      />
+                        ];
+                        return (
+                          <Select
+                            selectedOption={
+                              volOpts.find((o) => o.value === rootVolType) ?? { value: rootVolType, label: rootVolType }
+                            }
+                            onChange={({ detail }) => setRootVolType(detail.selectedOption.value || "gp3")}
+                            options={volOpts}
+                          />
+                        );
+                      })()}
                     </FormField>
                   </ColumnLayout>
                   <Checkbox checked={rootVolEncrypted} onChange={({ detail }) => setRootVolEncrypted(detail.checked)}>

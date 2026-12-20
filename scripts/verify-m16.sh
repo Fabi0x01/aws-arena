@@ -12,14 +12,14 @@ TMP_DIR=""
 DEFAULT_PREFS_JSON='{
   "theme_mode": "light",
   "favorites": ["iam", "vpc", "ec2", "s3", "lambda", "cloudwatch"],
-  "account_colors": {"111111111111": null},
+  "account_colors": {"111111111111": "teal"},
   "home_layout": [
-    {"id": "recently-visited", "columnSpan": 2, "rowSpan": 2},
-    {"id": "aws-health", "columnSpan": 2, "rowSpan": 2},
+    {"id": "recently-visited", "columnSpan": 2, "rowSpan": 3},
+    {"id": "aws-health", "columnSpan": 2, "rowSpan": 3},
     {"id": "cost-and-usage", "columnSpan": 2, "rowSpan": 3},
-    {"id": "security", "columnSpan": 2, "rowSpan": 2},
+    {"id": "security", "columnSpan": 2, "rowSpan": 3},
     {"id": "resource-summary", "columnSpan": 2, "rowSpan": 3},
-    {"id": "explore-aws", "columnSpan": 2, "rowSpan": 2}
+    {"id": "explore-aws", "columnSpan": 2, "rowSpan": 3}
   ]
 }'
 
@@ -126,7 +126,7 @@ rm -f /tmp/m16-prefs-init.json
 echo "[verify-m16] 2. PUT /api/console/preferences..."
 PREFS_MODIFIED=1
 PUT_RESP=$(curl -fsS -X PUT -H "Host: $CONSOLE_HOST" -H 'Content-Type: application/json' \
-  -d '{"theme_mode":"dark","account_colors":{"111111111111":"orange"},"favorites":["ec2","s3"],"home_layout":[{"id":"cost-usage","columnSpan":2,"rowSpan":3}]}' \
+  -d '{"theme_mode":"dark","account_colors":{"111111111111":"orange"},"favorites":["ec2","s3"],"home_layout":[{"id":"cost-and-usage","columnSpan":2,"rowSpan":3}]}' \
   "$PORTAL/api/console/preferences")
 python3 -c '
 import json, sys
@@ -134,7 +134,7 @@ p = json.loads(sys.argv[1])
 assert p.get("theme_mode") == "dark", f"expected dark, got {p}"
 assert p.get("account_colors", {}).get("111111111111") == "orange", f"expected orange, got {p}"
 assert p.get("favorites") == ["ec2", "s3"], f"expected [ec2,s3], got {p}"
-assert len(p.get("home_layout", [])) == 1 and p["home_layout"][0]["id"] == "cost-usage", f"unexpected layout: {p}"
+assert len(p.get("home_layout", [])) == 1 and p["home_layout"][0]["id"] == "cost-and-usage", f"unexpected layout: {p}"
 print("  [OK] preferences updated in Session 1")
 ' "$PUT_RESP"
 

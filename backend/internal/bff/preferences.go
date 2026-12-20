@@ -1,12 +1,14 @@
 package bff
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -66,12 +68,12 @@ func defaultConsolePreferences() ConsolePreferences {
 		RecentlyVisited:  []string{"ec2", "vpc", "iam", "s3"},
 		AccountColors:    map[string]string{"111111111111": "teal"},
 		HomeLayout: []HomeWidgetLayout{
-			{ID: "recently-visited", ColumnSpan: 2, RowSpan: 2},
-			{ID: "aws-health", ColumnSpan: 2, RowSpan: 2},
+			{ID: "recently-visited", ColumnSpan: 2, RowSpan: 3},
+			{ID: "aws-health", ColumnSpan: 2, RowSpan: 3},
 			{ID: "cost-and-usage", ColumnSpan: 2, RowSpan: 3},
-			{ID: "security", ColumnSpan: 2, RowSpan: 2},
+			{ID: "security", ColumnSpan: 2, RowSpan: 3},
 			{ID: "resource-summary", ColumnSpan: 2, RowSpan: 3},
-			{ID: "explore-aws", ColumnSpan: 2, RowSpan: 2},
+			{ID: "explore-aws", ColumnSpan: 2, RowSpan: 3},
 		},
 		HiddenRegions:    []string{},
 		DefaultRegion:    "us-east-1",
@@ -100,13 +102,18 @@ func (p *ConsolePreferences) normalize() {
 	}
 }
 
-func (h *Handler) loadConsolePreferences(ctx context.Context) (ConsolePreferences, error) {
+type queryRower interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func loadConsolePreferencesFrom(ctx context.Context, q queryRower) (ConsolePreferences, error) {
 	prefs := defaultConsolePreferences()
-	if h.deps.Store == nil {
-		return prefs, nil
-	}
 	var raw string
-	err := h.deps.Store.DB().QueryRowContext(
+	err := q.QueryRowContext(
 		ctx,
 		`SELECT data_json FROM console_preferences WHERE scope = ?`,
 		preferencesScopeDefault,
@@ -124,13 +131,13 @@ func (h *Handler) loadConsolePreferences(ctx context.Context) (ConsolePreference
 	return prefs, nil
 }
 
-func (h *Handler) saveConsolePreferences(ctx context.Context, prefs ConsolePreferences) error {
+func saveConsolePreferencesTo(ctx context.Context, ex execer, prefs ConsolePreferences) error {
 	prefs.normalize()
 	raw, err := json.Marshal(prefs)
 	if err != nil {
 		return err
 	}
-	_, err = h.deps.Store.DB().ExecContext(
+	_, err = ex.ExecContext(
 		ctx,
 		`INSERT INTO console_preferences (scope, data_json, updated_at)
 		 VALUES (?, ?, ?)
@@ -140,6 +147,49 @@ func (h *Handler) saveConsolePreferences(ctx context.Context, prefs ConsolePrefe
 		time.Now().UTC().Format(time.RFC3339),
 	)
 	return err
+}
+
+func (h *Handler) loadConsolePreferences(ctx context.Context) (ConsolePreferences, error) {
+	if h.deps.Store == nil {
+		return defaultConsolePreferences(), nil
+	}
+	return loadConsolePreferencesFrom(ctx, h.deps.Store.DB())
+}
+
+func validateRoleHistory(list []json.RawMessage) ([]json.RawMessage, error) {
+	const maxRoleHistoryEntries = 20
+	if list == nil {
+		return []json.RawMessage{}, nil
+	}
+	out := make([]json.RawMessage, 0, len(list))
+	for _, item := range list {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(item, &obj); err != nil || obj == nil {
+			return nil, errors.New("invalid role_history entry; each item must be a JSON object")
+		}
+		rawARN, ok := obj["role_arn"]
+		if !ok {
+			return nil, errors.New("invalid role_history entry; role_arn is required")
+		}
+		var roleARN string
+		if err := json.Unmarshal(rawARN, &roleARN); err != nil || strings.TrimSpace(roleARN) == "" {
+			return nil, errors.New("invalid role_history entry; role_arn must be a non-empty string")
+		}
+		if rawColor, hasColor := obj["color"]; hasColor {
+			trimmed := bytes.TrimSpace(rawColor)
+			if !bytes.Equal(trimmed, []byte("null")) {
+				var color string
+				if err := json.Unmarshal(trimmed, &color); err != nil || (color != "" && !validAccountColors[color]) {
+					return nil, errors.New("invalid role_history entry; color must be a valid account color")
+				}
+			}
+		}
+		out = append(out, item)
+	}
+	if len(out) > maxRoleHistoryEntries {
+		out = out[:maxRoleHistoryEntries]
+	}
+	return out, nil
 }
 
 func (h *Handler) registerPreferenceRoutes() {
@@ -174,7 +224,17 @@ func (h *Handler) registerPreferenceRoutes() {
 			return
 		}
 
-		prefs, err := h.loadConsolePreferences(r.Context())
+		h.prefsMu.Lock()
+		defer h.prefsMu.Unlock()
+
+		tx, err := h.deps.Store.DB().BeginTx(r.Context(), nil)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		prefs, err := loadConsolePreferencesFrom(r.Context(), tx)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -291,14 +351,20 @@ func (h *Handler) registerPreferenceRoutes() {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid role_history; must be an array"})
 				return
 			}
-			if list == nil {
-				list = []json.RawMessage{}
+			validated, err := validateRoleHistory(list)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
 			}
-			prefs.RoleHistory = list
+			prefs.RoleHistory = validated
 		}
 
 		prefs.normalize()
-		if err := h.saveConsolePreferences(r.Context(), prefs); err != nil {
+		if err := saveConsolePreferencesTo(r.Context(), tx, prefs); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := tx.Commit(); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}

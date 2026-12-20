@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
@@ -57,6 +59,16 @@ func TestPreferencesRoundTripAcrossInstances(t *testing.T) {
 	}
 	if defaults["theme_mode"] != "light" || defaults["density_mode"] != "comfortable" {
 		t.Fatalf("unexpected defaults: %+v", defaults)
+	}
+	defLayout, _ := defaults["home_layout"].([]any)
+	if len(defLayout) != 6 {
+		t.Fatalf("expected 6 default widgets, got %d", len(defLayout))
+	}
+	for _, rawItem := range defLayout {
+		item, _ := rawItem.(map[string]any)
+		if item["rowSpan"] != float64(3) {
+			t.Fatalf("expected default rowSpan=3 for %+v", item)
+		}
 	}
 
 	// PUT partial update.
@@ -194,5 +206,102 @@ func TestPreferencesNilStoreHandledCleanly(t *testing.T) {
 	h.ServeHTTP(putRec, putReq)
 	if putRec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("PUT with nil store: expected 503, got %d: %s", putRec.Code, putRec.Body.String())
+	}
+}
+
+func TestPreferencesRoleHistoryValidationAndCap(t *testing.T) {
+	_, _, sess, h := newPrefsTestEnv(t)
+
+	invalid := []struct {
+		name string
+		body string
+	}{
+		{"string item", `{"role_history":["arn:aws:iam::111111111111:role/A"]}`},
+		{"null item", `{"role_history":[null]}`},
+		{"missing role_arn", `{"role_history":[{"display_name":"x"}]}`},
+		{"empty role_arn", `{"role_history":[{"role_arn":"   "}]}`},
+		{"non-string role_arn", `{"role_history":[{"role_arn":123}]}`},
+		{"invalid color", `{"role_history":[{"role_arn":"arn:aws:iam::111111111111:role/A","color":"magenta"}]}`},
+		{"non-string color", `{"role_history":[{"role_arn":"arn:aws:iam::111111111111:role/A","color":5}]}`},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/api/console/preferences", strings.NewReader(tc.body))
+			req.Host = sess.ID + ".console.localhost:8080"
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s: expected 400, got %d: %s", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	entries := make([]map[string]any, 0, 25)
+	for i := 0; i < 25; i++ {
+		entries = append(entries, map[string]any{
+			"role_arn": fmt.Sprintf("arn:aws:iam::111111111111:role/R%02d", i),
+			"color":    "teal",
+		})
+	}
+	raw, _ := json.Marshal(map[string]any{"role_history": entries})
+	req := httptest.NewRequest(http.MethodPut, "/api/console/preferences", bytes.NewReader(raw))
+	req.Host = sess.ID + ".console.localhost:8080"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid role_history: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var out ConsolePreferences
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(out.RoleHistory) != 20 {
+		t.Fatalf("expected role_history capped at 20, got %d", len(out.RoleHistory))
+	}
+}
+
+func TestPreferencesConcurrentPutAtomic(t *testing.T) {
+	_, _, sess, h := newPrefsTestEnv(t)
+
+	const n = 16
+	var wg sync.WaitGroup
+	errs := make(chan string, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			acct := fmt.Sprintf("2000000000%02d", idx)
+			body := fmt.Sprintf(`{"account_colors":{"%s":"orange"}}`, acct)
+			req := httptest.NewRequest(http.MethodPut, "/api/console/preferences", strings.NewReader(body))
+			req.Host = sess.ID + ".console.localhost:8080"
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				errs <- fmt.Sprintf("idx %d: status %d: %s", idx, rec.Code, rec.Body.String())
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Error(msg)
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "/api/console/preferences", nil)
+	getReq.Host = sess.ID + ".console.localhost:8080"
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET final prefs: %d %s", getRec.Code, getRec.Body.String())
+	}
+	var got ConsolePreferences
+	if err := json.Unmarshal(getRec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal final prefs: %v", err)
+	}
+	for i := 0; i < n; i++ {
+		acct := fmt.Sprintf("2000000000%02d", i)
+		if got.AccountColors[acct] != "orange" {
+			t.Fatalf("lost concurrent update for %s: got %+v", acct, got.AccountColors)
+		}
 	}
 }

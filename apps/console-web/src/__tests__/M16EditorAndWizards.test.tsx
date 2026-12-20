@@ -213,9 +213,16 @@ describe("M16 Lambda multi-file editor, templates, and EC2 Launch Wizard parity"
     fireEvent.click(screen.getByRole("button", { name: /^Test$/i }));
     expect(await screen.findByText(/START RequestId: abc-123/i)).toBeInTheDocument();
 
-    // Monitor tab renders CloudWatch Invocations LineChart
+    // Monitor tab renders CloudWatch Invocations LineChart with FunctionName dimension
     fireEvent.click(screen.getByRole("tab", { name: /^Monitor$/i }));
     expect(await screen.findByText(/Invocations \(CloudWatch\)/i)).toBeInTheDocument();
+    await waitFor(() => {
+      const statsCall = fetchCalls.find((c) => c.url.includes("/api/console/cloudwatch/metric-stats"));
+      expect(statsCall).toBeTruthy();
+      expect(statsCall!.url).toContain(
+        `dimensions=${encodeURIComponent(JSON.stringify([{ Name: "FunctionName", Value: "my-fn" }]))}`,
+      );
+    });
   });
 
   it("EC2 Launch Wizard renders AMI Tiles, expanded instance types, MinCount/MaxCount, and Storage step", async () => {

@@ -1,4 +1,4 @@
-import { useMemo, useState, type KeyboardEvent } from "react";
+import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
@@ -81,10 +81,13 @@ export function CodeEditorPanel({
   ariaLabel,
 }: CodeEditorPanelProps) {
   const [mode, setMode] = useState<"edit" | "preview">(readOnly ? "preview" : "edit");
+  const gutterRef = useRef<HTMLDivElement | null>(null);
   const effectiveMode = readOnly ? "preview" : mode;
   const lineCount = useMemo(() => (value ? value.split("\n").length : 1), [value]);
   const highlight = useMemo(() => getHighlightFn(language), [language]);
-  const indentUnit = language === "python" || language === "py" ? "    " : "  ";
+  const langLower = language.toLowerCase();
+  const isPython = langLower === "python" || langLower === "py";
+  const indentUnit = isPython ? "    " : "  ";
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key !== "Tab" || e.shiftKey || !onChange) return;
@@ -175,6 +178,7 @@ export function CodeEditorPanel({
       ) : (
         <div style={{ display: "flex", alignItems: "stretch" }}>
           <div
+            ref={gutterRef}
             aria-hidden="true"
             className="aws-mono"
             style={{
@@ -184,6 +188,7 @@ export function CodeEditorPanel({
               userSelect: "none",
               fontSize: 12,
               lineHeight: 1.5,
+              overflow: "hidden",
               color: colorTextBodySecondary,
               background: colorBackgroundContainerHeader,
               borderRight: `1px solid ${colorBorderDividerDefault}`,
@@ -200,6 +205,11 @@ export function CodeEditorPanel({
             value={value}
             onChange={(e) => onChange?.(e.target.value)}
             onKeyDown={handleKeyDown}
+            onScroll={(e) => {
+              if (gutterRef.current) {
+                gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+              }
+            }}
             spellCheck={false}
             style={{
               flex: 1,
@@ -213,7 +223,7 @@ export function CodeEditorPanel({
               background: colorBackgroundContainerContent,
               color: colorTextBodyDefault,
               fontFamily: "var(--aws-mono-font, ui-monospace, SFMono-Regular, Menlo, monospace)",
-              tabSize: language === "python" || language === "py" ? 4 : 2,
+              tabSize: isPython ? 4 : 2,
             }}
           />
         </div>

@@ -169,14 +169,28 @@ func (h *Handler) registerM12Routes() {
 		now := time.Now().UTC()
 		start := now.Add(-time.Duration(minutes) * time.Minute)
 		end := now.Add(2 * time.Minute)
-		payload, _ := json.Marshal(map[string]any{
+		reqBody := map[string]any{
 			"Namespace":  ns,
 			"MetricName": mn,
 			"StartTime":  start.Unix(),
 			"EndTime":    end.Unix(),
 			"Period":     period,
 			"Statistics": []string{stat},
-		})
+		}
+		if rawDims := strings.TrimSpace(q.Get("dimensions")); rawDims != "" {
+			var dims []struct {
+				Name  string `json:"Name"`
+				Value string `json:"Value"`
+			}
+			if err := json.Unmarshal([]byte(rawDims), &dims); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid dimensions JSON: " + err.Error()})
+				return
+			}
+			if len(dims) > 0 {
+				reqBody["Dimensions"] = dims
+			}
+		}
+		payload, _ := json.Marshal(reqBody)
 		reg := h.resolveRegion(r, sess)
 		code, body := h.callGateway(r.Context(), caller, reg, "monitoring", http.MethodPost, "/", cwHeaders("GetMetricStatistics"), payload)
 		if code >= 400 {

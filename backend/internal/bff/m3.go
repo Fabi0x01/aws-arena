@@ -3,6 +3,7 @@ package bff
 import (
 	"archive/zip"
 	"bytes"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
@@ -74,6 +75,9 @@ func zipMergedFiles(existingZip []byte, updates map[string]string, deleted []str
 				continue
 			}
 			if _, skip := deletedSet[zf.Name]; skip {
+				continue
+			}
+			if _, overwritten := updates[zf.Name]; overwritten {
 				continue
 			}
 			rc, err := zf.Open()
@@ -377,8 +381,12 @@ func (h *Handler) registerM3Routes() {
 						if remaining > maxSingleFile {
 							remaining = maxSingleFile
 						}
-						data, _ := io.ReadAll(io.LimitReader(rc, int64(remaining)+1))
+						data, err := io.ReadAll(io.LimitReader(rc, int64(remaining)+1))
 						_ = rc.Close()
+						if err != nil {
+							codeFilesTruncated = true
+							continue
+						}
 						if len(data) > remaining {
 							codeFilesTruncated = true
 							continue
@@ -490,6 +498,9 @@ func (h *Handler) registerM3Routes() {
 				if !req.ReplaceAll && h.deps.Lambda != nil {
 					if _, zb, gerr := h.deps.Lambda.Store().GetFunction(r.Context(), sess.ID, acct, reg, name); gerr == nil {
 						existingZip = zb
+					} else if !errors.Is(gerr, sql.ErrNoRows) {
+						writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load existing function code: " + gerr.Error()})
+						return
 					}
 				}
 				z, err = zipMergedFiles(existingZip, req.Files, req.DeletedFiles)

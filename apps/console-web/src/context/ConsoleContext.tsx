@@ -74,12 +74,12 @@ const RECENT_KEY = "arena.console.recent";
 const DEFAULT_FAVS = ["iam", "vpc", "ec2", "s3", "lambda", "cloudwatch"];
 const DEFAULT_RECENT = ["ec2", "vpc", "iam", "s3"];
 const DEFAULT_LAYOUT: HomeWidgetLayout[] = [
-  { id: "recently-visited", columnSpan: 2, rowSpan: 2 },
-  { id: "aws-health", columnSpan: 2, rowSpan: 2 },
+  { id: "recently-visited", columnSpan: 2, rowSpan: 3 },
+  { id: "aws-health", columnSpan: 2, rowSpan: 3 },
   { id: "cost-and-usage", columnSpan: 2, rowSpan: 3 },
-  { id: "security", columnSpan: 2, rowSpan: 2 },
+  { id: "security", columnSpan: 2, rowSpan: 3 },
   { id: "resource-summary", columnSpan: 2, rowSpan: 3 },
-  { id: "explore-aws", columnSpan: 2, rowSpan: 2 },
+  { id: "explore-aws", columnSpan: 2, rowSpan: 3 },
 ];
 const SAVE_DEBOUNCE_MS = 150;
 
@@ -300,6 +300,15 @@ export function ConsoleProvider({
   const dirtyKeysRef = useRef<Set<keyof ConsolePreferences>>(new Set());
   const pendingPatchRef = useRef<Partial<ConsolePreferences>>({});
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const favoritesRef = useRef<string[]>(favorites);
+  const recentlyVisitedRef = useRef<string[]>(recentlyVisited);
+
+  useEffect(() => {
+    favoritesRef.current = favorites;
+  }, [favorites]);
+  useEffect(() => {
+    recentlyVisitedRef.current = recentlyVisited;
+  }, [recentlyVisited]);
 
   const scheduleSave = useCallback((patch: Partial<ConsolePreferences>) => {
     const nextPending: Partial<ConsolePreferences> = { ...pendingPatchRef.current };
@@ -338,6 +347,15 @@ export function ConsoleProvider({
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
+      const toSend = pendingPatchRef.current;
+      pendingPatchRef.current = {};
+      if (Object.keys(toSend).length > 0) {
+        Promise.resolve()
+          .then(() => saveConsolePreferences(toSend))
+          .catch(() => {
+            // Degrade silently on unmount if preferences endpoint is unavailable.
+          });
+      }
     };
   }, []);
 
@@ -358,6 +376,7 @@ export function ConsoleProvider({
           setThemeState((prev) => ({ ...prev, density: data.density_mode }));
         }
         if (!dirty.has("favorites") && isStringArray(data.favorites)) {
+          favoritesRef.current = data.favorites;
           setFavorites(data.favorites);
           writeList(FAV_KEY, data.favorites);
         }
@@ -367,6 +386,7 @@ export function ConsoleProvider({
             initialSvc && initialSvc !== "home" && initialSvc !== "settings"
               ? [initialSvc, ...data.recently_visited.filter((s) => s !== initialSvc)].slice(0, 8)
               : data.recently_visited;
+          recentlyVisitedRef.current = nextRecent;
           setRecentlyVisited(nextRecent);
           writeList(RECENT_KEY, nextRecent);
         }
@@ -394,7 +414,13 @@ export function ConsoleProvider({
             next.default_region = data.default_region;
           }
           if (!dirty.has("role_history") && Array.isArray(data.role_history)) {
-            next.role_history = data.role_history as RoleHistoryEntry[];
+            next.role_history = data.role_history.filter(
+              (item): item is RoleHistoryEntry =>
+                Boolean(item) &&
+                typeof item === "object" &&
+                typeof (item as RoleHistoryEntry).role_arn === "string" &&
+                (item as RoleHistoryEntry).role_arn.trim().length > 0,
+            );
           }
           return next;
         });
@@ -436,13 +462,13 @@ export function ConsoleProvider({
   const recordRecentService = useCallback(
     (service: string) => {
       if (!service || service === "home" || service === "settings") return;
-      setRecentlyVisited((prev) => {
-        if (prev[0] === service) return prev;
-        const updated = [service, ...prev.filter((s) => s !== service)].slice(0, 8);
-        writeList(RECENT_KEY, updated);
-        scheduleSave({ recently_visited: updated });
-        return updated;
-      });
+      const prev = recentlyVisitedRef.current;
+      if (prev[0] === service) return;
+      const updated = [service, ...prev.filter((s) => s !== service)].slice(0, 8);
+      recentlyVisitedRef.current = updated;
+      setRecentlyVisited(updated);
+      writeList(RECENT_KEY, updated);
+      scheduleSave({ recently_visited: updated });
     },
     [scheduleSave],
   );
@@ -495,14 +521,14 @@ export function ConsoleProvider({
 
   const toggleFavorite = useCallback(
     (serviceId: string) => {
-      setFavorites((prev) => {
-        const updated = prev.includes(serviceId)
-          ? prev.filter((s) => s !== serviceId)
-          : [...prev, serviceId];
-        writeList(FAV_KEY, updated);
-        scheduleSave({ favorites: updated });
-        return updated;
-      });
+      const prev = favoritesRef.current;
+      const updated = prev.includes(serviceId)
+        ? prev.filter((s) => s !== serviceId)
+        : [...prev, serviceId];
+      favoritesRef.current = updated;
+      setFavorites(updated);
+      writeList(FAV_KEY, updated);
+      scheduleSave({ favorites: updated });
     },
     [scheduleSave],
   );

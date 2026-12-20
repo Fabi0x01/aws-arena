@@ -301,7 +301,10 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   const [testResult, setTestResult] = useState<{ status: number; body: string; functionError?: string; logResult?: string } | null>(null);
   const metricsQ = useQuery({
     queryKey: ["lambda-metrics", activeRegion, activeFnName],
-    queryFn: () => fetchCWMetricStats("AWS/Lambda", "Invocations", "Sum", 60, 60, activeRegion),
+    queryFn: () =>
+      fetchCWMetricStats("AWS/Lambda", "Invocations", "Sum", 60, 60, activeRegion, [
+        { Name: "FunctionName", Value: activeFnName! },
+      ]),
     enabled: Boolean(activeFnName),
     retry: false,
   });

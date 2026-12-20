@@ -960,13 +960,24 @@ export const fetchCWDashboard = (name: string, region?: string) =>
   apiGet<{ DashboardName?: string; DashboardArn?: string; DashboardBody?: string }>(
     withRegion(`/api/console/cloudwatch/dashboard?name=${encodeURIComponent(name)}`, region),
   );
-export const fetchCWMetricStats = (ns: string, mn: string, stat = "Average", period = 60, minutes = 60, region?: string) =>
-  apiGet<{ label?: string; stat: string; datapoints: CWDatapoint[] }>(
+export const fetchCWMetricStats = (
+  ns: string,
+  mn: string,
+  stat = "Average",
+  period = 60,
+  minutes = 60,
+  region?: string,
+  dimensions?: Array<{ Name: string; Value: string }>,
+) => {
+  const dimsParam =
+    dimensions && dimensions.length > 0 ? `&dimensions=${encodeURIComponent(JSON.stringify(dimensions))}` : "";
+  return apiGet<{ label?: string; stat: string; datapoints: CWDatapoint[] }>(
     withRegion(
-      `/api/console/cloudwatch/metric-stats?namespace=${encodeURIComponent(ns)}&metricName=${encodeURIComponent(mn)}&stat=${encodeURIComponent(stat)}&period=${period}&minutes=${minutes}`,
+      `/api/console/cloudwatch/metric-stats?namespace=${encodeURIComponent(ns)}&metricName=${encodeURIComponent(mn)}&stat=${encodeURIComponent(stat)}&period=${period}&minutes=${minutes}${dimsParam}`,
       region,
     ),
   );
+};
 export const fetchLogsMetricFilters = (logGroupName: string, region?: string) =>
   apiGet<{ metricFilters?: Array<{ filterName?: string; filterPattern?: string; metricTransformations?: Array<{ metricName?: string; metricNamespace?: string; metricValue?: string }> }> }>(
     withRegion(`/api/console/logs/metric-filters?logGroupName=${encodeURIComponent(logGroupName)}`, region),
@@ -1771,6 +1782,12 @@ export interface HomeWidgetsResponse {
     error_code?: string;
     timestamp?: string;
   }>;
+}
+
+export function formatAuditAction(ev: { service?: string; action?: string }): string {
+  const action = ev.action ?? "";
+  if (action.includes(":")) return action;
+  return ev.service ? `${ev.service}:${action}` : action;
 }
 
 export const fetchHomeWidgets = (region?: string) =>

@@ -96,10 +96,17 @@ function renderInlineMarkdown(text: string, keyPrefix: string): ReactNode[] {
       const m = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
       const href = m ? safeHref(m[2]) : null;
       if (m && href) {
+        const isAnchor = href.startsWith("#");
         nodes.push(
-          <a key={`${keyPrefix}-a-${idx++}`} href={href} target="_blank" rel="noreferrer noopener">
-            {m[1]}
-          </a>,
+          isAnchor ? (
+            <a key={`${keyPrefix}-a-${idx++}`} href={href}>
+              {m[1]}
+            </a>
+          ) : (
+            <a key={`${keyPrefix}-a-${idx++}`} href={href} target="_blank" rel="noreferrer noopener">
+              {m[1]}
+            </a>
+          ),
         );
       } else {
         nodes.push(token);

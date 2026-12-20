@@ -895,10 +895,11 @@ function humanize(value: string): string {
 export function getHelpContent(service: string, view: string): HelpPanelSpec {
   const svc = service.toLowerCase().trim();
   const vw = view.toLowerCase().trim();
-  const exact = VIEW_HELP[`${svc}/${vw}`];
+  const exactKey = `${svc}/${vw}`;
+  const exact = Object.hasOwn(VIEW_HELP, exactKey) ? VIEW_HELP[exactKey] : undefined;
   if (exact) return exact;
 
-  const byService = SERVICE_HELP[svc];
+  const byService = Object.hasOwn(SERVICE_HELP, svc) ? SERVICE_HELP[svc] : undefined;
   if (byService) return byService;
 
   const label = svc && svc !== "unknown" ? `${humanize(svc)} (${humanize(vw || "overview")})` : "Arena Cloud Console Help";

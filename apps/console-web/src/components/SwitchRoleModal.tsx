@@ -8,6 +8,10 @@ import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Textarea from "@cloudscape-design/components/textarea";
 import {
+  colorBorderControlDefault,
+  colorBorderDividerDefault,
+} from "@cloudscape-design/design-tokens";
+import {
   ACCOUNT_COLOR_OPTIONS,
   switchRole,
   type AccountOption,
@@ -50,7 +54,7 @@ export function SwitchRoleModal({ visible, accounts = [], onDismiss, onSwitched 
     if (inputMode === "parts") {
       const cleanAcct = accountId.replace(/\D/g, "");
       const cleanRole = roleName.trim();
-      if (!cleanAcct || !cleanRole) return "";
+      if (!/^\d{12}$/.test(cleanAcct) || !cleanRole) return "";
       return `arn:aws:iam::${cleanAcct}:role/${cleanRole}`;
     }
     return roleArn.trim();
@@ -58,6 +62,10 @@ export function SwitchRoleModal({ visible, accounts = [], onDismiss, onSwitched 
 
   const handleSubmit = async () => {
     setError("");
+    if (inputMode === "parts" && !/^\d{12}$/.test(accountId.replace(/\D/g, ""))) {
+      setError("Account ID must be a 12-digit number.");
+      return;
+    }
     const targetArn = resolveTargetArn();
     if (!targetArn) {
       setError(inputMode === "parts" ? "Account ID and Role Name are required." : "Role ARN is required.");
@@ -72,10 +80,15 @@ export function SwitchRoleModal({ visible, accounts = [], onDismiss, onSwitched 
 
     const trimmedPolicy = sessionPolicy.trim();
     if (trimmedPolicy) {
+      let parsed: unknown;
       try {
-        JSON.parse(trimmedPolicy);
+        parsed = JSON.parse(trimmedPolicy);
       } catch (e) {
         setError(`Invalid Session Policy JSON: ${e instanceof Error ? e.message : String(e)}`);
+        return;
+      }
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setError("Session Policy must be a valid JSON object.");
         return;
       }
     }
@@ -233,8 +246,8 @@ export function SwitchRoleModal({ visible, accounts = [], onDismiss, onSwitched 
                     border: selected
                       ? "2px solid #0972d3"
                       : opt.value === "none"
-                        ? "1px dashed #687078"
-                        : "1px solid rgba(0,0,0,0.25)",
+                        ? `1px dashed ${colorBorderControlDefault}`
+                        : `1px solid ${colorBorderDividerDefault}`,
                     boxShadow: selected ? "0 0 0 2px rgba(9,114,211,0.3)" : "none",
                   }}
                 />

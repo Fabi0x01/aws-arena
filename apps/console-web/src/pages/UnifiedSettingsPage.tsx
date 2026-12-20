@@ -10,33 +10,19 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Toggle from "@cloudscape-design/components/toggle";
-import type {
-  ConsoleAccountColor,
-  ConsoleFavoritesDisplay,
-  ConsoleFavoritesSize,
+import {
+  colorBorderControlDefault,
+  colorBorderDividerDefault,
+} from "@cloudscape-design/design-tokens";
+import {
+  ACCOUNT_COLOR_OPTIONS,
+  type ConsoleAccountColor,
+  type ConsoleFavoritesDisplay,
+  type ConsoleFavoritesSize,
 } from "../api";
 import { useConsole } from "../context/ConsoleContext";
 import { regionDisplayName } from "../serviceCatalog";
 import type { ConsoleDensityMode, ConsoleThemeMode } from "../theme";
-
-interface AccountColorOption {
-  value: ConsoleAccountColor;
-  label: string;
-  hex: string;
-}
-
-const ACCOUNT_COLOR_OPTIONS: AccountColorOption[] = [
-  { value: "none", label: "None", hex: "transparent" },
-  { value: "pink", label: "Pink", hex: "#e762a3" },
-  { value: "purple", label: "Purple", hex: "#8c4fff" },
-  { value: "dark-blue", label: "Dark blue", hex: "#0972d3" },
-  { value: "light-blue", label: "Light blue", hex: "#38b2e3" },
-  { value: "teal", label: "Teal", hex: "#00a1c9" },
-  { value: "green", label: "Green", hex: "#1d8102" },
-  { value: "yellow", label: "Yellow", hex: "#d49b00" },
-  { value: "orange", label: "Orange", hex: "#ec7211" },
-  { value: "red", label: "Red", hex: "#d91515" },
-];
 
 const KEYBOARD_SHORTCUTS = [
   { keys: "Alt + S", action: "Focus Unified Search bar" },
@@ -278,8 +264,8 @@ export function UnifiedSettingsPage({ accountId = "111111111111" }: UnifiedSetti
                                 backgroundColor: opt.hex,
                                 border:
                                   opt.value === "none"
-                                    ? "1px dashed #687078"
-                                    : "1px solid rgba(0, 0, 0, 0.2)",
+                                    ? `1px dashed ${colorBorderControlDefault}`
+                                    : `1px solid ${colorBorderDividerDefault}`,
                               }}
                             />
                             <span>{opt.label}</span>

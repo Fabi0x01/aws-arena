@@ -3,6 +3,7 @@ package bff
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -304,5 +305,70 @@ func TestSwitchRoleDurationSeconds(t *testing.T) {
 				t.Fatalf("expected expires_at ~%ds from now, got %.1fs (expires_at=%s)", tc.wantSecs, delta, out.ExpiresAt)
 			}
 		})
+	}
+}
+
+func TestHomeWidgetsExcludesBenignHTTP404And400DeniedEvents(t *testing.T) {
+	d, sess, _, _, _, h := newHomeWidgetsTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	insert := func(svc, action, errCode string, offsetSec int) {
+		t.Helper()
+		ts := now.Add(time.Duration(offsetSec) * time.Second).Format(time.RFC3339)
+		_, err := d.DB().ExecContext(ctx,
+			`INSERT INTO audit_events (session_id, account_id, region, service, action, principal_arn, source_ip, source_vpce, allowed, error_code, timestamp)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sess.ID, "111111111111", "us-east-1", svc, action, sess.StartingPrincipalARN, "10.0.0.5", "", 0, errCode, ts,
+		)
+		if err != nil {
+			t.Fatalf("insert audit event %s/%s: %v", svc, errCode, err)
+		}
+	}
+
+	// Seed 12 real denials plus benign HTTP_404 and HTTP_400 noise (more recent timestamps).
+	for i := 0; i < 12; i++ {
+		code := "AccessDenied"
+		if i%2 == 0 {
+			code = "HTTP_403"
+		}
+		insert("iam", fmt.Sprintf("Action%02d", i), code, i)
+	}
+	for i := 0; i < 8; i++ {
+		code := "HTTP_404"
+		if i%2 == 0 {
+			code = "HTTP_400"
+		}
+		insert("lambda", "lambda:GetFunctionUrlConfig", code, 100+i)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/console/home-widgets?region=us-east-1", nil)
+	req.Host = sess.ID + ".console.localhost:8080"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		DeniedEvents []struct {
+			Service   string `json:"service"`
+			Action    string `json:"action"`
+			ErrorCode string `json:"error_code"`
+		} `json:"denied_events"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(resp.DeniedEvents) != 10 {
+		t.Fatalf("expected 10 real denied events after filtering noise, got %d: %+v", len(resp.DeniedEvents), resp.DeniedEvents)
+	}
+	for _, ev := range resp.DeniedEvents {
+		if ev.ErrorCode == "HTTP_404" || ev.ErrorCode == "HTTP_400" {
+			t.Fatalf("expected HTTP_404/HTTP_400 excluded, got %+v", ev)
+		}
+		if ev.ErrorCode != "AccessDenied" && ev.ErrorCode != "HTTP_403" {
+			t.Fatalf("unexpected error code: %+v", ev)
+		}
 	}
 }

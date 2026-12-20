@@ -67,6 +67,27 @@ function formatEpochMs(ts?: number): string {
   return Number.isNaN(d.getTime()) ? "—" : d.toISOString();
 }
 
+export function formatDashboardTimestamp(val?: number | string | null): string {
+  if (val === undefined || val === null || val === "") return "—";
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) return "—";
+    const ms = val < 1e12 ? val * 1000 : val;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
+  }
+  const s = String(val).trim();
+  if (!s) return "—";
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n)) return "—";
+    const ms = n < 1e12 ? n * 1000 : n;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
+  }
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
+}
+
 export function CloudWatchPage() {
   const { route, navigate, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
@@ -696,7 +717,7 @@ export function CloudWatchPage() {
               ),
             },
             { id: "size", header: "Size (bytes)", cell: (d) => d.Size ?? "—" },
-            { id: "mod", header: "Last modified", cell: (d) => (d.LastModified ? String(d.LastModified) : "—") },
+            { id: "mod", header: "Last modified", cell: (d) => formatDashboardTimestamp(d.LastModified) },
           ]}
           empty={<Box textAlign="center">No CloudWatch dashboards created.</Box>}
         />

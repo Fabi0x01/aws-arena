@@ -4,6 +4,7 @@ import type { CapabilityManifest } from "../capabilities";
 import {
   ACCOUNT_COLOR_HEX,
   fetchHomeWidgets,
+  formatAuditAction,
   searchResources,
   switchBack,
   switchRole,
@@ -116,6 +117,12 @@ export function AwsTopHeader({
   const [liveResults, setLiveResults] = useState<SearchResultItem[]>([]);
   const [openPopover, setOpenPopover] = useState<"notif" | "help" | "settings" | "region" | "account" | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    setMegaOpen(false);
+    setSearchOpen(false);
+    setOpenPopover(null);
+  }, [route.service, route.view, route.resourceId]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -662,7 +669,7 @@ export function AwsTopHeader({
                           setOpenPopover(null);
                         }}
                       >
-                        <span>Denied: {ev.service}:{ev.action}</span>
+                        <span>Denied: {formatAuditAction(ev)}</span>
                         <span style={{ fontSize: 11, color: "#ff7a7a" }}>{ev.error_code}</span>
                       </button>
                     ))}

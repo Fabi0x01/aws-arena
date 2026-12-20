@@ -388,7 +388,7 @@ export function VpcResourceMap({
                   <div className="vpc-map-node-title">
                     {rt.tags?.Name || rt.id} {rt.is_main && <Badge color="grey">Main</Badge>}
                   </div>
-                  <div className="vpc-map-node-sub aws-mono">
+                  <div className="vpc-map-node-sub aws-mono" style={{ whiteSpace: "nowrap" }}>
                     {rt.routes?.length || 0} routes · {rt.subnet_ids?.length || 0} assoc
                   </div>
                 </div>

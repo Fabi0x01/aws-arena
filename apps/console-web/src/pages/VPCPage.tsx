@@ -1879,7 +1879,7 @@ export function VPCPage() {
         visible={modal === "nat"}
         onDismiss={() => setModal(null)}
         header="Create NAT gateway"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created NAT gateway", async () => { await awsQuery("ec2", "CreateNatGateway", { SubnetId: natSubnet }); setModal(null); })}>Create</Button></SpaceBetween></Box>}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!natSubnet} onClick={() => run("Created NAT gateway", async () => { await awsQuery("ec2", "CreateNatGateway", { SubnetId: natSubnet }); setModal(null); })}>Create</Button></SpaceBetween></Box>}
       >
         <SpaceBetween size="m">
           <FormField label="VPC filter (optional)">
