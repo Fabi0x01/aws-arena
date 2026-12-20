@@ -884,6 +884,7 @@ func (h *Handler) routes() {
 	h.registerM10Routes()
 	h.registerM12Routes()
 	h.registerM13Routes()
+	h.registerM14Routes()
 
 	h.mux.HandleFunc("GET /api/console/s3/buckets", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
@@ -1576,6 +1577,10 @@ func mapSigV4Service(svc string) string {
 		return "elasticloadbalancing"
 	case "vpc", "vpce", "ebs":
 		return "ec2"
+	case "opensearch":
+		return "es"
+	case "efs":
+		return "elasticfilesystem"
 	default:
 		return strings.ToLower(svc)
 	}

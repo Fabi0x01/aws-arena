@@ -71,38 +71,179 @@ func extractAllJSONStringsByKey(body []byte, targetKeyLower string) []string {
 	return out
 }
 
-func extractExecutionRoleARNs(p *ParsedRequest, body []byte) []string {
-	if p == nil || len(body) == 0 {
+func extractGlueRoleValues(body []byte) []string {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	type frame struct {
+		isObject  bool
+		expectKey bool
+		lastKey   string
+		keyName   string
+	}
+	var stack []frame
+	var out []string
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch v := tok.(type) {
+		case json.Delim:
+			switch v {
+			case '{':
+				parentKey := ""
+				if len(stack) > 0 && stack[len(stack)-1].isObject {
+					parentKey = strings.ToLower(stack[len(stack)-1].lastKey)
+				}
+				stack = append(stack, frame{isObject: true, expectKey: true, keyName: parentKey})
+			case '[':
+				stack = append(stack, frame{isObject: false})
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+				if len(stack) > 0 && stack[len(stack)-1].isObject {
+					stack[len(stack)-1].expectKey = true
+					stack[len(stack)-1].lastKey = ""
+				}
+			}
+		case string:
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				top := &stack[len(stack)-1]
+				if top.expectKey {
+					top.lastKey = v
+					top.expectKey = false
+				} else {
+					if strings.ToLower(top.lastKey) == "role" {
+						// Only match top-level Role (depth 1) or JobUpdate.Role (depth 2).
+						if len(stack) == 1 || (len(stack) == 2 && stack[1].keyName == "jobupdate") {
+							out = append(out, v)
+						}
+					}
+					top.expectKey = true
+					top.lastKey = ""
+				}
+			}
+		default:
+			if len(stack) > 0 && stack[len(stack)-1].isObject && !stack[len(stack)-1].expectKey {
+				stack[len(stack)-1].expectKey = true
+				stack[len(stack)-1].lastKey = ""
+			}
+		}
+	}
+	return out
+}
+
+func extractExecutionRoleARNs(r *http.Request, p *ParsedRequest, accountID string, body []byte) []string {
+	if p == nil {
 		return nil
 	}
+	var jsonKey string
 	switch p.Service {
 	case "scheduler":
 		if p.Operation != "CreateSchedule" && p.Operation != "UpdateSchedule" {
 			return nil
 		}
+		jsonKey = "rolearn"
 	case "firehose":
 		if p.Operation != "CreateDeliveryStream" && p.Operation != "UpdateDestination" {
 			return nil
 		}
+		jsonKey = "rolearn"
 	case "states":
 		if p.Operation != "CreateStateMachine" && p.Operation != "UpdateStateMachine" {
 			return nil
 		}
+		jsonKey = "rolearn"
 	case "events":
 		if p.Operation != "PutTargets" {
 			return nil
 		}
+		jsonKey = "rolearn"
 	case "config":
 		if p.Operation != "PutConfigurationRecorder" {
 			return nil
 		}
+		jsonKey = "rolearn"
+	case "glue":
+		if p.Operation != "CreateCrawler" && p.Operation != "UpdateCrawler" && p.Operation != "CreateJob" && p.Operation != "UpdateJob" {
+			return nil
+		}
+		if len(body) == 0 {
+			return nil
+		}
+		var out []string
+		seen := map[string]bool{}
+		for _, arn := range extractGlueRoleValues(body) {
+			arn = strings.TrimSpace(arn)
+			if arn == "" {
+				continue
+			}
+			if !strings.HasPrefix(arn, "arn:") && accountID != "" {
+				arn = fmt.Sprintf("arn:aws:iam::%s:role/%s", accountID, strings.TrimPrefix(arn, "/"))
+			}
+			if !seen[arn] {
+				seen[arn] = true
+				out = append(out, arn)
+			}
+		}
+		return out
+	case "codebuild":
+		if p.Operation == "CreateProject" || p.Operation == "UpdateProject" {
+			jsonKey = "servicerole"
+		} else if p.Operation == "StartBuild" || p.Operation == "StartBuildBatch" {
+			jsonKey = "serviceroleoverride"
+		} else {
+			return nil
+		}
+	case "codepipeline":
+		if p.Operation != "CreatePipeline" && p.Operation != "UpdatePipeline" {
+			return nil
+		}
+		jsonKey = "rolearn"
+	case "backup":
+		if p.Operation != "CreateBackupSelection" && p.Operation != "StartBackupJob" && p.Operation != "StartRestoreJob" {
+			return nil
+		}
+		jsonKey = "iamrolearn"
+	case "cloudformation":
+		if p.Operation != "CreateStack" && p.Operation != "UpdateStack" && p.Operation != "CreateChangeSet" {
+			return nil
+		}
+		var out []string
+		seen := map[string]bool{}
+		collect := func(vals url.Values) {
+			for k, vs := range vals {
+				if !strings.EqualFold(k, "RoleARN") {
+					continue
+				}
+				for _, v := range vs {
+					v = strings.TrimSpace(v)
+					if v != "" && !seen[v] {
+						seen[v] = true
+						out = append(out, v)
+					}
+				}
+			}
+		}
+		if len(body) > 0 {
+			if vals, err := url.ParseQuery(string(body)); err == nil {
+				collect(vals)
+			}
+		}
+		if r != nil {
+			collect(r.URL.Query())
+		}
+		return out
 	default:
 		return nil
 	}
 
+	if len(body) == 0 {
+		return nil
+	}
 	var out []string
 	seen := map[string]bool{}
-	for _, arn := range extractAllJSONStringsByKey(body, "rolearn") {
+	for _, arn := range extractAllJSONStringsByKey(body, jsonKey) {
 		arn = strings.TrimSpace(arn)
 		if arn == "" || seen[arn] {
 			continue
@@ -113,11 +254,11 @@ func extractExecutionRoleARNs(p *ParsedRequest, body []byte) []string {
 	return out
 }
 
-func (g *Gateway) syncExecutionRolesToEmulator(ctx context.Context, inst *emulator.Instance, p *ParsedRequest, sid, accountID string, body []byte) {
+func (g *Gateway) syncExecutionRolesToEmulator(ctx context.Context, r *http.Request, inst *emulator.Instance, p *ParsedRequest, sid, accountID string, body []byte) {
 	if g.iamStore == nil || inst == nil || accountID == "" {
 		return
 	}
-	roleARNs := extractExecutionRoleARNs(p, body)
+	roleARNs := extractExecutionRoleARNs(r, p, accountID, body)
 	if len(roleARNs) == 0 {
 		return
 	}

@@ -129,8 +129,10 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:sqs:"+region+":*:"+qName)
 				}
 			}
-			if tn, ok := payload["TableName"].(string); ok && tn != "" {
-				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:dynamodb:"+region+":*:table/"+tn)
+			if svc == "dynamodb" {
+				if tn, ok := payload["TableName"].(string); ok && tn != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:dynamodb:"+region+":*:table/"+tn)
+				}
 			}
 			if sn, ok := payload["StreamName"].(string); ok && sn != "" {
 				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:kinesis:"+region+":*:stream/"+sn)
@@ -247,6 +249,100 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 					p.ResourceARNs = append(p.ResourceARNs, ra)
 				}
 			}
+			if svc == "glue" {
+				dbName, _ := payload["DatabaseName"].(string)
+				if dbName != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:database/"+dbName)
+					if tbl, ok := payload["TableName"].(string); ok && tbl != "" {
+						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:table/"+dbName+"/"+tbl)
+					} else if tbl, ok := payload["Name"].(string); ok && tbl != "" && strings.Contains(p.Operation, "Table") {
+						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:table/"+dbName+"/"+tbl)
+					} else if ti, ok := payload["TableInput"].(map[string]any); ok {
+						if tbl, ok := ti["Name"].(string); ok && tbl != "" {
+							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:table/"+dbName+"/"+tbl)
+						}
+					}
+				}
+				if di, ok := payload["DatabaseInput"].(map[string]any); ok {
+					if nm, ok := di["Name"].(string); ok && nm != "" {
+						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:database/"+nm)
+					}
+				}
+				switch p.Operation {
+				case "GetDatabase", "DeleteDatabase", "UpdateDatabase":
+					if nm, ok := payload["Name"].(string); ok && nm != "" {
+						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:database/"+nm)
+					}
+				case "CreateCrawler", "UpdateCrawler", "DeleteCrawler", "GetCrawler", "StartCrawler", "StopCrawler":
+					if nm, ok := payload["Name"].(string); ok && nm != "" {
+						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:crawler/"+nm)
+					}
+				case "CreateJob", "UpdateJob", "DeleteJob", "GetJob", "StartJobRun", "GetJobRuns":
+					nm, _ := payload["Name"].(string)
+					if nm == "" {
+						nm, _ = payload["JobName"].(string)
+					}
+					if nm != "" {
+						p.ResourceARNs = append(p.ResourceARNs, "arn:aws:glue:"+region+":*:job/"+nm)
+					}
+				}
+			}
+			if svc == "athena" {
+				wg, _ := payload["WorkGroup"].(string)
+				if wg == "" && strings.Contains(p.Operation, "WorkGroup") {
+					wg, _ = payload["Name"].(string)
+				}
+				if wg == "" && (p.Operation == "StartQueryExecution" || p.Operation == "CreateNamedQuery" || p.Operation == "ListNamedQueries" || p.Operation == "ListQueryExecutions") {
+					wg = "primary"
+				}
+				if wg != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:athena:"+region+":*:workgroup/"+wg)
+				}
+			}
+			if svc == "codecommit" {
+				if rn, ok := payload["repositoryName"].(string); ok && rn != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codecommit:"+region+":*:"+rn)
+				}
+				if rns, ok := payload["repositoryNames"].([]any); ok {
+					for _, raw := range rns {
+						if rn, ok := raw.(string); ok && rn != "" {
+							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codecommit:"+region+":*:"+rn)
+						}
+					}
+				}
+			}
+			if svc == "codebuild" {
+				nm, _ := payload["name"].(string)
+				if nm == "" {
+					nm, _ = payload["projectName"].(string)
+				}
+				if nm != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codebuild:"+region+":*:project/"+nm)
+				}
+				if p.Operation == "BatchGetProjects" {
+					if names, ok := payload["names"].([]any); ok {
+						for _, raw := range names {
+							if n, ok := raw.(string); ok && n != "" {
+								p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codebuild:"+region+":*:project/"+n)
+							}
+						}
+					}
+				}
+			}
+			if svc == "codepipeline" {
+				nm, _ := payload["name"].(string)
+				if nm == "" {
+					nm, _ = payload["pipelineName"].(string)
+				}
+				if nm == "" {
+					if pl, ok := payload["pipeline"].(map[string]any); ok {
+						nm, _ = pl["name"].(string)
+					}
+				}
+				if nm != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:codepipeline:"+region+":*:"+nm)
+				}
+			}
 		}
 		if len(p.ResourceARNs) == 0 {
 			p.ResourceARNs = []string{"*"}
@@ -287,6 +383,33 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 			if svc == "autoscaling" {
 				if gn := vals.Get("AutoScalingGroupName"); gn != "" {
 					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:autoscaling:"+region+":*:autoScalingGroup:*:autoScalingGroupName/"+gn)
+				}
+			}
+			if svc == "cloudformation" {
+				addCFN := func(vals url.Values) {
+					for k, vs := range vals {
+						if strings.EqualFold(k, "StackName") {
+							for _, sn := range vs {
+								if sn == "" {
+									continue
+								}
+								if strings.HasPrefix(sn, "arn:") {
+									p.ResourceARNs = append(p.ResourceARNs, sn)
+								} else {
+									p.ResourceARNs = append(p.ResourceARNs, "arn:aws:cloudformation:"+region+":*:stack/"+sn+"/*")
+								}
+							}
+						}
+					}
+				}
+				addCFN(vals)
+				addCFN(r.URL.Query())
+				if len(p.ResourceARNs) == 0 {
+					if cs := vals.Get("ChangeSetName"); cs != "" && strings.HasPrefix(cs, "arn:") {
+						p.ResourceARNs = append(p.ResourceARNs, cs)
+					} else if cs := r.URL.Query().Get("ChangeSetName"); cs != "" && strings.HasPrefix(cs, "arn:") {
+						p.ResourceARNs = append(p.ResourceARNs, cs)
+					}
 				}
 			}
 		}
@@ -389,6 +512,27 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	if svc == "route53" {
 		p.Protocol = "rest-xml"
 		classifyRoute53(r, p)
+		return p, nil
+	}
+	if svc == "es" {
+		p.Protocol = "rest-json"
+		if err := classifyOpenSearch(r, p); err != nil {
+			return nil, err
+		}
+		return p, nil
+	}
+	if svc == "backup" {
+		p.Protocol = "rest-json"
+		if err := classifyBackup(r, p); err != nil {
+			return nil, err
+		}
+		return p, nil
+	}
+	if svc == "elasticfilesystem" {
+		p.Protocol = "rest-json"
+		if err := classifyEFS(r, p); err != nil {
+			return nil, err
+		}
 		return p, nil
 	}
 
@@ -1496,4 +1640,508 @@ func classifyRoute53(r *http.Request, p *ParsedRequest) {
 		p.ResourceARNs = []string{"*"}
 	}
 	p.Action = "route53:" + p.Operation
+}
+
+func safeUnescapeSegment(seg string) string {
+	if unesc, err := url.PathUnescape(seg); err == nil {
+		seg = unesc
+	}
+	// Cut at first slash so %2F cannot bypass IAM Deny rules matching single path segments.
+	if idx := strings.IndexByte(seg, '/'); idx >= 0 {
+		seg = seg[:idx]
+	}
+	return seg
+}
+
+func rejectEncodedSlash(seg string) (string, error) {
+	if strings.Contains(strings.ToLower(seg), "%2f") {
+		return "", errors.New("invalid percent-encoded slash in resource path")
+	}
+	if unesc, err := url.PathUnescape(seg); err == nil {
+		seg = unesc
+	}
+	if strings.Contains(seg, "/") {
+		return "", errors.New("invalid slash in resource identifier")
+	}
+	return seg, nil
+}
+
+func classifyOpenSearch(r *http.Request, p *ParsedRequest) error {
+	path := strings.TrimRight(r.URL.EscapedPath(), "/")
+	if path == "" {
+		path = "/"
+	}
+	m := r.Method
+	reg := p.Region
+	switch {
+	case path == "/2021-01-01/domain" && m == http.MethodGet:
+		p.Operation = "ListDomainNames"
+		p.ResourceARNs = []string{"*"}
+	case path == "/2021-01-01/opensearch/domain" && m == http.MethodPost:
+		p.Operation = "CreateDomain"
+		var body struct {
+			DomainName string `json:"DomainName"`
+		}
+		if json.Unmarshal(p.RawBody, &body) == nil && body.DomainName != "" {
+			p.ResourceARNs = []string{"arn:aws:es:" + reg + ":*:domain/" + body.DomainName}
+		} else {
+			p.ResourceARNs = []string{"*"}
+		}
+	case path == "/2021-01-01/opensearch/domain-info" && m == http.MethodPost:
+		p.Operation = "DescribeDomains"
+		var body struct {
+			DomainNames []string `json:"DomainNames"`
+		}
+		if json.Unmarshal(p.RawBody, &body) == nil && len(body.DomainNames) > 0 {
+			for _, dn := range body.DomainNames {
+				if dn != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:es:"+reg+":*:domain/"+dn)
+				}
+			}
+		}
+		if len(p.ResourceARNs) == 0 {
+			p.ResourceARNs = []string{"*"}
+		}
+	case strings.HasPrefix(path, "/2021-01-01/opensearch/domain/"):
+		rest := strings.TrimPrefix(path, "/2021-01-01/opensearch/domain/")
+		segs := strings.Split(rest, "/")
+		dn, err := rejectEncodedSlash(segs[0])
+		if err != nil {
+			return err
+		}
+		if dn != "" {
+			p.ResourceARNs = []string{"arn:aws:es:" + reg + ":*:domain/" + dn}
+		} else {
+			p.ResourceARNs = []string{"*"}
+		}
+		if len(segs) == 1 {
+			switch m {
+			case http.MethodGet:
+				p.Operation = "DescribeDomain"
+			case http.MethodDelete:
+				p.Operation = "DeleteDomain"
+			default:
+				p.Operation = m
+			}
+		} else {
+			switch segs[1] {
+			case "config":
+				if m == http.MethodGet {
+					p.Operation = "DescribeDomainConfig"
+				} else if m == http.MethodPost {
+					p.Operation = "UpdateDomainConfig"
+				} else {
+					p.Operation = m
+				}
+			case "progress":
+				p.Operation = "DescribeDomainChangeProgress"
+			default:
+				p.Operation = m
+			}
+		}
+	case path == "/2021-01-01/tags":
+		if m == http.MethodGet {
+			p.Operation = "ListTags"
+			if arn := strings.TrimSpace(r.URL.Query().Get("arn")); strings.HasPrefix(arn, "arn:") {
+				p.ResourceARNs = []string{arn}
+			}
+		} else if m == http.MethodPost {
+			p.Operation = "AddTags"
+			var body struct {
+				ARN string `json:"ARN"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil && strings.HasPrefix(body.ARN, "arn:") {
+				p.ResourceARNs = []string{body.ARN}
+			}
+		} else {
+			p.Operation = m
+		}
+		if len(p.ResourceARNs) == 0 {
+			p.ResourceARNs = []string{"*"}
+		}
+	case path == "/2021-01-01/tags-removal" && m == http.MethodPost:
+		p.Operation = "RemoveTags"
+		var body struct {
+			ARN string `json:"ARN"`
+		}
+		if json.Unmarshal(p.RawBody, &body) == nil && strings.HasPrefix(body.ARN, "arn:") {
+			p.ResourceARNs = []string{body.ARN}
+		} else {
+			p.ResourceARNs = []string{"*"}
+		}
+	default:
+		p.Operation = m
+		p.ResourceARNs = []string{"*"}
+	}
+	p.Action = "es:" + p.Operation
+	return nil
+}
+
+func classifyBackup(r *http.Request, p *ParsedRequest) error {
+	path := strings.TrimRight(r.URL.EscapedPath(), "/")
+	if path == "" {
+		path = "/"
+	}
+	m := r.Method
+	reg := p.Region
+	segs := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	switch {
+	case segs[0] == "backup-vaults":
+		if len(segs) == 1 {
+			if m == http.MethodGet {
+				p.Operation = "ListBackupVaults"
+			} else {
+				p.Operation = m
+			}
+			p.ResourceARNs = []string{"*"}
+		} else {
+			vault, err := rejectEncodedSlash(segs[1])
+			if err != nil {
+				return err
+			}
+			if vault != "" {
+				p.ResourceARNs = []string{"arn:aws:backup:" + reg + ":*:backup-vault:" + vault}
+			} else {
+				p.ResourceARNs = []string{"*"}
+			}
+			if len(segs) == 2 {
+				switch m {
+				case http.MethodPut:
+					p.Operation = "CreateBackupVault"
+				case http.MethodGet:
+					p.Operation = "DescribeBackupVault"
+				case http.MethodDelete:
+					p.Operation = "DeleteBackupVault"
+				default:
+					p.Operation = m
+				}
+			} else if segs[2] == "recovery-points" {
+				if len(segs) == 3 {
+					p.Operation = "ListRecoveryPointsByBackupVault"
+				} else {
+					if m == http.MethodDelete {
+						p.Operation = "DeleteRecoveryPoint"
+					} else {
+						p.Operation = "DescribeRecoveryPoint"
+					}
+				}
+			} else if segs[2] == "access-policy" {
+				switch m {
+				case http.MethodPut:
+					p.Operation = "PutBackupVaultAccessPolicy"
+				case http.MethodGet:
+					p.Operation = "GetBackupVaultAccessPolicy"
+				case http.MethodDelete:
+					p.Operation = "DeleteBackupVaultAccessPolicy"
+				default:
+					p.Operation = m
+				}
+			} else {
+				p.Operation = m
+			}
+		}
+	case len(segs) >= 2 && segs[0] == "backup" && segs[1] == "plans":
+		if len(segs) == 2 {
+			switch m {
+			case http.MethodGet:
+				p.Operation = "ListBackupPlans"
+			case http.MethodPut:
+				p.Operation = "CreateBackupPlan"
+			default:
+				p.Operation = m
+			}
+			p.ResourceARNs = []string{"*"}
+		} else {
+			planID, err := rejectEncodedSlash(segs[2])
+			if err != nil {
+				return err
+			}
+			if planID != "" {
+				p.ResourceARNs = []string{"arn:aws:backup:" + reg + ":*:backup-plan:" + planID}
+			} else {
+				p.ResourceARNs = []string{"*"}
+			}
+			if len(segs) == 3 {
+				switch m {
+				case http.MethodGet:
+					p.Operation = "GetBackupPlan"
+				case http.MethodPost:
+					p.Operation = "UpdateBackupPlan"
+				case http.MethodDelete:
+					p.Operation = "DeleteBackupPlan"
+				default:
+					p.Operation = m
+				}
+			} else if segs[3] == "selections" {
+				if len(segs) == 4 {
+					switch m {
+					case http.MethodGet:
+						p.Operation = "ListBackupSelections"
+					case http.MethodPut:
+						p.Operation = "CreateBackupSelection"
+					default:
+						p.Operation = m
+					}
+				} else {
+					switch m {
+					case http.MethodGet:
+						p.Operation = "GetBackupSelection"
+					case http.MethodDelete:
+						p.Operation = "DeleteBackupSelection"
+					default:
+						p.Operation = m
+					}
+				}
+			} else {
+				p.Operation = m
+			}
+		}
+	case segs[0] == "backup-jobs":
+		if len(segs) == 1 {
+			switch m {
+			case http.MethodGet:
+				p.Operation = "ListBackupJobs"
+			case http.MethodPut:
+				p.Operation = "StartBackupJob"
+			default:
+				p.Operation = m
+			}
+		} else {
+			switch m {
+			case http.MethodGet:
+				p.Operation = "DescribeBackupJob"
+			case http.MethodPost:
+				p.Operation = "StopBackupJob"
+			default:
+				p.Operation = m
+			}
+		}
+		p.ResourceARNs = []string{"*"}
+	case segs[0] == "restore-jobs":
+		if len(segs) == 1 {
+			switch m {
+			case http.MethodGet:
+				p.Operation = "ListRestoreJobs"
+			case http.MethodPut:
+				p.Operation = "StartRestoreJob"
+			default:
+				p.Operation = m
+			}
+		} else {
+			p.Operation = "DescribeRestoreJob"
+		}
+		p.ResourceARNs = []string{"*"}
+	case (segs[0] == "tags" || segs[0] == "untag") && len(segs) >= 2:
+		if segs[0] == "untag" {
+			p.Operation = "UntagResource"
+		} else if m == http.MethodGet {
+			p.Operation = "ListTags"
+		} else if m == http.MethodPost {
+			p.Operation = "TagResource"
+		} else {
+			p.Operation = m
+		}
+		rawARN := strings.Join(segs[1:], "/")
+		if unesc, err := url.PathUnescape(rawARN); err == nil {
+			rawARN = unesc
+		}
+		if strings.HasPrefix(rawARN, "arn:") && !strings.Contains(rawARN, "..") {
+			p.ResourceARNs = []string{rawARN}
+		} else {
+			p.ResourceARNs = []string{"*"}
+		}
+	default:
+		p.Operation = m
+		p.ResourceARNs = []string{"*"}
+	}
+	p.Action = "backup:" + p.Operation
+	return nil
+}
+
+func classifyEFS(r *http.Request, p *ParsedRequest) error {
+	path := strings.TrimRight(r.URL.EscapedPath(), "/")
+	if path == "" {
+		path = "/"
+	}
+	m := r.Method
+	reg := p.Region
+	// Strip known EFS API version prefix.
+	rest := strings.TrimPrefix(path, "/2015-02-01")
+	if rest == path {
+		rest = strings.TrimPrefix(path, "/2019-07-01")
+	}
+	segs := strings.Split(strings.TrimPrefix(rest, "/"), "/")
+	switch segs[0] {
+	case "file-systems":
+		if len(segs) == 1 {
+			if m == http.MethodPost {
+				p.Operation = "CreateFileSystem"
+				p.ResourceARNs = []string{"*"}
+			} else {
+				p.Operation = "DescribeFileSystems"
+				if fsID := strings.TrimSpace(r.URL.Query().Get("FileSystemId")); fsID != "" {
+					p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:file-system/" + fsID}
+				} else {
+					p.ResourceARNs = []string{"*"}
+				}
+			}
+		} else {
+			fsID, err := rejectEncodedSlash(segs[1])
+			if err != nil {
+				return err
+			}
+			if fsID != "" {
+				p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:file-system/" + fsID}
+			} else {
+				p.ResourceARNs = []string{"*"}
+			}
+			if len(segs) == 2 {
+				switch m {
+				case http.MethodDelete:
+					p.Operation = "DeleteFileSystem"
+				case http.MethodPut:
+					p.Operation = "UpdateFileSystem"
+				default:
+					p.Operation = m
+				}
+			} else {
+				switch segs[2] {
+				case "lifecycle-configuration":
+					if m == http.MethodPut {
+						p.Operation = "PutLifecycleConfiguration"
+					} else {
+						p.Operation = "DescribeLifecycleConfiguration"
+					}
+				case "backup-policy":
+					if m == http.MethodPut {
+						p.Operation = "PutBackupPolicy"
+					} else {
+						p.Operation = "DescribeBackupPolicy"
+					}
+				case "policy":
+					switch m {
+					case http.MethodPut:
+						p.Operation = "PutFileSystemPolicy"
+					case http.MethodDelete:
+						p.Operation = "DeleteFileSystemPolicy"
+					default:
+						p.Operation = "DescribeFileSystemPolicy"
+					}
+				default:
+					p.Operation = m
+				}
+			}
+		}
+	case "mount-targets":
+		if len(segs) == 1 {
+			if m == http.MethodPost {
+				p.Operation = "CreateMountTarget"
+				var body struct {
+					FileSystemId string `json:"FileSystemId"`
+				}
+				if json.Unmarshal(p.RawBody, &body) == nil && body.FileSystemId != "" {
+					p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:file-system/" + body.FileSystemId}
+				} else {
+					p.ResourceARNs = []string{"*"}
+				}
+			} else {
+				p.Operation = "DescribeMountTargets"
+				if fsID := strings.TrimSpace(r.URL.Query().Get("FileSystemId")); fsID != "" {
+					p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:file-system/" + fsID}
+				} else {
+					p.ResourceARNs = []string{"*"}
+				}
+			}
+		} else {
+			if _, err := rejectEncodedSlash(segs[1]); err != nil {
+				return err
+			}
+			p.ResourceARNs = []string{"*"}
+			if len(segs) == 2 {
+				if m == http.MethodDelete {
+					p.Operation = "DeleteMountTarget"
+				} else {
+					p.Operation = m
+				}
+			} else if segs[2] == "security-groups" {
+				if m == http.MethodPut {
+					p.Operation = "ModifyMountTargetSecurityGroups"
+				} else {
+					p.Operation = "DescribeMountTargetSecurityGroups"
+				}
+			} else {
+				p.Operation = m
+			}
+		}
+	case "access-points":
+		if len(segs) == 1 {
+			if m == http.MethodPost {
+				p.Operation = "CreateAccessPoint"
+				var body struct {
+					FileSystemId string `json:"FileSystemId"`
+				}
+				if json.Unmarshal(p.RawBody, &body) == nil && body.FileSystemId != "" {
+					p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:file-system/" + body.FileSystemId}
+				} else {
+					p.ResourceARNs = []string{"*"}
+				}
+			} else {
+				p.Operation = "DescribeAccessPoints"
+				if fsID := strings.TrimSpace(r.URL.Query().Get("FileSystemId")); fsID != "" {
+					p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:file-system/" + fsID}
+				} else if apID := strings.TrimSpace(r.URL.Query().Get("AccessPointId")); apID != "" {
+					p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:access-point/" + apID}
+				} else {
+					p.ResourceARNs = []string{"*"}
+				}
+			}
+		} else {
+			apID, err := rejectEncodedSlash(segs[1])
+			if err != nil {
+				return err
+			}
+			if apID != "" {
+				p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:access-point/" + apID}
+			} else {
+				p.ResourceARNs = []string{"*"}
+			}
+			if m == http.MethodDelete {
+				p.Operation = "DeleteAccessPoint"
+			} else {
+				p.Operation = m
+			}
+		}
+	case "resource-tags":
+		switch m {
+		case http.MethodGet:
+			p.Operation = "ListTagsForResource"
+		case http.MethodPost:
+			p.Operation = "TagResource"
+		case http.MethodDelete:
+			p.Operation = "UntagResource"
+		default:
+			p.Operation = m
+		}
+		if len(segs) >= 2 {
+			resID, err := rejectEncodedSlash(segs[1])
+			if err != nil {
+				return err
+			}
+			switch {
+			case strings.HasPrefix(resID, "fs-"):
+				p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:file-system/" + resID}
+			case strings.HasPrefix(resID, "fsap-"):
+				p.ResourceARNs = []string{"arn:aws:elasticfilesystem:" + reg + ":*:access-point/" + resID}
+			default:
+				p.ResourceARNs = []string{"*"}
+			}
+		} else {
+			p.ResourceARNs = []string{"*"}
+		}
+	default:
+		p.Operation = m
+		p.ResourceARNs = []string{"*"}
+	}
+	p.Action = "elasticfilesystem:" + p.Operation
+	return nil
 }

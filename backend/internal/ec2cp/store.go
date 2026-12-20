@@ -166,5 +166,16 @@ func (s *Store) UsedSubnetIPs(ctx context.Context, sessionID, subnetID string) m
 			}
 		}
 	}
+	if raws, err := s.ListRaw(ctx, sessionID, "efs_mount_target"); err == nil {
+		for _, r := range raws {
+			var mt struct {
+				SubnetId  string `json:"SubnetId"`
+				IpAddress string `json:"IpAddress"`
+			}
+			if json.Unmarshal(r, &mt) == nil && mt.SubnetId == subnetID && mt.IpAddress != "" {
+				used[mt.IpAddress] = true
+			}
+		}
+	}
 	return used
 }

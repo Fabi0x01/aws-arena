@@ -42,6 +42,15 @@ import { ACMPage } from "./pages/ACMPage";
 import { WAFv2Page } from "./pages/WAFv2Page";
 import { AutoScalingPage } from "./pages/AutoScalingPage";
 import { TransitGatewayPage } from "./pages/TransitGatewayPage";
+import { GluePage } from "./pages/GluePage";
+import { AthenaPage } from "./pages/AthenaPage";
+import { OpenSearchPage } from "./pages/OpenSearchPage";
+import { CodeCommitPage } from "./pages/CodeCommitPage";
+import { CodeBuildPage } from "./pages/CodeBuildPage";
+import { CodePipelinePage } from "./pages/CodePipelinePage";
+import { BackupPage } from "./pages/BackupPage";
+import { EFSPage } from "./pages/EFSPage";
+import { CloudFormationPage } from "./pages/CloudFormationPage";
 import type { CapabilityManifest } from "./capabilities";
 import type { SessionInfo } from "./api";
 
@@ -170,6 +179,33 @@ function ConsoleRouter({
       break;
     case "transitgateway":
       body = <TransitGatewayPage />;
+      break;
+    case "glue":
+      body = <GluePage />;
+      break;
+    case "athena":
+      body = <AthenaPage />;
+      break;
+    case "opensearch":
+      body = <OpenSearchPage />;
+      break;
+    case "codecommit":
+      body = <CodeCommitPage />;
+      break;
+    case "codebuild":
+      body = <CodeBuildPage />;
+      break;
+    case "codepipeline":
+      body = <CodePipelinePage />;
+      break;
+    case "backup":
+      body = <BackupPage />;
+      break;
+    case "efs":
+      body = <EFSPage />;
+      break;
+    case "cloudformation":
+      body = <CloudFormationPage />;
       break;
     default:
       body = <HomePage session={session} />;

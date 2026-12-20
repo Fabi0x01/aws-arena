@@ -70,6 +70,25 @@ export type ResourceIconType =
   | "tgw"
   | "tgw-attachment"
   | "tgw-rtb"
+  | "glue-database"
+  | "glue-table"
+  | "glue-crawler"
+  | "glue-job"
+  | "athena-workgroup"
+  | "athena-query"
+  | "opensearch-domain"
+  | "git-repo"
+  | "git-branch"
+  | "build-project"
+  | "pipeline"
+  | "backup-vault"
+  | "backup-plan"
+  | "backup-job"
+  | "file-system"
+  | "mount-target"
+  | "access-point"
+  | "cfn-stack"
+  | "cfn-changeset"
   | string;
 
 const RES_COLORS: Record<string, string> = {
@@ -142,6 +161,25 @@ const RES_COLORS: Record<string, string> = {
   tgw: "#8C4FFF",
   "tgw-attachment": "#8C4FFF",
   "tgw-rtb": "#8C4FFF",
+  "glue-database": "#8C4FFF",
+  "glue-table": "#8C4FFF",
+  "glue-crawler": "#8C4FFF",
+  "glue-job": "#8C4FFF",
+  "athena-workgroup": "#8C4FFF",
+  "athena-query": "#8C4FFF",
+  "opensearch-domain": "#8C4FFF",
+  "git-repo": "#3B48CC",
+  "git-branch": "#3B48CC",
+  "build-project": "#3B48CC",
+  pipeline: "#3B48CC",
+  "backup-vault": "#3F8624",
+  "backup-plan": "#3F8624",
+  "backup-job": "#3F8624",
+  "file-system": "#3F8624",
+  "mount-target": "#3F8624",
+  "access-point": "#3F8624",
+  "cfn-stack": "#E7157B",
+  "cfn-changeset": "#E7157B",
 };
 
 function renderResourceGlyph(type: string, stroke: string): ReactNode {
@@ -536,6 +574,131 @@ function renderResourceGlyph(type: string, stroke: string): ReactNode {
         <>
           <rect x="3" y="3.5" width="14" height="13" rx="1.5" {...s} />
           <path d="M3 7.8h14M8.5 7.8v8.7M10.5 11h4M10.5 13.8h3" {...s} />
+        </>
+      );
+    case "glue-database":
+      return (
+        <>
+          <ellipse cx="10" cy="5.5" rx="5.8" ry="2.2" {...s} />
+          <path d="M4.2 5.5v9c0 1.2 2.6 2.2 5.8 2.2s5.8-1 5.8-2.2v-9M4.2 10c0 1.2 2.6 2.2 5.8 2.2s5.8-1 5.8-2.2" {...s} />
+        </>
+      );
+    case "glue-table":
+      return (
+        <>
+          <rect x="3" y="3.5" width="14" height="13" rx="1.5" {...s} />
+          <path d="M3 7.5h14M3 12h14M8 7.5v9" {...s} />
+        </>
+      );
+    case "glue-crawler":
+    case "glue-job":
+      return (
+        <>
+          <path d="M4 10h8M10 6l4 4-4 4" {...s} />
+          <circle cx="15.5" cy="10" r="1.8" {...s} />
+        </>
+      );
+    case "athena-workgroup":
+      return (
+        <>
+          <rect x="3.5" y="4" width="13" height="12" rx="1.5" {...s} />
+          <path d="M6.5 8h7M6.5 11.5h4.5" {...s} />
+        </>
+      );
+    case "athena-query":
+      return (
+        <>
+          <circle cx="9" cy="9" r="5" {...s} />
+          <path d="M12.8 12.8l4 4" {...s} />
+        </>
+      );
+    case "opensearch-domain":
+      return (
+        <>
+          <circle cx="9" cy="9" r="4.8" {...s} />
+          <path d="M12.6 12.6l3.9 3.9M7 9h4M9 7v4" {...s} />
+        </>
+      );
+    case "git-repo":
+      return (
+        <>
+          <path d="M5 4v12a1 1 0 0 0 1 1h9V4H5z" {...s} />
+          <path d="M5 13h10M8 7h4" {...s} />
+        </>
+      );
+    case "git-branch":
+      return (
+        <>
+          <circle cx="6" cy="5.5" r="1.7" {...s} />
+          <circle cx="6" cy="14.5" r="1.7" {...s} />
+          <circle cx="14" cy="7.5" r="1.7" {...s} />
+          <path d="M6 7.2v5.6M6 12.5c0-2 8-1.5 8-3.3" {...s} />
+        </>
+      );
+    case "build-project":
+      return (
+        <>
+          <path d="M10 3l6.5 3.5v7L10 17l-6.5-3.5v-7L10 3z" {...s} />
+          <path d="M7.5 10l2 2 3.5-4" {...s} />
+        </>
+      );
+    case "pipeline":
+      return (
+        <>
+          <circle cx="4.5" cy="10" r="1.8" {...s} />
+          <circle cx="10" cy="10" r="1.8" {...s} />
+          <circle cx="15.5" cy="10" r="1.8" {...s} />
+          <path d="M6.3 10h1.9M11.8 10h1.9" {...s} />
+        </>
+      );
+    case "backup-vault":
+      return (
+        <>
+          <rect x="3.5" y="4" width="13" height="12" rx="2" {...s} />
+          <circle cx="10" cy="10" r="2.6" {...s} />
+          <path d="M10 7.4V6M10 14v-1.4" {...s} />
+        </>
+      );
+    case "backup-plan":
+    case "backup-job":
+      return (
+        <>
+          <path d="M10 3.8a6.2 6.2 0 1 0 5.4 3.2" {...s} />
+          <path d="M15.6 3.8v3.4h-3.4M10 7v3.2l2.2 1.4" {...s} />
+        </>
+      );
+    case "file-system":
+      return (
+        <>
+          <path d="M3 6.5a1.5 1.5 0 0 1 1.5-1.5h4l1.5 2h5.5A1.5 1.5 0 0 1 17 8.5v6a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5v-8z" {...s} />
+        </>
+      );
+    case "mount-target":
+      return (
+        <>
+          <circle cx="10" cy="10" r="3.2" {...s} />
+          <path d="M3.5 10h3.3M13.2 10h3.3M10 3.5v3.3M10 13.2v3.3" {...s} />
+        </>
+      );
+    case "access-point":
+      return (
+        <>
+          <rect x="4" y="6" width="6" height="8" rx="1" {...s} />
+          <path d="M10 10h6M13.5 7.5L16 10l-2.5 2.5" {...s} />
+        </>
+      );
+    case "cfn-stack":
+      return (
+        <>
+          <path d="M10 3.5L3.5 7 10 10.5 16.5 7 10 3.5z" {...s} />
+          <path d="M3.5 10.5L10 14l6.5-3.5M3.5 13.8L10 17.3l6.5-3.5" {...s} />
+        </>
+      );
+    case "cfn-changeset":
+      return (
+        <>
+          <rect x="3.5" y="3.5" width="13" height="13" rx="1.5" {...s} />
+          <path d="M7 8h6M10 5.5v5M7 13h6" {...s} />
         </>
       );
     default:
