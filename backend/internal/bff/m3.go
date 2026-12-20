@@ -581,6 +581,15 @@ func (h *Handler) registerM3Routes() {
 		ctx := r.Context()
 		if code, body := h.elbCall(ctx, caller, reg, "DescribeLoadBalancers"); code < 400 {
 			lbs = parseELBLoadBalancers(body, reg)
+			for i := range lbs {
+				if aCode, aBody := h.elbCallForm(ctx, caller, reg, "DescribeLoadBalancerAttributes", url.Values{"LoadBalancerArn": {lbs[i].ARN}}); aCode < 400 {
+					lbs[i].Attributes = parseELBAttributes(aBody)
+				} else if aCode != http.StatusNotFound && !isAWSErrorCode(aBody, "LoadBalancerNotFound") {
+					if _, exists := errs["load_balancer_attributes"]; !exists {
+						errs["load_balancer_attributes"] = aBody
+					}
+				}
+			}
 		} else {
 			errs["load_balancers"] = body
 		}
@@ -588,6 +597,13 @@ func (h *Handler) registerM3Routes() {
 			tgs := parseELBTargetGroups(body, reg)
 			tgViews = make([]tgView, 0, len(tgs))
 			for _, tg := range tgs {
+				if aCode, aBody := h.elbCallForm(ctx, caller, reg, "DescribeTargetGroupAttributes", url.Values{"TargetGroupArn": {tg.ARN}}); aCode < 400 {
+					tg.Attributes = parseELBAttributes(aBody)
+				} else if aCode != http.StatusNotFound && !isAWSErrorCode(aBody, "TargetGroupNotFound") {
+					if _, exists := errs["target_group_attributes"]; !exists {
+						errs["target_group_attributes"] = aBody
+					}
+				}
 				health := []elbv2.TargetHealthDesc{}
 				if hCode, hBody := h.elbCallForm(ctx, caller, reg, "DescribeTargetHealth", url.Values{"TargetGroupArn": {tg.ARN}}); hCode < 400 {
 					health = parseELBTargetHealth(hBody)
@@ -601,6 +617,43 @@ func (h *Handler) registerM3Routes() {
 			}
 		} else {
 			errs["target_groups"] = body
+		}
+		var tagARNs []string
+		for _, lb := range lbs {
+			if lb.ARN != "" {
+				tagARNs = append(tagARNs, lb.ARN)
+			}
+		}
+		for _, tgv := range tgViews {
+			if tgv.ARN != "" {
+				tagARNs = append(tagARNs, tgv.ARN)
+			}
+		}
+		tagMap := map[string]map[string]string{}
+		for _, batch := range chunkStrings(tagARNs, 20) {
+			params := url.Values{}
+			for i, arn := range batch {
+				params.Set("ResourceArns.member."+itoa(i+1), arn)
+			}
+			if tCode, tBody := h.elbCallForm(ctx, caller, reg, "DescribeTags", params); tCode < 400 {
+				for arn, tm := range parseELBTags(tBody) {
+					tagMap[arn] = tm
+				}
+			} else if tCode != http.StatusNotFound && !isAWSErrorCode(tBody, "LoadBalancerNotFound") {
+				if _, exists := errs["tags"]; !exists {
+					errs["tags"] = tBody
+				}
+			}
+		}
+		for i := range lbs {
+			if tm, ok := tagMap[lbs[i].ARN]; ok {
+				lbs[i].Tags = tm
+			}
+		}
+		for i := range tgViews {
+			if tm, ok := tagMap[tgViews[i].ARN]; ok {
+				tgViews[i].Tags = tm
+			}
 		}
 		if code, body := h.elbCall(ctx, caller, reg, "DescribeListeners"); code < 400 {
 			listeners = parseELBListeners(body, reg)
@@ -846,38 +899,36 @@ func (h *Handler) registerM3Routes() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if h.deps.Gateway != nil {
-			if caller == nil {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
-				return
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
+		extra := url.Values{}
+		if strings.TrimSpace(req.SubnetID) != "" {
+			extra.Set("SubnetId.1", strings.TrimSpace(req.SubnetID))
+		}
+		if code, body := h.ec2Call(r.Context(), caller, reg, "DescribeSubnets", extra); code >= 400 {
+			writeJSON(w, code, map[string]string{"error": body})
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(req.Kind)) {
+		case "rds":
+			form := url.Values{"Action": {"DescribeDBInstances"}}
+			if strings.TrimSpace(req.ResourceID) != "" {
+				form.Set("DBInstanceIdentifier", strings.TrimSpace(req.ResourceID))
 			}
-			extra := url.Values{}
-			if strings.TrimSpace(req.SubnetID) != "" {
-				extra.Set("SubnetId.1", strings.TrimSpace(req.SubnetID))
-			}
-			if code, body := h.ec2Call(r.Context(), caller, reg, "DescribeSubnets", extra); code >= 400 {
+			if code, body := h.callGateway(r.Context(), caller, reg, "rds", http.MethodPost, "/", gwFormHeaders(), []byte(form.Encode())); code >= 400 {
 				writeJSON(w, code, map[string]string{"error": body})
 				return
 			}
-			switch strings.ToLower(strings.TrimSpace(req.Kind)) {
-			case "rds":
-				form := url.Values{"Action": {"DescribeDBInstances"}}
-				if strings.TrimSpace(req.ResourceID) != "" {
-					form.Set("DBInstanceIdentifier", strings.TrimSpace(req.ResourceID))
-				}
-				if code, body := h.callGateway(r.Context(), caller, reg, "rds", http.MethodPost, "/", gwFormHeaders(), []byte(form.Encode())); code >= 400 {
-					writeJSON(w, code, map[string]string{"error": body})
-					return
-				}
-			case "elasticache":
-				form := url.Values{"Action": {"DescribeCacheClusters"}, "ShowCacheNodeInfo": {"true"}}
-				if strings.TrimSpace(req.ResourceID) != "" {
-					form.Set("CacheClusterId", strings.TrimSpace(req.ResourceID))
-				}
-				if code, body := h.callGateway(r.Context(), caller, reg, "elasticache", http.MethodPost, "/", gwFormHeaders(), []byte(form.Encode())); code >= 400 {
-					writeJSON(w, code, map[string]string{"error": body})
-					return
-				}
+		case "elasticache":
+			form := url.Values{"Action": {"DescribeCacheClusters"}, "ShowCacheNodeInfo": {"true"}}
+			if strings.TrimSpace(req.ResourceID) != "" {
+				form.Set("CacheClusterId", strings.TrimSpace(req.ResourceID))
+			}
+			if code, body := h.callGateway(r.Context(), caller, reg, "elasticache", http.MethodPost, "/", gwFormHeaders(), []byte(form.Encode())); code >= 400 {
+				writeJSON(w, code, map[string]string{"error": body})
+				return
 			}
 		}
 		rec, err := h.deps.TCPProxies.Attach(r.Context(), sess.ID, acct, reg, req.Kind, req.ResourceID, req.SubnetID, req.SecurityGroupIDs, req.ListenPort, req.UpstreamAddr, req.HostPort)
@@ -897,15 +948,13 @@ func (h *Handler) registerM3Routes() {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "tcp proxy manager unavailable"})
 			return
 		}
-		if h.deps.Gateway != nil {
-			if caller == nil {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
-				return
-			}
-			if code, body := h.ec2Call(r.Context(), caller, reg, "DescribeSubnets", nil); code >= 400 {
-				writeJSON(w, code, map[string]string{"error": body})
-				return
-			}
+		if h.deps.Gateway == nil || caller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway unavailable"})
+			return
+		}
+		if code, body := h.ec2Call(r.Context(), caller, reg, "DescribeSubnets", nil); code >= 400 {
+			writeJSON(w, code, map[string]string{"error": body})
+			return
 		}
 		var req struct {
 			ID       string `json:"id"`

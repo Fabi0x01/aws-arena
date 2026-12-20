@@ -164,15 +164,17 @@ func (h *Handler) registerM4Routes() {
 				ClusterArns []string `json:"clusterArns"`
 			}
 			if json.Unmarshal([]byte(body), &listResp) == nil && len(listResp.ClusterArns) > 0 {
-				if dCode, dBody := h.ecsCall(ctx, caller, reg, "DescribeClusters", map[string]any{"clusters": listResp.ClusterArns}); dCode < 400 {
-					var descResp struct {
-						Clusters []ecs.Cluster `json:"clusters"`
+				for _, batch := range chunkStrings(listResp.ClusterArns, 100) {
+					if dCode, dBody := h.ecsCall(ctx, caller, reg, "DescribeClusters", map[string]any{"clusters": batch}); dCode < 400 {
+						var descResp struct {
+							Clusters []ecs.Cluster `json:"clusters"`
+						}
+						if json.Unmarshal([]byte(dBody), &descResp) == nil && descResp.Clusters != nil {
+							clusters = append(clusters, descResp.Clusters...)
+						}
+					} else if _, exists := errs["clusters"]; !exists {
+						errs["clusters"] = dBody
 					}
-					if json.Unmarshal([]byte(dBody), &descResp) == nil && descResp.Clusters != nil {
-						clusters = descResp.Clusters
-					}
-				} else {
-					errs["clusters"] = dBody
 				}
 			}
 		} else {
@@ -185,15 +187,17 @@ func (h *Handler) registerM4Routes() {
 					ServiceArns []string `json:"serviceArns"`
 				}
 				if json.Unmarshal([]byte(sBody), &listResp) == nil && len(listResp.ServiceArns) > 0 {
-					if dCode, dBody := h.ecsCall(ctx, caller, reg, "DescribeServices", map[string]any{"cluster": cl.ClusterArn, "services": listResp.ServiceArns}); dCode < 400 {
-						var descResp struct {
-							Services []ecs.ServiceDef `json:"services"`
+					for _, batch := range chunkStrings(listResp.ServiceArns, 10) {
+						if dCode, dBody := h.ecsCall(ctx, caller, reg, "DescribeServices", map[string]any{"cluster": cl.ClusterArn, "services": batch}); dCode < 400 {
+							var descResp struct {
+								Services []ecs.ServiceDef `json:"services"`
+							}
+							if json.Unmarshal([]byte(dBody), &descResp) == nil {
+								services = append(services, descResp.Services...)
+							}
+						} else if _, exists := errs["services"]; !exists {
+							errs["services"] = dBody
 						}
-						if json.Unmarshal([]byte(dBody), &descResp) == nil {
-							services = append(services, descResp.Services...)
-						}
-					} else if _, exists := errs["services"]; !exists {
-						errs["services"] = dBody
 					}
 				}
 			} else if _, exists := errs["services"]; !exists {
@@ -205,17 +209,19 @@ func (h *Handler) registerM4Routes() {
 					TaskArns []string `json:"taskArns"`
 				}
 				if json.Unmarshal([]byte(tBody), &listResp) == nil && len(listResp.TaskArns) > 0 {
-					if dCode, dBody := h.ecsCall(ctx, caller, reg, "DescribeTasks", map[string]any{"cluster": cl.ClusterArn, "tasks": listResp.TaskArns}); dCode < 400 {
-						var descResp struct {
-							Tasks []ecs.Task `json:"tasks"`
-						}
-						if json.Unmarshal([]byte(dBody), &descResp) == nil {
-							for _, t := range descResp.Tasks {
-								tViews = append(tViews, taskView{Task: t, PrivateIP: t.PrivateIP})
+					for _, batch := range chunkStrings(listResp.TaskArns, 100) {
+						if dCode, dBody := h.ecsCall(ctx, caller, reg, "DescribeTasks", map[string]any{"cluster": cl.ClusterArn, "tasks": batch}); dCode < 400 {
+							var descResp struct {
+								Tasks []ecs.Task `json:"tasks"`
 							}
+							if json.Unmarshal([]byte(dBody), &descResp) == nil {
+								for _, t := range descResp.Tasks {
+									tViews = append(tViews, taskView{Task: t, PrivateIP: deriveECSTaskPrivateIP(t)})
+								}
+							}
+						} else if _, exists := errs["tasks"]; !exists {
+							errs["tasks"] = dBody
 						}
-					} else if _, exists := errs["tasks"]; !exists {
-						errs["tasks"] = dBody
 					}
 				}
 			} else if _, exists := errs["tasks"]; !exists {
@@ -255,7 +261,7 @@ func (h *Handler) registerM4Routes() {
 		} else {
 			errs["families"] = fBody
 		}
-		if len(families) == 0 && len(taskDefs) > 0 {
+		if _, famErr := errs["families"]; !famErr && len(families) == 0 && len(taskDefs) > 0 {
 			famSet := map[string]bool{}
 			for _, td := range taskDefs {
 				if td.Family != "" && !famSet[td.Family] {
@@ -291,7 +297,11 @@ func (h *Handler) registerM4Routes() {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no active caller identity"})
 				return
 			}
-			if code, respBody := h.ecsCall(r.Context(), caller, reg, "DescribeTasks", map[string]any{"tasks": []string{id}}); code >= 400 {
+			descPayload := map[string]any{"tasks": []string{id}}
+			if cluster := strings.TrimSpace(r.URL.Query().Get("cluster")); cluster != "" {
+				descPayload["cluster"] = cluster
+			}
+			if code, respBody := h.ecsCall(r.Context(), caller, reg, "DescribeTasks", descPayload); code >= 400 {
 				writeJSON(w, code, map[string]string{"error": respBody})
 				return
 			}
@@ -575,4 +585,39 @@ func (h *Handler) registerM4Routes() {
 			"logs":      logs,
 		})
 	})
+}
+
+func chunkStrings(in []string, size int) [][]string {
+	if size <= 0 || len(in) == 0 {
+		return nil
+	}
+	out := make([][]string, 0, (len(in)+size-1)/size)
+	for i := 0; i < len(in); i += size {
+		end := i + size
+		if end > len(in) {
+			end = len(in)
+		}
+		out = append(out, in[i:end])
+	}
+	return out
+}
+
+func deriveECSTaskPrivateIP(t ecs.Task) string {
+	for _, c := range t.Containers {
+		for _, ni := range c.NetworkInterfaces {
+			if ip := strings.TrimSpace(ni.PrivateIpv4Address); ip != "" {
+				return ip
+			}
+		}
+	}
+	for _, att := range t.Attachments {
+		for _, d := range att.Details {
+			if d.Name == "privateIPv4Address" {
+				if ip := strings.TrimSpace(d.Value); ip != "" {
+					return ip
+				}
+			}
+		}
+	}
+	return ""
 }

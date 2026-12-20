@@ -119,9 +119,7 @@ func isAWSErrorCode(body, errCode string) bool {
 		Message string `json:"message"`
 	}
 	if json.Unmarshal([]byte(body), &parsed) == nil {
-		if strings.Contains(parsed.Type, errCode) || strings.Contains(parsed.Code, errCode) {
-			return true
-		}
+		return strings.Contains(parsed.Type, errCode) || strings.Contains(parsed.Code, errCode)
 	}
 	return strings.Contains(body, errCode)
 }
@@ -1162,27 +1160,45 @@ func parseIAMEntitiesForPolicy(body, acct string) (users, groups, roles []iam.Pr
 func parseELBLoadBalancers(body, reg string) []elbv2.LoadBalancer {
 	var resp struct {
 		Items []struct {
-			ARN     string `xml:"LoadBalancerArn"`
-			DNSName string `xml:"DNSName"`
-			Name    string `xml:"LoadBalancerName"`
-			Scheme  string `xml:"Scheme"`
-			VpcID   string `xml:"VpcId"`
-			Type    string `xml:"Type"`
-			State   string `xml:"State>Code"`
+			ARN               string `xml:"LoadBalancerArn"`
+			DNSName           string `xml:"DNSName"`
+			Name              string `xml:"LoadBalancerName"`
+			Scheme            string `xml:"Scheme"`
+			VpcID             string `xml:"VpcId"`
+			Type              string `xml:"Type"`
+			State             string `xml:"State>Code"`
+			AvailabilityZones []struct {
+				SubnetID string `xml:"SubnetId"`
+			} `xml:"AvailabilityZones>member"`
+			SecurityGroups []string `xml:"SecurityGroups>member"`
 		} `xml:"DescribeLoadBalancersResult>LoadBalancers>member"`
 	}
 	_ = xml.Unmarshal([]byte(body), &resp)
 	out := make([]elbv2.LoadBalancer, 0, len(resp.Items))
 	for _, it := range resp.Items {
+		var subIDs []string
+		for _, az := range it.AvailabilityZones {
+			if az.SubnetID != "" {
+				subIDs = append(subIDs, az.SubnetID)
+			}
+		}
+		var sgIDs []string
+		for _, sg := range it.SecurityGroups {
+			if sg != "" {
+				sgIDs = append(sgIDs, sg)
+			}
+		}
 		out = append(out, elbv2.LoadBalancer{
-			ARN:     it.ARN,
-			DNSName: it.DNSName,
-			Name:    it.Name,
-			Scheme:  it.Scheme,
-			VpcID:   it.VpcID,
-			Type:    it.Type,
-			State:   it.State,
-			Region:  reg,
+			ARN:              it.ARN,
+			DNSName:          it.DNSName,
+			Name:             it.Name,
+			Scheme:           it.Scheme,
+			VpcID:            it.VpcID,
+			SubnetIDs:        subIDs,
+			SecurityGroupIDs: sgIDs,
+			Type:             it.Type,
+			State:            it.State,
+			Region:           reg,
 		})
 	}
 	return out
@@ -1191,28 +1207,101 @@ func parseELBLoadBalancers(body, reg string) []elbv2.LoadBalancer {
 func parseELBTargetGroups(body, reg string) []elbv2.TargetGroup {
 	var resp struct {
 		Items []struct {
-			ARN             string `xml:"TargetGroupArn"`
-			Name            string `xml:"TargetGroupName"`
-			Protocol        string `xml:"Protocol"`
-			Port            int    `xml:"Port"`
-			VpcID           string `xml:"VpcId"`
-			TargetType      string `xml:"TargetType"`
-			HealthCheckPath string `xml:"HealthCheckPath"`
+			ARN                        string `xml:"TargetGroupArn"`
+			Name                       string `xml:"TargetGroupName"`
+			Protocol                   string `xml:"Protocol"`
+			Port                       int    `xml:"Port"`
+			VpcID                      string `xml:"VpcId"`
+			TargetType                 string `xml:"TargetType"`
+			HealthCheckPath            string `xml:"HealthCheckPath"`
+			HealthCheckPort            string `xml:"HealthCheckPort"`
+			HealthCheckIntervalSeconds int    `xml:"HealthCheckIntervalSeconds"`
+			HealthCheckTimeoutSeconds  int    `xml:"HealthCheckTimeoutSeconds"`
+			HealthyThresholdCount      int    `xml:"HealthyThresholdCount"`
+			UnhealthyThresholdCount    int    `xml:"UnhealthyThresholdCount"`
+			MatcherHTTPCode            string `xml:"Matcher>HttpCode"`
 		} `xml:"DescribeTargetGroupsResult>TargetGroups>member"`
 	}
 	_ = xml.Unmarshal([]byte(body), &resp)
 	out := make([]elbv2.TargetGroup, 0, len(resp.Items))
 	for _, it := range resp.Items {
+		hcPort, _ := strconv.Atoi(strings.TrimSpace(it.HealthCheckPort))
 		out = append(out, elbv2.TargetGroup{
-			ARN:             it.ARN,
-			Name:            it.Name,
-			Protocol:        it.Protocol,
-			Port:            it.Port,
-			VpcID:           it.VpcID,
-			TargetType:      it.TargetType,
-			HealthCheckPath: it.HealthCheckPath,
-			Region:          reg,
+			ARN:                        it.ARN,
+			Name:                       it.Name,
+			Protocol:                   it.Protocol,
+			Port:                       it.Port,
+			VpcID:                      it.VpcID,
+			TargetType:                 it.TargetType,
+			HealthCheckPath:            it.HealthCheckPath,
+			HealthCheckPort:            hcPort,
+			HealthCheckIntervalSeconds: it.HealthCheckIntervalSeconds,
+			HealthCheckTimeoutSeconds:  it.HealthCheckTimeoutSeconds,
+			HealthyThresholdCount:      it.HealthyThresholdCount,
+			UnhealthyThresholdCount:    it.UnhealthyThresholdCount,
+			MatcherHTTPCode:            it.MatcherHTTPCode,
+			Region:                     reg,
 		})
+	}
+	return out
+}
+
+func parseELBAttributes(body string) map[string]string {
+	var resp struct {
+		LBAttrs []struct {
+			Key   string `xml:"Key"`
+			Value string `xml:"Value"`
+		} `xml:"DescribeLoadBalancerAttributesResult>Attributes>member"`
+		TGAttrs []struct {
+			Key   string `xml:"Key"`
+			Value string `xml:"Value"`
+		} `xml:"DescribeTargetGroupAttributesResult>Attributes>member"`
+	}
+	_ = xml.Unmarshal([]byte(body), &resp)
+	items := resp.LBAttrs
+	if len(items) == 0 {
+		items = resp.TGAttrs
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(items))
+	for _, it := range items {
+		if it.Key != "" {
+			out[it.Key] = it.Value
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseELBTags(body string) map[string]map[string]string {
+	var resp struct {
+		Items []struct {
+			ResourceARN string `xml:"ResourceArn"`
+			Tags        []struct {
+				Key   string `xml:"Key"`
+				Value string `xml:"Value"`
+			} `xml:"Tags>member"`
+		} `xml:"DescribeTagsResult>TagDescriptions>member"`
+	}
+	_ = xml.Unmarshal([]byte(body), &resp)
+	out := make(map[string]map[string]string, len(resp.Items))
+	for _, it := range resp.Items {
+		if it.ResourceARN == "" || len(it.Tags) == 0 {
+			continue
+		}
+		tm := make(map[string]string, len(it.Tags))
+		for _, t := range it.Tags {
+			if t.Key != "" {
+				tm[t.Key] = t.Value
+			}
+		}
+		if len(tm) > 0 {
+			out[it.ResourceARN] = tm
+		}
 	}
 	return out
 }

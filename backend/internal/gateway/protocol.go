@@ -1365,6 +1365,13 @@ func extractJSONPayloadARNs(p *ParsedRequest, svc, region string, payload map[st
 		if tk, ok := payload["task"].(string); ok && tk != "" && strings.HasPrefix(tk, "arn:") {
 			p.ResourceARNs = append(p.ResourceARNs, tk)
 		}
+		if tks, ok := payload["tasks"].([]any); ok {
+			for _, raw := range tks {
+				if tk, ok := raw.(string); ok && strings.HasPrefix(tk, "arn:") {
+					p.ResourceARNs = append(p.ResourceARNs, tk)
+				}
+			}
+		}
 		if ra, ok := payload["resourceArn"].(string); ok && ra != "" {
 			p.ResourceARNs = append(p.ResourceARNs, ra)
 		}

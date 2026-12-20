@@ -757,10 +757,8 @@ export function EC2Page({
 
   return (
     <SpaceBetween size="l">
-      <AccessDeniedAlert
-        error={instQ.error || volQ.error}
-        errors={{ ...(instQ.data?.errors ?? {}), ...(volQ.data?.errors ?? {}) }}
-      />
+      <AccessDeniedAlert error={instQ.error} errors={instQ.data?.errors} />
+      <AccessDeniedAlert error={volQ.error} errors={volQ.data?.errors} />
       {view === "dashboard" && (
         <>
           <Header variant="h1" actions={<Button variant="primary" onClick={() => navigate("ec2", "launch")}>Launch instance</Button>}>
