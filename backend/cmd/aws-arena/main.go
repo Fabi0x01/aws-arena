@@ -53,6 +53,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
+	"github.com/Fabi0x01/aws-arena/backend/internal/resgroups"
 	"github.com/Fabi0x01/aws-arena/backend/internal/route53"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sso"
@@ -1252,6 +1253,12 @@ func main() {
 		gw.RegisterService(bSvc, billingSvc)
 		internalGW.RegisterService(bSvc, billingSvc)
 	}
+
+	resgroupsSvc := resgroups.NewService(store, eval)
+	gw.RegisterService("tagging", resgroupsSvc)
+	gw.RegisterService("resource-groups", resgroupsSvc)
+	internalGW.RegisterService("tagging", resgroupsSvc)
+	internalGW.RegisterService("resource-groups", resgroupsSvc)
 
 	cliEnvForSession := func(sess *arena.Session) string {
 		reg := ""
