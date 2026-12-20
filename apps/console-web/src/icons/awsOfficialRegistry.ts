@@ -287,14 +287,22 @@ export interface ParsedSvgAsset {
 }
 
 const parsedCache = new Map<string, ParsedSvgAsset>();
+const DISALLOWED_SVG_RE =
+  /<\s*(?:script|style|foreignobject|animate\w*|set|use|image|iframe|embed|object|meta|link|base|a)\b|[\s/]on[a-z]+\s*=|javascript:|vbscript:|data:|expression\s*\(/i;
 
 /**
  * Extracts viewBox and inner SVG markup from a pre-sanitized official SVG string,
- * stripping <title> elements so inline icons do not trigger raw asset-name tooltips.
+ * applying a defense-in-depth guard before inline rendering.
  */
 export function parseSanitizedSvg(raw: string): ParsedSvgAsset {
   const cached = parsedCache.get(raw);
   if (cached) return cached;
+
+  if (DISALLOWED_SVG_RE.test(raw)) {
+    const empty = { viewBox: "0 0 24 24", innerHtml: "" };
+    parsedCache.set(raw, empty);
+    return empty;
+  }
 
   const openMatch = raw.match(/<svg\b([^>]*)>/i);
   const closeIdx = raw.search(/<\/svg\s*>/i);
@@ -306,10 +314,7 @@ export function parseSanitizedSvg(raw: string): ParsedSvgAsset {
   const vbMatch = attrs.match(/\bviewBox\s*=\s*["']([^"']+)["']/i);
   const viewBox = vbMatch ? vbMatch[1] : "0 0 48 48";
   const bodyStart = (openMatch.index ?? 0) + openMatch[0].length;
-  const innerHtml = raw
-    .slice(bodyStart, closeIdx)
-    .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, "")
-    .trim();
+  const innerHtml = raw.slice(bodyStart, closeIdx).trim();
 
   const parsed = { viewBox, innerHtml };
   parsedCache.set(raw, parsed);

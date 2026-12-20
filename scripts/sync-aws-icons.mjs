@@ -261,107 +261,389 @@ export const RESOURCE_ICON_MAP = {
     "Resource-Icons_07312026/Res_Management-Governance/Res_AWS-CloudFormation_Change-Set_48.svg",
 };
 
+const ALLOWED_TAGS = new Map([
+  ["svg", "svg"],
+  ["g", "g"],
+  ["path", "path"],
+  ["rect", "rect"],
+  ["circle", "circle"],
+  ["ellipse", "ellipse"],
+  ["polygon", "polygon"],
+  ["polyline", "polyline"],
+  ["line", "line"],
+  ["defs", "defs"],
+  ["clippath", "clipPath"],
+  ["lineargradient", "linearGradient"],
+  ["radialgradient", "radialGradient"],
+  ["stop", "stop"],
+]);
+
+const ALLOWED_ATTRS = new Map([
+  ["id", "id"],
+  ["viewbox", "viewBox"],
+  ["width", "width"],
+  ["height", "height"],
+  ["version", "version"],
+  ["xmlns", "xmlns"],
+  ["x", "x"],
+  ["y", "y"],
+  ["x1", "x1"],
+  ["y1", "y1"],
+  ["x2", "x2"],
+  ["y2", "y2"],
+  ["cx", "cx"],
+  ["cy", "cy"],
+  ["r", "r"],
+  ["rx", "rx"],
+  ["ry", "ry"],
+  ["d", "d"],
+  ["points", "points"],
+  ["fill", "fill"],
+  ["fill-opacity", "fill-opacity"],
+  ["fill-rule", "fill-rule"],
+  ["stroke", "stroke"],
+  ["stroke-opacity", "stroke-opacity"],
+  ["stroke-width", "stroke-width"],
+  ["stroke-linecap", "stroke-linecap"],
+  ["stroke-linejoin", "stroke-linejoin"],
+  ["stroke-dasharray", "stroke-dasharray"],
+  ["stroke-dashoffset", "stroke-dashoffset"],
+  ["stroke-miterlimit", "stroke-miterlimit"],
+  ["opacity", "opacity"],
+  ["clip-rule", "clip-rule"],
+  ["clip-path", "clip-path"],
+  ["transform", "transform"],
+  ["offset", "offset"],
+  ["stop-color", "stop-color"],
+  ["stop-opacity", "stop-opacity"],
+  ["gradientunits", "gradientUnits"],
+  ["gradienttransform", "gradientTransform"],
+  ["spreadmethod", "spreadMethod"],
+  ["fx", "fx"],
+  ["fy", "fy"],
+]);
+
+const LIGHT_BG_DARK_FILL_RE = /^#(?:232f3d|232f3e|242f3e)$/i;
+const UNSAFE_VALUE_RE = /(?:javascript:|vbscript:|data:|expression\s*\(|https?:|\/\/)/i;
+const SAFE_LOCAL_URL_RE = /^url\(#([a-zA-Z0-9_.:/-]+)\)$/;
+
+function escapeXmlAttr(val) {
+  return val
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function decodeBasicEntities(val) {
+  return val
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;|&#39;/gi, "'")
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex) =>
+      String.fromCodePoint(parseInt(hex, 16)),
+    )
+    .replace(/&#(\d+);?/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)));
+}
+
+function sanitizeAttrValue(canonicalName, rawVal, options) {
+  const decoded = decodeBasicEntities(rawVal).replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  if (!decoded) return null;
+
+  if (canonicalName === "xmlns") {
+    return decoded === "http://www.w3.org/2000/svg" ? decoded : null;
+  }
+
+  if (UNSAFE_VALUE_RE.test(decoded)) {
+    return null;
+  }
+
+  if (canonicalName === "id") {
+    if (!/^[a-zA-Z0-9_.:/-]+$/.test(decoded)) return null;
+    return decoded;
+  }
+
+  if (
+    (canonicalName === "clip-path" ||
+      canonicalName === "fill" ||
+      canonicalName === "stroke") &&
+    /url\s*\(/i.test(decoded)
+  ) {
+    return SAFE_LOCAL_URL_RE.test(decoded) ? decoded : null;
+  }
+
+  if (
+    options.replaceDarkFills &&
+    (canonicalName === "fill" || canonicalName === "stroke") &&
+    LIGHT_BG_DARK_FILL_RE.test(decoded)
+  ) {
+    return "currentColor";
+  }
+
+  if (canonicalName === "viewBox" && !/^[\d\s.,+\-]+$/.test(decoded)) {
+    return null;
+  }
+
+  if (canonicalName === "transform" && !/^[a-zA-Z0-9\s.,()+\-]+$/.test(decoded)) {
+    return null;
+  }
+
+  if (/[<>]/.test(decoded)) return null;
+  return decoded;
+}
+
 /**
- * Pure SVG sanitizer: removes active content, event handlers, foreignObject,
- * external/javascript URLs, and ensures a safe <svg> root with viewBox.
+ * Character-based attribute parser supporting whitespace or '/' separators
+ * (handles `<svg/onload=...>`, `<rect x="1"onload="..."/>`, quoted & unquoted values).
+ */
+function parseTagAttributes(src) {
+  const attrs = [];
+  let i = 0;
+  const n = src.length;
+
+  while (i < n) {
+    // Skip whitespace and '/' separators between attributes
+    while (i < n && (src[i] === "/" || /\s/.test(src[i]))) i++;
+    if (i >= n) break;
+
+    const nameStart = i;
+    while (i < n && !/[\s=/>"']/.test(src[i])) i++;
+    const rawName = src.slice(nameStart, i);
+    if (!rawName) {
+      i++;
+      continue;
+    }
+
+    while (i < n && /\s/.test(src[i])) i++;
+    let rawValue = "";
+    if (i < n && src[i] === "=") {
+      i++;
+      while (i < n && /\s/.test(src[i])) i++;
+      if (i < n && (src[i] === '"' || src[i] === "'")) {
+        const quote = src[i++];
+        const valStart = i;
+        while (i < n && src[i] !== quote) i++;
+        rawValue = src.slice(valStart, i);
+        if (i < n && src[i] === quote) i++;
+      } else {
+        const valStart = i;
+        while (i < n && !/[\s>]/.test(src[i])) i++;
+        rawValue = src.slice(valStart, i);
+      }
+    }
+
+    attrs.push([rawName.toLowerCase(), rawValue]);
+  }
+
+  return attrs;
+}
+
+/**
+ * Strict allowlist SVG sanitizer: parses tags and attributes explicitly,
+ * keeps only static geometry/container elements and allowlisted safe attributes,
+ * drops all text content (preventing script/style/nested-tag bypasses), and
+ * enforces a root <svg> element with xmlns and viewBox.
  */
 export function sanitizeAwsSvg(raw, options = {}) {
   if (typeof raw !== "string") {
     throw new TypeError("sanitizeAwsSvg expected a string");
   }
 
-  let s = raw;
+  const tokens = [];
+  let i = 0;
+  const n = raw.length;
+  let insideSvgDepth = 0;
+  const openAllowedStack = [];
 
-  // Strip XML declarations, DOCTYPE, and comments
-  s = s.replace(/<\?xml[\s\S]*?\?>/gi, "");
-  s = s.replace(/<!DOCTYPE[\s\S]*?>/gi, "");
-  s = s.replace(/<!--[\s\S]*?-->/g, "");
+  while (i < n) {
+    const lt = raw.indexOf("<", i);
+    if (lt === -1) break;
 
-  // Remove dangerous elements (paired and self-closing)
-  const blockedTags = ["script", "foreignObject", "iframe", "embed", "object"];
-  for (const tag of blockedTags) {
-    const paired = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}>`, "gi");
-    const selfClosing = new RegExp(`<${tag}\\b[^>]*\\/?>`, "gi");
-    s = s.replace(paired, "").replace(selfClosing, "");
+    // Handle comments, XML declarations, CDATA, DOCTYPE by skipping them safely
+    if (raw.startsWith("<!--", lt)) {
+      const end = raw.indexOf("-->", lt + 4);
+      i = end === -1 ? n : end + 3;
+      continue;
+    }
+    if (raw.startsWith("<?", lt)) {
+      const end = raw.indexOf("?>", lt + 2);
+      i = end === -1 ? n : end + 2;
+      continue;
+    }
+    if (raw.startsWith("<![CDATA[", lt)) {
+      const end = raw.indexOf("]]>", lt + 9);
+      i = end === -1 ? n : end + 3;
+      continue;
+    }
+    if (raw.startsWith("<!", lt)) {
+      const end = raw.indexOf(">", lt + 2);
+      i = end === -1 ? n : end + 1;
+      continue;
+    }
+
+    // Scan to matching '>' respecting quoted attribute values
+    let j = lt + 1;
+    let inQuote = null;
+    while (j < n) {
+      const ch = raw[j];
+      if (inQuote) {
+        if (ch === inQuote) inQuote = null;
+      } else if (ch === '"' || ch === "'") {
+        inQuote = ch;
+      } else if (ch === ">") {
+        break;
+      }
+      j++;
+    }
+    if (j >= n) break;
+    i = j + 1;
+
+    let inner = raw.slice(lt + 1, j).trim();
+    if (!inner) continue;
+
+    // Closing tag
+    if (inner.startsWith("/")) {
+      const closeName = inner
+        .slice(1)
+        .trim()
+        .split(/[\s/]/)[0]
+        .toLowerCase();
+      const canonical = ALLOWED_TAGS.get(closeName);
+      if (canonical && openAllowedStack.length > 0) {
+        const idx = openAllowedStack.lastIndexOf(canonical);
+        if (idx !== -1) {
+          while (openAllowedStack.length > idx) {
+            const popped = openAllowedStack.pop();
+            if (popped === "svg") {
+              if (insideSvgDepth === 1) {
+                tokens.push({ type: "close", tag: "svg" });
+              }
+              insideSvgDepth = Math.max(0, insideSvgDepth - 1);
+            } else if (insideSvgDepth === 1) {
+              tokens.push({ type: "close", tag: popped });
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    // Detect self-closing trailing '/'
+    let selfClosing = false;
+    if (inner.endsWith("/")) {
+      selfClosing = true;
+      inner = inner.slice(0, -1).trim();
+    }
+
+    // Extract tag name (stops at whitespace or '/')
+    let nameEnd = 0;
+    while (nameEnd < inner.length && !/[\s/]/.test(inner[nameEnd])) nameEnd++;
+    const rawTag = inner.slice(0, nameEnd).toLowerCase();
+    const attrSrc = inner.slice(nameEnd);
+    const canonical = ALLOWED_TAGS.get(rawTag);
+    if (!canonical) {
+      // Disallowed tags (script, style, foreignObject, animate*, set, use, image, a, etc.) are dropped.
+      continue;
+    }
+
+    if (canonical === "svg") {
+      if (insideSvgDepth > 0) {
+        // Disallow nested <svg> elements
+        continue;
+      }
+      insideSvgDepth = 1;
+    } else if (insideSvgDepth !== 1) {
+      // Ignore stray geometry elements outside the root <svg>
+      continue;
+    }
+
+    const parsedAttrs = parseTagAttributes(attrSrc);
+    const safeAttrs = new Map();
+    for (const [k, v] of parsedAttrs) {
+      const attrName = ALLOWED_ATTRS.get(k);
+      if (!attrName) continue;
+      const cleanVal = sanitizeAttrValue(attrName, v, options);
+      if (cleanVal === null) continue;
+      if (!safeAttrs.has(attrName)) {
+        safeAttrs.set(attrName, cleanVal);
+      }
+    }
+
+    if (canonical === "svg") {
+      if (!safeAttrs.has("xmlns")) {
+        safeAttrs.set("xmlns", "http://www.w3.org/2000/svg");
+      }
+      if (!safeAttrs.has("viewBox")) {
+        const w = (safeAttrs.get("width") || "").match(/^[\d.]+/)?.[0] || "48";
+        const h = (safeAttrs.get("height") || "").match(/^[\d.]+/)?.[0] || "48";
+        safeAttrs.set("viewBox", `0 0 ${w} ${h}`);
+      }
+    }
+
+    tokens.push({ type: "open", tag: canonical, attrs: safeAttrs, selfClosing });
+    if (!selfClosing) {
+      openAllowedStack.push(canonical);
+    } else if (canonical === "svg") {
+      insideSvgDepth = 0;
+    }
   }
 
-  // Strip inline on* event handler attributes
-  s = s.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+  // Close any unclosed allowed tags cleanly
+  while (openAllowedStack.length > 0) {
+    const popped = openAllowedStack.pop();
+    if (popped === "svg") {
+      if (insideSvgDepth === 1) tokens.push({ type: "close", tag: "svg" });
+      insideSvgDepth = Math.max(0, insideSvgDepth - 1);
+    } else {
+      tokens.push({ type: "close", tag: popped });
+    }
+  }
 
-  // Strip unsafe href / xlink:href attributes (allow only local #fragment refs)
-  s = s.replace(
-    /\s+(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
-    (match, dq, sq, bare) => {
-      const val = (dq ?? sq ?? bare ?? "").trim();
-      if (val.startsWith("#")) {
-        return match;
-      }
-      return "";
-    },
-  );
-
-  // Strip javascript:/vbscript:/external url(...) inside style attributes
-  s = s.replace(
-    /\s+style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
-    (match, dq, sq) => {
-      const quote = dq !== undefined ? '"' : "'";
-      const val = dq ?? sq ?? "";
-      if (
-        /javascript:|vbscript:|expression\(|url\(\s*['"]?\s*(?:https?:|\/\/)/i.test(
-          val,
-        )
-      ) {
-        return "";
-      }
-      return ` style=${quote}${val}${quote}`;
-    },
-  );
-
-  // Trim to the <svg>...</svg> block
-  const svgStart = s.search(/<svg\b/i);
-  const svgEnd = s.search(/<\/svg\s*>/i);
-  if (svgStart === -1 || svgEnd === -1) {
+  if (!tokens.some((t) => t.type === "open" && t.tag === "svg")) {
     throw new Error("sanitizeAwsSvg: input does not contain a valid <svg> element");
   }
-  s = s.slice(svgStart, s.indexOf(">", svgEnd) + 1).trim();
 
-  // Ensure root <svg> has xmlns and viewBox
-  s = s.replace(/^<svg\b([^>]*)>/i, (full, attrs) => {
-    let nextAttrs = attrs;
-    if (!/\bxmlns\s*=/i.test(nextAttrs)) {
-      nextAttrs = ` xmlns="http://www.w3.org/2000/svg"${nextAttrs}`;
-    }
-    if (!/\bviewBox\s*=/i.test(nextAttrs)) {
-      const wMatch = nextAttrs.match(/\bwidth\s*=\s*["']?([\d.]+)/i);
-      const hMatch = nextAttrs.match(/\bheight\s*=\s*["']?([\d.]+)/i);
-      const w = wMatch ? wMatch[1] : "48";
-      const h = hMatch ? hMatch[1] : "48";
-      nextAttrs = `${nextAttrs} viewBox="0 0 ${w} ${h}"`;
-    }
-    return `<svg${nextAttrs}>`;
-  });
-
-  // Optionally namespace all id / url(#id) / href="#id" references to prevent DOM collisions
+  // Optionally namespace all id and url(#id) references to prevent DOM collisions
   if (options.idPrefix) {
     const prefix = options.idPrefix.replace(/[^a-zA-Z0-9_-]/g, "-");
     const ids = new Set();
-    s.replace(/\bid\s*=\s*"([^"]+)"/g, (_, id) => {
-      ids.add(id);
-      return "";
-    });
-    for (const id of ids) {
-      const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const newId = `${prefix}-${id}`;
-      s = s.replace(new RegExp(`\\bid="${escaped}"`, "g"), `id="${newId}"`);
-      s = s.replace(new RegExp(`url\\(#${escaped}\\)`, "g"), `url(#${newId})`);
-      s = s.replace(
-        new RegExp(`((?:xlink:)?href=")#${escaped}"`, "g"),
-        `$1#${newId}"`,
-      );
+    for (const t of tokens) {
+      if (t.type === "open" && t.attrs.has("id")) {
+        ids.add(t.attrs.get("id"));
+      }
+    }
+    for (const t of tokens) {
+      if (t.type !== "open") continue;
+      if (t.attrs.has("id")) {
+        const id = t.attrs.get("id");
+        t.attrs.set("id", `${prefix}-${id}`);
+      }
+      for (const refAttr of ["clip-path", "fill", "stroke"]) {
+        if (!t.attrs.has(refAttr)) continue;
+        const m = t.attrs.get(refAttr).match(SAFE_LOCAL_URL_RE);
+        if (m && ids.has(m[1])) {
+          t.attrs.set(refAttr, `url(#${prefix}-${m[1]})`);
+        }
+      }
     }
   }
 
-  return s.trim();
+  // Serialize reconstructed tokens only (zero raw input survives)
+  const out = [];
+  for (const t of tokens) {
+    if (t.type === "close") {
+      out.push(`</${t.tag}>`);
+    } else {
+      const attrStr = [...t.attrs.entries()]
+        .map(([k, v]) => ` ${k}="${escapeXmlAttr(v)}"`)
+        .join("");
+      out.push(t.selfClosing ? `<${t.tag}${attrStr}/>` : `<${t.tag}${attrStr}>`);
+    }
+  }
+
+  return out.join("").trim();
 }
 
 function toIdent(prefix, key) {
@@ -406,12 +688,12 @@ function main() {
       }
     }
 
-    const extract = (zipEntry, idPrefix) => {
+    const extract = (zipEntry, idPrefix, replaceDarkFills = false) => {
       const raw = execFileSync("unzip", ["-p", zipPath, zipEntry], {
         encoding: "utf8",
         maxBuffer: 10 * 1024 * 1024,
       });
-      return sanitizeAwsSvg(raw, { idPrefix });
+      return sanitizeAwsSvg(raw, { idPrefix, replaceDarkFills });
     };
 
     const imports = [];
@@ -420,7 +702,7 @@ function main() {
       a.localeCompare(b),
     )) {
       const fileName = `svc-${id}.svg`;
-      const sanitized = extract(zipEntry, `aws-svc-${id}`);
+      const sanitized = extract(zipEntry, `aws-svc-${id}`, false);
       fs.writeFileSync(path.join(ICONS_DIR, fileName), `${sanitized}\n`, "utf8");
       const ident = toIdent("svc", id);
       imports.push(`import ${ident} from "./aws-official/${fileName}?raw";`);
@@ -432,7 +714,7 @@ function main() {
       a.localeCompare(b),
     )) {
       const fileName = `res-${type}.svg`;
-      const sanitized = extract(zipEntry, `aws-res-${type}`);
+      const sanitized = extract(zipEntry, `aws-res-${type}`, true);
       fs.writeFileSync(path.join(ICONS_DIR, fileName), `${sanitized}\n`, "utf8");
       const ident = toIdent("res", type);
       imports.push(`import ${ident} from "./aws-official/${fileName}?raw";`);
@@ -461,14 +743,22 @@ export interface ParsedSvgAsset {
 }
 
 const parsedCache = new Map<string, ParsedSvgAsset>();
+const DISALLOWED_SVG_RE =
+  /<\\s*(?:script|style|foreignobject|animate\\w*|set|use|image|iframe|embed|object|meta|link|base|a)\\b|[\\s/]on[a-z]+\\s*=|javascript:|vbscript:|data:|expression\\s*\\(/i;
 
 /**
  * Extracts viewBox and inner SVG markup from a pre-sanitized official SVG string,
- * stripping <title> elements so inline icons do not trigger raw asset-name tooltips.
+ * applying a defense-in-depth guard before inline rendering.
  */
 export function parseSanitizedSvg(raw: string): ParsedSvgAsset {
   const cached = parsedCache.get(raw);
   if (cached) return cached;
+
+  if (DISALLOWED_SVG_RE.test(raw)) {
+    const empty = { viewBox: "0 0 24 24", innerHtml: "" };
+    parsedCache.set(raw, empty);
+    return empty;
+  }
 
   const openMatch = raw.match(/<svg\\b([^>]*)>/i);
   const closeIdx = raw.search(/<\\/svg\\s*>/i);
@@ -480,10 +770,7 @@ export function parseSanitizedSvg(raw: string): ParsedSvgAsset {
   const vbMatch = attrs.match(/\\bviewBox\\s*=\\s*["']([^"']+)["']/i);
   const viewBox = vbMatch ? vbMatch[1] : "0 0 48 48";
   const bodyStart = (openMatch.index ?? 0) + openMatch[0].length;
-  const innerHtml = raw
-    .slice(bodyStart, closeIdx)
-    .replace(/<title\\b[^>]*>[\\s\\S]*?<\\/title>/gi, "")
-    .trim();
+  const innerHtml = raw.slice(bodyStart, closeIdx).trim();
 
   const parsed = { viewBox, innerHtml };
   parsedCache.set(raw, parsed);
