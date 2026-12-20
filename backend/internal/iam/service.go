@@ -748,7 +748,22 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		var items strings.Builder
 		now := time.Now().UTC().Format(time.RFC3339)
 		for _, p := range profs {
-			fmt.Fprintf(&items, `<member><InstanceProfileName>%s</InstanceProfileName><InstanceProfileId>AIPA%s</InstanceProfileId><Arn>%s</Arn><Path>/</Path><CreateDate>%s</CreateDate><Roles/></member>`, xmlEscape(p.Name), stableID(p.ARN), xmlEscape(p.ARN), now)
+			rolesXML := "<Roles/>"
+			if len(p.Roles) > 0 {
+				var rb strings.Builder
+				rb.WriteString("<Roles>")
+				for _, rARN := range p.Roles {
+					rName := rARN
+					if idx := strings.LastIndex(rARN, "/"); idx >= 0 {
+						rName = rARN[idx+1:]
+					}
+					fmt.Fprintf(&rb, `<member><RoleName>%s</RoleName><RoleId>AROA%s</RoleId><Arn>%s</Arn><Path>/</Path><CreateDate>%s</CreateDate></member>`,
+						xmlEscape(rName), stableID(rARN), xmlEscape(rARN), now)
+				}
+				rb.WriteString("</Roles>")
+				rolesXML = rb.String()
+			}
+			fmt.Fprintf(&items, `<member><InstanceProfileName>%s</InstanceProfileName><InstanceProfileId>AIPA%s</InstanceProfileId><Arn>%s</Arn><Path>/</Path><CreateDate>%s</CreateDate>%s</member>`, xmlEscape(p.Name), stableID(p.ARN), xmlEscape(p.ARN), now, rolesXML)
 		}
 		writeXML(w, http.StatusOK, fmt.Sprintf(`<ListInstanceProfilesResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ListInstanceProfilesResult><InstanceProfiles>%s</InstanceProfiles><IsTruncated>false</IsTruncated></ListInstanceProfilesResult></ListInstanceProfilesResponse>`, items.String()))
 		return true

@@ -99,6 +99,7 @@ func TestBFFM3EndpointsAccountIsolationAndSSMReadiness(t *testing.T) {
 		"lambda":               lamSvc,
 		"elasticloadbalancing": elbSvc,
 		"cloudtrail":           ctSvc,
+		"ec2":                  ec2cp.NewService(ec2Store, iamStore, eval, nil),
 		"s3":                   stubServiceHandler{contentType: "application/xml", body: `<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>`},
 		"kms":                  stubServiceHandler{contentType: "application/x-amz-json-1.1", body: `{"Keys":[]}`},
 		"secretsmanager":       stubServiceHandler{contentType: "application/x-amz-json-1.1", body: `{"SecretList":[]}`},
@@ -197,6 +198,12 @@ func (c *captureLambdaHandler) HandleAWS(w http.ResponseWriter, r *http.Request,
 	c.lastMethod = r.Method
 	body, _ := io.ReadAll(r.Body)
 	c.lastBody = body
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/2015-03-31/functions/") && !strings.Contains(strings.TrimPrefix(r.URL.Path, "/2015-03-31/functions/"), "/") {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Configuration":{"FunctionName":"fn","State":"Active"}}`))
+		return true
+	}
 	if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/code") {
 		var req struct {
 			ZipFile string `json:"ZipFile"`

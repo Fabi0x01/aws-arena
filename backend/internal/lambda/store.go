@@ -35,7 +35,7 @@ func (s *Store) PutFunction(ctx context.Context, sessionID, accountID, region st
 func (s *Store) GetFunction(ctx context.Context, sessionID, accountID, region, name string) (*FunctionConfig, []byte, error) {
 	var raw string
 	var zipBytes []byte
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json, code_zip FROM lambda_functions WHERE session_id=? AND account_id=? AND region=? AND name=?`,
 		sessionID, accountID, region, name,
 	).Scan(&raw, &zipBytes)
@@ -53,7 +53,7 @@ func (s *Store) GetFunction(ctx context.Context, sessionID, accountID, region, n
 }
 
 func (s *Store) ListFunctions(ctx context.Context, sessionID, accountID, region string) ([]FunctionConfig, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT data_json FROM lambda_functions WHERE session_id=? AND account_id=? AND region=? ORDER BY name`,
 		sessionID, accountID, region,
 	)
@@ -113,12 +113,12 @@ func (s *Store) GetEventSource(ctx context.Context, sessionID, accountID, region
 	var reg, raw string
 	var err error
 	if region != "" {
-		err = s.db.DB().QueryRowContext(ctx,
+		err = s.db.ReadDB().QueryRowContext(ctx,
 			`SELECT region, data_json FROM lambda_event_sources WHERE session_id=? AND account_id=? AND region=? AND uuid=?`,
 			sessionID, accountID, region, id,
 		).Scan(&reg, &raw)
 	} else {
-		err = s.db.DB().QueryRowContext(ctx,
+		err = s.db.ReadDB().QueryRowContext(ctx,
 			`SELECT region, data_json FROM lambda_event_sources WHERE session_id=? AND account_id=? AND uuid=?`,
 			sessionID, accountID, id,
 		).Scan(&reg, &raw)
@@ -144,16 +144,16 @@ func (s *Store) ListEventSources(ctx context.Context, sessionID, accountID, regi
 	var err error
 	switch {
 	case accountID == "" && region == "":
-		rows, err = s.db.DB().QueryContext(ctx,
+		rows, err = s.db.ReadDB().QueryContext(ctx,
 			`SELECT region, data_json FROM lambda_event_sources WHERE session_id=? ORDER BY uuid`, sessionID)
 	case accountID == "" && region != "":
-		rows, err = s.db.DB().QueryContext(ctx,
+		rows, err = s.db.ReadDB().QueryContext(ctx,
 			`SELECT region, data_json FROM lambda_event_sources WHERE session_id=? AND region=? ORDER BY uuid`, sessionID, region)
 	case accountID != "" && region == "":
-		rows, err = s.db.DB().QueryContext(ctx,
+		rows, err = s.db.ReadDB().QueryContext(ctx,
 			`SELECT region, data_json FROM lambda_event_sources WHERE session_id=? AND account_id=? ORDER BY uuid`, sessionID, accountID)
 	default:
-		rows, err = s.db.DB().QueryContext(ctx,
+		rows, err = s.db.ReadDB().QueryContext(ctx,
 			`SELECT region, data_json FROM lambda_event_sources WHERE session_id=? AND account_id=? AND region=? ORDER BY uuid`, sessionID, accountID, region)
 	}
 	if err != nil {

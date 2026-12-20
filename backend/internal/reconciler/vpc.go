@@ -102,8 +102,21 @@ func (r *Reconciler) reconcileVPCs(
 				"aws-arena.role":    "vpc-router",
 				"aws-arena.vpc":     v.ID,
 			},
-		}); err != nil && !strings.Contains(err.Error(), "already in use") {
-			return err
+		}); err != nil {
+			if !strings.Contains(err.Error(), "already in use") {
+				return err
+			}
+			if info, iErr := r.docker.InspectContainer(ctx, routerName); iErr != nil {
+				return iErr
+			} else if info != nil && info.Paused {
+				if uErr := r.docker.UnpauseContainer(ctx, routerName); uErr != nil {
+					return uErr
+				}
+			} else if info != nil && !info.Running {
+				if sErr := r.docker.StartContainer(ctx, routerName); sErr != nil {
+					return sErr
+				}
+			}
 		}
 		r.mu.Lock()
 		r.routerByVPC[sessionID+"|"+v.ID] = routerName
@@ -398,6 +411,59 @@ func (r *Reconciler) reconcilePeerings(
 	}
 
 	prefix := sessionID + "|"
+	if r.docker != nil {
+		if _, allNets, _, lErr := r.docker.ListResourcesByLabel(ctx, "aws-arena.session", ""); lErr == nil {
+			pcxNamePrefix := "aws-arena-pcx-" + sessionID + "-"
+			for _, n := range allNets {
+				if n.ID == "" {
+					continue
+				}
+				subnet, sErr := r.docker.InspectNetworkSubnet(ctx, n.ID)
+				if sErr != nil || subnet == "" {
+					continue
+				}
+				existingCIDRs = append(existingCIDRs, subnet)
+				if n.Labels["aws-arena.session"] == sessionID && strings.HasPrefix(n.ID, pcxNamePrefix) {
+					pcxID := strings.TrimPrefix(n.ID, pcxNamePrefix)
+					if pcxID != "" && ec2cp.ValidateSafeID(pcxID) == nil {
+						if parsed, ok := parseSlotFromCIDR(subnet, "100.65."); ok {
+							slotKey := prefix + pcxID
+							r.mu.Lock()
+							if _, exists := r.pcxSlot[slotKey]; !exists {
+								r.pcxSlot[slotKey] = parsed
+							}
+							r.mu.Unlock()
+						}
+					}
+				}
+			}
+		}
+		// Pre-hydrate active peerings by deterministic network name (handles real Docker where n.ID is a hash).
+		for _, pcx := range pcxs {
+			if pcx.Status != "active" || ec2cp.ValidateSafeID(pcx.ID) != nil || pcx.RequesterVpcID == pcx.AccepterVpcID {
+				continue
+			}
+			slotKey := prefix + pcx.ID
+			r.mu.Lock()
+			_, hasSlot := r.pcxSlot[slotKey]
+			r.mu.Unlock()
+			if hasSlot {
+				continue
+			}
+			peerNet := fmt.Sprintf("aws-arena-pcx-%s-%s", sessionID, pcx.ID)
+			if subnet, sErr := r.docker.InspectNetworkSubnet(ctx, peerNet); sErr == nil && subnet != "" {
+				existingCIDRs = append(existingCIDRs, subnet)
+				if parsed, ok := parseSlotFromCIDR(subnet, "100.65."); ok {
+					r.mu.Lock()
+					if _, exists := r.pcxSlot[slotKey]; !exists {
+						r.pcxSlot[slotKey] = parsed
+					}
+					r.mu.Unlock()
+				}
+			}
+		}
+	}
+
 	activeKeys := map[string]bool{}
 	desiredRoutesByVPC := map[string]map[string]string{} // vpcID -> destCIDR -> nextHopIP
 
@@ -412,9 +478,23 @@ func (r *Reconciler) reconcilePeerings(
 		}
 		slotKey := prefix + pcx.ID
 		activeKeys[slotKey] = true
+		peerNet := fmt.Sprintf("aws-arena-pcx-%s-%s", sessionID, pcx.ID)
 
 		r.mu.Lock()
 		slot, hasSlot := r.pcxSlot[slotKey]
+		r.mu.Unlock()
+		if !hasSlot && r.docker != nil {
+			if existingSubnet, sErr := r.docker.InspectNetworkSubnet(ctx, peerNet); sErr == nil && existingSubnet != "" {
+				if parsed, ok := parseSlotFromCIDR(existingSubnet, "100.65."); ok {
+					slot = parsed
+					hasSlot = true
+					r.mu.Lock()
+					r.pcxSlot[slotKey] = slot
+					r.mu.Unlock()
+				}
+			}
+		}
+		r.mu.Lock()
 		if !hasSlot {
 			usedSlots := map[int]bool{}
 			for _, s := range r.pcxSlot {
@@ -434,6 +514,7 @@ func (r *Reconciler) reconcilePeerings(
 				}
 				if !collides {
 					slot = cand
+					existingCIDRs = append(existingCIDRs, candCIDR)
 					break
 				}
 			}
@@ -448,7 +529,6 @@ func (r *Reconciler) reconcilePeerings(
 		peerCIDR := fmt.Sprintf("100.65.%d.0/30", slot)
 		reqIP := fmt.Sprintf("100.65.%d.1", slot)
 		accIP := fmt.Sprintf("100.65.%d.2", slot)
-		peerNet := fmt.Sprintf("aws-arena-pcx-%s-%s", sessionID, pcx.ID)
 
 		_, _ = r.docker.EnsureNetwork(ctx, peerNet, peerCIDR, true, labels)
 		_ = r.docker.ConnectNetwork(ctx, peerNet, reqRouter, reqIP)
@@ -561,6 +641,22 @@ func (r *Reconciler) reconcilePeerings(
 		}
 		r.mu.Unlock()
 	}
+}
+
+func parseSlotFromCIDR(cidr, prefix string) (int, bool) {
+	if !strings.HasPrefix(cidr, prefix) {
+		return 0, false
+	}
+	rest := strings.TrimPrefix(cidr, prefix)
+	slotStr, _, ok := strings.Cut(rest, ".")
+	if !ok || slotStr == "" {
+		return 0, false
+	}
+	slot, err := strconv.Atoi(slotStr)
+	if err != nil || slot < 1 || slot > 250 {
+		return 0, false
+	}
+	return slot, true
 }
 
 func findSubnetCIDR(subs []ec2cp.Subnet, subID string) string {

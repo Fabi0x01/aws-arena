@@ -17,12 +17,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
@@ -42,6 +44,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/eks"
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
+	"github.com/Fabi0x01/aws-arena/backend/internal/events"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/imds"
@@ -138,6 +141,33 @@ func main() {
 		log.Fatalf("open db: %v", err)
 	}
 	defer store.Close()
+	auditWriter := gateway.NewAuditWriter(store)
+	eventBroker := events.NewBroker()
+	auditWriter.SetOnAudit(func(ev gateway.AuditEvent) {
+		eventBroker.PublishAudit(events.AuditEvent{
+			SessionID:     ev.SessionID,
+			AccountID:     ev.AccountID,
+			Region:        ev.Region,
+			Service:       ev.Service,
+			Action:        ev.Action,
+			PrincipalARN:  ev.PrincipalARN,
+			SourceIP:      ev.SourceIP,
+			SourceVpce:    ev.SourceVpce,
+			Allowed:       ev.Allowed,
+			ErrorCode:     ev.ErrorCode,
+			DenyReason:    ev.DenyReason,
+			MatchedSource: ev.MatchedSource,
+			ResourceARNs:  ev.ResourceARNs,
+			Timestamp:     ev.Timestamp.UTC().Format(time.RFC3339),
+		})
+	})
+	defer func() {
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer drainCancel()
+		if err := auditWriter.Close(drainCtx); err != nil {
+			log.Printf("audit writer close timed out: %v", err)
+		}
+	}()
 
 	iamStore := iam.NewStore(store)
 	eval := iam.NewEvaluator(iamStore)
@@ -202,6 +232,7 @@ func main() {
 	})
 	tcpProxies := elbv2.NewTCPProxyManager(docker, elbv2Store, ec2Store, rec, envOr("ARENA_ROUTER_IMAGE", "aws-arena/vpc-router:local"))
 	ctTrailSvc := cloudtrail.NewService(store)
+	ctTrailSvc.SetBeforeReadHook(auditWriter.Flush)
 	var edgeBridge *edge.Bridge
 	var eventBridge *bridge.Manager
 	var ctDelivery *cloudtrail.DeliveryManager
@@ -217,6 +248,7 @@ func main() {
 	sniCertCache := make(map[string]*tls.Certificate)
 
 	sm := arena.NewSessionManager(store, docker, emu, func(ctx context.Context, sid string) error {
+		eventBroker.BroadcastSessionExpired(sid, "stopped")
 		defaultCallersMu.Lock()
 		delete(defaultCallers, sid)
 		defaultCallersMu.Unlock()
@@ -224,6 +256,7 @@ func main() {
 			eventBridge.StopSession(sid)
 		}
 		if ctDelivery != nil {
+			_ = auditWriter.Flush(ctx)
 			ctDelivery.StopSession(sid)
 		}
 		if lambdaPoller != nil {
@@ -273,7 +306,14 @@ func main() {
 			internalGW.ResetClients()
 		}
 		_ = docker.DisconnectNetwork(ctx, "aws-arena-cs-"+sid, "aws-arena-core")
-		return rec.TeardownSession(ctx, sid)
+		teardownErr := rec.TeardownSession(ctx, sid)
+		_ = auditWriter.Flush(ctx)
+		if !isSessionPersistent(ctx, store, sid) {
+			if err := store.PurgeSessionData(ctx, sid); err != nil {
+				log.Printf("purge session data (%s): %v", sid, err)
+			}
+		}
+		return teardownErr
 	})
 	iamSvc.SetAccessKeyHook(func(ctx context.Context, sid, acct, prinARN, ak, sk string) {
 		_ = stsSvc.RegisterAccessKey(ctx, sid, acct, prinARN, ak, sk)
@@ -285,7 +325,7 @@ func main() {
 		stsSvc.DeleteAccessKey(ctx, sid, akID)
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	orgsSvc.SetAccountCreatedHook(func(hctx context.Context, sid, mgmtAcct, newAcct, roleName string) error {
 		roleARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", newAcct, roleName)
@@ -343,18 +383,60 @@ func main() {
 	})
 	rec.SetPostReconcileHook(func(rctx context.Context, sid string) {
 		ecsSvc.ReconcileTaskSecurityGroups(rctx, sid)
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			Service:   "ec2",
+			Operation: "Reconcile",
+		})
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			Service:   "vpc",
+			Operation: "Reconcile",
+		})
+	})
+	ecsSvc.SetOnStateChange(func(sid, acct, reg, op string) {
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   "ecs",
+			Operation: op,
+		})
+	})
+	eksSvc.SetOnStateChange(func(sid, acct, reg, op string) {
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   "eks",
+			Operation: op,
+		})
 	})
 
-	if n, err := sm.SweepOrphans(ctx); err == nil && n > 0 {
-		log.Printf("swept %d orphan session Docker resources", n)
-	}
-	if n := eksSvc.SweepOrphans(ctx, ""); n > 0 {
-		log.Printf("swept %d orphan kind clusters", n)
+	protectedSIDs, pErr := sm.ProtectedSessionIDs(ctx)
+	if pErr != nil {
+		log.Printf("skipping startup orphan sweep: %v", pErr)
+	} else {
+		if n, err := sm.SweepOrphans(ctx); err == nil && n > 0 {
+			log.Printf("swept %d orphan session Docker resources", n)
+		}
+		if err := eksSvc.SweepOrphansProtected(ctx, protectedSIDs); err != nil {
+			log.Printf("sweep orphan kind clusters: %v", err)
+		}
 	}
 	rec.Start(ctx, ec2Svc.Events())
 
 	route53Svc = route53.NewService(ec2Store)
 	r53Prober := route53.NewHealthCheckProber(route53Svc, 15*time.Second)
+	r53Prober.SetOnStateChange(func(sid, acct, reg, op string) {
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   "route53",
+			Operation: op,
+		})
+	})
 	defer r53Prober.StopAll()
 	route53Svc.SetProber(r53Prober)
 	route53Svc.SetOnChange(func(sid string) {
@@ -372,6 +454,22 @@ func main() {
 	asgSvc.SetTargetHealthChecker(asgHealthAdapter{elb: elbv2Svc})
 	asgSvc.SetOnReconcile(func(sid string) {
 		go func() { _ = rec.ReconcileNow(ctx, sid) }()
+	})
+	asgSvc.SetOnStateChange(func(sid, acct, reg, op string) {
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   "autoscaling",
+			Operation: op,
+		})
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   "ec2",
+			Operation: op,
+		})
 	})
 	wafAssocSvc = wafassoc.NewService(ec2Store)
 	efsmtSvc := efsmt.NewService(ec2Store)
@@ -414,10 +512,12 @@ func main() {
 		return body
 	}
 	gw = gateway.New(gateway.Config{TrustInternalVPCE: false}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
+	gw.SetAuditWriter(auditWriter)
 	gw.SetSCPLookup(scpLookup)
 	gw.SetAccountValidator(acctValidator)
 	gw.SetResponseTransform(respTransform)
 	internalGW = gateway.New(gateway.Config{TrustInternalVPCE: true}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
+	internalGW.SetAuditWriter(auditWriter)
 	internalGW.SetSCPLookup(scpLookup)
 	internalGW.SetAccountValidator(acctValidator)
 	internalGW.SetResponseTransform(respTransform)
@@ -1004,15 +1104,59 @@ func main() {
 		AccountRegions:      accountRegionsFn,
 		S3PutPolicyEval:     newCloudTrailS3PutPolicyEval(iamStore, eval, orgsStore),
 	})
+	eventBridge.SetStore(store)
+	ctDelivery.SetStore(store)
+	ctDelivery.SetBeforeReadHook(auditWriter.Flush)
+	eventBridge.SetOnStateChange(func(sid, acct, reg, svc, op string) {
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   svc,
+			Operation: op,
+		})
+	})
+	sseResourceHook := func(sessID, acctID, region, service, op string, r *http.Request, _ []byte, status int) {
+		if status >= 400 || sessID == "" || op == "" {
+			return
+		}
+		if r != nil && gateway.IsInternalCall(r.Context()) {
+			return
+		}
+		if service == "cloudtrail" && op == "LookupEvents" {
+			return
+		}
+		if events.IsReadOnlyOperation(op) {
+			return
+		}
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sessID,
+			AccountID: acctID,
+			Region:    region,
+			Service:   service,
+			Operation: op,
+		})
+	}
 	gw.AddPostResponseHook(edgePostHook)
 	gw.AddPostResponseHook(ctDelivery.HandlePostResponse)
+	gw.AddPostResponseHook(sseResourceHook)
 	gw.AddPostResponseHookFull(eventBridge.HandlePostResponse)
 	internalGW.AddPostResponseHook(edgePostHook)
 	internalGW.AddPostResponseHook(ctDelivery.HandlePostResponse)
+	internalGW.AddPostResponseHook(sseResourceHook)
 	internalGW.AddPostResponseHookFull(eventBridge.HandlePostResponse)
 	lambdaSvc.SetGateway(gw)
 	lambdaSvc.SetSTS(stsSvc)
 	lambdaPoller = lambda.NewPoller(lambdaSvc, gw, stsSvc)
+	lambdaPoller.SetOnStateChange(func(sid, acct, reg, op string) {
+		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
+			SessionID: sid,
+			AccountID: acct,
+			Region:    reg,
+			Service:   "lambda",
+			Operation: op,
+		})
+	})
 	lambdaSvc.SetPoller(lambdaPoller)
 	shipCWLogs := func(lctx context.Context, sid, acct, reg, logGroup, streamName, message string) {
 		caller := seedCaller(sid)
@@ -1094,10 +1238,271 @@ func main() {
 	gw.RegisterService("ssm", ssmSvc)
 	internalGW.RegisterService("ssm", ssmSvc)
 
+	cliEnvForSession := func(sess *arena.Session) string {
+		reg := ""
+		if len(sess.Regions) > 0 {
+			reg = sess.Regions[0]
+		}
+		id := seedCaller(sess.ID)
+		if id == nil {
+			return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, reg)
+		}
+		return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s",
+			sess.GatewayURL, reg, id.AccessKeyID, id.SecretAccessKey)
+	}
+
+	rehydrateSessionCaller := func(rctx context.Context, sess arena.Session) ([]string, error) {
+		var warnings []string
+		if err := stsSvc.LoadSession(rctx, sess.ID); err != nil {
+			return nil, fmt.Errorf("load sts session: %w", err)
+		}
+		if sess.DefaultAccessKeyID != "" {
+			if err := stsSvc.ExtendExpiry(rctx, sess.ID, sess.DefaultAccessKeyID, time.Now().UTC().Add(24*time.Hour)); err != nil {
+				warnings = append(warnings, fmt.Sprintf("could not extend default access key expiry: %v", err))
+			}
+			if id, ok := stsSvc.ResolveAccessKey(sess.DefaultAccessKeyID); ok && id.SessionID == sess.ID {
+				defaultCallersMu.Lock()
+				defaultCallers[sess.ID] = id
+				defaultCallersMu.Unlock()
+			} else {
+				warnings = append(warnings, "default access key was not found in STS vault after load")
+			}
+		}
+		return warnings, nil
+	}
+
+	sm.SetOnPause(func(pctx context.Context, sess arena.Session) error {
+		sid := sess.ID
+		eventBroker.BroadcastSessionExpired(sid, "paused")
+		_ = auditWriter.Flush(pctx)
+		if eventBridge != nil {
+			eventBridge.PauseSession(sid)
+		}
+		if ctDelivery != nil {
+			ctDelivery.PauseSession(sid)
+		}
+		if lambdaPoller != nil {
+			lambdaPoller.StopSession(sid)
+		}
+		lambdaSvc.StopSession(sid)
+		_ = lambdaPool.StopSession(pctx, sid)
+		if asgSvc != nil {
+			asgSvc.StopSession(sid)
+		}
+		r53Prober.Stop(sid)
+		var firstErr error
+		if ecsSvc != nil {
+			if err := ecsSvc.PauseSession(pctx, sid); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if err := tcpProxies.PauseSession(pctx, sid); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if nlb := elbv2Svc.NLBListeners(); nlb != nil {
+			nlb.StopSession(sid)
+		}
+		if ecrSvc != nil {
+			ecrSvc.PauseSession(sid)
+		}
+		if err := rec.PauseSession(pctx, sid); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if err := emu.PauseSession(pctx, sid); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		defaultCallersMu.Lock()
+		delete(defaultCallers, sid)
+		defaultCallersMu.Unlock()
+		eval.Invalidate(sid)
+		return firstErr
+	})
+
+	sm.SetOnResume(func(rctx context.Context, sess arena.Session) ([]string, error) {
+		sid := sess.ID
+		warnings, err := rehydrateSessionCaller(rctx, sess)
+		if err != nil {
+			return warnings, err
+		}
+		if sess.TunnelToken != "" {
+			rec.SetTunnelToken(sid, sess.TunnelToken)
+		}
+		rec.SetAirGapped(sess.AirGapped)
+		ecsSvc.SetAirGapped(sess.AirGapped)
+		recreated, emuErr := emu.ResumeOrReattachSession(rctx, sid)
+		if emuErr != nil {
+			return warnings, fmt.Errorf("resume emulator: %w", emuErr)
+		}
+		if recreated {
+			warnings = append(warnings, "aws-emulator container was missing or exited and was recreated; in-memory S3/DynamoDB/SQS/KMS state was reset.")
+		}
+		if gw != nil {
+			gw.ResetClients()
+		}
+		if internalGW != nil {
+			internalGW.ResetClients()
+		}
+		if err := rec.ResumeSession(rctx, sid); err != nil {
+			warnings = append(warnings, fmt.Sprintf("reconciler resume warning: %v", err))
+		}
+		if route53Svc != nil {
+			if err := route53Svc.LoadSession(rctx, sid); err != nil {
+				warnings = append(warnings, fmt.Sprintf("route53 reload warning: %v", err))
+			}
+		}
+		if err := rec.ReconcileNow(rctx, sid); err != nil {
+			warnings = append(warnings, fmt.Sprintf("reconcile warning: %v", err))
+		}
+		if err := tcpProxies.ResumeSession(rctx, sid); err != nil {
+			warnings = append(warnings, fmt.Sprintf("tcp proxy resume warning: %v", err))
+		}
+		if ecsSvc != nil {
+			if err := ecsSvc.ResumeSession(rctx, sid); err != nil {
+				warnings = append(warnings, fmt.Sprintf("ecs resume warning: %v", err))
+			}
+		}
+		if eksSvc != nil {
+			eksSvc.ClearStopped(sid)
+		}
+		lambdaPool.ClearStopped(sid)
+		lambdaSvc.ClearStopped(sid)
+		if lambdaPoller != nil {
+			lambdaPoller.StartSession(sid)
+		}
+		if asgSvc != nil {
+			asgSvc.StartSession(sid)
+		}
+		r53Prober.Start(ctx, sid)
+		if eventBridge != nil {
+			eventBridge.StartSession(sid)
+		}
+		if ctDelivery != nil {
+			ctDelivery.StartSession(sid)
+		}
+		return warnings, nil
+	})
+
+	sm.SetOnBeforeRestore(func(bctx context.Context, sid string) error {
+		if eventBridge != nil {
+			eventBridge.PauseSession(sid)
+		}
+		if ctDelivery != nil {
+			_ = auditWriter.Flush(bctx)
+			ctDelivery.PauseSession(sid)
+		}
+		if lambdaPoller != nil {
+			lambdaPoller.StopSession(sid)
+		}
+		lambdaSvc.StopSession(sid)
+		_ = lambdaPool.StopSession(bctx, sid)
+		if asgSvc != nil {
+			asgSvc.StopSession(sid)
+		}
+		r53Prober.Stop(sid)
+		if ecsSvc != nil {
+			_ = ecsSvc.StopSession(bctx, sid)
+		}
+		_ = tcpProxies.StopSession(bctx, sid)
+		if nlb := elbv2Svc.NLBListeners(); nlb != nil {
+			nlb.StopSession(sid)
+		}
+		_ = rec.PauseSession(bctx, sid)
+		if ctrs, _, _, err := docker.ListResourcesByLabel(bctx, "aws-arena.session", sid); err == nil {
+			for _, ctr := range ctrs {
+				if ctr.Labels["aws-arena.role"] == "ec2" {
+					_ = docker.StopRemoveContainer(bctx, ctr.ID)
+				}
+			}
+		}
+		defaultCallersMu.Lock()
+		delete(defaultCallers, sid)
+		defaultCallersMu.Unlock()
+		stsSvc.PurgeSession(sid)
+		eval.Invalidate(sid)
+		if route53Svc != nil {
+			route53Svc.ClearSession(sid)
+		}
+		if wafAssocSvc != nil {
+			wafAssocSvc.ClearSession(sid)
+		}
+		if edgeBridge != nil {
+			edgeBridge.ClearSession(sid)
+		}
+		if imdsSrv != nil {
+			imdsSrv.ClearSession(sid)
+		}
+		sniCertMu.Lock()
+		for k := range sniCertCache {
+			if strings.HasPrefix(k, sid+"|") {
+				delete(sniCertCache, k)
+			}
+		}
+		sniCertMu.Unlock()
+		elbv2Svc.ClearSession(sid)
+		return nil
+	})
+
+	sm.SetOnAfterRestore(func(actx context.Context, sess arena.Session) ([]string, error) {
+		sid := sess.ID
+		warnings, err := rehydrateSessionCaller(actx, sess)
+		if err != nil {
+			return warnings, err
+		}
+		if sess.TunnelToken != "" {
+			rec.SetTunnelToken(sid, sess.TunnelToken)
+		}
+		rec.SetAirGapped(sess.AirGapped)
+		ecsSvc.SetAirGapped(sess.AirGapped)
+		if err := rec.ResumeSession(actx, sid); err != nil {
+			warnings = append(warnings, fmt.Sprintf("reconciler resume warning after restore: %v", err))
+		}
+		if route53Svc != nil {
+			if err := route53Svc.LoadSession(actx, sid); err != nil {
+				warnings = append(warnings, fmt.Sprintf("route53 reload warning: %v", err))
+			}
+		}
+		tcpProxies.ClearStopped(sid)
+		if err := rec.ReconcileNow(actx, sid); err != nil {
+			warnings = append(warnings, fmt.Sprintf("reconcile warning after restore: %v", err))
+		}
+		if ecsSvc != nil {
+			if err := ecsSvc.ResumeSession(actx, sid); err != nil {
+				warnings = append(warnings, fmt.Sprintf("ecs resume warning after restore: %v", err))
+			}
+		}
+		if eksSvc != nil {
+			eksSvc.ClearStopped(sid)
+		}
+		lambdaPool.ClearStopped(sid)
+		lambdaSvc.ClearStopped(sid)
+		if lambdaPoller != nil {
+			lambdaPoller.StartSession(sid)
+		}
+		if asgSvc != nil {
+			asgSvc.StartSession(sid)
+		}
+		r53Prober.Start(ctx, sid)
+		if eventBridge != nil {
+			eventBridge.StartSession(sid)
+		}
+		if ctDelivery != nil {
+			ctDelivery.StartSession(sid)
+		}
+		return warnings, nil
+	})
+
+	if err := sm.ReattachOrPauseOnBoot(ctx); err != nil {
+		log.Printf("boot reattach/pause: %v", err)
+	}
+
 	runner := &arena.Runner{
 		Exec: buildActionExecutor(gw, stsSvc, seedCaller, sm, ec2Store, docker),
 		Deps: buildCheckDeps(sm, ec2Store, iamStore, eval, gw, stsSvc, orgsStore, ctSvc, lambdaSvc, elbv2Svc, ctTrailSvc, ecrSvc, ecsSvc, eksSvc, route53Svc, termHandler, seedCaller),
 		OnSessionStarted: func(sess *arena.Session) string {
+			rec.SetAirGapped(sess.AirGapped)
+			if err := sm.SetTunnelToken(ctx, sess.ID, rec.TunnelToken(sess.ID)); err != nil {
+				log.Printf("persist tunnel token (%s): %v", sess.ID, err)
+			}
 			ecsSvc.SetAirGapped(sess.AirGapped)
 			ecsSvc.StartSession(sess.ID)
 			if asgSvc != nil {
@@ -1115,6 +1520,9 @@ func main() {
 			if id == nil {
 				return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, sess.Regions[0])
 			}
+			if err := sm.SetDefaultAccessKeyID(ctx, sess.ID, id.AccessKeyID); err != nil {
+				log.Printf("persist default access key (%s): %v", sess.ID, err)
+			}
 			return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s",
 				sess.GatewayURL, sess.Regions[0], id.AccessKeyID, id.SecretAccessKey)
 		},
@@ -1124,6 +1532,7 @@ func main() {
 		CustomStore: arena.NewCustomScenarioStore(store),
 		Progress:    arena.NewProgressStore(store),
 		Study:       study.NewService(store),
+		CLIEnv:      cliEnvForSession,
 	})
 	bffHandler := bff.New(bff.Deps{
 		Store:         store,
@@ -1145,6 +1554,7 @@ func main() {
 		Edge:          edgeBridge,
 		Terminal:      termHandler,
 		SSM:           ssmSvc,
+		Events:        eventBroker,
 		DefaultCaller: seedCaller,
 	})
 	imdsSrv = imds.NewServer(ec2Store, iamStore, stsSvc, func() string {
@@ -1378,27 +1788,7 @@ func main() {
 	internalMux.HandleFunc("/internal/ecs/credentials/", ecsSvc.HandleContainerCredentials)
 	internalMux.Handle("/", internalGW)
 
-	go func() {
-		log.Printf("AWS API Gateway listening on :4566")
-		log.Fatal(http.ListenAndServe(":4566", gw))
-	}()
 	tlsAddr := envOr("ARENA_TLS_ADDR", ":4567")
-	go func() {
-		log.Printf("AWS API Gateway (HTTPS) listening on %s", tlsAddr)
-		log.Fatal(http.ListenAndServeTLS(tlsAddr, tlsCertPath, tlsKeyPath, gw))
-	}()
-	go func() {
-		log.Printf("Internal VPC/EKS/ECS listener on :4568")
-		log.Fatal(http.ListenAndServe(":4568", internalMux))
-	}()
-	go func() {
-		log.Printf("IMDSv2 listener on :4569")
-		log.Fatal(http.ListenAndServe(":4569", imdsSrv))
-	}()
-	go func() {
-		log.Printf("ECR OCI v2 registry listening on :5000")
-		log.Fatal(http.ListenAndServe(":5000", ecrSvc.RegistryHandler()))
-	}()
 	tlsCAKeyPath := filepath.Join(tlsDir, "ca-key.pem")
 	ingressTLSAddr := envOr("ARENA_INGRESS_TLS_ADDR", ":8443")
 	defaultIngressDomains := []string{
@@ -1469,13 +1859,124 @@ func main() {
 			return &cert, nil
 		},
 	}
-	go func() {
-		log.Printf("Ingress HTTPS listener (local CA + ACM SNI) on %s", ingressTLSAddr)
-		srv := &http.Server{Addr: ingressTLSAddr, Handler: hostRouter, TLSConfig: ingressTLSConfig, ReadHeaderTimeout: 10 * time.Second}
-		log.Fatal(srv.ListenAndServeTLS("", ""))
-	}()
-	log.Printf("AWS Arena Portal & Console router listening on :8080")
-	log.Fatal(http.ListenAndServe(":8080", hostRouter))
+
+	gwSrv := &http.Server{Addr: ":4566", Handler: gw, ReadHeaderTimeout: 10 * time.Second}
+	gwTLSSrv := &http.Server{Addr: tlsAddr, Handler: gw, ReadHeaderTimeout: 10 * time.Second}
+	internalSrv := &http.Server{Addr: ":4568", Handler: internalMux, ReadHeaderTimeout: 10 * time.Second}
+	imdsHTTPSrv := &http.Server{Addr: ":4569", Handler: imdsSrv, ReadHeaderTimeout: 10 * time.Second}
+	ecrHTTPSrv := &http.Server{Addr: ":5000", Handler: ecrSvc.RegistryHandler(), ReadHeaderTimeout: 10 * time.Second}
+	ingressTLSSrv := &http.Server{Addr: ingressTLSAddr, Handler: hostRouter, TLSConfig: ingressTLSConfig, ReadHeaderTimeout: 10 * time.Second}
+	portalSrv := &http.Server{Addr: ":8080", Handler: hostRouter, ReadHeaderTimeout: 10 * time.Second}
+
+	servers := []*http.Server{gwSrv, gwTLSSrv, internalSrv, imdsHTTPSrv, ecrHTTPSrv, ingressTLSSrv, portalSrv}
+	errCh := make(chan error, len(servers))
+	startHTTP := func(label string, srv *http.Server, fn func() error) {
+		go func() {
+			log.Print(label)
+			if err := fn(); err != nil && err != http.ErrServerClosed {
+				errCh <- fmt.Errorf("%s: %w", srv.Addr, err)
+			}
+		}()
+	}
+
+	startHTTP("AWS API Gateway listening on :4566", gwSrv, gwSrv.ListenAndServe)
+	startHTTP(fmt.Sprintf("AWS API Gateway (HTTPS) listening on %s", tlsAddr), gwTLSSrv, func() error {
+		return gwTLSSrv.ListenAndServeTLS(tlsCertPath, tlsKeyPath)
+	})
+	startHTTP("Internal VPC/EKS/ECS listener on :4568", internalSrv, internalSrv.ListenAndServe)
+	startHTTP("IMDSv2 listener on :4569", imdsHTTPSrv, imdsHTTPSrv.ListenAndServe)
+	startHTTP("ECR OCI v2 registry listening on :5000", ecrHTTPSrv, ecrHTTPSrv.ListenAndServe)
+	startHTTP(fmt.Sprintf("Ingress HTTPS listener (local CA + ACM SNI) on %s", ingressTLSAddr), ingressTLSSrv, func() error {
+		return ingressTLSSrv.ListenAndServeTLS("", "")
+	})
+	startHTTP("AWS Arena Portal & Console router listening on :8080", portalSrv, portalSrv.ListenAndServe)
+
+	var srvErr error
+	select {
+	case <-ctx.Done():
+		log.Printf("received shutdown signal; draining servers...")
+	case srvErr = <-errCh:
+		log.Printf("server error: %v; shutting down...", srvErr)
+	}
+	cancel()
+	eventBroker.Close()
+	sm.CloseSubscribers()
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutCancel()
+	var shutWG sync.WaitGroup
+	for _, srv := range servers {
+		shutWG.Add(1)
+		go func(s *http.Server) {
+			defer shutWG.Done()
+			if err := s.Shutdown(shutCtx); err != nil {
+				log.Printf("shutdown %s: %v", s.Addr, err)
+			}
+		}(srv)
+	}
+	shutWG.Wait()
+
+	if sess := sm.Active(); sess != nil {
+		sid := sess.ID
+		drained := make(chan struct{})
+		go func() {
+			defer close(drained)
+			// Drain background goroutines without destroying persistent session containers.
+			persCtx, persCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			persistent := isSessionPersistent(persCtx, store, sid)
+			persCancel()
+			if eventBridge != nil {
+				if persistent {
+					eventBridge.PauseSession(sid)
+				} else {
+					eventBridge.StopSession(sid)
+				}
+			}
+			if ctDelivery != nil {
+				if persistent {
+					ctDelivery.PauseSession(sid)
+				} else {
+					ctDelivery.StopSession(sid)
+				}
+			}
+			if lambdaPoller != nil {
+				lambdaPoller.StopSession(sid)
+			}
+			lambdaSvc.StopSession(sid)
+			if asgSvc != nil {
+				asgSvc.StopSession(sid)
+			}
+		}()
+		select {
+		case <-drained:
+		case <-time.After(5 * time.Second):
+			log.Printf("background manager drain timed out after 5s; continuing shutdown")
+		}
+	}
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := auditWriter.Close(drainCtx); err != nil {
+		log.Printf("audit writer close timed out: %v", err)
+	}
+	drainCancel()
+
+	if srvErr != nil {
+		r53Prober.StopAll()
+		_ = store.Close()
+		os.Exit(1)
+	}
+}
+
+func isSessionPersistent(ctx context.Context, store *db.Store, sid string) bool {
+	if store == nil || sid == "" {
+		return true
+	}
+	var persistent int
+	if err := store.ReadDB().QueryRowContext(ctx, `SELECT persistent FROM sessions WHERE id = ?`, sid).Scan(&persistent); err != nil {
+		log.Printf("check session persistence (%s): %v; preserving data", sid, err)
+		return true
+	}
+	return persistent != 0
 }
 
 type asgHealthAdapter struct {

@@ -1,4 +1,4 @@
-import { SessionExpiredError } from "./api";
+import { HttpError, SessionExpiredError } from "./api";
 
 export interface ProxyRequest {
   service: string;
@@ -86,7 +86,7 @@ export async function awsQuery(
     body: sp.toString(),
   });
   if (resp.status >= 400) {
-    throw new Error(parseAwsError(resp.status, resp.text));
+    throw new HttpError(resp.status, parseAwsError(resp.status, resp.text));
   }
   return resp.text;
 }
@@ -114,7 +114,7 @@ export async function awsJson<T = Record<string, unknown>>(
     body: JSON.stringify(payload ?? {}),
   });
   if (resp.status >= 400) {
-    throw new Error(parseAwsError(resp.status, resp.text));
+    throw new HttpError(resp.status, parseAwsError(resp.status, resp.text));
   }
   if (!resp.text.trim()) return {} as T;
   return JSON.parse(resp.text) as T;
@@ -166,7 +166,7 @@ export async function awsRest<T = string>(
     body_base64: options.bodyBase64,
   });
   if (resp.status >= 400) {
-    throw new Error(parseAwsError(resp.status, resp.text));
+    throw new HttpError(resp.status, parseAwsError(resp.status, resp.text));
   }
   if (options.parseJson) {
     if (!resp.text.trim()) return {} as T;

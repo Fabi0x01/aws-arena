@@ -37,17 +37,28 @@ func TestBFFMultiAccountGovernanceAndSwitchBack(t *testing.T) {
 	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
 	iamStore := iam.NewStore(d)
 	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
 	stsSvc := sts.NewService(d, iamStore, eval)
 	ec2Store := ec2cp.NewStore(d)
 	orgsStore := orgs.NewStore(d)
 	orgsSvc := orgs.NewService(orgsStore, eval)
 	ctSvc := controltower.NewService(d, orgsSvc, ec2Store)
 	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1", "us-west-2"}})
+	_, _ = iamStore.CreateRole(context.Background(), sess.ID, "111111111111", "ArenaAdmin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(context.Background(), sess.ID, sess.StartingPrincipalARN, "Admin", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
 	caller, _ := stsSvc.SeedPrincipal(context.Background(), sess.ID, "111111111111", sess.StartingPrincipalARN, false)
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, map[string]gateway.ServiceHandler{
+		"organizations": orgsSvc,
+		"controltower":  ctSvc,
+	})
 
 	h := New(Deps{
 		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store,
-		Orgs: orgsSvc, ControlTower: ctSvc,
+		Orgs: orgsSvc, ControlTower: ctSvc, Gateway: gw,
 		DefaultCaller: func(string) *sts.CallerIdentity { return caller },
 	})
 
@@ -389,7 +400,27 @@ func TestBFFEnrichedOverviewsAndProxyAliases(t *testing.T) {
 	sess, _ := sm.StartSession(context.Background(), arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"us-east-1", "us-west-2"}})
 	caller, _ := stsSvc.SeedPrincipal(context.Background(), sess.ID, "111111111111", sess.StartingPrincipalARN, false)
 	iamSvc := iam.NewService(iamStore, eval)
-	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, nil)
+	_, _ = iamStore.CreateRole(context.Background(), sess.ID, "111111111111", "ArenaAdmin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(context.Background(), sess.ID, sess.StartingPrincipalARN, "Admin", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
+	ec2Svc := ec2cp.NewService(ec2Store, iamStore, eval, nil)
+	noopH := bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+		return true
+	})
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, map[string]gateway.ServiceHandler{
+		"ec2":                  ec2Svc,
+		"lambda":               noopH,
+		"elasticloadbalancing": noopH,
+		"ecr":                  noopH,
+		"ecs":                  noopH,
+		"eks":                  noopH,
+		"s3":                   noopH,
+	})
 	h := New(Deps{
 		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store, Gateway: gw,
 		DefaultCaller: func(string) *sts.CallerIdentity { return caller },
@@ -479,7 +510,27 @@ func TestBFFMultiRegionAndSearch(t *testing.T) {
 	})
 
 	iamSvc := iam.NewService(iamStore, eval)
-	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, nil)
+	_, _ = iamStore.CreateRole(context.Background(), sess.ID, "111111111111", "ArenaAdmin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(context.Background(), sess.ID, sess.StartingPrincipalARN, "Admin", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
+	ec2Svc := ec2cp.NewService(ec2Store, iamStore, eval, nil)
+	noopH := bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+		return true
+	})
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, map[string]gateway.ServiceHandler{
+		"ec2":                  ec2Svc,
+		"lambda":               noopH,
+		"elasticloadbalancing": noopH,
+		"ecr":                  noopH,
+		"ecs":                  noopH,
+		"eks":                  noopH,
+		"s3":                   noopH,
+	})
 	h := New(Deps{
 		Sessions: sm, Registry: reg, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store, Gateway: gw,
 		DefaultCaller: func(string) *sts.CallerIdentity { return caller },
@@ -613,6 +664,7 @@ func TestM7BFFEndpoints(t *testing.T) {
 
 	var sawContentMD5 bool
 	extra := map[string]gateway.ServiceHandler{
+		"ec2": ec2cp.NewService(ec2Store, iamStore, eval, nil),
 		"s3": bffHandlerFunc(func(w http.ResponseWriter, r *http.Request, _ *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
 			q := r.URL.Query()
 			if r.Method == http.MethodPut && q.Has("cors") {

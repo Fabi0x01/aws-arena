@@ -89,13 +89,18 @@ type DeliveryManager struct {
 	interval            time.Duration
 	nowFn               func() time.Time
 
-	mu            sync.Mutex
-	sessions      map[string]*deliverySessionState
-	stopping      map[string]*deliverySessionState
-	extraFlush    map[string]*fallbackFlushState // per-session flush lock for sessions without StartSession
-	knownExtra    map[string]map[string]struct{} // sid -> set of acct|region (for sessions flushed without StartSession)
-	watermarks    map[string]int64               // sid|trailKey -> last delivered audit_events.id
-	bucketRegions map[string]string              // sid|ownerAcct|bucket -> resolved S3 region
+	mu             sync.Mutex
+	wmPersistMu    sync.Mutex
+	beforeReadHook func(context.Context) error
+	sessions       map[string]*deliverySessionState
+	stopping       map[string]*deliverySessionState
+	sessionGen     map[string]uint64
+	wmLoaded       map[string]bool
+	wmKeyGen       map[string]uint64
+	extraFlush     map[string]*fallbackFlushState // per-session flush lock for sessions without StartSession
+	knownExtra     map[string]map[string]struct{} // sid -> set of acct|region (for sessions flushed without StartSession)
+	watermarks     map[string]int64               // sid|trailKey -> last delivered audit_events.id
+	bucketRegions  map[string]string              // sid|ownerAcct|bucket -> resolved S3 region
 }
 
 // NewDeliveryManager creates a new CloudTrail S3 DeliveryManager.
@@ -119,6 +124,9 @@ func NewDeliveryManager(cfg DeliveryConfig) *DeliveryManager {
 		nowFn:               nowFn,
 		sessions:            make(map[string]*deliverySessionState),
 		stopping:            make(map[string]*deliverySessionState),
+		sessionGen:          make(map[string]uint64),
+		wmLoaded:            make(map[string]bool),
+		wmKeyGen:            make(map[string]uint64),
 		extraFlush:          make(map[string]*fallbackFlushState),
 		knownExtra:          make(map[string]map[string]struct{}),
 		watermarks:          make(map[string]int64),
@@ -128,6 +136,159 @@ func NewDeliveryManager(cfg DeliveryConfig) *DeliveryManager {
 
 func (m *DeliveryManager) now() time.Time {
 	return m.nowFn().UTC()
+}
+
+// SetStore configures the SQLite store used for reading audit events and persisting delivery watermarks.
+func (m *DeliveryManager) SetStore(s *db.Store) {
+	m.mu.Lock()
+	m.store = s
+	m.mu.Unlock()
+}
+
+func (m *DeliveryManager) getStore() *db.Store {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.store
+}
+
+func (m *DeliveryManager) loadWatermarks(ctx context.Context, sid string, ss *deliverySessionState, fb *fallbackFlushState, expectedGen uint64) {
+	store := m.getStore()
+	if store == nil || sid == "" {
+		return
+	}
+	m.wmPersistMu.Lock()
+	defer m.wmPersistMu.Unlock()
+
+	m.mu.Lock()
+	if ss != nil {
+		if ss.stopped || m.sessions[sid] != ss || m.sessionGen[sid] != expectedGen {
+			m.mu.Unlock()
+			return
+		}
+	} else {
+		if (fb != nil && fb.cleared) || m.sessionGen[sid] != expectedGen {
+			m.mu.Unlock()
+			return
+		}
+	}
+	snapKeyGen := make(map[string]uint64)
+	sidPrefix := sid + "|"
+	for k, g := range m.wmKeyGen {
+		if strings.HasPrefix(k, sidPrefix) {
+			snapKeyGen[k] = g
+		}
+	}
+	m.mu.Unlock()
+
+	rows, err := store.ReadDB().QueryContext(ctx,
+		`SELECT trail_key, last_event_id FROM cloudtrail_delivery_watermarks WHERE session_id = ?`,
+		sid,
+	)
+	if err != nil {
+		log.Printf("cloudtrail delivery loadWatermarks %s: query: %v", sid, err)
+		return
+	}
+	defer rows.Close()
+
+	loaded := make(map[string]int64)
+	for rows.Next() {
+		var tk string
+		var id int64
+		if err := rows.Scan(&tk, &id); err != nil {
+			log.Printf("cloudtrail delivery loadWatermarks %s: scan: %v", sid, err)
+			continue
+		}
+		if tk != "" {
+			loaded[sid+"|"+tk] = id
+		}
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("cloudtrail delivery loadWatermarks %s: rows: %v", sid, err)
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ss != nil {
+		if ss.stopped || m.sessions[sid] != ss || m.sessionGen[sid] != expectedGen {
+			return
+		}
+	} else {
+		if (fb != nil && fb.cleared) || m.sessionGen[sid] != expectedGen {
+			return
+		}
+	}
+	for k, id := range loaded {
+		if m.wmKeyGen[k] != snapKeyGen[k] {
+			continue
+		}
+		if id > m.watermarks[k] {
+			m.watermarks[k] = id
+		}
+	}
+	m.wmLoaded[sid] = true
+}
+
+func (m *DeliveryManager) persistWatermark(sid, tKey string, id int64, expectedGen, expectedKeyGen uint64) {
+	store := m.getStore()
+	if store == nil || sid == "" || tKey == "" {
+		return
+	}
+	m.wmPersistMu.Lock()
+	defer m.wmPersistMu.Unlock()
+
+	fullKey := sid + "|" + tKey
+	m.mu.Lock()
+	stale := m.sessionGen[sid] != expectedGen || m.wmKeyGen[fullKey] != expectedKeyGen
+	m.mu.Unlock()
+	if stale {
+		return
+	}
+	if _, err := store.DB().Exec(
+		`INSERT INTO cloudtrail_delivery_watermarks (session_id, trail_key, last_event_id, updated_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(session_id, trail_key) DO UPDATE SET
+		   last_event_id = CASE WHEN excluded.last_event_id > cloudtrail_delivery_watermarks.last_event_id THEN excluded.last_event_id ELSE cloudtrail_delivery_watermarks.last_event_id END,
+		   updated_at = excluded.updated_at`,
+		sid, tKey, id, m.now().Format(time.RFC3339),
+	); err != nil {
+		log.Printf("cloudtrail delivery persistWatermark %s %s: exec: %v", sid, tKey, err)
+	}
+}
+
+func (m *DeliveryManager) deletePersistedWatermarks(sid string, trailKeys []string) {
+	store := m.getStore()
+	if store == nil || sid == "" || len(trailKeys) == 0 {
+		return
+	}
+	m.wmPersistMu.Lock()
+	defer m.wmPersistMu.Unlock()
+	for _, tk := range trailKeys {
+		if _, err := store.DB().Exec(
+			`DELETE FROM cloudtrail_delivery_watermarks WHERE session_id = ? AND trail_key = ?`,
+			sid, tk,
+		); err != nil {
+			log.Printf("cloudtrail delivery deletePersistedWatermarks %s %s: exec: %v", sid, tk, err)
+		}
+	}
+}
+
+// SetBeforeReadHook registers a callback (e.g., AuditWriter.Flush) invoked before reading audit_events in FlushNow.
+func (m *DeliveryManager) SetBeforeReadHook(fn func(context.Context) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.beforeReadHook = fn
+}
+
+func (m *DeliveryManager) runBeforeReadHook(ctx context.Context) {
+	m.mu.Lock()
+	fn := m.beforeReadHook
+	m.mu.Unlock()
+	if fn != nil {
+		if err := fn(ctx); err != nil {
+			log.Printf("cloudtrail delivery: before-read hook failed: %v", err)
+		}
+	}
 }
 
 // StartSession starts the periodic S3 log delivery loop for sid. It is idempotent.
@@ -140,6 +301,8 @@ func (m *DeliveryManager) StartSession(sid string) {
 		m.mu.Unlock()
 		return
 	}
+	m.sessionGen[sid]++
+	gen := m.sessionGen[sid]
 	ctx, cancel := context.WithCancel(context.Background())
 	ss := &deliverySessionState{
 		id:            sid,
@@ -149,8 +312,20 @@ func (m *DeliveryManager) StartSession(sid string) {
 		knownAcctRegs: make(map[string]struct{}),
 	}
 	m.sessions[sid] = ss
+	ss.wg.Add(1) // tracks loadWatermarks
+	m.mu.Unlock()
+
+	m.loadWatermarks(context.Background(), sid, ss, nil, gen)
+
+	m.mu.Lock()
+	if ss.stopped || m.sessions[sid] != ss || m.sessionGen[sid] != gen {
+		m.mu.Unlock()
+		ss.wg.Done()
+		return
+	}
 	ss.wg.Add(1)
 	m.mu.Unlock()
+	ss.wg.Done()
 
 	go func() {
 		defer ss.wg.Done()
@@ -169,13 +344,14 @@ func (m *DeliveryManager) StartSession(sid string) {
 	}()
 }
 
-// StopSession cancels the delivery goroutine for sid, clears per-session state,
-// and waits until the goroutine exits. Concurrent double-stop calls block until drained.
-func (m *DeliveryManager) StopSession(sid string) {
+// PauseSession cancels the delivery goroutine for sid and waits for it to exit
+// WITHOUT deleting persisted cloudtrail_delivery_watermarks rows or clearing in-memory watermarks.
+func (m *DeliveryManager) PauseSession(sid string) {
 	if sid == "" {
 		return
 	}
 	m.mu.Lock()
+	m.sessionGen[sid]++
 	ss := m.sessions[sid]
 	if ss != nil {
 		ss.stopped = true
@@ -184,22 +360,6 @@ func (m *DeliveryManager) StopSession(sid string) {
 		m.stopping[sid] = ss
 	} else {
 		ss = m.stopping[sid]
-	}
-	if fb := m.extraFlush[sid]; fb != nil {
-		fb.cleared = true
-		delete(m.extraFlush, sid)
-	}
-	delete(m.knownExtra, sid)
-	sidPrefix := sid + "|"
-	for k := range m.watermarks {
-		if strings.HasPrefix(k, sidPrefix) {
-			delete(m.watermarks, k)
-		}
-	}
-	for k := range m.bucketRegions {
-		if strings.HasPrefix(k, sidPrefix) {
-			delete(m.bucketRegions, k)
-		}
 	}
 	m.mu.Unlock()
 
@@ -214,6 +374,70 @@ func (m *DeliveryManager) StopSession(sid string) {
 			m.mu.Unlock()
 		})
 		<-ss.done
+	}
+}
+
+// StopSession cancels the delivery goroutine for sid, clears per-session state,
+// and waits until the goroutine exits. Concurrent double-stop calls block until drained.
+func (m *DeliveryManager) StopSession(sid string) {
+	if sid == "" {
+		return
+	}
+	m.mu.Lock()
+	m.sessionGen[sid]++
+	ss := m.sessions[sid]
+	if ss != nil {
+		ss.stopped = true
+		ss.cancel()
+		delete(m.sessions, sid)
+		m.stopping[sid] = ss
+	} else {
+		ss = m.stopping[sid]
+	}
+	if fb := m.extraFlush[sid]; fb != nil {
+		fb.cleared = true
+		delete(m.extraFlush, sid)
+	}
+	delete(m.knownExtra, sid)
+	delete(m.wmLoaded, sid)
+	sidPrefix := sid + "|"
+	for k := range m.watermarks {
+		if strings.HasPrefix(k, sidPrefix) {
+			delete(m.watermarks, k)
+		}
+	}
+	for k := range m.wmKeyGen {
+		if strings.HasPrefix(k, sidPrefix) {
+			delete(m.wmKeyGen, k)
+		}
+	}
+	for k := range m.bucketRegions {
+		if strings.HasPrefix(k, sidPrefix) {
+			delete(m.bucketRegions, k)
+		}
+	}
+	store := m.store
+	m.mu.Unlock()
+
+	if ss != nil {
+		ss.stopOnce.Do(func() {
+			ss.wg.Wait()
+			close(ss.done)
+			m.mu.Lock()
+			if m.stopping[sid] == ss {
+				delete(m.stopping, sid)
+			}
+			m.mu.Unlock()
+		})
+		<-ss.done
+	}
+
+	if store != nil {
+		m.wmPersistMu.Lock()
+		if _, err := store.DB().Exec(`DELETE FROM cloudtrail_delivery_watermarks WHERE session_id = ?`, sid); err != nil {
+			log.Printf("cloudtrail delivery StopSession %s: delete watermarks: %v", sid, err)
+		}
+		m.wmPersistMu.Unlock()
 	}
 }
 
@@ -242,21 +466,30 @@ func (m *DeliveryManager) HandlePostResponse(sessID, acctID, region, service, op
 }
 
 func (m *DeliveryManager) clearTrailWatermark(sid, acctID, region, nameOrARN string) {
+	var deletedKeys []string
+	del := func(fullKey string) {
+		delete(m.watermarks, fullKey)
+		m.wmKeyGen[fullKey]++
+		if tk := strings.TrimPrefix(fullKey, sid+"|"); tk != "" {
+			deletedKeys = append(deletedKeys, tk)
+		}
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	sidPrefix := sid + "|"
 	if strings.HasPrefix(nameOrARN, "arn:aws:cloudtrail:") {
-		delete(m.watermarks, sidPrefix+nameOrARN)
+		del(sidPrefix + nameOrARN)
 		parts := strings.SplitN(nameOrARN, ":", 6)
 		if len(parts) == 6 && strings.HasPrefix(parts[5], "trail/") {
 			name := strings.TrimPrefix(parts[5], "trail/")
-			delete(m.watermarks, sidPrefix+parts[4]+"|"+parts[3]+"|"+name)
+			del(sidPrefix + parts[4] + "|" + parts[3] + "|" + name)
 		}
+		m.mu.Unlock()
+		m.deletePersistedWatermarks(sid, deletedKeys)
 		return
 	}
 	if acctID != "" && region != "" {
-		delete(m.watermarks, sidPrefix+fmt.Sprintf("arn:aws:cloudtrail:%s:%s:trail/%s", region, acctID, nameOrARN))
-		delete(m.watermarks, sidPrefix+acctID+"|"+region+"|"+nameOrARN)
+		del(sidPrefix + fmt.Sprintf("arn:aws:cloudtrail:%s:%s:trail/%s", region, acctID, nameOrARN))
+		del(sidPrefix + acctID + "|" + region + "|" + nameOrARN)
 	}
 	trailSuffix := ":trail/" + nameOrARN
 	for k := range m.watermarks {
@@ -267,15 +500,17 @@ func (m *DeliveryManager) clearTrailWatermark(sid, acctID, region, nameOrARN str
 		if strings.HasPrefix(rest, "arn:aws:cloudtrail:") {
 			parts := strings.SplitN(rest, ":", 6)
 			if len(parts) == 6 && strings.HasSuffix(rest, trailSuffix) && (acctID == "" || parts[4] == acctID) {
-				delete(m.watermarks, k)
+				del(k)
 			}
 			continue
 		}
 		parts := strings.SplitN(rest, "|", 3)
 		if len(parts) == 3 && parts[2] == nameOrARN && (acctID == "" || parts[0] == acctID) {
-			delete(m.watermarks, k)
+			del(k)
 		}
 	}
+	m.mu.Unlock()
+	m.deletePersistedWatermarks(sid, deletedKeys)
 }
 
 func (m *DeliveryManager) recordAcctRegion(sid, acct, reg string) {
@@ -344,7 +579,7 @@ func (m *DeliveryManager) candidateAcctRegions(ctx context.Context, sid string) 
 	m.mu.Unlock()
 
 	if m.store != nil {
-		rows, err := m.store.DB().QueryContext(ctx,
+		rows, err := m.store.ReadDB().QueryContext(ctx,
 			`SELECT DISTINCT account_id, region FROM audit_events WHERE session_id = ? AND account_id != ''`,
 			sid,
 		)
@@ -390,15 +625,23 @@ func (m *DeliveryManager) sessionFlushTarget(sid string) (*deliverySessionState,
 // FlushNow discovers active logging CloudTrail trails for sid and delivers any pending
 // audit_events rows as gzipped JSON objects into each trail's S3 bucket.
 func (m *DeliveryManager) FlushNow(ctx context.Context, sid string) error {
-	if sid == "" || m.store == nil || m.gw == nil || m.callerProvider == nil {
+	if sid == "" || m.getStore() == nil || m.gw == nil || m.callerProvider == nil {
 		return nil
 	}
+	m.runBeforeReadHook(ctx)
 	ss, fb, flushMu := m.sessionFlushTarget(sid)
 	flushMu.Lock()
 	defer flushMu.Unlock()
 
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	m.mu.Lock()
+	loaded := m.wmLoaded[sid]
+	gen := m.sessionGen[sid]
+	m.mu.Unlock()
+	if !loaded {
+		m.loadWatermarks(ctx, sid, ss, fb, gen)
 	}
 
 	pairs := m.candidateAcctRegions(ctx, sid)
@@ -525,19 +768,31 @@ func (m *DeliveryManager) getWatermark(sid string, tr trailInfo) int64 {
 }
 
 func (m *DeliveryManager) setWatermark(ss *deliverySessionState, fb *fallbackFlushState, sid string, tr trailInfo, id int64) {
+	tKey := trailKey(tr.AccountID, tr.HomeRegion, tr.TrailARN, tr.Name)
+	k := sid + "|" + tKey
+	advanced := false
+	var gen, kgen uint64
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	// Tie watermark updates to the exact session state pointer (never session ID alone).
 	if ss != nil {
 		if ss.stopped || ss.ctx.Err() != nil || m.sessions[sid] != ss {
+			m.mu.Unlock()
 			return
 		}
 	} else if fb != nil && fb.cleared {
+		m.mu.Unlock()
 		return
 	}
-	k := sid + "|" + trailKey(tr.AccountID, tr.HomeRegion, tr.TrailARN, tr.Name)
 	if id > m.watermarks[k] {
 		m.watermarks[k] = id
+		m.wmKeyGen[k]++
+		gen = m.sessionGen[sid]
+		kgen = m.wmKeyGen[k]
+		advanced = true
+	}
+	m.mu.Unlock()
+	if advanced {
+		m.persistWatermark(sid, tKey, id, gen, kgen)
 	}
 }
 
@@ -599,7 +854,7 @@ func (m *DeliveryManager) deliverTrail(ctx context.Context, ss *deliverySessionS
 }
 
 func (m *DeliveryManager) queryPendingEvents(ctx context.Context, sid, acct string, afterID int64, limit int) ([]AuditEventRecord, error) {
-	rows, err := m.store.DB().QueryContext(ctx,
+	rows, err := m.store.ReadDB().QueryContext(ctx,
 		`SELECT id, session_id, account_id, region, service, action, principal_arn, source_ip, source_vpce, allowed, error_code, resource_arns, timestamp
 		 FROM audit_events
 		 WHERE session_id = ? AND account_id = ? AND id > ?

@@ -461,6 +461,7 @@ func (m *Manager) EvaluateAlarmsNow(ctx context.Context, sid string) {
 				log.Printf("bridge alarms: SetAlarmState failed (%s/%s/%s alarm=%s status=%d): %v %s", acct, reg, sid, alarm.AlarmName, setCode, setErr, truncateBody(setBody, 256))
 				continue
 			}
+			m.notifyStateChange(sid, acct, reg, "cloudwatch", "SetAlarmState")
 
 			actionsEnabled := true
 			if alarm.ActionsEnabled != nil {

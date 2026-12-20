@@ -17,6 +17,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
@@ -44,13 +45,35 @@ func newHomeWidgetsTestEnv(t *testing.T) (*db.Store, *arena.Session, *ec2cp.Stor
 
 	iamStore := iam.NewStore(d)
 	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
 	stsSvc := sts.NewService(d, iamStore, eval)
+	_, _ = iamStore.CreateRole(context.Background(), sess.ID, "111111111111", "ArenaAdmin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(context.Background(), sess.ID, sess.StartingPrincipalARN, "Admin", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
 	defaultCaller, err := stsSvc.SeedPrincipal(context.Background(), sess.ID, "111111111111", sess.StartingPrincipalARN, false)
 	if err != nil {
 		t.Fatalf("SeedPrincipal: %v", err)
 	}
 	ec2Store := ec2cp.NewStore(d)
+	ec2Svc := ec2cp.NewService(ec2Store, iamStore, eval, nil)
 	ctSvc := cloudtrail.NewService(d)
+	noopHandler := bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+		return true
+	})
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, map[string]gateway.ServiceHandler{
+		"ec2":                  ec2Svc,
+		"cloudtrail":           ctSvc,
+		"elasticloadbalancing": noopHandler,
+		"rds":                  noopHandler,
+		"elasticache":          noopHandler,
+		"monitoring":           noopHandler,
+		"controltower":         noopHandler,
+	})
 
 	h := New(Deps{
 		Sessions:   sm,
@@ -59,6 +82,7 @@ func newHomeWidgetsTestEnv(t *testing.T) (*db.Store, *arena.Session, *ec2cp.Stor
 		IAMStore:   iamStore,
 		STS:        stsSvc,
 		CloudTrail: ctSvc,
+		Gateway:    gw,
 		DefaultCaller: func(sessionID string) *sts.CallerIdentity {
 			if sessionID == sess.ID {
 				return defaultCaller

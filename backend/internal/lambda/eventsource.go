@@ -24,8 +24,9 @@ type Poller struct {
 	gw     *gateway.Gateway
 	stsSvc *sts.Service
 
-	mu        sync.Mutex
-	cancels   map[string]context.CancelFunc
+	mu            sync.Mutex
+	onStateChange func(sessionID, accountID, region, op string)
+	cancels       map[string]context.CancelFunc
 	dones     map[string]chan struct{}
 	stopped   map[string]bool
 	credCache map[string]*sts.CallerIdentity
@@ -42,6 +43,21 @@ func NewPoller(svc *Service, gw *gateway.Gateway, stsSvc *sts.Service) *Poller {
 		stopped:   make(map[string]bool),
 		credCache: make(map[string]*sts.CallerIdentity),
 		shardIter: make(map[string]string),
+	}
+}
+
+func (p *Poller) SetOnStateChange(fn func(sessionID, accountID, region, op string)) {
+	p.mu.Lock()
+	p.onStateChange = fn
+	p.mu.Unlock()
+}
+
+func (p *Poller) notifyStateChange(sid, acct, reg, op string) {
+	p.mu.Lock()
+	fn := p.onStateChange
+	p.mu.Unlock()
+	if fn != nil {
+		fn(sid, acct, reg, op)
 	}
 }
 
@@ -335,6 +351,7 @@ func (p *Poller) pollSQS(ctx context.Context, sid string, fn FunctionConfig, zip
 	if err != nil {
 		return
 	}
+	p.notifyStateChange(sid, fn.AccountID, fn.Region, "Invoke")
 	if p.svc.logSink != nil && res.LogTail != "" {
 		logTail := res.LogTail
 		go func() {
@@ -532,6 +549,7 @@ func (p *Poller) pollKinesisShard(ctx context.Context, sid string, fn FunctionCo
 	if err != nil {
 		return
 	}
+	p.notifyStateChange(sid, fn.AccountID, fn.Region, "Invoke")
 	p.shipDecodedLogs(sid, fn, res.LogTail)
 	if res.FunctionError != "" {
 		return
@@ -688,6 +706,7 @@ func (p *Poller) pollDynamoDBShard(ctx context.Context, sid string, fn FunctionC
 	if err != nil {
 		return
 	}
+	p.notifyStateChange(sid, fn.AccountID, fn.Region, "Invoke")
 	p.shipDecodedLogs(sid, fn, res.LogTail)
 	if res.FunctionError != "" {
 		return

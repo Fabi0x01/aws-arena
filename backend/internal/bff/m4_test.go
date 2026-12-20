@@ -42,13 +42,38 @@ func TestM4BFFOverviewAndKubeconfig(t *testing.T) {
 	}
 	iamStore := iam.NewStore(d)
 	eval := iam.NewEvaluator(iamStore)
+	iamSvc := iam.NewService(iamStore, eval)
 	stsSvc := sts.NewService(d, iamStore, eval)
+	_, _ = iamStore.CreateRole(ctx, sess.ID, "111111111111", "ArenaAdmin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, "arn:aws:iam::111111111111:role/ArenaAdmin", "Admin", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	eval.Invalidate(sess.ID)
+	caller, _ := stsSvc.SeedPrincipal(ctx, sess.ID, "111111111111", "arn:aws:iam::111111111111:role/ArenaAdmin", false)
 	ec2Store := ec2cp.NewStore(d)
 	rec := reconciler.New(fake, ec2Store, reconciler.Config{})
+	ec2Svc := ec2cp.NewService(ec2Store, iamStore, eval, nil)
 	elbSvc := elbv2.NewService(elbv2.NewStore(d), ec2Store, rec, fake)
 	ecrSvc := ecr.NewService(ecr.NewStore(d), iamStore, eval, dir, "127.0.0.1:5000", func() string { return sess.ID })
 	ecsSvc := ecs.NewService(ecs.NewStore(d), fake, ec2Store, rec, stsSvc, iamStore, eval, ecrSvc, elbSvc)
 	eksSvc := eks.NewService(eks.NewStore(d), eks.NewFakeDriver(), fake, ec2Store, stsSvc)
+	noopH := bffHandlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *gateway.ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+		return true
+	})
+	gw := gateway.New(gateway.Config{}, sm, stsSvc, iamSvc, iamStore, eval, emu, d, map[string]gateway.ServiceHandler{
+		"ec2":                  ec2Svc,
+		"elasticloadbalancing": elbSvc,
+		"ecr":                  ecrSvc,
+		"ecs":                  ecsSvc,
+		"eks":                  eksSvc,
+		"s3":                   noopH,
+		"kms":                  noopH,
+		"lambda":               noopH,
+		"cloudtrail":           noopH,
+	})
 
 	_ = ecrSvc.Store().PutRepo(ctx, sess.ID, ecr.Repository{
 		RepositoryArn: "arn:aws:ecr:us-east-1:111111111111:repository/app/web",
@@ -66,9 +91,9 @@ func TestM4BFFOverviewAndKubeconfig(t *testing.T) {
 
 	h := New(Deps{
 		Sessions: sm, IAMStore: iamStore, STS: stsSvc, EC2Store: ec2Store,
-		ECR: ecrSvc, ECS: ecsSvc, EKS: eksSvc,
+		ECR: ecrSvc, ECS: ecsSvc, EKS: eksSvc, Gateway: gw,
 		DefaultCaller: func(sid string) *sts.CallerIdentity {
-			return &sts.CallerIdentity{SessionID: sid, AccountID: "111111111111", PrincipalARN: "arn:aws:iam::111111111111:role/ArenaAdmin"}
+			return caller
 		},
 	})
 

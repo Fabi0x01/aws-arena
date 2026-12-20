@@ -181,6 +181,60 @@ func (m *TCPProxyManager) List(ctx context.Context, sid, acct string) ([]TCPProx
 	return ListByAccount[TCPProxyRecord](ctx, m.store, sid, acct, "tcp_proxy")
 }
 
+// ClearStopped clears the stopped guard for sid so new proxies can attach after resume.
+func (m *TCPProxyManager) ClearStopped(sid string) {
+	m.mu.Lock()
+	delete(m.stopped, sid)
+	m.mu.Unlock()
+}
+
+// PauseSession blocks new proxy attaches for sid and pauses all existing TCP proxy containers
+// without removing them.
+func (m *TCPProxyManager) PauseSession(ctx context.Context, sid string) error {
+	m.mu.Lock()
+	m.stopped[sid] = true
+	m.mu.Unlock()
+	recs, _ := ListByAccount[TCPProxyRecord](ctx, m.store, sid, "", "tcp_proxy")
+	var firstErr error
+	for _, r := range recs {
+		if r.ContainerID != "" {
+			if err := m.docker.PauseContainer(ctx, r.ContainerID); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// ResumeSession clears the stopped guard for sid and unpauses or starts existing TCP proxy containers.
+func (m *TCPProxyManager) ResumeSession(ctx context.Context, sid string) error {
+	m.ClearStopped(sid)
+	recs, _ := ListByAccount[TCPProxyRecord](ctx, m.store, sid, "", "tcp_proxy")
+	var firstErr error
+	for _, r := range recs {
+		if r.ContainerID == "" {
+			continue
+		}
+		info, err := m.docker.InspectContainer(ctx, r.ContainerID)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if info.Paused {
+			if uErr := m.docker.UnpauseContainer(ctx, r.ContainerID); uErr != nil && firstErr == nil {
+				firstErr = uErr
+			}
+		} else if !info.Running {
+			if sErr := m.docker.StartContainer(ctx, r.ContainerID); sErr != nil && firstErr == nil {
+				firstErr = sErr
+			}
+		}
+	}
+	return firstErr
+}
+
 func (m *TCPProxyManager) StopSession(ctx context.Context, sid string) error {
 	m.mu.Lock()
 	m.stopped[sid] = true

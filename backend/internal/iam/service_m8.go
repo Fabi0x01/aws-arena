@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 )
 
 func parseIAMTags(vals url.Values) map[string]string {
@@ -397,6 +398,180 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 			fmt.Fprintf(&entries, `<entry><key>%s</key><value>%d</value></entry>`, xmlEscape(k), summary[k])
 		}
 		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetAccountSummaryResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetAccountSummaryResult><SummaryMap>%s</SummaryMap></GetAccountSummaryResult></GetAccountSummaryResponse>`, entries.String()))
+		return true
+
+	case "GetAccountAuthorizationDetails":
+		filters := memberList(f, "Filter")
+		wantUser, wantRole, wantGroup, wantLocalPol, wantAWSPol := false, false, false, false, false
+		if len(filters) == 0 {
+			wantUser, wantRole, wantGroup, wantLocalPol = true, true, true, true
+		} else {
+			for _, fl := range filters {
+				switch strings.TrimSpace(fl) {
+				case "User":
+					wantUser = true
+				case "Role":
+					wantRole = true
+				case "Group":
+					wantGroup = true
+				case "LocalManagedPolicy":
+					wantLocalPol = true
+				case "AWSManagedPolicy":
+					wantAWSPol = true
+				default:
+					writeIAMError(w, http.StatusBadRequest, "ValidationError", "Invalid Filter value: "+fl)
+					return true
+				}
+			}
+		}
+
+		now := time.Now().UTC().Format(time.RFC3339)
+		formatAttached := func(arns []string) string {
+			if len(arns) == 0 {
+				return "<AttachedManagedPolicies/>"
+			}
+			var b strings.Builder
+			b.WriteString("<AttachedManagedPolicies>")
+			for _, pa := range arns {
+				pn := pa
+				if idx := strings.LastIndex(pa, "/"); idx >= 0 {
+					pn = pa[idx+1:]
+				}
+				fmt.Fprintf(&b, `<member><PolicyName>%s</PolicyName><PolicyArn>%s</PolicyArn></member>`, xmlEscape(pn), xmlEscape(pa))
+			}
+			b.WriteString("</AttachedManagedPolicies>")
+			return b.String()
+		}
+		formatInline := func(tag string, pols map[string]PolicyDoc) string {
+			if len(pols) == 0 {
+				return "<" + tag + "/>"
+			}
+			names := make([]string, 0, len(pols))
+			for n := range pols {
+				names = append(names, n)
+			}
+			sort.Strings(names)
+			var b strings.Builder
+			b.WriteString("<" + tag + ">")
+			for _, n := range names {
+				raw, _ := json.Marshal(pols[n])
+				fmt.Fprintf(&b, `<member><PolicyName>%s</PolicyName><PolicyDocument>%s</PolicyDocument></member>`,
+					xmlEscape(n), xmlEscape(url.QueryEscape(string(raw))))
+			}
+			b.WriteString("</" + tag + ">")
+			return b.String()
+		}
+		formatBoundary := func(pb string) string {
+			if pb == "" {
+				return ""
+			}
+			return fmt.Sprintf(`<PermissionsBoundary><PermissionsBoundaryType>Policy</PermissionsBoundaryType><PermissionsBoundaryArn>%s</PermissionsBoundaryArn></PermissionsBoundary>`, xmlEscape(pb))
+		}
+		formatGroupList := func(groups []string) string {
+			if len(groups) == 0 {
+				return "<GroupList/>"
+			}
+			var b strings.Builder
+			b.WriteString("<GroupList>")
+			for _, g := range groups {
+				gn := g
+				if idx := strings.LastIndex(g, "/"); idx >= 0 {
+					gn = g[idx+1:]
+				}
+				fmt.Fprintf(&b, `<member>%s</member>`, xmlEscape(gn))
+			}
+			b.WriteString("</GroupList>")
+			return b.String()
+		}
+		formatAccessKeys := func(keys []AccessKeyMeta) string {
+			if len(keys) == 0 {
+				return "<AccessKeyMetadata/>"
+			}
+			var b strings.Builder
+			b.WriteString("<AccessKeyMetadata>")
+			for _, k := range keys {
+				fmt.Fprintf(&b, `<member><AccessKeyId>%s</AccessKeyId><Status>%s</Status><CreateDate>%s</CreateDate></member>`,
+					xmlEscape(k.AccessKeyID), xmlEscape(k.Status), xmlEscape(k.CreatedAt))
+			}
+			b.WriteString("</AccessKeyMetadata>")
+			return b.String()
+		}
+
+		var uXML, gXML, rXML, pXML strings.Builder
+		if wantUser {
+			users, _ := s.store.ListPrincipalsByAccount(ctx, sid, accountID, "user")
+			for _, u := range users {
+				fmt.Fprintf(&uXML, `<member><Path>/</Path><UserName>%s</UserName><UserId>AIDA%s</UserId><Arn>%s</Arn><CreateDate>%s</CreateDate>%s%s%s%s%s%s</member>`,
+					xmlEscape(u.Name), stableID(u.ARN), xmlEscape(u.ARN), now,
+					formatGroupList(u.Groups),
+					formatInline("UserPolicyList", u.InlinePolicies),
+					formatAttached(u.AttachedPolicies),
+					formatBoundary(u.PermissionsBoundary),
+					formatAccessKeys(u.AccessKeys),
+					formatIAMTags(u.Tags))
+			}
+		}
+		if wantGroup {
+			groups, _ := s.store.ListPrincipalsByAccount(ctx, sid, accountID, "group")
+			for _, g := range groups {
+				fmt.Fprintf(&gXML, `<member><Path>/</Path><GroupName>%s</GroupName><GroupId>AGPA%s</GroupId><Arn>%s</Arn><CreateDate>%s</CreateDate>%s%s</member>`,
+					xmlEscape(g.Name), stableID(g.ARN), xmlEscape(g.ARN), now,
+					formatInline("GroupPolicyList", g.InlinePolicies),
+					formatAttached(g.AttachedPolicies))
+			}
+		}
+		if wantRole {
+			roles, _ := s.store.ListPrincipalsByAccount(ctx, sid, accountID, "role")
+			for _, ro := range roles {
+				trustXML := ""
+				if ro.TrustPolicy != nil {
+					raw, _ := json.Marshal(ro.TrustPolicy)
+					trustXML = fmt.Sprintf(`<AssumeRolePolicyDocument>%s</AssumeRolePolicyDocument>`, xmlEscape(url.QueryEscape(string(raw))))
+				}
+				fmt.Fprintf(&rXML, `<member><Path>/</Path><RoleName>%s</RoleName><RoleId>AROA%s</RoleId><Arn>%s</Arn><CreateDate>%s</CreateDate>%s%s%s%s%s</member>`,
+					xmlEscape(ro.Name), stableID(ro.ARN), xmlEscape(ro.ARN), now,
+					trustXML,
+					formatInline("RolePolicyList", ro.InlinePolicies),
+					formatAttached(ro.AttachedPolicies),
+					formatBoundary(ro.PermissionsBoundary),
+					formatIAMTags(ro.Tags))
+			}
+		}
+		if wantLocalPol || wantAWSPol {
+			var pols []ManagedPolicy
+			if wantLocalPol {
+				local, _ := s.store.ListPoliciesByAccount(ctx, sid, accountID)
+				pols = append(pols, local...)
+			}
+			if wantAWSPol {
+				pols = append(pols, ListAWSManagedPolicies()...)
+			}
+			attCounts := s.policyAttachmentCounts(ctx, sid, accountID)
+			for _, pol := range pols {
+				vers, _ := s.store.ListPolicyVersions(ctx, sid, pol.ARN)
+				defVer := "v1"
+				var verXML strings.Builder
+				if len(vers) > 0 {
+					for _, v := range vers {
+						if v.IsDefault {
+							defVer = v.VersionID
+						}
+						raw, _ := json.Marshal(v.Document)
+						fmt.Fprintf(&verXML, `<member><Document>%s</Document><VersionId>%s</VersionId><IsDefaultVersion>%t</IsDefaultVersion><CreateDate>%s</CreateDate></member>`,
+							xmlEscape(url.QueryEscape(string(raw))), xmlEscape(v.VersionID), v.IsDefault, xmlEscape(v.CreatedAt))
+					}
+				} else {
+					raw, _ := json.Marshal(pol.Document)
+					fmt.Fprintf(&verXML, `<member><Document>%s</Document><VersionId>v1</VersionId><IsDefaultVersion>true</IsDefaultVersion><CreateDate>%s</CreateDate></member>`,
+						xmlEscape(url.QueryEscape(string(raw))), now)
+				}
+				polPath := AWSManagedPolicyPath(pol.ARN)
+				fmt.Fprintf(&pXML, `<member><PolicyName>%s</PolicyName><PolicyId>ANPA%s</PolicyId><Arn>%s</Arn><Path>%s</Path><DefaultVersionId>%s</DefaultVersionId><AttachmentCount>%d</AttachmentCount><IsAttachable>true</IsAttachable><CreateDate>%s</CreateDate><UpdateDate>%s</UpdateDate><PolicyVersionList>%s</PolicyVersionList></member>`,
+					xmlEscape(pol.Name), stableID(pol.ARN), xmlEscape(pol.ARN), xmlEscape(polPath), xmlEscape(defVer), attCounts[pol.ARN], now, now, verXML.String())
+			}
+		}
+		writeXML(w, http.StatusOK, fmt.Sprintf(`<GetAccountAuthorizationDetailsResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetAccountAuthorizationDetailsResult><UserDetailList>%s</UserDetailList><GroupDetailList>%s</GroupDetailList><RoleDetailList>%s</RoleDetailList><Policies>%s</Policies><IsTruncated>false</IsTruncated></GetAccountAuthorizationDetailsResult></GetAccountAuthorizationDetailsResponse>`,
+			uXML.String(), gXML.String(), rXML.String(), pXML.String()))
 		return true
 
 	case "CreateOpenIDConnectProvider":

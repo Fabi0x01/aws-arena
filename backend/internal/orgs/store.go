@@ -54,7 +54,7 @@ func (s *Store) putEntity(ctx context.Context, sessionID, kind, id, parentID str
 
 func (s *Store) getEntity(ctx context.Context, sessionID, kind, id string, out any) (bool, string, error) {
 	var raw, parentID string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json, parent_id FROM org_entities WHERE session_id=? AND kind=? AND id=?`,
 		sessionID, kind, id,
 	).Scan(&raw, &parentID)
@@ -83,7 +83,7 @@ func listEntities[T any](ctx context.Context, s *Store, sessionID, kind, parentF
 		args = append(args, parentFilter)
 	}
 	q += ` ORDER BY id`
-	rows, err := s.db.DB().QueryContext(ctx, q, args...)
+	rows, err := s.db.ReadDB().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +265,7 @@ func (s *Store) PutPolicy(ctx context.Context, sessionID string, pol Policy) err
 
 func (s *Store) GetPolicy(ctx context.Context, sessionID, policyID string) (*Policy, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM org_policies WHERE session_id=? AND id=?`, sessionID, policyID,
 	).Scan(&raw)
 	if err == sql.ErrNoRows {
@@ -295,7 +295,7 @@ func (s *Store) ListPolicies(ctx context.Context, sessionID, policyType string) 
 		args = append(args, policyType)
 	}
 	q += ` ORDER BY id`
-	rows, err := s.db.DB().QueryContext(ctx, q, args...)
+	rows, err := s.db.ReadDB().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -331,7 +331,7 @@ func (s *Store) DetachPolicy(ctx context.Context, sessionID, policyID, targetID 
 }
 
 func (s *Store) ListAttachments(ctx context.Context, sessionID string) ([]Attachment, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT policy_id, target_id FROM org_policy_attachments WHERE session_id=? ORDER BY policy_id, target_id`, sessionID)
 	if err != nil {
 		return nil, err
@@ -349,7 +349,7 @@ func (s *Store) ListAttachments(ctx context.Context, sessionID string) ([]Attach
 }
 
 func (s *Store) ListPolicyIDsForTarget(ctx context.Context, sessionID, targetID string) ([]string, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT policy_id FROM org_policy_attachments WHERE session_id=? AND target_id=? ORDER BY policy_id`, sessionID, targetID)
 	if err != nil {
 		return nil, err
@@ -367,7 +367,7 @@ func (s *Store) ListPolicyIDsForTarget(ctx context.Context, sessionID, targetID 
 }
 
 func (s *Store) ListTargetIDsForPolicy(ctx context.Context, sessionID, policyID string) ([]string, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT target_id FROM org_policy_attachments WHERE session_id=? AND policy_id=? ORDER BY target_id`, sessionID, policyID)
 	if err != nil {
 		return nil, err

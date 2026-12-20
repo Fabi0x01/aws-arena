@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -71,6 +72,7 @@ type Service struct {
 	airGapped     bool
 	logSink       LogSinkFunc
 	scpLookup     SCPLookupFunc
+	onStateChange func(sessionID, accountID, region, op string)
 	reconciler    map[string]context.CancelFunc
 	nudgeCh       map[string]chan struct{}
 	shippers      map[string]context.CancelFunc
@@ -140,6 +142,22 @@ func (s *Service) SetActiveSessionFunc(fn func() string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.activeSession = fn
+}
+
+// SetOnStateChange registers an optional callback invoked outside locks when ECS tasks/services change state.
+func (s *Service) SetOnStateChange(fn func(sessionID, accountID, region, op string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onStateChange = fn
+}
+
+func (s *Service) notifyStateChange(sid, acct, reg, op string) {
+	s.mu.RLock()
+	fn := s.onStateChange
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(sid, acct, reg, op)
+	}
 }
 
 func (s *Service) sessionRecLock(sid string) *sync.Mutex {
@@ -275,12 +293,23 @@ func (s *Service) RunTaskFromBridge(ctx context.Context, sid, acct, reg string, 
 
 // StartSession launches the background ECS service reconciler loop for sid.
 func (s *Service) StartSession(sid string) {
+	lk := s.sessionRecLock(sid)
+	lk.Lock()
+	defer lk.Unlock()
+	s.startSessionLocked(sid, true)
+}
+
+func (s *Service) startSessionLocked(sid string, clearStopped bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if clearStopped {
+		delete(s.stopped, sid)
+	} else if s.stopped[sid] {
+		return
+	}
 	if _, exists := s.reconciler[sid]; exists {
 		return
 	}
-	delete(s.stopped, sid)
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan struct{}, 1)
 	s.reconciler[sid] = cancel
@@ -330,6 +359,200 @@ func (s *Service) clearSessionTokens(sid string) {
 	s.credsMu.Unlock()
 }
 
+// PauseSession cancels reconciler/log shippers and pauses running ECS task containers for sid
+// without removing containers or persisted cred/meta tokens.
+func (s *Service) PauseSession(ctx context.Context, sid string) error {
+	s.mu.Lock()
+	s.stopped[sid] = true
+	cancel := s.reconciler[sid]
+	delete(s.reconciler, sid)
+	delete(s.nudgeCh, sid)
+	var shipCancels []context.CancelFunc
+	for k, c := range s.shippers {
+		if strings.HasPrefix(k, sid+"|") {
+			shipCancels = append(shipCancels, c)
+			delete(s.shippers, k)
+		}
+	}
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	for _, c := range shipCancels {
+		c()
+	}
+	s.clearSessionTokens(sid)
+	lk := s.sessionRecLock(sid)
+	lk.Lock()
+	defer lk.Unlock()
+	s.clearSessionTokens(sid)
+
+	tasks, _ := s.store.ListTasks(ctx, sid, "")
+	var firstErr error
+	for _, t := range tasks {
+		if t.LastStatus == "STOPPED" {
+			continue
+		}
+		for _, cid := range t.ContainerIDs {
+			if err := s.docker.PauseContainer(ctx, cid); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// ResumeSession clears the stopped guard for sid, unpauses/rechecks task containers,
+// rehydrates taskMeta and taskCreds for RUNNING tasks, restarts log shippers, and restarts
+// the service reconciler loop.
+func (s *Service) ResumeSession(ctx context.Context, sid string) error {
+	lk := s.sessionRecLock(sid)
+	lk.Lock()
+	defer lk.Unlock()
+
+	s.mu.Lock()
+	delete(s.stopped, sid)
+	s.mu.Unlock()
+
+	tasks, _ := s.store.ListTasks(ctx, sid, "")
+	var firstErr error
+	for i := range tasks {
+		if s.isStopped(sid) || ctx.Err() != nil {
+			break
+		}
+		t := &tasks[i]
+		if t.LastStatus == "STOPPED" {
+			continue
+		}
+		alive := len(t.ContainerIDs) > 0
+		for _, cid := range t.ContainerIDs {
+			info, err := s.docker.InspectContainer(ctx, cid)
+			if err != nil {
+				alive = false
+				break
+			}
+			if info.Paused {
+				if uErr := s.docker.UnpauseContainer(ctx, cid); uErr != nil {
+					if firstErr == nil {
+						firstErr = uErr
+					}
+					alive = false
+					break
+				}
+			} else if !info.Running {
+				alive = false
+				break
+			}
+		}
+		if !alive {
+			if len(t.ContainerIDs) > 0 || t.LastStatus != "RUNNING" {
+				_ = s.stopTaskInternal(ctx, sid, t, "Container missing or exited while session was paused")
+			}
+			continue
+		}
+
+		if s.isStopped(sid) || ctx.Err() != nil {
+			break
+		}
+
+		// Rehydrate TaskRoleArn credentials first so we skip taskMeta & log shipper if AssumeRole fails.
+		var rehydratedCreds *sts.CallerIdentity
+		if t.CredToken != "" && t.TaskRoleArn != "" && s.stsSvc != nil {
+			taskID := t.TaskArn
+			if idx := strings.LastIndex(taskID, "/"); idx >= 0 {
+				taskID = taskID[idx+1:]
+			}
+			svcCaller := &sts.CallerIdentity{
+				SessionID:    sid,
+				AccountID:    t.AccountID,
+				PrincipalARN: "ecs-tasks.amazonaws.com",
+			}
+			creds, err := s.stsSvc.AssumeRoleInternal(ctx, svcCaller, t.TaskRoleArn, taskID, "", "", 3600)
+			if err != nil {
+				log.Printf("ecs ResumeSession %s: failed re-assuming taskRoleArn %s for task %s: %v", sid, t.TaskRoleArn, taskID, err)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("re-assume taskRoleArn %s for task %s: %w", t.TaskRoleArn, taskID, err)
+				}
+				s.dropMetaToken(t.TaskArn, t.MetaToken)
+				continue
+			}
+			rehydratedCreds = creds
+		}
+
+		if s.isStopped(sid) || ctx.Err() != nil {
+			break
+		}
+
+		// Rehydrate metadata v4 entry.
+		if t.MetaToken != "" {
+			var td TaskDefinition
+			hasTD, _ := s.store.Get(ctx, sid, "taskdef", t.TaskDefinitionArn, &td)
+			me := taskMetaEntry{
+				SessionID:        sid,
+				TaskARN:          t.TaskArn,
+				TaskIP:           t.PrivateIP,
+				Cluster:          t.ClusterArn,
+				AvailabilityZone: t.AvailabilityZone,
+				LaunchType:       t.LaunchType,
+				Containers:       append([]TaskContainer(nil), t.Containers...),
+			}
+			if len(t.ContainerIDs) > 0 {
+				me.DockerID = t.ContainerIDs[0]
+			}
+			if len(t.Containers) > 0 {
+				me.ContainerName = t.Containers[0].Name
+				me.Image = t.Containers[0].Image
+			}
+			if hasTD {
+				me.Family = td.Family
+				me.Revision = td.Revision
+				me.Labels = map[string]string{
+					"com.amazonaws.ecs.cluster":                 t.ClusterArn,
+					"com.amazonaws.ecs.task-arn":                t.TaskArn,
+					"com.amazonaws.ecs.task-definition-family":  td.Family,
+					"com.amazonaws.ecs.task-definition-version": fmt.Sprintf("%d", td.Revision),
+				}
+			}
+			s.credsMu.Lock()
+			s.taskMeta[t.MetaToken] = me
+			s.taskMetaToken[t.TaskArn] = t.MetaToken
+			s.credsMu.Unlock()
+		}
+
+		if rehydratedCreds != nil {
+			exp := rehydratedCreds.ExpiresAt
+			if exp.IsZero() {
+				exp = time.Now().UTC().Add(time.Hour)
+			}
+			s.credsMu.Lock()
+			s.taskCreds[t.CredToken] = taskCredEntry{
+				SessionID:  sid,
+				TaskARN:    t.TaskArn,
+				TaskIP:     t.PrivateIP,
+				RoleARN:    t.TaskRoleArn,
+				Creds:      rehydratedCreds,
+				Expiration: exp.Format(time.RFC3339),
+				ExpiresAt:  exp,
+			}
+			s.taskCredToken[t.TaskArn] = t.CredToken
+			s.credsMu.Unlock()
+		}
+
+		if s.isStopped(sid) || ctx.Err() != nil {
+			break
+		}
+		if t.LogGroup != "" && len(t.ContainerIDs) > 0 && s.getLogSink() != nil {
+			s.startLogShipper(sid, *t)
+		}
+	}
+
+	if s.isStopped(sid) || ctx.Err() != nil {
+		return firstErr
+	}
+	s.startSessionLocked(sid, false)
+	return firstErr
+}
+
 // StopSession cancels reconciler/log shippers and removes every tracked ECS container for sid.
 func (s *Service) StopSession(ctx context.Context, sid string) error {
 	s.mu.Lock()
@@ -377,6 +600,11 @@ func (s *Service) startLogShipper(sid string, task Task) {
 	ctx, cancel := context.WithCancel(context.Background())
 	key := sid + "|" + task.TaskArn
 	s.mu.Lock()
+	if s.stopped[sid] {
+		s.mu.Unlock()
+		cancel()
+		return
+	}
 	s.shippers[key] = cancel
 	s.mu.Unlock()
 	go func() {
@@ -509,6 +737,7 @@ func (s *Service) reconcileServicesLocked(ctx context.Context, sid string) {
 						if len(fresh.Events) == 0 || fresh.Events[0].Message != failMsg {
 							appendServiceEvent(&fresh, failMsg)
 							_ = s.store.Put(ctx, sid, fresh.AccountID, fresh.Region, "service", fresh.ServiceArn, fresh)
+							s.notifyStateChange(sid, fresh.AccountID, fresh.Region, "UpdateService")
 						}
 					} else if started > 0 {
 						appendServiceEvent(&fresh, fmt.Sprintf("(service %s) has started %d task(s).", fresh.ServiceName, started))

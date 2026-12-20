@@ -36,6 +36,7 @@ type Service struct {
 	eval          *iam.Evaluator
 	scpLookup     SCPLookupFunc
 	activeSession func() string
+	onStateChange func(sessionID, accountID, region, op string)
 	mu            sync.RWMutex
 	stopped       map[string]bool
 }
@@ -56,6 +57,22 @@ func (s *Service) SetSCPLookup(fn SCPLookupFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.scpLookup = fn
+}
+
+// SetOnStateChange registers an optional callback invoked outside locks when EKS cluster/nodegroup/addon status transitions.
+func (s *Service) SetOnStateChange(fn func(sessionID, accountID, region, op string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onStateChange = fn
+}
+
+func (s *Service) notifyStateChange(sid, acct, reg, op string) {
+	s.mu.RLock()
+	fn := s.onStateChange
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(sid, acct, reg, op)
+	}
 }
 
 func (s *Service) checkPassRole(ctx context.Context, sid, acct, reg string, caller *sts.CallerIdentity, roleARN string) (int, string, string) {
@@ -319,6 +336,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
 			return true
 		}
+		s.notifyStateChange(sid, acct, reg, "CreateCluster")
 
 		// Bootstrap cluster creator as cluster-admin unless explicitly disabled.
 		if bootstrap {
@@ -416,6 +434,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		_ = s.store.Delete(ctx, sid, acct, cl.Region, "cluster", cl.Name)
 		cl.Status = "DELETING"
+		s.notifyStateChange(sid, acct, cl.Region, "DeleteCluster")
 		writeEKSJSON(w, http.StatusOK, map[string]any{"cluster": cl})
 		return true
 
@@ -468,6 +487,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if s.driver != nil {
 			_ = s.driver.LabelNodegroup(ctx, cl.InternalKubeconfig, ng.NodegroupName)
 		}
+		s.notifyStateChange(sid, acct, reg, "CreateNodegroup")
 		writeEKSJSON(w, http.StatusOK, map[string]any{"nodegroup": ng})
 		return true
 
@@ -513,6 +533,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		_ = s.store.Delete(ctx, sid, acct, reg, "nodegroup", nodegroupID(segs[1], segs[3]))
 		ng.Status = "DELETING"
+		s.notifyStateChange(sid, acct, reg, "DeleteNodegroup")
 		writeEKSJSON(w, http.StatusOK, map[string]any{"nodegroup": ng})
 		return true
 
@@ -945,6 +966,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
 			return true
 		}
+		s.notifyStateChange(sid, acct, reg, "CreateAddon")
 		writeEKSJSON(w, http.StatusOK, map[string]any{"addon": addon})
 		return true
 
@@ -1039,6 +1061,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		addon.Status = "DELETING"
+		s.notifyStateChange(sid, acct, reg, "DeleteAddon")
 		writeEKSJSON(w, http.StatusOK, map[string]any{"addon": addon})
 		return true
 
@@ -1278,30 +1301,66 @@ func (s *Service) ActiveSGMembers(ctx context.Context, sid, acctID string) map[s
 	return out
 }
 
+// ClearStopped clears the stopped guard for sid so EKS operations can resume.
+func (s *Service) ClearStopped(sid string) {
+	s.mu.Lock()
+	delete(s.stopped, sid)
+	s.mu.Unlock()
+}
+
+// SweepOrphansProtected deletes any arena-* kind clusters that do not belong to any session ID in protectedSIDs.
+func (s *Service) SweepOrphansProtected(ctx context.Context, protectedSIDs map[string]bool) error {
+	if s.driver == nil {
+		return nil
+	}
+	managed, err := s.driver.ListManagedClusters(ctx)
+	if err != nil {
+		return err
+	}
+	keepExact := make(map[string]bool)
+	if s.store != nil {
+		for sid, keep := range protectedSIDs {
+			if !keep || sid == "" {
+				continue
+			}
+			clusters, err := s.store.ListClusters(ctx, sid, "")
+			if err != nil {
+				return fmt.Errorf("list clusters for protected session %s: %w", sid, err)
+			}
+			for _, cl := range clusters {
+				if cl.KindClusterName != "" {
+					keepExact[cl.KindClusterName] = true
+				}
+			}
+		}
+	}
+	var firstErr error
+	for _, k := range managed {
+		if keepExact[k] {
+			continue
+		}
+		if dErr := s.driver.DeleteCluster(ctx, k); dErr != nil && firstErr == nil {
+			firstErr = dErr
+		}
+	}
+	return firstErr
+}
+
 // StopSession deletes every kind cluster belonging to sid and removes its kind Docker network.
 func (s *Service) StopSession(ctx context.Context, sid string) error {
 	s.mu.Lock()
 	s.stopped[sid] = true
 	s.mu.Unlock()
-	clusters, _ := s.store.ListClusters(ctx, sid, "")
 	var firstErr error
-	for _, cl := range clusters {
-		if cl.KindClusterName != "" && s.driver != nil {
-			if err := s.driver.DeleteCluster(ctx, cl.KindClusterName); err != nil && firstErr == nil {
-				firstErr = err
-			}
+	if s.store != nil {
+		clusters, err := s.store.ListClusters(ctx, sid, "")
+		if err != nil {
+			firstErr = err
 		}
-	}
-	shortSID := sanitizeDNSLabel(sid)
-	if len(shortSID) > 8 {
-		shortSID = shortSID[:8]
-	}
-	if s.driver != nil {
-		if managed, err := s.driver.ListManagedClusters(ctx); err == nil {
-			prefix := "arena-" + shortSID + "-"
-			for _, k := range managed {
-				if strings.HasPrefix(k, prefix) {
-					_ = s.driver.DeleteCluster(ctx, k)
+		for _, cl := range clusters {
+			if cl.KindClusterName != "" && s.driver != nil {
+				if err := s.driver.DeleteCluster(ctx, cl.KindClusterName); err != nil && firstErr == nil {
+					firstErr = err
 				}
 			}
 		}

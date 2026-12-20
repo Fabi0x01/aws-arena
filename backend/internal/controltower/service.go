@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ var (
 	ErrControlNotFound = errors.New("ResourceNotFoundException: control identifier not in catalog")
 	ErrLZNotFound      = errors.New("ResourceNotFoundException: landing zone not found")
 	ErrInvalidTarget   = errors.New("ValidationException: missing targetIdentifier or controlIdentifier")
+	awsRegionRe        = regexp.MustCompile(`^[a-z]{2}(?:-[a-z]+)+-\d+$`)
 )
 
 type Service struct {
@@ -81,7 +83,7 @@ func (s *Service) putState(ctx context.Context, sessionID, kind, id string, val 
 
 func (s *Service) GetLandingZone(ctx context.Context, sessionID string) (*LandingZone, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM ct_state WHERE session_id=? AND kind='landing_zone' LIMIT 1`, sessionID,
 	).Scan(&raw)
 	if err == sql.ErrNoRows {
@@ -285,7 +287,7 @@ func (s *Service) DisableControl(ctx context.Context, sessionID, callerAcct, con
 	stateID := controlStateID(controlID, ouID)
 
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM ct_state WHERE session_id=? AND kind='enabled_control' AND id=?`, sessionID, stateID,
 	).Scan(&raw)
 	if err == nil {
@@ -306,7 +308,7 @@ func (s *Service) DisableControl(ctx context.Context, sessionID, callerAcct, con
 }
 
 func (s *Service) ListEnabledControls(ctx context.Context, sessionID string) ([]EnabledControl, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT data_json FROM ct_state WHERE session_id=? AND kind='enabled_control' ORDER BY id`, sessionID)
 	if err != nil {
 		return nil, err
@@ -375,7 +377,29 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	switch p.Operation {
 	case "CreateLandingZone":
-		lz, opID, err := s.CreateLandingZone(ctx, sid, acct, []string{p.Region})
+		var lzReq struct {
+			Regions []string `json:"regions"`
+		}
+		if len(p.RawBody) > 0 {
+			if err := json.Unmarshal(p.RawBody, &lzReq); err != nil {
+				writeErr(http.StatusBadRequest, "ValidationException", "invalid JSON request body: "+err.Error())
+				return true
+			}
+		}
+		regions := make([]string, 0, len(lzReq.Regions))
+		for _, reg := range lzReq.Regions {
+			if t := strings.TrimSpace(reg); t != "" {
+				if !awsRegionRe.MatchString(t) {
+					writeErr(http.StatusBadRequest, "ValidationException", fmt.Sprintf("invalid region %q", t))
+					return true
+				}
+				regions = append(regions, t)
+			}
+		}
+		if len(regions) == 0 && p.Region != "" {
+			regions = []string{p.Region}
+		}
+		lz, opID, err := s.CreateLandingZone(ctx, sid, acct, regions)
 		if err != nil {
 			if errors.Is(err, orgs.ErrMgmtAccountOnly) {
 				writeErr(http.StatusForbidden, "AccessDeniedException", err.Error())

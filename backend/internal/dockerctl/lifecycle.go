@@ -60,6 +60,209 @@ func (c *MobyClient) RestartContainer(ctx context.Context, idOrName string) erro
 	return fmt.Errorf("restart container %s (%d): %s", idOrName, code, string(raw))
 }
 
+func (c *MobyClient) PauseContainer(ctx context.Context, idOrName string) error {
+	code, raw, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(idOrName)+"/pause", nil, nil)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotModified || code == http.StatusNotFound || (code >= 200 && code < 300) {
+		return nil
+	}
+	lowerRaw := strings.ToLower(string(raw))
+	if strings.Contains(lowerRaw, "already paused") {
+		return nil
+	}
+	if code == http.StatusConflict && strings.Contains(lowerRaw, "is not running") {
+		return nil
+	}
+	return fmt.Errorf("pause container %s (%d): %s", idOrName, code, string(raw))
+}
+
+func (c *MobyClient) UnpauseContainer(ctx context.Context, idOrName string) error {
+	code, raw, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(idOrName)+"/unpause", nil, nil)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound {
+		return fmt.Errorf("container not found (404): %s", idOrName)
+	}
+	if code == http.StatusNotModified || (code >= 200 && code < 300) {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(string(raw)), "is not paused") {
+		return nil
+	}
+	return fmt.Errorf("unpause container %s (%d): %s", idOrName, code, string(raw))
+}
+
+func (c *MobyClient) InspectContainer(ctx context.Context, idOrName string) (*ContainerInfo, error) {
+	var rawInfo struct {
+		ID    string `json:"Id"`
+		Name  string `json:"Name"`
+		State struct {
+			Running  bool `json:"Running"`
+			Paused   bool `json:"Paused"`
+			ExitCode int  `json:"ExitCode"`
+		} `json:"State"`
+		Config struct {
+			Image  string            `json:"Image"`
+			Labels map[string]string `json:"Labels"`
+			Env    []string          `json:"Env"`
+		} `json:"Config"`
+		NetworkSettings struct {
+			Networks map[string]struct {
+				IPAddress string `json:"IPAddress"`
+			} `json:"Networks"`
+		} `json:"NetworkSettings"`
+	}
+	code, raw, err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/json", nil, &rawInfo)
+	if err != nil {
+		return nil, err
+	}
+	if code == http.StatusNotFound {
+		return nil, fmt.Errorf("container not found (404): %s", idOrName)
+	}
+	if code < 200 || code >= 300 {
+		return nil, fmt.Errorf("inspect container %s (%d): %s", idOrName, code, string(raw))
+	}
+	nets := make(map[string]string, len(rawInfo.NetworkSettings.Networks))
+	for k, v := range rawInfo.NetworkSettings.Networks {
+		nets[k] = v.IPAddress
+	}
+	lbls := make(map[string]string, len(rawInfo.Config.Labels))
+	for k, v := range rawInfo.Config.Labels {
+		lbls[k] = v
+	}
+	return &ContainerInfo{
+		ID:       rawInfo.ID,
+		Name:     strings.TrimPrefix(rawInfo.Name, "/"),
+		Image:    rawInfo.Config.Image,
+		Running:  rawInfo.State.Running,
+		Paused:   rawInfo.State.Paused,
+		ExitCode: rawInfo.State.ExitCode,
+		Labels:   lbls,
+		Env:      append([]string(nil), rawInfo.Config.Env...),
+		Networks: nets,
+	}, nil
+}
+
+func (c *MobyClient) ListResourcesByLabel(ctx context.Context, key, val string) ([]LabeledResource, []LabeledResource, []LabeledResource, error) {
+	labelExpr := key
+	if val != "" {
+		labelExpr = key + "=" + val
+	}
+	filters, _ := json.Marshal(map[string][]string{"label": {labelExpr}})
+	q := "?all=1&filters=" + url.QueryEscape(string(filters))
+
+	var ctrs []struct {
+		ID     string            `json:"Id"`
+		Labels map[string]string `json:"Labels"`
+	}
+	if code, raw, err := c.doJSON(ctx, http.MethodGet, "/containers/json"+q, nil, &ctrs); err != nil {
+		return nil, nil, nil, err
+	} else if code < 200 || code >= 300 {
+		return nil, nil, nil, fmt.Errorf("list containers (%d): %s", code, string(raw))
+	}
+	outCtrs := make([]LabeledResource, 0, len(ctrs))
+	for _, x := range ctrs {
+		outCtrs = append(outCtrs, LabeledResource{ID: x.ID, Labels: cloneLabels(x.Labels)})
+	}
+
+	var nets []struct {
+		ID     string            `json:"Id"`
+		Labels map[string]string `json:"Labels"`
+	}
+	if code, raw, err := c.doJSON(ctx, http.MethodGet, "/networks?filters="+url.QueryEscape(string(filters)), nil, &nets); err != nil {
+		return nil, nil, nil, err
+	} else if code < 200 || code >= 300 {
+		return nil, nil, nil, fmt.Errorf("list networks (%d): %s", code, string(raw))
+	}
+	outNets := make([]LabeledResource, 0, len(nets))
+	for _, x := range nets {
+		outNets = append(outNets, LabeledResource{ID: x.ID, Labels: cloneLabels(x.Labels)})
+	}
+
+	var vols struct {
+		Volumes []struct {
+			Name   string            `json:"Name"`
+			Labels map[string]string `json:"Labels"`
+		} `json:"Volumes"`
+	}
+	if code, raw, err := c.doJSON(ctx, http.MethodGet, "/volumes?filters="+url.QueryEscape(string(filters)), nil, &vols); err != nil {
+		return nil, nil, nil, err
+	} else if code < 200 || code >= 300 {
+		return nil, nil, nil, fmt.Errorf("list volumes (%d): %s", code, string(raw))
+	}
+	outVols := make([]LabeledResource, 0, len(vols.Volumes))
+	for _, x := range vols.Volumes {
+		outVols = append(outVols, LabeledResource{ID: x.Name, Labels: cloneLabels(x.Labels)})
+	}
+	return outCtrs, outNets, outVols, nil
+}
+
+func (c *MobyClient) ListImagesByLabelWithLabels(ctx context.Context, key, val string) ([]LabeledResource, error) {
+	labelExpr := key
+	if val != "" {
+		labelExpr = key + "=" + val
+	}
+	filters, _ := json.Marshal(map[string][]string{"label": {labelExpr}})
+	var imgs []struct {
+		ID     string            `json:"Id"`
+		Labels map[string]string `json:"Labels"`
+	}
+	code, raw, err := c.doJSON(ctx, http.MethodGet, "/images/json?filters="+url.QueryEscape(string(filters)), nil, &imgs)
+	if err != nil {
+		return nil, err
+	}
+	if code < 200 || code >= 300 {
+		return nil, fmt.Errorf("list images (%d): %s", code, string(raw))
+	}
+	out := make([]LabeledResource, 0, len(imgs))
+	for _, img := range imgs {
+		if img.ID != "" {
+			out = append(out, LabeledResource{ID: img.ID, Labels: cloneLabels(img.Labels)})
+		}
+	}
+	return out, nil
+}
+
+func (c *MobyClient) InspectNetworkSubnet(ctx context.Context, nameOrID string) (string, error) {
+	var info struct {
+		IPAM struct {
+			Config []struct {
+				Subnet string `json:"Subnet"`
+			} `json:"Config"`
+		} `json:"IPAM"`
+	}
+	code, raw, err := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(nameOrID), nil, &info)
+	if err != nil {
+		return "", err
+	}
+	if code == http.StatusNotFound {
+		return "", nil
+	}
+	if code < 200 || code >= 300 {
+		return "", fmt.Errorf("inspect network %s (%d): %s", nameOrID, code, string(raw))
+	}
+	for _, cfg := range info.IPAM.Config {
+		if cfg.Subnet != "" && !strings.Contains(cfg.Subnet, ":") {
+			return cfg.Subnet, nil
+		}
+	}
+	return "", nil
+}
+
+func cloneLabels(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(src))
+	for k, v := range src {
+		cp[k] = v
+	}
+	return cp
+}
+
 func (c *MobyClient) CommitContainer(ctx context.Context, idOrName, repoTag string, labels map[string]string) (string, error) {
 	q := url.Values{}
 	q.Set("container", idOrName)

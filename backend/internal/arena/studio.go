@@ -46,7 +46,7 @@ func (s *CustomScenarioStore) List(ctx context.Context) ([]StoredCustomScenario,
 	if s == nil || s.db == nil {
 		return nil, nil
 	}
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT id, source, yaml_text, envelope_json, proveout_status, proveout_report_json, created_at, updated_at
 		 FROM custom_scenarios ORDER BY updated_at DESC`)
 	if err != nil {
@@ -80,7 +80,7 @@ func (s *CustomScenarioStore) Get(ctx context.Context, id string) (*StoredCustom
 	}
 	var rec StoredCustomScenario
 	var envJSON, repJSON string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT id, source, yaml_text, envelope_json, proveout_status, proveout_report_json, created_at, updated_at
 		 FROM custom_scenarios WHERE id=?`, id,
 	).Scan(&rec.ID, &rec.Source, &rec.YAMLText, &envJSON, &rec.ProveOutStatus, &repJSON, &rec.CreatedAt, &rec.UpdatedAt)

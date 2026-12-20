@@ -99,11 +99,15 @@ func (s *Service) storeIdentity(ctx context.Context, id *CallerIdentity) error {
 		if id.IsRoot {
 			isRoot = 1
 		}
+		inactive := 0
+		if id.Inactive {
+			inactive = 1
+		}
 		_, err := s.db.DB().ExecContext(ctx,
-			`INSERT INTO sts_sessions (access_key_id, session_id, account_id, principal_arn, secret_access_key, session_token, session_policy_json, is_root, expires_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(access_key_id) DO UPDATE SET expires_at=excluded.expires_at`,
-			id.AccessKeyID, id.SessionID, id.AccountID, id.PrincipalARN, id.SecretAccessKey, id.SessionToken, spJSON, isRoot, id.ExpiresAt.Format(time.RFC3339),
+			`INSERT INTO sts_sessions (access_key_id, session_id, account_id, principal_arn, secret_access_key, session_token, session_policy_json, is_root, expires_at, inactive, parent_principal_arn)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(access_key_id) DO UPDATE SET expires_at=excluded.expires_at, inactive=excluded.inactive, parent_principal_arn=excluded.parent_principal_arn`,
+			id.AccessKeyID, id.SessionID, id.AccountID, id.PrincipalARN, id.SecretAccessKey, id.SessionToken, spJSON, isRoot, id.ExpiresAt.Format(time.RFC3339), inactive, id.ParentPrincipalARN,
 		)
 		return err
 	}
@@ -153,11 +157,122 @@ func (s *Service) RegisterAccessKey(ctx context.Context, sessionID, accountID, p
 
 // SetAccessKeyStatus toggles whether an access key is active for Gateway authentication.
 func (s *Service) SetAccessKeyStatus(ctx context.Context, sessionID, accessKeyID string, active bool) {
+	inactive := 0
+	if !active {
+		inactive = 1
+	}
 	s.mu.Lock()
 	if id, ok := s.vault[accessKeyID]; ok && id.SessionID == sessionID {
 		id.Inactive = !active
 	}
 	s.mu.Unlock()
+	if s.db != nil {
+		_, _ = s.db.DB().ExecContext(ctx,
+			`UPDATE sts_sessions SET inactive = ? WHERE session_id = ? AND access_key_id = ?`,
+			inactive, sessionID, accessKeyID,
+		)
+	}
+}
+
+// LoadSession reloads all persisted STS sessions and IAM access keys for sessionID into memory.
+func (s *Service) LoadSession(ctx context.Context, sessionID string) error {
+	if s.db == nil || sessionID == "" {
+		return nil
+	}
+	rows, err := s.db.ReadDB().QueryContext(ctx,
+		`SELECT access_key_id, session_id, account_id, principal_arn, secret_access_key, session_token, session_policy_json, is_root, expires_at, inactive, parent_principal_arn
+		 FROM sts_sessions
+		 WHERE session_id = ?`,
+		sessionID,
+	)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var loaded []*CallerIdentity
+	for rows.Next() {
+		var (
+			id         CallerIdentity
+			spJSON     *string
+			isRoot     int
+			expStr     string
+			inactive   int
+			parentARN  string
+		)
+		if err := rows.Scan(
+			&id.AccessKeyID, &id.SessionID, &id.AccountID, &id.PrincipalARN,
+			&id.SecretAccessKey, &id.SessionToken, &spJSON, &isRoot, &expStr,
+			&inactive, &parentARN,
+		); err != nil {
+			return err
+		}
+		id.IsRoot = isRoot != 0
+		id.Inactive = inactive != 0
+		id.ParentPrincipalARN = parentARN
+		if spJSON != nil && strings.TrimSpace(*spJSON) != "" {
+			var doc iam.PolicyDoc
+			if err := json.Unmarshal([]byte(*spJSON), &doc); err != nil {
+				return fmt.Errorf("sts LoadSession %s key %s: invalid session_policy_json: %w", sessionID, id.AccessKeyID, err)
+			}
+			id.SessionPolicy = &doc
+		}
+		if expStr != "" {
+			if t, err := time.Parse(time.RFC3339, expStr); err == nil {
+				id.ExpiresAt = t.UTC()
+			}
+		}
+		cp := id
+		loaded = append(loaded, &cp)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	for _, id := range loaded {
+		if _, exists := s.vault[id.AccessKeyID]; !exists {
+			s.vault[id.AccessKeyID] = id
+		}
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// ExtendExpiry updates the expiration timestamp of an access key in both SQLite and memory.
+func (s *Service) ExtendExpiry(ctx context.Context, sessionID, accessKeyID string, newExp time.Time) error {
+	expUTC := newExp.UTC()
+	if s.db != nil {
+		res, err := s.db.DB().ExecContext(ctx,
+			`UPDATE sts_sessions SET expires_at = ? WHERE session_id = ? AND access_key_id = ?`,
+			expUTC.Format(time.RFC3339), sessionID, accessKeyID,
+		)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return fmt.Errorf("sts access key %s not found for session %s", accessKeyID, sessionID)
+		}
+	} else {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		id, ok := s.vault[accessKeyID]
+		if !ok || id.SessionID != sessionID {
+			return fmt.Errorf("sts access key %s not found for session %s", accessKeyID, sessionID)
+		}
+		id.ExpiresAt = expUTC
+		return nil
+	}
+	s.mu.Lock()
+	if id, ok := s.vault[accessKeyID]; ok && id.SessionID == sessionID {
+		id.ExpiresAt = expUTC
+	}
+	s.mu.Unlock()
+	return nil
 }
 
 // DeleteAccessKey removes an access key from the STS vault and SQLite.

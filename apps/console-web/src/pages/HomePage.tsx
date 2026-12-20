@@ -10,6 +10,7 @@ import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import { fetchHomeCounts, fetchHomeWidgets, type SessionInfo } from "../api";
 import type { CapabilityManifest } from "../capabilities";
+import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ServiceTile } from "../components/AwsTopHeader";
 import {
   DEFAULT_HOME_LAYOUT,
@@ -41,10 +42,11 @@ export function HomePage({
   const [svcQuery, setSvcQuery] = useState("");
   const [paletteOpen, setPaletteOpen] = useState(false);
 
-  const { data: counts } = useQuery({
+  const countsQ = useQuery({
     queryKey: ["home-counts", activeRegion],
     queryFn: () => fetchHomeCounts(activeRegion),
   });
+  const counts = countsQ.data;
   const { data: widgets } = useQuery({
     queryKey: ["home-widgets", activeRegion],
     queryFn: () => fetchHomeWidgets(activeRegion),
@@ -121,6 +123,8 @@ export function HomePage({
       >
         Console Home
       </Header>
+
+      <AccessDeniedAlert error={countsQ.error} errors={counts?.errors} />
 
       <HomeBoardWidgets
         layout={layout}

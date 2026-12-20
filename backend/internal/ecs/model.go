@@ -190,6 +190,9 @@ type Task struct {
 	ServiceName      string   `json:"-"`
 	LogGroup         string   `json:"-"`
 	LogStream        string   `json:"-"`
+	CredToken        string   `json:"-"`
+	MetaToken        string   `json:"-"`
+	TaskRoleArn      string   `json:"-"`
 }
 
 // persistedTask wraps Task with its internal runtime fields for SQLite round-tripping.
@@ -206,6 +209,9 @@ type persistedTask struct {
 	InternalServiceName      string   `json:"_service_name,omitempty"`
 	InternalLogGroup         string   `json:"_log_group,omitempty"`
 	InternalLogStream        string   `json:"_log_stream,omitempty"`
+	InternalCredToken        string   `json:"_cred_token,omitempty"`
+	InternalMetaToken        string   `json:"_meta_token,omitempty"`
+	InternalTaskRoleArn      string   `json:"_task_role_arn,omitempty"`
 }
 
 func (p persistedTask) toTask() Task {
@@ -221,6 +227,9 @@ func (p persistedTask) toTask() Task {
 	t.ServiceName = p.InternalServiceName
 	t.LogGroup = p.InternalLogGroup
 	t.LogStream = p.InternalLogStream
+	t.CredToken = p.InternalCredToken
+	t.MetaToken = p.InternalMetaToken
+	t.TaskRoleArn = p.InternalTaskRoleArn
 	return t
 }
 
@@ -238,5 +247,8 @@ func fromTask(t Task) persistedTask {
 		InternalServiceName:      t.ServiceName,
 		InternalLogGroup:         t.LogGroup,
 		InternalLogStream:        t.LogStream,
+		InternalCredToken:        t.CredToken,
+		InternalMetaToken:        t.MetaToken,
+		InternalTaskRoleArn:      t.TaskRoleArn,
 	}
 }

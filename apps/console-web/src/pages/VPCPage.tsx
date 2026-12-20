@@ -22,6 +22,7 @@ import Textarea from "@cloudscape-design/components/textarea";
 import Tiles from "@cloudscape-design/components/tiles";
 import { apiGet, fetchTGWOverview } from "../api";
 import { awsQuery, extractXmlFirst, prettyJson } from "../awsClient";
+import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { VpcResourceMap } from "../components/VpcResourceMap";
 import { useConsole, useFlash } from "../context/ConsoleContext";
@@ -54,6 +55,7 @@ export interface VPCOverview {
   network_acls: NACLItem[];
   vpc_endpoints: VPCEItem[];
   flow_logs?: FlowLogItem[];
+  errors?: Record<string, string>;
 }
 
 export function useVPCOverview() {
@@ -651,7 +653,7 @@ export function VPCPage() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view || "vpcs";
-  const { data, isLoading, refetch } = useVPCOverview();
+  const { data, isLoading, error, refetch } = useVPCOverview();
   const tgwQ = useQuery({
     queryKey: ["tgw-overview", activeRegion],
     queryFn: () => fetchTGWOverview(activeRegion),
@@ -1239,6 +1241,7 @@ export function VPCPage() {
 
   return (
     <SpaceBetween size="l">
+      <AccessDeniedAlert error={error} errors={data?.errors} />
       {view === "dashboard" && (
         <>
           <Header variant="h1" actions={<Button iconName="refresh" onClick={() => refetch()}>Refresh</Button>}><span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>VPC Dashboard</span></span></Header>

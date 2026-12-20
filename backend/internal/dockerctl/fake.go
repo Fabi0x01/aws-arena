@@ -191,6 +191,8 @@ type FakeClient struct {
 	Stopped           []string
 	Started           []string
 	Restarted         []string
+	PausedCalls       []string
+	UnpausedCalls     []string
 	Commits           []FakeCommit
 	RemovedImages     []string
 	VolumeCopies      []FakeVolumeCopy
@@ -201,6 +203,7 @@ type FakeClient struct {
 	ImageLabels       map[string]map[string]string
 	Logs              map[string]string
 	Running           map[string]bool
+	Paused            map[string]bool
 	ExitCodes         map[string]int
 	PullFn            func(ctx context.Context, imageRef, registryAuthB64 string) error
 	Seq               int
@@ -224,6 +227,7 @@ func NewFakeClient() *FakeClient {
 		ImageLabels: make(map[string]map[string]string),
 		Logs:        make(map[string]string),
 		Running:     make(map[string]bool),
+		Paused:      make(map[string]bool),
 		ExitCodes:   make(map[string]int),
 	}
 }
@@ -272,8 +276,136 @@ func (f *FakeClient) RestartContainer(_ context.Context, idOrName string) error 
 		return fmt.Errorf("container not found (404): %s", idOrName)
 	}
 	f.Running[idOrName] = true
+	if f.Paused != nil {
+		delete(f.Paused, idOrName)
+	}
 	f.Restarted = append(f.Restarted, idOrName)
 	return nil
+}
+
+func (f *FakeClient) PauseContainer(_ context.Context, idOrName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.Containers[idOrName]; !ok {
+		return nil
+	}
+	running := true
+	if r, has := f.Running[idOrName]; has {
+		running = r
+	}
+	if !running {
+		return fmt.Errorf("container %s is not running", idOrName)
+	}
+	if f.Paused == nil {
+		f.Paused = make(map[string]bool)
+	}
+	f.Paused[idOrName] = true
+	f.PausedCalls = append(f.PausedCalls, idOrName)
+	return nil
+}
+
+func (f *FakeClient) UnpauseContainer(_ context.Context, idOrName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.Containers[idOrName]; !ok {
+		return fmt.Errorf("container not found (404): %s", idOrName)
+	}
+	if f.Paused != nil {
+		delete(f.Paused, idOrName)
+	}
+	f.UnpausedCalls = append(f.UnpausedCalls, idOrName)
+	return nil
+}
+
+func (f *FakeClient) InspectContainer(_ context.Context, idOrName string) (*ContainerInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	spec, ok := f.Containers[idOrName]
+	if !ok {
+		return nil, fmt.Errorf("container not found (404): %s", idOrName)
+	}
+	running := true
+	if r, has := f.Running[idOrName]; has {
+		running = r
+	}
+	paused := false
+	if f.Paused != nil {
+		paused = f.Paused[idOrName]
+	}
+	nets := make(map[string]string)
+	if spec.Network != "" {
+		nets[spec.Network] = spec.IP
+	}
+	for netName, n := range f.Networks {
+		if ip, connected := n.Containers[idOrName]; connected {
+			nets[netName] = ip
+		}
+	}
+	return &ContainerInfo{
+		ID:       idOrName,
+		Name:     spec.Name,
+		Image:    spec.Image,
+		Running:  running,
+		Paused:   paused,
+		ExitCode: f.ExitCodes[idOrName],
+		Labels:   cloneLabels(spec.Labels),
+		Env:      append([]string(nil), spec.Env...),
+		Networks: nets,
+	}, nil
+}
+
+func (f *FakeClient) ListResourcesByLabel(_ context.Context, key, val string) ([]LabeledResource, []LabeledResource, []LabeledResource, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	match := func(labels map[string]string) bool {
+		v, ok := labels[key]
+		if !ok {
+			return false
+		}
+		return val == "" || v == val
+	}
+	var ctrs, nets, vols []LabeledResource
+	for id, spec := range f.Containers {
+		if match(spec.Labels) {
+			ctrs = append(ctrs, LabeledResource{ID: id, Labels: cloneLabels(spec.Labels)})
+		}
+	}
+	for id, n := range f.Networks {
+		if match(n.Labels) {
+			nets = append(nets, LabeledResource{ID: id, Labels: cloneLabels(n.Labels)})
+		}
+	}
+	for id, labels := range f.Volumes {
+		if match(labels) {
+			vols = append(vols, LabeledResource{ID: id, Labels: cloneLabels(labels)})
+		}
+	}
+	return ctrs, nets, vols, nil
+}
+
+func (f *FakeClient) ListImagesByLabelWithLabels(_ context.Context, key, val string) ([]LabeledResource, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []LabeledResource
+	for id, labels := range f.ImageLabels {
+		v, ok := labels[key]
+		if !ok {
+			continue
+		}
+		if val == "" || v == val {
+			out = append(out, LabeledResource{ID: id, Labels: cloneLabels(labels)})
+		}
+	}
+	return out, nil
+}
+
+func (f *FakeClient) InspectNetworkSubnet(_ context.Context, nameOrID string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n, ok := f.Networks[nameOrID]; ok {
+		return n.Subnet, nil
+	}
+	return "", nil
 }
 
 func (f *FakeClient) StopRemoveContainer(_ context.Context, idOrName string) error {
@@ -282,6 +414,9 @@ func (f *FakeClient) StopRemoveContainer(_ context.Context, idOrName string) err
 	if _, ok := f.Containers[idOrName]; ok {
 		delete(f.Containers, idOrName)
 		delete(f.Running, idOrName)
+		if f.Paused != nil {
+			delete(f.Paused, idOrName)
+		}
 		f.Removed = append(f.Removed, "container:"+idOrName)
 	}
 	return nil

@@ -15,7 +15,7 @@ import Link from "@cloudscape-design/components/link";
 import ProgressBar from "@cloudscape-design/components/progress-bar";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
-import { formatAuditAction, type HomeWidgetLayout, type HomeWidgetsResponse, type SessionInfo } from "../api";
+import { formatAuditAction, type HomeCounts, type HomeWidgetLayout, type HomeWidgetsResponse, type SessionInfo } from "../api";
 import { formatAccountId } from "../awsClient";
 import { ServiceTile } from "./AwsTopHeader";
 import { ResourceIcon, type ResourceIconType } from "../icons/ResourceIcons";
@@ -211,7 +211,7 @@ const PALETTE_I18N: ItemsPaletteProps.I18nStrings<HomeWidgetData> = {
 export interface HomeBoardWidgetsProps {
   layout: HomeWidgetLayout[];
   session: SessionInfo;
-  counts?: Record<string, number>;
+  counts?: HomeCounts;
   widgets?: HomeWidgetsResponse;
   recentlyVisited: string[];
   favorites: string[];
@@ -416,7 +416,7 @@ export function HomeBoardWidgets({
                   <Box variant="awsui-key-label">{t.label}</Box>
                   <ResourceIcon type={t.resType} size={17} />
                 </div>
-                <Box variant="awsui-value-large">{counts?.[t.key] ?? 0}</Box>
+                <Box variant="awsui-value-large">{(() => { const v = counts?.[t.key]; return typeof v === "number" ? v : 0; })()}</Box>
               </button>
             ))}
           </div>

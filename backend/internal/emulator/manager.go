@@ -240,6 +240,169 @@ func parseCredentialsINI(raw []byte) (string, string) {
 	return ak, sk
 }
 
+// ClearStopped allows new Ensure/Start calls for sessionID after a pause or prior stop.
+func (m *Manager) ClearStopped(sessionID string) {
+	m.mu.Lock()
+	delete(m.stopped, sessionID)
+	m.mu.Unlock()
+}
+
+// PauseSession blocks new emulator launches for sessionID and pauses all tracked emulator
+// containers without removing them, preserving in-memory state and tmpfs bootstrap files.
+func (m *Manager) PauseSession(ctx context.Context, sessionID string) error {
+	prefix := sessionID + "|"
+
+	m.mu.Lock()
+	m.stopped[sessionID] = true
+	var toPause []*Instance
+	for k, inst := range m.instances {
+		if strings.HasPrefix(k, prefix) {
+			toPause = append(toPause, inst)
+			delete(m.instances, k)
+		}
+	}
+	m.mu.Unlock()
+
+	// Drain any in-flight Ensure calls for this session.
+	m.startingMu.Lock()
+	var locks []*sync.Mutex
+	for k, lk := range m.starting {
+		if strings.HasPrefix(k, prefix) {
+			locks = append(locks, lk)
+		}
+	}
+	m.startingMu.Unlock()
+	for _, lk := range locks {
+		lk.Lock()
+		lk.Unlock()
+	}
+
+	m.mu.Lock()
+	for k, inst := range m.instances {
+		if strings.HasPrefix(k, prefix) {
+			toPause = append(toPause, inst)
+			delete(m.instances, k)
+		}
+	}
+	m.mu.Unlock()
+
+	var firstErr error
+	for _, inst := range toPause {
+		if err := m.docker.PauseContainer(ctx, inst.ContainerID); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// ResumeOrReattachSession clears the stopped guard for sessionID and reattaches to any existing
+// emulator containers labeled with aws-arena.session=<sessionID> and aws-arena.role=emulator.
+// Paused containers are unpaused in place; running containers are re-read; exited/dead containers
+// are removed and cleanly recreated (returning recreated=true).
+func (m *Manager) ResumeOrReattachSession(ctx context.Context, sessionID string) (recreated bool, err error) {
+	m.ClearStopped(sessionID)
+
+	ctrs, _, _, err := m.docker.ListResourcesByLabel(ctx, "aws-arena.session", sessionID)
+	if err != nil {
+		return false, err
+	}
+	for _, ctr := range ctrs {
+		if ctr.Labels["aws-arena.role"] != "emulator" {
+			continue
+		}
+		acct := ctr.Labels["aws-arena.account"]
+		reg := ctr.Labels["aws-arena.region"]
+		if acct == "" || reg == "" {
+			continue
+		}
+		didRecreate, rErr := m.reattachContainer(ctx, sessionID, acct, reg, ctr.ID)
+		if didRecreate {
+			recreated = true
+		}
+		if rErr != nil {
+			return recreated, rErr
+		}
+	}
+	return recreated, nil
+}
+
+func (m *Manager) reattachContainer(ctx context.Context, sessionID, acct, reg, ctrID string) (recreated bool, err error) {
+	key := instanceKey(sessionID, acct, reg)
+	lk := m.keyLock(key)
+	lk.Lock()
+	defer lk.Unlock()
+
+	if m.isStopped(sessionID) {
+		return false, fmt.Errorf("session %s stopped", sessionID)
+	}
+	info, iErr := m.docker.InspectContainer(ctx, ctrID)
+	if iErr != nil {
+		if _, sErr := m.Start(ctx, sessionID, acct, reg); sErr != nil {
+			return false, sErr
+		}
+		return true, nil
+	}
+	if info.Paused {
+		if m.isStopped(sessionID) {
+			return false, fmt.Errorf("session %s stopped", sessionID)
+		}
+		if uErr := m.docker.UnpauseContainer(ctx, ctrID); uErr != nil {
+			return false, uErr
+		}
+	} else if !info.Running {
+		if m.isStopped(sessionID) {
+			return false, fmt.Errorf("session %s stopped", sessionID)
+		}
+		_ = m.docker.StopRemoveContainer(ctx, ctrID)
+		if _, sErr := m.Start(ctx, sessionID, acct, reg); sErr != nil {
+			return false, sErr
+		}
+		return true, nil
+	}
+
+	ca, creds, wErr := m.waitForBootstrapFiles(ctx, ctrID)
+	if wErr != nil {
+		return false, wErr
+	}
+	ak, sk := parseCredentialsINI(creds)
+	if ak == "" || sk == "" {
+		return false, fmt.Errorf("emulator credentials missing access key or secret key for %s", ctrID)
+	}
+	ip, ipErr := m.docker.ContainerIP(ctx, ctrID)
+	if ipErr != nil || ip == "" {
+		for _, nip := range info.Networks {
+			if nip != "" {
+				ip = nip
+				break
+			}
+		}
+	}
+	if ip == "" {
+		if info.Name != "" {
+			ip = info.Name
+		} else {
+			ip = ctrID
+		}
+	}
+	inst := &Instance{
+		AccountID:       acct,
+		Region:          reg,
+		ContainerID:     ctrID,
+		BaseURL:         "https://" + ip + ":9297",
+		AccessKeyID:     ak,
+		SecretAccessKey: sk,
+		CAPEM:           ca,
+	}
+	m.mu.Lock()
+	if m.stopped[sessionID] {
+		m.mu.Unlock()
+		return false, fmt.Errorf("session %s stopped", sessionID)
+	}
+	m.instances[key] = inst
+	m.mu.Unlock()
+	return false, nil
+}
+
 // StopSession stops and removes all emulator instances for sessionID and blocks late Ensure/Start races.
 func (m *Manager) StopSession(ctx context.Context, sessionID string) error {
 	prefix := sessionID + "|"

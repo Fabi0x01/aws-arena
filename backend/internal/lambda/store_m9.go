@@ -47,7 +47,7 @@ func (s *Store) PublishVersion(ctx context.Context, sessionID, accountID, region
 func (s *Store) GetVersion(ctx context.Context, sessionID, accountID, region, fnName string, ver int) (*FunctionConfig, []byte, error) {
 	var raw string
 	var zipBytes []byte
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json, code_zip FROM lambda_versions WHERE session_id=? AND account_id=? AND region=? AND function_name=? AND version=?`,
 		sessionID, accountID, region, fnName, ver,
 	).Scan(&raw, &zipBytes)
@@ -65,7 +65,7 @@ func (s *Store) GetVersion(ctx context.Context, sessionID, accountID, region, fn
 }
 
 func (s *Store) ListVersions(ctx context.Context, sessionID, accountID, region, fnName string) ([]FunctionConfig, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT data_json FROM lambda_versions WHERE session_id=? AND account_id=? AND region=? AND function_name=? ORDER BY version ASC`,
 		sessionID, accountID, region, fnName,
 	)
@@ -103,7 +103,7 @@ func (s *Store) PutAlias(ctx context.Context, sessionID, accountID, region, fnNa
 
 func (s *Store) GetAlias(ctx context.Context, sessionID, accountID, region, fnName, aliasName string) (*AliasConfig, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM lambda_aliases WHERE session_id=? AND account_id=? AND region=? AND function_name=? AND name=?`,
 		sessionID, accountID, region, fnName, aliasName,
 	).Scan(&raw)
@@ -121,7 +121,7 @@ func (s *Store) GetAlias(ctx context.Context, sessionID, accountID, region, fnNa
 }
 
 func (s *Store) ListAliases(ctx context.Context, sessionID, accountID, region, fnName string) ([]AliasConfig, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT data_json FROM lambda_aliases WHERE session_id=? AND account_id=? AND region=? AND function_name=? ORDER BY name`,
 		sessionID, accountID, region, fnName,
 	)
@@ -167,7 +167,7 @@ func (s *Store) PutFunctionUrl(ctx context.Context, sessionID, accountID, region
 
 func (s *Store) GetFunctionUrl(ctx context.Context, sessionID, accountID, region, fnName string) (*FunctionUrlConfig, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM lambda_urls WHERE session_id=? AND account_id=? AND region=? AND function_name=?`,
 		sessionID, accountID, region, fnName,
 	).Scan(&raw)
@@ -186,7 +186,7 @@ func (s *Store) GetFunctionUrl(ctx context.Context, sessionID, accountID, region
 
 func (s *Store) GetFunctionUrlByID(ctx context.Context, sessionID, urlID string) (*FunctionUrlConfig, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM lambda_urls WHERE session_id=? AND url_id=?`,
 		sessionID, urlID,
 	).Scan(&raw)
@@ -248,7 +248,7 @@ func (s *Store) PublishLayerVersion(ctx context.Context, sessionID, accountID, r
 }
 
 func (s *Store) ListLayerVersions(ctx context.Context, sessionID, accountID, region, layerName string) ([]LayerVersion, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT data_json FROM lambda_layers WHERE session_id=? AND account_id=? AND region=? AND layer_name=? ORDER BY version DESC`,
 		sessionID, accountID, region, layerName,
 	)
@@ -271,7 +271,7 @@ func (s *Store) ListLayerVersions(ctx context.Context, sessionID, accountID, reg
 }
 
 func (s *Store) ListLayers(ctx context.Context, sessionID, accountID, region string) ([]LayerVersion, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT layer_name, data_json FROM lambda_layers WHERE session_id=? AND account_id=? AND region=? ORDER BY layer_name ASC, version DESC`,
 		sessionID, accountID, region,
 	)
@@ -300,7 +300,7 @@ func (s *Store) ListLayers(ctx context.Context, sessionID, accountID, region str
 
 func (s *Store) GetLayerVersion(ctx context.Context, sessionID, accountID, region, layerName string, version int) (*LayerVersion, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM lambda_layers WHERE session_id=? AND account_id=? AND region=? AND layer_name=? AND version=?`,
 		sessionID, accountID, region, layerName, version,
 	).Scan(&raw)
@@ -351,7 +351,7 @@ func (s *Store) DeleteTags(ctx context.Context, sessionID, resourceARN string, k
 }
 
 func (s *Store) ListTags(ctx context.Context, sessionID, resourceARN string) (map[string]string, error) {
-	rows, err := s.db.DB().QueryContext(ctx, `SELECT key, value FROM lambda_tags WHERE session_id=? AND resource_arn=? ORDER BY key`, sessionID, resourceARN)
+	rows, err := s.db.ReadDB().QueryContext(ctx, `SELECT key, value FROM lambda_tags WHERE session_id=? AND resource_arn=? ORDER BY key`, sessionID, resourceARN)
 	if err != nil {
 		return nil, err
 	}
@@ -370,7 +370,7 @@ func (s *Store) ListTags(ctx context.Context, sessionID, resourceARN string) (ma
 func (s *Store) GetLayerVersionZip(ctx context.Context, sessionID, accountID, region, layerName string, version int) (*LayerVersion, []byte, error) {
 	var raw string
 	var zipBytes []byte
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json, code_zip FROM lambda_layers WHERE session_id=? AND account_id=? AND region=? AND layer_name=? AND version=?`,
 		sessionID, accountID, region, layerName, version,
 	).Scan(&raw, &zipBytes)
@@ -432,7 +432,7 @@ func (s *Store) GetEventInvokeConfig(ctx context.Context, sessionID, accountID, 
 		qualifier = "$LATEST"
 	}
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM lambda_event_invoke_configs WHERE session_id=? AND account_id=? AND region=? AND function_name=? AND qualifier=?`,
 		sessionID, accountID, region, fnName, qualifier,
 	).Scan(&raw)
@@ -461,7 +461,7 @@ func (s *Store) DeleteEventInvokeConfig(ctx context.Context, sessionID, accountI
 }
 
 func (s *Store) ListEventInvokeConfigs(ctx context.Context, sessionID, accountID, region, fnName string) ([]EventInvokeConfig, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT data_json FROM lambda_event_invoke_configs WHERE session_id=? AND account_id=? AND region=? AND function_name=? ORDER BY qualifier`,
 		sessionID, accountID, region, fnName,
 	)

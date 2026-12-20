@@ -46,7 +46,7 @@ func (p *ProgressStore) Summary(ctx context.Context) (map[string]ScenarioProgres
 	if p == nil || p.db == nil {
 		return out, nil
 	}
-	rows, err := p.db.DB().QueryContext(ctx,
+	rows, err := p.db.ReadDB().QueryContext(ctx,
 		`SELECT scenario_id, COUNT(*), MAX(all_passed),
 		        MAX(CASE WHEN all_passed = 1 THEN checked_at ELSE NULL END)
 		 FROM scenario_runs

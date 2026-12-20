@@ -389,8 +389,40 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			if !sameRegion(lb.Region, reg) {
 				continue
 			}
-			fmt.Fprintf(&items, `<member><LoadBalancerArn>%s</LoadBalancerArn><DNSName>%s</DNSName><LoadBalancerName>%s</LoadBalancerName><Scheme>%s</Scheme><VpcId>%s</VpcId><Type>%s</Type><State><Code>%s</Code></State></member>`,
-				xmlEsc(lb.ARN), xmlEsc(lb.DNSName), xmlEsc(lb.Name), xmlEsc(lb.Scheme), xmlEsc(lb.VpcID), xmlEsc(lb.Type), xmlEsc(lb.State))
+			var extra strings.Builder
+			if len(lb.SubnetIDs) > 0 {
+				var azXML strings.Builder
+				for _, subID := range lb.SubnetIDs {
+					if subID == "" {
+						continue
+					}
+					zone := ""
+					if s.ec2Store != nil {
+						var sub ec2cp.Subnet
+						if ok, _ := s.ec2Store.Get(ctx, sid, "subnet", subID, &sub); ok {
+							zone = sub.AvailabilityZone
+						}
+					}
+					fmt.Fprintf(&azXML, `<member><ZoneName>%s</ZoneName><SubnetId>%s</SubnetId></member>`, xmlEsc(zone), xmlEsc(subID))
+				}
+				if azXML.Len() > 0 {
+					fmt.Fprintf(&extra, `<AvailabilityZones>%s</AvailabilityZones>`, azXML.String())
+				}
+			}
+			if len(lb.SecurityGroupIDs) > 0 {
+				var sgXML strings.Builder
+				for _, sgID := range lb.SecurityGroupIDs {
+					if sgID == "" {
+						continue
+					}
+					fmt.Fprintf(&sgXML, `<member>%s</member>`, xmlEsc(sgID))
+				}
+				if sgXML.Len() > 0 {
+					fmt.Fprintf(&extra, `<SecurityGroups>%s</SecurityGroups>`, sgXML.String())
+				}
+			}
+			fmt.Fprintf(&items, `<member><LoadBalancerArn>%s</LoadBalancerArn><DNSName>%s</DNSName><LoadBalancerName>%s</LoadBalancerName><Scheme>%s</Scheme><VpcId>%s</VpcId><Type>%s</Type><State><Code>%s</Code></State>%s</member>`,
+				xmlEsc(lb.ARN), xmlEsc(lb.DNSName), xmlEsc(lb.Name), xmlEsc(lb.Scheme), xmlEsc(lb.VpcID), xmlEsc(lb.Type), xmlEsc(lb.State), extra.String())
 		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<DescribeLoadBalancersResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DescribeLoadBalancersResult><LoadBalancers>%s</LoadBalancers></DescribeLoadBalancersResult></DescribeLoadBalancersResponse>`, items.String()))
 		return true
@@ -496,8 +528,27 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			if tt == "" {
 				tt = "instance"
 			}
-			fmt.Fprintf(&items, `<member><TargetGroupArn>%s</TargetGroupArn><TargetGroupName>%s</TargetGroupName><Protocol>%s</Protocol><Port>%d</Port><VpcId>%s</VpcId><TargetType>%s</TargetType><HealthCheckPath>%s</HealthCheckPath></member>`,
-				xmlEsc(tg.ARN), xmlEsc(tg.Name), xmlEsc(tg.Protocol), tg.Port, xmlEsc(tg.VpcID), xmlEsc(tt), xmlEsc(tg.HealthCheckPath))
+			var extra strings.Builder
+			if tg.HealthCheckPort > 0 {
+				fmt.Fprintf(&extra, `<HealthCheckPort>%d</HealthCheckPort>`, tg.HealthCheckPort)
+			}
+			if tg.HealthCheckIntervalSeconds > 0 {
+				fmt.Fprintf(&extra, `<HealthCheckIntervalSeconds>%d</HealthCheckIntervalSeconds>`, tg.HealthCheckIntervalSeconds)
+			}
+			if tg.HealthCheckTimeoutSeconds > 0 {
+				fmt.Fprintf(&extra, `<HealthCheckTimeoutSeconds>%d</HealthCheckTimeoutSeconds>`, tg.HealthCheckTimeoutSeconds)
+			}
+			if tg.HealthyThresholdCount > 0 {
+				fmt.Fprintf(&extra, `<HealthyThresholdCount>%d</HealthyThresholdCount>`, tg.HealthyThresholdCount)
+			}
+			if tg.UnhealthyThresholdCount > 0 {
+				fmt.Fprintf(&extra, `<UnhealthyThresholdCount>%d</UnhealthyThresholdCount>`, tg.UnhealthyThresholdCount)
+			}
+			if tg.MatcherHTTPCode != "" {
+				fmt.Fprintf(&extra, `<Matcher><HttpCode>%s</HttpCode></Matcher>`, xmlEsc(tg.MatcherHTTPCode))
+			}
+			fmt.Fprintf(&items, `<member><TargetGroupArn>%s</TargetGroupArn><TargetGroupName>%s</TargetGroupName><Protocol>%s</Protocol><Port>%d</Port><VpcId>%s</VpcId><TargetType>%s</TargetType><HealthCheckPath>%s</HealthCheckPath>%s</member>`,
+				xmlEsc(tg.ARN), xmlEsc(tg.Name), xmlEsc(tg.Protocol), tg.Port, xmlEsc(tg.VpcID), xmlEsc(tt), xmlEsc(tg.HealthCheckPath), extra.String())
 		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<DescribeTargetGroupsResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DescribeTargetGroupsResult><TargetGroups>%s</TargetGroups></DescribeTargetGroupsResult></DescribeTargetGroupsResponse>`, items.String()))
 		return true

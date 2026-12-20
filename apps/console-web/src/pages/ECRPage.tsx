@@ -22,6 +22,7 @@ import Textarea from "@cloudscape-design/components/textarea";
 import Toggle from "@cloudscape-design/components/toggle";
 import { fetchECROverview, type ECRImage, type ECRRepository } from "../api";
 import { awsJson } from "../awsClient";
+import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
 import { useConsole } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -59,7 +60,7 @@ function fmtBytes(n: number): string {
 export function ECRPage() {
   const qc = useQueryClient();
   const { activeRegion, notifySuccess, notifyError, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
-  const { data, isLoading, refetch } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["ecr-overview", activeRegion],
     queryFn: () => fetchECROverview(activeRegion),
   });
@@ -278,6 +279,7 @@ export function ECRPage() {
 
   return (
     <SpaceBetween size="l">
+      <AccessDeniedAlert error={error} errors={data?.errors} />
       <Table
         header={
           <Header

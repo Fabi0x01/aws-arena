@@ -342,6 +342,8 @@ func (m *Manager) handleS3PostResponse(ev gateway.PostResponseEvent) {
 				})
 				if err := m.lambdaInvoker(ctx, sid, fnAcct, fnReg, fnName, payload, true); err != nil {
 					log.Printf("bridge s3: failed invoking Lambda %s for %s/%s: %v", cfg.LambdaFunctionArn, bucket, item.key, err)
+				} else {
+					m.notifyStateChange(sid, fnAcct, fnReg, "lambda", "Invoke")
 				}
 			}
 		}

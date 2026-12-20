@@ -122,9 +122,10 @@ type Service struct {
 	tgReg    TargetRegistrar
 
 	mu           sync.Mutex
-	cbMu         sync.RWMutex
-	onReconcile  func(sessionID string)
-	hc           TargetHealthChecker
+	cbMu          sync.RWMutex
+	onReconcile   func(sessionID string)
+	onStateChange func(sessionID, accountID, region, op string)
+	hc            TargetHealthChecker
 	gw           *gateway.Gateway
 	alarmHook    AlarmHook
 	healInterval time.Duration
@@ -237,6 +238,22 @@ func (s *Service) SetOnReconcile(fn func(sessionID string)) {
 	s.cbMu.Lock()
 	defer s.cbMu.Unlock()
 	s.onReconcile = fn
+}
+
+// SetOnStateChange registers an optional callback invoked outside locks when self-healing/reconcile launches or terminates instances.
+func (s *Service) SetOnStateChange(fn func(sessionID, accountID, region, op string)) {
+	s.cbMu.Lock()
+	defer s.cbMu.Unlock()
+	s.onStateChange = fn
+}
+
+func (s *Service) notifyStateChange(sid, acct, reg, op string) {
+	s.cbMu.RLock()
+	fn := s.onStateChange
+	s.cbMu.RUnlock()
+	if fn != nil {
+		fn(sid, acct, reg, op)
+	}
 }
 
 func (s *Service) triggerReconcile(sessionID string) {
@@ -536,6 +553,13 @@ func (s *Service) ReconcileNow(ctx context.Context, sid string) {
 	if s.ec2Store == nil || s.isStopped(sid) || ctx.Err() != nil {
 		return
 	}
+	type asgChange struct{ acct, reg, op string }
+	var changes []asgChange
+	defer func() {
+		for _, ch := range changes {
+			s.notifyStateChange(sid, ch.acct, ch.reg, ch.op)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.isStopped(sid) || ctx.Err() != nil {
@@ -597,6 +621,7 @@ func (s *Service) ReconcileNow(ctx context.Context, sid string) {
 				}
 				delete(g.UnhealthyInstances, id)
 				s.addActivity(&g, replaceReason, "Terminating unhealthy EC2 instance: "+id)
+				changes = append(changes, asgChange{acct: g.AccountID, reg: g.Region, op: "TerminateInstance"})
 				continue
 			}
 			keptIDs = append(keptIDs, id)
@@ -607,10 +632,18 @@ func (s *Service) ReconcileNow(ctx context.Context, sid string) {
 		}
 		if len(g.InstanceIDs) < g.DesiredCapacity {
 			changed = true
+			before := len(g.InstanceIDs)
 			_ = s.reconcileCapacity(ctx, sid, &g, "Self-healing replaced unhealthy or terminated instance(s).")
+			if len(g.InstanceIDs) > before {
+				changes = append(changes, asgChange{acct: g.AccountID, reg: g.Region, op: "LaunchInstances"})
+			}
 		} else if len(g.InstanceIDs) > g.DesiredCapacity {
 			changed = true
+			before := len(g.InstanceIDs)
 			_ = s.reconcileCapacity(ctx, sid, &g, "Self-healing reconciled capacity.")
+			if len(g.InstanceIDs) < before {
+				changes = append(changes, asgChange{acct: g.AccountID, reg: g.Region, op: "TerminateInstances"})
+			}
 		}
 		if changed {
 			_ = s.ec2Store.Put(ctx, sid, g.AccountID, g.Region, asgKind, asgKey(g.AccountID, g.Region, g.Name), g)
@@ -805,6 +838,12 @@ func (s *Service) ExecutePolicyByARN(ctx context.Context, sid, acct, reg, policy
 	if s.ec2Store == nil || policyARN == "" || acct == "" || reg == "" {
 		return fmt.Errorf("invalid scaling policy request")
 	}
+	var scaled bool
+	defer func() {
+		if scaled {
+			s.notifyStateChange(sid, acct, reg, "ExecutePolicy")
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -831,7 +870,11 @@ func (s *Service) ExecutePolicyByARN(ctx context.Context, sid, acct, reg, policy
 	if g, ok := s.loadOwnedGroup(ctx, sid, acct, reg, asgName); ok {
 		for i := range g.Policies {
 			if g.Policies[i].PolicyARN == policyARN || (polName != "" && g.Policies[i].PolicyName == polName) {
-				return s.applyScalingPolicy(ctx, sid, g, &g.Policies[i], cause, true)
+				err := s.applyScalingPolicy(ctx, sid, g, &g.Policies[i], cause, true)
+				if err == nil {
+					scaled = true
+				}
+				return err
 			}
 		}
 	}

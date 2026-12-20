@@ -46,7 +46,7 @@ func (s *Store) PutCluster(ctx context.Context, sid string, c Cluster) error {
 
 func (s *Store) GetCluster(ctx context.Context, sid, acct, reg, name string) (Cluster, bool, error) {
 	var a, r, raw string
-	err := s.db.DB().QueryRowContext(ctx, `
+	err := s.db.ReadDB().QueryRowContext(ctx, `
 		SELECT account_id, region, data_json FROM eks_resources
 		WHERE session_id=? AND account_id=? AND region=? AND kind='cluster' AND id=?`, sid, acct, reg, name).Scan(&a, &r, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -70,11 +70,11 @@ func (s *Store) ListClusters(ctx context.Context, sid, acct string) ([]Cluster, 
 		err  error
 	)
 	if acct != "" {
-		rows, err = s.db.DB().QueryContext(ctx, `
+		rows, err = s.db.ReadDB().QueryContext(ctx, `
 			SELECT account_id, region, data_json FROM eks_resources
 			WHERE session_id=? AND account_id=? AND kind='cluster' ORDER BY id`, sid, acct)
 	} else {
-		rows, err = s.db.DB().QueryContext(ctx, `
+		rows, err = s.db.ReadDB().QueryContext(ctx, `
 			SELECT account_id, region, data_json FROM eks_resources
 			WHERE session_id=? AND kind='cluster' ORDER BY id`, sid)
 	}
@@ -104,11 +104,11 @@ func ListTyped[T any](ctx context.Context, s *Store, sid, acct, kind string) ([]
 		err  error
 	)
 	if acct != "" {
-		rows, err = s.db.DB().QueryContext(ctx, `
+		rows, err = s.db.ReadDB().QueryContext(ctx, `
 			SELECT account_id, region, data_json FROM eks_resources
 			WHERE session_id=? AND account_id=? AND kind=? ORDER BY id`, sid, acct, kind)
 	} else {
-		rows, err = s.db.DB().QueryContext(ctx, `
+		rows, err = s.db.ReadDB().QueryContext(ctx, `
 			SELECT account_id, region, data_json FROM eks_resources
 			WHERE session_id=? AND kind=? ORDER BY id`, sid, kind)
 	}
@@ -142,7 +142,7 @@ func ListTyped[T any](ctx context.Context, s *Store, sid, acct, kind string) ([]
 
 func (s *Store) GetJSON(ctx context.Context, sid, acct, reg, kind, id string, out any) (string, string, bool, error) {
 	var a, r, raw string
-	err := s.db.DB().QueryRowContext(ctx, `
+	err := s.db.ReadDB().QueryRowContext(ctx, `
 		SELECT account_id, region, data_json FROM eks_resources
 		WHERE session_id=? AND account_id=? AND region=? AND kind=? AND id=?`, sid, acct, reg, kind, id).Scan(&a, &r, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
