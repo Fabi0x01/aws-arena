@@ -1,0 +1,63 @@
+id: m15-scs-wafv2-alb-association
+title: Associate WAFv2 Web ACL with Public Application Load Balancer
+domain: Security
+difficulty: medium
+cert_tracks: [SCS-C02, SAA-C03]
+estimated_minutes: 15
+summary: Bind the existing REGIONAL WAFv2 Web ACL to the public ALB so incoming traffic is inspected.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The security team created a REGIONAL WAFv2 Web ACL named `edge-protect-acl`, but forgot to associate it with the `public-web-alb` load balancer.
+  Associate `edge-protect-acl` with the ALB ARN.
+hints:
+  - List WAFv2 Web ACLs (`--scope REGIONAL`) and ELBv2 load balancers.
+  - Run `wafv2 associate-web-acl --web-acl-arn ... --resource-arn ...`.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.40.0.0/16 }
+    save: { vpc_id: VpcId }
+  - id: sub1
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: 10.40.1.0/24, AvailabilityZone: us-east-1a }
+    save: { sub1_id: SubnetId }
+  - id: sub2
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: 10.40.2.0/24, AvailabilityZone: us-east-1b }
+    save: { sub2_id: SubnetId }
+  - id: alb
+    type: aws.call
+    service: elbv2
+    action: CreateLoadBalancer
+    params: { Name: public-web-alb, Type: application, Subnets.member.1: "{{sub1_id}}", Subnets.member.2: "{{sub2_id}}" }
+    save: { alb_arn: LoadBalancerArn }
+  - id: acl
+    type: aws.call
+    service: wafv2
+    action: CreateWebACL
+    params:
+      Name: edge-protect-acl
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: edgeProtect }
+      Rules: []
+    save: { acl_arn: ARN }
+solution_steps:
+  - id: assoc
+    type: aws.call
+    service: wafv2
+    action: AssociateWebACL
+    params: { WebACLArn: "{{acl_arn}}", ResourceArn: "{{alb_arn}}" }
+checks:
+  - id: waf_ok
+    label: WAFv2 edge-protect-acl is associated with public-web-alb
+    type: aws_resource_assert
+    params: { kind: waf_association, resource_arn: "{{alb_arn}}", web_acl_arn: "{{acl_arn}}" }

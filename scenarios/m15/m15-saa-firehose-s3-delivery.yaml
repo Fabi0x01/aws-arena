@@ -1,0 +1,45 @@
+id: m15-saa-firehose-s3-delivery
+title: Provision Kinesis Data Firehose Stream Delivering to S3
+domain: Serverless
+difficulty: medium
+cert_tracks: [SAA-C03, DVA-C02]
+estimated_minutes: 15
+summary: Create the clickstream-to-s3 Firehose delivery stream targeting the telemetry bucket.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The analytics bucket `arena-firehose-dest-m15` and IAM role `ArenaFirehoseRole` are ready, but the streaming delivery pipeline is missing.
+  Create a Firehose delivery stream named `clickstream-to-s3` delivering to `arn:aws:s3:::arena-firehose-dest-m15`.
+hints:
+  - Use `firehose create-delivery-stream --delivery-stream-name clickstream-to-s3 --s3-destination-configuration ...`.
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: ArenaFirehoseRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"firehose.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: bkt
+    type: aws.call
+    service: s3
+    action: CreateBucket
+    params: { Bucket: arena-firehose-dest-m15 }
+solution_steps:
+  - id: fh
+    type: aws.call
+    service: firehose
+    action: CreateDeliveryStream
+    params:
+      DeliveryStreamName: clickstream-to-s3
+      DeliveryStreamType: DirectPut
+      S3DestinationConfiguration:
+        RoleARN: "{{role_arn}}"
+        BucketARN: arn:aws:s3:::arena-firehose-dest-m15
+checks:
+  - id: fh_ok
+    label: Firehose stream clickstream-to-s3 exists
+    type: aws_resource_assert
+    params: { kind: firehose_stream, name: clickstream-to-s3 }

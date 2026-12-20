@@ -1,0 +1,38 @@
+id: m15-saa-efs-access-point-posix
+title: Create POSIX-Enforced EFS Access Point for Shared App Data
+domain: Storage
+difficulty: easy
+cert_tracks: [SAA-C03]
+estimated_minutes: 10
+summary: Create an EFS Access Point with explicit POSIX UID/GID 1000 and /app root directory.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The shared EFS filesystem exists, but microservices require an isolated EFS Access Point enforcing POSIX user/group `1000:1000` rooted at `/app`.
+  Create the EFS Access Point on the filesystem.
+hints:
+  - Find the FileSystemId via `efs describe-file-systems`.
+  - Use `efs create-access-point --posix-user Uid=1000,Gid=1000 --root-directory Path=/app`.
+setup_steps:
+  - id: fs
+    type: aws.call
+    service: elasticfilesystem
+    action: CreateFileSystem
+    params: { CreationToken: m15-efs-ap-tok }
+    save: { fs_id: FileSystemId }
+solution_steps:
+  - id: ap
+    type: aws.call
+    service: elasticfilesystem
+    action: CreateAccessPoint
+    params:
+      ClientToken: m15-efs-ap-client-tok
+      FileSystemId: "{{fs_id}}"
+      PosixUser: { Uid: 1000, Gid: 1000 }
+      RootDirectory: { Path: /app, CreationInfo: { OwnerUid: 1000, OwnerGid: 1000, Permissions: "0755" } }
+checks:
+  - id: ap_ok
+    label: EFS filesystem has an access point configured
+    type: aws_resource_assert
+    params: { kind: efs_access_point, file_system_id: "{{fs_id}}" }

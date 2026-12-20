@@ -1,0 +1,69 @@
+id: m15-saa-asg-scale-and-tg-attach
+title: Auto Scaling Group Missing Target Group Attachment and Capacity
+domain: Compute
+difficulty: medium
+cert_tracks: [SAA-C03, SOA-C02]
+estimated_minutes: 15
+summary: Attach the ALB target group to web-asg and scale desired capacity from 0 to 1.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The `web-asg` Auto Scaling Group is provisioned with desired capacity 0 and is detached from the `web-tg` target group.
+  Attach `web-tg` to `web-asg` and set desired capacity to at least `1`.
+hints:
+  - Use `autoscaling attach-load-balancer-target-groups`.
+  - Use `autoscaling set-desired-capacity --auto-scaling-group-name web-asg --desired-capacity 1`.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.45.0.0/16 }
+    save: { vpc_id: VpcId }
+  - id: sub
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: 10.45.1.0/24, AvailabilityZone: us-east-1a }
+    save: { sub_id: SubnetId }
+  - id: tg
+    type: aws.call
+    service: elbv2
+    action: CreateTargetGroup
+    params: { Name: web-tg, Protocol: HTTP, Port: 80, VpcId: "{{vpc_id}}", TargetType: instance }
+    save: { tg_arn: TargetGroupArn }
+  - id: lt
+    type: aws.call
+    service: ec2
+    action: CreateLaunchTemplate
+    params: { LaunchTemplateName: web-lt-m15, LaunchTemplateData.ImageId: ami-al2023, LaunchTemplateData.InstanceType: t3.micro }
+    save: { lt_id: LaunchTemplateId }
+  - id: asg
+    type: aws.call
+    service: autoscaling
+    action: CreateAutoScalingGroup
+    params:
+      AutoScalingGroupName: web-asg
+      LaunchTemplate.LaunchTemplateId: "{{lt_id}}"
+      LaunchTemplate.Version: "$Latest"
+      MinSize: 0
+      MaxSize: 3
+      DesiredCapacity: 0
+      VPCZoneIdentifier: "{{sub_id}}"
+solution_steps:
+  - id: attach_tg
+    type: aws.call
+    service: autoscaling
+    action: AttachLoadBalancerTargetGroups
+    params: { AutoScalingGroupName: web-asg, TargetGroupARNs.member.1: "{{tg_arn}}" }
+  - id: scale_up
+    type: aws.call
+    service: autoscaling
+    action: SetDesiredCapacity
+    params: { AutoScalingGroupName: web-asg, DesiredCapacity: 1 }
+checks:
+  - id: asg_ok
+    label: ASG web-asg has desired capacity >= 1 and web-tg attached
+    type: aws_resource_assert
+    params: { kind: asg, name: web-asg, min_desired: 1, target_group_arn: "{{tg_arn}}" }

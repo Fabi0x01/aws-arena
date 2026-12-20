@@ -1,0 +1,73 @@
+id: m15-saa-efs-mount-target-sg
+title: EFS Mount Target Attached to Wrong Security Group
+domain: Storage
+difficulty: medium
+cert_tracks: [SAA-C03, ANS-C01]
+estimated_minutes: 15
+summary: Reassign the EFS mount target to the NFS Security Group so clients can reach TCP/2049.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  EC2 instances fail to mount the shared EFS filesystem because the mount target is attached to `sg-blocked` instead of `sg-nfs-allow` (which allows TCP/2049).
+  Update the mount target security groups to use `sg-nfs-allow`.
+hints:
+  - Inspect mount target security groups via `efs describe-mount-target-security-groups`.
+  - Run `efs modify-mount-target-security-groups` with the `sg-nfs-allow` ID.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.50.0.0/16 }
+    save: { vpc_id: VpcId }
+  - id: sub
+    type: aws.call
+    service: ec2
+    action: CreateSubnet
+    params: { VpcId: "{{vpc_id}}", CidrBlock: 10.50.1.0/24, AvailabilityZone: us-east-1a }
+    save: { sub_id: SubnetId }
+  - id: sg_bad
+    type: aws.call
+    service: ec2
+    action: CreateSecurityGroup
+    params: { VpcId: "{{vpc_id}}", GroupName: sg-blocked, GroupDescription: blocks nfs }
+    save: { sg_bad_id: GroupId }
+  - id: sg_nfs
+    type: aws.call
+    service: ec2
+    action: CreateSecurityGroup
+    params: { VpcId: "{{vpc_id}}", GroupName: sg-nfs-allow, GroupDescription: allows nfs 2049 }
+    save: { sg_nfs_id: GroupId }
+  - id: rule
+    type: aws.call
+    service: ec2
+    action: AuthorizeSecurityGroupIngress
+    params: { GroupId: "{{sg_nfs_id}}", IpProtocol: tcp, FromPort: 2049, ToPort: 2049, CidrIp: 10.50.0.0/16 }
+  - id: fs
+    type: aws.call
+    service: elasticfilesystem
+    action: CreateFileSystem
+    params: { CreationToken: m15-efs-sg-tok }
+    save: { fs_id: FileSystemId }
+  - id: mt
+    type: aws.call
+    service: elasticfilesystem
+    action: CreateMountTarget
+    params: { FileSystemId: "{{fs_id}}", SubnetId: "{{sub_id}}", SecurityGroups: ["{{sg_bad_id}}"] }
+    save: { mt_id: MountTargetId }
+solution_steps:
+  - id: fix_sg
+    type: aws.call
+    service: elasticfilesystem
+    action: ModifyMountTargetSecurityGroups
+    params: { MountTargetId: "{{mt_id}}", SecurityGroups: ["{{sg_nfs_id}}"] }
+checks:
+  - id: mt_sg_ok
+    label: EFS mount target uses sg-nfs-allow
+    type: aws_resource_assert
+    params: { kind: efs_mount_target_sg, mount_target_id: "{{mt_id}}", security_group_id: "{{sg_nfs_id}}" }
+  - id: sg_2049_ok
+    label: sg-nfs-allow permits inbound TCP/2049
+    type: aws_resource_assert
+    params: { kind: sg, id: "{{sg_nfs_id}}", protocol: tcp, port: 2049 }

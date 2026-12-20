@@ -1,0 +1,34 @@
+id: m15-soa-ec2-launch-template-version
+title: Publish Version 2 of EC2 Launch Template
+domain: Compute
+difficulty: easy
+cert_tracks: [SOA-C02, SAA-C03]
+estimated_minutes: 10
+summary: Create version 2 of launch template app-golden-lt upgrading InstanceType to t3.small.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The fleet uses EC2 Launch Template `app-golden-lt` (version 1 uses `t3.micro`).
+  Publish version 2 specifying `InstanceType` `t3.small`.
+hints:
+  - Check existing versions with `ec2 describe-launch-template-versions`.
+  - Run `ec2 create-launch-template-version --launch-template-name app-golden-lt --launch-template-data '{"InstanceType":"t3.small","ImageId":"ami-al2023"}'`.
+setup_steps:
+  - id: lt
+    type: aws.call
+    service: ec2
+    action: CreateLaunchTemplate
+    params: { LaunchTemplateName: app-golden-lt, LaunchTemplateData.ImageId: ami-al2023, LaunchTemplateData.InstanceType: t3.micro }
+    save: { lt_id: LaunchTemplateId }
+solution_steps:
+  - id: v2
+    type: aws.call
+    service: ec2
+    action: CreateLaunchTemplateVersion
+    params: { LaunchTemplateId: "{{lt_id}}", LaunchTemplateData.ImageId: ami-al2023, LaunchTemplateData.InstanceType: t3.small }
+checks:
+  - id: lt_ok
+    label: Launch template app-golden-lt has version >= 2
+    type: aws_resource_assert
+    params: { kind: launch_template, name: app-golden-lt, min_version: 2 }

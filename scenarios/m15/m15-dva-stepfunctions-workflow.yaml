@@ -1,0 +1,39 @@
+id: m15-dva-stepfunctions-workflow
+title: Deploy Order Fulfillment Step Functions State Machine
+domain: Serverless
+difficulty: easy
+cert_tracks: [DVA-C02, SAA-C03]
+estimated_minutes: 10
+summary: Create the order-fulfillment-sm Step Functions state machine using ArenaStatesRole.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The fulfillment workflow needs a STANDARD Step Functions state machine named `order-fulfillment-sm` running under `ArenaStatesRole`.
+  Create the state machine with a valid ASL definition.
+hints:
+  - Use `stepfunctions create-state-machine --name order-fulfillment-sm --definition ... --role-arn ...`.
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: ArenaStatesRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"states.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+solution_steps:
+  - id: sm
+    type: aws.call
+    service: states
+    action: CreateStateMachine
+    params:
+      name: order-fulfillment-sm
+      roleArn: "{{role_arn}}"
+      type: STANDARD
+      definition: '{"StartAt":"ValidateOrder","States":{"ValidateOrder":{"Type":"Pass","Result":{"valid":true},"End":true}}}'
+checks:
+  - id: sm_ok
+    label: Step Functions state machine order-fulfillment-sm exists
+    type: aws_resource_assert
+    params: { kind: state_machine, name: order-fulfillment-sm }

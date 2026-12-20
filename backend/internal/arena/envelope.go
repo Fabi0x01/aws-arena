@@ -66,8 +66,9 @@ type ScenarioEnvelope struct {
 	SetupSteps        []ActionStep `yaml:"setup_steps" json:"setup_steps"`
 	SolutionSteps     []ActionStep `yaml:"solution_steps" json:"solution_steps"`
 	Checks            []CheckSpec  `yaml:"checks" json:"checks"`
-	Source            string       `yaml:"-" json:"source,omitempty"` // curated | ai-studio | custom
+	Source            string       `yaml:"-" json:"source,omitempty"` // curated | ai-studio | custom | imported
 	ProveOutStatus    string       `yaml:"-" json:"proveout_status,omitempty"`
+	RawYAML           string       `yaml:"-" json:"-"`
 }
 
 // NormalizeScenarioDefaults fills inferred services, default estimated minutes,
@@ -106,6 +107,7 @@ func ParseScenarioYAML(raw []byte, defaultSource string) (ScenarioEnvelope, erro
 	if err := yaml.Unmarshal(raw, &env); err != nil {
 		return ScenarioEnvelope{}, fmt.Errorf("parse scenario YAML: %w", err)
 	}
+	env.RawYAML = string(raw)
 	NormalizeScenarioDefaults(&env, defaultSource)
 	return env, nil
 }

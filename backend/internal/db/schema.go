@@ -305,4 +305,46 @@ CREATE TABLE IF NOT EXISTS lambda_tags (
     value TEXT NOT NULL,
     PRIMARY KEY (session_id, resource_arn, key)
 );
+
+CREATE TABLE IF NOT EXISTS fsrs_cards (
+    card_id TEXT PRIMARY KEY,
+    stability REAL NOT NULL DEFAULT 0,
+    difficulty REAL NOT NULL DEFAULT 0,
+    elapsed_days REAL NOT NULL DEFAULT 0,
+    scheduled_days REAL NOT NULL DEFAULT 0,
+    reps INTEGER NOT NULL DEFAULT 0,
+    lapses INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'new',
+    due_at TEXT NOT NULL,
+    last_review_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_fsrs_cards_due ON fsrs_cards(due_at);
+
+CREATE TABLE IF NOT EXISTS fsrs_review_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    card_id TEXT NOT NULL,
+    rating INTEGER NOT NULL,
+    state_before TEXT NOT NULL,
+    state_after TEXT NOT NULL,
+    scheduled_days REAL NOT NULL,
+    reviewed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS exam_attempts (
+    id TEXT PRIMARY KEY,
+    track TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    time_limit_minutes INTEGER NOT NULL,
+    question_ids_json TEXT NOT NULL,
+    answers_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    score_percent REAL NOT NULL DEFAULT 0,
+    correct_count INTEGER NOT NULL DEFAULT 0,
+    total_count INTEGER NOT NULL DEFAULT 0,
+    passed INTEGER NOT NULL DEFAULT 0,
+    domain_scores_json TEXT NOT NULL DEFAULT '{}',
+    started_at TEXT NOT NULL,
+    submitted_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_exam_attempts_started ON exam_attempts(started_at DESC);
 `

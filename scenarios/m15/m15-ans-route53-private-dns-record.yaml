@@ -1,0 +1,44 @@
+id: m15-ans-route53-private-dns-record
+title: Missing Route 53 Private Hosted Zone A Record
+domain: Networking
+difficulty: easy
+cert_tracks: [ANS-C01, SAA-C03]
+estimated_minutes: 10
+summary: Add the missing api.internal.arena A record to the private hosted zone so internal clients resolve the service.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The private hosted zone `internal.arena` is associated with the application VPC, but `api.internal.arena` returns NXDOMAIN.
+  Create an `A` record pointing `api.internal.arena.` to `10.10.1.25` with TTL 300.
+hints:
+  - List hosted zones and find the ID for `internal.arena.`.
+  - Use `route53 change-resource-record-sets` with action `UPSERT` for `api.internal.arena.`.
+setup_steps:
+  - id: vpc
+    type: aws.call
+    service: ec2
+    action: CreateVpc
+    params: { CidrBlock: 10.10.0.0/16 }
+    save: { vpc_id: VpcId }
+  - id: zone
+    type: aws.call
+    service: route53
+    action: CreateHostedZone
+    params: { Name: internal.arena, PrivateZone: true, VPCId: "{{vpc_id}}", VPCRegion: us-east-1, CallerReference: m15-phz-rec }
+    save: { zone_id: Id }
+solution_steps:
+  - id: rec
+    type: aws.call
+    service: route53
+    action: ChangeResourceRecordSets
+    params: { HostedZoneId: "{{zone_id}}", ChangeAction: UPSERT, Name: api.internal.arena., Type: A, TTL: 300, Value: 10.10.1.25 }
+checks:
+  - id: r53_rec
+    label: Route 53 A record api.internal.arena points to 10.10.1.25
+    type: aws_resource_assert
+    params: { kind: route53_record, hosted_zone_id: "{{zone_id}}", name: api.internal.arena, record_type: A, value: 10.10.1.25 }
+  - id: dns_res
+    label: Private DNS resolves api.internal.arena inside the VPC
+    type: dns_resolve_assert
+    params: { hostname: api.internal.arena, vpc_id: "{{vpc_id}}" }

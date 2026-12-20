@@ -1,0 +1,43 @@
+id: m15-soa-cloudwatch-metric-alarm
+title: Create Missing High-CPU CloudWatch Metric Alarm
+domain: Operations
+difficulty: easy
+cert_tracks: [SOA-C02]
+estimated_minutes: 10
+summary: Configure a CloudWatch metric alarm named HighCPU-Web alerting when average CPU exceeds 80%.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Production web servers emit `CPUUtilization` metrics under namespace `Arena/Web`, but no alarm is configured.
+  Create a metric alarm named `HighCPU-Web` with threshold `80` (`GreaterThanOrEqualToThreshold`).
+hints:
+  - Use `cloudwatch put-metric-alarm`.
+  - Set `MetricName` `CPUUtilization`, `Namespace` `Arena/Web`, `Period` 300, `EvaluationPeriods` 2, `Threshold` 80.
+setup_steps:
+  - id: metric
+    type: aws.call
+    service: monitoring
+    action: PutMetricData
+    params:
+      Namespace: Arena/Web
+      MetricData: [{ MetricName: CPUUtilization, Value: 42.5, Unit: Percent }]
+solution_steps:
+  - id: alarm
+    type: aws.call
+    service: monitoring
+    action: PutMetricAlarm
+    params:
+      AlarmName: HighCPU-Web
+      Namespace: Arena/Web
+      MetricName: CPUUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+checks:
+  - id: alarm_ok
+    label: CloudWatch alarm HighCPU-Web exists
+    type: aws_resource_assert
+    params: { kind: cw_alarm, name: HighCPU-Web }

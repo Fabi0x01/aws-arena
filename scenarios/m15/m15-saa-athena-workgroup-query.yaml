@@ -1,0 +1,35 @@
+id: m15-saa-athena-workgroup-query
+title: Create Isolated Amazon Athena Workgroup for Analysts
+domain: Serverless
+difficulty: easy
+cert_tracks: [SAA-C03]
+estimated_minutes: 10
+summary: Create the analytics-team Athena workgroup storing query results in S3.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Analysts need an isolated Athena workgroup named `analytics-team` writing query results to `s3://arena-athena-results-m15/out/`.
+  Create the workgroup.
+hints:
+  - Run `athena create-work-group --name analytics-team --configuration ResultConfiguration={OutputLocation=s3://arena-athena-results-m15/out/}`.
+setup_steps:
+  - id: bkt
+    type: aws.call
+    service: s3
+    action: CreateBucket
+    params: { Bucket: arena-athena-results-m15 }
+solution_steps:
+  - id: wg
+    type: aws.call
+    service: athena
+    action: CreateWorkGroup
+    params:
+      Name: analytics-team
+      Configuration:
+        ResultConfiguration: { OutputLocation: s3://arena-athena-results-m15/out/ }
+checks:
+  - id: wg_ok
+    label: Athena workgroup analytics-team exists
+    type: aws_resource_assert
+    params: { kind: athena_workgroup, name: analytics-team }

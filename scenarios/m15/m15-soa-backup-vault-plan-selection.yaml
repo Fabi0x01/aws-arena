@@ -1,0 +1,67 @@
+id: m15-soa-backup-vault-plan-selection
+title: Missing AWS Backup Selection Leaves Plan Unassigned
+domain: Operations
+difficulty: medium
+cert_tracks: [SOA-C02, SAA-C03]
+estimated_minutes: 15
+summary: Add a Backup Selection referencing the Backup service role so the daily plan protects tagged resources.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The `prod-daily-vault` and `prod-daily-plan` exist in AWS Backup, but no resources are assigned because the Backup Selection is missing.
+  Create a selection named `prod-selection` using `ArenaBackupRole`.
+hints:
+  - List backup plans via `backup list-backup-plans`.
+  - "Run `backup create-backup-selection` with `SelectionName: prod-selection` and `IamRoleArn`."
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: ArenaBackupRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"backup.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: target_bkt
+    type: aws.call
+    service: s3
+    action: CreateBucket
+    params: { Bucket: arena-backup-target-m15 }
+  - id: vault
+    type: aws.call
+    service: backup
+    action: CreateBackupVault
+    params: { BackupVaultName: prod-daily-vault }
+  - id: plan
+    type: aws.call
+    service: backup
+    action: CreateBackupPlan
+    params:
+      BackupPlan:
+        BackupPlanName: prod-daily-plan
+        Rules:
+          - RuleName: daily-rule
+            TargetBackupVaultName: prod-daily-vault
+            ScheduleExpression: cron(0 5 ? * * *)
+    save: { plan_id: BackupPlanId }
+solution_steps:
+  - id: sel
+    type: aws.call
+    service: backup
+    action: CreateBackupSelection
+    params:
+      BackupPlanId: "{{plan_id}}"
+      BackupSelection:
+        SelectionName: prod-selection
+        IamRoleArn: "{{role_arn}}"
+        Resources: ["arn:aws:s3:::arena-backup-target-m15"]
+checks:
+  - id: plan_ok
+    label: Backup plan prod-daily-plan exists
+    type: aws_resource_assert
+    params: { kind: backup_plan, name: prod-daily-plan }
+  - id: sel_ok
+    label: Backup selection prod-selection is attached
+    type: aws_resource_assert
+    params: { kind: backup_selection, backup_plan_id: "{{plan_id}}", name: prod-selection }

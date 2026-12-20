@@ -1,0 +1,60 @@
+id: m15-scs-config-recorder-compliance-rule
+title: Add AWS Config Compliance Rule for Public S3 Buckets
+domain: Governance
+difficulty: medium
+cert_tracks: [SCS-C02, SAP-C02]
+estimated_minutes: 15
+summary: Deploy the managed S3_BUCKET_PUBLIC_READ_PROHIBITED Config rule backed by the active configuration recorder.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  AWS Config has a configuration recorder running, but no compliance rule checks for publicly readable S3 buckets.
+  Create a managed Config rule named `s3-no-public-read` using `S3_BUCKET_PUBLIC_READ_PROHIBITED`.
+hints:
+  - "Run `configservice put-config-rule` with `Owner: AWS` and `SourceIdentifier: S3_BUCKET_PUBLIC_READ_PROHIBITED`."
+setup_steps:
+  - id: role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: ArenaConfigRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"config.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { role_arn: Arn }
+  - id: bkt
+    type: aws.call
+    service: s3
+    action: CreateBucket
+    params: { Bucket: arena-config-hist-m15 }
+  - id: bkt_pol
+    type: aws.call
+    service: s3
+    action: PutBucketPolicy
+    params:
+      Bucket: arena-config-hist-m15
+      Policy: '{"Version":"2012-10-17","Statement":[{"Sid":"CfgAcl","Effect":"Allow","Principal":{"Service":"config.amazonaws.com"},"Action":"s3:GetBucketAcl","Resource":"arn:aws:s3:::arena-config-hist-m15"},{"Sid":"CfgPut","Effect":"Allow","Principal":{"Service":"config.amazonaws.com"},"Action":"s3:PutObject","Resource":"arn:aws:s3:::arena-config-hist-m15/AWSLogs/111111111111/Config/*"}]}'
+  - id: rec
+    type: aws.call
+    service: config
+    action: PutConfigurationRecorder
+    params: { ConfigurationRecorder: { name: default, roleARN: "{{role_arn}}" } }
+  - id: ch
+    type: aws.call
+    service: config
+    action: PutDeliveryChannel
+    params: { DeliveryChannel: { name: default, s3BucketName: arena-config-hist-m15 } }
+solution_steps:
+  - id: rule
+    type: aws.call
+    service: config
+    action: PutConfigRule
+    params:
+      ConfigRule:
+        ConfigRuleName: s3-no-public-read
+        Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_PUBLIC_READ_PROHIBITED }
+checks:
+  - id: rule_ok
+    label: AWS Config rule s3-no-public-read exists
+    type: aws_resource_assert
+    params: { kind: config_rule, name: s3-no-public-read }

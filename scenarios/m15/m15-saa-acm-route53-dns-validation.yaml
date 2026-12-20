@@ -1,0 +1,46 @@
+id: m15-saa-acm-route53-dns-validation
+title: Validate Pending ACM Certificate via Route 53 CNAME
+domain: Security
+difficulty: medium
+cert_tracks: [SAA-C03, SCS-C02]
+estimated_minutes: 15
+summary: Add the ACM DNS validation CNAME record into Route 53 so the TLS certificate transitions to ISSUED.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  A public TLS certificate for `app.arena-tls.local` is stuck in `PENDING_VALIDATION`.
+  Inspect the certificate's `DomainValidationOptions` and create the matching validation CNAME record inside the `arena-tls.local` hosted zone.
+hints:
+  - Call `acm describe-certificate` to read the expected CNAME Name and Value.
+  - Create that exact CNAME record using `route53 change-resource-record-sets`.
+setup_steps:
+  - id: zone
+    type: aws.call
+    service: route53
+    action: CreateHostedZone
+    params: { Name: arena-tls.local, PrivateZone: false, CallerReference: m15-acm-val }
+    save: { zone_id: Id }
+  - id: cert
+    type: aws.call
+    service: acm
+    action: RequestCertificate
+    params: { DomainName: app.arena-tls.local, ValidationMethod: DNS }
+    save: { cert_arn: CertificateArn }
+  - id: desc
+    type: aws.call
+    service: acm
+    action: DescribeCertificate
+    params: { CertificateArn: "{{cert_arn}}" }
+    save: { cname_name: Name, cname_value: Value }
+solution_steps:
+  - id: cname
+    type: aws.call
+    service: route53
+    action: ChangeResourceRecordSets
+    params: { HostedZoneId: "{{zone_id}}", ChangeAction: UPSERT, Name: "{{cname_name}}", Type: CNAME, TTL: 300, Value: "{{cname_value}}" }
+checks:
+  - id: issued_ok
+    label: ACM certificate status transitions to ISSUED
+    type: aws_resource_assert
+    params: { kind: acm_cert, certificate_arn: "{{cert_arn}}", status: ISSUED }

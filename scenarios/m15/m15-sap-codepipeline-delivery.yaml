@@ -1,0 +1,81 @@
+id: m15-sap-codepipeline-delivery
+title: Assemble Automated CodePipeline Delivery Workflow
+domain: Governance
+difficulty: medium
+cert_tracks: [SAP-C02, DVA-C02]
+estimated_minutes: 15
+summary: Create the orders-release-pipe CodePipeline connecting CodeCommit Source to CodeBuild Build.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  The artifact store bucket `arena-pipe-artifacts-m15`, CodeCommit repo `pipe-src-m15`, CodeBuild project `pipe-build-m15`, and `ArenaCodePipelineRole` are ready.
+  Assemble CodePipeline `orders-release-pipe` with `Source` and `Build` stages.
+hints:
+  - Use `codepipeline create-pipeline` referencing the S3 artifact store and `ArenaCodePipelineRole`.
+setup_steps:
+  - id: bkt
+    type: aws.call
+    service: s3
+    action: CreateBucket
+    params: { Bucket: arena-pipe-artifacts-m15 }
+  - id: cb_role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: ArenaPipeCB
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"codebuild.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { cb_role_arn: Arn }
+  - id: cp_role
+    type: aws.call
+    service: iam
+    action: CreateRole
+    params:
+      RoleName: ArenaCodePipelineRole
+      AssumeRolePolicyDocument: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"codepipeline.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    save: { cp_role_arn: Arn }
+  - id: repo
+    type: aws.call
+    service: codecommit
+    action: CreateRepository
+    params: { repositoryName: pipe-src-m15 }
+    save: { clone_url: cloneUrlHttp }
+  - id: proj
+    type: aws.call
+    service: codebuild
+    action: CreateProject
+    params:
+      name: pipe-build-m15
+      serviceRole: "{{cb_role_arn}}"
+      source: { type: CODECOMMIT, location: "{{clone_url}}" }
+      artifacts: { type: NO_ARTIFACTS }
+      environment: { type: LINUX_CONTAINER, image: aws/codebuild/standard:7.0, computeType: BUILD_GENERAL1_SMALL }
+solution_steps:
+  - id: pipe
+    type: aws.call
+    service: codepipeline
+    action: CreatePipeline
+    params:
+      pipeline:
+        name: orders-release-pipe
+        roleArn: "{{cp_role_arn}}"
+        artifactStore: { type: S3, location: arena-pipe-artifacts-m15 }
+        stages:
+          - name: Source
+            actions:
+              - name: SourceAction
+                actionTypeId: { category: Source, owner: AWS, provider: CodeCommit, version: "1" }
+                configuration: { RepositoryName: pipe-src-m15, BranchName: main }
+                outputArtifacts: [{ name: SrcOut }]
+          - name: Build
+            actions:
+              - name: BuildAction
+                actionTypeId: { category: Build, owner: AWS, provider: CodeBuild, version: "1" }
+                configuration: { ProjectName: pipe-build-m15 }
+                inputArtifacts: [{ name: SrcOut }]
+checks:
+  - id: pipe_ok
+    label: CodePipeline orders-release-pipe exists
+    type: aws_resource_assert
+    params: { kind: codepipeline, name: orders-release-pipe }

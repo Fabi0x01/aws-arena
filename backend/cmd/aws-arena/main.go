@@ -47,6 +47,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/route53"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+	"github.com/Fabi0x01/aws-arena/backend/internal/study"
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
 	"github.com/Fabi0x01/aws-arena/backend/internal/wafassoc"
 )
@@ -536,7 +537,7 @@ func main() {
 
 	runner := &arena.Runner{
 		Exec: buildActionExecutor(gw, stsSvc, seedCaller, sm, ec2Store, docker),
-		Deps: buildCheckDeps(sm, ec2Store, iamStore, eval, gw, stsSvc, orgsStore, ctSvc, lambdaSvc, elbv2Svc, ctTrailSvc, ecrSvc, ecsSvc, eksSvc, termHandler, seedCaller),
+		Deps: buildCheckDeps(sm, ec2Store, iamStore, eval, gw, stsSvc, orgsStore, ctSvc, lambdaSvc, elbv2Svc, ctTrailSvc, ecrSvc, ecsSvc, eksSvc, route53Svc, termHandler, seedCaller),
 		OnSessionStarted: func(sess *arena.Session) string {
 			ecsSvc.SetAirGapped(sess.AirGapped)
 			ecsSvc.StartSession(sess.ID)
@@ -553,6 +554,7 @@ func main() {
 		Registry:    reg,
 		CustomStore: arena.NewCustomScenarioStore(store),
 		Progress:    arena.NewProgressStore(store),
+		Study:       study.NewService(store),
 	})
 	bffHandler := bff.New(bff.Deps{
 		Sessions:      sm,
@@ -839,6 +841,17 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 
 		var req *http.Request
 		var body []byte
+		signSvc := step.Service
+		signReg := reg
+		if mReq, mBody, mSvc, mReg, handled, mErr := buildM15ActionRequest(ctx, step, reg); handled {
+			if mErr != nil {
+				return nil, mErr
+			}
+			req = mReq
+			body = mBody
+			signSvc = mSvc
+			signReg = mReg
+		} else {
 		switch step.Service {
 		case "s3":
 			bucket := url.PathEscape(fmt.Sprint(step.Params["Bucket"]))
@@ -851,6 +864,18 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 				req.Header.Set("Content-Type", "application/json")
 			case "DeleteBucketPolicy":
 				req, _ = http.NewRequestWithContext(ctx, http.MethodDelete, "/"+bucket+"?policy=", http.NoBody)
+			case "PutBucketVersioning":
+				st := paramStr(step.Params, "Status")
+				if st == "" {
+					st = "Enabled"
+				}
+				body = []byte(fmt.Sprintf(`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>%s</Status></VersioningConfiguration>`, xmlEscapeStr(st)))
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket+"?versioning=", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/xml")
+			case "PutPublicAccessBlock":
+				body = []byte(`<PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>`)
+				req, _ = http.NewRequestWithContext(ctx, http.MethodPut, "/"+bucket+"?publicAccessBlock=", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/xml")
 			default:
 				return nil, fmt.Errorf("unsupported s3 action %q", step.Action)
 			}
@@ -969,6 +994,23 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 			case "DeleteFunction":
 				method = http.MethodDelete
 				path = "/2015-03-31/functions/" + url.PathEscape(fmt.Sprint(params["FunctionName"]))
+			case "PublishVersion":
+				fn := fmt.Sprint(params["FunctionName"])
+				delete(params, "FunctionName")
+				path = "/2015-03-31/functions/" + url.PathEscape(fn) + "/versions"
+			case "CreateAlias":
+				fn := fmt.Sprint(params["FunctionName"])
+				delete(params, "FunctionName")
+				path = "/2015-03-31/functions/" + url.PathEscape(fn) + "/aliases"
+			case "PutFunctionConcurrency":
+				method = http.MethodPut
+				fn := fmt.Sprint(params["FunctionName"])
+				delete(params, "FunctionName")
+				path = "/2017-10-31/functions/" + url.PathEscape(fn) + "/concurrency"
+			case "CreateFunctionUrlConfig":
+				fn := fmt.Sprint(params["FunctionName"])
+				delete(params, "FunctionName")
+				path = "/2021-10-31/functions/" + url.PathEscape(fn) + "/url"
 			}
 			b, _ := json.Marshal(params)
 			body = b
@@ -1092,10 +1134,14 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 			req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		}
+		}
 		if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
 			req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
 		}
-		gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, reg, step.Service, time.Now().UTC())
+		if signSvc == "elbv2" {
+			signSvc = "elasticloadbalancing"
+		}
+		gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, signReg, signSvc, time.Now().UTC())
 		rec := httptest.NewRecorder()
 		gw.ServeHTTP(rec, req)
 		if rec.Code >= 400 {
@@ -1104,6 +1150,133 @@ func buildActionExecutor(gw *gateway.Gateway, stsSvc *sts.Service, getCaller fun
 		rawResp := rec.Body.Bytes()
 		if !extractJSONFields(rawResp, out) {
 			extractXMLFields(rawResp, out)
+		}
+		// Wait briefly for async CloudFormation stack mutations so chained ChangeSets see *_COMPLETE.
+		if step.Service == "cloudformation" && (step.Action == "CreateStack" || step.Action == "ExecuteChangeSet" || step.Action == "UpdateStack") {
+			sn := paramStr(step.Params, "StackName")
+			if sn != "" {
+				settled := false
+				for i := 0; i < 40; i++ {
+					pollBody := []byte(url.Values{"Action": {"DescribeStacks"}, "StackName": {sn}}.Encode())
+					pr, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(pollBody))
+					pr.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+					if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
+						pr.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+					}
+					gateway.SignRequestV4(pr, pollBody, caller.AccessKeyID, caller.SecretAccessKey, signReg, "cloudformation", time.Now().UTC())
+					prec := httptest.NewRecorder()
+					gw.ServeHTTP(prec, pr)
+					if prec.Code >= 400 {
+						return out, fmt.Errorf("cloudformation:DescribeStacks poll failed (%d): %s", prec.Code, prec.Body.String())
+					}
+					var stResp struct {
+						Stacks []struct {
+							StackStatus string `xml:"StackStatus"`
+						} `xml:"DescribeStacksResult>Stacks>member"`
+					}
+					if err := xml.Unmarshal(prec.Body.Bytes(), &stResp); err == nil && len(stResp.Stacks) > 0 {
+						st := stResp.Stacks[0].StackStatus
+						if !strings.HasSuffix(st, "_IN_PROGRESS") {
+							if strings.HasSuffix(st, "_FAILED") {
+								return out, fmt.Errorf("cloudformation stack %s entered failure state %s", sn, st)
+							}
+							settled = true
+							break
+						}
+					}
+					select {
+					case <-ctx.Done():
+						return out, ctx.Err()
+					case <-time.After(250 * time.Millisecond):
+					}
+				}
+				if !settled {
+					return out, fmt.Errorf("timed out waiting for cloudformation stack %s to settle", sn)
+				}
+			}
+		}
+		// Wait briefly for async CloudFormation ChangeSet creation before ExecuteChangeSet runs.
+		if step.Service == "cloudformation" && step.Action == "CreateChangeSet" {
+			sn := paramStr(step.Params, "StackName")
+			csn := paramStr(step.Params, "ChangeSetName")
+			if sn != "" && csn != "" {
+				settled := false
+				for i := 0; i < 40; i++ {
+					pollBody := []byte(url.Values{"Action": {"DescribeChangeSet"}, "StackName": {sn}, "ChangeSetName": {csn}}.Encode())
+					pr, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(pollBody))
+					pr.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+					if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
+						pr.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+					}
+					gateway.SignRequestV4(pr, pollBody, caller.AccessKeyID, caller.SecretAccessKey, signReg, "cloudformation", time.Now().UTC())
+					prec := httptest.NewRecorder()
+					gw.ServeHTTP(prec, pr)
+					if prec.Code >= 400 {
+						return out, fmt.Errorf("cloudformation:DescribeChangeSet poll failed (%d): %s", prec.Code, prec.Body.String())
+					}
+					var csResp struct {
+						Status string `xml:"DescribeChangeSetResult>Status"`
+					}
+					if err := xml.Unmarshal(prec.Body.Bytes(), &csResp); err == nil && csResp.Status != "" {
+						if csResp.Status != "CREATE_PENDING" && csResp.Status != "CREATE_IN_PROGRESS" {
+							if csResp.Status == "FAILED" {
+								return out, fmt.Errorf("cloudformation change set %s entered FAILED state", csn)
+							}
+							settled = true
+							break
+						}
+					}
+					select {
+					case <-ctx.Done():
+						return out, ctx.Err()
+					case <-time.After(250 * time.Millisecond):
+					}
+				}
+				if !settled {
+					return out, fmt.Errorf("timed out waiting for cloudformation change set %s to settle", csn)
+				}
+			}
+		}
+		// Wait briefly for async EFS filesystem creation so CreateAccessPoint/CreateMountTarget see "available".
+		if step.Service == "elasticfilesystem" && step.Action == "CreateFileSystem" {
+			if fsID, ok := out["FileSystemId"].(string); ok && fsID != "" {
+				settled := false
+				for i := 0; i < 40; i++ {
+					pr, _ := http.NewRequestWithContext(ctx, http.MethodGet, "/2015-02-01/file-systems?FileSystemId="+url.QueryEscape(fsID), http.NoBody)
+					if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
+						pr.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+					}
+					gateway.SignRequestV4(pr, nil, caller.AccessKeyID, caller.SecretAccessKey, signReg, "elasticfilesystem", time.Now().UTC())
+					prec := httptest.NewRecorder()
+					gw.ServeHTTP(prec, pr)
+					if prec.Code >= 400 {
+						return out, fmt.Errorf("elasticfilesystem:DescribeFileSystems poll failed (%d): %s", prec.Code, prec.Body.String())
+					}
+					var fsResp struct {
+						FileSystems []struct {
+							LifeCycleState string `json:"LifeCycleState"`
+						} `json:"FileSystems"`
+					}
+					if err := json.Unmarshal(prec.Body.Bytes(), &fsResp); err == nil && len(fsResp.FileSystems) > 0 {
+						st := fsResp.FileSystems[0].LifeCycleState
+						if st == "available" {
+							settled = true
+							break
+						}
+						if st == "error" || st == "deleted" || st == "deleting" {
+							return out, fmt.Errorf("EFS filesystem %s entered state %s", fsID, st)
+						}
+					}
+					select {
+					case <-ctx.Done():
+						return out, ctx.Err()
+					case <-time.After(250 * time.Millisecond):
+					}
+				}
+				if !settled {
+					return out, fmt.Errorf("timed out waiting for EFS filesystem %s to become available", fsID)
+				}
+			}
 		}
 		return out, nil
 	}
@@ -1214,7 +1387,7 @@ func paramStr(params map[string]any, key string) string {
 	return s
 }
 
-func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, stsSvc *sts.Service, orgsStore *orgs.Store, ctSvc *controltower.Service, lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, ctTrailSvc *cloudtrail.Service, ecrSvc *ecr.Service, ecsSvc *ecs.Service, eksSvc *eks.Service, termHandler *terminal.Handler, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {
+func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, stsSvc *sts.Service, orgsStore *orgs.Store, ctSvc *controltower.Service, lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, ctTrailSvc *cloudtrail.Service, ecrSvc *ecr.Service, ecsSvc *ecs.Service, eksSvc *eks.Service, route53Svc *route53.Service, termHandler *terminal.Handler, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {
 	doGatewayCheckCall := func(ctx context.Context, sess *arena.Session, acctID, svc, method, path string, hdrs map[string]string, body []byte) (int, string, error) {
 		caller := getCaller(sess.ID)
 		if caller == nil {
@@ -1238,7 +1411,11 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 		if caller.SessionToken != "" || strings.HasPrefix(caller.AccessKeyID, "ASIA") {
 			req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
 		}
-		gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, sess.Regions[0], svc, time.Now().UTC())
+		signReg := sess.Regions[0]
+		if svc == "route53" {
+			signReg = "us-east-1"
+		}
+		gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, signReg, svc, time.Now().UTC())
 		rr := httptest.NewRecorder()
 		gw.ServeHTTP(rr, req)
 		return rr.Code, rr.Body.String(), nil
@@ -1351,6 +1528,9 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 						}
 						if target == "" {
 							target = r.VpcEndpointID
+						}
+						if target == "" {
+							target = r.TransitGatewayID
 						}
 						if tgtPrefix == "" || strings.HasPrefix(target, tgtPrefix) {
 							return true, fmt.Sprintf("route %s -> %s on %s", r.DestinationCidrBlock, target, rt.ID)
@@ -1889,6 +2069,9 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 				}
 				return true, "EKS access entry exists for " + prin
 			}
+			if ok, ev, handled := evaluateM15ResourceAssert(ctx, sess, acctID, spec, ec2Store, route53Svc, doGatewayCheckCall); handled {
+				return ok, ev
+			}
 			return false, "unrecognized resource assertion"
 		},
 		SimulateIAM: func(ctx context.Context, spec arena.CheckSpec) (bool, string) {
@@ -2061,7 +2244,22 @@ func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Stor
 			if sess == nil {
 				return false, "no active session"
 			}
-			host := fmt.Sprint(spec.Params["hostname"])
+			host := strings.TrimSuffix(strings.ToLower(fmt.Sprint(spec.Params["hostname"])), ".")
+			vpcID := paramStr(spec.Params, "vpc_id")
+			acctID := paramStr(spec.Params, "account_id")
+			if acctID == "" {
+				acctID = sess.AccountID
+			}
+			if route53Svc != nil && vpcID != "" {
+				for _, rr := range route53Svc.RecordsForVPC(ctx, sess.ID, acctID, vpcID) {
+					if strings.EqualFold(rr.Type, "TXT") {
+						continue
+					}
+					if strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rr.Name)), ".") == host && len(rr.Values) > 0 {
+						return true, fmt.Sprintf("%s -> %s (Route 53 PHZ)", host, rr.Values[0])
+					}
+				}
+			}
 			vpces, _ := ec2cp.ListTyped[ec2cp.VpcEndpoint](ctx, ec2Store, sess.ID, "vpce")
 			for _, v := range vpces {
 				if v.State != "available" {

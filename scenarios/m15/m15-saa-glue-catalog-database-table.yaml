@@ -1,0 +1,44 @@
+id: m15-saa-glue-catalog-database-table
+title: Define Missing Glue Data Catalog Table over S3
+domain: Serverless
+difficulty: easy
+cert_tracks: [SAA-C03]
+estimated_minutes: 10
+summary: Add the orders_raw table schema to the analytics_m15 Glue database pointing to S3.
+regions: [us-east-1]
+air_gapped: false
+starting_principal: arn:aws:iam::111111111111:role/ArenaAdmin
+briefing: |
+  Database `analytics_m15` exists in AWS Glue Data Catalog, but the `orders_raw` table definition is missing.
+  Create `orders_raw` with column `order_id` (`string`) and S3 location `s3://arena-lake-m15/orders/`.
+hints:
+  - Run `glue create-table --database-name analytics_m15 --table-input ...`.
+setup_steps:
+  - id: bkt
+    type: aws.call
+    service: s3
+    action: CreateBucket
+    params: { Bucket: arena-lake-m15 }
+  - id: db
+    type: aws.call
+    service: glue
+    action: CreateDatabase
+    params: { DatabaseInput: { Name: analytics_m15 } }
+solution_steps:
+  - id: tbl
+    type: aws.call
+    service: glue
+    action: CreateTable
+    params:
+      DatabaseName: analytics_m15
+      TableInput:
+        Name: orders_raw
+        TableType: EXTERNAL_TABLE
+        StorageDescriptor:
+          Location: s3://arena-lake-m15/orders/
+          Columns: [{ Name: order_id, Type: string }]
+checks:
+  - id: tbl_ok
+    label: Glue table analytics_m15.orders_raw exists
+    type: aws_resource_assert
+    params: { kind: glue_table, database_name: analytics_m15, name: orders_raw }
