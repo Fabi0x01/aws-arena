@@ -2,10 +2,15 @@ package imds
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,8 +33,9 @@ type Server struct {
 	stsSvc          *sts.Service
 	activeSessionID func() string
 
-	mu     sync.RWMutex
-	tokens map[string]tokenEntry
+	mu            sync.RWMutex
+	tunnelTokenFn func(sessionID string) string
+	tokens        map[string]tokenEntry
 }
 
 func NewServer(ec2Store *ec2cp.Store, iamStore *iam.Store, stsSvc *sts.Service, activeSessionID func() string) *Server {
@@ -40,6 +46,14 @@ func NewServer(ec2Store *ec2cp.Store, iamStore *iam.Store, stsSvc *sts.Service, 
 		activeSessionID: activeSessionID,
 		tokens:          make(map[string]tokenEntry),
 	}
+}
+
+// SetTunnelTokenFunc registers a per-session token lookup used to authenticate
+// X-Arena-Real-Source-IP forwarded by vpc-agent over X-Arena-Tunnel-Token.
+func (s *Server) SetTunnelTokenFunc(fn func(sessionID string) string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tunnelTokenFn = fn
 }
 
 func (s *Server) lookupCallerInstance(r *http.Request) (string, *ec2cp.Instance) {
@@ -53,6 +67,20 @@ func (s *Server) lookupCallerInstance(r *http.Request) (string, *ec2cp.Instance)
 	ip, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		ip = r.RemoteAddr
+	}
+	s.mu.RLock()
+	tokFn := s.tunnelTokenFn
+	s.mu.RUnlock()
+	if tokFn != nil {
+		expected := tokFn(sid)
+		got := r.Header.Get("X-Arena-Tunnel-Token")
+		if expected != "" && got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1 {
+			if realRaw := strings.TrimSpace(r.Header.Get("X-Arena-Real-Source-IP")); realRaw != "" {
+				if addr, parseErr := netip.ParseAddr(realRaw); parseErr == nil {
+					ip = addr.Unmap().String()
+				}
+			}
+		}
 	}
 	insts, _ := ec2cp.ListTyped[ec2cp.Instance](r.Context(), s.ec2Store, sid, "instance")
 	for _, i := range insts {
@@ -99,13 +127,73 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	mac := instanceMAC(inst.ID)
+	region := instanceRegion(inst)
+	hostname := instanceHostname(inst.PrivateIP, region)
+
 	switch r.URL.Path {
+	case "/latest/meta-data/", "/latest/meta-data":
+		keys := []string{
+			"ami-id",
+			"hostname",
+			"iam/",
+			"instance-id",
+			"instance-type",
+			"local-hostname",
+			"local-ipv4",
+			"mac",
+			"network/",
+			"placement/",
+			"public-ipv4",
+			"security-groups",
+		}
+		_, _ = w.Write([]byte(strings.Join(keys, "\n")))
+	case "/latest/meta-data/ami-id":
+		_, _ = w.Write([]byte(inst.ImageID))
 	case "/latest/meta-data/instance-id":
 		_, _ = w.Write([]byte(inst.ID))
+	case "/latest/meta-data/instance-type":
+		_, _ = w.Write([]byte(inst.InstanceType))
+	case "/latest/meta-data/hostname", "/latest/meta-data/local-hostname":
+		_, _ = w.Write([]byte(hostname))
 	case "/latest/meta-data/local-ipv4":
 		_, _ = w.Write([]byte(inst.PrivateIP))
+	case "/latest/meta-data/public-ipv4":
+		if inst.PublicIP == "" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(inst.PublicIP))
+	case "/latest/meta-data/mac":
+		_, _ = w.Write([]byte(mac))
+	case "/latest/meta-data/network/", "/latest/meta-data/network":
+		_, _ = w.Write([]byte("interfaces/"))
+	case "/latest/meta-data/network/interfaces/", "/latest/meta-data/network/interfaces":
+		_, _ = w.Write([]byte("macs/"))
+	case "/latest/meta-data/network/interfaces/macs/", "/latest/meta-data/network/interfaces/macs":
+		_, _ = w.Write([]byte(mac + "/"))
+	case "/latest/meta-data/placement/", "/latest/meta-data/placement":
+		_, _ = w.Write([]byte("availability-zone\nregion"))
 	case "/latest/meta-data/placement/availability-zone":
 		_, _ = w.Write([]byte(inst.AvailabilityZone))
+	case "/latest/meta-data/placement/region":
+		_, _ = w.Write([]byte(region))
+	case "/latest/meta-data/security-groups":
+		_, _ = w.Write([]byte(strings.Join(s.securityGroupNames(r, sid, inst), "\n")))
+	case "/latest/meta-data/iam/", "/latest/meta-data/iam":
+		_, _ = w.Write([]byte("info\nsecurity-credentials/"))
+	case "/latest/meta-data/iam/info":
+		if inst.IamInstanceProfileARN == "" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"Code":               "Success",
+			"LastUpdated":        time.Now().UTC().Format(time.RFC3339),
+			"InstanceProfileArn": inst.IamInstanceProfileARN,
+			"InstanceProfileId":  profileIDFromARN(inst.IamInstanceProfileARN),
+		})
 	case "/latest/meta-data/iam/security-credentials/":
 		roleName, _ := s.instanceRole(r, sid, inst)
 		if roleName == "" {
@@ -113,7 +201,36 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(roleName))
+	case "/latest/dynamic/instance-identity/document":
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"accountId":        inst.AccountID,
+			"availabilityZone": inst.AvailabilityZone,
+			"imageId":          inst.ImageID,
+			"instanceId":       inst.ID,
+			"instanceType":     inst.InstanceType,
+			"privateIp":        inst.PrivateIP,
+			"region":           region,
+			"pendingTime":      time.Now().UTC().Format(time.RFC3339),
+			"architecture":     "x86_64",
+			"version":          "2017-09-30",
+		})
+	case "/latest/user-data":
+		if inst.UserData == "" {
+			http.NotFound(w, r)
+			return
+		}
+		decoded, err := base64.StdEncoding.DecodeString(inst.UserData)
+		if err != nil {
+			http.Error(w, "invalid base64 user-data", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(decoded)
 	default:
+		if strings.HasPrefix(r.URL.Path, "/latest/meta-data/network/interfaces/macs/") {
+			s.serveInterfaceMAC(w, r, inst, mac)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/latest/meta-data/iam/security-credentials/") {
 			reqRole := strings.TrimPrefix(r.URL.Path, "/latest/meta-data/iam/security-credentials/")
 			roleName, roleARN := s.instanceRole(r, sid, inst)
@@ -144,6 +261,84 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Server) serveInterfaceMAC(w http.ResponseWriter, r *http.Request, inst *ec2cp.Instance, mac string) {
+	rest := strings.TrimPrefix(r.URL.Path, "/latest/meta-data/network/interfaces/macs/")
+	reqMAC, sub, _ := strings.Cut(rest, "/")
+	if reqMAC != mac {
+		http.NotFound(w, r)
+		return
+	}
+	switch sub {
+	case "":
+		_, _ = w.Write([]byte("local-ipv4s\nmac\npublic-ipv4s\nsecurity-group-ids\nsubnet-id\nvpc-id"))
+	case "local-ipv4s":
+		_, _ = w.Write([]byte(inst.PrivateIP))
+	case "public-ipv4s":
+		if inst.PublicIP == "" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(inst.PublicIP))
+	case "subnet-id":
+		_, _ = w.Write([]byte(inst.SubnetID))
+	case "vpc-id":
+		_, _ = w.Write([]byte(inst.VpcID))
+	case "mac":
+		_, _ = w.Write([]byte(mac))
+	case "security-group-ids":
+		_, _ = w.Write([]byte(strings.Join(inst.SecurityGroupIDs, "\n")))
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *Server) securityGroupNames(r *http.Request, sid string, inst *ec2cp.Instance) []string {
+	if len(inst.SecurityGroupIDs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(inst.SecurityGroupIDs))
+	for _, sgID := range inst.SecurityGroupIDs {
+		name := sgID
+		if s.ec2Store != nil {
+			var sg ec2cp.SecurityGroup
+			if ok, err := s.ec2Store.Get(r.Context(), sid, "sg", sgID, &sg); err == nil && ok && sg.Name != "" {
+				name = sg.Name
+			}
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
+func instanceMAC(instanceID string) string {
+	sum := sha256.Sum256([]byte(instanceID))
+	return fmt.Sprintf("02:%02x:%02x:%02x:%02x:%02x", sum[0], sum[1], sum[2], sum[3], sum[4])
+}
+
+func instanceRegion(inst *ec2cp.Instance) string {
+	if inst.Region != "" {
+		return inst.Region
+	}
+	az := inst.AvailabilityZone
+	if len(az) > 1 && az[len(az)-1] >= 'a' && az[len(az)-1] <= 'z' {
+		return az[:len(az)-1]
+	}
+	return ""
+}
+
+func instanceHostname(privateIP, region string) string {
+	dashed := strings.ReplaceAll(privateIP, ".", "-")
+	if region == "" || region == "us-east-1" {
+		return "ip-" + dashed + ".ec2.internal"
+	}
+	return "ip-" + dashed + "." + region + ".compute.internal"
+}
+
+func profileIDFromARN(arn string) string {
+	sum := sha256.Sum256([]byte(arn))
+	return "AIPA" + strings.ToUpper(hex.EncodeToString(sum[:8]))
 }
 
 func (s *Server) instanceRole(r *http.Request, sid string, inst *ec2cp.Instance) (name, arn string) {

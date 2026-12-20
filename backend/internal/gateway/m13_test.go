@@ -26,6 +26,9 @@ func TestM13Route53ACMWAFAndASGClassification(t *testing.T) {
 		{http.MethodPost, "/2013-04-01/healthcheck", "CreateHealthCheck", "*"},
 		{http.MethodGet, "/2013-04-01/healthcheck", "ListHealthChecks", "*"},
 		{http.MethodGet, "/2013-04-01/healthcheck/hc-1", "GetHealthCheck", "arn:aws:route53:::healthcheck/hc-1"},
+		{http.MethodPatch, "/2013-04-01/healthcheck/hc-1", "UpdateHealthCheck", "arn:aws:route53:::healthcheck/hc-1"},
+		{http.MethodPost, "/2013-04-01/healthcheck/hc-1", "UpdateHealthCheck", "arn:aws:route53:::healthcheck/hc-1"},
+		{http.MethodGet, "/2013-04-01/healthcheck/hc-1/status", "GetHealthCheckStatus", "arn:aws:route53:::healthcheck/hc-1"},
 		{http.MethodDelete, "/2013-04-01/healthcheck/hc-1", "DeleteHealthCheck", "arn:aws:route53:::healthcheck/hc-1"},
 	}
 	for _, tc := range r53Cases {

@@ -255,6 +255,9 @@ func main() {
 	rec.Start(ctx, ec2Svc.Events())
 
 	route53Svc = route53.NewService(ec2Store)
+	r53Prober := route53.NewHealthCheckProber(route53Svc, 15*time.Second)
+	defer r53Prober.StopAll()
+	route53Svc.SetProber(r53Prober)
 	route53Svc.SetOnChange(func(sid string) {
 		go func() { _ = rec.ReconcileNow(ctx, sid) }()
 	})
@@ -546,6 +549,7 @@ func main() {
 			ecsSvc.SetAirGapped(sess.AirGapped)
 			ecsSvc.StartSession(sess.ID)
 			lambdaPoller.StartSession(sess.ID)
+			r53Prober.Start(ctx, sess.ID)
 			id := seedCaller(sess.ID)
 			if id == nil {
 				return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, sess.Regions[0])
@@ -588,6 +592,7 @@ func main() {
 		}
 		return ""
 	})
+	imdsSrv.SetTunnelTokenFunc(rec.TunnelToken)
 
 	arenaSPA := newSPAHandler(envOr("ARENA_WEB_DIST", "/app/web/arena"))
 	consoleSPA := newSPAHandler(envOr("CONSOLE_WEB_DIST", "/app/web/console"))

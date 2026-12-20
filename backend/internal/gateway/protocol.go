@@ -1810,13 +1810,19 @@ func classifyRoute53(r *http.Request, p *ParsedRequest) error {
 				hcid = hcid[:idx]
 			}
 			p.ResourceARNs = []string{"arn:aws:route53:::healthcheck/" + hcid}
-			switch m {
-			case http.MethodGet:
-				p.Operation = "GetHealthCheck"
-			case http.MethodDelete:
-				p.Operation = "DeleteHealthCheck"
-			default:
-				p.Operation = m
+			if len(segs) >= 3 && segs[2] == "status" && m == http.MethodGet {
+				p.Operation = "GetHealthCheckStatus"
+			} else {
+				switch m {
+				case http.MethodGet:
+					p.Operation = "GetHealthCheck"
+				case http.MethodPost, http.MethodPatch:
+					p.Operation = "UpdateHealthCheck"
+				case http.MethodDelete:
+					p.Operation = "DeleteHealthCheck"
+				default:
+					p.Operation = m
+				}
 			}
 		}
 	case "change":

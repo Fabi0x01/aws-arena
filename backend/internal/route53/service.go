@@ -46,11 +46,15 @@ type AliasTarget struct {
 }
 
 type RecordSet struct {
-	Name        string       `json:"name"`
-	Type        string       `json:"type"`
-	TTL         int64        `json:"ttl,omitempty"`
-	Values      []string     `json:"values,omitempty"`
-	AliasTarget *AliasTarget `json:"alias_target,omitempty"`
+	Name          string       `json:"name"`
+	Type          string       `json:"type"`
+	TTL           int64        `json:"ttl,omitempty"`
+	SetIdentifier string       `json:"set_identifier,omitempty"`
+	Weight        *int64       `json:"weight,omitempty"`
+	Failover      string       `json:"failover,omitempty"` // PRIMARY | SECONDARY
+	HealthCheckId string       `json:"health_check_id,omitempty"`
+	Values        []string     `json:"values,omitempty"`
+	AliasTarget   *AliasTarget `json:"alias_target,omitempty"`
 }
 
 type HostedZone struct {
@@ -80,6 +84,7 @@ type HealthCheck struct {
 	Inverted                 bool   `json:"inverted"`
 	Disabled                 bool   `json:"disabled"`
 	EnableSNI                bool   `json:"enable_sni"`
+	HealthCheckVersion       int    `json:"health_check_version,omitempty"`
 	CreatedAt                string `json:"created_at"`
 }
 
@@ -99,10 +104,12 @@ type VPCPrivateRecord struct {
 type Service struct {
 	ec2Store *ec2cp.Store
 
-	writeMu      sync.Mutex
-	mu           sync.RWMutex
-	onChange     func(sessionID string)
-	certExpected map[string][]validationCNAME // key: sessionID|accountID|certARN
+	writeMu         sync.Mutex
+	mu              sync.RWMutex
+	onChange        func(sessionID string)
+	prober          *HealthCheckProber
+	aliasIPResolver func(dnsName string) []string
+	certExpected    map[string][]validationCNAME // key: sessionID|accountID|certARN
 }
 
 func (s *Service) ClearSession(sessionID string) {
@@ -113,6 +120,22 @@ func (s *Service) ClearSession(sessionID string) {
 			delete(s.certExpected, k)
 		}
 	}
+	prober := s.prober
+	s.mu.Unlock()
+	if prober != nil {
+		prober.ClearSession(sessionID)
+	}
+}
+
+func (s *Service) SetProber(p *HealthCheckProber) {
+	s.mu.Lock()
+	s.prober = p
+	s.mu.Unlock()
+}
+
+func (s *Service) SetAliasIPResolver(fn func(dnsName string) []string) {
+	s.mu.Lock()
+	s.aliasIPResolver = fn
 	s.mu.Unlock()
 }
 
@@ -219,6 +242,176 @@ func (s *Service) verifyVPCOwned(ctx context.Context, sid, acct, vpcID, vpcReg s
 	return v.Region == "" || vpcReg == "" || v.Region == vpcReg
 }
 
+const maxAliasDepth = 8
+
+type rrKey struct {
+	name string
+	typ  string
+}
+
+func (s *Service) isRecordHealthy(sessionID string, rr RecordSet, lookup map[rrKey][]RecordSet, visited map[rrKey]bool, depth int) bool {
+	if rr.HealthCheckId != "" {
+		s.mu.RLock()
+		prober := s.prober
+		s.mu.RUnlock()
+		if prober != nil {
+			if healthy, known := prober.IsHealthy(sessionID, rr.HealthCheckId); known && !healthy {
+				return false
+			}
+		}
+	}
+	if rr.AliasTarget != nil && rr.AliasTarget.EvaluateTargetHealth && rr.AliasTarget.DNSName != "" && depth < maxAliasDepth {
+		tkey := rrKey{name: normalizeDomain(rr.AliasTarget.DNSName), typ: strings.ToUpper(rr.Type)}
+		if !visited[tkey] {
+			if targets := lookup[tkey]; len(targets) > 0 {
+				nextVisited := copyVisited(visited)
+				nextVisited[tkey] = true
+				for _, t := range targets {
+					if s.isRecordHealthy(sessionID, t, lookup, nextVisited, depth+1) {
+						return true
+					}
+				}
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func copyVisited(in map[rrKey]bool) map[rrKey]bool {
+	out := make(map[rrKey]bool, len(in)+1)
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Service) pickEffectiveRecords(sessionID string, rrs []RecordSet, lookup map[rrKey][]RecordSet) []RecordSet {
+	if len(rrs) == 0 {
+		return nil
+	}
+	hasFailover := false
+	for _, rr := range rrs {
+		if rr.Failover != "" {
+			hasFailover = true
+			break
+		}
+	}
+	if hasFailover {
+		var primary, secondary []RecordSet
+		var healthyPrimary, healthySecondary []RecordSet
+		for _, rr := range rrs {
+			switch strings.ToUpper(rr.Failover) {
+			case "PRIMARY":
+				primary = append(primary, rr)
+				if s.isRecordHealthy(sessionID, rr, lookup, map[rrKey]bool{}, 0) {
+					healthyPrimary = append(healthyPrimary, rr)
+				}
+			case "SECONDARY":
+				secondary = append(secondary, rr)
+				if s.isRecordHealthy(sessionID, rr, lookup, map[rrKey]bool{}, 0) {
+					healthySecondary = append(healthySecondary, rr)
+				}
+			}
+		}
+		if len(healthyPrimary) > 0 {
+			return healthyPrimary
+		}
+		if len(healthySecondary) > 0 {
+			return healthySecondary
+		}
+		if len(primary) > 0 {
+			return primary
+		}
+		return secondary
+	}
+
+	var healthy []RecordSet
+	for _, rr := range rrs {
+		if s.isRecordHealthy(sessionID, rr, lookup, map[rrKey]bool{}, 0) {
+			healthy = append(healthy, rr)
+		}
+	}
+	selected := healthy
+	if len(selected) == 0 {
+		selected = rrs
+	}
+	// If weighted records exist and at least one has positive weight, skip weight=0 records.
+	var nonZero []RecordSet
+	hasWeighted := false
+	for _, rr := range selected {
+		if rr.Weight != nil {
+			hasWeighted = true
+			if *rr.Weight > 0 {
+				nonZero = append(nonZero, rr)
+			}
+		}
+	}
+	if hasWeighted && len(nonZero) > 0 {
+		return nonZero
+	}
+	return selected
+}
+
+func (s *Service) resolveAlias(sessionID string, rr RecordSet, lookup map[rrKey][]RecordSet, visited map[rrKey]bool, depth int) (VPCPrivateRecord, bool) {
+	if rr.AliasTarget == nil || rr.AliasTarget.DNSName == "" || depth >= maxAliasDepth {
+		return VPCPrivateRecord{}, false
+	}
+	t := strings.ToUpper(rr.Type)
+	targetName := normalizeDomain(rr.AliasTarget.DNSName)
+	tkey := rrKey{name: targetName, typ: t}
+	if visited[tkey] {
+		return VPCPrivateRecord{}, false
+	}
+
+	if targets, ok := lookup[tkey]; ok && len(targets) > 0 {
+		eff := s.pickEffectiveRecords(sessionID, targets, lookup)
+		nextVisited := copyVisited(visited)
+		nextVisited[tkey] = true
+		var resolved []string
+		for _, trr := range eff {
+			if trr.AliasTarget != nil && trr.AliasTarget.DNSName != "" {
+				if sub, sok := s.resolveAlias(sessionID, trr, lookup, nextVisited, depth+1); sok {
+					if sub.Type == t {
+						resolved = append(resolved, sub.Values...)
+					} else if sub.Type == "CNAME" && len(sub.Values) > 0 {
+						return VPCPrivateRecord{Name: rr.Name, Type: "CNAME", Values: sub.Values}, true
+					}
+				}
+			} else if len(trr.Values) > 0 {
+				resolved = append(resolved, trr.Values...)
+			}
+		}
+		if len(resolved) > 0 {
+			return VPCPrivateRecord{Name: rr.Name, Type: t, Values: resolved}, true
+		}
+		return VPCPrivateRecord{}, false
+	}
+
+	// Follow CNAME target inside zones if one exists for the alias target name.
+	if ctargets, ok := lookup[rrKey{name: targetName, typ: "CNAME"}]; ok && len(ctargets) > 0 {
+		nextVisited := copyVisited(visited)
+		nextVisited[tkey] = true
+		for _, crr := range s.pickEffectiveRecords(sessionID, ctargets, lookup) {
+			if len(crr.Values) > 0 {
+				return VPCPrivateRecord{Name: rr.Name, Type: "CNAME", Values: []string{strings.TrimSuffix(normalizeDomain(crr.Values[0]), ".")}}, true
+			}
+		}
+	}
+
+	// External/edge alias (e.g. *.alb.ingress.localhost, *.nlb.ingress.localhost, *.cf.ingress.localhost, *.apigw.ingress.localhost, *.amazonaws.com).
+	trimmedTarget := strings.TrimSuffix(targetName, ".")
+	s.mu.RLock()
+	ipResolver := s.aliasIPResolver
+	s.mu.RUnlock()
+	if ipResolver != nil && (t == "A" || t == "AAAA") {
+		if ips := ipResolver(trimmedTarget); len(ips) > 0 {
+			return VPCPrivateRecord{Name: rr.Name, Type: "A", Values: ips}, true
+		}
+	}
+	return VPCPrivateRecord{Name: rr.Name, Type: "CNAME", Values: []string{trimmedTarget}}, true
+}
+
 func (s *Service) RecordsForVPC(ctx context.Context, sessionID, accountID, vpcID string) []VPCPrivateRecord {
 	if s.ec2Store == nil || vpcID == "" {
 		return nil
@@ -227,31 +420,64 @@ func (s *Service) RecordsForVPC(ctx context.Context, sessionID, accountID, vpcID
 	if err != nil {
 		return nil
 	}
-	var out []VPCPrivateRecord
-	for _, z := range zones {
-		if !z.PrivateZone {
-			continue
+
+	privByKey := map[rrKey][]RecordSet{}
+	pubByKey := map[rrKey][]RecordSet{}
+	collect := func(dst map[rrKey][]RecordSet, z HostedZone) {
+		for _, rr := range z.Records {
+			t := strings.ToUpper(rr.Type)
+			if t != "A" && t != "AAAA" && t != "CNAME" && t != "TXT" {
+				continue
+			}
+			k := rrKey{name: normalizeDomain(rr.Name), typ: t}
+			dst[k] = append(dst[k], rr)
 		}
+	}
+
+	for _, z := range zones {
 		if accountID != "" && z.AccountID != "" && z.AccountID != accountID {
 			continue
 		}
-		matched := false
-		for _, v := range z.VPCs {
-			if v.VPCId == vpcID {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			continue
-		}
-		for _, rr := range z.Records {
-			t := strings.ToUpper(rr.Type)
-			if t == "A" || t == "AAAA" || t == "CNAME" || t == "TXT" {
-				if len(rr.Values) > 0 {
-					vals := append([]string(nil), rr.Values...)
-					out = append(out, VPCPrivateRecord{Name: rr.Name, Type: t, Values: vals})
+		if z.PrivateZone {
+			matched := false
+			for _, v := range z.VPCs {
+				if v.VPCId == vpcID {
+					matched = true
+					break
 				}
+			}
+			if !matched {
+				continue
+			}
+			collect(privByKey, z)
+		} else {
+			collect(pubByKey, z)
+		}
+	}
+
+	// Private zones take precedence over public zones for the same (name, type).
+	effective := make(map[rrKey][]RecordSet, len(privByKey)+len(pubByKey))
+	for k, rrs := range pubByKey {
+		effective[k] = rrs
+	}
+	for k, rrs := range privByKey {
+		effective[k] = rrs
+	}
+
+	var out []VPCPrivateRecord
+	for k, rrs := range effective {
+		picked := s.pickEffectiveRecords(sessionID, rrs, effective)
+		for _, rr := range picked {
+			if rr.AliasTarget != nil && rr.AliasTarget.DNSName != "" {
+				visited := map[rrKey]bool{k: true}
+				if res, ok := s.resolveAlias(sessionID, rr, effective, visited, 0); ok {
+					out = append(out, res)
+				}
+				continue
+			}
+			if len(rr.Values) > 0 {
+				vals := append([]string(nil), rr.Values...)
+				out = append(out, VPCPrivateRecord{Name: rr.Name, Type: k.typ, Values: vals})
 			}
 		}
 	}
@@ -375,6 +601,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		s.listHealthChecks(w, r, caller)
 	case "GetHealthCheck":
 		s.getHealthCheck(w, r, p, caller)
+	case "UpdateHealthCheck":
+		s.writeMu.Lock()
+		s.updateHealthCheck(w, r, p, caller)
+		s.writeMu.Unlock()
+	case "GetHealthCheckStatus":
+		s.getHealthCheckStatus(w, r, p, caller)
 	case "DeleteHealthCheck":
 		s.writeMu.Lock()
 		s.deleteHealthCheck(w, r, p, caller)
@@ -568,9 +800,7 @@ func (s *Service) deleteHostedZone(w http.ResponseWriter, r *http.Request, _ *ga
 		writeR53Error(w, http.StatusInternalServerError, "InternalFailure", err.Error())
 		return
 	}
-	if z.PrivateZone {
-		s.notifyChange(caller.SessionID)
-	}
+	s.notifyChange(caller.SessionID)
 	now := time.Now().UTC().Format(time.RFC3339)
 	changeID, err := s.recordChange(r.Context(), caller, now)
 	if err != nil {
@@ -597,6 +827,10 @@ func (s *Service) changeRRSets(w http.ResponseWriter, r *http.Request, p *gatewa
 				ResourceRecordSet struct {
 					Name            string `xml:"Name"`
 					Type            string `xml:"Type"`
+					SetIdentifier   string `xml:"SetIdentifier"`
+					Weight          *int64 `xml:"Weight"`
+					Failover        string `xml:"Failover"`
+					HealthCheckId   string `xml:"HealthCheckId"`
 					TTL             int64  `xml:"TTL"`
 					ResourceRecords []struct {
 						Value string `xml:"Value"`
@@ -620,9 +854,9 @@ func (s *Service) changeRRSets(w http.ResponseWriter, r *http.Request, p *gatewa
 	}
 
 	next := append([]RecordSet(nil), z.Records...)
-	findIdx := func(name, typ string) int {
+	findIdx := func(name, typ, setID string) int {
 		for i, rr := range next {
-			if normalizeDomain(rr.Name) == name && strings.EqualFold(rr.Type, typ) {
+			if normalizeDomain(rr.Name) == name && strings.EqualFold(rr.Type, typ) && rr.SetIdentifier == setID {
 				return i
 			}
 		}
@@ -633,6 +867,9 @@ func (s *Service) changeRRSets(w http.ResponseWriter, r *http.Request, p *gatewa
 		act := strings.ToUpper(strings.TrimSpace(ch.Action))
 		rrName := normalizeDomain(ch.ResourceRecordSet.Name)
 		rrType := strings.ToUpper(strings.TrimSpace(ch.ResourceRecordSet.Type))
+		setID := strings.TrimSpace(ch.ResourceRecordSet.SetIdentifier)
+		failover := strings.ToUpper(strings.TrimSpace(ch.ResourceRecordSet.Failover))
+		hcID := strings.TrimSpace(ch.ResourceRecordSet.HealthCheckId)
 		if rrName == "" || rrType == "" {
 			writeR53Error(w, http.StatusBadRequest, "InvalidChangeBatch", "Record Name and Type are required")
 			return
@@ -652,8 +889,18 @@ func (s *Service) changeRRSets(w http.ResponseWriter, r *http.Request, p *gatewa
 		} else if ttl <= 0 {
 			ttl = defaultTTL
 		}
-		rr := RecordSet{Name: rrName, Type: rrType, TTL: ttl, Values: vals, AliasTarget: alias}
-		idx := findIdx(rrName, rrType)
+		rr := RecordSet{
+			Name:          rrName,
+			Type:          rrType,
+			TTL:           ttl,
+			SetIdentifier: setID,
+			Weight:        ch.ResourceRecordSet.Weight,
+			Failover:      failover,
+			HealthCheckId: hcID,
+			Values:        vals,
+			AliasTarget:   alias,
+		}
+		idx := findIdx(rrName, rrType, setID)
 		switch act {
 		case "CREATE":
 			if idx >= 0 {
@@ -684,9 +931,7 @@ func (s *Service) changeRRSets(w http.ResponseWriter, r *http.Request, p *gatewa
 		writeR53Error(w, http.StatusInternalServerError, "InternalFailure", err.Error())
 		return
 	}
-	if z.PrivateZone {
-		s.notifyChange(caller.SessionID)
-	}
+	s.notifyChange(caller.SessionID)
 	now := time.Now().UTC().Format(time.RFC3339)
 	changeID, err := s.recordChange(r.Context(), caller, now)
 	if err != nil {
@@ -735,6 +980,18 @@ func (s *Service) listRRSets(w http.ResponseWriter, r *http.Request, _ *gateway.
 		}
 		count++
 		fmt.Fprintf(&b, `<ResourceRecordSet><Name>%s</Name><Type>%s</Type>`, xmlEsc(rr.Name), xmlEsc(rr.Type))
+		if rr.SetIdentifier != "" {
+			fmt.Fprintf(&b, `<SetIdentifier>%s</SetIdentifier>`, xmlEsc(rr.SetIdentifier))
+		}
+		if rr.Weight != nil {
+			fmt.Fprintf(&b, `<Weight>%d</Weight>`, *rr.Weight)
+		}
+		if rr.Failover != "" {
+			fmt.Fprintf(&b, `<Failover>%s</Failover>`, xmlEsc(rr.Failover))
+		}
+		if rr.HealthCheckId != "" {
+			fmt.Fprintf(&b, `<HealthCheckId>%s</HealthCheckId>`, xmlEsc(rr.HealthCheckId))
+		}
 		if rr.AliasTarget != nil {
 			fmt.Fprintf(&b, `<AliasTarget><HostedZoneId>%s</HostedZoneId><DNSName>%s</DNSName><EvaluateTargetHealth>%t</EvaluateTargetHealth></AliasTarget>`,
 				xmlEsc(rr.AliasTarget.HostedZoneId), xmlEsc(rr.AliasTarget.DNSName), rr.AliasTarget.EvaluateTargetHealth)
@@ -876,10 +1133,14 @@ func healthCheckXML(hc HealthCheck) string {
 	if hc.ResourcePath != "" {
 		fmt.Fprintf(&cfg, `<ResourcePath>%s</ResourcePath>`, xmlEsc(hc.ResourcePath))
 	}
+	ver := hc.HealthCheckVersion
+	if ver <= 0 {
+		ver = 1
+	}
 	fmt.Fprintf(&cfg, `<RequestInterval>%d</RequestInterval><FailureThreshold>%d</FailureThreshold><Inverted>%t</Inverted><Disabled>%t</Disabled><EnableSNI>%t</EnableSNI>`,
 		hc.RequestInterval, hc.FailureThreshold, hc.Inverted, hc.Disabled, hc.EnableSNI)
-	return fmt.Sprintf(`<HealthCheck><Id>%s</Id><CallerReference>%s</CallerReference><HealthCheckConfig>%s</HealthCheckConfig><HealthCheckVersion>1</HealthCheckVersion></HealthCheck>`,
-		xmlEsc(hc.ID), xmlEsc(hc.CallerReference), cfg.String())
+	return fmt.Sprintf(`<HealthCheck><Id>%s</Id><CallerReference>%s</CallerReference><HealthCheckConfig>%s</HealthCheckConfig><HealthCheckVersion>%d</HealthCheckVersion></HealthCheck>`,
+		xmlEsc(hc.ID), xmlEsc(hc.CallerReference), cfg.String(), ver)
 }
 
 func (s *Service) createHealthCheck(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) {
@@ -963,6 +1224,96 @@ func (s *Service) getHealthCheck(w http.ResponseWriter, r *http.Request, _ *gate
 		return
 	}
 	writeR53XML(w, http.StatusOK, fmt.Sprintf(`<GetHealthCheckResponse xmlns="%s">%s</GetHealthCheckResponse>`, xmlNS, healthCheckXML(hc)))
+}
+
+func (s *Service) updateHealthCheck(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) {
+	id := s.extractHCIDFromPath(r.URL.Path)
+	var hc HealthCheck
+	ok, err := s.ec2Store.Get(r.Context(), caller.SessionID, hcKind, id, &hc)
+	if err != nil || !ok || hc.AccountID != caller.AccountID {
+		writeR53Error(w, http.StatusNotFound, "NoSuchHealthCheck", "No health check found with ID: "+id)
+		return
+	}
+	var req struct {
+		HealthCheckVersion       *int    `xml:"HealthCheckVersion"`
+		IPAddress                *string `xml:"IPAddress"`
+		FullyQualifiedDomainName *string `xml:"FullyQualifiedDomainName"`
+		Port                     *int    `xml:"Port"`
+		ResourcePath             *string `xml:"ResourcePath"`
+		FailureThreshold         *int    `xml:"FailureThreshold"`
+		Inverted                 *bool   `xml:"Inverted"`
+		Disabled                 *bool   `xml:"Disabled"`
+		EnableSNI                *bool   `xml:"EnableSNI"`
+	}
+	if err := xml.Unmarshal(p.RawBody, &req); err != nil {
+		writeR53Error(w, http.StatusBadRequest, "MalformedInput", err.Error())
+		return
+	}
+	if req.IPAddress != nil {
+		hc.IPAddress = strings.TrimSpace(*req.IPAddress)
+	}
+	if req.FullyQualifiedDomainName != nil {
+		hc.FullyQualifiedDomainName = strings.TrimSpace(*req.FullyQualifiedDomainName)
+	}
+	if req.Port != nil && *req.Port > 0 {
+		hc.Port = *req.Port
+	}
+	if req.ResourcePath != nil {
+		hc.ResourcePath = strings.TrimSpace(*req.ResourcePath)
+	}
+	if req.FailureThreshold != nil && *req.FailureThreshold > 0 {
+		hc.FailureThreshold = *req.FailureThreshold
+	}
+	if req.Inverted != nil {
+		hc.Inverted = *req.Inverted
+	}
+	if req.Disabled != nil {
+		hc.Disabled = *req.Disabled
+	}
+	if req.EnableSNI != nil {
+		hc.EnableSNI = *req.EnableSNI
+	}
+	if hc.HealthCheckVersion <= 0 {
+		hc.HealthCheckVersion = 1
+	}
+	hc.HealthCheckVersion++
+	if err := s.ec2Store.Put(r.Context(), caller.SessionID, caller.AccountID, globalReg, hcKind, hc.ID, hc); err != nil {
+		writeR53Error(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+		return
+	}
+	s.notifyChange(caller.SessionID)
+	writeR53XML(w, http.StatusOK, fmt.Sprintf(`<UpdateHealthCheckResponse xmlns="%s">%s</UpdateHealthCheckResponse>`, xmlNS, healthCheckXML(hc)))
+}
+
+func (s *Service) getHealthCheckStatus(w http.ResponseWriter, r *http.Request, _ *gateway.ParsedRequest, caller *sts.CallerIdentity) {
+	id := s.extractHCIDFromPath(r.URL.Path)
+	var hc HealthCheck
+	ok, err := s.ec2Store.Get(r.Context(), caller.SessionID, hcKind, id, &hc)
+	if err != nil || !ok || hc.AccountID != caller.AccountID {
+		writeR53Error(w, http.StatusNotFound, "NoSuchHealthCheck", "No health check found with ID: "+id)
+		return
+	}
+	statusText := "Success: Pending initial probe"
+	checkedTime := time.Now().UTC().Format(time.RFC3339)
+	s.mu.RLock()
+	prober := s.prober
+	s.mu.RUnlock()
+	if prober != nil {
+		if st, found := prober.Status(caller.SessionID, id); found {
+			statusText = st.Status
+			if st.CheckedTime != "" {
+				checkedTime = st.CheckedTime
+			}
+		}
+	}
+	targetIP := hc.IPAddress
+	if targetIP == "" {
+		targetIP = hc.FullyQualifiedDomainName
+	}
+	writeR53XML(w, http.StatusOK, fmt.Sprintf(
+		`<GetHealthCheckStatusResponse xmlns="%s"><HealthCheckObservations><HealthCheckObservation><Region>us-east-1</Region><IPAddress>%s</IPAddress><StatusReport><Status>%s</Status><CheckedTime>%s</CheckedTime></StatusReport></HealthCheckObservation></HealthCheckObservations></GetHealthCheckStatusResponse>`,
+		xmlNS, xmlEsc(targetIP), xmlEsc(statusText), xmlEsc(checkedTime),
+	))
 }
 
 func (s *Service) deleteHealthCheck(w http.ResponseWriter, r *http.Request, _ *gateway.ParsedRequest, caller *sts.CallerIdentity) {

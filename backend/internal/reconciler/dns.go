@@ -44,6 +44,7 @@ func sanitizeTXTValue(raw string) string {
 // validates it with dnsmasq --test before swapping, and restarts dnsmasq only if the config changed.
 func buildRoute53DNSScript(records []Route53Record) string {
 	var lines []string
+	seenCNAME := map[string]bool{}
 	for _, rr := range records {
 		host, ok := sanitizeDNSHost(rr.Name)
 		if !ok {
@@ -64,7 +65,8 @@ func buildRoute53DNSScript(records []Route53Record) string {
 			}
 		case "CNAME":
 			if len(rr.Values) > 0 {
-				if target, ok := sanitizeDNSHost(rr.Values[0]); ok {
+				if target, ok := sanitizeDNSHost(rr.Values[0]); ok && target != host && !seenCNAME[host] {
+					seenCNAME[host] = true
 					lines = append(lines, fmt.Sprintf("cname=%s,%s", host, target))
 				}
 			}
