@@ -1,6 +1,7 @@
 package ecs
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -8,12 +9,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"path"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
@@ -189,6 +194,245 @@ func computeAllowRouterPorts(sgs []ec2cp.SecurityGroup, sgIDs []string) []int {
 	return out
 }
 
+func validateSafeMountPath(p string) (string, error) {
+	if p == "" || !strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("containerPath must be an absolute path")
+	}
+	if strings.ContainsAny(p, "\\:\x00") {
+		return "", fmt.Errorf("containerPath contains invalid characters")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("containerPath must not contain '..'")
+		}
+	}
+	cleaned := path.Clean(p)
+	if !strings.HasPrefix(cleaned, "/") || strings.Contains(cleaned, "..") {
+		return "", fmt.Errorf("containerPath is invalid")
+	}
+	return cleaned, nil
+}
+
+func validateRootDirectory(rootDir string) error {
+	if rootDir == "" {
+		return nil
+	}
+	if strings.ContainsAny(rootDir, "\\:\x00") {
+		return fmt.Errorf("efsVolumeConfiguration.rootDirectory contains invalid characters")
+	}
+	for _, seg := range strings.Split(rootDir, "/") {
+		if seg == ".." {
+			return fmt.Errorf("efsVolumeConfiguration.rootDirectory must not contain '..'")
+		}
+	}
+	return nil
+}
+
+func (s *Service) efsExistsInStore(ctx context.Context, sid, acct, reg, fsID string) bool {
+	if s.ec2Store == nil || !strings.HasPrefix(fsID, "fs-") || ec2cp.ValidateSafeID(fsID) != nil {
+		return false
+	}
+	type efsMT struct {
+		FileSystemId string `json:"FileSystemId"`
+		OwnerId      string `json:"OwnerId"`
+		Region       string `json:"_region"`
+	}
+	mts, err := ec2cp.ListTypedByAccount[efsMT](ctx, s.ec2Store, sid, acct, "efs_mount_target")
+	if err != nil {
+		return false
+	}
+	for _, mt := range mts {
+		if mt.FileSystemId == fsID && mt.OwnerId == acct && mt.Region == reg {
+			return true
+		}
+	}
+	return false
+}
+
+func allocateECSPublicIP(used map[string]bool) string {
+	for i := 2; i < 255; i++ {
+		cand := fmt.Sprintf("198.51.100.%d", i)
+		if !used[cand] {
+			return cand
+		}
+	}
+	return ""
+}
+
+func (s *Service) callGatewaySigned(ctx context.Context, gw *gateway.Gateway, creds *sts.CallerIdentity, reg, service, target string, body []byte) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(gateway.WithInternalCall(ctx), http.MethodPost, "/", bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+	req.Header.Set("X-Amz-Target", target)
+	if creds.SessionToken != "" {
+		req.Header.Set("X-Amz-Security-Token", creds.SessionToken)
+	}
+	gateway.SignRequestV4(req, body, creds.AccessKeyID, creds.SecretAccessKey, reg, service, time.Now().UTC())
+	rr := httptest.NewRecorder()
+	gw.ServeHTTP(rr, req)
+	return rr.Code, rr.Body.Bytes(), nil
+}
+
+func (s *Service) resolveContainerSecrets(ctx context.Context, sid, acct, reg, taskID string, td TaskDefinition, secrets []Secret) ([]string, error) {
+	if len(secrets) == 0 {
+		return nil, nil
+	}
+	if td.ExecutionRoleArn == "" {
+		return nil, fmt.Errorf("executionRoleArn is required to resolve container secrets")
+	}
+	if !roleBelongsToAccount(td.ExecutionRoleArn, acct) {
+		return nil, fmt.Errorf("executionRoleArn must belong to account %s", acct)
+	}
+	gw := s.getGateway()
+	if gw == nil {
+		return nil, fmt.Errorf("gateway unavailable to resolve secrets")
+	}
+	if s.stsSvc == nil {
+		return nil, fmt.Errorf("STS unavailable to assume executionRoleArn")
+	}
+	svcCaller := &sts.CallerIdentity{
+		SessionID:    sid,
+		AccountID:    acct,
+		PrincipalARN: "ecs-tasks.amazonaws.com",
+	}
+	execCreds, err := s.stsSvc.AssumeRoleInternal(ctx, svcCaller, td.ExecutionRoleArn, taskID+"-exec", "", "", 900)
+	if err != nil || execCreds == nil {
+		return nil, fmt.Errorf("unable to assume executionRoleArn for secrets")
+	}
+
+	out := make([]string, 0, len(secrets))
+	for _, sec := range secrets {
+		if strings.TrimSpace(sec.Name) == "" || strings.TrimSpace(sec.ValueFrom) == "" {
+			return nil, fmt.Errorf("secret entry missing name or valueFrom")
+		}
+		vf := strings.TrimSpace(sec.ValueFrom)
+		if strings.HasPrefix(vf, "arn:aws:secretsmanager:") || strings.HasPrefix(vf, "arn:aws-us-gov:secretsmanager:") {
+			parts := strings.Split(vf, ":")
+			if len(parts) < 7 {
+				return nil, fmt.Errorf("invalid Secrets Manager ARN for secret %s", sec.Name)
+			}
+			secReg := parts[3]
+			secAcct := parts[4]
+			if secAcct != acct {
+				return nil, fmt.Errorf("cross-account secret denied for secret %s", sec.Name)
+			}
+			if secReg == "" {
+				secReg = reg
+			}
+			secretARN := strings.Join(parts[:7], ":")
+			var jsonKey, versionStage, versionID string
+			if len(parts) >= 8 {
+				jsonKey = parts[7]
+			}
+			if len(parts) >= 9 {
+				versionStage = parts[8]
+			}
+			if len(parts) >= 10 {
+				versionID = parts[9]
+			}
+			if err := s.evalActions(ctx, sid, acct, secAcct, secReg, td.ExecutionRoleArn, []string{"secretsmanager:GetSecretValue"}, secretARN); err != nil {
+				return nil, fmt.Errorf("access denied resolving secret %s", sec.Name)
+			}
+			payload := map[string]any{"SecretId": secretARN}
+			if versionStage != "" {
+				payload["VersionStage"] = versionStage
+			}
+			if versionID != "" {
+				payload["VersionId"] = versionID
+			}
+			rawReq, _ := json.Marshal(payload)
+			code, rawResp, err := s.callGatewaySigned(ctx, gw, execCreds, secReg, "secretsmanager", "secretsmanager.GetSecretValue", rawReq)
+			if err != nil || code < 200 || code >= 300 {
+				return nil, fmt.Errorf("failed fetching secret %s (status %d)", sec.Name, code)
+			}
+			var smResp struct {
+				SecretString string `json:"SecretString"`
+				SecretBinary string `json:"SecretBinary"`
+			}
+			if err := json.Unmarshal(rawResp, &smResp); err != nil {
+				return nil, fmt.Errorf("invalid Secrets Manager response for secret %s", sec.Name)
+			}
+			val := smResp.SecretString
+			if val == "" && smResp.SecretBinary != "" {
+				decoded, decErr := base64.StdEncoding.DecodeString(smResp.SecretBinary)
+				if decErr != nil {
+					return nil, fmt.Errorf("invalid SecretBinary for secret %s", sec.Name)
+				}
+				val = string(decoded)
+			}
+			if jsonKey != "" {
+				var obj map[string]any
+				if err := json.Unmarshal([]byte(val), &obj); err != nil {
+					return nil, fmt.Errorf("secret %s is not valid JSON for key extraction", sec.Name)
+				}
+				rawField, exists := obj[jsonKey]
+				if !exists {
+					return nil, fmt.Errorf("json key missing for secret %s", sec.Name)
+				}
+				switch v := rawField.(type) {
+				case string:
+					val = v
+				default:
+					enc, _ := json.Marshal(v)
+					val = string(enc)
+				}
+			}
+			out = append(out, sec.Name+"="+val)
+		} else {
+			// SSM Parameter Store: full ARN or plain parameter name.
+			secReg := reg
+			secAcct := acct
+			paramName := vf
+			paramARN := fmt.Sprintf("arn:aws:ssm:%s:%s:parameter/%s", secReg, secAcct, strings.TrimPrefix(paramName, "/"))
+			if strings.HasPrefix(vf, "arn:") {
+				parts := strings.SplitN(vf, ":", 6)
+				if len(parts) < 6 || parts[2] != "ssm" || !strings.HasPrefix(parts[5], "parameter/") {
+					return nil, fmt.Errorf("invalid SSM parameter ARN for secret %s", sec.Name)
+				}
+				secReg = parts[3]
+				secAcct = parts[4]
+				if secAcct != acct {
+					return nil, fmt.Errorf("cross-account SSM parameter denied for secret %s", sec.Name)
+				}
+				if secReg == "" {
+					secReg = reg
+				}
+				paramARN = vf
+				paramName = strings.TrimPrefix(parts[5], "parameter/")
+				if !strings.HasPrefix(paramName, "/") && strings.Contains(paramName, "/") {
+					paramName = "/" + paramName
+				}
+			}
+			if err := s.evalActions(ctx, sid, acct, secAcct, secReg, td.ExecutionRoleArn, []string{"ssm:GetParameter"}, paramARN); err != nil {
+				return nil, fmt.Errorf("access denied resolving secret %s", sec.Name)
+			}
+			fetchSSM := func(name string) (int, []byte, error) {
+				rawReq, _ := json.Marshal(map[string]any{"Name": name, "WithDecryption": true})
+				return s.callGatewaySigned(ctx, gw, execCreds, secReg, "ssm", "AmazonSSM.GetParameter", rawReq)
+			}
+			code, rawResp, err := fetchSSM(paramName)
+			if err == nil && code == http.StatusBadRequest && strings.HasPrefix(vf, "arn:") && !strings.HasPrefix(paramName, "/") && strings.Contains(string(rawResp), "ParameterNotFound") {
+				code, rawResp, err = fetchSSM("/" + paramName)
+			}
+			if err != nil || code < 200 || code >= 300 {
+				return nil, fmt.Errorf("failed fetching SSM parameter for secret %s (status %d)", sec.Name, code)
+			}
+			var ssmResp struct {
+				Parameter struct {
+					Value string `json:"Value"`
+				} `json:"Parameter"`
+			}
+			if err := json.Unmarshal(rawResp, &ssmResp); err != nil {
+				return nil, fmt.Errorf("invalid SSM response for secret %s", sec.Name)
+			}
+			out = append(out, sec.Name+"="+ssmResp.Parameter.Value)
+		}
+	}
+	return out, nil
+}
+
 func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster Cluster, td TaskDefinition, netCfg NetworkConfiguration, svcName string, lbs []LoadBalancerConfig, group string, enableExec bool) (Task, error) {
 	if s.isStopped(sid) {
 		return Task{}, fmt.Errorf("session %s stopped", sid)
@@ -197,18 +441,18 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 	taskID := randHex(16)
 	taskARN := fmt.Sprintf("arn:aws:ecs:%s:%s:task/%s/%s", reg, acct, cluster.ClusterName, taskID)
 	task := Task{
-		TaskArn:           taskARN,
-		ClusterArn:        cluster.ClusterArn,
-		TaskDefinitionArn: td.TaskDefinitionArn,
-		Group:             group,
-		LaunchType:        "FARGATE",
-		LastStatus:        "PROVISIONING",
+		TaskArn:              taskARN,
+		ClusterArn:           cluster.ClusterArn,
+		TaskDefinitionArn:    td.TaskDefinitionArn,
+		Group:                group,
+		LaunchType:           "FARGATE",
+		LastStatus:           "PROVISIONING",
 		DesiredStatus:        "RUNNING",
 		EnableExecuteCommand: enableExec,
 		CreatedAt:            now,
-		AccountID:         acct,
-		Region:            reg,
-		ServiceName:       svcName,
+		AccountID:            acct,
+		Region:               reg,
+		ServiceName:          svcName,
 	}
 
 	failTask := func(reason string) (Task, error) {
@@ -227,9 +471,9 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		return failTask("ResourceInitializationError: taskRoleArn must belong to account " + acct)
 	}
 
-	// Resolve VPC subnet & allocate private IP.
+	// Resolve VPC subnet & allocate private IP (and optional public IP).
 	network := "aws-arena-mgmt"
-	var ip, routerIP, vpcID, subID string
+	var ip, pubIP, routerIP, vpcID, subID string
 	var dns, sgIDs []string
 	if netCfg.AwsvpcConfiguration != nil && len(netCfg.AwsvpcConfiguration.Subnets) > 0 && s.ec2Store != nil {
 		subID = netCfg.AwsvpcConfiguration.Subnets[0]
@@ -241,6 +485,7 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		}
 		vpcID = sub.VpcID
 		routerIP = sub.RouterIP
+		task.AvailabilityZone = sub.AvailabilityZone
 		if routerIP != "" {
 			dns = []string{routerIP}
 		}
@@ -259,12 +504,25 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		s.ipMu.Lock()
 		used := s.ec2Store.UsedSubnetIPs(ctx, sid, subID)
 		existingTasks, _ := s.store.ListTasks(ctx, sid, "")
+		usedPub := map[string]bool{}
 		for _, t := range existingTasks {
 			if t.SubnetID == subID && t.LastStatus != "STOPPED" && t.PrivateIP != "" {
 				used[t.PrivateIP] = true
 			}
+			if t.LastStatus != "STOPPED" && t.PublicIP != "" {
+				usedPub[t.PublicIP] = true
+			}
 		}
 		allocIP, err := ec2cp.AllocateNextIP(sub.CidrBlock, used)
+		if err == nil && strings.EqualFold(netCfg.AwsvpcConfiguration.AssignPublicIp, "ENABLED") {
+			eips, _ := ec2cp.ListTyped[ec2cp.ElasticIP](ctx, s.ec2Store, sid, "eip")
+			for _, e := range eips {
+				if e.PublicIP != "" {
+					usedPub[e.PublicIP] = true
+				}
+			}
+			pubIP = allocateECSPublicIP(usedPub)
+		}
 		s.ipMu.Unlock()
 		if err != nil {
 			return failTask("ResourceInitializationError: " + err.Error())
@@ -272,9 +530,47 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		ip = allocIP
 		network = fmt.Sprintf("aws-arena-%s-%s", sid, subID)
 		task.PrivateIP = ip
+		task.PublicIP = pubIP
 		task.SubnetID = subID
 		task.VpcID = vpcID
 		task.SecurityGroupIDs = sgIDs
+		attDetails := []KeyValuePair{
+			{Name: "subnetId", Value: subID},
+			{Name: "networkInterfaceId", Value: "eni-" + taskID[:8]},
+			{Name: "privateIPv4Address", Value: ip},
+		}
+		if pubIP != "" {
+			attDetails = append(attDetails, KeyValuePair{Name: "publicIPv4Address", Value: pubIP})
+		}
+		task.Attachments = []TaskAttachment{{
+			ID:      "att-" + taskID[:8],
+			Type:    "ElasticNetworkInterface",
+			Status:  "ATTACHED",
+			Details: attDetails,
+		}}
+	} else if netCfg.AwsvpcConfiguration != nil && strings.EqualFold(netCfg.AwsvpcConfiguration.AssignPublicIp, "ENABLED") {
+		s.ipMu.Lock()
+		existingTasks, _ := s.store.ListTasks(ctx, sid, "")
+		usedPub := map[string]bool{}
+		for _, t := range existingTasks {
+			if t.LastStatus != "STOPPED" && t.PublicIP != "" {
+				usedPub[t.PublicIP] = true
+			}
+		}
+		pubIP = allocateECSPublicIP(usedPub)
+		s.ipMu.Unlock()
+		task.PublicIP = pubIP
+		if pubIP != "" {
+			task.Attachments = []TaskAttachment{{
+				ID:     "att-" + taskID[:8],
+				Type:   "ElasticNetworkInterface",
+				Status: "ATTACHED",
+				Details: []KeyValuePair{
+					{Name: "networkInterfaceId", Value: "eni-" + taskID[:8]},
+					{Name: "publicIPv4Address", Value: pubIP},
+				},
+			}}
+		}
 	}
 
 	// Validate ECR pull permissions & reachability before launching containers.
@@ -318,10 +614,74 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		}
 	}
 
-	// Build shared environment & taskRoleArn temporary ASIA credentials.
+	// Build volume lookup and validate EFS volumes & mount points before launching any container.
+	volByName := make(map[string]Volume, len(td.Volumes))
+	for _, v := range td.Volumes {
+		if v.Name != "" {
+			volByName[v.Name] = v
+		}
+	}
+	containerBinds := make([][]string, len(td.ContainerDefinitions))
+	ensuredVols := map[string]bool{}
+	for i, cd := range td.ContainerDefinitions {
+		for _, mp := range cd.MountPoints {
+			vol, ok := volByName[mp.SourceVolume]
+			if !ok {
+				return failTask("ResourceInitializationError: mountPoint references unknown volume: " + mp.SourceVolume)
+			}
+			if vol.EFSVolumeConfiguration == nil {
+				continue
+			}
+			cPath, err := validateSafeMountPath(mp.ContainerPath)
+			if err != nil {
+				return failTask("ResourceInitializationError: " + err.Error())
+			}
+			efsCfg := vol.EFSVolumeConfiguration
+			if err := validateRootDirectory(efsCfg.RootDirectory); err != nil {
+				return failTask("ResourceInitializationError: " + err.Error())
+			}
+			if !s.efsExistsInStore(ctx, sid, acct, reg, efsCfg.FileSystemId) {
+				return failTask("ResourceInitializationError: EFS file system not found in account/region: " + efsCfg.FileSystemId)
+			}
+			volName := fmt.Sprintf("aws-arena-efs-%s-%s", sid, efsCfg.FileSystemId)
+			if s.docker != nil && !ensuredVols[volName] {
+				if err := s.docker.EnsureVolume(ctx, volName, map[string]string{
+					"aws-arena.session": sid,
+					"aws-arena.role":    "efs",
+					"aws-arena.efs":     efsCfg.FileSystemId,
+				}); err != nil {
+					return failTask("ResourceInitializationError: failed to prepare EFS volume " + efsCfg.FileSystemId)
+				}
+				ensuredVols[volName] = true
+			}
+			bind := volName + ":" + cPath
+			if mp.ReadOnly {
+				bind += ":ro"
+			}
+			containerBinds[i] = append(containerBinds[i], bind)
+		}
+	}
+
+	// Resolve ContainerDefinition.Secrets via ExecutionRoleArn before launching containers.
+	// Resolved secret values are NEVER logged or persisted in task state.
+	resolvedSecrets := make([][]string, len(td.ContainerDefinitions))
+	for i, cd := range td.ContainerDefinitions {
+		if len(cd.Secrets) == 0 {
+			continue
+		}
+		secEnv, err := s.resolveContainerSecrets(ctx, sid, acct, reg, taskID, td, cd.Secrets)
+		if err != nil {
+			return failTask("ResourceInitializationError: " + err.Error())
+		}
+		resolvedSecrets[i] = secEnv
+	}
+
+	// Build shared environment, metadata v4 token, & taskRoleArn temporary ASIA credentials.
+	metaToken := randHex(16)
 	baseEnv := []string{
 		"AWS_REGION=" + reg,
 		"AWS_DEFAULT_REGION=" + reg,
+		"ECS_CONTAINER_METADATA_URI_V4=http://169.254.170.2/v4/" + metaToken,
 	}
 	if routerIP != "" {
 		baseEnv = append(baseEnv, "AWS_ENDPOINT_URL=http://"+routerIP+":4568")
@@ -340,23 +700,35 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 			return failTask(fmt.Sprintf("ResourceInitializationError: unable to assume taskRoleArn %s: %v", td.TaskRoleArn, err))
 		}
 		credToken = randHex(16)
+		exp := time.Now().UTC().Add(time.Hour)
 		s.credsMu.Lock()
 		s.taskCreds[credToken] = taskCredEntry{
 			SessionID:  sid,
+			TaskARN:    taskARN,
+			TaskIP:     ip,
 			RoleARN:    td.TaskRoleArn,
 			Creds:      creds,
-			Expiration: time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
-			ExpiresAt:  time.Now().UTC().Add(time.Hour),
+			Expiration: exp.Format(time.RFC3339),
+			ExpiresAt:  exp,
 		}
 		s.taskCredToken[taskARN] = credToken
 		s.credsMu.Unlock()
-		baseEnv = append(baseEnv,
-			"AWS_ACCESS_KEY_ID="+creds.AccessKeyID,
-			"AWS_SECRET_ACCESS_KEY="+creds.SecretAccessKey,
-			"AWS_SESSION_TOKEN="+creds.SessionToken,
-			"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/internal/ecs/credentials/"+credToken,
-		)
+		// Omit static AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN so SDKs use 169.254.170.2.
+		baseEnv = append(baseEnv, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/v2/credentials/"+credToken)
 	}
+	s.credsMu.Lock()
+	s.taskMeta[metaToken] = taskMetaEntry{
+		SessionID:        sid,
+		TaskARN:          taskARN,
+		TaskIP:           ip,
+		Cluster:          cluster.ClusterArn,
+		Family:           td.Family,
+		Revision:         td.Revision,
+		AvailabilityZone: task.AvailabilityZone,
+		LaunchType:       task.LaunchType,
+	}
+	s.taskMetaToken[taskARN] = metaToken
+	s.credsMu.Unlock()
 
 	// Determine log configuration permission if awslogs is requested.
 	var logGroup, logStream string
@@ -406,6 +778,9 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		for _, kv := range cd.Environment {
 			env = append(env, kv.Name+"="+kv.Value)
 		}
+		if len(resolvedSecrets[i]) > 0 {
+			env = append(env, resolvedSecrets[i]...)
+		}
 		mem := taskMem
 		if cd.Memory > 0 {
 			mem = int64(cd.Memory) * 1024 * 1024
@@ -417,8 +792,10 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		spec := dockerctl.ContainerSpec{
 			Name:        name,
 			Image:       cd.Image,
+			Entrypoint:  cd.EntryPoint,
 			Cmd:         cd.Command,
 			Env:         env,
+			Binds:       containerBinds[i],
 			CapDrop:     []string{"ALL"},
 			CapAdd:      []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID", "NET_BIND_SERVICE"},
 			SecurityOpt: []string{"no-new-privileges"},
@@ -468,8 +845,8 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		}
 		task.ContainerIDs = append(task.ContainerIDs, cid)
 		var nis []NetworkInterface
-		if ip != "" {
-			nis = []NetworkInterface{{AttachmentId: "eni-" + taskID[:8], PrivateIpv4Address: ip}}
+		if ip != "" || pubIP != "" {
+			nis = []NetworkInterface{{AttachmentId: "eni-" + taskID[:8], PrivateIpv4Address: ip, PublicIpv4Address: pubIP}}
 		}
 		task.Containers = append(task.Containers, TaskContainer{
 			ContainerArn:      fmt.Sprintf("arn:aws:ecs:%s:%s:container/%s/%s/%d", reg, acct, cluster.ClusterName, taskID, i),
@@ -480,6 +857,29 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 			NetworkInterfaces: nis,
 		})
 	}
+
+	s.credsMu.Lock()
+	if ce, ok := s.taskCreds[credToken]; ok {
+		ce.TaskIP = ip
+		s.taskCreds[credToken] = ce
+	}
+	if me, ok := s.taskMeta[metaToken]; ok {
+		me.TaskIP = ip
+		me.DockerID = primaryCID
+		if len(td.ContainerDefinitions) > 0 {
+			me.ContainerName = td.ContainerDefinitions[0].Name
+			me.Image = td.ContainerDefinitions[0].Image
+		}
+		me.Labels = map[string]string{
+			"com.amazonaws.ecs.cluster":        cluster.ClusterArn,
+			"com.amazonaws.ecs.task-arn":       taskARN,
+			"com.amazonaws.ecs.task-definition-family":  td.Family,
+			"com.amazonaws.ecs.task-definition-version": fmt.Sprintf("%d", td.Revision),
+		}
+		me.Containers = append([]TaskContainer(nil), task.Containers...)
+		s.taskMeta[metaToken] = me
+	}
+	s.credsMu.Unlock()
 
 	if s.isStopped(sid) {
 		for _, cid := range task.ContainerIDs {

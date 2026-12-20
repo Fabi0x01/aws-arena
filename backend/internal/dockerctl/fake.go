@@ -211,6 +211,9 @@ func (f *FakeClient) RunContainer(_ context.Context, spec ContainerSpec) (string
 	if id == "" {
 		id = fmt.Sprintf("ctr-%d", f.Seq)
 	}
+	if spec.Entrypoint != nil {
+		spec.Entrypoint = append([]string(nil), spec.Entrypoint...)
+	}
 	f.Containers[id] = spec
 	return id, nil
 }

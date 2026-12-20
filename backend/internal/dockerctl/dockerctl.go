@@ -20,6 +20,7 @@ import (
 type ContainerSpec struct {
 	Name        string
 	Image       string
+	Entrypoint  []string
 	Cmd         []string
 	Env         []string
 	Labels      map[string]string
@@ -175,6 +176,9 @@ func (c *MobyClient) RunContainer(ctx context.Context, spec ContainerSpec) (stri
 		"Env":        spec.Env,
 		"Labels":     spec.Labels,
 		"HostConfig": hostCfg,
+	}
+	if len(spec.Entrypoint) > 0 {
+		payload["Entrypoint"] = spec.Entrypoint
 	}
 	if len(exposed) > 0 {
 		payload["ExposedPorts"] = exposed

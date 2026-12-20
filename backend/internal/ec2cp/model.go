@@ -171,6 +171,7 @@ type Instance struct {
 	DisableApiTermination bool              `json:"disable_api_termination,omitempty"`
 	State                 string            `json:"state"`               // running, stopped, terminated
 	ContainerID           string            `json:"container_id,omitempty"`
+	LaunchTime            string            `json:"launch_time,omitempty"`
 	Tags                  map[string]string `json:"tags,omitempty"`
 }
 

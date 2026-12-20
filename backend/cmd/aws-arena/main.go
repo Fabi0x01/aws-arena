@@ -201,6 +201,7 @@ func main() {
 	var ecrSvc *ecr.Service
 	var ecsSvc *ecs.Service
 	var eksSvc *eks.Service
+	var asgSvc *autoscaling.Service
 	var route53Svc *route53.Service
 	var wafAssocSvc *wafassoc.Service
 	var sniCertMu sync.Mutex
@@ -223,6 +224,9 @@ func main() {
 		_ = lambdaPool.StopSession(ctx, sid)
 		if ecsSvc != nil {
 			_ = ecsSvc.StopSession(ctx, sid)
+		}
+		if asgSvc != nil {
+			asgSvc.StopSession(sid)
 		}
 		if eksSvc != nil {
 			_ = eksSvc.StopSession(ctx, sid)
@@ -352,7 +356,8 @@ func main() {
 		}
 		return out
 	})
-	asgSvc := autoscaling.NewService(ec2Store, elbv2Svc)
+	asgSvc = autoscaling.NewService(ec2Store, elbv2Svc)
+	asgSvc.SetTargetHealthChecker(asgHealthAdapter{elb: elbv2Svc})
 	asgSvc.SetOnReconcile(func(sid string) {
 		go func() { _ = rec.ReconcileNow(ctx, sid) }()
 	})
@@ -400,6 +405,9 @@ func main() {
 	internalGW.SetSCPLookup(scpLookup)
 	internalGW.SetAccountValidator(acctValidator)
 	internalGW.SetResponseTransform(respTransform)
+	ecsSvc.SetGateway(gw)
+	ecsSvc.SetTunnelTokenFunc(rec.TunnelToken)
+	asgSvc.SetGateway(gw)
 
 	seedCaller := func(sid string) *sts.CallerIdentity {
 		defaultCallersMu.RLock()
@@ -1029,6 +1037,9 @@ func main() {
 		OnSessionStarted: func(sess *arena.Session) string {
 			ecsSvc.SetAirGapped(sess.AirGapped)
 			ecsSvc.StartSession(sess.ID)
+			if asgSvc != nil {
+				asgSvc.StartSession(sess.ID)
+			}
 			if eventBridge != nil {
 				eventBridge.StartSession(sess.ID)
 			}
@@ -1299,6 +1310,8 @@ func main() {
 	internalMux.HandleFunc("/internal/eks/authenticate/{session}/{cluster}/{secret}", eksSvc.HandleTokenReview)
 	internalMux.HandleFunc("/internal/eks/authenticate/{session}/{cluster}", eksSvc.HandleTokenReview)
 	internalMux.HandleFunc("/internal/eks/authenticate", eksSvc.HandleTokenReview)
+	internalMux.HandleFunc("/v2/credentials/", ecsSvc.HandleContainerCredentials)
+	internalMux.HandleFunc("/v4/", ecsSvc.HandleTaskMetadataV4)
 	internalMux.HandleFunc("/internal/ecs/credentials/", ecsSvc.HandleContainerCredentials)
 	internalMux.Handle("/", internalGW)
 
@@ -1400,6 +1413,22 @@ func main() {
 	}()
 	log.Printf("AWS Arena Portal & Console router listening on :8080")
 	log.Fatal(http.ListenAndServe(":8080", hostRouter))
+}
+
+type asgHealthAdapter struct {
+	elb *elbv2.Service
+}
+
+func (a asgHealthAdapter) CheckTargetGroupHealth(ctx context.Context, sid, acct, reg, tgARN string) ([]autoscaling.TargetHealth, error) {
+	descs, err := a.elb.GetTargetGroupHealth(ctx, sid, acct, reg, tgARN)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]autoscaling.TargetHealth, 0, len(descs))
+	for _, d := range descs {
+		out = append(out, autoscaling.TargetHealth{TargetID: d.TargetID, State: d.State})
+	}
+	return out, nil
 }
 
 func matchTLSDomain(pattern, host string) bool {

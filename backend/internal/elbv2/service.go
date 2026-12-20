@@ -207,6 +207,16 @@ func (s *Service) ValidateTargetGroup(ctx context.Context, sid, acct, reg, tgARN
 	return nil
 }
 
+// GetTargetGroupHealth evaluates target health for a TargetGroup owned by acct/reg.
+func (s *Service) GetTargetGroupHealth(ctx context.Context, sid, acct, reg, tgARN string) ([]TargetHealthDesc, error) {
+	var tg TargetGroup
+	ok, err := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+	if err != nil || !ok || !ownsAccount(tg.AccountID, acct) || (reg != "" && tg.Region != "" && tg.Region != reg) {
+		return nil, fmt.Errorf("target group not found: %s", tgARN)
+	}
+	return s.EvaluateTargetHealth(ctx, sid, tg), nil
+}
+
 // RegisterASGInstance registers an Auto Scaling EC2 instance with either an IP-type or instance-type TargetGroup.
 func (s *Service) RegisterASGInstance(ctx context.Context, sid, acct, reg, tgARN, instanceID, ip string) error {
 	s.tgMu.Lock()
