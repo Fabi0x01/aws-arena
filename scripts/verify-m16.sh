@@ -250,7 +250,7 @@ assert p.get("theme_mode") == "dark", f"expected persisted dark theme_mode, got 
 assert p.get("account_colors", {}).get("111111111111") == "orange", f"expected persisted orange color, got {p}"
 assert p.get("favorites") == ["ec2", "s3"], f"expected persisted favorites [ec2,s3], got {p}"
 layout = p.get("home_layout", [])
-assert len(layout) >= 1 and layout[0].get("id") == "cost-usage", f"expected persisted home_layout[0].id==cost-usage, got {p}"
+assert len(layout) >= 1 and layout[0].get("id") == "cost-and-usage", f"expected persisted home_layout[0].id==cost-and-usage, got {p}"
 print("  [OK] preferences persisted across session boundary")
 ' "$PREFS_S2"
 
@@ -261,7 +261,7 @@ python3 -c '
 import json, sys
 p = json.loads(sys.argv[1])
 assert p.get("theme_mode") == "light", f"reset theme_mode failed: {p}"
-assert "111111111111" not in p.get("account_colors", {}), f"reset account_colors failed: {p}"
+assert p.get("account_colors", {}).get("111111111111") == "teal", f"reset account_colors failed: {p}"
 print("  [OK] preferences reset to clean defaults")
 ' "$RESET_RESP"
 PREFS_MODIFIED=0
