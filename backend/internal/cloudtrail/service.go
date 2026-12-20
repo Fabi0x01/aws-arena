@@ -5,10 +5,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -18,19 +20,21 @@ import (
 
 // AuditEventRecord represents a single persisted API audit entry from the Go Gateway.
 type AuditEventRecord struct {
-	ID           int64    `json:"id"`
-	SessionID    string   `json:"session_id"`
-	AccountID    string   `json:"account_id"`
-	Region       string   `json:"region"`
-	Service      string   `json:"service"`
-	Action       string   `json:"action"`
-	PrincipalARN string   `json:"principal_arn"`
-	SourceIP     string   `json:"source_ip"`
-	SourceVpce   string   `json:"source_vpce"`
-	Allowed      bool     `json:"allowed"`
-	ErrorCode    string   `json:"error_code"`
-	ResourceARNs []string `json:"resource_arns"`
-	Timestamp    string   `json:"timestamp"`
+	ID            int64    `json:"id"`
+	SessionID     string   `json:"session_id"`
+	AccountID     string   `json:"account_id"`
+	Region        string   `json:"region"`
+	Service       string   `json:"service"`
+	Action        string   `json:"action"`
+	PrincipalARN  string   `json:"principal_arn"`
+	SourceIP      string   `json:"source_ip"`
+	SourceVpce    string   `json:"source_vpce"`
+	Allowed       bool     `json:"allowed"`
+	ErrorCode     string   `json:"error_code"`
+	DenyReason    string   `json:"deny_reason,omitempty"`
+	MatchedSource string   `json:"matched_source,omitempty"`
+	ResourceARNs  []string `json:"resource_arns"`
+	Timestamp     string   `json:"timestamp"`
 }
 
 // EventResource is a CloudTrail LookupEvents Resources entry.
@@ -42,11 +46,31 @@ type EventResource struct {
 // Service implements Go-authoritative CloudTrail LookupEvents backed by SQLite audit_events.
 // All other CloudTrail control-plane operations return false so the Gateway proxies them to aws-emulator.
 type Service struct {
-	db *db.Store
+	db             *db.Store
+	mu             sync.RWMutex
+	beforeReadHook func(context.Context) error
 }
 
 func NewService(database *db.Store) *Service {
 	return &Service{db: database}
+}
+
+// SetBeforeReadHook registers a callback (e.g., AuditWriter.Flush) invoked before reading audit_events.
+func (s *Service) SetBeforeReadHook(fn func(context.Context) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.beforeReadHook = fn
+}
+
+func (s *Service) runBeforeReadHook(ctx context.Context) {
+	s.mu.RLock()
+	fn := s.beforeReadHook
+	s.mu.RUnlock()
+	if fn != nil {
+		if err := fn(ctx); err != nil {
+			log.Printf("cloudtrail: before-read hook failed: %v", err)
+		}
+	}
 }
 
 // AuditQueryFilter defines optional server-side filters for CloudTrail audit event queries.
@@ -87,6 +111,7 @@ func (s *Service) QueryAuditEventsFilteredWithCursor(ctx context.Context, sid, a
 	if s.db == nil {
 		return []AuditEventRecord{}, 0, nil
 	}
+	s.runBeforeReadHook(ctx)
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 50
@@ -134,7 +159,7 @@ func (s *Service) QueryAuditEventsFilteredWithCursor(ctx context.Context, sid, a
 }
 
 func (s *Service) queryAuditBatch(ctx context.Context, sid, acct string, f AuditQueryFilter, beforeID int64, limit int) ([]AuditEventRecord, error) {
-	query := `SELECT id, session_id, account_id, region, service, action, principal_arn, source_ip, source_vpce, allowed, error_code, resource_arns, timestamp
+	query := `SELECT id, session_id, account_id, region, service, action, principal_arn, source_ip, source_vpce, allowed, error_code, deny_reason, matched_source, resource_arns, timestamp
 		FROM audit_events
 		WHERE session_id = ? AND account_id = ?`
 	args := []any{sid, acct}
@@ -195,7 +220,7 @@ func (s *Service) queryAuditBatch(ctx context.Context, sid, acct string, f Audit
 		if err := rows.Scan(
 			&r.ID, &r.SessionID, &r.AccountID, &r.Region, &r.Service,
 			&r.Action, &r.PrincipalARN, &r.SourceIP, &r.SourceVpce,
-			&allowed, &r.ErrorCode, &rawARNs, &r.Timestamp,
+			&allowed, &r.ErrorCode, &r.DenyReason, &r.MatchedSource, &rawARNs, &r.Timestamp,
 		); err != nil {
 			return nil, err
 		}
@@ -378,6 +403,7 @@ func (s *Service) CountAuditEvents(ctx context.Context, sid, acct string) int {
 	if s.db == nil {
 		return 0
 	}
+	s.runBeforeReadHook(ctx)
 	var n int
 	_ = s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM audit_events WHERE session_id = ? AND account_id = ?`,

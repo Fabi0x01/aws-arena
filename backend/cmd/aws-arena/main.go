@@ -140,6 +140,14 @@ func main() {
 		log.Fatalf("open db: %v", err)
 	}
 	defer store.Close()
+	auditWriter := gateway.NewAuditWriter(store)
+	defer func() {
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer drainCancel()
+		if err := auditWriter.Close(drainCtx); err != nil {
+			log.Printf("audit writer close timed out: %v", err)
+		}
+	}()
 
 	iamStore := iam.NewStore(store)
 	eval := iam.NewEvaluator(iamStore)
@@ -204,6 +212,7 @@ func main() {
 	})
 	tcpProxies := elbv2.NewTCPProxyManager(docker, elbv2Store, ec2Store, rec, envOr("ARENA_ROUTER_IMAGE", "aws-arena/vpc-router:local"))
 	ctTrailSvc := cloudtrail.NewService(store)
+	ctTrailSvc.SetBeforeReadHook(auditWriter.Flush)
 	var edgeBridge *edge.Bridge
 	var eventBridge *bridge.Manager
 	var ctDelivery *cloudtrail.DeliveryManager
@@ -226,6 +235,7 @@ func main() {
 			eventBridge.StopSession(sid)
 		}
 		if ctDelivery != nil {
+			_ = auditWriter.Flush(ctx)
 			ctDelivery.StopSession(sid)
 		}
 		if lambdaPoller != nil {
@@ -275,7 +285,14 @@ func main() {
 			internalGW.ResetClients()
 		}
 		_ = docker.DisconnectNetwork(ctx, "aws-arena-cs-"+sid, "aws-arena-core")
-		return rec.TeardownSession(ctx, sid)
+		teardownErr := rec.TeardownSession(ctx, sid)
+		if !isSessionPersistent(ctx, store, sid) {
+			_ = auditWriter.Flush(ctx)
+			if err := store.PurgeSessionData(ctx, sid); err != nil {
+				log.Printf("purge session data (%s): %v", sid, err)
+			}
+		}
+		return teardownErr
 	})
 	iamSvc.SetAccessKeyHook(func(ctx context.Context, sid, acct, prinARN, ak, sk string) {
 		_ = stsSvc.RegisterAccessKey(ctx, sid, acct, prinARN, ak, sk)
@@ -416,10 +433,12 @@ func main() {
 		return body
 	}
 	gw = gateway.New(gateway.Config{TrustInternalVPCE: false}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
+	gw.SetAuditWriter(auditWriter)
 	gw.SetSCPLookup(scpLookup)
 	gw.SetAccountValidator(acctValidator)
 	gw.SetResponseTransform(respTransform)
 	internalGW = gateway.New(gateway.Config{TrustInternalVPCE: true}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
+	internalGW.SetAuditWriter(auditWriter)
 	internalGW.SetSCPLookup(scpLookup)
 	internalGW.SetAccountValidator(acctValidator)
 	internalGW.SetResponseTransform(respTransform)
@@ -1006,6 +1025,7 @@ func main() {
 		AccountRegions:      accountRegionsFn,
 		S3PutPolicyEval:     newCloudTrailS3PutPolicyEval(iamStore, eval, orgsStore),
 	})
+	ctDelivery.SetBeforeReadHook(auditWriter.Flush)
 	gw.AddPostResponseHook(edgePostHook)
 	gw.AddPostResponseHook(ctDelivery.HandlePostResponse)
 	gw.AddPostResponseHookFull(eventBridge.HandlePostResponse)
@@ -1533,11 +1553,28 @@ func main() {
 		}
 	}
 
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := auditWriter.Close(drainCtx); err != nil {
+		log.Printf("audit writer close timed out: %v", err)
+	}
+	drainCancel()
+
 	if srvErr != nil {
 		r53Prober.StopAll()
 		_ = store.Close()
 		os.Exit(1)
 	}
+}
+
+func isSessionPersistent(ctx context.Context, store *db.Store, sid string) bool {
+	if store == nil || sid == "" {
+		return false
+	}
+	var persistent int
+	if err := store.ReadDB().QueryRowContext(ctx, `SELECT persistent FROM sessions WHERE id = ?`, sid).Scan(&persistent); err != nil {
+		return false
+	}
+	return persistent != 0
 }
 
 type asgHealthAdapter struct {

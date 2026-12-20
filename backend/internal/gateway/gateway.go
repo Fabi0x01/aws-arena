@@ -102,6 +102,7 @@ type Gateway struct {
 	eval       *iam.Evaluator
 	emu              *emulator.Manager
 	store            *db.Store
+	auditWriter      *AuditWriter
 	vpceLookup       func(vpceID string) *iam.PolicyDoc
 	tunnelTokenFn    func(sessionID string) string
 	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
@@ -235,6 +236,25 @@ func (g *Gateway) ResetClients() {
 	}
 }
 
+// SetAuditWriter registers an asynchronous AuditWriter batcher for gateway audit events.
+// When unset, the gateway falls back to synchronous recordAudit writes.
+func (g *Gateway) SetAuditWriter(w *AuditWriter) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.auditWriter = w
+}
+
+func (g *Gateway) emitAudit(ctx context.Context, ev AuditEvent) {
+	g.mu.RLock()
+	w := g.auditWriter
+	g.mu.RUnlock()
+	if w != nil {
+		w.Enqueue(ctx, ev)
+		return
+	}
+	recordAudit(ctx, g.store, ev)
+}
+
 func (g *Gateway) SetVPCEPolicyLookup(fn func(vpceID string) *iam.PolicyDoc) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -335,7 +355,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 			sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
 			if g.stsSvc.ServeQuery(sw, r, &sts.CallerIdentity{SessionID: sess.ID, AccountID: sess.AccountID}) {
-				recordAudit(r.Context(), g.store, AuditEvent{
+				g.emitAudit(r.Context(), AuditEvent{
 					SessionID: sess.ID, AccountID: auditAcct, Region: "",
 					Service: "sts", Action: "sts:AssumeRoleWithWebIdentity", PrincipalARN: "anonymous",
 					SourceIP: sourceIP, ResourceARNs: []string{roleARN}, Allowed: sw.code < 400, ErrorCode: func() string {
@@ -467,10 +487,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if parsed.Protocol == "json-1.1" || parsed.Protocol == smithyRPCV2CBORProtocol {
 			errCode = "AccessDeniedException"
 		}
-		recordAudit(r.Context(), g.store, AuditEvent{
+		g.emitAudit(r.Context(), AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
 			SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: false, ErrorCode: errCode,
+			DenyReason: "Account " + caller.AccountID + " is suspended or inactive", MatchedSource: "organizations",
 		})
 		writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "Account "+caller.AccountID+" is suspended or inactive")
 		return
@@ -478,10 +499,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Undeclared-region guard (exempt global services and WAFv2 CLOUDFRONT signed in us-east-1).
 	if parsed.Region != "" && !slices.Contains(sess.Regions, parsed.Region) && !isGlobalService(parsed.Service) && !isWAFv2CloudFront(parsed, r) {
-		recordAudit(r.Context(), g.store, AuditEvent{
+		g.emitAudit(r.Context(), AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
 			SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: false, ErrorCode: "InvalidRegion",
+			DenyReason: "Region " + parsed.Region + " is not enabled for session " + sess.ID, MatchedSource: "session_policy",
 		})
 		writeProtocolError(w, parsed.Protocol, http.StatusBadRequest, "InvalidRegion",
 			fmt.Sprintf("Region %q is not enabled for session %s (declared: %v)", parsed.Region, sess.ID, sess.Regions))
@@ -500,10 +522,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			var scpErr error
 			mgmtAcct, scpLevels, scpErr = scpFn(r.Context(), sess.ID, caller.AccountID)
 			if scpErr != nil {
-				recordAudit(r.Context(), g.store, AuditEvent{
+				g.emitAudit(r.Context(), AuditEvent{
 					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
 					SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: false, ErrorCode: "InternalError",
+					DenyReason: "failed resolving organization SCP chain", MatchedSource: "scp",
 				})
 				writeProtocolError(w, parsed.Protocol, http.StatusInternalServerError, "InternalError", "failed resolving organization SCP chain")
 				return
@@ -524,10 +547,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if parsed.Protocol == "json-1.1" || parsed.Protocol == smithyRPCV2CBORProtocol {
 					errCode = "AccessDeniedException"
 				}
-				recordAudit(r.Context(), g.store, AuditEvent{
+				g.emitAudit(r.Context(), AuditEvent{
 					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
 					SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: []string{resARN}, Allowed: false, ErrorCode: errCode,
+					DenyReason: "Target account " + targetAcct + " is suspended or inactive", MatchedSource: "organizations",
 				})
 				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "Target account "+targetAcct+" is suspended or inactive")
 				return
@@ -556,10 +580,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				} else if parsed.Service == "ec2" {
 					errCode = "UnauthorizedOperation"
 				}
-				recordAudit(r.Context(), g.store, AuditEvent{
+				g.emitAudit(r.Context(), AuditEvent{
 					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
 					SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: []string{resARN}, Allowed: false, ErrorCode: errCode,
+					DenyReason: dec.Reason, MatchedSource: dec.MatchedSource,
 				})
 				encPayload, _ := json.Marshal(map[string]any{
 					"allowed":  false,
@@ -601,12 +626,24 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if parsed.Protocol == "json-1.1" || parsed.Protocol == smithyRPCV2CBORProtocol {
 					errCode = "AccessDeniedException"
 				}
-				recordAudit(r.Context(), g.store, AuditEvent{
+				g.emitAudit(r.Context(), AuditEvent{
 					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 					Service: parsed.Service, Action: "iam:PassRole", PrincipalARN: caller.PrincipalARN,
 					SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: []string{roleARN}, Allowed: false, ErrorCode: errCode,
+					DenyReason: dec.Reason, MatchedSource: dec.MatchedSource,
 				})
-				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "iam:PassRole denied for "+roleARN+": "+dec.Reason)
+				encPayload, _ := json.Marshal(map[string]any{
+					"allowed":   false,
+					"account":   caller.AccountID,
+					"principal": caller.PrincipalARN,
+					"action":    "iam:PassRole",
+					"resource":  roleARN,
+					"source":    dec.MatchedSource,
+					"reason":    dec.Reason,
+					"region":    parsed.Region,
+				})
+				errMsg := fmt.Sprintf("iam:PassRole denied for %s: %s. Encoded authorization failure message: %s", roleARN, dec.Reason, base64.StdEncoding.EncodeToString(encPayload))
+				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, errMsg)
 				return
 			}
 		}
@@ -630,7 +667,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !allowed {
 			errCode = fmt.Sprintf("HTTP_%d", sw.code)
 		}
-		recordAudit(r.Context(), g.store, AuditEvent{
+		g.emitAudit(r.Context(), AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
 			SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: allowed, ErrorCode: errCode,

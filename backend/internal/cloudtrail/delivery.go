@@ -89,8 +89,9 @@ type DeliveryManager struct {
 	interval            time.Duration
 	nowFn               func() time.Time
 
-	mu            sync.Mutex
-	sessions      map[string]*deliverySessionState
+	mu             sync.Mutex
+	beforeReadHook func(context.Context) error
+	sessions       map[string]*deliverySessionState
 	stopping      map[string]*deliverySessionState
 	extraFlush    map[string]*fallbackFlushState // per-session flush lock for sessions without StartSession
 	knownExtra    map[string]map[string]struct{} // sid -> set of acct|region (for sessions flushed without StartSession)
@@ -128,6 +129,24 @@ func NewDeliveryManager(cfg DeliveryConfig) *DeliveryManager {
 
 func (m *DeliveryManager) now() time.Time {
 	return m.nowFn().UTC()
+}
+
+// SetBeforeReadHook registers a callback (e.g., AuditWriter.Flush) invoked before reading audit_events in FlushNow.
+func (m *DeliveryManager) SetBeforeReadHook(fn func(context.Context) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.beforeReadHook = fn
+}
+
+func (m *DeliveryManager) runBeforeReadHook(ctx context.Context) {
+	m.mu.Lock()
+	fn := m.beforeReadHook
+	m.mu.Unlock()
+	if fn != nil {
+		if err := fn(ctx); err != nil {
+			log.Printf("cloudtrail delivery: before-read hook failed: %v", err)
+		}
+	}
 }
 
 // StartSession starts the periodic S3 log delivery loop for sid. It is idempotent.
@@ -393,6 +412,7 @@ func (m *DeliveryManager) FlushNow(ctx context.Context, sid string) error {
 	if sid == "" || m.store == nil || m.gw == nil || m.callerProvider == nil {
 		return nil
 	}
+	m.runBeforeReadHook(ctx)
 	ss, fb, flushMu := m.sessionFlushTarget(sid)
 	flushMu.Lock()
 	defer flushMu.Unlock()
