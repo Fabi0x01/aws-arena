@@ -27,6 +27,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/autoscaling"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bff"
+	"github.com/Fabi0x01/aws-arena/backend/internal/bridge"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -58,6 +59,22 @@ import (
 type multiReadCloser struct {
 	io.Reader
 	io.Closer
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	code int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.code = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 func envOr(k, def string) string {
@@ -166,6 +183,7 @@ func main() {
 	tcpProxies := elbv2.NewTCPProxyManager(docker, elbv2Store, ec2Store, rec, envOr("ARENA_ROUTER_IMAGE", "aws-arena/vpc-router:local"))
 	ctTrailSvc := cloudtrail.NewService(store)
 	var edgeBridge *edge.Bridge
+	var eventBridge *bridge.Manager
 	var lambdaPoller *lambda.Poller
 	var ecrSvc *ecr.Service
 	var ecsSvc *ecs.Service
@@ -195,6 +213,9 @@ func main() {
 		_ = tcpProxies.StopSession(ctx, sid)
 		if edgeBridge != nil {
 			edgeBridge.ClearSession(sid)
+		}
+		if eventBridge != nil {
+			eventBridge.StopSession(sid)
 		}
 		if route53Svc != nil {
 			route53Svc.ClearSession(sid)
@@ -837,8 +858,46 @@ func main() {
 			}
 		}
 	}
-	gw.SetPostResponseHook(edgePostHook)
-	internalGW.SetPostResponseHook(edgePostHook)
+	eventBridge = bridge.NewManager(bridge.Config{
+		Gateway:        gw,
+		CallerProvider: seedCaller,
+		AccountRegions: func(sid string) []string {
+			if sess := sm.Active(); sess != nil && sess.ID == sid {
+				return sess.Regions
+			}
+			return nil
+		},
+		LambdaPolicyChecker: func(pctx context.Context, sid, acct, reg, fnARN, servicePrincipal, sourceARN, sourceAccount string) bool {
+			dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
+				AccountID:    acct,
+				PrincipalARN: servicePrincipal,
+				Action:       "lambda:InvokeFunction",
+				Resource:     fnARN,
+				Context: map[string]string{
+					"aws:SourceArn":     sourceARN,
+					"aws:SourceAccount": sourceAccount,
+				},
+			})
+			return dec.Allowed
+		},
+		LambdaInvoker: func(lctx context.Context, sid, acct, reg, fnName string, payload []byte, async bool) error {
+			invType := "RequestResponse"
+			if async {
+				invType = "Event"
+			}
+			_, err := lambdaSvc.Invoke(lctx, sid, acct, reg, fnName, payload, invType, "None")
+			return err
+		},
+		ECSRunner: func(rctx context.Context, sid, acct, reg string, req ecs.RunTaskRequest) error {
+			_, err := ecsSvc.RunTaskFromBridge(rctx, sid, acct, reg, req)
+			return err
+		},
+		ASGScaler: asgSvc.ExecutePolicyByARN,
+	})
+	gw.AddPostResponseHook(edgePostHook)
+	gw.AddPostResponseHookFull(eventBridge.HandlePostResponse)
+	internalGW.AddPostResponseHook(edgePostHook)
+	internalGW.AddPostResponseHookFull(eventBridge.HandlePostResponse)
 	lambdaPoller = lambda.NewPoller(lambdaSvc, gw, stsSvc)
 	shipCWLogs := func(lctx context.Context, sid, acct, reg, logGroup, streamName, message string) {
 		caller := seedCaller(sid)
@@ -926,6 +985,9 @@ func main() {
 		OnSessionStarted: func(sess *arena.Session) string {
 			ecsSvc.SetAirGapped(sess.AirGapped)
 			ecsSvc.StartSession(sess.ID)
+			if eventBridge != nil {
+				eventBridge.StartSession(sess.ID)
+			}
 			lambdaPoller.StartSession(sess.ID)
 			r53Prober.Start(ctx, sess.ID)
 			id := seedCaller(sess.ID)
@@ -1048,6 +1110,15 @@ func main() {
 				http.Error(w, "load balancer not found", http.StatusNotFound)
 				return
 			}
+			albStart := time.Now()
+			origW := w
+			albStatus := &statusRecorder{ResponseWriter: origW, code: http.StatusOK}
+			w = albStatus
+			defer func() {
+				if eventBridge != nil && res.LoadBalancer != nil {
+					eventBridge.RecordALBMetric(sess.ID, res.LoadBalancer.AccountID, res.LoadBalancer.Region, res.LoadBalancer.ARN, albStatus.code, float64(time.Since(albStart).Microseconds())/1000.0)
+				}
+			}()
 			if res.LoadBalancer != nil && wafAssocSvc.HasAssociationForAccount(r.Context(), sess.ID, res.LoadBalancer.AccountID, res.LoadBalancer.ARN) {
 				var rawBody []byte
 				if r.Body != nil {

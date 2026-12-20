@@ -1,0 +1,445 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+)
+
+type metricDimension struct {
+	Name  string `json:"Name"`
+	Value string `json:"Value"`
+}
+
+type metricPoint struct {
+	MetricName string            `json:"MetricName"`
+	Dimensions []metricDimension `json:"Dimensions,omitempty"`
+	Timestamp  float64           `json:"Timestamp"`
+	Value      float64           `json:"Value"`
+	Unit       string            `json:"Unit,omitempty"`
+}
+
+func metricBufKey(sid, acct, reg, namespace string) string {
+	return sid + "|" + acct + "|" + reg + "|" + namespace
+}
+
+// RecordALBMetric queues automatic AWS/ApplicationELB metrics for an ALB request.
+func (m *Manager) RecordALBMetric(sid, acct, reg, lbARN string, statusCode int, latencyMs float64) {
+	if sid == "" || acct == "" || reg == "" {
+		return
+	}
+	lbDim := lbARN
+	if idx := strings.Index(lbARN, ":loadbalancer/"); idx >= 0 {
+		lbDim = lbARN[idx+len(":loadbalancer/"):]
+	}
+	var dims []metricDimension
+	if lbDim != "" {
+		dims = []metricDimension{{Name: "LoadBalancer", Value: lbDim}}
+	}
+	ts := float64(m.now().Unix())
+	pts := []metricPoint{
+		{MetricName: "RequestCount", Dimensions: dims, Timestamp: ts, Value: 1, Unit: "Count"},
+		{MetricName: "TargetResponseTime", Dimensions: dims, Timestamp: ts, Value: latencyMs, Unit: "Milliseconds"},
+	}
+	switch {
+	case statusCode >= 200 && statusCode < 300:
+		pts = append(pts, metricPoint{MetricName: "HTTPCode_Target_2XX_Count", Dimensions: dims, Timestamp: ts, Value: 1, Unit: "Count"})
+	case statusCode >= 400 && statusCode < 500:
+		pts = append(pts, metricPoint{MetricName: "HTTPCode_Target_4XX_Count", Dimensions: dims, Timestamp: ts, Value: 1, Unit: "Count"})
+	case statusCode >= 500:
+		pts = append(pts, metricPoint{MetricName: "HTTPCode_Target_5XX_Count", Dimensions: dims, Timestamp: ts, Value: 1, Unit: "Count"})
+	}
+	m.appendMetricPoints(sid, acct, reg, "AWS/ApplicationELB", pts)
+}
+
+// RecordLambdaMetric queues automatic AWS/Lambda metrics for a Lambda invocation.
+func (m *Manager) RecordLambdaMetric(sid, acct, reg, fnName string, isError bool, durationMs float64) {
+	if sid == "" || acct == "" || reg == "" || fnName == "" {
+		return
+	}
+	dims := []metricDimension{{Name: "FunctionName", Value: fnName}}
+	ts := float64(m.now().Unix())
+	pts := []metricPoint{
+		{MetricName: "Invocations", Dimensions: dims, Timestamp: ts, Value: 1, Unit: "Count"},
+		{MetricName: "Duration", Dimensions: dims, Timestamp: ts, Value: durationMs, Unit: "Milliseconds"},
+	}
+	if isError {
+		pts = append(pts, metricPoint{MetricName: "Errors", Dimensions: dims, Timestamp: ts, Value: 1, Unit: "Count"})
+	}
+	m.appendMetricPoints(sid, acct, reg, "AWS/Lambda", pts)
+}
+
+// RecordSQSMetric queues automatic AWS/SQS NumberOfMessagesSent metric.
+func (m *Manager) RecordSQSMetric(sid, acct, reg, queueName string) {
+	if sid == "" || acct == "" || reg == "" || queueName == "" {
+		return
+	}
+	dims := []metricDimension{{Name: "QueueName", Value: queueName}}
+	ts := float64(m.now().Unix())
+	m.appendMetricPoints(sid, acct, reg, "AWS/SQS", []metricPoint{
+		{MetricName: "NumberOfMessagesSent", Dimensions: dims, Timestamp: ts, Value: 1, Unit: "Count"},
+	})
+}
+
+func (m *Manager) appendMetricPoints(sid, acct, reg, namespace string, pts []metricPoint) {
+	k := metricBufKey(sid, acct, reg, namespace)
+	m.mu.Lock()
+	m.metricsBuf[k] = append(m.metricsBuf[k], pts...)
+	// Bound buffer growth in case monitoring endpoint is unavailable.
+	if len(m.metricsBuf[k]) > 1000 {
+		m.metricsBuf[k] = m.metricsBuf[k][len(m.metricsBuf[k])-1000:]
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) handleMetricsPostResponse(ev gateway.PostResponseEvent) {
+	switch ev.Service {
+	case "lambda":
+		if ev.Operation != "Invoke" || ev.Request == nil {
+			return
+		}
+		rest := strings.TrimPrefix(ev.Request.URL.Path, "/2015-03-31/functions/")
+		fnName, _, _ := strings.Cut(rest, "/")
+		if unesc, err := url.PathUnescape(fnName); err == nil {
+			fnName = unesc
+		}
+		isErr := ev.Status >= 400
+		if !isErr && ev.RespHeader != nil && ev.RespHeader.Get("X-Amz-Function-Error") != "" {
+			isErr = true
+		}
+		m.RecordLambdaMetric(ev.SessionID, ev.AccountID, ev.Region, fnName, isErr, 1.0)
+
+	case "sqs":
+		if ev.Operation != "SendMessage" || ev.Status >= 400 {
+			return
+		}
+		qName := ""
+		var body struct {
+			QueueUrl string `json:"QueueUrl"`
+		}
+		if json.Unmarshal(ev.ReqBody, &body) == nil && body.QueueUrl != "" {
+			if idx := strings.LastIndex(body.QueueUrl, "/"); idx >= 0 {
+				qName = body.QueueUrl[idx+1:]
+			}
+		}
+		if qName == "" && ev.Request != nil {
+			if q := ev.Request.URL.Query().Get("QueueUrl"); q != "" {
+				if idx := strings.LastIndex(q, "/"); idx >= 0 {
+					qName = q[idx+1:]
+				}
+			}
+		}
+		if qName != "" {
+			m.RecordSQSMetric(ev.SessionID, ev.AccountID, ev.Region, qName)
+		}
+	}
+}
+
+// FlushMetrics pushes all queued automatic metrics for sid to CloudWatch via PutMetricData.
+func (m *Manager) FlushMetrics(ctx context.Context, sid string) {
+	if m.gw == nil || m.callerProvider == nil {
+		return
+	}
+	prefix := sid + "|"
+	type batch struct {
+		acct string
+		reg  string
+		ns   string
+		pts  []metricPoint
+	}
+	var batches []batch
+
+	m.mu.Lock()
+	for k, pts := range m.metricsBuf {
+		if !strings.HasPrefix(k, prefix) || len(pts) == 0 {
+			continue
+		}
+		rest := strings.TrimPrefix(k, prefix)
+		parts := strings.SplitN(rest, "|", 3)
+		if len(parts) != 3 {
+			delete(m.metricsBuf, k)
+			continue
+		}
+		batches = append(batches, batch{acct: parts[0], reg: parts[1], ns: parts[2], pts: pts})
+		delete(m.metricsBuf, k)
+	}
+	m.mu.Unlock()
+
+	for _, b := range batches {
+		// CloudWatch accepts up to 20 MetricData items per call (safe chunk size).
+		for i := 0; i < len(b.pts); i += 20 {
+			end := i + 20
+			if end > len(b.pts) {
+				end = len(b.pts)
+			}
+			_, _, err := m.callMonitoringJSON(ctx, sid, b.acct, b.reg, "PutMetricData", map[string]any{
+				"Namespace":  b.ns,
+				"MetricData": b.pts[i:end],
+			})
+			if err != nil {
+				log.Printf("bridge metrics: PutMetricData failed (%s/%s): %v", b.ns, b.reg, err)
+			}
+		}
+	}
+}
+
+type cwMetricAlarm struct {
+	AlarmName          string            `json:"AlarmName"`
+	AlarmArn           string            `json:"AlarmArn"`
+	StateValue         string            `json:"StateValue"`
+	Namespace          string            `json:"Namespace"`
+	MetricName         string            `json:"MetricName"`
+	Dimensions         []metricDimension `json:"Dimensions"`
+	Statistic          string            `json:"Statistic"`
+	Period             int               `json:"Period"`
+	EvaluationPeriods  int               `json:"EvaluationPeriods"`
+	DatapointsToAlarm  int               `json:"DatapointsToAlarm"`
+	Threshold          float64           `json:"Threshold"`
+	ComparisonOperator string            `json:"ComparisonOperator"`
+	TreatMissingData   string            `json:"TreatMissingData"`
+	ActionsEnabled     *bool             `json:"ActionsEnabled"`
+	AlarmActions       []string          `json:"AlarmActions"`
+	OKActions          []string          `json:"OKActions"`
+}
+
+type cwDatapoint struct {
+	Average     *float64 `json:"Average"`
+	Sum         *float64 `json:"Sum"`
+	Maximum     *float64 `json:"Maximum"`
+	Minimum     *float64 `json:"Minimum"`
+	SampleCount *float64 `json:"SampleCount"`
+}
+
+func (dp cwDatapoint) valueFor(stat string) (float64, bool) {
+	switch stat {
+	case "Sum":
+		if dp.Sum != nil {
+			return *dp.Sum, true
+		}
+	case "Maximum":
+		if dp.Maximum != nil {
+			return *dp.Maximum, true
+		}
+	case "Minimum":
+		if dp.Minimum != nil {
+			return *dp.Minimum, true
+		}
+	case "SampleCount":
+		if dp.SampleCount != nil {
+			return *dp.SampleCount, true
+		}
+	default:
+		if dp.Average != nil {
+			return *dp.Average, true
+		}
+	}
+	return 0, false
+}
+
+func compareThreshold(val float64, op string, threshold float64) bool {
+	switch op {
+	case "GreaterThanThreshold":
+		return val > threshold
+	case "GreaterThanOrEqualToThreshold":
+		return val >= threshold
+	case "LessThanThreshold":
+		return val < threshold
+	case "LessThanOrEqualToThreshold":
+		return val <= threshold
+	default:
+		return false
+	}
+}
+
+func evaluateAlarmState(alarm cwMetricAlarm, dps []cwDatapoint) (nextState string, reason string, change bool) {
+	stat := alarm.Statistic
+	if stat == "" {
+		stat = "Average"
+	}
+	evalPeriods := alarm.EvaluationPeriods
+	if evalPeriods <= 0 {
+		evalPeriods = 1
+	}
+	reqBreach := alarm.DatapointsToAlarm
+	if reqBreach <= 0 {
+		reqBreach = evalPeriods
+	}
+	treatMissing := strings.ToLower(strings.TrimSpace(alarm.TreatMissingData))
+	if treatMissing == "" {
+		treatMissing = "missing"
+	}
+
+	if len(dps) == 0 {
+		switch treatMissing {
+		case "breaching":
+			return "ALARM", "Threshold Crossed: missing data treated as breaching.", alarm.StateValue != "ALARM"
+		case "notbreaching":
+			return "OK", "Threshold Crossed: missing data treated as not breaching.", alarm.StateValue != "OK"
+		case "ignore":
+			return alarm.StateValue, "", false
+		default:
+			return "INSUFFICIENT_DATA", "Insufficient Data: no datapoints in evaluation window.", alarm.StateValue != "INSUFFICIENT_DATA"
+		}
+	}
+
+	breaching := 0
+	for _, dp := range dps {
+		v, ok := dp.valueFor(stat)
+		if !ok {
+			continue
+		}
+		if compareThreshold(v, alarm.ComparisonOperator, alarm.Threshold) {
+			breaching++
+		}
+	}
+	missing := evalPeriods - len(dps)
+	if missing > 0 && treatMissing == "breaching" {
+		breaching += missing
+	}
+
+	if breaching >= reqBreach {
+		return "ALARM", "Threshold Crossed: datapoints breached alarm threshold.", alarm.StateValue != "ALARM"
+	}
+	return "OK", "Threshold Crossed: datapoints within normal range.", alarm.StateValue != "OK"
+}
+
+// EvaluateAlarmsNow evaluates all CloudWatch MetricAlarms for sid across known (account, region) pairs,
+// transitioning state on change and invoking ASG scaling policies or SNS topics.
+func (m *Manager) EvaluateAlarmsNow(ctx context.Context, sid string) {
+	if m.gw == nil || m.callerProvider == nil {
+		return
+	}
+	m.FlushMetrics(ctx, sid)
+	now := m.now()
+
+	for _, pair := range m.sessionAcctRegions(sid) {
+		acct, reg := pair[0], pair[1]
+		code, body, err := m.callMonitoringJSON(ctx, sid, acct, reg, "DescribeAlarms", map[string]any{})
+		if err != nil || code >= 400 || len(body) == 0 {
+			continue
+		}
+		var desc struct {
+			MetricAlarms []cwMetricAlarm `json:"MetricAlarms"`
+		}
+		if json.Unmarshal(body, &desc) != nil || len(desc.MetricAlarms) == 0 {
+			continue
+		}
+
+		for _, alarm := range desc.MetricAlarms {
+			period := alarm.Period
+			if period <= 0 {
+				period = 60
+			}
+			evalPeriods := alarm.EvaluationPeriods
+			if evalPeriods <= 0 {
+				evalPeriods = 1
+			}
+			stat := alarm.Statistic
+			if stat == "" {
+				stat = "Average"
+			}
+			startTime := now.Add(-time.Duration(period*evalPeriods) * time.Second)
+			statCode, statBody, sErr := m.callMonitoringJSON(ctx, sid, acct, reg, "GetMetricStatistics", map[string]any{
+				"Namespace":  alarm.Namespace,
+				"MetricName": alarm.MetricName,
+				"Dimensions": alarm.Dimensions,
+				"StartTime":  float64(startTime.Unix()),
+				"EndTime":    float64(now.Unix()),
+				"Period":     period,
+				"Statistics": []string{stat},
+			})
+			if sErr != nil || statCode >= 400 {
+				continue
+			}
+			var statResp struct {
+				Datapoints []cwDatapoint `json:"Datapoints"`
+			}
+			_ = json.Unmarshal(statBody, &statResp)
+
+			nextState, reason, changed := evaluateAlarmState(alarm, statResp.Datapoints)
+			if !changed {
+				continue
+			}
+			_, _, _ = m.callMonitoringJSON(ctx, sid, acct, reg, "SetAlarmState", map[string]any{
+				"AlarmName":   alarm.AlarmName,
+				"StateValue":  nextState,
+				"StateReason": reason,
+			})
+
+			actionsEnabled := true
+			if alarm.ActionsEnabled != nil {
+				actionsEnabled = *alarm.ActionsEnabled
+			}
+			if !actionsEnabled {
+				continue
+			}
+			var actions []string
+			switch nextState {
+			case "ALARM":
+				actions = alarm.AlarmActions
+			case "OK":
+				actions = alarm.OKActions
+			}
+			for _, actARN := range actions {
+				m.executeAlarmAction(ctx, sid, acct, reg, alarm, nextState, reason, actARN, now)
+			}
+		}
+	}
+}
+
+func (m *Manager) executeAlarmAction(ctx context.Context, sid, acct, reg string, alarm cwMetricAlarm, newState, reason, actionARN string, now time.Time) {
+	switch {
+	case strings.HasPrefix(actionARN, "arn:aws:autoscaling:") && strings.Contains(actionARN, ":policyName/"):
+		if m.asgScaler == nil {
+			log.Printf("bridge alarms: ASG scaler not configured for action %s", actionARN)
+			return
+		}
+		if err := m.asgScaler(ctx, sid, actionARN, "At "+now.Format(time.RFC3339)+" alarm "+alarm.AlarmName+" entered "+newState); err != nil {
+			log.Printf("bridge alarms: ASG scaling policy %s failed: %v", actionARN, err)
+		}
+
+	case strings.HasPrefix(actionARN, "arn:aws:sns:"):
+		snsReg := reg
+		parts := strings.Split(actionARN, ":")
+		if len(parts) >= 4 && parts[3] != "" {
+			snsReg = parts[3]
+		}
+		msgBytes, _ := json.Marshal(map[string]any{
+			"AlarmName":       alarm.AlarmName,
+			"AlarmArn":        alarm.AlarmArn,
+			"AWSAccountId":    acct,
+			"NewStateValue":   newState,
+			"OldStateValue":   alarm.StateValue,
+			"NewStateReason":  reason,
+			"StateChangeTime": now.Format(time.RFC3339),
+			"Region":          reg,
+			"Trigger": map[string]any{
+				"MetricName":         alarm.MetricName,
+				"Namespace":          alarm.Namespace,
+				"Statistic":          alarm.Statistic,
+				"Period":             alarm.Period,
+				"EvaluationPeriods":  alarm.EvaluationPeriods,
+				"ComparisonOperator": alarm.ComparisonOperator,
+				"Threshold":          alarm.Threshold,
+			},
+		})
+		form := url.Values{}
+		form.Set("Action", "Publish")
+		form.Set("Version", "2010-03-31")
+		form.Set("TopicArn", actionARN)
+		form.Set("Subject", newState+": \""+alarm.AlarmName+"\" in "+reg)
+		form.Set("Message", string(msgBytes))
+		code, respBody, err := m.callGateway(ctx, sid, acct, snsReg, "sns", http.MethodPost, "/", map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+		}, []byte(form.Encode()))
+		if err != nil || code >= 400 {
+			log.Printf("bridge alarms: SNS publish to %s failed (%d): %v %s", actionARN, code, err, string(respBody))
+		}
+	}
+}

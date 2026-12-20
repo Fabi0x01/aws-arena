@@ -28,7 +28,45 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
-const emulatorDefaultAccount = "000000000000"
+const (
+	emulatorDefaultAccount  = "000000000000"
+	maxCapturedResponseBody = 1 << 20 // 1 MiB
+)
+
+type internalCallCtxKey struct{}
+
+// WithInternalCall marks ctx as originating from an internal platform bridge or hook
+// so post-response hooks can skip it and avoid recursive feedback loops.
+func WithInternalCall(ctx context.Context) context.Context {
+	return context.WithValue(ctx, internalCallCtxKey{}, true)
+}
+
+// IsInternalCall reports whether ctx was marked with WithInternalCall.
+func IsInternalCall(ctx context.Context) bool {
+	v, _ := ctx.Value(internalCallCtxKey{}).(bool)
+	return v
+}
+
+// PostResponseHook is invoked after a successful (< 400) AWS API request.
+type PostResponseHook func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int)
+
+// PostResponseEvent carries request and bounded response metadata for full post-response hooks.
+type PostResponseEvent struct {
+	SessionID     string
+	AccountID     string
+	Region        string
+	Service       string
+	Operation     string
+	Request       *http.Request
+	ReqBody       []byte
+	RespBody      []byte
+	RespHeader    http.Header
+	RespTruncated bool
+	Status        int
+}
+
+// PostResponseHookFull is invoked after an AWS API request completes (including >= 400 errors).
+type PostResponseHookFull func(ev PostResponseEvent)
 
 type Config struct {
 	TrustInternalVPCE bool
@@ -50,8 +88,10 @@ type Gateway struct {
 	vpceLookup       func(vpceID string) *iam.PolicyDoc
 	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
 	accountValidator func(ctx context.Context, sessionID, accountID string) bool
-	postResponseHook  func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int)
-	responseTransform func(ctx context.Context, p *ParsedRequest, sid, accountID string, statusCode int, body []byte) []byte
+	postResponseHook      PostResponseHook
+	postResponseHooks     []PostResponseHook
+	postResponseHooksFull []PostResponseHookFull
+	responseTransform     func(ctx context.Context, p *ParsedRequest, sid, accountID string, statusCode int, body []byte) []byte
 
 	mu       sync.RWMutex
 	handlers map[string]ServiceHandler
@@ -81,12 +121,46 @@ func New(cfg Config, sm *arena.SessionManager, stsSvc *sts.Service, iamSvc *iam.
 
 type statusWriter struct {
 	http.ResponseWriter
-	code int
+	code      int
+	capture   bool
+	buf       bytes.Buffer
+	truncated bool
 }
 
 func (sw *statusWriter) WriteHeader(code int) {
 	sw.code = code
 	sw.ResponseWriter.WriteHeader(code)
+}
+
+func (sw *statusWriter) Write(p []byte) (int, error) {
+	if sw.capture && !sw.truncated {
+		rem := maxCapturedResponseBody - sw.buf.Len()
+		if len(p) <= rem {
+			_, _ = sw.buf.Write(p)
+		} else {
+			if rem > 0 {
+				_, _ = sw.buf.Write(p[:rem])
+			}
+			sw.truncated = true
+		}
+	}
+	return sw.ResponseWriter.Write(p)
+}
+
+func shouldCaptureResponseBody(service, op string) bool {
+	if service == "s3" {
+		switch op {
+		case "GetObject", "GetObjectVersion", "GetObjectTorrent", "HeadObject":
+			return false
+		}
+	}
+	if service == "ecr" && (op == "GetDownloadUrlForLayer" || op == "BatchGetImage") {
+		return false
+	}
+	if service == "lambda" && op == "Invoke" {
+		return false
+	}
+	return true
 }
 
 // SetResponseTransform registers a hook that can transform emulator responses (e.g. ACM DNS validation overlay).
@@ -157,10 +231,42 @@ func (g *Gateway) SetAccountValidator(fn func(ctx context.Context, sessionID, ac
 	g.accountValidator = fn
 }
 
+// SetPostResponseHook replaces the legacy single post-response hook slot.
+// Prefer AddPostResponseHook / AddPostResponseHookFull to avoid clobbering other hooks.
 func (g *Gateway) SetPostResponseHook(fn func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int)) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.postResponseHook = fn
+}
+
+// AddPostResponseHook appends a post-response hook invoked in registration order on HTTP < 400.
+func (g *Gateway) AddPostResponseHook(fn PostResponseHook) {
+	if fn == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.postResponseHooks = append(g.postResponseHooks, fn)
+}
+
+// AddPostResponseHookFull appends a full post-response hook (with bounded response body) invoked
+// in registration order after every AWS API request completes.
+func (g *Gateway) AddPostResponseHookFull(fn PostResponseHookFull) {
+	if fn == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.postResponseHooksFull = append(g.postResponseHooksFull, fn)
+}
+
+func invokeHookSafe(fn func()) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("gateway post-response hook panic: %v", rec)
+		}
+	}()
+	fn()
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -458,7 +564,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Header.Set("X-Arena-Session", sess.ID)
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
-	sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
+	g.mu.RLock()
+	hasFullHooks := len(g.postResponseHooksFull) > 0
+	g.mu.RUnlock()
+	sw := &statusWriter{
+		ResponseWriter: w,
+		code:           http.StatusOK,
+		capture:        hasFullHooks && shouldCaptureResponseBody(parsed.Service, parsed.Operation),
+	}
 	defer func() {
 		allowed := sw.code < 400
 		errCode := ""
@@ -470,12 +583,60 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
 			SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: allowed, ErrorCode: errCode,
 		})
+		g.mu.RLock()
+		legacyHook := g.postResponseHook
+		var hooks []PostResponseHook
+		if allowed && len(g.postResponseHooks) > 0 {
+			hooks = make([]PostResponseHook, len(g.postResponseHooks))
+			copy(hooks, g.postResponseHooks)
+		}
+		var fullHooks []PostResponseHookFull
+		if len(g.postResponseHooksFull) > 0 {
+			fullHooks = make([]PostResponseHookFull, len(g.postResponseHooksFull))
+			copy(fullHooks, g.postResponseHooksFull)
+		}
+		g.mu.RUnlock()
 		if allowed {
-			g.mu.RLock()
-			hook := g.postResponseHook
-			g.mu.RUnlock()
-			if hook != nil {
-				hook(sess.ID, caller.AccountID, parsed.Region, parsed.Service, parsed.Operation, r, body, sw.code)
+			if legacyHook != nil {
+				invokeHookSafe(func() {
+					legacyHook(sess.ID, caller.AccountID, parsed.Region, parsed.Service, parsed.Operation, r, body, sw.code)
+				})
+			}
+			for _, hk := range hooks {
+				h := hk
+				invokeHookSafe(func() {
+					h(sess.ID, caller.AccountID, parsed.Region, parsed.Service, parsed.Operation, r, body, sw.code)
+				})
+			}
+		}
+		if len(fullHooks) > 0 {
+			var capturedResp []byte
+			if sw.capture {
+				capturedResp = sw.buf.Bytes()
+			}
+			respHdr := sw.Header().Clone()
+			for _, hk := range fullHooks {
+				h := hk
+				var respCopy []byte
+				if len(capturedResp) > 0 {
+					respCopy = bytes.Clone(capturedResp)
+				}
+				ev := PostResponseEvent{
+					SessionID:     sess.ID,
+					AccountID:     caller.AccountID,
+					Region:        parsed.Region,
+					Service:       parsed.Service,
+					Operation:     parsed.Operation,
+					Request:       r,
+					ReqBody:       body,
+					RespBody:      respCopy,
+					RespHeader:    respHdr,
+					RespTruncated: sw.truncated,
+					Status:        sw.code,
+				}
+				invokeHookSafe(func() {
+					h(ev)
+				})
 			}
 		}
 	}()

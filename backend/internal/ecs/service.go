@@ -158,6 +158,51 @@ func (s *Service) isStopped(sid string) bool {
 	return s.stopped[sid]
 }
 
+// RunTaskRequest describes a task launch request triggered by an internal bridge
+// (such as EventBridge or EventBridge Scheduler).
+type RunTaskRequest struct {
+	Cluster              string               `json:"cluster"`
+	TaskDefinition       string               `json:"taskDefinition"`
+	Count                int                  `json:"count"`
+	Group                string               `json:"group"`
+	NetworkConfiguration NetworkConfiguration `json:"networkConfiguration"`
+}
+
+// RunTaskFromBridge resolves the cluster and task definition and launches up to Count tasks.
+func (s *Service) RunTaskFromBridge(ctx context.Context, sid, acct, reg string, req RunTaskRequest) ([]Task, error) {
+	cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
+	if !ok {
+		return nil, fmt.Errorf("ClusterNotFoundException: cluster not found: %s", req.Cluster)
+	}
+	td, ok, _ := s.resolveTaskDef(ctx, sid, acct, reg, req.TaskDefinition)
+	if !ok {
+		return nil, fmt.Errorf("TaskDefinition not found: %s", req.TaskDefinition)
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 1
+	}
+	if count > 10 {
+		count = 10
+	}
+	tasks := make([]Task, 0, count)
+	var firstErr error
+	for i := 0; i < count; i++ {
+		t, err := s.launchTask(ctx, sid, acct, reg, cl, td, req.NetworkConfiguration, "", nil, req.Group, false)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		tasks = append(tasks, t)
+	}
+	if len(tasks) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return tasks, nil
+}
+
 // StartSession launches the background ECS service reconciler loop for sid.
 func (s *Service) StartSession(sid string) {
 	s.mu.Lock()

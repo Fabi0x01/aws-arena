@@ -357,6 +357,78 @@ func (s *Service) loadOwnedGroup(ctx context.Context, sid, acct, reg, name strin
 	return &g, true
 }
 
+func (s *Service) applyScalingPolicy(ctx context.Context, sid string, g *Group, found *ScalingPolicy, cause string) error {
+	next := g.DesiredCapacity
+	switch found.AdjustmentType {
+	case "ExactCapacity":
+		next = found.ScalingAdjustment
+	case "PercentChangeInCapacity":
+		delta := int(math.Round(float64(g.DesiredCapacity) * float64(found.ScalingAdjustment) / 100.0))
+		next = g.DesiredCapacity + delta
+	default:
+		next = g.DesiredCapacity + found.ScalingAdjustment
+	}
+	if next < g.MinSize {
+		next = g.MinSize
+	}
+	if next > g.MaxSize {
+		next = g.MaxSize
+	}
+	g.DesiredCapacity = next
+	if cause == "" {
+		cause = fmt.Sprintf("Policy %s executed; desired capacity=%d.", found.PolicyName, next)
+	}
+	if err := s.reconcileCapacity(ctx, sid, g, cause); err != nil {
+		return err
+	}
+	return s.ec2Store.Put(ctx, sid, g.AccountID, g.Region, asgKind, asgKey(g.AccountID, g.Region, g.Name), *g)
+}
+
+// ExecutePolicyByARN executes an Auto Scaling policy identified by its PolicyARN.
+func (s *Service) ExecutePolicyByARN(ctx context.Context, sid, policyARN, cause string) error {
+	if s.ec2Store == nil || policyARN == "" {
+		return fmt.Errorf("invalid scaling policy ARN")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var reg, acct, asgName, polName string
+	parts := strings.Split(policyARN, ":")
+	if len(parts) >= 8 && parts[0] == "arn" && parts[2] == "autoscaling" {
+		reg = parts[3]
+		acct = parts[4]
+		for _, seg := range parts[5:] {
+			if strings.HasPrefix(seg, "autoScalingGroupName/") {
+				asgName = strings.TrimPrefix(seg, "autoScalingGroupName/")
+			} else if strings.HasPrefix(seg, "policyName/") {
+				polName = strings.TrimPrefix(seg, "policyName/")
+			}
+		}
+	}
+	if acct != "" && reg != "" && asgName != "" {
+		if g, ok := s.loadOwnedGroup(ctx, sid, acct, reg, asgName); ok {
+			for i := range g.Policies {
+				if g.Policies[i].PolicyARN == policyARN || (polName != "" && g.Policies[i].PolicyName == polName) {
+					return s.applyScalingPolicy(ctx, sid, g, &g.Policies[i], cause)
+				}
+			}
+		}
+	}
+	// Fallback scan across all groups in the account/session.
+	if acct != "" {
+		all, _ := ec2cp.ListTypedByAccount[Group](ctx, s.ec2Store, sid, acct, asgKind)
+		for i := range all {
+			g := &all[i]
+			for j := range g.Policies {
+				if g.Policies[j].PolicyARN == policyARN {
+					return s.applyScalingPolicy(ctx, sid, g, &g.Policies[j], cause)
+				}
+			}
+		}
+	}
+	return fmt.Errorf("scaling policy not found: %s", policyARN)
+}
+
 func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
 	if s.ec2Store == nil || caller == nil || p == nil {
 		return false
@@ -691,28 +763,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeASGError(w, http.StatusBadRequest, "ValidationError", "Policy name not found: "+pName)
 			return true
 		}
-		next := g.DesiredCapacity
-		switch found.AdjustmentType {
-		case "ExactCapacity":
-			next = found.ScalingAdjustment
-		case "PercentChangeInCapacity":
-			delta := int(math.Round(float64(g.DesiredCapacity) * float64(found.ScalingAdjustment) / 100.0))
-			next = g.DesiredCapacity + delta
-		default:
-			next = g.DesiredCapacity + found.ScalingAdjustment
-		}
-		if next < g.MinSize {
-			next = g.MinSize
-		}
-		if next > g.MaxSize {
-			next = g.MaxSize
-		}
-		g.DesiredCapacity = next
-		if err := s.reconcileCapacity(ctx, sid, g, fmt.Sprintf("Policy %s executed; desired capacity=%d.", pName, next)); err != nil {
+		if err := s.applyScalingPolicy(ctx, sid, g, found, ""); err != nil {
 			writeASGError(w, http.StatusBadRequest, "ValidationError", err.Error())
 			return true
 		}
-		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<ExecutePolicyResponse xmlns="%s"></ExecutePolicyResponse>`, xmlNS))
 		return true
 
