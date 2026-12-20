@@ -199,3 +199,141 @@ func TestSecurityHubDisableControlSuppressFindingAndImport(t *testing.T) {
 		t.Fatalf("expected non-empty Insights, got %+v", ins)
 	}
 }
+
+func TestSecurityHubRealSchemaControlsRoutesOverrideMergeAndSummary(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "sh3.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ec2Store := ec2cp.NewStore(st)
+	iamStore := iam.NewStore(st)
+	eval := iam.NewEvaluator(iamStore)
+	svc := NewService(st, iamStore, eval)
+	sid, acct, reg := "s-sh3", "111111111111", "us-east-1"
+	now := "2026-12-10T00:00:00Z"
+	caller := &sts.CallerIdentity{SessionID: sid, AccountID: acct, PrincipalARN: "arn:aws:iam::" + acct + ":role/ArenaAdmin", IsRoot: true}
+
+	// EC2 real-schema rows: IMDSv1 instance, unencrypted volume, VPC without flowlog or S3 VPCE
+	_ = ec2Store.Put(ctx, sid, acct, reg, "instance", "i-imds1", ec2cp.Instance{ID: "i-imds1", AccountID: acct, Region: reg, HttpTokens: "optional", State: "running"})
+	_ = ec2Store.Put(ctx, sid, acct, reg, "volume", "vol-plain", ec2cp.Volume{ID: "vol-plain", AccountID: acct, Region: reg, Encrypted: false, State: "available"})
+	_ = ec2Store.Put(ctx, sid, acct, reg, "vpc", "vpc-noflow", ec2cp.VPC{ID: "vpc-noflow", AccountID: acct, Region: reg, CidrBlock: "10.0.0.0/16", State: "available"})
+	_ = ec2Store.Put(ctx, sid, acct, reg, "vpc", "vpc-ok", ec2cp.VPC{ID: "vpc-ok", AccountID: acct, Region: reg, CidrBlock: "10.1.0.0/16", State: "available"})
+	_ = ec2Store.Put(ctx, sid, acct, reg, "flowlog", "fl-ok", ec2cp.FlowLog{ID: "fl-ok", AccountID: acct, Region: reg, ResourceID: "vpc-ok"})
+	_ = ec2Store.Put(ctx, sid, acct, reg, "vpce", "vpce-s3", ec2cp.VpcEndpoint{ID: "vpce-s3", AccountID: acct, Region: reg, VpcID: "vpc-ok", ServiceName: "com.amazonaws.us-east-1.s3"})
+
+	// EKS real-schema camelCase row (public-only)
+	eksRaw, _ := json.Marshal(map[string]any{"resourcesVpcConfig": map[string]any{"endpointPublicAccess": true, "endpointPrivateAccess": false}})
+	_, _ = st.WriteDB().ExecContext(ctx,
+		`INSERT INTO eks_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, ?, ?, 'cluster', 'eks-pub', ?, ?)`,
+		sid, acct, reg, string(eksRaw), now)
+
+	// ECR real-schema camelCase row (no scan on push, mutable)
+	ecrRaw, _ := json.Marshal(map[string]any{"imageTagMutability": "MUTABLE", "imageScanningConfiguration": map[string]any{"scanOnPush": false}})
+	_, _ = st.WriteDB().ExecContext(ctx,
+		`INSERT INTO ecr_repositories (session_id, account_id, region, name, data_json, updated_at) VALUES (?, ?, ?, 'repo-weak', ?, ?)`,
+		sid, acct, reg, string(ecrRaw), now)
+
+	// ELBv2 real-schema snake_case lb + separate listener (one HTTP-only, one HTTPS)
+	lbHTTP := "arn:aws:elasticloadbalancing:" + reg + ":" + acct + ":loadbalancer/app/http/1"
+	lbTLS := "arn:aws:elasticloadbalancing:" + reg + ":" + acct + ":loadbalancer/app/tls/2"
+	lbHTTPRaw, _ := json.Marshal(map[string]any{"arn": lbHTTP, "scheme": "internet-facing"})
+	lbTLSRaw, _ := json.Marshal(map[string]any{"arn": lbTLS, "scheme": "internet-facing"})
+	lisTLSRaw, _ := json.Marshal(map[string]any{"load_balancer_arn": lbTLS, "protocol": "HTTPS"})
+	_, _ = st.WriteDB().ExecContext(ctx, `INSERT INTO elbv2_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, ?, ?, 'lb', 'lb-http', ?, ?)`, sid, acct, reg, string(lbHTTPRaw), now)
+	_, _ = st.WriteDB().ExecContext(ctx, `INSERT INTO elbv2_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, ?, ?, 'lb', 'lb-tls', ?, ?)`, sid, acct, reg, string(lbTLSRaw), now)
+	_, _ = st.WriteDB().ExecContext(ctx, `INSERT INTO elbv2_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, ?, ?, 'listener', 'lis-tls', ?, ?)`, sid, acct, reg, string(lisTLSRaw), now)
+
+	// IAM roles: one anonymous Principal:"*", one benign with Action:"*" (must PASS IAM.4)
+	_, _ = iamStore.CreateRole(ctx, sid, acct, "AnonRole", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"AWS": "*"}, Action: iam.StringOrSlice{"sts:AssumeRole"}}},
+	})
+	_, _ = iamStore.CreateRole(ctx, sid, acct, "BenignStarAction", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"Service": "ec2.amazonaws.com"}, Action: iam.StringOrSlice{"*"}}},
+	})
+
+	// Enable hub and verify POST /standards/get and POST /standards/controls/<arn>
+	_, _ = callSH(t, svc, http.MethodPost, "/accounts", map[string]any{"EnableDefaultStandards": true}, caller)
+	code, stdResp := callSH(t, svc, http.MethodPost, "/standards/get", map[string]any{}, caller)
+	if code != 200 || len(stdResp["StandardsSubscriptions"].([]any)) < 2 {
+		t.Fatalf("POST /standards/get failed: %d %+v", code, stdResp)
+	}
+	fsbpARN := url.PathEscape("arn:aws:securityhub:" + reg + "::standards/aws-foundational-security-best-practices/v/1.0.0")
+	code, ctrlResp := callSH(t, svc, http.MethodPost, "/standards/controls/"+fsbpARN, map[string]any{}, caller)
+	if code != 200 || len(ctrlResp["Controls"].([]any)) < 10 {
+		t.Fatalf("POST /standards/controls failed: %d %+v", code, ctrlResp)
+	}
+
+	_, fResp := callSH(t, svc, http.MethodPost, "/findings", map[string]any{}, caller)
+	statusOf := func(gen, resSuffix string) string {
+		for _, item := range fResp["Findings"].([]any) {
+			f := item.(map[string]any)
+			if f["GeneratorId"] != gen {
+				continue
+			}
+			res := f["Resources"].([]any)[0].(map[string]any)["Id"].(string)
+			if resSuffix == "" || res == resSuffix || len(res) >= len(resSuffix) && res[len(res)-len(resSuffix):] == resSuffix {
+				return f["Compliance"].(map[string]any)["Status"].(string)
+			}
+		}
+		return "MISSING"
+	}
+	for _, tc := range []struct {
+		gen, res, want string
+	}{
+		{"EC2.8", "i-imds1", "FAILED"},
+		{"EC2.3", "vol-plain", "FAILED"},
+		{"EC2.6", "vpc-noflow", "FAILED"},
+		{"EC2.6", "vpc-ok", "PASSED"},
+		{"EC2.10", "vpc-noflow", "FAILED"},
+		{"EC2.10", "vpc-ok", "PASSED"},
+		{"EKS.1", "eks-pub", "FAILED"},
+		{"ECR.1", "repo-weak", "FAILED"},
+		{"ECR.2", "repo-weak", "FAILED"},
+		{"ELB.2", "lb-http", "FAILED"},
+		{"ELB.2", "lb-tls", "PASSED"},
+		{"IAM.4", "AnonRole", "FAILED"},
+		{"IAM.4", "BenignStarAction", "PASSED"},
+	} {
+		if got := statusOf(tc.gen, tc.res); got != tc.want {
+			t.Fatalf("control %s (%s): got %s, want %s", tc.gen, tc.res, got, tc.want)
+		}
+	}
+
+	// Override merge: set Workflow first, then update only Note -> Workflow stays SUPPRESSED.
+	var targetID, targetProd string
+	for _, item := range fResp["Findings"].([]any) {
+		f := item.(map[string]any)
+		if f["GeneratorId"] == "EC2.8" {
+			targetID = f["Id"].(string)
+			targetProd = f["ProductArn"].(string)
+			break
+		}
+	}
+	_, _ = callSH(t, svc, http.MethodPatch, "/findings/batchupdate", map[string]any{
+		"FindingIdentifiers": []map[string]string{{"Id": targetID, "ProductArn": targetProd}},
+		"Workflow":           map[string]string{"Status": "SUPPRESSED"},
+	}, caller)
+	_, _ = callSH(t, svc, http.MethodPatch, "/findings/batchupdate", map[string]any{
+		"FindingIdentifiers": []map[string]string{{"Id": targetID, "ProductArn": targetProd}},
+		"Note":               map[string]string{"Text": "tracked", "UpdatedBy": "ops"},
+	}, caller)
+	_, fResp = callSH(t, svc, http.MethodPost, "/findings", map[string]any{}, caller)
+	for _, item := range fResp["Findings"].([]any) {
+		f := item.(map[string]any)
+		if f["Id"] == targetID {
+			if f["Workflow"].(map[string]any)["Status"] != "SUPPRESSED" || f["Note"].(map[string]any)["Text"] != "tracked" {
+				t.Fatalf("expected override merge to preserve Workflow & Note, got %+v", f)
+			}
+		}
+	}
+
+	score, failed, total, _, _, enabled := svc.Summary(ctx, sid, acct, reg)
+	if !enabled || total != 8 || failed != 8 || score != 0 {
+		t.Fatalf("unexpected Summary(): score=%d failed=%d total=%d enabled=%t (want score=0 failed=8 total=8 enabled=true)", score, failed, total, enabled)
+	}
+}

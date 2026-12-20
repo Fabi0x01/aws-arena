@@ -29,7 +29,7 @@ export function MSKPage() {
 
   const q = useQuery({
     queryKey: ["msk", activeRegion],
-    queryFn: () => awsRest<{ ClusterInfoList?: MSKCluster[] }>("kafka", "ListClusters", "GET", "/api/v2/clusters", { region: activeRegion, parseJson: true }),
+    queryFn: () => awsRest<{ ClusterInfoList?: MSKCluster[] }>("kafka", "ListClustersV2", "GET", "/api/v2/clusters", { region: activeRegion, parseJson: true }),
   });
 
   const clusters = q.data?.ClusterInfoList ?? [];
@@ -73,7 +73,7 @@ export function MSKPage() {
   const handleDelete = async (arn: string) => {
     setBusy(true);
     try {
-      await awsRest("kafka", "DeleteCluster", "DELETE", `/api/v2/clusters/${encodeURIComponent(arn)}`, { region: activeRegion });
+      await awsRest("kafka", "DeleteCluster", "DELETE", `/v1/clusters/${encodeURIComponent(arn)}`, { region: activeRegion });
       notifySuccess(`Deleted MSK cluster`);
       qc.invalidateQueries({ queryKey: ["msk"] });
     } catch (e) {

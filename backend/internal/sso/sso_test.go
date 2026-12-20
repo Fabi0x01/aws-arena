@@ -165,4 +165,41 @@ func TestSSOEndToEndProvisionAssumeAndDeprovision(t *testing.T) {
 	if p, _ := iamStore.GetPrincipal(ctx, sid, ssoRole.ARN); p != nil {
 		t.Fatalf("expected SSO role %s deprovisioned after deleting last assignment", ssoRole.ARN)
 	}
+
+	// 7. DeleteUser / DeleteGroup clean up referencing assignments & orphaned IAM roles,
+	// while keeping roles still referenced by another assignment.
+	u2 := callJSON(t, ssoSvc, "identitystore", "AWSIdentityStore", "CreateUser", caller, map[string]any{"IdentityStoreId": idStoreID, "UserName": "bob"})
+	var u2Out struct{ UserId string }
+	_ = json.Unmarshal(u2.Body.Bytes(), &u2Out)
+
+	callJSON(t, ssoSvc, "sso", "SWBExternalService", "CreateAccountAssignment", caller, map[string]any{
+		"InstanceArn": instARN, "TargetId": member.ID, "TargetType": "AWS_ACCOUNT",
+		"PermissionSetArn": psARN, "PrincipalType": "USER", "PrincipalId": u2Out.UserId,
+	})
+	callJSON(t, ssoSvc, "sso", "SWBExternalService", "CreateAccountAssignment", caller, map[string]any{
+		"InstanceArn": instARN, "TargetId": member.ID, "TargetType": "AWS_ACCOUNT",
+		"PermissionSetArn": psARN, "PrincipalType": "GROUP", "PrincipalId": gOut.GroupId,
+	})
+
+	// Delete user bob -> assignment removed, but role stays because GROUP still holds an assignment.
+	callJSON(t, ssoSvc, "identitystore", "AWSIdentityStore", "DeleteUser", caller, map[string]any{
+		"IdentityStoreId": idStoreID, "UserId": u2Out.UserId,
+	})
+	if p, _ := iamStore.GetPrincipal(ctx, sid, ssoRole.ARN); p == nil {
+		t.Fatalf("expected SSO role %s kept while GROUP assignment still references it", ssoRole.ARN)
+	}
+	if assigns, _ := ssoSvc.Store().ListAssignments(ctx, sid, instARN, member.ID, psARN); len(assigns) != 1 || assigns[0].PrincipalType != "GROUP" {
+		t.Fatalf("expected only GROUP assignment remaining, got %+v", assigns)
+	}
+
+	// Delete group Developers -> last assignment removed and role deprovisioned.
+	callJSON(t, ssoSvc, "identitystore", "AWSIdentityStore", "DeleteGroup", caller, map[string]any{
+		"IdentityStoreId": idStoreID, "GroupId": gOut.GroupId,
+	})
+	if p, _ := iamStore.GetPrincipal(ctx, sid, ssoRole.ARN); p != nil {
+		t.Fatalf("expected SSO role %s deprovisioned after DeleteGroup removed last assignment", ssoRole.ARN)
+	}
+	if assigns, _ := ssoSvc.Store().ListAssignments(ctx, sid, instARN, member.ID, psARN); len(assigns) != 0 {
+		t.Fatalf("expected 0 assignments remaining after DeleteGroup, got %+v", assigns)
+	}
 }

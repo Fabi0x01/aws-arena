@@ -117,4 +117,32 @@ describe("M20 Task 10: 10 Emulator-Backed AWS Service UIs", () => {
     wrap(<AppSyncPage />, "#appsync/apis");
     expect(await screen.findByText(/ExplicitDeny/i)).toBeInTheDocument();
   });
+
+  it("uses ListClustersV2 for listing and DELETE /v1/clusters/<arn> for deleting MSK clusters", async () => {
+    let listAction = "";
+    let deleteCall: { method?: string; path?: string } | null = null;
+    const arn = "arn:aws:kafka:us-east-1:111111111111:cluster/events/uuid-1";
+    vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body || "{}"));
+      if (req.service === "kafka" && req.method === "GET") {
+        listAction = req.action;
+        return jsonResp({ ClusterInfoList: [{ ClusterArn: arn, ClusterName: "events", State: "ACTIVE" }] });
+      }
+      if (req.service === "kafka" && req.method === "DELETE") {
+        deleteCall = { method: req.method, path: req.path };
+        return jsonResp({});
+      }
+      return jsonResp({});
+    }));
+
+    wrap(<MSKPage />, "#msk/clusters");
+    expect(await screen.findByText("events")).toBeInTheDocument();
+    expect(listAction).toBe("ListClustersV2");
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(deleteCall).not.toBeNull());
+    expect(deleteCall).toEqual({
+      method: "DELETE",
+      path: `/v1/clusters/${encodeURIComponent(arn)}`,
+    });
+  });
 });

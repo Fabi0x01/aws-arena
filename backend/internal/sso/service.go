@@ -57,6 +57,30 @@ func (s *Service) EnsureDefaultInstance(ctx context.Context, sessionID string) (
 	return &inst, nil
 }
 
+func (s *Service) cleanupPrincipalAssignments(ctx context.Context, sid, principalType, principalID string) {
+	if principalID == "" {
+		return
+	}
+	removed, err := s.store.DeleteAssignmentsForPrincipal(ctx, sid, principalType, principalID)
+	if err != nil || len(removed) == 0 {
+		return
+	}
+	invalidated := false
+	for _, a := range removed {
+		if a.RoleArn == "" || s.iamStore == nil {
+			continue
+		}
+		remaining, _ := s.store.ListAssignments(ctx, sid, a.InstanceArn, a.AccountID, a.PermissionSetArn)
+		if len(remaining) == 0 {
+			_ = s.iamStore.DeletePrincipal(ctx, sid, a.RoleArn)
+			invalidated = true
+		}
+	}
+	if invalidated && s.eval != nil {
+		s.eval.Invalidate(sid)
+	}
+}
+
 // SeedPortalDefaults idempotently creates the default SSO instance, portal user
 // arena-admin, and AdministratorAccess permission set assigned to mgmtAccountID.
 func (s *Service) SeedPortalDefaults(ctx context.Context, sessionID, mgmtAccountID string) (*Instance, *IdentityUser, error) {

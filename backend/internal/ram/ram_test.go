@@ -138,4 +138,30 @@ func TestRAMShareAccountOUAndOrgResolution(t *testing.T) {
 	if res.IsSharedWith(ctx, sid, tgwARN, acctA.ID) {
 		t.Fatalf("expected deleted share to revoke access")
 	}
+
+	// 6. Non-owner cannot share or associate another account's resource ARN.
+	otherSubARN := "arn:aws:ec2:us-east-1:" + mgmt + ":subnet/subnet-private"
+	code, errResp := callRAM(t, svc, http.MethodPost, "/createresourceshare", map[string]any{
+		"name":         "stolen-share",
+		"resourceArns": []string{otherSubARN},
+		"principals":   []string{acctA.ID},
+	}, memberA)
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 when memberA shares mgmt resource via CreateResourceShare, got %d %+v", code, errResp)
+	}
+	code, ownShare := callRAM(t, svc, http.MethodPost, "/createresourceshare", map[string]any{
+		"name":       "member-own-share",
+		"principals": []string{acctB.ID},
+	}, memberA)
+	if code != 200 {
+		t.Fatalf("memberA CreateResourceShare empty: %d %+v", code, ownShare)
+	}
+	ownShareARN := ownShare["resourceShare"].(map[string]any)["resourceShareArn"].(string)
+	code, errResp = callRAM(t, svc, http.MethodPost, "/associateresourceshare", map[string]any{
+		"resourceShareArn": ownShareARN,
+		"resourceArns":     []string{otherSubARN},
+	}, memberA)
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 when memberA associates mgmt resource, got %d %+v", code, errResp)
+	}
 }

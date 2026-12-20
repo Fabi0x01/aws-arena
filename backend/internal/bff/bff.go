@@ -1917,8 +1917,6 @@ func mapSigV4Service(svc string) string {
 		return "ses"
 	case "identitycenter":
 		return "sso"
-	case "billing":
-		return "ce"
 	case "resourcegroupstaggingapi":
 		return "tagging"
 	default:

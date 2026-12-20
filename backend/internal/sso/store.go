@@ -207,6 +207,37 @@ func (s *Store) ListIdentities(ctx context.Context, sid, storeID, kind string) (
 	return out, rows.Err()
 }
 
+func (s *Store) DeleteAssignmentsForPrincipal(ctx context.Context, sid, principalType, principalID string) ([]AccountAssignment, error) {
+	rows, err := s.db.ReadDB().QueryContext(ctx,
+		`SELECT instance_arn, account_id, permission_set_arn, principal_type, principal_id, role_arn, created_at
+		 FROM sso_account_assignments
+		 WHERE session_id=? AND principal_type=? AND principal_id=?`,
+		sid, principalType, principalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var removed []AccountAssignment
+	for rows.Next() {
+		var a AccountAssignment
+		if err := rows.Scan(&a.InstanceArn, &a.AccountID, &a.PermissionSetArn, &a.PrincipalType, &a.PrincipalID, &a.RoleArn, &a.CreatedDate); err != nil {
+			return nil, err
+		}
+		removed = append(removed, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(removed) > 0 {
+		if _, err := s.db.WriteDB().ExecContext(ctx,
+			`DELETE FROM sso_account_assignments WHERE session_id=? AND principal_type=? AND principal_id=?`,
+			sid, principalType, principalID); err != nil {
+			return nil, err
+		}
+	}
+	return removed, nil
+}
+
 func (s *Store) DeleteIdentity(ctx context.Context, sid, storeID, id, kind string) error {
 	_, err := s.db.WriteDB().ExecContext(ctx,
 		`DELETE FROM sso_identities WHERE session_id=? AND identity_store_id=? AND id=? AND kind=?`,

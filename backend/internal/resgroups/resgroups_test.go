@@ -235,3 +235,140 @@ func TestResourceGroupsQueryFilters(t *testing.T) {
 		t.Fatalf("DeleteGroup failed: %d", code)
 	}
 }
+
+func TestResGroupsCrossAccountIsolationAndCanonicalCasing(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "rg3.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sid, acctA, acctB, reg := "s-rg3", "111111111111", "222222222222", "us-east-1"
+	now := "2026-12-10T00:00:00Z"
+	callerA := &sts.CallerIdentity{SessionID: sid, AccountID: acctA, PrincipalARN: "arn:aws:iam::" + acctA + ":role/ArenaAdmin", IsRoot: true}
+	callerB := &sts.CallerIdentity{SessionID: sid, AccountID: acctB, PrincipalARN: "arn:aws:iam::" + acctB + ":role/OrganizationAccountAccessRole", IsRoot: true}
+	svc := NewService(st, nil)
+
+	// Seed real-schema resources in acctA (including sibling substring ARN for ECS)
+	lbARN := "arn:aws:elasticloadbalancing:" + reg + ":" + acctA + ":loadbalancer/app/web/123"
+	lbRaw, _ := json.Marshal(map[string]any{"arn": lbARN, "name": "web", "tags": map[string]string{"env": "prod"}})
+	_, _ = st.WriteDB().ExecContext(ctx,
+		`INSERT INTO elbv2_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, ?, ?, 'lb', 'web', ?, ?)`,
+		sid, acctA, reg, string(lbRaw), now)
+
+	ecsARN := "arn:aws:ecs:" + reg + ":" + acctA + ":cluster/app"
+	ecsSiblingARN := "arn:aws:ecs:" + reg + ":" + acctA + ":cluster/app-2"
+	ecsRaw, _ := json.Marshal(map[string]any{"clusterArn": ecsARN, "clusterName": "app", "tags": []map[string]string{{"key": "env", "value": "prod"}}})
+	ecsSibRaw, _ := json.Marshal(map[string]any{"clusterArn": ecsSiblingARN, "clusterName": "app-2", "tags": []map[string]string{{"key": "env", "value": "dev"}}})
+	_, _ = st.WriteDB().ExecContext(ctx,
+		`INSERT INTO ecs_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, ?, ?, 'cluster', 'app-2', ?, ?)`,
+		sid, acctA, reg, string(ecsSibRaw), now)
+	_, _ = st.WriteDB().ExecContext(ctx,
+		`INSERT INTO ecs_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, ?, ?, 'cluster', 'app', ?, ?)`,
+		sid, acctA, reg, string(ecsRaw), now)
+
+	eksARN := "arn:aws:eks:" + reg + ":" + acctA + ":cluster/k8s"
+	eksRaw, _ := json.Marshal(map[string]any{"arn": eksARN, "name": "k8s", "tags": map[string]string{"env": "prod"}})
+	_, _ = st.WriteDB().ExecContext(ctx,
+		`INSERT INTO eks_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, ?, ?, 'cluster', 'k8s', ?, ?)`,
+		sid, acctA, reg, string(eksRaw), now)
+
+	ltARN := "arn:aws:ec2:" + reg + ":" + acctA + ":launch-template/lt-1"
+	ltRaw, _ := json.Marshal(map[string]any{"id": "lt-1", "name": "web-lt", "tags": map[string]string{"env": "prod"}})
+	_, _ = st.WriteDB().ExecContext(ctx,
+		`INSERT INTO ec2_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, ?, ?, 'launch_template', 'lt-1', ?, ?)`,
+		sid, acctA, reg, string(ltRaw), now)
+
+	// Overlay + org tags belonging to acctA
+	_, _ = st.WriteDB().ExecContext(ctx,
+		`INSERT INTO resource_tags_overlay (session_id, resource_arn, key, value, updated_at) VALUES (?, ?, 'env', 'prod', ?)`,
+		sid, "arn:aws:secretsmanager:"+reg+":"+acctA+":secret:s1", now)
+	orgEntRaw, _ := json.Marshal(map[string]any{"Arn": "arn:aws:organizations::" + acctA + ":account/o-1/" + acctA})
+	_, _ = st.WriteDB().ExecContext(ctx,
+		`INSERT INTO org_entities (session_id, kind, id, parent_id, data_json) VALUES (?, 'account', ?, 'r-1', ?)`,
+		sid, acctA, string(orgEntRaw))
+	_, _ = st.WriteDB().ExecContext(ctx,
+		`INSERT INTO org_tags (session_id, resource_id, key, value) VALUES (?, ?, 'env', 'prod')`,
+		sid, acctA)
+
+	// Account A creates a group; account B must NOT be able to get or delete it.
+	code, _ := callRG(t, svc, http.MethodPost, "/groups", map[string]any{
+		"Name":          "acct-a-group",
+		"ResourceQuery": map[string]string{"Type": "TAG_FILTERS_1_0", "Query": `{"ResourceTypeFilters":["AWS::AllSupported"],"TagFilters":[{"Key":"env","Values":["prod"]}]}`},
+	}, callerA)
+	if code != 200 {
+		t.Fatalf("acctA CreateGroup failed: %d", code)
+	}
+	if c, _ := callRG(t, svc, http.MethodPost, "/get-group", map[string]any{"Group": "acct-a-group"}, callerB); c != http.StatusNotFound {
+		t.Fatalf("expected acctB GetGroup 404, got %d", c)
+	}
+	_, _ = callRG(t, svc, http.MethodPost, "/delete-group", map[string]any{"Group": "acct-a-group"}, callerB)
+	if c, _ := callRG(t, svc, http.MethodPost, "/get-group", map[string]any{"Group": "acct-a-group"}, callerA); c != 200 {
+		t.Fatalf("acctB DeleteGroup must not delete acctA group, got %d", c)
+	}
+
+	// Account B must NOT see acctA's resources, overlay tags, or org tags.
+	_, bRes := callTagging(t, svc, "GetResources", map[string]any{}, callerB)
+	if got := len(bRes["ResourceTagMappingList"].([]any)); got != 0 {
+		t.Fatalf("expected acctB to see 0 resources, got %d: %+v", got, bRes)
+	}
+
+	// Account B attempting to tag/untag acctA's ARN gets AccessDeniedException (403) in FailedResourcesMap.
+	_, tFail := callTagging(t, svc, "TagResources", map[string]any{
+		"ResourceARNList": []string{lbARN},
+		"Tags":            map[string]string{"pwned": "yes"},
+	}, callerB)
+	fm := tFail["FailedResourcesMap"].(map[string]any)
+	if fm[lbARN] == nil || fm[lbARN].(map[string]any)["ErrorCode"] != "AccessDeniedException" {
+		t.Fatalf("expected AccessDeniedException for cross-account TagResources, got %+v", tFail)
+	}
+	_, uFail := callTagging(t, svc, "UntagResources", map[string]any{
+		"ResourceARNList": []string{lbARN},
+		"TagKeys":         []string{"env"},
+	}, callerB)
+	ufm := uFail["FailedResourcesMap"].(map[string]any)
+	if ufm[lbARN] == nil || ufm[lbARN].(map[string]any)["ErrorCode"] != "AccessDeniedException" {
+		t.Fatalf("expected AccessDeniedException for cross-account UntagResources, got %+v", uFail)
+	}
+
+	// Account A TagResources writes through with exact JSON casing and does NOT mutate substring sibling app-2.
+	code, _ = callTagging(t, svc, "TagResources", map[string]any{
+		"ResourceARNList": []string{lbARN, ecsARN, eksARN, ltARN},
+		"Tags":            map[string]string{"team": "infra"},
+	}, callerA)
+	if code != 200 {
+		t.Fatalf("acctA TagResources failed: %d", code)
+	}
+
+	var lbOut, ecsOut, ecsSibOut, eksOut, ltOut string
+	_ = st.ReadDB().QueryRowContext(ctx, `SELECT data_json FROM elbv2_resources WHERE session_id=? AND id='web'`, sid).Scan(&lbOut)
+	_ = st.ReadDB().QueryRowContext(ctx, `SELECT data_json FROM ecs_resources WHERE session_id=? AND id='app'`, sid).Scan(&ecsOut)
+	_ = st.ReadDB().QueryRowContext(ctx, `SELECT data_json FROM ecs_resources WHERE session_id=? AND id='app-2'`, sid).Scan(&ecsSibOut)
+	_ = st.ReadDB().QueryRowContext(ctx, `SELECT data_json FROM eks_resources WHERE session_id=? AND id='k8s'`, sid).Scan(&eksOut)
+	_ = st.ReadDB().QueryRowContext(ctx, `SELECT data_json FROM ec2_resources WHERE session_id=? AND id='lt-1'`, sid).Scan(&ltOut)
+
+	var lbMap, eksMap, ltMap map[string]any
+	_ = json.Unmarshal([]byte(lbOut), &lbMap)
+	_ = json.Unmarshal([]byte(eksOut), &eksMap)
+	_ = json.Unmarshal([]byte(ltOut), &ltMap)
+	for name, m := range map[string]map[string]any{"elbv2": lbMap, "eks": eksMap, "launch_template": ltMap} {
+		tags, ok := m["tags"].(map[string]any)
+		if !ok || tags["team"] != "infra" {
+			t.Fatalf("%s expected lowercase map tags[team]=infra, got %+v", name, m)
+		}
+		if _, hasCap := m["Tags"]; hasCap {
+			t.Fatalf("%s must not write capitalized Tags key: %+v", name, m)
+		}
+	}
+
+	var ecsMap, ecsSibMap map[string]any
+	_ = json.Unmarshal([]byte(ecsOut), &ecsMap)
+	_ = json.Unmarshal([]byte(ecsSibOut), &ecsSibMap)
+	if !bytes.Contains([]byte(ecsOut), []byte(`"key":"team"`)) || !bytes.Contains([]byte(ecsOut), []byte(`"value":"infra"`)) {
+		t.Fatalf("ecs expected lowercase {key,value} tag array, got %s", ecsOut)
+	}
+	if bytes.Contains([]byte(ecsSibOut), []byte("infra")) {
+		t.Fatalf("substring sibling ecs cluster app-2 MUST NOT be mutated, got %s", ecsSibOut)
+	}
+}

@@ -52,7 +52,16 @@ export function SecurityHubPage() {
   });
   const controlsQ = useQuery({
     queryKey: ["securityhub", "controls", activeRegion],
-    queryFn: () => awsRest<{ Controls?: ControlRow[] }>("securityhub", "DescribeStandardsControls", "GET", "/standards/controls/fsbp", { region: activeRegion, parseJson: true }),
+    queryFn: () => {
+      const fsbpArn = `arn:aws:securityhub:${activeRegion}::standards/aws-foundational-security-best-practices/v/1.0.0`;
+      return awsRest<{ Controls?: ControlRow[] }>(
+        "securityhub",
+        "DescribeStandardsControls",
+        "POST",
+        `/standards/controls/${encodeURIComponent(fsbpArn)}`,
+        { body: {}, region: activeRegion, parseJson: true },
+      );
+    },
     enabled: enabled && view === "standards",
   });
 

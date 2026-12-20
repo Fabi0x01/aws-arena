@@ -87,13 +87,51 @@ func ec2KindToResType(kind string) string {
 		return "transit-gateway-attachment"
 	case "tgw_rtb":
 		return "transit-gateway-route-table"
-	case "lt":
+	case "lt", "launch_template":
 		return "launch-template"
 	case "vpce":
 		return "vpc-endpoint"
 	default:
 		return kind
 	}
+}
+
+func arnAccountID(arn string) string {
+	parts := strings.SplitN(arn, ":", 6)
+	if len(parts) < 6 {
+		return ""
+	}
+	return parts[4]
+}
+
+func firstStringField(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func arnMatches(m map[string]any, targetARN string) bool {
+	if targetARN == "" {
+		return false
+	}
+	for _, k := range []string{
+		"arn", "Arn",
+		"LoadBalancerArn", "TargetGroupArn",
+		"clusterArn", "ClusterArn",
+		"serviceArn", "ServiceArn",
+		"taskArn", "TaskArn",
+		"taskDefinitionArn", "TaskDefinitionArn",
+		"repositoryArn", "RepositoryArn",
+		"nodegroupArn", "addonArn",
+	} {
+		if s, ok := m[k].(string); ok && s == targetARN {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeResource(byARN map[string]*TaggedResource, r TaggedResource) {
@@ -201,14 +239,15 @@ func (a *Aggregator) ListAll(ctx context.Context, sid, acct string) ([]TaggedRes
 			}
 			var m map[string]any
 			_ = json.Unmarshal([]byte(raw), &m)
-			arn, _ := m["LoadBalancerArn"].(string)
-			if arn == "" {
-				arn, _ = m["TargetGroupArn"].(string)
-			}
+			arn := firstStringField(m, "arn", "LoadBalancerArn", "TargetGroupArn")
 			if arn == "" {
 				continue
 			}
-			mergeResource(byARN, TaggedResource{ARN: arn, ResourceType: "elasticloadbalancing:" + kind, AccountID: aID, Region: reg, Tags: extractTagsMap(m["Tags"])})
+			tags := extractTagsMap(m["tags"])
+			if len(tags) == 0 {
+				tags = extractTagsMap(m["Tags"])
+			}
+			mergeResource(byARN, TaggedResource{ARN: arn, ResourceType: "elasticloadbalancing:" + kind, AccountID: aID, Region: reg, Tags: tags})
 		}
 		rows.Close()
 	}
@@ -224,11 +263,14 @@ func (a *Aggregator) ListAll(ctx context.Context, sid, acct string) ([]TaggedRes
 			}
 			var m map[string]any
 			_ = json.Unmarshal([]byte(raw), &m)
-			arn, _ := m["RepositoryArn"].(string)
+			arn := firstStringField(m, "repositoryArn", "RepositoryArn")
 			if arn == "" {
 				arn = fmt.Sprintf("arn:aws:ecr:%s:%s:repository/%s", reg, aID, name)
 			}
 			tags := extractTagsMap(m["_tags"])
+			if len(tags) == 0 {
+				tags = extractTagsMap(m["tags"])
+			}
 			if len(tags) == 0 {
 				tags = extractTagsMap(m["Tags"])
 			}
@@ -248,17 +290,15 @@ func (a *Aggregator) ListAll(ctx context.Context, sid, acct string) ([]TaggedRes
 			}
 			var m map[string]any
 			_ = json.Unmarshal([]byte(raw), &m)
-			arn, _ := m["ClusterArn"].(string)
-			if arn == "" {
-				arn, _ = m["ServiceArn"].(string)
-			}
-			if arn == "" {
-				arn, _ = m["TaskArn"].(string)
-			}
+			arn := firstStringField(m, "clusterArn", "serviceArn", "taskArn", "taskDefinitionArn", "ClusterArn", "ServiceArn", "TaskArn")
 			if arn == "" {
 				arn = fmt.Sprintf("arn:aws:ecs:%s:%s:%s/%s", reg, aID, kind, id)
 			}
-			mergeResource(byARN, TaggedResource{ARN: arn, ResourceType: "ecs:" + kind, AccountID: aID, Region: reg, Tags: extractTagsMap(m["Tags"])})
+			tags := extractTagsMap(m["tags"])
+			if len(tags) == 0 {
+				tags = extractTagsMap(m["Tags"])
+			}
+			mergeResource(byARN, TaggedResource{ARN: arn, ResourceType: "ecs:" + kind, AccountID: aID, Region: reg, Tags: tags})
 		}
 		rows.Close()
 	}
@@ -274,11 +314,15 @@ func (a *Aggregator) ListAll(ctx context.Context, sid, acct string) ([]TaggedRes
 			}
 			var m map[string]any
 			_ = json.Unmarshal([]byte(raw), &m)
-			arn, _ := m["Arn"].(string)
+			arn := firstStringField(m, "arn", "nodegroupArn", "addonArn", "Arn")
 			if arn == "" {
 				arn = fmt.Sprintf("arn:aws:eks:%s:%s:%s/%s", reg, aID, kind, id)
 			}
-			mergeResource(byARN, TaggedResource{ARN: arn, ResourceType: "eks:" + kind, AccountID: aID, Region: reg, Tags: extractTagsMap(m["Tags"])})
+			tags := extractTagsMap(m["tags"])
+			if len(tags) == 0 {
+				tags = extractTagsMap(m["Tags"])
+			}
+			mergeResource(byARN, TaggedResource{ARN: arn, ResourceType: "eks:" + kind, AccountID: aID, Region: reg, Tags: tags})
 		}
 		rows.Close()
 	}
@@ -307,14 +351,15 @@ func (a *Aggregator) ListAll(ctx context.Context, sid, acct string) ([]TaggedRes
 			}
 			var m map[string]any
 			_ = json.Unmarshal([]byte(raw), &m)
-			arn, _ := m["Arn"].(string)
-			if arn == "" {
-				arn, _ = m["arn"].(string)
-			}
+			arn := firstStringField(m, "Arn", "arn")
 			if arn == "" {
 				continue
 			}
-			mergeResource(byARN, TaggedResource{ARN: arn, ResourceType: "organizations:" + kind, AccountID: acct, Region: "us-east-1", Tags: orgTagsByID[id]})
+			ownerAcct := arnAccountID(arn)
+			if acct != "" && ownerAcct != "" && ownerAcct != acct {
+				continue
+			}
+			mergeResource(byARN, TaggedResource{ARN: arn, ResourceType: "organizations:" + kind, AccountID: ownerAcct, Region: "us-east-1", Tags: orgTagsByID[id]})
 		}
 		rows.Close()
 	}
@@ -325,7 +370,11 @@ func (a *Aggregator) ListAll(ctx context.Context, sid, acct string) ([]TaggedRes
 		for rows.Next() {
 			var arn, k, v string
 			if rows.Scan(&arn, &k, &v) == nil {
-				mergeResource(byARN, TaggedResource{ARN: arn, ResourceType: resourceTypeFromARN(arn), AccountID: acct, Tags: map[string]string{k: v}})
+				ownerAcct := arnAccountID(arn)
+				if acct != "" && ownerAcct != "" && ownerAcct != acct {
+					continue
+				}
+				mergeResource(byARN, TaggedResource{ARN: arn, ResourceType: resourceTypeFromARN(arn), AccountID: ownerAcct, Tags: map[string]string{k: v}})
 			}
 		}
 		rows.Close()
@@ -340,13 +389,16 @@ func (a *Aggregator) ListAll(ctx context.Context, sid, acct string) ([]TaggedRes
 }
 
 // TagARN dispatches write-through tag updates to the owning Go store (or overlay fallback).
-func (a *Aggregator) TagARN(ctx context.Context, sid, arn string, tags map[string]string) error {
+func (a *Aggregator) TagARN(ctx context.Context, sid, callerAcct, arn string, tags map[string]string) error {
 	if len(tags) == 0 {
 		return nil
 	}
 	parts := strings.SplitN(arn, ":", 6)
 	if len(parts) < 6 {
 		return NewStore(a.db).PutOverlayTags(ctx, sid, arn, tags)
+	}
+	if callerAcct != "" && parts[4] != "" && parts[4] != callerAcct {
+		return fmt.Errorf("cross-account tagging denied for ARN %s (caller %s)", arn, callerAcct)
 	}
 	svc := parts[2]
 	res := parts[5]
@@ -355,10 +407,10 @@ func (a *Aggregator) TagARN(ctx context.Context, sid, arn string, tags map[strin
 	case "ec2":
 		if idx := strings.Index(res, "/"); idx > 0 {
 			id := res[idx+1:]
-			return a.mutateEC2Tags(ctx, sid, id, tags, nil)
+			return a.mutateEC2Tags(ctx, sid, callerAcct, id, tags, nil)
 		}
 	case "iam":
-		if err := a.mutateIAMTags(ctx, sid, arn, tags, nil); err == nil {
+		if err := a.mutateIAMTags(ctx, sid, callerAcct, arn, tags, nil); err == nil {
 			if a.eval != nil {
 				a.eval.Invalidate(sid)
 			}
@@ -384,40 +436,43 @@ func (a *Aggregator) TagARN(ctx context.Context, sid, arn string, tags map[strin
 			return nil
 		}
 	case "ecs":
-		if err := a.mutateArrayTags(ctx, sid, "ecs_resources", "Tags", arn, tags, nil); err == nil {
+		if err := a.mutateArrayTags(ctx, sid, callerAcct, "ecs_resources", "tags", arn, tags, nil); err == nil {
 			return nil
 		}
 	case "eks":
-		if err := a.mutateMapTags(ctx, sid, "eks_resources", "Tags", arn, tags, nil); err == nil {
+		if err := a.mutateMapTags(ctx, sid, callerAcct, "eks_resources", "tags", arn, tags, nil); err == nil {
 			return nil
 		}
 	case "ecr":
-		if err := a.mutateMapTags(ctx, sid, "ecr_repositories", "_tags", arn, tags, nil); err == nil {
+		if err := a.mutateMapTags(ctx, sid, callerAcct, "ecr_repositories", "_tags", arn, tags, nil); err == nil {
 			return nil
 		}
 	case "elasticloadbalancing":
-		if err := a.mutateArrayTags(ctx, sid, "elbv2_resources", "Tags", arn, tags, nil); err == nil {
+		if err := a.mutateMapTags(ctx, sid, callerAcct, "elbv2_resources", "tags", arn, tags, nil); err == nil {
 			return nil
 		}
 	}
 	return NewStore(a.db).PutOverlayTags(ctx, sid, arn, tags)
 }
 
-func (a *Aggregator) UntagARN(ctx context.Context, sid, arn string, keys []string) error {
+func (a *Aggregator) UntagARN(ctx context.Context, sid, callerAcct, arn string, keys []string) error {
 	if len(keys) == 0 {
 		return nil
 	}
 	parts := strings.SplitN(arn, ":", 6)
 	if len(parts) >= 6 {
+		if callerAcct != "" && parts[4] != "" && parts[4] != callerAcct {
+			return fmt.Errorf("cross-account untagging denied for ARN %s (caller %s)", arn, callerAcct)
+		}
 		svc := parts[2]
 		res := parts[5]
 		switch svc {
 		case "ec2":
 			if idx := strings.Index(res, "/"); idx > 0 {
-				_ = a.mutateEC2Tags(ctx, sid, res[idx+1:], nil, keys)
+				_ = a.mutateEC2Tags(ctx, sid, callerAcct, res[idx+1:], nil, keys)
 			}
 		case "iam":
-			if err := a.mutateIAMTags(ctx, sid, arn, nil, keys); err == nil && a.eval != nil {
+			if err := a.mutateIAMTags(ctx, sid, callerAcct, arn, nil, keys); err == nil && a.eval != nil {
 				a.eval.Invalidate(sid)
 			}
 		case "lambda":
@@ -432,22 +487,22 @@ func (a *Aggregator) UntagARN(ctx context.Context, sid, arn string, keys []strin
 				}
 			}
 		case "ecs":
-			_ = a.mutateArrayTags(ctx, sid, "ecs_resources", "Tags", arn, nil, keys)
+			_ = a.mutateArrayTags(ctx, sid, callerAcct, "ecs_resources", "tags", arn, nil, keys)
 		case "eks":
-			_ = a.mutateMapTags(ctx, sid, "eks_resources", "Tags", arn, nil, keys)
+			_ = a.mutateMapTags(ctx, sid, callerAcct, "eks_resources", "tags", arn, nil, keys)
 		case "ecr":
-			_ = a.mutateMapTags(ctx, sid, "ecr_repositories", "_tags", arn, nil, keys)
+			_ = a.mutateMapTags(ctx, sid, callerAcct, "ecr_repositories", "_tags", arn, nil, keys)
 		case "elasticloadbalancing":
-			_ = a.mutateArrayTags(ctx, sid, "elbv2_resources", "Tags", arn, nil, keys)
+			_ = a.mutateMapTags(ctx, sid, callerAcct, "elbv2_resources", "tags", arn, nil, keys)
 		}
 	}
 	return NewStore(a.db).DeleteOverlayTags(ctx, sid, arn, keys)
 }
 
-func (a *Aggregator) mutateEC2Tags(ctx context.Context, sid, id string, add map[string]string, del []string) error {
+func (a *Aggregator) mutateEC2Tags(ctx context.Context, sid, callerAcct, id string, add map[string]string, del []string) error {
 	var kind, raw string
 	err := a.db.ReadDB().QueryRowContext(ctx,
-		`SELECT kind, data_json FROM ec2_resources WHERE session_id=? AND id=? LIMIT 1`, sid, id).Scan(&kind, &raw)
+		`SELECT kind, data_json FROM ec2_resources WHERE session_id=? AND (?='' OR account_id=?) AND id=? LIMIT 1`, sid, callerAcct, callerAcct, id).Scan(&kind, &raw)
 	if err != nil {
 		return err
 	}
@@ -465,21 +520,21 @@ func (a *Aggregator) mutateEC2Tags(ctx context.Context, sid, id string, add map[
 	for _, k := range del {
 		delete(tags, k)
 	}
-	m["Tags"] = tags
-	delete(m, "tags")
+	m["tags"] = tags
+	delete(m, "Tags")
 	updated, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
 	_, err = a.db.WriteDB().ExecContext(ctx,
-		`UPDATE ec2_resources SET data_json=? WHERE session_id=? AND kind=? AND id=?`, string(updated), sid, kind, id)
+		`UPDATE ec2_resources SET data_json=? WHERE session_id=? AND (?='' OR account_id=?) AND kind=? AND id=?`, string(updated), sid, callerAcct, callerAcct, kind, id)
 	return err
 }
 
-func (a *Aggregator) mutateIAMTags(ctx context.Context, sid, arn string, add map[string]string, del []string) error {
+func (a *Aggregator) mutateIAMTags(ctx context.Context, sid, callerAcct, arn string, add map[string]string, del []string) error {
 	var raw string
 	err := a.db.ReadDB().QueryRowContext(ctx,
-		`SELECT data_json FROM iam_principals WHERE session_id=? AND arn=?`, sid, arn).Scan(&raw)
+		`SELECT data_json FROM iam_principals WHERE session_id=? AND (?='' OR account_id=?) AND arn=?`, sid, callerAcct, callerAcct, arn).Scan(&raw)
 	if err != nil {
 		return err
 	}
@@ -504,12 +559,12 @@ func (a *Aggregator) mutateIAMTags(ctx context.Context, sid, arn string, add map
 		return err
 	}
 	_, err = a.db.WriteDB().ExecContext(ctx,
-		`UPDATE iam_principals SET data_json=? WHERE session_id=? AND arn=?`, string(updated), sid, arn)
+		`UPDATE iam_principals SET data_json=? WHERE session_id=? AND (?='' OR account_id=?) AND arn=?`, string(updated), sid, callerAcct, callerAcct, arn)
 	return err
 }
 
-func (a *Aggregator) mutateMapTags(ctx context.Context, sid, table, field, arn string, add map[string]string, del []string) error {
-	rows, err := a.db.ReadDB().QueryContext(ctx, fmt.Sprintf(`SELECT rowid, data_json FROM %s WHERE session_id=?`, table), sid)
+func (a *Aggregator) mutateMapTags(ctx context.Context, sid, callerAcct, table, field, arn string, add map[string]string, del []string) error {
+	rows, err := a.db.ReadDB().QueryContext(ctx, fmt.Sprintf(`SELECT rowid, data_json FROM %s WHERE session_id=? AND (?='' OR account_id=?)`, table), sid, callerAcct, callerAcct)
 	if err != nil {
 		return err
 	}
@@ -520,14 +575,17 @@ func (a *Aggregator) mutateMapTags(ctx context.Context, sid, table, field, arn s
 		if rows.Scan(&rid, &raw) != nil {
 			continue
 		}
-		if !strings.Contains(raw, arn) {
-			continue
-		}
 		var m map[string]any
 		if json.Unmarshal([]byte(raw), &m) != nil {
 			continue
 		}
+		if !arnMatches(m, arn) {
+			continue
+		}
 		tags := extractTagsMap(m[field])
+		if len(tags) == 0 && field != "Tags" {
+			tags = extractTagsMap(m["Tags"])
+		}
 		for k, v := range add {
 			tags[k] = v
 		}
@@ -545,8 +603,8 @@ func (a *Aggregator) mutateMapTags(ctx context.Context, sid, table, field, arn s
 	return fmt.Errorf("not found")
 }
 
-func (a *Aggregator) mutateArrayTags(ctx context.Context, sid, table, field, arn string, add map[string]string, del []string) error {
-	rows, err := a.db.ReadDB().QueryContext(ctx, fmt.Sprintf(`SELECT rowid, data_json FROM %s WHERE session_id=?`, table), sid)
+func (a *Aggregator) mutateArrayTags(ctx context.Context, sid, callerAcct, table, field, arn string, add map[string]string, del []string) error {
+	rows, err := a.db.ReadDB().QueryContext(ctx, fmt.Sprintf(`SELECT rowid, data_json FROM %s WHERE session_id=? AND (?='' OR account_id=?)`, table), sid, callerAcct, callerAcct)
 	if err != nil {
 		return err
 	}
@@ -557,14 +615,17 @@ func (a *Aggregator) mutateArrayTags(ctx context.Context, sid, table, field, arn
 		if rows.Scan(&rid, &raw) != nil {
 			continue
 		}
-		if !strings.Contains(raw, arn) {
-			continue
-		}
 		var m map[string]any
 		if json.Unmarshal([]byte(raw), &m) != nil {
 			continue
 		}
+		if !arnMatches(m, arn) {
+			continue
+		}
 		tags := extractTagsMap(m[field])
+		if len(tags) == 0 && field != "Tags" {
+			tags = extractTagsMap(m["Tags"])
+		}
 		for k, v := range add {
 			tags[k] = v
 		}
@@ -573,7 +634,7 @@ func (a *Aggregator) mutateArrayTags(ctx context.Context, sid, table, field, arn
 		}
 		arr := make([]map[string]string, 0, len(tags))
 		for k, v := range tags {
-			arr = append(arr, map[string]string{"Key": k, "Value": v})
+			arr = append(arr, map[string]string{"key": k, "value": v})
 		}
 		m[field] = arr
 		updated, err := json.Marshal(m)

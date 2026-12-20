@@ -288,3 +288,63 @@ func TestBillingGlobalServiceFromNonUsEast1Session(t *testing.T) {
 		t.Fatalf("freetier:GetFreeTierUsage failed: %d", code)
 	}
 }
+
+func TestBillingSnakeCaseEstimatorAndCrossAccountBudgetIsolation(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "bill4.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sid, acctA, acctB, reg := "s-bill4", "111111111111", "222222222222", "us-east-1"
+	now := "2026-12-10T00:00:00Z"
+
+	// Stopped EC2 instance (snake_case) -> excluded
+	stoppedRaw, _ := json.Marshal(map[string]any{"instance_type": "m5.xlarge", "state": "stopped"})
+	_, _ = st.WriteDB().ExecContext(ctx, `INSERT INTO ec2_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, ?, ?, 'instance', 'i-stopped', ?, ?)`, sid, acctA, reg, string(stoppedRaw), now)
+
+	// EBS gp3 100GB (snake_case) -> billed
+	volRaw, _ := json.Marshal(map[string]any{"volume_type": "gp3", "size_gb": 100, "state": "available"})
+	_, _ = st.WriteDB().ExecContext(ctx, `INSERT INTO ec2_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, ?, ?, 'volume', 'vol-snake', ?, ?)`, sid, acctA, reg, string(volRaw), now)
+
+	// Gateway VPC endpoint (snake_case) -> excluded
+	vpceRaw, _ := json.Marshal(map[string]any{"type": "Gateway", "state": "available"})
+	_, _ = st.WriteDB().ExecContext(ctx, `INSERT INTO ec2_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, ?, ?, 'vpce', 'vpce-gw', ?, ?)`, sid, acctA, reg, string(vpceRaw), now)
+
+	est := NewEstimator(st)
+	items, _ := est.EstimateFiltered(ctx, sid, acctA, "")
+	ids := map[string]bool{}
+	for _, it := range items {
+		ids[it.ResourceID] = true
+	}
+	if ids["i-stopped"] {
+		t.Fatalf("stopped snake_case instance must not be billed: %+v", items)
+	}
+	if !ids["vol-snake"] {
+		t.Fatalf("snake_case volume vol-snake must be billed: %+v", items)
+	}
+	if ids["vpce-gw"] {
+		t.Fatalf("Gateway snake_case vpce must not be billed: %+v", items)
+	}
+
+	svc := NewService(st, est)
+	nonRootB := &sts.CallerIdentity{SessionID: sid, AccountID: acctB, PrincipalARN: "arn:aws:iam::" + acctB + ":role/DevRole", IsRoot: false}
+	if code, _ := invokeJSON(t, svc, "budgets", "AWSBudgetServiceGateway.CreateBudget", map[string]any{
+		"AccountId": acctA,
+		"Budget":    map[string]any{"BudgetName": "Sneaky", "BudgetType": "COST", "TimeUnit": "MONTHLY", "BudgetLimit": map[string]string{"Amount": "1.00", "Unit": "USD"}},
+	}, nonRootB, "us-east-1"); code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-account CreateBudget, got %d", code)
+	}
+	if code, _ := invokeJSON(t, svc, "budgets", "AWSBudgetServiceGateway.DescribeBudgets", map[string]any{
+		"AccountId": acctA,
+	}, nonRootB, "us-east-1"); code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-account DescribeBudgets, got %d", code)
+	}
+	if code, resp := invokeJSON(t, svc, "budgets", "AWSBudgetServiceGateway.UpdateBudget", map[string]any{
+		"AccountId": acctB,
+		"NewBudget": map[string]any{"BudgetName": "DoesNotExist", "BudgetType": "COST", "TimeUnit": "MONTHLY", "BudgetLimit": map[string]string{"Amount": "10.00", "Unit": "USD"}},
+	}, nonRootB, "us-east-1"); code != http.StatusNotFound || resp["__type"] != "NotFoundException" {
+		t.Fatalf("expected 404 NotFoundException on missing UpdateBudget, got %d %+v", code, resp)
+	}
+}

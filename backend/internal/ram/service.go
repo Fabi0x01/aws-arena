@@ -200,6 +200,14 @@ func (s *Service) canViewShare(ctx context.Context, sid string, rs *ResourceShar
 	return false
 }
 
+func resourceOwnerFromARN(arn string) string {
+	parts := strings.SplitN(arn, ":", 6)
+	if len(parts) < 5 {
+		return ""
+	}
+	return parts[4]
+}
+
 func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
 	if caller == nil || pr == nil || pr.Service != "ram" {
 		return false
@@ -226,6 +234,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 		if err := json.Unmarshal(pr.RawBody, &req); err != nil || req.Name == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "name is required"})
 			return true
+		}
+		for _, resARN := range req.ResourceArns {
+			if owner := resourceOwnerFromARN(resARN); owner != "" && owner != caller.AccountID {
+				writeJSON(w, http.StatusForbidden, map[string]string{"message": "OperationNotPermittedException: caller does not own resource " + resARN})
+				return true
+			}
 		}
 		now := float64(time.Now().UTC().Unix())
 		allowExt := true
@@ -360,6 +374,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 			writeJSON(w, http.StatusForbidden, map[string]string{"message": "UnknownResourceException: resource share not found or not owned by caller"})
 			return true
 		}
+		for _, resARN := range req.ResourceArns {
+			if owner := resourceOwnerFromARN(resARN); owner != "" && owner != caller.AccountID {
+				writeJSON(w, http.StatusForbidden, map[string]string{"message": "OperationNotPermittedException: caller does not own resource " + resARN})
+				return true
+			}
+		}
 		assocs := make([]Association, 0)
 		for _, resARN := range req.ResourceArns {
 			_ = s.store.PutAssociation(ctx, caller.SessionID, req.ResourceShareArn, "RESOURCE", resARN, resourceTypeFromARN(resARN))
@@ -383,6 +403,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 		if rs == nil || rs.OwningAccountId != caller.AccountID {
 			writeJSON(w, http.StatusForbidden, map[string]string{"message": "UnknownResourceException: resource share not found or not owned by caller"})
 			return true
+		}
+		for _, resARN := range req.ResourceArns {
+			if owner := resourceOwnerFromARN(resARN); owner != "" && owner != caller.AccountID {
+				writeJSON(w, http.StatusForbidden, map[string]string{"message": "OperationNotPermittedException: caller does not own resource " + resARN})
+				return true
+			}
 		}
 		assocs := make([]Association, 0)
 		for _, resARN := range req.ResourceArns {

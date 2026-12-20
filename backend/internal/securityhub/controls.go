@@ -83,11 +83,12 @@ func evaluateLiveControls(ctx context.Context, d *db.Store, iamStore *iam.Store,
 		ctrlByID[c.ID] = c
 	}
 
-	// EC2 Security Groups, VPCs, Instances, Volumes, VPCEs
+	// EC2 Security Groups, VPCs, FlowLogs, Instances, Volumes, VPCEs
 	if rows, err := d.ReadDB().QueryContext(ctx,
 		`SELECT kind, id, data_json FROM ec2_resources WHERE session_id=? AND account_id=? AND (region='' OR region=?)`,
 		sid, acct, reg); err == nil {
 		hasS3VPCE := map[string]bool{}
+		hasFlowLog := map[string]bool{}
 		vpcs := []string{}
 		for rows.Next() {
 			var kind, id, raw string
@@ -113,42 +114,35 @@ func evaluateLiveControls(ctx context.Context, d *db.Store, iamStore *iam.Store,
 					add(ctrlByID["EC2.2"], "AwsEc2SecurityGroup", sg.ID, len(sg.Ingress) > 0, fmt.Sprintf("Default security group %s rule count=%d", sg.ID, len(sg.Ingress)))
 				}
 			case "instance":
-				var m map[string]any
-				if json.Unmarshal([]byte(raw), &m) == nil {
-					imdsv1 := false
-					if mo, ok := m["MetadataOptions"].(map[string]any); ok {
-						if tok, _ := mo["HttpTokens"].(string); tok == "optional" {
-							imdsv1 = true
-						}
-					}
-					add(ctrlByID["EC2.8"], "AwsEc2Instance", id, imdsv1, fmt.Sprintf("Instance %s IMDSv2 check", id))
+				var inst ec2cp.Instance
+				if json.Unmarshal([]byte(raw), &inst) == nil {
+					imdsv1 := strings.EqualFold(inst.HttpTokens, "optional")
+					add(ctrlByID["EC2.8"], "AwsEc2Instance", id, imdsv1, fmt.Sprintf("Instance %s http_tokens=%s", id, inst.HttpTokens))
 				}
 			case "volume":
-				var m map[string]any
-				if json.Unmarshal([]byte(raw), &m) == nil {
-					enc, _ := m["Encrypted"].(bool)
-					add(ctrlByID["EC2.3"], "AwsEc2Volume", id, !enc, fmt.Sprintf("EBS volume %s encrypted=%t", id, enc))
+				var vol ec2cp.Volume
+				if json.Unmarshal([]byte(raw), &vol) == nil {
+					add(ctrlByID["EC2.3"], "AwsEc2Volume", id, !vol.Encrypted, fmt.Sprintf("EBS volume %s encrypted=%t", id, vol.Encrypted))
 				}
 			case "vpc":
 				vpcs = append(vpcs, id)
-				var m map[string]any
-				if json.Unmarshal([]byte(raw), &m) == nil {
-					fl, _ := m["FlowLogsEnabled"].(bool)
-					add(ctrlByID["EC2.6"], "AwsEc2Vpc", id, !fl, fmt.Sprintf("VPC %s flow logs enabled=%t", id, fl))
+			case "flowlog":
+				var fl ec2cp.FlowLog
+				if json.Unmarshal([]byte(raw), &fl) == nil && fl.ResourceID != "" {
+					hasFlowLog[fl.ResourceID] = true
 				}
 			case "vpce":
-				var m map[string]any
-				if json.Unmarshal([]byte(raw), &m) == nil {
-					svcName, _ := m["ServiceName"].(string)
-					vpcID, _ := m["VpcId"].(string)
-					if strings.HasSuffix(svcName, ".s3") {
-						hasS3VPCE[vpcID] = true
+				var ep ec2cp.VpcEndpoint
+				if json.Unmarshal([]byte(raw), &ep) == nil {
+					if strings.HasSuffix(ep.ServiceName, ".s3") {
+						hasS3VPCE[ep.VpcID] = true
 					}
 				}
 			}
 		}
 		rows.Close()
 		for _, vID := range vpcs {
+			add(ctrlByID["EC2.6"], "AwsEc2Vpc", vID, !hasFlowLog[vID], fmt.Sprintf("VPC %s flow logs enabled=%t", vID, hasFlowLog[vID]))
 			add(ctrlByID["EC2.10"], "AwsEc2Vpc", vID, !hasS3VPCE[vID], fmt.Sprintf("VPC %s S3 Gateway endpoint=%t", vID, hasS3VPCE[vID]))
 		}
 	}
@@ -160,8 +154,29 @@ func evaluateLiveControls(ctx context.Context, d *db.Store, iamStore *iam.Store,
 				if strings.EqualFold(role.Name, "ArenaAdmin") || strings.EqualFold(role.Name, "OrganizationAccountAccessRole") {
 					continue
 				}
-				trustRaw, _ := json.Marshal(role.TrustPolicy)
-				anonTrust := strings.Contains(string(trustRaw), `"*"`)
+				anonTrust := false
+				if role.TrustPolicy != nil {
+					for _, st := range role.TrustPolicy.Statement {
+						if !strings.EqualFold(st.Effect, "Allow") {
+							continue
+						}
+						if s, ok := st.Principal.(string); ok && s == "*" {
+							anonTrust = true
+						} else if pm, ok := st.Principal.(map[string]any); ok {
+							for _, v := range pm {
+								if sv, ok := v.(string); ok && sv == "*" {
+									anonTrust = true
+								} else if lv, ok := v.([]any); ok {
+									for _, elem := range lv {
+										if es, ok := elem.(string); ok && es == "*" {
+											anonTrust = true
+										}
+									}
+								}
+							}
+						}
+					}
+				}
 				add(ctrlByID["IAM.4"], "AwsIamRole", role.ARN, anonTrust, fmt.Sprintf("Role %s trust policy anonymous principal check", role.Name))
 
 				hasAdmin := false
@@ -178,7 +193,7 @@ func evaluateLiveControls(ctx context.Context, d *db.Store, iamStore *iam.Store,
 		}
 	}
 
-	// EKS public endpoint check
+	// EKS public endpoint check (camelCase per eks.Cluster)
 	if rows, err := d.ReadDB().QueryContext(ctx,
 		`SELECT id, data_json FROM eks_resources WHERE session_id=? AND account_id=? AND region=? AND kind='cluster'`,
 		sid, acct, reg); err == nil {
@@ -187,21 +202,21 @@ func evaluateLiveControls(ctx context.Context, d *db.Store, iamStore *iam.Store,
 			if rows.Scan(&id, &raw) != nil {
 				continue
 			}
-			var m map[string]any
+			var m struct {
+				ResourcesVpcConfig struct {
+					EndpointPublicAccess  bool `json:"endpointPublicAccess"`
+					EndpointPrivateAccess bool `json:"endpointPrivateAccess"`
+				} `json:"resourcesVpcConfig"`
+			}
 			if json.Unmarshal([]byte(raw), &m) == nil {
-				pubOnly := true
-				if vpcCfg, ok := m["ResourcesVpcConfig"].(map[string]any); ok {
-					pub, _ := vpcCfg["EndpointPublicAccess"].(bool)
-					priv, _ := vpcCfg["EndpointPrivateAccess"].(bool)
-					pubOnly = pub && !priv
-				}
+				pubOnly := m.ResourcesVpcConfig.EndpointPublicAccess && !m.ResourcesVpcConfig.EndpointPrivateAccess
 				add(ctrlByID["EKS.1"], "AwsEksCluster", id, pubOnly, fmt.Sprintf("EKS cluster %s endpoint public-only=%t", id, pubOnly))
 			}
 		}
 		rows.Close()
 	}
 
-	// ECR scan on push & immutable tags
+	// ECR scan on push & immutable tags (camelCase per ecr.Repository)
 	if rows, err := d.ReadDB().QueryContext(ctx,
 		`SELECT name, data_json FROM ecr_repositories WHERE session_id=? AND account_id=? AND region=?`,
 		sid, acct, reg); err == nil {
@@ -210,39 +225,62 @@ func evaluateLiveControls(ctx context.Context, d *db.Store, iamStore *iam.Store,
 			if rows.Scan(&name, &raw) != nil {
 				continue
 			}
-			var m map[string]any
+			var m struct {
+				ImageTagMutability         string `json:"imageTagMutability"`
+				ImageScanningConfiguration struct {
+					ScanOnPush bool `json:"scanOnPush"`
+				} `json:"imageScanningConfiguration"`
+			}
 			if json.Unmarshal([]byte(raw), &m) == nil {
-				scanOnPush := false
-				if isc, ok := m["ImageScanningConfiguration"].(map[string]any); ok {
-					scanOnPush, _ = isc["ScanOnPush"].(bool)
-				}
-				add(ctrlByID["ECR.1"], "AwsEcrRepository", name, !scanOnPush, fmt.Sprintf("ECR repo %s scanOnPush=%t", name, scanOnPush))
-				mut, _ := m["ImageTagMutability"].(string)
-				add(ctrlByID["ECR.2"], "AwsEcrRepository", name, !strings.EqualFold(mut, "IMMUTABLE"), fmt.Sprintf("ECR repo %s imageTagMutability=%s", name, mut))
+				add(ctrlByID["ECR.1"], "AwsEcrRepository", name, !m.ImageScanningConfiguration.ScanOnPush, fmt.Sprintf("ECR repo %s scanOnPush=%t", name, m.ImageScanningConfiguration.ScanOnPush))
+				add(ctrlByID["ECR.2"], "AwsEcrRepository", name, !strings.EqualFold(m.ImageTagMutability, "IMMUTABLE"), fmt.Sprintf("ECR repo %s imageTagMutability=%s", name, m.ImageTagMutability))
 			}
 		}
 		rows.Close()
 	}
 
-	// ELBv2 HTTP-only internet-facing ALB
+	// ELBv2 HTTP-only internet-facing ALB (snake_case per elbv2.LoadBalancer & elbv2.Listener)
 	if rows, err := d.ReadDB().QueryContext(ctx,
-		`SELECT id, data_json FROM elbv2_resources WHERE session_id=? AND account_id=? AND region=? AND kind='lb'`,
+		`SELECT kind, id, data_json FROM elbv2_resources WHERE session_id=? AND account_id=? AND region=? AND kind IN ('lb','listener')`,
 		sid, acct, reg); err == nil {
+		type lbEntry struct {
+			id     string
+			arn    string
+			scheme string
+		}
+		lbs := []lbEntry{}
+		hasTLS := map[string]bool{}
 		for rows.Next() {
-			var id, raw string
-			if rows.Scan(&id, &raw) != nil {
+			var kind, id, raw string
+			if rows.Scan(&kind, &id, &raw) != nil {
 				continue
 			}
-			var m map[string]any
-			if json.Unmarshal([]byte(raw), &m) == nil {
-				scheme, _ := m["Scheme"].(string)
-				if strings.EqualFold(scheme, "internet-facing") {
-					hasTLS := strings.Contains(raw, `"HTTPS"`) || strings.Contains(raw, `"TLS"`)
-					add(ctrlByID["ELB.2"], "AwsElbv2LoadBalancer", id, !hasTLS, fmt.Sprintf("Internet-facing LB %s TLS listener check", id))
+			if kind == "lb" {
+				var lb struct {
+					ARN    string `json:"arn"`
+					Scheme string `json:"scheme"`
+				}
+				if json.Unmarshal([]byte(raw), &lb) == nil {
+					lbs = append(lbs, lbEntry{id: id, arn: lb.ARN, scheme: lb.Scheme})
+				}
+			} else if kind == "listener" {
+				var lis struct {
+					LoadBalancerARN string `json:"load_balancer_arn"`
+					Protocol        string `json:"protocol"`
+				}
+				if json.Unmarshal([]byte(raw), &lis) == nil {
+					if strings.EqualFold(lis.Protocol, "HTTPS") || strings.EqualFold(lis.Protocol, "TLS") {
+						hasTLS[lis.LoadBalancerARN] = true
+					}
 				}
 			}
 		}
 		rows.Close()
+		for _, lb := range lbs {
+			if strings.EqualFold(lb.scheme, "internet-facing") {
+				add(ctrlByID["ELB.2"], "AwsElbv2LoadBalancer", lb.id, !hasTLS[lb.arn], fmt.Sprintf("Internet-facing LB %s TLS listener=%t", lb.id, hasTLS[lb.arn]))
+			}
+		}
 	}
 
 	if extraCheck != nil {

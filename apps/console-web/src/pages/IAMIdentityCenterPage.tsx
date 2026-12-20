@@ -8,7 +8,7 @@ import Input from "@cloudscape-design/components/input";
 import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
-import { switchRole } from "../api";
+import { fetchAccessPortal, switchRole } from "../api";
 import { awsJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { useResourceCollection } from "../components/ResourceTable";
@@ -89,6 +89,22 @@ export function IAMIdentityCenterPage() {
     queryFn: () => awsJson<{ AccountAssignments?: Assignment[] }>("sso", "SWBExternalService", "ListAccountAssignments", { InstanceArn: inst!.InstanceArn }, "1.1", activeRegion),
     enabled: Boolean(inst?.InstanceArn),
   });
+  const portalQ = useQuery({
+    queryKey: ["access-portal", "sso-roles"],
+    queryFn: () => fetchAccessPortal(),
+    retry: false,
+  });
+
+  const resolvedRoles = new Map<string, string>();
+  for (const acct of portalQ.data?.accounts ?? []) {
+    for (const prof of acct.profiles ?? []) {
+      if (prof.permission_set_arn && prof.role_arn) {
+        resolvedRoles.set(`${acct.id}::${prof.permission_set_arn}`, prof.role_arn);
+      }
+    }
+  }
+  const assignmentRoleArn = (a: Assignment): string =>
+    a.RoleArn || (a.AccountId && a.PermissionSetArn ? resolvedRoles.get(`${a.AccountId}::${a.PermissionSetArn}`) || "" : "");
 
   const [createUserOpen, setCreateUserOpen] = useState(false);
   const [userName, setUserName] = useState("");
@@ -97,7 +113,7 @@ export function IAMIdentityCenterPage() {
   const usersCol = useResourceCollection({ items: usersQ.data?.Users ?? [], filterText: (u) => `${u.UserName || ""} ${u.DisplayName || ""}`, resetKey: view });
   const groupsCol = useResourceCollection({ items: groupsQ.data?.Groups ?? [], filterText: (g) => g.DisplayName || "", resetKey: view });
   const psCol = useResourceCollection({ items: psQ.data ?? [], filterText: (p) => `${p.Name || ""} ${p.PermissionSetArn || ""}`, resetKey: view });
-  const assignCol = useResourceCollection({ items: assignQ.data?.AccountAssignments ?? [], filterText: (a) => `${a.AccountId || ""} ${a.RoleArn || ""}`, resetKey: view });
+  const assignCol = useResourceCollection({ items: assignQ.data?.AccountAssignments ?? [], filterText: (a) => `${a.AccountId || ""} ${a.PermissionSetArn || ""} ${assignmentRoleArn(a)}`, resetKey: view });
 
   const handleEnable = async () => {
     setBusy(true);
@@ -178,7 +194,7 @@ export function IAMIdentityCenterPage() {
           header={<Header variant="h2">Account assignments</Header>}
           loading={assignQ.isLoading}
           items={assignCol.pageItems}
-          trackBy="RoleArn"
+          trackBy={(a) => `${a.AccountId || ""}:${a.PermissionSetArn || ""}:${a.PrincipalType || ""}:${a.PrincipalId || ""}`}
           filter={assignCol.filterControl("Filter assignments")}
           pagination={assignCol.paginationControl()}
           preferences={assignCol.preferencesControl()}
@@ -186,15 +202,18 @@ export function IAMIdentityCenterPage() {
           columnDefinitions={[
             { id: "acct", header: "Account ID", cell: (a) => a.AccountId || "—" },
             { id: "ps", header: "Permission set", cell: (a) => a.PermissionSetArn?.split("/").pop() || "—" },
-            { id: "role", header: "Provisioned Role ARN", cell: (a) => a.RoleArn || "—" },
+            { id: "role", header: "Provisioned Role ARN", cell: (a) => assignmentRoleArn(a) || "—" },
             {
               id: "actions",
               header: "Sign in",
-              cell: (a) => a.RoleArn ? (
-                <Button variant="primary" disabled={busy} onClick={() => void handleSignInRole(a.RoleArn!)}>
-                  Sign in via SSO Role
-                </Button>
-              ) : null,
+              cell: (a) => {
+                const roleArn = assignmentRoleArn(a);
+                return roleArn ? (
+                  <Button variant="primary" disabled={busy} onClick={() => void handleSignInRole(roleArn)}>
+                    Sign in via SSO Role
+                  </Button>
+                ) : null;
+              },
             },
           ]}
         />

@@ -665,6 +665,17 @@ func (m *DeliveryManager) FlushNow(ctx context.Context, sid string) error {
 	return nil
 }
 
+// HasActiveTrail reports whether acct/reg has at least one active multi-region CloudTrail trail logging.
+func (m *DeliveryManager) HasActiveTrail(ctx context.Context, sid, acct, reg string) bool {
+	trails, _ := m.discoverTrails(ctx, sid, [][2]string{{acct, reg}})
+	for _, t := range trails {
+		if t.IsMultiRegionTrail {
+			return true
+		}
+	}
+	return len(trails) > 0
+}
+
 func (m *DeliveryManager) discoverTrails(ctx context.Context, sid string, pairs [][2]string) ([]trailInfo, []error) {
 	seen := make(map[string]struct{})
 	var trails []trailInfo

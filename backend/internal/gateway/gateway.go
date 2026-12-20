@@ -1405,6 +1405,9 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	if !skipRewrite {
 		origLen := len(respBody)
 		rewritten := NormalizeAccountID(respBody, resp.Header.Get("Content-Type"), emulatorDefaultAccount, accountID)
+		if p.Service == "sqs" && accountID != "" && accountID != emulatorDefaultAccount {
+			rewritten = bytes.ReplaceAll(rewritten, []byte("/"+emulatorDefaultAccount+"/"), []byte("/"+accountID+"/"))
+		}
 		if !bytes.Equal(rewritten, respBody) || len(rewritten) != origLen {
 			resp.Header.Del("X-Amz-Crc32")
 			resp.Header.Del("Content-Md5")

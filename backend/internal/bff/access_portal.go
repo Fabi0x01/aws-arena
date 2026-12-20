@@ -89,7 +89,7 @@ func (h *Handler) registerAccessPortalRoutes() {
 
 		// Management account ArenaAdmin returns the session's root/admin caller directly.
 		mgmtAdminARN := fmt.Sprintf("arn:aws:iam::%s:role/ArenaAdmin", sess.AccountID)
-		if (roleARN == mgmtAdminARN || (req.AccountID == sess.AccountID && strings.EqualFold(req.RoleName, "ArenaAdmin"))) && !strings.Contains(roleARN, "AWSReservedSSO_") {
+		if (roleARN == mgmtAdminARN || (roleARN == "" && req.AccountID == sess.AccountID && strings.EqualFold(req.RoleName, "ArenaAdmin"))) && !strings.Contains(roleARN, "AWSReservedSSO_") {
 			reg := primaryRegion(sess)
 			cliEnv := fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s",
 				sess.GatewayURL, reg, caller.AccessKeyID, caller.SecretAccessKey)

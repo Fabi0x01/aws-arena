@@ -1268,6 +1268,12 @@ func main() {
 	internalGW.RegisterService("ram", ramSvc)
 
 	sechubSvc := securityhub.NewService(store, iamStore, eval)
+	sechubSvc.SetExtraCheck(func(ctx context.Context, sid, acct, reg string) (bool, []securityhub.Finding) {
+		if ctDelivery == nil {
+			return false, nil
+		}
+		return ctDelivery.HasActiveTrail(ctx, sid, acct, reg), nil
+	})
 	gw.RegisterService("securityhub", sechubSvc)
 	internalGW.RegisterService("securityhub", sechubSvc)
 

@@ -75,7 +75,9 @@ func (s *Service) handleIdentityStore(w http.ResponseWriter, r *http.Request, p 
 		return true
 
 	case "DeleteUser":
-		_ = s.store.DeleteIdentity(ctx, sid, storeID, str("UserId"), "user")
+		uid := str("UserId")
+		_ = s.store.DeleteIdentity(ctx, sid, storeID, uid, "user")
+		s.cleanupPrincipalAssignments(ctx, sid, "USER", uid)
 		writeSSOJSON(w, http.StatusOK, map[string]any{})
 		return true
 
@@ -126,7 +128,9 @@ func (s *Service) handleIdentityStore(w http.ResponseWriter, r *http.Request, p 
 		return true
 
 	case "DeleteGroup":
-		_ = s.store.DeleteIdentity(ctx, sid, storeID, str("GroupId"), "group")
+		gid := str("GroupId")
+		_ = s.store.DeleteIdentity(ctx, sid, storeID, gid, "group")
+		s.cleanupPrincipalAssignments(ctx, sid, "GROUP", gid)
 		writeSSOJSON(w, http.StatusOK, map[string]any{})
 		return true
 

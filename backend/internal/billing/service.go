@@ -246,13 +246,30 @@ func (s *Service) handleCE(w http.ResponseWriter, pr *gateway.ParsedRequest, cal
 	}
 }
 
-func (s *Service) decorateBudgetSpend(ctx context.Context, sid string, b Budget) Budget {
-	_, summary := s.est.EstimateSession(ctx, sid)
+func (s *Service) decorateBudgetSpend(ctx context.Context, sid, acct string, isRoot bool, b Budget) Budget {
+	var summary CostSummary
+	if isRoot {
+		_, summary = s.est.EstimateSession(ctx, sid)
+	} else {
+		_, summary = s.est.EstimateFiltered(ctx, sid, acct, "")
+	}
 	b.CalculatedSpend = &CalculatedSpend{
 		ActualSpend:     BudgetAmount{Amount: fmt.Sprintf("%.2f", summary.CurrentMonthUSD), Unit: "USD"},
 		ForecastedSpend: BudgetAmount{Amount: fmt.Sprintf("%.2f", summary.ForecastedUSD), Unit: "USD"},
 	}
 	return b
+}
+
+func resolveBudgetAccount(w http.ResponseWriter, reqAcct string, caller *sts.CallerIdentity) (string, bool) {
+	acct := strings.TrimSpace(reqAcct)
+	if acct == "" {
+		return caller.AccountID, true
+	}
+	if acct != caller.AccountID && !caller.IsRoot {
+		writeErr(w, http.StatusForbidden, "AccessDeniedException", "Cannot access budgets for another account: "+acct)
+		return "", false
+	}
+	return acct, true
 }
 
 func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
@@ -268,9 +285,9 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 			writeErr(w, http.StatusBadRequest, "InvalidParameterException", "Budget.BudgetName is required")
 			return true
 		}
-		acct := req.AccountId
-		if acct == "" {
-			acct = caller.AccountID
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
 		}
 		req.Budget.LastUpdatedTime = float64(time.Now().UTC().Unix())
 		if req.Budget.BudgetType == "" {
@@ -292,9 +309,9 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 			BudgetName string `json:"BudgetName"`
 		}
 		_ = json.Unmarshal(pr.RawBody, &req)
-		acct := req.AccountId
-		if acct == "" {
-			acct = caller.AccountID
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
 		}
 		b, _, err := s.store.GetBudget(ctx, caller.SessionID, acct, req.BudgetName)
 		if err != nil {
@@ -305,7 +322,7 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 			writeErr(w, http.StatusNotFound, "NotFoundException", "Budget not found: "+req.BudgetName)
 			return true
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"Budget": s.decorateBudgetSpend(ctx, caller.SessionID, *b)})
+		writeJSON(w, http.StatusOK, map[string]any{"Budget": s.decorateBudgetSpend(ctx, caller.SessionID, acct, caller.IsRoot, *b)})
 		return true
 
 	case "DescribeBudgets":
@@ -313,9 +330,9 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 			AccountId string `json:"AccountId"`
 		}
 		_ = json.Unmarshal(pr.RawBody, &req)
-		acct := req.AccountId
-		if acct == "" {
-			acct = caller.AccountID
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
 		}
 		list, err := s.store.ListBudgets(ctx, caller.SessionID, acct)
 		if err != nil {
@@ -324,7 +341,7 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 		}
 		out := make([]Budget, 0, len(list))
 		for _, b := range list {
-			out = append(out, s.decorateBudgetSpend(ctx, caller.SessionID, b))
+			out = append(out, s.decorateBudgetSpend(ctx, caller.SessionID, acct, caller.IsRoot, b))
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"Budgets": out})
 		return true
@@ -338,11 +355,15 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 			writeErr(w, http.StatusBadRequest, "InvalidParameterException", "NewBudget.BudgetName is required")
 			return true
 		}
-		acct := req.AccountId
-		if acct == "" {
-			acct = caller.AccountID
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
 		}
-		_, existingNotifs, _ := s.store.GetBudget(ctx, caller.SessionID, acct, req.NewBudget.BudgetName)
+		existing, existingNotifs, _ := s.store.GetBudget(ctx, caller.SessionID, acct, req.NewBudget.BudgetName)
+		if existing == nil {
+			writeErr(w, http.StatusNotFound, "NotFoundException", "Budget not found: "+req.NewBudget.BudgetName)
+			return true
+		}
 		req.NewBudget.LastUpdatedTime = float64(time.Now().UTC().Unix())
 		if err := s.store.PutBudget(ctx, caller.SessionID, acct, req.NewBudget, existingNotifs); err != nil {
 			writeErr(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
@@ -357,9 +378,9 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 			BudgetName string `json:"BudgetName"`
 		}
 		_ = json.Unmarshal(pr.RawBody, &req)
-		acct := req.AccountId
-		if acct == "" {
-			acct = caller.AccountID
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
 		}
 		_ = s.store.DeleteBudget(ctx, caller.SessionID, acct, req.BudgetName)
 		writeJSON(w, http.StatusOK, map[string]any{})
@@ -458,7 +479,12 @@ func (s *Service) handleBilling(w http.ResponseWriter, pr *gateway.ParsedRequest
 
 func (s *Service) handleFreeTier(w http.ResponseWriter, pr *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
 	if pr.Operation == "GetFreeTierUsage" {
-		items, _ := s.est.EstimateSession(context.Background(), caller.SessionID)
+		var items []LineItem
+		if caller.IsRoot {
+			items, _ = s.est.EstimateSession(context.Background(), caller.SessionID)
+		} else {
+			items, _ = s.est.EstimateFiltered(context.Background(), caller.SessionID, caller.AccountID, "")
+		}
 		ec2Hrs := 0.0
 		ebsGB := 0.0
 		for _, it := range items {

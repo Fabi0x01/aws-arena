@@ -226,3 +226,49 @@ func TestDescribeTagsSupportsTGWAndLaunchTemplate(t *testing.T) {
 		}
 	}
 }
+
+func TestReachabilityCrossAccountAndTGWDstAttachment(t *testing.T) {
+	ctx := context.Background()
+	store, svc, sid, cA, callA := newNITestEnv(t)
+	cB := &sts.CallerIdentity{SessionID: sid, AccountID: "222222222222"}
+	callB := func(op string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		svc.HandleAWS(rec, req, &gateway.ParsedRequest{Service: "ec2", Operation: op, Region: "us-east-1"}, cB)
+		return rec
+	}
+
+	seedBasicVPC(ctx, store, sid, cA.AccountID, "us-east-1", "vpc-a", "10.1.0.0/16", "subnet-a", "10.1.1.0/24", "rtb-a", "acl-a")
+	seedBasicVPC(ctx, store, sid, cA.AccountID, "us-east-1", "vpc-b", "10.2.0.0/16", "subnet-b", "10.2.1.0/24", "rtb-b", "acl-b")
+	_ = store.Put(ctx, sid, cA.AccountID, "us-east-1", "sg", "sg-a", SecurityGroup{ID: "sg-a", VpcID: "vpc-a", AccountID: cA.AccountID, Region: "us-east-1", Egress: []SGRule{{Protocol: "-1", CidrIP: "0.0.0.0/0"}}})
+	_ = store.Put(ctx, sid, cA.AccountID, "us-east-1", "sg", "sg-b", SecurityGroup{ID: "sg-b", VpcID: "vpc-b", AccountID: cA.AccountID, Region: "us-east-1", Ingress: []SGRule{{Protocol: "-1", CidrIP: "0.0.0.0/0"}}})
+	_ = store.Put(ctx, sid, cA.AccountID, "us-east-1", "instance", "i-a", Instance{ID: "i-a", AccountID: cA.AccountID, Region: "us-east-1", VpcID: "vpc-a", SubnetID: "subnet-a", PrivateIP: "10.1.1.10", SecurityGroupIDs: []string{"sg-a"}, State: "running"})
+	_ = store.Put(ctx, sid, cA.AccountID, "us-east-1", "instance", "i-b", Instance{ID: "i-b", AccountID: cA.AccountID, Region: "us-east-1", VpcID: "vpc-b", SubnetID: "subnet-b", PrivateIP: "10.2.1.20", SecurityGroupIDs: []string{"sg-b"}, State: "running"})
+
+	// Account A path cannot be started or deleted by Account B.
+	nipA := extractTag(callA("CreateNetworkInsightsPath", url.Values{"Source": {"i-a"}, "Destination": {"i-b"}, "Protocol": {"tcp"}, "DestinationPort": {"443"}}).Body.String(), "networkInsightsPathId")
+	if rec := callB("StartNetworkInsightsAnalysis", url.Values{"NetworkInsightsPathId": {nipA}}); rec.Code != 400 {
+		t.Fatalf("expected 400 for cross-account StartNetworkInsightsAnalysis, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callB("DeleteNetworkInsightsPath", url.Values{"NetworkInsightsPathId": {nipA}}); rec.Code != 400 {
+		t.Fatalf("expected 400 for cross-account DeleteNetworkInsightsPath, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Account B creating a path referencing Account A's instance returns RESOURCE_NOT_FOUND.
+	nipB := extractTag(callB("CreateNetworkInsightsPath", url.Values{"Source": {"i-a"}, "Destination": {"i-b"}, "Protocol": {"tcp"}, "DestinationPort": {"443"}}).Body.String(), "networkInsightsPathId")
+	bodyB := callB("StartNetworkInsightsAnalysis", url.Values{"NetworkInsightsPathId": {nipB}}).Body.String()
+	if extractTag(bodyB, "networkPathFound") != "false" || !strings.Contains(bodyB, "RESOURCE_NOT_FOUND") {
+		t.Fatalf("expected RESOURCE_NOT_FOUND for cross-account endpoint, got: %s", bodyB)
+	}
+
+	// TGW hop with src attached but dstVPC NOT attached returns TGW_ATTACHMENT_MISSING.
+	_ = store.Put(ctx, sid, cA.AccountID, "us-east-1", "tgw", "tgw-x", TransitGateway{ID: "tgw-x", AccountID: cA.AccountID, Region: "us-east-1", State: "available", AssociationDefaultRouteTableID: "tgw-rtb-x"})
+	_ = store.Put(ctx, sid, cA.AccountID, "us-east-1", "tgw_attach", "tgw-att-a", TransitGatewayVpcAttachment{ID: "tgw-att-a", TransitGatewayID: "tgw-x", VpcID: "vpc-a", AccountID: cA.AccountID, Region: "us-east-1", State: "available", AssociationRouteTableID: "tgw-rtb-x"})
+	_ = store.Put(ctx, sid, cA.AccountID, "us-east-1", "tgw_rtb", "tgw-rtb-x", TransitGatewayRouteTable{ID: "tgw-rtb-x", TransitGatewayID: "tgw-x", AccountID: cA.AccountID, Region: "us-east-1", State: "available", StaticRoutes: []TransitGatewayRoute{{DestinationCidrBlock: "10.2.0.0/16", State: "active", Type: "static"}}})
+	_ = store.Put(ctx, sid, cA.AccountID, "us-east-1", "rtb", "rtb-a", RouteTable{ID: "rtb-a", VpcID: "vpc-a", AccountID: cA.AccountID, Region: "us-east-1", IsMain: true, SubnetIDs: []string{"subnet-a"}, Routes: []Route{{DestinationCidrBlock: "10.1.0.0/16", GatewayID: "local"}, {DestinationCidrBlock: "10.2.0.0/16", TransitGatewayID: "tgw-x"}}})
+	bodyTGW := callA("StartNetworkInsightsAnalysis", url.Values{"NetworkInsightsPathId": {nipA}}).Body.String()
+	if extractTag(bodyTGW, "networkPathFound") != "false" || !strings.Contains(bodyTGW, "TGW_ATTACHMENT_MISSING") {
+		t.Fatalf("expected TGW_ATTACHMENT_MISSING when dstVPC unattached, got: %s", bodyTGW)
+	}
+}

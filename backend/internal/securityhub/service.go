@@ -151,9 +151,9 @@ func (s *Service) allFindings(ctx context.Context, sid, acct, reg string) []Find
 }
 
 // Summary powers the Console Home Security widget when Security Hub is enabled.
-func (s *Service) Summary(ctx context.Context, sid, acct, reg string) (scorePercent, failedControls, highFindings, criticalFindings int, enabled bool) {
+func (s *Service) Summary(ctx context.Context, sid, acct, reg string) (scorePercent, failedControls, totalControls, highFindings, criticalFindings int, enabled bool) {
 	if _, ok := s.isEnabled(ctx, sid, acct, reg); !ok {
-		return 100, 0, 0, 0, false
+		return 100, 0, 0, 0, 0, false
 	}
 	findings := s.allFindings(ctx, sid, acct, reg)
 	failedSet := map[string]bool{}
@@ -173,18 +173,18 @@ func (s *Service) Summary(ctx context.Context, sid, acct, reg string) (scorePerc
 			}
 		}
 	}
-	total := len(seenCtrls)
+	totalControls = len(seenCtrls)
 	failedControls = len(failedSet)
-	if total > 0 {
-		passed := total - failedControls
+	if totalControls > 0 {
+		passed := totalControls - failedControls
 		if passed < 0 {
 			passed = 0
 		}
-		scorePercent = (passed * 100) / total
+		scorePercent = (passed * 100) / totalControls
 	} else {
 		scorePercent = 100
 	}
-	return scorePercent, failedControls, highFindings, criticalFindings, true
+	return scorePercent, failedControls, totalControls, highFindings, criticalFindings, true
 }
 
 func (s *Service) enableDefaultStandards(ctx context.Context, sid, acct, reg string) {
@@ -266,7 +266,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 		})
 		return true
 
-	case r.Method == http.MethodGet && path == "/standards/subscriptions":
+	case (r.Method == http.MethodPost && path == "/standards/get") || (r.Method == http.MethodGet && path == "/standards/subscriptions"):
 		if _, ok := s.requireEnabled(w, ctx, caller.SessionID, caller.AccountID, reg); !ok {
 			return true
 		}
@@ -324,7 +324,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 		writeJSON(w, http.StatusOK, map[string]any{"StandardsSubscriptions": out})
 		return true
 
-	case r.Method == http.MethodGet && strings.HasPrefix(path, "/standards/controls/"):
+	case (r.Method == http.MethodPost || r.Method == http.MethodGet) && strings.HasPrefix(path, "/standards/controls/"):
 		if _, ok := s.requireEnabled(w, ctx, caller.SessionID, caller.AccountID, reg); !ok {
 			return true
 		}
@@ -388,6 +388,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 		processed := make([]map[string]string, 0, len(req.FindingIdentifiers))
 		for _, fi := range req.FindingIdentifiers {
 			ov := map[string]any{"Id": fi.ID}
+			var existing map[string]any
+			if ok, _ := s.store.Get(ctx, caller.SessionID, caller.AccountID, reg, "override", fi.ID, &existing); ok && existing != nil {
+				ov = existing
+				ov["Id"] = fi.ID
+			}
 			if req.Workflow != nil {
 				ov["Workflow"] = req.Workflow
 			}

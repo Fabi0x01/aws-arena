@@ -128,7 +128,7 @@ func (s *Service) handleNetworkInsights(w http.ResponseWriter, r *http.Request, 
 	case "DeleteNetworkInsightsPath":
 		id := strings.TrimSpace(q.Get("NetworkInsightsPathId"))
 		var existing NetworkInsightsPath
-		if ok, _ := s.store.Get(ctx, sid, "nip", id, &existing); !ok || !ownsAccount(existing.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nip", id, &existing); !ok || !ownsAccount(existing.AccountID, acct) || !sameRegion(existing.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkInsightsPathId.NotFound", "network insights path not found")
 			return true
 		}
@@ -139,7 +139,7 @@ func (s *Service) handleNetworkInsights(w http.ResponseWriter, r *http.Request, 
 	case "StartNetworkInsightsAnalysis":
 		pathID := strings.TrimSpace(q.Get("NetworkInsightsPathId"))
 		var path NetworkInsightsPath
-		if ok, _ := s.store.Get(ctx, sid, "nip", pathID, &path); !ok || !ownsAccount(path.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nip", pathID, &path); !ok || !ownsAccount(path.AccountID, acct) || !sameRegion(path.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkInsightsPathId.NotFound", "network insights path not found")
 			return true
 		}
@@ -178,7 +178,7 @@ func (s *Service) handleNetworkInsights(w http.ResponseWriter, r *http.Request, 
 	case "DeleteNetworkInsightsAnalysis":
 		id := strings.TrimSpace(q.Get("NetworkInsightsAnalysisId"))
 		var existing NetworkInsightsAnalysis
-		if ok, _ := s.store.Get(ctx, sid, "nia", id, &existing); !ok || !ownsAccount(existing.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nia", id, &existing); !ok || !ownsAccount(existing.AccountID, acct) || !sameRegion(existing.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkInsightsAnalysisId.NotFound", "network insights analysis not found")
 			return true
 		}
@@ -241,7 +241,7 @@ func (s *Service) analyzeReachability(ctx context.Context, sid, acct, reg string
 
 	if strings.HasPrefix(path.Source, "i-") {
 		var inst Instance
-		if ok, _ := s.store.Get(ctx, sid, "instance", path.Source, &inst); !ok {
+		if ok, _ := s.store.Get(ctx, sid, "instance", path.Source, &inst); !ok || !ownsAccount(inst.AccountID, acct) || !sameRegion(inst.Region, reg) {
 			return fail("ingress", "RESOURCE_NOT_FOUND", path.Source, "source instance not found")
 		}
 		srcInst = &inst
@@ -253,7 +253,7 @@ func (s *Service) analyzeReachability(ctx context.Context, sid, acct, reg string
 			return fail("egress", "INSTANCE_STOPPED", inst.ID, fmt.Sprintf("source instance %s is %s", inst.ID, inst.State))
 		}
 		var sub Subnet
-		if ok, _ := s.store.Get(ctx, sid, "subnet", inst.SubnetID, &sub); ok {
+		if ok, _ := s.store.Get(ctx, sid, "subnet", inst.SubnetID, &sub); ok && (ownsAccount(sub.AccountID, acct) || s.isResourceSharedWith(ctx, sid, fmt.Sprintf("arn:aws:ec2:%s:%s:subnet/%s", sub.Region, sub.AccountID, sub.ID), acct)) && sameRegion(sub.Region, reg) {
 			srcSub = &sub
 		}
 		addFwd(inst.ID, inst.VpcID, inst.SubnetID, "Source EC2 instance")
@@ -263,7 +263,7 @@ func (s *Service) analyzeReachability(ctx context.Context, sid, acct, reg string
 
 	if strings.HasPrefix(path.Destination, "i-") {
 		var inst Instance
-		if ok, _ := s.store.Get(ctx, sid, "instance", path.Destination, &inst); !ok {
+		if ok, _ := s.store.Get(ctx, sid, "instance", path.Destination, &inst); !ok || !ownsAccount(inst.AccountID, acct) || !sameRegion(inst.Region, reg) {
 			return fail("ingress", "RESOURCE_NOT_FOUND", path.Destination, "destination instance not found")
 		}
 		dstInst = &inst
@@ -275,7 +275,7 @@ func (s *Service) analyzeReachability(ctx context.Context, sid, acct, reg string
 			return fail("ingress", "INSTANCE_STOPPED", inst.ID, fmt.Sprintf("destination instance %s is %s", inst.ID, inst.State))
 		}
 		var sub Subnet
-		if ok, _ := s.store.Get(ctx, sid, "subnet", inst.SubnetID, &sub); ok {
+		if ok, _ := s.store.Get(ctx, sid, "subnet", inst.SubnetID, &sub); ok && (ownsAccount(sub.AccountID, acct) || s.isResourceSharedWith(ctx, sid, fmt.Sprintf("arn:aws:ec2:%s:%s:subnet/%s", sub.Region, sub.AccountID, sub.ID), acct)) && sameRegion(sub.Region, reg) {
 			dstSub = &sub
 		}
 	} else if strings.HasPrefix(path.Destination, "igw-") && dstIP == "" {
@@ -284,7 +284,7 @@ func (s *Service) analyzeReachability(ctx context.Context, sid, acct, reg string
 		dstIP = "1.1.1.1"
 	} else if strings.HasPrefix(path.Destination, "vpce-") {
 		var vpce VpcEndpoint
-		if ok, _ := s.store.Get(ctx, sid, "vpce", path.Destination, &vpce); !ok {
+		if ok, _ := s.store.Get(ctx, sid, "vpce", path.Destination, &vpce); !ok || !ownsAccount(vpce.AccountID, acct) || !sameRegion(vpce.Region, reg) {
 			return fail("ingress", "RESOURCE_NOT_FOUND", path.Destination, "VPC endpoint not found")
 		}
 		dstVPC = vpce.VpcID
@@ -377,7 +377,7 @@ func (s *Service) analyzeReachability(ctx context.Context, sid, acct, reg string
 				}
 				addFwd(pcx.ID, srcVPC, "", "VPC peering connection (active)")
 			case strings.HasPrefix(rt.TransitGatewayID, "tgw-"):
-				if exp := s.checkTGWHop(ctx, sid, srcVPC, dstVPC, rt.TransitGatewayID, dstIP); exp != nil {
+				if exp := s.checkTGWHop(ctx, sid, acct, reg, srcVPC, dstVPC, rt.TransitGatewayID, dstIP); exp != nil {
 					return fail(exp.Direction, exp.ExplanationCode, exp.ComponentID, exp.Message)
 				}
 				addFwd(rt.TransitGatewayID, srcVPC, "", "Transit Gateway route active")
@@ -451,21 +451,27 @@ func (s *Service) analyzeReachability(ctx context.Context, sid, acct, reg string
 	return out
 }
 
-func (s *Service) checkTGWHop(ctx context.Context, sid, srcVPC, dstVPC, tgwID, dstIP string) *PathExplanation {
+func (s *Service) checkTGWHop(ctx context.Context, sid, acct, reg, srcVPC, dstVPC, tgwID, dstIP string) *PathExplanation {
 	var tgw TransitGateway
-	if ok, _ := s.store.Get(ctx, sid, "tgw", tgwID, &tgw); !ok || tgw.State != "available" {
+	if ok, _ := s.store.Get(ctx, sid, "tgw", tgwID, &tgw); !ok || tgw.State != "available" || !sameRegion(tgw.Region, reg) || (!ownsAccount(tgw.AccountID, acct) && !s.isResourceSharedWith(ctx, sid, fmt.Sprintf("arn:aws:ec2:%s:%s:transit-gateway/%s", tgw.Region, tgw.AccountID, tgw.ID), acct)) {
 		return &PathExplanation{Direction: "egress", ExplanationCode: "TGW_NOT_AVAILABLE", ComponentID: tgwID, Message: "transit gateway is not available"}
 	}
 	atts, _ := ListTyped[TransitGatewayVpcAttachment](ctx, s.store, sid, "tgw_attach")
 	var srcAtt *TransitGatewayVpcAttachment
+	var dstAtt *TransitGatewayVpcAttachment
 	for i := range atts {
 		if atts[i].TransitGatewayID == tgwID && atts[i].VpcID == srcVPC && atts[i].State == "available" {
 			srcAtt = &atts[i]
-			break
+		}
+		if dstVPC != "" && atts[i].TransitGatewayID == tgwID && atts[i].VpcID == dstVPC && atts[i].State == "available" {
+			dstAtt = &atts[i]
 		}
 	}
 	if srcAtt == nil {
 		return &PathExplanation{Direction: "egress", ExplanationCode: "TGW_ATTACHMENT_MISSING", ComponentID: tgwID, Message: "source VPC has no available attachment to transit gateway"}
+	}
+	if dstVPC != "" && dstVPC != srcVPC && dstAtt == nil {
+		return &PathExplanation{Direction: "ingress", ExplanationCode: "TGW_ATTACHMENT_MISSING", ComponentID: tgwID, Message: "destination VPC has no available attachment to transit gateway"}
 	}
 	rtbID := srcAtt.AssociationRouteTableID
 	if rtbID == "" {
@@ -498,7 +504,6 @@ func (s *Service) checkTGWHop(ctx context.Context, sid, srcVPC, dstVPC, tgwID, d
 	if best.State == "blackhole" {
 		return &PathExplanation{Direction: "egress", ExplanationCode: "TGW_BLACKHOLE_ROUTE", ComponentID: rt.ID, Message: fmt.Sprintf("TGW route %s is blackhole", best.DestinationCidrBlock)}
 	}
-	_ = dstVPC
 	return nil
 }
 

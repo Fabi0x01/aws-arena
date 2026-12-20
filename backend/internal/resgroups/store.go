@@ -43,11 +43,11 @@ func (s *Store) PutGroup(ctx context.Context, sid, acct, region string, g Group)
 	return err
 }
 
-func (s *Store) GetGroup(ctx context.Context, sid, nameOrARN string) (*Group, error) {
+func (s *Store) GetGroup(ctx context.Context, sid, acct, nameOrARN string) (*Group, error) {
 	var raw, tagsRaw string
 	err := s.db.ReadDB().QueryRowContext(ctx,
-		`SELECT data_json, tags_json FROM resource_groups WHERE session_id=? AND (name=? OR arn=?) LIMIT 1`,
-		sid, nameOrARN, nameOrARN,
+		`SELECT data_json, tags_json FROM resource_groups WHERE session_id=? AND (?='' OR account_id=?) AND (name=? OR arn=?) LIMIT 1`,
+		sid, acct, acct, nameOrARN, nameOrARN,
 	).Scan(&raw, &tagsRaw)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -100,10 +100,10 @@ func (s *Store) ListGroups(ctx context.Context, sid, acct string) ([]Group, erro
 	return out, rows.Err()
 }
 
-func (s *Store) DeleteGroup(ctx context.Context, sid, nameOrARN string) error {
+func (s *Store) DeleteGroup(ctx context.Context, sid, acct, nameOrARN string) error {
 	_, err := s.db.WriteDB().ExecContext(ctx,
-		`DELETE FROM resource_groups WHERE session_id=? AND (name=? OR arn=?)`,
-		sid, nameOrARN, nameOrARN,
+		`DELETE FROM resource_groups WHERE session_id=? AND (?='' OR account_id=?) AND (name=? OR arn=?)`,
+		sid, acct, acct, nameOrARN, nameOrARN,
 	)
 	return err
 }

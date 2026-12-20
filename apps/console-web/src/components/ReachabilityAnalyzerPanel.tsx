@@ -11,10 +11,73 @@ import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
-import { awsQuery, extractXmlBlocks } from "../awsClient";
+import { awsQuery } from "../awsClient";
 import { AccessDeniedAlert } from "./AccessDeniedAlert";
 import { ResourceLabel, useResourceCollection } from "./ResourceTable";
 import { useConsole, useFlash } from "../context/ConsoleContext";
+
+function directChildText(el: Element, tag: string): string {
+  for (let i = 0; i < el.children.length; i++) {
+    const child = el.children[i];
+    if (child.localName === tag) {
+      return (child.textContent ?? "").trim();
+    }
+  }
+  return "";
+}
+
+function parseNIPXml(xml: string): Array<Record<string, string>> {
+  const doc = new DOMParser().parseFromString(xml, "application/xml");
+  const setEl = doc.getElementsByTagName("networkInsightsPathSet")[0];
+  if (!setEl) return [];
+  const out: Array<Record<string, string>> = [];
+  for (let i = 0; i < setEl.children.length; i++) {
+    const item = setEl.children[i];
+    if (item.localName !== "item") continue;
+    out.push({
+      networkInsightsPathId: directChildText(item, "networkInsightsPathId"),
+      source: directChildText(item, "source"),
+      destination: directChildText(item, "destination"),
+      protocol: directChildText(item, "protocol"),
+      destinationPort: directChildText(item, "destinationPort"),
+    });
+  }
+  return out;
+}
+
+function parseNIAXml(xml: string): Array<Record<string, string>> {
+  const doc = new DOMParser().parseFromString(xml, "application/xml");
+  const setEl = doc.getElementsByTagName("networkInsightsAnalysisSet")[0];
+  if (!setEl) return [];
+  const out: Array<Record<string, string>> = [];
+  for (let i = 0; i < setEl.children.length; i++) {
+    const item = setEl.children[i];
+    if (item.localName !== "item") continue;
+    let explanationCode = "";
+    let componentId = "";
+    for (let j = 0; j < item.children.length; j++) {
+      const child = item.children[j];
+      if (child.localName === "explanationSet") {
+        const expItem = child.getElementsByTagName("item")[0];
+        if (expItem) {
+          explanationCode = directChildText(expItem, "explanationCode");
+          const compEl = expItem.getElementsByTagName("component")[0];
+          if (compEl) componentId = directChildText(compEl, "id");
+        }
+        break;
+      }
+    }
+    out.push({
+      networkInsightsAnalysisId: directChildText(item, "networkInsightsAnalysisId"),
+      networkInsightsPathId: directChildText(item, "networkInsightsPathId"),
+      status: directChildText(item, "status"),
+      networkPathFound: directChildText(item, "networkPathFound"),
+      explanationCode: explanationCode || directChildText(item, "explanationCode"),
+      componentId,
+    });
+  }
+  return out;
+}
 
 export function ReachabilityAnalyzerPanel() {
   const { activeRegion } = useConsole();
@@ -25,14 +88,14 @@ export function ReachabilityAnalyzerPanel() {
     queryKey: ["vpc-nip", activeRegion],
     queryFn: async () => {
       const xml = await awsQuery("ec2", "DescribeNetworkInsightsPaths", {}, activeRegion);
-      return extractXmlBlocks(xml, "item", ["networkInsightsPathId", "source", "destination", "protocol", "destinationPort"]);
+      return parseNIPXml(xml);
     },
   });
   const analysesQ = useQuery({
     queryKey: ["vpc-nia", activeRegion],
     queryFn: async () => {
       const xml = await awsQuery("ec2", "DescribeNetworkInsightsAnalyses", {}, activeRegion);
-      return extractXmlBlocks(xml, "item", ["networkInsightsAnalysisId", "networkInsightsPathId", "status", "networkPathFound", "explanationCode", "componentId"]);
+      return parseNIAXml(xml);
     },
   });
 

@@ -91,8 +91,14 @@ func (s *Service) handleTagging(w http.ResponseWriter, pr *gateway.ParsedRequest
 		_ = json.Unmarshal(pr.RawBody, &req)
 		failed := map[string]any{}
 		for _, arn := range req.ResourceARNList {
-			if err := s.agg.TagARN(ctx, caller.SessionID, arn, req.Tags); err != nil {
-				failed[arn] = map[string]any{"StatusCode": 500, "ErrorCode": "InternalServiceException", "ErrorMessage": err.Error()}
+			if err := s.agg.TagARN(ctx, caller.SessionID, caller.AccountID, arn, req.Tags); err != nil {
+				code := "InternalServiceException"
+				status := 500
+				if strings.Contains(err.Error(), "cross-account") {
+					code = "AccessDeniedException"
+					status = 403
+				}
+				failed[arn] = map[string]any{"StatusCode": status, "ErrorCode": code, "ErrorMessage": err.Error()}
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"FailedResourcesMap": failed}, ct)
@@ -106,8 +112,14 @@ func (s *Service) handleTagging(w http.ResponseWriter, pr *gateway.ParsedRequest
 		_ = json.Unmarshal(pr.RawBody, &req)
 		failed := map[string]any{}
 		for _, arn := range req.ResourceARNList {
-			if err := s.agg.UntagARN(ctx, caller.SessionID, arn, req.TagKeys); err != nil {
-				failed[arn] = map[string]any{"StatusCode": 500, "ErrorCode": "InternalServiceException", "ErrorMessage": err.Error()}
+			if err := s.agg.UntagARN(ctx, caller.SessionID, caller.AccountID, arn, req.TagKeys); err != nil {
+				code := "InternalServiceException"
+				status := 500
+				if strings.Contains(err.Error(), "cross-account") {
+					code = "AccessDeniedException"
+					status = 403
+				}
+				failed[arn] = map[string]any{"StatusCode": status, "ErrorCode": code, "ErrorMessage": err.Error()}
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"FailedResourcesMap": failed}, ct)
@@ -223,7 +235,7 @@ func (s *Service) handleResourceGroups(w http.ResponseWriter, r *http.Request, p
 		if key == "" {
 			key = req.GroupName
 		}
-		g, _ := s.store.GetGroup(ctx, caller.SessionID, key)
+		g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, key)
 		if g == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"Message": "Group not found: " + key}, ct)
 			return true
@@ -252,7 +264,7 @@ func (s *Service) handleResourceGroups(w http.ResponseWriter, r *http.Request, p
 		if key == "" {
 			key = req.GroupName
 		}
-		g, _ := s.store.GetGroup(ctx, caller.SessionID, key)
+		g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, key)
 		if g == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"Message": "Group not found: " + key}, ct)
 			return true
@@ -271,7 +283,7 @@ func (s *Service) handleResourceGroups(w http.ResponseWriter, r *http.Request, p
 		if key == "" {
 			key = req.GroupName
 		}
-		g, _ := s.store.GetGroup(ctx, caller.SessionID, key)
+		g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, key)
 		if g == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"Message": "Group not found: " + key}, ct)
 			return true
@@ -292,7 +304,7 @@ func (s *Service) handleResourceGroups(w http.ResponseWriter, r *http.Request, p
 		if key == "" {
 			key = req.GroupName
 		}
-		g, _ := s.store.GetGroup(ctx, caller.SessionID, key)
+		g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, key)
 		if g == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"Message": "Group not found: " + key}, ct)
 			return true
@@ -312,8 +324,8 @@ func (s *Service) handleResourceGroups(w http.ResponseWriter, r *http.Request, p
 		if key == "" {
 			key = req.GroupName
 		}
-		g, _ := s.store.GetGroup(ctx, caller.SessionID, key)
-		_ = s.store.DeleteGroup(ctx, caller.SessionID, key)
+		g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, key)
+		_ = s.store.DeleteGroup(ctx, caller.SessionID, caller.AccountID, key)
 		out := map[string]any{}
 		if g != nil {
 			out["Group"] = map[string]any{"GroupArn": g.GroupArn, "Name": g.Name, "Description": g.Description}
@@ -331,7 +343,7 @@ func (s *Service) handleResourceGroups(w http.ResponseWriter, r *http.Request, p
 		if key == "" {
 			key = req.GroupName
 		}
-		g, _ := s.store.GetGroup(ctx, caller.SessionID, key)
+		g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, key)
 		if g == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"Message": "Group not found: " + key}, ct)
 			return true
@@ -365,7 +377,7 @@ func (s *Service) handleResourceGroups(w http.ResponseWriter, r *http.Request, p
 		arn, _ := url.PathUnescape(rawARN)
 		switch r.Method {
 		case http.MethodGet:
-			if g, _ := s.store.GetGroup(ctx, caller.SessionID, arn); g != nil {
+			if g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, arn); g != nil {
 				writeJSON(w, http.StatusOK, map[string]any{"Arn": arn, "Tags": g.Tags}, ct)
 				return true
 			}
@@ -383,7 +395,7 @@ func (s *Service) handleResourceGroups(w http.ResponseWriter, r *http.Request, p
 				Tags map[string]string `json:"Tags"`
 			}
 			_ = json.Unmarshal(pr.RawBody, &req)
-			if g, _ := s.store.GetGroup(ctx, caller.SessionID, arn); g != nil {
+			if g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, arn); g != nil {
 				for k, v := range req.Tags {
 					g.Tags[k] = v
 				}
@@ -391,7 +403,14 @@ func (s *Service) handleResourceGroups(w http.ResponseWriter, r *http.Request, p
 				writeJSON(w, http.StatusOK, map[string]any{"Arn": arn, "Tags": g.Tags}, ct)
 				return true
 			}
-			_ = s.agg.TagARN(ctx, caller.SessionID, arn, req.Tags)
+			if err := s.agg.TagARN(ctx, caller.SessionID, caller.AccountID, arn, req.Tags); err != nil {
+				code := http.StatusInternalServerError
+				if strings.Contains(err.Error(), "cross-account") {
+					code = http.StatusForbidden
+				}
+				writeJSON(w, code, map[string]string{"Message": err.Error()}, ct)
+				return true
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"Arn": arn, "Tags": req.Tags}, ct)
 			return true
 		case http.MethodPatch:
@@ -399,7 +418,7 @@ func (s *Service) handleResourceGroups(w http.ResponseWriter, r *http.Request, p
 				Keys []string `json:"Keys"`
 			}
 			_ = json.Unmarshal(pr.RawBody, &req)
-			if g, _ := s.store.GetGroup(ctx, caller.SessionID, arn); g != nil {
+			if g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, arn); g != nil {
 				for _, k := range req.Keys {
 					delete(g.Tags, k)
 				}
@@ -407,7 +426,14 @@ func (s *Service) handleResourceGroups(w http.ResponseWriter, r *http.Request, p
 				writeJSON(w, http.StatusOK, map[string]any{"Arn": arn, "Keys": req.Keys}, ct)
 				return true
 			}
-			_ = s.agg.UntagARN(ctx, caller.SessionID, arn, req.Keys)
+			if err := s.agg.UntagARN(ctx, caller.SessionID, caller.AccountID, arn, req.Keys); err != nil {
+				code := http.StatusInternalServerError
+				if strings.Contains(err.Error(), "cross-account") {
+					code = http.StatusForbidden
+				}
+				writeJSON(w, code, map[string]string{"Message": err.Error()}, ct)
+				return true
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"Arn": arn, "Keys": req.Keys}, ct)
 			return true
 		}

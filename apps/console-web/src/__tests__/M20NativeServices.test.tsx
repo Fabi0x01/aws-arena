@@ -37,7 +37,15 @@ describe("M20 Task 11: 6 Go-Native AWS Service UIs", () => {
         return new Response("<DescribeNetworkInsightsPathsResponse><networkInsightsPathSet><item><networkInsightsPathId>nip-1</networkInsightsPathId><source>i-src</source><destination>i-dst</destination><protocol>tcp</protocol><destinationPort>443</destinationPort></item></networkInsightsPathSet></DescribeNetworkInsightsPathsResponse>");
       }
       if (req.action === "DescribeNetworkInsightsAnalyses") {
-        return new Response("<DescribeNetworkInsightsAnalysesResponse><networkInsightsAnalysisSet><item><networkInsightsAnalysisId>nia-1</networkInsightsAnalysisId><networkInsightsPathId>nip-1</networkInsightsPathId><status>succeeded</status><networkPathFound>false</networkPathFound><explanationCode>ACL_RULE_DENIES</explanationCode></item></networkInsightsAnalysisSet></DescribeNetworkInsightsAnalysesResponse>");
+        return new Response(
+          "<DescribeNetworkInsightsAnalysesResponse><networkInsightsAnalysisSet><item>" +
+          "<networkInsightsAnalysisId>nia-1</networkInsightsAnalysisId>" +
+          "<networkInsightsPathId>nip-1</networkInsightsPathId>" +
+          "<status>succeeded</status><networkPathFound>false</networkPathFound>" +
+          "<forwardPathComponentSet><item><sequenceNumber>1</sequenceNumber><component><id>i-src</id></component></item></forwardPathComponentSet>" +
+          "<explanationSet><item><direction>ingress</direction><explanationCode>ACL_RULE_DENIES</explanationCode><component><id>acl-1</id></component></item></explanationSet>" +
+          "</item></networkInsightsAnalysisSet></DescribeNetworkInsightsAnalysesResponse>",
+        );
       }
       return new Response("<ok/>");
     }));
@@ -132,5 +140,74 @@ describe("M20 Task 11: 6 Go-Native AWS Service UIs", () => {
     expect(await screen.findByText("EC2.19")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Suppress" }));
     await waitFor(() => expect(suppressed).toBe(true));
+  });
+
+  it("resolves SSO RoleArn from Access Portal when ListAccountAssignments omits RoleArn", async () => {
+    let switchedTo = "";
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/console/access-portal")) {
+        return jsonResp({
+          organization: { id: "o-1", arn: "arn:aws:organizations::111111111111:organization/o-1", master_account_id: "111111111111", feature_set: "ALL" },
+          identity_store_id: "d-1",
+          portal_user: "arena-admin",
+          landing_zone: null,
+          accounts: [{
+            id: "222222222222", name: "Audit", email: "audit@arena.local", status: "ACTIVE",
+            ou_path: "Root / Security", control_tower_governed: true, enabled_controls_count: 0, scps: [],
+            profiles: [{
+              role_name: "AWSReservedSSO_ReadOnly_abcd",
+              display_name: "ReadOnly",
+              role_arn: "arn:aws:iam::222222222222:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_ReadOnly_abcd",
+              source: "sso",
+              permission_set_arn: "arn:aws:sso:::permissionSet/ssoins-1/ps-ro",
+            }],
+          }],
+        });
+      }
+      if (url.includes("/api/console/switch-role")) {
+        switchedTo = JSON.parse(String(init?.body || "{}")).role_arn;
+        return jsonResp({ principal_arn: switchedTo, account_id: "222222222222" });
+      }
+      if (!url.includes("/api/console/proxy")) return jsonResp({});
+      const req = JSON.parse(String(init?.body || "{}"));
+      if (req.action === "ListInstances") return jsonResp({ Instances: [{ InstanceArn: "arn:aws:sso:::instance/ssoins-1", IdentityStoreId: "d-1", Status: "ACTIVE" }] });
+      if (req.action === "ListAccountAssignments") {
+        return jsonResp({
+          AccountAssignments: [{
+            AccountId: "222222222222",
+            PermissionSetArn: "arn:aws:sso:::permissionSet/ssoins-1/ps-ro",
+            PrincipalType: "USER",
+            PrincipalId: "u-1",
+          }],
+        });
+      }
+      return jsonResp({});
+    }));
+
+    wrap(<IAMIdentityCenterPage />, "#sso/accounts");
+    const btn = await screen.findByRole("button", { name: /sign in via sso role/i });
+    fireEvent.click(btn);
+    await waitFor(() => expect(switchedTo).toContain("AWSReservedSSO_ReadOnly_abcd"));
+  });
+
+  it("queries SecurityHub standards controls via POST /standards/controls/<arn>", async () => {
+    let controlsReq: { method?: string; path?: string } | null = null;
+    vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body || "{}"));
+      if (req.service === "securityhub" && req.action === "DescribeHub") return jsonResp({ HubArn: "arn:hub" });
+      if (req.service === "securityhub" && req.action === "DescribeStandardsControls") {
+        controlsReq = { method: req.method, path: req.path };
+        return jsonResp({ Controls: [{ StandardsControlArn: "arn:ctrl/EC2.19", ControlId: "EC2.19", Title: "SSH", ControlStatus: "ENABLED", SeverityRating: "HIGH" }] });
+      }
+      return jsonResp({});
+    }));
+
+    wrap(<SecurityHubPage />, "#securityhub/standards");
+    expect(await screen.findByText("EC2.19")).toBeInTheDocument();
+    expect(controlsReq).toEqual({
+      method: "POST",
+      path: expect.stringMatching(/^\/standards\/controls\/arn%3Aaws%3Asecurityhub/),
+    });
   });
 });

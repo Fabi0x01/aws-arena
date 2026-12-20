@@ -372,6 +372,8 @@ func classifyResourceGroupsOp(m, path string) string {
 		return "GetGroupQuery"
 	case path == "/update-group-query" && m == http.MethodPost:
 		return "UpdateGroupQuery"
+	case path == "/update-group" && m == http.MethodPost:
+		return "UpdateGroup"
 	case path == "/delete-group" && m == http.MethodPost:
 		return "DeleteGroup"
 	case path == "/list-group-resources" && m == http.MethodPost:

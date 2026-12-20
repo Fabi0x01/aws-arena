@@ -173,11 +173,11 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 				}
 				switch kind {
 				case "instance":
-					state := extractStringState(m["State"])
+					state := extractStringState(firstNonNil(m["state"], m["State"]))
 					if strings.EqualFold(state, "terminated") || strings.EqualFold(state, "stopped") {
 						continue
 					}
-					it, _ := m["InstanceType"].(string)
+					it := firstString(m, "instance_type", "InstanceType")
 					rate := EC2HourlyRate(it)
 					items = append(items, LineItem{
 						Service: "EC2", AccountID: acct, Region: reg, ResourceID: id,
@@ -185,18 +185,15 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 						UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: tags,
 					})
 				case "volume":
-					state, _ := m["State"].(string)
+					state := firstString(m, "state", "State")
 					if strings.EqualFold(state, "deleted") {
 						continue
 					}
-					sizeGB := toFloat(m["Size"])
-					if sizeGB <= 0 {
-						sizeGB = toFloat(m["SizeGB"])
-					}
+					sizeGB := toFloat(firstNonNil(m["size_gb"], m["Size"], m["SizeGB"]))
 					if sizeGB <= 0 {
 						continue
 					}
-					vType, _ := m["VolumeType"].(string)
+					vType := firstString(m, "volume_type", "VolumeType")
 					monthly := sizeGB * EBSMonthlyRatePerGB(vType)
 					items = append(items, LineItem{
 						Service: "EC2", AccountID: acct, Region: reg, ResourceID: id,
@@ -204,7 +201,7 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 						UsageQty: sizeGB, UsageUnit: "GB-Mo", Tags: tags,
 					})
 				case "natgw":
-					state, _ := m["State"].(string)
+					state := firstString(m, "state", "State")
 					if strings.EqualFold(state, "deleted") {
 						continue
 					}
@@ -220,7 +217,7 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 						UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: tags,
 					})
 				case "tgw":
-					state, _ := m["State"].(string)
+					state := firstString(m, "state", "State")
 					if strings.EqualFold(state, "deleted") {
 						continue
 					}
@@ -230,11 +227,11 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 						UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: tags,
 					})
 				case "vpce":
-					state, _ := m["State"].(string)
+					state := firstString(m, "state", "State")
 					if strings.EqualFold(state, "deleted") {
 						continue
 					}
-					epType, _ := m["VpcEndpointType"].(string)
+					epType := firstString(m, "type", "VpcEndpointType")
 					if strings.EqualFold(epType, "Gateway") {
 						continue
 					}
@@ -269,14 +266,14 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 				if json.Unmarshal([]byte(raw), &m) != nil {
 					continue
 				}
-				state := extractStringState(m["State"])
+				state := extractStringState(firstNonNil(m["state"], m["State"]))
 				if strings.EqualFold(state, "deleted") {
 					continue
 				}
 				items = append(items, LineItem{
 					Service: "ELB", AccountID: acct, Region: reg, ResourceID: id,
 					CurrentUSD: ELBHourlyRate * hoursElapsed, MonthlyUSD: ELBHourlyRate * hoursInMonth,
-					UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: parseTagsAny(m["Tags"]),
+					UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: parseTagsAny(firstNonNil(m["tags"], m["Tags"])),
 				})
 			}
 			rows.Close()
@@ -322,7 +319,7 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 				items = append(items, LineItem{
 					Service: "ECS", AccountID: acct, Region: reg, ResourceID: id,
 					CurrentUSD: rate * hoursElapsed, MonthlyUSD: rate * hoursInMonth,
-					UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: parseTagsAny(m["Tags"]),
+					UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: parseTagsAny(firstNonNil(m["tags"], m["Tags"])),
 				})
 			}
 			rows.Close()
@@ -440,6 +437,24 @@ func summarizeItems(items []LineItem) CostSummary {
 		summary.ForecastedUSD = summary.CurrentMonthUSD
 	}
 	return summary
+}
+
+func firstNonNil(vals ...any) any {
+	for _, v := range vals {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func firstString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func extractStringState(v any) string {
