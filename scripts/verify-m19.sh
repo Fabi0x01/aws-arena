@@ -269,7 +269,9 @@ aws iam put-role-policy \
   --policy-name m19-deny-policy \
   --policy-document "file://$TMP_DIR/deny-policy.json" >/dev/null
 
+CONSOLE_HOST="${SID}.console.localhost:8080"
 SWITCH_CODE=$(curl -sS -c "$COOKIE_JAR" -o "$TMP_DIR/switch.body" -w '%{http_code}' \
+  -H "Host: $CONSOLE_HOST" \
   -X POST -H 'Content-Type: application/json' \
   -d "{\"role_arn\":\"$DENY_ROLE_ARN\",\"session_name\":\"m19-deny-session\",\"from_management\":true}" \
   "$PORTAL/api/console/switch-role")
@@ -289,7 +291,7 @@ check_bff_deny() {
   local label="$3"
   local body_file="$TMP_DIR/bff-${label}.json"
   local code
-  code=$(curl -sS -b "$COOKIE_JAR" -o "$body_file" -w '%{http_code}' "$PORTAL${path}")
+  code=$(curl -sS -b "$COOKIE_JAR" -H "Host: $CONSOLE_HOST" -o "$body_file" -w '%{http_code}' "$PORTAL${path}")
   python3 - "$code" "$body_file" "$err_key" "$label" <<'PY'
 import json, sys
 
@@ -334,10 +336,10 @@ check_bff_deny "/api/console/ecs/overview?region=$REGION" "clusters" "ecs-overvi
 check_bff_deny "/api/console/organizations/overview" "roots" "orgs-overview"
 
 # Reset console cookie back to admin role
-curl -fsS -b "$COOKIE_JAR" -c "$COOKIE_JAR" -X POST "$PORTAL/api/console/switch-back" >/dev/null
+curl -fsS -b "$COOKIE_JAR" -c "$COOKIE_JAR" -H "Host: $CONSOLE_HOST" -X POST "$PORTAL/api/console/switch-back" >/dev/null
 
 # Flush AuditWriter synchronously via CloudTrail events endpoint (admin caller)
-curl -fsS "$PORTAL/api/console/cloudtrail/events?limit=20" >/dev/null
+curl -fsS -H "Host: $CONSOLE_HOST" "$PORTAL/api/console/cloudtrail/events?limit=20" >/dev/null
 sleep 0.25
 
 python3 - "$DB_PATH" "$SID" <<'PY'
@@ -436,7 +438,7 @@ def trigger_calls():
         trigger_errors.append("expected denied describe-vpcs to exit non-zero, got 0")
 
 conn = http.client.HTTPConnection(host, port, timeout=16)
-conn.request("GET", path, headers={"Accept": "text/event-stream", "Cache-Control": "no-cache"})
+conn.request("GET", path, headers={"Host": f"{sid}.console.localhost:8080", "Accept": "text/event-stream", "Cache-Control": "no-cache"})
 resp = conn.getresponse()
 assert resp.status == 200, f"SSE endpoint returned HTTP {resp.status}"
 ct = resp.getheader("Content-Type", "")
