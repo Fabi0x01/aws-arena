@@ -157,6 +157,19 @@ export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
   return data as T;
 }
 
+export async function apiPut<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 410) throw new SessionExpiredError();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((data as { error?: string })?.error || `HTTP ${res.status}`);
+  return data as T;
+}
+
 function withRegion(path: string, region?: string): string {
   if (!region) return path;
   const sep = path.includes("?") ? "&" : "?";
@@ -1651,3 +1664,49 @@ export const fetchCFNOverview = (includeDeleted = false, region?: string) =>
   apiGet<CFNOverview>(withRegion(`/api/console/cloudformation/overview${includeDeleted ? "?includeDeleted=true" : ""}`, region));
 export const fetchCFNStackDetail = (name: string, region?: string) =>
   apiGet<CFNStackDetail>(withRegion(`/api/console/cloudformation/stack?name=${encodeURIComponent(name)}`, region));
+
+// --- Milestone 16: Server-Persisted Console Preferences ---
+export type ConsoleFavoritesDisplay = "icon-and-text" | "icon-only";
+export type ConsoleFavoritesSize = "small" | "large";
+export type ConsoleAccountColor =
+  | "none"
+  | "pink"
+  | "purple"
+  | "dark-blue"
+  | "light-blue"
+  | "teal"
+  | "green"
+  | "yellow"
+  | "orange"
+  | "red";
+
+export interface HomeWidgetLayout {
+  id: string;
+  columnSpan: number;
+  rowSpan: number;
+}
+
+export interface RoleHistoryEntry {
+  role_arn: string;
+  account_id?: string;
+  display_name?: string;
+  color?: ConsoleAccountColor;
+}
+
+export interface ConsolePreferences {
+  theme_mode: "light" | "dark" | "system";
+  density_mode: "comfortable" | "compact";
+  favorites: string[];
+  favorites_display: ConsoleFavoritesDisplay;
+  favorites_size: ConsoleFavoritesSize;
+  recently_visited: string[];
+  account_colors: Record<string, ConsoleAccountColor>;
+  home_layout: HomeWidgetLayout[];
+  hidden_regions: string[];
+  default_region: string;
+  role_history: RoleHistoryEntry[];
+}
+
+export const fetchConsolePreferences = () => apiGet<ConsolePreferences>("/api/console/preferences");
+export const saveConsolePreferences = (patch: Partial<ConsolePreferences>) =>
+  apiPut<ConsolePreferences>("/api/console/preferences", patch);

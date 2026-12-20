@@ -21,6 +21,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
+	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ecr"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ecs"
@@ -83,6 +84,7 @@ func filterRegionSlice[T any](items []T, reg string, regionOf func(T) string) []
 }
 
 type Deps struct {
+	Store         *db.Store
 	Sessions      *arena.SessionManager
 	Registry      *registry.Registry
 	IAMStore      *iam.Store
@@ -885,6 +887,7 @@ func (h *Handler) routes() {
 	h.registerM12Routes()
 	h.registerM13Routes()
 	h.registerM14Routes()
+	h.registerPreferenceRoutes()
 
 	h.mux.HandleFunc("GET /api/console/s3/buckets", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()

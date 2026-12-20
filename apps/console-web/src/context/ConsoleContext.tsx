@@ -1,5 +1,15 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { FlashbarProps } from "@cloudscape-design/components/flashbar";
+import {
+  fetchConsolePreferences,
+  saveConsolePreferences,
+  type ConsoleAccountColor,
+  type ConsoleFavoritesDisplay,
+  type ConsoleFavoritesSize,
+  type ConsolePreferences,
+  type HomeWidgetLayout,
+  type RoleHistoryEntry,
+} from "../api";
 import { setDefaultAwsRegion } from "../awsClient";
 import { findService } from "../serviceCatalog";
 import {
@@ -39,6 +49,8 @@ interface ConsoleContextValue {
   toggleThemeMode: (mode: ConsoleThemeMode) => void;
   densityMode: ConsoleDensityMode;
   toggleDensityMode: (density: ConsoleDensityMode) => void;
+  preferences: ConsolePreferences;
+  updatePreferences: (patch: Partial<ConsolePreferences>) => void;
   flashItems: FlashbarProps.MessageDefinition[];
   notifySuccess: (header: string, content?: ReactNode) => void;
   notifyError: (header: string, content?: ReactNode) => void;
@@ -60,6 +72,26 @@ const ConsoleContext = createContext<ConsoleContextValue | null>(null);
 const FAV_KEY = "arena.console.favorites";
 const RECENT_KEY = "arena.console.recent";
 const DEFAULT_FAVS = ["iam", "vpc", "ec2", "s3", "lambda", "cloudwatch"];
+const DEFAULT_RECENT = ["ec2", "vpc", "iam", "s3"];
+const DEFAULT_LAYOUT: HomeWidgetLayout[] = [{ id: "recently-visited", columnSpan: 2, rowSpan: 3 }];
+const SAVE_DEBOUNCE_MS = 150;
+
+const VALID_THEME_MODES = new Set<ConsoleThemeMode>(["light", "dark", "system"]);
+const VALID_DENSITY_MODES = new Set<ConsoleDensityMode>(["comfortable", "compact"]);
+const VALID_FAV_DISPLAYS = new Set<ConsoleFavoritesDisplay>(["icon-and-text", "icon-only"]);
+const VALID_FAV_SIZES = new Set<ConsoleFavoritesSize>(["small", "large"]);
+const VALID_ACCOUNT_COLORS = new Set<ConsoleAccountColor>([
+  "none",
+  "pink",
+  "purple",
+  "dark-blue",
+  "light-blue",
+  "teal",
+  "green",
+  "yellow",
+  "orange",
+  "red",
+]);
 
 const LEGACY_ALIASES: Record<string, ConsoleRoute> = {
   edge: { service: "apigateway", view: "rest" },
@@ -82,6 +114,10 @@ export function parseHashRoute(rawHash: string): ConsoleRoute {
   }
   const parts = cleaned.split("/").filter(Boolean);
   const first = safeDecode(parts[0]);
+  if (first === "settings") {
+    const tab = parts[1] ? safeDecode(parts[1]) : "user";
+    return { service: "settings", view: tab === "account" ? "account" : "user" };
+  }
   if (LEGACY_ALIASES[first]) {
     return LEGACY_ALIASES[first];
   }
@@ -121,6 +157,33 @@ function writeList(key: string, list: string[]): void {
   }
 }
 
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((item) => typeof item === "string");
+}
+
+function sanitizeAccountColors(v: unknown): Record<string, ConsoleAccountColor> | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const out: Record<string, ConsoleAccountColor> = {};
+  for (const [k, rawColor] of Object.entries(v as Record<string, unknown>)) {
+    if (typeof rawColor === "string" && VALID_ACCOUNT_COLORS.has(rawColor as ConsoleAccountColor)) {
+      out[k] = rawColor as ConsoleAccountColor;
+    }
+  }
+  return out;
+}
+
+function sanitizeHomeLayout(v: unknown): HomeWidgetLayout[] | null {
+  if (!Array.isArray(v)) return null;
+  return v.filter(
+    (item): item is HomeWidgetLayout =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      typeof (item as HomeWidgetLayout).id === "string" &&
+      typeof (item as HomeWidgetLayout).columnSpan === "number" &&
+      typeof (item as HomeWidgetLayout).rowSpan === "number",
+  );
+}
+
 let flashSeq = 0;
 
 export function ConsoleProvider({
@@ -143,13 +206,129 @@ export function ConsoleProvider({
     setSplitPanelOpen(false);
   }, []);
   const [favorites, setFavorites] = useState<string[]>(() => readList(FAV_KEY, DEFAULT_FAVS));
-  const [recentlyVisited, setRecentlyVisited] = useState<string[]>(() => readList(RECENT_KEY, ["ec2", "vpc", "iam", "s3"]));
+  const [recentlyVisited, setRecentlyVisited] = useState<string[]>(() => readList(RECENT_KEY, DEFAULT_RECENT));
   const [themeState, setThemeState] = useState(() => initConsoleTheme());
+  const [extraPrefs, setExtraPrefs] = useState<
+    Omit<ConsolePreferences, "theme_mode" | "density_mode" | "favorites" | "recently_visited">
+  >(() => ({
+    favorites_display: "icon-and-text",
+    favorites_size: "small",
+    account_colors: { "111111111111": "teal" },
+    home_layout: DEFAULT_LAYOUT,
+    hidden_regions: [],
+    default_region: regions[0] || "us-east-1",
+    role_history: [],
+  }));
   const [flashItems, setFlashItems] = useState<FlashbarProps.MessageDefinition[]>([]);
   const [splitPanel, setSplitPanelState] = useState<SplitPanelPayload | null>(null);
   const [splitPanelOpen, setSplitPanelOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [helpTopic, setHelpTopic] = useState<{ service: string; view: string } | null>(null);
+
+  const dirtyKeysRef = useRef<Set<keyof ConsolePreferences>>(new Set());
+  const pendingPatchRef = useRef<Partial<ConsolePreferences>>({});
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scheduleSave = useCallback((patch: Partial<ConsolePreferences>) => {
+    const nextPending: Partial<ConsolePreferences> = { ...pendingPatchRef.current };
+    for (const [k, val] of Object.entries(patch) as Array<[keyof ConsolePreferences, unknown]>) {
+      dirtyKeysRef.current.add(k);
+      if (k === "account_colors" && val && typeof val === "object") {
+        nextPending.account_colors = {
+          ...(nextPending.account_colors ?? {}),
+          ...(val as Record<string, ConsoleAccountColor>),
+        };
+      } else {
+        (nextPending as Record<string, unknown>)[k] = val;
+      }
+    }
+    pendingPatchRef.current = nextPending;
+
+    if (saveTimerRef.current !== null) {
+      clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      const toSend = pendingPatchRef.current;
+      pendingPatchRef.current = {};
+      if (Object.keys(toSend).length === 0) return;
+      Promise.resolve()
+        .then(() => saveConsolePreferences(toSend))
+        .catch(() => {
+          // Degrade silently if preferences endpoint is unavailable or unmocked in tests.
+        });
+    }, SAVE_DEBOUNCE_MS);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve()
+      .then(() => fetchConsolePreferences())
+      .then((data) => {
+        if (!active || !data || typeof data !== "object") return;
+        const dirty = dirtyKeysRef.current;
+
+        if (!dirty.has("theme_mode") && VALID_THEME_MODES.has(data.theme_mode)) {
+          const effectiveMode = setThemeMode(data.theme_mode);
+          setThemeState((prev) => ({ ...prev, mode: data.theme_mode, effectiveMode }));
+        }
+        if (!dirty.has("density_mode") && VALID_DENSITY_MODES.has(data.density_mode)) {
+          setDensityMode(data.density_mode);
+          setThemeState((prev) => ({ ...prev, density: data.density_mode }));
+        }
+        if (!dirty.has("favorites") && isStringArray(data.favorites)) {
+          setFavorites(data.favorites);
+          writeList(FAV_KEY, data.favorites);
+        }
+        if (!dirty.has("recently_visited") && isStringArray(data.recently_visited)) {
+          setRecentlyVisited(data.recently_visited);
+          writeList(RECENT_KEY, data.recently_visited);
+        }
+
+        setExtraPrefs((prev) => {
+          const next = { ...prev };
+          if (!dirty.has("favorites_display") && VALID_FAV_DISPLAYS.has(data.favorites_display)) {
+            next.favorites_display = data.favorites_display;
+          }
+          if (!dirty.has("favorites_size") && VALID_FAV_SIZES.has(data.favorites_size)) {
+            next.favorites_size = data.favorites_size;
+          }
+          if (!dirty.has("account_colors")) {
+            const sanitizedColors = sanitizeAccountColors(data.account_colors);
+            if (sanitizedColors) next.account_colors = sanitizedColors;
+          }
+          if (!dirty.has("home_layout")) {
+            const sanitizedLayout = sanitizeHomeLayout(data.home_layout);
+            if (sanitizedLayout) next.home_layout = sanitizedLayout;
+          }
+          if (!dirty.has("hidden_regions") && isStringArray(data.hidden_regions)) {
+            next.hidden_regions = data.hidden_regions;
+          }
+          if (!dirty.has("default_region") && typeof data.default_region === "string" && data.default_region) {
+            next.default_region = data.default_region;
+          }
+          if (!dirty.has("role_history") && Array.isArray(data.role_history)) {
+            next.role_history = data.role_history as RoleHistoryEntry[];
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        // Degrade silently when backend preferences endpoint is unavailable or unmocked.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (themeState.mode !== "system") return;
@@ -188,51 +367,118 @@ export function ConsoleProvider({
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
-  const navigate = useCallback((target: string, view?: string, resourceId?: string) => {
-    let next: ConsoleRoute;
-    if (view !== undefined) {
-      next = parseHashRoute(`#${target}/${view}${resourceId ? `/${encodeURIComponent(resourceId)}` : ""}`);
-    } else if (target.includes("/")) {
-      next = parseHashRoute(`#${target}`);
-    } else {
-      next = parseHashRoute(`#${target}`);
-    }
-    setRoute(next);
-    setSplitPanelState(null);
-    setSplitPanelOpen(false);
-    setHelpTopic(null);
-    const nextHash = formatHashRoute(next);
-    if (window.location.hash !== nextHash) {
-      window.location.hash = nextHash;
-    }
-    if (next.service !== "home") {
-      setRecentlyVisited((prev) => {
-        const updated = [next.service, ...prev.filter((s) => s !== next.service)].slice(0, 8);
-        writeList(RECENT_KEY, updated);
+  const navigate = useCallback(
+    (target: string, view?: string, resourceId?: string) => {
+      let next: ConsoleRoute;
+      if (view !== undefined) {
+        next = parseHashRoute(`#${target}/${view}${resourceId ? `/${encodeURIComponent(resourceId)}` : ""}`);
+      } else if (target.includes("/")) {
+        next = parseHashRoute(`#${target}`);
+      } else {
+        next = parseHashRoute(`#${target}`);
+      }
+      setRoute(next);
+      setSplitPanelState(null);
+      setSplitPanelOpen(false);
+      setHelpTopic(null);
+      const nextHash = formatHashRoute(next);
+      if (window.location.hash !== nextHash) {
+        window.location.hash = nextHash;
+      }
+      if (next.service !== "home" && next.service !== "settings") {
+        setRecentlyVisited((prev) => {
+          const updated = [next.service, ...prev.filter((s) => s !== next.service)].slice(0, 8);
+          writeList(RECENT_KEY, updated);
+          scheduleSave({ recently_visited: updated });
+          return updated;
+        });
+      }
+    },
+    [scheduleSave],
+  );
+
+  const toggleFavorite = useCallback(
+    (serviceId: string) => {
+      setFavorites((prev) => {
+        const updated = prev.includes(serviceId)
+          ? prev.filter((s) => s !== serviceId)
+          : [...prev, serviceId];
+        writeList(FAV_KEY, updated);
+        scheduleSave({ favorites: updated });
         return updated;
       });
-    }
-  }, []);
+    },
+    [scheduleSave],
+  );
 
-  const toggleFavorite = useCallback((serviceId: string) => {
-    setFavorites((prev) => {
-      const updated = prev.includes(serviceId)
-        ? prev.filter((s) => s !== serviceId)
-        : [...prev, serviceId];
-      writeList(FAV_KEY, updated);
-      return updated;
-    });
-  }, []);
+  const toggleThemeMode = useCallback(
+    (mode: ConsoleThemeMode) => {
+      const effectiveMode = setThemeMode(mode);
+      setThemeState((prev) => ({ ...prev, mode, effectiveMode }));
+      scheduleSave({ theme_mode: mode });
+    },
+    [scheduleSave],
+  );
 
-  const toggleThemeMode = useCallback((mode: ConsoleThemeMode) => {
-    const effectiveMode = setThemeMode(mode);
-    setThemeState((prev) => ({ ...prev, mode, effectiveMode }));
-  }, []);
+  const toggleDensityMode = useCallback(
+    (density: ConsoleDensityMode) => {
+      setDensityMode(density);
+      setThemeState((prev) => ({ ...prev, density }));
+      scheduleSave({ density_mode: density });
+    },
+    [scheduleSave],
+  );
 
-  const toggleDensityMode = useCallback((density: ConsoleDensityMode) => {
-    setDensityMode(density);
-    setThemeState((prev) => ({ ...prev, density }));
-  }, []);
+  const updatePreferences = useCallback(
+    (patch: Partial<ConsolePreferences>) => {
+      if (patch.theme_mode !== undefined && VALID_THEME_MODES.has(patch.theme_mode)) {
+        const effectiveMode = setThemeMode(patch.theme_mode);
+        setThemeState((prev) => ({ ...prev, mode: patch.theme_mode!, effectiveMode }));
+      }
+      if (patch.density_mode !== undefined && VALID_DENSITY_MODES.has(patch.density_mode)) {
+        setDensityMode(patch.density_mode);
+        setThemeState((prev) => ({ ...prev, density: patch.density_mode! }));
+      }
+      if (patch.favorites !== undefined) {
+        setFavorites(patch.favorites);
+        writeList(FAV_KEY, patch.favorites);
+      }
+      if (patch.recently_visited !== undefined) {
+        setRecentlyVisited(patch.recently_visited);
+        writeList(RECENT_KEY, patch.recently_visited);
+      }
+      setExtraPrefs((prev) => ({
+        favorites_display: patch.favorites_display ?? prev.favorites_display,
+        favorites_size: patch.favorites_size ?? prev.favorites_size,
+        account_colors: patch.account_colors
+          ? { ...prev.account_colors, ...patch.account_colors }
+          : prev.account_colors,
+        home_layout: patch.home_layout ?? prev.home_layout,
+        hidden_regions: patch.hidden_regions ?? prev.hidden_regions,
+        default_region: patch.default_region ?? prev.default_region,
+        role_history: patch.role_history ?? prev.role_history,
+      }));
+      scheduleSave(patch);
+    },
+    [scheduleSave],
+  );
+
+  const preferences = useMemo<ConsolePreferences>(
+    () => ({
+      theme_mode: themeState.mode,
+      density_mode: themeState.density,
+      favorites,
+      favorites_display: extraPrefs.favorites_display,
+      favorites_size: extraPrefs.favorites_size,
+      recently_visited: recentlyVisited,
+      account_colors: extraPrefs.account_colors,
+      home_layout: extraPrefs.home_layout,
+      hidden_regions: extraPrefs.hidden_regions,
+      default_region: extraPrefs.default_region,
+      role_history: extraPrefs.role_history,
+    }),
+    [themeState.mode, themeState.density, favorites, recentlyVisited, extraPrefs],
+  );
 
   const dismissFlash = useCallback((id: string) => {
     setFlashItems((prev) => prev.filter((item) => item.id !== id));
@@ -298,6 +544,8 @@ export function ConsoleProvider({
       toggleThemeMode,
       densityMode: themeState.density,
       toggleDensityMode,
+      preferences,
+      updatePreferences,
       flashItems,
       notifySuccess,
       notifyError,
@@ -324,6 +572,8 @@ export function ConsoleProvider({
       themeState,
       toggleThemeMode,
       toggleDensityMode,
+      preferences,
+      updatePreferences,
       flashItems,
       notifySuccess,
       notifyError,

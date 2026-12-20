@@ -119,8 +119,9 @@ describe("Milestone 8 Identity, Security & Governance UI", () => {
       expect(screen.getByText("Detect Public RDP")).toBeTruthy();
 
       fireEvent.click(screen.getByRole("button", { name: "Update LZ" }));
-      expect(fetchMock).toHaveBeenCalled();
-      const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body || "{}"));
+      const proxyCall = fetchMock.mock.calls.find(([url]) => url === "/api/console/proxy");
+      expect(proxyCall).toBeTruthy();
+      const body = JSON.parse(String(proxyCall?.[1]?.body || "{}"));
       expect(body.path).toBe("/update-landing-zone");
       expect(body.action).toBe("UpdateLandingZone");
     } finally {
