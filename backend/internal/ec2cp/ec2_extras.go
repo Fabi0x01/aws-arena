@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -255,10 +257,10 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeKeyPairs":
 		kps, _ := ListTypedByAccount[KeyPair](ctx, s.store, sid, acct, "keypair")
-		names := parseListParams(f, "KeyName")
-		ids := parseListParams(f, "KeyPairId")
-		filters := parseFilters(f)
-		var items strings.Builder
+		names := parseListParam(f, "KeyName")
+		ids := parseListParam(f, "KeyPairId")
+		filters := parseEC2Filters(f)
+		matched := make([]KeyPair, 0, len(kps))
 		for _, kp := range kps {
 			if reg != "" && kp.Region != "" && kp.Region != reg {
 				continue
@@ -269,15 +271,25 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 			if len(ids) > 0 && !slices.Contains(ids, kp.ID) {
 				continue
 			}
-			if fv, ok := filters["key-name"]; ok && !slices.Contains(fv, kp.Name) {
+			if !matchFilter(filters, "key-name", kp.Name) ||
+				!matchFilter(filters, "key-pair-id", kp.ID) ||
+				!matchFilter(filters, "fingerprint", kp.Fingerprint) ||
+				!matchTagFilters(filters, kp.Tags) {
 				continue
 			}
-			if !matchTagFilter(filters, kp.Tags) {
-				continue
-			}
+			matched = append(matched, kp)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, kp := range page {
 			fmt.Fprintf(&items, `<item><keyPairId>%s</keyPairId><keyName>%s</keyName><keyFingerprint>%s</keyFingerprint><keyType>%s</keyType>%s</item>`, kp.ID, xmlEsc(kp.Name), xmlEsc(kp.Fingerprint), xmlEsc(kp.KeyType), formatTagSet(kp.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeKeyPairsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><keySet>%s</keySet></DescribeKeyPairsResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeKeyPairsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><keySet>%s</keySet>%s</DescribeKeyPairsResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DeleteKeyPair":
@@ -306,9 +318,9 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "DescribeImages":
-		ids := parseListParams(f, "ImageId")
-		owners := parseListParams(f, "Owner")
-		filters := parseFilters(f)
+		ids := parseListParam(f, "ImageId")
+		owners := parseListParam(f, "Owner")
+		filters := parseEC2Filters(f)
 		all := BuiltInImages(reg)
 		custom, _ := ListTypedByAccount[Image](ctx, s.store, sid, acct, "image")
 		for _, img := range custom {
@@ -317,33 +329,48 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 			}
 			all = append(all, img)
 		}
-		var items strings.Builder
+		matched := make([]Image, 0, len(all))
 		for _, img := range all {
 			if len(ids) > 0 && !slices.Contains(ids, img.ID) {
 				continue
 			}
 			if len(owners) > 0 {
-				matched := false
+				okOwner := false
 				for _, ow := range owners {
 					if ow == img.OwnerID || (ow == "self" && img.OwnerID == acct) {
-						matched = true
+						okOwner = true
 						break
 					}
 				}
-				if !matched {
+				if !okOwner {
 					continue
 				}
 			}
-			if fv, ok := filters["name"]; ok && !slices.Contains(fv, img.Name) {
+			if !matchFilter(filters, "image-id", img.ID) ||
+				!matchFilter(filters, "name", img.Name) ||
+				!matchFilter(filters, "state", img.State) ||
+				!matchFilter(filters, "architecture", img.Architecture) ||
+				!matchFilter(filters, "owner-id", img.OwnerID) ||
+				!matchFilter(filters, "is-public", strconv.FormatBool(img.BuiltIn)) ||
+				!matchFilter(filters, "root-device-type", "ebs") ||
+				!matchFilter(filters, "virtualization-type", "hvm") ||
+				!matchTagFilters(filters, img.Tags) {
 				continue
 			}
-			if !matchTagFilter(filters, img.Tags) {
-				continue
-			}
+			matched = append(matched, img)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, img := range page {
 			fmt.Fprintf(&items, `<item><imageId>%s</imageId><name>%s</name><description>%s</description><imageState>%s</imageState><architecture>%s</architecture><imageOwnerId>%s</imageOwnerId><creationDate>%s</creationDate>%s</item>`,
 				xmlEsc(img.ID), xmlEsc(img.Name), xmlEsc(img.Description), xmlEsc(img.State), xmlEsc(img.Architecture), xmlEsc(img.OwnerID), xmlEsc(img.CreatedAt), formatTagSet(img.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeImagesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><imagesSet>%s</imagesSet></DescribeImagesResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeImagesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><imagesSet>%s</imagesSet>%s</DescribeImagesResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "CreateImage":
@@ -449,10 +476,10 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 		return true
 
 	case "DescribeFlowLogs":
-		ids := parseListParams(f, "FlowLogId")
-		filters := parseFilters(f)
+		ids := parseListParam(f, "FlowLogId")
+		filters := parseEC2Filters(f)
 		list, _ := ListTypedByAccount[FlowLog](ctx, s.store, sid, acct, "flowlog")
-		var items strings.Builder
+		matched := make([]FlowLog, 0, len(list))
 		for _, fl := range list {
 			if reg != "" && fl.Region != "" && fl.Region != reg {
 				continue
@@ -460,19 +487,28 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 			if len(ids) > 0 && !slices.Contains(ids, fl.ID) {
 				continue
 			}
-			if fv, ok := filters["resource-id"]; ok && !slices.Contains(fv, fl.ResourceID) {
+			if !matchFilter(filters, "flow-log-id", fl.ID) ||
+				!matchFilter(filters, "resource-id", fl.ResourceID) ||
+				!matchFilter(filters, "traffic-type", fl.TrafficType) ||
+				!matchFilter(filters, "log-destination-type", fl.LogDestinationType) ||
+				!matchFilter(filters, "log-group-name", fl.LogGroupName) ||
+				!matchTagFilters(filters, fl.Tags) {
 				continue
 			}
-			if fv, ok := filters["traffic-type"]; ok && !slices.Contains(fv, fl.TrafficType) {
-				continue
-			}
-			if !matchTagFilter(filters, fl.Tags) {
-				continue
-			}
+			matched = append(matched, fl)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, fl := range page {
 			fmt.Fprintf(&items, `<item><flowLogId>%s</flowLogId><flowLogStatus>%s</flowLogStatus><resourceId>%s</resourceId><trafficType>%s</trafficType><logDestinationType>%s</logDestinationType><logGroupName>%s</logGroupName><logDestination>%s</logDestination><creationTime>%s</creationTime>%s</item>`,
 				fl.ID, xmlEsc(fl.Status), xmlEsc(fl.ResourceID), xmlEsc(fl.TrafficType), xmlEsc(fl.LogDestinationType), xmlEsc(fl.LogGroupName), xmlEsc(fl.LogDestination), xmlEsc(fl.CreatedAt), formatTagSet(fl.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeFlowLogsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><flowLogSet>%s</flowLogSet></DescribeFlowLogsResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeFlowLogsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><flowLogSet>%s</flowLogSet>%s</DescribeFlowLogsResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DeleteFlowLogs":

@@ -3,6 +3,8 @@ package ec2cp
 import (
 	"fmt"
 	"net/http"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -118,11 +120,37 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DescribeInstances":
 		insts, _ := ListTypedByAccount[Instance](ctx, s.store, sid, acct, "instance")
-		var items strings.Builder
+		ids := parseListParam(f, "InstanceId")
+		filters := parseEC2Filters(f)
+		matched := make([]Instance, 0, len(insts))
 		for _, i := range insts {
 			if reg != "" && i.Region != "" && i.Region != reg {
 				continue
 			}
+			if len(ids) > 0 && !slices.Contains(ids, i.ID) {
+				continue
+			}
+			if !matchFilter(filters, "instance-id", i.ID) ||
+				!matchFilter(filters, "instance-state-name", i.State) ||
+				!matchFilter(filters, "vpc-id", i.VpcID) ||
+				!matchFilter(filters, "subnet-id", i.SubnetID) ||
+				!matchFilter(filters, "private-ip-address", i.PrivateIP) ||
+				!matchFilter(filters, "image-id", i.ImageID) ||
+				!matchFilter(filters, "instance-type", i.InstanceType) ||
+				!matchFilter(filters, "key-name", i.KeyName) ||
+				!matchTagFilters(filters, i.Tags) {
+				continue
+			}
+			matched = append(matched, i)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, i := range page {
 			var gs strings.Builder
 			for _, sgID := range i.SecurityGroupIDs {
 				fmt.Fprintf(&gs, `<item><groupId>%s</groupId></item>`, xmlEsc(sgID))
@@ -142,7 +170,7 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 			fmt.Fprintf(&items, `<item><instanceId>%s</instanceId><imageId>%s</imageId><instanceType>%s</instanceType>%s<vpcId>%s</vpcId><subnetId>%s</subnetId><placement><availabilityZone>%s</availabilityZone></placement><privateIpAddress>%s</privateIpAddress><ipAddress>%s</ipAddress><instanceState><name>%s</name></instanceState><groupSet>%s</groupSet>%s<metadataOptions><httpTokens>%s</httpTokens></metadataOptions>%s</item>`,
 				i.ID, xmlEsc(i.ImageID), xmlEsc(i.InstanceType), keyXML, i.VpcID, i.SubnetID, xmlEsc(i.AvailabilityZone), i.PrivateIP, i.PublicIP, i.State, gs.String(), profXML, xmlEsc(httpTok), formatTagSet(i.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><reservationSet><item><instancesSet>%s</instancesSet></item></reservationSet></DescribeInstancesResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><reservationSet><item><instancesSet>%s</instancesSet></item></reservationSet>%s</DescribeInstancesResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "StopInstances", "StartInstances", "TerminateInstances":

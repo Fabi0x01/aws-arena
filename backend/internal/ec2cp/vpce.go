@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -274,11 +275,34 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 
 	case "DescribeVpcEndpoints":
 		list, _ := ListTypedByAccount[VpcEndpoint](ctx, s.store, sid, acct, "vpce")
-		var items strings.Builder
+		ids := parseListParam(f, "VpcEndpointId")
+		filters := parseEC2Filters(f)
+		matched := make([]VpcEndpoint, 0, len(list))
 		for _, v := range list {
 			if reg != "" && v.Region != "" && v.Region != reg {
 				continue
 			}
+			if len(ids) > 0 && !slices.Contains(ids, v.ID) {
+				continue
+			}
+			if !matchFilter(filters, "vpc-endpoint-id", v.ID) ||
+				!matchFilter(filters, "vpc-id", v.VpcID) ||
+				!matchFilter(filters, "service-name", v.ServiceName) ||
+				!matchFilter(filters, "vpc-endpoint-type", v.Type) ||
+				!matchFilter(filters, "vpc-endpoint-state", v.State) ||
+				!matchTagFilters(filters, v.Tags) {
+				continue
+			}
+			matched = append(matched, v)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, v := range page {
 			var subSet, rtbSet, sgSet strings.Builder
 			for _, id := range v.SubnetIDs {
 				fmt.Fprintf(&subSet, `<item>%s</item>`, xmlEsc(id))
@@ -296,7 +320,7 @@ func (s *Service) handleVPCE(w http.ResponseWriter, r *http.Request, p *gateway.
 			fmt.Fprintf(&items, `<item><vpcEndpointId>%s</vpcEndpointId><vpcId>%s</vpcId><vpcEndpointType>%s</vpcEndpointType><serviceName>%s</serviceName><state>%s</state><privateDnsEnabled>%t</privateDnsEnabled><subnetIdSet>%s</subnetIdSet><routeTableIdSet>%s</routeTableIdSet><groupSet>%s</groupSet>%s%s</item>`,
 				v.ID, v.VpcID, v.Type, xmlEsc(v.ServiceName), v.State, v.PrivateDNSEnabled, subSet.String(), rtbSet.String(), sgSet.String(), polXML, formatTagSet(v.Tags))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcEndpointsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcEndpointSet>%s</vpcEndpointSet></DescribeVpcEndpointsResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeVpcEndpointsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><vpcEndpointSet>%s</vpcEndpointSet>%s</DescribeVpcEndpointsResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DeleteVpcEndpoints":

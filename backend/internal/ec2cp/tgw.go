@@ -113,10 +113,10 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 		return true
 
 	case "DescribeTransitGateways":
-		ids := parseListParams(f, "TransitGatewayIds")
+		ids := parseListParam(f, "TransitGatewayIds")
+		filters := parseEC2Filters(f)
 		all, _ := ListTypedByAccount[TransitGateway](ctx, s.store, sid, acct, "tgw")
-		sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
-		var items strings.Builder
+		matched := make([]TransitGateway, 0, len(all))
 		for _, t := range all {
 			if reg != "" && t.Region != "" && t.Region != reg {
 				continue
@@ -124,9 +124,24 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 			if len(ids) > 0 && !slices.Contains(ids, t.ID) {
 				continue
 			}
+			if !matchFilter(filters, "state", t.State) ||
+				!matchFilter(filters, "transit-gateway-id", t.ID) ||
+				!matchTagFilters(filters, t.Tags) {
+				continue
+			}
+			matched = append(matched, t)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, t := range page {
 			items.WriteString(formatTGWXML(t))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeTransitGatewaysResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewaySet>%s</transitGatewaySet></DescribeTransitGatewaysResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeTransitGatewaysResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewaySet>%s</transitGatewaySet>%s</DescribeTransitGatewaysResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DeleteTransitGateway":
@@ -225,10 +240,10 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 		return true
 
 	case "DescribeTransitGatewayVpcAttachments":
-		ids := parseListParams(f, "TransitGatewayAttachmentIds")
+		ids := parseListParam(f, "TransitGatewayAttachmentIds")
+		filters := parseEC2Filters(f)
 		all, _ := ListTypedByAccount[TransitGatewayVpcAttachment](ctx, s.store, sid, acct, "tgw_attach")
-		sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
-		var items strings.Builder
+		matched := make([]TransitGatewayVpcAttachment, 0, len(all))
 		for _, a := range all {
 			if reg != "" && a.Region != "" && a.Region != reg {
 				continue
@@ -236,9 +251,25 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 			if len(ids) > 0 && !slices.Contains(ids, a.ID) {
 				continue
 			}
+			if !matchFilter(filters, "state", a.State) ||
+				!matchFilter(filters, "transit-gateway-id", a.TransitGatewayID) ||
+				!matchFilter(filters, "vpc-id", a.VpcID) ||
+				!matchTagFilters(filters, a.Tags) {
+				continue
+			}
+			matched = append(matched, a)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, a := range page {
 			items.WriteString(formatTGWAttachmentXML(a))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeTransitGatewayVpcAttachmentsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayVpcAttachments>%s</transitGatewayVpcAttachments></DescribeTransitGatewayVpcAttachmentsResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeTransitGatewayVpcAttachmentsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayVpcAttachments>%s</transitGatewayVpcAttachments>%s</DescribeTransitGatewayVpcAttachmentsResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DeleteTransitGatewayVpcAttachment":
@@ -314,10 +345,10 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 		return true
 
 	case "DescribeTransitGatewayRouteTables":
-		ids := parseListParams(f, "TransitGatewayRouteTableIds")
+		ids := parseListParam(f, "TransitGatewayRouteTableIds")
+		filters := parseEC2Filters(f)
 		all, _ := ListTypedByAccount[TransitGatewayRouteTable](ctx, s.store, sid, acct, "tgw_rtb")
-		sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
-		var items strings.Builder
+		matched := make([]TransitGatewayRouteTable, 0, len(all))
 		for _, rt := range all {
 			if reg != "" && rt.Region != "" && rt.Region != reg {
 				continue
@@ -325,9 +356,24 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 			if len(ids) > 0 && !slices.Contains(ids, rt.ID) {
 				continue
 			}
+			if !matchFilter(filters, "state", rt.State) ||
+				!matchFilter(filters, "transit-gateway-id", rt.TransitGatewayID) ||
+				!matchTagFilters(filters, rt.Tags) {
+				continue
+			}
+			matched = append(matched, rt)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 1000)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, rt := range page {
 			items.WriteString(formatTGWRTBXML(rt))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeTransitGatewayRouteTablesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayRouteTables>%s</transitGatewayRouteTables></DescribeTransitGatewayRouteTablesResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeTransitGatewayRouteTablesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayRouteTables>%s</transitGatewayRouteTables>%s</DescribeTransitGatewayRouteTablesResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DeleteTransitGatewayRouteTable":

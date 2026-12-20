@@ -137,11 +137,11 @@ func (s *Service) handleLaunchTemplates(w http.ResponseWriter, r *http.Request, 
 		return true
 
 	case "DescribeLaunchTemplates":
-		ids := parseListParams(f, "LaunchTemplateId")
-		names := parseListParams(f, "LaunchTemplateName")
+		ids := parseListParam(f, "LaunchTemplateId")
+		names := parseListParam(f, "LaunchTemplateName")
+		filters := parseEC2Filters(f)
 		all, _ := ListTypedByAccount[LaunchTemplate](ctx, s.store, sid, acct, "launch_template")
-		sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
-		var items strings.Builder
+		matched := make([]LaunchTemplate, 0, len(all))
 		for _, lt := range all {
 			if reg != "" && lt.Region != "" && lt.Region != reg {
 				continue
@@ -152,9 +152,24 @@ func (s *Service) handleLaunchTemplates(w http.ResponseWriter, r *http.Request, 
 			if len(names) > 0 && !slices.Contains(names, lt.Name) {
 				continue
 			}
+			if !matchFilter(filters, "launch-template-id", lt.ID) ||
+				!matchFilter(filters, "launch-template-name", lt.Name) ||
+				!matchTagFilters(filters, lt.Tags) {
+				continue
+			}
+			matched = append(matched, lt)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+		page, nextTok, err := paginateSlice(matched, f, 100, 200)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, lt := range page {
 			items.WriteString(formatLaunchTemplateXML(lt))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeLaunchTemplatesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><launchTemplates>%s</launchTemplates></DescribeLaunchTemplatesResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeLaunchTemplatesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><launchTemplates>%s</launchTemplates>%s</DescribeLaunchTemplatesResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "DescribeLaunchTemplateVersions":
@@ -163,8 +178,8 @@ func (s *Service) handleLaunchTemplates(w http.ResponseWriter, r *http.Request, 
 			writeEC2Error(w, http.StatusBadRequest, "InvalidLaunchTemplateId.NotFound", "launch template not found")
 			return true
 		}
-		wantVers := parseListParams(f, "LaunchTemplateVersion")
-		var items strings.Builder
+		wantVers := parseListParam(f, "LaunchTemplateVersion")
+		matched := make([]LaunchTemplateVersion, 0, len(lt.Versions))
 		for _, v := range lt.Versions {
 			if len(wantVers) > 0 {
 				match := false
@@ -181,9 +196,19 @@ func (s *Service) handleLaunchTemplates(w http.ResponseWriter, r *http.Request, 
 					continue
 				}
 			}
+			matched = append(matched, v)
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].VersionNumber < matched[j].VersionNumber })
+		page, nextTok, err := paginateSlice(matched, f, 100, 200)
+		if err != nil {
+			writePaginationError(w, err)
+			return true
+		}
+		var items strings.Builder
+		for _, v := range page {
 			items.WriteString(formatLTVersionXML(*lt, v))
 		}
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeLaunchTemplateVersionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><launchTemplateVersionSet>%s</launchTemplateVersionSet></DescribeLaunchTemplateVersionsResponse>`, items.String()))
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeLaunchTemplateVersionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><launchTemplateVersionSet>%s</launchTemplateVersionSet>%s</DescribeLaunchTemplateVersionsResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true
 
 	case "CreateLaunchTemplateVersion":
