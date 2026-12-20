@@ -46,6 +46,23 @@ const VIEW_LABELS: Record<string, string> = {
   "hosted-zones": "Hosted zones",
   "health-checks": "Health checks",
   "launch-templates": "Launch templates",
+  "saved-queries": "Saved queries",
+  "file-systems": "File systems",
+  vaults: "Backup vaults",
+  plans: "Backup plans",
+  jobs: "Jobs",
+  projects: "Build projects",
+  builds: "Build history",
+  pipelines: "Pipelines",
+  stacks: "Stacks",
+  domains: "Domains",
+  databases: "Databases",
+  tables: "Tables",
+  crawlers: "Crawlers",
+  editor: "Query editor",
+  workgroups: "Workgroups",
+  history: "Recent queries",
+  repositories: "Repositories",
 };
 
 function humanizeView(view: string): string {

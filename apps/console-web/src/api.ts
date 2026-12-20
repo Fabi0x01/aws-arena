@@ -1190,3 +1190,464 @@ export const fetchAutoScalingOverview = (region?: string) =>
   apiGet<AutoScalingOverview>(withRegion("/api/console/autoscaling/overview", region));
 export const fetchTGWOverview = (region?: string) =>
   apiGet<TGWOverview>(withRegion("/api/console/tgw/overview", region));
+
+// --- Milestone 14: Analytics, DevOps & IaC ---
+export interface GlueDatabase {
+  Name: string;
+  Description?: string;
+  LocationUri?: string;
+  CreateTime?: string | number;
+}
+
+export interface GlueColumn {
+  Name: string;
+  Type: string;
+  Comment?: string;
+}
+
+export interface GlueTable {
+  Name: string;
+  DatabaseName: string;
+  Description?: string;
+  TableType?: string;
+  StorageDescriptor?: {
+    Location?: string;
+    Columns?: GlueColumn[];
+    InputFormat?: string;
+    OutputFormat?: string;
+  };
+  CreateTime?: string | number;
+}
+
+export interface GlueCrawler {
+  Name: string;
+  Role?: string;
+  DatabaseName?: string;
+  State?: string;
+  Targets?: { S3Targets?: Array<{ Path: string }> };
+}
+
+export interface GlueJob {
+  Name: string;
+  Role?: string;
+  Description?: string;
+  Command?: { Name?: string; ScriptLocation?: string; PythonVersion?: string };
+  GlueVersion?: string;
+  CreatedOn?: string | number;
+}
+
+export interface GlueOverview {
+  databases: GlueDatabase[];
+  tables: GlueTable[];
+  crawlers: GlueCrawler[];
+  jobs: GlueJob[];
+  truncated?: boolean;
+  errors?: Record<string, string>;
+}
+
+export interface AthenaWorkGroup {
+  Name: string;
+  State?: string;
+  Description?: string;
+  EngineVersion?: { SelectedEngineVersion?: string; EffectiveEngineVersion?: string };
+  Configuration?: { ResultConfiguration?: { OutputLocation?: string } };
+}
+
+export interface AthenaNamedQuery {
+  NamedQueryId: string;
+  Name: string;
+  Database?: string;
+  QueryString: string;
+  Description?: string;
+  WorkGroup?: string;
+}
+
+export interface AthenaQueryExecution {
+  QueryExecutionId: string;
+  Query?: string;
+  StatementType?: string;
+  WorkGroup?: string;
+  QueryExecutionContext?: { Database?: string };
+  ResultConfiguration?: { OutputLocation?: string };
+  Status?: {
+    State?: string;
+    StateChangeReason?: string;
+    SubmissionDateTime?: string | number;
+    CompletionDateTime?: string | number;
+  };
+  Statistics?: {
+    DataScannedInBytes?: number;
+    EngineExecutionTimeInMillis?: number;
+  };
+}
+
+export interface AthenaOverview {
+  work_groups: AthenaWorkGroup[];
+  named_queries: AthenaNamedQuery[];
+  query_executions: AthenaQueryExecution[];
+  truncated?: boolean;
+  errors?: Record<string, string>;
+}
+
+export interface AthenaResultsResp {
+  execution: AthenaQueryExecution | null;
+  columns: string[];
+  rows: string[][];
+  errors?: Record<string, string>;
+}
+
+export interface OpenSearchDomain {
+  DomainId?: string;
+  DomainName: string;
+  ARN?: string;
+  EngineVersion?: string;
+  Created?: boolean;
+  Deleted?: boolean;
+  Processing?: boolean;
+  Endpoint?: string;
+  Endpoints?: Record<string, string>;
+  ClusterConfig?: {
+    InstanceType?: string;
+    InstanceCount?: number;
+    DedicatedMasterEnabled?: boolean;
+  };
+  EBSOptions?: {
+    EBSEnabled?: boolean;
+    VolumeType?: string;
+    VolumeSize?: number;
+  };
+}
+
+export interface OpenSearchOverview {
+  domains: OpenSearchDomain[];
+  truncated?: boolean;
+  errors?: Record<string, string>;
+}
+
+export interface CodeCommitRepo {
+  repositoryId?: string;
+  repositoryName: string;
+  repositoryDescription?: string;
+  Arn?: string;
+  cloneUrlHttp?: string;
+  cloneUrlSsh?: string;
+  defaultBranch?: string;
+  lastModifiedDate?: string | number;
+}
+
+export interface CodeCommitOverview {
+  repositories: CodeCommitRepo[];
+  truncated?: boolean;
+  errors?: Record<string, string>;
+}
+
+export interface CodeCommitFolder {
+  commitId?: string;
+  folderPath?: string;
+  subFolders?: Array<{ absolutePath: string; relativePath: string; treeId?: string }>;
+  files?: Array<{ absolutePath: string; relativePath: string; blobId?: string; fileMode?: string }>;
+}
+
+export interface CodeCommitRepoDetail {
+  repository: CodeCommitRepo | null;
+  branches: string[];
+  active_branch: string;
+  commit: {
+    commitId?: string;
+    message?: string;
+    author?: { name?: string; email?: string; date?: string };
+  } | null;
+  folder: CodeCommitFolder | null;
+  errors?: Record<string, string>;
+}
+
+export interface CodeCommitFileResp {
+  file: {
+    commitId?: string;
+    filePath?: string;
+    fileSize?: number;
+    blobId?: string;
+  } | null;
+  text: string;
+  is_binary: boolean;
+  errors?: Record<string, string>;
+}
+
+export interface CodeBuildProject {
+  name: string;
+  arn?: string;
+  description?: string;
+  serviceRole?: string;
+  source?: { type?: string; location?: string; buildspec?: string };
+  artifacts?: { type?: string; location?: string };
+  environment?: { type?: string; image?: string; computeType?: string };
+  created?: string | number;
+}
+
+export interface CodeBuildBuild {
+  id: string;
+  arn?: string;
+  projectName?: string;
+  buildNumber?: number;
+  buildStatus?: string;
+  currentPhase?: string;
+  startTime?: string | number;
+  endTime?: string | number;
+  phases?: Array<{ phaseType?: string; phaseStatus?: string; durationInSeconds?: number }>;
+}
+
+export interface CodeBuildOverview {
+  projects: CodeBuildProject[];
+  builds: CodeBuildBuild[];
+  truncated?: boolean;
+  errors?: Record<string, string>;
+}
+
+export interface CodePipelineEntry {
+  summary: {
+    name: string;
+    version?: number;
+    pipelineType?: string;
+    created?: string | number;
+    updated?: string | number;
+  };
+  definition: {
+    name?: string;
+    roleArn?: string;
+    artifactStore?: { type?: string; location?: string };
+    stages?: Array<{
+      name: string;
+      actions: Array<{
+        name: string;
+        actionTypeId?: { category?: string; owner?: string; provider?: string; version?: string };
+        configuration?: Record<string, string>;
+      }>;
+    }>;
+  } | null;
+  state: {
+    pipelineName?: string;
+    stageStates?: Array<{
+      stageName: string;
+      inboundTransitionState?: { enabled?: boolean };
+      actionStates?: Array<{
+        actionName: string;
+        latestExecution?: { status?: string; summary?: string; lastStatusChange?: string | number };
+      }>;
+    }>;
+  } | null;
+  executions: Array<{
+    pipelineExecutionId: string;
+    status?: string;
+    startTime?: string | number;
+    lastUpdateTime?: string | number;
+  }>;
+}
+
+export interface CodePipelineOverview {
+  pipelines: CodePipelineEntry[];
+  truncated?: boolean;
+  errors?: Record<string, string>;
+}
+
+export interface BackupVault {
+  BackupVaultName: string;
+  BackupVaultArn?: string;
+  NumberOfRecoveryPoints?: number;
+  EncryptionKeyArn?: string;
+  CreationDate?: string | number;
+}
+
+export interface BackupPlanEntry {
+  summary: {
+    BackupPlanId: string;
+    BackupPlanName?: string;
+    BackupPlanArn?: string;
+    CreationDate?: string | number;
+  };
+  detail: {
+    BackupPlan?: {
+      BackupPlanName?: string;
+      Rules?: Array<{
+        RuleName: string;
+        TargetBackupVaultName: string;
+        ScheduleExpression?: string;
+      }>;
+    };
+  } | null;
+  selections: Array<{
+    SelectionId: string;
+    SelectionName: string;
+    IamRoleArn?: string;
+    BackupPlanId?: string;
+  }>;
+}
+
+export interface BackupJob {
+  BackupJobId: string;
+  BackupVaultName?: string;
+  ResourceArn?: string;
+  ResourceType?: string;
+  State?: string;
+  CreationDate?: string | number;
+}
+
+export interface BackupRecoveryPoint {
+  RecoveryPointArn: string;
+  BackupVaultName?: string;
+  ResourceArn?: string;
+  ResourceType?: string;
+  Status?: string;
+  CreationDate?: string | number;
+}
+
+export interface BackupOverview {
+  vaults: BackupVault[];
+  plans: BackupPlanEntry[];
+  jobs: BackupJob[];
+  recovery_points: BackupRecoveryPoint[];
+  truncated?: boolean;
+  errors?: Record<string, string>;
+}
+
+export interface EFSFileSystem {
+  FileSystemId: string;
+  FileSystemArn?: string;
+  Name?: string;
+  LifeCycleState?: string;
+  PerformanceMode?: string;
+  ThroughputMode?: string;
+  Encrypted?: boolean;
+  NumberOfMountTargets?: number;
+  SizeInBytes?: { Value?: number };
+  CreationToken?: string;
+  Tags?: Array<{ Key: string; Value: string }>;
+}
+
+export interface EFSMountTarget {
+  MountTargetId: string;
+  FileSystemId: string;
+  SubnetId: string;
+  VpcId?: string;
+  AvailabilityZoneName?: string;
+  IpAddress?: string;
+  LifeCycleState?: string;
+  NetworkInterfaceId?: string;
+  SecurityGroups?: string[];
+}
+
+export interface EFSAccessPoint {
+  AccessPointId: string;
+  AccessPointArn?: string;
+  FileSystemId: string;
+  Name?: string;
+  LifeCycleState?: string;
+  PosixUser?: { Uid?: number; Gid?: number };
+  RootDirectory?: { Path?: string };
+}
+
+export interface EFSOverview {
+  file_systems: EFSFileSystem[];
+  mount_targets: EFSMountTarget[];
+  access_points: EFSAccessPoint[];
+  truncated?: boolean;
+  errors?: Record<string, string>;
+}
+
+export interface CFNStack {
+  StackId: string;
+  StackName: string;
+  StackStatus: string;
+  StackStatusReason?: string;
+  Description?: string;
+  CreationTime?: string;
+  LastUpdatedTime?: string;
+  RoleARN?: string;
+  Capabilities?: string[];
+  Parameters?: Array<{ ParameterKey: string; ParameterValue: string }>;
+  Outputs?: Array<{ OutputKey: string; OutputValue: string; Description?: string; ExportName?: string }>;
+}
+
+export interface CFNResource {
+  LogicalResourceId: string;
+  PhysicalResourceId?: string;
+  ResourceType: string;
+  ResourceStatus: string;
+  ResourceStatusReason?: string;
+  Timestamp?: string;
+}
+
+export interface CFNEvent {
+  EventId: string;
+  Timestamp?: string;
+  LogicalResourceId: string;
+  PhysicalResourceId?: string;
+  ResourceType?: string;
+  ResourceStatus?: string;
+  ResourceStatusReason?: string;
+}
+
+export interface CFNChangeSet {
+  ChangeSetId: string;
+  ChangeSetName: string;
+  StackId?: string;
+  StackName?: string;
+  Status?: string;
+  StatusReason?: string;
+  ExecutionStatus?: string;
+  Description?: string;
+  CreationTime?: string;
+  Changes?: Array<{
+    Action: string;
+    LogicalResourceId: string;
+    PhysicalResourceId?: string;
+    ResourceType: string;
+    Replacement?: string;
+  }>;
+}
+
+export interface CFNOverview {
+  stacks: CFNStack[];
+  errors?: Record<string, string>;
+}
+
+export interface CFNStackDetail {
+  stack: CFNStack | null;
+  resources: CFNResource[];
+  events: CFNEvent[];
+  template_body: string;
+  change_sets: CFNChangeSet[];
+  errors?: Record<string, string>;
+}
+
+export const fetchGlueOverview = (region?: string) =>
+  apiGet<GlueOverview>(withRegion("/api/console/glue/overview", region));
+export const fetchAthenaOverview = (workGroup?: string, region?: string) =>
+  apiGet<AthenaOverview>(withRegion(workGroup ? `/api/console/athena/overview?workGroup=${encodeURIComponent(workGroup)}` : "/api/console/athena/overview", region));
+export const fetchAthenaResults = (id: string, region?: string) =>
+  apiGet<AthenaResultsResp>(withRegion(`/api/console/athena/results?id=${encodeURIComponent(id)}`, region));
+export const fetchOpenSearchOverview = (region?: string) =>
+  apiGet<OpenSearchOverview>(withRegion("/api/console/opensearch/overview", region));
+export const fetchCodeCommitOverview = (region?: string) =>
+  apiGet<CodeCommitOverview>(withRegion("/api/console/codecommit/overview", region));
+export const fetchCodeCommitRepo = (name: string, branch?: string, path = "/", region?: string) => {
+  const sp = new URLSearchParams({ name, path });
+  if (branch) sp.set("branch", branch);
+  return apiGet<CodeCommitRepoDetail>(withRegion(`/api/console/codecommit/repo?${sp.toString()}`, region));
+};
+export const fetchCodeCommitFile = (name: string, path: string, commit?: string, region?: string) => {
+  const sp = new URLSearchParams({ name, path });
+  if (commit) sp.set("commit", commit);
+  return apiGet<CodeCommitFileResp>(withRegion(`/api/console/codecommit/file?${sp.toString()}`, region));
+};
+export const fetchCodeBuildOverview = (region?: string) =>
+  apiGet<CodeBuildOverview>(withRegion("/api/console/codebuild/overview", region));
+export const fetchCodePipelineOverview = (region?: string) =>
+  apiGet<CodePipelineOverview>(withRegion("/api/console/codepipeline/overview", region));
+export const fetchBackupOverview = (region?: string) =>
+  apiGet<BackupOverview>(withRegion("/api/console/backup/overview", region));
+export const fetchEFSOverview = (region?: string) =>
+  apiGet<EFSOverview>(withRegion("/api/console/efs/overview", region));
+export const fetchCFNOverview = (includeDeleted = false, region?: string) =>
+  apiGet<CFNOverview>(withRegion(`/api/console/cloudformation/overview${includeDeleted ? "?includeDeleted=true" : ""}`, region));
+export const fetchCFNStackDetail = (name: string, region?: string) =>
+  apiGet<CFNStackDetail>(withRegion(`/api/console/cloudformation/stack?name=${encodeURIComponent(name)}`, region));

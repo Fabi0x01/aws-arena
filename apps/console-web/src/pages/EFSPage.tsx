@@ -1,0 +1,612 @@
+import { useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Alert from "@cloudscape-design/components/alert";
+import Box from "@cloudscape-design/components/box";
+import Button from "@cloudscape-design/components/button";
+import Checkbox from "@cloudscape-design/components/checkbox";
+import FormField from "@cloudscape-design/components/form-field";
+import Header from "@cloudscape-design/components/header";
+import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
+import Link from "@cloudscape-design/components/link";
+import Modal from "@cloudscape-design/components/modal";
+import Multiselect from "@cloudscape-design/components/multiselect";
+import Select from "@cloudscape-design/components/select";
+import SpaceBetween from "@cloudscape-design/components/space-between";
+import StatusIndicator from "@cloudscape-design/components/status-indicator";
+import Table from "@cloudscape-design/components/table";
+import Tabs from "@cloudscape-design/components/tabs";
+import {
+  fetchEFSOverview,
+  type EFSFileSystem,
+  type EFSMountTarget,
+} from "../api";
+import { awsRest } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
+import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
+import { useVPCOverview } from "./VPCPage";
+
+export function EFSPage() {
+  const { activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
+  const { notifySuccess, notifyError } = useFlash();
+  const qc = useQueryClient();
+
+  const q = useQuery({
+    queryKey: ["efs-overview", activeRegion],
+    queryFn: () => fetchEFSOverview(activeRegion),
+  });
+  const vpcQ = useVPCOverview();
+
+  const fileSystems = q.data?.file_systems ?? [];
+  const mountTargets = q.data?.mount_targets ?? [];
+  const accessPoints = q.data?.access_points ?? [];
+  const subnets = vpcQ.data?.subnets ?? [];
+  const sgs = vpcQ.data?.security_groups ?? [];
+
+  const col = useResourceCollection({
+    items: fileSystems,
+    filterText: (fs) => `${fs.FileSystemId} ${fs.Name ?? ""} ${fs.PerformanceMode ?? ""}`,
+    resetKey: activeRegion,
+  });
+
+  const [selectedFSId, setSelectedFSId] = useState<string | null>(null);
+  const [panelOpenNonce, setPanelOpenNonce] = useState(0);
+  const splitOpenRef = useRef(splitPanelOpen);
+  splitOpenRef.current = splitPanelOpen;
+
+  // Modals
+  const [createFSOpen, setCreateFSOpen] = useState(false);
+  const [fsName, setFsName] = useState("");
+  const [perfMode, setPerfMode] = useState("generalPurpose");
+  const [tputMode, setTputMode] = useState("bursting");
+  const [encrypted, setEncrypted] = useState(true);
+
+  const [mtOpen, setMtOpen] = useState(false);
+  const [mtSubnet, setMtSubnet] = useState("");
+  const [mtSGs, setMtSGs] = useState<string[]>([]);
+
+  const [sgModalMT, setSgModalMT] = useState<EFSMountTarget | null>(null);
+  const [editSGs, setEditSGs] = useState<string[]>([]);
+
+  const [apOpen, setApOpen] = useState(false);
+  const [apPath, setApPath] = useState("/app");
+  const [apUid, setApUid] = useState("1000");
+  const [apGid, setApGid] = useState("1000");
+  const [busy, setBusy] = useState(false);
+
+  const refresh = () => qc.invalidateQueries({ queryKey: ["efs-overview"] });
+  const selectedFS: EFSFileSystem | undefined = selectedFSId
+    ? fileSystems.find((f) => f.FileSystemId === selectedFSId)
+    : undefined;
+
+  useEffect(() => {
+    if (!selectedFS) {
+      clearSplitPanel();
+      return;
+    }
+    const mts = mountTargets.filter((m) => m.FileSystemId === selectedFS.FileSystemId);
+    const aps = accessPoints.filter((a) => a.FileSystemId === selectedFS.FileSystemId);
+    setSplitPanel({
+      header: `${selectedFS.Name || selectedFS.FileSystemId}`,
+      open: splitOpenRef.current || panelOpenNonce > 0,
+      content: (
+        <SpaceBetween size="m">
+          <KeyValuePairs
+            columns={4}
+            items={[
+              { label: "File system ID", value: selectedFS.FileSystemId },
+              { label: "State", value: <StatusIndicator type="success">{selectedFS.LifeCycleState || "available"}</StatusIndicator> },
+              { label: "Performance", value: selectedFS.PerformanceMode || "generalPurpose" },
+              { label: "Encrypted", value: selectedFS.Encrypted ? "Yes" : "No" },
+            ]}
+          />
+          <Tabs
+            tabs={[
+              {
+                id: "network",
+                label: `Network (${mts.length})`,
+                content: (
+                  <Table
+                    variant="embedded"
+                    header={
+                      <Header
+                        counter={`(${mts.length})`}
+                        actions={
+                          <Button
+                            onClick={() => {
+                              setMtSubnet(subnets[0]?.id ?? "");
+                              setMtSGs([]);
+                              setMtOpen(true);
+                            }}
+                          >
+                            Create mount target
+                          </Button>
+                        }
+                      >
+                        Mount targets
+                      </Header>
+                    }
+                    items={mts}
+                    columnDefinitions={[
+                      { id: "id", header: "Mount target ID", cell: (m) => <ResourceLabel type="mount-target" name={m.MountTargetId} /> },
+                      { id: "az", header: "AZ", cell: (m) => m.AvailabilityZoneName || "—" },
+                      { id: "subnet", header: "Subnet ID", cell: (m) => m.SubnetId },
+                      { id: "ip", header: "IP address", cell: (m) => m.IpAddress || "—" },
+                      { id: "sgs", header: "Security groups", cell: (m) => (m.SecurityGroups ?? []).join(", ") || "—" },
+                      {
+                        id: "state",
+                        header: "State",
+                        cell: (m) => <StatusIndicator type="success">{m.LifeCycleState || "available"}</StatusIndicator>,
+                      },
+                      {
+                        id: "actions",
+                        header: "Actions",
+                        cell: (m) => (
+                          <SpaceBetween direction="horizontal" size="xs">
+                            <Button
+                              variant="inline-link"
+                              onClick={() => {
+                                setSgModalMT(m);
+                                setEditSGs(m.SecurityGroups ?? []);
+                              }}
+                            >
+                              Edit SGs
+                            </Button>
+                            <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteMT(m.MountTargetId)}>
+                              Delete
+                            </Button>
+                          </SpaceBetween>
+                        ),
+                      },
+                    ]}
+                    empty={<Box color="text-body-secondary">No mount targets attached.</Box>}
+                  />
+                ),
+              },
+              {
+                id: "access-points",
+                label: `Access points (${aps.length})`,
+                content: (
+                  <Table
+                    variant="embedded"
+                    header={
+                      <Header
+                        counter={`(${aps.length})`}
+                        actions={
+                          <Button
+                            onClick={() => {
+                              setApPath("/app");
+                              setApUid("1000");
+                              setApGid("1000");
+                              setApOpen(true);
+                            }}
+                          >
+                            Create access point
+                          </Button>
+                        }
+                      >
+                        Access points
+                      </Header>
+                    }
+                    items={aps}
+                    columnDefinitions={[
+                      { id: "id", header: "Access point ID", cell: (a) => <ResourceLabel type="access-point" name={a.AccessPointId} /> },
+                      { id: "path", header: "Root path", cell: (a) => a.RootDirectory?.Path || "/" },
+                      { id: "posix", header: "POSIX user", cell: (a) => a.PosixUser ? `${a.PosixUser.Uid ?? 0}:${a.PosixUser.Gid ?? 0}` : "—" },
+                      {
+                        id: "actions",
+                        header: "Actions",
+                        cell: (a) => (
+                          <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteAP(a.AccessPointId)}>
+                            Delete
+                          </Button>
+                        ),
+                      },
+                    ]}
+                    empty={<Box color="text-body-secondary">No access points created.</Box>}
+                  />
+                ),
+              },
+            ]}
+          />
+        </SpaceBetween>
+      ),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedFSId, fileSystems, mountTargets, accessPoints, subnets, panelOpenNonce, busy]);
+
+  const handleCreateFS = async () => {
+    setBusy(true);
+    try {
+      const token = `efs-${Date.now()}`;
+      const body: Record<string, unknown> = {
+        CreationToken: token,
+        PerformanceMode: perfMode,
+        ThroughputMode: tputMode,
+        Encrypted: encrypted,
+      };
+      if (fsName.trim()) body.Tags = [{ Key: "Name", Value: fsName.trim() }];
+      await awsRest("efs", "CreateFileSystem", "POST", "/2015-02-01/file-systems", {
+        region: activeRegion,
+        body,
+        parseJson: true,
+      });
+      notifySuccess("Created EFS file system");
+      setCreateFSOpen(false);
+      await refresh();
+    } catch (e) {
+      notifyError("CreateFileSystem failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteFS = async (fsId: string) => {
+    setBusy(true);
+    try {
+      await awsRest("efs", "DeleteFileSystem", "DELETE", `/2015-02-01/file-systems/${encodeURIComponent(fsId)}`, {
+        region: activeRegion,
+      });
+      notifySuccess(`Deleted file system ${fsId}`);
+      if (selectedFSId === fsId) setSelectedFSId(null);
+      await refresh();
+    } catch (e) {
+      notifyError("DeleteFileSystem failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateMT = async () => {
+    if (!selectedFSId || !mtSubnet) return;
+    setBusy(true);
+    try {
+      const body: Record<string, unknown> = {
+        FileSystemId: selectedFSId,
+        SubnetId: mtSubnet,
+      };
+      if (mtSGs.length > 0) body.SecurityGroups = mtSGs;
+      await awsRest("efs", "CreateMountTarget", "POST", "/2015-02-01/mount-targets", {
+        region: activeRegion,
+        body,
+        parseJson: true,
+      });
+      notifySuccess("Created mount target");
+      setMtOpen(false);
+      await refresh();
+    } catch (e) {
+      notifyError("CreateMountTarget failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveMTSGs = async () => {
+    if (!sgModalMT) return;
+    setBusy(true);
+    try {
+      await awsRest(
+        "efs",
+        "ModifyMountTargetSecurityGroups",
+        "PUT",
+        `/2015-02-01/mount-targets/${encodeURIComponent(sgModalMT.MountTargetId)}/security-groups`,
+        {
+          region: activeRegion,
+          body: { SecurityGroups: editSGs },
+        },
+      );
+      notifySuccess("Updated mount target security groups");
+      setSgModalMT(null);
+      await refresh();
+    } catch (e) {
+      notifyError("ModifyMountTargetSecurityGroups failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteMT = async (mtId: string) => {
+    setBusy(true);
+    try {
+      await awsRest("efs", "DeleteMountTarget", "DELETE", `/2015-02-01/mount-targets/${encodeURIComponent(mtId)}`, {
+        region: activeRegion,
+      });
+      notifySuccess(`Deleted mount target ${mtId}`);
+      await refresh();
+    } catch (e) {
+      notifyError("DeleteMountTarget failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateAP = async () => {
+    if (!selectedFSId) return;
+    setBusy(true);
+    try {
+      await awsRest("efs", "CreateAccessPoint", "POST", "/2015-02-01/access-points", {
+        region: activeRegion,
+        body: {
+          FileSystemId: selectedFSId,
+          PosixUser: {
+            Uid: Number.parseInt(apUid, 10) || 1000,
+            Gid: Number.parseInt(apGid, 10) || 1000,
+          },
+          RootDirectory: { Path: apPath.trim() || "/" },
+        },
+        parseJson: true,
+      });
+      notifySuccess("Created access point");
+      setApOpen(false);
+      await refresh();
+    } catch (e) {
+      notifyError("CreateAccessPoint failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteAP = async (apId: string) => {
+    setBusy(true);
+    try {
+      await awsRest("efs", "DeleteAccessPoint", "DELETE", `/2015-02-01/access-points/${encodeURIComponent(apId)}`, {
+        region: activeRegion,
+      });
+      notifySuccess(`Deleted access point ${apId}`);
+      await refresh();
+    } catch (e) {
+      notifyError("DeleteAccessPoint failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const selectedSubnetObj = subnets.find((s) => s.id === mtSubnet);
+  const sgOptionsForMT = (selectedSubnetObj ? sgs.filter((g) => g.vpc_id === selectedSubnetObj.vpc_id) : sgs).map(
+    (g) => ({ value: g.id, label: `${g.name} (${g.id})` }),
+  );
+  const sgOptionsForEdit = (sgModalMT?.VpcId ? sgs.filter((g) => g.vpc_id === sgModalMT.VpcId) : sgs).map((g) => ({
+    value: g.id,
+    label: `${g.name} (${g.id})`,
+  }));
+
+  const errors = Object.entries(q.data?.errors ?? {});
+
+  return (
+    <SpaceBetween size="l">
+      <Header
+        variant="h1"
+        description="Elastic File System backed by Go VPC mount targets and access points"
+        actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+          <ServiceIcon id="efs" size="md" />
+          Amazon EFS
+        </span>
+      </Header>
+
+      {q.data?.truncated && <Alert type="warning">Results were truncated (max 25 file systems).</Alert>}
+      {errors.length > 0 && (
+        <Alert type="warning" header="Some EFS API calls returned errors">
+          {errors.map(([k, v]) => (
+            <div key={k}>
+              <strong>{k}:</strong> {v}
+            </div>
+          ))}
+        </Alert>
+      )}
+
+      <Table
+        loading={q.isLoading}
+        items={col.pageItems}
+        filter={col.filterControl()} pagination={col.paginationControl()} preferences={col.preferencesControl()}
+        selectionType="single"
+        selectedItems={selectedFS ? [selectedFS] : []}
+        onSelectionChange={({ detail }) => {
+          const fs = detail.selectedItems[0];
+          setSelectedFSId(fs?.FileSystemId ?? null);
+          if (fs) setPanelOpenNonce((n) => n + 1);
+        }}
+        header={
+          <Header
+            counter={`(${fileSystems.length})`}
+            actions={
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setFsName("");
+                  setPerfMode("generalPurpose");
+                  setTputMode("bursting");
+                  setEncrypted(true);
+                  setCreateFSOpen(true);
+                }}
+              >
+                Create file system
+              </Button>
+            }
+          >
+            File systems
+          </Header>
+        }
+        columnDefinitions={[
+          {
+            id: "id",
+            header: "File system ID",
+            cell: (fs) => (
+              <Link
+                href={`#efs/file-systems/${encodeURIComponent(fs.FileSystemId)}`}
+                onFollow={(e) => {
+                  e.preventDefault();
+                  setSelectedFSId(fs.FileSystemId);
+                  setPanelOpenNonce((n) => n + 1);
+                }}
+              >
+                <ResourceLabel type="file-system" name={fs.FileSystemId} />
+              </Link>
+            ),
+          },
+          { id: "name", header: "Name", cell: (fs) => fs.Name || fs.Tags?.find((t) => t.Key === "Name")?.Value || "—" },
+          {
+            id: "state",
+            header: "State",
+            cell: (fs) => <StatusIndicator type="success">{fs.LifeCycleState || "available"}</StatusIndicator>,
+          },
+          { id: "mts", header: "Mount targets", cell: (fs) => fs.NumberOfMountTargets ?? 0 },
+          { id: "perf", header: "Performance", cell: (fs) => fs.PerformanceMode || "generalPurpose" },
+          { id: "enc", header: "Encrypted", cell: (fs) => (fs.Encrypted ? "Yes" : "No") },
+          {
+            id: "actions",
+            header: "Actions",
+            cell: (fs) => (
+              <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteFS(fs.FileSystemId)}>
+                Delete
+              </Button>
+            ),
+          },
+        ]}
+        empty={<Box color="text-body-secondary">No EFS file systems found.</Box>}
+      />
+
+      <Modal
+        visible={createFSOpen}
+        onDismiss={() => setCreateFSOpen(false)}
+        header="Create file system"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button variant="link" onClick={() => setCreateFSOpen(false)}>Cancel</Button>
+              <Button variant="primary" loading={busy} onClick={handleCreateFS}>
+                Create
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Name (optional)">
+            <Input value={fsName} onChange={({ detail }) => setFsName(detail.value)} placeholder="shared-efs" />
+          </FormField>
+          <FormField label="Performance mode">
+            <Select
+              selectedOption={{ value: perfMode, label: perfMode }}
+              onChange={({ detail }) => setPerfMode(detail.selectedOption.value || "generalPurpose")}
+              options={[
+                { value: "generalPurpose", label: "General Purpose" },
+                { value: "maxIO", label: "Max I/O" },
+              ]}
+            />
+          </FormField>
+          <FormField label="Throughput mode">
+            <Select
+              selectedOption={{ value: tputMode, label: tputMode }}
+              onChange={({ detail }) => setTputMode(detail.selectedOption.value || "bursting")}
+              options={[
+                { value: "bursting", label: "Bursting" },
+                { value: "elastic", label: "Elastic" },
+              ]}
+            />
+          </FormField>
+          <Checkbox checked={encrypted} onChange={({ detail }) => setEncrypted(detail.checked)}>
+            Enable encryption of data at rest
+          </Checkbox>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={mtOpen}
+        onDismiss={() => setMtOpen(false)}
+        header="Create mount target"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button variant="link" onClick={() => setMtOpen(false)}>Cancel</Button>
+              <Button variant="primary" loading={busy} disabled={!mtSubnet} onClick={handleCreateMT}>
+                Create mount target
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="VPC subnet">
+            <Select
+              selectedOption={
+                mtSubnet
+                  ? { value: mtSubnet, label: subnets.find((s) => s.id === mtSubnet)?.cidr_block ? `${mtSubnet} (${subnets.find((s) => s.id === mtSubnet)?.availability_zone})` : mtSubnet }
+                  : null
+              }
+              onChange={({ detail }) => {
+                setMtSubnet(detail.selectedOption.value || "");
+                setMtSGs([]);
+              }}
+              options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.availability_zone} · ${s.cidr_block})` }))}
+              placeholder="Select subnet"
+            />
+          </FormField>
+          <FormField label="Security groups (optional — defaults to VPC default SG)">
+            <Multiselect
+              selectedOptions={sgOptionsForMT.filter((o) => mtSGs.includes(o.value))}
+              onChange={({ detail }) => setMtSGs(detail.selectedOptions.map((o) => o.value!).filter(Boolean))}
+              options={sgOptionsForMT}
+              placeholder="Choose security groups"
+            />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={Boolean(sgModalMT)}
+        onDismiss={() => setSgModalMT(null)}
+        header={`Security groups for ${sgModalMT?.MountTargetId ?? ""}`}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button variant="link" onClick={() => setSgModalMT(null)}>Cancel</Button>
+              <Button variant="primary" loading={busy} onClick={handleSaveMTSGs}>
+                Save
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <FormField label="Attached security groups">
+          <Multiselect
+            selectedOptions={sgOptionsForEdit.filter((o) => editSGs.includes(o.value))}
+            onChange={({ detail }) => setEditSGs(detail.selectedOptions.map((o) => o.value!).filter(Boolean))}
+            options={sgOptionsForEdit}
+            placeholder="Choose security groups"
+          />
+        </FormField>
+      </Modal>
+
+      <Modal
+        visible={apOpen}
+        onDismiss={() => setApOpen(false)}
+        header="Create access point"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button variant="link" onClick={() => setApOpen(false)}>Cancel</Button>
+              <Button variant="primary" loading={busy} onClick={handleCreateAP}>
+                Create access point
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Root directory path">
+            <Input value={apPath} onChange={({ detail }) => setApPath(detail.value)} placeholder="/app" />
+          </FormField>
+          <FormField label="POSIX UID">
+            <Input type="number" value={apUid} onChange={({ detail }) => setApUid(detail.value)} />
+          </FormField>
+          <FormField label="POSIX GID">
+            <Input type="number" value={apGid} onChange={({ detail }) => setApGid(detail.value)} />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
+    </SpaceBetween>
+  );
+}

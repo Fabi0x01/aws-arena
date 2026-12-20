@@ -89,10 +89,52 @@ func TestExtractExecutionRoleARNs(t *testing.T) {
 			body: `{"TableName":"t"}`,
 			want: nil,
 		},
+		{
+			name: "glue create crawler bare role name",
+			svc:  "glue",
+			op:   "CreateCrawler",
+			body: `{"Name":"c1","Role":"GlueCrawlerRole"}`,
+			want: []string{"arn:aws:iam::111111111111:role/GlueCrawlerRole"},
+		},
+		{
+			name: "glue create job full arn",
+			svc:  "glue",
+			op:   "CreateJob",
+			body: `{"Name":"j1","Role":"arn:aws:iam::111111111111:role/GlueJobRole"}`,
+			want: []string{"arn:aws:iam::111111111111:role/GlueJobRole"},
+		},
+		{
+			name: "codebuild create project",
+			svc:  "codebuild",
+			op:   "CreateProject",
+			body: `{"name":"p1","serviceRole":"arn:aws:iam::111111111111:role/BuildRole"}`,
+			want: []string{"arn:aws:iam::111111111111:role/BuildRole"},
+		},
+		{
+			name: "codepipeline create pipeline nested rolearn",
+			svc:  "codepipeline",
+			op:   "CreatePipeline",
+			body: `{"pipeline":{"name":"cp1","roleArn":"arn:aws:iam::111111111111:role/PipeRole"}}`,
+			want: []string{"arn:aws:iam::111111111111:role/PipeRole"},
+		},
+		{
+			name: "backup start backup job",
+			svc:  "backup",
+			op:   "StartBackupJob",
+			body: `{"BackupVaultName":"v1","IamRoleArn":"arn:aws:iam::111111111111:role/BkRole"}`,
+			want: []string{"arn:aws:iam::111111111111:role/BkRole"},
+		},
+		{
+			name: "cloudformation create stack query role",
+			svc:  "cloudformation",
+			op:   "CreateStack",
+			body: "Action=CreateStack&StackName=s1&RoleARN=arn%3Aaws%3Aiam%3A%3A111111111111%3Arole%2FCfnRole",
+			want: []string{"arn:aws:iam::111111111111:role/CfnRole"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := extractExecutionRoleARNs(&ParsedRequest{Service: tc.svc, Operation: tc.op}, []byte(tc.body))
+			got := extractExecutionRoleARNs(&ParsedRequest{Service: tc.svc, Operation: tc.op}, "111111111111", []byte(tc.body))
 			if len(got) != len(tc.want) {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
@@ -532,7 +574,7 @@ func TestSyncBucketPoliciesToEmulator(t *testing.T) {
 
 func TestExtractExecutionRoleARNsDuplicateKeys(t *testing.T) {
 	body := []byte(`{"ConfigurationRecorder":{"roleARN":"arn:aws:iam::111111111111:role/Victim","RoleARN":"arn:aws:iam::111111111111:role/Allowed"}}`)
-	got := extractExecutionRoleARNs(&ParsedRequest{Service: "config", Operation: "PutConfigurationRecorder"}, body)
+	got := extractExecutionRoleARNs(&ParsedRequest{Service: "config", Operation: "PutConfigurationRecorder"}, "111111111111", body)
 	if len(got) != 2 || got[0] != "arn:aws:iam::111111111111:role/Victim" || got[1] != "arn:aws:iam::111111111111:role/Allowed" {
 		t.Fatalf("expected both duplicate-key role ARNs, got %v", got)
 	}

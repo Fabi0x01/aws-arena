@@ -347,8 +347,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		// Enforce iam:PassRole for execution roles referenced by scheduler/firehose/states/events.
-		for _, roleARN := range extractExecutionRoleARNs(parsed, body) {
+		// Enforce iam:PassRole for execution roles referenced by scheduler/firehose/states/events/config/m14 services.
+		for _, roleARN := range extractExecutionRoleARNs(parsed, caller.AccountID, body) {
 			passCtx := map[string]string{}
 			for k, v := range parsed.Context {
 				passCtx[k] = v

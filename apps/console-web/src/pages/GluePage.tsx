@@ -1,0 +1,711 @@
+import { useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Alert from "@cloudscape-design/components/alert";
+import Box from "@cloudscape-design/components/box";
+import Button from "@cloudscape-design/components/button";
+import FormField from "@cloudscape-design/components/form-field";
+import Header from "@cloudscape-design/components/header";
+import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
+import Link from "@cloudscape-design/components/link";
+import Modal from "@cloudscape-design/components/modal";
+import Select from "@cloudscape-design/components/select";
+import SpaceBetween from "@cloudscape-design/components/space-between";
+import StatusIndicator from "@cloudscape-design/components/status-indicator";
+import Table from "@cloudscape-design/components/table";
+import Textarea from "@cloudscape-design/components/textarea";
+import {
+  apiGet,
+  fetchGlueOverview,
+  type GlueCrawler,
+  type GlueDatabase,
+  type GlueJob,
+  type GlueTable,
+} from "../api";
+import { awsJson } from "../awsClient";
+import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
+import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ServiceIcon } from "../icons/ServiceIcons";
+
+function parseColumns(raw: string): Array<{ Name: string; Type: string }> {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[")) {
+    return JSON.parse(trimmed) as Array<{ Name: string; Type: string }>;
+  }
+  return trimmed
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const [name, type] = part.split(":").map((s) => s.trim());
+      return { Name: name, Type: type || "string" };
+    });
+}
+
+export function GluePage() {
+  const { route, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
+  const { notifySuccess, notifyError } = useFlash();
+  const qc = useQueryClient();
+  const view =
+    route.view === "tables" || route.view === "crawlers" || route.view === "jobs" ? route.view : "databases";
+
+  const q = useQuery({
+    queryKey: ["glue-overview", activeRegion],
+    queryFn: () => fetchGlueOverview(activeRegion),
+  });
+  const iamQ = useQuery({
+    queryKey: ["iam-roles"],
+    queryFn: () => apiGet<{ roles?: Array<{ arn: string; name: string }> }>("/api/console/iam/overview"),
+  });
+
+  const databases = q.data?.databases ?? [];
+  const tables = q.data?.tables ?? [];
+  const crawlers = q.data?.crawlers ?? [];
+  const jobs = q.data?.jobs ?? [];
+  const roles = iamQ.data?.roles ?? [];
+
+  const dbCol = useResourceCollection({
+    items: databases,
+    filterText: (d) => `${d.Name} ${d.Description ?? ""}`,
+    resetKey: `${activeRegion}-${view}`,
+  });
+  const tblCol = useResourceCollection({
+    items: tables,
+    filterText: (t) => `${t.DatabaseName}.${t.Name} ${t.StorageDescriptor?.Location ?? ""}`,
+    resetKey: `${activeRegion}-${view}`,
+  });
+  const crwCol = useResourceCollection({
+    items: crawlers,
+    filterText: (c) => `${c.Name} ${c.DatabaseName ?? ""} ${c.State ?? ""}`,
+    resetKey: `${activeRegion}-${view}`,
+  });
+  const jobCol = useResourceCollection({
+    items: jobs,
+    filterText: (j) => `${j.Name} ${j.Description ?? ""} ${j.Command?.ScriptLocation ?? ""}`,
+    resetKey: `${activeRegion}-${view}`,
+  });
+
+  const [selectedTableKey, setSelectedTableKey] = useState<string | null>(null);
+  const [panelOpenNonce, setPanelOpenNonce] = useState(0);
+  const splitOpenRef = useRef(splitPanelOpen);
+  splitOpenRef.current = splitPanelOpen;
+
+  // Modals
+  const [dbOpen, setDbOpen] = useState(false);
+  const [dbName, setDbName] = useState("");
+  const [dbDesc, setDbDesc] = useState("");
+
+  const [tblOpen, setTblOpen] = useState(false);
+  const [tblDb, setTblDb] = useState("");
+  const [tblName, setTblName] = useState("");
+  const [tblLoc, setTblLoc] = useState("s3://");
+  const [tblCols, setTblCols] = useState("id:string, ts:bigint, payload:string");
+
+  const [crwOpen, setCrwOpen] = useState(false);
+  const [crwName, setCrwName] = useState("");
+  const [crwRole, setCrwRole] = useState("");
+  const [crwDb, setCrwDb] = useState("");
+  const [crwPath, setCrwPath] = useState("s3://");
+
+  const [jobOpen, setJobOpen] = useState(false);
+  const [jobName, setJobName] = useState("");
+  const [jobRole, setJobRole] = useState("");
+  const [jobScript, setJobScript] = useState("s3://");
+
+  const [busy, setBusy] = useState(false);
+  const refresh = () => qc.invalidateQueries({ queryKey: ["glue-overview"] });
+
+  const selectedTable: GlueTable | undefined =
+    view === "tables" && selectedTableKey
+      ? tables.find((t) => `${t.DatabaseName}.${t.Name}` === selectedTableKey)
+      : undefined;
+
+  useEffect(() => {
+    if (!selectedTable) {
+      clearSplitPanel();
+      return;
+    }
+    const cols = selectedTable.StorageDescriptor?.Columns ?? [];
+    setSplitPanel({
+      header: `${selectedTable.DatabaseName}.${selectedTable.Name}`,
+      open: splitOpenRef.current || panelOpenNonce > 0,
+      content: (
+        <SpaceBetween size="m">
+          <KeyValuePairs
+            columns={3}
+            items={[
+              { label: "Database", value: selectedTable.DatabaseName },
+              { label: "Table", value: selectedTable.Name },
+              { label: "S3 location", value: selectedTable.StorageDescriptor?.Location || "—" },
+            ]}
+          />
+          <Table
+            header={<Header counter={`(${cols.length})`}>Schema columns</Header>}
+            variant="embedded"
+            items={cols}
+            columnDefinitions={[
+              { id: "name", header: "Column name", cell: (c) => c.Name },
+              { id: "type", header: "Data type", cell: (c) => c.Type },
+              { id: "comment", header: "Comment", cell: (c) => c.Comment || "—" },
+            ]}
+            empty={<Box color="text-body-secondary">No columns defined.</Box>}
+          />
+        </SpaceBetween>
+      ),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedTableKey, tables, panelOpenNonce]);
+
+  const errors = Object.entries(q.data?.errors ?? {});
+
+  const handleCreateDb = async () => {
+    setBusy(true);
+    try {
+      await awsJson("glue", "AWSGlue", "CreateDatabase", {
+        DatabaseInput: { Name: dbName.trim(), Description: dbDesc.trim() || undefined },
+      }, "1.1", activeRegion);
+      notifySuccess(`Created database ${dbName.trim()}`);
+      setDbOpen(false);
+      await refresh();
+    } catch (e) {
+      notifyError("CreateDatabase failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteDb = async (d: GlueDatabase) => {
+    setBusy(true);
+    try {
+      await awsJson("glue", "AWSGlue", "DeleteDatabase", { Name: d.Name }, "1.1", activeRegion);
+      notifySuccess(`Deleted database ${d.Name}`);
+      await refresh();
+    } catch (e) {
+      notifyError("DeleteDatabase failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateTable = async () => {
+    setBusy(true);
+    try {
+      const cols = parseColumns(tblCols);
+      await awsJson("glue", "AWSGlue", "CreateTable", {
+        DatabaseName: tblDb.trim(),
+        TableInput: {
+          Name: tblName.trim(),
+          StorageDescriptor: {
+            Columns: cols,
+            Location: tblLoc.trim() || undefined,
+          },
+        },
+      }, "1.1", activeRegion);
+      notifySuccess(`Created table ${tblDb.trim()}.${tblName.trim()}`);
+      setTblOpen(false);
+      await refresh();
+    } catch (e) {
+      notifyError("CreateTable failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteTable = async (t: GlueTable) => {
+    setBusy(true);
+    try {
+      await awsJson("glue", "AWSGlue", "DeleteTable", {
+        DatabaseName: t.DatabaseName,
+        Name: t.Name,
+      }, "1.1", activeRegion);
+      notifySuccess(`Deleted table ${t.DatabaseName}.${t.Name}`);
+      if (selectedTableKey === `${t.DatabaseName}.${t.Name}`) setSelectedTableKey(null);
+      await refresh();
+    } catch (e) {
+      notifyError("DeleteTable failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateCrawler = async () => {
+    setBusy(true);
+    try {
+      await awsJson("glue", "AWSGlue", "CreateCrawler", {
+        Name: crwName.trim(),
+        Role: crwRole,
+        DatabaseName: crwDb.trim(),
+        Targets: { S3Targets: [{ Path: crwPath.trim() }] },
+      }, "1.1", activeRegion);
+      notifySuccess(`Created crawler ${crwName.trim()}`);
+      setCrwOpen(false);
+      await refresh();
+    } catch (e) {
+      notifyError("CreateCrawler failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartCrawler = async (c: GlueCrawler) => {
+    setBusy(true);
+    try {
+      await awsJson("glue", "AWSGlue", "StartCrawler", { Name: c.Name }, "1.1", activeRegion);
+      notifySuccess(`Started crawler ${c.Name}`);
+      await refresh();
+    } catch (e) {
+      notifyError("StartCrawler failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteCrawler = async (c: GlueCrawler) => {
+    setBusy(true);
+    try {
+      await awsJson("glue", "AWSGlue", "DeleteCrawler", { Name: c.Name }, "1.1", activeRegion);
+      notifySuccess(`Deleted crawler ${c.Name}`);
+      await refresh();
+    } catch (e) {
+      notifyError("DeleteCrawler failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateJob = async () => {
+    setBusy(true);
+    try {
+      await awsJson("glue", "AWSGlue", "CreateJob", {
+        Name: jobName.trim(),
+        Role: jobRole,
+        Command: { Name: "glueetl", ScriptLocation: jobScript.trim(), PythonVersion: "3" },
+      }, "1.1", activeRegion);
+      notifySuccess(`Created ETL job ${jobName.trim()}`);
+      setJobOpen(false);
+      await refresh();
+    } catch (e) {
+      notifyError("CreateJob failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteJob = async (j: GlueJob) => {
+    setBusy(true);
+    try {
+      await awsJson("glue", "AWSGlue", "DeleteJob", { JobName: j.Name }, "1.1", activeRegion);
+      notifySuccess(`Deleted ETL job ${j.Name}`);
+      await refresh();
+    } catch (e) {
+      notifyError("DeleteJob failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <SpaceBetween size="l">
+      <Header
+        variant="h1"
+        description="Serverless Data Catalog, crawlers, and ETL jobs"
+        actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+          <ServiceIcon id="glue" size="md" />
+          AWS Glue
+        </span>
+      </Header>
+
+      {q.data?.truncated && (
+        <Alert type="warning">Results were truncated (max 20 databases scanned for tables).</Alert>
+      )}
+      {errors.length > 0 && (
+        <Alert type="warning" header="Some Glue API calls returned errors">
+          {errors.map(([k, v]) => (
+            <div key={k}>
+              <strong>{k}:</strong> {v}
+            </div>
+          ))}
+        </Alert>
+      )}
+
+      {view === "databases" && (
+        <Table
+          loading={q.isLoading}
+          items={dbCol.pageItems}
+          filter={dbCol.filterControl()} pagination={dbCol.paginationControl()} preferences={dbCol.preferencesControl()}
+          header={
+            <Header
+              counter={`(${databases.length})`}
+              actions={
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    setDbName("");
+                    setDbDesc("");
+                    setDbOpen(true);
+                  }}
+                >
+                  Add database
+                </Button>
+              }
+            >
+              Databases
+            </Header>
+          }
+          columnDefinitions={[
+            {
+              id: "name",
+              header: "Name",
+              cell: (d) => <ResourceLabel type="glue-database" name={d.Name} />,
+            },
+            { id: "desc", header: "Description", cell: (d) => d.Description || "—" },
+            { id: "loc", header: "Location", cell: (d) => d.LocationUri || "—" },
+            {
+              id: "actions",
+              header: "Actions",
+              cell: (d) => (
+                <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteDb(d)}>
+                  Delete
+                </Button>
+              ),
+            },
+          ]}
+          empty={<Box color="text-body-secondary">No Glue databases found.</Box>}
+        />
+      )}
+
+      {view === "tables" && (
+        <Table
+          loading={q.isLoading}
+          items={tblCol.pageItems}
+          filter={tblCol.filterControl()} pagination={tblCol.paginationControl()} preferences={tblCol.preferencesControl()}
+          selectionType="single"
+          selectedItems={selectedTable ? [selectedTable] : []}
+          onSelectionChange={({ detail }) => {
+            const t = detail.selectedItems[0];
+            setSelectedTableKey(t ? `${t.DatabaseName}.${t.Name}` : null);
+            if (t) setPanelOpenNonce((n) => n + 1);
+          }}
+          header={
+            <Header
+              counter={`(${tables.length})`}
+              actions={
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    setTblDb(databases[0]?.Name ?? "");
+                    setTblName("");
+                    setTblLoc("s3://");
+                    setTblCols("id:string, ts:bigint, payload:string");
+                    setTblOpen(true);
+                  }}
+                >
+                  Add table
+                </Button>
+              }
+            >
+              Tables
+            </Header>
+          }
+          columnDefinitions={[
+            {
+              id: "name",
+              header: "Name",
+              cell: (t) => (
+                <Link
+                  href={`#glue/tables/${encodeURIComponent(t.DatabaseName + "." + t.Name)}`}
+                  onFollow={(e) => {
+                    e.preventDefault();
+                    setSelectedTableKey(`${t.DatabaseName}.${t.Name}`);
+                    setPanelOpenNonce((n) => n + 1);
+                  }}
+                >
+                  <ResourceLabel type="glue-table" name={t.Name} />
+                </Link>
+              ),
+            },
+            { id: "db", header: "Database", cell: (t) => t.DatabaseName },
+            { id: "cols", header: "Columns", cell: (t) => t.StorageDescriptor?.Columns?.length ?? 0 },
+            { id: "loc", header: "Location", cell: (t) => t.StorageDescriptor?.Location || "—" },
+            {
+              id: "actions",
+              header: "Actions",
+              cell: (t) => (
+                <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteTable(t)}>
+                  Delete
+                </Button>
+              ),
+            },
+          ]}
+          empty={<Box color="text-body-secondary">No Glue tables found.</Box>}
+        />
+      )}
+
+      {view === "crawlers" && (
+        <Table
+          loading={q.isLoading}
+          items={crwCol.pageItems}
+          filter={crwCol.filterControl()} pagination={crwCol.paginationControl()} preferences={crwCol.preferencesControl()}
+          header={
+            <Header
+              counter={`(${crawlers.length})`}
+              actions={
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    setCrwName("");
+                    setCrwRole(roles[0]?.arn ?? "");
+                    setCrwDb(databases[0]?.Name ?? "");
+                    setCrwPath("s3://");
+                    setCrwOpen(true);
+                  }}
+                >
+                  Create crawler
+                </Button>
+              }
+            >
+              Crawlers
+            </Header>
+          }
+          columnDefinitions={[
+            {
+              id: "name",
+              header: "Name",
+              cell: (c) => <ResourceLabel type="glue-crawler" name={c.Name} />,
+            },
+            { id: "db", header: "Database", cell: (c) => c.DatabaseName || "—" },
+            {
+              id: "state",
+              header: "Status",
+              cell: (c) => (
+                <StatusIndicator type={c.State === "RUNNING" ? "in-progress" : "success"}>
+                  {c.State || "READY"}
+                </StatusIndicator>
+              ),
+            },
+            { id: "role", header: "IAM role", cell: (c) => c.Role || "—" },
+            {
+              id: "actions",
+              header: "Actions",
+              cell: (c) => (
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button variant="inline-link" disabled={busy} onClick={() => handleStartCrawler(c)}>
+                    Run
+                  </Button>
+                  <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteCrawler(c)}>
+                    Delete
+                  </Button>
+                </SpaceBetween>
+              ),
+            },
+          ]}
+          empty={<Box color="text-body-secondary">No Glue crawlers found.</Box>}
+        />
+      )}
+
+      {view === "jobs" && (
+        <Table
+          loading={q.isLoading}
+          items={jobCol.pageItems}
+          filter={jobCol.filterControl()} pagination={jobCol.paginationControl()} preferences={jobCol.preferencesControl()}
+          header={
+            <Header
+              counter={`(${jobs.length})`}
+              actions={
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    setJobName("");
+                    setJobRole(roles[0]?.arn ?? "");
+                    setJobScript("s3://");
+                    setJobOpen(true);
+                  }}
+                >
+                  Create job
+                </Button>
+              }
+            >
+              ETL jobs
+            </Header>
+          }
+          columnDefinitions={[
+            {
+              id: "name",
+              header: "Name",
+              cell: (j) => <ResourceLabel type="glue-job" name={j.Name} />,
+            },
+            { id: "role", header: "IAM role", cell: (j) => j.Role || "—" },
+            { id: "script", header: "Script location", cell: (j) => j.Command?.ScriptLocation || "—" },
+            {
+              id: "actions",
+              header: "Actions",
+              cell: (j) => (
+                <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteJob(j)}>
+                  Delete
+                </Button>
+              ),
+            },
+          ]}
+          empty={<Box color="text-body-secondary">No Glue ETL jobs found.</Box>}
+        />
+      )}
+
+      {/* Create Database Modal */}
+      <Modal
+        visible={dbOpen}
+        onDismiss={() => setDbOpen(false)}
+        header="Create database"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button variant="link" onClick={() => setDbOpen(false)}>Cancel</Button>
+              <Button variant="primary" loading={busy} disabled={!dbName.trim()} onClick={handleCreateDb}>
+                Create database
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Database name">
+            <Input value={dbName} onChange={({ detail }) => setDbName(detail.value)} placeholder="analytics_db" />
+          </FormField>
+          <FormField label="Description">
+            <Input value={dbDesc} onChange={({ detail }) => setDbDesc(detail.value)} />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
+
+      {/* Create Table Modal */}
+      <Modal
+        visible={tblOpen}
+        onDismiss={() => setTblOpen(false)}
+        header="Create table"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button variant="link" onClick={() => setTblOpen(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={!tblDb.trim() || !tblName.trim()}
+                onClick={handleCreateTable}
+              >
+                Create table
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Database">
+            <Select
+              selectedOption={tblDb ? { value: tblDb, label: tblDb } : null}
+              onChange={({ detail }) => setTblDb(detail.selectedOption.value || "")}
+              options={databases.map((d) => ({ value: d.Name, label: d.Name }))}
+              placeholder="Select database"
+            />
+          </FormField>
+          <FormField label="Table name">
+            <Input value={tblName} onChange={({ detail }) => setTblName(detail.value)} placeholder="events" />
+          </FormField>
+          <FormField label="S3 location">
+            <Input value={tblLoc} onChange={({ detail }) => setTblLoc(detail.value)} placeholder="s3://my-bucket/events/" />
+          </FormField>
+          <FormField label="Columns (name:type comma-separated or JSON array)">
+            <Textarea value={tblCols} onChange={({ detail }) => setTblCols(detail.value)} rows={3} />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
+
+      {/* Create Crawler Modal */}
+      <Modal
+        visible={crwOpen}
+        onDismiss={() => setCrwOpen(false)}
+        header="Create crawler"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button variant="link" onClick={() => setCrwOpen(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={!crwName.trim() || !crwRole || !crwDb || !crwPath.trim()}
+                onClick={handleCreateCrawler}
+              >
+                Create crawler
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Crawler name">
+            <Input value={crwName} onChange={({ detail }) => setCrwName(detail.value)} placeholder="events-crawler" />
+          </FormField>
+          <FormField label="IAM role">
+            <Select
+              selectedOption={crwRole ? { value: crwRole, label: crwRole } : null}
+              onChange={({ detail }) => setCrwRole(detail.selectedOption.value || "")}
+              options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
+              placeholder="Select IAM role"
+            />
+          </FormField>
+          <FormField label="Target database">
+            <Select
+              selectedOption={crwDb ? { value: crwDb, label: crwDb } : null}
+              onChange={({ detail }) => setCrwDb(detail.selectedOption.value || "")}
+              options={databases.map((d) => ({ value: d.Name, label: d.Name }))}
+              placeholder="Select database"
+            />
+          </FormField>
+          <FormField label="S3 target path">
+            <Input value={crwPath} onChange={({ detail }) => setCrwPath(detail.value)} placeholder="s3://my-bucket/events/" />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
+
+      {/* Create Job Modal */}
+      <Modal
+        visible={jobOpen}
+        onDismiss={() => setJobOpen(false)}
+        header="Create ETL job"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button variant="link" onClick={() => setJobOpen(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={!jobName.trim() || !jobRole || !jobScript.trim()}
+                onClick={handleCreateJob}
+              >
+                Create job
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Job name">
+            <Input value={jobName} onChange={({ detail }) => setJobName(detail.value)} placeholder="etl-job" />
+          </FormField>
+          <FormField label="IAM role">
+            <Select
+              selectedOption={jobRole ? { value: jobRole, label: jobRole } : null}
+              onChange={({ detail }) => setJobRole(detail.selectedOption.value || "")}
+              options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
+              placeholder="Select IAM role"
+            />
+          </FormField>
+          <FormField label="Script location (S3)">
+            <Input value={jobScript} onChange={({ detail }) => setJobScript(detail.value)} placeholder="s3://my-bucket/job.py" />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
+    </SpaceBetween>
+  );
+}

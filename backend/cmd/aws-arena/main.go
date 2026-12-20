@@ -33,6 +33,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/ecr"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ecs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/edge"
+	"github.com/Fabi0x01/aws-arena/backend/internal/efsmt"
 	"github.com/Fabi0x01/aws-arena/backend/internal/eks"
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
@@ -269,6 +270,7 @@ func main() {
 		go func() { _ = rec.ReconcileNow(ctx, sid) }()
 	})
 	wafAssocSvc := wafassoc.NewService(ec2Store)
+	efsmtSvc := efsmt.NewService(ec2Store)
 
 	services := map[string]gateway.ServiceHandler{
 		"ec2":                  ec2Svc,
@@ -283,6 +285,7 @@ func main() {
 		"route53":              route53Svc,
 		"autoscaling":          asgSvc,
 		"wafv2":                wafAssocSvc,
+		"elasticfilesystem":    efsmtSvc,
 	}
 	scpLookup := func(sctx context.Context, sid, acctID string) (string, [][]iam.PolicyDoc, error) {
 		return orgsStore.ResolveSCPChain(sctx, sid, acctID)
@@ -293,17 +296,19 @@ func main() {
 	acctValidator := func(vctx context.Context, sid, acctID string) bool {
 		return orgsStore.AccountExists(vctx, sid, acctID)
 	}
-	acmTransform := func(tctx context.Context, p *gateway.ParsedRequest, sid, acctID string, status int, body []byte) []byte {
-		return route53.TransformACMResponse(tctx, route53Svc, p, sid, acctID, status, body)
+	respTransform := func(tctx context.Context, p *gateway.ParsedRequest, sid, acctID string, status int, body []byte) []byte {
+		body = route53.TransformACMResponse(tctx, route53Svc, p, sid, acctID, status, body)
+		body = efsmt.TransformEFSResponse(tctx, efsmtSvc, p, sid, acctID, status, body)
+		return body
 	}
 	gw = gateway.New(gateway.Config{TrustInternalVPCE: false}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
 	gw.SetSCPLookup(scpLookup)
 	gw.SetAccountValidator(acctValidator)
-	gw.SetResponseTransform(acmTransform)
+	gw.SetResponseTransform(respTransform)
 	internalGW = gateway.New(gateway.Config{TrustInternalVPCE: true}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
 	internalGW.SetSCPLookup(scpLookup)
 	internalGW.SetAccountValidator(acctValidator)
-	internalGW.SetResponseTransform(acmTransform)
+	internalGW.SetResponseTransform(respTransform)
 
 	seedCaller := func(sid string) *sts.CallerIdentity {
 		defaultCallersMu.RLock()
