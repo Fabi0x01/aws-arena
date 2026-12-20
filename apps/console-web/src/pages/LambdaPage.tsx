@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
@@ -167,6 +168,16 @@ export const LAMBDA_EVENT_TEMPLATES: LambdaEventTemplate[] = [
   },
 ];
 
+function recordsEqual(a: Record<string, string>, b: Record<string, string>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
 function validateNewLambdaPath(raw: string, existing: Record<string, string>): string | null {
   const path = raw.trim();
   if (!path) return "File path is required.";
@@ -199,6 +210,7 @@ interface LambdaDetailResp {
   };
   policy?: string;
   code_files?: Record<string, string>;
+  code_files_truncated?: boolean;
   versions?: Array<{ Version: string; Description?: string; LastModified?: string; CodeSize?: number }>;
   aliases?: Array<{ AliasArn?: string; Name: string; FunctionVersion: string; Description?: string }>;
   function_url?: { FunctionUrl: string; AuthType: string; UrlId?: string; Cors?: { AllowOrigins?: string[]; AllowMethods?: string[] } } | null;
@@ -273,11 +285,17 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   });
 
   const [codeFiles, setCodeFiles] = useState<Record<string, string>>({});
+  const codeFilesRef = useRef<Record<string, string>>({});
   const [serverCodeFiles, setServerCodeFiles] = useState<Record<string, string>>({});
   const [activeFilename, setActiveFilename] = useState("");
   const [newFilename, setNewFilename] = useState("");
   const [newFileError, setNewFileError] = useState<string | null>(null);
   const codeDirtyRef = useRef(false);
+  const updateCodeFiles = (updater: Record<string, string> | ((prev: Record<string, string>) => Record<string, string>)) => {
+    const next = typeof updater === "function" ? updater(codeFilesRef.current) : updater;
+    codeFilesRef.current = next;
+    setCodeFiles(next);
+  };
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
   const [testPayload, setTestPayload] = useState('{"name":"Fabio"}');
   const [testResult, setTestResult] = useState<{ status: number; body: string; functionError?: string; logResult?: string } | null>(null);
@@ -335,7 +353,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   }, [activeRegion]);
 
   useEffect(() => {
-    setCodeFiles({});
+    updateCodeFiles({});
     setServerCodeFiles({});
     setActiveFilename("");
     setNewFilename("");
@@ -383,7 +401,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
     const keys = Object.keys(files).sort();
     setServerCodeFiles(files);
     if (!codeDirtyRef.current) {
-      setCodeFiles({ ...files });
+      updateCodeFiles({ ...files });
       setActiveFilename((prev) => (prev && Object.prototype.hasOwnProperty.call(files, prev) ? prev : keys[0] || ""));
     }
   }, [detailQ.data]);
@@ -475,13 +493,13 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                   setNewFileError(null);
                   setNewFilename("");
                   codeDirtyRef.current = true;
-                  setCodeFiles((prev) => ({ ...prev, [trimmed]: "" }));
+                  updateCodeFiles((prev) => ({ ...prev, [trimmed]: "" }));
                   setActiveFilename(trimmed);
                 };
                 const handleDeleteFile = (fname: string) => {
                   if (sortedFiles.length <= 1) return;
                   codeDirtyRef.current = true;
-                  setCodeFiles((prev) => {
+                  updateCodeFiles((prev) => {
                     const next = { ...prev };
                     delete next[fname];
                     return next;
@@ -506,12 +524,17 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                             disabled={sortedFiles.length === 0}
                             onClick={() =>
                               run("Deployed updated code", async () => {
+                                const deployedFiles = { ...codeFilesRef.current };
+                                const deletedFiles = Object.keys(serverCodeFiles).filter(
+                                  (f) => !Object.prototype.hasOwnProperty.call(deployedFiles, f),
+                                );
                                 await apiPost(`/api/console/lambda/functions/${encodeURIComponent(activeFnName)}/code?region=${encodeURIComponent(activeRegion)}`, {
-                                  files: codeFiles,
+                                  files: deployedFiles,
+                                  ...(deletedFiles.length > 0 ? { deleted_files: deletedFiles } : {}),
                                   runtime: cfg?.Runtime || fn?.Runtime || "python3.12",
                                 });
-                                codeDirtyRef.current = false;
-                                setServerCodeFiles({ ...codeFiles });
+                                setServerCodeFiles(deployedFiles);
+                                codeDirtyRef.current = !recordsEqual(codeFilesRef.current, deployedFiles);
                               })
                             }
                           >
@@ -523,6 +546,12 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                       </Header>
                     }
                   >
+                    <SpaceBetween size="m">
+                      {detailQ.data?.code_files_truncated && (
+                        <Alert type="warning" header="Some package files are hidden">
+                          This function contains binary, oversized, or additional files beyond the browser editor limit. Untouched hidden files are preserved on deploy unless explicitly deleted.
+                        </Alert>
+                      )}
                     <div style={{ display: "grid", gridTemplateColumns: "240px 1fr", gap: 16, alignItems: "start" }}>
                       <div
                         style={{
@@ -611,10 +640,11 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                         onChange={(nextVal) => {
                           if (!currentFile) return;
                           codeDirtyRef.current = true;
-                          setCodeFiles((prev) => ({ ...prev, [currentFile]: nextVal }));
+                          updateCodeFiles((prev) => ({ ...prev, [currentFile]: nextVal }));
                         }}
                       />
                     </div>
+                    </SpaceBetween>
                   </Container>
                 );
               })(),

@@ -87,7 +87,7 @@ export function CodeEditorPanel({
   const indentUnit = language === "python" || language === "py" ? "    " : "  ";
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key !== "Tab" || !onChange) return;
+    if (e.key !== "Tab" || e.shiftKey || !onChange) return;
     e.preventDefault();
     const el = e.currentTarget;
     const start = el.selectionStart;

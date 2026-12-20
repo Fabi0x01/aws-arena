@@ -157,12 +157,15 @@ describe("M16 Lambda multi-file editor, templates, and EC2 Launch Wizard parity"
     const editor = screen.getByRole("textbox", { name: /code editor/i }) as HTMLTextAreaElement;
     expect(editor.value).toContain("return 'v1'");
 
-    // Tab key inserts 4-space python indentation
+    // Tab key inserts 4-space python indentation; Shift+Tab is not trapped
     editor.setSelectionRange(0, 0);
-    fireEvent.keyDown(editor, { key: "Tab" });
+    const tabNotDefaultPrevented = fireEvent.keyDown(editor, { key: "Tab" });
+    expect(tabNotDefaultPrevented).toBe(false);
     await waitFor(() => {
       expect((screen.getByRole("textbox", { name: /code editor/i }) as HTMLTextAreaElement).value.startsWith("    ")).toBe(true);
     });
+    const shiftTabAllowed = fireEvent.keyDown(editor, { key: "Tab", shiftKey: true });
+    expect(shiftTabAllowed).toBe(true);
 
     fireEvent.change(editor, { target: { value: "def main(event, context):\n    return 'v2'\n" } });
 
@@ -280,5 +283,79 @@ describe("M16 Lambda multi-file editor, templates, and EC2 Launch Wizard parity"
     await waitFor(() => {
       expect(fetchCalls.some((c) => c.body.includes("TerminateInstances"))).toBe(true);
     });
+  });
+
+  it("Lambda Code tab shows truncation alert, sends deleted_files, and preserves in-flight edits on Deploy", async () => {
+    let resolveDeploy!: () => void;
+    const baseFetch = globalThis.fetch as ReturnType<typeof vi.fn>;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method || "GET").toUpperCase();
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (url.includes("/api/console/lambda/functions/my-fn/detail")) {
+          fetchCalls.push({ url, method, body });
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            json: async () => ({
+              detail: { Configuration: { FunctionName: "my-fn", Runtime: "python3.12", Handler: "handler.main" } },
+              code_files: {
+                "handler.py": "v1",
+                "old.py": "remove-me",
+              },
+              code_files_truncated: true,
+              versions: [],
+              aliases: [],
+              tags: {},
+            }),
+            text: async () => "",
+          };
+        }
+        if (url.includes("/api/console/lambda/functions/my-fn/code") && method === "POST") {
+          fetchCalls.push({ url, method, body });
+          await new Promise<void>((res) => {
+            resolveDeploy = res;
+          });
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            json: async () => ({ FunctionName: "my-fn", State: "Active" }),
+            text: async () => "",
+          };
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    wrap(<LambdaPage />, "#lambda/functions/my-fn");
+    expect(await screen.findByText(/Some package files are hidden/i)).toBeInTheDocument();
+
+    // Delete old.py and start Deploy
+    fireEvent.click(screen.getByRole("button", { name: /Delete old\.py/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Deploy$/i }));
+
+    await waitFor(() => {
+      const deployCall = fetchCalls.find((c) => c.url.includes("/code") && c.method === "POST");
+      expect(deployCall).toBeTruthy();
+      const parsed = JSON.parse(deployCall!.body) as { files?: Record<string, string>; deleted_files?: string[] };
+      expect(parsed.files?.["handler.py"]).toBe("v1");
+      expect(parsed.deleted_files).toEqual(["old.py"]);
+    });
+
+    // Type an in-flight edit while Deploy is still pending
+    const editor = screen.getByRole("textbox", { name: /code editor/i }) as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: "v2-in-flight" } });
+
+    resolveDeploy();
+
+    // After Deploy completes and detailQ refetches stale v1, in-flight edit must remain intact
+    await waitFor(() => {
+      expect(screen.getByText(/Unsaved changes/i)).toBeInTheDocument();
+    });
+    expect((screen.getByRole("textbox", { name: /code editor/i }) as HTMLTextAreaElement).value).toBe("v2-in-flight");
   });
 });
