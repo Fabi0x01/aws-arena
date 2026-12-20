@@ -507,3 +507,266 @@ func TestSnapshotCreateListRestoreDeleteAndGuards(t *testing.T) {
 		t.Fatalf("DELETE snapshot failed: %d %s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestDeleteCurrentGuardForPersistentSession(t *testing.T) {
+	ctx := context.Background()
+	fake := dockerctl.NewFakeClient()
+	sm, _ := newTestSMWithStore(t, fake)
+
+	sess, err := sm.StartSession(ctx, StartSessionRequest{Name: "PersistGuard", Persistent: true})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	api := NewAPIHandler(sm, nil, nil)
+
+	// Without ?force=true -> 409 Conflict, session stays active.
+	rr := httptest.NewRecorder()
+	api.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/arena/sessions/current", nil))
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for persistent DELETE /current, got %d %s", rr.Code, rr.Body.String())
+	}
+	if sm.Active() == nil || sm.Active().ID != sess.ID {
+		t.Fatalf("persistent session must remain active after 409")
+	}
+
+	// With ?force=true -> 200 OK, session stopped.
+	rr = httptest.NewRecorder()
+	api.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/arena/sessions/current?force=true", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for DELETE /current?force=true, got %d %s", rr.Code, rr.Body.String())
+	}
+	if sm.Active() != nil {
+		t.Fatalf("expected session stopped after ?force=true")
+	}
+}
+
+func TestPauseFailurePathsClearActiveSession(t *testing.T) {
+	ctx := context.Background()
+
+	// Case 1: DB update fails after onPause succeeded -> sm.active cleared and recovery error returned.
+	fake1 := dockerctl.NewFakeClient()
+	sm1, store1 := newTestSMWithStore(t, fake1)
+	if _, err := sm1.StartSession(ctx, StartSessionRequest{Name: "PauseDBFail", Persistent: true}); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	onPauseCalled := false
+	sm1.SetOnPause(func(_ context.Context, _ Session) error {
+		onPauseCalled = true
+		return nil
+	})
+	_ = store1.Close()
+	if _, err := sm1.PauseActiveSession(ctx); err == nil {
+		t.Fatalf("expected error when DB update fails during pause")
+	} else if !strings.Contains(err.Error(), "cleared from active memory") {
+		t.Fatalf("expected recovery message in error, got: %v", err)
+	}
+	if !onPauseCalled {
+		t.Fatalf("expected onPause to have been called")
+	}
+	if sm1.Active() != nil {
+		t.Fatalf("expected sm.active cleared even when DB update fails")
+	}
+
+	// Case 2: onPause returns error -> DB marked paused, sm.active cleared, error returned.
+	fake2 := dockerctl.NewFakeClient()
+	sm2, store2 := newTestSMWithStore(t, fake2)
+	sess2, err := sm2.StartSession(ctx, StartSessionRequest{Name: "PauseHookFail", Persistent: true})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	sm2.SetOnPause(func(_ context.Context, _ Session) error {
+		return errors.New("boom pause hook")
+	})
+	if _, err := sm2.PauseActiveSession(ctx); err == nil || !strings.Contains(err.Error(), "boom pause hook") {
+		t.Fatalf("expected pause hook error, got: %v", err)
+	}
+	if sm2.Active() != nil {
+		t.Fatalf("expected sm.active cleared when onPause fails")
+	}
+	var status2, pausedAt2 string
+	if err := store2.ReadDB().QueryRowContext(ctx, `SELECT status, paused_at FROM sessions WHERE id=?`, sess2.ID).Scan(&status2, &pausedAt2); err != nil {
+		t.Fatalf("query status: %v", err)
+	}
+	if status2 != "paused" || pausedAt2 == "" {
+		t.Fatalf("expected status='paused' with paused_at set, got status=%q paused_at=%q", status2, pausedAt2)
+	}
+}
+
+func TestRestorePausedRemovesStaleContainersAndPreservesEmulator(t *testing.T) {
+	ctx := context.Background()
+	fake := dockerctl.NewFakeClient()
+	sm, _ := newTestSMWithStore(t, fake)
+
+	sess, err := sm.StartSession(ctx, StartSessionRequest{Name: "PausedRestore", Persistent: true})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	meta, err := sm.CreateSnapshot(ctx, sess.ID, "base", "")
+	if err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+	if _, err := sm.PauseActiveSession(ctx); err != nil {
+		t.Fatalf("PauseActiveSession: %v", err)
+	}
+
+	fake.Containers["emu-keep"] = dockerctl.ContainerSpec{
+		Name:   "emu-keep",
+		Labels: map[string]string{"aws-arena.session": sess.ID, "aws-arena.role": "emulator"},
+	}
+	fake.Containers["ec2-stale"] = dockerctl.ContainerSpec{
+		Name:   "ec2-stale",
+		Labels: map[string]string{"aws-arena.session": sess.ID, "aws-arena.role": "ec2"},
+	}
+	fake.Containers["ecs-stale"] = dockerctl.ContainerSpec{
+		Name:   "ecs-stale",
+		Labels: map[string]string{"aws-arena.session": sess.ID, "aws-arena.role": "ecs-task"},
+	}
+
+	if _, err := sm.RestoreSnapshot(ctx, sess.ID, meta.ID); err != nil {
+		t.Fatalf("RestoreSnapshot on paused session: %v", err)
+	}
+	if _, ok := fake.Containers["ec2-stale"]; ok {
+		t.Fatalf("expected stale ec2 container removed")
+	}
+	if _, ok := fake.Containers["ecs-stale"]; ok {
+		t.Fatalf("expected stale ecs-task container removed")
+	}
+	if _, ok := fake.Containers["emu-keep"]; !ok {
+		t.Fatalf("expected emulator container preserved")
+	}
+}
+
+func TestRestoreSnapshotValidationSessionIDAndUntrustedBlobCols(t *testing.T) {
+	ctx := context.Background()
+	fake := dockerctl.NewFakeClient()
+	sm, store := newTestSMWithStore(t, fake)
+
+	sess, err := sm.StartSession(ctx, StartSessionRequest{Name: "ValidateSnap", Persistent: true})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	insertRawSnap := func(id string, b snapshotBundle) {
+		raw, mErr := json.Marshal(b)
+		if mErr != nil {
+			t.Fatalf("marshal bundle: %v", mErr)
+		}
+		var gzBuf bytes.Buffer
+		gw := gzip.NewWriter(&gzBuf)
+		_, _ = gw.Write(raw)
+		_ = gw.Close()
+		if _, iErr := store.WriteDB().ExecContext(ctx, `
+			INSERT INTO session_snapshots (id, session_id, name, description, created_at, schema_version, payload_gz, resource_counts_json, size_bytes)
+			VALUES (?, ?, ?, '', ?, 2, ?, '{}', ?)
+		`, id, sess.ID, id, now, gzBuf.Bytes(), gzBuf.Len()); iErr != nil {
+			t.Fatalf("insert raw snap %s: %v", id, iErr)
+		}
+	}
+
+	// Mismatched session_id must be rejected with ErrInvalidSnapshot.
+	insertRawSnap("snap-bad-sid", snapshotBundle{
+		SchemaVersion: SnapshotSchemaVersion,
+		Scope:         SnapshotScope,
+		CreatedAt:     now,
+		Tables: map[string]snapshotTableData{
+			"ec2_resources": {
+				Columns: []string{"session_id", "account_id", "region", "kind", "id", "data_json", "updated_at"},
+				Rows:    [][]any{{"other-session", "111111111111", "us-east-1", "vpc", "vpc-bad", "{}", now}},
+			},
+		},
+	})
+	if _, err := sm.RestoreSnapshot(ctx, sess.ID, "snap-bad-sid"); !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("expected ErrInvalidSnapshot for mismatched session_id, got %v", err)
+	}
+
+	// Untrusted blob_cols claiming a TEXT column (data_json) is a BLOB must be ignored.
+	// Plain JSON text (invalid base64) must restore verbatim as TEXT.
+	insertRawSnap("snap-fake-blob", snapshotBundle{
+		SchemaVersion: SnapshotSchemaVersion,
+		Scope:         SnapshotScope,
+		CreatedAt:     now,
+		Tables: map[string]snapshotTableData{
+			"ec2_resources": {
+				Columns:  []string{"session_id", "account_id", "region", "kind", "id", "data_json", "updated_at"},
+				BlobCols: []string{"data_json"},
+				Rows:     [][]any{{sess.ID, "111111111111", "us-east-1", "vpc", "vpc-text", `{"plain":"text"}`, now}},
+			},
+		},
+	})
+	if _, err := sm.RestoreSnapshot(ctx, sess.ID, "snap-fake-blob"); err != nil {
+		t.Fatalf("expected untrusted blob_cols to be ignored for TEXT column, got %v", err)
+	}
+	var gotJSON string
+	if err := store.ReadDB().QueryRowContext(ctx, `SELECT data_json FROM ec2_resources WHERE session_id=? AND id='vpc-text'`, sess.ID).Scan(&gotJSON); err != nil {
+		t.Fatalf("read restored vpc-text: %v", err)
+	}
+	if gotJSON != `{"plain":"text"}` {
+		t.Fatalf("expected literal TEXT preserved, got %q", gotJSON)
+	}
+}
+
+func TestDestroySavedSessionPreservesDBOnCleanupFailure(t *testing.T) {
+	ctx := context.Background()
+	fake := dockerctl.NewFakeClient()
+	sm, store := newTestSMWithStore(t, fake)
+
+	sess, err := sm.StartSession(ctx, StartSessionRequest{Name: "DestroyFail", Persistent: true})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, _ = store.WriteDB().ExecContext(ctx, `INSERT INTO ec2_resources (session_id, account_id, region, kind, id, data_json, updated_at) VALUES (?, '111111111111', 'us-east-1', 'vpc', 'vpc-keep', '{}', ?)`, sess.ID, now)
+
+	sm.onTeardown = func(_ context.Context, _ string) error {
+		return errors.New("teardown boom")
+	}
+	if err := sm.DestroySavedSession(ctx, sess.ID); err == nil || !strings.Contains(err.Error(), "teardown boom") {
+		t.Fatalf("expected destroy error from onTeardown, got %v", err)
+	}
+
+	var status string
+	if err := store.ReadDB().QueryRowContext(ctx, `SELECT status FROM sessions WHERE id=?`, sess.ID).Scan(&status); err != nil {
+		t.Fatalf("query status: %v", err)
+	}
+	if status == "stopped" {
+		t.Fatalf("session must NOT be marked stopped when cleanup fails")
+	}
+	var cnt int
+	_ = store.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM ec2_resources WHERE session_id=?`, sess.ID).Scan(&cnt)
+	if cnt != 1 {
+		t.Fatalf("SQLite data must be preserved for retry on cleanup failure, got %d rows", cnt)
+	}
+}
+
+func TestRestoreOnAfterRestoreErrorMarksPausedAndClearsActive(t *testing.T) {
+	ctx := context.Background()
+	fake := dockerctl.NewFakeClient()
+	sm, store := newTestSMWithStore(t, fake)
+
+	sess, err := sm.StartSession(ctx, StartSessionRequest{Name: "AfterRestoreFail", Persistent: true})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	meta, err := sm.CreateSnapshot(ctx, sess.ID, "snap-1", "")
+	if err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+	sm.SetOnAfterRestore(func(_ context.Context, _ Session) ([]string, error) {
+		return nil, errors.New("restart failed")
+	})
+
+	if _, err := sm.RestoreSnapshot(ctx, sess.ID, meta.ID); err == nil || !strings.Contains(err.Error(), "marked paused for recovery") {
+		t.Fatalf("expected wrapped recovery error, got %v", err)
+	}
+	if sm.Active() != nil {
+		t.Fatalf("expected sm.active cleared when onAfterRestore fails")
+	}
+	var status, pausedAt string
+	if err := store.ReadDB().QueryRowContext(ctx, `SELECT status, paused_at FROM sessions WHERE id=?`, sess.ID).Scan(&status, &pausedAt); err != nil {
+		t.Fatalf("query status: %v", err)
+	}
+	if status != "paused" || pausedAt == "" {
+		t.Fatalf("expected status='paused' with paused_at set, got status=%q paused_at=%q", status, pausedAt)
+	}
+}

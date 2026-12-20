@@ -224,6 +224,12 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 	})
 
 	mux.HandleFunc("DELETE /api/arena/sessions/current", func(w http.ResponseWriter, r *http.Request) {
+		if active := sm.Active(); active != nil && active.Persistent && r.URL.Query().Get("force") != "true" {
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error": "active session is persistent; pause it or destroy via /api/arena/sessions/{id} (or pass ?force=true)",
+			})
+			return
+		}
 		if err := sm.StopSession(r.Context()); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -293,7 +299,7 @@ func NewAPIHandlerWithOptions(sm *SessionManager, scenarios []ScenarioEnvelope, 
 
 	mux.HandleFunc("DELETE /api/arena/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimSpace(r.PathValue("id"))
-		if id == "" {
+		if id == "" || id == "current" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid session id"})
 			return
 		}

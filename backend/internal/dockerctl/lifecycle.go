@@ -68,7 +68,11 @@ func (c *MobyClient) PauseContainer(ctx context.Context, idOrName string) error 
 	if code == http.StatusNotModified || code == http.StatusNotFound || (code >= 200 && code < 300) {
 		return nil
 	}
-	if strings.Contains(strings.ToLower(string(raw)), "already paused") {
+	lowerRaw := strings.ToLower(string(raw))
+	if strings.Contains(lowerRaw, "already paused") {
+		return nil
+	}
+	if code == http.StatusConflict && strings.Contains(lowerRaw, "is not running") {
 		return nil
 	}
 	return fmt.Errorf("pause container %s (%d): %s", idOrName, code, string(raw))

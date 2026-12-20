@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"slices"
 	"strings"
 	"time"
@@ -429,16 +430,22 @@ func (sm *SessionManager) RestoreSnapshot(ctx context.Context, sid, snapID strin
 
 	// Validate target column names against current schema before pausing/restoring.
 	validColsByTable := make(map[string]map[string]bool, len(snapshotControlPlaneTables))
+	blobColsByTable := make(map[string]map[string]bool, len(snapshotControlPlaneTables))
 	for tbl, td := range bundle.Tables {
 		cols, cErr := readTableColumns(ctx, sm.store.ReadDB(), tbl)
 		if cErr != nil {
 			return nil, fmt.Errorf("inspect table %s: %w", tbl, cErr)
 		}
 		validSet := make(map[string]bool, len(cols))
+		blobSet := make(map[string]bool)
 		for _, c := range cols {
 			validSet[c.name] = true
+			if c.isBlob {
+				blobSet[c.name] = true
+			}
 		}
 		validColsByTable[tbl] = validSet
+		blobColsByTable[tbl] = blobSet
 		for _, col := range td.Columns {
 			if !validSet[col] {
 				return nil, fmt.Errorf("%w: unknown column %s.%s", ErrInvalidSnapshot, tbl, col)
@@ -477,16 +484,14 @@ func (sm *SessionManager) RestoreSnapshot(ctx context.Context, sid, snapID strin
 			continue
 		}
 		restoredTables++
-		blobSet := make(map[string]bool, len(td.BlobCols))
-		for _, bc := range td.BlobCols {
-			blobSet[bc] = true
-		}
-		if tbl == "lambda_functions" || tbl == "lambda_versions" || tbl == "lambda_layers" {
-			blobSet["code_zip"] = true
-		}
+		// Derive BLOB columns strictly from PRAGMA table_info, never untrusted snapshot JSON.
+		blobSet := blobColsByTable[tbl]
 		kindIdx := slices.Index(td.Columns, "kind")
 		dataJSONIdx := slices.Index(td.Columns, "data_json")
 		sidIdx := slices.Index(td.Columns, "session_id")
+		if sidIdx < 0 {
+			return nil, fmt.Errorf("%w: missing session_id column in table %s", ErrInvalidSnapshot, tbl)
+		}
 
 		placeholders := make([]string, len(td.Columns))
 		for i := range td.Columns {
@@ -500,12 +505,15 @@ func (sm *SessionManager) RestoreSnapshot(ctx context.Context, sid, snapID strin
 			}
 			args := make([]any, len(td.Columns))
 			for i, col := range td.Columns {
+				val := row[i]
 				if i == sidIdx {
-					// Force restored rows into the target session ID.
+					s, ok := val.(string)
+					if !ok || s != sid {
+						return nil, fmt.Errorf("%w: session_id mismatch in table %s", ErrInvalidSnapshot, tbl)
+					}
 					args[i] = sid
 					continue
 				}
-				val := row[i]
 				if val == nil {
 					args[i] = nil
 					continue
@@ -587,11 +595,40 @@ func (sm *SessionManager) RestoreSnapshot(ctx context.Context, sid, snapID strin
 	warnings := []string{
 		"aws-emulator in-memory state (S3/DynamoDB/SQS/KMS/etc.), live container rootfs/volume bytes, and EKS kind cluster etcd are outside control-plane snapshot scope and were not restored.",
 	}
+	if !isActive && sm.docker != nil {
+		ctrs, _, _, lErr := sm.docker.ListResourcesByLabel(ctx, "aws-arena.session", sid)
+		if lErr != nil {
+			warnings = append(warnings, fmt.Sprintf("could not list stale containers for paused session %s: %v", sid, lErr))
+		} else {
+			for _, ctr := range ctrs {
+				role := ctr.Labels["aws-arena.role"]
+				if role == "ec2" || role == "ecs-task" || role == "ecs" {
+					if rErr := sm.docker.StopRemoveContainer(ctx, ctr.ID); rErr != nil && !isDockerNotFoundErr(rErr) {
+						warnings = append(warnings, fmt.Sprintf("could not remove stale %s container %s: %v", role, ctr.ID, rErr))
+					}
+				}
+			}
+		}
+	}
 	if isActive && sm.onAfterRestore != nil {
 		afterWarnings, aErr := sm.onAfterRestore(ctx, *sess)
 		warnings = append(warnings, afterWarnings...)
 		if aErr != nil {
-			return nil, fmt.Errorf("after restore hook: %w", aErr)
+			pausedAt := time.Now().UTC().Format(time.RFC3339)
+			if sm.store != nil {
+				if _, uErr := sm.store.WriteDB().ExecContext(ctx,
+					`UPDATE sessions SET status='paused', paused_at=? WHERE id=?`,
+					pausedAt, sid,
+				); uErr != nil {
+					log.Printf("restore %s: mark session paused after hook failure: %v", sid, uErr)
+				}
+			}
+			sm.mu.Lock()
+			if sm.active != nil && sm.active.ID == sid {
+				sm.active = nil
+			}
+			sm.mu.Unlock()
+			return nil, fmt.Errorf("restore committed to SQLite, but failed to restart runtime (session marked paused for recovery): %w", aErr)
 		}
 	}
 

@@ -435,9 +435,11 @@ func (sm *SessionManager) pauseActiveLocked(ctx context.Context) (*Session, erro
 	}
 
 	sm.emit("pausing", "Pausing persistent session "+active.ID, "info")
+	var pauseErr error
 	if sm.onPause != nil {
 		if err := sm.onPause(ctx, *active); err != nil {
-			return nil, fmt.Errorf("pause session %s: %w", active.ID, err)
+			pauseErr = err
+			log.Printf("pause session %s: %v", active.ID, err)
 		}
 	}
 
@@ -447,7 +449,15 @@ func (sm *SessionManager) pauseActiveLocked(ctx context.Context) (*Session, erro
 			`UPDATE sessions SET status='paused', paused_at=? WHERE id=?`,
 			pausedAt, active.ID,
 		); err != nil {
-			return nil, fmt.Errorf("persist paused state for %s: %w", active.ID, err)
+			sm.mu.Lock()
+			if sm.active != nil && sm.active.ID == active.ID {
+				sm.active = nil
+			}
+			sm.mu.Unlock()
+			if pauseErr != nil {
+				return nil, fmt.Errorf("pause session %s failed (%w) and persisting paused state failed (session cleared from active memory for recovery): %v", active.ID, pauseErr, err)
+			}
+			return nil, fmt.Errorf("runtime for session %s was paused, but persisting paused state failed (session cleared from active memory for recovery): %w", active.ID, err)
 		}
 	}
 
@@ -456,6 +466,10 @@ func (sm *SessionManager) pauseActiveLocked(ctx context.Context) (*Session, erro
 	sm.mu.Lock()
 	sm.active = nil
 	sm.mu.Unlock()
+
+	if pauseErr != nil {
+		return nil, fmt.Errorf("pause session %s (runtime partially paused; session marked paused for recovery): %w", active.ID, pauseErr)
+	}
 
 	sm.emit("paused", "Session "+active.ID+" paused cleanly", "info")
 	return active, nil
@@ -544,25 +558,55 @@ func (sm *SessionManager) DestroySavedSession(ctx context.Context, sid string) e
 
 	sm.emit("teardown", "Destroying session "+sid, "info")
 
-	if sm.onTeardown != nil {
-		_ = sm.onTeardown(ctx, sid)
-	}
-	_ = sm.emu.StopSession(ctx, sid)
-
-	ctrs, nets, vols, _ := sm.docker.ListByLabel(ctx, "aws-arena.session", sid)
-	for _, id := range ctrs {
-		_ = sm.docker.StopRemoveContainer(ctx, id)
-	}
-	for _, id := range nets {
-		_ = sm.docker.RemoveNetwork(ctx, id)
-	}
-	for _, v := range vols {
-		_ = sm.docker.RemoveVolume(ctx, v)
-	}
-	if imgs, err := sm.docker.ListImagesByLabel(ctx, "aws-arena.session", sid); err == nil {
-		for _, id := range imgs {
-			_ = sm.docker.RemoveImage(ctx, id, true)
+	var cleanupErrs []error
+	recordErr := func(label string, err error) {
+		if err == nil || isDockerNotFoundErr(err) {
+			return
 		}
+		log.Printf("destroy session %s: %s: %v", sid, label, err)
+		cleanupErrs = append(cleanupErrs, fmt.Errorf("%s: %w", label, err))
+	}
+
+	if sm.onTeardown != nil {
+		recordErr("teardown hook", sm.onTeardown(ctx, sid))
+	}
+	if sm.emu != nil {
+		recordErr("stop emulator", sm.emu.StopSession(ctx, sid))
+	}
+
+	if sm.docker != nil {
+		ctrs, nets, vols, listErr := sm.docker.ListByLabel(ctx, "aws-arena.session", sid)
+		if listErr != nil {
+			recordErr("list session resources", listErr)
+		} else {
+			for _, id := range ctrs {
+				recordErr("remove container "+id, sm.docker.StopRemoveContainer(ctx, id))
+			}
+			for _, id := range nets {
+				recordErr("remove network "+id, sm.docker.RemoveNetwork(ctx, id))
+			}
+			for _, v := range vols {
+				recordErr("remove volume "+v, sm.docker.RemoveVolume(ctx, v))
+			}
+		}
+		if imgs, imgErr := sm.docker.ListImagesByLabel(ctx, "aws-arena.session", sid); imgErr != nil {
+			recordErr("list session images", imgErr)
+		} else {
+			for _, id := range imgs {
+				recordErr("remove image "+id, sm.docker.RemoveImage(ctx, id, true))
+			}
+		}
+	}
+
+	if len(cleanupErrs) > 0 {
+		if isActive {
+			sm.mu.Lock()
+			if sm.active != nil && sm.active.ID == sid {
+				sm.active.Status = StatusError
+			}
+			sm.mu.Unlock()
+		}
+		return fmt.Errorf("destroy session %s cleanup failed (SQLite data preserved for retry): %w", sid, errors.Join(cleanupErrs...))
 	}
 
 	if sm.store != nil {
@@ -587,6 +631,14 @@ func (sm *SessionManager) DestroySavedSession(ctx context.Context, sid string) e
 
 	sm.emit("stopped", "Session "+sid+" destroyed cleanly", "info")
 	return nil
+}
+
+func isDockerNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") || strings.Contains(msg, "no such") || strings.Contains(msg, "(404)")
 }
 
 // ListPersistentSessions returns all persistent sessions in 'ready' or 'paused' status with snapshot counts.

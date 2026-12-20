@@ -307,8 +307,8 @@ func main() {
 		}
 		_ = docker.DisconnectNetwork(ctx, "aws-arena-cs-"+sid, "aws-arena-core")
 		teardownErr := rec.TeardownSession(ctx, sid)
+		_ = auditWriter.Flush(ctx)
 		if !isSessionPersistent(ctx, store, sid) {
-			_ = auditWriter.Flush(ctx)
 			if err := store.PurgeSessionData(ctx, sid); err != nil {
 				log.Printf("purge session data (%s): %v", sid, err)
 			}
@@ -1345,13 +1345,13 @@ func main() {
 		if err := rec.ResumeSession(rctx, sid); err != nil {
 			warnings = append(warnings, fmt.Sprintf("reconciler resume warning: %v", err))
 		}
-		if err := rec.ReconcileNow(rctx, sid); err != nil {
-			warnings = append(warnings, fmt.Sprintf("reconcile warning: %v", err))
-		}
 		if route53Svc != nil {
 			if err := route53Svc.LoadSession(rctx, sid); err != nil {
 				warnings = append(warnings, fmt.Sprintf("route53 reload warning: %v", err))
 			}
+		}
+		if err := rec.ReconcileNow(rctx, sid); err != nil {
+			warnings = append(warnings, fmt.Sprintf("reconcile warning: %v", err))
 		}
 		if err := tcpProxies.ResumeSession(rctx, sid); err != nil {
 			warnings = append(warnings, fmt.Sprintf("tcp proxy resume warning: %v", err))
@@ -1428,6 +1428,16 @@ func main() {
 		if edgeBridge != nil {
 			edgeBridge.ClearSession(sid)
 		}
+		if imdsSrv != nil {
+			imdsSrv.ClearSession(sid)
+		}
+		sniCertMu.Lock()
+		for k := range sniCertCache {
+			if strings.HasPrefix(k, sid+"|") {
+				delete(sniCertCache, k)
+			}
+		}
+		sniCertMu.Unlock()
 		elbv2Svc.ClearSession(sid)
 		return nil
 	})
@@ -1446,14 +1456,14 @@ func main() {
 		if err := rec.ResumeSession(actx, sid); err != nil {
 			warnings = append(warnings, fmt.Sprintf("reconciler resume warning after restore: %v", err))
 		}
-		tcpProxies.ClearStopped(sid)
-		if err := rec.ReconcileNow(actx, sid); err != nil {
-			warnings = append(warnings, fmt.Sprintf("reconcile warning after restore: %v", err))
-		}
 		if route53Svc != nil {
 			if err := route53Svc.LoadSession(actx, sid); err != nil {
 				warnings = append(warnings, fmt.Sprintf("route53 reload warning: %v", err))
 			}
+		}
+		tcpProxies.ClearStopped(sid)
+		if err := rec.ReconcileNow(actx, sid); err != nil {
+			warnings = append(warnings, fmt.Sprintf("reconcile warning after restore: %v", err))
 		}
 		if ecsSvc != nil {
 			if err := ecsSvc.ResumeSession(actx, sid); err != nil {
