@@ -1062,6 +1062,7 @@ services:
       - { name: ListHealthChecks, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: GetHealthCheck, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteHealthCheck, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetChange, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: acm
     display_name: Certificate Manager

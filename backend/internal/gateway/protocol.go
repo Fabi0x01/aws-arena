@@ -1770,6 +1770,19 @@ func classifyRoute53(r *http.Request, p *ParsedRequest) {
 				p.Operation = m
 			}
 		}
+	case "change":
+		if len(segs) >= 2 && m == http.MethodGet {
+			rawID := segs[1]
+			if rawID == "change" && len(segs) >= 3 {
+				rawID = segs[2]
+			}
+			cid := safeUnescapeSegment(rawID)
+			p.Operation = "GetChange"
+			p.ResourceARNs = []string{"arn:aws:route53:::change/" + cid}
+		} else {
+			p.Operation = m
+			p.ResourceARNs = []string{"*"}
+		}
 	default:
 		p.Operation = m
 		p.ResourceARNs = []string{"*"}
