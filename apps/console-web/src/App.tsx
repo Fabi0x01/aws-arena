@@ -60,6 +60,11 @@ import { CodeDeployPage } from "./pages/CodeDeployPage";
 import { BatchPage } from "./pages/BatchPage";
 import { RedshiftPage } from "./pages/RedshiftPage";
 import { AppConfigPage } from "./pages/AppConfigPage";
+import { IAMIdentityCenterPage } from "./pages/IAMIdentityCenterPage";
+import { BillingPage } from "./pages/BillingPage";
+import { ResourceGroupsPage } from "./pages/ResourceGroupsPage";
+import { RAMPage } from "./pages/RAMPage";
+import { SecurityHubPage } from "./pages/SecurityHubPage";
 import { UnifiedSettingsPage } from "./pages/UnifiedSettingsPage";
 import { AccessPortalPage } from "./pages/AccessPortalPage";
 import type { CapabilityManifest } from "./capabilities";
@@ -255,6 +260,21 @@ function ConsoleRouter({
       break;
     case "appconfig":
       body = <AppConfigPage />;
+      break;
+    case "sso":
+      body = <IAMIdentityCenterPage />;
+      break;
+    case "billing":
+      body = <BillingPage />;
+      break;
+    case "resource-groups":
+      body = <ResourceGroupsPage />;
+      break;
+    case "ram":
+      body = <RAMPage />;
+      break;
+    case "securityhub":
+      body = <SecurityHubPage />;
       break;
     case "settings":
       body = <UnifiedSettingsPage accountId={session.account_id} />;

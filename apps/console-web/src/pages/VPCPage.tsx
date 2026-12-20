@@ -24,6 +24,7 @@ import { apiGet, fetchTGWOverview } from "../api";
 import { awsQuery, extractXmlFirst, prettyJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
+import { ReachabilityAnalyzerPanel } from "../components/ReachabilityAnalyzerPanel";
 import { VpcResourceMap } from "../components/VpcResourceMap";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -1238,6 +1239,7 @@ export function VPCPage() {
 
   if (view === "security-groups") return <SecurityGroupsPanel />;
   if (view === "eips") return <ElasticIPsPanel />;
+  if (view === "reachability-analyzer") return <ReachabilityAnalyzerPanel />;
 
   return (
     <SpaceBetween size="l">
