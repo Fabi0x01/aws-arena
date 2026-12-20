@@ -132,6 +132,7 @@ func TestRoute53HealthCheckProberUpdateStatusAndFailover(t *testing.T) {
 
 	svc := NewService(ec2Store)
 	prober := NewHealthCheckProber(svc, 50*time.Millisecond)
+	prober.SetAllowLoopbackForTest(true)
 	defer prober.StopAll()
 	svc.SetProber(prober)
 
@@ -208,5 +209,185 @@ func TestRoute53HealthCheckProberUpdateStatusAndFailover(t *testing.T) {
 	svc.ClearSession(sid)
 	if _, known := prober.IsHealthy(sid, hcID); known {
 		t.Fatalf("expected health check status cleared after ClearSession")
+	}
+}
+
+func TestRoute53HealthCheckProberSSRFRejected(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "r53-ssrf.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ec2Store := ec2cp.NewStore(st)
+	sid := "s-r53-ssrf"
+	acct := "111111111111"
+
+	svc := NewService(ec2Store)
+	prober := NewHealthCheckProber(svc, time.Hour)
+	defer prober.StopAll()
+	svc.SetProber(prober)
+	c := &sts.CallerIdentity{SessionID: sid, AccountID: acct}
+
+	call := func(method, path, op, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		if !svc.HandleAWS(rec, req, &gateway.ParsedRequest{Service: "route53", Operation: op, RawBody: []byte(body)}, c) {
+			t.Fatalf("HandleAWS returned false for %s %s", method, op)
+		}
+		return rec
+	}
+
+	apiCases := []struct {
+		name string
+		cfg  string
+		hc   HealthCheck
+	}{
+		{
+			name: "imds_ipv4",
+			cfg:  `<IPAddress>169.254.169.254</IPAddress><Port>80</Port><Type>HTTP</Type>`,
+			hc:   HealthCheck{IPAddress: "169.254.169.254", Port: 80, Type: "HTTP"},
+		},
+		{
+			name: "loopback_default",
+			cfg:  `<IPAddress>127.0.0.1</IPAddress><Port>80</Port><Type>HTTP</Type>`,
+			hc:   HealthCheck{IPAddress: "127.0.0.1", Port: 80, Type: "HTTP"},
+		},
+		{
+			name: "internal_hostname",
+			cfg:  `<FullyQualifiedDomainName>aws-arena-core</FullyQualifiedDomainName><Port>80</Port><Type>HTTP</Type>`,
+			hc:   HealthCheck{FullyQualifiedDomainName: "aws-arena-core", Port: 80, Type: "HTTP"},
+		},
+		{
+			name: "userinfo_in_host",
+			cfg:  `<FullyQualifiedDomainName>foo@127.0.0.1</FullyQualifiedDomainName><Port>80</Port><Type>HTTP</Type>`,
+			hc:   HealthCheck{FullyQualifiedDomainName: "foo@127.0.0.1", Port: 80, Type: "HTTP"},
+		},
+		{
+			name: "control_port_4566",
+			cfg:  `<IPAddress>10.0.1.10</IPAddress><Port>4566</Port><Type>HTTP</Type>`,
+			hc:   HealthCheck{IPAddress: "10.0.1.10", Port: 4566, Type: "HTTP"},
+		},
+		{
+			name: "crlf_resource_path",
+			cfg:  `<IPAddress>10.0.1.10</IPAddress><Port>80</Port><Type>HTTP</Type><ResourcePath>/ok&#x0d;&#x0a;X-Evil: 1</ResourcePath>`,
+			hc:   HealthCheck{IPAddress: "10.0.1.10", Port: 80, Type: "HTTP", ResourcePath: "/ok\r\nX-Evil: 1"},
+		},
+		{
+			name: "imds_ipv6",
+			cfg:  `<IPAddress>fd00:ec2::254</IPAddress><Port>80</Port><Type>HTTP</Type>`,
+			hc:   HealthCheck{IPAddress: "fd00:ec2::254", Port: 80, Type: "HTTP"},
+		},
+		{
+			name: "link_local_ipv6",
+			cfg:  `<IPAddress>fe80::1</IPAddress><Port>80</Port><Type>HTTP</Type>`,
+			hc:   HealthCheck{IPAddress: "fe80::1", Port: 80, Type: "HTTP"},
+		},
+		{
+			name: "localhost_subdomain",
+			cfg:  `<FullyQualifiedDomainName>api.localhost</FullyQualifiedDomainName><Port>80</Port><Type>HTTP</Type>`,
+			hc:   HealthCheck{FullyQualifiedDomainName: "api.localhost", Port: 80, Type: "HTTP"},
+		},
+	}
+
+	for _, tc := range apiCases {
+		body := `<CreateHealthCheckRequest><CallerReference>ref-` + tc.name + `</CallerReference><HealthCheckConfig>` + tc.cfg + `</HealthCheckConfig></CreateHealthCheckRequest>`
+		rec := call(http.MethodPost, "/2013-04-01/healthcheck", "CreateHealthCheck", body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400 from CreateHealthCheck, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+		}
+		if ok, msg := prober.probeOne(ctx, tc.hc); ok {
+			t.Fatalf("%s: expected probeOne to reject target, got ok=true (%s)", tc.name, msg)
+		}
+	}
+
+	// Port 8080 must also be blocked unconditionally in probeOne.
+	if ok, msg := prober.probeOne(ctx, HealthCheck{IPAddress: "10.0.1.10", Port: 8080, Type: "HTTP"}); ok {
+		t.Fatalf("expected probeOne to block port 8080, got ok=true (%s)", msg)
+	}
+
+	// Valid VPC health check succeeds CreateHealthCheck, and UpdateHealthCheck rejects SSRF mutations.
+	validRec := call(http.MethodPost, "/2013-04-01/healthcheck", "CreateHealthCheck",
+		`<CreateHealthCheckRequest><CallerReference>ref-ok</CallerReference><HealthCheckConfig><IPAddress>10.0.1.10</IPAddress><Port>80</Port><Type>HTTP</Type><ResourcePath>/health</ResourcePath></HealthCheckConfig></CreateHealthCheckRequest>`)
+	if validRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for valid VPC HC, got %d (%s)", validRec.Code, validRec.Body.String())
+	}
+	hcID := strings.TrimPrefix(validRec.Header().Get("Location"), "/2013-04-01/healthcheck/")
+	updBad := call(http.MethodPatch, "/2013-04-01/healthcheck/"+hcID, "UpdateHealthCheck",
+		`<UpdateHealthCheckRequest><ResourcePath>/ok&#x0d;&#x0a;Injected: true</ResourcePath></UpdateHealthCheckRequest>`)
+	if updBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for UpdateHealthCheck CRLF path, got %d (%s)", updBad.Code, updBad.Body.String())
+	}
+	updBadIP := call(http.MethodPatch, "/2013-04-01/healthcheck/"+hcID, "UpdateHealthCheck",
+		`<UpdateHealthCheckRequest><IPAddress>169.254.169.254</IPAddress></UpdateHealthCheckRequest>`)
+	if updBadIP.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for UpdateHealthCheck IMDS IP, got %d (%s)", updBadIP.Code, updBadIP.Body.String())
+	}
+}
+
+func TestRoute53HealthCheckProberClearSessionMidFlightNoResurrect(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "r53-race.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ec2Store := ec2cp.NewStore(st)
+	sid := "s-r53-race"
+	acct := "111111111111"
+
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(inFlight)
+		<-release
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer probeSrv.Close()
+
+	u, _ := url.Parse(probeSrv.URL)
+	host := u.Hostname()
+	port, _ := strconv.Atoi(u.Port())
+
+	svc := NewService(ec2Store)
+	var notified atomic.Bool
+	svc.SetOnChange(func(string) {
+		notified.Store(true)
+	})
+	prober := NewHealthCheckProber(svc, time.Hour)
+	prober.SetAllowLoopbackForTest(true)
+	defer prober.StopAll()
+	svc.SetProber(prober)
+
+	hcID := "hc-inflight"
+	if err := ec2Store.Put(ctx, sid, acct, globalReg, hcKind, hcID, HealthCheck{
+		ID:               hcID,
+		AccountID:        acct,
+		CallerReference:  "ref-race",
+		Type:             "HTTP",
+		IPAddress:        host,
+		Port:             port,
+		ResourcePath:     "/slow",
+		FailureThreshold: 1,
+	}); err != nil {
+		t.Fatalf("put health check: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		prober.ProbeNow(ctx, sid)
+	}()
+
+	<-inFlight
+	svc.ClearSession(sid)
+	close(release)
+	<-done
+
+	if st, ok := prober.Status(sid, hcID); ok {
+		t.Fatalf("expected no resurrected status after ClearSession mid-flight, got %+v", st)
+	}
+	if notified.Load() {
+		t.Fatalf("expected no stale notifyChange after ClearSession mid-flight")
 	}
 }

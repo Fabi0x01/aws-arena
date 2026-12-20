@@ -110,6 +110,8 @@ type Service struct {
 	prober          *HealthCheckProber
 	aliasIPResolver func(dnsName string) []string
 	certExpected    map[string][]validationCNAME // key: sessionID|accountID|certARN
+	certDomains     map[string][]string          // key: sessionID|accountID|certARN
+	certIssued      map[string]bool              // key: sessionID|accountID|certARN
 }
 
 func (s *Service) ClearSession(sessionID string) {
@@ -118,6 +120,16 @@ func (s *Service) ClearSession(sessionID string) {
 	for k := range s.certExpected {
 		if strings.HasPrefix(k, prefix) {
 			delete(s.certExpected, k)
+		}
+	}
+	for k := range s.certDomains {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.certDomains, k)
+		}
+	}
+	for k := range s.certIssued {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.certIssued, k)
 		}
 	}
 	prober := s.prober
@@ -131,6 +143,13 @@ func (s *Service) SetProber(p *HealthCheckProber) {
 	s.mu.Lock()
 	s.prober = p
 	s.mu.Unlock()
+}
+
+func (s *Service) proberAllowsLoopback() bool {
+	s.mu.RLock()
+	p := s.prober
+	s.mu.RUnlock()
+	return p != nil && p.allowLoopbackEnabled()
 }
 
 func (s *Service) SetAliasIPResolver(fn func(dnsName string) []string) {
@@ -148,6 +167,8 @@ func NewService(ec2Store *ec2cp.Store) *Service {
 	return &Service{
 		ec2Store:     ec2Store,
 		certExpected: make(map[string][]validationCNAME),
+		certDomains:  make(map[string][]string),
+		certIssued:   make(map[string]bool),
 	}
 }
 
@@ -1175,6 +1196,11 @@ func (s *Service) createHealthCheck(w http.ResponseWriter, r *http.Request, p *g
 	if thresh <= 0 {
 		thresh = 3
 	}
+	rawPath := req.HealthCheckConfig.ResourcePath
+	if err := validateHealthCheckResourcePath(rawPath); err != nil {
+		writeR53Error(w, http.StatusBadRequest, "InvalidInput", err.Error())
+		return
+	}
 	hc := HealthCheck{
 		ID:                       newUUID(),
 		AccountID:                caller.AccountID,
@@ -1183,13 +1209,17 @@ func (s *Service) createHealthCheck(w http.ResponseWriter, r *http.Request, p *g
 		IPAddress:                strings.TrimSpace(req.HealthCheckConfig.IPAddress),
 		FullyQualifiedDomainName: strings.TrimSpace(req.HealthCheckConfig.FullyQualifiedDomainName),
 		Port:                     req.HealthCheckConfig.Port,
-		ResourcePath:             strings.TrimSpace(req.HealthCheckConfig.ResourcePath),
+		ResourcePath:             strings.TrimSpace(rawPath),
 		RequestInterval:          interval,
 		FailureThreshold:         thresh,
 		Inverted:                 req.HealthCheckConfig.Inverted,
 		Disabled:                 req.HealthCheckConfig.Disabled,
 		EnableSNI:                req.HealthCheckConfig.EnableSNI,
 		CreatedAt:                time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := validateHealthCheckConfig(hc, s.proberAllowsLoopback(), false); err != nil {
+		writeR53Error(w, http.StatusBadRequest, "InvalidInput", err.Error())
+		return
 	}
 	if err := s.ec2Store.Put(r.Context(), caller.SessionID, caller.AccountID, globalReg, hcKind, hc.ID, hc); err != nil {
 		writeR53Error(w, http.StatusInternalServerError, "InternalFailure", err.Error())
@@ -1259,6 +1289,10 @@ func (s *Service) updateHealthCheck(w http.ResponseWriter, r *http.Request, p *g
 		hc.Port = *req.Port
 	}
 	if req.ResourcePath != nil {
+		if err := validateHealthCheckResourcePath(*req.ResourcePath); err != nil {
+			writeR53Error(w, http.StatusBadRequest, "InvalidInput", err.Error())
+			return
+		}
 		hc.ResourcePath = strings.TrimSpace(*req.ResourcePath)
 	}
 	if req.FailureThreshold != nil && *req.FailureThreshold > 0 {
@@ -1272,6 +1306,10 @@ func (s *Service) updateHealthCheck(w http.ResponseWriter, r *http.Request, p *g
 	}
 	if req.EnableSNI != nil {
 		hc.EnableSNI = *req.EnableSNI
+	}
+	if err := validateHealthCheckConfig(hc, s.proberAllowsLoopback(), false); err != nil {
+		writeR53Error(w, http.StatusBadRequest, "InvalidInput", err.Error())
+		return
 	}
 	if hc.HealthCheckVersion <= 0 {
 		hc.HealthCheckVersion = 1
