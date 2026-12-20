@@ -67,7 +67,7 @@ function ConsoleRouter({
   const { route, clearSplitPanel } = useConsole();
   const [shellTarget, setShellTarget] = useState<{ path: string; title: string } | null>(null);
 
-  let body = <HomePage session={session} />;
+  let body = <HomePage session={session} manifest={manifest} />;
   switch (route.service) {
     case "iam":
       body = <IAMPage />;
@@ -212,7 +212,7 @@ function ConsoleRouter({
       body = <UnifiedSettingsPage accountId={session.account_id} />;
       break;
     default:
-      body = <HomePage session={session} />;
+      body = <HomePage session={session} manifest={manifest} />;
   }
 
   return (

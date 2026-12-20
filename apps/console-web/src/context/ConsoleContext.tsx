@@ -73,7 +73,14 @@ const FAV_KEY = "arena.console.favorites";
 const RECENT_KEY = "arena.console.recent";
 const DEFAULT_FAVS = ["iam", "vpc", "ec2", "s3", "lambda", "cloudwatch"];
 const DEFAULT_RECENT = ["ec2", "vpc", "iam", "s3"];
-const DEFAULT_LAYOUT: HomeWidgetLayout[] = [{ id: "recently-visited", columnSpan: 2, rowSpan: 3 }];
+const DEFAULT_LAYOUT: HomeWidgetLayout[] = [
+  { id: "recently-visited", columnSpan: 2, rowSpan: 2 },
+  { id: "aws-health", columnSpan: 2, rowSpan: 2 },
+  { id: "cost-and-usage", columnSpan: 2, rowSpan: 3 },
+  { id: "security", columnSpan: 2, rowSpan: 2 },
+  { id: "resource-summary", columnSpan: 2, rowSpan: 3 },
+  { id: "explore-aws", columnSpan: 2, rowSpan: 2 },
+];
 const SAVE_DEBOUNCE_MS = 150;
 
 const VALID_THEME_MODES = new Set<ConsoleThemeMode>(["light", "dark", "system"]);

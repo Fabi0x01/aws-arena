@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -206,15 +207,24 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /api/console/switch-role", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
 		var req struct {
-			RoleARN        string `json:"role_arn"`
-			SessionName    string `json:"session_name"`
-			ExternalID     string `json:"external_id"`
-			Policy         string `json:"policy"`
-			FromManagement bool   `json:"from_management"`
+			RoleARN         string `json:"role_arn"`
+			SessionName     string `json:"session_name"`
+			ExternalID      string `json:"external_id"`
+			Policy          string `json:"policy"`
+			FromManagement  bool   `json:"from_management"`
+			DurationSeconds int    `json:"duration_seconds"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
+		}
+		duration := req.DurationSeconds
+		if duration <= 0 {
+			duration = 3600
+		} else if duration < 900 {
+			duration = 900
+		} else if duration > 43200 {
+			duration = 43200
 		}
 		var caller *sts.CallerIdentity
 		if req.FromManagement && h.deps.DefaultCaller != nil {
@@ -237,7 +247,7 @@ func (h *Handler) routes() {
 				"Action":          {"AssumeRole"},
 				"RoleArn":         {req.RoleARN},
 				"RoleSessionName": {sessName},
-				"DurationSeconds": {"3600"},
+				"DurationSeconds": {strconv.Itoa(duration)},
 			}
 			if req.ExternalID != "" {
 				form.Set("ExternalId", req.ExternalID)
@@ -264,7 +274,7 @@ func (h *Handler) routes() {
 			}
 		} else {
 			var err error
-			newID, err = h.deps.STS.AssumeRoleInternal(r.Context(), caller, req.RoleARN, req.SessionName, req.ExternalID, req.Policy, 3600)
+			newID, err = h.deps.STS.AssumeRoleInternal(r.Context(), caller, req.RoleARN, req.SessionName, req.ExternalID, req.Policy, duration)
 			if err != nil {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 				return
@@ -888,6 +898,7 @@ func (h *Handler) routes() {
 	h.registerM13Routes()
 	h.registerM14Routes()
 	h.registerPreferenceRoutes()
+	h.registerHomeWidgetsRoutes()
 
 	h.mux.HandleFunc("GET /api/console/s3/buckets", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()

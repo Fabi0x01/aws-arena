@@ -789,6 +789,51 @@
   border-color: var(--color-border-divider-default-diwd4w, #414d5c);
 }
 
+.aws-home-health-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border-divider-default-diwd4w, #eaeded);
+}
+
+[data-arena-theme="dark"] .aws-home-health-item {
+  border-color: var(--color-border-divider-default-diwd4w, #354150);
+}
+
+.aws-home-palette-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
+}
+
+.aws-home-add-widgets-wrap button {
+  background-color: #ec7211 !important;
+  border-color: #ec7211 !important;
+  color: #ffffff !important;
+  border-radius: 20px !important;
+}
+
+.aws-home-add-widgets-wrap button:hover {
+  background-color: #eb5f07 !important;
+  border-color: #eb5f07 !important;
+}
+
+.aws-home-palette-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border-divider-default-diwd4w, #d5dbdb);
+  border-radius: 8px;
+}
+
+[data-arena-theme="dark"] .aws-home-palette-row {
+  border-color: var(--color-border-divider-default-diwd4w, #414d5c);
+}
+
 .org-tree {
   display: flex;
   flex-direction: column;
