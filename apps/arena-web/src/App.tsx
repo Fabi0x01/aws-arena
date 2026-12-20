@@ -1,23 +1,32 @@
 import { useEffect, useMemo, useState } from "react";
 import Alert from "@cloudscape-design/components/alert";
+import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import Container from "@cloudscape-design/components/container";
+import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import Modal from "@cloudscape-design/components/modal";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
+import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import {
   deleteCustomScenario,
+  destroySession,
   fetchHint,
   getCurrentSession,
+  listPersistentSessions,
   listScenariosWithProgress,
+  pauseCurrentSession,
+  resumeSession,
   runCheck,
   startSession,
   stopSession,
   type CheckResult,
+  type PersistentSessionSummary,
   type ScenarioSummary,
   type Session,
 } from "./api";
@@ -34,10 +43,18 @@ const CERT_TRACKS = ["All", "SAA-C03", "SOA-C02", "DVA-C02", "SAP-C02", "SCS-C02
 export default function App() {
   const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
   const [solvedIds, setSolvedIds] = useState<string[]>([]);
+  const [savedSandboxes, setSavedSandboxes] = useState<PersistentSessionSummary[]>([]);
+  const [resumingId, setResumingId] = useState<string | null>(null);
+  const [pendingDeleteSandbox, setPendingDeleteSandbox] = useState<PersistentSessionSummary | null>(null);
+  const [deletingSandbox, setDeletingSandbox] = useState(false);
+
   const [session, setSession] = useState<Session | null>(null);
+  const [sessionWarnings, setSessionWarnings] = useState<string[]>([]);
   const [activeScenario, setActiveScenario] = useState<ScenarioSummary | undefined>();
   const [cliEnv, setCliEnv] = useState("");
   const [airGapped, setAirGapped] = useState(false);
+  const [persistent, setPersistent] = useState(false);
+  const [sandboxName, setSandboxName] = useState("");
   const [launching, setLaunching] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [events, setEvents] = useState<{ step: string; message: string }[]>([]);
@@ -65,8 +82,18 @@ export default function App() {
     }
   };
 
+  const reloadSavedSandboxes = async () => {
+    try {
+      const list = await listPersistentSessions();
+      setSavedSandboxes(list);
+    } catch {
+      // keep existing saved sandboxes if transient fetch fails
+    }
+  };
+
   useEffect(() => {
     void reloadScenarios();
+    void reloadSavedSandboxes();
     getCurrentSession()
       .then((d) => {
         if (d.session) {
@@ -111,13 +138,17 @@ export default function App() {
     });
   }, [scenarios, search, selectedTrack, domainFilter, diffFilter, statusFilter, solvedSet]);
 
-  const handleStart = async (scenarioId: string): Promise<boolean> => {
+  const handleStart = async (
+    scenarioId: string,
+    opts?: { persistent?: boolean; name?: string },
+  ): Promise<boolean> => {
     setLaunching(true);
     setErrMsg(null);
     setResults([]);
     setAllPassed(null);
+    setSessionWarnings([]);
     try {
-      const data = await startSession(scenarioId, airGapped, true);
+      const data = await startSession(scenarioId, airGapped, true, opts);
       setSession(data.session);
       setCliEnv(data.cli_env ?? "");
       let found = scenarios.find((s) => s.id === scenarioId);
@@ -126,6 +157,10 @@ export default function App() {
         found = refreshed.find((s) => s.id === scenarioId);
       }
       setActiveScenario(found);
+      if (opts?.persistent) {
+        setSandboxName("");
+      }
+      await reloadSavedSandboxes();
       return true;
     } catch (e) {
       setErrMsg(String(e));
@@ -140,12 +175,77 @@ export default function App() {
     try {
       await stopSession();
       setSession(null);
+      setSessionWarnings([]);
       setActiveScenario(undefined);
       setResults([]);
       setAllPassed(null);
-      await reloadScenarios();
+      await Promise.all([reloadScenarios(), reloadSavedSandboxes()]);
     } catch (e) {
       setErrMsg(String(e));
+    }
+  };
+
+  const handlePause = async () => {
+    setErrMsg(null);
+    try {
+      await pauseCurrentSession();
+      setSession(null);
+      setSessionWarnings([]);
+      setActiveScenario(undefined);
+      setResults([]);
+      setAllPassed(null);
+      await Promise.all([reloadScenarios(), reloadSavedSandboxes()]);
+    } catch (e) {
+      setErrMsg(String(e));
+    }
+  };
+
+  const handleResume = async (id: string) => {
+    setResumingId(id);
+    setErrMsg(null);
+    setResults([]);
+    setAllPassed(null);
+    try {
+      const res = await resumeSession(id, true);
+      setSession(res.session);
+      setCliEnv(res.cli_env ?? "");
+      setSessionWarnings(res.warnings ?? []);
+      const scId = res.session.scenario_id;
+      const found = scId ? scenarios.find((s) => s.id === scId) : undefined;
+      setActiveScenario(found);
+      await reloadSavedSandboxes();
+    } catch (e) {
+      setErrMsg(String(e));
+    } finally {
+      setResumingId(null);
+    }
+  };
+
+  const handleDestroy = async (id: string) => {
+    setErrMsg(null);
+    try {
+      await destroySession(id);
+      if (session?.id === id) {
+        setSession(null);
+        setSessionWarnings([]);
+        setActiveScenario(undefined);
+        setResults([]);
+        setAllPassed(null);
+      }
+      await Promise.all([reloadScenarios(), reloadSavedSandboxes()]);
+    } catch (e) {
+      setErrMsg(String(e));
+    }
+  };
+
+  const handleConfirmDeleteSandbox = async () => {
+    if (!pendingDeleteSandbox) return;
+    setDeletingSandbox(true);
+    try {
+      await handleDestroy(pendingDeleteSandbox.id);
+    } finally {
+      setDeletingSandbox(false);
+      setPendingDeleteSandbox(null);
     }
   };
 
@@ -198,8 +298,11 @@ export default function App() {
             cliEnv={cliEnv}
             results={results}
             allPassed={allPassed}
+            warnings={sessionWarnings}
             onCheck={handleCheck}
             onStop={handleStop}
+            onPause={handlePause}
+            onDestroy={handleDestroy}
             onRevealHint={handleRevealHint}
           />
         ) : (
@@ -217,7 +320,15 @@ export default function App() {
                         <Header
                           variant="h2"
                           actions={
-                            <Button loading={launching} onClick={() => handleStart("")}>
+                            <Button
+                              loading={launching}
+                              onClick={() =>
+                                void handleStart("", {
+                                  persistent,
+                                  name: persistent ? sandboxName : undefined,
+                                })
+                              }
+                            >
                               Launch Free Sandbox
                             </Button>
                           }
@@ -226,9 +337,105 @@ export default function App() {
                         </Header>
                       }
                     >
-                      <Checkbox checked={airGapped} onChange={({ detail }) => setAirGapped(detail.checked)}>
-                        Air-gapped mode (detach real internet egress bridge)
-                      </Checkbox>
+                      <SpaceBetween size="s">
+                        <Checkbox checked={airGapped} onChange={({ detail }) => setAirGapped(detail.checked)}>
+                          Air-gapped mode (detach real internet egress bridge)
+                        </Checkbox>
+                        <Checkbox checked={persistent} onChange={({ detail }) => setPersistent(detail.checked)}>
+                          Persistent sandbox (pause/resume &amp; control-plane snapshots)
+                        </Checkbox>
+                        {persistent && (
+                          <FormField label="Sandbox name (optional)">
+                            <Input
+                              value={sandboxName}
+                              onChange={({ detail }) => setSandboxName(detail.value)}
+                              placeholder="e.g. multi-vpc-lab"
+                            />
+                          </FormField>
+                        )}
+                      </SpaceBetween>
+                    </Container>
+
+                    <Container
+                      header={
+                        <Header
+                          variant="h2"
+                          counter={`(${savedSandboxes.length})`}
+                          actions={
+                            <Button onClick={() => void reloadSavedSandboxes()}>Refresh</Button>
+                          }
+                        >
+                          Saved Sandboxes
+                        </Header>
+                      }
+                    >
+                      <Table
+                        items={savedSandboxes}
+                        trackBy="id"
+                        empty={
+                          <Box textAlign="center" color="text-body-secondary">
+                            No saved persistent sandboxes yet. Check &ldquo;Persistent sandbox&rdquo; above when launching a Free Sandbox.
+                          </Box>
+                        }
+                        columnDefinitions={[
+                          {
+                            id: "name",
+                            header: "Sandbox",
+                            cell: (item) => (
+                              <SpaceBetween size="xxxs">
+                                <Box fontWeight="bold">{item.name || item.id}</Box>
+                                {item.name && (
+                                  <Box variant="small" color="text-body-secondary">
+                                    {item.id}
+                                  </Box>
+                                )}
+                              </SpaceBetween>
+                            ),
+                          },
+                          {
+                            id: "status",
+                            header: "Status",
+                            cell: (item) =>
+                              item.status === "paused" ? (
+                                <Badge color="grey">Paused</Badge>
+                              ) : item.status === "ready" ? (
+                                <Badge color="green">Ready</Badge>
+                              ) : (
+                                <Badge>{item.status}</Badge>
+                              ),
+                          },
+                          {
+                            id: "regions",
+                            header: "Regions",
+                            cell: (item) => (item.regions ?? []).join(", ") || "—",
+                          },
+                          {
+                            id: "snapshots",
+                            header: "Snapshots",
+                            cell: (item) => String(item.snapshot_count ?? 0),
+                          },
+                          {
+                            id: "actions",
+                            header: "Actions",
+                            cell: (item) => (
+                              <SpaceBetween direction="horizontal" size="xs">
+                                {item.status === "paused" && (
+                                  <Button
+                                    variant="primary"
+                                    loading={resumingId === item.id}
+                                    onClick={() => void handleResume(item.id)}
+                                  >
+                                    Resume
+                                  </Button>
+                                )}
+                                <Button onClick={() => setPendingDeleteSandbox(item)}>
+                                  Delete
+                                </Button>
+                              </SpaceBetween>
+                            ),
+                          },
+                        ]}
+                      />
                     </Container>
 
                     <Container
@@ -351,6 +558,34 @@ export default function App() {
               },
             ]}
           />
+        )}
+
+        {pendingDeleteSandbox !== null && (
+          <Modal
+            visible
+            onDismiss={() => setPendingDeleteSandbox(null)}
+            header="Delete Saved Sandbox"
+            footer={
+              <Box float="right">
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button variant="link" onClick={() => setPendingDeleteSandbox(null)}>
+                    Cancel
+                  </Button>
+                  <Button
+                    variant="primary"
+                    loading={deletingSandbox}
+                    onClick={() => void handleConfirmDeleteSandbox()}
+                  >
+                    Delete Sandbox
+                  </Button>
+                </SpaceBetween>
+              </Box>
+            }
+          >
+            Permanently delete sandbox{" "}
+            <strong>{pendingDeleteSandbox.name || pendingDeleteSandbox.id}</strong>, including its
+            Docker resources, control-plane state, and all saved snapshots? This cannot be undone.
+          </Modal>
         )}
 
         <BootLogStream events={events} />

@@ -15,12 +15,48 @@ export interface ScenarioSummary {
 
 export interface Session {
   id: string;
+  name?: string;
   scenario_id: string;
+  account_id?: string;
   status: string;
   console_url: string;
   gateway_url: string;
   regions: string[];
   air_gapped?: boolean;
+  persistent?: boolean;
+  paused_at?: string;
+  started_at?: string;
+}
+
+export interface PersistentSessionSummary extends Session {
+  snapshot_count: number;
+}
+
+export interface ResumeSessionResponse {
+  session: Session;
+  cli_env: string;
+  warnings?: string[];
+}
+
+export interface SnapshotMeta {
+  id: string;
+  session_id: string;
+  name: string;
+  description?: string;
+  created_at: string;
+  schema_version: number;
+  scope: string;
+  excluded: string[];
+  resource_counts: Record<string, number>;
+  size_bytes: number;
+}
+
+export interface RestoreResult {
+  snapshot: SnapshotMeta;
+  session_id: string;
+  restored_tables: number;
+  restored_rows: number;
+  warnings?: string[];
 }
 
 export interface CheckResult {
@@ -103,17 +139,95 @@ export async function getCurrentSession(): Promise<{ session: Session | null; sc
   return res.json();
 }
 
-export async function startSession(scenarioId: string, airGapped: boolean, replace = true) {
+export async function startSession(
+  scenarioId: string,
+  airGapped: boolean,
+  replace = true,
+  options?: { persistent?: boolean; name?: string },
+) {
+  const body: Record<string, unknown> = {
+    scenario_id: scenarioId,
+    air_gapped: airGapped,
+    replace,
+  };
+  if (options?.persistent) {
+    body.persistent = true;
+    const trimmedName = options.name?.trim();
+    if (trimmedName) {
+      body.name = trimmedName;
+    }
+  }
   const res = await checkOK(await fetch("/api/arena/sessions", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ scenario_id: scenarioId, air_gapped: airGapped, replace }),
+    body: JSON.stringify(body),
   }));
   return res.json();
 }
 
 export async function stopSession() {
   await checkOK(await fetch("/api/arena/sessions/current", { method: "DELETE" }));
+}
+
+export async function listPersistentSessions(): Promise<PersistentSessionSummary[]> {
+  const res = await checkOK(await fetch("/api/arena/sessions/persistent"));
+  const data = await res.json();
+  return data.sessions ?? [];
+}
+
+export async function pauseCurrentSession(): Promise<{ session: Session }> {
+  const res = await checkOK(await fetch("/api/arena/sessions/current/pause", { method: "POST" }));
+  return res.json();
+}
+
+export async function resumeSession(id: string, replace = true): Promise<ResumeSessionResponse> {
+  const res = await checkOK(await fetch(`/api/arena/sessions/${encodeURIComponent(id)}/resume`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ replace }),
+  }));
+  return res.json();
+}
+
+export async function destroySession(id: string): Promise<{ status: string }> {
+  const res = await checkOK(await fetch(`/api/arena/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }));
+  return res.json();
+}
+
+export async function listSnapshots(sessionId: string): Promise<SnapshotMeta[]> {
+  const res = await checkOK(await fetch(`/api/arena/sessions/${encodeURIComponent(sessionId)}/snapshots`));
+  const data = await res.json();
+  return data.snapshots ?? [];
+}
+
+export async function createSnapshot(sessionId: string, name: string, description?: string): Promise<SnapshotMeta> {
+  const trimmedDesc = description?.trim();
+  const payload: Record<string, string> = { name: name.trim() };
+  if (trimmedDesc) {
+    payload.description = trimmedDesc;
+  }
+  const res = await checkOK(await fetch(`/api/arena/sessions/${encodeURIComponent(sessionId)}/snapshots`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  }));
+  const data = await res.json();
+  return data.snapshot as SnapshotMeta;
+}
+
+export async function restoreSnapshot(sessionId: string, snapId: string): Promise<RestoreResult> {
+  const res = await checkOK(await fetch(
+    `/api/arena/sessions/${encodeURIComponent(sessionId)}/snapshots/${encodeURIComponent(snapId)}/restore`,
+    { method: "POST" },
+  ));
+  return res.json();
+}
+
+export async function deleteSnapshot(sessionId: string, snapId: string): Promise<void> {
+  await checkOK(await fetch(
+    `/api/arena/sessions/${encodeURIComponent(sessionId)}/snapshots/${encodeURIComponent(snapId)}`,
+    { method: "DELETE" },
+  ));
 }
 
 export async function runCheck(): Promise<{ results: CheckResult[]; all_passed: boolean }> {
