@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add 16 high-impact AWS services to AWS Arena (10 mature `aws-emulator` services exposed end-to-end with protocol classification, IAM evaluation, official icons, and Console UI, plus 6 deep Go-native services backed by SQLite v3 and tightly integrated with IAM, STS, Organizations, EC2/VPC/TGW, CloudTrail, and Console Home), expanding `SERVICE_CATALOG` from 44 to 57 top-level services plus 3 native sub-views (`#eventbridge/pipes`, `#route53/resolver`, `#vpc/reachability-analyzer`).
+**Goal:** Add 16 high-impact AWS services to AWS Arena (10 mature `aws-emulator` services exposed end-to-end with protocol classification, IAM evaluation, official icons, and Console UI, plus 6 deep Go-native services backed by SQLite v3 and tightly integrated with IAM, STS, Organizations, EC2/VPC/TGW, CloudTrail, and Console Home), **plus Auto-Bootstrap AWS Organization & AWS Access Portal (`#portal`)** as the default Console entry screen when launching an AWS environment from the Arena Portal (live-reflecting Control Tower Landing Zone accounts, OUs, guardrails, active SCPs, and IAM/SSO profiles whenever the user returns to the portal), expanding `SERVICE_CATALOG` from 44 to 57 top-level services plus 3 native sub-views (`#eventbridge/pipes`, `#route53/resolver`, `#vpc/reachability-analyzer`).
 
-**Architecture:** Bump SQLite schema and snapshot format cleanly from v2 to v3 (11 new session-scoped tables, backward-compatible v2→v3 migrations and v2 snapshot restores), add REST-JSON classifiers in `gateway/protocol_m20.go` and global service guards for `ce`/`budgets`/`billing`/`freetier`, implement 6 deeply integrated Go services (`ec2cp` Reachability Analyzer, `sso` + `identitystore` provisioning real `AWSReservedSSO_*` IAM roles, `billing` Cost Explorer/Budgets sharing the live pricing engine, `resgroups` cross-store Tag Editor & Resource Groups, `ram` cross-account Subnet/TGW sharing enforced in `ec2cp`, `securityhub` live FSBP/CIS 1.4 ASFF controls), sync 13 unique official AWS Architecture Icons (`07312026`), and build full Console pages/sub-views routed 100% through the Gateway.
+**Architecture:** Bump SQLite schema and snapshot format cleanly from v2 to v3 (11 new session-scoped tables + `sessions.bootstrap_org`, backward-compatible v2→v3 migrations and v2 snapshot restores), add REST-JSON classifiers in `gateway/protocol_m20.go` and global service guards for `ce`/`budgets`/`billing`/`freetier`, implement 6 deeply integrated Go services (`ec2cp` Reachability Analyzer, `sso` + `identitystore` provisioning real `AWSReservedSSO_*` IAM roles, `billing` Cost Explorer/Budgets sharing the live pricing engine, `resgroups` cross-store Tag Editor & Resource Groups, `ram` cross-account Subnet/TGW sharing enforced in `ec2cp`, `securityhub` live FSBP/CIS 1.4 ASFF controls), auto-bootstrap an AWS Organization + default IAM Identity Center instance when `bootstrap_org: true` (default checked in `arena-web` Free Sandbox, defaulting `false` on raw API/scenarios for backward compatibility) landing on the live `<AccessPortalPage />` (`#portal`), sync 13 unique official AWS Architecture Icons (`07312026`), and build full Console pages/sub-views routed 100% through the Gateway.
 
 **Tech Stack:** Go 1.26 (`CGO_ENABLED=0`, `modernc.org/sqlite`), React 19 / TypeScript / TanStack Query / Cloudscape (`apps/console-web`), AWS Architecture Icons `07312026`, `aws-arena/aws-emulator:local`.
 
@@ -47,10 +47,11 @@ Probed against `aws-arena/aws-emulator:local --auth off` using host AWS CLI v2.4
 ## Review Focus
 
 1. **Path-qualified SSO role IAM evaluation:** `AWSReservedSSO_<Name>_<8hex>` roles live at `/aws-reserved/sso.amazonaws.com/`, while `iam/eval.go:379-390` `normalizePrincipalARN` strips role paths (`arn:aws:sts::acct:assumed-role/Name/Sess → arn:aws:iam::acct:role/Name`). Without fallback lookup by `(AccountID, Kind=="role", Name)`, assumed SSO sessions hit implicit deny on every action. **Pinned by:** `backend/internal/iam/eval_path_m20_test.go` (Task 3).
-2. **RAM cross-account `tgw_rtb` write rejection:** `ec2cp/store.go:46` rejects `Put` when `excluded.account_id != existing.account_id`. Cross-account `CreateTransitGatewayVpcAttachment` must pass `rtb.AccountID` (the TGW owner), not the caller's `account_id`. **Pinned by:** `backend/internal/ec2cp/ram_sharing_test.go` (Task 6).
+2. **RAM cross-account `tgw_rtb` write rejection:** `ec2cp/store.go:46` rejects `Put` when `excluded.account_id != existing.account_id`. Cross-account `CreateTransitGatewayVpcAttachment` must pass `rtb.AccountID` (the TGW owner), not the caller's `account_id`. **Pinned by:** `backend/internal/ec2cp/ram_sharing_test.go` (Task 7).
 3. **Dual-protocol `ses` (v1 Query XML vs v2 REST-JSON):** Both sign as SigV4 service `"ses"`. `classifySESv2` MUST execute strictly AFTER the Query/XML branch in `gateway/protocol.go:117-185` so `Action=VerifyEmailIdentity` and `POST /v2/email/identities` both classify cleanly without misrouting. **Pinned by:** `backend/internal/gateway/protocol_m20_test.go` (Task 1).
-4. **Global Billing/CE/Budgets in non-`us-east-1` sessions:** Sessions started with `regions: ["eu-west-1"]` reject `ce`/`budgets`/`billing`/`freetier` with `InvalidRegion` unless added to `gateway.go:isGlobalService`, `bff/bff.go` global region pinning, and `awsClient.ts:GLOBAL_AWS_SERVICES`. **Pinned by:** `backend/internal/gateway/protocol_m20_test.go` (Task 1) and `backend/internal/billing/billing_test.go` (Task 4).
-5. **Official AWS SVG uniqueness & sanitizer compliance:** `M16IconsAndTheme.test.tsx:133-143,210-259` rejects duplicate SVGs across `SERVICE_CATALOG` and forbids `url(` or `#232f3d`/`#232f3e`/`#242f3e` in `apps/console-web/src/icons/aws-official/*.svg`. Note that `Icon-package_07312026` has `Arch_AWS-Resource-Explorer_32.svg` (no `Arch_AWS-Resource-Groups_32.svg`), so `resource-groups` maps to that verified unique SVG; Pipes, Resolver, and Reachability Analyzer stay sub-views reusing parent icons. **Pinned by:** `M16IconsAndTheme.test.tsx` (Task 8).
+4. **Global Billing/CE/Budgets in non-`us-east-1` sessions:** Sessions started with `regions: ["eu-west-1"]` reject `ce`/`budgets`/`billing`/`freetier` with `InvalidRegion` unless added to `gateway.go:isGlobalService`, `bff/bff.go` global region pinning, and `awsClient.ts:GLOBAL_AWS_SERVICES`. **Pinned by:** `backend/internal/gateway/protocol_m20_test.go` (Task 1) and `backend/internal/billing/billing_test.go` (Task 5).
+5. **Official AWS SVG uniqueness & sanitizer compliance:** `M16IconsAndTheme.test.tsx:133-143,210-259` rejects duplicate SVGs across `SERVICE_CATALOG` and forbids `url(` or `#232f3d`/`#232f3e`/`#242f3e` in `apps/console-web/src/icons/aws-official/*.svg`. Note that `Icon-package_07312026` has `Arch_AWS-Resource-Explorer_32.svg` (no `Arch_AWS-Resource-Groups_32.svg`), so `resource-groups` maps to that verified unique SVG; Pipes, Resolver, and Reachability Analyzer stay sub-views reusing parent icons. **Pinned by:** `M16IconsAndTheme.test.tsx` (Task 9).
+6. **Auto-bootstrapped Organization vs `CreateOrganization` backward compatibility:** `orgs/service.go:70` returns `AlreadyInOrganizationException` if an Organization already exists, and legacy scripts (`verify-m2.sh`, `verify-m8.sh`) plus 3 curated scenarios (`m2-cross-account-assume-role`, `m2-scp-locks-out-workload`, `m5-sap-org-ou-move-scp-quarantine`) call `CreateOrganization` after starting a session. Therefore `StartSessionRequest.BootstrapOrg` MUST default to `false` on raw API calls (and always `false` for curated scenarios unless explicitly requested), while `apps/arena-web` Free Sandbox UI defaults the checkbox *"Initialize AWS Organization & Access Portal"* to `true` (`bootstrap_org: true`). **Pinned by:** `backend/internal/bff/access_portal_m20_test.go` and `apps/arena-web/src/__tests__/M20BootstrapOrg.test.tsx` (Task 4).
 
 ## File Structure Map
 
@@ -60,6 +61,7 @@ Probed against `aws-arena/aws-emulator:local --auth off` using host AWS CLI v2.4
 | Gateway & Registry | `backend/internal/gateway/{protocol_m20,protocol_m20_test}.go` | `registry/capabilities.yaml`, `backend/internal/gateway/{protocol,gateway,role_sync}.go`, `backend/internal/bff/bff.go` |
 | EC2 Reachability & RAM | `backend/internal/ec2cp/{network_insights,network_insights_test,ram_sharing_test}.go` | `backend/internal/ec2cp/{service,ebs,store,vpc,ec2,tgw}.go` |
 | IAM Identity Center | `backend/internal/sso/{model,store,service,identitystore,sso_test}.go`, `backend/internal/iam/eval_path_m20_test.go` | `backend/internal/iam/{eval,service}.go`, `backend/cmd/aws-arena/main.go` |
+| Auto-Org & Access Portal | `backend/internal/bff/{access_portal,access_portal_m20_test}.go`, `apps/console-web/src/pages/AccessPortalPage.tsx`, `apps/console-web/src/__tests__/M20AccessPortal.test.tsx`, `apps/arena-web/src/__tests__/M20BootstrapOrg.test.tsx` | `backend/internal/arena/session.go`, `backend/internal/bff/bff.go`, `backend/cmd/aws-arena/main.go`, `apps/console-web/src/{api.ts,App.tsx,context/ConsoleContext.tsx,components/AwsTopHeader.tsx,hooks/useConsoleEvents.tsx}`, `apps/arena-web/src/{api.ts,App.tsx,components/ActiveSessionView.tsx}` |
 | Billing / CE / Budgets | `backend/internal/billing/{model,store,estimator,service,billing_test}.go` | `backend/internal/bff/home_widgets.go`, `backend/cmd/aws-arena/main.go` |
 | Resource Groups & Tags | `backend/internal/resgroups/{model,store,aggregator,service,resgroups_test}.go` | `backend/cmd/aws-arena/main.go` |
 | AWS RAM | `backend/internal/ram/{model,store,service,ram_test}.go` | `backend/cmd/aws-arena/main.go` |
@@ -216,14 +218,14 @@ CREATE TABLE IF NOT EXISTS sechub_state (
 ```
 
 - [ ] **Step 1: Write failing tests**
-  - `backend/internal/db/m20_test.go`: `TestMigrateV2ToV3AndRejectsFutureVersion` (seed v2 DB, reopen, assert `user_version == 3`, all 11 tables exist, `len(sessionScopedEphemeralTables) == 41`, `PurgeSessionData` clears new tables; set `user_version = 99`, reopen must fail before DDL).
+  - `backend/internal/db/m20_test.go`: `TestMigrateV2ToV3AndRejectsFutureVersion` (seed v2 DB, reopen, assert `user_version == 3`, all 11 tables exist, `sessions.bootstrap_org` column exists with default `0`, `len(sessionScopedEphemeralTables) == 41`, `PurgeSessionData` clears new tables; set `user_version = 99`, reopen must fail before DDL).
   - `backend/internal/arena/m20_snapshot_test.go`: `TestSnapshotV2RestoresOntoV3AndV3RoundTrip` (restore a crafted v2 snapshot clearing new v3 tables; create v3 snapshot containing rows in `sso_instances` and `billing_budgets`, delete rows, restore, assert rows restored).
   - `backend/internal/gateway/protocol_m20_test.go`: `TestClassifyM20RESTAndDualSES` (table-driven tests for `appsync`, `pipes`, `ses` v1 Query `VerifyEmailIdentity` vs v2 REST `POST /v2/email/identities`, `kafka` `/api/v2/clusters` & `/v1/configurations`, `mq` `/v1/brokers`, `batch` `/v1/submitjob`, `appconfig` `/applications`, `resource-groups` `/groups-list` & `/resources/{arn}/tags`, `ram` `/createresourceshare`, `securityhub` `/accounts` & `PATCH /standards/control/<escaped-arn>`, `tagging` prefix → `tag:GetResources`, and `isGlobalService` returning true for `ce`, `budgets`, `billing`, `freetier`).
 - [ ] **Step 2: Run tests to verify failure**
   - Run: `cd backend && go test -count=1 -race ./internal/db ./internal/arena ./internal/gateway`
   - Expected: FAIL (`CurrentSchemaVersion` is 2, classifiers undefined).
 - [ ] **Step 3: Implement schema v3, snapshot v3, `gateway/protocol_m20.go`, global guards, `role_sync.go`, `bff.go` aliases, and `registry/capabilities.yaml`**
-  - Update `db/schema.go`, `db/migrations.go` (`CurrentSchemaVersion = 3`, `migrateV2ToV3`), `db/db.go` (`sessionScopedEphemeralTables` += 11 tables).
+  - Update `db/schema.go` (add the 11 new tables + `bootstrap_org INTEGER NOT NULL DEFAULT 0` on `sessions`), `db/migrations.go` (`CurrentSchemaVersion = 3`, `migrateV2ToV3` with guarded `ALTER TABLE sessions ADD COLUMN bootstrap_org INTEGER NOT NULL DEFAULT 0`), `db/db.go` (`sessionScopedEphemeralTables` += 11 tables).
   - Update `arena/snapshot.go` (`SnapshotSchemaVersion = 3`, `snapshotControlPlaneTables` += 11 tables).
   - Implement `gateway/protocol_m20.go` (`classifyAppSync`, `classifyPipes`, `classifySESv2`, `classifyKafka`, `classifyMQ`, `classifyBatch`, `classifyAppConfig`, `classifyResourceGroups`, `classifyRAM`, `classifySecurityHub` using `r.URL.EscapedPath()` for `%2F` ARNs). Wire in `protocol.go` AFTER Query/XML check; add `case "tagging": return "tag"` in `iamActionPrefix`.
   - Add `"ce"`, `"budgets"`, `"billing"`, `"freetier"` to `isGlobalService` (`gateway.go:1523-1530`).
@@ -283,7 +285,7 @@ CREATE TABLE IF NOT EXISTS sechub_state (
 **Interfaces:**
 - Consumes: `db.Store`, `iam.Store`, `iam.Evaluator`, `orgs.Store`, `sts.Service`, `iam.LookupAWSManagedPolicy`.
 - Produces:
-  - `sso.NewService(store *db.Store, iamStore *iam.Store, eval *iam.Evaluator, orgsStore *orgs.Store) *sso.Service` implementing `gateway.ServiceHandler` for both `"sso"` (`SWBExternalService.*`) and `"identitystore"` (`AWSIdentityStore.*`) — or separate `IdentityStoreHandler()` method.
+  - `sso.NewService(store *db.Store, iamStore *iam.Store, eval *iam.Evaluator, orgsStore *orgs.Store) *sso.Service` implementing `gateway.ServiceHandler` for both `"sso"` (`SWBExternalService.*`) and `"identitystore"` (`AWSIdentityStore.*`) — plus `EnsureDefaultInstance(ctx context.Context, sessionID string) (*Instance, error)` (idempotent; consumed by Task 4).
   - IAM `eval.go:collectIdentityDocs` fallback: when `snap.principals[lookupARN]` misses on an `assumed-role` ARN, match `(p.AccountID == acct && p.Kind == "role" && p.Name == roleName)` so `/aws-reserved/sso.amazonaws.com/AWSReservedSSO_<Name>_<8hex>` roles evaluate identically to AWS.
 
 - [ ] **Step 1: Write failing tests**
@@ -305,7 +307,62 @@ CREATE TABLE IF NOT EXISTS sechub_state (
 
 ---
 
-### Task 4: Billing, Cost Explorer & Budgets (`backend/internal/billing/`)
+### Task 4: Auto-Bootstrap AWS Organization & AWS Access Portal (`#portal`)
+
+**Files:**
+- Modify: `backend/internal/arena/session.go` (`StartSessionRequest.BootstrapOrg`, `Session.BootstrapOrg`, persist/load `bootstrap_org` in `INSERT`/`SELECT`/`scanFullSession`)
+- Modify: `backend/cmd/aws-arena/main.go` (in `runner.OnSessionStarted`, when `sess.BootstrapOrg`, call `orgsSvc.CreateOrganization(ctx, sess.ID, sess.AccountID, "ALL")` + `ssoSvc.EnsureDefaultInstance(ctx, sess.ID)` with default user `arena-admin` and default Permission Set `AdministratorAccess` assigned to the management account)
+- Create: `backend/internal/bff/access_portal.go`
+- Modify: `backend/internal/bff/bff.go` (add `"access_portal": sess.BootstrapOrg` and `"organization_id"` to `GET /api/console/session`; mount `GET /api/console/access-portal` and `POST /api/console/access-portal/credentials`)
+- Modify: `apps/arena-web/src/{api.ts,App.tsx,components/ActiveSessionView.tsx}` (add `bootstrap_org` to `Session` and `startSession`; checkbox *"Initialize AWS Organization & Access Portal"* checked by default in Free Sandbox; `AWS Access Portal` badge in `ActiveSessionView`)
+- Create: `apps/console-web/src/pages/AccessPortalPage.tsx`
+- Modify: `apps/console-web/src/{api.ts,App.tsx,context/ConsoleContext.tsx,components/AwsTopHeader.tsx,hooks/useConsoleEvents.tsx}`
+- Test: `backend/internal/bff/access_portal_m20_test.go` (new), `apps/console-web/src/__tests__/M20AccessPortal.test.tsx` (new), `apps/arena-web/src/__tests__/M20BootstrapOrg.test.tsx` (new)
+
+**Interfaces:**
+- Consumes: `orgs.Service`, `controltower.Service`, `sso.Service` (`EnsureDefaultInstance`, `ListInstances`, `ListPermissionSets`, `ListAccountAssignments`), `iam.Store`, `sts.Service`, `gateway.Gateway`.
+- Produces:
+  - `GET /api/console/access-portal` returning:
+    `{ organization: { id, arn, master_account_id, feature_set } | null, identity_store_id, portal_user, landing_zone: { status, regions } | null, accounts: [{ id, name, email, status, parent_id, ou_path, control_tower_governed, enabled_controls_count, scps: string[], profiles: [{ role_name, display_name, role_arn, source: "management"|"org"|"sso"|"iam", permission_set_arn?, managed_policies?: string[] }] }] }`
+    Always evaluates using `DefaultCaller(sess.ID)` (management/portal identity) so returning to `#portal` while assumed into a restricted member account still displays all org accounts and allows switching. Never exposes secrets.
+  - `POST /api/console/access-portal/credentials` accepting `{ account_id, role_arn, role_name }` and returning `{ account_id, principal_arn, access_key_id, secret_access_key, session_token?, expires_at, cli_env, credentials_ini }` via Gateway `sts:AssumeRole` (`from_management: true`) without overwriting the active `arena_console_ak` cookie.
+  - Hash route `#portal` (`{ service: "portal", view: "accounts" }`); when `window.location.hash` is empty AND `session.access_portal === true`, `App.tsx` renders `<AccessPortalPage />` (standalone portal chrome, no service sidebar) as the Console entry screen; when `session.access_portal` is falsy/undefined, empty hash continues to render `<HomePage />` (preserving 100% of existing `console-web` tests).
+  - `AwsTopHeader.tsx` account menu adds **"AWS access portal"** item navigating to `#portal` so users can configure Control Tower / Organizations / SSO and immediately return to see newly enrolled accounts (`Log Archive`, `Audit`, custom accounts), OUs (`Security`, `Sandbox`), active guardrails/SCPs, and provisioned `AWSReservedSSO_*` profiles.
+  - `useConsoleEvents.tsx` invalidates `["console", "access-portal"]` on `organizations`, `controltower`, `sso`, and `iam` resource changes.
+
+- [ ] **Step 1: Write failing tests**
+  - `backend/internal/bff/access_portal_m20_test.go`:
+    - `TestBootstrapOrgCreatesOrgAndSSOInstanceOnlyWhenEnabled` (`bootstrap_org: true` creates Organization + default SSO instance + `arena-admin` user + `AdministratorAccess` permission set; `bootstrap_org: false` leaves Organization uncreated so legacy `CreateOrganization` calls succeed).
+    - `TestAccessPortalReflectsControlTowerAndSSOProfiles` (start with `bootstrap_org: true`, run `controltower.CreateLandingZone`, create an `sso` account assignment for `Audit` account → `GET /api/console/access-portal` returns `Management` (`Root`), `Log Archive` (`Root / Security`, `control_tower_governed: true`), and `Audit` (`Root / Security`, `control_tower_governed: true`) with `OrganizationAccountAccessRole`, `AWSReservedSSO_*` profile, enabled controls count, and attached SCP names — even when the caller cookie is switched to a restricted member role!).
+    - `TestAccessPortalCredentialsDoesNotOverwriteCookie` (`POST /api/console/access-portal/credentials` returns temporary `ASIA*` creds, `cli_env`, and `credentials_ini` via Gateway `sts:AssumeRole` without setting/mutating `arena_console_ak`).
+  - `apps/console-web/src/__tests__/M20AccessPortal.test.tsx`:
+    - Empty hash + `session.access_portal: true` renders `AccessPortalPage` (not `HomePage`); expanding an account shows OU path, Control Tower badge, SCP list, and IAM/SSO profiles.
+    - Clicking `"Management console"` calls `POST /api/console/switch-role` and navigates to `#home`.
+    - Clicking `"Access keys"` calls `POST /api/console/access-portal/credentials` and opens modal displaying `cli_env` and `~/.aws/credentials` INI block.
+    - `AwsTopHeader` `"AWS access portal"` menu item navigates back to `#portal`.
+    - Empty hash + `session.access_portal` falsy/undefined continues to render `HomePage`.
+  - `apps/arena-web/src/__tests__/M20BootstrapOrg.test.tsx`:
+    - Free Sandbox checkbox *"Initialize AWS Organization & Access Portal"* defaults to checked and sends `bootstrap_org: true` in `POST /api/arena/sessions`; unchecking sends `bootstrap_org: false`; `ActiveSessionView` displays `AWS Access Portal` badge when `session.bootstrap_org` is true.
+- [ ] **Step 2: Run tests to verify failure**
+  - Run: `cd backend && go test -count=1 -race ./internal/bff -run TestAccessPortal\|TestBootstrapOrg`
+  - Expected: FAIL (`BootstrapOrg` and `/api/console/access-portal` undefined).
+- [ ] **Step 3: Implement backend bootstrap + BFF endpoints + `arena-web` toggle + `console-web` `AccessPortalPage`**
+  - Persist `bootstrap_org` in `arena/session.go` (`StartSessionRequest`, `Session`, `INSERT`/`SELECT`/`scanFullSession`). Note: default `false` on raw API calls and curated scenarios.
+  - Add `EnsureDefaultInstance(ctx, sid)` helper on `sso.Service` (idempotent; seeds instance, `arena-admin` user, and `AdministratorAccess` permission set assigned to management account). Invoke `orgsSvc.CreateOrganization` + `ssoSvc.EnsureDefaultInstance` in `runner.OnSessionStarted` (`main.go`) when `sess.BootstrapOrg` is true.
+  - Implement `backend/internal/bff/access_portal.go` (`GET /api/console/access-portal` and `POST /api/console/access-portal/credentials`) and wire `"access_portal"` + `"organization_id"` into `GET /api/console/session`.
+  - Update `apps/arena-web/src/{api.ts,App.tsx,components/ActiveSessionView.tsx}`.
+  - Create `apps/console-web/src/pages/AccessPortalPage.tsx` (AWS Access Portal layout: header, search bar, expandable account cards with OU/Control Tower/SCP badges, profile rows with `"Management console"` + `"Access keys"` modal, plus quick links to Organizations / Control Tower / IAM Identity Center) and wire `#portal` in `ConsoleContext.tsx`, `App.tsx`, `AwsTopHeader.tsx`, and `useConsoleEvents.tsx`.
+- [ ] **Step 4: Run tests & builds to verify pass**
+  - Run: `cd backend && go test -count=1 -race ./internal/arena/... ./internal/bff/... ./internal/sso/... ./cmd/aws-arena/... && CGO_ENABLED=0 go build ./...`
+  - Run: `cd apps/console-web && PATH="/opt/homebrew/opt/node@22/bin:$PATH" npx tsc --noEmit && PATH="/opt/homebrew/opt/node@22/bin:$PATH" npx vitest run --testTimeout=30000 src/__tests__/M20AccessPortal.test.tsx && PATH="/opt/homebrew/opt/node@22/bin:$PATH" npm run build`
+  - Run: `cd apps/arena-web && PATH="/opt/homebrew/opt/node@22/bin:$PATH" npx tsc --noEmit && PATH="/opt/homebrew/opt/node@22/bin:$PATH" npx vitest run --testTimeout=30000 && PATH="/opt/homebrew/opt/node@22/bin:$PATH" npm run build`
+  - Expected: PASS.
+- [ ] **Step 5: Commit**
+  - `git commit -m "feat(m20): auto-bootstrap AWS Organization and add AWS Access Portal entry screen"`
+
+---
+
+### Task 5: Billing, Cost Explorer & Budgets (`backend/internal/billing/`)
 
 **Files:**
 - Create: `backend/internal/billing/{model,store,estimator,service,billing_test}.go`
@@ -338,7 +395,7 @@ CREATE TABLE IF NOT EXISTS sechub_state (
 
 ---
 
-### Task 5: Resource Groups & Tag Editor (`backend/internal/resgroups/`)
+### Task 6: Resource Groups & Tag Editor (`backend/internal/resgroups/`)
 
 **Files:**
 - Create: `backend/internal/resgroups/{model,store,aggregator,service,resgroups_test}.go`
@@ -368,7 +425,7 @@ CREATE TABLE IF NOT EXISTS sechub_state (
 
 ---
 
-### Task 6: AWS RAM (`backend/internal/ram/`) + Real Cross-Account Subnet & TGW Sharing in `ec2cp`
+### Task 7: AWS RAM (`backend/internal/ram/`) + Real Cross-Account Subnet & TGW Sharing in `ec2cp`
 
 **Files:**
 - Create: `backend/internal/ram/{model,store,service,ram_test}.go`
@@ -410,7 +467,7 @@ CREATE TABLE IF NOT EXISTS sechub_state (
 
 ---
 
-### Task 7: AWS Security Hub (`backend/internal/securityhub/`)
+### Task 8: AWS Security Hub (`backend/internal/securityhub/`)
 
 **Files:**
 - Create: `backend/internal/securityhub/{model,store,controls,service,securityhub_test}.go`
@@ -443,7 +500,7 @@ CREATE TABLE IF NOT EXISTS sechub_state (
 
 ---
 
-### Task 8: Official AWS Icons (`07312026`), Service Catalog, Routing, Help & SSE Wiring (`apps/console-web`)
+### Task 9: Official AWS Icons (`07312026`), Service Catalog, Routing, Help & SSE Wiring (`apps/console-web`)
 
 **Files:**
 - Modify: `scripts/sync-aws-icons.mjs`
@@ -486,13 +543,13 @@ CREATE TABLE IF NOT EXISTS sechub_state (
   - Add navigation footer links in `HomeBoardWidgets.tsx` (`cost-and-usage` → `#billing/cost-explorer`, `#billing/budgets`; `security` → `#securityhub/findings`), keeping exact headings `"Cost and usage"` and `"Security"`.
 - [ ] **Step 3: Run icon, chrome, home-board & TS checks**
   - Run: `cd apps/console-web && PATH="/opt/homebrew/opt/node@22/bin:$PATH" npx tsc --noEmit && PATH="/opt/homebrew/opt/node@22/bin:$PATH" npx vitest run --testTimeout=30000 src/__tests__/M16IconsAndTheme.test.tsx src/__tests__/M16ConsoleHomeBoard.test.tsx src/__tests__/M6VisualPolish.test.tsx`
-  - Expected: PASS (note: if `App.tsx` switch needs stub cases or if Task 9/10 run immediately after, add temporary route stubs or verify after Tasks 9–10).
+  - Expected: PASS (note: if `App.tsx` switch needs stub cases or if Task 10/11 run immediately after, add temporary route stubs or verify after Tasks 10–11).
 - [ ] **Step 4: Commit**
   - `git commit -m "feat(m20): sync 13 official AWS icons and register M20 catalog, help, SSE, and Home links"`
 
 ---
 
-### Task 9: Console UI Part A — 10 Emulator-Backed Services (`apps/console-web`)
+### Task 10: Console UI Part A — 10 Emulator-Backed Services (`apps/console-web`)
 
 **Files:**
 - Create: `apps/console-web/src/pages/{AppSyncPage,SESPage,MSKPage,MQPage,CodeDeployPage,BatchPage,RedshiftPage,AppConfigPage}.tsx`
@@ -523,7 +580,7 @@ CREATE TABLE IF NOT EXISTS sechub_state (
 
 ---
 
-### Task 10: Console UI Part B — 6 Go-Native Services (`apps/console-web`)
+### Task 11: Console UI Part B — 6 Go-Native Services (`apps/console-web`)
 
 **Files:**
 - Create: `apps/console-web/src/components/ReachabilityAnalyzerPanel.tsx`
@@ -554,28 +611,34 @@ CREATE TABLE IF NOT EXISTS sechub_state (
 
 ---
 
-### Task 11: Live E2E `scripts/verify-m20.sh`, Final `pro` Review, Full Regression & Handoff
+### Task 12: Live E2E `scripts/verify-m20.sh`, Final `pro` Review, Full Regression & Handoff
 
 **Files:**
 - Create: `scripts/verify-m20.sh` (executable, `chmod +x`, `bash -n` verified)
 
 **Live E2E Checks in `scripts/verify-m20.sh`:**
 1. Start stack via `setup.sh -y`; wait for `:8080`, `:4566`, `:4567`, `:8443`, `/api/arena/scenarios`.
-2. Verify SQLite `journal_mode=wal`, `user_version=3`, and existence of all 11 new M20 tables.
+2. Verify SQLite `journal_mode=wal`, `user_version=3`, `sessions.bootstrap_org`, and existence of all 11 new M20 tables.
 3. Verify `/api/arena/registry` exposes all 16 new M20 services (and `apps/console-web` renders 57 top-level `SERVICE_CATALOG` services + 3 new native sub-views: `#eventbridge/pipes`, `#route53/resolver`, `#vpc/reachability-analyzer`).
-4. Start a persistent sandbox session (`111111111111`, `us-east-1`).
-5. **10 Emulator Services Live CRUD via Gateway + IAM Deny / `audit_events` proof:**
+4. Start a persistent sandbox session (`111111111111`, `us-east-1`, `bootstrap_org: true`).
+5. **Auto-Bootstrap AWS Organization & AWS Access Portal E2E:**
+   - Assert `GET /api/console/session` returns `access_portal: true` and `organization_id != ""`.
+   - Assert `GET /api/console/access-portal` lists `Management` (`Root`) with `ArenaAdmin` profile.
+   - Configure Control Tower Landing Zone (`POST /api/console/controltower/landing-zone` or `controltower:CreateLandingZone`).
+   - Re-query `GET /api/console/access-portal` and assert `Log Archive` and `Audit` appear under `Root / Security` with `control_tower_governed: true`, `OrganizationAccountAccessRole`, and active guardrails.
+   - Call `POST /api/console/access-portal/credentials` for the `Audit` account and verify temporary `ASIA*` creds + `cli_env` + `credentials_ini` are returned without modifying the active cookie.
+6. **10 Emulator Services Live CRUD via Gateway + IAM Deny / `audit_events` proof:**
    - `appsync`, `pipes`, `sesv2`, `kafka`, `mq`, `route53resolver`, `deploy` (`codedeploy`), `batch`, `redshift`, `appconfig` (create/list/describe matching empirical probe quirks).
    - Verify explicit Deny on `appsync:ListGraphqlApis`, `ce:GetCostAndUsage`, `securityhub:GetFindings` writes real `audit_events` rows (`allowed=0`, `source=explicit_deny`).
-6. **6 Go-Native Services Live E2E:**
+7. **6 Go-Native Services Live E2E:**
    - **Reachability Analyzer:** create 2 instances/subnets with blocking SG → `networkPathFound == false` → authorize ingress → re-run → `true`.
-   - **IAM Identity Center:** create user, permission set (`ReadOnlyAccess`), assign to member account → verify `AWSReservedSSO_*` role exists & `sts assume-role` succeeds → allowed read / denied write.
+   - **IAM Identity Center:** create user, permission set (`ReadOnlyAccess`), assign to member account → verify `AWSReservedSSO_*` role exists & `sts assume-role` succeeds → allowed read / denied write (and appears in `GET /api/console/access-portal`).
    - **Billing / CE / Budgets:** `ce get-cost-and-usage` returns live cost > 0; `budgets create-budget` + `describe-budgets` reflects actual spend.
    - **Resource Groups & Tag Editor:** `resourcegroupstaggingapi get-resources` returns cross-store EC2 + IAM + Lambda + overlay S3 ARN; `resource-groups create-group` + `list-group-resources` filters accurately.
-   - **AWS RAM:** create member account via Organizations, share subnet + TGW via RAM → assume member role → member sees shared subnet & attaches VPC to shared TGW cleanly.
+   - **AWS RAM:** share subnet + TGW via RAM to a member account → assume member role → member sees shared subnet & attaches VPC to shared TGW cleanly.
    - **Security Hub:** `enable-security-hub`, open SG port 22 `0.0.0.0/0` → `get-findings` shows `FAILED` → revoke rule → `PASSED`.
-7. **Persistent Snapshot v3 Round-Trip:** take snapshot → mutate M20 resources → restore snapshot → confirm M20 v3 tables restored accurately.
-8. Destroy session, stop core via `./setup.sh --stop`, assert `containers=0 networks=0 volumes=0 images=0 kind_clusters=0`.
+8. **Persistent Snapshot v3 Round-Trip:** take snapshot → mutate M20 resources → restore snapshot → confirm M20 v3 tables restored accurately.
+9. Destroy session, stop core via `./setup.sh --stop`, assert `containers=0 networks=0 volumes=0 images=0 kind_clusters=0`.
 
 - [ ] **Step 1: Author & commit `scripts/verify-m20.sh`** (`chmod +x`, `bash -n`, Python heredoc AST check).
 - [ ] **Step 2: Run final whole-branch `pro` review on `git diff main..HEAD`** → single consolidated fix wave (if needed) → single scoped `flash` re-review.
