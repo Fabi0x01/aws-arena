@@ -39,7 +39,7 @@ func (s *Store) PutRepo(ctx context.Context, sid string, r Repository) error {
 
 func (s *Store) GetRepo(ctx context.Context, sid, acct, reg, name string) (Repository, bool, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx, `
+	err := s.db.ReadDB().QueryRowContext(ctx, `
 		SELECT data_json FROM ecr_repositories
 		WHERE session_id=? AND account_id=? AND region=? AND name=?`,
 		sid, acct, reg, name,
@@ -78,7 +78,7 @@ func (s *Store) FindRepoByAccountAndName(ctx context.Context, sid, acct, preferr
 		}
 	}
 	var raw, reg string
-	err := s.db.DB().QueryRowContext(ctx, `
+	err := s.db.ReadDB().QueryRowContext(ctx, `
 		SELECT region, data_json FROM ecr_repositories
 		WHERE session_id=? AND account_id=? AND name=?
 		ORDER BY updated_at DESC LIMIT 1`,
@@ -103,12 +103,12 @@ func (s *Store) ListRepos(ctx context.Context, sid, acct, reg string) ([]Reposit
 		err  error
 	)
 	if reg != "" {
-		rows, err = s.db.DB().QueryContext(ctx, `
+		rows, err = s.db.ReadDB().QueryContext(ctx, `
 			SELECT region, data_json FROM ecr_repositories
 			WHERE session_id=? AND account_id=? AND region=?
 			ORDER BY name`, sid, acct, reg)
 	} else {
-		rows, err = s.db.DB().QueryContext(ctx, `
+		rows, err = s.db.ReadDB().QueryContext(ctx, `
 			SELECT region, data_json FROM ecr_repositories
 			WHERE session_id=? AND account_id=?
 			ORDER BY name`, sid, acct)
@@ -179,7 +179,7 @@ func (s *Store) PutImage(ctx context.Context, sid, acct, reg, repoName, digest, 
 }
 
 func (s *Store) LookupImageDigestByTag(ctx context.Context, sid, acct, reg, repoName, tag string) (digest string, mediaType string, found bool, err error) {
-	err = s.db.DB().QueryRowContext(ctx, `
+	err = s.db.ReadDB().QueryRowContext(ctx, `
 		SELECT digest, media_type FROM ecr_images
 		WHERE session_id=? AND account_id=? AND region=? AND repo_name=? AND tag=?
 		LIMIT 1`, sid, acct, reg, repoName, tag,
@@ -194,7 +194,7 @@ func (s *Store) LookupImageDigestByTag(ctx context.Context, sid, acct, reg, repo
 }
 
 func (s *Store) LookupImageByDigest(ctx context.Context, sid, acct, reg, repoName, digest string) (mediaType string, found bool, err error) {
-	err = s.db.DB().QueryRowContext(ctx, `
+	err = s.db.ReadDB().QueryRowContext(ctx, `
 		SELECT media_type FROM ecr_images
 		WHERE session_id=? AND account_id=? AND region=? AND repo_name=? AND digest=?
 		LIMIT 1`, sid, acct, reg, repoName, digest,
@@ -209,7 +209,7 @@ func (s *Store) LookupImageByDigest(ctx context.Context, sid, acct, reg, repoNam
 }
 
 func (s *Store) ListImageIdentifiers(ctx context.Context, sid, acct, reg, repoName string) ([]ImageIdentifier, error) {
-	rows, err := s.db.DB().QueryContext(ctx, `
+	rows, err := s.db.ReadDB().QueryContext(ctx, `
 		SELECT digest, tag FROM ecr_images
 		WHERE session_id=? AND account_id=? AND region=? AND repo_name=?
 		ORDER BY pushed_at DESC`, sid, acct, reg, repoName)
@@ -229,7 +229,7 @@ func (s *Store) ListImageIdentifiers(ctx context.Context, sid, acct, reg, repoNa
 }
 
 func (s *Store) ListTagsForDigest(ctx context.Context, sid, acct, reg, repoName, digest string) ([]string, error) {
-	rows, err := s.db.DB().QueryContext(ctx, `
+	rows, err := s.db.ReadDB().QueryContext(ctx, `
 		SELECT tag FROM ecr_images
 		WHERE session_id=? AND account_id=? AND region=? AND repo_name=? AND digest=? AND tag<>''
 		ORDER BY tag ASC`, sid, acct, reg, repoName, digest)
@@ -249,7 +249,7 @@ func (s *Store) ListTagsForDigest(ctx context.Context, sid, acct, reg, repoName,
 }
 
 func (s *Store) ListImagesGrouped(ctx context.Context, sid, acct, reg, repoName string) ([]ImageRecord, error) {
-	rows, err := s.db.DB().QueryContext(ctx, `
+	rows, err := s.db.ReadDB().QueryContext(ctx, `
 		SELECT digest, tag, media_type, size_bytes, data_json FROM ecr_images
 		WHERE session_id=? AND account_id=? AND region=? AND repo_name=?
 		ORDER BY pushed_at DESC`, sid, acct, reg, repoName)
@@ -300,7 +300,7 @@ func (s *Store) ListImagesGrouped(ctx context.Context, sid, acct, reg, repoName 
 }
 
 func (s *Store) DeleteImageTag(ctx context.Context, sid, acct, reg, repoName, tag string) (deletedDigest string, ok bool, err error) {
-	err = s.db.DB().QueryRowContext(ctx, `
+	err = s.db.ReadDB().QueryRowContext(ctx, `
 		SELECT digest FROM ecr_images
 		WHERE session_id=? AND account_id=? AND region=? AND repo_name=? AND tag=? LIMIT 1`,
 		sid, acct, reg, repoName, tag,
@@ -331,7 +331,7 @@ func (s *Store) DeleteImageDigest(ctx context.Context, sid, acct, reg, repoName,
 }
 
 func (s *Store) UpdateImageScan(ctx context.Context, sid, acct, reg, repoName, digest string, status ImageScanStatus, findings ImageScanFindings) error {
-	rows, err := s.db.DB().QueryContext(ctx, `
+	rows, err := s.db.ReadDB().QueryContext(ctx, `
 		SELECT tag, data_json FROM ecr_images
 		WHERE session_id=? AND account_id=? AND region=? AND repo_name=? AND digest=?`,
 		sid, acct, reg, repoName, digest)
@@ -388,7 +388,7 @@ func (s *Store) UpdateImageScan(ctx context.Context, sid, acct, reg, repoName, d
 
 func (s *Store) GetImageScan(ctx context.Context, sid, acct, reg, repoName, digest string) (*ImageScanStatus, *ImageScanFindings, bool, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx, `
+	err := s.db.ReadDB().QueryRowContext(ctx, `
 		SELECT data_json FROM ecr_images
 		WHERE session_id=? AND account_id=? AND region=? AND repo_name=? AND digest=?
 		ORDER BY CASE WHEN data_json LIKE '%"imageScanStatus":%' THEN 0 ELSE 1 END, pushed_at DESC
@@ -409,7 +409,7 @@ func (s *Store) GetImageScan(ctx context.Context, sid, acct, reg, repoName, dige
 
 func (s *Store) CountImages(ctx context.Context, sid, acct, reg, repoName string) (int, error) {
 	var n int
-	err := s.db.DB().QueryRowContext(ctx, `
+	err := s.db.ReadDB().QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM ecr_images
 		WHERE session_id=? AND account_id=? AND region=? AND repo_name=?`,
 		sid, acct, reg, repoName,

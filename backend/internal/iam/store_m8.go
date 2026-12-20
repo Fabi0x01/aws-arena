@@ -96,7 +96,7 @@ func (s *Store) ensureV1PolicyVersion(ctx context.Context, sessionID, policyARN 
 		return nil, err
 	}
 	var cnt int
-	_ = s.db.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM iam_policy_versions WHERE session_id=? AND policy_arn=?`, sessionID, policyARN).Scan(&cnt)
+	_ = s.db.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM iam_policy_versions WHERE session_id=? AND policy_arn=?`, sessionID, policyARN).Scan(&cnt)
 	if cnt == 0 {
 		raw, _ := json.Marshal(pol.Document)
 		_, _ = s.db.DB().ExecContext(ctx,
@@ -121,7 +121,7 @@ func (s *Store) ListPolicyVersions(ctx context.Context, sessionID, policyARN str
 	if pol == nil {
 		return nil, nil
 	}
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT version_id, document_json, is_default, created_at FROM iam_policy_versions WHERE session_id=? AND policy_arn=?`,
 		sessionID, policyARN)
 	if err != nil {

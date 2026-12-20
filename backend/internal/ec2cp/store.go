@@ -58,7 +58,7 @@ func (s *Store) Put(ctx context.Context, sessionID, accountID, region, kind, id 
 
 func (s *Store) Get(ctx context.Context, sessionID, kind, id string, out any) (bool, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM ec2_resources WHERE session_id=? AND kind=? AND id=?`,
 		sessionID, kind, id,
 	).Scan(&raw)
@@ -80,7 +80,7 @@ func (s *Store) Delete(ctx context.Context, sessionID, kind, id string) error {
 }
 
 func (s *Store) ListRawByAccount(ctx context.Context, sessionID, accountID, kind string) ([]json.RawMessage, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT data_json FROM ec2_resources WHERE session_id=? AND account_id=? AND kind=?`,
 		sessionID, accountID, kind,
 	)
@@ -115,7 +115,7 @@ func ListTypedByAccount[T any](ctx context.Context, s *Store, sessionID, account
 }
 
 func (s *Store) ListRaw(ctx context.Context, sessionID, kind string) ([]json.RawMessage, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT data_json FROM ec2_resources WHERE session_id=? AND kind=?`,
 		sessionID, kind,
 	)

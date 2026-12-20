@@ -62,7 +62,7 @@ func (s *Store) Put(ctx context.Context, sid, acct, reg, kind, id string, val an
 
 func (s *Store) Get(ctx context.Context, sid, kind, id string, out any) (bool, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM elbv2_resources WHERE session_id=? AND kind=? AND id=?`,
 		sid, kind, id,
 	).Scan(&raw)
@@ -87,10 +87,10 @@ func ListByAccount[T any](ctx context.Context, s *Store, sid, acct, kind string)
 	var rows *sql.Rows
 	var err error
 	if acct == "" {
-		rows, err = s.db.DB().QueryContext(ctx,
+		rows, err = s.db.ReadDB().QueryContext(ctx,
 			`SELECT data_json FROM elbv2_resources WHERE session_id=? AND kind=? ORDER BY id`, sid, kind)
 	} else {
-		rows, err = s.db.DB().QueryContext(ctx,
+		rows, err = s.db.ReadDB().QueryContext(ctx,
 			`SELECT data_json FROM elbv2_resources WHERE session_id=? AND account_id=? AND kind=? ORDER BY id`, sid, acct, kind)
 	}
 	if err != nil {

@@ -49,7 +49,7 @@ func (s *Store) RemoveTags(ctx context.Context, sessionID, resourceID string, ke
 }
 
 func (s *Store) ListTags(ctx context.Context, sessionID, resourceID string) ([]Tag, error) {
-	rows, err := s.db.DB().QueryContext(ctx, `SELECT key, value FROM org_tags WHERE session_id=? AND resource_id=? ORDER BY key`, sessionID, resourceID)
+	rows, err := s.db.ReadDB().QueryContext(ctx, `SELECT key, value FROM org_tags WHERE session_id=? AND resource_id=? ORDER BY key`, sessionID, resourceID)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +65,7 @@ func (s *Store) ListTags(ctx context.Context, sessionID, resourceID string) ([]T
 }
 
 func (s *Store) ListAllTags(ctx context.Context, sessionID string) (map[string][]Tag, error) {
-	rows, err := s.db.DB().QueryContext(ctx, `SELECT resource_id, key, value FROM org_tags WHERE session_id=? ORDER BY resource_id, key`, sessionID)
+	rows, err := s.db.ReadDB().QueryContext(ctx, `SELECT resource_id, key, value FROM org_tags WHERE session_id=? ORDER BY resource_id, key`, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +106,7 @@ func (s *Store) ListDelegatedAdmins(ctx context.Context, sessionID, servicePrinc
 		args = append(args, servicePrincipal)
 	}
 	q += ` ORDER BY account_id, service_principal`
-	rows, err := s.db.DB().QueryContext(ctx, q, args...)
+	rows, err := s.db.ReadDB().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

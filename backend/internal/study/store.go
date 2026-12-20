@@ -124,7 +124,7 @@ func (s *Service) loadAllCardStates(ctx context.Context) (map[string]CardState, 
 	if s == nil || s.db == nil {
 		return out, nil
 	}
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT card_id, stability, difficulty, elapsed_days, scheduled_days, reps, lapses, state, due_at, last_review_at
 		 FROM fsrs_cards`)
 	if err != nil {
@@ -146,10 +146,12 @@ func (s *Service) countReviewedToday(ctx context.Context, now time.Time) (int, e
 	if s == nil || s.db == nil {
 		return 0, nil
 	}
-	dayPrefix := now.UTC().Format("2006-01-02") + "%"
+	y, m, d := now.UTC().Date()
+	dayStart := time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	dayEnd := time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
 	var count int
-	err := s.db.DB().QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM fsrs_review_logs WHERE reviewed_at LIKE ?`, dayPrefix).Scan(&count)
+	err := s.db.ReadDB().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM fsrs_review_logs WHERE reviewed_at >= ? AND reviewed_at < ?`, dayStart, dayEnd).Scan(&count)
 	return count, err
 }
 
@@ -524,7 +526,7 @@ func (s *Service) GetExam(ctx context.Context, id string) (ExamDetailResponse, e
 	var att ExamAttemptSummary
 	var qidsJSON, answersJSON, domainJSON string
 	var passedInt int
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT id, track, mode, time_limit_minutes, question_ids_json, answers_json, status, score_percent, correct_count, total_count, passed, domain_scores_json, started_at, submitted_at
 		 FROM exam_attempts WHERE id=?`, id,
 	).Scan(&att.ID, &att.Track, &att.Mode, &att.TimeLimitMinutes, &qidsJSON, &answersJSON, &att.Status,
@@ -727,7 +729,7 @@ func (s *Service) ListExamAttempts(ctx context.Context, limit int) ([]ExamAttemp
 	} else if limit > 100 {
 		limit = 100
 	}
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT id, track, mode, time_limit_minutes, status, score_percent, correct_count, total_count, passed, started_at, submitted_at
 		 FROM exam_attempts ORDER BY started_at DESC LIMIT ?`, limit)
 	if err != nil {

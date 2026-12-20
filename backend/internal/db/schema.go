@@ -12,7 +12,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     gateway_url TEXT NOT NULL,
     starting_principal_arn TEXT NOT NULL,
     started_at TEXT NOT NULL,
-    ended_at TEXT
+    ended_at TEXT,
+    name TEXT NOT NULL DEFAULT '',
+    persistent INTEGER NOT NULL DEFAULT 0,
+    paused_at TEXT NOT NULL DEFAULT '',
+    tunnel_token TEXT NOT NULL DEFAULT '',
+    default_access_key_id TEXT NOT NULL DEFAULT '',
+    runner_vars_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS iam_principals (
@@ -53,7 +59,9 @@ CREATE TABLE IF NOT EXISTS sts_sessions (
     session_token TEXT NOT NULL,
     session_policy_json TEXT,
     is_root INTEGER NOT NULL DEFAULT 0,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    inactive INTEGER NOT NULL DEFAULT 0,
+    parent_principal_arn TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS ec2_resources (
@@ -80,7 +88,9 @@ CREATE TABLE IF NOT EXISTS audit_events (
     allowed INTEGER NOT NULL,
     error_code TEXT NOT NULL DEFAULT '',
     resource_arns TEXT NOT NULL DEFAULT '[]',
-    timestamp TEXT NOT NULL
+    timestamp TEXT NOT NULL,
+    deny_reason TEXT NOT NULL DEFAULT '',
+    matched_source TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS scenario_runs (
@@ -365,5 +375,35 @@ CREATE TABLE IF NOT EXISTS console_preferences (
     scope TEXT PRIMARY KEY,
     data_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_snapshots (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    payload_gz BLOB NOT NULL,
+    resource_counts_json TEXT NOT NULL DEFAULT '{}',
+    size_bytes INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_session_snapshots_session ON session_snapshots(session_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS cloudtrail_delivery_watermarks (
+    session_id TEXT NOT NULL,
+    trail_key TEXT NOT NULL,
+    last_event_id INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, trail_key)
+);
+
+CREATE TABLE IF NOT EXISTS bridge_state (
+    session_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, kind, key)
 );
 `

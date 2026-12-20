@@ -153,7 +153,7 @@ func (h *Handler) loadConsolePreferences(ctx context.Context) (ConsolePreference
 	if h.deps.Store == nil {
 		return defaultConsolePreferences(), nil
 	}
-	return loadConsolePreferencesFrom(ctx, h.deps.Store.DB())
+	return loadConsolePreferencesFrom(ctx, h.deps.Store.ReadDB())
 }
 
 func validateRoleHistory(list []json.RawMessage) ([]json.RawMessage, error) {

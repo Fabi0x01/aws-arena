@@ -1,208 +1,240 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
 
 	_ "modernc.org/sqlite"
 )
 
-// Store wraps the local SQLite WAL database used by aws-arena-core.
-type Store struct {
-	db *sql.DB
+const basePragmasQuery = "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=wal_autocheckpoint(1000)"
+
+// sessionScopedEphemeralTables lists all tables deleted by PurgeSessionData.
+// Explicitly excludes scenario_runs (solved progress) and sessions (metadata row).
+var sessionScopedEphemeralTables = []string{
+	"audit_events",
+	"sts_sessions",
+	"iam_principals",
+	"iam_policies",
+	"iam_policy_versions",
+	"resource_policies",
+	"ec2_resources",
+	"org_entities",
+	"org_policies",
+	"org_policy_attachments",
+	"org_tags",
+	"org_delegated_admins",
+	"ct_state",
+	"lambda_functions",
+	"lambda_event_sources",
+	"lambda_versions",
+	"lambda_aliases",
+	"lambda_urls",
+	"lambda_layers",
+	"lambda_tags",
+	"lambda_event_invoke_configs",
+	"elbv2_resources",
+	"ecr_repositories",
+	"ecr_images",
+	"ecs_resources",
+	"eks_resources",
+	"ssm_commands",
+	"cloudtrail_delivery_watermarks",
+	"bridge_state",
+	"session_snapshots",
 }
 
-// Open opens (or creates) the SQLite database at path, applies WAL/busy_timeout/foreign_keys
-// pragmas, and runs idempotent schema migrations.
+// Store wraps the local SQLite WAL database used by aws-arena-core with
+// separate writer (single connection) and reader (query_only pool) handles.
+type Store struct {
+	writer   *sql.DB
+	reader   *sql.DB
+	isMemory bool
+	path     string
+	closed   atomic.Bool
+}
+
+func isMemoryPath(path string) bool {
+	return path == ":memory:" || strings.Contains(path, "mode=memory")
+}
+
+func buildDSN(path, query string) string {
+	base := path
+	if !strings.HasPrefix(base, "file:") {
+		base = "file:" + base
+	}
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+	}
+	return base + sep + query
+}
+
+// Open opens (or creates) the SQLite database at path, applies WAL/synchronous/
+// busy_timeout/foreign_keys pragmas, runs monotonic PRAGMA user_version schema
+// migrations, and opens a query_only reader pool for file-backed databases.
 func Open(path string) (*Store, error) {
-	if path != ":memory:" {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	isMem := isMemoryPath(path)
+	if !isMem {
+		cleanPath := strings.TrimPrefix(path, "file:")
+		if idx := strings.IndexByte(cleanPath, '?'); idx >= 0 {
+			cleanPath = cleanPath[:idx]
+		}
+		if err := os.MkdirAll(filepath.Dir(cleanPath), 0o755); err != nil {
 			return nil, fmt.Errorf("create db dir: %w", err)
 		}
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", path)
-	sqldb, err := sql.Open("sqlite", dsn)
+	writerDSN := buildDSN(path, basePragmasQuery)
+	writer, err := sql.Open("sqlite", writerDSN)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
+		return nil, fmt.Errorf("open sqlite writer: %w", err)
 	}
-	sqldb.SetMaxOpenConns(1)
+	writer.SetMaxOpenConns(1)
+	writer.SetMaxIdleConns(1)
 
-	pragmas := []string{
+	writerPragmas := []string{
 		"PRAGMA journal_mode=WAL;",
+		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA busy_timeout=5000;",
 		"PRAGMA foreign_keys=ON;",
 	}
-	for _, p := range pragmas {
-		if _, err := sqldb.Exec(p); err != nil {
-			_ = sqldb.Close()
-			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
+	for _, p := range writerPragmas {
+		if _, err := writer.Exec(p); err != nil {
+			_ = writer.Close()
+			return nil, fmt.Errorf("apply writer pragma %q: %w", p, err)
 		}
 	}
 
-	if _, err := sqldb.Exec(schemaSQL); err != nil {
-		_ = sqldb.Close()
+	// Refuse newer schema versions BEFORE executing schemaSQL or mutating the DB.
+	if err := runMigrations(writer); err != nil {
+		_ = writer.Close()
 		return nil, fmt.Errorf("run schema migrations: %w", err)
 	}
 
-	if err := migrateSchema(sqldb); err != nil {
-		_ = sqldb.Close()
-		return nil, fmt.Errorf("run incremental schema migrations: %w", err)
+	if isMem {
+		return &Store{
+			writer:   writer,
+			reader:   writer,
+			isMemory: true,
+			path:     path,
+		}, nil
 	}
 
-	return &Store{db: sqldb}, nil
-}
-
-// migrateSchema idempotently upgrades legacy SQLite tables to the M17 multi-region schema.
-func migrateSchema(sqldb *sql.DB) error {
-	if err := migrateEKSResourcesPK(sqldb); err != nil {
-		return err
-	}
-	if err := migrateLambdaEventSourcesRegion(sqldb); err != nil {
-		return err
-	}
-	if err := migrateAuditEventsResourceARNs(sqldb); err != nil {
-		return err
-	}
-	return nil
-}
-
-func migrateEKSResourcesPK(sqldb *sql.DB) error {
-	rows, err := sqldb.Query(`PRAGMA table_info(eks_resources)`)
+	readerDSN := buildDSN(path, basePragmasQuery+"&_pragma=query_only(ON)")
+	reader, err := sql.Open("sqlite", readerDSN)
 	if err != nil {
-		return fmt.Errorf("inspect eks_resources: %w", err)
+		_ = writer.Close()
+		return nil, fmt.Errorf("open sqlite reader: %w", err)
 	}
-	defer rows.Close()
-	pkCols := make(map[string]int)
-	hasTable := false
-	for rows.Next() {
-		hasTable = true
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return fmt.Errorf("scan eks_resources pragma: %w", err)
-		}
-		if pk > 0 {
-			pkCols[name] = pk
+	readerConns := min(max(runtime.NumCPU(), 4), 8)
+	reader.SetMaxOpenConns(readerConns)
+	reader.SetMaxIdleConns(4)
+
+	if err := reader.Ping(); err != nil {
+		_ = reader.Close()
+		_ = writer.Close()
+		return nil, fmt.Errorf("ping sqlite reader: %w", err)
+	}
+
+	readerPragmas := []string{
+		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA busy_timeout=5000;",
+		"PRAGMA foreign_keys=ON;",
+		"PRAGMA query_only=ON;",
+	}
+	for _, p := range readerPragmas {
+		if _, err := reader.Exec(p); err != nil {
+			_ = reader.Close()
+			_ = writer.Close()
+			return nil, fmt.Errorf("apply reader pragma %q: %w", p, err)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if !hasTable {
+
+	return &Store{
+		writer:   writer,
+		reader:   reader,
+		isMemory: false,
+		path:     path,
+	}, nil
+}
+
+// DB returns the underlying writer *sql.DB handle (backward-compatible).
+func (s *Store) DB() *sql.DB {
+	return s.writer
+}
+
+// WriteDB returns the single-connection writer *sql.DB handle.
+func (s *Store) WriteDB() *sql.DB {
+	return s.writer
+}
+
+// ReadDB returns the query_only reader *sql.DB pool (aliases writer for :memory: DBs).
+func (s *Store) ReadDB() *sql.DB {
+	return s.reader
+}
+
+// Checkpoint runs a passive WAL checkpoint on the writer connection.
+// Safe while readers are open; no-op for in-memory databases.
+func (s *Store) Checkpoint(ctx context.Context) error {
+	if s == nil || s.writer == nil || s.isMemory {
 		return nil
 	}
-	if pkCols["session_id"] == 1 && pkCols["account_id"] == 2 && pkCols["region"] == 3 && pkCols["kind"] == 4 && pkCols["id"] == 5 {
+	_, err := s.writer.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE);")
+	return err
+}
+
+// PurgeSessionData deletes all ephemeral session-scoped rows for sessionID in a single
+// writer transaction while preserving scenario_runs (user progress) and sessions (metadata).
+func (s *Store) PurgeSessionData(ctx context.Context, sessionID string) error {
+	if s == nil || s.writer == nil {
 		return nil
 	}
-	tx, err := sqldb.Begin()
+	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin eks_resources migration: %w", err)
+		return fmt.Errorf("begin purge session tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmts := []string{
-		`CREATE TABLE eks_resources_new (
-			session_id TEXT NOT NULL,
-			account_id TEXT NOT NULL,
-			region TEXT NOT NULL,
-			kind TEXT NOT NULL,
-			id TEXT NOT NULL,
-			data_json TEXT NOT NULL,
-			updated_at TEXT NOT NULL,
-			PRIMARY KEY (session_id, account_id, region, kind, id)
-		)`,
-		`INSERT INTO eks_resources_new (session_id, account_id, region, kind, id, data_json, updated_at)
-		 SELECT session_id, account_id, region, kind, id, data_json, updated_at FROM eks_resources`,
-		`DROP TABLE eks_resources`,
-		`ALTER TABLE eks_resources_new RENAME TO eks_resources`,
-	}
-	for _, stmt := range stmts {
-		if _, err := tx.Exec(stmt); err != nil {
-			return fmt.Errorf("migrate eks_resources: %w", err)
-		}
-	}
-	return tx.Commit()
-}
 
-func migrateLambdaEventSourcesRegion(sqldb *sql.DB) error {
-	rows, err := sqldb.Query(`PRAGMA table_info(lambda_event_sources)`)
-	if err != nil {
-		return fmt.Errorf("inspect lambda_event_sources: %w", err)
-	}
-	defer rows.Close()
-	hasTable := false
-	hasRegion := false
-	for rows.Next() {
-		hasTable = true
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return fmt.Errorf("scan lambda_event_sources pragma: %w", err)
-		}
-		if name == "region" {
-			hasRegion = true
+	for _, tbl := range sessionScopedEphemeralTables {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE session_id = ?", tbl), sessionID); err != nil {
+			return fmt.Errorf("purge %s: %w", tbl, err)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if !hasTable || hasRegion {
-		return nil
-	}
-	if _, err := sqldb.Exec(`ALTER TABLE lambda_event_sources ADD COLUMN region TEXT NOT NULL DEFAULT 'us-east-1'`); err != nil {
-		return fmt.Errorf("add lambda_event_sources.region: %w", err)
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit purge session tx: %w", err)
 	}
 	return nil
 }
 
-func migrateAuditEventsResourceARNs(sqldb *sql.DB) error {
-	rows, err := sqldb.Query(`PRAGMA table_info(audit_events)`)
-	if err != nil {
-		return fmt.Errorf("inspect audit_events: %w", err)
-	}
-	defer rows.Close()
-	hasTable := false
-	hasCol := false
-	for rows.Next() {
-		hasTable = true
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return fmt.Errorf("scan audit_events pragma: %w", err)
-		}
-		if name == "resource_arns" {
-			hasCol = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if !hasTable || hasCol {
-		return nil
-	}
-	if _, err := sqldb.Exec(`ALTER TABLE audit_events ADD COLUMN resource_arns TEXT NOT NULL DEFAULT '[]'`); err != nil {
-		return fmt.Errorf("add audit_events.resource_arns: %w", err)
-	}
-	return nil
-}
-
-// DB returns the underlying *sql.DB handle.
-func (s *Store) DB() *sql.DB {
-	return s.db
-}
-
-// Close closes the underlying SQLite connection.
+// Close closes the reader pool first so no reader pins WAL frames, runs
+// PRAGMA wal_checkpoint(TRUNCATE) on file-backed DBs, and then closes the writer.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	return s.db.Close()
+	var firstErr error
+	if s.reader != nil && s.reader != s.writer {
+		if err := s.reader.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if !s.isMemory && s.writer != nil {
+		if _, err := s.writer.Exec("PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
+			log.Printf("db: wal_checkpoint(TRUNCATE) on close failed: %v", err)
+		}
+	}
+	if s.writer != nil {
+		if err := s.writer.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }

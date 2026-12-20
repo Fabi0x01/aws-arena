@@ -81,7 +81,7 @@ func (s *Service) putState(ctx context.Context, sessionID, kind, id string, val 
 
 func (s *Service) GetLandingZone(ctx context.Context, sessionID string) (*LandingZone, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM ct_state WHERE session_id=? AND kind='landing_zone' LIMIT 1`, sessionID,
 	).Scan(&raw)
 	if err == sql.ErrNoRows {
@@ -285,7 +285,7 @@ func (s *Service) DisableControl(ctx context.Context, sessionID, callerAcct, con
 	stateID := controlStateID(controlID, ouID)
 
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM ct_state WHERE session_id=? AND kind='enabled_control' AND id=?`, sessionID, stateID,
 	).Scan(&raw)
 	if err == nil {
@@ -306,7 +306,7 @@ func (s *Service) DisableControl(ctx context.Context, sessionID, callerAcct, con
 }
 
 func (s *Service) ListEnabledControls(ctx context.Context, sessionID string) ([]EnabledControl, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT data_json FROM ct_state WHERE session_id=? AND kind='enabled_control' ORDER BY id`, sessionID)
 	if err != nil {
 		return nil, err

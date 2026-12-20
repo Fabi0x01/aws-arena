@@ -85,7 +85,7 @@ func (s *Service) saveCommand(ctx context.Context, sid string, c Command) error 
 
 func (s *Service) getCommand(ctx context.Context, sid, acct, reg, cmdID string) (*Command, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM ssm_commands WHERE session_id=? AND account_id=? AND region=? AND command_id=?`,
 		sid, acct, reg, cmdID,
 	).Scan(&raw)
@@ -100,7 +100,7 @@ func (s *Service) getCommand(ctx context.Context, sid, acct, reg, cmdID string) 
 }
 
 func (s *Service) ListCommands(ctx context.Context, sid, acct, reg string) ([]Command, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT data_json FROM ssm_commands WHERE session_id=? AND account_id=? AND region=? ORDER BY created_at DESC LIMIT 50`,
 		sid, acct, reg,
 	)

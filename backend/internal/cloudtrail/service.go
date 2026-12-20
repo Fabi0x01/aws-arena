@@ -181,7 +181,7 @@ func (s *Service) queryAuditBatch(ctx context.Context, sid, acct string, f Audit
 	query += " ORDER BY id DESC LIMIT ?"
 	args = append(args, limit)
 
-	rows, err := s.db.DB().QueryContext(ctx, query, args...)
+	rows, err := s.db.ReadDB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +379,7 @@ func (s *Service) CountAuditEvents(ctx context.Context, sid, acct string) int {
 		return 0
 	}
 	var n int
-	_ = s.db.DB().QueryRowContext(ctx,
+	_ = s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM audit_events WHERE session_id = ? AND account_id = ?`,
 		sid, acct,
 	).Scan(&n)

@@ -344,7 +344,7 @@ func (m *DeliveryManager) candidateAcctRegions(ctx context.Context, sid string) 
 	m.mu.Unlock()
 
 	if m.store != nil {
-		rows, err := m.store.DB().QueryContext(ctx,
+		rows, err := m.store.ReadDB().QueryContext(ctx,
 			`SELECT DISTINCT account_id, region FROM audit_events WHERE session_id = ? AND account_id != ''`,
 			sid,
 		)
@@ -599,7 +599,7 @@ func (m *DeliveryManager) deliverTrail(ctx context.Context, ss *deliverySessionS
 }
 
 func (m *DeliveryManager) queryPendingEvents(ctx context.Context, sid, acct string, afterID int64, limit int) ([]AuditEventRecord, error) {
-	rows, err := m.store.DB().QueryContext(ctx,
+	rows, err := m.store.ReadDB().QueryContext(ctx,
 		`SELECT id, session_id, account_id, region, service, action, principal_arn, source_ip, source_vpce, allowed, error_code, resource_arns, timestamp
 		 FROM audit_events
 		 WHERE session_id = ? AND account_id = ? AND id > ?

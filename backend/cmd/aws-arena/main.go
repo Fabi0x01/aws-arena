@@ -17,12 +17,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
@@ -285,7 +287,7 @@ func main() {
 		stsSvc.DeleteAccessKey(ctx, sid, akID)
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	orgsSvc.SetAccountCreatedHook(func(hctx context.Context, sid, mgmtAcct, newAcct, roleName string) error {
 		roleARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", newAcct, roleName)
@@ -1378,27 +1380,7 @@ func main() {
 	internalMux.HandleFunc("/internal/ecs/credentials/", ecsSvc.HandleContainerCredentials)
 	internalMux.Handle("/", internalGW)
 
-	go func() {
-		log.Printf("AWS API Gateway listening on :4566")
-		log.Fatal(http.ListenAndServe(":4566", gw))
-	}()
 	tlsAddr := envOr("ARENA_TLS_ADDR", ":4567")
-	go func() {
-		log.Printf("AWS API Gateway (HTTPS) listening on %s", tlsAddr)
-		log.Fatal(http.ListenAndServeTLS(tlsAddr, tlsCertPath, tlsKeyPath, gw))
-	}()
-	go func() {
-		log.Printf("Internal VPC/EKS/ECS listener on :4568")
-		log.Fatal(http.ListenAndServe(":4568", internalMux))
-	}()
-	go func() {
-		log.Printf("IMDSv2 listener on :4569")
-		log.Fatal(http.ListenAndServe(":4569", imdsSrv))
-	}()
-	go func() {
-		log.Printf("ECR OCI v2 registry listening on :5000")
-		log.Fatal(http.ListenAndServe(":5000", ecrSvc.RegistryHandler()))
-	}()
 	tlsCAKeyPath := filepath.Join(tlsDir, "ca-key.pem")
 	ingressTLSAddr := envOr("ARENA_INGRESS_TLS_ADDR", ":8443")
 	defaultIngressDomains := []string{
@@ -1469,13 +1451,93 @@ func main() {
 			return &cert, nil
 		},
 	}
-	go func() {
-		log.Printf("Ingress HTTPS listener (local CA + ACM SNI) on %s", ingressTLSAddr)
-		srv := &http.Server{Addr: ingressTLSAddr, Handler: hostRouter, TLSConfig: ingressTLSConfig, ReadHeaderTimeout: 10 * time.Second}
-		log.Fatal(srv.ListenAndServeTLS("", ""))
-	}()
-	log.Printf("AWS Arena Portal & Console router listening on :8080")
-	log.Fatal(http.ListenAndServe(":8080", hostRouter))
+
+	gwSrv := &http.Server{Addr: ":4566", Handler: gw, ReadHeaderTimeout: 10 * time.Second}
+	gwTLSSrv := &http.Server{Addr: tlsAddr, Handler: gw, ReadHeaderTimeout: 10 * time.Second}
+	internalSrv := &http.Server{Addr: ":4568", Handler: internalMux, ReadHeaderTimeout: 10 * time.Second}
+	imdsHTTPSrv := &http.Server{Addr: ":4569", Handler: imdsSrv, ReadHeaderTimeout: 10 * time.Second}
+	ecrHTTPSrv := &http.Server{Addr: ":5000", Handler: ecrSvc.RegistryHandler(), ReadHeaderTimeout: 10 * time.Second}
+	ingressTLSSrv := &http.Server{Addr: ingressTLSAddr, Handler: hostRouter, TLSConfig: ingressTLSConfig, ReadHeaderTimeout: 10 * time.Second}
+	portalSrv := &http.Server{Addr: ":8080", Handler: hostRouter, ReadHeaderTimeout: 10 * time.Second}
+
+	servers := []*http.Server{gwSrv, gwTLSSrv, internalSrv, imdsHTTPSrv, ecrHTTPSrv, ingressTLSSrv, portalSrv}
+	errCh := make(chan error, len(servers))
+	startHTTP := func(label string, srv *http.Server, fn func() error) {
+		go func() {
+			log.Print(label)
+			if err := fn(); err != nil && err != http.ErrServerClosed {
+				errCh <- fmt.Errorf("%s: %w", srv.Addr, err)
+			}
+		}()
+	}
+
+	startHTTP("AWS API Gateway listening on :4566", gwSrv, gwSrv.ListenAndServe)
+	startHTTP(fmt.Sprintf("AWS API Gateway (HTTPS) listening on %s", tlsAddr), gwTLSSrv, func() error {
+		return gwTLSSrv.ListenAndServeTLS(tlsCertPath, tlsKeyPath)
+	})
+	startHTTP("Internal VPC/EKS/ECS listener on :4568", internalSrv, internalSrv.ListenAndServe)
+	startHTTP("IMDSv2 listener on :4569", imdsHTTPSrv, imdsHTTPSrv.ListenAndServe)
+	startHTTP("ECR OCI v2 registry listening on :5000", ecrHTTPSrv, ecrHTTPSrv.ListenAndServe)
+	startHTTP(fmt.Sprintf("Ingress HTTPS listener (local CA + ACM SNI) on %s", ingressTLSAddr), ingressTLSSrv, func() error {
+		return ingressTLSSrv.ListenAndServeTLS("", "")
+	})
+	startHTTP("AWS Arena Portal & Console router listening on :8080", portalSrv, portalSrv.ListenAndServe)
+
+	var srvErr error
+	select {
+	case <-ctx.Done():
+		log.Printf("received shutdown signal; draining servers...")
+	case srvErr = <-errCh:
+		log.Printf("server error: %v; shutting down...", srvErr)
+	}
+	cancel()
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutCancel()
+	var shutWG sync.WaitGroup
+	for _, srv := range servers {
+		shutWG.Add(1)
+		go func(s *http.Server) {
+			defer shutWG.Done()
+			if err := s.Shutdown(shutCtx); err != nil {
+				log.Printf("shutdown %s: %v", s.Addr, err)
+			}
+		}(srv)
+	}
+	shutWG.Wait()
+
+	if sess := sm.Active(); sess != nil {
+		sid := sess.ID
+		drained := make(chan struct{})
+		go func() {
+			defer close(drained)
+			// Drain background goroutines without destroying persistent session containers.
+			if eventBridge != nil {
+				eventBridge.StopSession(sid)
+			}
+			if ctDelivery != nil {
+				ctDelivery.StopSession(sid)
+			}
+			if lambdaPoller != nil {
+				lambdaPoller.StopSession(sid)
+			}
+			lambdaSvc.StopSession(sid)
+			if asgSvc != nil {
+				asgSvc.StopSession(sid)
+			}
+		}()
+		select {
+		case <-drained:
+		case <-time.After(5 * time.Second):
+			log.Printf("background manager drain timed out after 5s; continuing shutdown")
+		}
+	}
+
+	if srvErr != nil {
+		r53Prober.StopAll()
+		_ = store.Close()
+		os.Exit(1)
+	}
 }
 
 type asgHealthAdapter struct {

@@ -41,7 +41,7 @@ func (s *Store) savePrincipal(ctx context.Context, sessionID string, p Principal
 
 func (s *Store) GetPrincipal(ctx context.Context, sessionID, arn string) (*Principal, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT data_json FROM iam_principals WHERE session_id=? AND arn=?`, sessionID, arn,
 	).Scan(&raw)
 	if err == sql.ErrNoRows {
@@ -67,7 +67,7 @@ func (s *Store) ListPrincipalsByAccount(ctx context.Context, sessionID, accountI
 		q += ` AND kind=?`
 		args = append(args, kind)
 	}
-	rows, err := s.db.DB().QueryContext(ctx, q, args...)
+	rows, err := s.db.ReadDB().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +93,7 @@ func (s *Store) ListPrincipals(ctx context.Context, sessionID, kind string) ([]P
 		q += ` AND kind=?`
 		args = append(args, kind)
 	}
-	rows, err := s.db.DB().QueryContext(ctx, q, args...)
+	rows, err := s.db.ReadDB().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +301,7 @@ func (s *Store) GetPolicy(ctx context.Context, sessionID, arn string) (*ManagedP
 		return p, nil
 	}
 	var acct, name, raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT account_id, name, document_json FROM iam_policies WHERE session_id=? AND arn=?`, sessionID, arn,
 	).Scan(&acct, &name, &raw)
 	if err == sql.ErrNoRows {
@@ -318,7 +318,7 @@ func (s *Store) GetPolicy(ctx context.Context, sessionID, arn string) (*ManagedP
 }
 
 func (s *Store) ListPoliciesByAccount(ctx context.Context, sessionID, accountID string) ([]ManagedPolicy, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT account_id, arn, name, document_json FROM iam_policies WHERE session_id=? AND account_id=?`, sessionID, accountID)
 	if err != nil {
 		return nil, err
@@ -338,7 +338,7 @@ func (s *Store) ListPoliciesByAccount(ctx context.Context, sessionID, accountID 
 }
 
 func (s *Store) ListPolicies(ctx context.Context, sessionID string) ([]ManagedPolicy, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT account_id, arn, name, document_json FROM iam_policies WHERE session_id=?`, sessionID)
 	if err != nil {
 		return nil, err
@@ -373,7 +373,7 @@ func (s *Store) SetResourcePolicy(ctx context.Context, sessionID, resourceARN st
 
 func (s *Store) GetResourcePolicy(ctx context.Context, sessionID, resourceARN string) (*PolicyDoc, error) {
 	var raw string
-	err := s.db.DB().QueryRowContext(ctx,
+	err := s.db.ReadDB().QueryRowContext(ctx,
 		`SELECT document_json FROM resource_policies WHERE session_id=? AND resource_arn=?`, sessionID, resourceARN,
 	).Scan(&raw)
 	if err == sql.ErrNoRows {
@@ -395,7 +395,7 @@ func (s *Store) DeleteResourcePolicy(ctx context.Context, sessionID, resourceARN
 }
 
 func (s *Store) ListResourcePolicies(ctx context.Context, sessionID string) (map[string]PolicyDoc, error) {
-	rows, err := s.db.DB().QueryContext(ctx,
+	rows, err := s.db.ReadDB().QueryContext(ctx,
 		`SELECT resource_arn, document_json FROM resource_policies WHERE session_id=?`, sessionID)
 	if err != nil {
 		return nil, err
