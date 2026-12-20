@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -187,6 +188,27 @@ func cleanHost(host string) string {
 	return host
 }
 
+func isValidRedirectHost(h string) bool {
+	if h == "" || strings.ContainsAny(h, "\r\n\x00/\\@ \t") {
+		return false
+	}
+	host := h
+	if strings.Contains(h, ":") {
+		var err error
+		host, _, err = net.SplitHostPort(h)
+		if err != nil || host == "" {
+			return false
+		}
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *Bridge) ServeAPIGW(w http.ResponseWriter, r *http.Request) {
 	sess := b.sm.Active()
 	if sess == nil {
@@ -217,13 +239,19 @@ func (b *Bridge) ServeAPIGW(w http.ResponseWriter, r *http.Request) {
 		route, ok = b.apigwRoutes[sess.ID+"|"+apiID]
 	}
 	wafFn := b.wafEval
+	polFn := b.lambdaPolicyCheck
 	b.mu.RUnlock()
 
 	acct := sess.AccountID
-	reg := sess.Regions[0]
+	reg := ""
+	if len(sess.Regions) > 0 {
+		reg = sess.Regions[0]
+	}
 	fnName := ""
 	if ok {
-		acct = route.AccountID
+		if route.AccountID != "" {
+			acct = route.AccountID
+		}
 		if route.Region != "" {
 			reg = route.Region
 		}
@@ -234,16 +262,32 @@ func (b *Bridge) ServeAPIGW(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawBody, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	var rawBody []byte
+	if r.Body != nil {
+		rawBody, _ = io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	}
+	stage, routePath := splitAPIGWStage(sub, r.URL.Path, nil)
 	if wafFn != nil {
-		stage, _ := splitAPIGWStage(sub, r.URL.Path, nil)
 		stageARN := "arn:aws:apigateway:" + reg + "::/restapis/" + apiID + "/stages/" + stage
-		if blocked, st, hdrs, rb := wafFn(r.Context(), sess.ID, stageARN, r, rawBody); blocked {
+		if blocked, st, hdrs, rb := wafFn(r.Context(), sess.ID, acct, stageARN, r, rawBody); blocked {
 			for k, v := range hdrs {
+				if isHopByHopHeader(k) || !isValidHeaderKV(k, v) {
+					continue
+				}
 				w.Header().Set(k, v)
 			}
 			w.WriteHeader(st)
 			_, _ = w.Write([]byte(rb))
+			return
+		}
+	}
+	if polFn != nil {
+		fnARN := fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", reg, acct, fnName)
+		sourceARN := fmt.Sprintf("arn:aws:execute-api:%s:%s:%s/%s/%s%s", reg, acct, apiID, stage, strings.ToUpper(r.Method), routePath)
+		if !polFn(r.Context(), sess.ID, acct, reg, fnARN, sourceARN) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"Internal server error"}`))
 			return
 		}
 	}
@@ -337,7 +381,10 @@ func (b *Bridge) ServeLambdaURL(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rawBody, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	var rawBody []byte
+	if r.Body != nil {
+		rawBody, _ = io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	}
 	if strings.EqualFold(cfg.AuthType, "AWS_IAM") {
 		b.mu.RLock()
 		stsSvc := b.stsSvc
@@ -486,24 +533,15 @@ func (b *Bridge) ServeCloudFront(w http.ResponseWriter, r *http.Request) {
 		cachePath += "?" + r.URL.RawQuery
 	}
 	cacheKey := sess.ID + "|" + distID + "|" + cachePath
-	rawBody, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	var rawBody []byte
+	if r.Body != nil {
+		rawBody, _ = io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	}
 
-	// WAFv2 evaluation against CloudFront distribution ARN.
 	b.mu.RLock()
 	wafFn := b.wafEval
 	legacyOrigin, hasLegacyOrigin := b.cfOrigins[sess.ID+"|"+distID]
 	b.mu.RUnlock()
-	if wafFn != nil {
-		distARN := "arn:aws:cloudfront::" + sess.AccountID + ":distribution/" + strings.ToUpper(distID)
-		if blocked, st, hdrs, rb := wafFn(r.Context(), sess.ID, distARN, r, rawBody); blocked {
-			for k, v := range hdrs {
-				w.Header().Set(k, v)
-			}
-			w.WriteHeader(st)
-			_, _ = w.Write([]byte(rb))
-			return
-		}
-	}
 
 	var dist *CFDistribution
 	var behavior CFCacheBehavior
@@ -545,9 +583,36 @@ func (b *Bridge) ServeCloudFront(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// WAFv2 evaluation against CloudFront distribution ARN using the distribution owner's account ID.
+	if wafFn != nil {
+		ownerAcct := sess.AccountID
+		if dist != nil && dist.AccountID != "" {
+			ownerAcct = dist.AccountID
+		}
+		distARN := "arn:aws:cloudfront::" + ownerAcct + ":distribution/" + strings.ToUpper(distID)
+		if dist != nil && dist.ARN != "" {
+			distARN = dist.ARN
+		}
+		if blocked, st, hdrs, rb := wafFn(r.Context(), sess.ID, ownerAcct, distARN, r, rawBody); blocked {
+			for k, v := range hdrs {
+				if isHopByHopHeader(k) || !isValidHeaderKV(k, v) {
+					continue
+				}
+				w.Header().Set(k, v)
+			}
+			w.WriteHeader(st)
+			_, _ = w.Write([]byte(rb))
+			return
+		}
+	}
+
 	// Enforce ViewerProtocolPolicy: redirect-to-https.
 	if hasDist && strings.EqualFold(behavior.ViewerProtocolPolicy, "redirect-to-https") {
-		if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		if r.TLS == nil {
+			if !isValidRedirectHost(r.Host) {
+				http.Error(w, "invalid Host header", http.StatusBadRequest)
+				return
+			}
 			target := "https://" + r.Host + r.URL.RequestURI()
 			http.Redirect(w, r, target, http.StatusMovedPermanently)
 			return

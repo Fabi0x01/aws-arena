@@ -3,11 +3,13 @@ package wafassoc
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
@@ -221,7 +223,7 @@ func TestWAFv2StatementsAndActions(t *testing.T) {
 	rIP.RemoteAddr = "203.0.113.10:5555"
 	rIP.Header.Set("X-Forwarded-For", "198.51.100.1")
 	blocked, status, hdrs, body := svc.EvaluateRequest(ctx, caller.SessionID, albARN, rIP, nil)
-	if !blocked || status != 429 || hdrs["X-WAF-Rule"] != "block-ip" || body != `{"error":"waf-blocked"}` {
+	if !blocked || status != 429 || hdrs["X-Waf-Rule"] != "block-ip" || body != `{"error":"waf-blocked"}` {
 		t.Fatalf("expected custom 429 block for bad IP, got blocked=%v status=%d hdrs=%v body=%q", blocked, status, hdrs, body)
 	}
 	// Spoofed X-Forwarded-For from clean RemoteAddr is NOT blocked.
@@ -330,5 +332,168 @@ func TestWAFv2RateBasedAndClearSessionAndWireJSON(t *testing.T) {
 	rReset.RemoteAddr = "198.51.100.5:1000"
 	if blocked, _, _, _ := svc.EvaluateRequest(ctx, caller.SessionID, albARN, rReset, nil); blocked {
 		t.Fatalf("expected request allowed after ClearSession reset")
+	}
+}
+
+func TestM18WAFSecurityHardening(t *testing.T) {
+	svc, callerA := newTestWAFService(t)
+	callerB := &sts.CallerIdentity{SessionID: callerA.SessionID, AccountID: "222222222222"}
+	ctx := context.Background()
+
+	// 1. Cross-account isolation for empty-account APIGW stage ARN.
+	aclA := "arn:aws:wafv2:us-east-1:111111111111:regional/webacl/acl-a/1"
+	aclB := "arn:aws:wafv2:us-east-1:222222222222:regional/webacl/acl-b/2"
+	stageARN := "arn:aws:apigateway:us-east-1::/restapis/shared/stages/prod"
+	if rec := associate(t, svc, callerA, aclA, stageARN, "us-east-1"); rec.Code != http.StatusOK {
+		t.Fatalf("associate A: %d", rec.Code)
+	}
+	if rec := associate(t, svc, callerB, aclB, stageARN, "us-east-1"); rec.Code != http.StatusOK {
+		t.Fatalf("associate B: %d", rec.Code)
+	}
+	svc.SetWAFDataFetcher(func(_ context.Context, _, acctID, _, webACLARN string) (*WebACLData, map[string]*IPSetData, error) {
+		if webACLARN == aclA {
+			return &WebACLData{
+				ARN: aclA,
+				DefaultAction: DefaultAction{Block: &BlockAction{
+					CustomResponse: &CustomResponse{
+						ResponseCode: 418,
+						ResponseHeaders: []CustomHTTPHeader{
+							{Name: "content-type", Value: "application/json"},
+							{Name: "X-CRLF", Value: "bad\r\nInjected: 1"},
+							{Name: "Transfer-Encoding", Value: "chunked"},
+							{Name: "Proxy-Authenticate", Value: "Basic"},
+							{Name: "Host", Value: "evil"},
+							{Name: "X-Good", Value: "ok"},
+						},
+					},
+				}},
+			}, nil, nil
+		}
+		return &WebACLData{ARN: aclB, DefaultAction: DefaultAction{Allow: &AllowAction{}}}, nil, nil
+	})
+	req := httptest.NewRequest(http.MethodGet, "http://shared.apigw.ingress.localhost/prod/x", nil)
+	req.RemoteAddr = "198.51.100.1:1000"
+	blockedA, statusA, hdrsA, _ := svc.EvaluateRequestForAccount(ctx, callerA.SessionID, callerA.AccountID, stageARN, req, nil)
+	if !blockedA || statusA != 418 {
+		t.Fatalf("expected account A blocked with DefaultAction custom 418, got blocked=%v status=%d", blockedA, statusA)
+	}
+	if hdrsA["Content-Type"] != "application/json" || hdrsA["X-Good"] != "ok" {
+		t.Fatalf("expected canonical Content-Type override and X-Good=ok, got %v", hdrsA)
+	}
+	for _, bad := range []string{"X-Crlf", "X-CRLF", "Transfer-Encoding", "Proxy-Authenticate", "Host"} {
+		if _, exists := hdrsA[bad]; exists {
+			t.Fatalf("expected forbidden header %q stripped, got %v", bad, hdrsA)
+		}
+	}
+	if blockedB, _, _, _ := svc.EvaluateRequestForAccount(ctx, callerB.SessionID, callerB.AccountID, stageARN, req, nil); blockedB {
+		t.Fatalf("account B must NOT inherit account A's WAF block on empty-account APIGW stage ARN")
+	}
+	if blockedAmb, _, _, _ := svc.EvaluateRequest(ctx, callerA.SessionID, stageARN, req, nil); blockedAmb {
+		t.Fatalf("ambiguous unscoped lookup across accounts must fail closed (not leak A to B)")
+	}
+
+	// 2. rateWindows scoped per WebACL ARN (same rule name does not share counters).
+	alb1 := "arn:aws:elasticloadbalancing:us-east-1:111111111111:loadbalancer/app/r1/1"
+	alb2 := "arn:aws:elasticloadbalancing:us-east-1:111111111111:loadbalancer/app/r2/2"
+	aclR1 := "arn:aws:wafv2:us-east-1:111111111111:regional/webacl/r1/1"
+	aclR2 := "arn:aws:wafv2:us-east-1:111111111111:regional/webacl/r2/2"
+	_ = associate(t, svc, callerA, aclR1, alb1, "us-east-1")
+	_ = associate(t, svc, callerA, aclR2, alb2, "us-east-1")
+	svc.SetWAFDataFetcher(func(_ context.Context, _, _, _, arn string) (*WebACLData, map[string]*IPSetData, error) {
+		return &WebACLData{
+			ARN:           arn,
+			DefaultAction: DefaultAction{Allow: &AllowAction{}},
+			Rules: []Rule{{
+				Name:     "shared-rate-name",
+				Priority: 1,
+				Action:   &RuleAction{Block: &BlockAction{}},
+				Statement: Statement{
+					RateBasedStatement: &RateBasedStatement{Limit: 1, EvaluationWindowSec: 60},
+				},
+			}},
+		}, nil, nil
+	})
+	if b, _, _, _ := svc.EvaluateRequestForAccount(ctx, callerA.SessionID, callerA.AccountID, alb1, req, nil); b {
+		t.Fatalf("first request on alb1 should pass")
+	}
+	if b, _, _, _ := svc.EvaluateRequestForAccount(ctx, callerA.SessionID, callerA.AccountID, alb2, req, nil); b {
+		t.Fatalf("first request on alb2 must NOT share rate counter with alb1")
+	}
+	if b, _, _, _ := svc.EvaluateRequestForAccount(ctx, callerA.SessionID, callerA.AccountID, alb1, req, nil); !b {
+		t.Fatalf("second request on alb1 should be rate-limited")
+	}
+
+	// 3. Invalid regex is negatively cached and NotStatement does NOT invert the error into a block.
+	albBad := "arn:aws:elasticloadbalancing:us-east-1:111111111111:loadbalancer/app/badre/3"
+	aclBad := "arn:aws:wafv2:us-east-1:111111111111:regional/webacl/badre/3"
+	_ = associate(t, svc, callerA, aclBad, albBad, "us-east-1")
+	svc.SetWAFDataFetcher(func(_ context.Context, _, _, _, arn string) (*WebACLData, map[string]*IPSetData, error) {
+		return &WebACLData{
+			ARN:           arn,
+			DefaultAction: DefaultAction{Allow: &AllowAction{}},
+			Rules: []Rule{
+				{
+					Name:     "not-invalid-regex",
+					Priority: 1,
+					Action:   &RuleAction{Block: &BlockAction{}},
+					Statement: Statement{
+						NotStatement: &NotStatement{
+							Statement: Statement{
+								RegexMatchStatement: &RegexMatchStatement{
+									FieldToMatch: FieldToMatch{UriPath: &EmptyStruct{}},
+									RegexString:  "[unclosed",
+								},
+							},
+						},
+					},
+				},
+				{
+					Name:     "unknown-pos",
+					Priority: 2,
+					Action:   &RuleAction{Block: &BlockAction{}},
+					Statement: Statement{
+						ByteMatchStatement: &ByteMatchStatement{
+							FieldToMatch:         FieldToMatch{UriPath: &EmptyStruct{}},
+							PositionalConstraint: "BOGUS_CONSTRAINT",
+							SearchString:         "/",
+						},
+					},
+				},
+			},
+		}, nil, nil
+	})
+	if b, _, _, _ := svc.EvaluateRequestForAccount(ctx, callerA.SessionID, callerA.AccountID, albBad, req, nil); b {
+		t.Fatalf("NotStatement over invalid regex and unknown PositionalConstraint must NOT block")
+	}
+	svc.regexMu.RLock()
+	ent, cached := svc.regexCache["[unclosed"]
+	svc.regexMu.RUnlock()
+	if !cached || ent.err == nil {
+		t.Fatalf("expected invalid regex negatively cached")
+	}
+
+	// 4. Stale ACL cache preserved on transient fetch error.
+	albStale := "arn:aws:elasticloadbalancing:us-east-1:111111111111:loadbalancer/app/stale/4"
+	aclStale := "arn:aws:wafv2:us-east-1:111111111111:regional/webacl/stale/4"
+	_ = associate(t, svc, callerA, aclStale, albStale, "us-east-1")
+	failFetch := false
+	svc.SetWAFDataFetcher(func(_ context.Context, _, _, _, arn string) (*WebACLData, map[string]*IPSetData, error) {
+		if failFetch {
+			return nil, nil, errors.New("transient error")
+		}
+		return &WebACLData{ARN: arn, DefaultAction: DefaultAction{Block: &BlockAction{}}}, nil, nil
+	})
+	if b, _, _, _ := svc.EvaluateRequestForAccount(ctx, callerA.SessionID, callerA.AccountID, albStale, req, nil); !b {
+		t.Fatalf("expected initial block on stale test ACL")
+	}
+	failFetch = true
+	svc.cacheMu.Lock()
+	if e, ok := svc.aclCache[callerA.SessionID+"|"+aclStale]; ok {
+		e.expiresAt = e.expiresAt.Add(-time.Hour)
+		svc.aclCache[callerA.SessionID+"|"+aclStale] = e
+	}
+	svc.cacheMu.Unlock()
+	if b, _, _, _ := svc.EvaluateRequestForAccount(ctx, callerA.SessionID, callerA.AccountID, albStale, req, nil); !b {
+		t.Fatalf("expected stale cached ACL preserved on transient fetch error")
 	}
 }

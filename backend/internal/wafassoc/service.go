@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -32,11 +31,12 @@ type Service struct {
 	cacheMu  sync.RWMutex
 	aclCache map[string]cachedACL
 
-	rateMu      sync.Mutex
-	rateWindows map[string][]time.Time
+	rateMu        sync.Mutex
+	rateWindows   map[string]rateBucket
+	rateLastSweep time.Time
 
 	regexMu    sync.RWMutex
-	regexCache map[string]*regexp.Regexp
+	regexCache map[string]cachedRegex
 }
 
 func NewService(ec2Store *ec2cp.Store) *Service {
@@ -44,8 +44,8 @@ func NewService(ec2Store *ec2cp.Store) *Service {
 		ec2Store:    ec2Store,
 		cacheTTL:    5 * time.Second,
 		aclCache:    make(map[string]cachedACL),
-		rateWindows: make(map[string][]time.Time),
-		regexCache:  make(map[string]*regexp.Regexp),
+		rateWindows: make(map[string]rateBucket),
+		regexCache:  make(map[string]cachedRegex),
 	}
 }
 

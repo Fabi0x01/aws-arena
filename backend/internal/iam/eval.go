@@ -217,8 +217,8 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 }
 
 // EvaluateAnonymousResource evaluates resource-based policies strictly for an unauthenticated
-// anonymous caller (matching Principal: "*" or Principal: {"AWS": "*"} only, never service
-// principals or identity policies).
+// anonymous caller (Allow statements must explicitly specify Principal: "*" or Principal: {"AWS": "*"}
+// with no NotPrincipal, never matching missing Principal, Service, or literal "anonymous").
 func (e *Evaluator) EvaluateAnonymousResource(ctx context.Context, sessionID string, req EvalRequest) EvalDecision {
 	snap := e.snapshot(ctx, sessionID)
 	resDocs := collectResourcePolicies(snap.resourcePolicies, req.Resource, req.AccountID)
@@ -230,10 +230,59 @@ func (e *Evaluator) EvaluateAnonymousResource(ctx context.Context, sessionID str
 			return EvalDecision{Allowed: false, MatchedSource: "explicit_deny", Reason: "explicit deny in resource policy"}
 		}
 	}
-	if anyAllowDirect(resDocs, anonReq, vars) {
-		return EvalDecision{Allowed: true, MatchedSource: "resource_policy", Reason: "allowed by public resource policy"}
+	for _, doc := range resDocs {
+		for _, st := range doc.Statement {
+			if !strings.EqualFold(st.Effect, "Allow") {
+				continue
+			}
+			if st.Principal == nil || st.NotPrincipal != nil {
+				continue
+			}
+			if !isPublicWildcardPrincipal(st.Principal) {
+				continue
+			}
+			if !matchAction(st, anonReq.Action) {
+				continue
+			}
+			if !matchResource(st, anonReq.Resource, vars) {
+				continue
+			}
+			if !matchConditions(st.Condition, vars, "Allow") {
+				continue
+			}
+			return EvalDecision{Allowed: true, MatchedSource: "resource_policy", Reason: "allowed by public resource policy"}
+		}
 	}
 	return EvalDecision{Allowed: false, MatchedSource: "implicit_deny", Reason: "no public allow in resource policy"}
+}
+
+func isPublicWildcardPrincipal(raw any) bool {
+	switch p := raw.(type) {
+	case string:
+		return p == "*"
+	case map[string]any:
+		awsP, ok := p["AWS"]
+		if !ok {
+			return false
+		}
+		switch v := awsP.(type) {
+		case string:
+			return v == "*"
+		case []any:
+			for _, item := range v {
+				if s, ok := item.(string); ok && s == "*" {
+					return true
+				}
+			}
+		case []string:
+			for _, s := range v {
+				if s == "*" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // EvaluateTrustPolicy evaluates a role's AssumeRolePolicyDocument against a non-federated caller.

@@ -55,6 +55,11 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/wafassoc"
 )
 
+type multiReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
 func envOr(k, def string) string {
 	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
 		return v
@@ -465,7 +470,7 @@ func main() {
 	edgeBridge = edge.NewBridge(lambdaSvc, elbv2Svc, gw, seedCaller, sm)
 	edgeBridge.SetAuth(stsSvc, eval)
 	edgeBridge.SetSCPLookup(scpLookup)
-	edgeBridge.SetWAFEvaluator(wafAssocSvc.EvaluateRequest)
+	edgeBridge.SetWAFEvaluator(wafAssocSvc.EvaluateRequestForAccount)
 	edgeBridge.SetLambdaPolicyChecker(func(pctx context.Context, sid, acctID, reg, fnARN, sourceARN string) bool {
 		dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
 			AccountID:    acctID,
@@ -693,7 +698,18 @@ func main() {
 			return http.StatusBadGateway, http.Header{"Content-Type": {"text/plain"}}, []byte(err.Error()), nil
 		}
 		for k, vs := range inReq.Header {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+				"te", "trailer", "transfer-encoding", "upgrade", "host", "content-length":
+				continue
+			}
+			if strings.ContainsAny(k, "\r\n\x00") {
+				continue
+			}
 			for _, v := range vs {
+				if strings.ContainsAny(v, "\r\n\x00") {
+					continue
+				}
 				req.Header.Add(k, v)
 			}
 		}
@@ -759,13 +775,13 @@ func main() {
 			}
 			if len(segs) >= 2 && segs[0] == "restapis" {
 				switch op {
-				case "PutIntegration", "DeleteIntegration", "CreateDeployment", "CreateStage", "DeleteStage", "PutMethod", "DeleteMethod", "DeleteResource":
+				case "PutIntegration", "DeleteIntegration", "CreateDeployment", "CreateStage", "UpdateStage", "DeleteStage", "PutMethod", "DeleteMethod", "DeleteResource":
 					edgeBridge.InvalidateAPIGW(sessID, segs[1])
 				}
 			}
 			if len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
 				switch op {
-				case "CreateIntegration", "UpdateIntegration", "DeleteIntegration", "CreateRoute", "UpdateRoute", "DeleteRoute", "CreateDeployment", "CreateStage", "DeleteStage":
+				case "UpdateApi", "CreateIntegration", "UpdateIntegration", "DeleteIntegration", "CreateRoute", "UpdateRoute", "DeleteRoute", "CreateDeployment", "CreateStage", "UpdateStage", "DeleteStage":
 					edgeBridge.InvalidateAPIGW(sessID, segs[2])
 				}
 			}
@@ -802,7 +818,7 @@ func main() {
 			}
 			if len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
 				switch op {
-				case "CreateIntegration", "UpdateIntegration", "DeleteIntegration", "CreateRoute", "UpdateRoute", "DeleteRoute", "CreateDeployment", "CreateStage", "DeleteStage":
+				case "UpdateApi", "CreateIntegration", "UpdateIntegration", "DeleteIntegration", "CreateRoute", "UpdateRoute", "DeleteRoute", "CreateDeployment", "CreateStage", "UpdateStage", "DeleteStage":
 					edgeBridge.InvalidateAPIGW(sessID, segs[2])
 				}
 			}
@@ -1032,14 +1048,24 @@ func main() {
 				http.Error(w, "load balancer not found", http.StatusNotFound)
 				return
 			}
-			if res.LoadBalancer != nil && wafAssocSvc.HasAssociation(r.Context(), sess.ID, res.LoadBalancer.ARN) {
+			if res.LoadBalancer != nil && wafAssocSvc.HasAssociationForAccount(r.Context(), sess.ID, res.LoadBalancer.AccountID, res.LoadBalancer.ARN) {
 				var rawBody []byte
 				if r.Body != nil {
-					rawBody, _ = io.ReadAll(io.LimitReader(r.Body, 4<<20))
-					r.Body = io.NopCloser(bytes.NewReader(rawBody))
+					origBody := r.Body
+					rawBody, _ = io.ReadAll(io.LimitReader(origBody, 4<<20))
+					r.Body = &multiReadCloser{
+						Reader: io.MultiReader(bytes.NewReader(rawBody), origBody),
+						Closer: origBody,
+					}
 				}
-				if blocked, st, hdrs, rb := wafAssocSvc.EvaluateRequest(r.Context(), sess.ID, res.LoadBalancer.ARN, r, rawBody); blocked {
+				if blocked, st, hdrs, rb := wafAssocSvc.EvaluateRequestForAccount(r.Context(), sess.ID, res.LoadBalancer.AccountID, res.LoadBalancer.ARN, r, rawBody); blocked {
+					if r.Body != nil {
+						_ = r.Body.Close()
+					}
 					for k, v := range hdrs {
+						if strings.ContainsAny(k, "\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
+							continue
+						}
 						w.Header().Set(k, v)
 					}
 					w.WriteHeader(st)
@@ -1075,7 +1101,10 @@ func main() {
 				for k, v := range lresp.Headers {
 					switch strings.ToLower(strings.TrimSpace(k)) {
 					case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-						"te", "trailer", "transfer-encoding", "upgrade", "content-length":
+						"te", "trailer", "transfer-encoding", "upgrade", "host", "content-length":
+						continue
+					}
+					if strings.ContainsAny(k, "\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
 						continue
 					}
 					w.Header().Set(k, v)

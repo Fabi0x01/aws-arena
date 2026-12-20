@@ -210,8 +210,8 @@ func TestM18APIGWServeMultiRoutePolicyCORSAndWAF(t *testing.T) {
 	}
 
 	// 6. WAFv2 blocks APIGW request with 403.
-	br.SetWAFEvaluator(func(_ context.Context, _, resARN string, _ *http.Request, _ []byte) (bool, int, map[string]string, string) {
-		if resARN == "arn:aws:apigateway:us-east-1::/restapis/orders/stages/prod" {
+	br.SetWAFEvaluator(func(_ context.Context, _, gotAcct, resARN string, _ *http.Request, _ []byte) (bool, int, map[string]string, string) {
+		if gotAcct == sess.AccountID && resARN == "arn:aws:apigateway:us-east-1::/restapis/orders/stages/prod" {
 			return true, http.StatusForbidden, map[string]string{"X-WAF": "blocked"}, "blocked-apigw"
 		}
 		return false, 0, nil, ""
@@ -437,8 +437,8 @@ func TestM18CloudFrontFullConfigOACBehaviorsErrorsAndWAF(t *testing.T) {
 	}
 
 	// 7. WAFv2 blocks CloudFront distribution request with 403!
-	br.SetWAFEvaluator(func(_ context.Context, _, resARN string, _ *http.Request, _ []byte) (bool, int, map[string]string, string) {
-		if resARN == distARN {
+	br.SetWAFEvaluator(func(_ context.Context, _, gotAcct, resARN string, _ *http.Request, _ []byte) (bool, int, map[string]string, string) {
+		if gotAcct == dist.AccountID && resARN == distARN {
 			return true, http.StatusForbidden, nil, "waf-cf-blocked"
 		}
 		return false, 0, nil, ""
@@ -451,17 +451,162 @@ func TestM18CloudFrontFullConfigOACBehaviorsErrorsAndWAF(t *testing.T) {
 }
 
 func TestM18EdgeSSRFGuard(t *testing.T) {
-	if !isBlockedEdgeHost("169.254.169.254") {
-		t.Fatalf("expected metadata IP blocked")
+	blocked := []string{
+		"169.254.169.254",
+		"127.0.0.1",
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.1",
+		"100.64.0.1",
+		"224.0.0.1",
+		"0.0.0.0",
+		"::1",
+		"fe80::1",
+		"fe80::1%eth0",
+		"fd00:ec2::254",
+		"fd00:ec2::254%eth0",
+		"ff02::1",
+		"localhost",
+		"localhost.",
+		"sub.localhost.",
+		"aws-arena-core",
+		"aws-arena-core.",
+		"aws-arena-router-1",
 	}
-	if !isBlockedEdgeHost("127.0.0.1") {
-		t.Fatalf("expected loopback IP blocked")
+	for _, h := range blocked {
+		if !isBlockedEdgeHost(h) {
+			t.Fatalf("expected host %q blocked by SSRF guard", h)
+		}
 	}
-	if !isBlockedEdgeHost("localhost") {
-		t.Fatalf("expected localhost blocked")
+	if isBlockedEdgeHost("93.184.216.34") {
+		t.Fatalf("expected public IP allowed")
 	}
-	if !isBlockedEdgeHost("aws-arena-core") {
-		t.Fatalf("expected control-plane host blocked")
+
+	// Cross-origin redirect strips Authorization, Cookie, and X-Amz-*.
+	cl := newSSRFSafeHTTPClient()
+	origReq := httptest.NewRequest(http.MethodGet, "https://api.example.com/start", nil)
+	redirReq := httptest.NewRequest(http.MethodGet, "https://other.example.net/end", nil)
+	redirReq.Header.Set("Authorization", "Bearer secret")
+	redirReq.Header.Set("Cookie", "sid=abc")
+	redirReq.Header.Set("X-Amz-Security-Token", "tok")
+	redirReq.Header.Set("X-Keep", "ok")
+	if err := cl.CheckRedirect(redirReq, []*http.Request{origReq}); err != nil {
+		t.Fatalf("unexpected redirect error: %v", err)
+	}
+	for _, k := range []string{"Authorization", "Cookie", "X-Amz-Security-Token"} {
+		if redirReq.Header.Get(k) != "" {
+			t.Fatalf("expected %s stripped on cross-origin redirect, got %q", k, redirReq.Header.Get(k))
+		}
+	}
+	if redirReq.Header.Get("X-Keep") != "ok" {
+		t.Fatalf("expected benign header preserved")
 	}
 	_ = io.Discard
+}
+
+func TestM18EdgeSecurityRegressions(t *testing.T) {
+	// 1. {proxy+} escaping and injection rejection.
+	safeURL, err := buildAPIGWProxyURL("https://example.com/base/{proxy+}", map[string]string{"proxy": "a/b c/d"}, "x=1")
+	if err != nil || safeURL != "https://example.com/base/a/b%20c/d?x=1" {
+		t.Fatalf("unexpected escaped proxy URL: %q err=%v", safeURL, err)
+	}
+	for _, bad := range []string{"../secret", "a/../b", "a?b=1", "a#frag", "a\\b", "%2e%2e/x"} {
+		if _, err := buildAPIGWProxyURL("https://example.com/base/{proxy+}", map[string]string{"proxy": bad}, ""); err == nil {
+			t.Fatalf("expected {proxy+} param %q rejected", bad)
+		}
+	}
+	if _, err := buildAPIGWProxyURL("https://{host}/x", map[string]string{"host": "evil.com"}, ""); err == nil {
+		t.Fatalf("expected host change rejected")
+	}
+
+	// 2. Legacy ServeAPIGW enforces lambdaPolicyCheck and passes route AccountID to WAF.
+	sess, _, _, _, _, _, br := setupM18EdgeEnv(t)
+	br.RegisterAPIGWRoute(sess.ID, "legapi", "222222222222", "us-east-1", "leg-fn")
+	var gotWAFAcct string
+	br.SetWAFEvaluator(func(_ context.Context, _, acctID, resARN string, _ *http.Request, _ []byte) (bool, int, map[string]string, string) {
+		gotWAFAcct = acctID
+		return false, 0, nil, ""
+	})
+	var gotPolARN, gotPolSrc string
+	br.SetLambdaPolicyChecker(func(_ context.Context, _, acctID, reg, fnARN, sourceARN string) bool {
+		gotPolARN = fnARN
+		gotPolSrc = sourceARN
+		return false
+	})
+	reqLeg := httptest.NewRequest(http.MethodGet, "http://legapi.apigw.ingress.localhost/prod/items", nil)
+	reqLeg.Host = "legapi.apigw.ingress.localhost:8080"
+	rrLeg := httptest.NewRecorder()
+	br.ServeAPIGW(rrLeg, reqLeg)
+	if rrLeg.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when legacy ServeAPIGW Lambda policy denies, got %d", rrLeg.Code)
+	}
+	if gotWAFAcct != "222222222222" {
+		t.Fatalf("expected legacy WAF eval account 222222222222, got %q", gotWAFAcct)
+	}
+	if gotPolARN != "arn:aws:lambda:us-east-1:222222222222:function:leg-fn" || gotPolSrc != "arn:aws:execute-api:us-east-1:222222222222:legapi/prod/GET/items" {
+		t.Fatalf("unexpected legacy policy check args: fn=%q src=%q", gotPolARN, gotPolSrc)
+	}
+
+	// 3. CORS: never emit * + Allow-Credentials: true; emit Vary: Origin; skip unmatched origin.
+	rrCORS := httptest.NewRecorder()
+	reqCORS := httptest.NewRequest(http.MethodOptions, "http://api.apigw.ingress.localhost/", nil)
+	reqCORS.Header.Set("Origin", "https://evil.example")
+	applyAPIGWCORS(rrCORS, reqCORS, &APIGWCORSConfig{AllowOrigins: []string{"*"}, AllowCredentials: true, AllowMethods: []string{"GET"}})
+	if rrCORS.Header().Get("Access-Control-Allow-Origin") != "" || rrCORS.Header().Get("Access-Control-Allow-Credentials") != "" {
+		t.Fatalf("must not emit * with Allow-Credentials: true, got %v", rrCORS.Header())
+	}
+	rrCORSOK := httptest.NewRecorder()
+	reqCORSOK := httptest.NewRequest(http.MethodOptions, "http://api.apigw.ingress.localhost/", nil)
+	reqCORSOK.Header.Set("Origin", "https://app.example.com")
+	applyAPIGWCORS(rrCORSOK, reqCORSOK, &APIGWCORSConfig{AllowOrigins: []string{"https://app.example.com"}, AllowCredentials: true})
+	if rrCORSOK.Header().Get("Access-Control-Allow-Origin") != "https://app.example.com" || rrCORSOK.Header().Get("Vary") != "Origin" {
+		t.Fatalf("expected matched CORS origin and Vary: Origin, got %v", rrCORSOK.Header())
+	}
+
+	// 4. writeLambdaProxyResponse filters hop-by-hop + CRLF and returns 502 on invalid base64.
+	rrB64 := httptest.NewRecorder()
+	writeLambdaProxyResponse(rrB64, []byte(`{"statusCode":200,"body":"!!!not-base64!!!","isBase64Encoded":true}`))
+	if rrB64.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on invalid base64 response, got %d", rrB64.Code)
+	}
+	rrHdr := httptest.NewRecorder()
+	writeLambdaProxyResponse(rrHdr, []byte(`{"statusCode":200,"headers":{"Transfer-Encoding":"chunked","X-Bad":"a\r\nb","X-Good":"ok"},"body":"hi"}`))
+	if rrHdr.Header().Get("Transfer-Encoding") != "" || rrHdr.Header().Get("X-Bad") != "" || rrHdr.Header().Get("X-Good") != "ok" {
+		t.Fatalf("unexpected filtered lambda headers: %v", rrHdr.Header())
+	}
+
+	// 5. CloudFront MaxTTL=0 caps s-maxage=3600 to 0; redirect-to-https ignores spoofed X-Forwarded-Proto & rejects CRLF Host.
+	zeroXML := `<Distribution><Id>EZERO</Id><DistributionConfig><Origins><Items><Origin><Id>o1</Id><DomainName>b.s3.us-east-1.amazonaws.com</DomainName></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>o1</TargetOriginId><ViewerProtocolPolicy>redirect-to-https</ViewerProtocolPolicy><MinTTL>0</MinTTL><DefaultTTL>0</DefaultTTL><MaxTTL>0</MaxTTL></DefaultCacheBehavior></DistributionConfig></Distribution>`
+	zeroDist, ok := parseCFDistributionConfig("333333333333", "us-east-1", zeroXML)
+	if !ok || !zeroDist.DefaultCacheBehavior.HasMaxTTL {
+		t.Fatalf("expected HasMaxTTL=true for explicit <MaxTTL>0</MaxTTL>")
+	}
+	if ttl := computeCFTTL(zeroDist.DefaultCacheBehavior, http.Header{"Cache-Control": {"s-maxage=3600"}}, 60); ttl != 0 {
+		t.Fatalf("expected MaxTTL=0 to cap s-maxage=3600 to 0, got %v", ttl)
+	}
+	br.SetCFFetcher(func(_ context.Context, _, _, _, id string) (*CFDistribution, bool) {
+		if strings.EqualFold(id, "EZERO") {
+			return zeroDist, true
+		}
+		return nil, false
+	})
+	var cfWAFAcct string
+	br.SetWAFEvaluator(func(_ context.Context, _, acctID, resARN string, _ *http.Request, _ []byte) (bool, int, map[string]string, string) {
+		cfWAFAcct = acctID
+		return false, 0, nil, ""
+	})
+	reqSpoofHTTPS := httptest.NewRequest(http.MethodGet, "http://ezero.cf.ingress.localhost/a", nil)
+	reqSpoofHTTPS.Host = "ezero.cf.ingress.localhost:8080"
+	reqSpoofHTTPS.Header.Set("X-Forwarded-Proto", "https")
+	rrSpoofHTTPS := httptest.NewRecorder()
+	br.ServeCloudFront(rrSpoofHTTPS, reqSpoofHTTPS)
+	if rrSpoofHTTPS.Code != http.StatusMovedPermanently {
+		t.Fatalf("expected 301 redirect-to-https despite spoofed X-Forwarded-Proto, got %d", rrSpoofHTTPS.Code)
+	}
+	if cfWAFAcct != "333333333333" {
+		t.Fatalf("expected CloudFront WAF to use dist.AccountID 333333333333, got %q", cfWAFAcct)
+	}
+	if isValidRedirectHost("evil.com\r\nX-Injected: 1") || isValidRedirectHost("evil.com/path") {
+		t.Fatalf("expected invalid redirect hosts rejected")
+	}
 }

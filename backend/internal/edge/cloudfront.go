@@ -36,6 +36,7 @@ type CFCacheBehavior struct {
 	MinTTL               int64
 	DefaultTTL           int64
 	MaxTTL               int64
+	HasMaxTTL            bool
 	AllowedMethods       []string
 }
 
@@ -120,7 +121,7 @@ func parseCFDistributionConfig(acct, reg, xmlBody string) (*CFDistribution, bool
 		ViewerProtocolPolicy string `xml:"ViewerProtocolPolicy"`
 		MinTTL               int64  `xml:"MinTTL"`
 		DefaultTTL           int64  `xml:"DefaultTTL"`
-		MaxTTL               int64  `xml:"MaxTTL"`
+		MaxTTL               *int64 `xml:"MaxTTL"`
 		AllowedMethods       struct {
 			Items []string `xml:"Items>Method"`
 		} `xml:"AllowedMethods"`
@@ -223,15 +224,19 @@ func parseCFDistributionConfig(acct, reg, xmlBody string) (*CFDistribution, bool
 	}
 
 	toBehavior := func(b xmlBehavior) CFCacheBehavior {
-		return CFCacheBehavior{
+		bh := CFCacheBehavior{
 			PathPattern:          strings.TrimSpace(b.PathPattern),
 			TargetOriginID:       strings.TrimSpace(b.TargetOriginID),
 			ViewerProtocolPolicy: strings.TrimSpace(b.ViewerProtocolPolicy),
 			MinTTL:               b.MinTTL,
 			DefaultTTL:           b.DefaultTTL,
-			MaxTTL:               b.MaxTTL,
 			AllowedMethods:       b.AllowedMethods.Items,
 		}
+		if b.MaxTTL != nil {
+			bh.MaxTTL = *b.MaxTTL
+			bh.HasMaxTTL = true
+		}
+		return bh
 	}
 	dist.DefaultCacheBehavior = toBehavior(cfg.DefaultCacheBehavior)
 	rawBehaviors := cfg.CacheBehaviors.Items
@@ -403,7 +408,7 @@ func parseCacheControlMaxAge(hdr string) (time.Duration, bool) {
 }
 
 func computeCFTTL(bh CFCacheBehavior, originHeaders http.Header, fallback time.Duration) time.Duration {
-	if bh.MinTTL == 0 && bh.DefaultTTL == 0 && bh.MaxTTL == 0 {
+	if bh.MinTTL == 0 && bh.DefaultTTL == 0 && bh.MaxTTL == 0 && !bh.HasMaxTTL {
 		if d, ok := parseCacheControlMaxAge(originHeaders.Get("Cache-Control")); ok {
 			return d
 		}
@@ -419,7 +424,7 @@ func computeCFTTL(bh CFCacheBehavior, originHeaders http.Header, fallback time.D
 			ttl = minD
 		}
 	}
-	if bh.MaxTTL > 0 {
+	if (bh.HasMaxTTL && bh.MaxTTL >= 0) || bh.MaxTTL > 0 {
 		maxD := time.Duration(bh.MaxTTL) * time.Second
 		if ttl > maxD {
 			ttl = maxD
@@ -453,18 +458,24 @@ func (b *Bridge) fetchCFOrigin(ctx context.Context, sess *arena.Session, dist *C
 		b.mu.RUnlock()
 		if s3Eval != nil {
 			distARN := ""
+			ownerAcct := sess.AccountID
 			if dist != nil {
 				distARN = dist.ARN
+				if dist.AccountID != "" {
+					ownerAcct = dist.AccountID
+				}
 			}
 			hasOACOrOAI := origin.OriginAccessControlID != "" || origin.OriginAccessIdentity != ""
 			keyPath := p
 			if idx := strings.IndexByte(keyPath, '?'); idx >= 0 {
 				keyPath = keyPath[:idx]
 			}
-			allowed, reason := s3Eval(ctx, sess.ID, dist.AccountID, origin.Target, keyPath, distARN, hasOACOrOAI)
+			allowed, reason := s3Eval(ctx, sess.ID, ownerAcct, origin.Target, keyPath, distARN, hasOACOrOAI)
 			if !allowed {
+				var esc bytes.Buffer
+				_ = xml.EscapeText(&esc, []byte(reason))
 				h := http.Header{"Content-Type": {"application/xml"}}
-				msg := fmt.Sprintf(`<Error><Code>AccessDenied</Code><Message>%s</Message></Error>`, reason)
+				msg := fmt.Sprintf(`<Error><Code>AccessDenied</Code><Message>%s</Message></Error>`, esc.String())
 				return http.StatusForbidden, h, []byte(msg), nil
 			}
 		}

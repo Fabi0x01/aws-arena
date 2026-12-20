@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"html"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -182,6 +183,21 @@ type cachedACL struct {
 	expiresAt time.Time
 }
 
+type cachedRegex struct {
+	re  *regexp.Regexp
+	err error
+}
+
+type rateBucket struct {
+	timestamps []time.Time
+	expiresAt  time.Time
+}
+
+const (
+	maxRateWindowKeys       = 10000
+	maxRateTimestampsPerKey = 4096
+)
+
 func (s *Service) SetWAFDataFetcher(fn WAFDataFetcher) {
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
@@ -357,7 +373,7 @@ func CollectReferencedIPSetARNs(acl *WebACLData) []string {
 	return out
 }
 
-func (s *Service) lookupAssociation(ctx context.Context, sessionID, resourceARN string) (Association, bool) {
+func (s *Service) lookupAssociation(ctx context.Context, sessionID, accountID, resourceARN string) (Association, bool) {
 	if s.ec2Store == nil || sessionID == "" || resourceARN == "" {
 		return Association{}, false
 	}
@@ -366,6 +382,9 @@ func (s *Service) lookupAssociation(ctx context.Context, sessionID, resourceARN 
 		return Association{}, false
 	}
 	if acct != "" {
+		if accountID != "" && acct != accountID {
+			return Association{}, false
+		}
 		var assoc Association
 		if found, _ := s.ec2Store.Get(ctx, sessionID, assocKind, assocID(acct, reg, resourceARN), &assoc); found {
 			return assoc, true
@@ -378,17 +397,43 @@ func (s *Service) lookupAssociation(ctx context.Context, sessionID, resourceARN 
 		}
 		return Association{}, false
 	}
-	// Empty-account APIGW stage ARN: scan session associations for exact match.
+	// Empty-account APIGW stage ARN: scope strictly by accountID when provided.
+	if accountID != "" {
+		if reg != "" {
+			var assoc Association
+			if found, _ := s.ec2Store.Get(ctx, sessionID, assocKind, assocID(accountID, reg, resourceARN), &assoc); found && assoc.AccountID == accountID {
+				return assoc, true
+			}
+			return Association{}, false
+		}
+		all, err := ec2cp.ListTypedByAccount[Association](ctx, s.ec2Store, sessionID, accountID, assocKind)
+		if err != nil {
+			return Association{}, false
+		}
+		for _, a := range all {
+			if a.AccountID == accountID && a.ResourceARN == resourceARN {
+				return a, true
+			}
+		}
+		return Association{}, false
+	}
+	// Backward-compatible fallback when caller omits accountID: fail closed on cross-account ambiguity.
 	all, err := ec2cp.ListTyped[Association](ctx, s.ec2Store, sessionID, assocKind)
 	if err != nil {
 		return Association{}, false
 	}
+	var match Association
+	matched := false
 	for _, a := range all {
 		if a.ResourceARN == resourceARN && (reg == "" || a.Region == reg) {
-			return a, true
+			if matched && a.AccountID != match.AccountID {
+				return Association{}, false
+			}
+			match = a
+			matched = true
 		}
 	}
-	return Association{}, false
+	return match, matched
 }
 
 func (s *Service) getWebACL(ctx context.Context, sessionID, accountID, region, webACLARN string) (*WebACLData, map[string]*IPSetData) {
@@ -403,10 +448,21 @@ func (s *Service) getWebACL(ctx context.Context, sessionID, accountID, region, w
 		return ent.acl, ent.ipSets
 	}
 	if fetcher == nil {
+		if ok && ent.acl != nil {
+			return ent.acl, ent.ipSets
+		}
 		return nil, nil
 	}
 	acl, ipSets, err := fetcher(ctx, sessionID, accountID, region, webACLARN)
 	if err != nil || acl == nil {
+		if err != nil {
+			log.Printf("wafassoc: failed fetching WebACL %s (session=%s account=%s region=%s): %v", webACLARN, sessionID, accountID, region, err)
+		} else {
+			log.Printf("wafassoc: empty WebACL returned for %s (session=%s account=%s region=%s)", webACLARN, sessionID, accountID, region)
+		}
+		if ok && ent.acl != nil {
+			return ent.acl, ent.ipSets
+		}
 		return nil, nil
 	}
 	if ttl <= 0 {
@@ -420,19 +476,31 @@ func (s *Service) getWebACL(ctx context.Context, sessionID, accountID, region, w
 
 // HasAssociation returns true when a WAFv2 WebACL is associated with resourceARN in sessionID.
 func (s *Service) HasAssociation(ctx context.Context, sessionID, resourceARN string) bool {
+	return s.HasAssociationForAccount(ctx, sessionID, "", resourceARN)
+}
+
+// HasAssociationForAccount returns true when a WAFv2 WebACL is associated with resourceARN
+// in sessionID, scoped to accountID when provided.
+func (s *Service) HasAssociationForAccount(ctx context.Context, sessionID, accountID, resourceARN string) bool {
 	if s == nil {
 		return false
 	}
-	assoc, ok := s.lookupAssociation(ctx, sessionID, resourceARN)
+	assoc, ok := s.lookupAssociation(ctx, sessionID, accountID, resourceARN)
 	return ok && assoc.WebACLARN != ""
 }
 
 // EvaluateRequest evaluates any WAFv2 WebACL associated with resourceARN against the HTTP request.
 func (s *Service) EvaluateRequest(ctx context.Context, sessionID, resourceARN string, r *http.Request, body []byte) (blocked bool, status int, headers map[string]string, respBody string) {
+	return s.EvaluateRequestForAccount(ctx, sessionID, "", resourceARN, r, body)
+}
+
+// EvaluateRequestForAccount evaluates any WAFv2 WebACL associated with resourceARN against the
+// HTTP request, scoping empty-account ARNs (such as API Gateway stages) to accountID.
+func (s *Service) EvaluateRequestForAccount(ctx context.Context, sessionID, accountID, resourceARN string, r *http.Request, body []byte) (blocked bool, status int, headers map[string]string, respBody string) {
 	if s == nil || r == nil {
 		return false, 0, nil, ""
 	}
-	assoc, ok := s.lookupAssociation(ctx, sessionID, resourceARN)
+	assoc, ok := s.lookupAssociation(ctx, sessionID, accountID, resourceARN)
 	if !ok || assoc.WebACLARN == "" {
 		return false, 0, nil, ""
 	}
@@ -446,8 +514,14 @@ func (s *Service) EvaluateRequest(ctx context.Context, sessionID, resourceARN st
 		return rules[i].Priority < rules[j].Priority
 	})
 	clientIP := extractRemoteIP(r.RemoteAddr)
+	rateScope := sessionID + "|" + assoc.AccountID + "|" + assoc.WebACLARN
 	for _, rule := range rules {
-		if !s.evalStatement(sessionID, rule.Name, &rule.Statement, r, body, clientIP, ipSets) {
+		matched, err := s.evalStatement(rateScope, rule.Name, &rule.Statement, r, body, clientIP, ipSets)
+		if err != nil {
+			log.Printf("wafassoc: skipping rule %q on %s due to evaluation error: %v", rule.Name, assoc.WebACLARN, err)
+			continue
+		}
+		if !matched {
 			continue
 		}
 		if rule.Action != nil {
@@ -464,10 +538,27 @@ func (s *Service) EvaluateRequest(ctx context.Context, sessionID, resourceARN st
 		// OverrideAction (managed rule groups) falls through in local evaluation.
 	}
 	if acl.DefaultAction.Block != nil {
-		st, hdrs, rb := buildBlockResponse(nil, acl.CustomResponseBodies)
+		st, hdrs, rb := buildBlockResponse(acl.DefaultAction.Block.CustomResponse, acl.CustomResponseBodies)
 		return true, st, hdrs, rb
 	}
 	return false, 0, nil, ""
+}
+
+func isForbiddenWAFResponseHeader(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	if lk == "" || strings.HasPrefix(lk, "proxy-") {
+		return true
+	}
+	switch lk {
+	case "content-length", "transfer-encoding", "host", "connection",
+		"keep-alive", "te", "trailer", "upgrade":
+		return true
+	}
+	return false
+}
+
+func isCleanHeaderPair(k, v string) bool {
+	return !strings.ContainsAny(k, "\r\n\x00") && !strings.ContainsAny(v, "\r\n\x00")
 }
 
 func buildBlockResponse(cr *CustomResponse, bodies map[string]CustomResponseBody) (int, map[string]string, string) {
@@ -480,15 +571,17 @@ func buildBlockResponse(cr *CustomResponse, bodies map[string]CustomResponseBody
 		status = http.StatusForbidden
 	}
 	for _, h := range cr.ResponseHeaders {
-		if h.Name != "" {
-			hdrs[h.Name] = h.Value
+		name := strings.TrimSpace(h.Name)
+		if name == "" || !isCleanHeaderPair(name, h.Value) || isForbiddenWAFResponseHeader(name) {
+			continue
 		}
+		hdrs[http.CanonicalHeaderKey(name)] = h.Value
 	}
 	body := "Forbidden: blocked by AWS WAF"
 	if cr.CustomResponseBodyKey != "" && bodies != nil {
 		if cb, ok := bodies[cr.CustomResponseBodyKey]; ok {
 			body = cb.Content
-			if cb.ContentType != "" {
+			if cb.ContentType != "" && isCleanHeaderPair("Content-Type", cb.ContentType) {
 				hdrs["Content-Type"] = cb.ContentType
 			}
 		}
@@ -504,50 +597,69 @@ func extractRemoteIP(remoteAddr string) string {
 	return strings.TrimSpace(remoteAddr)
 }
 
-func (s *Service) evalStatement(sessionID, ruleName string, st *Statement, r *http.Request, body []byte, clientIP string, ipSets map[string]*IPSetData) bool {
+func (s *Service) evalStatement(rateScope, ruleName string, st *Statement, r *http.Request, body []byte, clientIP string, ipSets map[string]*IPSetData) (bool, error) {
 	if st == nil {
-		return false
+		return false, nil
 	}
 	switch {
 	case st.IPSetReferenceStatement != nil:
-		return evalIPSet(st.IPSetReferenceStatement.ARN, clientIP, ipSets)
+		return evalIPSet(st.IPSetReferenceStatement.ARN, clientIP, ipSets), nil
 	case st.ByteMatchStatement != nil:
-		return evalByteMatch(st.ByteMatchStatement, r, body)
+		return s.evalByteMatch(st.ByteMatchStatement, r, body)
 	case st.RegexMatchStatement != nil:
 		return s.evalRegexMatch(st.RegexMatchStatement, r, body)
 	case st.SizeConstraintStatement != nil:
-		return evalSizeConstraint(st.SizeConstraintStatement, r, body)
+		return evalSizeConstraint(st.SizeConstraintStatement, r, body), nil
 	case st.SqliMatchStatement != nil:
-		return evalSqliMatch(st.SqliMatchStatement, r, body)
+		return evalSqliMatch(st.SqliMatchStatement, r, body), nil
 	case st.XssMatchStatement != nil:
-		return evalXssMatch(st.XssMatchStatement, r, body)
+		return evalXssMatch(st.XssMatchStatement, r, body), nil
 	case st.RateBasedStatement != nil:
 		rb := st.RateBasedStatement
-		if rb.ScopeDownStatement != nil && !s.evalStatement(sessionID, ruleName, rb.ScopeDownStatement, r, body, clientIP, ipSets) {
-			return false
+		if rb.ScopeDownStatement != nil {
+			matched, err := s.evalStatement(rateScope, ruleName, rb.ScopeDownStatement, r, body, clientIP, ipSets)
+			if err != nil || !matched {
+				return false, err
+			}
 		}
-		return s.evalRateLimit(sessionID, ruleName, clientIP, rb.Limit, rb.EvaluationWindowSec)
+		return s.evalRateLimit(rateScope, ruleName, clientIP, rb.Limit, rb.EvaluationWindowSec), nil
 	case st.AndStatement != nil:
 		if len(st.AndStatement.Statements) == 0 {
-			return false
+			return false, nil
 		}
 		for i := range st.AndStatement.Statements {
-			if !s.evalStatement(sessionID, ruleName, &st.AndStatement.Statements[i], r, body, clientIP, ipSets) {
-				return false
+			matched, err := s.evalStatement(rateScope, ruleName, &st.AndStatement.Statements[i], r, body, clientIP, ipSets)
+			if err != nil {
+				return false, err
+			}
+			if !matched {
+				return false, nil
 			}
 		}
-		return true
+		return true, nil
 	case st.OrStatement != nil:
+		var firstErr error
 		for i := range st.OrStatement.Statements {
-			if s.evalStatement(sessionID, ruleName, &st.OrStatement.Statements[i], r, body, clientIP, ipSets) {
-				return true
+			matched, err := s.evalStatement(rateScope, ruleName, &st.OrStatement.Statements[i], r, body, clientIP, ipSets)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if matched {
+				return true, nil
 			}
 		}
-		return false
+		return false, firstErr
 	case st.NotStatement != nil:
-		return !s.evalStatement(sessionID, ruleName, &st.NotStatement.Statement, r, body, clientIP, ipSets)
+		matched, err := s.evalStatement(rateScope, ruleName, &st.NotStatement.Statement, r, body, clientIP, ipSets)
+		if err != nil {
+			return false, err
+		}
+		return !matched, nil
 	default:
-		return false
+		return false, nil
 	}
 }
 
@@ -641,56 +753,57 @@ func applyTextTransforms(val string, transforms []TextTransformation) string {
 	return val
 }
 
-func evalByteMatch(bm *ByteMatchStatement, r *http.Request, body []byte) bool {
+func (s *Service) evalByteMatch(bm *ByteMatchStatement, r *http.Request, body []byte) (bool, error) {
 	val := applyTextTransforms(extractField(bm.FieldToMatch, r, body), bm.TextTransformations)
 	needle := bm.SearchString
 	switch strings.ToUpper(strings.TrimSpace(bm.PositionalConstraint)) {
 	case "EXACTLY":
-		return val == needle
+		return val == needle, nil
 	case "STARTS_WITH":
-		return strings.HasPrefix(val, needle)
+		return strings.HasPrefix(val, needle), nil
 	case "ENDS_WITH":
-		return strings.HasSuffix(val, needle)
+		return strings.HasSuffix(val, needle), nil
 	case "CONTAINS":
-		return strings.Contains(val, needle)
+		return strings.Contains(val, needle), nil
 	case "CONTAINS_WORD":
 		if needle == "" {
-			return false
+			return false, nil
 		}
-		re := regexp.MustCompile(`(?:\A|[^a-zA-Z0-9_])` + regexp.QuoteMeta(needle) + `(?:\z|[^a-zA-Z0-9_])`)
-		return re.MatchString(val)
+		pat := `(?:\A|[^a-zA-Z0-9_])` + regexp.QuoteMeta(needle) + `(?:\z|[^a-zA-Z0-9_])`
+		re, err := s.compileRegex(pat)
+		if err != nil {
+			return false, err
+		}
+		return re.MatchString(val), nil
 	default:
-		return strings.Contains(val, needle)
+		return false, nil
 	}
 }
 
-func (s *Service) compileRegex(pattern string) *regexp.Regexp {
+func (s *Service) compileRegex(pattern string) (*regexp.Regexp, error) {
 	s.regexMu.RLock()
-	re, ok := s.regexCache[pattern]
+	ent, ok := s.regexCache[pattern]
 	s.regexMu.RUnlock()
 	if ok {
-		return re
+		return ent.re, ent.err
 	}
 	compiled, err := regexp.Compile(pattern)
-	if err != nil {
-		return nil
-	}
 	s.regexMu.Lock()
 	if len(s.regexCache) >= 512 {
-		s.regexCache = make(map[string]*regexp.Regexp)
+		s.regexCache = make(map[string]cachedRegex)
 	}
-	s.regexCache[pattern] = compiled
+	s.regexCache[pattern] = cachedRegex{re: compiled, err: err}
 	s.regexMu.Unlock()
-	return compiled
+	return compiled, err
 }
 
-func (s *Service) evalRegexMatch(rm *RegexMatchStatement, r *http.Request, body []byte) bool {
-	re := s.compileRegex(rm.RegexString)
-	if re == nil {
-		return false
+func (s *Service) evalRegexMatch(rm *RegexMatchStatement, r *http.Request, body []byte) (bool, error) {
+	re, err := s.compileRegex(rm.RegexString)
+	if err != nil {
+		return false, err
 	}
 	val := applyTextTransforms(extractField(rm.FieldToMatch, r, body), rm.TextTransformations)
-	return re.MatchString(val)
+	return re.MatchString(val), nil
 }
 
 func evalSizeConstraint(sc *SizeConstraintStatement, r *http.Request, body []byte) bool {
@@ -759,7 +872,7 @@ func evalXssMatch(xs *XssMatchStatement, r *http.Request, body []byte) bool {
 	return false
 }
 
-func (s *Service) evalRateLimit(sessionID, ruleName, clientIP string, limit, windowSec int64) bool {
+func (s *Service) evalRateLimit(rateScope, ruleName, clientIP string, limit, windowSec int64) bool {
 	if limit <= 0 {
 		return false
 	}
@@ -767,19 +880,48 @@ func (s *Service) evalRateLimit(sessionID, ruleName, clientIP string, limit, win
 		windowSec = 300
 	}
 	now := time.Now()
-	cutoff := now.Add(-time.Duration(windowSec) * time.Second)
-	key := sessionID + "|" + ruleName + "|" + clientIP
+	window := time.Duration(windowSec) * time.Second
+	cutoff := now.Add(-window)
+	key := rateScope + "|" + ruleName + "|" + clientIP
 
 	s.rateMu.Lock()
 	defer s.rateMu.Unlock()
-	prev := s.rateWindows[key]
-	kept := prev[:0]
-	for _, ts := range prev {
+	if len(s.rateWindows) >= maxRateWindowKeys || now.Sub(s.rateLastSweep) >= time.Minute {
+		for k, b := range s.rateWindows {
+			if !b.expiresAt.After(now) {
+				delete(s.rateWindows, k)
+			}
+		}
+		s.rateLastSweep = now
+	}
+	prev, exists := s.rateWindows[key]
+	if !exists && len(s.rateWindows) >= maxRateWindowKeys {
+		// Evict the soonest-to-expire key to keep rateWindows strictly bounded.
+		var evictKey string
+		var evictTime time.Time
+		for k, b := range s.rateWindows {
+			if evictKey == "" || b.expiresAt.Before(evictTime) {
+				evictKey = k
+				evictTime = b.expiresAt
+			}
+		}
+		if evictKey != "" {
+			delete(s.rateWindows, evictKey)
+		}
+	}
+	kept := prev.timestamps[:0]
+	for _, ts := range prev.timestamps {
 		if ts.After(cutoff) {
 			kept = append(kept, ts)
 		}
 	}
 	kept = append(kept, now)
-	s.rateWindows[key] = kept
+	if len(kept) > maxRateTimestampsPerKey {
+		kept = append([]time.Time(nil), kept[len(kept)-maxRateTimestampsPerKey:]...)
+	}
+	s.rateWindows[key] = rateBucket{
+		timestamps: kept,
+		expiresAt:  now.Add(window),
+	}
 	return int64(len(kept)) > limit
 }

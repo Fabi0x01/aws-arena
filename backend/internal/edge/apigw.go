@@ -54,7 +54,7 @@ type APIGWConfig struct {
 
 type APIGWFetcher func(ctx context.Context, sessionID, accountID, region, apiID string) (*APIGWConfig, error)
 type LambdaPolicyChecker func(ctx context.Context, sessionID, accountID, region, fnARN, sourceARN string) bool
-type WAFEvaluator func(ctx context.Context, sessionID, resourceARN string, r *http.Request, body []byte) (blocked bool, status int, headers map[string]string, respBody string)
+type WAFEvaluator func(ctx context.Context, sessionID, accountID, resourceARN string, r *http.Request, body []byte) (blocked bool, status int, headers map[string]string, respBody string)
 
 type cachedAPIGW struct {
 	cfg       *APIGWConfig
@@ -266,14 +266,30 @@ func applyAPIGWCORS(w http.ResponseWriter, r *http.Request, cors *APIGWCORSConfi
 	if cors == nil {
 		return
 	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		for _, ao := range cors.AllowOrigins {
-			if ao == "*" || strings.EqualFold(ao, origin) {
-				w.Header().Set("Access-Control-Allow-Origin", ao)
-				break
+	origin := r.Header.Get("Origin")
+	if origin == "" || !isValidHeaderKV("Origin", origin) {
+		return
+	}
+	matchedOrigin := ""
+	for _, ao := range cors.AllowOrigins {
+		if ao == "*" {
+			// Never emit Access-Control-Allow-Origin: * together with Allow-Credentials: true.
+			if cors.AllowCredentials {
+				continue
 			}
+			matchedOrigin = "*"
+			break
+		}
+		if strings.EqualFold(ao, origin) {
+			matchedOrigin = origin
+			break
 		}
 	}
+	if matchedOrigin == "" {
+		return
+	}
+	w.Header().Add("Vary", "Origin")
+	w.Header().Set("Access-Control-Allow-Origin", matchedOrigin)
 	if len(cors.AllowMethods) > 0 {
 		w.Header().Set("Access-Control-Allow-Methods", strings.Join(cors.AllowMethods, ", "))
 	}
@@ -283,7 +299,7 @@ func applyAPIGWCORS(w http.ResponseWriter, r *http.Request, cors *APIGWCORSConfi
 	if len(cors.ExposeHeaders) > 0 {
 		w.Header().Set("Access-Control-Expose-Headers", strings.Join(cors.ExposeHeaders, ", "))
 	}
-	if cors.AllowCredentials {
+	if cors.AllowCredentials && matchedOrigin != "*" {
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 	}
 	if cors.MaxAge > 0 {
@@ -389,6 +405,21 @@ func ExtractLambdaARNOrName(uri string) (fnARN, fnName string) {
 	return fnARN, fnName
 }
 
+func extractARNAccountID(arn string) string {
+	parts := strings.Split(arn, ":")
+	if len(parts) >= 5 && parts[0] == "arn" && parts[4] != "" {
+		return parts[4]
+	}
+	return ""
+}
+
+func isValidHeaderKV(k, v string) bool {
+	if strings.TrimSpace(k) == "" {
+		return false
+	}
+	return !strings.ContainsAny(k, "\r\n\x00") && !strings.ContainsAny(v, "\r\n\x00")
+}
+
 func writeLambdaProxyResponse(w http.ResponseWriter, payload []byte) {
 	var proxyResp struct {
 		StatusCode        int                 `json:"statusCode"`
@@ -398,22 +429,34 @@ func writeLambdaProxyResponse(w http.ResponseWriter, payload []byte) {
 		IsBase64Encoded   bool                `json:"isBase64Encoded"`
 	}
 	if err := json.Unmarshal(payload, &proxyResp); err == nil && proxyResp.StatusCode >= 100 && proxyResp.StatusCode <= 599 {
+		body := []byte(proxyResp.Body)
+		if proxyResp.IsBase64Encoded {
+			dec, dErr := base64.StdEncoding.DecodeString(proxyResp.Body)
+			if dErr != nil {
+				http.Error(w, "invalid base64 response body from Lambda", http.StatusBadGateway)
+				return
+			}
+			body = dec
+		}
 		for k, v := range proxyResp.Headers {
+			if isHopByHopHeader(k) || !isValidHeaderKV(k, v) {
+				continue
+			}
 			w.Header().Set(k, v)
 		}
 		for k, vs := range proxyResp.MultiValueHeaders {
+			if isHopByHopHeader(k) {
+				continue
+			}
 			for _, v := range vs {
+				if !isValidHeaderKV(k, v) {
+					continue
+				}
 				w.Header().Add(k, v)
 			}
 		}
 		if w.Header().Get("Content-Type") == "" {
 			w.Header().Set("Content-Type", "application/json")
-		}
-		body := []byte(proxyResp.Body)
-		if proxyResp.IsBase64Encoded {
-			if dec, dErr := base64.StdEncoding.DecodeString(proxyResp.Body); dErr == nil {
-				body = dec
-			}
 		}
 		w.WriteHeader(proxyResp.StatusCode)
 		_, _ = w.Write(body)
@@ -425,7 +468,10 @@ func writeLambdaProxyResponse(w http.ResponseWriter, payload []byte) {
 }
 
 func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, sess *arena.Session, sub, apiID string, cfg *APIGWConfig) {
-	rawBody, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	var rawBody []byte
+	if r.Body != nil {
+		rawBody, _ = io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	}
 	acct := cfg.AccountID
 	if acct == "" {
 		acct = sess.AccountID
@@ -447,8 +493,11 @@ func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, se
 			resKind = "apis"
 		}
 		stageARN := fmt.Sprintf("arn:aws:apigateway:%s::/%s/%s/stages/%s", reg, resKind, apiID, stage)
-		if blocked, st, hdrs, rb := wafFn(r.Context(), sess.ID, stageARN, r, rawBody); blocked {
+		if blocked, st, hdrs, rb := wafFn(r.Context(), sess.ID, acct, stageARN, r, rawBody); blocked {
 			for k, v := range hdrs {
+				if isHopByHopHeader(k) || !isValidHeaderKV(k, v) {
+					continue
+				}
 				w.Header().Set(k, v)
 			}
 			w.WriteHeader(st)
@@ -458,14 +507,16 @@ func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, se
 	}
 
 	rt, params, ok := matchAPIGWRoute(cfg, r.Method, routePath)
-	if !ok {
+	if !ok || (r.Method == http.MethodOptions && cfg.CORS != nil && !strings.EqualFold(rt.Method, http.MethodOptions)) {
 		if r.Method == http.MethodOptions && cfg.CORS != nil {
 			applyAPIGWCORS(w, r, cfg.CORS)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		http.Error(w, "Not Found", http.StatusNotFound)
-		return
+		if !ok {
+			http.Error(w, "Not Found", http.StatusNotFound)
+			return
+		}
 	}
 	if rt.Integration == nil {
 		http.Error(w, "no integration configured for route", http.StatusNotFound)
@@ -480,6 +531,9 @@ func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, se
 			status = http.StatusOK
 		}
 		for k, v := range integ.ResponseHeaders {
+			if isHopByHopHeader(k) || !isValidHeaderKV(k, v) {
+				continue
+			}
 			w.Header().Set(k, v)
 		}
 		w.WriteHeader(status)
@@ -487,17 +541,10 @@ func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, se
 		return
 
 	case "HTTP_PROXY", "HTTP":
-		targetURL := integ.URI
-		for k, v := range params {
-			targetURL = strings.ReplaceAll(targetURL, "{"+k+"}", url.PathEscape(v))
-			targetURL = strings.ReplaceAll(targetURL, "{"+k+"+}", v)
-		}
-		if r.URL.RawQuery != "" {
-			if strings.Contains(targetURL, "?") {
-				targetURL += "&" + r.URL.RawQuery
-			} else {
-				targetURL += "?" + r.URL.RawQuery
-			}
+		targetURL, err := buildAPIGWProxyURL(integ.URI, params, r.URL.RawQuery)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
 		status, hdrs, body, err := proxyExternalHTTP(r.Context(), r, targetURL, rawBody)
 		if err != nil {
@@ -523,8 +570,12 @@ func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, se
 			fnARN = fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", reg, acct, fnName)
 		}
 		if polFn != nil {
+			fnAcct := extractARNAccountID(fnARN)
+			if fnAcct == "" {
+				fnAcct = acct
+			}
 			sourceARN := fmt.Sprintf("arn:aws:execute-api:%s:%s:%s/%s/%s%s", reg, acct, apiID, stage, strings.ToUpper(r.Method), routePath)
-			if !polFn(r.Context(), sess.ID, acct, reg, fnARN, sourceARN) {
+			if !polFn(r.Context(), sess.ID, fnAcct, reg, fnARN, sourceARN) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = w.Write([]byte(`{"message":"Internal server error"}`))
@@ -559,39 +610,117 @@ func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, se
 	}
 }
 
+func buildAPIGWProxyURL(baseURI string, params map[string]string, rawQuery string) (string, error) {
+	baseURL, err := url.Parse(baseURI)
+	if err != nil || (baseURL.Scheme != "http" && baseURL.Scheme != "https") || baseURL.Host == "" {
+		return "", fmt.Errorf("invalid integration URI: %s", baseURI)
+	}
+	targetURL := baseURI
+	for k, v := range params {
+		singlePH := "{" + k + "}"
+		greedyPH := "{" + k + "+}"
+		if strings.Contains(targetURL, singlePH) {
+			if !isSafeProxyParam(v, false) {
+				return "", fmt.Errorf("invalid path parameter %q", k)
+			}
+			targetURL = strings.ReplaceAll(targetURL, singlePH, url.PathEscape(v))
+		}
+		if strings.Contains(targetURL, greedyPH) {
+			if !isSafeProxyParam(v, true) {
+				return "", fmt.Errorf("invalid proxy path parameter %q", k)
+			}
+			segs := strings.Split(v, "/")
+			for i, seg := range segs {
+				segs[i] = url.PathEscape(seg)
+			}
+			targetURL = strings.ReplaceAll(targetURL, greedyPH, strings.Join(segs, "/"))
+		}
+	}
+	if rawQuery != "" {
+		if strings.Contains(targetURL, "?") {
+			targetURL += "&" + rawQuery
+		} else {
+			targetURL += "?" + rawQuery
+		}
+	}
+	finalURL, err := url.Parse(targetURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid resolved integration URL")
+	}
+	if !strings.EqualFold(finalURL.Scheme, baseURL.Scheme) || !strings.EqualFold(finalURL.Host, baseURL.Host) {
+		return "", fmt.Errorf("resolved integration URL changed scheme or host")
+	}
+	return finalURL.String(), nil
+}
+
+func isSafeProxyParam(v string, multi bool) bool {
+	check := func(s string) bool {
+		if strings.ContainsAny(s, "?#\\") {
+			return false
+		}
+		if !multi && strings.Contains(s, "/") {
+			return false
+		}
+		for _, seg := range strings.Split(s, "/") {
+			if seg == ".." {
+				return false
+			}
+		}
+		return true
+	}
+	if !check(v) {
+		return false
+	}
+	if dec, err := url.PathUnescape(v); err == nil && dec != v {
+		if !check(dec) {
+			return false
+		}
+	}
+	return true
+}
+
 var blockedEdgePrefixes = []netip.Prefix{
 	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("127.0.0.0/8"),
 	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("::1/128"),
 	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("fc00::/7"),
 }
 
 func isBlockedEdgeHost(host string) bool {
-	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	h := strings.TrimRight(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "aws-arena-core" || strings.HasPrefix(h, "aws-arena-") {
 		return true
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
-		addr = addr.Unmap()
-		for _, pfx := range blockedEdgePrefixes {
-			if pfx.Contains(addr) {
-				return true
-			}
-		}
-		return addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified()
+		return isBlockedEdgeAddr(addr)
 	}
 	return false
 }
 
 func isBlockedEdgeAddr(addr netip.Addr) bool {
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
+	if !addr.IsValid() {
+		return true
+	}
 	for _, pfx := range blockedEdgePrefixes {
 		if pfx.Contains(addr) {
 			return true
 		}
 	}
-	return addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified()
+	return addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsPrivate() || addr.IsUnspecified()
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
 }
 
 func newSSRFSafeHTTPClient() *http.Client {
@@ -630,6 +759,16 @@ func newSSRFSafeHTTPClient() *http.Client {
 			if isBlockedEdgeHost(req.URL.Hostname()) {
 				return fmt.Errorf("blocked redirect host %q", req.URL.Hostname())
 			}
+			if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+				req.Header.Del("Proxy-Authorization")
+				for k := range req.Header {
+					if strings.HasPrefix(strings.ToLower(k), "x-amz-") {
+						req.Header.Del(k)
+					}
+				}
+			}
 			return nil
 		},
 	}
@@ -648,7 +787,11 @@ func proxyExternalHTTP(ctx context.Context, inReq *http.Request, targetURL strin
 		return 0, nil, nil, err
 	}
 	copyReqHeaders(outReq.Header, inReq.Header)
-	resp, err := newSSRFSafeHTTPClient().Do(outReq)
+	client := newSSRFSafeHTTPClient()
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		defer tr.CloseIdleConnections()
+	}
+	resp, err := client.Do(outReq)
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -675,6 +818,9 @@ func copyReqHeaders(dst, src http.Header) {
 			continue
 		}
 		for _, v := range vs {
+			if !isValidHeaderKV(k, v) {
+				continue
+			}
 			dst.Add(k, v)
 		}
 	}
@@ -687,6 +833,9 @@ func copyRespHeaders(dst, src http.Header) {
 		}
 		dst.Del(k)
 		for _, v := range vs {
+			if !isValidHeaderKV(k, v) {
+				continue
+			}
 			dst.Add(k, v)
 		}
 	}
