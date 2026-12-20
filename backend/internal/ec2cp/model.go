@@ -171,23 +171,37 @@ type Instance struct {
 	DisableApiTermination bool              `json:"disable_api_termination,omitempty"`
 	State                 string            `json:"state"`               // running, stopped, terminated
 	ContainerID           string            `json:"container_id,omitempty"`
+	LaunchTime            string            `json:"launch_time,omitempty"`
 	Tags                  map[string]string `json:"tags,omitempty"`
 }
 
 type Volume struct {
-	ID               string            `json:"id"`
-	AccountID        string            `json:"account_id"`
-	Region           string            `json:"region"`
-	AvailabilityZone string            `json:"availability_zone"`
-	SizeGB           int               `json:"size_gb"`
-	VolumeType       string            `json:"volume_type,omitempty"`
-	Iops             int               `json:"iops,omitempty"`
-	Encrypted        bool              `json:"encrypted"`
-	KmsKeyID         string            `json:"kms_key_id,omitempty"`
-	State            string            `json:"state"` // available, in-use
-	InstanceID       string            `json:"instance_id,omitempty"`
-	Device           string            `json:"device,omitempty"`
-	Tags             map[string]string `json:"tags,omitempty"`
+	ID                  string            `json:"id"`
+	AccountID           string            `json:"account_id"`
+	Region              string            `json:"region"`
+	AvailabilityZone    string            `json:"availability_zone"`
+	SizeGB              int               `json:"size_gb"`
+	VolumeType          string            `json:"volume_type,omitempty"`
+	Iops                int               `json:"iops,omitempty"`
+	Encrypted           bool              `json:"encrypted"`
+	KmsKeyID            string            `json:"kms_key_id,omitempty"`
+	SnapshotID          string            `json:"snapshot_id,omitempty"`
+	DeleteOnTermination bool              `json:"delete_on_termination,omitempty"`
+	State               string            `json:"state"` // available, in-use
+	InstanceID          string            `json:"instance_id,omitempty"`
+	Device              string            `json:"device,omitempty"`
+	Tags                map[string]string `json:"tags,omitempty"`
+}
+
+type BlockDeviceMapping struct {
+	DeviceName          string `json:"device_name"`
+	VolumeSize          int    `json:"volume_size,omitempty"`
+	VolumeType          string `json:"volume_type,omitempty"`
+	Iops                int    `json:"iops,omitempty"`
+	SnapshotID          string `json:"snapshot_id,omitempty"`
+	Encrypted           bool   `json:"encrypted,omitempty"`
+	KmsKeyID            string `json:"kms_key_id,omitempty"`
+	DeleteOnTermination bool   `json:"delete_on_termination,omitempty"`
 }
 
 type Snapshot struct {
@@ -216,18 +230,20 @@ type KeyPair struct {
 }
 
 type Image struct {
-	ID             string            `json:"id"`
-	AccountID      string            `json:"account_id"`
-	Region         string            `json:"region"`
-	Name           string            `json:"name"`
-	Description    string            `json:"description,omitempty"`
-	State          string            `json:"state"`
-	Architecture   string            `json:"architecture"`
-	OwnerID        string            `json:"owner_id"`
-	RootSnapshotID string            `json:"root_snapshot_id,omitempty"`
-	BuiltIn        bool              `json:"built_in,omitempty"`
-	CreatedAt      string            `json:"created_at"`
-	Tags           map[string]string `json:"tags,omitempty"`
+	ID               string            `json:"id"`
+	AccountID        string            `json:"account_id"`
+	Region           string            `json:"region"`
+	Name             string            `json:"name"`
+	Description      string            `json:"description,omitempty"`
+	State            string            `json:"state"`
+	Architecture     string            `json:"architecture"`
+	OwnerID          string            `json:"owner_id"`
+	RootSnapshotID   string            `json:"root_snapshot_id,omitempty"`
+	DockerImage      string            `json:"docker_image,omitempty"`
+	SourceInstanceID string            `json:"source_instance_id,omitempty"`
+	BuiltIn          bool              `json:"built_in,omitempty"`
+	CreatedAt        string            `json:"created_at"`
+	Tags             map[string]string `json:"tags,omitempty"`
 }
 
 type FlowLog struct {
@@ -246,16 +262,17 @@ type FlowLog struct {
 }
 
 type LaunchTemplateVersion struct {
-	VersionNumber      int64             `json:"version_number"`
-	VersionDescription string            `json:"version_description,omitempty"`
-	ImageID            string            `json:"image_id,omitempty"`
-	InstanceType       string            `json:"instance_type,omitempty"`
-	KeyName            string            `json:"key_name,omitempty"`
-	SecurityGroupIDs   []string          `json:"security_group_ids,omitempty"`
-	UserData           string            `json:"user_data,omitempty"`
-	IamInstanceProfile string            `json:"iam_instance_profile,omitempty"`
-	Tags               map[string]string `json:"tags,omitempty"`
-	CreatedAt          string            `json:"created_at"`
+	VersionNumber       int64                `json:"version_number"`
+	VersionDescription  string               `json:"version_description,omitempty"`
+	ImageID             string               `json:"image_id,omitempty"`
+	InstanceType        string               `json:"instance_type,omitempty"`
+	KeyName             string               `json:"key_name,omitempty"`
+	SecurityGroupIDs    []string             `json:"security_group_ids,omitempty"`
+	UserData            string               `json:"user_data,omitempty"`
+	IamInstanceProfile  string               `json:"iam_instance_profile,omitempty"`
+	BlockDeviceMappings []BlockDeviceMapping `json:"block_device_mappings,omitempty"`
+	Tags                map[string]string    `json:"tags,omitempty"`
+	CreatedAt           string               `json:"created_at"`
 }
 
 type LaunchTemplate struct {

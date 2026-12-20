@@ -249,4 +249,17 @@ func TestELBv2IPTargetGroupHealthAndRouting(t *testing.T) {
 	if err := svc.RegisterIPTarget(ctx, sid, acct, "us-east-1", instTGARN, "10.0.1.42", 80); err == nil {
 		t.Fatalf("expected RegisterIPTarget rejected on instance-type target group")
 	}
+
+	// Cross-account CreateLoadBalancer with colliding DNS name must return 400 DuplicateLoadBalancerName.
+	acctB := "222222222222"
+	callerB := &sts.CallerIdentity{SessionID: sid, AccountID: acctB}
+	_ = ec2Store.Put(ctx, sid, acctB, "us-east-1", "vpc", "vpc-b", ec2cp.VPC{ID: "vpc-b", AccountID: acctB, Region: "us-east-1", CidrBlock: "10.2.0.0/16"})
+	_ = ec2Store.Put(ctx, sid, acctB, "us-east-1", "subnet", "sub-b", ec2cp.Subnet{ID: "sub-b", VpcID: "vpc-b", AccountID: acctB, Region: "us-east-1", CidrBlock: "10.2.1.0/24"})
+	reqB := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"ecs-alb"}, "Subnets.member.1": {"sub-b"}}.Encode()))
+	reqB.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rrB := httptest.NewRecorder()
+	svc.HandleAWS(rrB, reqB, &gateway.ParsedRequest{Service: "elasticloadbalancing", Operation: "CreateLoadBalancer", Region: "us-east-1", Protocol: "query"}, callerB)
+	if rrB.Code != http.StatusBadRequest || !strings.Contains(rrB.Body.String(), "DuplicateLoadBalancerName") {
+		t.Fatalf("expected 400 DuplicateLoadBalancerName across accounts, got %d: %s", rrB.Code, rrB.Body.String())
+	}
 }

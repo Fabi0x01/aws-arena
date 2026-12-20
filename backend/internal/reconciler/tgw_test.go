@@ -20,6 +20,7 @@ func TestReconcileTransitGatewayRoutesAndBlackhole(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	store := ec2cp.NewStore(st)
 	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
 	var execCalls []string
 	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
 		execCalls = append(execCalls, strings.Join(cmd, " "))
@@ -101,6 +102,7 @@ func TestReconcileTransitGatewayStableIPsAcrossNewAttachment(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	store := ec2cp.NewStore(st)
 	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
 	var execCalls []string
 	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
 		execCalls = append(execCalls, strings.Join(cmd, " "))

@@ -190,8 +190,24 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 
 	switch p.Operation {
 	case "CreateVolume":
+		snapID := strings.TrimSpace(f.Get("SnapshotId"))
+		var srcSnap Snapshot
+		if snapID != "" {
+			if ok, _ := s.store.Get(ctx, sid, "snapshot", snapID, &srcSnap); !ok || !ownsAccount(srcSnap.AccountID, acct) || !sameRegion(srcSnap.Region, reg) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidSnapshot.NotFound", "snapshot not found: "+snapID)
+				return true
+			}
+		}
 		encrypted := f.Get("Encrypted") == "true"
 		kmsKey := f.Get("KmsKeyId")
+		if snapID != "" {
+			if !encrypted && srcSnap.Encrypted {
+				encrypted = true
+			}
+			if kmsKey == "" {
+				kmsKey = srcSnap.KmsKeyID
+			}
+		}
 		if encrypted && s.eval != nil {
 			res := kmsKey
 			if res == "" {
@@ -206,6 +222,9 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 			}
 		}
 		size, _ := strconv.Atoi(f.Get("Size"))
+		if size <= 0 && srcSnap.SizeGB > 0 {
+			size = srcSnap.SizeGB
+		}
 		if size <= 0 {
 			size = 8
 		}
@@ -217,11 +236,28 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 		vol := Volume{
 			ID: newID("vol"), AccountID: acct, Region: reg, AvailabilityZone: f.Get("AvailabilityZone"),
 			SizeGB: size, VolumeType: volType, Iops: iops, Encrypted: encrypted, KmsKeyID: kmsKey,
-			State: "available", Tags: parseTagSpecs(f),
+			SnapshotID: snapID, State: "available", Tags: parseTagSpecs(f),
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "volume", vol.ID, vol)
+		s.mu.Lock()
+		snapRestoreHook := s.snapshotRestoreHook
+		volEnsureHook := s.volumeEnsureHook
+		s.mu.Unlock()
+		if snapID != "" && snapRestoreHook != nil {
+			if err := snapRestoreHook(ctx, sid, snapID, vol.ID); err != nil {
+				_ = s.store.Delete(ctx, sid, "volume", vol.ID)
+				writeEC2Error(w, http.StatusInternalServerError, "InternalError", fmt.Sprintf("failed restoring volume from snapshot %s: %v", snapID, err))
+				return true
+			}
+		} else if volEnsureHook != nil {
+			_ = volEnsureHook(ctx, sid, vol.ID)
+		}
 		s.emit(sid, "volume", vol.ID)
-		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateVolumeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><volumeId>%s</volumeId><size>%d</size><volumeType>%s</volumeType><iops>%d</iops><availabilityZone>%s</availabilityZone><encrypted>%t</encrypted><kmsKeyId>%s</kmsKeyId><status>available</status>%s</CreateVolumeResponse>`, vol.ID, vol.SizeGB, xmlEsc(vol.VolumeType), vol.Iops, xmlEsc(vol.AvailabilityZone), vol.Encrypted, xmlEsc(vol.KmsKeyID), formatTagSet(vol.Tags)))
+		snapXML := ""
+		if vol.SnapshotID != "" {
+			snapXML = fmt.Sprintf(`<snapshotId>%s</snapshotId>`, xmlEsc(vol.SnapshotID))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateVolumeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><volumeId>%s</volumeId><size>%d</size><volumeType>%s</volumeType><iops>%d</iops><availabilityZone>%s</availabilityZone>%s<encrypted>%t</encrypted><kmsKeyId>%s</kmsKeyId><status>available</status>%s</CreateVolumeResponse>`, vol.ID, vol.SizeGB, xmlEsc(vol.VolumeType), vol.Iops, xmlEsc(vol.AvailabilityZone), snapXML, vol.Encrypted, xmlEsc(vol.KmsKeyID), formatTagSet(vol.Tags)))
 		return true
 
 	case "ModifyVolume":
@@ -261,16 +297,28 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 
 	case "AttachVolume":
 		var vol Volume
-		if ok, _ := s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol); !ok || !ownsAccount(vol.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol); !ok || !ownsAccount(vol.AccountID, acct) || !sameRegion(vol.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVolume.NotFound", "volume not found: "+f.Get("VolumeId"))
 			return true
 		}
+		if vol.State != "available" {
+			writeEC2Error(w, http.StatusBadRequest, "VolumeInUse", fmt.Sprintf("volume %s is already attached to %s", vol.ID, vol.InstanceID))
+			return true
+		}
 		var inst Instance
-		if ok, _ := s.store.Get(ctx, sid, "instance", f.Get("InstanceId"), &inst); !ok || !ownsAccount(inst.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "instance", f.Get("InstanceId"), &inst); !ok || !ownsAccount(inst.AccountID, acct) || !sameRegion(inst.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidInstanceID.NotFound", "instance not found: "+f.Get("InstanceId"))
 			return true
 		}
-		vol.InstanceID = f.Get("InstanceId")
+		if inst.State == "terminated" {
+			writeEC2Error(w, http.StatusBadRequest, "IncorrectInstanceState", fmt.Sprintf("instance %s is terminated", inst.ID))
+			return true
+		}
+		if vol.AvailabilityZone != "" && inst.AvailabilityZone != "" && vol.AvailabilityZone != inst.AvailabilityZone {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVolume.ZoneMismatch", fmt.Sprintf("The volume '%s' is not in the same availability zone as instance '%s'", vol.ID, inst.ID))
+			return true
+		}
+		vol.InstanceID = inst.ID
 		vol.Device = f.Get("Device")
 		vol.State = "in-use"
 		volReg := vol.Region
@@ -284,7 +332,7 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 
 	case "DetachVolume":
 		var vol Volume
-		if ok, _ := s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol); !ok || !ownsAccount(vol.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol); !ok || !ownsAccount(vol.AccountID, acct) || !sameRegion(vol.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVolume.NotFound", "volume not found: "+f.Get("VolumeId"))
 			return true
 		}
@@ -356,7 +404,7 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 	case "DeleteVolume":
 		id := f.Get("VolumeId")
 		var vol Volume
-		if ok, _ := s.store.Get(ctx, sid, "volume", id, &vol); !ok || !ownsAccount(vol.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "volume", id, &vol); !ok || !ownsAccount(vol.AccountID, acct) || !sameRegion(vol.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVolume.NotFound", "volume not found: "+id)
 			return true
 		}
@@ -365,18 +413,34 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 			return true
 		}
 		_ = s.store.Delete(ctx, sid, "volume", id)
+		s.mu.Lock()
+		volRemoveHook := s.volumeRemoveHook
+		s.mu.Unlock()
+		if volRemoveHook != nil {
+			_ = volRemoveHook(ctx, sid, id)
+		}
 		s.emit(sid, "volume", id)
 		writeEC2XML(w, http.StatusOK, `<DeleteVolumeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteVolumeResponse>`)
 		return true
 
 	case "CreateSnapshot":
 		var vol Volume
-		if ok, _ := s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol); !ok || !ownsAccount(vol.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "volume", f.Get("VolumeId"), &vol); !ok || !ownsAccount(vol.AccountID, acct) || !sameRegion(vol.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVolume.NotFound", "volume not found: "+f.Get("VolumeId"))
 			return true
 		}
+		snapID := newID("snap")
+		s.mu.Lock()
+		snapCreateHook := s.snapshotCreateHook
+		s.mu.Unlock()
+		if snapCreateHook != nil {
+			if err := snapCreateHook(ctx, sid, vol.ID, snapID); err != nil {
+				writeEC2Error(w, http.StatusInternalServerError, "InternalError", fmt.Sprintf("failed creating snapshot of volume %s: %v", vol.ID, err))
+				return true
+			}
+		}
 		snap := Snapshot{
-			ID: newID("snap"), VolumeID: vol.ID, AccountID: acct, Region: reg, SizeGB: vol.SizeGB,
+			ID: snapID, VolumeID: vol.ID, AccountID: acct, Region: reg, SizeGB: vol.SizeGB,
 			Encrypted: vol.Encrypted, KmsKeyID: vol.KmsKeyID, Description: f.Get("Description"), State: "completed",
 			Tags: parseTagSpecs(f),
 		}
@@ -485,11 +549,17 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 	case "DeleteSnapshot":
 		id := f.Get("SnapshotId")
 		var snap Snapshot
-		if ok, _ := s.store.Get(ctx, sid, "snapshot", id, &snap); !ok || !ownsAccount(snap.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "snapshot", id, &snap); !ok || !ownsAccount(snap.AccountID, acct) || !sameRegion(snap.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidSnapshot.NotFound", "snapshot not found: "+id)
 			return true
 		}
 		_ = s.store.Delete(ctx, sid, "snapshot", id)
+		s.mu.Lock()
+		snapRemoveHook := s.snapshotRemoveHook
+		s.mu.Unlock()
+		if snapRemoveHook != nil {
+			_ = snapRemoveHook(ctx, sid, id)
+		}
 		writeEC2XML(w, http.StatusOK, `<DeleteSnapshotResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteSnapshotResponse>`)
 		return true
 

@@ -51,12 +51,16 @@ func TestELBv2MultiRegionAndAccountIsolation(t *testing.T) {
 		return rr
 	}
 
-	// Same LB name "web" must succeed in (acct1, us-east-1), (acct1, eu-west-1), and (acct2, us-east-1).
+	// Same LB name "web" succeeds across regions in the same account, while cross-account
+	// DNS collision in the same region is rejected to prevent Account B hijacking Account A's LB DNS name.
 	lbEast := extractTag(call(c1, "us-east-1", url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"web"}, "Subnets.member.1": {"sub-a1-e"}}).Body.String(), "LoadBalancerArn")
 	lbWest := extractTag(call(c1, "eu-west-1", url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"web"}, "Subnets.member.1": {"sub-a1-w"}}).Body.String(), "LoadBalancerArn")
-	lbAcct2 := extractTag(call(c2, "us-east-1", url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"web"}, "Subnets.member.1": {"sub-a2-e"}}).Body.String(), "LoadBalancerArn")
+	if dupCross := call(c2, "us-east-1", url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"web"}, "Subnets.member.1": {"sub-a2-e"}}); dupCross.Code != 400 || !strings.Contains(dupCross.Body.String(), "DuplicateLoadBalancerName") {
+		t.Fatalf("expected cross-account DNS collision rejected with 400 DuplicateLoadBalancerName, got %d: %s", dupCross.Code, dupCross.Body.String())
+	}
+	lbAcct2 := extractTag(call(c2, "us-east-1", url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"web-a2"}, "Subnets.member.1": {"sub-a2-e"}}).Body.String(), "LoadBalancerArn")
 	if lbEast == "" || lbWest == "" || lbAcct2 == "" {
-		t.Fatalf("expected same LB name allowed across regions/accounts: east=%q west=%q acct2=%q", lbEast, lbWest, lbAcct2)
+		t.Fatalf("expected LB creation to succeed: east=%q west=%q acct2=%q", lbEast, lbWest, lbAcct2)
 	}
 
 	// Duplicate in same (acct, region) still fails.

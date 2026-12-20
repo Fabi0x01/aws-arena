@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -14,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -28,7 +30,60 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
-const emulatorDefaultAccount = "000000000000"
+const (
+	emulatorDefaultAccount  = "000000000000"
+	maxCapturedResponseBody = 1 << 20 // 1 MiB
+)
+
+type internalCallCtxKey struct{}
+type trustedServiceWriteCtxKey struct{}
+
+// WithInternalCall marks ctx as originating from an internal platform bridge or hook
+// so post-response hooks can skip it and avoid recursive feedback loops.
+func WithInternalCall(ctx context.Context) context.Context {
+	return context.WithValue(ctx, internalCallCtxKey{}, true)
+}
+
+// IsInternalCall reports whether ctx was marked with WithInternalCall.
+func IsInternalCall(ctx context.Context) bool {
+	v, _ := ctx.Value(internalCallCtxKey{}).(bool)
+	return v
+}
+
+// WithTrustedServiceWrite marks ctx as an already-authorized internal AWS service delivery
+// write (e.g., CloudTrail log delivery after bucket policy evaluation). The context key is
+// unexported and cannot be spoofed via HTTP headers. It also applies WithInternalCall so
+// audit events and post-response hooks are skipped.
+func WithTrustedServiceWrite(ctx context.Context) context.Context {
+	return context.WithValue(WithInternalCall(ctx), trustedServiceWriteCtxKey{}, true)
+}
+
+// IsTrustedServiceWrite reports whether ctx was marked with WithTrustedServiceWrite.
+func IsTrustedServiceWrite(ctx context.Context) bool {
+	v, _ := ctx.Value(trustedServiceWriteCtxKey{}).(bool)
+	return v
+}
+
+// PostResponseHook is invoked after a successful (< 400) AWS API request.
+type PostResponseHook func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int)
+
+// PostResponseEvent carries request and bounded response metadata for full post-response hooks.
+type PostResponseEvent struct {
+	SessionID     string
+	AccountID     string
+	Region        string
+	Service       string
+	Operation     string
+	Request       *http.Request
+	ReqBody       []byte
+	RespBody      []byte
+	RespHeader    http.Header
+	RespTruncated bool
+	Status        int
+}
+
+// PostResponseHookFull is invoked after an AWS API request completes (including >= 400 errors).
+type PostResponseHookFull func(ev PostResponseEvent)
 
 type Config struct {
 	TrustInternalVPCE bool
@@ -48,10 +103,13 @@ type Gateway struct {
 	emu              *emulator.Manager
 	store            *db.Store
 	vpceLookup       func(vpceID string) *iam.PolicyDoc
+	tunnelTokenFn    func(sessionID string) string
 	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
 	accountValidator func(ctx context.Context, sessionID, accountID string) bool
-	postResponseHook  func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int)
-	responseTransform func(ctx context.Context, p *ParsedRequest, sid, accountID string, statusCode int, body []byte) []byte
+	postResponseHook      PostResponseHook
+	postResponseHooks     []PostResponseHook
+	postResponseHooksFull []PostResponseHookFull
+	responseTransform     func(ctx context.Context, p *ParsedRequest, sid, accountID string, statusCode int, body []byte) []byte
 
 	mu       sync.RWMutex
 	handlers map[string]ServiceHandler
@@ -81,12 +139,50 @@ func New(cfg Config, sm *arena.SessionManager, stsSvc *sts.Service, iamSvc *iam.
 
 type statusWriter struct {
 	http.ResponseWriter
-	code int
+	code      int
+	capture   bool
+	buf       bytes.Buffer
+	truncated bool
+}
+
+func (sw *statusWriter) Unwrap() http.ResponseWriter {
+	return sw.ResponseWriter
 }
 
 func (sw *statusWriter) WriteHeader(code int) {
 	sw.code = code
 	sw.ResponseWriter.WriteHeader(code)
+}
+
+func (sw *statusWriter) Write(p []byte) (int, error) {
+	if sw.capture && !sw.truncated {
+		rem := maxCapturedResponseBody - sw.buf.Len()
+		if len(p) <= rem {
+			_, _ = sw.buf.Write(p)
+		} else {
+			if rem > 0 {
+				_, _ = sw.buf.Write(p[:rem])
+			}
+			sw.truncated = true
+		}
+	}
+	return sw.ResponseWriter.Write(p)
+}
+
+func shouldCaptureResponseBody(service, op string) bool {
+	if service == "s3" {
+		switch op {
+		case "GetObject", "GetObjectVersion", "GetObjectTorrent", "HeadObject":
+			return false
+		}
+	}
+	if service == "ecr" && (op == "GetDownloadUrlForLayer" || op == "BatchGetImage") {
+		return false
+	}
+	if service == "lambda" && op == "Invoke" {
+		return false
+	}
+	return true
 }
 
 // SetResponseTransform registers a hook that can transform emulator responses (e.g. ACM DNS validation overlay).
@@ -145,6 +241,14 @@ func (g *Gateway) SetVPCEPolicyLookup(fn func(vpceID string) *iam.PolicyDoc) {
 	g.vpceLookup = fn
 }
 
+// SetTunnelTokenFunc registers a per-session tunnel token lookup used to authenticate
+// X-Arena-Source-Vpce and X-Arena-Real-Source-IP headers on the internal VPC-facing listener.
+func (g *Gateway) SetTunnelTokenFunc(fn func(sessionID string) string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.tunnelTokenFn = fn
+}
+
 func (g *Gateway) SetSCPLookup(fn func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -157,10 +261,42 @@ func (g *Gateway) SetAccountValidator(fn func(ctx context.Context, sessionID, ac
 	g.accountValidator = fn
 }
 
+// SetPostResponseHook replaces the legacy single post-response hook slot.
+// Prefer AddPostResponseHook / AddPostResponseHookFull to avoid clobbering other hooks.
 func (g *Gateway) SetPostResponseHook(fn func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int)) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.postResponseHook = fn
+}
+
+// AddPostResponseHook appends a post-response hook invoked in registration order on HTTP < 400.
+func (g *Gateway) AddPostResponseHook(fn PostResponseHook) {
+	if fn == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.postResponseHooks = append(g.postResponseHooks, fn)
+}
+
+// AddPostResponseHookFull appends a full post-response hook (with bounded response body) invoked
+// in registration order after every AWS API request completes.
+func (g *Gateway) AddPostResponseHookFull(fn PostResponseHookFull) {
+	if fn == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.postResponseHooksFull = append(g.postResponseHooksFull, fn)
+}
+
+func invokeHookSafe(fn func()) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("gateway post-response hook panic: %v", rec)
+		}
+	}()
+	fn()
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -202,7 +338,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				recordAudit(r.Context(), g.store, AuditEvent{
 					SessionID: sess.ID, AccountID: auditAcct, Region: "",
 					Service: "sts", Action: "sts:AssumeRoleWithWebIdentity", PrincipalARN: "anonymous",
-					SourceIP: sourceIP, Allowed: sw.code < 400, ErrorCode: func() string {
+					SourceIP: sourceIP, ResourceARNs: []string{roleARN}, Allowed: sw.code < 400, ErrorCode: func() string {
 						if sw.code < 400 {
 							return ""
 						}
@@ -235,18 +371,40 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Only trust X-Arena-Source-Vpce on the internal VPC-facing listener.
+	// Only trust X-Arena-Source-Vpce and X-Arena-Real-Source-IP on the internal VPC-facing listener,
+	// and authenticate them via X-Arena-Tunnel-Token when a tunnel token lookup is configured.
 	sourceVpce := ""
+	sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if g.cfg.TrustInternalVPCE {
 		sourceVpce = strings.TrimSpace(r.Header.Get("X-Arena-Source-Vpce"))
-		if sourceVpce != "" {
-			parsed.Context["aws:SourceVpce"] = sourceVpce
+		realIPRaw := strings.TrimSpace(r.Header.Get("X-Arena-Real-Source-IP"))
+		if sourceVpce != "" || realIPRaw != "" {
+			g.mu.RLock()
+			tokFn := g.tunnelTokenFn
+			g.mu.RUnlock()
+			if tokFn != nil {
+				expected := tokFn(sess.ID)
+				got := r.Header.Get("X-Arena-Tunnel-Token")
+				if expected == "" || got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+					writeProtocolError(w, parsed.Protocol, http.StatusForbidden, "AccessDenied", "missing or invalid tunnel token for internal VPC headers")
+					return
+				}
+			}
+			if sourceVpce != "" {
+				parsed.Context["aws:SourceVpce"] = sourceVpce
+			}
+			if realIPRaw != "" {
+				if addr, parseErr := netip.ParseAddr(realIPRaw); parseErr == nil {
+					sourceIP = addr.Unmap().String()
+				}
+			}
 		}
 	} else {
 		r.Header.Del("X-Arena-Source-Vpce")
+		r.Header.Del("X-Arena-Real-Source-IP")
+		r.Header.Del("X-Arena-Tunnel-Token")
 	}
 
-	sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if sourceIP != "" {
 		parsed.Context["aws:SourceIp"] = sourceIP
 	}
@@ -312,7 +470,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		recordAudit(r.Context(), g.store, AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-			SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+			SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: false, ErrorCode: errCode,
 		})
 		writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "Account "+caller.AccountID+" is suspended or inactive")
 		return
@@ -323,15 +481,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		recordAudit(r.Context(), g.store, AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-			SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: "InvalidRegion",
+			SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: false, ErrorCode: "InvalidRegion",
 		})
 		writeProtocolError(w, parsed.Protocol, http.StatusBadRequest, "InvalidRegion",
 			fmt.Sprintf("Region %q is not enabled for session %s (declared: %v)", parsed.Region, sess.ID, sess.Regions))
 		return
 	}
 
-	// IAM + SCP evaluation (skip only for sts:GetCallerIdentity).
-	skipIAM := parsed.Service == "sts" && parsed.Operation == "GetCallerIdentity"
+	// IAM + SCP evaluation (skip only for sts:GetCallerIdentity and trusted internal service writes).
+	skipIAM := (parsed.Service == "sts" && parsed.Operation == "GetCallerIdentity") || IsTrustedServiceWrite(r.Context())
 	if !skipIAM {
 		g.mu.RLock()
 		scpFn := g.scpLookup
@@ -345,7 +503,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				recordAudit(r.Context(), g.store, AuditEvent{
 					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: "InternalError",
+					SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: false, ErrorCode: "InternalError",
 				})
 				writeProtocolError(w, parsed.Protocol, http.StatusInternalServerError, "InternalError", "failed resolving organization SCP chain")
 				return
@@ -369,7 +527,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				recordAudit(r.Context(), g.store, AuditEvent{
 					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+					SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: []string{resARN}, Allowed: false, ErrorCode: errCode,
 				})
 				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "Target account "+targetAcct+" is suspended or inactive")
 				return
@@ -401,7 +559,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				recordAudit(r.Context(), g.store, AuditEvent{
 					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+					SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: []string{resARN}, Allowed: false, ErrorCode: errCode,
 				})
 				encPayload, _ := json.Marshal(map[string]any{
 					"allowed":  false,
@@ -446,7 +604,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				recordAudit(r.Context(), g.store, AuditEvent{
 					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 					Service: parsed.Service, Action: "iam:PassRole", PrincipalARN: caller.PrincipalARN,
-					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+					SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: []string{roleARN}, Allowed: false, ErrorCode: errCode,
 				})
 				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "iam:PassRole denied for "+roleARN+": "+dec.Reason)
 				return
@@ -458,7 +616,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Header.Set("X-Arena-Session", sess.ID)
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
-	sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
+	g.mu.RLock()
+	hasFullHooks := len(g.postResponseHooksFull) > 0
+	g.mu.RUnlock()
+	sw := &statusWriter{
+		ResponseWriter: w,
+		code:           http.StatusOK,
+		capture:        hasFullHooks && shouldCaptureResponseBody(parsed.Service, parsed.Operation),
+	}
 	defer func() {
 		allowed := sw.code < 400
 		errCode := ""
@@ -468,14 +633,65 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		recordAudit(r.Context(), g.store, AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-			SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: allowed, ErrorCode: errCode,
+			SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: allowed, ErrorCode: errCode,
 		})
+		g.mu.RLock()
+		legacyHook := g.postResponseHook
+		var hooks []PostResponseHook
+		if allowed && len(g.postResponseHooks) > 0 {
+			hooks = make([]PostResponseHook, len(g.postResponseHooks))
+			copy(hooks, g.postResponseHooks)
+		}
+		var fullHooks []PostResponseHookFull
+		if len(g.postResponseHooksFull) > 0 {
+			fullHooks = make([]PostResponseHookFull, len(g.postResponseHooksFull))
+			copy(fullHooks, g.postResponseHooksFull)
+		}
+		g.mu.RUnlock()
 		if allowed {
-			g.mu.RLock()
-			hook := g.postResponseHook
-			g.mu.RUnlock()
-			if hook != nil {
-				hook(sess.ID, caller.AccountID, parsed.Region, parsed.Service, parsed.Operation, r, body, sw.code)
+			if legacyHook != nil {
+				invokeHookSafe(func() {
+					legacyHook(sess.ID, caller.AccountID, parsed.Region, parsed.Service, parsed.Operation, r, body, sw.code)
+				})
+			}
+			for _, hk := range hooks {
+				h := hk
+				invokeHookSafe(func() {
+					h(sess.ID, caller.AccountID, parsed.Region, parsed.Service, parsed.Operation, r, body, sw.code)
+				})
+			}
+		}
+		if len(fullHooks) > 0 {
+			var capturedResp []byte
+			if sw.capture {
+				capturedResp = sw.buf.Bytes()
+			}
+			for _, hk := range fullHooks {
+				h := hk
+				var respCopy []byte
+				if len(capturedResp) > 0 {
+					respCopy = bytes.Clone(capturedResp)
+				}
+				var respHdr http.Header
+				if sw.Header() != nil {
+					respHdr = sw.Header().Clone()
+				}
+				ev := PostResponseEvent{
+					SessionID:     sess.ID,
+					AccountID:     caller.AccountID,
+					Region:        parsed.Region,
+					Service:       parsed.Service,
+					Operation:     parsed.Operation,
+					Request:       r,
+					ReqBody:       body,
+					RespBody:      respCopy,
+					RespHeader:    respHdr,
+					RespTruncated: sw.truncated,
+					Status:        sw.code,
+				}
+				invokeHookSafe(func() {
+					h(ev)
+				})
 			}
 		}
 	}()

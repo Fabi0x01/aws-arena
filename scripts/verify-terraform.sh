@@ -29,18 +29,21 @@ START_JSON=$(curl -fsS -X POST -H 'Content-Type: application/json' \
   -d '{"account_id":"111111111111","air_gapped":false,"regions":["us-east-1"]}' \
   "$PORTAL/api/arena/sessions")
 CLI_ENV=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_env"])' <<<"$START_JSON")
-while IFS= read -r line; do
-  case "$line" in
-    export\ AWS_*=*)
-      kv="${line#export }"
+unset AWS_SESSION_TOKEN
+while IFS= read -r kv; do
+  case "$kv" in
+    AWS_*=*)
       k="${kv%%=*}"
       v="${kv#*=}"
-      v="${v#\"}" ; v="${v%\"}"
-      v="${v#\'}" ; v="${v%\'}"
       export "$k=$v"
       ;;
   esac
-done <<<"$CLI_ENV"
+done < <(python3 -c '
+import shlex, sys
+for tok in shlex.split(sys.stdin.read()):
+    if tok.startswith("AWS_") and "=" in tok:
+        print(tok)
+' <<<"$CLI_ENV")
 
 cp "$ROOT/docs/terraform-example/main.tf" "$WORKDIR/main.tf"
 export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/aws-arena-tf-plugins}"

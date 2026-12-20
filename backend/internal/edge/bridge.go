@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -47,21 +48,32 @@ type ALBProxyFunc func(ctx context.Context, routerName, targetIP string, port in
 // to Go Lambda functions and *.cf.ingress.localhost requests to S3/ALB origins with an
 // in-memory edge cache.
 type Bridge struct {
-	lambdaSvc *lambda.Service
-	elbv2Svc  *elbv2.Service
-	gw        *gateway.Gateway
-	stsSvc    *sts.Service
-	eval      *iam.Evaluator
-	scpLookup func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
-	albProxy  ALBProxyFunc
-	getCaller func(sessionID string) *sts.CallerIdentity
-	sm        *arena.SessionManager
-	ttl       time.Duration
+	lambdaSvc         *lambda.Service
+	elbv2Svc          *elbv2.Service
+	gw                *gateway.Gateway
+	stsSvc            *sts.Service
+	eval              *iam.Evaluator
+	scpLookup         func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
+	albProxy          ALBProxyFunc
+	albReqProxy       ALBRequestProxyFunc
+	apigwFetcher      APIGWFetcher
+	lambdaPolicyCheck LambdaPolicyChecker
+	wafEval           WAFEvaluator
+	cfFetcher         CFFetcher
+	s3PolicyEval      S3PolicyEvaluator
+	s3FetchOverride   func(ctx context.Context, sess *arena.Session, bucket, path string) (int, http.Header, []byte, error)
+	albOriginOverride   func(ctx context.Context, sess *arena.Session, target string, r *http.Request, body []byte, reqURI string) (int, http.Header, []byte, error)
+	getCaller           func(sessionID string) *sts.CallerIdentity
+	assumeAccountCaller func(ctx context.Context, sessionID, accountID string) (*sts.CallerIdentity, error)
+	sm                  *arena.SessionManager
+	ttl               time.Duration
 
 	mu          sync.RWMutex
-	apigwRoutes map[string]APIGWRoute // key: sessionID|apiID
-	cfOrigins   map[string]CFOrigin   // key: sessionID|distID
-	cache       map[string]cacheEntry // key: sessionID|distID|path
+	apigwRoutes map[string]APIGWRoute   // key: sessionID|apiID (legacy fallback)
+	apigwCache  map[string]cachedAPIGW  // key: sessionID|apiID
+	cfOrigins   map[string]CFOrigin     // key: sessionID|distID (legacy fallback)
+	cfDistCache map[string]cachedCFDist // key: sessionID|distID
+	cache       map[string]cacheEntry   // key: sessionID|distID|path
 }
 
 func NewBridge(lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, gw *gateway.Gateway, getCaller func(string) *sts.CallerIdentity, sm *arena.SessionManager) *Bridge {
@@ -73,7 +85,9 @@ func NewBridge(lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, gw *gateway.G
 		sm:          sm,
 		ttl:         60 * time.Second,
 		apigwRoutes: make(map[string]APIGWRoute),
+		apigwCache:  make(map[string]cachedAPIGW),
 		cfOrigins:   make(map[string]CFOrigin),
+		cfDistCache: make(map[string]cachedCFDist),
 		cache:       make(map[string]cacheEntry),
 	}
 }
@@ -89,6 +103,36 @@ func (b *Bridge) SetSCPLookup(fn func(ctx context.Context, sessionID, accountID 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.scpLookup = fn
+}
+
+func (b *Bridge) SetAssumeAccountCaller(fn func(ctx context.Context, sessionID, accountID string) (*sts.CallerIdentity, error)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.assumeAccountCaller = fn
+}
+
+func (b *Bridge) callerForAccount(ctx context.Context, sid, sessionAcct, targetAcct string) (*sts.CallerIdentity, error) {
+	if targetAcct != "" && targetAcct != sessionAcct {
+		b.mu.RLock()
+		assumeFn := b.assumeAccountCaller
+		b.mu.RUnlock()
+		if assumeFn == nil {
+			return nil, fmt.Errorf("cross-account caller unavailable for account %s", targetAcct)
+		}
+		caller, err := assumeFn(ctx, sid, targetAcct)
+		if err != nil || caller == nil {
+			return nil, fmt.Errorf("assume caller for account %s: %w", targetAcct, err)
+		}
+		return caller, nil
+	}
+	if b.getCaller == nil {
+		return nil, fmt.Errorf("caller provider unavailable")
+	}
+	caller := b.getCaller(sid)
+	if caller == nil {
+		return nil, fmt.Errorf("no caller for session %s", sid)
+	}
+	return caller, nil
 }
 
 func (b *Bridge) SetALBProxy(fn ALBProxyFunc) {
@@ -107,6 +151,7 @@ func (b *Bridge) RemoveAPIGWRoute(sid, apiID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.apigwRoutes, sid+"|"+strings.ToLower(apiID))
+	delete(b.apigwCache, sid+"|"+strings.ToLower(apiID))
 }
 
 func (b *Bridge) RegisterCFOrigin(sid, distID string, origin CFOrigin) {
@@ -119,6 +164,7 @@ func (b *Bridge) RemoveCFOrigin(sid, distID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.cfOrigins, sid+"|"+strings.ToLower(distID))
+	delete(b.cfDistCache, sid+"|"+strings.ToLower(distID))
 }
 
 func (b *Bridge) Invalidate(sid, distID, pathPrefix string) int {
@@ -144,9 +190,19 @@ func (b *Bridge) ClearSession(sid string) {
 			delete(b.apigwRoutes, k)
 		}
 	}
+	for k := range b.apigwCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(b.apigwCache, k)
+		}
+	}
 	for k := range b.cfOrigins {
 		if strings.HasPrefix(k, prefix) {
 			delete(b.cfOrigins, k)
+		}
+	}
+	for k := range b.cfDistCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(b.cfDistCache, k)
 		}
 	}
 	for k := range b.cache {
@@ -163,14 +219,31 @@ func cleanHost(host string) string {
 	return host
 }
 
+func isValidRedirectHost(h string) bool {
+	if h == "" || strings.ContainsAny(h, "\r\n\x00/\\@ \t") {
+		return false
+	}
+	host := h
+	if strings.Contains(h, ":") {
+		var err error
+		host, _, err = net.SplitHostPort(h)
+		if err != nil || host == "" {
+			return false
+		}
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *Bridge) ServeAPIGW(w http.ResponseWriter, r *http.Request) {
 	sess := b.sm.Active()
 	if sess == nil {
 		http.Error(w, "no active session", http.StatusServiceUnavailable)
-		return
-	}
-	if b.lambdaSvc == nil {
-		http.Error(w, "lambda service unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	host := strings.ToLower(cleanHost(r.Host))
@@ -180,18 +253,36 @@ func (b *Bridge) ServeAPIGW(w http.ResponseWriter, r *http.Request) {
 		apiID = sub[:idx]
 	}
 
+	// Prefer multi-route control-plane resolution when configured.
+	if cfg, ok := b.resolveAPIGWConfig(r.Context(), sess, apiID); ok && cfg != nil {
+		b.serveAPIGWWithConfig(w, r, sess, sub, apiID, cfg)
+		return
+	}
+
+	if b.lambdaSvc == nil {
+		http.Error(w, "lambda service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
 	b.mu.RLock()
 	route, ok := b.apigwRoutes[sess.ID+"|"+sub]
 	if !ok {
 		route, ok = b.apigwRoutes[sess.ID+"|"+apiID]
 	}
+	wafFn := b.wafEval
+	polFn := b.lambdaPolicyCheck
 	b.mu.RUnlock()
 
 	acct := sess.AccountID
-	reg := sess.Regions[0]
+	reg := ""
+	if len(sess.Regions) > 0 {
+		reg = sess.Regions[0]
+	}
 	fnName := ""
 	if ok {
-		acct = route.AccountID
+		if route.AccountID != "" {
+			acct = route.AccountID
+		}
 		if route.Region != "" {
 			reg = route.Region
 		}
@@ -202,7 +293,36 @@ func (b *Bridge) ServeAPIGW(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawBody, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	var rawBody []byte
+	if r.Body != nil {
+		rawBody, _ = io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	}
+	stage, routePath := splitAPIGWStage(sub, r.URL.Path, nil)
+	if wafFn != nil {
+		stageARN := "arn:aws:apigateway:" + reg + "::/restapis/" + apiID + "/stages/" + stage
+		if blocked, st, hdrs, rb := wafFn(r.Context(), sess.ID, acct, stageARN, r, rawBody); blocked {
+			for k, v := range hdrs {
+				if isHopByHopHeader(k) || !isValidHeaderKV(k, v) {
+					continue
+				}
+				w.Header().Set(k, v)
+			}
+			w.WriteHeader(st)
+			_, _ = w.Write([]byte(rb))
+			return
+		}
+	}
+	if polFn != nil {
+		fnARN := fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", reg, acct, fnName)
+		sourceARN := fmt.Sprintf("arn:aws:execute-api:%s:%s:%s/%s/%s%s", reg, acct, apiID, stage, strings.ToUpper(r.Method), routePath)
+		if !polFn(r.Context(), sess.ID, acct, reg, fnARN, sourceARN, acct) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"Internal server error"}`))
+			return
+		}
+	}
+
 	headers := make(map[string]string, len(r.Header))
 	for k, vs := range r.Header {
 		if len(vs) > 0 {
@@ -241,26 +361,7 @@ func (b *Bridge) ServeAPIGW(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(res.Payload)
 		return
 	}
-	// Interpret API Gateway Lambda proxy integration envelope when present.
-	var proxyResp struct {
-		StatusCode int               `json:"statusCode"`
-		Headers    map[string]string `json:"headers"`
-		Body       string            `json:"body"`
-	}
-	if err := json.Unmarshal(res.Payload, &proxyResp); err == nil && proxyResp.StatusCode >= 100 && proxyResp.StatusCode <= 599 {
-		for k, v := range proxyResp.Headers {
-			w.Header().Set(k, v)
-		}
-		if w.Header().Get("Content-Type") == "" {
-			w.Header().Set("Content-Type", "application/json")
-		}
-		w.WriteHeader(proxyResp.StatusCode)
-		_, _ = w.Write([]byte(proxyResp.Body))
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(res.Payload)
+	writeLambdaProxyResponse(w, res.Payload)
 }
 
 // ServeLambdaURL handles *.lambda-url.ingress.localhost requests using the Lambda Function URL v2 envelope.
@@ -311,7 +412,10 @@ func (b *Bridge) ServeLambdaURL(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rawBody, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	var rawBody []byte
+	if r.Body != nil {
+		rawBody, _ = io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	}
 	if strings.EqualFold(cfg.AuthType, "AWS_IAM") {
 		b.mu.RLock()
 		stsSvc := b.stsSvc
@@ -460,6 +564,91 @@ func (b *Bridge) ServeCloudFront(w http.ResponseWriter, r *http.Request) {
 		cachePath += "?" + r.URL.RawQuery
 	}
 	cacheKey := sess.ID + "|" + distID + "|" + cachePath
+	var rawBody []byte
+	if r.Body != nil {
+		rawBody, _ = io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	}
+
+	b.mu.RLock()
+	wafFn := b.wafEval
+	legacyOrigin, hasLegacyOrigin := b.cfOrigins[sess.ID+"|"+distID]
+	b.mu.RUnlock()
+
+	var dist *CFDistribution
+	var behavior CFCacheBehavior
+	var originDef CFOriginDef
+	hasDist := false
+	if !hasLegacyOrigin {
+		if resolved, ok := b.resolveCFDistribution(r.Context(), sess, distID); ok && resolved != nil {
+			dist = resolved
+			hasDist = true
+			if bh, od, ok := selectCFBehaviorAndOrigin(dist, r.URL.Path); ok {
+				behavior = bh
+				originDef = od
+			} else {
+				http.Error(w, "distribution has no origins", http.StatusNotFound)
+				return
+			}
+		} else {
+			http.Error(w, "distribution not found", http.StatusNotFound)
+			return
+		}
+	} else {
+		originDef = CFOriginDef{
+			Kind:   legacyOrigin.Kind,
+			Target: legacyOrigin.Target,
+		}
+		reg := legacyOrigin.Region
+		if reg == "" && len(sess.Regions) > 0 {
+			reg = sess.Regions[0]
+		}
+		acct := legacyOrigin.AccountID
+		if acct == "" {
+			acct = sess.AccountID
+		}
+		dist = &CFDistribution{
+			ID:        strings.ToUpper(distID),
+			ARN:       "arn:aws:cloudfront::" + acct + ":distribution/" + strings.ToUpper(distID),
+			AccountID: acct,
+			Region:    reg,
+		}
+	}
+
+	// WAFv2 evaluation against CloudFront distribution ARN using the distribution owner's account ID.
+	if wafFn != nil {
+		ownerAcct := sess.AccountID
+		if dist != nil && dist.AccountID != "" {
+			ownerAcct = dist.AccountID
+		}
+		distARN := "arn:aws:cloudfront::" + ownerAcct + ":distribution/" + strings.ToUpper(distID)
+		if dist != nil && dist.ARN != "" {
+			distARN = dist.ARN
+		}
+		if blocked, st, hdrs, rb := wafFn(r.Context(), sess.ID, ownerAcct, distARN, r, rawBody); blocked {
+			for k, v := range hdrs {
+				if isHopByHopHeader(k) || !isValidHeaderKV(k, v) {
+					continue
+				}
+				w.Header().Set(k, v)
+			}
+			w.WriteHeader(st)
+			_, _ = w.Write([]byte(rb))
+			return
+		}
+	}
+
+	// Enforce ViewerProtocolPolicy: redirect-to-https.
+	if hasDist && strings.EqualFold(behavior.ViewerProtocolPolicy, "redirect-to-https") {
+		if r.TLS == nil {
+			if !isValidRedirectHost(r.Host) {
+				http.Error(w, "invalid Host header", http.StatusBadRequest)
+				return
+			}
+			target := "https://" + r.Host + r.URL.RequestURI()
+			http.Redirect(w, r, target, http.StatusMovedPermanently)
+			return
+		}
+	}
 
 	cacheable := r.Method == http.MethodGet || r.Method == http.MethodHead
 	if cacheable {
@@ -479,33 +668,54 @@ func (b *Bridge) ServeCloudFront(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	b.mu.RLock()
-	origin, hasOrigin := b.cfOrigins[sess.ID+"|"+distID]
-	b.mu.RUnlock()
-	if !hasOrigin {
-		resolved, ok := b.resolveCFOriginFromGateway(r.Context(), sess, distID)
-		if !ok {
-			http.Error(w, "distribution not found", http.StatusNotFound)
-			return
-		}
-		origin = resolved
-	}
-
-	status, ct, body, err := b.fetchOrigin(r.Context(), sess, origin, cachePath)
+	status, originHdrs, body, err := b.fetchCFOrigin(r.Context(), sess, dist, originDef, r, rawBody, cachePath)
 	if err != nil {
 		http.Error(w, "cloudfront origin error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	if cacheable && status >= 200 && status < 400 {
-		b.mu.Lock()
-		b.cache[cacheKey] = cacheEntry{
-			status:      status,
-			contentType: ct,
-			body:        body,
-			expiresAt:   time.Now().Add(b.ttl),
+
+	// Apply CustomErrorResponses when origin returns a configured error status.
+	if hasDist && status >= 400 && len(dist.CustomErrorResponses) > 0 {
+		for _, cer := range dist.CustomErrorResponses {
+			if cer.ErrorCode == status && cer.ResponsePagePath != "" {
+				_, errOrigin, ok := selectCFBehaviorAndOrigin(dist, cer.ResponsePagePath)
+				if !ok {
+					errOrigin = originDef
+				}
+				errReq := r.Clone(r.Context())
+				errReq.Method = http.MethodGet
+				eStatus, eHdrs, eBody, eErr := b.fetchCFOrigin(r.Context(), sess, dist, errOrigin, errReq, nil, cer.ResponsePagePath)
+				if eErr == nil && eStatus < 400 {
+					status = cer.ErrorCode
+					if cer.ResponseCode > 0 {
+						status = cer.ResponseCode
+					}
+					originHdrs = eHdrs
+					body = eBody
+				}
+				break
+			}
 		}
-		b.mu.Unlock()
 	}
+
+	ct := ""
+	if originHdrs != nil {
+		ct = originHdrs.Get("Content-Type")
+	}
+	if cacheable && status >= 200 && status < 400 {
+		ttl := computeCFTTL(behavior, originHdrs, b.ttl)
+		if ttl > 0 {
+			b.mu.Lock()
+			b.cache[cacheKey] = cacheEntry{
+				status:      status,
+				contentType: ct,
+				body:        body,
+				expiresAt:   time.Now().Add(ttl),
+			}
+			b.mu.Unlock()
+		}
+	}
+	copyRespHeaders(w.Header(), originHdrs)
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
@@ -551,36 +761,12 @@ func (b *Bridge) resolveCFOriginFromGateway(ctx context.Context, sess *arena.Ses
 }
 
 func parseCFOriginDomain(acct, reg, xmlBody string) (CFOrigin, bool) {
-	// Scope search inside <Origins> / <Origin> when present to avoid matching <DomainName> of the distribution itself.
-	scope := xmlBody
-	if i := strings.Index(scope, "<Origin>"); i >= 0 {
-		scope = scope[i:]
-	} else if i := strings.Index(scope, "<Origins>"); i >= 0 {
-		scope = scope[i:]
-	}
-	open := "<DomainName>"
-	closeTag := "</DomainName>"
-	i := strings.Index(scope, open)
-	if i < 0 {
+	dist, ok := parseCFDistributionConfig(acct, reg, xmlBody)
+	if !ok || len(dist.Origins) == 0 {
 		return CFOrigin{}, false
 	}
-	scope = scope[i+len(open):]
-	j := strings.Index(scope, closeTag)
-	if j < 0 {
-		return CFOrigin{}, false
-	}
-	domain := strings.TrimSpace(scope[:j])
-	if domain == "" {
-		return CFOrigin{}, false
-	}
-	lower := strings.ToLower(domain)
-	if strings.HasSuffix(lower, ".alb.ingress.localhost") || strings.HasSuffix(lower, ".nlb.ingress.localhost") {
-		return CFOrigin{AccountID: acct, Region: reg, Kind: "alb", Target: domain}, true
-	}
-	if idx := strings.Index(lower, ".s3"); idx > 0 && strings.Contains(lower, "amazonaws.com") {
-		return CFOrigin{AccountID: acct, Region: reg, Kind: "s3", Target: domain[:idx]}, true
-	}
-	return CFOrigin{AccountID: acct, Region: reg, Kind: "s3", Target: domain}, true
+	o := dist.Origins[0]
+	return CFOrigin{AccountID: acct, Region: reg, Kind: o.Kind, Target: o.Target}, true
 }
 
 func (b *Bridge) fetchOrigin(ctx context.Context, sess *arena.Session, origin CFOrigin, reqPath string) (int, string, []byte, error) {

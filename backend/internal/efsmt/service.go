@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
@@ -48,11 +50,74 @@ type storedMountTarget struct {
 
 type Service struct {
 	ec2Store *ec2cp.Store
+	docker   dockerctl.Client
+	onChange func(sessionID string)
 	writeMu  sync.Mutex
+	mu       sync.RWMutex
 }
 
 func NewService(ec2Store *ec2cp.Store) *Service {
 	return &Service{ec2Store: ec2Store}
+}
+
+// SetDocker wires a Docker client so CreateFileSystem/DeleteFileSystem manage session-labeled EFS volumes.
+func (s *Service) SetDocker(d dockerctl.Client) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.docker = d
+}
+
+// SetOnChange registers a callback fired when mount targets or their SGs change.
+func (s *Service) SetOnChange(fn func(sessionID string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onChange = fn
+}
+
+func (s *Service) notifyChange(sid string) {
+	s.mu.RLock()
+	fn := s.onChange
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(sid)
+	}
+}
+
+// EFSVolumeName returns the canonical Docker volume name shared by EC2, ECS, and Lambda.
+func EFSVolumeName(sessionID, fsID string) string {
+	return fmt.Sprintf("aws-arena-efs-%s-%s", sessionID, fsID)
+}
+
+// EnsureFileSystemVolume creates the session-labeled Docker volume backing fsID if Docker is wired.
+func (s *Service) EnsureFileSystemVolume(ctx context.Context, sessionID, fsID string) error {
+	if s == nil || !validFSIDRe.MatchString(fsID) {
+		return nil
+	}
+	s.mu.RLock()
+	d := s.docker
+	s.mu.RUnlock()
+	if d == nil {
+		return nil
+	}
+	return d.EnsureVolume(ctx, EFSVolumeName(sessionID, fsID), map[string]string{
+		"aws-arena.session": sessionID,
+		"aws-arena.role":    "efs",
+		"aws-arena.efs":     fsID,
+	})
+}
+
+// RemoveFileSystemVolume removes the Docker volume backing fsID if Docker is wired.
+func (s *Service) RemoveFileSystemVolume(ctx context.Context, sessionID, fsID string) error {
+	if s == nil || !validFSIDRe.MatchString(fsID) {
+		return nil
+	}
+	s.mu.RLock()
+	d := s.docker
+	s.mu.RUnlock()
+	if d == nil {
+		return nil
+	}
+	return d.RemoveVolume(ctx, EFSVolumeName(sessionID, fsID))
 }
 
 func mtKey(acct, reg, mtID string) string {
@@ -170,6 +235,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEFSError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 			return true
 		}
+		s.notifyChange(sid)
 		w.WriteHeader(http.StatusNoContent)
 		return true
 	case "DescribeMountTargetSecurityGroups":
@@ -232,6 +298,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeEFSError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 			return true
 		}
+		s.notifyChange(sid)
 		w.WriteHeader(http.StatusNoContent)
 		return true
 	case "DeleteFileSystem":
@@ -248,7 +315,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		for _, mt := range all {
-			if mt.Region == reg && mt.FileSystemId == fsID {
+			if mt.OwnerId == acct && mt.Region == reg && mt.FileSystemId == fsID {
 				writeEFSError(w, http.StatusConflict, "FileSystemInUse", "File system has mount targets")
 				return true
 			}
@@ -318,7 +385,7 @@ func (s *Service) handleCreateMountTarget(w http.ResponseWriter, r *http.Request
 	}
 	used := s.ec2Store.UsedSubnetIPs(ctx, sid, req.SubnetId)
 	for _, mt := range all {
-		if mt.Region != reg {
+		if mt.OwnerId != acct || mt.Region != reg {
 			continue
 		}
 		if mt.SubnetId == req.SubnetId && mt.IpAddress != "" {
@@ -420,6 +487,8 @@ func (s *Service) handleCreateMountTarget(w http.ResponseWriter, r *http.Request
 		writeEFSError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
 		return
 	}
+	_ = s.EnsureFileSystemVolume(ctx, sid, req.FileSystemId)
+	s.notifyChange(sid)
 	writeJSON(w, http.StatusOK, rec.MountTarget)
 }
 
@@ -435,7 +504,7 @@ func (s *Service) handleDescribeMountTargets(w http.ResponseWriter, r *http.Requ
 	}
 	out := make([]MountTarget, 0)
 	for _, mt := range all {
-		if mt.Region != reg {
+		if mt.OwnerId != acct || mt.Region != reg {
 			continue
 		}
 		if mtID != "" && mt.MountTargetId != mtID {
@@ -465,17 +534,55 @@ func (s *Service) MountTargetCounts(ctx context.Context, sid, accountID, region 
 		return nil, err
 	}
 	for _, mt := range all {
-		if mt.Region == region {
+		if mt.OwnerId == accountID && mt.Region == region {
 			counts[mt.FileSystemId]++
 		}
 	}
 	return counts, nil
 }
 
-// TransformEFSResponse injects accurate NumberOfMountTargets from Go's efsmt overlay
-// into DescribeFileSystems responses proxied from aws-emulator.
+func extractFSIDFromARNs(arns []string) string {
+	for _, a := range arns {
+		if idx := strings.Index(a, ":file-system/"); idx >= 0 {
+			fsID := a[idx+len(":file-system/"):]
+			if validFSIDRe.MatchString(fsID) {
+				return fsID
+			}
+		}
+	}
+	return ""
+}
+
+// TransformEFSResponse creates/removes backing Docker volumes on CreateFileSystem/DeleteFileSystem
+// and injects accurate NumberOfMountTargets from Go's efsmt overlay into DescribeFileSystems responses.
 func TransformEFSResponse(ctx context.Context, s *Service, p *gateway.ParsedRequest, sid, accountID string, statusCode int, body []byte) []byte {
-	if s == nil || p == nil || p.Service != "elasticfilesystem" || p.Operation != "DescribeFileSystems" || statusCode >= 400 || len(body) == 0 {
+	if s == nil || p == nil || p.Service != "elasticfilesystem" || statusCode >= 400 {
+		return body
+	}
+	switch p.Operation {
+	case "CreateFileSystem":
+		if len(body) > 0 {
+			var doc struct {
+				FileSystemId string `json:"FileSystemId"`
+			}
+			if json.Unmarshal(body, &doc) == nil && validFSIDRe.MatchString(doc.FileSystemId) {
+				_ = s.EnsureFileSystemVolume(ctx, sid, doc.FileSystemId)
+			}
+		}
+		return body
+	case "DeleteFileSystem":
+		if fsID := extractFSIDFromARNs(p.ResourceARNs); fsID != "" {
+			counts, err := s.MountTargetCounts(ctx, sid, accountID, p.Region)
+			if err == nil && counts[fsID] == 0 {
+				_ = s.RemoveFileSystemVolume(ctx, sid, fsID)
+			}
+		}
+		return body
+	case "DescribeFileSystems":
+		if len(body) == 0 {
+			return body
+		}
+	default:
 		return body
 	}
 	var doc map[string]any

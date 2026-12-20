@@ -40,10 +40,59 @@ func sanitizeTXTValue(raw string) string {
 	return b.String()
 }
 
+// efsMountTargetRecord mirrors the JSON shape stored under kind "efs_mount_target" by efsmt.
+type efsMountTargetRecord struct {
+	OwnerId        string   `json:"OwnerId"`
+	MountTargetId  string   `json:"MountTargetId"`
+	FileSystemId   string   `json:"FileSystemId"`
+	SubnetId       string   `json:"SubnetId"`
+	IpAddress      string   `json:"IpAddress"`
+	VpcId          string   `json:"VpcId"`
+	Region         string   `json:"_region"`
+	SecurityGroups []string `json:"_security_groups"`
+}
+
+func efsDNSRecordsForVPC(vpcID, accountID, region string, mts []efsMountTargetRecord) []Route53Record {
+	seen := map[string]bool{}
+	var out []Route53Record
+	for _, mt := range mts {
+		if mt.VpcId != vpcID || mt.FileSystemId == "" || mt.IpAddress == "" {
+			continue
+		}
+		if accountID != "" && mt.OwnerId != "" && mt.OwnerId != accountID {
+			continue
+		}
+		mtReg := mt.Region
+		if mtReg == "" {
+			mtReg = region
+		}
+		if region != "" && mtReg != "" && mtReg != region {
+			continue
+		}
+		if mtReg == "" {
+			mtReg = "us-east-1"
+		}
+		host := fmt.Sprintf("%s.efs.%s.amazonaws.com", mt.FileSystemId, mtReg)
+		key := host + "|" + mt.IpAddress
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, Route53Record{
+			Name:   host,
+			Type:   "A",
+			Values: []string{mt.IpAddress},
+		})
+	}
+	return out
+}
+
 // buildRoute53DNSScript builds an idempotent script that writes /etc/dnsmasq.d/arena-route53.conf,
 // validates it with dnsmasq --test before swapping, and restarts dnsmasq only if the config changed.
 func buildRoute53DNSScript(records []Route53Record) string {
 	var lines []string
+	seenA := map[string]bool{}
+	seenCNAME := map[string]bool{}
 	for _, rr := range records {
 		host, ok := sanitizeDNSHost(rr.Name)
 		if !ok {
@@ -53,6 +102,11 @@ func buildRoute53DNSScript(records []Route53Record) string {
 		case "A":
 			for _, v := range rr.Values {
 				if addr, err := netip.ParseAddr(strings.TrimSpace(v)); err == nil && addr.Is4() {
+					key := host + "," + addr.String()
+					if seenA[key] {
+						continue
+					}
+					seenA[key] = true
 					lines = append(lines, fmt.Sprintf("host-record=%s,%s", host, addr.String()))
 				}
 			}
@@ -64,7 +118,8 @@ func buildRoute53DNSScript(records []Route53Record) string {
 			}
 		case "CNAME":
 			if len(rr.Values) > 0 {
-				if target, ok := sanitizeDNSHost(rr.Values[0]); ok {
+				if target, ok := sanitizeDNSHost(rr.Values[0]); ok && target != host && !seenCNAME[host] {
+					seenCNAME[host] = true
 					lines = append(lines, fmt.Sprintf("cname=%s,%s", host, target))
 				}
 			}

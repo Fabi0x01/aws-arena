@@ -2,9 +2,12 @@ package ecs
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -25,10 +28,28 @@ type SCPLookupFunc func(ctx context.Context, sessionID, accountID string) (mgmtA
 
 type taskCredEntry struct {
 	SessionID  string
+	TaskARN    string
+	TaskIP     string
 	RoleARN    string
 	Creds      *sts.CallerIdentity
 	Expiration string
 	ExpiresAt  time.Time
+}
+
+type taskMetaEntry struct {
+	SessionID        string
+	TaskARN          string
+	TaskIP           string
+	Cluster          string
+	Family           string
+	Revision         int
+	AvailabilityZone string
+	LaunchType       string
+	DockerID         string
+	ContainerName    string
+	Image            string
+	Labels           map[string]string
+	Containers       []TaskContainer
 }
 
 type Service struct {
@@ -43,21 +64,25 @@ type Service struct {
 	elbv2         *elbv2.Service
 	activeSession func() string
 
-	mu          sync.RWMutex
-	stopped     map[string]bool
-	airGapped   bool
-	logSink     LogSinkFunc
-	scpLookup   SCPLookupFunc
-	reconciler  map[string]context.CancelFunc
-	nudgeCh     map[string]chan struct{}
-	shippers    map[string]context.CancelFunc
-	recLocks    map[string]*sync.Mutex
+	mu            sync.RWMutex
+	gw            *gateway.Gateway
+	tunnelTokenFn func(sessionID string) string
+	stopped       map[string]bool
+	airGapped     bool
+	logSink       LogSinkFunc
+	scpLookup     SCPLookupFunc
+	reconciler    map[string]context.CancelFunc
+	nudgeCh       map[string]chan struct{}
+	shippers      map[string]context.CancelFunc
+	recLocks      map[string]*sync.Mutex
 
 	tdMu          sync.Mutex
 	ipMu          sync.Mutex
 	credsMu       sync.RWMutex
 	taskCreds     map[string]taskCredEntry
 	taskCredToken map[string]string
+	taskMeta      map[string]taskMetaEntry
+	taskMetaToken map[string]string
 
 	restartMu    sync.Mutex
 	restartTimes map[string][]time.Time
@@ -81,8 +106,34 @@ func NewService(store *Store, docker dockerctl.Client, ec2Store *ec2cp.Store, re
 		recLocks:      make(map[string]*sync.Mutex),
 		taskCreds:     make(map[string]taskCredEntry),
 		taskCredToken: make(map[string]string),
+		taskMeta:      make(map[string]taskMetaEntry),
+		taskMetaToken: make(map[string]string),
 		restartTimes:  make(map[string][]time.Time),
 	}
+}
+
+func (s *Service) SetGateway(gw *gateway.Gateway) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gw = gw
+}
+
+func (s *Service) getGateway() *gateway.Gateway {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.gw
+}
+
+func (s *Service) SetTunnelTokenFunc(fn func(sessionID string) string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tunnelTokenFn = fn
+}
+
+func (s *Service) getTunnelTokenFunc() func(sessionID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.tunnelTokenFn
 }
 
 func (s *Service) SetActiveSessionFunc(fn func() string) {
@@ -112,6 +163,22 @@ func (s *Service) dropCredToken(taskARN, tok string) {
 		delete(s.taskCreds, tok)
 	}
 	delete(s.taskCredToken, taskARN)
+	if mtok := s.taskMetaToken[taskARN]; mtok != "" {
+		delete(s.taskMeta, mtok)
+		delete(s.taskMetaToken, taskARN)
+	}
+}
+
+func (s *Service) dropMetaToken(taskARN, tok string) {
+	s.credsMu.Lock()
+	defer s.credsMu.Unlock()
+	if tok == "" {
+		tok = s.taskMetaToken[taskARN]
+	}
+	if tok != "" {
+		delete(s.taskMeta, tok)
+	}
+	delete(s.taskMetaToken, taskARN)
 }
 
 func (s *Service) Store() *Store { return s.store }
@@ -158,6 +225,54 @@ func (s *Service) isStopped(sid string) bool {
 	return s.stopped[sid]
 }
 
+// RunTaskRequest describes a task launch request triggered by an internal bridge
+// (such as EventBridge or EventBridge Scheduler).
+type RunTaskRequest struct {
+	Cluster              string               `json:"cluster"`
+	TaskDefinition       string               `json:"taskDefinition"`
+	Count                int                  `json:"count"`
+	Group                string               `json:"group"`
+	NetworkConfiguration NetworkConfiguration `json:"networkConfiguration"`
+}
+
+// RunTaskFromBridge resolves the cluster and task definition and launches up to Count tasks.
+func (s *Service) RunTaskFromBridge(ctx context.Context, sid, acct, reg string, req RunTaskRequest) ([]Task, error) {
+	if s.isStopped(sid) {
+		return nil, fmt.Errorf("session stopped: %s", sid)
+	}
+	cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
+	if !ok {
+		return nil, fmt.Errorf("ClusterNotFoundException: cluster not found: %s", req.Cluster)
+	}
+	td, ok, _ := s.resolveTaskDef(ctx, sid, acct, reg, req.TaskDefinition)
+	if !ok {
+		return nil, fmt.Errorf("TaskDefinition not found: %s", req.TaskDefinition)
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 1
+	}
+	if count > 10 {
+		count = 10
+	}
+	tasks := make([]Task, 0, count)
+	var firstErr error
+	for i := 0; i < count; i++ {
+		t, err := s.launchTask(ctx, sid, acct, reg, cl, td, req.NetworkConfiguration, "", nil, req.Group, false)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		tasks = append(tasks, t)
+	}
+	if len(tasks) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return tasks, nil
+}
+
 // StartSession launches the background ECS service reconciler loop for sid.
 func (s *Service) StartSession(sid string) {
 	s.mu.Lock()
@@ -198,6 +313,23 @@ func (s *Service) nudge(sid string) {
 	}
 }
 
+func (s *Service) clearSessionTokens(sid string) {
+	s.credsMu.Lock()
+	for k, v := range s.taskCreds {
+		if v.SessionID == sid {
+			delete(s.taskCredToken, v.TaskARN)
+			delete(s.taskCreds, k)
+		}
+	}
+	for k, v := range s.taskMeta {
+		if v.SessionID == sid {
+			delete(s.taskMetaToken, v.TaskARN)
+			delete(s.taskMeta, k)
+		}
+	}
+	s.credsMu.Unlock()
+}
+
 // StopSession cancels reconciler/log shippers and removes every tracked ECS container for sid.
 func (s *Service) StopSession(ctx context.Context, sid string) error {
 	s.mu.Lock()
@@ -219,16 +351,12 @@ func (s *Service) StopSession(ctx context.Context, sid string) error {
 	for _, c := range shipCancels {
 		c()
 	}
-	s.credsMu.Lock()
-	for k, v := range s.taskCreds {
-		if v.SessionID == sid {
-			delete(s.taskCreds, k)
-		}
-	}
-	s.credsMu.Unlock()
+	s.clearSessionTokens(sid)
 	lk := s.sessionRecLock(sid)
 	lk.Lock()
 	defer lk.Unlock()
+	// Clear again after acquiring recLock so a concurrent UpdateService cannot leak a dead entry.
+	s.clearSessionTokens(sid)
 
 	tasks, _ := s.store.ListTasks(ctx, sid, "")
 	var firstErr error
@@ -484,10 +612,72 @@ func (s *Service) GetTaskLogs(ctx context.Context, sid, acctID, taskIDOrARN stri
 	return "", fmt.Errorf("task not found: %s", taskIDOrARN)
 }
 
+func (s *Service) verifyMetadataCaller(r *http.Request, sessionID, expectedTaskIP string) (int, string) {
+	s.mu.RLock()
+	activeFn := s.activeSession
+	tokFn := s.tunnelTokenFn
+	stopped := s.stopped[sessionID]
+	s.mu.RUnlock()
+	if stopped {
+		return http.StatusNotFound, `{"message":"session stopped"}`
+	}
+	if activeFn != nil {
+		if active := activeFn(); active == "" || active != sessionID {
+			return http.StatusNotFound, `{"message":"session inactive"}`
+		}
+	}
+	if realRaw := strings.TrimSpace(r.Header.Get("X-Arena-Real-Source-IP")); realRaw != "" {
+		if tokFn == nil {
+			return http.StatusForbidden, `{"message":"tunnel authentication unavailable"}`
+		}
+		expected := tokFn(sessionID)
+		got := r.Header.Get("X-Arena-Tunnel-Token")
+		if expected == "" || got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+			return http.StatusForbidden, `{"message":"invalid tunnel token"}`
+		}
+		addr, err := netip.ParseAddr(realRaw)
+		if err != nil {
+			return http.StatusForbidden, `{"message":"invalid source IP header"}`
+		}
+		realIP := addr.Unmap().String()
+		if expectedTaskIP != "" && realIP != expectedTaskIP {
+			return http.StatusForbidden, `{"message":"source IP does not match task"}`
+		}
+		return 0, ""
+	}
+	if expectedTaskIP != "" {
+		remoteHost, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+		if err != nil {
+			remoteHost = strings.TrimSpace(r.RemoteAddr)
+		}
+		addr, err := netip.ParseAddr(remoteHost)
+		if err != nil {
+			return http.StatusForbidden, `{"message":"invalid remote address"}`
+		}
+		if addr.Unmap().String() != expectedTaskIP {
+			return http.StatusForbidden, `{"message":"source IP does not match task"}`
+		}
+	}
+	return 0, ""
+}
+
 // HandleContainerCredentials serves AWS_CONTAINER_CREDENTIALS_RELATIVE_URI JSON on :4568.
 func (s *Service) HandleContainerCredentials(w http.ResponseWriter, r *http.Request) {
-	tok := strings.TrimPrefix(r.URL.Path, "/internal/ecs/credentials/")
+	var tok string
+	switch {
+	case strings.HasPrefix(r.URL.Path, "/v2/credentials/"):
+		tok = strings.TrimPrefix(r.URL.Path, "/v2/credentials/")
+	case strings.HasPrefix(r.URL.Path, "/internal/ecs/credentials/"):
+		tok = strings.TrimPrefix(r.URL.Path, "/internal/ecs/credentials/")
+	default:
+		http.Error(w, `{"message":"credentials not found"}`, http.StatusNotFound)
+		return
+	}
 	tok = strings.TrimSpace(tok)
+	if tok == "" || strings.Contains(tok, "/") {
+		http.Error(w, `{"message":"credentials not found"}`, http.StatusNotFound)
+		return
+	}
 	s.credsMu.RLock()
 	entry, ok := s.taskCreds[tok]
 	s.credsMu.RUnlock()
@@ -495,14 +685,9 @@ func (s *Service) HandleContainerCredentials(w http.ResponseWriter, r *http.Requ
 		http.Error(w, `{"message":"credentials not found or expired"}`, http.StatusNotFound)
 		return
 	}
-	s.mu.RLock()
-	activeFn := s.activeSession
-	s.mu.RUnlock()
-	if activeFn != nil {
-		if active := activeFn(); active == "" || active != entry.SessionID {
-			http.Error(w, `{"message":"session inactive"}`, http.StatusNotFound)
-			return
-		}
+	if code, msg := s.verifyMetadataCaller(r, entry.SessionID, entry.TaskIP); code != 0 {
+		http.Error(w, msg, code)
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{
@@ -512,6 +697,78 @@ func (s *Service) HandleContainerCredentials(w http.ResponseWriter, r *http.Requ
 		"Expiration":      entry.Expiration,
 		"RoleArn":         entry.RoleARN,
 	})
+}
+
+// HandleTaskMetadataV4 serves ECS_CONTAINER_METADATA_URI_V4 (/v4/<token> and /v4/<token>/task) on :4568.
+func (s *Service) HandleTaskMetadataV4(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/v4/")
+	tok, rest, _ := strings.Cut(trimmed, "/")
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		http.Error(w, `{"message":"metadata not found"}`, http.StatusNotFound)
+		return
+	}
+	s.credsMu.RLock()
+	entry, ok := s.taskMeta[tok]
+	s.credsMu.RUnlock()
+	if !ok {
+		http.Error(w, `{"message":"metadata not found"}`, http.StatusNotFound)
+		return
+	}
+	if code, msg := s.verifyMetadataCaller(r, entry.SessionID, entry.TaskIP); code != 0 {
+		http.Error(w, msg, code)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	switch strings.TrimRight(rest, "/") {
+	case "":
+		var nets []map[string]any
+		if entry.TaskIP != "" {
+			nets = []map[string]any{{
+				"NetworkMode":   "awsvpc",
+				"IPv4Addresses": []string{entry.TaskIP},
+			}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"DockerId":    entry.DockerID,
+			"Name":        entry.ContainerName,
+			"Image":       entry.Image,
+			"Networks":    nets,
+			"Labels":      entry.Labels,
+			"KnownStatus": "RUNNING",
+		})
+	case "task":
+		ctrs := make([]map[string]any, 0, len(entry.Containers))
+		for _, c := range entry.Containers {
+			var nets []map[string]any
+			if len(c.NetworkInterfaces) > 0 && c.NetworkInterfaces[0].PrivateIpv4Address != "" {
+				nets = []map[string]any{{
+					"NetworkMode":   "awsvpc",
+					"IPv4Addresses": []string{c.NetworkInterfaces[0].PrivateIpv4Address},
+				}}
+			}
+			ctrs = append(ctrs, map[string]any{
+				"DockerId":    entry.DockerID,
+				"Name":        c.Name,
+				"Image":       c.Image,
+				"KnownStatus": c.LastStatus,
+				"Networks":    nets,
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Cluster":          entry.Cluster,
+			"TaskARN":          entry.TaskARN,
+			"Family":           entry.Family,
+			"Revision":         fmt.Sprintf("%d", entry.Revision),
+			"DesiredStatus":    "RUNNING",
+			"KnownStatus":      "RUNNING",
+			"Containers":       ctrs,
+			"AvailabilityZone": entry.AvailabilityZone,
+			"LaunchType":       entry.LaunchType,
+		})
+	default:
+		http.Error(w, `{"message":"metadata path not found"}`, http.StatusNotFound)
+	}
 }
 
 func sameRegion(itemReg, reqReg string) bool {
@@ -898,11 +1155,14 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "UpdateService":
 		var req struct {
-			Cluster              string `json:"cluster"`
-			Service              string `json:"service"`
-			DesiredCount         *int   `json:"desiredCount"`
-			TaskDefinition       string `json:"taskDefinition"`
-			EnableExecuteCommand *bool  `json:"enableExecuteCommand"`
+			Cluster              string                `json:"cluster"`
+			Service              string                `json:"service"`
+			DesiredCount         *int                  `json:"desiredCount"`
+			TaskDefinition       string                `json:"taskDefinition"`
+			NetworkConfiguration *NetworkConfiguration `json:"networkConfiguration"`
+			LoadBalancers        []LoadBalancerConfig  `json:"loadBalancers"`
+			ForceNewDeployment   bool                  `json:"forceNewDeployment"`
+			EnableExecuteCommand *bool                 `json:"enableExecuteCommand"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		cl, ok, _ := s.resolveCluster(ctx, sid, acct, reg, req.Cluster)
@@ -923,6 +1183,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeECSError(w, http.StatusBadRequest, "ServiceNotFoundException", "Service not found.")
 			return true
 		}
+		prevSV := cloneServiceDef(sv)
+		oldLoadBalancers := append([]LoadBalancerConfig(nil), sv.LoadBalancers...)
+		rolling := req.ForceNewDeployment
 		if req.DesiredCount != nil {
 			if *req.DesiredCount < 0 || *req.DesiredCount > 10 {
 				lk.Unlock()
@@ -932,16 +1195,80 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			sv.DesiredCount = *req.DesiredCount
 		}
 		if req.TaskDefinition != "" {
-			if td, ok, _ := s.resolveTaskDef(ctx, sid, acct, reg, req.TaskDefinition); ok {
-				sv.TaskDefinition = td.TaskDefinitionArn
+			td, ok, _ := s.resolveTaskDef(ctx, sid, acct, reg, req.TaskDefinition)
+			if !ok {
+				lk.Unlock()
+				writeECSError(w, http.StatusBadRequest, "ClientException", "TaskDefinition not found: "+req.TaskDefinition)
+				return true
 			}
+			if td.TaskDefinitionArn != sv.TaskDefinition {
+				sv.TaskDefinition = td.TaskDefinitionArn
+				rolling = true
+			}
+		}
+		if req.NetworkConfiguration != nil {
+			sv.NetworkConfiguration = *req.NetworkConfiguration
+			rolling = true
+		}
+		if req.LoadBalancers != nil {
+			sv.LoadBalancers = req.LoadBalancers
+			rolling = true
 		}
 		if req.EnableExecuteCommand != nil {
 			sv.EnableExecuteCommand = *req.EnableExecuteCommand
 		}
 		appendServiceEvent(&sv, fmt.Sprintf("(service %s) updated (desiredCount=%d, taskDefinition=%s).", sv.ServiceName, sv.DesiredCount, sv.TaskDefinition))
 		_ = s.store.Put(ctx, sid, acct, reg, "service", sv.ServiceArn, sv)
-		s.reconcileServicesLocked(ctx, sid)
+		if rolling && sv.DesiredCount > 0 && sv.Status == "ACTIVE" {
+			td, ok, _ := s.resolveTaskDef(ctx, sid, acct, reg, sv.TaskDefinition)
+			if ok {
+				newLoadBalancers := append([]LoadBalancerConfig(nil), sv.LoadBalancers...)
+				existing, _ := s.store.ListTasks(ctx, sid, acct)
+				var oldTasks []Task
+				for _, t := range existing {
+					if t.ClusterArn == sv.ClusterArn && t.ServiceName == sv.ServiceName && t.LastStatus == "RUNNING" {
+						oldTasks = append(oldTasks, t)
+					}
+				}
+				var newTasks []Task
+				launchFailed := false
+				for i := 0; i < sv.DesiredCount; i++ {
+					if s.isStopped(sid) || ctx.Err() != nil {
+						launchFailed = true
+						break
+					}
+					nt, err := s.launchTask(ctx, sid, sv.AccountID, sv.Region, cl, td, sv.NetworkConfiguration, sv.ServiceName, sv.LoadBalancers, "service:"+sv.ServiceName, sv.EnableExecuteCommand)
+					if err != nil {
+						launchFailed = true
+						break
+					}
+					if nt.LastStatus != "RUNNING" {
+						newTasks = append(newTasks, nt)
+						launchFailed = true
+						break
+					}
+					newTasks = append(newTasks, nt)
+				}
+				if launchFailed {
+					for i := range newTasks {
+						if newTasks[i].LastStatus != "STOPPED" {
+							_ = s.stopTaskInternalWithLBs(ctx, sid, &newTasks[i], "Rolling deployment rolled back", newLoadBalancers)
+						}
+					}
+					sv = prevSV
+					appendServiceEvent(&sv, fmt.Sprintf("(service %s) rolling deployment failed; kept existing task(s).", sv.ServiceName))
+					_ = s.store.Put(ctx, sid, acct, reg, "service", sv.ServiceArn, sv)
+				} else {
+					for i := range oldTasks {
+						_ = s.stopTaskInternalWithLBs(ctx, sid, &oldTasks[i], "Scaling activity initiated by deployment", oldLoadBalancers)
+					}
+					appendServiceEvent(&sv, fmt.Sprintf("(service %s) rolling deployment replaced %d task(s) with %d new task(s).", sv.ServiceName, len(oldTasks), len(newTasks)))
+					_ = s.store.Put(ctx, sid, acct, reg, "service", sv.ServiceArn, sv)
+				}
+			}
+		} else {
+			s.reconcileServicesLocked(ctx, sid)
+		}
 		lk.Unlock()
 		s.enrichServiceCounts(ctx, sid, acct, &sv)
 		writeECSJSON(w, http.StatusOK, map[string]any{"service": sv})
@@ -1375,6 +1702,20 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 	}
 	return false
+}
+
+func cloneServiceDef(sv ServiceDef) ServiceDef {
+	cp := sv
+	if sv.NetworkConfiguration.AwsvpcConfiguration != nil {
+		ac := *sv.NetworkConfiguration.AwsvpcConfiguration
+		ac.Subnets = append([]string(nil), ac.Subnets...)
+		ac.SecurityGroups = append([]string(nil), ac.SecurityGroups...)
+		cp.NetworkConfiguration.AwsvpcConfiguration = &ac
+	}
+	cp.LoadBalancers = append([]LoadBalancerConfig(nil), sv.LoadBalancers...)
+	cp.Events = append([]ServiceEvent(nil), sv.Events...)
+	cp.Tags = append([]Tag(nil), sv.Tags...)
+	return cp
 }
 
 func appendServiceEvent(sv *ServiceDef, msg string) {

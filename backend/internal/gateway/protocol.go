@@ -464,6 +464,34 @@ func classifyLambda(r *http.Request, p *ParsedRequest) {
 		default:
 			p.Operation = m
 		}
+	case strings.HasPrefix(path, "/2019-09-25/functions/"):
+		rest := strings.TrimPrefix(path, "/2019-09-25/functions/")
+		segs := strings.Split(rest, "/")
+		fnName := segs[0]
+		if unesc, err := url.PathUnescape(fnName); err == nil {
+			fnName = unesc
+		}
+		if fnName != "" {
+			p.ResourceARNs = []string{fnName}
+		}
+		if len(segs) == 2 && segs[1] == "event-invoke-config" {
+			switch m {
+			case http.MethodPut:
+				p.Operation = "PutFunctionEventInvokeConfig"
+			case http.MethodPost:
+				p.Operation = "UpdateFunctionEventInvokeConfig"
+			case http.MethodGet:
+				p.Operation = "GetFunctionEventInvokeConfig"
+			case http.MethodDelete:
+				p.Operation = "DeleteFunctionEventInvokeConfig"
+			default:
+				p.Operation = m
+			}
+		} else if len(segs) == 3 && segs[1] == "event-invoke-config" && segs[2] == "list" && m == http.MethodGet {
+			p.Operation = "ListFunctionEventInvokeConfigs"
+		} else {
+			p.Operation = m
+		}
 	case strings.HasPrefix(path, "/2017-10-31/functions/"):
 		rest := strings.TrimPrefix(path, "/2017-10-31/functions/")
 		segs := strings.Split(rest, "/")
@@ -1573,6 +1601,10 @@ func classifyS3(r *http.Request, p *ParsedRequest) error {
 			return nil
 		}
 		switch {
+		case q.Has("location"):
+			p.Operation, p.Action = "GetBucketLocation", "s3:GetBucketLocation"
+			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
+			return nil
 		case q.Has("versioning"):
 			if r.Method == http.MethodPut {
 				p.Operation, p.Action = "PutBucketVersioning", "s3:PutBucketVersioning"
@@ -1810,13 +1842,19 @@ func classifyRoute53(r *http.Request, p *ParsedRequest) error {
 				hcid = hcid[:idx]
 			}
 			p.ResourceARNs = []string{"arn:aws:route53:::healthcheck/" + hcid}
-			switch m {
-			case http.MethodGet:
-				p.Operation = "GetHealthCheck"
-			case http.MethodDelete:
-				p.Operation = "DeleteHealthCheck"
-			default:
-				p.Operation = m
+			if len(segs) >= 3 && segs[2] == "status" && m == http.MethodGet {
+				p.Operation = "GetHealthCheckStatus"
+			} else {
+				switch m {
+				case http.MethodGet:
+					p.Operation = "GetHealthCheck"
+				case http.MethodPost, http.MethodPatch:
+					p.Operation = "UpdateHealthCheck"
+				case http.MethodDelete:
+					p.Operation = "DeleteHealthCheck"
+				default:
+					p.Operation = m
+				}
 			}
 		}
 	case "change":

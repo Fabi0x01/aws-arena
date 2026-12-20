@@ -3,7 +3,10 @@ package reconciler
 import (
 	"context"
 	"fmt"
+	"log"
+	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
@@ -21,12 +24,45 @@ func (r *Reconciler) reconcileVPCs(
 	acls []ec2cp.NetworkAcl,
 	vpces []ec2cp.VpcEndpoint,
 	pcxs []ec2cp.VpcPeering,
+	sgs []ec2cp.SecurityGroup,
+	insts []ec2cp.Instance,
+	tgwAtts []ec2cp.TransitGatewayVpcAttachment,
 ) error {
 	labels := map[string]string{"aws-arena.session": sessionID, "aws-arena.role": "vpc"}
 
 	r.mu.RLock()
 	airGapped := r.cfg.AirGapped
+	extraFn := r.extraSGMembers
+	r53Fn := r.route53Resolver
 	r.mu.RUnlock()
+
+	gwURL, gwHost, _, _ := gatewayURLAndHost(r.cfg.GatewayInternalAddr)
+	if gwURL == "" {
+		gwURL = "http://aws-arena-core:4568"
+		gwHost = "aws-arena-core"
+	}
+	tunnelTok := r.TunnelToken(sessionID)
+	imdsURL := fmt.Sprintf("http://%s:4569", gwHost)
+
+	sgMembers := map[string][]string{}
+	for _, inst := range insts {
+		if inst.State == "terminated" || inst.PrivateIP == "" {
+			continue
+		}
+		for _, sgID := range inst.SecurityGroupIDs {
+			sgMembers[sgID] = append(sgMembers[sgID], inst.PrivateIP)
+		}
+	}
+	if extraFn != nil {
+		for sgID, ips := range extraFn(ctx, sessionID, "") {
+			sgMembers[sgID] = append(sgMembers[sgID], ips...)
+		}
+	}
+
+	var efsMTs []efsMountTargetRecord
+	if r.store != nil {
+		efsMTs, _ = ec2cp.ListTyped[efsMountTargetRecord](ctx, r.store, sessionID, "efs_mount_target")
+	}
 
 	egressNet := ""
 	for _, v := range vpcs {
@@ -55,6 +91,12 @@ func (r *Reconciler) reconcileVPCs(
 			Network: firstNet,
 			IP:      vpcSubs[0].RouterIP,
 			CapAdd:  []string{"NET_ADMIN"},
+			Env: []string{
+				"ARENA_TUNNEL_TOKEN=" + tunnelTok,
+				"ARENA_VPC_ID=" + v.ID,
+				"ARENA_GATEWAY_INTERNAL_URL=" + gwURL,
+				"ARENA_IMDS_UPSTREAM=" + imdsURL,
+			},
 			Labels: map[string]string{
 				"aws-arena.session": sessionID,
 				"aws-arena.role":    "vpc-router",
@@ -71,13 +113,36 @@ func (r *Reconciler) reconcileVPCs(
 			netName := fmt.Sprintf("aws-arena-%s-%s", sessionID, s.ID)
 			_ = r.docker.ConnectNetwork(ctx, netName, routerName, s.RouterIP)
 		}
-		hasIGW := false
-		for _, g := range igws {
-			if g.VpcID == v.ID {
-				hasIGW = true
-				break
+
+		// Always attach vpc-router to aws-arena-mgmt for vpc-agent tunnel/VPCE/IMDS,
+		// and enforce nftables forward drop so VPC subnets can NEVER bypass vpc-agent.
+		if err := r.docker.ConnectNetwork(ctx, "aws-arena-mgmt", routerName, ""); err != nil &&
+			!strings.Contains(err.Error(), "already exists") &&
+			!strings.Contains(err.Error(), "already connected") {
+			return fmt.Errorf("connect router %s to aws-arena-mgmt: %w", routerName, err)
+		}
+		if guardScript := buildMgmtGuardScript(gwHost); guardScript != "" {
+			stdout, stderr, code, err := r.docker.Exec(ctx, routerName, []string{"bash", "-c", guardScript})
+			if err != nil {
+				return fmt.Errorf("exec arena_mgmt_guard on %s: %w", routerName, err)
+			}
+			if code != 0 {
+				return fmt.Errorf("arena_mgmt_guard failed on %s (exit %d): %s", routerName, code, strings.TrimSpace(stderr))
+			}
+			if ip := parseMgmtIPFromOutput(stdout); ip != "" {
+				r.mu.Lock()
+				r.routerMgmtIP[sessionID+"|"+v.ID] = ip
+				r.mu.Unlock()
 			}
 		}
+
+		vpcIGWIDs := map[string]bool{}
+		for _, g := range igws {
+			if g.VpcID == v.ID {
+				vpcIGWIDs[g.ID] = true
+			}
+		}
+		hasIGW := len(vpcIGWIDs) > 0
 		if !airGapped && hasIGW {
 			if egressNet == "" {
 				egressNet = "aws-arena-egress-" + sessionID
@@ -86,59 +151,416 @@ func (r *Reconciler) reconcileVPCs(
 			_ = r.docker.ConnectNetwork(ctx, egressNet, routerName, "")
 		}
 
-		// Build and push stateless NACL rules per subnet.
+		// Build and push stateless NACL rules per subnet (independent tables so shared NACLs never clobber).
+		vpcKey := sessionID + "|" + v.ID
+		activeNACLTables := map[string]bool{}
 		for _, acl := range acls {
 			if acl.VpcID != v.ID {
 				continue
 			}
 			for _, subID := range acl.SubnetIDs {
 				cidr := findSubnetCIDR(vpcSubs, subID)
-				if cidr == "" {
+				if cidr == "" || ec2cp.ValidateSafeID(subID) != nil {
 					continue
 				}
-				script := r.BuildNACLScript(acl, cidr)
-				_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", script})
+				tbl := naclTableNameForSubnet(subID)
+				script := r.BuildNACLScriptForSubnet(acl, subID, cidr)
+				if script != "" {
+					_, stderr, code, err := r.docker.Exec(ctx, routerName, []string{"bash", "-c", script})
+					if err != nil || code != 0 {
+						log.Printf("reconciler/vpc: failed applying NACL table %s on %s (exit=%d err=%v): %s", tbl, routerName, code, err, strings.TrimSpace(stderr))
+					} else {
+						activeNACLTables[tbl] = true
+					}
+				}
 			}
 		}
-
-		// Apply NAT masquerade for NAT Gateways in this VPC.
-		for _, n := range nats {
-			if n.VpcID == v.ID && !airGapped && hasIGW && ec2cp.ValidateCIDR(v.CidrBlock) == nil {
-				natCmd := fmt.Sprintf("nft add table ip arena_nat 2>/dev/null || true; nft add chain ip arena_nat postrouting '{ type nat hook postrouting priority 100 ; }' 2>/dev/null || true; nft add rule ip arena_nat postrouting oifname != lo ip saddr %s masquerade 2>/dev/null || true", v.CidrBlock)
-				_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", natCmd})
+		r.mu.Lock()
+		prevNACLTables := r.naclTablesByVPC[vpcKey]
+		r.naclTablesByVPC[vpcKey] = activeNACLTables
+		r.mu.Unlock()
+		var staleNACLCmds []string
+		for oldTbl := range prevNACLTables {
+			if !activeNACLTables[oldTbl] {
+				staleNACLCmds = append(staleNACLCmds, fmt.Sprintf("nft delete table ip %s 2>/dev/null || true", oldTbl))
 			}
 		}
-
-		// Configure Gateway & Interface VPC Endpoints (and private DNS).
-		vpceScript, hasActiveVPCE := r.buildVPCEScript(v, vpcSubs, rtbs, vpces)
-		if hasActiveVPCE {
-			_ = r.docker.ConnectNetwork(ctx, "aws-arena-mgmt", routerName, "")
-		} else {
-			_ = r.docker.DisconnectNetwork(ctx, "aws-arena-mgmt", routerName)
+		if len(staleNACLCmds) > 0 {
+			sort.Strings(staleNACLCmds)
+			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", strings.Join(staleNACLCmds, "\n")})
 		}
+
+		// Apply NAT masquerade only when at least one available NAT GW resides in a subnet with a 0.0.0.0/0 -> IGW route.
+		hasValidNAT := false
+		if !airGapped && hasIGW && ec2cp.ValidateCIDR(v.CidrBlock) == nil {
+			for _, n := range nats {
+				if n.VpcID != v.ID || n.State != "available" {
+					continue
+				}
+				if subnetHasIGWDefaultRoute(v.ID, n.SubnetID, rtbs, vpcIGWIDs) {
+					hasValidNAT = true
+					break
+				}
+			}
+		}
+		var spokeCIDRs []string
+		if hasValidNAT && len(tgwAtts) > 0 {
+			vpcCIDRByID := make(map[string]string, len(vpcs))
+			for _, ov := range vpcs {
+				vpcCIDRByID[ov.ID] = ov.CidrBlock
+			}
+			myTGWs := map[string]bool{}
+			for _, att := range tgwAtts {
+				if att.VpcID == v.ID && att.State == "available" {
+					myTGWs[att.TransitGatewayID] = true
+				}
+			}
+			seenCIDR := map[string]bool{v.CidrBlock: true}
+			for _, att := range tgwAtts {
+				if att.State != "available" || !myTGWs[att.TransitGatewayID] || att.VpcID == v.ID {
+					continue
+				}
+				sc := vpcCIDRByID[att.VpcID]
+				if sc != "" && !seenCIDR[sc] && ec2cp.ValidateCIDR(sc) == nil {
+					seenCIDR[sc] = true
+					spokeCIDRs = append(spokeCIDRs, sc)
+				}
+			}
+			sort.Strings(spokeCIDRs)
+		}
+		natCmd := buildNATScriptWithExtra(v.CidrBlock, spokeCIDRs, hasValidNAT, gwHost)
+		_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", natCmd})
+
+		// Configure Gateway & Interface VPC Endpoints, private DNS, SG rules, and vpc-agent JSON config.
+		vpceScript, _ := r.buildVPCEScript(v, vpcSubs, rtbs, vpces, sgs, sgMembers)
 		if vpceScript != "" {
 			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", vpceScript})
 		}
 
-		// Sync Route 53 private hosted zone records into dnsmasq on this VPC router.
-		r.mu.RLock()
-		r53Fn := r.route53Resolver
-		r.mu.RUnlock()
+		// Sync Route 53 private hosted zone records and EFS mount target DNS records into dnsmasq on this VPC router.
+		var dnsRecords []Route53Record
 		if r53Fn != nil {
-			dnsScript := buildRoute53DNSScript(r53Fn(ctx, sessionID, v.AccountID, v.ID))
-			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", dnsScript})
+			dnsRecords = append(dnsRecords, r53Fn(ctx, sessionID, v.AccountID, v.ID)...)
 		}
+		efsRecs := efsDNSRecordsForVPC(v.ID, v.AccountID, v.Region, efsMTs)
+		if len(efsRecs) > 0 {
+			dnsRecords = append(dnsRecords, efsRecs...)
+		}
+		r.mu.RLock()
+		hadEFSDNS := r.efsDNSByVPC[vpcKey]
+		r.mu.RUnlock()
+		if r53Fn != nil || len(efsRecs) > 0 || hadEFSDNS {
+			dnsScript := buildRoute53DNSScript(dnsRecords)
+			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", dnsScript})
+			r.mu.Lock()
+			if len(efsRecs) > 0 {
+				r.efsDNSByVPC[vpcKey] = true
+			} else {
+				delete(r.efsDNSByVPC, vpcKey)
+			}
+			r.mu.Unlock()
+		}
+	}
 
-		// Non-transitive VPC peering links (single-hop only).
-		for _, pcx := range pcxs {
-			if pcx.Status == "active" && (pcx.RequesterVpcID == v.ID || pcx.AccepterVpcID == v.ID) {
-				peerNet := fmt.Sprintf("aws-arena-pcx-%s-%s", sessionID, pcx.ID)
-				_, _ = r.docker.EnsureNetwork(ctx, peerNet, "", true, labels)
-				_ = r.docker.ConnectNetwork(ctx, peerNet, routerName, "")
+	// Reconcile non-transitive VPC peering links with deterministic /30 IPs and routes on both routers.
+	r.reconcilePeerings(ctx, sessionID, vpcs, rtbs, pcxs, labels)
+	return nil
+}
+
+func buildMgmtGuardScript(gwHost string) string {
+	if gwHost == "" || !safeGWHostRe.MatchString(gwHost) {
+		gwHost = "aws-arena-core"
+	}
+	return fmt.Sprintf(`MGMT_IP=$(getent hosts %s 2>/dev/null | awk '{print $1; exit}' || true)
+DEV=""
+SRC=""
+if [ -n "$MGMT_IP" ]; then
+  DEV=$(ip -4 route get "$MGMT_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)
+  SRC=$(ip -4 route get "$MGMT_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)
+fi
+nft add table inet arena_mgmt_guard 2>/dev/null || true
+nft flush table inet arena_mgmt_guard
+nft add chain inet arena_mgmt_guard forward '{ type filter hook forward priority -20; policy accept; }'
+nft add chain inet arena_mgmt_guard input '{ type filter hook input priority -20; policy accept; }'
+if [ -z "$DEV" ]; then
+  nft add rule inet arena_mgmt_guard forward tcp dport 15001 drop
+  nft add rule inet arena_mgmt_guard input iifname != "lo" tcp dport 15001 drop
+  echo "arena_mgmt_guard: failed to resolve aws-arena-mgmt interface for %s" >&2
+  exit 1
+fi
+nft add rule inet arena_mgmt_guard forward oifname "$DEV" drop
+nft add rule inet arena_mgmt_guard forward iifname "$DEV" drop
+nft add rule inet arena_mgmt_guard input iifname != "$DEV" iifname != "lo" tcp dport 15001 drop
+if [ -n "$SRC" ]; then
+  nft add rule inet arena_mgmt_guard input iifname != "$DEV" iifname != "lo" ip daddr "$SRC" drop
+  echo "ARENA_MGMT_IP=$SRC"
+fi
+`, gwHost, gwHost)
+}
+
+func parseMgmtIPFromOutput(stdout string) string {
+	for _, line := range strings.Split(stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "ARENA_MGMT_IP=") {
+			ip := strings.TrimPrefix(line, "ARENA_MGMT_IP=")
+			if addr, err := netip.ParseAddr(ip); err == nil && addr.Is4() {
+				return addr.String()
 			}
 		}
 	}
-	return nil
+	return ""
+}
+
+func effectiveRouteTableForSubnet(vpcID, subnetID string, rtbs []ec2cp.RouteTable) *ec2cp.RouteTable {
+	var mainRTB *ec2cp.RouteTable
+	for i := range rtbs {
+		rtb := &rtbs[i]
+		if rtb.VpcID != vpcID {
+			continue
+		}
+		for _, sid := range rtb.SubnetIDs {
+			if sid == subnetID {
+				return rtb
+			}
+		}
+		if rtb.IsMain {
+			mainRTB = rtb
+		}
+	}
+	return mainRTB
+}
+
+func subnetHasIGWDefaultRoute(vpcID, subnetID string, rtbs []ec2cp.RouteTable, vpcIGWIDs map[string]bool) bool {
+	rtb := effectiveRouteTableForSubnet(vpcID, subnetID, rtbs)
+	if rtb == nil {
+		return false
+	}
+	for _, rt := range rtb.Routes {
+		if rt.DestinationCidrBlock == "0.0.0.0/0" && strings.HasPrefix(rt.GatewayID, "igw-") && vpcIGWIDs[rt.GatewayID] {
+			return true
+		}
+	}
+	return false
+}
+
+func buildNATScript(vpcCIDR string, active bool, gwHost string) string {
+	return buildNATScriptWithExtra(vpcCIDR, nil, active, gwHost)
+}
+
+func buildNATScriptWithExtra(vpcCIDR string, extraCIDRs []string, active bool, gwHost string) string {
+	if !active || ec2cp.ValidateCIDR(vpcCIDR) != nil {
+		return "nft delete table ip arena_nat 2>/dev/null || true"
+	}
+	if gwHost == "" || !safeGWHostRe.MatchString(gwHost) {
+		gwHost = "aws-arena-core"
+	}
+	var rules strings.Builder
+	fmt.Fprintf(&rules, "  nft add rule ip arena_nat postrouting oifname \"$EGRESS_IF\" ip saddr %s masquerade\n", vpcCIDR)
+	for _, sc := range extraCIDRs {
+		if ec2cp.ValidateCIDR(sc) == nil {
+			fmt.Fprintf(&rules, "  nft add rule ip arena_nat postrouting oifname \"$EGRESS_IF\" ip saddr %s masquerade\n", sc)
+		}
+	}
+	return fmt.Sprintf(`MGMT_IP=$(getent hosts %s 2>/dev/null | awk '{print $1; exit}' || true)
+MGMT_IF=""
+if [ -n "$MGMT_IP" ]; then
+  MGMT_IF=$(ip -4 route get "$MGMT_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)
+fi
+EGRESS_IF=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)
+if [ -n "$EGRESS_IF" ] && [ "$EGRESS_IF" != "lo" ] && [ "$EGRESS_IF" != "$MGMT_IF" ]; then
+  nft add table ip arena_nat 2>/dev/null || true
+  nft flush table ip arena_nat
+  nft add chain ip arena_nat postrouting '{ type nat hook postrouting priority 100 ; }'
+%selse
+  nft delete table ip arena_nat 2>/dev/null || true
+fi
+`, gwHost, rules.String())
+}
+
+func (r *Reconciler) reconcilePeerings(
+	ctx context.Context,
+	sessionID string,
+	vpcs []ec2cp.VPC,
+	rtbs []ec2cp.RouteTable,
+	pcxs []ec2cp.VpcPeering,
+	labels map[string]string,
+) {
+	var hostCIDRs []string
+	if r.docker != nil {
+		hostCIDRs, _ = r.docker.HostBridgeCIDRs(ctx)
+	}
+	existingCIDRs := make([]string, 0, len(hostCIDRs)+len(vpcs))
+	existingCIDRs = append(existingCIDRs, hostCIDRs...)
+	for _, v := range vpcs {
+		if v.CidrBlock != "" {
+			existingCIDRs = append(existingCIDRs, v.CidrBlock)
+		}
+	}
+
+	prefix := sessionID + "|"
+	activeKeys := map[string]bool{}
+	desiredRoutesByVPC := map[string]map[string]string{} // vpcID -> destCIDR -> nextHopIP
+
+	for _, pcx := range pcxs {
+		if pcx.Status != "active" || ec2cp.ValidateSafeID(pcx.ID) != nil || pcx.RequesterVpcID == pcx.AccepterVpcID {
+			continue
+		}
+		reqRouter := r.RouterForVPCSession(sessionID, pcx.RequesterVpcID)
+		accRouter := r.RouterForVPCSession(sessionID, pcx.AccepterVpcID)
+		if reqRouter == "" || accRouter == "" {
+			continue
+		}
+		slotKey := prefix + pcx.ID
+		activeKeys[slotKey] = true
+
+		r.mu.Lock()
+		slot, hasSlot := r.pcxSlot[slotKey]
+		if !hasSlot {
+			usedSlots := map[int]bool{}
+			for _, s := range r.pcxSlot {
+				usedSlots[s] = true
+			}
+			for cand := 1; cand <= 250; cand++ {
+				if usedSlots[cand] {
+					continue
+				}
+				candCIDR := fmt.Sprintf("100.65.%d.0/30", cand)
+				collides := false
+				for _, ec := range existingCIDRs {
+					if ec2cp.Overlaps(candCIDR, ec) {
+						collides = true
+						break
+					}
+				}
+				if !collides {
+					slot = cand
+					break
+				}
+			}
+			if slot == 0 {
+				r.mu.Unlock()
+				continue
+			}
+			r.pcxSlot[slotKey] = slot
+		}
+		r.mu.Unlock()
+
+		peerCIDR := fmt.Sprintf("100.65.%d.0/30", slot)
+		reqIP := fmt.Sprintf("100.65.%d.1", slot)
+		accIP := fmt.Sprintf("100.65.%d.2", slot)
+		peerNet := fmt.Sprintf("aws-arena-pcx-%s-%s", sessionID, pcx.ID)
+
+		_, _ = r.docker.EnsureNetwork(ctx, peerNet, peerCIDR, true, labels)
+		_ = r.docker.ConnectNetwork(ctx, peerNet, reqRouter, reqIP)
+		_ = r.docker.ConnectNetwork(ctx, peerNet, accRouter, accIP)
+
+		r.mu.Lock()
+		r.pcxConnected[slotKey] = map[string]string{
+			reqRouter: reqIP,
+			accRouter: accIP,
+		}
+		r.mu.Unlock()
+
+		for _, rtb := range rtbs {
+			for _, rt := range rtb.Routes {
+				if rt.VpcPeeringConnectionID != pcx.ID || ec2cp.ValidateCIDR(rt.DestinationCidrBlock) != nil {
+					continue
+				}
+				if rt.DestinationCidrBlock == "0.0.0.0/0" {
+					continue
+				}
+				if rtb.VpcID == pcx.RequesterVpcID {
+					if desiredRoutesByVPC[pcx.RequesterVpcID] == nil {
+						desiredRoutesByVPC[pcx.RequesterVpcID] = map[string]string{}
+					}
+					desiredRoutesByVPC[pcx.RequesterVpcID][rt.DestinationCidrBlock] = accIP
+				} else if rtb.VpcID == pcx.AccepterVpcID {
+					if desiredRoutesByVPC[pcx.AccepterVpcID] == nil {
+						desiredRoutesByVPC[pcx.AccepterVpcID] = map[string]string{}
+					}
+					desiredRoutesByVPC[pcx.AccepterVpcID][rt.DestinationCidrBlock] = reqIP
+				}
+			}
+		}
+	}
+
+	// Disconnect and delete stale peering links for this session.
+	var stalePCXs []string
+	r.mu.Lock()
+	for k := range r.pcxSlot {
+		if strings.HasPrefix(k, prefix) && !activeKeys[k] {
+			stalePCXs = append(stalePCXs, k)
+		}
+	}
+	for _, sk := range stalePCXs {
+		pcxID := strings.TrimPrefix(sk, prefix)
+		prevConn := r.pcxConnected[sk]
+		delete(r.pcxConnected, sk)
+		delete(r.pcxSlot, sk)
+		peerNet := fmt.Sprintf("aws-arena-pcx-%s-%s", sessionID, pcxID)
+		r.mu.Unlock()
+		for routerName := range prevConn {
+			_ = r.docker.DisconnectNetwork(ctx, peerNet, routerName)
+		}
+		_ = r.docker.RemoveNetwork(ctx, peerNet)
+		r.mu.Lock()
+	}
+	r.mu.Unlock()
+
+	// Reconcile peering routes on both routers (add/replace active, delete removed).
+	seenVPCs := map[string]bool{}
+	for vpcID := range desiredRoutesByVPC {
+		seenVPCs[vpcID] = true
+	}
+	r.mu.RLock()
+	for k := range r.pcxRoutesByVPC {
+		if strings.HasPrefix(k, prefix) {
+			seenVPCs[strings.TrimPrefix(k, prefix)] = true
+		}
+	}
+	r.mu.RUnlock()
+
+	for vpcID := range seenVPCs {
+		routerName := r.RouterForVPCSession(sessionID, vpcID)
+		if routerName == "" {
+			continue
+		}
+		key := prefix + vpcID
+		desired := desiredRoutesByVPC[vpcID]
+		r.mu.RLock()
+		prev := r.pcxRoutesByVPC[key]
+		r.mu.RUnlock()
+
+		var cmds []string
+		for oldCIDR := range prev {
+			if _, keep := desired[oldCIDR]; !keep && ec2cp.ValidateCIDR(oldCIDR) == nil {
+				cmds = append(cmds, fmt.Sprintf("ip route del %s 2>/dev/null || true", oldCIDR))
+			}
+		}
+		cidrs := make([]string, 0, len(desired))
+		for c := range desired {
+			cidrs = append(cidrs, c)
+		}
+		sort.Strings(cidrs)
+		nextSet := make(map[string]bool, len(desired))
+		for _, c := range cidrs {
+			cmds = append(cmds, fmt.Sprintf("ip route replace %s via %s", c, desired[c]))
+			nextSet[c] = true
+		}
+		if len(cmds) > 0 {
+			_, _, code, err := r.docker.Exec(ctx, routerName, []string{"bash", "-c", strings.Join(cmds, "\n")})
+			if err != nil || code != 0 {
+				continue
+			}
+		}
+		r.mu.Lock()
+		if len(nextSet) == 0 {
+			delete(r.pcxRoutesByVPC, key)
+		} else {
+			r.pcxRoutesByVPC[key] = nextSet
+		}
+		r.mu.Unlock()
+	}
 }
 
 func findSubnetCIDR(subs []ec2cp.Subnet, subID string) string {
@@ -150,10 +572,37 @@ func findSubnetCIDR(subs []ec2cp.Subnet, subID string) string {
 	return ""
 }
 
+func formatPortRange(fromPort, toPort int) (string, bool) {
+	if fromPort < 0 || toPort < 0 || (fromPort == 0 && toPort == 0) || fromPort > toPort {
+		return "", false
+	}
+	if fromPort == toPort {
+		return strconv.Itoa(fromPort), true
+	}
+	return fmt.Sprintf("%d-%d", fromPort, toPort), true
+}
+
+func naclTableNameForSubnet(subID string) string {
+	return "arena_nacl_" + strings.ReplaceAll(subID, "-", "_")
+}
+
 // BuildNACLScript generates strictly STATELESS nftables rules in ascending rule number order.
 // It deliberately omits conntrack (`ct state established,related`) so missing ephemeral ports
 // (1024-65535) drop return traffic just like real AWS NACLs.
 func (r *Reconciler) BuildNACLScript(nacl ec2cp.NetworkAcl, subnetCIDR string) string {
+	return r.buildNACLScriptWithTable(nacl, "arena_nacl_"+strings.ReplaceAll(nacl.ID, "-", "_"), subnetCIDR)
+}
+
+// BuildNACLScriptForSubnet generates a dedicated per-subnet stateless nftables table so multiple
+// subnets sharing the same NACL never flush or short-circuit each other's rules.
+func (r *Reconciler) BuildNACLScriptForSubnet(nacl ec2cp.NetworkAcl, subnetID, subnetCIDR string) string {
+	if ec2cp.ValidateSafeID(subnetID) != nil {
+		return ""
+	}
+	return r.buildNACLScriptWithTable(nacl, naclTableNameForSubnet(subnetID), subnetCIDR)
+}
+
+func (r *Reconciler) buildNACLScriptWithTable(nacl ec2cp.NetworkAcl, tbl, subnetCIDR string) string {
 	if ec2cp.ValidateSafeID(nacl.ID) != nil || ec2cp.ValidateCIDR(subnetCIDR) != nil {
 		return ""
 	}
@@ -168,7 +617,6 @@ func (r *Reconciler) BuildNACLScript(nacl ec2cp.NetworkAcl, subnetCIDR string) s
 	sort.Slice(inEntries, func(i, j int) bool { return inEntries[i].RuleNumber < inEntries[j].RuleNumber })
 	sort.Slice(outEntries, func(i, j int) bool { return outEntries[i].RuleNumber < outEntries[j].RuleNumber })
 
-	tbl := "arena_nacl_" + strings.ReplaceAll(nacl.ID, "-", "_")
 	var b strings.Builder
 	fmt.Fprintf(&b, "nft add table ip %s 2>/dev/null || true\n", tbl)
 	fmt.Fprintf(&b, "nft flush table ip %s\n", tbl)
@@ -198,22 +646,14 @@ func (r *Reconciler) BuildNACLScript(nacl ec2cp.NetworkAcl, subnetCIDR string) s
 		protoMatch := ""
 		switch strings.ToLower(e.Protocol) {
 		case "6", "tcp":
-			if e.FromPort > 0 && e.ToPort > 0 {
-				if e.FromPort == e.ToPort {
-					protoMatch = fmt.Sprintf("tcp dport %d ", e.FromPort)
-				} else {
-					protoMatch = fmt.Sprintf("tcp dport %d-%d ", e.FromPort, e.ToPort)
-				}
+			if pr, ok := formatPortRange(e.FromPort, e.ToPort); ok {
+				protoMatch = fmt.Sprintf("tcp dport %s ", pr)
 			} else {
 				protoMatch = "ip protocol tcp "
 			}
 		case "17", "udp":
-			if e.FromPort > 0 && e.ToPort > 0 {
-				if e.FromPort == e.ToPort {
-					protoMatch = fmt.Sprintf("udp dport %d ", e.FromPort)
-				} else {
-					protoMatch = fmt.Sprintf("udp dport %d-%d ", e.FromPort, e.ToPort)
-				}
+			if pr, ok := formatPortRange(e.FromPort, e.ToPort); ok {
+				protoMatch = fmt.Sprintf("udp dport %s ", pr)
 			} else {
 				protoMatch = "ip protocol udp "
 			}

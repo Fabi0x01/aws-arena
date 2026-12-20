@@ -1,3 +1,9 @@
+FROM golang:1.26-alpine AS go-build
+WORKDIR /src
+COPY backend/go.mod backend/go.sum ./
+COPY backend/cmd/vpc-agent ./cmd/vpc-agent
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/vpc-agent ./cmd/vpc-agent
+
 FROM alpine:3.21
 
 RUN apk add --no-cache \
@@ -10,7 +16,8 @@ RUN apk add --no-cache \
       bash \
       ca-certificates
 
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+COPY --from=go-build /out/vpc-agent /usr/local/bin/vpc-agent
+COPY runtime/vpc-router/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/vpc-agent
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

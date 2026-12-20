@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -365,10 +367,127 @@ func (s *Store) ListTags(ctx context.Context, sessionID, resourceARN string) (ma
 	return out, rows.Err()
 }
 
+func (s *Store) GetLayerVersionZip(ctx context.Context, sessionID, accountID, region, layerName string, version int) (*LayerVersion, []byte, error) {
+	var raw string
+	var zipBytes []byte
+	err := s.db.DB().QueryRowContext(ctx,
+		`SELECT data_json, code_zip FROM lambda_layers WHERE session_id=? AND account_id=? AND region=? AND layer_name=? AND version=?`,
+		sessionID, accountID, region, layerName, version,
+	).Scan(&raw, &zipBytes)
+	if err == sql.ErrNoRows {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	var lv LayerVersion
+	if err := json.Unmarshal([]byte(raw), &lv); err != nil {
+		return nil, nil, err
+	}
+	return &lv, zipBytes, nil
+}
+
+func parseLayerVersionARN(arn string) (reg, acct, layerName string, ver int, ok bool) {
+	parts := strings.Split(arn, ":")
+	if len(parts) < 8 || parts[0] != "arn" || parts[2] != "lambda" || parts[5] != "layer" {
+		return "", "", "", 0, false
+	}
+	v, err := strconv.Atoi(parts[7])
+	if err != nil || v <= 0 {
+		return "", "", "", 0, false
+	}
+	return parts[3], parts[4], parts[6], v, true
+}
+
+func (s *Store) GetLayerVersionByARN(ctx context.Context, sessionID, expectedAccountID, expectedRegion, arn string) (*LayerVersion, []byte, error) {
+	reg, acct, layerName, ver, ok := parseLayerVersionARN(arn)
+	if !ok {
+		return nil, nil, fmt.Errorf("invalid layer version ARN: %s", arn)
+	}
+	if (expectedAccountID != "" && acct != expectedAccountID) || (expectedRegion != "" && reg != expectedRegion) {
+		return nil, nil, fmt.Errorf("cross-account or cross-region layer denied: %s", arn)
+	}
+	return s.GetLayerVersionZip(ctx, sessionID, acct, reg, layerName, ver)
+}
+
+func (s *Store) PutEventInvokeConfig(ctx context.Context, sessionID, accountID, region, fnName, qualifier string, cfg EventInvokeConfig) error {
+	if qualifier == "" {
+		qualifier = "$LATEST"
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.DB().ExecContext(ctx,
+		`INSERT INTO lambda_event_invoke_configs (session_id, account_id, region, function_name, qualifier, data_json, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(session_id, account_id, region, function_name, qualifier) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at`,
+		sessionID, accountID, region, fnName, qualifier, string(raw), time.Now().UTC().Format(time.RFC3339),
+	)
+	return err
+}
+
+func (s *Store) GetEventInvokeConfig(ctx context.Context, sessionID, accountID, region, fnName, qualifier string) (*EventInvokeConfig, error) {
+	if qualifier == "" {
+		qualifier = "$LATEST"
+	}
+	var raw string
+	err := s.db.DB().QueryRowContext(ctx,
+		`SELECT data_json FROM lambda_event_invoke_configs WHERE session_id=? AND account_id=? AND region=? AND function_name=? AND qualifier=?`,
+		sessionID, accountID, region, fnName, qualifier,
+	).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var cfg EventInvokeConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func (s *Store) DeleteEventInvokeConfig(ctx context.Context, sessionID, accountID, region, fnName, qualifier string) error {
+	if qualifier == "" {
+		qualifier = "$LATEST"
+	}
+	_, err := s.db.DB().ExecContext(ctx,
+		`DELETE FROM lambda_event_invoke_configs WHERE session_id=? AND account_id=? AND region=? AND function_name=? AND qualifier=?`,
+		sessionID, accountID, region, fnName, qualifier,
+	)
+	return err
+}
+
+func (s *Store) ListEventInvokeConfigs(ctx context.Context, sessionID, accountID, region, fnName string) ([]EventInvokeConfig, error) {
+	rows, err := s.db.DB().QueryContext(ctx,
+		`SELECT data_json FROM lambda_event_invoke_configs WHERE session_id=? AND account_id=? AND region=? AND function_name=? ORDER BY qualifier`,
+		sessionID, accountID, region, fnName,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []EventInvokeConfig{}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var cfg EventInvokeConfig
+		if json.Unmarshal([]byte(raw), &cfg) == nil {
+			out = append(out, cfg)
+		}
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) deleteFunctionChildren(ctx context.Context, sessionID, accountID, region, fnName, fnARN string) {
 	_, _ = s.db.DB().ExecContext(ctx, `DELETE FROM lambda_versions WHERE session_id=? AND account_id=? AND region=? AND function_name=?`, sessionID, accountID, region, fnName)
 	_, _ = s.db.DB().ExecContext(ctx, `DELETE FROM lambda_aliases WHERE session_id=? AND account_id=? AND region=? AND function_name=?`, sessionID, accountID, region, fnName)
 	_, _ = s.db.DB().ExecContext(ctx, `DELETE FROM lambda_urls WHERE session_id=? AND account_id=? AND region=? AND function_name=?`, sessionID, accountID, region, fnName)
+	_, _ = s.db.DB().ExecContext(ctx, `DELETE FROM lambda_event_invoke_configs WHERE session_id=? AND account_id=? AND region=? AND function_name=?`, sessionID, accountID, region, fnName)
 	if fnARN != "" {
 		_, _ = s.db.DB().ExecContext(ctx, `DELETE FROM lambda_tags WHERE session_id=? AND resource_arn=?`, sessionID, fnARN)
 	}

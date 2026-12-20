@@ -206,35 +206,20 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 		if pr := f.Get("Protocol"); pr != "" {
 			ls.Protocol = pr
 		}
+		if sp := f.Get("SslPolicy"); sp != "" {
+			ls.SslPolicy = sp
+		}
+		if ap := parseAlpnPolicy(f); ap != "" {
+			ls.AlpnPolicy = ap
+		}
+		if certs := parseListenerCerts(f); len(certs) > 0 {
+			ls.Certificates = certs
+		}
 		if f.Get("DefaultActions.member.1.Type") != "" {
-			var acts []ListenerAction
-			for i := 1; i <= 5; i++ {
-				typ := f.Get(fmt.Sprintf("DefaultActions.member.%d.Type", i))
-				if typ == "" {
-					break
-				}
-				tgARN := f.Get(fmt.Sprintf("DefaultActions.member.%d.TargetGroupArn", i))
-				if tgARN != "" {
-					var tg TargetGroup
-					tgOK, tgErr := s.store.Get(ctx, sid, "tg", tgARN, &tg)
-					if tgErr != nil {
-						writeELBError(w, http.StatusInternalServerError, "InternalFailure", tgErr.Error())
-						return true
-					}
-					if !tgOK || !ownsAccount(tg.AccountID, acct) || (reg != "" && tg.Region != "" && tg.Region != reg) {
-						writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found or unauthorized")
-						return true
-					}
-				}
-				a := ListenerAction{
-					Type:           typ,
-					TargetGroupARN: tgARN,
-					MessageBody:    f.Get(fmt.Sprintf("DefaultActions.member.%d.FixedResponseConfig.MessageBody", i)),
-				}
-				if sc, err := strconv.Atoi(f.Get(fmt.Sprintf("DefaultActions.member.%d.FixedResponseConfig.StatusCode", i))); err == nil {
-					a.StatusCode = sc
-				}
-				acts = append(acts, a)
+			acts, errStatus, errCode, errMsg := s.parseActions(ctx, sid, acct, reg, f, "DefaultActions")
+			if errCode != "" {
+				writeELBError(w, errStatus, errCode, errMsg)
+				return true
 			}
 			ls.DefaultActions = acts
 		}
@@ -242,7 +227,7 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
 			return true
 		}
-		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<ModifyListenerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><ModifyListenerResult><Listeners><member><ListenerArn>%s</ListenerArn><LoadBalancerArn>%s</LoadBalancerArn><Port>%d</Port><Protocol>%s</Protocol><DefaultActions>%s</DefaultActions></member></Listeners></ModifyListenerResult></ModifyListenerResponse>`, xmlEsc(ls.ARN), xmlEsc(ls.LoadBalancerARN), ls.Port, xmlEsc(ls.Protocol), formatActionsXML(ls.DefaultActions)))
+		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<ModifyListenerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><ModifyListenerResult><Listeners>%s</Listeners></ModifyListenerResult></ModifyListenerResponse>`, formatListenerXML(ls)))
 		return true
 
 	case "ModifyRule":
@@ -259,52 +244,14 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 			writeELBError(w, http.StatusBadRequest, "RuleNotFound", "rule not found")
 			return true
 		}
-		if f.Get("Conditions.member.1.Field") != "" {
-			var conds []RuleCondition
-			for i := 1; i <= 5; i++ {
-				field := f.Get(fmt.Sprintf("Conditions.member.%d.Field", i))
-				if field == "" {
-					break
-				}
-				var vals []string
-				for j := 1; j <= 5; j++ {
-					if v := f.Get(fmt.Sprintf("Conditions.member.%d.Values.member.%d", i, j)); v != "" {
-						vals = append(vals, v)
-					}
-				}
-				conds = append(conds, RuleCondition{Field: field, Values: vals})
-			}
+		if conds := parseConditions(f, "Conditions"); len(conds) > 0 {
 			rl.Conditions = conds
 		}
 		if f.Get("Actions.member.1.Type") != "" {
-			var acts []ListenerAction
-			for i := 1; i <= 5; i++ {
-				typ := f.Get(fmt.Sprintf("Actions.member.%d.Type", i))
-				if typ == "" {
-					break
-				}
-				tgARN := f.Get(fmt.Sprintf("Actions.member.%d.TargetGroupArn", i))
-				if tgARN != "" {
-					var tg TargetGroup
-					tgOK, tgErr := s.store.Get(ctx, sid, "tg", tgARN, &tg)
-					if tgErr != nil {
-						writeELBError(w, http.StatusInternalServerError, "InternalFailure", tgErr.Error())
-						return true
-					}
-					if !tgOK || !ownsAccount(tg.AccountID, acct) || (reg != "" && tg.Region != "" && tg.Region != reg) {
-						writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found or unauthorized")
-						return true
-					}
-				}
-				a := ListenerAction{
-					Type:           typ,
-					TargetGroupARN: tgARN,
-					MessageBody:    f.Get(fmt.Sprintf("Actions.member.%d.FixedResponseConfig.MessageBody", i)),
-				}
-				if sc, err := strconv.Atoi(f.Get(fmt.Sprintf("Actions.member.%d.FixedResponseConfig.StatusCode", i))); err == nil {
-					a.StatusCode = sc
-				}
-				acts = append(acts, a)
+			acts, errStatus, errCode, errMsg := s.parseActions(ctx, sid, acct, reg, f, "Actions")
+			if errCode != "" {
+				writeELBError(w, errStatus, errCode, errMsg)
+				return true
 			}
 			rl.Actions = acts
 		}
@@ -463,6 +410,183 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 	return false
 }
 
+func parseListenerCerts(f url.Values) []ListenerCertificate {
+	var out []ListenerCertificate
+	for i := 1; i <= 10; i++ {
+		arn := f.Get(fmt.Sprintf("Certificates.member.%d.CertificateArn", i))
+		if arn == "" {
+			break
+		}
+		isDef := strings.EqualFold(f.Get(fmt.Sprintf("Certificates.member.%d.IsDefault", i)), "true")
+		out = append(out, ListenerCertificate{CertificateARN: arn, IsDefault: isDef})
+	}
+	return out
+}
+
+func parseAlpnPolicy(f url.Values) string {
+	if v := f.Get("AlpnPolicy.PolicyName.member.1"); v != "" {
+		return v
+	}
+	return f.Get("AlpnPolicy")
+}
+
+func (s *Service) validateTGOwnership(ctx context.Context, sid, acct, reg, tgARN string) (int, string, string) {
+	var tg TargetGroup
+	ok, err := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+	if err != nil {
+		return http.StatusInternalServerError, "InternalFailure", err.Error()
+	}
+	if !ok || !ownsAccount(tg.AccountID, acct) || !sameRegion(tg.Region, reg) {
+		return http.StatusBadRequest, "TargetGroupNotFound", "target group not found or unauthorized"
+	}
+	return 0, "", ""
+}
+
+func (s *Service) parseActions(ctx context.Context, sid, acct, reg string, f url.Values, prefix string) ([]ListenerAction, int, string, string) {
+	var acts []ListenerAction
+	for i := 1; i <= 5; i++ {
+		base := fmt.Sprintf("%s.member.%d.", prefix, i)
+		typ := f.Get(base + "Type")
+		if typ == "" {
+			break
+		}
+		tgARN := f.Get(base + "TargetGroupArn")
+		if tgARN != "" {
+			if st, code, msg := s.validateTGOwnership(ctx, sid, acct, reg, tgARN); code != "" {
+				return nil, st, code, msg
+			}
+		}
+		a := ListenerAction{
+			Type:           typ,
+			TargetGroupARN: tgARN,
+			MessageBody:    f.Get(base + "FixedResponseConfig.MessageBody"),
+			ContentType:    f.Get(base + "FixedResponseConfig.ContentType"),
+		}
+		if sc, err := strconv.Atoi(f.Get(base + "FixedResponseConfig.StatusCode")); err == nil {
+			a.StatusCode = sc
+		}
+		// Weighted multi-TG ForwardConfig
+		var tuples []TargetGroupTuple
+		for j := 1; j <= 10; j++ {
+			tBase := fmt.Sprintf("%sForwardConfig.TargetGroups.member.%d.", base, j)
+			tARN := f.Get(tBase + "TargetGroupArn")
+			if tARN == "" {
+				break
+			}
+			if st, code, msg := s.validateTGOwnership(ctx, sid, acct, reg, tARN); code != "" {
+				return nil, st, code, msg
+			}
+			w, _ := strconv.Atoi(f.Get(tBase + "Weight"))
+			if w <= 0 {
+				w = 1
+			}
+			tuples = append(tuples, TargetGroupTuple{TargetGroupARN: tARN, Weight: w})
+		}
+		stickEn := strings.EqualFold(f.Get(base+"ForwardConfig.TargetGroupStickinessConfig.Enabled"), "true")
+		stickDur, _ := strconv.Atoi(f.Get(base + "ForwardConfig.TargetGroupStickinessConfig.DurationSeconds"))
+		if len(tuples) > 0 || stickEn || stickDur > 0 {
+			a.ForwardConfig = &ForwardConfig{
+				TargetGroups:          tuples,
+				StickinessEnabled:     stickEn,
+				StickinessDurationSec: stickDur,
+			}
+			if a.TargetGroupARN == "" && len(tuples) > 0 {
+				a.TargetGroupARN = tuples[0].TargetGroupARN
+			}
+		}
+		// RedirectConfig
+		if strings.EqualFold(typ, "redirect") || f.Get(base+"RedirectConfig.StatusCode") != "" {
+			rc := &RedirectConfig{
+				Protocol:   f.Get(base + "RedirectConfig.Protocol"),
+				Host:       f.Get(base + "RedirectConfig.Host"),
+				Port:       f.Get(base + "RedirectConfig.Port"),
+				Path:       f.Get(base + "RedirectConfig.Path"),
+				Query:      f.Get(base + "RedirectConfig.Query"),
+				StatusCode: f.Get(base + "RedirectConfig.StatusCode"),
+			}
+			if err := validateRedirectConfig(rc); err != nil {
+				return nil, http.StatusBadRequest, "ValidationError", err.Error()
+			}
+			a.RedirectConfig = rc
+		}
+		acts = append(acts, a)
+	}
+	return acts, 0, "", ""
+}
+
+func parseConditions(f url.Values, prefix string) []RuleCondition {
+	var conds []RuleCondition
+	for i := 1; i <= 10; i++ {
+		base := fmt.Sprintf("%s.member.%d.", prefix, i)
+		field := f.Get(base + "Field")
+		if field == "" {
+			break
+		}
+		c := RuleCondition{Field: field}
+		readValues := func(vp string) {
+			for j := 1; j <= 10; j++ {
+				if v := f.Get(fmt.Sprintf("%sValues.member.%d", vp, j)); v != "" {
+					c.Values = append(c.Values, v)
+				}
+			}
+		}
+		readValues(base)
+		switch strings.ToLower(field) {
+		case "path-pattern":
+			readValues(base + "PathPatternConfig.")
+		case "host-header":
+			readValues(base + "HostHeaderConfig.")
+		case "http-request-method":
+			readValues(base + "HttpRequestMethodConfig.")
+		case "http-header":
+			c.HTTPHeaderName = f.Get(base + "HttpHeaderConfig.HttpHeaderName")
+			readValues(base + "HttpHeaderConfig.")
+		case "source-ip":
+			readValues(base + "SourceIpConfig.")
+		case "query-string":
+			for j := 1; j <= 10; j++ {
+				qp := fmt.Sprintf("%sQueryStringConfig.Values.member.%d.", base, j)
+				k := f.Get(qp + "Key")
+				v := f.Get(qp + "Value")
+				if k == "" && v == "" {
+					break
+				}
+				c.QueryString = append(c.QueryString, QueryStringPair{Key: k, Value: v})
+			}
+		}
+		conds = append(conds, c)
+	}
+	return conds
+}
+
+func formatListenerXML(ls Listener) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `<member><ListenerArn>%s</ListenerArn><LoadBalancerArn>%s</LoadBalancerArn><Port>%d</Port><Protocol>%s</Protocol>`,
+		xmlEsc(ls.ARN), xmlEsc(ls.LoadBalancerARN), ls.Port, xmlEsc(ls.Protocol))
+	if ls.SslPolicy != "" {
+		fmt.Fprintf(&b, `<SslPolicy>%s</SslPolicy>`, xmlEsc(ls.SslPolicy))
+	}
+	if ls.AlpnPolicy != "" {
+		fmt.Fprintf(&b, `<AlpnPolicy><PolicyName><member>%s</member></PolicyName></AlpnPolicy>`, xmlEsc(ls.AlpnPolicy))
+	}
+	if len(ls.Certificates) > 0 {
+		b.WriteString(`<Certificates>`)
+		for _, cert := range ls.Certificates {
+			fmt.Fprintf(&b, `<member><CertificateArn>%s</CertificateArn>`, xmlEsc(cert.CertificateARN))
+			if cert.IsDefault {
+				b.WriteString(`<IsDefault>true</IsDefault>`)
+			}
+			b.WriteString(`</member>`)
+		}
+		b.WriteString(`</Certificates>`)
+	}
+	if len(ls.DefaultActions) > 0 {
+		fmt.Fprintf(&b, `<DefaultActions>%s</DefaultActions>`, formatActionsXML(ls.DefaultActions))
+	}
+	b.WriteString(`</member>`)
+	return b.String()
+}
+
 func formatActionsXML(acts []ListenerAction) string {
 	var b strings.Builder
 	for _, a := range acts {
@@ -472,8 +596,31 @@ func formatActionsXML(acts []ListenerAction) string {
 		if a.TargetGroupARN != "" {
 			fmt.Fprintf(&b, "<TargetGroupArn>%s</TargetGroupArn>", xmlEsc(a.TargetGroupARN))
 		}
+		if a.ForwardConfig != nil {
+			b.WriteString("<ForwardConfig>")
+			if len(a.ForwardConfig.TargetGroups) > 0 {
+				b.WriteString("<TargetGroups>")
+				for _, t := range a.ForwardConfig.TargetGroups {
+					fmt.Fprintf(&b, "<member><TargetGroupArn>%s</TargetGroupArn><Weight>%d</Weight></member>", xmlEsc(t.TargetGroupARN), t.Weight)
+				}
+				b.WriteString("</TargetGroups>")
+			}
+			if a.ForwardConfig.StickinessEnabled {
+				fmt.Fprintf(&b, "<TargetGroupStickinessConfig><Enabled>true</Enabled><DurationSeconds>%d</DurationSeconds></TargetGroupStickinessConfig>", a.ForwardConfig.StickinessDurationSec)
+			}
+			b.WriteString("</ForwardConfig>")
+		}
 		if a.StatusCode > 0 {
-			fmt.Fprintf(&b, "<FixedResponseConfig><StatusCode>%d</StatusCode><MessageBody>%s</MessageBody></FixedResponseConfig>", a.StatusCode, xmlEsc(a.MessageBody))
+			ctXML := ""
+			if a.ContentType != "" {
+				ctXML = fmt.Sprintf("<ContentType>%s</ContentType>", xmlEsc(a.ContentType))
+			}
+			fmt.Fprintf(&b, "<FixedResponseConfig><StatusCode>%d</StatusCode>%s<MessageBody>%s</MessageBody></FixedResponseConfig>", a.StatusCode, ctXML, xmlEsc(a.MessageBody))
+		}
+		if a.RedirectConfig != nil {
+			fmt.Fprintf(&b, "<RedirectConfig><Protocol>%s</Protocol><Host>%s</Host><Port>%s</Port><Path>%s</Path><Query>%s</Query><StatusCode>%s</StatusCode></RedirectConfig>",
+				xmlEsc(a.RedirectConfig.Protocol), xmlEsc(a.RedirectConfig.Host), xmlEsc(a.RedirectConfig.Port),
+				xmlEsc(a.RedirectConfig.Path), xmlEsc(a.RedirectConfig.Query), xmlEsc(a.RedirectConfig.StatusCode))
 		}
 		b.WriteString("</member>")
 	}
@@ -483,11 +630,29 @@ func formatActionsXML(acts []ListenerAction) string {
 func formatConditionsXML(conds []RuleCondition) string {
 	var b strings.Builder
 	for _, c := range conds {
-		fmt.Fprintf(&b, "<member><Field>%s</Field><Values>", xmlEsc(c.Field))
-		for _, v := range c.Values {
-			fmt.Fprintf(&b, "<member>%s</member>", xmlEsc(v))
+		fmt.Fprintf(&b, "<member><Field>%s</Field>", xmlEsc(c.Field))
+		if len(c.Values) > 0 {
+			b.WriteString("<Values>")
+			for _, v := range c.Values {
+				fmt.Fprintf(&b, "<member>%s</member>", xmlEsc(v))
+			}
+			b.WriteString("</Values>")
 		}
-		b.WriteString("</Values></member>")
+		if c.HTTPHeaderName != "" {
+			fmt.Fprintf(&b, "<HttpHeaderConfig><HttpHeaderName>%s</HttpHeaderName><Values>", xmlEsc(c.HTTPHeaderName))
+			for _, v := range c.Values {
+				fmt.Fprintf(&b, "<member>%s</member>", xmlEsc(v))
+			}
+			b.WriteString("</Values></HttpHeaderConfig>")
+		}
+		if len(c.QueryString) > 0 {
+			b.WriteString("<QueryStringConfig><Values>")
+			for _, q := range c.QueryString {
+				fmt.Fprintf(&b, "<member><Key>%s</Key><Value>%s</Value></member>", xmlEsc(q.Key), xmlEsc(q.Value))
+			}
+			b.WriteString("</Values></QueryStringConfig>")
+		}
+		b.WriteString("</member>")
 	}
 	return b.String()
 }

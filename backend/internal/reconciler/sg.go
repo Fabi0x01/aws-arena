@@ -49,6 +49,9 @@ func (r *Reconciler) BuildSGScript(sgs []ec2cp.SecurityGroup, memberIPs map[stri
 	b.WriteString("nft add rule inet arena_sg output oif lo accept\n")
 	b.WriteString("nft add rule inet arena_sg input ct state established,related accept\n")
 	b.WriteString("nft add rule inet arena_sg output ct state established,related accept\n")
+	// Always permit link-local IMDSv2 and ECS task credential endpoints on output (matches AWS behavior).
+	b.WriteString("nft add rule inet arena_sg output ip daddr 169.254.169.254 tcp dport 80 accept\n")
+	b.WriteString("nft add rule inet arena_sg output ip daddr 169.254.170.2 tcp dport 80 accept\n")
 
 	emitRule := func(chain string, rule ec2cp.SGRule) {
 		if ec2cp.ValidateProtocol(rule.Protocol) != nil || ec2cp.ValidatePort(rule.FromPort) != nil || ec2cp.ValidatePort(rule.ToPort) != nil {
@@ -144,6 +147,8 @@ func (r *Reconciler) reconcileSGs(ctx context.Context, sessionID string, sgs []e
 			if ok, _ := r.store.Get(ctx, sessionID, "subnet", inst.SubnetID, &sub); ok {
 				if addr, err := netip.ParseAddr(sub.RouterIP); err == nil && addr.Is4() {
 					rip := addr.String()
+					routePrefix += fmt.Sprintf("ip route replace 169.254.169.254/32 via %s 2>/dev/null || true\n", rip)
+					routePrefix += fmt.Sprintf("ip route replace 169.254.170.2/32 via %s 2>/dev/null || true\n", rip)
 					var vpc ec2cp.VPC
 					if vok, _ := r.store.Get(ctx, sessionID, "vpc", sub.VpcID, &vpc); vok && ec2cp.ValidateCIDR(vpc.CidrBlock) == nil {
 						routePrefix += fmt.Sprintf("ip route replace %s via %s 2>/dev/null || true\n", vpc.CidrBlock, rip)

@@ -45,6 +45,30 @@ type LogConfiguration struct {
 	Options   map[string]string `json:"options,omitempty"`
 }
 
+type MountPoint struct {
+	SourceVolume  string `json:"sourceVolume"`
+	ContainerPath string `json:"containerPath"`
+	ReadOnly      bool   `json:"readOnly,omitempty"`
+}
+
+type EFSAuthorizationConfig struct {
+	AccessPointId string `json:"accessPointId,omitempty"`
+	Iam           string `json:"iam,omitempty"`
+}
+
+type EFSVolumeConfiguration struct {
+	FileSystemId          string                  `json:"fileSystemId"`
+	RootDirectory         string                  `json:"rootDirectory,omitempty"`
+	TransitEncryption     string                  `json:"transitEncryption,omitempty"`
+	TransitEncryptionPort int                     `json:"transitEncryptionPort,omitempty"`
+	AuthorizationConfig   *EFSAuthorizationConfig `json:"authorizationConfig,omitempty"`
+}
+
+type Volume struct {
+	Name                   string                  `json:"name"`
+	EFSVolumeConfiguration *EFSVolumeConfiguration `json:"efsVolumeConfiguration,omitempty"`
+}
+
 type ContainerDefinition struct {
 	Name             string            `json:"name"`
 	Image            string            `json:"image"`
@@ -55,6 +79,7 @@ type ContainerDefinition struct {
 	EntryPoint       []string          `json:"entryPoint,omitempty"`
 	Environment      []KeyValuePair    `json:"environment,omitempty"`
 	Secrets          []Secret          `json:"secrets,omitempty"`
+	MountPoints      []MountPoint      `json:"mountPoints,omitempty"`
 	PortMappings     []PortMapping     `json:"portMappings,omitempty"`
 	LogConfiguration *LogConfiguration `json:"logConfiguration,omitempty"`
 }
@@ -70,6 +95,7 @@ type TaskDefinition struct {
 	Memory                  string                `json:"memory,omitempty"`
 	TaskRoleArn             string                `json:"taskRoleArn,omitempty"`
 	ExecutionRoleArn        string                `json:"executionRoleArn,omitempty"`
+	Volumes                 []Volume              `json:"volumes,omitempty"`
 	ContainerDefinitions    []ContainerDefinition `json:"containerDefinitions"`
 	Tags                    []Tag                 `json:"tags,omitempty"`
 	AccountID               string                `json:"-"`
@@ -115,6 +141,14 @@ type ServiceDef struct {
 type NetworkInterface struct {
 	AttachmentId       string `json:"attachmentId,omitempty"`
 	PrivateIpv4Address string `json:"privateIpv4Address,omitempty"`
+	PublicIpv4Address  string `json:"publicIpv4Address,omitempty"`
+}
+
+type TaskAttachment struct {
+	ID      string         `json:"id"`
+	Type    string         `json:"type"`
+	Status  string         `json:"status"`
+	Details []KeyValuePair `json:"details,omitempty"`
 }
 
 type TaskContainer struct {
@@ -128,25 +162,28 @@ type TaskContainer struct {
 }
 
 type Task struct {
-	TaskArn           string          `json:"taskArn"`
-	ClusterArn        string          `json:"clusterArn"`
-	TaskDefinitionArn string          `json:"taskDefinitionArn"`
-	Group             string          `json:"group,omitempty"`
-	LaunchType        string          `json:"launchType"`
-	LastStatus        string          `json:"lastStatus"`
-	DesiredStatus     string          `json:"desiredStatus"`
-	StoppedReason        string          `json:"stoppedReason,omitempty"`
-	EnableExecuteCommand bool            `json:"enableExecuteCommand,omitempty"`
-	Tags                 []Tag           `json:"tags,omitempty"`
-	Containers           []TaskContainer `json:"containers"`
-	CreatedAt         float64         `json:"createdAt"`
-	StartedAt         float64         `json:"startedAt,omitempty"`
-	StoppedAt         float64         `json:"stoppedAt,omitempty"`
+	TaskArn              string           `json:"taskArn"`
+	ClusterArn           string           `json:"clusterArn"`
+	TaskDefinitionArn    string           `json:"taskDefinitionArn"`
+	Group                string           `json:"group,omitempty"`
+	LaunchType           string           `json:"launchType"`
+	LastStatus           string           `json:"lastStatus"`
+	DesiredStatus        string           `json:"desiredStatus"`
+	StoppedReason        string           `json:"stoppedReason,omitempty"`
+	EnableExecuteCommand bool             `json:"enableExecuteCommand,omitempty"`
+	AvailabilityZone     string           `json:"availabilityZone,omitempty"`
+	Attachments          []TaskAttachment `json:"attachments,omitempty"`
+	Tags                 []Tag            `json:"tags,omitempty"`
+	Containers           []TaskContainer  `json:"containers"`
+	CreatedAt            float64          `json:"createdAt"`
+	StartedAt            float64          `json:"startedAt,omitempty"`
+	StoppedAt            float64          `json:"stoppedAt,omitempty"`
 	// Internal metadata stored in SQLite (not serialized to AWS JSON).
 	AccountID        string   `json:"-"`
 	Region           string   `json:"-"`
 	ContainerIDs     []string `json:"-"`
 	PrivateIP        string   `json:"-"`
+	PublicIP         string   `json:"-"`
 	SubnetID         string   `json:"-"`
 	VpcID            string   `json:"-"`
 	SecurityGroupIDs []string `json:"-"`
@@ -162,6 +199,7 @@ type persistedTask struct {
 	InternalRegion           string   `json:"_region"`
 	InternalContainerIDs     []string `json:"_container_ids,omitempty"`
 	InternalPrivateIP        string   `json:"_private_ip,omitempty"`
+	InternalPublicIP         string   `json:"_public_ip,omitempty"`
 	InternalSubnetID         string   `json:"_subnet_id,omitempty"`
 	InternalVpcID            string   `json:"_vpc_id,omitempty"`
 	InternalSecurityGroupIDs []string `json:"_security_group_ids,omitempty"`
@@ -176,6 +214,7 @@ func (p persistedTask) toTask() Task {
 	t.Region = p.InternalRegion
 	t.ContainerIDs = p.InternalContainerIDs
 	t.PrivateIP = p.InternalPrivateIP
+	t.PublicIP = p.InternalPublicIP
 	t.SubnetID = p.InternalSubnetID
 	t.VpcID = p.InternalVpcID
 	t.SecurityGroupIDs = p.InternalSecurityGroupIDs
@@ -192,6 +231,7 @@ func fromTask(t Task) persistedTask {
 		InternalRegion:           t.Region,
 		InternalContainerIDs:     t.ContainerIDs,
 		InternalPrivateIP:        t.PrivateIP,
+		InternalPublicIP:         t.PublicIP,
 		InternalSubnetID:         t.SubnetID,
 		InternalVpcID:            t.VpcID,
 		InternalSecurityGroupIDs: t.SecurityGroupIDs,

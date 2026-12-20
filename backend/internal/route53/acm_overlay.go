@@ -19,6 +19,77 @@ func (s *Service) recordCertExpected(sid, accountID, certARN string, expected []
 	s.mu.Unlock()
 }
 
+func (s *Service) recordCertDomains(sid, accountID, certARN string, domains []string, issued bool) {
+	if certARN == "" {
+		return
+	}
+	seen := map[string]bool{}
+	var clean []string
+	for _, d := range domains {
+		d = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
+		if d != "" && !seen[d] {
+			seen[d] = true
+			clean = append(clean, d)
+		}
+	}
+	key := sid + "|" + accountID + "|" + certARN
+	s.mu.Lock()
+	if len(clean) > 0 {
+		s.certDomains[key] = clean
+	}
+	if issued {
+		s.certIssued[key] = true
+	}
+	s.mu.Unlock()
+}
+
+// IssuedCertDomains returns deduplicated DNS names for all ACM certificates
+// issued or DNS-validated via Route 53 in session sid.
+func (s *Service) IssuedCertDomains(sid string) []string {
+	prefix := sid + "|"
+	s.mu.RLock()
+	type entry struct {
+		key     string
+		acct    string
+		certARN string
+		domains []string
+		issued  bool
+	}
+	var entries []entry
+	for k, domains := range s.certDomains {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(k, prefix)
+		acct, certARN, ok := strings.Cut(rest, "|")
+		if !ok {
+			continue
+		}
+		entries = append(entries, entry{
+			key: k, acct: acct, certARN: certARN,
+			domains: append([]string(nil), domains...),
+			issued:  s.certIssued[k],
+		})
+	}
+	s.mu.RUnlock()
+
+	seen := map[string]bool{}
+	var out []string
+	ctx := context.Background()
+	for _, e := range entries {
+		if !e.issued && !s.isCertValidated(ctx, sid, e.acct, e.certARN) {
+			continue
+		}
+		for _, d := range e.domains {
+			if !seen[d] {
+				seen[d] = true
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
 func (s *Service) isCertValidated(ctx context.Context, sid, accountID, certARN string) bool {
 	key := sid + "|" + accountID + "|" + certARN
 	s.mu.RLock()
@@ -53,6 +124,30 @@ func TransformACMResponse(ctx context.Context, s *Service, p *gateway.ParsedRequ
 		}
 		certARN, _ := cert["CertificateArn"].(string)
 		status, _ := cert["Status"].(string)
+		var domains []string
+		if dn, _ := cert["DomainName"].(string); dn != "" {
+			domains = append(domains, dn)
+		}
+		if sans, ok := cert["SubjectAlternativeNames"].([]any); ok {
+			for _, raw := range sans {
+				if san, ok := raw.(string); ok && san != "" {
+					domains = append(domains, san)
+				}
+			}
+		}
+		if optsRaw, ok := cert["DomainValidationOptions"].([]any); ok {
+			for _, o := range optsRaw {
+				if opt, ok := o.(map[string]any); ok {
+					if dn, _ := opt["DomainName"].(string); dn != "" {
+						domains = append(domains, dn)
+					}
+				}
+			}
+		}
+		if status == "ISSUED" {
+			s.recordCertDomains(sid, accountID, certARN, domains, true)
+			return body
+		}
 		failureReason, _ := cert["FailureReason"].(string)
 		emulatorTimedOut := status == "FAILED" && failureReason == "ADDITIONAL_VERIFICATION_REQUIRED"
 		if status != "PENDING_VALIDATION" && !emulatorTimedOut {
@@ -89,6 +184,9 @@ func TransformACMResponse(ctx context.Context, s *Service, p *gateway.ParsedRequ
 		}
 		if len(expected) > 0 {
 			s.recordCertExpected(sid, accountID, certARN, expected)
+		}
+		if len(domains) > 0 {
+			s.recordCertDomains(sid, accountID, certARN, domains, allValid && len(expected) > 0)
 		}
 		if allValid && len(expected) > 0 {
 			for _, o := range optsRaw {

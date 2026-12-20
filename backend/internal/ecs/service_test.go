@@ -199,6 +199,7 @@ func TestECSServiceALBLogsAndRoles(t *testing.T) {
 		t.Fatalf("expected AWS_CONTAINER_CREDENTIALS_RELATIVE_URI injected into ECS task container")
 	}
 	credReq := httptest.NewRequest(http.MethodGet, credURI, nil)
+	credReq.RemoteAddr = tg.Targets[0].ID + ":12345"
 	credRec := httptest.NewRecorder()
 	svc.HandleContainerCredentials(credRec, credReq)
 	if credRec.Code != http.StatusOK || !strings.Contains(credRec.Body.String(), `"AccessKeyId":"ASIA`) {
@@ -333,5 +334,13 @@ func TestECSRemediationSecurityChecks(t *testing.T) {
 	svc.HandleContainerCredentials(inactRR, httptest.NewRequest(http.MethodGet, "/internal/ecs/credentials/tok-ok", nil))
 	if inactRR.Code != http.StatusNotFound && inactRR.Code != http.StatusUnauthorized && inactRR.Code != http.StatusForbidden {
 		t.Fatalf("expected inactive session cred rejected, got %d %s", inactRR.Code, inactRR.Body.String())
+	}
+
+	// RunTaskFromBridge rejects stopped sessions.
+	if err := svc.StopSession(ctx, sid); err != nil {
+		t.Fatalf("StopSession: %v", err)
+	}
+	if _, err := svc.RunTaskFromBridge(ctx, sid, acct, "us-east-1", RunTaskRequest{Cluster: "sec", TaskDefinition: "x-acct-ecr", Count: 1}); err == nil || !strings.Contains(err.Error(), "session stopped") {
+		t.Fatalf("expected RunTaskFromBridge to reject stopped session, got %v", err)
 	}
 }

@@ -46,9 +46,16 @@ func TestM11ECSFamiliesEventsTagsAndExecuteCommand(t *testing.T) {
 	}
 	_ = json.Unmarshal(cr.Body.Bytes(), &clOut)
 
-	// Register two task defs (same family + another family) with secrets.
+	// Register task defs (same family + another family) and a secrets-fam to verify valueFrom round-trip persistence.
 	call("RegisterTaskDefinition", map[string]any{
 		"family": "web-fam",
+		"containerDefinitions": []map[string]any{{
+			"name":  "app",
+			"image": "alpine:3.21",
+		}},
+	})
+	call("RegisterTaskDefinition", map[string]any{
+		"family": "secrets-fam",
 		"containerDefinitions": []map[string]any{{
 			"name":    "app",
 			"image":   "alpine:3.21",
@@ -118,7 +125,7 @@ func TestM11ECSFamiliesEventsTagsAndExecuteCommand(t *testing.T) {
 	}
 
 	// Remediation: secrets valueFrom round-trip persisted.
-	tdRec := call("DescribeTaskDefinition", map[string]any{"taskDefinition": "web-fam"})
+	tdRec := call("DescribeTaskDefinition", map[string]any{"taskDefinition": "secrets-fam"})
 	if !strings.Contains(tdRec.Body.String(), `"valueFrom":"arn:aws:secretsmanager:us-east-1:111111111111:secret:db"`) {
 		t.Fatalf("expected secret valueFrom persisted, got %s", tdRec.Body.String())
 	}

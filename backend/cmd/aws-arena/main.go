@@ -2,13 +2,17 @@ package main
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,6 +28,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/autoscaling"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bff"
+	"github.com/Fabi0x01/aws-arena/backend/internal/bridge"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -51,6 +56,38 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
 	"github.com/Fabi0x01/aws-arena/backend/internal/wafassoc"
 )
+
+type multiReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	code int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.code = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
+func (sr *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := sr.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
+}
+
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
 
 func envOr(k, def string) string {
 	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
@@ -122,6 +159,14 @@ func main() {
 		EC2UbuntuImage:      envOr("ARENA_EC2_UBUNTU_IMAGE", "aws-arena/ec2-ubuntu:local"),
 		GatewayInternalAddr: envOr("ARENA_INTERNAL_GW", "aws-arena-core:4568"),
 	})
+	ec2Svc.SetRebootHook(rec.RebootInstance)
+	ec2Svc.SetCreateImageHook(rec.CreateImageFromInstance)
+	ec2Svc.SetRemoveImageHook(rec.RemoveImage)
+	ec2Svc.SetVolumeEnsureHook(rec.EnsureEBSVolume)
+	ec2Svc.SetVolumeRemoveHook(rec.RemoveEBSVolume)
+	ec2Svc.SetSnapshotCreateHook(rec.CreateEBSSnapshot)
+	ec2Svc.SetSnapshotRestoreHook(rec.RestoreEBSSnapshot)
+	ec2Svc.SetSnapshotRemoveHook(rec.RemoveEBSSnapshot)
 
 	var defaultCallersMu sync.RWMutex
 	defaultCallers := make(map[string]*sts.CallerIdentity)
@@ -132,25 +177,65 @@ func main() {
 	lambdaSvc := lambda.NewService(lambdaStore, lambdaPool, iamStore, eval, ec2Store)
 	elbv2Store := elbv2.NewStore(store)
 	elbv2Svc := elbv2.NewService(elbv2Store, ec2Store, rec, docker)
+	elbv2Svc.SetTunnelDialer(elbv2.TunnelDialer)
+	elbv2Svc.SetLambdaInvoker(func(lctx context.Context, sid, acct, reg, fnARN string, event []byte) ([]byte, error) {
+		fnName := extractLambdaNameFromURI(fnARN)
+		if fnName == "" {
+			return nil, fmt.Errorf("invalid lambda target ARN: %s", fnARN)
+		}
+		if acct == "" || reg == "" {
+			parts := strings.Split(fnARN, ":")
+			if len(parts) >= 5 {
+				if reg == "" {
+					reg = parts[3]
+				}
+				if acct == "" {
+					acct = parts[4]
+				}
+			}
+		}
+		res, err := lambdaSvc.Invoke(lctx, sid, acct, reg, fnName, event, "RequestResponse", "None")
+		if err != nil {
+			return nil, err
+		}
+		return res.Payload, nil
+	})
 	tcpProxies := elbv2.NewTCPProxyManager(docker, elbv2Store, ec2Store, rec, envOr("ARENA_ROUTER_IMAGE", "aws-arena/vpc-router:local"))
 	ctTrailSvc := cloudtrail.NewService(store)
 	var edgeBridge *edge.Bridge
+	var eventBridge *bridge.Manager
+	var ctDelivery *cloudtrail.DeliveryManager
 	var lambdaPoller *lambda.Poller
 	var ecrSvc *ecr.Service
 	var ecsSvc *ecs.Service
 	var eksSvc *eks.Service
+	var asgSvc *autoscaling.Service
 	var route53Svc *route53.Service
+	var wafAssocSvc *wafassoc.Service
+	var imdsSrv *imds.Server
+	var sniCertMu sync.Mutex
+	sniCertCache := make(map[string]*tls.Certificate)
 
 	sm := arena.NewSessionManager(store, docker, emu, func(ctx context.Context, sid string) error {
 		defaultCallersMu.Lock()
 		delete(defaultCallers, sid)
 		defaultCallersMu.Unlock()
+		if eventBridge != nil {
+			eventBridge.StopSession(sid)
+		}
+		if ctDelivery != nil {
+			ctDelivery.StopSession(sid)
+		}
 		if lambdaPoller != nil {
 			lambdaPoller.StopSession(sid)
 		}
+		lambdaSvc.StopSession(sid)
 		_ = lambdaPool.StopSession(ctx, sid)
 		if ecsSvc != nil {
 			_ = ecsSvc.StopSession(ctx, sid)
+		}
+		if asgSvc != nil {
+			asgSvc.StopSession(sid)
 		}
 		if eksSvc != nil {
 			_ = eksSvc.StopSession(ctx, sid)
@@ -165,6 +250,20 @@ func main() {
 		if route53Svc != nil {
 			route53Svc.ClearSession(sid)
 		}
+		if wafAssocSvc != nil {
+			wafAssocSvc.ClearSession(sid)
+		}
+		if imdsSrv != nil {
+			imdsSrv.ClearSession(sid)
+		}
+		elbv2Svc.ClearSession(sid)
+		sniCertMu.Lock()
+		for k := range sniCertCache {
+			if strings.HasPrefix(k, sid+"|") {
+				delete(sniCertCache, k)
+			}
+		}
+		sniCertMu.Unlock()
 		stsSvc.PurgeSession(sid)
 		eval.Invalidate(sid)
 		if gw != nil {
@@ -255,6 +354,9 @@ func main() {
 	rec.Start(ctx, ec2Svc.Events())
 
 	route53Svc = route53.NewService(ec2Store)
+	r53Prober := route53.NewHealthCheckProber(route53Svc, 15*time.Second)
+	defer r53Prober.StopAll()
+	route53Svc.SetProber(r53Prober)
 	route53Svc.SetOnChange(func(sid string) {
 		go func() { _ = rec.ReconcileNow(ctx, sid) }()
 	})
@@ -266,12 +368,17 @@ func main() {
 		}
 		return out
 	})
-	asgSvc := autoscaling.NewService(ec2Store, elbv2Svc)
+	asgSvc = autoscaling.NewService(ec2Store, elbv2Svc)
+	asgSvc.SetTargetHealthChecker(asgHealthAdapter{elb: elbv2Svc})
 	asgSvc.SetOnReconcile(func(sid string) {
 		go func() { _ = rec.ReconcileNow(ctx, sid) }()
 	})
-	wafAssocSvc := wafassoc.NewService(ec2Store)
+	wafAssocSvc = wafassoc.NewService(ec2Store)
 	efsmtSvc := efsmt.NewService(ec2Store)
+	efsmtSvc.SetDocker(docker)
+	efsmtSvc.SetOnChange(func(sid string) {
+		go func() { _ = rec.ReconcileNow(ctx, sid) }()
+	})
 
 	services := map[string]gateway.ServiceHandler{
 		"ec2":                  ec2Svc,
@@ -314,6 +421,16 @@ func main() {
 	internalGW.SetSCPLookup(scpLookup)
 	internalGW.SetAccountValidator(acctValidator)
 	internalGW.SetResponseTransform(respTransform)
+	internalGW.SetTunnelTokenFunc(rec.TunnelToken)
+	r53Prober.SetAirGappedCheck(func(sid string) bool {
+		if sess := sm.Active(); sess != nil && sess.ID == sid {
+			return sess.AirGapped
+		}
+		return false
+	})
+	ecsSvc.SetGateway(gw)
+	ecsSvc.SetTunnelTokenFunc(rec.TunnelToken)
+	asgSvc.SetGateway(gw)
 
 	seedCaller := func(sid string) *sts.CallerIdentity {
 		defaultCallersMu.RLock()
@@ -348,41 +465,402 @@ func main() {
 		defaultCallersMu.Unlock()
 		return id
 	}
+	assumeAccountCaller := func(actx context.Context, sid, acct string) (*sts.CallerIdentity, error) {
+		caller := seedCaller(sid)
+		if caller == nil {
+			return nil, fmt.Errorf("no seed caller for session %s", sid)
+		}
+		roleARN := fmt.Sprintf("arn:aws:iam::%s:role/OrganizationAccountAccessRole", acct)
+		assumed, err := stsSvc.AssumeRoleInternal(actx, caller, roleARN, "arena-bridge", "", "", 900)
+		if err != nil || assumed == nil {
+			return nil, fmt.Errorf("failed assuming %s for session %s: %w", roleARN, sid, err)
+		}
+		return assumed, nil
+	}
+
+	wafAssocSvc.SetWAFDataFetcher(func(fctx context.Context, sid, acctID, reg, webACLARN string) (*wafassoc.WebACLData, map[string]*wafassoc.IPSetData, error) {
+		caller := seedCaller(sid)
+		if caller == nil {
+			return nil, nil, fmt.Errorf("no seed caller for session %s", sid)
+		}
+		if acctID != "" && acctID != caller.AccountID {
+			var err error
+			caller, err = assumeAccountCaller(fctx, sid, acctID)
+			if err != nil || caller == nil {
+				return nil, nil, fmt.Errorf("assume caller for WAF account %s: %w", acctID, err)
+			}
+		}
+		_, arnReg, scope, _, name, id, ok := wafassoc.ParseWAFARN(webACLARN)
+		if !ok {
+			return nil, nil, fmt.Errorf("invalid WebACL ARN: %s", webACLARN)
+		}
+		if arnReg != "" {
+			reg = arnReg
+		}
+		if scope == "CLOUDFRONT" {
+			reg = "us-east-1"
+		}
+		doWAF := func(c *sts.CallerIdentity, targetRegion, target string, payload any) ([]byte, int, error) {
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				return nil, 0, err
+			}
+			req, err := http.NewRequestWithContext(fctx, http.MethodPost, "/", bytes.NewReader(raw))
+			if err != nil {
+				return nil, 0, err
+			}
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			req.Header.Set("X-Amz-Target", target)
+			if strings.HasPrefix(c.AccessKeyID, "ASIA") && c.SessionToken != "" {
+				req.Header.Set("X-Amz-Security-Token", c.SessionToken)
+			}
+			gateway.SignRequestV4(req, raw, c.AccessKeyID, c.SecretAccessKey, targetRegion, "wafv2", time.Now().UTC())
+			rec := httptest.NewRecorder()
+			gw.ServeHTTP(rec, req)
+			return rec.Body.Bytes(), rec.Code, nil
+		}
+		body, code, err := doWAF(caller, reg, "AWSWAF_20190729.GetWebACL", map[string]string{
+			"Scope": scope,
+			"Name":  name,
+			"Id":    id,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("GetWebACL %s: %w", webACLARN, err)
+		}
+		if code < 200 || code >= 300 || len(body) == 0 {
+			return nil, nil, fmt.Errorf("GetWebACL %s failed with HTTP %d", webACLARN, code)
+		}
+		acl, err := wafassoc.ParseWebACLJSON(body)
+		if err != nil || acl == nil {
+			if err == nil {
+				err = fmt.Errorf("empty WebACL payload")
+			}
+			return nil, nil, fmt.Errorf("parse WebACL %s: %w", webACLARN, err)
+		}
+		ipSets := make(map[string]*wafassoc.IPSetData)
+		for _, ipARN := range wafassoc.CollectReferencedIPSetARNs(acl) {
+			ipAcct, ipReg, ipScope, _, ipName, ipID, ok := wafassoc.ParseWAFARN(ipARN)
+			if !ok {
+				return nil, nil, fmt.Errorf("invalid referenced IPSet ARN: %s", ipARN)
+			}
+			if ipReg == "" {
+				ipReg = reg
+			}
+			if ipScope == "CLOUDFRONT" {
+				ipReg = "us-east-1"
+			}
+			ipCaller := caller
+			if ipAcct != "" && ipAcct != caller.AccountID {
+				var aErr error
+				ipCaller, aErr = assumeAccountCaller(fctx, sid, ipAcct)
+				if aErr != nil || ipCaller == nil {
+					return nil, nil, fmt.Errorf("assume caller for IPSet account %s: %w", ipAcct, aErr)
+				}
+			}
+			ipBody, ipCode, ipErr := doWAF(ipCaller, ipReg, "AWSWAF_20190729.GetIPSet", map[string]string{
+				"Scope": ipScope,
+				"Name":  ipName,
+				"Id":    ipID,
+			})
+			if ipErr != nil {
+				return nil, nil, fmt.Errorf("GetIPSet %s: %w", ipARN, ipErr)
+			}
+			if ipCode < 200 || ipCode >= 300 || len(ipBody) == 0 {
+				return nil, nil, fmt.Errorf("GetIPSet %s failed with HTTP %d", ipARN, ipCode)
+			}
+			parsedSet, pErr := wafassoc.ParseIPSetJSON(ipBody)
+			if pErr != nil || parsedSet == nil {
+				if pErr == nil {
+					pErr = fmt.Errorf("empty IPSet payload")
+				}
+				return nil, nil, fmt.Errorf("parse IPSet %s: %w", ipARN, pErr)
+			}
+			ipSets[ipARN] = parsedSet
+		}
+		return acl, ipSets, nil
+	})
 
 	edgeBridge = edge.NewBridge(lambdaSvc, elbv2Svc, gw, seedCaller, sm)
 	edgeBridge.SetAuth(stsSvc, eval)
 	edgeBridge.SetSCPLookup(scpLookup)
-	edgeBridge.SetALBProxy(func(pctx context.Context, routerName, targetIP string, port int, method, reqURI string) (int, string, []byte, error) {
-		stdout, stderr, code, err := docker.Exec(pctx, routerName, []string{
-			"curl", "-sS", "-m", "5", "-X", method,
-			"-w", "\n__ARENA_META__:%{http_code}|%{content_type}",
-			fmt.Sprintf("http://%s:%d%s", targetIP, port, reqURI),
+	edgeBridge.SetAssumeAccountCaller(assumeAccountCaller)
+	edgeBridge.SetWAFEvaluator(wafAssocSvc.EvaluateRequestForAccount)
+	edgeBridge.SetLambdaPolicyChecker(func(pctx context.Context, sid, acctID, reg, fnARN, sourceARN, sourceAccount string) bool {
+		dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
+			AccountID:    acctID,
+			PrincipalARN: "apigateway.amazonaws.com",
+			Action:       "lambda:InvokeFunction",
+			Resource:     fnARN,
+			Context: map[string]string{
+				"aws:SourceArn":     sourceARN,
+				"aws:SourceAccount": sourceAccount,
+			},
 		})
-		if err != nil || code != 0 {
-			return http.StatusBadGateway, "text/plain", []byte("upstream unreachable via VPC: " + stderr), nil
+		return dec.Allowed
+	})
+	edgeBridge.SetS3PolicyEvaluator(func(pctx context.Context, sid, ownerAcct, bucket, key, distARN string, hasOACOrOAI bool) (bool, string) {
+		resARN := "arn:aws:s3:::" + bucket + "/" + strings.TrimPrefix(key, "/")
+		if hasOACOrOAI {
+			dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
+				AccountID:    ownerAcct,
+				PrincipalARN: "cloudfront.amazonaws.com",
+				Action:       "s3:GetObject",
+				Resource:     resARN,
+				Context: map[string]string{
+					"aws:SourceArn":     distARN,
+					"aws:SourceAccount": ownerAcct,
+				},
+			})
+			return dec.Allowed, dec.Reason
 		}
-		status := http.StatusOK
-		ct := "text/plain"
-		body := stdout
-		if idx := strings.LastIndex(stdout, "\n__ARENA_META__:"); idx >= 0 {
-			meta := strings.TrimSpace(stdout[idx+len("\n__ARENA_META__:"):])
-			body = stdout[:idx]
-			if scStr, ctVal, ok := strings.Cut(meta, "|"); ok {
-				if sc, convErr := strconv.Atoi(scStr); convErr == nil && sc >= 100 && sc <= 599 {
-					status = sc
+		dec := eval.EvaluateAnonymousResource(pctx, sid, iam.EvalRequest{
+			AccountID: ownerAcct,
+			Action:    "s3:GetObject",
+			Resource:  resARN,
+		})
+		return dec.Allowed, dec.Reason
+	})
+	edgeBridge.SetAPIGWFetcher(func(fctx context.Context, sid, acctID, reg, apiID string) (*edge.APIGWConfig, error) {
+		caller := seedCaller(sid)
+		if caller == nil {
+			return nil, fmt.Errorf("no seed caller for session %s", sid)
+		}
+		if acctID != "" && acctID != caller.AccountID {
+			var err error
+			caller, err = assumeAccountCaller(fctx, sid, acctID)
+			if err != nil || caller == nil {
+				return nil, fmt.Errorf("assume caller for APIGW account %s: %w", acctID, err)
+			}
+		}
+		doGet := func(path string) ([]byte, int) {
+			req, err := http.NewRequestWithContext(fctx, http.MethodGet, path, bytes.NewReader(nil))
+			if err != nil {
+				return nil, 0
+			}
+			if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
+				req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+			}
+			gateway.SignRequestV4(req, nil, caller.AccessKeyID, caller.SecretAccessKey, reg, "apigateway", time.Now().UTC())
+			rec := httptest.NewRecorder()
+			gw.ServeHTTP(rec, req)
+			return rec.Body.Bytes(), rec.Code
+		}
+		// 1. Try REST API (v1).
+		resBody, resCode := doGet("/restapis/" + apiID + "/resources")
+		if resCode == http.StatusOK && len(resBody) > 0 {
+			var resList struct {
+				Items []struct {
+					ID              string                     `json:"id"`
+					Path            string                     `json:"path"`
+					ResourceMethods map[string]json.RawMessage `json:"resourceMethods"`
+				} `json:"items"`
+			}
+			if json.Unmarshal(resBody, &resList) == nil && len(resList.Items) > 0 {
+				cfg := &edge.APIGWConfig{
+					APIID:     apiID,
+					AccountID: acctID,
+					Region:    reg,
+					Version:   "v1",
+					Stages:    make(map[string]bool),
 				}
-				if ctVal != "" {
-					ct = ctVal
+				if stBody, stCode := doGet("/restapis/" + apiID + "/stages"); stCode == http.StatusOK {
+					var stList struct {
+						Item []struct {
+							StageName string `json:"stageName"`
+						} `json:"item"`
+					}
+					if json.Unmarshal(stBody, &stList) == nil {
+						for _, st := range stList.Item {
+							if st.StageName != "" {
+								cfg.Stages[st.StageName] = true
+							}
+						}
+					}
+				}
+				for _, res := range resList.Items {
+					for meth := range res.ResourceMethods {
+						intBody, intCode := doGet("/restapis/" + apiID + "/resources/" + res.ID + "/methods/" + meth + "/integration")
+						if intCode != http.StatusOK || len(intBody) == 0 {
+							continue
+						}
+						var ig struct {
+							Type string `json:"type"`
+							URI  string `json:"uri"`
+						}
+						if json.Unmarshal(intBody, &ig) != nil || ig.Type == "" {
+							continue
+						}
+						cfg.Routes = append(cfg.Routes, edge.APIGWRouteDef{
+							Method: strings.ToUpper(meth),
+							Path:   res.Path,
+							Integration: &edge.APIGWIntegration{
+								Type:                 strings.ToUpper(ig.Type),
+								URI:                  ig.URI,
+								PayloadFormatVersion: "1.0",
+								StatusCode:           http.StatusOK,
+							},
+						})
+					}
+				}
+				return cfg, nil
+			}
+		}
+		// 2. Fallback to HTTP API (v2).
+		apiBody, apiCode := doGet("/v2/apis/" + apiID)
+		if apiCode != http.StatusOK || len(apiBody) == 0 {
+			return nil, nil
+		}
+		cfg := &edge.APIGWConfig{
+			APIID:     apiID,
+			AccountID: acctID,
+			Region:    reg,
+			Version:   "v2",
+			Stages:    make(map[string]bool),
+		}
+		var apiMeta struct {
+			CorsConfiguration *struct {
+				AllowOrigins     []string `json:"allowOrigins"`
+				AllowMethods     []string `json:"allowMethods"`
+				AllowHeaders     []string `json:"allowHeaders"`
+				ExposeHeaders    []string `json:"exposeHeaders"`
+				AllowCredentials bool     `json:"allowCredentials"`
+				MaxAge           int      `json:"maxAge"`
+			} `json:"corsConfiguration"`
+		}
+		if json.Unmarshal(apiBody, &apiMeta) == nil && apiMeta.CorsConfiguration != nil {
+			c := apiMeta.CorsConfiguration
+			cfg.CORS = &edge.APIGWCORSConfig{
+				AllowOrigins:     c.AllowOrigins,
+				AllowMethods:     c.AllowMethods,
+				AllowHeaders:     c.AllowHeaders,
+				ExposeHeaders:    c.ExposeHeaders,
+				AllowCredentials: c.AllowCredentials,
+				MaxAge:           c.MaxAge,
+			}
+		}
+		if stBody, stCode := doGet("/v2/apis/" + apiID + "/stages"); stCode == http.StatusOK {
+			var stList struct {
+				Items []struct {
+					StageName string `json:"stageName"`
+				} `json:"items"`
+			}
+			if json.Unmarshal(stBody, &stList) == nil {
+				for _, st := range stList.Items {
+					if st.StageName != "" {
+						cfg.Stages[st.StageName] = true
+					}
 				}
 			}
 		}
-		return status, ct, []byte(body), nil
+		integMap := make(map[string]*edge.APIGWIntegration)
+		if igBody, igCode := doGet("/v2/apis/" + apiID + "/integrations"); igCode == http.StatusOK {
+			var igList struct {
+				Items []struct {
+					IntegrationID        string `json:"integrationId"`
+					IntegrationType      string `json:"integrationType"`
+					IntegrationURI       string `json:"integrationUri"`
+					PayloadFormatVersion string `json:"payloadFormatVersion"`
+				} `json:"items"`
+			}
+			if json.Unmarshal(igBody, &igList) == nil {
+				for _, ig := range igList.Items {
+					pfv := ig.PayloadFormatVersion
+					if pfv == "" {
+						pfv = "2.0"
+					}
+					integMap[ig.IntegrationID] = &edge.APIGWIntegration{
+						Type:                 strings.ToUpper(ig.IntegrationType),
+						URI:                  ig.IntegrationURI,
+						PayloadFormatVersion: pfv,
+						StatusCode:           http.StatusOK,
+					}
+				}
+			}
+		}
+		if rtBody, rtCode := doGet("/v2/apis/" + apiID + "/routes"); rtCode == http.StatusOK {
+			var rtList struct {
+				Items []struct {
+					RouteKey string `json:"routeKey"`
+					Target   string `json:"target"`
+				} `json:"items"`
+			}
+			if json.Unmarshal(rtBody, &rtList) == nil {
+				for _, rt := range rtList.Items {
+					igID := strings.TrimPrefix(strings.TrimSpace(rt.Target), "integrations/")
+					ig := integMap[igID]
+					if ig == nil {
+						continue
+					}
+					method := "ANY"
+					path := rt.RouteKey
+					if rt.RouteKey != "$default" {
+						if m, p, ok := strings.Cut(rt.RouteKey, " "); ok {
+							method = strings.ToUpper(strings.TrimSpace(m))
+							path = strings.TrimSpace(p)
+						}
+					}
+					cfg.Routes = append(cfg.Routes, edge.APIGWRouteDef{
+						Method:      method,
+						Path:        path,
+						Integration: ig,
+					})
+				}
+			}
+		}
+		return cfg, nil
+	})
+	edgeBridge.SetALBRequestProxy(func(pctx context.Context, routerName, targetIP string, port int, inReq *http.Request, body []byte, reqURI string) (int, http.Header, []byte, error) {
+		mgmtIP, token := rec.RouterTunnelByName(routerName)
+		if mgmtIP == "" || targetIP == "" {
+			return http.StatusBadGateway, http.Header{"Content-Type": {"text/plain"}}, []byte("upstream VPC router tunnel not ready"), nil
+		}
+		req, err := http.NewRequestWithContext(pctx, inReq.Method, "http://"+net.JoinHostPort(targetIP, strconv.Itoa(port))+reqURI, bytes.NewReader(body))
+		if err != nil {
+			return http.StatusBadGateway, http.Header{"Content-Type": {"text/plain"}}, []byte(err.Error()), nil
+		}
+		for k, vs := range inReq.Header {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+				"te", "trailer", "transfer-encoding", "upgrade", "host", "content-length":
+				continue
+			}
+			if strings.ContainsAny(k, "\r\n\x00") {
+				continue
+			}
+			for _, v := range vs {
+				if strings.ContainsAny(v, "\r\n\x00") {
+					continue
+				}
+				req.Header.Add(k, v)
+			}
+		}
+		rr := httptest.NewRecorder()
+		elbv2.NewStreamingReverseProxy(mgmtIP, token, targetIP, port, "http", 80).ServeHTTP(rr, req)
+		hdrs := rr.Header().Clone()
+		if hdrs.Get("Content-Type") == "" {
+			hdrs.Set("Content-Type", "text/plain")
+		}
+		return rr.Code, hdrs, rr.Body.Bytes(), nil
 	})
 	edgePostHook := func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int) {
 		if status >= 400 {
 			return
 		}
 		switch service {
+		case "wafv2":
+			switch op {
+			case "UpdateWebACL", "DeleteWebACL":
+				var req struct {
+					ARN string `json:"ARN"`
+				}
+				if json.Unmarshal(reqBody, &req) == nil && req.ARN != "" {
+					wafAssocSvc.InvalidateWebACL(sessID, req.ARN)
+				} else {
+					wafAssocSvc.InvalidateWebACL(sessID, "")
+				}
+			case "UpdateIPSet", "DeleteIPSet":
+				wafAssocSvc.InvalidateIPSet(sessID)
+			}
 		case "cloudfront":
 			segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 			if len(segs) < 3 || segs[1] != "distribution" {
@@ -391,6 +869,12 @@ func main() {
 			distID := segs[2]
 			if op == "DeleteDistribution" {
 				edgeBridge.RemoveCFOrigin(sessID, distID)
+				edgeBridge.InvalidateCFDistribution(sessID, distID)
+				edgeBridge.Invalidate(sessID, distID, "/")
+				return
+			}
+			if op == "UpdateDistribution" {
+				edgeBridge.InvalidateCFDistribution(sessID, distID)
 				edgeBridge.Invalidate(sessID, distID, "/")
 				return
 			}
@@ -403,12 +887,24 @@ func main() {
 		case "apigateway":
 			segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 			if op == "DeleteRestApi" && len(segs) >= 2 && segs[0] == "restapis" {
-				edgeBridge.RemoveAPIGWRoute(sessID, segs[1])
+				edgeBridge.DeleteAPIGWRoute(sessID, segs[1])
 				return
 			}
 			if op == "DeleteApi" && len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
-				edgeBridge.RemoveAPIGWRoute(sessID, segs[2])
+				edgeBridge.DeleteAPIGWRoute(sessID, segs[2])
 				return
+			}
+			if len(segs) >= 2 && segs[0] == "restapis" {
+				switch op {
+				case "PutIntegration", "DeleteIntegration", "CreateDeployment", "CreateStage", "UpdateStage", "DeleteStage", "PutMethod", "DeleteMethod", "DeleteResource":
+					edgeBridge.InvalidateAPIGW(sessID, segs[1])
+				}
+			}
+			if len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
+				switch op {
+				case "UpdateApi", "CreateIntegration", "UpdateIntegration", "DeleteIntegration", "CreateRoute", "UpdateRoute", "DeleteRoute", "CreateDeployment", "CreateStage", "UpdateStage", "DeleteStage":
+					edgeBridge.InvalidateAPIGW(sessID, segs[2])
+				}
 			}
 			if op == "PutIntegration" {
 				if len(segs) < 2 || segs[0] != "restapis" {
@@ -438,8 +934,14 @@ func main() {
 		case "apigatewayv2":
 			segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 			if op == "DeleteApi" && len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
-				edgeBridge.RemoveAPIGWRoute(sessID, segs[2])
+				edgeBridge.DeleteAPIGWRoute(sessID, segs[2])
 				return
+			}
+			if len(segs) >= 3 && segs[0] == "v2" && segs[1] == "apis" {
+				switch op {
+				case "UpdateApi", "CreateIntegration", "UpdateIntegration", "DeleteIntegration", "CreateRoute", "UpdateRoute", "DeleteRoute", "CreateDeployment", "CreateStage", "UpdateStage", "DeleteStage":
+					edgeBridge.InvalidateAPIGW(sessID, segs[2])
+				}
 			}
 			if op == "CreateIntegration" {
 				if len(segs) < 3 || segs[0] != "v2" || segs[1] != "apis" {
@@ -456,9 +958,62 @@ func main() {
 			}
 		}
 	}
-	gw.SetPostResponseHook(edgePostHook)
-	internalGW.SetPostResponseHook(edgePostHook)
+	accountRegionsFn := func(sid string) []string {
+		if sess := sm.Active(); sess != nil && sess.ID == sid {
+			return sess.Regions
+		}
+		return nil
+	}
+	eventBridge = bridge.NewManager(bridge.Config{
+		Gateway:             gw,
+		CallerProvider:      seedCaller,
+		AssumeAccountCaller: assumeAccountCaller,
+		AccountRegions:      accountRegionsFn,
+		LambdaPolicyChecker: func(pctx context.Context, sid, acct, reg, fnARN, servicePrincipal, sourceARN, sourceAccount string) bool {
+			dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
+				AccountID:    acct,
+				PrincipalARN: servicePrincipal,
+				Action:       "lambda:InvokeFunction",
+				Resource:     fnARN,
+				Context: map[string]string{
+					"aws:SourceArn":     sourceARN,
+					"aws:SourceAccount": sourceAccount,
+				},
+			})
+			return dec.Allowed
+		},
+		LambdaInvoker: func(lctx context.Context, sid, acct, reg, fnName string, payload []byte, async bool) error {
+			invType := "RequestResponse"
+			if async {
+				invType = "Event"
+			}
+			_, err := lambdaSvc.Invoke(lctx, sid, acct, reg, fnName, payload, invType, "None")
+			return err
+		},
+		ECSRunner: func(rctx context.Context, sid, acct, reg string, req ecs.RunTaskRequest) error {
+			_, err := ecsSvc.RunTaskFromBridge(rctx, sid, acct, reg, req)
+			return err
+		},
+		ASGScaler: asgSvc.ExecutePolicyByARN,
+	})
+	ctDelivery = cloudtrail.NewDeliveryManager(cloudtrail.DeliveryConfig{
+		Store:               store,
+		Gateway:             gw,
+		CallerProvider:      seedCaller,
+		AssumeAccountCaller: assumeAccountCaller,
+		AccountRegions:      accountRegionsFn,
+		S3PutPolicyEval:     newCloudTrailS3PutPolicyEval(iamStore, eval, orgsStore),
+	})
+	gw.AddPostResponseHook(edgePostHook)
+	gw.AddPostResponseHook(ctDelivery.HandlePostResponse)
+	gw.AddPostResponseHookFull(eventBridge.HandlePostResponse)
+	internalGW.AddPostResponseHook(edgePostHook)
+	internalGW.AddPostResponseHook(ctDelivery.HandlePostResponse)
+	internalGW.AddPostResponseHookFull(eventBridge.HandlePostResponse)
+	lambdaSvc.SetGateway(gw)
+	lambdaSvc.SetSTS(stsSvc)
 	lambdaPoller = lambda.NewPoller(lambdaSvc, gw, stsSvc)
+	lambdaSvc.SetPoller(lambdaPoller)
 	shipCWLogs := func(lctx context.Context, sid, acct, reg, logGroup, streamName, message string) {
 		caller := seedCaller(sid)
 		if caller == nil || gw == nil {
@@ -545,7 +1100,17 @@ func main() {
 		OnSessionStarted: func(sess *arena.Session) string {
 			ecsSvc.SetAirGapped(sess.AirGapped)
 			ecsSvc.StartSession(sess.ID)
+			if asgSvc != nil {
+				asgSvc.StartSession(sess.ID)
+			}
+			if eventBridge != nil {
+				eventBridge.StartSession(sess.ID)
+			}
+			if ctDelivery != nil {
+				ctDelivery.StartSession(sess.ID)
+			}
 			lambdaPoller.StartSession(sess.ID)
+			r53Prober.Start(ctx, sess.ID)
 			id := seedCaller(sess.ID)
 			if id == nil {
 				return fmt.Sprintf("export AWS_ENDPOINT_URL=%s AWS_DEFAULT_REGION=%s", sess.GatewayURL, sess.Regions[0])
@@ -582,12 +1147,13 @@ func main() {
 		SSM:           ssmSvc,
 		DefaultCaller: seedCaller,
 	})
-	imdsSrv := imds.NewServer(ec2Store, iamStore, stsSvc, func() string {
+	imdsSrv = imds.NewServer(ec2Store, iamStore, stsSvc, func() string {
 		if s := sm.Active(); s != nil {
 			return s.ID
 		}
 		return ""
 	})
+	imdsSrv.SetTunnelTokenFunc(rec.TunnelToken)
 
 	arenaSPA := newSPAHandler(envOr("ARENA_WEB_DIST", "/app/web/arena"))
 	consoleSPA := newSPAHandler(envOr("CONSOLE_WEB_DIST", "/app/web/console"))
@@ -639,29 +1205,121 @@ func main() {
 				http.Error(w, "no active session", http.StatusServiceUnavailable)
 				return
 			}
-			routerName, targetIP, port, fixedStatus, fixedBody, ok := elbv2Svc.RouteHTTP(r.Context(), sess.ID, host, r.URL.Path)
-			if !ok {
+			inProto := "HTTP"
+			inPort := 80
+			if r.TLS != nil {
+				inProto = "HTTPS"
+				inPort = 443
+			}
+			if _, pStr, err := net.SplitHostPort(r.Host); err == nil {
+				if p, pErr := strconv.Atoi(pStr); pErr == nil && p > 0 {
+					inPort = p
+				}
+			}
+			res := elbv2Svc.RouteRequest(r.Context(), sess.ID, elbv2.RouteReq{
+				Host:     host,
+				Port:     inPort,
+				Protocol: inProto,
+				Method:   r.Method,
+				Path:     r.URL.Path,
+				Query:    r.URL.Query(),
+				Headers:  r.Header,
+				SourceIP: r.RemoteAddr,
+				Cookies:  r.Cookies(),
+			})
+			if !res.Matched {
 				http.Error(w, "load balancer not found", http.StatusNotFound)
 				return
 			}
-			if fixedStatus > 0 {
-				w.WriteHeader(fixedStatus)
-				_, _ = w.Write([]byte(fixedBody))
+			albStart := time.Now()
+			origW := w
+			albStatus := &statusRecorder{ResponseWriter: origW, code: http.StatusOK}
+			w = albStatus
+			defer func() {
+				if eventBridge != nil && res.LoadBalancer != nil {
+					eventBridge.RecordALBMetric(sess.ID, res.LoadBalancer.AccountID, res.LoadBalancer.Region, res.LoadBalancer.ARN, albStatus.code, float64(time.Since(albStart).Microseconds())/1000.0)
+				}
+			}()
+			if res.LoadBalancer != nil && wafAssocSvc.HasAssociationForAccount(r.Context(), sess.ID, res.LoadBalancer.AccountID, res.LoadBalancer.ARN) {
+				var rawBody []byte
+				if r.Body != nil {
+					origBody := r.Body
+					rawBody, _ = io.ReadAll(io.LimitReader(origBody, 4<<20))
+					r.Body = &multiReadCloser{
+						Reader: io.MultiReader(bytes.NewReader(rawBody), origBody),
+						Closer: origBody,
+					}
+				}
+				if blocked, st, hdrs, rb := wafAssocSvc.EvaluateRequestForAccount(r.Context(), sess.ID, res.LoadBalancer.AccountID, res.LoadBalancer.ARN, r, rawBody); blocked {
+					if r.Body != nil {
+						_ = r.Body.Close()
+					}
+					for k, v := range hdrs {
+						if strings.ContainsAny(k, "\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
+							continue
+						}
+						w.Header().Set(k, v)
+					}
+					w.WriteHeader(st)
+					_, _ = w.Write([]byte(rb))
+					return
+				}
+			}
+			if res.SetCookie != nil {
+				http.SetCookie(w, res.SetCookie)
+			}
+			if res.RedirectStatus > 0 {
+				http.Redirect(w, r, res.RedirectLocation, res.RedirectStatus)
 				return
 			}
-			if routerName == "" || targetIP == "" {
-				http.Error(w, "load balancer target VPC router not ready", http.StatusBadGateway)
+			if res.FixedStatus > 0 {
+				if res.FixedContentType != "" {
+					w.Header().Set("Content-Type", res.FixedContentType)
+				}
+				w.WriteHeader(res.FixedStatus)
+				_, _ = w.Write([]byte(res.FixedBody))
 				return
 			}
-			stdout, stderr, code, err := docker.Exec(r.Context(), routerName, []string{
-				"curl", "-sS", "-m", "5", "-X", r.Method,
-				fmt.Sprintf("http://%s:%d%s", targetIP, port, r.URL.RequestURI()),
-			})
-			if err != nil || code != 0 {
-				http.Error(w, "upstream unreachable via VPC: "+stderr, http.StatusBadGateway)
+			if res.TargetType == "lambda" {
+				lresp, err := elbv2Svc.InvokeLambdaTarget(r.Context(), sess.ID, res, r)
+				if err != nil {
+					http.Error(w, "lambda target error: "+err.Error(), http.StatusBadGateway)
+					return
+				}
+				status := lresp.StatusCode
+				if status < 100 || status > 599 {
+					status = http.StatusBadGateway
+				}
+				for k, v := range lresp.Headers {
+					switch strings.ToLower(strings.TrimSpace(k)) {
+					case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+						"te", "trailer", "transfer-encoding", "upgrade", "host", "content-length":
+						continue
+					}
+					if strings.ContainsAny(k, "\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
+						continue
+					}
+					w.Header().Set(k, v)
+				}
+				body := []byte(lresp.Body)
+				if lresp.IsBase64Encoded {
+					if dec, dErr := base64.StdEncoding.DecodeString(lresp.Body); dErr == nil {
+						body = dec
+					}
+				}
+				w.WriteHeader(status)
+				_, _ = w.Write(body)
 				return
 			}
-			_, _ = w.Write([]byte(stdout))
+			if res.Listener != nil && strings.EqualFold(res.Listener.Protocol, "TCP") {
+				http.Error(w, "NLB TCP listener does not accept HTTP proxy requests", http.StatusBadGateway)
+				return
+			}
+			if res.RouterMgmtIP == "" || res.TargetIP == "" {
+				http.Error(w, "load balancer target VPC router tunnel not ready", http.StatusBadGateway)
+				return
+			}
+			elbv2.NewStreamingReverseProxy(res.RouterMgmtIP, res.TunnelToken, res.TargetIP, res.TargetPort, strings.ToLower(inProto), inPort).ServeHTTP(w, r)
 		case strings.HasSuffix(host, ".lambda-url.ingress.localhost"):
 			edgeBridge.ServeLambdaURL(w, r)
 		case strings.HasSuffix(host, ".apigw.ingress.localhost"):
@@ -669,17 +1327,33 @@ func main() {
 		case strings.HasSuffix(host, ".cf.ingress.localhost"):
 			edgeBridge.ServeCloudFront(w, r)
 		case strings.HasSuffix(host, ".ingress.localhost"):
-			routerName, targetIP, port, ok := rec.ResolveIngressTarget(host)
+			sess := sm.Active()
+			if sess == nil {
+				http.Error(w, "no active session", http.StatusServiceUnavailable)
+				return
+			}
+			routerName, targetIP, port, ok := rec.ResolveIngressTargetForSession(sess.ID, host)
 			if !ok {
 				http.Error(w, "ingress target not found", http.StatusNotFound)
 				return
 			}
-			stdout, stderr, code, err := docker.Exec(r.Context(), routerName, []string{"curl", "-sS", "-m", "5", fmt.Sprintf("http://%s:%d%s", targetIP, port, r.URL.RequestURI())})
-			if err != nil || code != 0 {
-				http.Error(w, "upstream unreachable via VPC IGW/NACL/SG: "+stderr, http.StatusBadGateway)
+			mgmtIP, token := rec.RouterTunnelByName(routerName)
+			if mgmtIP == "" || targetIP == "" {
+				http.Error(w, "upstream VPC router tunnel not ready", http.StatusBadGateway)
 				return
 			}
-			_, _ = w.Write([]byte(stdout))
+			inProto := "http"
+			inPort := 80
+			if r.TLS != nil {
+				inProto = "https"
+				inPort = 443
+			}
+			if _, pStr, err := net.SplitHostPort(r.Host); err == nil {
+				if p, pErr := strconv.Atoi(pStr); pErr == nil && p > 0 {
+					inPort = p
+				}
+			}
+			elbv2.NewStreamingReverseProxy(mgmtIP, token, targetIP, port, inProto, inPort).ServeHTTP(w, r)
 		default:
 			if r.Method == http.MethodGet && r.URL.Path == "/api/arena/ca.pem" {
 				w.Header().Set("Content-Type", "application/x-pem-file")
@@ -699,6 +1373,8 @@ func main() {
 	internalMux.HandleFunc("/internal/eks/authenticate/{session}/{cluster}/{secret}", eksSvc.HandleTokenReview)
 	internalMux.HandleFunc("/internal/eks/authenticate/{session}/{cluster}", eksSvc.HandleTokenReview)
 	internalMux.HandleFunc("/internal/eks/authenticate", eksSvc.HandleTokenReview)
+	internalMux.HandleFunc("/v2/credentials/", ecsSvc.HandleContainerCredentials)
+	internalMux.HandleFunc("/v4/", ecsSvc.HandleTaskMetadataV4)
 	internalMux.HandleFunc("/internal/ecs/credentials/", ecsSvc.HandleContainerCredentials)
 	internalMux.Handle("/", internalGW)
 
@@ -723,8 +1399,115 @@ func main() {
 		log.Printf("ECR OCI v2 registry listening on :5000")
 		log.Fatal(http.ListenAndServe(":5000", ecrSvc.RegistryHandler()))
 	}()
+	tlsCAKeyPath := filepath.Join(tlsDir, "ca-key.pem")
+	ingressTLSAddr := envOr("ARENA_INGRESS_TLS_ADDR", ":8443")
+	defaultIngressDomains := []string{
+		"localhost",
+		"127.0.0.1",
+		"*.alb.ingress.localhost",
+		"*.nlb.ingress.localhost",
+		"*.cf.ingress.localhost",
+		"*.apigw.ingress.localhost",
+		"*.lambda-url.ingress.localhost",
+	}
+	ingressTLSConfig := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			sni := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hello.ServerName), "."))
+			if sni == "" {
+				sni = "localhost"
+			}
+			sessID := ""
+			var acmDomains []string
+			if sess := sm.Active(); sess != nil {
+				sessID = sess.ID
+				if route53Svc != nil {
+					acmDomains = route53Svc.IssuedCertDomains(sess.ID)
+				}
+			}
+			matchedPattern := ""
+			isDefaultIngress := false
+			for _, pat := range defaultIngressDomains {
+				if matchTLSDomain(pat, sni) {
+					matchedPattern = pat
+					isDefaultIngress = true
+					break
+				}
+			}
+			if matchedPattern == "" {
+				for _, pat := range acmDomains {
+					if matchTLSDomain(pat, sni) {
+						matchedPattern = pat
+						break
+					}
+				}
+			}
+			if matchedPattern == "" {
+				return nil, fmt.Errorf("no issued local or ACM certificate matches SNI %q", sni)
+			}
+			cacheKey := sessID + "|" + matchedPattern
+			names := []string{matchedPattern}
+			if isDefaultIngress {
+				names = defaultIngressDomains
+				cacheKey = "__default_ingress__"
+			} else if sni != matchedPattern {
+				names = append(names, sni)
+			}
+			sniCertMu.Lock()
+			if cached, ok := sniCertCache[cacheKey]; ok {
+				sniCertMu.Unlock()
+				return cached, nil
+			}
+			sniCertMu.Unlock()
+			cert, err := gateway.IssueLeafCert(tlsCACertPath, tlsCAKeyPath, names)
+			if err != nil {
+				return nil, err
+			}
+			sniCertMu.Lock()
+			sniCertCache[cacheKey] = &cert
+			sniCertMu.Unlock()
+			return &cert, nil
+		},
+	}
+	go func() {
+		log.Printf("Ingress HTTPS listener (local CA + ACM SNI) on %s", ingressTLSAddr)
+		srv := &http.Server{Addr: ingressTLSAddr, Handler: hostRouter, TLSConfig: ingressTLSConfig, ReadHeaderTimeout: 10 * time.Second}
+		log.Fatal(srv.ListenAndServeTLS("", ""))
+	}()
 	log.Printf("AWS Arena Portal & Console router listening on :8080")
 	log.Fatal(http.ListenAndServe(":8080", hostRouter))
+}
+
+type asgHealthAdapter struct {
+	elb *elbv2.Service
+}
+
+func (a asgHealthAdapter) CheckTargetGroupHealth(ctx context.Context, sid, acct, reg, tgARN string) ([]autoscaling.TargetHealth, error) {
+	descs, err := a.elb.GetTargetGroupHealth(ctx, sid, acct, reg, tgARN)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]autoscaling.TargetHealth, 0, len(descs))
+	for _, d := range descs {
+		out = append(out, autoscaling.TargetHealth{TargetID: d.TargetID, State: d.State})
+	}
+	return out, nil
+}
+
+func matchTLSDomain(pattern, host string) bool {
+	p := strings.ToLower(strings.TrimSuffix(pattern, "."))
+	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	if p == h {
+		return true
+	}
+	if strings.HasPrefix(p, "*.") {
+		suffix := p[1:] // ".example.com"
+		if strings.HasSuffix(h, suffix) {
+			label := strings.TrimSuffix(h, suffix)
+			return label != "" && !strings.Contains(label, ".")
+		}
+	}
+	return false
 }
 
 func parseInvalidationPaths(reqBody []byte) []string {
@@ -1411,6 +2194,70 @@ func paramStr(params map[string]any, key string) string {
 		return ""
 	}
 	return s
+}
+
+func newCloudTrailS3PutPolicyEval(iamStore *iam.Store, eval *iam.Evaluator, orgsStore *orgs.Store) cloudtrail.S3PutPolicyEvaluator {
+	return func(pctx context.Context, sid, trailAcct, bucket, key, trailARN string) (bool, string, string) {
+		all, err := iamStore.ListResourcePolicies(pctx, sid)
+		if err != nil {
+			return false, "", "failed listing bucket policies"
+		}
+		// Scan all scoped arn:aws:s3::<acct>:<bucket> policies first and fail closed on any
+		// multi-account ambiguity even when one of the policies belongs to trailAcct.
+		ownerAcct := ""
+		suffix := ":" + bucket
+		for arn := range all {
+			if !strings.HasPrefix(arn, "arn:aws:s3::") || strings.HasPrefix(arn, "arn:aws:s3:::") {
+				continue
+			}
+			if !strings.HasSuffix(arn, suffix) {
+				continue
+			}
+			rest := strings.TrimPrefix(arn, "arn:aws:s3::")
+			acct, b, ok := strings.Cut(rest, ":")
+			if !ok || b != bucket || acct == "" {
+				continue
+			}
+			if ownerAcct != "" && ownerAcct != acct {
+				return false, "", "ambiguous bucket policy owner across accounts"
+			}
+			ownerAcct = acct
+		}
+		if ownerAcct == "" {
+			if doc, _ := iamStore.GetResourcePolicy(pctx, sid, "arn:aws:s3:::"+bucket); doc != nil {
+				if trailAcct == "" || orgsStore == nil {
+					return false, "", "unscoped bucket policy cannot establish owner account"
+				}
+				accts, err := orgsStore.ListAllAccounts(pctx, sid)
+				if err != nil {
+					return false, "", "failed verifying single-account scope for unscoped bucket policy"
+				}
+				if len(accts) > 1 {
+					return false, "", "unscoped bucket policy ambiguous in multi-account session"
+				}
+				ownerAcct = trailAcct
+			}
+		}
+		if ownerAcct == "" {
+			return false, "", "no bucket policy granting cloudtrail.amazonaws.com s3:PutObject"
+		}
+		resARN := "arn:aws:s3:::" + bucket + "/" + strings.TrimPrefix(key, "/")
+		dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
+			AccountID:    ownerAcct,
+			PrincipalARN: "cloudtrail.amazonaws.com",
+			Action:       "s3:PutObject",
+			Resource:     resARN,
+			Context: map[string]string{
+				"aws:SourceArn":     trailARN,
+				"aws:SourceAccount": trailAcct,
+				"s3:x-amz-acl":      "bucket-owner-full-control",
+			},
+		})
+		if !dec.Allowed || dec.MatchedSource != "resource_policy" {
+			return false, ownerAcct, dec.Reason
+		}
+		return true, ownerAcct, dec.Reason
+	}
 }
 
 func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, stsSvc *sts.Service, orgsStore *orgs.Store, ctSvc *controltower.Service, lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, ctTrailSvc *cloudtrail.Service, ecrSvc *ecr.Service, ecsSvc *ecs.Service, eksSvc *eks.Service, route53Svc *route53.Service, termHandler *terminal.Handler, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {

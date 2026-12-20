@@ -159,6 +159,22 @@ func (s *FakePTYSession) Close() error {
 	return nil
 }
 
+// FakeCommit records a CommitContainer call on FakeClient.
+type FakeCommit struct {
+	Container string
+	RepoTag   string
+	Labels    map[string]string
+	ImageID   string
+}
+
+// FakeVolumeCopy records a CopyVolume call on FakeClient.
+type FakeVolumeCopy struct {
+	SessionID   string
+	SrcVol      string
+	DstVol      string
+	HelperImage string
+}
+
 // FakeClient is an in-memory Client for unit tests.
 type FakeClient struct {
 	mu                sync.Mutex
@@ -170,16 +186,24 @@ type FakeClient struct {
 	ExecInteractiveFn func(ctx context.Context, containerID string, cmd, env []string, rows, cols int) (PTYSession, error)
 	InteractiveExecs  []FakeInteractiveExec
 	Resizes           []FakeResize
-	BridgeCIDRs []string
-	Removed     []string
-	Waited      []string
-	WaitFn      func(ctx context.Context, idOrName string) (int, error)
-	Images      map[string]bool
-	Logs        map[string]string
-	Running     map[string]bool
-	ExitCodes   map[string]int
-	PullFn      func(ctx context.Context, imageRef, registryAuthB64 string) error
-	Seq         int
+	BridgeCIDRs       []string
+	Removed           []string
+	Stopped           []string
+	Started           []string
+	Restarted         []string
+	Commits           []FakeCommit
+	RemovedImages     []string
+	VolumeCopies      []FakeVolumeCopy
+	CopyVolumeFn      func(ctx context.Context, sessionID, srcVol, dstVol, helperImage string) error
+	Waited            []string
+	WaitFn            func(ctx context.Context, idOrName string) (int, error)
+	Images            map[string]bool
+	ImageLabels       map[string]map[string]string
+	Logs              map[string]string
+	Running           map[string]bool
+	ExitCodes         map[string]int
+	PullFn            func(ctx context.Context, imageRef, registryAuthB64 string) error
+	Seq               int
 }
 
 type FakeNetwork struct {
@@ -192,14 +216,15 @@ type FakeNetwork struct {
 
 func NewFakeClient() *FakeClient {
 	return &FakeClient{
-		Containers: make(map[string]ContainerSpec),
-		Networks:   make(map[string]FakeNetwork),
-		Volumes:    make(map[string]map[string]string),
-		Files:      make(map[string][]byte),
-		Images:     make(map[string]bool),
-		Logs:       make(map[string]string),
-		Running:    make(map[string]bool),
-		ExitCodes:  make(map[string]int),
+		Containers:  make(map[string]ContainerSpec),
+		Networks:    make(map[string]FakeNetwork),
+		Volumes:     make(map[string]map[string]string),
+		Files:       make(map[string][]byte),
+		Images:      make(map[string]bool),
+		ImageLabels: make(map[string]map[string]string),
+		Logs:        make(map[string]string),
+		Running:     make(map[string]bool),
+		ExitCodes:   make(map[string]int),
 	}
 }
 
@@ -211,8 +236,44 @@ func (f *FakeClient) RunContainer(_ context.Context, spec ContainerSpec) (string
 	if id == "" {
 		id = fmt.Sprintf("ctr-%d", f.Seq)
 	}
+	if spec.Entrypoint != nil {
+		spec.Entrypoint = append([]string(nil), spec.Entrypoint...)
+	}
 	f.Containers[id] = spec
+	f.Running[id] = true
 	return id, nil
+}
+
+func (f *FakeClient) StopContainer(_ context.Context, idOrName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.Containers[idOrName]; ok {
+		f.Running[idOrName] = false
+		f.Stopped = append(f.Stopped, idOrName)
+	}
+	return nil
+}
+
+func (f *FakeClient) StartContainer(_ context.Context, idOrName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.Containers[idOrName]; !ok {
+		return fmt.Errorf("container not found (404): %s", idOrName)
+	}
+	f.Running[idOrName] = true
+	f.Started = append(f.Started, idOrName)
+	return nil
+}
+
+func (f *FakeClient) RestartContainer(_ context.Context, idOrName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.Containers[idOrName]; !ok {
+		return fmt.Errorf("container not found (404): %s", idOrName)
+	}
+	f.Running[idOrName] = true
+	f.Restarted = append(f.Restarted, idOrName)
+	return nil
 }
 
 func (f *FakeClient) StopRemoveContainer(_ context.Context, idOrName string) error {
@@ -220,9 +281,69 @@ func (f *FakeClient) StopRemoveContainer(_ context.Context, idOrName string) err
 	defer f.mu.Unlock()
 	if _, ok := f.Containers[idOrName]; ok {
 		delete(f.Containers, idOrName)
+		delete(f.Running, idOrName)
 		f.Removed = append(f.Removed, "container:"+idOrName)
 	}
 	return nil
+}
+
+func (f *FakeClient) CommitContainer(_ context.Context, idOrName, repoTag string, labels map[string]string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.Containers[idOrName]; !ok {
+		return "", fmt.Errorf("container not found (404): %s", idOrName)
+	}
+	f.Seq++
+	imgID := repoTag
+	if imgID == "" {
+		imgID = fmt.Sprintf("sha256:fake-%d", f.Seq)
+	}
+	if f.Images == nil {
+		f.Images = make(map[string]bool)
+	}
+	if f.ImageLabels == nil {
+		f.ImageLabels = make(map[string]map[string]string)
+	}
+	lblCopy := make(map[string]string, len(labels))
+	for k, v := range labels {
+		lblCopy[k] = v
+	}
+	f.Images[imgID] = true
+	f.ImageLabels[imgID] = lblCopy
+	f.Commits = append(f.Commits, FakeCommit{
+		Container: idOrName,
+		RepoTag:   repoTag,
+		Labels:    lblCopy,
+		ImageID:   imgID,
+	})
+	return imgID, nil
+}
+
+func (f *FakeClient) RemoveImage(_ context.Context, idOrTag string, _ bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.Images[idOrTag] || f.ImageLabels[idOrTag] != nil {
+		delete(f.Images, idOrTag)
+		delete(f.ImageLabels, idOrTag)
+		f.RemovedImages = append(f.RemovedImages, idOrTag)
+	}
+	return nil
+}
+
+func (f *FakeClient) ListImagesByLabel(_ context.Context, key, val string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for id, labels := range f.ImageLabels {
+		v, ok := labels[key]
+		if !ok {
+			continue
+		}
+		if val == "" || v == val {
+			out = append(out, id)
+		}
+	}
+	return out, nil
 }
 
 func (f *FakeClient) EnsureNetwork(_ context.Context, name, subnet string, internal bool, labels map[string]string) (string, error) {
@@ -275,7 +396,13 @@ func (f *FakeClient) DisconnectNetwork(_ context.Context, netID, containerID str
 func (f *FakeClient) EnsureVolume(_ context.Context, name string, labels map[string]string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.Volumes[name] = labels
+	if _, exists := f.Volumes[name]; !exists {
+		cp := make(map[string]string, len(labels))
+		for k, v := range labels {
+			cp[k] = v
+		}
+		f.Volumes[name] = cp
+	}
 	return nil
 }
 
@@ -286,6 +413,32 @@ func (f *FakeClient) RemoveVolume(_ context.Context, name string) error {
 		delete(f.Volumes, name)
 		f.Removed = append(f.Removed, "volume:"+name)
 	}
+	return nil
+}
+
+func (f *FakeClient) CopyVolume(ctx context.Context, sessionID, srcVol, dstVol, helperImage string) error {
+	if helperImage == "" {
+		helperImage = DefaultCopyHelperImage
+	}
+	f.mu.Lock()
+	fn := f.CopyVolumeFn
+	f.mu.Unlock()
+	if fn != nil {
+		if err := fn(ctx, sessionID, srcVol, dstVol, helperImage); err != nil {
+			return err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, exists := f.Volumes[dstVol]; !exists {
+		f.Volumes[dstVol] = map[string]string{"aws-arena.session": sessionID}
+	}
+	f.VolumeCopies = append(f.VolumeCopies, FakeVolumeCopy{
+		SessionID:   sessionID,
+		SrcVol:      srcVol,
+		DstVol:      dstVol,
+		HelperImage: helperImage,
+	})
 	return nil
 }
 
