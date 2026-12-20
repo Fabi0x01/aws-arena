@@ -250,3 +250,48 @@ func TestBrokerConcurrentRace(t *testing.T) {
 		t.Fatalf("expected 0 subscribers after race test, got %d", got)
 	}
 }
+
+func TestBrokerAuditEmptyAccountFailsClosedAndExpiredEvictsFullBuffer(t *testing.T) {
+	b := NewBroker()
+	acctCh, unsubAcct := b.Subscribe("s-1", "111111111111")
+	defer unsubAcct()
+	allCh, unsubAll := b.Subscribe("s-1", "")
+	defer unsubAll()
+
+	// Empty AccountID audit event must NOT leak to account-scoped subscriber.
+	b.PublishAudit(AuditEvent{SessionID: "s-1", AccountID: "", Action: "s3:ListBuckets"})
+	select {
+	case env := <-acctCh:
+		t.Fatalf("expected empty-account audit event not to leak to acct subscriber, got %+v", env)
+	default:
+	}
+	select {
+	case env := <-allCh:
+		if env.Kind != KindAudit {
+			t.Fatalf("expected wildcard subscriber to receive audit event, got %s", env.Kind)
+		}
+	default:
+		t.Fatal("expected wildcard subscriber to receive audit event")
+	}
+
+	// Fill subscriber buffer completely, then verify BroadcastSessionExpired still delivers.
+	for i := 0; i < defaultSubscriberCap+10; i++ {
+		b.PublishAudit(AuditEvent{SessionID: "s-1", AccountID: "111111111111", Action: "s3:PutObject"})
+	}
+	b.BroadcastSessionExpired("s-1", "stopped")
+
+	sawExpired := false
+	for {
+		select {
+		case env := <-acctCh:
+			if env.Kind == KindSessionExpired {
+				sawExpired = true
+			}
+		default:
+			if !sawExpired {
+				t.Fatal("expected session_expired to be delivered even when subscriber buffer was full")
+			}
+			return
+		}
+	}
+}

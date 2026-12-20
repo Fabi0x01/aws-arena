@@ -85,22 +85,28 @@ type subscriber struct {
 	sessionID string
 	accountID string
 	ch        chan Envelope
-	dropped   atomic.Bool
+	mu        sync.Mutex
+	dropped   bool
 	closeOnce sync.Once
 }
 
-func (s *subscriber) matches(sessionID, accountID string) bool {
+func (s *subscriber) matches(sessionID, accountID string, allowWildcard bool) bool {
 	if s.sessionID != sessionID {
 		return false
 	}
-	if s.accountID != "" && accountID != "" && s.accountID != accountID {
-		return false
+	if s.accountID == "" {
+		return true
 	}
-	return true
+	if accountID == "" {
+		return allowWildcard
+	}
+	return s.accountID == accountID
 }
 
 func (s *subscriber) sendNonBlocking(env Envelope) {
-	if s.dropped.Load() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dropped {
 		resync := Envelope{
 			Kind: KindResync,
 			Data: ResyncEvent{
@@ -110,7 +116,7 @@ func (s *subscriber) sendNonBlocking(env Envelope) {
 		}
 		select {
 		case s.ch <- resync:
-			s.dropped.Store(false)
+			s.dropped = false
 		default:
 			return
 		}
@@ -118,15 +124,27 @@ func (s *subscriber) sendNonBlocking(env Envelope) {
 	select {
 	case s.ch <- env:
 	default:
-		s.dropped.Store(true)
+		s.dropped = true
 	}
 }
 
 func (s *subscriber) sendPriorityNonBlocking(env Envelope) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case s.ch <- env:
+		return
+	default:
+	}
+	// Evict one older buffered frame so critical control frames (session_expired) are delivered.
+	select {
+	case <-s.ch:
+	default:
+	}
 	select {
 	case s.ch <- env:
 	default:
-		s.dropped.Store(true)
+		s.dropped = true
 	}
 }
 
@@ -207,7 +225,7 @@ func (b *Broker) PublishAudit(ev AuditEvent) {
 
 	b.mu.RLock()
 	for _, sub := range b.subs[ev.SessionID] {
-		if sub.matches(ev.SessionID, ev.AccountID) {
+		if sub.matches(ev.SessionID, ev.AccountID, false) {
 			sub.sendNonBlocking(env)
 		}
 	}
@@ -226,7 +244,7 @@ func (b *Broker) PublishResourceChanged(ev ResourceChangedEvent) {
 
 	b.mu.RLock()
 	for _, sub := range b.subs[ev.SessionID] {
-		if sub.matches(ev.SessionID, ev.AccountID) {
+		if sub.matches(ev.SessionID, ev.AccountID, true) {
 			sub.sendNonBlocking(env)
 		}
 	}
@@ -269,6 +287,10 @@ func (b *Broker) SubscriberCount(sessionID string) int {
 func IsReadOnlyOperation(op string) bool {
 	if op == "" {
 		return false
+	}
+	switch op {
+	case "Query", "Scan", "SelectObjectContent":
+		return true
 	}
 	for _, prefix := range readOnlyPrefixes {
 		if strings.HasPrefix(op, prefix) {
