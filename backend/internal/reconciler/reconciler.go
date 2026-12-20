@@ -2,6 +2,8 @@ package reconciler
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"log"
 	"strings"
 	"sync"
@@ -31,11 +33,18 @@ type Reconciler struct {
 	ec2Containers  map[string]string       // key: sessionID|instanceID -> container ID
 	extraSGMembers  func(ctx context.Context, sessionID, accountID string) map[string][]string
 	route53Resolver func(ctx context.Context, sessionID, accountID, vpcID string) []Route53Record
-	tgwRoutesByVPC  map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed CIDRs
-	tgwAttIP        map[string]string            // key: sessionID|tgwID|attID -> stable 100.64.x.y IP
-	tgwSlot         map[string]int               // key: sessionID|tgwID -> stable slot (1..250)
-	tgwConnected    map[string]map[string]string // key: sessionID|tgwID -> routerName -> attID
-	postReconcile   func(ctx context.Context, sessionID string)
+	tgwRoutesByVPC      map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed CIDRs
+	tgwPolicyRulesByVPC map[string]map[string]bool   // key: sessionID|vpcID -> set of policy-routed subnet CIDRs (table 100)
+	tgwAttIP            map[string]string            // key: sessionID|tgwID|attID -> stable 100.64.x.y IP
+	tgwSlot             map[string]int               // key: sessionID|tgwID -> stable slot (1..250)
+	tgwConnected        map[string]map[string]string // key: sessionID|tgwID -> routerName -> attID
+	tunnelTokens        map[string]string            // key: sessionID -> hex tunnel token
+	routerMgmtIP        map[string]string            // key: sessionID|vpcID -> aws-arena-mgmt IP
+	naclTablesByVPC     map[string]map[string]bool   // key: sessionID|vpcID -> set of active arena_nacl_* tables
+	pcxSlot             map[string]int               // key: sessionID|pcxID -> stable slot (1..250)
+	pcxConnected        map[string]map[string]string // key: sessionID|pcxID -> routerName -> ip
+	pcxRoutesByVPC      map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed peering CIDRs
+	postReconcile       func(ctx context.Context, sessionID string)
 }
 
 type ingressEntry struct {
@@ -46,17 +55,24 @@ type ingressEntry struct {
 
 func New(docker dockerctl.Client, store *ec2cp.Store, cfg Config) *Reconciler {
 	return &Reconciler{
-		docker:         docker,
-		store:          store,
-		cfg:            cfg,
-		stopped:        make(map[string]bool),
-		ingressTargets: make(map[string]ingressEntry),
-		routerByVPC:    make(map[string]string),
-		ec2Containers:  make(map[string]string),
-		tgwRoutesByVPC: make(map[string]map[string]bool),
-		tgwAttIP:       make(map[string]string),
-		tgwSlot:        make(map[string]int),
-		tgwConnected:   make(map[string]map[string]string),
+		docker:              docker,
+		store:               store,
+		cfg:                 cfg,
+		stopped:             make(map[string]bool),
+		ingressTargets:      make(map[string]ingressEntry),
+		routerByVPC:         make(map[string]string),
+		ec2Containers:       make(map[string]string),
+		tgwRoutesByVPC:      make(map[string]map[string]bool),
+		tgwPolicyRulesByVPC: make(map[string]map[string]bool),
+		tgwAttIP:            make(map[string]string),
+		tgwSlot:             make(map[string]int),
+		tgwConnected:        make(map[string]map[string]string),
+		tunnelTokens:        make(map[string]string),
+		routerMgmtIP:        make(map[string]string),
+		naclTablesByVPC:     make(map[string]map[string]bool),
+		pcxSlot:             make(map[string]int),
+		pcxConnected:        make(map[string]map[string]string),
+		pcxRoutesByVPC:      make(map[string]map[string]bool),
 	}
 }
 
@@ -93,6 +109,36 @@ func (r *Reconciler) RouterForVPCSession(sessionID, vpcID string) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.routerByVPC[sessionID+"|"+vpcID]
+}
+
+// TunnelToken returns the per-session vpc-agent control tunnel token, generating one if unset.
+func (r *Reconciler) TunnelToken(sessionID string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if tok := r.tunnelTokens[sessionID]; tok != "" {
+		return tok
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return ""
+	}
+	tok := hex.EncodeToString(raw[:])
+	r.tunnelTokens[sessionID] = tok
+	return tok
+}
+
+// SetTunnelToken sets an explicit control tunnel token for sessionID.
+func (r *Reconciler) SetTunnelToken(sessionID, token string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.tunnelTokens[sessionID] = token
+}
+
+// RouterMgmtIP returns the cached aws-arena-mgmt IP for (sessionID, vpcID), if discovered.
+func (r *Reconciler) RouterMgmtIP(sessionID, vpcID string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.routerMgmtIP[sessionID+"|"+vpcID]
 }
 
 // RouterForVPC returns the vpc-router container name for vpcID, if reconciled.
@@ -150,13 +196,13 @@ func (r *Reconciler) ReconcileNow(ctx context.Context, sessionID string) error {
 	insts, _ := ec2cp.ListTyped[ec2cp.Instance](ctx, r.store, sessionID, "instance")
 	sgs, _ := ec2cp.ListTyped[ec2cp.SecurityGroup](ctx, r.store, sessionID, "sg")
 
-	if err := r.reconcileVPCs(ctx, sessionID, vpcs, subnets, igws, nats, rtbs, acls, vpces, pcxs); err != nil {
+	if err := r.reconcileVPCs(ctx, sessionID, vpcs, subnets, igws, nats, rtbs, acls, vpces, pcxs, sgs, insts); err != nil {
 		return err
 	}
 	tgws, _ := ec2cp.ListTyped[ec2cp.TransitGateway](ctx, r.store, sessionID, "tgw")
 	tgwAtts, _ := ec2cp.ListTyped[ec2cp.TransitGatewayVpcAttachment](ctx, r.store, sessionID, "tgw_attach")
 	tgwRTBs, _ := ec2cp.ListTyped[ec2cp.TransitGatewayRouteTable](ctx, r.store, sessionID, "tgw_rtb")
-	if err := r.reconcileTransitGateways(ctx, sessionID, vpcs, rtbs, tgws, tgwAtts, tgwRTBs); err != nil {
+	if err := r.reconcileTransitGateways(ctx, sessionID, vpcs, subnets, rtbs, tgws, tgwAtts, tgwRTBs); err != nil {
 		return err
 	}
 	for i := range insts {
@@ -215,6 +261,11 @@ func (r *Reconciler) TeardownSession(ctx context.Context, sessionID string) erro
 			delete(r.tgwRoutesByVPC, k)
 		}
 	}
+	for k := range r.tgwPolicyRulesByVPC {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.tgwPolicyRulesByVPC, k)
+		}
+	}
 	for k := range r.tgwAttIP {
 		if strings.HasPrefix(k, prefix) {
 			delete(r.tgwAttIP, k)
@@ -228,6 +279,32 @@ func (r *Reconciler) TeardownSession(ctx context.Context, sessionID string) erro
 	for k := range r.tgwConnected {
 		if strings.HasPrefix(k, prefix) {
 			delete(r.tgwConnected, k)
+		}
+	}
+	delete(r.tunnelTokens, sessionID)
+	for k := range r.routerMgmtIP {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.routerMgmtIP, k)
+		}
+	}
+	for k := range r.naclTablesByVPC {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.naclTablesByVPC, k)
+		}
+	}
+	for k := range r.pcxSlot {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.pcxSlot, k)
+		}
+	}
+	for k := range r.pcxConnected {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.pcxConnected, k)
+		}
+	}
+	for k := range r.pcxRoutesByVPC {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.pcxRoutesByVPC, k)
 		}
 	}
 	r.mu.Unlock()

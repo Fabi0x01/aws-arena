@@ -117,7 +117,7 @@ fi
 
 echo "[aws-arena] Building runtime images..."
 docker build -t aws-arena/aws-emulator:local "$ROOT/runtime/aws-emulator"
-docker build -t aws-arena/vpc-router:local "$ROOT/runtime/vpc-router"
+docker build -t aws-arena/vpc-router:local -f "$ROOT/runtime/vpc-router/Dockerfile" "$ROOT"
 docker build -t aws-arena/ec2-al2023:local -f "$ROOT/runtime/ec2-al2023/Dockerfile" "$ROOT/runtime"
 docker build -t aws-arena/ec2-ubuntu:local -f "$ROOT/runtime/ec2-ubuntu/Dockerfile" "$ROOT/runtime"
 docker build -t aws-arena/cloudshell:local "$ROOT/runtime/cloudshell"

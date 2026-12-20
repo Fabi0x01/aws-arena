@@ -78,8 +78,8 @@ func TestVPCRouterReconcileAirGapAndPrivateSubnetVPCE(t *testing.T) {
 	}
 
 	joined := strings.Join(execLog, "\n")
-	if !strings.Contains(joined, "X-Arena-Source-Vpce: vpce-s3") {
-		t.Errorf("expected Gateway VPCE S3 header injection in router config:\n%s", joined)
+	if !strings.Contains(joined, `"bind_ip":"169.254.169.253","port":4568,"vpce_id":"vpce-s3"`) {
+		t.Errorf("expected Gateway VPCE S3 route in vpce-routes.json:\n%s", joined)
 	}
 	if !strings.Contains(joined, "address=/kms.us-east-1.amazonaws.com/10.0.1.25") {
 		t.Errorf("expected dnsmasq PrivateLink DNS record for KMS:\n%s", joined)
@@ -87,11 +87,11 @@ func TestVPCRouterReconcileAirGapAndPrivateSubnetVPCE(t *testing.T) {
 	if strings.Contains(joined, "10.0.2.0/24 via 172.30.0.2") || strings.Contains(joined, "subnet-iso-gw") {
 		t.Errorf("isolated private subnet must NOT get a route to GatewayInternalAddr:\n%s", joined)
 	}
-	if !strings.Contains(joined, "TCP-LISTEN:4568,bind=10.0.1.1,fork,reuseaddr TCP:172.30.0.2:4568") {
-		t.Errorf("expected socat VPCE forwarder bound ONLY on VPCE-associated subnet router 10.0.1.1:\n%s", joined)
+	if !strings.Contains(joined, `"bind_ip":"10.0.1.1","port":4568`) {
+		t.Errorf("expected VPCE proxy bound on VPCE-associated subnet router 10.0.1.1 in vpce-routes.json:\n%s", joined)
 	}
-	if strings.Contains(joined, "bind=10.0.2.1") {
-		t.Errorf("isolated private subnet router 10.0.2.1 must NOT bind socat VPCE forwarder:\n%s", joined)
+	if strings.Contains(joined, `"bind_ip":"10.0.2.1"`) {
+		t.Errorf("isolated private subnet router 10.0.2.1 must NOT bind VPCE proxy:\n%s", joined)
 	}
 }
 

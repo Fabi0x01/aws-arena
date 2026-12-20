@@ -23,6 +23,7 @@ func (r *Reconciler) reconcileTransitGateways(
 	ctx context.Context,
 	sessionID string,
 	vpcs []ec2cp.VPC,
+	subnets []ec2cp.Subnet,
 	rtbs []ec2cp.RouteTable,
 	tgws []ec2cp.TransitGateway,
 	atts []ec2cp.TransitGatewayVpcAttachment,
@@ -63,7 +64,8 @@ func (r *Reconciler) reconcileTransitGateways(
 		}
 	}
 
-	desiredByVPC := make(map[string]map[string]string) // vpcID -> destCIDR -> nextHopIP
+	desiredByVPC := make(map[string]map[string]string)       // vpcID -> destCIDR -> nextHopIP
+	desiredPolicyByVPC := make(map[string]map[string]string) // vpcID -> subnetCIDR -> nextHopIP ("blackhole" or peerIP) in table 100
 	activeSlotKeys := make(map[string]bool, len(activeTGWs))
 
 	for _, tgw := range activeTGWs {
@@ -243,8 +245,39 @@ func (r *Reconciler) reconcileTransitGateways(
 				if ec2cp.ValidateCIDR(rr.DestinationCidrBlock) != nil {
 					continue
 				}
-				// Never let a TGW route override vpc-router's default egress route.
+				// Support 0.0.0.0/0 via Linux policy routing table 100 so vpc-router's main default route is never clobbered.
 				if rr.DestinationCidrBlock == "0.0.0.0/0" {
+					targetHop := ""
+					if rr.State == "blackhole" {
+						targetHop = "blackhole"
+					} else if rr.State == "active" && rr.AttachmentID != "" && rr.AttachmentID != srcAtt.ID {
+						if pip := attIP[rr.AttachmentID]; pip != "" {
+							if _, err := netip.ParseAddr(pip); err == nil {
+								targetHop = pip
+							}
+						}
+					}
+					if targetHop == "" {
+						continue
+					}
+					for _, sub := range subnets {
+						if sub.VpcID != srcAtt.VpcID || ec2cp.ValidateCIDR(sub.CidrBlock) != nil {
+							continue
+						}
+						eff := effectiveRouteTableForSubnet(srcAtt.VpcID, sub.ID, rtbs)
+						if eff == nil {
+							continue
+						}
+						for _, vr := range eff.Routes {
+							if vr.TransitGatewayID == tgw.ID && vr.DestinationCidrBlock == "0.0.0.0/0" {
+								if desiredPolicyByVPC[srcAtt.VpcID] == nil {
+									desiredPolicyByVPC[srcAtt.VpcID] = make(map[string]string)
+								}
+								desiredPolicyByVPC[srcAtt.VpcID][sub.CidrBlock] = targetHop
+								break
+							}
+						}
+					}
 					continue
 				}
 				if rr.State == "blackhole" {
@@ -311,8 +344,16 @@ func (r *Reconciler) reconcileTransitGateways(
 	for vpcID := range desiredByVPC {
 		seenVPCs[vpcID] = true
 	}
+	for vpcID := range desiredPolicyByVPC {
+		seenVPCs[vpcID] = true
+	}
 	r.mu.RLock()
 	for k := range r.tgwRoutesByVPC {
+		if strings.HasPrefix(k, prefix) {
+			seenVPCs[strings.TrimPrefix(k, prefix)] = true
+		}
+	}
+	for k := range r.tgwPolicyRulesByVPC {
 		if strings.HasPrefix(k, prefix) {
 			seenVPCs[strings.TrimPrefix(k, prefix)] = true
 		}
@@ -326,8 +367,10 @@ func (r *Reconciler) reconcileTransitGateways(
 		}
 		key := prefix + vpcID
 		desired := desiredByVPC[vpcID]
+		desiredPolicy := desiredPolicyByVPC[vpcID]
 		r.mu.RLock()
 		prev := r.tgwRoutesByVPC[key]
+		prevPolicy := r.tgwPolicyRulesByVPC[key]
 		r.mu.RUnlock()
 
 		var cmds []string
@@ -350,6 +393,39 @@ func (r *Reconciler) reconcileTransitGateways(
 			}
 			nextSet[c] = true
 		}
+
+		// Policy routing table 100 for TGW 0.0.0.0/0 routes.
+		for oldSub := range prevPolicy {
+			if _, stillWanted := desiredPolicy[oldSub]; !stillWanted && ec2cp.ValidateCIDR(oldSub) == nil {
+				cmds = append(cmds, fmt.Sprintf("ip rule del from %s table 100 2>/dev/null || true", oldSub))
+			}
+		}
+		nextPolicySet := make(map[string]bool, len(desiredPolicy))
+		if len(desiredPolicy) == 0 && len(prevPolicy) > 0 {
+			cmds = append(cmds, "ip route del default table 100 2>/dev/null || true")
+		} else if len(desiredPolicy) > 0 {
+			subCIDRs := make([]string, 0, len(desiredPolicy))
+			for sc := range desiredPolicy {
+				subCIDRs = append(subCIDRs, sc)
+			}
+			sort.Strings(subCIDRs)
+			defaultHop := ""
+			for _, sc := range subCIDRs {
+				hop := desiredPolicy[sc]
+				cmds = append(cmds, fmt.Sprintf("ip rule del from %s table 100 2>/dev/null || true", sc))
+				cmds = append(cmds, fmt.Sprintf("ip rule add from %s table 100", sc))
+				if defaultHop == "" {
+					defaultHop = hop
+				}
+				nextPolicySet[sc] = true
+			}
+			if defaultHop == "blackhole" {
+				cmds = append(cmds, "ip route replace blackhole default table 100")
+			} else if defaultHop != "" {
+				cmds = append(cmds, fmt.Sprintf("ip route replace default via %s table 100", defaultHop))
+			}
+		}
+
 		ok := true
 		if len(cmds) > 0 {
 			_, _, code, err := r.docker.Exec(ctx, routerName, []string{"bash", "-c", strings.Join(cmds, "\n")})
@@ -365,6 +441,11 @@ func (r *Reconciler) reconcileTransitGateways(
 			delete(r.tgwRoutesByVPC, key)
 		} else {
 			r.tgwRoutesByVPC[key] = nextSet
+		}
+		if len(nextPolicySet) == 0 {
+			delete(r.tgwPolicyRulesByVPC, key)
+		} else {
+			r.tgwPolicyRulesByVPC[key] = nextPolicySet
 		}
 		r.mu.Unlock()
 	}
