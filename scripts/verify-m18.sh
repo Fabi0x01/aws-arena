@@ -549,9 +549,9 @@ print(f"  [OK] CloudTrail delivered valid gzip JSON {key} ({len(recs)} records)"
 PY
 
 LOOKUP_JSON=$(aws cloudtrail lookup-events --region "$REGION" --max-results 50 --output json)
-python3 - <<<"$LOOKUP_JSON" <<'PY'
+python3 - "$LOOKUP_JSON" <<'PY'
 import json, sys
-events = json.load(sys.stdin).get("Events", [])
+events = json.loads(sys.argv[1]).get("Events", [])
 assert len(events) > 0, "lookup-events returned 0 events"
 with_res = [e for e in events if e.get("Resources")]
 assert len(with_res) > 0, f"expected at least one event with non-empty Resources out of {len(events)} events"
