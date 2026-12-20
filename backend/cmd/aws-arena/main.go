@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
+	"github.com/Fabi0x01/aws-arena/backend/internal/autoscaling"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bff"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
@@ -42,9 +43,11 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
+	"github.com/Fabi0x01/aws-arena/backend/internal/route53"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
+	"github.com/Fabi0x01/aws-arena/backend/internal/wafassoc"
 )
 
 func envOr(k, def string) string {
@@ -245,6 +248,24 @@ func main() {
 	}
 	rec.Start(ctx, ec2Svc.Events())
 
+	route53Svc := route53.NewService(ec2Store)
+	route53Svc.SetOnChange(func(sid string) {
+		go func() { _ = rec.ReconcileNow(ctx, sid) }()
+	})
+	rec.SetRoute53Resolver(func(rctx context.Context, sid, acctID, vpcID string) []reconciler.Route53Record {
+		raw := route53Svc.RecordsForVPC(rctx, sid, acctID, vpcID)
+		out := make([]reconciler.Route53Record, 0, len(raw))
+		for _, rr := range raw {
+			out = append(out, reconciler.Route53Record{Name: rr.Name, Type: rr.Type, Values: rr.Values})
+		}
+		return out
+	})
+	asgSvc := autoscaling.NewService(ec2Store, elbv2Svc)
+	asgSvc.SetOnReconcile(func(sid string) {
+		go func() { _ = rec.ReconcileNow(ctx, sid) }()
+	})
+	wafAssocSvc := wafassoc.NewService(ec2Store)
+
 	services := map[string]gateway.ServiceHandler{
 		"ec2":                  ec2Svc,
 		"organizations":        orgsSvc,
@@ -255,6 +276,9 @@ func main() {
 		"ecr":                  ecrSvc,
 		"ecs":                  ecsSvc,
 		"eks":                  eksSvc,
+		"route53":              route53Svc,
+		"autoscaling":          asgSvc,
+		"wafv2":                wafAssocSvc,
 	}
 	scpLookup := func(sctx context.Context, sid, acctID string) (string, [][]iam.PolicyDoc, error) {
 		return orgsStore.ResolveSCPChain(sctx, sid, acctID)
@@ -265,12 +289,17 @@ func main() {
 	acctValidator := func(vctx context.Context, sid, acctID string) bool {
 		return orgsStore.AccountExists(vctx, sid, acctID)
 	}
+	acmTransform := func(tctx context.Context, p *gateway.ParsedRequest, sid, acctID string, status int, body []byte) []byte {
+		return route53.TransformACMResponse(tctx, route53Svc, p, sid, acctID, status, body)
+	}
 	gw = gateway.New(gateway.Config{TrustInternalVPCE: false}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
 	gw.SetSCPLookup(scpLookup)
 	gw.SetAccountValidator(acctValidator)
+	gw.SetResponseTransform(acmTransform)
 	internalGW = gateway.New(gateway.Config{TrustInternalVPCE: true}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
 	internalGW.SetSCPLookup(scpLookup)
 	internalGW.SetAccountValidator(acctValidator)
+	internalGW.SetResponseTransform(acmTransform)
 
 	seedCaller := func(sid string) *sts.CallerIdentity {
 		defaultCallersMu.RLock()

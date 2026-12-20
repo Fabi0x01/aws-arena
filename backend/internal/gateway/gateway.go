@@ -49,7 +49,8 @@ type Gateway struct {
 	vpceLookup       func(vpceID string) *iam.PolicyDoc
 	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
 	accountValidator func(ctx context.Context, sessionID, accountID string) bool
-	postResponseHook func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int)
+	postResponseHook  func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int)
+	responseTransform func(ctx context.Context, p *ParsedRequest, sid, accountID string, statusCode int, body []byte) []byte
 
 	mu       sync.RWMutex
 	handlers map[string]ServiceHandler
@@ -85,6 +86,13 @@ type statusWriter struct {
 func (sw *statusWriter) WriteHeader(code int) {
 	sw.code = code
 	sw.ResponseWriter.WriteHeader(code)
+}
+
+// SetResponseTransform registers a hook that can transform emulator responses (e.g. ACM DNS validation overlay).
+func (g *Gateway) SetResponseTransform(fn func(ctx context.Context, p *ParsedRequest, sid, accountID string, statusCode int, body []byte) []byte) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.responseTransform = fn
 }
 
 func (g *Gateway) emulatorClient(containerID string, caPEM []byte) *http.Client {
@@ -264,8 +272,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Undeclared-region guard.
-	if parsed.Region != "" && !slices.Contains(sess.Regions, parsed.Region) {
+	// Undeclared-region guard (exempt global Route 53 signed in us-east-1).
+	if parsed.Region != "" && !slices.Contains(sess.Regions, parsed.Region) && !(parsed.Service == "route53" && parsed.Region == "us-east-1") {
 		recordAudit(r.Context(), g.store, AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
@@ -669,6 +677,17 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 			resp.Header.Del("Content-Md5")
 		}
 		respBody = rewritten
+	}
+	g.mu.RLock()
+	rtFn := g.responseTransform
+	g.mu.RUnlock()
+	if rtFn != nil {
+		transformed := rtFn(r.Context(), p, sid, accountID, resp.StatusCode, respBody)
+		if !bytes.Equal(transformed, respBody) {
+			resp.Header.Del("X-Amz-Crc32")
+			resp.Header.Del("Content-Md5")
+			respBody = transformed
+		}
 	}
 
 	for k, vals := range resp.Header {

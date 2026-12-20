@@ -1,0 +1,542 @@
+package ec2cp
+
+import (
+	"fmt"
+	"net/http"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+func formatTGWXML(t TransitGateway) string {
+	return fmt.Sprintf(
+		`<item><transitGatewayId>%s</transitGatewayId><ownerId>%s</ownerId><state>%s</state><description>%s</description><creationTime>%s</creationTime><options><amazonSideAsn>%d</amazonSideAsn><autoAcceptSharedAttachments>%s</autoAcceptSharedAttachments><defaultRouteTableAssociation>%s</defaultRouteTableAssociation><associationDefaultRouteTableId>%s</associationDefaultRouteTableId><defaultRouteTablePropagation>%s</defaultRouteTablePropagation><propagationDefaultRouteTableId>%s</propagationDefaultRouteTableId></options>%s</item>`,
+		xmlEsc(t.ID), xmlEsc(t.AccountID), xmlEsc(t.State), xmlEsc(t.Description), xmlEsc(t.CreatedAt),
+		t.AmazonSideAsn, xmlEsc(t.AutoAcceptSharedAttachments),
+		xmlEsc(t.DefaultRouteTableAssociation), xmlEsc(t.AssociationDefaultRouteTableID),
+		xmlEsc(t.DefaultRouteTablePropagation), xmlEsc(t.PropagationDefaultRouteTableID),
+		formatTagSet(t.Tags),
+	)
+}
+
+func formatTGWAttachmentXML(a TransitGatewayVpcAttachment) string {
+	var subs strings.Builder
+	for _, sub := range a.SubnetIDs {
+		fmt.Fprintf(&subs, `<item>%s</item>`, xmlEsc(sub))
+	}
+	return fmt.Sprintf(
+		`<item><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><transitGatewayId>%s</transitGatewayId><vpcId>%s</vpcId><vpcOwnerId>%s</vpcOwnerId><state>%s</state><subnetIds>%s</subnetIds><creationTime>%s</creationTime>%s</item>`,
+		xmlEsc(a.ID), xmlEsc(a.TransitGatewayID), xmlEsc(a.VpcID), xmlEsc(a.AccountID), xmlEsc(a.State), subs.String(), xmlEsc(a.CreatedAt), formatTagSet(a.Tags),
+	)
+}
+
+func formatTGWRTBXML(rt TransitGatewayRouteTable) string {
+	return fmt.Sprintf(
+		`<item><transitGatewayRouteTableId>%s</transitGatewayRouteTableId><transitGatewayId>%s</transitGatewayId><state>%s</state><defaultAssociationRouteTable>%t</defaultAssociationRouteTable><defaultPropagationRouteTable>%t</defaultPropagationRouteTable><creationTime>%s</creationTime>%s</item>`,
+		xmlEsc(rt.ID), xmlEsc(rt.TransitGatewayID), xmlEsc(rt.State), rt.DefaultAssociationRouteTable, rt.DefaultPropagationRouteTable, xmlEsc(rt.CreatedAt), formatTagSet(rt.Tags),
+	)
+}
+
+func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+	ctx := r.Context()
+	sid := caller.SessionID
+	acct := caller.AccountID
+	reg := p.Region
+	f := r.Form
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	switch p.Operation {
+	case "CreateTransitGateway":
+		asn := int64(64512)
+		if raw := f.Get("Options.AmazonSideAsn"); raw != "" {
+			if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+				asn = n
+			}
+		}
+		autoAccept := f.Get("Options.AutoAcceptSharedAttachments")
+		if autoAccept == "" {
+			autoAccept = "disable"
+		}
+		defAssoc := f.Get("Options.DefaultRouteTableAssociation")
+		if defAssoc == "" {
+			defAssoc = "enable"
+		}
+		defProp := f.Get("Options.DefaultRouteTablePropagation")
+		if defProp == "" {
+			defProp = "enable"
+		}
+		tgw := TransitGateway{
+			ID:                           newID("tgw"),
+			AccountID:                    acct,
+			Region:                       reg,
+			Description:                  f.Get("Description"),
+			AmazonSideAsn:                asn,
+			State:                        "available",
+			AutoAcceptSharedAttachments:  autoAccept,
+			DefaultRouteTableAssociation: defAssoc,
+			DefaultRouteTablePropagation: defProp,
+			Tags:                         parseTagSpecs(f),
+			CreatedAt:                    now,
+		}
+		if defAssoc == "enable" || defProp == "enable" {
+			rtb := TransitGatewayRouteTable{
+				ID:                           newID("tgw-rtb"),
+				TransitGatewayID:             tgw.ID,
+				AccountID:                    acct,
+				Region:                       reg,
+				DefaultAssociationRouteTable: defAssoc == "enable",
+				DefaultPropagationRouteTable: defProp == "enable",
+				State:                        "available",
+				CreatedAt:                    now,
+			}
+			if defAssoc == "enable" {
+				tgw.AssociationDefaultRouteTableID = rtb.ID
+			}
+			if defProp == "enable" {
+				tgw.PropagationDefaultRouteTableID = rtb.ID
+			}
+			_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rtb.ID, rtb)
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "tgw", tgw.ID, tgw)
+		s.emit(sid, "tgw", tgw.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateTransitGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGateway>%s</transitGateway></CreateTransitGatewayResponse>`,
+			strings.TrimSuffix(strings.TrimPrefix(formatTGWXML(tgw), "<item>"), "</item>")))
+		return true
+
+	case "DescribeTransitGateways":
+		ids := parseListParams(f, "TransitGatewayIds.")
+		all, _ := ListTypedByAccount[TransitGateway](ctx, s.store, sid, acct, "tgw")
+		sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
+		var items strings.Builder
+		for _, t := range all {
+			if reg != "" && t.Region != "" && t.Region != reg {
+				continue
+			}
+			if len(ids) > 0 && !slices.Contains(ids, t.ID) {
+				continue
+			}
+			items.WriteString(formatTGWXML(t))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeTransitGatewaysResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewaySet>%s</transitGatewaySet></DescribeTransitGatewaysResponse>`, items.String()))
+		return true
+
+	case "DeleteTransitGateway":
+		id := f.Get("TransitGatewayId")
+		var tgw TransitGateway
+		if ok, _ := s.store.Get(ctx, sid, "tgw", id, &tgw); !ok || !ownsAccount(tgw.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayID.NotFound", "transit gateway not found: "+id)
+			return true
+		}
+		atts, _ := ListTypedByAccount[TransitGatewayVpcAttachment](ctx, s.store, sid, acct, "tgw_attach")
+		for _, a := range atts {
+			if a.TransitGatewayID == id && a.State == "available" {
+				writeEC2Error(w, http.StatusBadRequest, "IncorrectState", "transit gateway has active VPC attachments: "+a.ID)
+				return true
+			}
+		}
+		rtbs, _ := ListTypedByAccount[TransitGatewayRouteTable](ctx, s.store, sid, acct, "tgw_rtb")
+		for _, rt := range rtbs {
+			if rt.TransitGatewayID == id {
+				_ = s.store.Delete(ctx, sid, "tgw_rtb", rt.ID)
+			}
+		}
+		_ = s.store.Delete(ctx, sid, "tgw", id)
+		s.emit(sid, "tgw", id)
+		tgw.State = "deleted"
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DeleteTransitGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGateway>%s</transitGateway></DeleteTransitGatewayResponse>`,
+			strings.TrimSuffix(strings.TrimPrefix(formatTGWXML(tgw), "<item>"), "</item>")))
+		return true
+
+	case "CreateTransitGatewayVpcAttachment":
+		tgwID := f.Get("TransitGatewayId")
+		vpcID := f.Get("VpcId")
+		subIDs := parseListParams(f, "SubnetIds.")
+		var tgw TransitGateway
+		if ok, _ := s.store.Get(ctx, sid, "tgw", tgwID, &tgw); !ok || !ownsAccount(tgw.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayID.NotFound", "transit gateway not found: "+tgwID)
+			return true
+		}
+		var v VPC
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
+			return true
+		}
+		for _, subID := range subIDs {
+			var sub Subnet
+			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || sub.VpcID != vpcID || !ownsAccount(sub.AccountID, acct) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found in VPC: "+subID)
+				return true
+			}
+		}
+		att := TransitGatewayVpcAttachment{
+			ID:               newID("tgw-attach"),
+			TransitGatewayID: tgwID,
+			VpcID:            vpcID,
+			SubnetIDs:        subIDs,
+			AccountID:        acct,
+			Region:           reg,
+			State:            "available",
+			Tags:             parseTagSpecs(f),
+			CreatedAt:        now,
+		}
+		if tgw.AssociationDefaultRouteTableID != "" {
+			var rtb TransitGatewayRouteTable
+			if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", tgw.AssociationDefaultRouteTableID, &rtb); ok {
+				if !slices.Contains(rtb.AssociatedAttachmentIDs, att.ID) {
+					rtb.AssociatedAttachmentIDs = append(rtb.AssociatedAttachmentIDs, att.ID)
+				}
+				att.AssociationRouteTableID = rtb.ID
+				_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rtb.ID, rtb)
+			}
+		}
+		if tgw.PropagationDefaultRouteTableID != "" {
+			var rtb TransitGatewayRouteTable
+			if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", tgw.PropagationDefaultRouteTableID, &rtb); ok {
+				if !slices.Contains(rtb.PropagatedAttachmentIDs, att.ID) {
+					rtb.PropagatedAttachmentIDs = append(rtb.PropagatedAttachmentIDs, att.ID)
+					_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rtb.ID, rtb)
+				}
+			}
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "tgw_attach", att.ID, att)
+		s.emit(sid, "tgw_attach", att.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateTransitGatewayVpcAttachmentResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayVpcAttachment>%s</transitGatewayVpcAttachment></CreateTransitGatewayVpcAttachmentResponse>`,
+			strings.TrimSuffix(strings.TrimPrefix(formatTGWAttachmentXML(att), "<item>"), "</item>")))
+		return true
+
+	case "DescribeTransitGatewayVpcAttachments":
+		ids := parseListParams(f, "TransitGatewayAttachmentIds.")
+		all, _ := ListTypedByAccount[TransitGatewayVpcAttachment](ctx, s.store, sid, acct, "tgw_attach")
+		sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
+		var items strings.Builder
+		for _, a := range all {
+			if reg != "" && a.Region != "" && a.Region != reg {
+				continue
+			}
+			if len(ids) > 0 && !slices.Contains(ids, a.ID) {
+				continue
+			}
+			items.WriteString(formatTGWAttachmentXML(a))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeTransitGatewayVpcAttachmentsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayVpcAttachments>%s</transitGatewayVpcAttachments></DescribeTransitGatewayVpcAttachmentsResponse>`, items.String()))
+		return true
+
+	case "DeleteTransitGatewayVpcAttachment":
+		id := f.Get("TransitGatewayAttachmentId")
+		var att TransitGatewayVpcAttachment
+		if ok, _ := s.store.Get(ctx, sid, "tgw_attach", id, &att); !ok || !ownsAccount(att.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayAttachmentID.NotFound", "attachment not found: "+id)
+			return true
+		}
+		rtbs, _ := ListTypedByAccount[TransitGatewayRouteTable](ctx, s.store, sid, acct, "tgw_rtb")
+		for _, rt := range rtbs {
+			if rt.TransitGatewayID != att.TransitGatewayID {
+				continue
+			}
+			changed := false
+			nextA := make([]string, 0, len(rt.AssociatedAttachmentIDs))
+			for _, x := range rt.AssociatedAttachmentIDs {
+				if x == id {
+					changed = true
+					continue
+				}
+				nextA = append(nextA, x)
+			}
+			nextP := make([]string, 0, len(rt.PropagatedAttachmentIDs))
+			for _, x := range rt.PropagatedAttachmentIDs {
+				if x == id {
+					changed = true
+					continue
+				}
+				nextP = append(nextP, x)
+			}
+			if changed {
+				rt.AssociatedAttachmentIDs = nextA
+				rt.PropagatedAttachmentIDs = nextP
+				_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rt.ID, rt)
+			}
+		}
+		_ = s.store.Delete(ctx, sid, "tgw_attach", id)
+		s.emit(sid, "tgw_attach", id)
+		att.State = "deleted"
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DeleteTransitGatewayVpcAttachmentResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayVpcAttachment>%s</transitGatewayVpcAttachment></DeleteTransitGatewayVpcAttachmentResponse>`,
+			strings.TrimSuffix(strings.TrimPrefix(formatTGWAttachmentXML(att), "<item>"), "</item>")))
+		return true
+
+	case "CreateTransitGatewayRouteTable":
+		tgwID := f.Get("TransitGatewayId")
+		var tgw TransitGateway
+		if ok, _ := s.store.Get(ctx, sid, "tgw", tgwID, &tgw); !ok || !ownsAccount(tgw.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayID.NotFound", "transit gateway not found: "+tgwID)
+			return true
+		}
+		rtb := TransitGatewayRouteTable{
+			ID:               newID("tgw-rtb"),
+			TransitGatewayID: tgwID,
+			AccountID:        acct,
+			Region:           reg,
+			State:            "available",
+			Tags:             parseTagSpecs(f),
+			CreatedAt:        now,
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rtb.ID, rtb)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateTransitGatewayRouteTableResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayRouteTable>%s</transitGatewayRouteTable></CreateTransitGatewayRouteTableResponse>`,
+			strings.TrimSuffix(strings.TrimPrefix(formatTGWRTBXML(rtb), "<item>"), "</item>")))
+		return true
+
+	case "DescribeTransitGatewayRouteTables":
+		ids := parseListParams(f, "TransitGatewayRouteTableIds.")
+		all, _ := ListTypedByAccount[TransitGatewayRouteTable](ctx, s.store, sid, acct, "tgw_rtb")
+		sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
+		var items strings.Builder
+		for _, rt := range all {
+			if reg != "" && rt.Region != "" && rt.Region != reg {
+				continue
+			}
+			if len(ids) > 0 && !slices.Contains(ids, rt.ID) {
+				continue
+			}
+			items.WriteString(formatTGWRTBXML(rt))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeTransitGatewayRouteTablesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayRouteTables>%s</transitGatewayRouteTables></DescribeTransitGatewayRouteTablesResponse>`, items.String()))
+		return true
+
+	case "DeleteTransitGatewayRouteTable":
+		id := f.Get("TransitGatewayRouteTableId")
+		var rt TransitGatewayRouteTable
+		if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", id, &rt); !ok || !ownsAccount(rt.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayRouteTableID.NotFound", "tgw route table not found: "+id)
+			return true
+		}
+		if rt.DefaultAssociationRouteTable || rt.DefaultPropagationRouteTable || len(rt.AssociatedAttachmentIDs) > 0 {
+			writeEC2Error(w, http.StatusBadRequest, "IncorrectState", "cannot delete default or associated TGW route table")
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "tgw_rtb", id)
+		rt.State = "deleted"
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DeleteTransitGatewayRouteTableResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayRouteTable>%s</transitGatewayRouteTable></DeleteTransitGatewayRouteTableResponse>`,
+			strings.TrimSuffix(strings.TrimPrefix(formatTGWRTBXML(rt), "<item>"), "</item>")))
+		return true
+
+	case "AssociateTransitGatewayRouteTable":
+		rtbID := f.Get("TransitGatewayRouteTableId")
+		attID := f.Get("TransitGatewayAttachmentId")
+		var rt TransitGatewayRouteTable
+		if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", rtbID, &rt); !ok || !ownsAccount(rt.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayRouteTableID.NotFound", "tgw route table not found: "+rtbID)
+			return true
+		}
+		var att TransitGatewayVpcAttachment
+		if ok, _ := s.store.Get(ctx, sid, "tgw_attach", attID, &att); !ok || att.TransitGatewayID != rt.TransitGatewayID || !ownsAccount(att.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayAttachmentID.NotFound", "attachment not found: "+attID)
+			return true
+		}
+		if att.AssociationRouteTableID != "" && att.AssociationRouteTableID != rtbID {
+			writeEC2Error(w, http.StatusBadRequest, "Resource.AlreadyAssociated", "attachment already associated with "+att.AssociationRouteTableID)
+			return true
+		}
+		if !slices.Contains(rt.AssociatedAttachmentIDs, attID) {
+			rt.AssociatedAttachmentIDs = append(rt.AssociatedAttachmentIDs, attID)
+			_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rt.ID, rt)
+		}
+		att.AssociationRouteTableID = rtbID
+		_ = s.store.Put(ctx, sid, acct, reg, "tgw_attach", att.ID, att)
+		s.emit(sid, "tgw_rtb", rt.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AssociateTransitGatewayRouteTableResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><association><transitGatewayRouteTableId>%s</transitGatewayRouteTableId><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><resourceId>%s</resourceId><resourceType>vpc</resourceType><state>associated</state></association></AssociateTransitGatewayRouteTableResponse>`,
+			xmlEsc(rtbID), xmlEsc(attID), xmlEsc(att.VpcID)))
+		return true
+
+	case "DisassociateTransitGatewayRouteTable":
+		rtbID := f.Get("TransitGatewayRouteTableId")
+		attID := f.Get("TransitGatewayAttachmentId")
+		var rt TransitGatewayRouteTable
+		if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", rtbID, &rt); !ok || !ownsAccount(rt.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayRouteTableID.NotFound", "tgw route table not found: "+rtbID)
+			return true
+		}
+		next := make([]string, 0, len(rt.AssociatedAttachmentIDs))
+		for _, x := range rt.AssociatedAttachmentIDs {
+			if x != attID {
+				next = append(next, x)
+			}
+		}
+		rt.AssociatedAttachmentIDs = next
+		_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rt.ID, rt)
+		var att TransitGatewayVpcAttachment
+		if ok, _ := s.store.Get(ctx, sid, "tgw_attach", attID, &att); ok && att.AssociationRouteTableID == rtbID {
+			att.AssociationRouteTableID = ""
+			_ = s.store.Put(ctx, sid, acct, reg, "tgw_attach", att.ID, att)
+		}
+		s.emit(sid, "tgw_rtb", rt.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DisassociateTransitGatewayRouteTableResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><association><transitGatewayRouteTableId>%s</transitGatewayRouteTableId><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><resourceId>%s</resourceId><resourceType>vpc</resourceType><state>disassociated</state></association></DisassociateTransitGatewayRouteTableResponse>`,
+			xmlEsc(rtbID), xmlEsc(attID), xmlEsc(att.VpcID)))
+		return true
+
+	case "GetTransitGatewayRouteTableAssociations":
+		rtbID := f.Get("TransitGatewayRouteTableId")
+		var rt TransitGatewayRouteTable
+		if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", rtbID, &rt); !ok || !ownsAccount(rt.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayRouteTableID.NotFound", "tgw route table not found: "+rtbID)
+			return true
+		}
+		var items strings.Builder
+		for _, aid := range rt.AssociatedAttachmentIDs {
+			var att TransitGatewayVpcAttachment
+			_, _ = s.store.Get(ctx, sid, "tgw_attach", aid, &att)
+			fmt.Fprintf(&items, `<item><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><resourceId>%s</resourceId><resourceType>vpc</resourceType><state>associated</state></item>`, xmlEsc(aid), xmlEsc(att.VpcID))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<GetTransitGatewayRouteTableAssociationsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><associations>%s</associations></GetTransitGatewayRouteTableAssociationsResponse>`, items.String()))
+		return true
+
+	case "EnableTransitGatewayRouteTablePropagation":
+		rtbID := f.Get("TransitGatewayRouteTableId")
+		attID := f.Get("TransitGatewayAttachmentId")
+		var rt TransitGatewayRouteTable
+		if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", rtbID, &rt); !ok || !ownsAccount(rt.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayRouteTableID.NotFound", "tgw route table not found: "+rtbID)
+			return true
+		}
+		var att TransitGatewayVpcAttachment
+		if ok, _ := s.store.Get(ctx, sid, "tgw_attach", attID, &att); !ok || att.TransitGatewayID != rt.TransitGatewayID || !ownsAccount(att.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayAttachmentID.NotFound", "attachment not found: "+attID)
+			return true
+		}
+		if !slices.Contains(rt.PropagatedAttachmentIDs, attID) {
+			rt.PropagatedAttachmentIDs = append(rt.PropagatedAttachmentIDs, attID)
+			_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rt.ID, rt)
+		}
+		s.emit(sid, "tgw_rtb", rt.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<EnableTransitGatewayRouteTablePropagationResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><propagation><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><transitGatewayRouteTableId>%s</transitGatewayRouteTableId><resourceId>%s</resourceId><resourceType>vpc</resourceType><state>enabled</state></propagation></EnableTransitGatewayRouteTablePropagationResponse>`,
+			xmlEsc(attID), xmlEsc(rtbID), xmlEsc(att.VpcID)))
+		return true
+
+	case "DisableTransitGatewayRouteTablePropagation":
+		rtbID := f.Get("TransitGatewayRouteTableId")
+		attID := f.Get("TransitGatewayAttachmentId")
+		var rt TransitGatewayRouteTable
+		if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", rtbID, &rt); !ok || !ownsAccount(rt.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayRouteTableID.NotFound", "tgw route table not found: "+rtbID)
+			return true
+		}
+		next := make([]string, 0, len(rt.PropagatedAttachmentIDs))
+		for _, x := range rt.PropagatedAttachmentIDs {
+			if x != attID {
+				next = append(next, x)
+			}
+		}
+		rt.PropagatedAttachmentIDs = next
+		_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rt.ID, rt)
+		var att TransitGatewayVpcAttachment
+		_, _ = s.store.Get(ctx, sid, "tgw_attach", attID, &att)
+		s.emit(sid, "tgw_rtb", rt.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DisableTransitGatewayRouteTablePropagationResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><propagation><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><transitGatewayRouteTableId>%s</transitGatewayRouteTableId><resourceId>%s</resourceId><resourceType>vpc</resourceType><state>disabled</state></propagation></DisableTransitGatewayRouteTablePropagationResponse>`,
+			xmlEsc(attID), xmlEsc(rtbID), xmlEsc(att.VpcID)))
+		return true
+
+	case "GetTransitGatewayRouteTablePropagations":
+		rtbID := f.Get("TransitGatewayRouteTableId")
+		var rt TransitGatewayRouteTable
+		if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", rtbID, &rt); !ok || !ownsAccount(rt.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayRouteTableID.NotFound", "tgw route table not found: "+rtbID)
+			return true
+		}
+		var items strings.Builder
+		for _, aid := range rt.PropagatedAttachmentIDs {
+			var att TransitGatewayVpcAttachment
+			_, _ = s.store.Get(ctx, sid, "tgw_attach", aid, &att)
+			fmt.Fprintf(&items, `<item><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><resourceId>%s</resourceId><resourceType>vpc</resourceType><state>enabled</state></item>`, xmlEsc(aid), xmlEsc(att.VpcID))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<GetTransitGatewayRouteTablePropagationsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayRouteTablePropagations>%s</transitGatewayRouteTablePropagations></GetTransitGatewayRouteTablePropagationsResponse>`, items.String()))
+		return true
+
+	case "CreateTransitGatewayRoute":
+		rtbID := f.Get("TransitGatewayRouteTableId")
+		dst := strings.TrimSpace(f.Get("DestinationCidrBlock"))
+		if err := ValidateCIDR(dst); err != nil {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+			return true
+		}
+		var rt TransitGatewayRouteTable
+		if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", rtbID, &rt); !ok || !ownsAccount(rt.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayRouteTableID.NotFound", "tgw route table not found: "+rtbID)
+			return true
+		}
+		blackhole := strings.EqualFold(f.Get("Blackhole"), "true")
+		attID := strings.TrimSpace(f.Get("TransitGatewayAttachmentId"))
+		state := "active"
+		if blackhole {
+			state = "blackhole"
+			attID = ""
+		} else {
+			var att TransitGatewayVpcAttachment
+			if ok, _ := s.store.Get(ctx, sid, "tgw_attach", attID, &att); !ok || att.TransitGatewayID != rt.TransitGatewayID || !ownsAccount(att.AccountID, acct) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayAttachmentID.NotFound", "attachment not found: "+attID)
+				return true
+			}
+		}
+		nr := TransitGatewayRoute{DestinationCidrBlock: dst, AttachmentID: attID, Type: "static", State: state}
+		replaced := false
+		for i := range rt.StaticRoutes {
+			if rt.StaticRoutes[i].DestinationCidrBlock == dst {
+				rt.StaticRoutes[i] = nr
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			rt.StaticRoutes = append(rt.StaticRoutes, nr)
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rt.ID, rt)
+		s.emit(sid, "tgw_rtb", rt.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateTransitGatewayRouteResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><route><destinationCidrBlock>%s</destinationCidrBlock><type>static</type><state>%s</state></route></CreateTransitGatewayRouteResponse>`, xmlEsc(dst), state))
+		return true
+
+	case "DeleteTransitGatewayRoute":
+		rtbID := f.Get("TransitGatewayRouteTableId")
+		dst := strings.TrimSpace(f.Get("DestinationCidrBlock"))
+		var rt TransitGatewayRouteTable
+		if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", rtbID, &rt); !ok || !ownsAccount(rt.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayRouteTableID.NotFound", "tgw route table not found: "+rtbID)
+			return true
+		}
+		next := make([]TransitGatewayRoute, 0, len(rt.StaticRoutes))
+		for _, r := range rt.StaticRoutes {
+			if r.DestinationCidrBlock != dst {
+				next = append(next, r)
+			}
+		}
+		rt.StaticRoutes = next
+		_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rt.ID, rt)
+		s.emit(sid, "tgw_rtb", rt.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DeleteTransitGatewayRouteResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><route><destinationCidrBlock>%s</destinationCidrBlock><state>deleted</state></route></DeleteTransitGatewayRouteResponse>`, xmlEsc(dst)))
+		return true
+
+	case "SearchTransitGatewayRoutes":
+		rtbID := f.Get("TransitGatewayRouteTableId")
+		var rt TransitGatewayRouteTable
+		if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", rtbID, &rt); !ok || !ownsAccount(rt.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayRouteTableID.NotFound", "tgw route table not found: "+rtbID)
+			return true
+		}
+		merged := ResolveTGWRoutes(r.Context(), s.store, sid, rt)
+		var items strings.Builder
+		for _, mr := range merged {
+			attXML := ""
+			if mr.AttachmentID != "" {
+				var att TransitGatewayVpcAttachment
+				_, _ = s.store.Get(ctx, sid, "tgw_attach", mr.AttachmentID, &att)
+				attXML = fmt.Sprintf(`<transitGatewayAttachments><item><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><resourceId>%s</resourceId><resourceType>vpc</resourceType></item></transitGatewayAttachments>`, xmlEsc(mr.AttachmentID), xmlEsc(att.VpcID))
+			}
+			fmt.Fprintf(&items, `<item><destinationCidrBlock>%s</destinationCidrBlock>%s<type>%s</type><state>%s</state></item>`,
+				xmlEsc(mr.DestinationCidrBlock), attXML, xmlEsc(mr.Type), xmlEsc(mr.State))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<SearchTransitGatewayRoutesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><routeSet>%s</routeSet><additionalRoutesAvailable>false</additionalRoutesAvailable></SearchTransitGatewayRoutesResponse>`, items.String()))
+		return true
+	}
+	return false
+}

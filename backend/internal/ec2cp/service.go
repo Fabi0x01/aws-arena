@@ -61,6 +61,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	if s.handleEBSAndTags(w, r, p, caller) {
 		return true
 	}
+	if s.handleLaunchTemplates(w, r, p, caller) {
+		return true
+	}
+	if s.handleTransitGateway(w, r, p, caller) {
+		return true
+	}
 	return false
 }
 

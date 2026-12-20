@@ -37,6 +37,11 @@ import { XRayPage } from "./pages/XRayPage";
 import { ECRPage } from "./pages/ECRPage";
 import { ECSPage } from "./pages/ECSPage";
 import { EKSPage } from "./pages/EKSPage";
+import { Route53Page } from "./pages/Route53Page";
+import { ACMPage } from "./pages/ACMPage";
+import { WAFv2Page } from "./pages/WAFv2Page";
+import { AutoScalingPage } from "./pages/AutoScalingPage";
+import { TransitGatewayPage } from "./pages/TransitGatewayPage";
 import type { CapabilityManifest } from "./capabilities";
 import type { SessionInfo } from "./api";
 
@@ -150,6 +155,21 @@ function ConsoleRouter({
       break;
     case "eks":
       body = <EKSPage />;
+      break;
+    case "route53":
+      body = <Route53Page />;
+      break;
+    case "acm":
+      body = <ACMPage />;
+      break;
+    case "wafv2":
+      body = <WAFv2Page />;
+      break;
+    case "autoscaling":
+      body = <AutoScalingPage />;
+      break;
+    case "transitgateway":
+      body = <TransitGatewayPage />;
       break;
     default:
       body = <HomePage session={session} />;

@@ -883,6 +883,7 @@ func (h *Handler) routes() {
 	h.registerM9Routes()
 	h.registerM10Routes()
 	h.registerM12Routes()
+	h.registerM13Routes()
 
 	h.mux.HandleFunc("GET /api/console/s3/buckets", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()

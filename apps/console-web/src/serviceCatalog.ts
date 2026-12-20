@@ -104,6 +104,14 @@ export const SERVICE_CATALOG: ServiceDef[] = [
           { type: "link", text: "Target Groups", href: "#ec2/target-groups" },
         ],
       },
+      {
+        type: "section",
+        text: "Auto Scaling",
+        items: [
+          { type: "link", text: "Launch Templates", href: "#autoscaling/launch-templates" },
+          { type: "link", text: "Auto Scaling Groups", href: "#autoscaling/groups" },
+        ],
+      },
     ],
   },
   {
@@ -226,6 +234,15 @@ export const SERVICE_CATALOG: ServiceDef[] = [
         items: [
           { type: "link", text: "Network ACLs", href: "#vpc/nacls" },
           { type: "link", text: "Security groups", href: "#vpc/security-groups" },
+        ],
+      },
+      {
+        type: "section",
+        text: "Transit gateways",
+        items: [
+          { type: "link", text: "Transit gateways", href: "#transitgateway/gateways" },
+          { type: "link", text: "Transit gateway attachments", href: "#transitgateway/attachments" },
+          { type: "link", text: "Transit gateway route tables", href: "#transitgateway/route-tables" },
         ],
       },
     ],
@@ -609,6 +626,82 @@ export const SERVICE_CATALOG: ServiceDef[] = [
       { type: "link", text: "Clusters", href: "#eks/clusters" },
     ],
   },
+  {
+    id: "route53",
+    name: "Route 53",
+    shortName: "Route 53",
+    code: "R53",
+    category: "Networking & Content Delivery",
+    color: "#8c4fff",
+    description: "Scalable DNS and Private Hosted Zones",
+    isGlobal: true,
+    defaultView: "hosted-zones",
+    requiredServices: ["route53"],
+    sidebar: [
+      { type: "link", text: "Hosted zones", href: "#route53/hosted-zones" },
+      { type: "link", text: "Health checks", href: "#route53/health-checks" },
+    ],
+  },
+  {
+    id: "transitgateway",
+    name: "Transit Gateway",
+    shortName: "Transit Gateway",
+    code: "TGW",
+    category: "Networking & Content Delivery",
+    color: "#8c4fff",
+    description: "Hub-and-spoke multi-VPC L3 routing",
+    defaultView: "gateways",
+    requiredServices: ["ec2"],
+    sidebar: [
+      { type: "link", text: "Transit gateways", href: "#transitgateway/gateways" },
+      { type: "link", text: "VPC attachments", href: "#transitgateway/attachments" },
+      { type: "link", text: "Route tables", href: "#transitgateway/route-tables" },
+    ],
+  },
+  {
+    id: "acm",
+    name: "Certificate Manager",
+    shortName: "ACM",
+    code: "ACM",
+    category: "Security, Identity, & Compliance",
+    color: "#dd344c",
+    description: "Provision and DNS-validate TLS certificates",
+    defaultView: "certificates",
+    requiredServices: ["acm"],
+    sidebar: [
+      { type: "link", text: "List certificates", href: "#acm/certificates" },
+    ],
+  },
+  {
+    id: "wafv2",
+    name: "AWS WAF",
+    shortName: "WAF",
+    code: "WAF",
+    category: "Security, Identity, & Compliance",
+    color: "#dd344c",
+    description: "Web ACLs, IP sets, and ALB associations",
+    defaultView: "web-acls",
+    requiredServices: ["wafv2"],
+    sidebar: [
+      { type: "link", text: "Web ACLs", href: "#wafv2/web-acls" },
+      { type: "link", text: "IP sets", href: "#wafv2/ip-sets" },
+    ],
+  },
+  {
+    id: "autoscaling",
+    name: "EC2 Auto Scaling",
+    shortName: "Auto Scaling",
+    code: "ASG",
+    category: "Compute",
+    color: "#ed7100",
+    description: "Launch Templates and Auto Scaling Groups",
+    defaultView: "groups",
+    requiredServices: ["autoscaling", "ec2"],
+    sidebar: [
+      { type: "link", text: "Auto Scaling groups", href: "#autoscaling/groups" },
+      { type: "link", text: "Launch templates", href: "#autoscaling/launch-templates" },
+    ],
+  },
 ];
 
 export const FEATURE_SEARCH_INDEX: FeatureSearchItem[] = [
@@ -677,6 +770,16 @@ export const FEATURE_SEARCH_INDEX: FeatureSearchItem[] = [
   { serviceId: "ecs", view: "clusters", title: "ECS > Clusters", keywords: "ecs cluster service task fargate container" },
   { serviceId: "ecs", view: "task-definitions", title: "ECS > Task definitions", keywords: "ecs task definition json image role awslogs" },
   { serviceId: "eks", view: "clusters", title: "EKS > Clusters", keywords: "eks kubernetes k8s kind nodegroup access entry kubeconfig" },
+  { serviceId: "route53", view: "hosted-zones", title: "Route 53 > Hosted zones", keywords: "route53 dns hosted zone private public record cname alias" },
+  { serviceId: "route53", view: "health-checks", title: "Route 53 > Health checks", keywords: "route53 health check http tcp fqdn" },
+  { serviceId: "acm", view: "certificates", title: "ACM > Certificates", keywords: "acm tls ssl certificate dns validation route53" },
+  { serviceId: "wafv2", view: "web-acls", title: "WAF > Web ACLs", keywords: "waf wafv2 web acl firewall alb association" },
+  { serviceId: "wafv2", view: "ip-sets", title: "WAF > IP sets", keywords: "waf wafv2 ip set cidr block allow" },
+  { serviceId: "autoscaling", view: "groups", title: "Auto Scaling > Auto Scaling groups", keywords: "asg autoscaling scaling policy capacity desired" },
+  { serviceId: "autoscaling", view: "launch-templates", title: "Auto Scaling > Launch templates", keywords: "ec2 launch template version ami userdata" },
+  { serviceId: "transitgateway", view: "gateways", title: "Transit Gateway > Transit gateways", keywords: "tgw transit gateway hub spoke asn" },
+  { serviceId: "transitgateway", view: "attachments", title: "Transit Gateway > VPC attachments", keywords: "tgw attachment vpc subnet" },
+  { serviceId: "transitgateway", view: "route-tables", title: "Transit Gateway > Route tables", keywords: "tgw route table static propagated blackhole" },
 ];
 
 export function availableServices(manifest: CapabilityManifest): ServiceDef[] {

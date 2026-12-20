@@ -1,0 +1,93 @@
+package reconciler
+
+import (
+	"fmt"
+	"net/netip"
+	"regexp"
+	"strings"
+)
+
+// Route53Record is a resolved private hosted zone record pushed into dnsmasq on vpc-router.
+type Route53Record struct {
+	Name   string
+	Type   string
+	Values []string
+}
+
+var safeDNSNameRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$`)
+
+func sanitizeDNSHost(raw string) (string, bool) {
+	h := strings.TrimSuffix(strings.TrimSpace(strings.ToLower(raw)), ".")
+	if h == "" || len(h) > 253 || strings.Contains(h, "..") || !safeDNSNameRe.MatchString(h) {
+		return "", false
+	}
+	return h, true
+}
+
+func sanitizeTXTValue(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.Trim(raw, `"`) {
+		if r < 32 || r > 126 || r == '"' || r == '\\' || r == '$' || r == '`' || r == '\r' || r == '\n' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// buildRoute53DNSScript builds an idempotent script that writes /etc/dnsmasq.d/arena-route53.conf
+// and restarts dnsmasq only if the rendered configuration changed.
+func buildRoute53DNSScript(records []Route53Record) string {
+	var lines []string
+	for _, rr := range records {
+		host, ok := sanitizeDNSHost(rr.Name)
+		if !ok {
+			continue
+		}
+		switch strings.ToUpper(rr.Type) {
+		case "A":
+			for _, v := range rr.Values {
+				if addr, err := netip.ParseAddr(strings.TrimSpace(v)); err == nil && addr.Is4() {
+					lines = append(lines, fmt.Sprintf("host-record=%s,%s", host, addr.String()))
+				}
+			}
+		case "AAAA":
+			for _, v := range rr.Values {
+				if addr, err := netip.ParseAddr(strings.TrimSpace(v)); err == nil && addr.Is6() {
+					lines = append(lines, fmt.Sprintf("host-record=%s,%s", host, addr.String()))
+				}
+			}
+		case "CNAME":
+			if len(rr.Values) > 0 {
+				if target, ok := sanitizeDNSHost(rr.Values[0]); ok {
+					lines = append(lines, fmt.Sprintf("cname=%s,%s", host, target))
+				}
+			}
+		case "TXT":
+			for _, v := range rr.Values {
+				clean := sanitizeTXTValue(v)
+				if clean != "" {
+					lines = append(lines, fmt.Sprintf("txt-record=%s,\"%s\"", host, clean))
+				}
+			}
+		}
+	}
+
+	conf := strings.Join(lines, "\n")
+	if conf != "" {
+		conf += "\n"
+	}
+	return fmt.Sprintf(`mkdir -p /etc/dnsmasq.d
+cat > /etc/dnsmasq.d/arena-route53.conf.new <<'ARENA_R53_EOF'
+%sARENA_R53_EOF
+touch /etc/dnsmasq.d/arena-route53.conf
+if ! cmp -s /etc/dnsmasq.d/arena-route53.conf.new /etc/dnsmasq.d/arena-route53.conf; then
+  mv /etc/dnsmasq.d/arena-route53.conf.new /etc/dnsmasq.d/arena-route53.conf
+  pkill -x dnsmasq 2>/dev/null || true
+  sleep 0.1
+  setsid dnsmasq --conf-dir=/etc/dnsmasq.d --no-daemon --log-facility=/var/log/dnsmasq.log </dev/null >/dev/null 2>&1 &
+else
+  rm -f /etc/dnsmasq.d/arena-route53.conf.new
+fi
+`, conf)
+}

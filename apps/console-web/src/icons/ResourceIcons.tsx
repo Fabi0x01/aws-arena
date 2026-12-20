@@ -59,6 +59,17 @@ export type ResourceIconType =
   | "finding"
   | "trace"
   | "xray-group"
+  | "hosted-zone"
+  | "dns-record"
+  | "health-check"
+  | "certificate"
+  | "web-acl"
+  | "ip-set"
+  | "launch-template"
+  | "asg"
+  | "tgw"
+  | "tgw-attachment"
+  | "tgw-rtb"
   | string;
 
 const RES_COLORS: Record<string, string> = {
@@ -120,6 +131,17 @@ const RES_COLORS: Record<string, string> = {
   finding: "#DD344C",
   trace: "#E7157B",
   "xray-group": "#E7157B",
+  "hosted-zone": "#8C4FFF",
+  "dns-record": "#8C4FFF",
+  "health-check": "#8C4FFF",
+  certificate: "#DD344C",
+  "web-acl": "#DD344C",
+  "ip-set": "#DD344C",
+  "launch-template": "#ED7100",
+  asg: "#ED7100",
+  tgw: "#8C4FFF",
+  "tgw-attachment": "#8C4FFF",
+  "tgw-rtb": "#8C4FFF",
 };
 
 function renderResourceGlyph(type: string, stroke: string): ReactNode {
@@ -430,6 +452,90 @@ function renderResourceGlyph(type: string, stroke: string): ReactNode {
           <circle cx="15" cy="5.5" r="2" {...s} />
           <circle cx="15" cy="14.5" r="2" {...s} />
           <path d="M7 9.2l6-2.8M7 10.8l6 2.8" {...s} />
+        </>
+      );
+    case "hosted-zone":
+      return (
+        <>
+          <circle cx="10" cy="10" r="6.5" {...s} />
+          <ellipse cx="10" cy="10" rx="3" ry="6.5" {...s} />
+          <path d="M3.8 10h12.4M5 6.8h10M5 13.2h10" {...s} strokeWidth={1.2} />
+        </>
+      );
+    case "dns-record":
+      return (
+        <>
+          <rect x="3" y="4.5" width="14" height="11" rx="1.5" {...s} />
+          <path d="M6 8h8M6 11.5h5" {...s} />
+        </>
+      );
+    case "health-check":
+      return (
+        <>
+          <path d="M2.8 10.5h3.2l1.8-4.5 2.6 8.5 2.1-5.2 1.2 1.2h3.5" {...s} />
+        </>
+      );
+    case "certificate":
+      return (
+        <>
+          <rect x="3.5" y="3.5" width="13" height="9.5" rx="1.5" {...s} />
+          <path d="M6.5 7h7M6.5 9.8h4" {...s} />
+          <circle cx="13.5" cy="13.5" r="2.2" {...s} />
+          <path d="M12.3 15.5L11.5 18l2-1 2 1-.8-2.5" {...s} strokeWidth={1.3} />
+        </>
+      );
+    case "web-acl":
+      return (
+        <>
+          <path d="M10 2.5l6.5 2.8v4.5c0 3.7-2.6 6.2-6.5 7.4-3.9-1.2-6.5-3.7-6.5-7.4V5.3L10 2.5z" {...s} />
+          <path d="M7.5 8h5M7.5 11h5" {...s} />
+        </>
+      );
+    case "ip-set":
+      return (
+        <>
+          <rect x="3" y="4" width="14" height="4.8" rx="1" {...s} />
+          <rect x="3" y="11.2" width="14" height="4.8" rx="1" {...s} />
+          <circle cx="6" cy="6.4" r="0.9" fill={stroke} />
+          <circle cx="6" cy="13.6" r="0.9" fill={stroke} />
+        </>
+      );
+    case "launch-template":
+      return (
+        <>
+          <rect x="3.5" y="3.5" width="10.5" height="10.5" rx="1.4" {...s} />
+          <path d="M6.5 16.5H15a1.5 1.5 0 0 0 1.5-1.5V6.5" {...s} />
+          <path d="M6.5 7.5h4.5M6.5 10.5h3" {...s} />
+        </>
+      );
+    case "asg":
+      return (
+        <>
+          <rect x="3.5" y="6.5" width="5" height="7" rx="1" {...s} />
+          <rect x="11.5" y="6.5" width="5" height="7" rx="1" {...s} />
+          <path d="M8.5 10h3M10 3.5l2 2M10 3.5l-2 2M10 16.5l2-2M10 16.5l-2-2" {...s} />
+        </>
+      );
+    case "tgw":
+      return (
+        <>
+          <circle cx="10" cy="10" r="2.6" {...s} />
+          <path d="M10 3.2v4.2M10 12.6v4.2M3.2 10h4.2M12.6 10h4.2M5.2 5.2l3 3M11.8 11.8l3 3M14.8 5.2l-3 3M8.2 11.8l-3 3" {...s} />
+        </>
+      );
+    case "tgw-attachment":
+      return (
+        <>
+          <circle cx="5.5" cy="10" r="2.4" {...s} />
+          <rect x="12" y="7" width="5" height="6" rx="1" {...s} />
+          <path d="M7.9 10H12" {...s} strokeWidth={2} />
+        </>
+      );
+    case "tgw-rtb":
+      return (
+        <>
+          <rect x="3" y="3.5" width="14" height="13" rx="1.5" {...s} />
+          <path d="M3 7.8h14M8.5 7.8v8.7M10.5 11h4M10.5 13.8h3" {...s} />
         </>
       );
     default:

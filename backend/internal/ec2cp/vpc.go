@@ -695,6 +695,14 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+f.Get("RouteTableId"))
 			return true
 		}
+		tgwID := f.Get("TransitGatewayId")
+		if tgwID != "" {
+			var tgw TransitGateway
+			if ok, _ := s.store.Get(ctx, sid, "tgw", tgwID, &tgw); !ok || tgw.State == "deleted" || !ownsAccount(tgw.AccountID, acct) || (tgw.Region != "" && reg != "" && tgw.Region != reg) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayID.NotFound", "transit gateway not found: "+tgwID)
+				return true
+			}
+		}
 		nr := Route{
 			DestinationCidrBlock:   dst,
 			DestinationPrefixList:  f.Get("DestinationPrefixListId"),
@@ -702,6 +710,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			NatGatewayID:           f.Get("NatGatewayId"),
 			VpcPeeringConnectionID: f.Get("VpcPeeringConnectionId"),
 			VpcEndpointID:          f.Get("VpcEndpointId"),
+			TransitGatewayID:       tgwID,
 		}
 		replaced := false
 		for i := range rtb.Routes {
@@ -873,7 +882,11 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 			var routes strings.Builder
 			for _, r := range rt.Routes {
-				fmt.Fprintf(&routes, `<item><destinationCidrBlock>%s</destinationCidrBlock><gatewayId>%s</gatewayId><natGatewayId>%s</natGatewayId><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><vpcEndpointId>%s</vpcEndpointId><state>active</state></item>`, xmlEsc(r.DestinationCidrBlock), xmlEsc(r.GatewayID), xmlEsc(r.NatGatewayID), xmlEsc(r.VpcPeeringConnectionID), xmlEsc(r.VpcEndpointID))
+				tgwXML := ""
+				if r.TransitGatewayID != "" {
+					tgwXML = "<transitGatewayId>" + xmlEsc(r.TransitGatewayID) + "</transitGatewayId>"
+				}
+				fmt.Fprintf(&routes, `<item><destinationCidrBlock>%s</destinationCidrBlock><gatewayId>%s</gatewayId><natGatewayId>%s</natGatewayId><vpcPeeringConnectionId>%s</vpcPeeringConnectionId><vpcEndpointId>%s</vpcEndpointId>%s<state>active</state></item>`, xmlEsc(r.DestinationCidrBlock), xmlEsc(r.GatewayID), xmlEsc(r.NatGatewayID), xmlEsc(r.VpcPeeringConnectionID), xmlEsc(r.VpcEndpointID), tgwXML)
 			}
 			var assocs strings.Builder
 			if rt.IsMain {

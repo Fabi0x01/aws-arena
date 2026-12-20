@@ -1,0 +1,196 @@
+package ec2cp
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+func parseLTVersionData(f url.Values, verNum int64) LaunchTemplateVersion {
+	it := strings.TrimSpace(f.Get("LaunchTemplateData.InstanceType"))
+	if it == "" {
+		it = "t3.micro"
+	}
+	img := strings.TrimSpace(f.Get("LaunchTemplateData.ImageId"))
+	if img == "" {
+		img = "ami-al2023"
+	}
+	profile := strings.TrimSpace(f.Get("LaunchTemplateData.IamInstanceProfile.Name"))
+	if profile == "" {
+		profile = strings.TrimSpace(f.Get("LaunchTemplateData.IamInstanceProfile.Arn"))
+	}
+	return LaunchTemplateVersion{
+		VersionNumber:      verNum,
+		VersionDescription: f.Get("VersionDescription"),
+		ImageID:            img,
+		InstanceType:       it,
+		KeyName:            strings.TrimSpace(f.Get("LaunchTemplateData.KeyName")),
+		SecurityGroupIDs:   parseListParams(f, "LaunchTemplateData.SecurityGroupId."),
+		UserData:           f.Get("LaunchTemplateData.UserData"),
+		IamInstanceProfile: profile,
+		CreatedAt:          time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+func formatLaunchTemplateXML(lt LaunchTemplate) string {
+	return fmt.Sprintf(
+		`<item><launchTemplateId>%s</launchTemplateId><launchTemplateName>%s</launchTemplateName><createTime>%s</createTime><createdBy>%s</createdBy><defaultVersionNumber>%d</defaultVersionNumber><latestVersionNumber>%d</latestVersionNumber>%s</item>`,
+		xmlEsc(lt.ID), xmlEsc(lt.Name), xmlEsc(lt.CreatedAt), xmlEsc(lt.AccountID),
+		lt.DefaultVersionNumber, lt.LatestVersionNumber, formatTagSet(lt.Tags),
+	)
+}
+
+func formatLTVersionXML(lt LaunchTemplate, v LaunchTemplateVersion) string {
+	var sgs strings.Builder
+	for _, sg := range v.SecurityGroupIDs {
+		fmt.Fprintf(&sgs, `<item>%s</item>`, xmlEsc(sg))
+	}
+	return fmt.Sprintf(
+		`<item><launchTemplateId>%s</launchTemplateId><launchTemplateName>%s</launchTemplateName><versionNumber>%d</versionNumber><versionDescription>%s</versionDescription><createTime>%s</createTime><defaultVersion>%t</defaultVersion><launchTemplateData><imageId>%s</imageId><instanceType>%s</instanceType><keyName>%s</keyName><securityGroupIdSet>%s</securityGroupIdSet><userData>%s</userData></launchTemplateData></item>`,
+		xmlEsc(lt.ID), xmlEsc(lt.Name), v.VersionNumber, xmlEsc(v.VersionDescription), xmlEsc(v.CreatedAt),
+		v.VersionNumber == lt.DefaultVersionNumber, xmlEsc(v.ImageID), xmlEsc(v.InstanceType),
+		xmlEsc(v.KeyName), sgs.String(), xmlEsc(v.UserData),
+	)
+}
+
+func (s *Service) findLaunchTemplate(r *http.Request, sid, acct, reg, id, name string) (*LaunchTemplate, bool) {
+	ctx := r.Context()
+	if id != "" {
+		var lt LaunchTemplate
+		if ok, _ := s.store.Get(ctx, sid, "launch_template", id, &lt); ok && ownsAccount(lt.AccountID, acct) && (lt.Region == "" || reg == "" || lt.Region == reg) {
+			return &lt, true
+		}
+		return nil, false
+	}
+	if name != "" {
+		all, _ := ListTypedByAccount[LaunchTemplate](ctx, s.store, sid, acct, "launch_template")
+		for i := range all {
+			if all[i].Name == name && (all[i].Region == "" || reg == "" || all[i].Region == reg) {
+				return &all[i], true
+			}
+		}
+	}
+	return nil, false
+}
+
+func (s *Service) handleLaunchTemplates(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+	ctx := r.Context()
+	sid := caller.SessionID
+	acct := caller.AccountID
+	reg := p.Region
+	f := r.Form
+
+	switch p.Operation {
+	case "CreateLaunchTemplate":
+		name := strings.TrimSpace(f.Get("LaunchTemplateName"))
+		if name == "" {
+			writeEC2Error(w, http.StatusBadRequest, "MissingParameter", "LaunchTemplateName is required")
+			return true
+		}
+		if _, exists := s.findLaunchTemplate(r, sid, acct, reg, "", name); exists {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidLaunchTemplateName.AlreadyExistsException", "Launch template name already in use: "+name)
+			return true
+		}
+		ver := parseLTVersionData(f, 1)
+		lt := LaunchTemplate{
+			ID:                   newID("lt"),
+			Name:                 name,
+			AccountID:            acct,
+			Region:               reg,
+			DefaultVersionNumber: 1,
+			LatestVersionNumber:  1,
+			Versions:             []LaunchTemplateVersion{ver},
+			CreatedAt:            ver.CreatedAt,
+			Tags:                 parseTagSpecs(f),
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "launch_template", lt.ID, lt)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateLaunchTemplateResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><launchTemplate>%s</launchTemplate></CreateLaunchTemplateResponse>`,
+			strings.TrimSuffix(strings.TrimPrefix(formatLaunchTemplateXML(lt), "<item>"), "</item>")))
+		return true
+
+	case "DescribeLaunchTemplates":
+		ids := parseListParams(f, "LaunchTemplateId.")
+		names := parseListParams(f, "LaunchTemplateName.")
+		all, _ := ListTypedByAccount[LaunchTemplate](ctx, s.store, sid, acct, "launch_template")
+		sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
+		var items strings.Builder
+		for _, lt := range all {
+			if reg != "" && lt.Region != "" && lt.Region != reg {
+				continue
+			}
+			if len(ids) > 0 && !slices.Contains(ids, lt.ID) {
+				continue
+			}
+			if len(names) > 0 && !slices.Contains(names, lt.Name) {
+				continue
+			}
+			items.WriteString(formatLaunchTemplateXML(lt))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeLaunchTemplatesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><launchTemplates>%s</launchTemplates></DescribeLaunchTemplatesResponse>`, items.String()))
+		return true
+
+	case "DescribeLaunchTemplateVersions":
+		lt, ok := s.findLaunchTemplate(r, sid, acct, reg, f.Get("LaunchTemplateId"), f.Get("LaunchTemplateName"))
+		if !ok {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidLaunchTemplateId.NotFound", "launch template not found")
+			return true
+		}
+		wantVers := parseListParams(f, "LaunchTemplateVersion.")
+		var items strings.Builder
+		for _, v := range lt.Versions {
+			if len(wantVers) > 0 {
+				match := false
+				for _, wv := range wantVers {
+					if wv == "$Latest" && v.VersionNumber == lt.LatestVersionNumber {
+						match = true
+					} else if wv == "$Default" && v.VersionNumber == lt.DefaultVersionNumber {
+						match = true
+					} else if n, err := strconv.ParseInt(wv, 10, 64); err == nil && n == v.VersionNumber {
+						match = true
+					}
+				}
+				if !match {
+					continue
+				}
+			}
+			items.WriteString(formatLTVersionXML(*lt, v))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeLaunchTemplateVersionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><launchTemplateVersionSet>%s</launchTemplateVersionSet></DescribeLaunchTemplateVersionsResponse>`, items.String()))
+		return true
+
+	case "CreateLaunchTemplateVersion":
+		lt, ok := s.findLaunchTemplate(r, sid, acct, reg, f.Get("LaunchTemplateId"), f.Get("LaunchTemplateName"))
+		if !ok {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidLaunchTemplateId.NotFound", "launch template not found")
+			return true
+		}
+		nextNum := lt.LatestVersionNumber + 1
+		ver := parseLTVersionData(f, nextNum)
+		lt.LatestVersionNumber = nextNum
+		lt.Versions = append(lt.Versions, ver)
+		_ = s.store.Put(ctx, sid, acct, reg, "launch_template", lt.ID, *lt)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateLaunchTemplateVersionResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><launchTemplateVersion>%s</launchTemplateVersion></CreateLaunchTemplateVersionResponse>`,
+			strings.TrimSuffix(strings.TrimPrefix(formatLTVersionXML(*lt, ver), "<item>"), "</item>")))
+		return true
+
+	case "DeleteLaunchTemplate":
+		lt, ok := s.findLaunchTemplate(r, sid, acct, reg, f.Get("LaunchTemplateId"), f.Get("LaunchTemplateName"))
+		if !ok {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidLaunchTemplateId.NotFound", "launch template not found")
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "launch_template", lt.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DeleteLaunchTemplateResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><launchTemplate>%s</launchTemplate></DeleteLaunchTemplateResponse>`,
+			strings.TrimSuffix(strings.TrimPrefix(formatLaunchTemplateXML(*lt), "<item>"), "</item>")))
+		return true
+	}
+	return false
+}

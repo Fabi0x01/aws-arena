@@ -137,7 +137,16 @@ func (r *Reconciler) reconcileSGs(ctx context.Context, sessionID string, sgs []e
 			}
 		}
 		// Always reconcile even when len(attached)==0 so detached SGs flush back to default drop.
-		script := r.BuildSGScript(attached, members)
+		var routePrefix string
+		if r.store != nil && inst.SubnetID != "" {
+			var sub ec2cp.Subnet
+			if ok, _ := r.store.Get(ctx, sessionID, "subnet", inst.SubnetID, &sub); ok {
+				if addr, err := netip.ParseAddr(sub.RouterIP); err == nil && addr.Is4() {
+					routePrefix = fmt.Sprintf("ip route replace default via %s 2>/dev/null || true\n", addr.String())
+				}
+			}
+		}
+		script := routePrefix + r.BuildSGScript(attached, members)
 		// Apply nftables from outside the unprivileged EC2 container using a short-lived netns helper.
 		helperName := fmt.Sprintf("aws-arena-sg-helper-%s", inst.ID)
 		_ = r.docker.StopRemoveContainer(ctx, helperName)

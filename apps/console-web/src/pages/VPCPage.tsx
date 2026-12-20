@@ -28,7 +28,7 @@ import { ServiceIcon } from "../icons/ServiceIcons";
 
 export interface VPCItem { id: string; cidr_block: string; state: string; enable_dns_support?: boolean; enable_dns_hostnames?: boolean; tags?: Record<string, string> }
 export interface SubnetItem { id: string; vpc_id: string; cidr_block: string; availability_zone: string; map_public_ip_on_launch?: boolean; router_ip?: string; dns_ip?: string; tags?: Record<string, string> }
-export interface RouteItem { destination_cidr_block?: string; destination_prefix_list?: string; gateway_id?: string; nat_gateway_id?: string; vpc_peering_connection_id?: string; vpc_endpoint_id?: string }
+export interface RouteItem { destination_cidr_block?: string; destination_prefix_list?: string; gateway_id?: string; nat_gateway_id?: string; vpc_peering_connection_id?: string; vpc_endpoint_id?: string; transit_gateway_id?: string }
 export interface RouteTableItem { id: string; vpc_id: string; routes?: RouteItem[]; subnet_ids?: string[]; is_main?: boolean; tags?: Record<string, string> }
 export interface IGWItem { id: string; vpc_id?: string; tags?: Record<string, string> }
 export interface NATItem { id: string; vpc_id: string; subnet_id: string; private_ip: string; state: string; tags?: Record<string, string> }
@@ -637,7 +637,7 @@ export function VPCPage() {
                       items={rt.routes ?? []}
                       columnDefinitions={[
                         { id: "dst", header: "Destination", cell: (r) => <span className="aws-mono">{r.destination_cidr_block || r.destination_prefix_list || "—"}</span> },
-                        { id: "tgt", header: "Target", cell: (r) => <span className="aws-mono">{r.gateway_id || r.nat_gateway_id || r.vpc_peering_connection_id || r.vpc_endpoint_id || "—"}</span> },
+                        { id: "tgt", header: "Target", cell: (r) => <span className="aws-mono">{r.gateway_id || r.nat_gateway_id || r.vpc_peering_connection_id || r.vpc_endpoint_id || r.transit_gateway_id || "—"}</span> },
                         {
                           id: "act",
                           header: "Action",
@@ -648,7 +648,7 @@ export function VPCPage() {
                                   variant="inline-link"
                                   onClick={() => {
                                     setRouteDst(r.destination_cidr_block || "");
-                                    setRouteTarget(r.gateway_id || r.nat_gateway_id || r.vpc_peering_connection_id || r.vpc_endpoint_id || "");
+                                    setRouteTarget(r.gateway_id || r.nat_gateway_id || r.vpc_peering_connection_id || r.vpc_endpoint_id || r.transit_gateway_id || "");
                                     setRouteIsReplace(true);
                                     setRouteModal({ rtbId: rt.id });
                                   }}
@@ -1493,11 +1493,11 @@ export function VPCPage() {
         visible={routeModal !== null}
         onDismiss={() => { setRouteModal(null); setRouteIsReplace(false); }}
         header={routeIsReplace ? "Replace route" : "Add / Replace route"}
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => { setRouteModal(null); setRouteIsReplace(false); }}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => routeModal && run(routeIsReplace ? "Replaced route" : "Saved route", async () => { const params: Record<string, string> = { RouteTableId: routeModal.rtbId, DestinationCidrBlock: routeDst.trim() }; if (routeTarget.startsWith("nat-")) params.NatGatewayId = routeTarget; else if (routeTarget.startsWith("pcx-")) params.VpcPeeringConnectionId = routeTarget; else if (routeTarget.startsWith("vpce-")) params.VpcEndpointId = routeTarget; else params.GatewayId = routeTarget; await awsQuery("ec2", routeIsReplace ? "ReplaceRoute" : "CreateRoute", params, activeRegion); setRouteModal(null); setRouteIsReplace(false); })}>Save route</Button></SpaceBetween></Box>}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => { setRouteModal(null); setRouteIsReplace(false); }}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => routeModal && run(routeIsReplace ? "Replaced route" : "Saved route", async () => { const params: Record<string, string> = { RouteTableId: routeModal.rtbId, DestinationCidrBlock: routeDst.trim() }; if (routeTarget.startsWith("nat-")) params.NatGatewayId = routeTarget; else if (routeTarget.startsWith("pcx-")) params.VpcPeeringConnectionId = routeTarget; else if (routeTarget.startsWith("vpce-")) params.VpcEndpointId = routeTarget; else if (routeTarget.startsWith("tgw-")) params.TransitGatewayId = routeTarget; else params.GatewayId = routeTarget; await awsQuery("ec2", routeIsReplace ? "ReplaceRoute" : "CreateRoute", params, activeRegion); setRouteModal(null); setRouteIsReplace(false); })}>Save route</Button></SpaceBetween></Box>}
       >
         <SpaceBetween size="m">
           <FormField label="Destination CIDR"><Input value={routeDst} onChange={({ detail }) => setRouteDst(detail.value)} /></FormField>
-          <FormField label="Target ID (igw-..., nat-..., pcx-...)">
+          <FormField label="Target ID (igw-..., nat-..., pcx-..., vpce-..., tgw-...)">
             <Input value={routeTarget} onChange={({ detail }) => setRouteTarget(detail.value)} placeholder={igws[0]?.id || "igw-..."} />
           </FormField>
         </SpaceBetween>
