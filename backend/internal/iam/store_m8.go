@@ -107,6 +107,13 @@ func (s *Store) ensureV1PolicyVersion(ctx context.Context, sessionID, policyARN 
 }
 
 func (s *Store) ListPolicyVersions(ctx context.Context, sessionID, policyARN string) ([]PolicyVersion, error) {
+	if IsAWSManagedPolicyARN(policyARN) {
+		mp, ok := LookupAWSManagedPolicy(policyARN)
+		if !ok {
+			return nil, nil
+		}
+		return []PolicyVersion{{VersionID: "v1", Document: mp.Document, IsDefault: true, CreatedAt: "2020-01-01T00:00:00Z"}}, nil
+	}
 	pol, err := s.ensureV1PolicyVersion(ctx, sessionID, policyARN)
 	if err != nil {
 		return nil, err
@@ -343,6 +350,16 @@ func (s *Store) CreateOIDCProvider(ctx context.Context, sessionID, accountID, ra
 		},
 	})
 	return arn, err
+}
+
+// SetOIDCPublicKeyPEM stores a PEM-encoded RSA public key on an OIDC provider for RS256 JWT verification.
+func (s *Store) SetOIDCPublicKeyPEM(ctx context.Context, sessionID, oidcARN, pemStr string) error {
+	p, err := s.GetPrincipal(ctx, sessionID, oidcARN)
+	if err != nil || p == nil || p.OIDC == nil {
+		return fmt.Errorf("OIDC provider not found: %s", oidcARN)
+	}
+	p.OIDC.PublicKeyPEM = pemStr
+	return s.savePrincipal(ctx, sessionID, *p)
 }
 
 func (s *Store) AccountSummary(ctx context.Context, sessionID, accountID string) map[string]int {

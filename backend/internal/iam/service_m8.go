@@ -80,7 +80,7 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 	case "AttachGroupPolicy":
 		gARN := fmt.Sprintf("arn:aws:iam::%s:group/%s", accountID, f.Get("GroupName"))
 		polARN := f.Get("PolicyArn")
-		if extractARNAccount(polARN) != accountID {
+		if !canReferencePolicy(accountID, polARN) {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
 			return true
 		}
@@ -288,6 +288,10 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 
 	case "CreatePolicyVersion":
 		polARN := f.Get("PolicyArn")
+		if IsAWSManagedPolicyARN(polARN) {
+			writeIAMError(w, http.StatusForbidden, "AccessDenied", "Cannot modify AWS-managed policy: "+polARN)
+			return true
+		}
 		if extractARNAccount(polARN) != accountID {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
 			return true
@@ -321,6 +325,10 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 
 	case "SetDefaultPolicyVersion":
 		polARN := f.Get("PolicyArn")
+		if IsAWSManagedPolicyARN(polARN) {
+			writeIAMError(w, http.StatusForbidden, "AccessDenied", "Cannot modify AWS-managed policy: "+polARN)
+			return true
+		}
 		if extractARNAccount(polARN) != accountID {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
 			return true
@@ -335,6 +343,10 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 
 	case "DeletePolicyVersion":
 		polARN := f.Get("PolicyArn")
+		if IsAWSManagedPolicyARN(polARN) {
+			writeIAMError(w, http.StatusForbidden, "AccessDenied", "Cannot modify AWS-managed policy: "+polARN)
+			return true
+		}
 		if extractARNAccount(polARN) != accountID {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
 			return true
@@ -354,7 +366,7 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 
 	case "ListEntitiesForPolicy":
 		polARN := f.Get("PolicyArn")
-		if extractARNAccount(polARN) != accountID {
+		if !canReferencePolicy(accountID, polARN) {
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+polARN)
 			return true
 		}

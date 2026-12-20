@@ -202,7 +202,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	// Cross-account requires both resource policy allow AND identity policy allow (except caller account :root).
 	sameAccount := callerAcct != "" && callerAcct == req.AccountID
 	isCallerRoot := strings.HasSuffix(req.PrincipalARN, ":root") && callerAcct != "" && callerAcct == extractARNAccount(req.PrincipalARN)
-	if resourceAllowDirect && (sameAccount || identityAllow || isCallerRoot) {
+	if resourceAllowDirect && (sameAccount || identityAllow || isCallerRoot || isServicePrincipal(req.PrincipalARN)) {
 		return EvalDecision{Allowed: true, MatchedSource: "resource_policy", Reason: "allowed by resource-based policy"}
 	}
 	if resourceAllowDelegated && (identityAllow || isCallerRoot) {
@@ -252,6 +252,20 @@ func extractARNAccount(arn string) string {
 	return ""
 }
 
+func lookupPolicyDoc(snap *sessionSnapshot, acctID, polARN string) (PolicyDoc, bool) {
+	if IsAWSManagedPolicyARN(polARN) {
+		if mp, ok := LookupAWSManagedPolicy(polARN); ok {
+			return mp.Document, true
+		}
+		return PolicyDoc{}, false
+	}
+	if extractARNAccount(polARN) != acctID {
+		return PolicyDoc{}, false
+	}
+	d, ok := snap.policies[polARN]
+	return d, ok
+}
+
 func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDoc, *PolicyDoc, *Principal) {
 	lookupARN := normalizePrincipalARN(principalARN)
 	p, ok := snap.principals[lookupARN]
@@ -263,10 +277,7 @@ func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDo
 		docs = append(docs, d)
 	}
 	for _, polARN := range p.AttachedPolicies {
-		if extractARNAccount(polARN) != p.AccountID {
-			continue
-		}
-		if d, ok := snap.policies[polARN]; ok {
+		if d, ok := lookupPolicyDoc(snap, p.AccountID, polARN); ok {
 			docs = append(docs, d)
 		}
 	}
@@ -276,10 +287,7 @@ func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDo
 				docs = append(docs, d)
 			}
 			for _, polARN := range g.AttachedPolicies {
-				if extractARNAccount(polARN) != p.AccountID {
-					continue
-				}
-				if d, ok := snap.policies[polARN]; ok {
+				if d, ok := lookupPolicyDoc(snap, p.AccountID, polARN); ok {
 					docs = append(docs, d)
 				}
 			}
@@ -287,9 +295,7 @@ func collectIdentityDocs(snap *sessionSnapshot, principalARN string) ([]PolicyDo
 	}
 	var boundary *PolicyDoc
 	if p.PermissionsBoundary != "" {
-		if extractARNAccount(p.PermissionsBoundary) != p.AccountID {
-			boundary = &PolicyDoc{}
-		} else if d, ok := snap.policies[p.PermissionsBoundary]; ok {
+		if d, ok := lookupPolicyDoc(snap, p.AccountID, p.PermissionsBoundary); ok {
 			b := d
 			boundary = &b
 		} else {

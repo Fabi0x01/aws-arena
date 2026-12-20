@@ -2,14 +2,20 @@ package sts
 
 import (
 	"context"
+	"crypto"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"encoding/xml"
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +24,10 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 )
+
+var roleSessionNameRE = regexp.MustCompile(`^[\w+=,.@-]{2,64}$`)
+
+const jwtClockSkewSeconds = 60
 
 type CallerIdentity struct {
 	SessionID          string
@@ -34,12 +44,30 @@ type CallerIdentity struct {
 }
 
 type Service struct {
-	db       *db.Store
-	iamStore *iam.Store
-	eval     *iam.Evaluator
+	db               *db.Store
+	iamStore         *iam.Store
+	eval             *iam.Evaluator
+	accountValidator func(ctx context.Context, sessionID, accountID string) bool
 
 	mu    sync.RWMutex
 	vault map[string]*CallerIdentity
+}
+
+// SetAccountValidator configures an optional check rejecting role assumption into suspended/inactive accounts.
+func (s *Service) SetAccountValidator(fn func(ctx context.Context, sessionID, accountID string) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.accountValidator = fn
+}
+
+func (s *Service) isAccountActive(ctx context.Context, sessionID, accountID string) bool {
+	s.mu.RLock()
+	fn := s.accountValidator
+	s.mu.RUnlock()
+	if fn == nil || accountID == "" {
+		return true
+	}
+	return fn(ctx, sessionID, accountID)
 }
 
 func NewService(d *db.Store, iamStore *iam.Store, eval *iam.Evaluator) *Service {
@@ -173,6 +201,9 @@ func (s *Service) AssumeRoleInternal(ctx context.Context, caller *CallerIdentity
 	role, err := s.iamStore.GetPrincipal(ctx, caller.SessionID, roleARN)
 	if err != nil || role == nil {
 		return nil, fmt.Errorf("role not found: %s", roleARN)
+	}
+	if !s.isAccountActive(ctx, caller.SessionID, role.AccountID) {
+		return nil, fmt.Errorf("AccessDenied: Account %s is suspended or inactive", role.AccountID)
 	}
 	ctxMap := map[string]string{}
 	if externalID != "" {
@@ -345,13 +376,24 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 			Sub string `json:"sub"`
 			Aud any    `json:"aud"`
 			Exp int64  `json:"exp"`
+			Nbf int64  `json:"nbf"`
+			Iat int64  `json:"iat"`
 		}
 		if err := json.Unmarshal(payloadBytes, &claims); err != nil || claims.Iss == "" {
 			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>Invalid JWT claims (iss required)</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
 			return true
 		}
-		if claims.Exp <= 0 || time.Now().UTC().Unix() > claims.Exp {
+		nowUnix := time.Now().UTC().Unix()
+		if claims.Exp <= 0 || nowUnix > claims.Exp+jwtClockSkewSeconds {
 			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>ExpiredTokenException</Code><Message>WebIdentityToken has expired or is missing exp</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
+		}
+		if claims.Nbf > 0 && nowUnix+jwtClockSkewSeconds < claims.Nbf {
+			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>WebIdentityToken is not yet valid (nbf)</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+			return true
+		}
+		if claims.Iat > 0 && nowUnix+jwtClockSkewSeconds < claims.Iat {
+			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>WebIdentityToken issued in the future (iat)</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
 			return true
 		}
 		role, err := s.iamStore.GetPrincipal(r.Context(), caller.SessionID, roleARN)
@@ -359,9 +401,13 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>role not found</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
 			return true
 		}
+		if !s.isAccountActive(r.Context(), caller.SessionID, role.AccountID) {
+			writeSTSXML(w, http.StatusForbidden, fmt.Sprintf(`<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>Account %s is suspended or inactive</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`, xmlEsc(role.AccountID)))
+			return true
+		}
 		u, err := url.Parse(claims.Iss)
-		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>invalid issuer URL</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+		if err != nil || u.Host == "" || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>invalid issuer URL (must use https://)</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
 			return true
 		}
 		hostPath := u.Host + strings.TrimRight(u.Path, "/")
@@ -371,9 +417,15 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 			writeSTSXML(w, http.StatusForbidden, fmt.Sprintf(`<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>OIDC provider %s not registered in account %s</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`, xmlEsc(oidcARN), xmlEsc(role.AccountID)))
 			return true
 		}
-		if regURL, rErr := url.Parse(oidcP.OIDC.URL); rErr != nil || !strings.EqualFold(regURL.Scheme, u.Scheme) {
-			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>Token issuer scheme does not match registered OIDC provider</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
+		if regURL, rErr := url.Parse(oidcP.OIDC.URL); rErr != nil || !strings.EqualFold(regURL.Scheme, "https") {
+			writeSTSXML(w, http.StatusForbidden, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>Token issuer scheme does not match registered HTTPS OIDC provider</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
 			return true
+		}
+		if oidcP.OIDC.PublicKeyPEM != "" {
+			if err := verifyRS256JWT(parts, oidcP.OIDC.PublicKeyPEM); err != nil {
+				writeSTSXML(w, http.StatusForbidden, fmt.Sprintf(`<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>%s</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`, xmlEsc(err.Error())))
+				return true
+			}
 		}
 		audStr := ""
 		var auds []string
@@ -420,6 +472,10 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 		}
 		if !iam.EvaluateFederatedTrustPolicy(role.TrustPolicy, oidcARN, "sts:AssumeRoleWithWebIdentity", ctxMap) {
 			writeSTSXML(w, http.StatusForbidden, fmt.Sprintf(`<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>Not authorized to perform sts:AssumeRoleWithWebIdentity for %s</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`, xmlEsc(roleARN)))
+			return true
+		}
+		if !roleSessionNameRE.MatchString(sessName) {
+			writeSTSXML(w, http.StatusBadRequest, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>ValidationError</Code><Message>RoleSessionName must match ^[\w+=,.@-]{2,64}$</Message></Error><RequestId>req-sts</RequestId></ErrorResponse>`)
 			return true
 		}
 		var sessPol *iam.PolicyDoc
@@ -498,4 +554,42 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 		return true
 	}
 	return false
+}
+
+func verifyRS256JWT(parts []string, pubKeyPEM string) error {
+	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return fmt.Errorf("invalid JWT header encoding")
+	}
+	var hdr struct {
+		Alg string `json:"alg"`
+	}
+	if err := json.Unmarshal(hdrBytes, &hdr); err != nil || hdr.Alg != "RS256" {
+		return fmt.Errorf("JWT alg must be RS256")
+	}
+	block, _ := pem.Decode([]byte(pubKeyPEM))
+	if block == nil {
+		return fmt.Errorf("invalid OIDC public key PEM")
+	}
+	var rsaPub *rsa.PublicKey
+	if k, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
+		var ok bool
+		rsaPub, ok = k.(*rsa.PublicKey)
+		if !ok {
+			return fmt.Errorf("OIDC public key is not RSA")
+		}
+	} else if k1, err1 := x509.ParsePKCS1PublicKey(block.Bytes); err1 == nil {
+		rsaPub = k1
+	} else {
+		return fmt.Errorf("failed parsing OIDC RSA public key")
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return fmt.Errorf("invalid JWT signature encoding")
+	}
+	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if err := rsa.VerifyPKCS1v15(rsaPub, crypto.SHA256, sum[:], sig); err != nil {
+		return fmt.Errorf("invalid JWT signature")
+	}
+	return nil
 }

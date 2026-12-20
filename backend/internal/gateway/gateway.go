@@ -263,7 +263,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Normalize bare KMS KeyId, Lambda function name, SQS QueueUrl, and wildcard-account ARNs once AccountID is known.
 	if parsed.Service == "sqs" {
-		if qURL := extractSQSQueueURLFromBody(parsed); qURL != "" {
+		if qURL := extractSQSQueueURLFromBody(parsed, r); qURL != "" {
 			qReg, qAcct, qName := parseSQSQueueURL(qURL, parsed.Region, caller.AccountID)
 			if qName != "" {
 				qARN := fmt.Sprintf("arn:aws:sqs:%s:%s:%s", qReg, qAcct, qName)
@@ -288,6 +288,24 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else if strings.Contains(resARN, ":*:") {
 			parsed.ResourceARNs[i] = strings.Replace(resARN, ":*:", ":"+caller.AccountID+":", 1)
 		}
+	}
+
+	// Reject calls from suspended/inactive member accounts.
+	g.mu.RLock()
+	acctValFn := g.accountValidator
+	g.mu.RUnlock()
+	if acctValFn != nil && caller.AccountID != "" && caller.AccountID != sess.AccountID && !acctValFn(r.Context(), sess.ID, caller.AccountID) {
+		errCode := "AccessDenied"
+		if parsed.Protocol == "json-1.1" {
+			errCode = "AccessDeniedException"
+		}
+		recordAudit(r.Context(), g.store, AuditEvent{
+			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
+			SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+		})
+		writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "Account "+caller.AccountID+" is suspended or inactive")
+		return
 	}
 
 	// Undeclared-region guard (exempt global Route 53 and WAFv2 CLOUDFRONT signed in us-east-1).
@@ -333,6 +351,20 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, resARN := range parsed.ResourceARNs {
 			targetAcct := extractTargetAccount(resARN, caller.AccountID, s3OwnerFn)
+			if acctValFn != nil && parsed.Service != "organizations" && parsed.Service != "controltower" &&
+				targetAcct != "" && targetAcct != sess.AccountID && targetAcct != caller.AccountID && !acctValFn(r.Context(), sess.ID, targetAcct) {
+				errCode := "AccessDenied"
+				if parsed.Protocol == "json-1.1" {
+					errCode = "AccessDeniedException"
+				}
+				recordAudit(r.Context(), g.store, AuditEvent{
+					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
+					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+				})
+				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "Target account "+targetAcct+" is suspended or inactive")
+				return
+			}
 			dec := g.eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
 				AccountID:           targetAcct,
 				ManagementAccountID: mgmtAcct,
@@ -640,6 +672,190 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
+	if p.Service == "secretsmanager" {
+		switch p.Operation {
+		case "PutResourcePolicy":
+			var body struct {
+				SecretId       string `json:"SecretId"`
+				ResourcePolicy string `json:"ResourcePolicy"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil && body.SecretId != "" && body.ResourcePolicy != "" {
+				secARN := body.SecretId
+				if !strings.HasPrefix(secARN, "arn:") {
+					secARN = fmt.Sprintf("arn:aws:secretsmanager:%s:%s:secret:%s", p.Region, accountID, body.SecretId)
+				}
+				var doc iam.PolicyDoc
+				if json.Unmarshal([]byte(body.ResourcePolicy), &doc) == nil {
+					ctx := r.Context()
+					return false, func() {
+						_ = g.iamStore.SetResourcePolicy(ctx, sid, secARN, doc)
+						g.eval.Invalidate(sid)
+					}
+				}
+			}
+		case "DeleteResourcePolicy":
+			var body struct {
+				SecretId string `json:"SecretId"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil && body.SecretId != "" {
+				secARN := body.SecretId
+				if !strings.HasPrefix(secARN, "arn:") {
+					secARN = fmt.Sprintf("arn:aws:secretsmanager:%s:%s:secret:%s", p.Region, accountID, body.SecretId)
+				}
+				ctx := r.Context()
+				return false, func() {
+					_ = g.iamStore.DeleteResourcePolicy(ctx, sid, secARN)
+					g.eval.Invalidate(sid)
+				}
+			}
+		}
+	}
+	if p.Service == "events" {
+		switch p.Operation {
+		case "PutPermission":
+			var body struct {
+				EventBusName string `json:"EventBusName"`
+				Policy       string `json:"Policy"`
+				StatementId  string `json:"StatementId"`
+				Action       string `json:"Action"`
+				Principal    string `json:"Principal"`
+				Condition    struct {
+					Type  string `json:"Type"`
+					Key   string `json:"Key"`
+					Value string `json:"Value"`
+				} `json:"Condition"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil {
+				busName := body.EventBusName
+				if busName == "" {
+					busName = "default"
+				}
+				busARN := busName
+				if !strings.HasPrefix(busARN, "arn:") {
+					busARN = fmt.Sprintf("arn:aws:events:%s:%s:event-bus/%s", p.Region, accountID, busName)
+				}
+				if body.Policy != "" {
+					var doc iam.PolicyDoc
+					if json.Unmarshal([]byte(body.Policy), &doc) == nil {
+						ctx := r.Context()
+						return false, func() {
+							_ = g.iamStore.SetResourcePolicy(ctx, sid, busARN, doc)
+							g.eval.Invalidate(sid)
+						}
+					}
+				} else if body.StatementId != "" {
+					act := body.Action
+					if act == "" {
+						act = "events:PutEvents"
+					}
+					st := iam.Statement{
+						Sid:       body.StatementId,
+						Effect:    "Allow",
+						Principal: map[string]any{"AWS": body.Principal},
+						Action:    iam.StringOrSlice{act},
+						Resource:  iam.StringOrSlice{busARN},
+					}
+					if body.Condition.Type != "" && body.Condition.Key != "" {
+						st.Condition = map[string]map[string]any{
+							body.Condition.Type: {body.Condition.Key: body.Condition.Value},
+						}
+					}
+					ctx := r.Context()
+					return false, func() {
+						doc, _ := g.iamStore.GetResourcePolicy(ctx, sid, busARN)
+						if doc == nil {
+							doc = &iam.PolicyDoc{Version: "2012-10-17"}
+						}
+						kept := make([]iam.Statement, 0, len(doc.Statement)+1)
+						for _, existing := range doc.Statement {
+							if existing.Sid != st.Sid {
+								kept = append(kept, existing)
+							}
+						}
+						doc.Statement = append(kept, st)
+						_ = g.iamStore.SetResourcePolicy(ctx, sid, busARN, *doc)
+						g.eval.Invalidate(sid)
+					}
+				}
+			}
+		case "RemovePermission":
+			var body struct {
+				EventBusName         string `json:"EventBusName"`
+				StatementId          string `json:"StatementId"`
+				RemoveAllPermissions bool   `json:"RemoveAllPermissions"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil {
+				busName := body.EventBusName
+				if busName == "" {
+					busName = "default"
+				}
+				busARN := busName
+				if !strings.HasPrefix(busARN, "arn:") {
+					busARN = fmt.Sprintf("arn:aws:events:%s:%s:event-bus/%s", p.Region, accountID, busName)
+				}
+				ctx := r.Context()
+				if body.RemoveAllPermissions {
+					return false, func() {
+						_ = g.iamStore.DeleteResourcePolicy(ctx, sid, busARN)
+						g.eval.Invalidate(sid)
+					}
+				}
+				if body.StatementId != "" {
+					return false, func() {
+						doc, _ := g.iamStore.GetResourcePolicy(ctx, sid, busARN)
+						if doc == nil {
+							return
+						}
+						kept := make([]iam.Statement, 0, len(doc.Statement))
+						for _, existing := range doc.Statement {
+							if existing.Sid != body.StatementId {
+								kept = append(kept, existing)
+							}
+						}
+						if len(kept) == 0 {
+							_ = g.iamStore.DeleteResourcePolicy(ctx, sid, busARN)
+						} else {
+							doc.Statement = kept
+							_ = g.iamStore.SetResourcePolicy(ctx, sid, busARN, *doc)
+						}
+						g.eval.Invalidate(sid)
+					}
+				}
+			}
+		}
+	}
+	if p.Service == "logs" {
+		switch p.Operation {
+		case "PutResourcePolicy":
+			var body struct {
+				PolicyName     string `json:"policyName"`
+				PolicyDocument string `json:"policyDocument"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil && body.PolicyName != "" && body.PolicyDocument != "" {
+				polARN := fmt.Sprintf("arn:aws:logs:%s:%s:resource-policy:%s", p.Region, accountID, body.PolicyName)
+				var doc iam.PolicyDoc
+				if json.Unmarshal([]byte(body.PolicyDocument), &doc) == nil {
+					ctx := r.Context()
+					return false, func() {
+						_ = g.iamStore.SetResourcePolicy(ctx, sid, polARN, doc)
+						g.eval.Invalidate(sid)
+					}
+				}
+			}
+		case "DeleteResourcePolicy":
+			var body struct {
+				PolicyName string `json:"policyName"`
+			}
+			if json.Unmarshal(p.RawBody, &body) == nil && body.PolicyName != "" {
+				polARN := fmt.Sprintf("arn:aws:logs:%s:%s:resource-policy:%s", p.Region, accountID, body.PolicyName)
+				ctx := r.Context()
+				return false, func() {
+					_ = g.iamStore.DeleteResourcePolicy(ctx, sid, polARN)
+					g.eval.Invalidate(sid)
+				}
+			}
+		}
+	}
 	return false, nil
 }
 
@@ -662,7 +878,7 @@ func parseFormOrQuery(p *ParsedRequest, r *http.Request) (url.Values, error) {
 	return url.ParseQuery(r.URL.RawQuery)
 }
 
-func extractSQSQueueURLFromBody(p *ParsedRequest) string {
+func extractSQSQueueURLFromBody(p *ParsedRequest, r *http.Request) string {
 	if p.Protocol == "json-1.1" {
 		var body struct {
 			QueueUrl string `json:"QueueUrl"`
@@ -672,7 +888,7 @@ func extractSQSQueueURLFromBody(p *ParsedRequest) string {
 		}
 		return ""
 	}
-	if vals, err := url.ParseQuery(string(p.RawBody)); err == nil {
+	if vals, err := parseFormOrQuery(p, r); err == nil {
 		return vals.Get("QueueUrl")
 	}
 	return ""

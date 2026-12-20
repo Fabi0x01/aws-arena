@@ -295,8 +295,12 @@ func main() {
 	ecsSvc.SetSCPLookup(scpLookup)
 	eksSvc.SetSCPLookup(scpLookup)
 	acctValidator := func(vctx context.Context, sid, acctID string) bool {
-		return orgsStore.AccountExists(vctx, sid, acctID)
+		if sess := sm.Active(); sess != nil && sess.ID == sid && acctID == sess.AccountID {
+			return true
+		}
+		return orgsStore.AccountActive(vctx, sid, acctID)
 	}
+	stsSvc.SetAccountValidator(acctValidator)
 	respTransform := func(tctx context.Context, p *gateway.ParsedRequest, sid, acctID string, status int, body []byte) []byte {
 		body = route53.TransformACMResponse(tctx, route53Svc, p, sid, acctID, status, body)
 		body = efsmt.TransformEFSResponse(tctx, efsmtSvc, p, sid, acctID, status, body)

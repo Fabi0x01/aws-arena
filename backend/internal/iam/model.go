@@ -77,6 +77,7 @@ type OIDCProviderData struct {
 	URL            string   `json:"url"`
 	ClientIDList   []string `json:"client_id_list,omitempty"`
 	ThumbprintList []string `json:"thumbprint_list,omitempty"`
+	PublicKeyPEM   string   `json:"public_key_pem,omitempty"`
 	CreatedAt      string   `json:"created_at"`
 }
 

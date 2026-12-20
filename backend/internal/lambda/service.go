@@ -501,10 +501,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		var req struct {
-			StatementId string `json:"StatementId"`
-			Action      string `json:"Action"`
-			Principal   string `json:"Principal"`
-			SourceArn   string `json:"SourceArn"`
+			StatementId   string `json:"StatementId"`
+			Action        string `json:"Action"`
+			Principal     string `json:"Principal"`
+			SourceArn     string `json:"SourceArn"`
+			SourceAccount string `json:"SourceAccount"`
 		}
 		if err := json.Unmarshal(p.RawBody, &req); err != nil {
 			writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
@@ -526,6 +527,16 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		if strings.HasPrefix(req.Principal, "arn:") || len(req.Principal) == 12 {
 			st.Principal = map[string]any{"AWS": req.Principal}
+		}
+		cond := map[string]map[string]any{}
+		if req.SourceArn != "" {
+			cond["ArnLike"] = map[string]any{"AWS:SourceArn": req.SourceArn}
+		}
+		if req.SourceAccount != "" {
+			cond["StringEquals"] = map[string]any{"AWS:SourceAccount": req.SourceAccount}
+		}
+		if len(cond) > 0 {
+			st.Condition = cond
 		}
 		doc.Statement = append(doc.Statement, st)
 		if s.iamStore != nil {
