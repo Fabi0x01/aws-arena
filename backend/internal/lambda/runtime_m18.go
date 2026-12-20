@@ -55,6 +55,16 @@ func (s *Service) acquireSessionAsync(sid string) (context.Context, *sync.WaitGr
 	return ctx, s.sessionWGs[sid], true
 }
 
+// ClearStopped clears the stopped guard for sid on both the service and its warm container pool.
+func (s *Service) ClearStopped(sid string) {
+	s.asyncMu.Lock()
+	delete(s.stoppedSessions, sid)
+	s.asyncMu.Unlock()
+	if s.pool != nil {
+		s.pool.ClearStopped(sid)
+	}
+}
+
 // StopSession cancels all in-flight async Lambda invocations and waits for them to drain.
 func (s *Service) StopSession(sid string) {
 	s.asyncMu.Lock()

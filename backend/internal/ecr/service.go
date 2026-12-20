@@ -124,7 +124,9 @@ func (s *Service) lookupToken(tok string) (authTokenEntry, bool) {
 	return entry, true
 }
 
-func (s *Service) StopSession(_ context.Context, sid string) error {
+// PauseSession clears in-memory auth tokens and upload ownership for sid without deleting
+// pushed registry blobs under data/ecr/<sid>.
+func (s *Service) PauseSession(sid string) {
 	s.tokensMu.Lock()
 	for k, v := range s.tokens {
 		if v.SessionID == sid {
@@ -139,6 +141,10 @@ func (s *Service) StopSession(_ context.Context, sid string) error {
 		}
 	}
 	s.uploadMu.Unlock()
+}
+
+func (s *Service) StopSession(_ context.Context, sid string) error {
+	s.PauseSession(sid)
 	if sid == "" || strings.Contains(sid, "..") || strings.ContainsAny(sid, `/\`) {
 		return nil
 	}

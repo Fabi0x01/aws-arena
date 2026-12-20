@@ -1301,6 +1301,52 @@ func (s *Service) ActiveSGMembers(ctx context.Context, sid, acctID string) map[s
 	return out
 }
 
+// ClearStopped clears the stopped guard for sid so EKS operations can resume.
+func (s *Service) ClearStopped(sid string) {
+	s.mu.Lock()
+	delete(s.stopped, sid)
+	s.mu.Unlock()
+}
+
+// SweepOrphansProtected deletes any arena-* kind clusters that do not belong to any session ID in protectedSIDs.
+func (s *Service) SweepOrphansProtected(ctx context.Context, protectedSIDs map[string]bool) error {
+	if s.driver == nil {
+		return nil
+	}
+	managed, err := s.driver.ListManagedClusters(ctx)
+	if err != nil {
+		return err
+	}
+	keepPrefixes := make([]string, 0, len(protectedSIDs))
+	for sid, keep := range protectedSIDs {
+		if !keep || sid == "" {
+			continue
+		}
+		shortSID := sanitizeDNSLabel(sid)
+		if len(shortSID) > 8 {
+			shortSID = shortSID[:8]
+		}
+		keepPrefixes = append(keepPrefixes, "arena-"+shortSID+"-")
+	}
+	var firstErr error
+	for _, k := range managed {
+		skip := false
+		for _, pfx := range keepPrefixes {
+			if strings.HasPrefix(k, pfx) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		if dErr := s.driver.DeleteCluster(ctx, k); dErr != nil && firstErr == nil {
+			firstErr = dErr
+		}
+	}
+	return firstErr
+}
+
 // StopSession deletes every kind cluster belonging to sid and removes its kind Docker network.
 func (s *Service) StopSession(ctx context.Context, sid string) error {
 	s.mu.Lock()

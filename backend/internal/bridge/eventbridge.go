@@ -58,6 +58,195 @@ type ebSchedule struct {
 	firedOnce          bool
 }
 
+type persistedEBRule struct {
+	Name               string              `json:"name"`
+	EventBusName       string              `json:"event_bus_name"`
+	ARN                string              `json:"arn"`
+	AccountID          string              `json:"account_id"`
+	Region             string              `json:"region"`
+	EventPattern       string              `json:"event_pattern,omitempty"`
+	ScheduleExpression string              `json:"schedule_expression,omitempty"`
+	State              string              `json:"state"`
+	Targets            map[string]ebTarget `json:"targets,omitempty"`
+	LastFired          string              `json:"last_fired,omitempty"`
+}
+
+type persistedEBSchedule struct {
+	Name               string   `json:"name"`
+	GroupName          string   `json:"group_name"`
+	ARN                string   `json:"arn"`
+	AccountID          string   `json:"account_id"`
+	Region             string   `json:"region"`
+	ScheduleExpression string   `json:"schedule_expression"`
+	State              string   `json:"state"`
+	Target             ebTarget `json:"target"`
+	LastFired          string   `json:"last_fired,omitempty"`
+	FiredOnce          bool     `json:"fired_once,omitempty"`
+}
+
+func cloneEBRule(r *ebRule) persistedEBRule {
+	targets := make(map[string]ebTarget, len(r.Targets))
+	for k, v := range r.Targets {
+		targets[k] = v
+	}
+	var lf string
+	if !r.lastFired.IsZero() {
+		lf = r.lastFired.UTC().Format(time.RFC3339Nano)
+	}
+	return persistedEBRule{
+		Name:               r.Name,
+		EventBusName:       r.EventBusName,
+		ARN:                r.ARN,
+		AccountID:          r.AccountID,
+		Region:             r.Region,
+		EventPattern:       r.EventPattern,
+		ScheduleExpression: r.ScheduleExpression,
+		State:              r.State,
+		Targets:            targets,
+		LastFired:          lf,
+	}
+}
+
+func cloneEBSchedule(s *ebSchedule) persistedEBSchedule {
+	var lf string
+	if !s.lastFired.IsZero() {
+		lf = s.lastFired.UTC().Format(time.RFC3339Nano)
+	}
+	return persistedEBSchedule{
+		Name:               s.Name,
+		GroupName:          s.GroupName,
+		ARN:                s.ARN,
+		AccountID:          s.AccountID,
+		Region:             s.Region,
+		ScheduleExpression: s.ScheduleExpression,
+		State:              s.State,
+		Target:             s.Target,
+		LastFired:          lf,
+		FiredOnce:          s.FiredOnceOrFalse(),
+	}
+}
+
+func (s *ebSchedule) FiredOnceOrFalse() bool {
+	if s == nil {
+		return false
+	}
+	return s.firedOnce
+}
+
+func (m *Manager) persistBridgeState(sid, kind, key string, val any) {
+	store := m.getStore()
+	if store == nil || sid == "" {
+		return
+	}
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return
+	}
+	_, _ = store.DB().Exec(
+		`INSERT INTO bridge_state (session_id, kind, key, data_json, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(session_id, kind, key) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at`,
+		sid, kind, key, string(raw), m.now().Format(time.RFC3339),
+	)
+}
+
+func (m *Manager) deleteBridgeState(sid, kind, key string) {
+	store := m.getStore()
+	if store == nil || sid == "" {
+		return
+	}
+	_, _ = store.DB().Exec(`DELETE FROM bridge_state WHERE session_id = ? AND kind = ? AND key = ?`, sid, kind, key)
+}
+
+func (m *Manager) loadSessionState(sid string) {
+	store := m.getStore()
+	if store == nil || sid == "" {
+		return
+	}
+	rows, err := store.ReadDB().Query(
+		`SELECT kind, key, data_json FROM bridge_state WHERE session_id = ?`,
+		sid,
+	)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	rules := make(map[string]*ebRule)
+	scheds := make(map[string]*ebSchedule)
+	for rows.Next() {
+		var kind, key, raw string
+		if err := rows.Scan(&kind, &key, &raw); err != nil {
+			continue
+		}
+		switch kind {
+		case "eb_rule":
+			var p persistedEBRule
+			if json.Unmarshal([]byte(raw), &p) != nil {
+				continue
+			}
+			targets := p.Targets
+			if targets == nil {
+				targets = make(map[string]ebTarget)
+			}
+			var lf time.Time
+			if p.LastFired != "" {
+				if t, err := time.Parse(time.RFC3339Nano, p.LastFired); err == nil {
+					lf = t.UTC()
+				}
+			}
+			rules[key] = &ebRule{
+				Name:               p.Name,
+				EventBusName:       p.EventBusName,
+				ARN:                p.ARN,
+				AccountID:          p.AccountID,
+				Region:             p.Region,
+				EventPattern:       p.EventPattern,
+				ScheduleExpression: p.ScheduleExpression,
+				State:              p.State,
+				Targets:            targets,
+				lastFired:          lf,
+			}
+		case "eb_schedule":
+			var p persistedEBSchedule
+			if json.Unmarshal([]byte(raw), &p) != nil {
+				continue
+			}
+			var lf time.Time
+			if p.LastFired != "" {
+				if t, err := time.Parse(time.RFC3339Nano, p.LastFired); err == nil {
+					lf = t.UTC()
+				}
+			}
+			scheds[key] = &ebSchedule{
+				Name:               p.Name,
+				GroupName:          p.GroupName,
+				ARN:                p.ARN,
+				AccountID:          p.AccountID,
+				Region:             p.Region,
+				ScheduleExpression: p.ScheduleExpression,
+				State:              p.State,
+				Target:             p.Target,
+				lastFired:          lf,
+				firedOnce:          p.FiredOnce,
+			}
+		}
+	}
+
+	m.mu.Lock()
+	for k, r := range rules {
+		if _, exists := m.ebRules[k]; !exists {
+			m.ebRules[k] = r
+		}
+	}
+	for k, s := range scheds {
+		if _, exists := m.ebSchedules[k]; !exists {
+			m.ebSchedules[k] = s
+		}
+	}
+	m.mu.Unlock()
+}
+
 func ebRuleKey(sid, acct, reg, bus, name string) string {
 	if bus == "" {
 		bus = "default"
@@ -139,7 +328,7 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 			targets = existing.Targets
 			lastFired = existing.lastFired
 		}
-		m.ebRules[key] = &ebRule{
+		rule := &ebRule{
 			Name:               req.Name,
 			EventBusName:       bus,
 			ARN:                ruleARN,
@@ -151,7 +340,10 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 			Targets:            targets,
 			lastFired:          lastFired,
 		}
+		m.ebRules[key] = rule
+		snap := cloneEBRule(rule)
 		m.mu.Unlock()
+		m.persistBridgeState(sid, "eb_rule", key, snap)
 
 	case "DeleteRule":
 		var req struct {
@@ -161,9 +353,11 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 		if json.Unmarshal(ev.ReqBody, &req) != nil || req.Name == "" {
 			return
 		}
+		key := ebRuleKey(sid, acct, reg, normalizeBusName(req.EventBusName), req.Name)
 		m.mu.Lock()
-		delete(m.ebRules, ebRuleKey(sid, acct, reg, normalizeBusName(req.EventBusName), req.Name))
+		delete(m.ebRules, key)
 		m.mu.Unlock()
+		m.deleteBridgeState(sid, "eb_rule", key)
 
 	case "EnableRule", "DisableRule":
 		var req struct {
@@ -177,11 +371,18 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 		if ev.Operation == "DisableRule" {
 			state = "DISABLED"
 		}
+		key := ebRuleKey(sid, acct, reg, normalizeBusName(req.EventBusName), req.Name)
+		var snap *persistedEBRule
 		m.mu.Lock()
-		if rule, ok := m.ebRules[ebRuleKey(sid, acct, reg, normalizeBusName(req.EventBusName), req.Name)]; ok {
+		if rule, ok := m.ebRules[key]; ok {
 			rule.State = state
+			cp := cloneEBRule(rule)
+			snap = &cp
 		}
 		m.mu.Unlock()
+		if snap != nil {
+			m.persistBridgeState(sid, "eb_rule", key, *snap)
+		}
 
 	case "PutTargets":
 		var req struct {
@@ -216,7 +417,9 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 				rule.Targets[t.ID] = t
 			}
 		}
+		snap := cloneEBRule(rule)
 		m.mu.Unlock()
+		m.persistBridgeState(sid, "eb_rule", key, snap)
 
 	case "RemoveTargets":
 		var req struct {
@@ -227,13 +430,20 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 		if json.Unmarshal(ev.ReqBody, &req) != nil || req.Rule == "" {
 			return
 		}
+		key := ebRuleKey(sid, acct, reg, normalizeBusName(req.EventBusName), req.Rule)
+		var snap *persistedEBRule
 		m.mu.Lock()
-		if rule, ok := m.ebRules[ebRuleKey(sid, acct, reg, normalizeBusName(req.EventBusName), req.Rule)]; ok {
+		if rule, ok := m.ebRules[key]; ok {
 			for _, id := range req.Ids {
 				delete(rule.Targets, id)
 			}
+			cp := cloneEBRule(rule)
+			snap = &cp
 		}
 		m.mu.Unlock()
+		if snap != nil {
+			m.persistBridgeState(sid, "eb_rule", key, *snap)
+		}
 
 	case "PutEvents":
 		var req struct {
@@ -387,7 +597,7 @@ func (m *Manager) handleSchedulerPostResponse(ev gateway.PostResponseEvent) {
 				lastFired = existing.lastFired
 			}
 		}
-		m.ebSchedules[key] = &ebSchedule{
+		sched := &ebSchedule{
 			Name:               name,
 			GroupName:          group,
 			ARN:                schedARN,
@@ -405,12 +615,17 @@ func (m *Manager) handleSchedulerPostResponse(ev gateway.PostResponseEvent) {
 			lastFired: lastFired,
 			firedOnce: firedOnce,
 		}
+		m.ebSchedules[key] = sched
+		snap := cloneEBSchedule(sched)
 		m.mu.Unlock()
+		m.persistBridgeState(sid, "eb_schedule", key, snap)
 
 	case "DeleteSchedule":
+		key := ebScheduleKey(sid, acct, reg, group, name)
 		m.mu.Lock()
-		delete(m.ebSchedules, ebScheduleKey(sid, acct, reg, group, name))
+		delete(m.ebSchedules, key)
 		m.mu.Unlock()
+		m.deleteBridgeState(sid, "eb_schedule", key)
 	}
 }
 
@@ -487,6 +702,12 @@ func (m *Manager) TickSchedules(ctx context.Context, sid string, now time.Time) 
 		payload      []byte
 	}
 	var jobs []fireJob
+	type stateSnap struct {
+		kind string
+		key  string
+		val  any
+	}
+	var snaps []stateSnap
 
 	m.mu.Lock()
 	prefix := sid + "|"
@@ -500,6 +721,7 @@ func (m *Manager) TickSchedules(ctx context.Context, sid string, now time.Time) 
 		}
 		_ = oneShot
 		rule.lastFired = now
+		snaps = append(snaps, stateSnap{kind: "eb_rule", key: k, val: cloneEBRule(rule)})
 		targets := make([]ebTarget, 0, len(rule.Targets))
 		for _, t := range rule.Targets {
 			targets = append(targets, t)
@@ -537,6 +759,7 @@ func (m *Manager) TickSchedules(ctx context.Context, sid string, now time.Time) 
 		if oneShot {
 			sched.firedOnce = true
 		}
+		snaps = append(snaps, stateSnap{kind: "eb_schedule", key: k, val: cloneEBSchedule(sched)})
 		payload, _ := json.Marshal(map[string]any{
 			"version":     "0",
 			"id":          newEventID(),
@@ -559,6 +782,10 @@ func (m *Manager) TickSchedules(ctx context.Context, sid string, now time.Time) 
 		})
 	}
 	m.mu.Unlock()
+
+	for _, sn := range snaps {
+		m.persistBridgeState(sid, sn.kind, sn.key, sn.val)
+	}
 
 	for _, j := range jobs {
 		job := j

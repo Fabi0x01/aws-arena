@@ -41,17 +41,41 @@ type ContainerSpec struct {
 	PortBindings map[string]string // containerPort (e.g. "5432/tcp") -> hostAddr ("127.0.0.1:15432")
 }
 
+// ContainerInfo describes runtime state and metadata returned by InspectContainer.
+type ContainerInfo struct {
+	ID       string
+	Name     string
+	Image    string
+	Running  bool
+	Paused   bool
+	ExitCode int
+	Labels   map[string]string
+	Env      []string
+	Networks map[string]string // network name -> IPv4 address
+}
+
+// LabeledResource pairs a Docker resource ID/name with its labels.
+type LabeledResource struct {
+	ID     string
+	Labels map[string]string
+}
+
 // Client abstracts Docker Engine operations for testability.
 type Client interface {
 	RunContainer(ctx context.Context, spec ContainerSpec) (string, error)
 	StopContainer(ctx context.Context, idOrName string) error
 	StartContainer(ctx context.Context, idOrName string) error
 	RestartContainer(ctx context.Context, idOrName string) error
+	PauseContainer(ctx context.Context, idOrName string) error
+	UnpauseContainer(ctx context.Context, idOrName string) error
+	InspectContainer(ctx context.Context, idOrName string) (*ContainerInfo, error)
 	StopRemoveContainer(ctx context.Context, idOrName string) error
 	CommitContainer(ctx context.Context, idOrName, repoTag string, labels map[string]string) (string, error)
 	RemoveImage(ctx context.Context, idOrTag string, force bool) error
 	ListImagesByLabel(ctx context.Context, key, val string) ([]string, error)
+	ListImagesByLabelWithLabels(ctx context.Context, key, val string) ([]LabeledResource, error)
 	EnsureNetwork(ctx context.Context, name, subnet string, internal bool, labels map[string]string) (string, error)
+	InspectNetworkSubnet(ctx context.Context, nameOrID string) (string, error)
 	RemoveNetwork(ctx context.Context, idOrName string) error
 	ConnectNetwork(ctx context.Context, netID, containerID, ip string) error
 	DisconnectNetwork(ctx context.Context, netID, containerID string) error
@@ -62,6 +86,7 @@ type Client interface {
 	ExecInteractive(ctx context.Context, containerID string, cmd, env []string, rows, cols int) (PTYSession, error)
 	ResizeExec(ctx context.Context, execID string, rows, cols int) error
 	ListByLabel(ctx context.Context, key, val string) (containers, networks, volumes []string, err error)
+	ListResourcesByLabel(ctx context.Context, key, val string) (containers, networks, volumes []LabeledResource, err error)
 	HostBridgeCIDRs(ctx context.Context) ([]string, error)
 	ContainerPID(ctx context.Context, idOrName string) (int, error)
 	CopyFromContainer(ctx context.Context, idOrName, path string) ([]byte, error)

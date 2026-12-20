@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ecs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
@@ -95,6 +96,7 @@ type Manager struct {
 	nowFn               func() time.Time
 
 	mu             sync.Mutex
+	store          *db.Store
 	onStateChange  func(sessionID, accountID, region, service, op string)
 	sessions       map[string]*sessionState
 	stopping       map[string]*sessionState
@@ -150,6 +152,19 @@ func (m *Manager) now() time.Time {
 	return m.nowFn().UTC()
 }
 
+// SetStore configures an optional SQLite store for persisting EventBridge rules and schedules.
+func (m *Manager) SetStore(s *db.Store) {
+	m.mu.Lock()
+	m.store = s
+	m.mu.Unlock()
+}
+
+func (m *Manager) getStore() *db.Store {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.store
+}
+
 // SetOnStateChange registers an optional callback invoked outside locks when an alarm changes state or S3/EventBridge dispatches.
 func (m *Manager) SetOnStateChange(fn func(sessionID, accountID, region, service, op string)) {
 	m.mu.Lock()
@@ -172,6 +187,7 @@ func (m *Manager) StartSession(sid string) {
 	if sid == "" {
 		return
 	}
+	m.loadSessionState(sid)
 	m.mu.Lock()
 	if existing, ok := m.sessions[sid]; ok && !existing.stopped {
 		m.mu.Unlock()
@@ -233,6 +249,38 @@ func (m *Manager) StartSession(sid string) {
 	}()
 }
 
+// PauseSession stops background goroutines for sid and waits for them to exit
+// WITHOUT deleting persisted bridge_state rows or wiping rule/schedule metadata.
+func (m *Manager) PauseSession(sid string) {
+	if sid == "" {
+		return
+	}
+	m.mu.Lock()
+	ss := m.sessions[sid]
+	if ss != nil {
+		ss.stopped = true
+		ss.cancel()
+		delete(m.sessions, sid)
+		m.stopping[sid] = ss
+	} else {
+		ss = m.stopping[sid]
+	}
+	m.mu.Unlock()
+
+	if ss != nil {
+		ss.stopOnce.Do(func() {
+			ss.wg.Wait()
+			close(ss.done)
+			m.mu.Lock()
+			if m.stopping[sid] == ss {
+				delete(m.stopping, sid)
+			}
+			m.mu.Unlock()
+		})
+		<-ss.done
+	}
+}
+
 // StopSession cancels all goroutines for sid, waits for them to exit, and clears all per-session caches.
 // Concurrent calls wait on the active session's done channel so drain is guaranteed before returning.
 func (m *Manager) StopSession(sid string) {
@@ -275,7 +323,12 @@ func (m *Manager) StopSession(sid string) {
 			delete(m.dispatchLimits, k)
 		}
 	}
+	store := m.store
 	m.mu.Unlock()
+
+	if store != nil {
+		_, _ = store.DB().Exec(`DELETE FROM bridge_state WHERE session_id = ?`, sid)
+	}
 
 	if ss != nil {
 		ss.stopOnce.Do(func() {

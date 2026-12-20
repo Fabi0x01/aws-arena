@@ -140,6 +140,78 @@ func (r *Reconciler) SetTunnelToken(sessionID, token string) {
 	r.tunnelTokens[sessionID] = token
 }
 
+// ClearStopped clears the stopped guard for sessionID so reconciles can resume.
+func (r *Reconciler) ClearStopped(sessionID string) {
+	r.mu.Lock()
+	delete(r.stopped, sessionID)
+	r.mu.Unlock()
+}
+
+func isPausableRole(role string) bool {
+	return role == "vpc-router" || role == "router" || role == "ec2"
+}
+
+// PauseSession blocks new reconciliations for sessionID and pauses all vpc-router and ec2
+// containers belonging to sessionID without removing any containers, networks, volumes, or images.
+func (r *Reconciler) PauseSession(ctx context.Context, sessionID string) error {
+	r.mu.Lock()
+	r.stopped[sessionID] = true
+	r.mu.Unlock()
+	r.reconcileMu.Lock()
+	defer r.reconcileMu.Unlock()
+
+	ctrs, _, _, err := r.docker.ListResourcesByLabel(ctx, "aws-arena.session", sessionID)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, ctr := range ctrs {
+		if !isPausableRole(ctr.Labels["aws-arena.role"]) {
+			continue
+		}
+		if err := r.docker.PauseContainer(ctx, ctr.ID); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// ResumeSession clears the stopped guard for sessionID and unpauses or starts existing
+// vpc-router and ec2 containers belonging to sessionID.
+func (r *Reconciler) ResumeSession(ctx context.Context, sessionID string) error {
+	r.ClearStopped(sessionID)
+	r.reconcileMu.Lock()
+	defer r.reconcileMu.Unlock()
+
+	ctrs, _, _, err := r.docker.ListResourcesByLabel(ctx, "aws-arena.session", sessionID)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, ctr := range ctrs {
+		if !isPausableRole(ctr.Labels["aws-arena.role"]) {
+			continue
+		}
+		info, iErr := r.docker.InspectContainer(ctx, ctr.ID)
+		if iErr != nil {
+			if firstErr == nil {
+				firstErr = iErr
+			}
+			continue
+		}
+		if info.Paused {
+			if uErr := r.docker.UnpauseContainer(ctx, ctr.ID); uErr != nil && firstErr == nil {
+				firstErr = uErr
+			}
+		} else if !info.Running {
+			if sErr := r.docker.StartContainer(ctx, ctr.ID); sErr != nil && firstErr == nil {
+				firstErr = sErr
+			}
+		}
+	}
+	return firstErr
+}
+
 // RouterMgmtIP returns the cached aws-arena-mgmt IP for (sessionID, vpcID), if discovered.
 func (r *Reconciler) RouterMgmtIP(sessionID, vpcID string) string {
 	r.mu.RLock()

@@ -347,6 +347,173 @@ func (s *Service) clearSessionTokens(sid string) {
 	s.credsMu.Unlock()
 }
 
+// PauseSession cancels reconciler/log shippers and pauses running ECS task containers for sid
+// without removing containers or persisted cred/meta tokens.
+func (s *Service) PauseSession(ctx context.Context, sid string) error {
+	s.mu.Lock()
+	s.stopped[sid] = true
+	cancel := s.reconciler[sid]
+	delete(s.reconciler, sid)
+	delete(s.nudgeCh, sid)
+	var shipCancels []context.CancelFunc
+	for k, c := range s.shippers {
+		if strings.HasPrefix(k, sid+"|") {
+			shipCancels = append(shipCancels, c)
+			delete(s.shippers, k)
+		}
+	}
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	for _, c := range shipCancels {
+		c()
+	}
+	s.clearSessionTokens(sid)
+	lk := s.sessionRecLock(sid)
+	lk.Lock()
+	defer lk.Unlock()
+	s.clearSessionTokens(sid)
+
+	tasks, _ := s.store.ListTasks(ctx, sid, "")
+	var firstErr error
+	for _, t := range tasks {
+		if t.LastStatus == "STOPPED" {
+			continue
+		}
+		for _, cid := range t.ContainerIDs {
+			if err := s.docker.PauseContainer(ctx, cid); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// ResumeSession clears the stopped guard for sid, unpauses/rechecks task containers,
+// rehydrates taskMeta and taskCreds for RUNNING tasks, restarts log shippers, and restarts
+// the service reconciler loop.
+func (s *Service) ResumeSession(ctx context.Context, sid string) error {
+	s.mu.Lock()
+	delete(s.stopped, sid)
+	s.mu.Unlock()
+
+	lk := s.sessionRecLock(sid)
+	lk.Lock()
+	tasks, _ := s.store.ListTasks(ctx, sid, "")
+	var firstErr error
+	for i := range tasks {
+		t := &tasks[i]
+		if t.LastStatus != "RUNNING" {
+			continue
+		}
+		alive := len(t.ContainerIDs) > 0
+		for _, cid := range t.ContainerIDs {
+			info, err := s.docker.InspectContainer(ctx, cid)
+			if err != nil {
+				alive = false
+				break
+			}
+			if info.Paused {
+				if uErr := s.docker.UnpauseContainer(ctx, cid); uErr != nil {
+					if firstErr == nil {
+						firstErr = uErr
+					}
+					alive = false
+					break
+				}
+			} else if !info.Running {
+				alive = false
+				break
+			}
+		}
+		if !alive && len(t.ContainerIDs) > 0 {
+			_ = s.stopTaskInternal(ctx, sid, t, "Container exited while session was paused")
+			continue
+		}
+
+		// Rehydrate metadata v4 entry.
+		if t.MetaToken != "" {
+			var td TaskDefinition
+			hasTD, _ := s.store.Get(ctx, sid, "taskdef", t.TaskDefinitionArn, &td)
+			me := taskMetaEntry{
+				SessionID:        sid,
+				TaskARN:          t.TaskArn,
+				TaskIP:           t.PrivateIP,
+				Cluster:          t.ClusterArn,
+				AvailabilityZone: t.AvailabilityZone,
+				LaunchType:       t.LaunchType,
+				Containers:       append([]TaskContainer(nil), t.Containers...),
+			}
+			if len(t.ContainerIDs) > 0 {
+				me.DockerID = t.ContainerIDs[0]
+			}
+			if len(t.Containers) > 0 {
+				me.ContainerName = t.Containers[0].Name
+				me.Image = t.Containers[0].Image
+			}
+			if hasTD {
+				me.Family = td.Family
+				me.Revision = td.Revision
+				me.Labels = map[string]string{
+					"com.amazonaws.ecs.cluster":                 t.ClusterArn,
+					"com.amazonaws.ecs.task-arn":                t.TaskArn,
+					"com.amazonaws.ecs.task-definition-family":  td.Family,
+					"com.amazonaws.ecs.task-definition-version": fmt.Sprintf("%d", td.Revision),
+				}
+			}
+			s.credsMu.Lock()
+			s.taskMeta[t.MetaToken] = me
+			s.taskMetaToken[t.TaskArn] = t.MetaToken
+			s.credsMu.Unlock()
+		}
+
+		// Rehydrate TaskRoleArn credentials under the persisted cred token.
+		if t.CredToken != "" && t.TaskRoleArn != "" && s.stsSvc != nil {
+			taskID := t.TaskArn
+			if idx := strings.LastIndex(taskID, "/"); idx >= 0 {
+				taskID = taskID[idx+1:]
+			}
+			svcCaller := &sts.CallerIdentity{
+				SessionID:    sid,
+				AccountID:    t.AccountID,
+				PrincipalARN: "ecs-tasks.amazonaws.com",
+			}
+			creds, err := s.stsSvc.AssumeRoleInternal(ctx, svcCaller, t.TaskRoleArn, taskID, "", "", 3600)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("re-assume taskRoleArn %s for task %s: %w", t.TaskRoleArn, taskID, err)
+				}
+			} else if creds != nil {
+				exp := creds.ExpiresAt
+				if exp.IsZero() {
+					exp = time.Now().UTC().Add(time.Hour)
+				}
+				s.credsMu.Lock()
+				s.taskCreds[t.CredToken] = taskCredEntry{
+					SessionID:  sid,
+					TaskARN:    t.TaskArn,
+					TaskIP:     t.PrivateIP,
+					RoleARN:    t.TaskRoleArn,
+					Creds:      creds,
+					Expiration: exp.Format(time.RFC3339),
+					ExpiresAt:  exp,
+				}
+				s.taskCredToken[t.TaskArn] = t.CredToken
+				s.credsMu.Unlock()
+			}
+		}
+
+		if t.LogGroup != "" && len(t.ContainerIDs) > 0 && s.getLogSink() != nil {
+			s.startLogShipper(sid, *t)
+		}
+	}
+	lk.Unlock()
+
+	s.StartSession(sid)
+	return firstErr
+}
+
 // StopSession cancels reconciler/log shippers and removes every tracked ECS container for sid.
 func (s *Service) StopSession(ctx context.Context, sid string) error {
 	s.mu.Lock()

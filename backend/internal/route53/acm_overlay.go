@@ -6,8 +6,83 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 )
+
+const acmOverlayKind = "acm_cert_overlay"
+
+type acmOverlayRecord struct {
+	AccountID string            `json:"account_id"`
+	CertARN   string            `json:"cert_arn"`
+	Expected  []validationCNAME `json:"expected,omitempty"`
+	Domains   []string          `json:"domains,omitempty"`
+	Issued    bool              `json:"issued,omitempty"`
+}
+
+func acmOverlayID(accountID, certARN string) string {
+	return accountID + "|" + certARN
+}
+
+func (s *Service) persistCertOverlay(sid, accountID, certARN string) {
+	if s.ec2Store == nil || sid == "" || certARN == "" {
+		return
+	}
+	key := sid + "|" + accountID + "|" + certARN
+	s.mu.RLock()
+	rec := acmOverlayRecord{
+		AccountID: accountID,
+		CertARN:   certARN,
+		Expected:  append([]validationCNAME(nil), s.certExpected[key]...),
+		Domains:   append([]string(nil), s.certDomains[key]...),
+		Issued:    s.certIssued[key],
+	}
+	s.mu.RUnlock()
+	_ = s.ec2Store.Put(context.Background(), sid, accountID, globalReg, acmOverlayKind, acmOverlayID(accountID, certARN), rec)
+}
+
+// LoadSession reloads persisted ACM certificate overlay records for sid from ec2Store.
+func (s *Service) LoadSession(ctx context.Context, sid string) error {
+	if s.ec2Store == nil || sid == "" {
+		return nil
+	}
+	recs, err := ec2cp.ListTyped[acmOverlayRecord](ctx, s.ec2Store, sid, acmOverlayKind)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	for _, rec := range recs {
+		if rec.CertARN == "" {
+			continue
+		}
+		key := sid + "|" + rec.AccountID + "|" + rec.CertARN
+		if len(rec.Expected) > 0 {
+			s.certExpected[key] = append([]validationCNAME(nil), rec.Expected...)
+		}
+		if len(rec.Domains) > 0 {
+			s.certDomains[key] = append([]string(nil), rec.Domains...)
+		}
+		if rec.Issued {
+			s.certIssued[key] = true
+		}
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// ResumeSession reloads persisted ACM certificate overlay entries and restarts health check probing if configured.
+func (s *Service) ResumeSession(ctx context.Context, sid string) error {
+	if err := s.LoadSession(ctx, sid); err != nil {
+		return err
+	}
+	s.mu.RLock()
+	p := s.prober
+	s.mu.RUnlock()
+	if p != nil {
+		p.Start(ctx, sid)
+	}
+	return nil
+}
 
 func (s *Service) recordCertExpected(sid, accountID, certARN string, expected []validationCNAME) {
 	if certARN == "" || len(expected) == 0 {
@@ -17,6 +92,7 @@ func (s *Service) recordCertExpected(sid, accountID, certARN string, expected []
 	s.mu.Lock()
 	s.certExpected[key] = expected
 	s.mu.Unlock()
+	s.persistCertOverlay(sid, accountID, certARN)
 }
 
 func (s *Service) recordCertDomains(sid, accountID, certARN string, domains []string, issued bool) {
@@ -41,11 +117,13 @@ func (s *Service) recordCertDomains(sid, accountID, certARN string, domains []st
 		s.certIssued[key] = true
 	}
 	s.mu.Unlock()
+	s.persistCertOverlay(sid, accountID, certARN)
 }
 
 // IssuedCertDomains returns deduplicated DNS names for all ACM certificates
 // issued or DNS-validated via Route 53 in session sid.
 func (s *Service) IssuedCertDomains(sid string) []string {
+	_ = s.LoadSession(context.Background(), sid)
 	prefix := sid + "|"
 	s.mu.RLock()
 	type entry struct {

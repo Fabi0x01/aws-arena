@@ -785,6 +785,9 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 	}
 	task.LogGroup = logGroup
 	task.LogStream = logStream
+	task.MetaToken = metaToken
+	task.CredToken = credToken
+	task.TaskRoleArn = td.TaskRoleArn
 
 	// Compute ports permitted from vpc-router into this task container by attached SGs.
 	var allowRouterPorts []int

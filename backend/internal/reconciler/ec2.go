@@ -352,8 +352,16 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 	}
 
 	binds, dnsServers := r.computeInstanceBindsAndDNS(ctx, sessionID, inst)
-	running, exitCode, _ := r.docker.ContainerRunning(ctx, name)
-	exists := running || exitCode != -1
+	var exists, running, paused bool
+	if info, iErr := r.docker.InspectContainer(ctx, name); iErr == nil && info != nil {
+		exists = true
+		running = info.Running
+		paused = info.Paused
+	} else {
+		var exitCode int
+		running, exitCode, _ = r.docker.ContainerRunning(ctx, name)
+		exists = running || exitCode != -1
+	}
 
 	r.mu.RLock()
 	prevBinds, hasPrevBinds := r.ec2Binds[key]
@@ -362,7 +370,14 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 	if exists {
 		bindsChanged := hasPrevBinds && !slices.Equal(prevBinds, binds)
 		if !bindsChanged {
-			if !running {
+			if paused {
+				if err := r.docker.UnpauseContainer(ctx, name); err != nil {
+					if !strings.Contains(err.Error(), "404") && !strings.Contains(err.Error(), "not found") {
+						return err
+					}
+					exists = false
+				}
+			} else if !running {
 				if err := r.docker.StartContainer(ctx, name); err != nil {
 					if !strings.Contains(err.Error(), "404") && !strings.Contains(err.Error(), "not found") {
 						return err

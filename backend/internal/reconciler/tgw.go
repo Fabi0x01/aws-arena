@@ -71,8 +71,23 @@ func (r *Reconciler) reconcileTransitGateways(
 	for _, tgw := range activeTGWs {
 		slotKey := sessionID + "|" + tgw.ID
 		activeSlotKeys[slotKey] = true
+		tgwNet := fmt.Sprintf("aws-arena-tgw-%s-%s", sessionID, tgw.ID)
+
 		r.mu.Lock()
 		slot, hasSlot := r.tgwSlot[slotKey]
+		r.mu.Unlock()
+		if !hasSlot && r.docker != nil {
+			if existingSubnet, sErr := r.docker.InspectNetworkSubnet(ctx, tgwNet); sErr == nil && existingSubnet != "" {
+				if parsed, ok := parseSlotFromCIDR(existingSubnet, "100.64."); ok {
+					slot = parsed
+					hasSlot = true
+					r.mu.Lock()
+					r.tgwSlot[slotKey] = slot
+					r.mu.Unlock()
+				}
+			}
+		}
+		r.mu.Lock()
 		if !hasSlot {
 			usedSlots := make(map[int]bool)
 			for _, s := range r.tgwSlot {
@@ -104,7 +119,6 @@ func (r *Reconciler) reconcileTransitGateways(
 		r.mu.Unlock()
 
 		tgwCIDR := fmt.Sprintf("100.64.%d.0/24", slot)
-		tgwNet := fmt.Sprintf("aws-arena-tgw-%s-%s", sessionID, tgw.ID)
 
 		var tgwAtts []ec2cp.TransitGatewayVpcAttachment
 		for _, a := range atts {

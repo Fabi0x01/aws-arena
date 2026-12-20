@@ -785,6 +785,13 @@ func (p *Pool) EvictIdle(ctx context.Context) int {
 	return len(stale)
 }
 
+// ClearStopped clears the stopped guard for sessionID so warm containers can respawn after resume.
+func (p *Pool) ClearStopped(sessionID string) {
+	p.mu.Lock()
+	delete(p.stopped, sessionID)
+	p.mu.Unlock()
+}
+
 // StopSession stops and removes all warm Lambda containers for sessionID and blocks late ensure races.
 func (p *Pool) StopSession(ctx context.Context, sessionID string) error {
 	prefix := escapeKeyPart(sessionID) + "|"
