@@ -312,7 +312,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				recordAudit(r.Context(), g.store, AuditEvent{
 					SessionID: sess.ID, AccountID: auditAcct, Region: "",
 					Service: "sts", Action: "sts:AssumeRoleWithWebIdentity", PrincipalARN: "anonymous",
-					SourceIP: sourceIP, Allowed: sw.code < 400, ErrorCode: func() string {
+					SourceIP: sourceIP, ResourceARNs: []string{roleARN}, Allowed: sw.code < 400, ErrorCode: func() string {
 						if sw.code < 400 {
 							return ""
 						}
@@ -422,7 +422,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		recordAudit(r.Context(), g.store, AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-			SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+			SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: false, ErrorCode: errCode,
 		})
 		writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "Account "+caller.AccountID+" is suspended or inactive")
 		return
@@ -433,7 +433,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		recordAudit(r.Context(), g.store, AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-			SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: "InvalidRegion",
+			SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: false, ErrorCode: "InvalidRegion",
 		})
 		writeProtocolError(w, parsed.Protocol, http.StatusBadRequest, "InvalidRegion",
 			fmt.Sprintf("Region %q is not enabled for session %s (declared: %v)", parsed.Region, sess.ID, sess.Regions))
@@ -455,7 +455,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				recordAudit(r.Context(), g.store, AuditEvent{
 					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: "InternalError",
+					SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: false, ErrorCode: "InternalError",
 				})
 				writeProtocolError(w, parsed.Protocol, http.StatusInternalServerError, "InternalError", "failed resolving organization SCP chain")
 				return
@@ -479,7 +479,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				recordAudit(r.Context(), g.store, AuditEvent{
 					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+					SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: []string{resARN}, Allowed: false, ErrorCode: errCode,
 				})
 				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "Target account "+targetAcct+" is suspended or inactive")
 				return
@@ -511,7 +511,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				recordAudit(r.Context(), g.store, AuditEvent{
 					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 					Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+					SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: []string{resARN}, Allowed: false, ErrorCode: errCode,
 				})
 				encPayload, _ := json.Marshal(map[string]any{
 					"allowed":  false,
@@ -556,7 +556,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				recordAudit(r.Context(), g.store, AuditEvent{
 					SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 					Service: parsed.Service, Action: "iam:PassRole", PrincipalARN: caller.PrincipalARN,
-					SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: false, ErrorCode: errCode,
+					SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: []string{roleARN}, Allowed: false, ErrorCode: errCode,
 				})
 				writeServiceProtocolError(w, parsed.Service, parsed.Protocol, http.StatusForbidden, errCode, "iam:PassRole denied for "+roleARN+": "+dec.Reason)
 				return
@@ -585,7 +585,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		recordAudit(r.Context(), g.store, AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
-			SourceIP: sourceIP, SourceVpce: sourceVpce, Allowed: allowed, ErrorCode: errCode,
+			SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: parsed.ResourceARNs, Allowed: allowed, ErrorCode: errCode,
 		})
 		g.mu.RLock()
 		legacyHook := g.postResponseHook

@@ -63,6 +63,9 @@ func migrateSchema(sqldb *sql.DB) error {
 	if err := migrateLambdaEventSourcesRegion(sqldb); err != nil {
 		return err
 	}
+	if err := migrateAuditEventsResourceARNs(sqldb); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -154,6 +157,39 @@ func migrateLambdaEventSourcesRegion(sqldb *sql.DB) error {
 	}
 	if _, err := sqldb.Exec(`ALTER TABLE lambda_event_sources ADD COLUMN region TEXT NOT NULL DEFAULT 'us-east-1'`); err != nil {
 		return fmt.Errorf("add lambda_event_sources.region: %w", err)
+	}
+	return nil
+}
+
+func migrateAuditEventsResourceARNs(sqldb *sql.DB) error {
+	rows, err := sqldb.Query(`PRAGMA table_info(audit_events)`)
+	if err != nil {
+		return fmt.Errorf("inspect audit_events: %w", err)
+	}
+	defer rows.Close()
+	hasTable := false
+	hasCol := false
+	for rows.Next() {
+		hasTable = true
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan audit_events pragma: %w", err)
+		}
+		if name == "resource_arns" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasTable || hasCol {
+		return nil
+	}
+	if _, err := sqldb.Exec(`ALTER TABLE audit_events ADD COLUMN resource_arns TEXT NOT NULL DEFAULT '[]'`); err != nil {
+		return fmt.Errorf("add audit_events.resource_arns: %w", err)
 	}
 	return nil
 }

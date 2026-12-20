@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
     source_vpce TEXT NOT NULL DEFAULT '',
     allowed INTEGER NOT NULL,
     error_code TEXT NOT NULL DEFAULT '',
+    resource_arns TEXT NOT NULL DEFAULT '[]',
     timestamp TEXT NOT NULL
 );
 

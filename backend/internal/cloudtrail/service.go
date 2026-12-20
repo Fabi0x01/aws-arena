@@ -2,9 +2,12 @@ package cloudtrail
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,18 +18,25 @@ import (
 
 // AuditEventRecord represents a single persisted API audit entry from the Go Gateway.
 type AuditEventRecord struct {
-	ID           int64  `json:"id"`
-	SessionID    string `json:"session_id"`
-	AccountID    string `json:"account_id"`
-	Region       string `json:"region"`
-	Service      string `json:"service"`
-	Action       string `json:"action"`
-	PrincipalARN string `json:"principal_arn"`
-	SourceIP     string `json:"source_ip"`
-	SourceVpce   string `json:"source_vpce"`
-	Allowed      bool   `json:"allowed"`
-	ErrorCode    string `json:"error_code"`
-	Timestamp    string `json:"timestamp"`
+	ID           int64    `json:"id"`
+	SessionID    string   `json:"session_id"`
+	AccountID    string   `json:"account_id"`
+	Region       string   `json:"region"`
+	Service      string   `json:"service"`
+	Action       string   `json:"action"`
+	PrincipalARN string   `json:"principal_arn"`
+	SourceIP     string   `json:"source_ip"`
+	SourceVpce   string   `json:"source_vpce"`
+	Allowed      bool     `json:"allowed"`
+	ErrorCode    string   `json:"error_code"`
+	ResourceARNs []string `json:"resource_arns"`
+	Timestamp    string   `json:"timestamp"`
+}
+
+// EventResource is a CloudTrail LookupEvents Resources entry.
+type EventResource struct {
+	ResourceType string `json:"ResourceType"`
+	ResourceName string `json:"ResourceName"`
 }
 
 // Service implements Go-authoritative CloudTrail LookupEvents backed by SQLite audit_events.
@@ -41,12 +51,17 @@ func NewService(database *db.Store) *Service {
 
 // AuditQueryFilter defines optional server-side filters for CloudTrail audit event queries.
 type AuditQueryFilter struct {
-	Service  string
-	Action   string
-	Username string
-	Region   string
-	Status   string // "allowed" | "denied"
-	Limit    int
+	Service      string
+	Action       string
+	Username     string
+	Region       string
+	Status       string // "allowed" | "denied"
+	ResourceName string
+	ResourceType string
+	StartTime    string // normalized RFC3339 UTC lower bound (inclusive)
+	EndTime      string // normalized RFC3339 UTC upper bound (inclusive)
+	BeforeID     int64  // cursor for deterministic pagination (id < BeforeID)
+	Limit        int
 }
 
 func (s *Service) QueryAuditEvents(ctx context.Context, sid, acct, serviceFilter, actionFilter, usernameFilter string, limit int) ([]AuditEventRecord, error) {
@@ -62,8 +77,15 @@ func (s *Service) QueryAuditEvents(ctx context.Context, sid, acct, serviceFilter
 }
 
 func (s *Service) QueryAuditEventsFiltered(ctx context.Context, sid, acct string, f AuditQueryFilter) ([]AuditEventRecord, error) {
+	events, _, err := s.QueryAuditEventsFilteredWithCursor(ctx, sid, acct, f)
+	return events, err
+}
+
+// QueryAuditEventsFilteredWithCursor returns matching audit events ordered by id DESC
+// and a non-zero nextBeforeID when additional matching rows remain.
+func (s *Service) QueryAuditEventsFilteredWithCursor(ctx context.Context, sid, acct string, f AuditQueryFilter) ([]AuditEventRecord, int64, error) {
 	if s.db == nil {
-		return []AuditEventRecord{}, nil
+		return []AuditEventRecord{}, 0, nil
 	}
 	limit := f.Limit
 	if limit <= 0 {
@@ -72,11 +94,55 @@ func (s *Service) QueryAuditEventsFiltered(ctx context.Context, sid, acct string
 	if limit > 200 {
 		limit = 200
 	}
-	query := `SELECT id, session_id, account_id, region, service, action, principal_arn, source_ip, source_vpce, allowed, error_code, timestamp
+
+	wantResName := strings.TrimSpace(f.ResourceName)
+	wantResType := strings.TrimSpace(f.ResourceType)
+	hasResFilter := wantResName != "" || wantResType != ""
+
+	const scanBatchSize = 200
+	batchLimit := limit + 1
+	if hasResFilter {
+		batchLimit = scanBatchSize
+	}
+
+	cursor := f.BeforeID
+	matched := make([]AuditEventRecord, 0, min(limit, 50))
+	for {
+		batch, err := s.queryAuditBatch(ctx, sid, acct, f, cursor, batchLimit)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, rec := range batch {
+			if hasResFilter && !matchesResourceFilter(rec.ResourceARNs, wantResName, wantResType) {
+				continue
+			}
+			matched = append(matched, rec)
+			if len(matched) > limit {
+				page := matched[:limit]
+				return page, page[len(page)-1].ID, nil
+			}
+		}
+		if !hasResFilter || len(batch) < batchLimit {
+			break
+		}
+		cursor = batch[len(batch)-1].ID
+	}
+	return matched, 0, nil
+}
+
+func (s *Service) queryAuditBatch(ctx context.Context, sid, acct string, f AuditQueryFilter, beforeID int64, limit int) ([]AuditEventRecord, error) {
+	query := `SELECT id, session_id, account_id, region, service, action, principal_arn, source_ip, source_vpce, allowed, error_code, resource_arns, timestamp
 		FROM audit_events
 		WHERE session_id = ? AND account_id = ?`
 	args := []any{sid, acct}
 
+	if beforeID > 0 {
+		query += " AND id < ?"
+		args = append(args, beforeID)
+	}
 	if f.Service != "" {
 		svc := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(f.Service)), ".amazonaws.com")
 		query += " AND LOWER(service) = ?"
@@ -104,6 +170,14 @@ func (s *Service) QueryAuditEventsFiltered(ctx context.Context, sid, acct string
 	case "denied":
 		query += " AND allowed = 0"
 	}
+	if f.StartTime != "" {
+		query += " AND timestamp >= ?"
+		args = append(args, f.StartTime)
+	}
+	if f.EndTime != "" {
+		query += " AND timestamp <= ?"
+		args = append(args, f.EndTime)
+	}
 	query += " ORDER BY id DESC LIMIT ?"
 	args = append(args, limit)
 
@@ -117,17 +191,175 @@ func (s *Service) QueryAuditEventsFiltered(ctx context.Context, sid, acct string
 	for rows.Next() {
 		var r AuditEventRecord
 		var allowed int
+		var rawARNs string
 		if err := rows.Scan(
 			&r.ID, &r.SessionID, &r.AccountID, &r.Region, &r.Service,
 			&r.Action, &r.PrincipalARN, &r.SourceIP, &r.SourceVpce,
-			&allowed, &r.ErrorCode, &r.Timestamp,
+			&allowed, &r.ErrorCode, &rawARNs, &r.Timestamp,
 		); err != nil {
 			return nil, err
 		}
 		r.Allowed = allowed != 0
+		r.ResourceARNs = parseResourceARNs(rawARNs)
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func parseResourceARNs(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "null" || s == "[]" {
+		return []string{}
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return []string{}
+	}
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+// InferResource infers a CloudTrail ResourceType and ResourceName from an AWS ARN.
+func InferResource(rawARN string) (EventResource, bool) {
+	a := strings.TrimSpace(rawARN)
+	if a == "" || a == "*" {
+		return EventResource{}, false
+	}
+	parts := strings.SplitN(a, ":", 6)
+	if len(parts) < 6 || parts[0] != "arn" {
+		return EventResource{ResourceType: "AWS::Service::Resource", ResourceName: a}, true
+	}
+	svc := strings.ToLower(parts[2])
+	res := parts[5]
+	switch svc {
+	case "s3":
+		if bucket, key, ok := strings.Cut(res, "/"); ok && key != "" {
+			return EventResource{ResourceType: "AWS::S3::Object", ResourceName: bucket + "/" + key}, true
+		}
+		return EventResource{ResourceType: "AWS::S3::Bucket", ResourceName: res}, true
+	case "lambda":
+		if strings.HasPrefix(res, "function:") {
+			name := strings.TrimPrefix(res, "function:")
+			if n, _, ok := strings.Cut(name, ":"); ok && n != "" {
+				name = n
+			}
+			return EventResource{ResourceType: "AWS::Lambda::Function", ResourceName: name}, true
+		}
+	case "iam":
+		switch {
+		case strings.HasPrefix(res, "role/"):
+			return EventResource{ResourceType: "AWS::IAM::Role", ResourceName: strings.TrimPrefix(res, "role/")}, true
+		case strings.HasPrefix(res, "user/"):
+			return EventResource{ResourceType: "AWS::IAM::User", ResourceName: strings.TrimPrefix(res, "user/")}, true
+		case strings.HasPrefix(res, "policy/"):
+			return EventResource{ResourceType: "AWS::IAM::Policy", ResourceName: strings.TrimPrefix(res, "policy/")}, true
+		case strings.HasPrefix(res, "group/"):
+			return EventResource{ResourceType: "AWS::IAM::Group", ResourceName: strings.TrimPrefix(res, "group/")}, true
+		}
+	case "ec2":
+		switch {
+		case strings.HasPrefix(res, "instance/"):
+			return EventResource{ResourceType: "AWS::EC2::Instance", ResourceName: strings.TrimPrefix(res, "instance/")}, true
+		case strings.HasPrefix(res, "vpc/"):
+			return EventResource{ResourceType: "AWS::EC2::VPC", ResourceName: strings.TrimPrefix(res, "vpc/")}, true
+		case strings.HasPrefix(res, "subnet/"):
+			return EventResource{ResourceType: "AWS::EC2::Subnet", ResourceName: strings.TrimPrefix(res, "subnet/")}, true
+		case strings.HasPrefix(res, "security-group/"):
+			return EventResource{ResourceType: "AWS::EC2::SecurityGroup", ResourceName: strings.TrimPrefix(res, "security-group/")}, true
+		}
+	case "dynamodb":
+		if strings.HasPrefix(res, "table/") {
+			return EventResource{ResourceType: "AWS::DynamoDB::Table", ResourceName: strings.TrimPrefix(res, "table/")}, true
+		}
+	case "sqs":
+		return EventResource{ResourceType: "AWS::SQS::Queue", ResourceName: res}, true
+	case "sns":
+		return EventResource{ResourceType: "AWS::SNS::Topic", ResourceName: res}, true
+	case "kms":
+		if strings.HasPrefix(res, "key/") {
+			return EventResource{ResourceType: "AWS::KMS::Key", ResourceName: strings.TrimPrefix(res, "key/")}, true
+		}
+	case "secretsmanager":
+		if strings.HasPrefix(res, "secret:") {
+			return EventResource{ResourceType: "AWS::SecretsManager::Secret", ResourceName: strings.TrimPrefix(res, "secret:")}, true
+		}
+	case "logs":
+		if strings.HasPrefix(res, "log-group:") {
+			return EventResource{ResourceType: "AWS::Logs::LogGroup", ResourceName: strings.TrimPrefix(res, "log-group:")}, true
+		}
+	case "cloudtrail":
+		if strings.HasPrefix(res, "trail/") {
+			return EventResource{ResourceType: "AWS::CloudTrail::Trail", ResourceName: strings.TrimPrefix(res, "trail/")}, true
+		}
+	}
+	return EventResource{ResourceType: "AWS::Service::Resource", ResourceName: a}, true
+}
+
+// InferResources converts a slice of resource ARNs into deduplicated CloudTrail EventResource entries.
+func InferResources(arns []string) []EventResource {
+	if len(arns) == 0 {
+		return []EventResource{}
+	}
+	seen := make(map[string]struct{}, len(arns))
+	out := make([]EventResource, 0, len(arns))
+	for _, raw := range arns {
+		er, ok := InferResource(raw)
+		if !ok {
+			continue
+		}
+		k := er.ResourceType + "\x00" + er.ResourceName
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, er)
+	}
+	return out
+}
+
+func matchesResourceFilter(arns []string, wantName, wantType string) bool {
+	for _, raw := range arns {
+		er, ok := InferResource(raw)
+		if !ok {
+			continue
+		}
+		if wantType != "" && !strings.EqualFold(er.ResourceType, wantType) {
+			continue
+		}
+		if wantName != "" && !strings.EqualFold(er.ResourceName, wantName) && !strings.EqualFold(strings.TrimSpace(raw), wantName) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func encodeNextToken(beforeID int64) string {
+	if beforeID <= 0 {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte("id:" + strconv.FormatInt(beforeID, 10)))
+}
+
+func decodeNextToken(token string) (int64, error) {
+	if token == "" {
+		return 0, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return 0, fmt.Errorf("invalid next token encoding")
+	}
+	s := string(raw)
+	if !strings.HasPrefix(s, "id:") {
+		return 0, fmt.Errorf("invalid next token format")
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(s, "id:"), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("invalid next token cursor")
+	}
+	return id, nil
 }
 
 func (s *Service) CountAuditEvents(ctx context.Context, sid, acct string) int {
@@ -154,28 +386,54 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		MaxResults int     `json:"MaxResults"`
 		StartTime  float64 `json:"StartTime"`
 		EndTime    float64 `json:"EndTime"`
+		NextToken  string  `json:"NextToken"`
 	}
 	if len(p.RawBody) > 0 {
 		_ = json.Unmarshal(p.RawBody, &req)
 	}
 
-	var svcFilter, actFilter, userFilter string
+	beforeID, err := decodeNextToken(req.NextToken)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"__type":  "InvalidNextTokenException",
+			"message": "Invalid NextToken",
+		})
+		return true
+	}
+
+	var f AuditQueryFilter
 	for _, attr := range req.LookupAttributes {
 		switch attr.AttributeKey {
 		case "EventSource":
-			svcFilter = attr.AttributeValue
+			f.Service = attr.AttributeValue
 		case "EventName":
-			actFilter = attr.AttributeValue
+			f.Action = attr.AttributeValue
 		case "Username":
-			userFilter = attr.AttributeValue
+			f.Username = attr.AttributeValue
+		case "ResourceName":
+			f.ResourceName = attr.AttributeValue
+		case "ResourceType":
+			f.ResourceType = attr.AttributeValue
 		}
+	}
+
+	if req.StartTime > 0 {
+		f.StartTime = time.Unix(int64(math.Ceil(req.StartTime)), 0).UTC().Format(time.RFC3339)
+	}
+	if req.EndTime > 0 {
+		f.EndTime = time.Unix(int64(math.Floor(req.EndTime)), 0).UTC().Format(time.RFC3339)
 	}
 
 	limit := req.MaxResults
 	if limit <= 0 || limit > 50 {
 		limit = 50
 	}
-	events, err := s.QueryAuditEvents(r.Context(), caller.SessionID, caller.AccountID, svcFilter, actFilter, userFilter, limit)
+	f.Limit = limit
+	f.BeforeID = beforeID
+
+	events, nextID, err := s.QueryAuditEventsFilteredWithCursor(r.Context(), caller.SessionID, caller.AccountID, f)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 		w.WriteHeader(http.StatusInternalServerError)
@@ -184,26 +442,19 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	}
 
 	type ctEvent struct {
-		EventId         string `json:"EventId"`
-		EventName       string `json:"EventName"`
-		EventSource     string `json:"EventSource"`
-		EventTime       int64  `json:"EventTime"`
-		Username        string `json:"Username"`
-		CloudTrailEvent string `json:"CloudTrailEvent"`
-		Resources       []any  `json:"Resources"`
+		EventId         string          `json:"EventId"`
+		EventName       string          `json:"EventName"`
+		EventSource     string          `json:"EventSource"`
+		EventTime       int64           `json:"EventTime"`
+		Username        string          `json:"Username"`
+		CloudTrailEvent string          `json:"CloudTrailEvent"`
+		Resources       []EventResource `json:"Resources"`
 	}
 	out := make([]ctEvent, 0, len(events))
 	for _, ev := range events {
 		ts, err := time.Parse(time.RFC3339, ev.Timestamp)
 		if err != nil {
 			ts = time.Now().UTC()
-		}
-		unix := float64(ts.Unix())
-		if req.StartTime > 0 && unix < req.StartTime {
-			continue
-		}
-		if req.EndTime > 0 && unix > req.EndTime {
-			continue
 		}
 		eventName := ev.Action
 		if _, after, ok := strings.Cut(ev.Action, ":"); ok {
@@ -213,12 +464,13 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if idx := strings.LastIndex(username, "/"); idx >= 0 && idx+1 < len(username) {
 			username = username[idx+1:]
 		}
+		resources := InferResources(ev.ResourceARNs)
 		detail := map[string]any{
 			"eventVersion":    "1.09",
 			"eventSource":     ev.Service + ".amazonaws.com",
 			"eventName":       eventName,
 			"awsRegion":       ev.Region,
-			"eventTime":       ts.Format(time.RFC3339),
+			"eventTime":       ts.UTC().Format(time.RFC3339),
 			"sourceIPAddress": ev.SourceIP,
 			"userIdentity": map[string]any{
 				"arn":       ev.PrincipalARN,
@@ -228,6 +480,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			"responseElements": map[string]any{
 				"allowed": ev.Allowed,
 			},
+			"resources": resources,
 		}
 		if ev.ErrorCode != "" {
 			detail["errorCode"] = ev.ErrorCode
@@ -243,11 +496,15 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			EventTime:       ts.Unix(),
 			Username:        username,
 			CloudTrailEvent: string(detailJSON),
-			Resources:       []any{},
+			Resources:       resources,
 		})
+	}
+	resp := map[string]any{"Events": out}
+	if nextID > 0 {
+		resp["NextToken"] = encodeNextToken(nextID)
 	}
 	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{"Events": out})
+	_ = json.NewEncoder(w).Encode(resp)
 	return true
 }

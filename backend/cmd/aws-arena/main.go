@@ -196,6 +196,7 @@ func main() {
 	ctTrailSvc := cloudtrail.NewService(store)
 	var edgeBridge *edge.Bridge
 	var eventBridge *bridge.Manager
+	var ctDelivery *cloudtrail.DeliveryManager
 	var lambdaPoller *lambda.Poller
 	var ecrSvc *ecr.Service
 	var ecsSvc *ecs.Service
@@ -211,6 +212,9 @@ func main() {
 		defaultCallersMu.Unlock()
 		if eventBridge != nil {
 			eventBridge.StopSession(sid)
+		}
+		if ctDelivery != nil {
+			ctDelivery.StopSession(sid)
 		}
 		if lambdaPoller != nil {
 			lambdaPoller.StopSession(sid)
@@ -870,27 +874,29 @@ func main() {
 			}
 		}
 	}
+	assumeAccountCaller := func(actx context.Context, sid, acct string) (*sts.CallerIdentity, error) {
+		caller := seedCaller(sid)
+		if caller == nil {
+			return nil, fmt.Errorf("no seed caller for session %s", sid)
+		}
+		roleARN := fmt.Sprintf("arn:aws:iam::%s:role/OrganizationAccountAccessRole", acct)
+		assumed, err := stsSvc.AssumeRoleInternal(actx, caller, roleARN, "arena-bridge", "", "", 900)
+		if err != nil || assumed == nil {
+			return nil, fmt.Errorf("failed assuming %s for session %s: %w", roleARN, sid, err)
+		}
+		return assumed, nil
+	}
+	accountRegionsFn := func(sid string) []string {
+		if sess := sm.Active(); sess != nil && sess.ID == sid {
+			return sess.Regions
+		}
+		return nil
+	}
 	eventBridge = bridge.NewManager(bridge.Config{
-		Gateway:        gw,
-		CallerProvider: seedCaller,
-		AssumeAccountCaller: func(actx context.Context, sid, acct string) (*sts.CallerIdentity, error) {
-			caller := seedCaller(sid)
-			if caller == nil {
-				return nil, fmt.Errorf("no seed caller for session %s", sid)
-			}
-			roleARN := fmt.Sprintf("arn:aws:iam::%s:role/OrganizationAccountAccessRole", acct)
-			assumed, err := stsSvc.AssumeRoleInternal(actx, caller, roleARN, "arena-bridge", "", "", 900)
-			if err != nil || assumed == nil {
-				return nil, fmt.Errorf("failed assuming %s for session %s: %w", roleARN, sid, err)
-			}
-			return assumed, nil
-		},
-		AccountRegions: func(sid string) []string {
-			if sess := sm.Active(); sess != nil && sess.ID == sid {
-				return sess.Regions
-			}
-			return nil
-		},
+		Gateway:             gw,
+		CallerProvider:      seedCaller,
+		AssumeAccountCaller: assumeAccountCaller,
+		AccountRegions:      accountRegionsFn,
 		LambdaPolicyChecker: func(pctx context.Context, sid, acct, reg, fnARN, servicePrincipal, sourceARN, sourceAccount string) bool {
 			dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
 				AccountID:    acct,
@@ -918,9 +924,74 @@ func main() {
 		},
 		ASGScaler: asgSvc.ExecutePolicyByARN,
 	})
+	ctDelivery = cloudtrail.NewDeliveryManager(cloudtrail.DeliveryConfig{
+		Store:               store,
+		Gateway:             gw,
+		CallerProvider:      seedCaller,
+		AssumeAccountCaller: assumeAccountCaller,
+		AccountRegions:      accountRegionsFn,
+		S3PutPolicyEval: func(pctx context.Context, sid, trailAcct, bucket, key, trailARN string) (bool, string, string) {
+			ownerAcct := ""
+			if trailAcct != "" {
+				if doc, _ := iamStore.GetResourcePolicy(pctx, sid, fmt.Sprintf("arn:aws:s3::%s:%s", trailAcct, bucket)); doc != nil {
+					ownerAcct = trailAcct
+				}
+			}
+			if ownerAcct == "" {
+				all, err := iamStore.ListResourcePolicies(pctx, sid)
+				if err != nil {
+					return false, "", "failed listing bucket policies"
+				}
+				suffix := ":" + bucket
+				for arn := range all {
+					if !strings.HasPrefix(arn, "arn:aws:s3::") || strings.HasPrefix(arn, "arn:aws:s3:::") {
+						continue
+					}
+					if !strings.HasSuffix(arn, suffix) {
+						continue
+					}
+					rest := strings.TrimPrefix(arn, "arn:aws:s3::")
+					acct, b, ok := strings.Cut(rest, ":")
+					if !ok || b != bucket || acct == "" {
+						continue
+					}
+					if ownerAcct != "" && ownerAcct != acct {
+						return false, "", "ambiguous bucket policy owner across accounts"
+					}
+					ownerAcct = acct
+				}
+			}
+			if ownerAcct == "" {
+				if doc, _ := iamStore.GetResourcePolicy(pctx, sid, "arn:aws:s3:::"+bucket); doc != nil {
+					ownerAcct = trailAcct
+				}
+			}
+			if ownerAcct == "" {
+				return false, "", "no bucket policy granting cloudtrail.amazonaws.com s3:PutObject"
+			}
+			resARN := "arn:aws:s3:::" + bucket + "/" + strings.TrimPrefix(key, "/")
+			dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
+				AccountID:    ownerAcct,
+				PrincipalARN: "cloudtrail.amazonaws.com",
+				Action:       "s3:PutObject",
+				Resource:     resARN,
+				Context: map[string]string{
+					"aws:SourceArn":     trailARN,
+					"aws:SourceAccount": trailAcct,
+					"s3:x-amz-acl":      "bucket-owner-full-control",
+				},
+			})
+			if !dec.Allowed || dec.MatchedSource != "resource_policy" {
+				return false, ownerAcct, dec.Reason
+			}
+			return true, ownerAcct, dec.Reason
+		},
+	})
 	gw.AddPostResponseHook(edgePostHook)
+	gw.AddPostResponseHook(ctDelivery.HandlePostResponse)
 	gw.AddPostResponseHookFull(eventBridge.HandlePostResponse)
 	internalGW.AddPostResponseHook(edgePostHook)
+	internalGW.AddPostResponseHook(ctDelivery.HandlePostResponse)
 	internalGW.AddPostResponseHookFull(eventBridge.HandlePostResponse)
 	lambdaPoller = lambda.NewPoller(lambdaSvc, gw, stsSvc)
 	shipCWLogs := func(lctx context.Context, sid, acct, reg, logGroup, streamName, message string) {
@@ -1011,6 +1082,9 @@ func main() {
 			ecsSvc.StartSession(sess.ID)
 			if eventBridge != nil {
 				eventBridge.StartSession(sess.ID)
+			}
+			if ctDelivery != nil {
+				ctDelivery.StartSession(sess.ID)
 			}
 			lambdaPoller.StartSession(sess.ID)
 			r53Prober.Start(ctx, sess.ID)
