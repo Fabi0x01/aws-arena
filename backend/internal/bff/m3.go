@@ -6,11 +6,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"html"
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
@@ -19,20 +22,89 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
 )
 
-func zipSingleFile(filename, content string) (string, error) {
+const (
+	maxLambdaZipFiles = 200
+	maxLambdaZipBytes = 4 * 1024 * 1024 // 4 MiB
+)
+
+func validateLambdaZipPath(p string) error {
+	if p == "" || strings.TrimSpace(p) == "" {
+		return errors.New("file path must not be empty")
+	}
+	if strings.HasPrefix(p, "/") {
+		return errors.New("file path must not start with /")
+	}
+	if strings.Contains(p, "\\") {
+		return errors.New("file path must not contain backslashes")
+	}
+	if strings.ContainsRune(p, 0) {
+		return errors.New("file path must not contain null bytes")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return errors.New("invalid file path segment in " + p)
+		}
+	}
+	return nil
+}
+
+func zipFiles(files map[string]string) (string, error) {
+	if len(files) == 0 {
+		return "", errors.New("files map must not be empty")
+	}
+	if len(files) > maxLambdaZipFiles {
+		return "", errors.New("too many files (max 200)")
+	}
+	keys := make([]string, 0, len(files))
+	totalBytes := 0
+	for k, v := range files {
+		if err := validateLambdaZipPath(k); err != nil {
+			return "", err
+		}
+		totalBytes += len(v)
+		if totalBytes > maxLambdaZipBytes {
+			return "", errors.New("total file size exceeds 4 MiB limit")
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
-	w, err := zw.Create(filename)
-	if err != nil {
-		return "", err
-	}
-	if _, err := w.Write([]byte(content)); err != nil {
-		return "", err
+	for _, k := range keys {
+		hdr := &zip.FileHeader{
+			Name:     k,
+			Method:   zip.Deflate,
+			Modified: time.Time{},
+		}
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			return "", err
+		}
+		if _, err := w.Write([]byte(files[k])); err != nil {
+			return "", err
+		}
 	}
 	if err := zw.Close(); err != nil {
 		return "", err
 	}
 	return base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+}
+
+func decodeLogResultHeader(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return raw
+	}
+	return string(decoded)
+}
+
+func zipSingleFile(filename, content string) (string, error) {
+	return zipFiles(map[string]string{filename: content})
 }
 
 func defaultFilenameForRuntime(rt string) string {
@@ -156,7 +228,7 @@ func (h *Handler) registerM3Routes() {
 		if q := strings.TrimSpace(req.Qualifier); q != "" {
 			invPath += "?Qualifier=" + url.QueryEscape(q)
 		}
-		code, respBody := h.callGateway(r.Context(), caller, h.resolveRegion(r, sess), "lambda", http.MethodPost,
+		code, respHdr, respBody := h.callGatewayWithHeaders(r.Context(), caller, h.resolveRegion(r, sess), "lambda", http.MethodPost,
 			invPath,
 			map[string]string{"Content-Type": "application/json", "X-Amz-Log-Type": "Tail"},
 			[]byte(req.Payload))
@@ -165,8 +237,10 @@ func (h *Handler) registerM3Routes() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status_code": code,
-			"payload":     respBody,
+			"status_code":    code,
+			"payload":        respBody,
+			"function_error": respHdr.Get("X-Amz-Function-Error"),
+			"log_result":     decodeLogResultHeader(respHdr.Get("X-Amz-Log-Result")),
 		})
 	})
 
@@ -322,10 +396,11 @@ func (h *Handler) registerM3Routes() {
 		}
 		name := r.PathValue("name")
 		var req struct {
-			CodeText  string `json:"code_text"`
-			Filename  string `json:"filename"`
-			Runtime   string `json:"runtime"`
-			ZipBase64 string `json:"zip_base64"`
+			Files     map[string]string `json:"files"`
+			CodeText  string            `json:"code_text"`
+			Filename  string            `json:"filename"`
+			Runtime   string            `json:"runtime"`
+			ZipBase64 string            `json:"zip_base64"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -333,11 +408,17 @@ func (h *Handler) registerM3Routes() {
 		}
 		zipB64 := req.ZipBase64
 		if zipB64 == "" {
-			fname := req.Filename
-			if fname == "" {
-				fname = defaultFilenameForRuntime(req.Runtime)
+			var z string
+			var err error
+			if req.Files != nil {
+				z, err = zipFiles(req.Files)
+			} else {
+				fname := req.Filename
+				if fname == "" {
+					fname = defaultFilenameForRuntime(req.Runtime)
+				}
+				z, err = zipSingleFile(fname, req.CodeText)
 			}
-			z, err := zipSingleFile(fname, req.CodeText)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return

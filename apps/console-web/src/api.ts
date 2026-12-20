@@ -598,7 +598,7 @@ export const createLambdaFunction = (
   region?: string,
 ) => apiPost<LambdaFunction>(withRegion("/api/console/lambda/functions", region), body);
 export const invokeLambdaFunction = (name: string, payload: string, region?: string, qualifier?: string) =>
-  apiPost<{ status_code: number; payload: string }>(
+  apiPost<{ status_code: number; payload: string; function_error?: string; log_result?: string }>(
     withRegion(`/api/console/lambda/functions/${encodeURIComponent(name)}/invoke`, region),
     qualifier ? { payload, qualifier } : { payload },
   );
