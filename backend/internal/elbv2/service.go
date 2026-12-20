@@ -21,32 +21,49 @@ import (
 // (e.g. an ECS task) and its current running state and attached Security Groups.
 type IPTargetResolver func(ctx context.Context, sid, acctID, vpcID, ip string) (running bool, sgIDs []string, managed bool)
 
-type Service struct {
-	store      *Store
-	ec2Store   *ec2cp.Store
-	rec        *reconciler.Reconciler
-	docker     dockerctl.Client
-	tcp        *TCPProxyManager
-	ipResolver IPTargetResolver
+type targetHCState struct {
+	initialized bool
+	healthy     bool
+	consecOK    int
+	consecFail  int
+}
 
-	tgMu  sync.Mutex
-	rrMu  sync.Mutex
-	rrIdx map[string]int
+type Service struct {
+	store                *Store
+	ec2Store             *ec2cp.Store
+	rec                  *reconciler.Reconciler
+	docker               dockerctl.Client
+	tcp                  *TCPProxyManager
+	nlb                  *NLBListenerManager
+	ipResolver           IPTargetResolver
+	lambdaInvoker        LambdaInvoker
+	tunnelDialer         func(routerMgmtIP, tunnelToken string) DialContextFunc
+	routerMgmtIPResolver func(sessionID, vpcID string) (mgmtIP, token string)
+
+	tgMu    sync.Mutex
+	rrMu    sync.Mutex
+	rrIdx   map[string]int
+	hcMu    sync.Mutex
+	hcState map[string]*targetHCState
 }
 
 func NewService(store *Store, ec2Store *ec2cp.Store, rec *reconciler.Reconciler, docker dockerctl.Client) *Service {
-	return &Service{
+	s := &Service{
 		store:    store,
 		ec2Store: ec2Store,
 		rec:      rec,
 		docker:   docker,
 		tcp:      NewTCPProxyManager(docker, store, ec2Store, rec, ""),
 		rrIdx:    make(map[string]int),
+		hcState:  make(map[string]*targetHCState),
 	}
+	s.nlb = NewNLBListenerManager(s)
+	return s
 }
 
-func (s *Service) Store() *Store              { return s.store }
-func (s *Service) TCPProxies() *TCPProxyManager { return s.tcp }
+func (s *Service) Store() *Store                 { return s.store }
+func (s *Service) TCPProxies() *TCPProxyManager  { return s.tcp }
+func (s *Service) NLBListeners() *NLBListenerManager { return s.nlb }
 
 func (s *Service) SetIPTargetResolver(fn IPTargetResolver) {
 	s.rrMu.Lock()
@@ -58,6 +75,74 @@ func (s *Service) getIPTargetResolver() IPTargetResolver {
 	s.rrMu.Lock()
 	defer s.rrMu.Unlock()
 	return s.ipResolver
+}
+
+func (s *Service) SetLambdaInvoker(fn LambdaInvoker) {
+	s.rrMu.Lock()
+	defer s.rrMu.Unlock()
+	s.lambdaInvoker = fn
+}
+
+func (s *Service) getLambdaInvoker() LambdaInvoker {
+	s.rrMu.Lock()
+	defer s.rrMu.Unlock()
+	return s.lambdaInvoker
+}
+
+func (s *Service) SetTunnelDialer(fn func(routerMgmtIP, tunnelToken string) DialContextFunc) {
+	s.rrMu.Lock()
+	defer s.rrMu.Unlock()
+	s.tunnelDialer = fn
+}
+
+func (s *Service) getTunnelDialer() func(routerMgmtIP, tunnelToken string) DialContextFunc {
+	s.rrMu.Lock()
+	defer s.rrMu.Unlock()
+	return s.tunnelDialer
+}
+
+func (s *Service) SetRouterMgmtIPResolver(fn func(sessionID, vpcID string) (mgmtIP, token string)) {
+	s.rrMu.Lock()
+	defer s.rrMu.Unlock()
+	s.routerMgmtIPResolver = fn
+}
+
+func (s *Service) resolveRouterTunnel(sid, vpcID string) (mgmtIP, token string) {
+	s.rrMu.Lock()
+	fn := s.routerMgmtIPResolver
+	s.rrMu.Unlock()
+	if fn != nil {
+		return fn(sid, vpcID)
+	}
+	if s.rec == nil || vpcID == "" {
+		return "", ""
+	}
+	ip := s.rec.RouterMgmtIP(sid, vpcID)
+	if ip == "" {
+		return "", ""
+	}
+	return ip, s.rec.TunnelToken(sid)
+}
+
+func (s *Service) ClearSession(sid string) {
+	if s.nlb != nil {
+		s.nlb.StopSession(sid)
+	}
+	prefix := sid + "|"
+	s.hcMu.Lock()
+	for k := range s.hcState {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.hcState, k)
+		}
+	}
+	s.hcMu.Unlock()
+	s.rrMu.Lock()
+	for k := range s.rrIdx {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.rrIdx, k)
+		}
+	}
+	s.rrMu.Unlock()
 }
 
 // RegisterIPTarget adds an IPv4 target to an IP TargetGroup under tgMu.
@@ -291,6 +376,23 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeELBError(w, http.StatusBadRequest, "LoadBalancerNotFound", "load balancer not found")
 			return true
 		}
+		listeners, _ := ListByAccount[Listener](ctx, s.store, sid, acct, "listener")
+		rules, _ := ListByAccount[Rule](ctx, s.store, sid, acct, "rule")
+		deletedLS := map[string]bool{}
+		for _, ls := range listeners {
+			if ls.LoadBalancerARN == arn {
+				deletedLS[ls.ARN] = true
+				if s.nlb != nil {
+					s.nlb.StopListener(sid, ls.ARN)
+				}
+				_ = s.store.Delete(ctx, sid, "listener", ls.ARN)
+			}
+		}
+		for _, rl := range rules {
+			if deletedLS[rl.ListenerARN] {
+				_ = s.store.Delete(ctx, sid, "rule", rl.ARN)
+			}
+		}
 		_ = s.store.Delete(ctx, sid, "lb", arn)
 		writeELBXML(w, http.StatusOK, `<DeleteLoadBalancerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DeleteLoadBalancerResult/></DeleteLoadBalancerResponse>`)
 		return true
@@ -298,21 +400,31 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	case "CreateTargetGroup":
 		name := f.Get("Name")
 		vpcID := f.Get("VpcId")
-		if name == "" || vpcID == "" {
+		targetType := strings.ToLower(strings.TrimSpace(f.Get("TargetType")))
+		if targetType == "" {
+			targetType = "instance"
+		}
+		if targetType != "instance" && targetType != "ip" && targetType != "lambda" {
+			writeELBError(w, http.StatusBadRequest, "ValidationError", "TargetType must be instance, ip, or lambda")
+			return true
+		}
+		if name == "" || (targetType != "lambda" && vpcID == "") {
 			writeELBError(w, http.StatusBadRequest, "ValidationError", "Name and VpcId are required")
 			return true
 		}
-		var v ec2cp.VPC
-		if ok, _ := s.ec2Store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
-			writeELBError(w, http.StatusBadRequest, "ValidationError", "vpc not found: "+vpcID)
-			return true
+		if vpcID != "" {
+			var v ec2cp.VPC
+			if ok, _ := s.ec2Store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
+				writeELBError(w, http.StatusBadRequest, "ValidationError", "vpc not found: "+vpcID)
+				return true
+			}
 		}
 		port, _ := strconv.Atoi(f.Get("Port"))
-		if port <= 0 {
+		if port <= 0 && targetType != "lambda" {
 			port = 80
 		}
 		proto := f.Get("Protocol")
-		if proto == "" {
+		if proto == "" && targetType != "lambda" {
 			proto = "HTTP"
 		}
 		hcPath := f.Get("HealthCheckPath")
@@ -327,19 +439,19 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if hcPort <= 0 {
 			hcPort = port
 		}
-		targetType := strings.ToLower(strings.TrimSpace(f.Get("TargetType")))
-		if targetType == "" {
-			targetType = "instance"
-		}
-		if targetType != "instance" && targetType != "ip" {
-			writeELBError(w, http.StatusBadRequest, "ValidationError", "TargetType must be instance or ip")
-			return true
-		}
+		hcInterval, _ := strconv.Atoi(f.Get("HealthCheckIntervalSeconds"))
+		hcTimeout, _ := strconv.Atoi(f.Get("HealthCheckTimeoutSeconds"))
+		healthyThresh, _ := strconv.Atoi(f.Get("HealthyThresholdCount"))
+		unhealthyThresh, _ := strconv.Atoi(f.Get("UnhealthyThresholdCount"))
+		matcher := f.Get("Matcher.HttpCode")
 		shortID := strings.TrimPrefix(newID("tg"), "tg-")
 		arn := fmt.Sprintf("arn:aws:elasticloadbalancing:%s:%s:targetgroup/%s/%s", reg, acct, name, shortID)
 		tg := TargetGroup{
 			ARN: arn, Name: name, AccountID: acct, Region: reg, Protocol: proto, Port: port,
 			VpcID: vpcID, TargetType: targetType, HealthCheckPath: hcPath, HealthCheckPort: hcPort,
+			HealthCheckIntervalSeconds: hcInterval, HealthCheckTimeoutSeconds: hcTimeout,
+			HealthyThresholdCount: healthyThresh, UnhealthyThresholdCount: unhealthyThresh,
+			MatcherHTTPCode: matcher,
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "tg", arn, tg)
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateTargetGroupResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateTargetGroupResult><TargetGroups><member><TargetGroupArn>%s</TargetGroupArn><TargetGroupName>%s</TargetGroupName><Protocol>%s</Protocol><Port>%d</Port><VpcId>%s</VpcId><TargetType>%s</TargetType><HealthCheckPath>%s</HealthCheckPath></member></TargetGroups></CreateTargetGroupResult></CreateTargetGroupResponse>`, xmlEsc(tg.ARN), xmlEsc(tg.Name), xmlEsc(tg.Protocol), tg.Port, xmlEsc(tg.VpcID), xmlEsc(tg.TargetType), xmlEsc(tg.HealthCheckPath)))
@@ -369,6 +481,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found")
 			return true
 		}
+		s.clearTGHealthState(sid, arn)
 		_ = s.store.Delete(ctx, sid, "tg", arn)
 		writeELBXML(w, http.StatusOK, `<DeleteTargetGroupResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DeleteTargetGroupResult/></DeleteTargetGroupResponse>`)
 		return true
@@ -387,7 +500,13 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			if id == "" {
 				break
 			}
-			if tg.TargetType == "ip" {
+			switch tg.TargetType {
+			case "lambda":
+				if !strings.HasPrefix(id, "arn:") || !strings.Contains(id, ":function:") {
+					writeELBError(w, http.StatusBadRequest, "InvalidTarget", "invalid Lambda target ARN: "+id)
+					return true
+				}
+			case "ip":
 				addr, err := netip.ParseAddr(id)
 				if err != nil || !addr.Is4() {
 					writeELBError(w, http.StatusBadRequest, "InvalidTarget", "invalid IPv4 target: "+id)
@@ -400,7 +519,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 						return true
 					}
 				}
-			} else {
+			default:
 				var inst ec2cp.Instance
 				if ok, _ := s.ec2Store.Get(ctx, sid, "instance", id, &inst); !ok || !ownsAccount(inst.AccountID, acct) || !sameRegion(inst.Region, reg) {
 					writeELBError(w, http.StatusBadRequest, "InvalidTarget", "instance not found: "+id)
@@ -445,6 +564,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		for _, t := range tg.Targets {
 			if !drop[t.ID] {
 				kept = append(kept, t)
+			} else {
+				s.deleteTargetHealthState(sid, arn, t.ID, t.Port)
 			}
 		}
 		tg.Targets = kept
@@ -483,34 +604,22 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if proto == "" {
 			proto = "HTTP"
 		}
-		var acts []ListenerAction
-		for i := 1; i <= 5; i++ {
-			typ := f.Get(fmt.Sprintf("DefaultActions.member.%d.Type", i))
-			if typ == "" {
-				break
-			}
-			tgARN := f.Get(fmt.Sprintf("DefaultActions.member.%d.TargetGroupArn", i))
-			if tgARN != "" {
-				var tg TargetGroup
-				if ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg); !ok || !ownsAccount(tg.AccountID, acct) || !sameRegion(tg.Region, reg) {
-					writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found or unauthorized")
-					return true
-				}
-			}
-			a := ListenerAction{
-				Type:           typ,
-				TargetGroupARN: tgARN,
-				MessageBody:    f.Get(fmt.Sprintf("DefaultActions.member.%d.FixedResponseConfig.MessageBody", i)),
-			}
-			if sc, err := strconv.Atoi(f.Get(fmt.Sprintf("DefaultActions.member.%d.FixedResponseConfig.StatusCode", i))); err == nil {
-				a.StatusCode = sc
-			}
-			acts = append(acts, a)
+		acts, errStatus, errCode, errMsg := s.parseActions(ctx, sid, acct, reg, f, "DefaultActions")
+		if errCode != "" {
+			writeELBError(w, errStatus, errCode, errMsg)
+			return true
 		}
+		certs := parseListenerCerts(f)
+		sslPolicy := f.Get("SslPolicy")
+		alpnPolicy := parseAlpnPolicy(f)
 		arn := fmt.Sprintf("%s/listener/%s", lbARN, strings.TrimPrefix(newID("ls"), "ls-"))
-		ls := Listener{ARN: arn, LoadBalancerARN: lbARN, AccountID: acct, Region: reg, Protocol: proto, Port: port, DefaultActions: acts}
+		ls := Listener{
+			ARN: arn, LoadBalancerARN: lbARN, AccountID: acct, Region: reg,
+			Protocol: proto, Port: port, SslPolicy: sslPolicy, AlpnPolicy: alpnPolicy,
+			Certificates: certs, DefaultActions: acts,
+		}
 		_ = s.store.Put(ctx, sid, acct, reg, "listener", arn, ls)
-		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateListenerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateListenerResult><Listeners><member><ListenerArn>%s</ListenerArn><LoadBalancerArn>%s</LoadBalancerArn><Port>%d</Port><Protocol>%s</Protocol></member></Listeners></CreateListenerResult></CreateListenerResponse>`, xmlEsc(ls.ARN), xmlEsc(ls.LoadBalancerARN), ls.Port, xmlEsc(ls.Protocol)))
+		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateListenerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateListenerResult><Listeners>%s</Listeners></CreateListenerResult></CreateListenerResponse>`, formatListenerXML(ls)))
 		return true
 
 	case "DescribeListeners":
@@ -524,7 +633,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			if lbARN != "" && ls.LoadBalancerARN != lbARN {
 				continue
 			}
-			fmt.Fprintf(&items, `<member><ListenerArn>%s</ListenerArn><LoadBalancerArn>%s</LoadBalancerArn><Port>%d</Port><Protocol>%s</Protocol></member>`, xmlEsc(ls.ARN), xmlEsc(ls.LoadBalancerARN), ls.Port, xmlEsc(ls.Protocol))
+			items.WriteString(formatListenerXML(ls))
 		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<DescribeListenersResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DescribeListenersResult><Listeners>%s</Listeners></DescribeListenersResult></DescribeListenersResponse>`, items.String()))
 		return true
@@ -535,6 +644,15 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if ok, _ := s.store.Get(ctx, sid, "listener", arn, &ls); !ok || !ownsAccount(ls.AccountID, acct) || !sameRegion(ls.Region, reg) {
 			writeELBError(w, http.StatusBadRequest, "ListenerNotFound", "listener not found")
 			return true
+		}
+		if s.nlb != nil {
+			s.nlb.StopListener(sid, arn)
+		}
+		rules, _ := ListByAccount[Rule](ctx, s.store, sid, acct, "rule")
+		for _, rl := range rules {
+			if rl.ListenerARN == arn {
+				_ = s.store.Delete(ctx, sid, "rule", rl.ARN)
+			}
 		}
 		_ = s.store.Delete(ctx, sid, "listener", arn)
 		writeELBXML(w, http.StatusOK, `<DeleteListenerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DeleteListenerResult/></DeleteListenerResponse>`)
@@ -551,48 +669,16 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if prio <= 0 {
 			prio = 1
 		}
-		var conds []RuleCondition
-		for i := 1; i <= 5; i++ {
-			field := f.Get(fmt.Sprintf("Conditions.member.%d.Field", i))
-			if field == "" {
-				break
-			}
-			var vals []string
-			for j := 1; j <= 5; j++ {
-				if v := f.Get(fmt.Sprintf("Conditions.member.%d.Values.member.%d", i, j)); v != "" {
-					vals = append(vals, v)
-				}
-			}
-			conds = append(conds, RuleCondition{Field: field, Values: vals})
-		}
-		var acts []ListenerAction
-		for i := 1; i <= 5; i++ {
-			typ := f.Get(fmt.Sprintf("Actions.member.%d.Type", i))
-			if typ == "" {
-				break
-			}
-			tgARN := f.Get(fmt.Sprintf("Actions.member.%d.TargetGroupArn", i))
-			if tgARN != "" {
-				var tg TargetGroup
-				if ok, _ := s.store.Get(ctx, sid, "tg", tgARN, &tg); !ok || !ownsAccount(tg.AccountID, acct) || !sameRegion(tg.Region, reg) {
-					writeELBError(w, http.StatusBadRequest, "TargetGroupNotFound", "target group not found or unauthorized")
-					return true
-				}
-			}
-			a := ListenerAction{
-				Type:           typ,
-				TargetGroupARN: tgARN,
-				MessageBody:    f.Get(fmt.Sprintf("Actions.member.%d.FixedResponseConfig.MessageBody", i)),
-			}
-			if sc, err := strconv.Atoi(f.Get(fmt.Sprintf("Actions.member.%d.FixedResponseConfig.StatusCode", i))); err == nil {
-				a.StatusCode = sc
-			}
-			acts = append(acts, a)
+		conds := parseConditions(f, "Conditions")
+		acts, errStatus, errCode, errMsg := s.parseActions(ctx, sid, acct, reg, f, "Actions")
+		if errCode != "" {
+			writeELBError(w, errStatus, errCode, errMsg)
+			return true
 		}
 		arn := fmt.Sprintf("%s/rule/%s", lsARN, strings.TrimPrefix(newID("rl"), "rl-"))
 		rule := Rule{ARN: arn, ListenerARN: lsARN, AccountID: acct, Region: reg, Priority: prio, Conditions: conds, Actions: acts}
 		_ = s.store.Put(ctx, sid, acct, reg, "rule", arn, rule)
-		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateRuleResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateRuleResult><Rules><member><RuleArn>%s</RuleArn><Priority>%d</Priority></member></Rules></CreateRuleResult></CreateRuleResponse>`, xmlEsc(rule.ARN), rule.Priority))
+		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateRuleResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateRuleResult><Rules><member><RuleArn>%s</RuleArn><Priority>%d</Priority><Conditions>%s</Conditions><Actions>%s</Actions><IsDefault>false</IsDefault></member></Rules></CreateRuleResult></CreateRuleResponse>`, xmlEsc(rule.ARN), rule.Priority, formatConditionsXML(rule.Conditions), formatActionsXML(rule.Actions)))
 		return true
 
 	case "DescribeRules":
@@ -606,7 +692,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			if lsARN != "" && rl.ListenerARN != lsARN {
 				continue
 			}
-			fmt.Fprintf(&items, `<member><RuleArn>%s</RuleArn><Priority>%d</Priority></member>`, xmlEsc(rl.ARN), rl.Priority)
+			fmt.Fprintf(&items, `<member><RuleArn>%s</RuleArn><Priority>%d</Priority><Conditions>%s</Conditions><Actions>%s</Actions><IsDefault>false</IsDefault></member>`, xmlEsc(rl.ARN), rl.Priority, formatConditionsXML(rl.Conditions), formatActionsXML(rl.Actions))
 		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<DescribeRulesResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DescribeRulesResult><Rules>%s</Rules></DescribeRulesResult></DescribeRulesResponse>`, items.String()))
 		return true

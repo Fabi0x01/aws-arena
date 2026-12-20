@@ -108,7 +108,7 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
 fi
 
 if [ "$YES" -eq 0 ]; then
-  read -r -p "[aws-arena] Build runtime images and start aws-arena-core on 127.0.0.1:8080, 4566, 4567 & 5000? [y/N] " ans
+  read -r -p "[aws-arena] Build runtime images and start aws-arena-core on 127.0.0.1:8080, 4566, 4567, 5000 & 8443? [y/N] " ans
   case "$ans" in
     y|Y|yes|YES) ;;
     *) echo "Aborted."; exit 0 ;;
@@ -135,6 +135,7 @@ docker run -d --name aws-arena-core \
   -p 127.0.0.1:4566:4566 \
   -p 127.0.0.1:4567:4567 \
   -p 127.0.0.1:5000:5000 \
+  -p 127.0.0.1:8443:8443 \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$ROOT/data:/app/data" \
   aws-arena/core:local serve >/dev/null
@@ -144,3 +145,4 @@ echo "  Arena Portal: http://localhost:8080"
 echo "  AWS Gateway:  http://127.0.0.1:4566"
 echo "  AWS HTTPS:    https://127.0.0.1:4567"
 echo "  ECR Registry: http://127.0.0.1:5000"
+echo "  Ingress TLS:  https://127.0.0.1:8443"

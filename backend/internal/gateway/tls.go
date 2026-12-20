@@ -165,6 +165,81 @@ func EnsureLocalTLS(dir string) (certPath, keyPath, caCertPath string, err error
 	return certPath, keyPath, caCertPath, nil
 }
 
+// IssueLeafCert issues a pure-Go ECDSA P-256 TLS leaf certificate covering dnsNames
+// (including IP literals if present), signed by the local CA at caCertPath / caKeyPath.
+func IssueLeafCert(caCertPath, caKeyPath string, dnsNames []string) (tls.Certificate, error) {
+	caPair, err := tls.LoadX509KeyPair(caCertPath, caKeyPath)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("load local CA: %w", err)
+	}
+	if len(caPair.Certificate) == 0 {
+		return tls.Certificate{}, fmt.Errorf("local CA certificate chain is empty")
+	}
+	caCert, err := x509.ParseCertificate(caPair.Certificate[0])
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("parse local CA cert: %w", err)
+	}
+	caKey, ok := caPair.PrivateKey.(*ecdsa.PrivateKey)
+	if !ok {
+		return tls.Certificate{}, fmt.Errorf("local CA key must be ECDSA")
+	}
+
+	seen := map[string]bool{}
+	var hosts []string
+	var ips []net.IP
+	for _, raw := range dnsNames {
+		if raw == "" || seen[raw] {
+			continue
+		}
+		seen[raw] = true
+		if ip := net.ParseIP(raw); ip != nil {
+			ips = append(ips, ip)
+		} else {
+			hosts = append(hosts, raw)
+		}
+	}
+	if len(hosts) == 0 && len(ips) == 0 {
+		hosts = []string{"localhost"}
+	}
+	cn := "localhost"
+	if len(hosts) > 0 {
+		cn = hosts[0]
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("generate leaf key: %w", err)
+	}
+	serial, err := randSerial()
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.AddDate(1, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     hosts,
+		IPAddresses:  ips,
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("sign leaf cert: %w", err)
+	}
+	leafCert, err := x509.ParseCertificate(leafDER)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("parse leaf cert: %w", err)
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{leafDER, caPair.Certificate[0]},
+		PrivateKey:  leafKey,
+		Leaf:        leafCert,
+	}, nil
+}
+
 func existingTLSValid(caCertPath, caKeyPath, certPath, keyPath string) bool {
 	caPEM, err := os.ReadFile(caCertPath)
 	if err != nil {

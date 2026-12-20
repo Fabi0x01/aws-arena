@@ -4,11 +4,13 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -132,6 +134,29 @@ func main() {
 	lambdaSvc := lambda.NewService(lambdaStore, lambdaPool, iamStore, eval, ec2Store)
 	elbv2Store := elbv2.NewStore(store)
 	elbv2Svc := elbv2.NewService(elbv2Store, ec2Store, rec, docker)
+	elbv2Svc.SetTunnelDialer(elbv2.TunnelDialer)
+	elbv2Svc.SetLambdaInvoker(func(lctx context.Context, sid, acct, reg, fnARN string, event []byte) ([]byte, error) {
+		fnName := extractLambdaNameFromURI(fnARN)
+		if fnName == "" {
+			return nil, fmt.Errorf("invalid lambda target ARN: %s", fnARN)
+		}
+		if acct == "" || reg == "" {
+			parts := strings.Split(fnARN, ":")
+			if len(parts) >= 5 {
+				if reg == "" {
+					reg = parts[3]
+				}
+				if acct == "" {
+					acct = parts[4]
+				}
+			}
+		}
+		res, err := lambdaSvc.Invoke(lctx, sid, acct, reg, fnName, event, "RequestResponse", "None")
+		if err != nil {
+			return nil, err
+		}
+		return res.Payload, nil
+	})
 	tcpProxies := elbv2.NewTCPProxyManager(docker, elbv2Store, ec2Store, rec, envOr("ARENA_ROUTER_IMAGE", "aws-arena/vpc-router:local"))
 	ctTrailSvc := cloudtrail.NewService(store)
 	var edgeBridge *edge.Bridge
@@ -165,6 +190,7 @@ func main() {
 		if route53Svc != nil {
 			route53Svc.ClearSession(sid)
 		}
+		elbv2Svc.ClearSession(sid)
 		stsSvc.PurgeSession(sid)
 		eval.Invalidate(sid)
 		if gw != nil {
@@ -356,30 +382,21 @@ func main() {
 	edgeBridge.SetAuth(stsSvc, eval)
 	edgeBridge.SetSCPLookup(scpLookup)
 	edgeBridge.SetALBProxy(func(pctx context.Context, routerName, targetIP string, port int, method, reqURI string) (int, string, []byte, error) {
-		stdout, stderr, code, err := docker.Exec(pctx, routerName, []string{
-			"curl", "-sS", "-m", "5", "-X", method,
-			"-w", "\n__ARENA_META__:%{http_code}|%{content_type}",
-			fmt.Sprintf("http://%s:%d%s", targetIP, port, reqURI),
-		})
-		if err != nil || code != 0 {
-			return http.StatusBadGateway, "text/plain", []byte("upstream unreachable via VPC: " + stderr), nil
+		mgmtIP, token := rec.RouterTunnelByName(routerName)
+		if mgmtIP == "" || targetIP == "" {
+			return http.StatusBadGateway, "text/plain", []byte("upstream VPC router tunnel not ready"), nil
 		}
-		status := http.StatusOK
-		ct := "text/plain"
-		body := stdout
-		if idx := strings.LastIndex(stdout, "\n__ARENA_META__:"); idx >= 0 {
-			meta := strings.TrimSpace(stdout[idx+len("\n__ARENA_META__:"):])
-			body = stdout[:idx]
-			if scStr, ctVal, ok := strings.Cut(meta, "|"); ok {
-				if sc, convErr := strconv.Atoi(scStr); convErr == nil && sc >= 100 && sc <= 599 {
-					status = sc
-				}
-				if ctVal != "" {
-					ct = ctVal
-				}
-			}
+		req, err := http.NewRequestWithContext(pctx, method, "http://"+net.JoinHostPort(targetIP, strconv.Itoa(port))+reqURI, nil)
+		if err != nil {
+			return http.StatusBadGateway, "text/plain", []byte(err.Error()), nil
 		}
-		return status, ct, []byte(body), nil
+		rr := httptest.NewRecorder()
+		elbv2.NewStreamingReverseProxy(mgmtIP, token, targetIP, port, "http", 80).ServeHTTP(rr, req)
+		ct := rr.Header().Get("Content-Type")
+		if ct == "" {
+			ct = "text/plain"
+		}
+		return rr.Code, ct, rr.Body.Bytes(), nil
 	})
 	edgePostHook := func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int) {
 		if status >= 400 {
@@ -644,29 +661,75 @@ func main() {
 				http.Error(w, "no active session", http.StatusServiceUnavailable)
 				return
 			}
-			routerName, targetIP, port, fixedStatus, fixedBody, ok := elbv2Svc.RouteHTTP(r.Context(), sess.ID, host, r.URL.Path)
-			if !ok {
+			inProto := "HTTP"
+			inPort := 80
+			if r.TLS != nil {
+				inProto = "HTTPS"
+				inPort = 443
+			}
+			if _, pStr, err := net.SplitHostPort(r.Host); err == nil {
+				if p, pErr := strconv.Atoi(pStr); pErr == nil && p > 0 {
+					inPort = p
+				}
+			}
+			res := elbv2Svc.RouteRequest(r.Context(), sess.ID, elbv2.RouteReq{
+				Host:     host,
+				Port:     inPort,
+				Protocol: inProto,
+				Method:   r.Method,
+				Path:     r.URL.Path,
+				Query:    r.URL.Query(),
+				Headers:  r.Header,
+				SourceIP: r.RemoteAddr,
+				Cookies:  r.Cookies(),
+			})
+			if !res.Matched {
 				http.Error(w, "load balancer not found", http.StatusNotFound)
 				return
 			}
-			if fixedStatus > 0 {
-				w.WriteHeader(fixedStatus)
-				_, _ = w.Write([]byte(fixedBody))
+			if res.SetCookie != nil {
+				http.SetCookie(w, res.SetCookie)
+			}
+			if res.RedirectStatus > 0 {
+				http.Redirect(w, r, res.RedirectLocation, res.RedirectStatus)
 				return
 			}
-			if routerName == "" || targetIP == "" {
-				http.Error(w, "load balancer target VPC router not ready", http.StatusBadGateway)
+			if res.FixedStatus > 0 {
+				if res.FixedContentType != "" {
+					w.Header().Set("Content-Type", res.FixedContentType)
+				}
+				w.WriteHeader(res.FixedStatus)
+				_, _ = w.Write([]byte(res.FixedBody))
 				return
 			}
-			stdout, stderr, code, err := docker.Exec(r.Context(), routerName, []string{
-				"curl", "-sS", "-m", "5", "-X", r.Method,
-				fmt.Sprintf("http://%s:%d%s", targetIP, port, r.URL.RequestURI()),
-			})
-			if err != nil || code != 0 {
-				http.Error(w, "upstream unreachable via VPC: "+stderr, http.StatusBadGateway)
+			if res.TargetType == "lambda" {
+				lresp, err := elbv2Svc.InvokeLambdaTarget(r.Context(), sess.ID, res, r)
+				if err != nil {
+					http.Error(w, "lambda target error: "+err.Error(), http.StatusBadGateway)
+					return
+				}
+				for k, v := range lresp.Headers {
+					w.Header().Set(k, v)
+				}
+				body := []byte(lresp.Body)
+				if lresp.IsBase64Encoded {
+					if dec, dErr := base64.StdEncoding.DecodeString(lresp.Body); dErr == nil {
+						body = dec
+					}
+				}
+				w.WriteHeader(lresp.StatusCode)
+				_, _ = w.Write(body)
 				return
 			}
-			_, _ = w.Write([]byte(stdout))
+			if res.Listener != nil && strings.EqualFold(res.Listener.Protocol, "TCP") {
+				http.Error(w, "NLB TCP listener does not accept HTTP proxy requests", http.StatusBadGateway)
+				return
+			}
+			if res.RouterMgmtIP == "" || res.TargetIP == "" {
+				http.Error(w, "load balancer target VPC router tunnel not ready", http.StatusBadGateway)
+				return
+			}
+			elbv2.NewStreamingReverseProxy(res.RouterMgmtIP, res.TunnelToken, res.TargetIP, res.TargetPort, strings.ToLower(inProto), inPort).ServeHTTP(w, r)
 		case strings.HasSuffix(host, ".lambda-url.ingress.localhost"):
 			edgeBridge.ServeLambdaURL(w, r)
 		case strings.HasSuffix(host, ".apigw.ingress.localhost"):
@@ -679,12 +742,23 @@ func main() {
 				http.Error(w, "ingress target not found", http.StatusNotFound)
 				return
 			}
-			stdout, stderr, code, err := docker.Exec(r.Context(), routerName, []string{"curl", "-sS", "-m", "5", fmt.Sprintf("http://%s:%d%s", targetIP, port, r.URL.RequestURI())})
-			if err != nil || code != 0 {
-				http.Error(w, "upstream unreachable via VPC IGW/NACL/SG: "+stderr, http.StatusBadGateway)
+			mgmtIP, token := rec.RouterTunnelByName(routerName)
+			if mgmtIP == "" || targetIP == "" {
+				http.Error(w, "upstream VPC router tunnel not ready", http.StatusBadGateway)
 				return
 			}
-			_, _ = w.Write([]byte(stdout))
+			inProto := "http"
+			inPort := 80
+			if r.TLS != nil {
+				inProto = "https"
+				inPort = 443
+			}
+			if _, pStr, err := net.SplitHostPort(r.Host); err == nil {
+				if p, pErr := strconv.Atoi(pStr); pErr == nil && p > 0 {
+					inPort = p
+				}
+			}
+			elbv2.NewStreamingReverseProxy(mgmtIP, token, targetIP, port, inProto, inPort).ServeHTTP(w, r)
 		default:
 			if r.Method == http.MethodGet && r.URL.Path == "/api/arena/ca.pem" {
 				w.Header().Set("Content-Type", "application/x-pem-file")
@@ -728,8 +802,99 @@ func main() {
 		log.Printf("ECR OCI v2 registry listening on :5000")
 		log.Fatal(http.ListenAndServe(":5000", ecrSvc.RegistryHandler()))
 	}()
+	tlsCAKeyPath := filepath.Join(tlsDir, "ca-key.pem")
+	ingressTLSAddr := envOr("ARENA_INGRESS_TLS_ADDR", ":8443")
+	var sniCertMu sync.Mutex
+	sniCertCache := make(map[string]*tls.Certificate)
+	defaultIngressDomains := []string{
+		"localhost",
+		"127.0.0.1",
+		"*.alb.ingress.localhost",
+		"*.nlb.ingress.localhost",
+		"*.cf.ingress.localhost",
+		"*.apigw.ingress.localhost",
+		"*.lambda-url.ingress.localhost",
+	}
+	ingressTLSConfig := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			sni := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hello.ServerName), "."))
+			if sni == "" {
+				sni = "localhost"
+			}
+			sessID := ""
+			var acmDomains []string
+			if sess := sm.Active(); sess != nil {
+				sessID = sess.ID
+				if route53Svc != nil {
+					acmDomains = route53Svc.IssuedCertDomains(sess.ID)
+				}
+			}
+			matchedPattern := ""
+			for _, pat := range defaultIngressDomains {
+				if matchTLSDomain(pat, sni) {
+					matchedPattern = pat
+					break
+				}
+			}
+			if matchedPattern == "" {
+				for _, pat := range acmDomains {
+					if matchTLSDomain(pat, sni) {
+						matchedPattern = pat
+						break
+					}
+				}
+			}
+			if matchedPattern == "" {
+				return nil, fmt.Errorf("no issued local or ACM certificate matches SNI %q", sni)
+			}
+			cacheKey := sessID + "|" + matchedPattern
+			names := []string{matchedPattern}
+			if matchedPattern == "localhost" || matchedPattern == "127.0.0.1" || strings.HasSuffix(matchedPattern, ".ingress.localhost") {
+				names = defaultIngressDomains
+				cacheKey = "__default_ingress__"
+			} else if sni != matchedPattern {
+				names = append(names, sni)
+			}
+			sniCertMu.Lock()
+			if cached, ok := sniCertCache[cacheKey]; ok {
+				sniCertMu.Unlock()
+				return cached, nil
+			}
+			sniCertMu.Unlock()
+			cert, err := gateway.IssueLeafCert(tlsCACertPath, tlsCAKeyPath, names)
+			if err != nil {
+				return nil, err
+			}
+			sniCertMu.Lock()
+			sniCertCache[cacheKey] = &cert
+			sniCertMu.Unlock()
+			return &cert, nil
+		},
+	}
+	go func() {
+		log.Printf("Ingress HTTPS listener (local CA + ACM SNI) on %s", ingressTLSAddr)
+		srv := &http.Server{Addr: ingressTLSAddr, Handler: hostRouter, TLSConfig: ingressTLSConfig}
+		log.Fatal(srv.ListenAndServeTLS("", ""))
+	}()
 	log.Printf("AWS Arena Portal & Console router listening on :8080")
 	log.Fatal(http.ListenAndServe(":8080", hostRouter))
+}
+
+func matchTLSDomain(pattern, host string) bool {
+	p := strings.ToLower(strings.TrimSuffix(pattern, "."))
+	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	if p == h {
+		return true
+	}
+	if strings.HasPrefix(p, "*.") {
+		suffix := p[1:] // ".example.com"
+		if strings.HasSuffix(h, suffix) {
+			label := strings.TrimSuffix(h, suffix)
+			return label != "" && !strings.Contains(label, ".")
+		}
+	}
+	return false
 }
 
 func parseInvalidationPaths(reqBody []byte) []string {

@@ -143,6 +143,22 @@ func (r *Reconciler) RouterMgmtIP(sessionID, vpcID string) string {
 	return r.routerMgmtIP[sessionID+"|"+vpcID]
 }
 
+// RouterTunnelByName returns the cached (aws-arena-mgmt IP, tunnel token) for a vpc-router container name.
+func (r *Reconciler) RouterTunnelByName(routerName string) (mgmtIP, token string) {
+	if routerName == "" {
+		return "", ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for k, name := range r.routerByVPC {
+		if name == routerName {
+			sid, _, _ := strings.Cut(k, "|")
+			return r.routerMgmtIP[k], r.tunnelTokens[sid]
+		}
+	}
+	return "", ""
+}
+
 // RouterForVPC returns the vpc-router container name for vpcID, if reconciled.
 func (r *Reconciler) RouterForVPC(vpcID string) string {
 	r.mu.RLock()
