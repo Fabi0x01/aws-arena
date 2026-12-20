@@ -116,6 +116,25 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 		ids := parseListParam(f, "TransitGatewayIds")
 		filters := parseEC2Filters(f)
 		all, _ := ListTypedByAccount[TransitGateway](ctx, s.store, sid, acct, "tgw")
+		if r := s.ramResolver(); r != nil {
+			seen := make(map[string]bool, len(all))
+			for _, t := range all {
+				seen[t.ID] = true
+			}
+			for _, arn := range r.SharedResourceARNs(ctx, sid, acct, reg, "transit-gateway") {
+				if idx := strings.LastIndex(arn, "/"); idx >= 0 {
+					id := arn[idx+1:]
+					if seen[id] {
+						continue
+					}
+					var sharedTGW TransitGateway
+					if ok, _ := s.store.Get(ctx, sid, "tgw", id, &sharedTGW); ok && sharedTGW.State != "deleted" {
+						seen[id] = true
+						all = append(all, sharedTGW)
+					}
+				}
+			}
+		}
 		matched := make([]TransitGateway, 0, len(all))
 		for _, t := range all {
 			if reg != "" && t.Region != "" && t.Region != reg {
@@ -151,7 +170,7 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayID.NotFound", "transit gateway not found: "+id)
 			return true
 		}
-		atts, _ := ListTypedByAccount[TransitGatewayVpcAttachment](ctx, s.store, sid, acct, "tgw_attach")
+		atts, _ := ListTyped[TransitGatewayVpcAttachment](ctx, s.store, sid, "tgw_attach")
 		for _, a := range atts {
 			if a.TransitGatewayID == id && a.State == "available" {
 				writeEC2Error(w, http.StatusBadRequest, "IncorrectState", "transit gateway has active VPC attachments: "+a.ID)
@@ -180,7 +199,7 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 			return true
 		}
 		var tgw TransitGateway
-		if ok, _ := s.store.Get(ctx, sid, "tgw", tgwID, &tgw); !ok || !ownsAccount(tgw.AccountID, acct) || (reg != "" && tgw.Region != "" && tgw.Region != reg) {
+		if ok, _ := s.store.Get(ctx, sid, "tgw", tgwID, &tgw); !ok || (!ownsAccount(tgw.AccountID, acct) && !s.isResourceSharedWith(ctx, sid, ec2ARN(tgw.Region, tgw.AccountID, "transit-gateway", tgw.ID), acct)) || (reg != "" && tgw.Region != "" && tgw.Region != reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayID.NotFound", "transit gateway not found: "+tgwID)
 			return true
 		}
@@ -221,7 +240,11 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 					rtb.AssociatedAttachmentIDs = append(rtb.AssociatedAttachmentIDs, att.ID)
 				}
 				att.AssociationRouteTableID = rtb.ID
-				_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rtb.ID, rtb)
+				rtbOwner := rtb.AccountID
+				if rtbOwner == "" {
+					rtbOwner = acct
+				}
+				_ = s.store.Put(ctx, sid, rtbOwner, reg, "tgw_rtb", rtb.ID, rtb)
 			}
 		}
 		if tgw.PropagationDefaultRouteTableID != "" {
@@ -229,7 +252,11 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 			if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", tgw.PropagationDefaultRouteTableID, &rtb); ok {
 				if !slices.Contains(rtb.PropagatedAttachmentIDs, att.ID) {
 					rtb.PropagatedAttachmentIDs = append(rtb.PropagatedAttachmentIDs, att.ID)
-					_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rtb.ID, rtb)
+					rtbOwner := rtb.AccountID
+					if rtbOwner == "" {
+						rtbOwner = acct
+					}
+					_ = s.store.Put(ctx, sid, rtbOwner, reg, "tgw_rtb", rtb.ID, rtb)
 				}
 			}
 		}
@@ -243,6 +270,25 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 		ids := parseListParam(f, "TransitGatewayAttachmentIds")
 		filters := parseEC2Filters(f)
 		all, _ := ListTypedByAccount[TransitGatewayVpcAttachment](ctx, s.store, sid, acct, "tgw_attach")
+		// Also expose cross-account attachments targeting TGWs owned by acct.
+		if allTGWs, _ := ListTypedByAccount[TransitGateway](ctx, s.store, sid, acct, "tgw"); len(allTGWs) > 0 {
+			ownedTGWs := make(map[string]bool, len(allTGWs))
+			for _, t := range allTGWs {
+				ownedTGWs[t.ID] = true
+			}
+			seen := make(map[string]bool, len(all))
+			for _, a := range all {
+				seen[a.ID] = true
+			}
+			if every, err := ListTyped[TransitGatewayVpcAttachment](ctx, s.store, sid, "tgw_attach"); err == nil {
+				for _, a := range every {
+					if !seen[a.ID] && ownedTGWs[a.TransitGatewayID] {
+						seen[a.ID] = true
+						all = append(all, a)
+					}
+				}
+			}
+		}
 		matched := make([]TransitGatewayVpcAttachment, 0, len(all))
 		for _, a := range all {
 			if reg != "" && a.Region != "" && a.Region != reg {
@@ -279,7 +325,7 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayAttachmentID.NotFound", "attachment not found: "+id)
 			return true
 		}
-		rtbs, _ := ListTypedByAccount[TransitGatewayRouteTable](ctx, s.store, sid, acct, "tgw_rtb")
+		rtbs, _ := ListTyped[TransitGatewayRouteTable](ctx, s.store, sid, "tgw_rtb")
 		for _, rt := range rtbs {
 			if rt.TransitGatewayID != att.TransitGatewayID {
 				continue
@@ -313,7 +359,11 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 				rt.AssociatedAttachmentIDs = nextA
 				rt.PropagatedAttachmentIDs = nextP
 				rt.StaticRoutes = nextS
-				_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rt.ID, rt)
+				rtbOwner := rt.AccountID
+				if rtbOwner == "" {
+					rtbOwner = acct
+				}
+				_ = s.store.Put(ctx, sid, rtbOwner, reg, "tgw_rtb", rt.ID, rt)
 			}
 		}
 		_ = s.store.Delete(ctx, sid, "tgw_attach", id)

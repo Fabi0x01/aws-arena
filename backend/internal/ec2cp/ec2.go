@@ -125,7 +125,7 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 				return true
 			}
 		} else {
-			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || !ownsAccount(sub.AccountID, acct) || !sameRegion(sub.Region, reg) {
+			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || (!ownsAccount(sub.AccountID, acct) && !s.isResourceSharedWith(ctx, sid, ec2ARN(sub.Region, sub.AccountID, "subnet", sub.ID), acct)) || !sameRegion(sub.Region, reg) {
 				writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+subID)
 				return true
 			}
@@ -187,16 +187,20 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 			sgCandidates = append(sgCandidates, ltVer.SecurityGroupIDs...)
 		}
 		var sgs []string
+		subOwner := sub.AccountID
+		if subOwner == "" {
+			subOwner = acct
+		}
 		for _, sgID := range sgCandidates {
 			var sg SecurityGroup
-			if ok, _ := s.store.Get(ctx, sid, "sg", sgID, &sg); !ok || !ownsAccount(sg.AccountID, acct) || !sameRegion(sg.Region, reg) {
+			if ok, _ := s.store.Get(ctx, sid, "sg", sgID, &sg); !ok || (!ownsAccount(sg.AccountID, acct) && sg.VpcID != sub.VpcID) || !sameRegion(sg.Region, reg) {
 				writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+sgID)
 				return true
 			}
 			sgs = append(sgs, sgID)
 		}
 		if len(sgs) == 0 {
-			allSGs, _ := ListTypedByAccount[SecurityGroup](ctx, s.store, sid, acct, "sg")
+			allSGs, _ := ListTypedByAccount[SecurityGroup](ctx, s.store, sid, subOwner, "sg")
 			for _, g := range allSGs {
 				if g.VpcID == sub.VpcID && g.Name == "default" && sameRegion(g.Region, reg) {
 					sgs = []string{g.ID}

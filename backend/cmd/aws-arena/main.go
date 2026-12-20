@@ -51,6 +51,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/imds"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ram"
 	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/resgroups"
@@ -1259,6 +1260,11 @@ func main() {
 	gw.RegisterService("resource-groups", resgroupsSvc)
 	internalGW.RegisterService("tagging", resgroupsSvc)
 	internalGW.RegisterService("resource-groups", resgroupsSvc)
+
+	ramSvc := ram.NewService(store, orgsStore)
+	ec2Svc.SetRAMShareResolver(ramSvc.Resolver())
+	gw.RegisterService("ram", ramSvc)
+	internalGW.RegisterService("ram", ramSvc)
 
 	cliEnvForSession := func(sess *arena.Session) string {
 		reg := ""
