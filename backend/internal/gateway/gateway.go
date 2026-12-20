@@ -34,6 +34,7 @@ const (
 )
 
 type internalCallCtxKey struct{}
+type trustedServiceWriteCtxKey struct{}
 
 // WithInternalCall marks ctx as originating from an internal platform bridge or hook
 // so post-response hooks can skip it and avoid recursive feedback loops.
@@ -44,6 +45,20 @@ func WithInternalCall(ctx context.Context) context.Context {
 // IsInternalCall reports whether ctx was marked with WithInternalCall.
 func IsInternalCall(ctx context.Context) bool {
 	v, _ := ctx.Value(internalCallCtxKey{}).(bool)
+	return v
+}
+
+// WithTrustedServiceWrite marks ctx as an already-authorized internal AWS service delivery
+// write (e.g., CloudTrail log delivery after bucket policy evaluation). The context key is
+// unexported and cannot be spoofed via HTTP headers. It also applies WithInternalCall so
+// audit events and post-response hooks are skipped.
+func WithTrustedServiceWrite(ctx context.Context) context.Context {
+	return context.WithValue(WithInternalCall(ctx), trustedServiceWriteCtxKey{}, true)
+}
+
+// IsTrustedServiceWrite reports whether ctx was marked with WithTrustedServiceWrite.
+func IsTrustedServiceWrite(ctx context.Context) bool {
+	v, _ := ctx.Value(trustedServiceWriteCtxKey{}).(bool)
 	return v
 }
 
@@ -440,8 +455,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// IAM + SCP evaluation (skip only for sts:GetCallerIdentity).
-	skipIAM := parsed.Service == "sts" && parsed.Operation == "GetCallerIdentity"
+	// IAM + SCP evaluation (skip only for sts:GetCallerIdentity and trusted internal service writes).
+	skipIAM := (parsed.Service == "sts" && parsed.Operation == "GetCallerIdentity") || IsTrustedServiceWrite(r.Context())
 	if !skipIAM {
 		g.mu.RLock()
 		scpFn := g.scpLookup

@@ -930,62 +930,7 @@ func main() {
 		CallerProvider:      seedCaller,
 		AssumeAccountCaller: assumeAccountCaller,
 		AccountRegions:      accountRegionsFn,
-		S3PutPolicyEval: func(pctx context.Context, sid, trailAcct, bucket, key, trailARN string) (bool, string, string) {
-			ownerAcct := ""
-			if trailAcct != "" {
-				if doc, _ := iamStore.GetResourcePolicy(pctx, sid, fmt.Sprintf("arn:aws:s3::%s:%s", trailAcct, bucket)); doc != nil {
-					ownerAcct = trailAcct
-				}
-			}
-			if ownerAcct == "" {
-				all, err := iamStore.ListResourcePolicies(pctx, sid)
-				if err != nil {
-					return false, "", "failed listing bucket policies"
-				}
-				suffix := ":" + bucket
-				for arn := range all {
-					if !strings.HasPrefix(arn, "arn:aws:s3::") || strings.HasPrefix(arn, "arn:aws:s3:::") {
-						continue
-					}
-					if !strings.HasSuffix(arn, suffix) {
-						continue
-					}
-					rest := strings.TrimPrefix(arn, "arn:aws:s3::")
-					acct, b, ok := strings.Cut(rest, ":")
-					if !ok || b != bucket || acct == "" {
-						continue
-					}
-					if ownerAcct != "" && ownerAcct != acct {
-						return false, "", "ambiguous bucket policy owner across accounts"
-					}
-					ownerAcct = acct
-				}
-			}
-			if ownerAcct == "" {
-				if doc, _ := iamStore.GetResourcePolicy(pctx, sid, "arn:aws:s3:::"+bucket); doc != nil {
-					ownerAcct = trailAcct
-				}
-			}
-			if ownerAcct == "" {
-				return false, "", "no bucket policy granting cloudtrail.amazonaws.com s3:PutObject"
-			}
-			resARN := "arn:aws:s3:::" + bucket + "/" + strings.TrimPrefix(key, "/")
-			dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
-				AccountID:    ownerAcct,
-				PrincipalARN: "cloudtrail.amazonaws.com",
-				Action:       "s3:PutObject",
-				Resource:     resARN,
-				Context: map[string]string{
-					"aws:SourceArn":     trailARN,
-					"aws:SourceAccount": trailAcct,
-					"s3:x-amz-acl":      "bucket-owner-full-control",
-				},
-			})
-			if !dec.Allowed || dec.MatchedSource != "resource_policy" {
-				return false, ownerAcct, dec.Reason
-			}
-			return true, ownerAcct, dec.Reason
-		},
+		S3PutPolicyEval:     newCloudTrailS3PutPolicyEval(iamStore, eval, orgsStore),
 	})
 	gw.AddPostResponseHook(edgePostHook)
 	gw.AddPostResponseHook(ctDelivery.HandlePostResponse)
@@ -2153,6 +2098,70 @@ func paramStr(params map[string]any, key string) string {
 		return ""
 	}
 	return s
+}
+
+func newCloudTrailS3PutPolicyEval(iamStore *iam.Store, eval *iam.Evaluator, orgsStore *orgs.Store) cloudtrail.S3PutPolicyEvaluator {
+	return func(pctx context.Context, sid, trailAcct, bucket, key, trailARN string) (bool, string, string) {
+		all, err := iamStore.ListResourcePolicies(pctx, sid)
+		if err != nil {
+			return false, "", "failed listing bucket policies"
+		}
+		// Scan all scoped arn:aws:s3::<acct>:<bucket> policies first and fail closed on any
+		// multi-account ambiguity even when one of the policies belongs to trailAcct.
+		ownerAcct := ""
+		suffix := ":" + bucket
+		for arn := range all {
+			if !strings.HasPrefix(arn, "arn:aws:s3::") || strings.HasPrefix(arn, "arn:aws:s3:::") {
+				continue
+			}
+			if !strings.HasSuffix(arn, suffix) {
+				continue
+			}
+			rest := strings.TrimPrefix(arn, "arn:aws:s3::")
+			acct, b, ok := strings.Cut(rest, ":")
+			if !ok || b != bucket || acct == "" {
+				continue
+			}
+			if ownerAcct != "" && ownerAcct != acct {
+				return false, "", "ambiguous bucket policy owner across accounts"
+			}
+			ownerAcct = acct
+		}
+		if ownerAcct == "" {
+			if doc, _ := iamStore.GetResourcePolicy(pctx, sid, "arn:aws:s3:::"+bucket); doc != nil {
+				if trailAcct == "" || orgsStore == nil {
+					return false, "", "unscoped bucket policy cannot establish owner account"
+				}
+				accts, err := orgsStore.ListAllAccounts(pctx, sid)
+				if err != nil {
+					return false, "", "failed verifying single-account scope for unscoped bucket policy"
+				}
+				if len(accts) > 1 {
+					return false, "", "unscoped bucket policy ambiguous in multi-account session"
+				}
+				ownerAcct = trailAcct
+			}
+		}
+		if ownerAcct == "" {
+			return false, "", "no bucket policy granting cloudtrail.amazonaws.com s3:PutObject"
+		}
+		resARN := "arn:aws:s3:::" + bucket + "/" + strings.TrimPrefix(key, "/")
+		dec := eval.Evaluate(pctx, sid, iam.EvalRequest{
+			AccountID:    ownerAcct,
+			PrincipalARN: "cloudtrail.amazonaws.com",
+			Action:       "s3:PutObject",
+			Resource:     resARN,
+			Context: map[string]string{
+				"aws:SourceArn":     trailARN,
+				"aws:SourceAccount": trailAcct,
+				"s3:x-amz-acl":      "bucket-owner-full-control",
+			},
+		})
+		if !dec.Allowed || dec.MatchedSource != "resource_policy" {
+			return false, ownerAcct, dec.Reason
+		}
+		return true, ownerAcct, dec.Reason
+	}
 }
 
 func buildCheckDeps(sm *arena.SessionManager, ec2Store *ec2cp.Store, _ *iam.Store, eval *iam.Evaluator, gw *gateway.Gateway, stsSvc *sts.Service, orgsStore *orgs.Store, ctSvc *controltower.Service, lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, ctTrailSvc *cloudtrail.Service, ecrSvc *ecr.Service, ecsSvc *ecs.Service, eksSvc *eks.Service, route53Svc *route53.Service, termHandler *terminal.Handler, getCaller func(string) *sts.CallerIdentity) arena.CheckDeps {

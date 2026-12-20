@@ -1573,6 +1573,10 @@ func classifyS3(r *http.Request, p *ParsedRequest) error {
 			return nil
 		}
 		switch {
+		case q.Has("location"):
+			p.Operation, p.Action = "GetBucketLocation", "s3:GetBucketLocation"
+			p.ResourceARNs = []string{"arn:aws:s3:::" + bucket}
+			return nil
 		case q.Has("versioning"):
 			if r.Method == http.MethodPut {
 				p.Operation, p.Action = "PutBucketVersioning", "s3:PutBucketVersioning"

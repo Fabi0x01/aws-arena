@@ -153,12 +153,12 @@ func (s *Service) queryAuditBatch(ctx context.Context, sid, acct string, f Audit
 		if _, after, ok := strings.Cut(act, ":"); ok {
 			act = after
 		}
-		query += " AND (LOWER(action) = LOWER(?) OR LOWER(action) LIKE LOWER(?))"
-		args = append(args, act, "%:"+act)
+		query += ` AND (LOWER(action) = LOWER(?) OR LOWER(action) LIKE LOWER(?) ESCAPE '\')`
+		args = append(args, act, "%:"+escapeLikePattern(act))
 	}
 	if f.Username != "" {
-		query += " AND LOWER(principal_arn) LIKE LOWER(?)"
-		args = append(args, "%"+strings.TrimSpace(f.Username)+"%")
+		query += ` AND LOWER(principal_arn) LIKE LOWER(?) ESCAPE '\'`
+		args = append(args, "%"+escapeLikePattern(strings.TrimSpace(f.Username))+"%")
 	}
 	if f.Region != "" {
 		query += " AND LOWER(region) = LOWER(?)"
@@ -206,6 +206,11 @@ func (s *Service) queryAuditBatch(ctx context.Context, sid, acct string, f Audit
 	return out, rows.Err()
 }
 
+func escapeLikePattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
 func parseResourceARNs(raw string) []string {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "null" || s == "[]" {
@@ -235,8 +240,11 @@ func InferResource(rawARN string) (EventResource, bool) {
 	res := parts[5]
 	switch svc {
 	case "s3":
-		if bucket, key, ok := strings.Cut(res, "/"); ok && key != "" {
-			return EventResource{ResourceType: "AWS::S3::Object", ResourceName: bucket + "/" + key}, true
+		if bucket, key, ok := strings.Cut(res, "/"); ok {
+			if key != "" {
+				return EventResource{ResourceType: "AWS::S3::Object", ResourceName: bucket + "/" + key}, true
+			}
+			return EventResource{ResourceType: "AWS::S3::Bucket", ResourceName: bucket}, true
 		}
 		return EventResource{ResourceType: "AWS::S3::Bucket", ResourceName: res}, true
 	case "lambda":
@@ -281,13 +289,17 @@ func InferResource(rawARN string) (EventResource, bool) {
 		if strings.HasPrefix(res, "key/") {
 			return EventResource{ResourceType: "AWS::KMS::Key", ResourceName: strings.TrimPrefix(res, "key/")}, true
 		}
+		if strings.HasPrefix(res, "alias/") {
+			return EventResource{ResourceType: "AWS::KMS::Alias", ResourceName: strings.TrimPrefix(res, "alias/")}, true
+		}
 	case "secretsmanager":
 		if strings.HasPrefix(res, "secret:") {
 			return EventResource{ResourceType: "AWS::SecretsManager::Secret", ResourceName: strings.TrimPrefix(res, "secret:")}, true
 		}
 	case "logs":
 		if strings.HasPrefix(res, "log-group:") {
-			return EventResource{ResourceType: "AWS::Logs::LogGroup", ResourceName: strings.TrimPrefix(res, "log-group:")}, true
+			name := strings.TrimSuffix(strings.TrimPrefix(res, "log-group:"), ":*")
+			return EventResource{ResourceType: "AWS::Logs::LogGroup", ResourceName: name}, true
 		}
 	case "cloudtrail":
 		if strings.HasPrefix(res, "trail/") {

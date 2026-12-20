@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"log"
@@ -66,10 +67,14 @@ type deliverySessionState struct {
 	stopped  bool
 	done     chan struct{}
 	stopOnce sync.Once
+	flushMu  sync.Mutex // serializes deliveries for this session only
 	// knownAcctRegs tracks (acct|region) pairs observed for this session.
 	knownAcctRegs map[string]struct{}
-	// dirty trails trigger immediate rediscovery on the next flush.
-	dirty bool
+}
+
+type fallbackFlushState struct {
+	mu      sync.Mutex
+	cleared bool
 }
 
 // DeliveryManager periodically delivers audit_events as authentic gzipped CloudTrail JSON
@@ -84,12 +89,13 @@ type DeliveryManager struct {
 	interval            time.Duration
 	nowFn               func() time.Time
 
-	mu         sync.Mutex
-	sessions   map[string]*deliverySessionState
-	stopping   map[string]*deliverySessionState
-	knownExtra map[string]map[string]struct{} // sid -> set of acct|region (for sessions flushed without StartSession)
-	watermarks map[string]int64               // sid|trailKey -> last delivered audit_events.id
-	flushMu    sync.Mutex                     // serializes deliveries to avoid duplicate uploads
+	mu            sync.Mutex
+	sessions      map[string]*deliverySessionState
+	stopping      map[string]*deliverySessionState
+	extraFlush    map[string]*fallbackFlushState // per-session flush lock for sessions without StartSession
+	knownExtra    map[string]map[string]struct{} // sid -> set of acct|region (for sessions flushed without StartSession)
+	watermarks    map[string]int64               // sid|trailKey -> last delivered audit_events.id
+	bucketRegions map[string]string              // sid|ownerAcct|bucket -> resolved S3 region
 }
 
 // NewDeliveryManager creates a new CloudTrail S3 DeliveryManager.
@@ -113,8 +119,10 @@ func NewDeliveryManager(cfg DeliveryConfig) *DeliveryManager {
 		nowFn:               nowFn,
 		sessions:            make(map[string]*deliverySessionState),
 		stopping:            make(map[string]*deliverySessionState),
+		extraFlush:          make(map[string]*fallbackFlushState),
 		knownExtra:          make(map[string]map[string]struct{}),
 		watermarks:          make(map[string]int64),
+		bucketRegions:       make(map[string]string),
 	}
 }
 
@@ -139,7 +147,6 @@ func (m *DeliveryManager) StartSession(sid string) {
 		cancel:        cancel,
 		done:          make(chan struct{}),
 		knownAcctRegs: make(map[string]struct{}),
-		dirty:         true,
 	}
 	m.sessions[sid] = ss
 	ss.wg.Add(1)
@@ -178,11 +185,20 @@ func (m *DeliveryManager) StopSession(sid string) {
 	} else {
 		ss = m.stopping[sid]
 	}
+	if fb := m.extraFlush[sid]; fb != nil {
+		fb.cleared = true
+		delete(m.extraFlush, sid)
+	}
 	delete(m.knownExtra, sid)
-	wmPrefix := sid + "|"
+	sidPrefix := sid + "|"
 	for k := range m.watermarks {
-		if strings.HasPrefix(k, wmPrefix) {
+		if strings.HasPrefix(k, sidPrefix) {
 			delete(m.watermarks, k)
+		}
+	}
+	for k := range m.bucketRegions {
+		if strings.HasPrefix(k, sidPrefix) {
+			delete(m.bucketRegions, k)
 		}
 	}
 	m.mu.Unlock()
@@ -202,8 +218,8 @@ func (m *DeliveryManager) StopSession(sid string) {
 }
 
 // HandlePostResponse matches gateway.PostResponseHook. It tracks active (account, region)
-// pairs and marks trail state dirty when CloudTrail trail mutations succeed.
-func (m *DeliveryManager) HandlePostResponse(sessID, acctID, region, service, op string, r *http.Request, _ []byte, status int) {
+// pairs and clears delivery watermarks when CloudTrail trails are deleted.
+func (m *DeliveryManager) HandlePostResponse(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int) {
 	if sessID == "" || status >= 400 {
 		return
 	}
@@ -213,14 +229,51 @@ func (m *DeliveryManager) HandlePostResponse(sessID, acctID, region, service, op
 	if acctID != "" && region != "" {
 		m.recordAcctRegion(sessID, acctID, region)
 	}
-	if service == "cloudtrail" {
-		switch op {
-		case "CreateTrail", "UpdateTrail", "DeleteTrail", "StartLogging", "StopLogging":
-			m.mu.Lock()
-			if ss, ok := m.sessions[sessID]; ok && !ss.stopped {
-				ss.dirty = true
+	if service == "cloudtrail" && op == "DeleteTrail" {
+		var req struct {
+			Name string `json:"Name"`
+		}
+		if len(reqBody) > 0 && json.Unmarshal(reqBody, &req) == nil {
+			if name := strings.TrimSpace(req.Name); name != "" {
+				m.clearTrailWatermark(sessID, acctID, region, name)
 			}
-			m.mu.Unlock()
+		}
+	}
+}
+
+func (m *DeliveryManager) clearTrailWatermark(sid, acctID, region, nameOrARN string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sidPrefix := sid + "|"
+	if strings.HasPrefix(nameOrARN, "arn:aws:cloudtrail:") {
+		delete(m.watermarks, sidPrefix+nameOrARN)
+		parts := strings.SplitN(nameOrARN, ":", 6)
+		if len(parts) == 6 && strings.HasPrefix(parts[5], "trail/") {
+			name := strings.TrimPrefix(parts[5], "trail/")
+			delete(m.watermarks, sidPrefix+parts[4]+"|"+parts[3]+"|"+name)
+		}
+		return
+	}
+	if acctID != "" && region != "" {
+		delete(m.watermarks, sidPrefix+fmt.Sprintf("arn:aws:cloudtrail:%s:%s:trail/%s", region, acctID, nameOrARN))
+		delete(m.watermarks, sidPrefix+acctID+"|"+region+"|"+nameOrARN)
+	}
+	trailSuffix := ":trail/" + nameOrARN
+	for k := range m.watermarks {
+		if !strings.HasPrefix(k, sidPrefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(k, sidPrefix)
+		if strings.HasPrefix(rest, "arn:aws:cloudtrail:") {
+			parts := strings.SplitN(rest, ":", 6)
+			if len(parts) == 6 && strings.HasSuffix(rest, trailSuffix) && (acctID == "" || parts[4] == acctID) {
+				delete(m.watermarks, k)
+			}
+			continue
+		}
+		parts := strings.SplitN(rest, "|", 3)
+		if len(parts) == 3 && parts[2] == nameOrARN && (acctID == "" || parts[0] == acctID) {
+			delete(m.watermarks, k)
 		}
 	}
 }
@@ -320,24 +373,33 @@ func (m *DeliveryManager) candidateAcctRegions(ctx context.Context, sid string) 
 	return out
 }
 
+func (m *DeliveryManager) sessionFlushTarget(sid string) (*deliverySessionState, *fallbackFlushState, *sync.Mutex) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ss, ok := m.sessions[sid]; ok {
+		return ss, nil, &ss.flushMu
+	}
+	fb := m.extraFlush[sid]
+	if fb == nil {
+		fb = &fallbackFlushState{}
+		m.extraFlush[sid] = fb
+	}
+	return nil, fb, &fb.mu
+}
+
 // FlushNow discovers active logging CloudTrail trails for sid and delivers any pending
 // audit_events rows as gzipped JSON objects into each trail's S3 bucket.
 func (m *DeliveryManager) FlushNow(ctx context.Context, sid string) error {
 	if sid == "" || m.store == nil || m.gw == nil || m.callerProvider == nil {
 		return nil
 	}
-	m.flushMu.Lock()
-	defer m.flushMu.Unlock()
+	ss, fb, flushMu := m.sessionFlushTarget(sid)
+	flushMu.Lock()
+	defer flushMu.Unlock()
 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-
-	m.mu.Lock()
-	if ss, ok := m.sessions[sid]; ok {
-		ss.dirty = false
-	}
-	m.mu.Unlock()
 
 	pairs := m.candidateAcctRegions(ctx, sid)
 	trails, errs := m.discoverTrails(ctx, sid, pairs)
@@ -346,7 +408,7 @@ func (m *DeliveryManager) FlushNow(ctx context.Context, sid string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := m.deliverTrail(ctx, sid, tr); err != nil {
+		if err := m.deliverTrail(ctx, ss, fb, sid, tr); err != nil {
 			errs = append(errs, fmt.Errorf("trail %s (%s/%s): %w", tr.Name, tr.AccountID, tr.HomeRegion, err))
 		}
 	}
@@ -462,11 +524,15 @@ func (m *DeliveryManager) getWatermark(sid string, tr trailInfo) int64 {
 	return m.watermarks[sid+"|"+trailKey(tr.AccountID, tr.HomeRegion, tr.TrailARN, tr.Name)]
 }
 
-func (m *DeliveryManager) setWatermark(sid string, tr trailInfo, id int64) {
+func (m *DeliveryManager) setWatermark(ss *deliverySessionState, fb *fallbackFlushState, sid string, tr trailInfo, id int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// Guard against writing a watermark for a stopped session if StopSession raced with FlushNow.
-	if _, wasStopped := m.stopping[sid]; wasStopped {
+	// Tie watermark updates to the exact session state pointer (never session ID alone).
+	if ss != nil {
+		if ss.stopped || ss.ctx.Err() != nil || m.sessions[sid] != ss {
+			return
+		}
+	} else if fb != nil && fb.cleared {
 		return
 	}
 	k := sid + "|" + trailKey(tr.AccountID, tr.HomeRegion, tr.TrailARN, tr.Name)
@@ -475,7 +541,7 @@ func (m *DeliveryManager) setWatermark(sid string, tr trailInfo, id int64) {
 	}
 }
 
-func (m *DeliveryManager) deliverTrail(ctx context.Context, sid string, tr trailInfo) error {
+func (m *DeliveryManager) deliverTrail(ctx context.Context, ss *deliverySessionState, fb *fallbackFlushState, sid string, tr trailInfo) error {
 	for {
 		lastID := m.getWatermark(sid, tr)
 		events, err := m.queryPendingEvents(ctx, sid, tr.AccountID, lastID, deliveryBatchLimit)
@@ -504,7 +570,7 @@ func (m *DeliveryManager) deliverTrail(ctx context.Context, sid string, tr trail
 
 		if len(byRegion) == 0 {
 			// Advance watermark past out-of-scope events without emitting empty objects.
-			m.setWatermark(sid, tr, maxScannedID)
+			m.setWatermark(ss, fb, sid, tr, maxScannedID)
 			if len(events) < deliveryBatchLimit {
 				return nil
 			}
@@ -525,7 +591,7 @@ func (m *DeliveryManager) deliverTrail(ctx context.Context, sid string, tr trail
 			}
 		}
 
-		m.setWatermark(sid, tr, maxScannedID)
+		m.setWatermark(ss, fb, sid, tr, maxScannedID)
 		if len(events) < deliveryBatchLimit {
 			return nil
 		}
@@ -567,7 +633,7 @@ func (m *DeliveryManager) queryPendingEvents(ctx context.Context, sid, acct stri
 
 func isGlobalEvent(service, region string) bool {
 	switch strings.ToLower(strings.TrimSpace(service)) {
-	case "iam", "sts", "organizations", "route53", "cloudfront", "support":
+	case "iam", "sts", "organizations", "route53", "cloudfront", "support", "controltower":
 		return true
 	case "wafv2":
 		r := strings.ToLower(strings.TrimSpace(region))
@@ -604,7 +670,10 @@ func (m *DeliveryManager) deliverRegionBatch(ctx context.Context, sid string, tr
 	}
 	firstID := batch[0].ID
 	lastID := batch[len(batch)-1].ID
-	key := buildLogObjectKey(tr.S3KeyPrefix, tr.AccountID, evReg, latestTS, tr.TrailARN, firstID, lastID)
+	key, err := buildLogObjectKey(tr.S3KeyPrefix, tr.AccountID, evReg, latestTS, tr.TrailARN, firstID, lastID)
+	if err != nil {
+		return err
+	}
 
 	allowed, ownerAcct, reason := m.s3PutPolicyEval(ctx, sid, tr.AccountID, tr.S3BucketName, key, tr.TrailARN)
 	if !allowed {
@@ -620,8 +689,10 @@ func (m *DeliveryManager) deliverRegionBatch(ctx context.Context, sid string, tr
 	if writeAcct == "" {
 		writeAcct = tr.AccountID
 	}
+	bucketReg := m.resolveBucketRegion(ctx, sid, writeAcct, tr.S3BucketName, tr.HomeRegion)
 	putPath := "/" + url.PathEscape(tr.S3BucketName) + "/" + escapeS3Key(key)
-	code, respBody, err := m.callGateway(ctx, sid, writeAcct, tr.HomeRegion, "s3", http.MethodPut, putPath, map[string]string{
+	putCtx := gateway.WithTrustedServiceWrite(gateway.WithInternalCall(ctx))
+	code, respBody, err := m.callGateway(putCtx, sid, writeAcct, bucketReg, "s3", http.MethodPut, putPath, map[string]string{
 		"Content-Type":     "application/gzip",
 		"Content-Encoding": "gzip",
 		"x-amz-acl":        "bucket-owner-full-control",
@@ -635,29 +706,83 @@ func (m *DeliveryManager) deliverRegionBatch(ctx context.Context, sid string, tr
 	return nil
 }
 
-func normalizeKeyPrefix(prefix string) string {
+func (m *DeliveryManager) resolveBucketRegion(ctx context.Context, sid, ownerAcct, bucket, fallbackRegion string) string {
+	fallback := strings.TrimSpace(fallbackRegion)
+	if fallback == "" {
+		fallback = "us-east-1"
+	}
+	if sid == "" || bucket == "" {
+		return fallback
+	}
+	cacheKey := sid + "|" + ownerAcct + "|" + bucket
+	m.mu.Lock()
+	if cached, ok := m.bucketRegions[cacheKey]; ok && cached != "" {
+		m.mu.Unlock()
+		return cached
+	}
+	m.mu.Unlock()
+
+	locPath := "/" + url.PathEscape(bucket) + "?location"
+	locCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	code, body, err := m.callGateway(locCtx, sid, ownerAcct, fallback, "s3", http.MethodGet, locPath, nil, nil)
+	if err != nil || code < 200 || code >= 300 || len(body) == 0 {
+		return fallback
+	}
+	var locResp struct {
+		Location string `xml:",chardata"`
+	}
+	if err := xml.Unmarshal(body, &locResp); err != nil {
+		return fallback
+	}
+	reg := strings.TrimSpace(locResp.Location)
+	switch reg {
+	case "":
+		reg = "us-east-1"
+	case "EU":
+		reg = "eu-west-1"
+	}
+	m.mu.Lock()
+	m.bucketRegions[cacheKey] = reg
+	m.mu.Unlock()
+	return reg
+}
+
+func normalizeKeyPrefix(prefix string) (string, error) {
+	for _, r := range prefix {
+		if r == '\\' || r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid character in S3 key prefix %q", prefix)
+		}
+	}
 	p := strings.TrimSpace(prefix)
 	if p == "" {
-		return ""
+		return "", nil
 	}
 	parts := strings.Split(p, "/")
 	clean := make([]string, 0, len(parts))
 	for _, seg := range parts {
-		if seg != "" {
-			clean = append(clean, seg)
+		if seg == "" {
+			continue
 		}
+		if seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid path segment %q in S3 key prefix %q", seg, prefix)
+		}
+		clean = append(clean, seg)
 	}
 	if len(clean) == 0 {
-		return ""
+		return "", nil
 	}
-	return strings.Join(clean, "/") + "/"
+	return strings.Join(clean, "/") + "/", nil
 }
 
-func buildLogObjectKey(prefix, acct, reg string, ts time.Time, trailARN string, firstID, lastID int64) string {
+func buildLogObjectKey(prefix, acct, reg string, ts time.Time, trailARN string, firstID, lastID int64) (string, error) {
+	normPrefix, err := normalizeKeyPrefix(prefix)
+	if err != nil {
+		return "", err
+	}
 	ts = ts.UTC()
 	h := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%d", trailARN, reg, firstID, lastID)))
 	shortID := hex.EncodeToString(h[:8])
-	normPrefix := normalizeKeyPrefix(prefix)
 	return fmt.Sprintf(
 		"%sAWSLogs/%s/CloudTrail/%s/%04d/%02d/%02d/%s_CloudTrail_%s_%s_%s.json.gz",
 		normPrefix,
@@ -668,7 +793,7 @@ func buildLogObjectKey(prefix, acct, reg string, ts time.Time, trailARN string, 
 		reg,
 		ts.Format("20060102T1504Z"),
 		shortID,
-	)
+	), nil
 }
 
 func escapeS3Key(key string) string {
@@ -700,9 +825,13 @@ func buildGzippedLogPayload(fallbackRegion string, events []AuditEventRecord) ([
 			if !ok {
 				continue
 			}
+			resAcct := ev.AccountID
+			if parts := strings.SplitN(strings.TrimSpace(rawARN), ":", 6); len(parts) >= 5 && parts[0] == "arn" && parts[4] != "" {
+				resAcct = parts[4]
+			}
 			resEntries = append(resEntries, map[string]any{
 				"ARN":       rawARN,
-				"accountId": ev.AccountID,
+				"accountId": resAcct,
 				"type":      inferred.ResourceType,
 			})
 		}

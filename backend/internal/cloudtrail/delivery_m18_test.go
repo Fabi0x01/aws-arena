@@ -130,32 +130,25 @@ func newCTTestEnv(t *testing.T, acct string, regions []string, s3Handler, ctMock
 
 func makeS3PolicyEval(iamStore *iam.Store, eval *iam.Evaluator) S3PutPolicyEvaluator {
 	return func(pctx context.Context, sid, trailAcct, bucket, key, trailARN string) (bool, string, string) {
-		ownerAcct := ""
-		if trailAcct != "" {
-			if doc, _ := iamStore.GetResourcePolicy(pctx, sid, fmt.Sprintf("arn:aws:s3::%s:%s", trailAcct, bucket)); doc != nil {
-				ownerAcct = trailAcct
-			}
+		all, err := iamStore.ListResourcePolicies(pctx, sid)
+		if err != nil {
+			return false, "", "failed listing bucket policies"
 		}
-		if ownerAcct == "" {
-			all, err := iamStore.ListResourcePolicies(pctx, sid)
-			if err != nil {
-				return false, "", "failed listing bucket policies"
+		ownerAcct := ""
+		suffix := ":" + bucket
+		for arn := range all {
+			if !strings.HasPrefix(arn, "arn:aws:s3::") || strings.HasPrefix(arn, "arn:aws:s3:::") || !strings.HasSuffix(arn, suffix) {
+				continue
 			}
-			suffix := ":" + bucket
-			for arn := range all {
-				if !strings.HasPrefix(arn, "arn:aws:s3::") || strings.HasPrefix(arn, "arn:aws:s3:::") || !strings.HasSuffix(arn, suffix) {
-					continue
-				}
-				rest := strings.TrimPrefix(arn, "arn:aws:s3::")
-				acct, b, ok := strings.Cut(rest, ":")
-				if !ok || b != bucket || acct == "" {
-					continue
-				}
-				if ownerAcct != "" && ownerAcct != acct {
-					return false, "", "ambiguous bucket policy owner"
-				}
-				ownerAcct = acct
+			rest := strings.TrimPrefix(arn, "arn:aws:s3::")
+			acct, b, ok := strings.Cut(rest, ":")
+			if !ok || b != bucket || acct == "" {
+				continue
 			}
+			if ownerAcct != "" && ownerAcct != acct {
+				return false, "", "ambiguous bucket policy owner"
+			}
+			ownerAcct = acct
 		}
 		if ownerAcct == "" {
 			if doc, _ := iamStore.GetResourcePolicy(pctx, sid, "arn:aws:s3:::"+bucket); doc != nil {
@@ -391,6 +384,9 @@ func TestLookupEventsResourcesFiltersTimeAndPagination(t *testing.T) {
 		{"arn:aws:sqs:us-east-1:111111111111:jobs", "AWS::SQS::Queue", "jobs"},
 		{"arn:aws:sns:us-east-1:111111111111:alerts", "AWS::SNS::Topic", "alerts"},
 		{"arn:aws:kms:us-east-1:111111111111:key/abcd-1234", "AWS::KMS::Key", "abcd-1234"},
+		{"arn:aws:kms:us-east-1:111111111111:alias/my-key", "AWS::KMS::Alias", "my-key"},
+		{"arn:aws:s3:::trailing-slash-bucket/", "AWS::S3::Bucket", "trailing-slash-bucket"},
+		{"arn:aws:logs:us-east-1:111111111111:log-group:/aws/lambda/foo:*", "AWS::Logs::LogGroup", "/aws/lambda/foo"},
 		{"arn:aws:customsvc:us-east-1:111111111111:widget/w1", "AWS::Service::Resource", "arn:aws:customsvc:us-east-1:111111111111:widget/w1"},
 	}
 	for _, tc := range typeCases {
@@ -452,7 +448,13 @@ func TestDeliveryManagerGzipFormatPolicyFailClosedAndScope(t *testing.T) {
 	prefix := "/logs//prod/"
 
 	s3Mock := funcHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
-		if p.Operation == "PutObject" {
+		switch p.Operation {
+		case "GetBucketLocation":
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`))
+			return true
+		case "PutObject":
 			mu.Lock()
 			objects[strings.TrimPrefix(r.URL.Path, "/")] = append([]byte(nil), p.RawBody...)
 			putACLs = append(putACLs, r.Header.Get("x-amz-acl"))
@@ -661,7 +663,13 @@ func TestDeliveryManagerCrossAccountFailClosedAndOwnerCaller(t *testing.T) {
 	var ctCallers []string
 
 	s3Mock := funcHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
-		if p.Operation == "PutObject" {
+		switch p.Operation {
+		case "GetBucketLocation":
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`))
+			return true
+		case "PutObject":
 			mu.Lock()
 			putCallers = append(putCallers, caller.AccountID)
 			mu.Unlock()
@@ -788,6 +796,303 @@ func TestDeliveryManagerCrossAccountFailClosedAndOwnerCaller(t *testing.T) {
 		t.Fatalf("expected S3 PutObject executed as bucket owner %s, got %v", archiveAcct, putCallers)
 	}
 	mu.Unlock()
+}
+
+func TestNormalizeKeyPrefixRejectsTraversalAndControlChars(t *testing.T) {
+	valid := []struct {
+		in, want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"logs", "logs/"},
+		{"/logs//prod/", "logs/prod/"},
+		{"///", ""},
+	}
+	for _, tc := range valid {
+		got, err := normalizeKeyPrefix(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("normalizeKeyPrefix(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	invalid := []string{
+		".",
+		"..",
+		"logs/../secret",
+		"logs/./prod",
+		`logs\prod`,
+		"logs\nprod",
+		"logs\rprod",
+		"logs\tprod",
+		"logs\x00prod",
+		"logs\x7fprod",
+	}
+	for _, in := range invalid {
+		if got, err := normalizeKeyPrefix(in); err == nil {
+			t.Fatalf("normalizeKeyPrefix(%q) = (%q, nil), want error", in, got)
+		}
+	}
+}
+
+func TestDeleteTrailClearsWatermarkAndGlobalControlTower(t *testing.T) {
+	acct := "111111111111"
+	reg := "us-east-1"
+	trailARN := "arn:aws:cloudtrail:" + reg + ":" + acct + ":trail/recreate-trail"
+
+	var mu sync.Mutex
+	objects := make(map[string][]byte)
+	s3Mock := funcHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+		switch p.Operation {
+		case "GetBucketLocation":
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`))
+			return true
+		case "PutObject":
+			mu.Lock()
+			objects[strings.TrimPrefix(r.URL.Path, "/")] = append([]byte(nil), p.RawBody...)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return true
+		}
+		return false
+	})
+	ctMock := funcHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		switch p.Operation {
+		case "DescribeTrails":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trailList": []map[string]any{{
+					"Name":                       "recreate-trail",
+					"TrailARN":                   trailARN,
+					"HomeRegion":                 reg,
+					"S3BucketName":               "recreate-bucket",
+					"IsMultiRegionTrail":         false,
+					"IncludeGlobalServiceEvents": true,
+				}},
+			})
+			return true
+		case "GetTrailStatus":
+			_ = json.NewEncoder(w).Encode(map[string]any{"IsLogging": true})
+			return true
+		}
+		return false
+	})
+
+	env := newCTTestEnv(t, acct, []string{reg}, s3Mock, ctMock)
+	ctx := context.Background()
+	_ = env.iamStore.SetResourcePolicy(ctx, env.sid, "arn:aws:s3::"+acct+":recreate-bucket", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"Service": "cloudtrail.amazonaws.com"},
+			Action:    iam.StringOrSlice{"s3:PutObject"},
+			Resource:  iam.StringOrSlice{"arn:aws:s3:::recreate-bucket/*"},
+		}},
+	})
+	env.eval.Invalidate(env.sid)
+
+	mgr := NewDeliveryManager(DeliveryConfig{
+		Store:           env.store,
+		Gateway:         env.gw,
+		CallerProvider:  func(string) *sts.CallerIdentity { return env.caller },
+		AccountRegions:  func(string) []string { return env.regions },
+		S3PutPolicyEval: makeS3PolicyEval(env.iamStore, env.eval),
+	})
+
+	// Insert a controltower global event referencing a cross-account ARN.
+	if !isGlobalEvent("controltower", "eu-west-1") {
+		t.Fatalf("expected controltower to be treated as a global event")
+	}
+	otherAcct := "999999999999"
+	insertAuditRow(t, env.store, env.sid, acct, reg, "controltower", "controltower:EnableControl", "arn:aws:iam::"+acct+":role/Admin", "10.0.0.1", "", 1, "",
+		[]string{"arn:aws:s3::" + otherAcct + ":shared-bucket"}, time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+
+	if err := mgr.FlushNow(ctx, env.sid); err != nil {
+		t.Fatalf("first FlushNow: %v", err)
+	}
+	mu.Lock()
+	if len(objects) != 1 {
+		t.Fatalf("expected 1 delivered object, got %d", len(objects))
+	}
+	for _, raw := range objects {
+		payload := gunzipJSON(t, raw)
+		recs := payload["Records"].([]any)
+		res := recs[0].(map[string]any)["resources"].([]any)[0].(map[string]any)
+		if res["accountId"] != otherAcct {
+			t.Fatalf("expected resource accountId %s from ARN, got %v", otherAcct, res["accountId"])
+		}
+	}
+	mu.Unlock()
+
+	// Duplicate flush does not re-deliver while watermark is present.
+	if err := mgr.FlushNow(ctx, env.sid); err != nil {
+		t.Fatalf("duplicate FlushNow: %v", err)
+	}
+	// DeleteTrail clears the watermark; deleting objects map lets us verify re-delivery cleanly.
+	mu.Lock()
+	objects = make(map[string][]byte)
+	mu.Unlock()
+	delBody, _ := json.Marshal(map[string]string{"Name": "recreate-trail"})
+	mgr.HandlePostResponse(env.sid, acct, reg, "cloudtrail", "DeleteTrail", nil, delBody, http.StatusOK)
+
+	if err := mgr.FlushNow(ctx, env.sid); err != nil {
+		t.Fatalf("post-delete FlushNow: %v", err)
+	}
+	mu.Lock()
+	if len(objects) != 1 {
+		t.Fatalf("expected recreated trail to re-deliver after DeleteTrail cleared watermark, got %d objects", len(objects))
+	}
+	mu.Unlock()
+}
+
+func TestDeliveryCrossRegionBucketLocationAndTrustedServiceWrite(t *testing.T) {
+	acct := "111111111111"
+	homeReg := "us-east-1"
+	bucketReg := "eu-west-1"
+	trailARN := "arn:aws:cloudtrail:" + homeReg + ":" + acct + ":trail/xreg-trail"
+
+	var mu sync.Mutex
+	var locCalls int
+	var putRegions []string
+	var putCount int
+
+	s3Mock := funcHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+		switch p.Operation {
+		case "GetBucketLocation":
+			mu.Lock()
+			locCalls++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` + bucketReg + `</LocationConstraint>`))
+			return true
+		case "PutObject":
+			mu.Lock()
+			putCount++
+			putRegions = append(putRegions, p.Region)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return true
+		}
+		return false
+	})
+	ctMock := funcHandler(func(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		switch p.Operation {
+		case "DescribeTrails":
+			if p.Region != homeReg {
+				_ = json.NewEncoder(w).Encode(map[string]any{"trailList": []any{}})
+				return true
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trailList": []map[string]any{{
+					"Name":                       "xreg-trail",
+					"TrailARN":                   trailARN,
+					"HomeRegion":                 homeReg,
+					"S3BucketName":               "eu-audit-bucket",
+					"IsMultiRegionTrail":         false,
+					"IncludeGlobalServiceEvents": false,
+				}},
+			})
+			return true
+		case "GetTrailStatus":
+			_ = json.NewEncoder(w).Encode(map[string]any{"IsLogging": true})
+			return true
+		}
+		return false
+	})
+
+	env := newCTTestEnv(t, acct, []string{homeReg, bucketReg}, s3Mock, ctMock)
+	ctx := context.Background()
+
+	// Bucket policy enforces aws:SecureTransport=true AND denies non-cloudtrail principals.
+	_ = env.iamStore.SetResourcePolicy(ctx, env.sid, "arn:aws:s3::"+acct+":eu-audit-bucket", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{
+			{
+				Effect:    "Allow",
+				Principal: map[string]any{"Service": "cloudtrail.amazonaws.com"},
+				Action:    iam.StringOrSlice{"s3:PutObject"},
+				Resource:  iam.StringOrSlice{"arn:aws:s3:::eu-audit-bucket/*"},
+			},
+			{
+				Effect:    "Deny",
+				Principal: map[string]any{"AWS": env.caller.PrincipalARN},
+				Action:    iam.StringOrSlice{"s3:PutObject"},
+				Resource:  iam.StringOrSlice{"arn:aws:s3:::eu-audit-bucket/*"},
+			},
+		},
+	})
+	env.eval.Invalidate(env.sid)
+
+	mgr := NewDeliveryManager(DeliveryConfig{
+		Store:           env.store,
+		Gateway:         env.gw,
+		CallerProvider:  func(string) *sts.CallerIdentity { return env.caller },
+		AccountRegions:  func(string) []string { return env.regions },
+		S3PutPolicyEval: makeS3PolicyEval(env.iamStore, env.eval),
+	})
+
+	fixedNow := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+	insertAuditRow(t, env.store, env.sid, acct, homeReg, "s3", "s3:ListBuckets", "arn:aws:iam::"+acct+":role/Admin", "10.0.0.1", "", 1, "", nil, fixedNow)
+	if err := mgr.FlushNow(ctx, env.sid); err != nil {
+		t.Fatalf("first cross-region FlushNow failed: %v", err)
+	}
+	insertAuditRow(t, env.store, env.sid, acct, homeReg, "s3", "s3:ListBuckets", "arn:aws:iam::"+acct+":role/Admin", "10.0.0.1", "", 1, "", nil, fixedNow.Add(time.Minute))
+	if err := mgr.FlushNow(ctx, env.sid); err != nil {
+		t.Fatalf("second cross-region FlushNow failed: %v", err)
+	}
+
+	mu.Lock()
+	gotLocCalls := locCalls
+	gotPutCount := putCount
+	gotPutRegions := append([]string(nil), putRegions...)
+	mu.Unlock()
+	if gotLocCalls != 1 {
+		t.Fatalf("expected GetBucketLocation cached after 1 call, got %d", gotLocCalls)
+	}
+	if gotPutCount != 2 || gotPutRegions[0] != bucketReg || gotPutRegions[1] != bucketReg {
+		t.Fatalf("expected 2 PutObjects signed in %s, got count=%d regions=%v", bucketReg, gotPutCount, gotPutRegions)
+	}
+
+	// External HTTP request without WithTrustedServiceWrite MUST still be denied by the bucket policy.
+	extReq := httptest.NewRequest(http.MethodPut, "/eu-audit-bucket/spoofed.json.gz", bytes.NewReader([]byte("x")))
+	extReq.Header.Set("X-Arena-Trusted-Service-Write", "true")
+	extReq.Header.Set("X-Arena-Internal-Call", "true")
+	gateway.SignRequestV4(extReq, []byte("x"), env.caller.AccessKeyID, env.caller.SecretAccessKey, bucketReg, "s3", fixedNow)
+	extRR := httptest.NewRecorder()
+	env.gw.ServeHTTP(extRR, extReq)
+	if extRR.Code != http.StatusForbidden {
+		t.Fatalf("expected spoofed external HTTP PutObject rejected with 403, got %d: %s", extRR.Code, extRR.Body.String())
+	}
+}
+
+func TestLookupEventsLikeWildcardEscaping(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "like_escape.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	insertAuditRow(t, d, "s1", "111111111111", "us-east-1", "iam", "iam:CreateUser", "arn:aws:iam::111111111111:user/alice_admin", "10.0.0.1", "", 1, "", nil, base)
+	insertAuditRow(t, d, "s1", "111111111111", "us-east-1", "iam", "iam:CreateUser", "arn:aws:iam::111111111111:user/aliceXadmin", "10.0.0.1", "", 1, "", nil, base.Add(time.Minute))
+
+	svc := NewService(d)
+	res, err := svc.QueryAuditEvents(context.Background(), "s1", "111111111111", "", "", "alice_admin", 50)
+	if err != nil {
+		t.Fatalf("QueryAuditEvents: %v", err)
+	}
+	if len(res) != 1 || !strings.HasSuffix(res[0].PrincipalARN, "/alice_admin") {
+		t.Fatalf("expected only literal alice_admin match, got %+v", res)
+	}
+	resPct, err := svc.QueryAuditEvents(context.Background(), "s1", "111111111111", "", "%", "", 50)
+	if err != nil {
+		t.Fatalf("QueryAuditEvents(%%): %v", err)
+	}
+	if len(resPct) != 0 {
+		t.Fatalf("expected 0 matches for literal %% action, got %d", len(resPct))
+	}
 }
 
 func keysOf(m map[string][]byte) []string {
