@@ -11,17 +11,22 @@ import {
   useConsole,
 } from "../context/ConsoleContext";
 import { EC2Page } from "../pages/EC2Page";
+import { CloudFormationPage } from "../pages/CloudFormationPage";
 import type { CapabilityManifest } from "../capabilities";
 import type { SessionInfo } from "../api";
 
 function RouteInspector() {
-  const { route, activeRegion, setActiveRegion, recentlyVisited, splitPanel } = useConsole();
+  const { route, activeRegion, setActiveRegion, recentlyVisited, splitPanel, splitPanelOpen, setSplitPanelOpen } = useConsole();
   return (
     <div>
       <span data-testid="route-json">{JSON.stringify(route)}</span>
       <span data-testid="active-region">{activeRegion}</span>
       <span data-testid="recent">{recentlyVisited.join(",")}</span>
       <span data-testid="split-header">{splitPanel?.header ?? ""}</span>
+      <span data-testid="split-open">{String(splitPanelOpen)}</span>
+      <button type="button" onClick={() => setSplitPanelOpen(false)}>
+        Close split panel
+      </button>
       <button type="button" onClick={() => setActiveRegion("ap-southeast-1")}>
         Switch to ap-southeast-1
       </button>
@@ -360,5 +365,80 @@ describe("M16 deep linking, URL region sync, and rich table preferences", () => 
     await waitFor(() => {
       expect(screen.getByTestId("split-header")).toHaveTextContent("web-primary — i-0abc123");
     });
+  });
+
+  it("opens CloudFormation SplitPanel one-shot on deep link and keeps it closed across refetches", async () => {
+    let stackStatus = "CREATE_COMPLETE";
+    stubDefaultFetch((url) => {
+      if (url.includes("/api/console/cloudformation/overview")) {
+        return new Response(
+          JSON.stringify({
+            stacks: [
+              {
+                StackName: "core-net",
+                StackId: "arn:aws:cloudformation:us-east-1:111111111111:stack/core-net/1",
+                StackStatus: stackStatus,
+                Description: "Core VPC stack",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/console/cloudformation/stack")) {
+        return new Response(
+          JSON.stringify({
+            stack: {
+              StackName: "core-net",
+              StackId: "arn:aws:cloudformation:us-east-1:111111111111:stack/core-net/1",
+              StackStatus: stackStatus,
+            },
+            resources: [],
+            events: [],
+            template_body: "{}",
+            change_sets: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/console/iam/overview")) {
+        return new Response(JSON.stringify({ roles: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return null;
+    });
+    window.history.replaceState(null, "", "/?region=us-east-1#cloudformation/stacks/core-net");
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <ConsoleProvider regions={["us-east-1", "eu-west-1"]}>
+          <CloudFormationPage />
+          <RouteInspector />
+        </ConsoleProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("split-header")).toHaveTextContent("core-net");
+      expect(screen.getByTestId("split-open")).toHaveTextContent("true");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Close split panel" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("split-open")).toHaveTextContent("false");
+    });
+
+    // Trigger refetch with updated stack status; panel must remain closed.
+    stackStatus = "UPDATE_COMPLETE";
+    await qc.invalidateQueries({ queryKey: ["cfn-overview"] });
+    await qc.invalidateQueries({ queryKey: ["cfn-stack"] });
+
+    await waitFor(() => {
+      expect(screen.getByText("UPDATE_COMPLETE")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("split-open")).toHaveTextContent("false");
   });
 });

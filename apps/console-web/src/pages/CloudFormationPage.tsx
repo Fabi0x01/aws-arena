@@ -73,6 +73,7 @@ export function CloudFormationPage() {
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const lastDeepLinkRef = useRef<string | null>(null);
+  const forceOpenRef = useRef(false);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
@@ -93,6 +94,7 @@ export function CloudFormationPage() {
     const match = stacks.find((s) => s.StackName === rid || s.StackId === rid);
     if (match) {
       lastDeepLinkRef.current = key;
+      forceOpenRef.current = true;
       setSelectedName(match.StackName);
       setPanelOpenNonce((n) => n + 1);
     }
@@ -135,9 +137,12 @@ export function CloudFormationPage() {
     const tpl = det?.template_body ?? "";
     const changeSets = det?.change_sets ?? [];
 
+    const shouldOpen = splitOpenRef.current || forceOpenRef.current;
+    forceOpenRef.current = false;
+
     setSplitPanel({
       header: stackObj.StackName,
-      open: splitOpenRef.current || panelOpenNonce > 0,
+      open: shouldOpen,
       content: (
         <SpaceBetween size="m">
           {detailQ.isError && (
@@ -517,7 +522,10 @@ export function CloudFormationPage() {
         onSelectionChange={({ detail }) => {
           const s = detail.selectedItems[0];
           setSelectedName(s?.StackName ?? null);
-          if (s) setPanelOpenNonce((n) => n + 1);
+          if (s) {
+            forceOpenRef.current = true;
+            setPanelOpenNonce((n) => n + 1);
+          }
         }}
         header={
           <Header
@@ -555,6 +563,7 @@ export function CloudFormationPage() {
                 href={`#cloudformation/stacks/${encodeURIComponent(s.StackName)}`}
                 onFollow={(e) => {
                   e.preventDefault();
+                  forceOpenRef.current = true;
                   setSelectedName(s.StackName);
                   setPanelOpenNonce((n) => n + 1);
                 }}
