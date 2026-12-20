@@ -295,6 +295,16 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 		} else {
 			resp.Security.ScorePercent = 100
 		}
+		if h.deps.SecurityHub != nil {
+			if shScore, shFailed, shHigh, shCrit, enabled := h.deps.SecurityHub.Summary(ctx, sess.ID, acct, reg); enabled {
+				resp.Security.FailedControls += shFailed
+				resp.Security.HighFindings += shHigh
+				resp.Security.CriticalFindings += shCrit
+				if totalControls == 0 || shScore < resp.Security.ScorePercent {
+					resp.Security.ScorePercent = shScore
+				}
+			}
+		}
 
 		lookupBody := []byte(`{"MaxResults":50}`)
 		if h.deps.CloudTrail != nil {

@@ -56,6 +56,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/resgroups"
 	"github.com/Fabi0x01/aws-arena/backend/internal/route53"
+	"github.com/Fabi0x01/aws-arena/backend/internal/securityhub"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sso"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
@@ -1266,6 +1267,10 @@ func main() {
 	gw.RegisterService("ram", ramSvc)
 	internalGW.RegisterService("ram", ramSvc)
 
+	sechubSvc := securityhub.NewService(store, iamStore, eval)
+	gw.RegisterService("securityhub", sechubSvc)
+	internalGW.RegisterService("securityhub", sechubSvc)
+
 	cliEnvForSession := func(sess *arena.Session) string {
 		reg := ""
 		if len(sess.Regions) > 0 {
@@ -1591,6 +1596,7 @@ func main() {
 		Terminal:      termHandler,
 		SSM:           ssmSvc,
 		SSO:           ssoSvc,
+		SecurityHub:   sechubSvc,
 		Events:        eventBroker,
 		DefaultCaller: seedCaller,
 	})

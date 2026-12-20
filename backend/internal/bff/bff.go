@@ -35,6 +35,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
+	"github.com/Fabi0x01/aws-arena/backend/internal/securityhub"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sso"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
@@ -107,6 +108,7 @@ type Deps struct {
 	Terminal      *terminal.Handler
 	SSM           *ssm.Service
 	SSO           *sso.Service
+	SecurityHub   *securityhub.Service
 	Events        *events.Broker
 	DefaultCaller func(sessionID string) *sts.CallerIdentity
 }
