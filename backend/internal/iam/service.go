@@ -452,6 +452,10 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		if scope == "" {
 			scope = "All"
 		}
+		if scope != "All" && scope != "AWS" && scope != "Local" {
+			writeIAMError(w, http.StatusBadRequest, "ValidationError", "Invalid Scope: "+scope)
+			return true
+		}
 		var pols []ManagedPolicy
 		if scope == "All" || scope == "Local" {
 			local, _ := s.store.ListPoliciesByAccount(ctx, sid, accountID)
@@ -613,6 +617,11 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 			return true
 		}
 		customSuffix := strings.TrimSpace(r.Form.Get("CustomSuffix"))
+		if strings.Contains(svcName, "..") || strings.Contains(svcName, "/") ||
+			strings.Contains(customSuffix, "..") || strings.Contains(customSuffix, "/") {
+			writeIAMError(w, http.StatusBadRequest, "InvalidInput", "AWSServiceName and CustomSuffix must not contain path traversal characters")
+			return true
+		}
 		desc := r.Form.Get("Description")
 		roleName := serviceLinkedRoleName(svcName, customSuffix)
 		rolePath := "/aws-service-role/" + svcName + "/"

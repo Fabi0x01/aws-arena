@@ -681,7 +681,13 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			}
 			if json.Unmarshal(p.RawBody, &body) == nil && body.SecretId != "" && body.ResourcePolicy != "" {
 				secARN := body.SecretId
-				if !strings.HasPrefix(secARN, "arn:") {
+				if strings.HasPrefix(secARN, "arn:") {
+					parts := strings.Split(secARN, ":")
+					if len(parts) < 5 || parts[4] == "" || parts[4] != accountID {
+						writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account Secrets Manager resource policy modification is not allowed")
+						return true, nil
+					}
+				} else {
 					secARN = fmt.Sprintf("arn:aws:secretsmanager:%s:%s:secret:%s", p.Region, accountID, body.SecretId)
 				}
 				var doc iam.PolicyDoc
@@ -699,7 +705,13 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			}
 			if json.Unmarshal(p.RawBody, &body) == nil && body.SecretId != "" {
 				secARN := body.SecretId
-				if !strings.HasPrefix(secARN, "arn:") {
+				if strings.HasPrefix(secARN, "arn:") {
+					parts := strings.Split(secARN, ":")
+					if len(parts) < 5 || parts[4] == "" || parts[4] != accountID {
+						writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account Secrets Manager resource policy modification is not allowed")
+						return true, nil
+					}
+				} else {
 					secARN = fmt.Sprintf("arn:aws:secretsmanager:%s:%s:secret:%s", p.Region, accountID, body.SecretId)
 				}
 				ctx := r.Context()
@@ -731,7 +743,13 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 					busName = "default"
 				}
 				busARN := busName
-				if !strings.HasPrefix(busARN, "arn:") {
+				if strings.HasPrefix(busARN, "arn:") {
+					parts := strings.Split(busARN, ":")
+					if len(parts) < 5 || parts[4] == "" || parts[4] != accountID {
+						writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account EventBridge bus permission modification is not allowed")
+						return true, nil
+					}
+				} else {
 					busARN = fmt.Sprintf("arn:aws:events:%s:%s:event-bus/%s", p.Region, accountID, busName)
 				}
 				if body.Policy != "" {
@@ -744,6 +762,10 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 						}
 					}
 				} else if body.StatementId != "" {
+					if strings.TrimSpace(body.Principal) == "" {
+						writeProtocolError(w, "json-1.1", http.StatusBadRequest, "InvalidParameterException", "Principal is required when Policy is not provided")
+						return true, nil
+					}
 					act := body.Action
 					if act == "" {
 						act = "events:PutEvents"
@@ -790,7 +812,13 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 					busName = "default"
 				}
 				busARN := busName
-				if !strings.HasPrefix(busARN, "arn:") {
+				if strings.HasPrefix(busARN, "arn:") {
+					parts := strings.Split(busARN, ":")
+					if len(parts) < 5 || parts[4] == "" || parts[4] != accountID {
+						writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account EventBridge bus permission modification is not allowed")
+						return true, nil
+					}
+				} else {
 					busARN = fmt.Sprintf("arn:aws:events:%s:%s:event-bus/%s", p.Region, accountID, busName)
 				}
 				ctx := r.Context()

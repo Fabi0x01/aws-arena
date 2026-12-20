@@ -506,4 +506,44 @@ func TestM17ExtraResourcePoliciesSQSQueryAndSuspendedAccount(t *testing.T) {
 	if code := postJSON(caller, "organizations", "AWSOrganizationsV20161128.DescribeAccount", `{"AccountId":"`+acctB+`"}`); code != http.StatusOK {
 		t.Fatalf("expected management account organizations:DescribeAccount allowed (200) on suspended member, got %d", code)
 	}
+
+	// 6. Cross-account and empty-account ARN guards on secretsmanager & events overlays, plus empty Principal rejection.
+	gw.SetAccountValidator(nil)
+	_ = iamStore.SetResourcePolicy(ctx, sess.ID, "arn:aws:secretsmanager:us-east-1:"+acctB+":secret:other", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"AWS": caller.PrincipalARN},
+			Action:    iam.StringOrSlice{"secretsmanager:*"},
+			Resource:  iam.StringOrSlice{"*"},
+		}},
+	})
+	_ = iamStore.SetResourcePolicy(ctx, sess.ID, "arn:aws:events:us-east-1:"+acctB+":event-bus/other", iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"AWS": caller.PrincipalARN},
+			Action:    iam.StringOrSlice{"events:*"},
+			Resource:  iam.StringOrSlice{"*"},
+		}},
+	})
+	eval.Invalidate(sess.ID)
+	for _, tc := range []struct {
+		svc, target, body string
+		want              int
+	}{
+		{"secretsmanager", "secretsmanager.PutResourcePolicy", `{"SecretId":"arn:aws:secretsmanager:us-east-1:` + acctB + `:secret:other","ResourcePolicy":"{\"Version\":\"2012-10-17\",\"Statement\":[]}"}`, http.StatusForbidden},
+		{"secretsmanager", "secretsmanager.PutResourcePolicy", `{"SecretId":"arn:aws:secretsmanager:us-east-1::secret:empty","ResourcePolicy":"{\"Version\":\"2012-10-17\",\"Statement\":[]}"}`, http.StatusForbidden},
+		{"secretsmanager", "secretsmanager.DeleteResourcePolicy", `{"SecretId":"arn:aws:secretsmanager:us-east-1:` + acctB + `:secret:other"}`, http.StatusForbidden},
+		{"secretsmanager", "secretsmanager.DeleteResourcePolicy", `{"SecretId":"arn:aws:secretsmanager:us-east-1::secret:empty"}`, http.StatusForbidden},
+		{"events", "AWSEvents.PutPermission", `{"EventBusName":"arn:aws:events:us-east-1:` + acctB + `:event-bus/other","StatementId":"x","Action":"events:PutEvents","Principal":"` + acctA + `"}`, http.StatusForbidden},
+		{"events", "AWSEvents.PutPermission", `{"EventBusName":"arn:aws:events:us-east-1::event-bus/empty","StatementId":"x","Action":"events:PutEvents","Principal":"` + acctA + `"}`, http.StatusForbidden},
+		{"events", "AWSEvents.RemovePermission", `{"EventBusName":"arn:aws:events:us-east-1:` + acctB + `:event-bus/other","StatementId":"x"}`, http.StatusForbidden},
+		{"events", "AWSEvents.RemovePermission", `{"EventBusName":"arn:aws:events:us-east-1::event-bus/empty","RemoveAllPermissions":true}`, http.StatusForbidden},
+		{"events", "AWSEvents.PutPermission", `{"EventBusName":"app-bus","StatementId":"no-prin","Action":"events:PutEvents"}`, http.StatusBadRequest},
+	} {
+		if code := postJSON(caller, tc.svc, tc.target, tc.body); code != tc.want {
+			t.Fatalf("%s (%s) expected %d, got %d", tc.target, tc.body, tc.want, code)
+		}
+	}
 }

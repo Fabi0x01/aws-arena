@@ -514,7 +514,13 @@ func isServicePrincipal(s string) bool {
 		return false
 	}
 	lower := strings.ToLower(s)
-	return strings.HasSuffix(lower, ".amazonaws.com") || strings.HasSuffix(lower, ".amazonaws.com.cn")
+	for _, suffix := range []string{".amazonaws.com", ".amazonaws.com.cn"} {
+		if strings.HasSuffix(lower, suffix) {
+			prefix := strings.TrimSuffix(lower, suffix)
+			return prefix != "" && !strings.HasPrefix(prefix, ".") && !strings.HasSuffix(prefix, ".")
+		}
+	}
+	return false
 }
 
 func matchServicePrincipal(raw any, principalARN string) bool {

@@ -184,4 +184,45 @@ func TestM17AWSManagedPoliciesAndMissingOps(t *testing.T) {
 	if dupRec.Code != http.StatusBadRequest || !strings.Contains(dupRec.Body.String(), "InvalidInput") {
 		t.Fatalf("duplicate CreateServiceLinkedRole expected 400 InvalidInput, got %d %s", dupRec.Code, dupRec.Body.String())
 	}
+
+	// 7. Review fixes: invalid ListPolicies Scope, SLR path traversal, ReadOnlyAccess secret/STS denials, isServicePrincipal.
+	if rec := call(url.Values{"Action": {"ListPolicies"}, "Scope": {"Invalid"}}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "ValidationError") {
+		t.Fatalf("invalid ListPolicies Scope expected 400 ValidationError, got %d %s", rec.Code, rec.Body.String())
+	}
+	for _, tc := range []url.Values{
+		{"Action": {"CreateServiceLinkedRole"}, "AWSServiceName": {"../evil.amazonaws.com"}},
+		{"Action": {"CreateServiceLinkedRole"}, "AWSServiceName": {"ec2/foo.amazonaws.com"}},
+		{"Action": {"CreateServiceLinkedRole"}, "AWSServiceName": {"autoscaling.amazonaws.com"}, "CustomSuffix": {"../bad"}},
+		{"Action": {"CreateServiceLinkedRole"}, "AWSServiceName": {"autoscaling.amazonaws.com"}, "CustomSuffix": {"a/b"}},
+	} {
+		if rec := call(tc); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "InvalidInput") {
+			t.Fatalf("CreateServiceLinkedRole traversal %v expected 400 InvalidInput, got %d %s", tc, rec.Code, rec.Body.String())
+		}
+	}
+
+	roUser, _ := store.CreateUser(ctx, sid, acct, "ro-user")
+	_ = store.AttachManagedPolicy(ctx, sid, roUser, "arn:aws:iam::aws:policy/ReadOnlyAccess")
+	eval.Invalidate(sid)
+	for _, deniedAct := range []string{
+		"secretsmanager:GetSecretValue",
+		"ssm:GetParameter",
+		"ssm:GetParameters",
+		"ssm:GetParametersByPath",
+		"kms:GetParametersForImport",
+		"sts:GetFederationToken",
+		"sts:GetSessionToken",
+	} {
+		if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: acct, PrincipalARN: roUser, Action: deniedAct, Resource: "*"}); dec.Allowed {
+			t.Fatalf("expected ReadOnlyAccess to deny %s, got %+v", deniedAct, dec)
+		}
+	}
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: acct, PrincipalARN: roUser, Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k"}); !dec.Allowed {
+		t.Fatalf("expected ReadOnlyAccess to allow s3:GetObject, got %+v", dec)
+	}
+	if isServicePrincipal(".amazonaws.com") || isServicePrincipal(".amazonaws.com.cn") || isServicePrincipal("..amazonaws.com") {
+		t.Fatalf("expected bare/malformed .amazonaws.com rejected by isServicePrincipal")
+	}
+	if !isServicePrincipal("s3.amazonaws.com") {
+		t.Fatalf("expected s3.amazonaws.com accepted by isServicePrincipal")
+	}
 }
