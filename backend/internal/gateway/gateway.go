@@ -1333,6 +1333,10 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	}
 	if !skipRewrite {
 		normBody = NormalizeAccountID(normBody, reqCT, accountID, emulatorDefaultAccount)
+		if p.Service == "sqs" && accountID != "" && accountID != emulatorDefaultAccount {
+			normBody = bytes.ReplaceAll(normBody, []byte("/"+accountID+"/"), []byte("/"+emulatorDefaultAccount+"/"))
+			normBody = bytes.ReplaceAll(normBody, []byte("%2F"+accountID+"%2F"), []byte("%2F"+emulatorDefaultAccount+"%2F"))
+		}
 	}
 
 	reqPath := r.URL.EscapedPath()
