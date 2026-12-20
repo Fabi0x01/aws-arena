@@ -882,6 +882,84 @@ const SERVICE_HELP: Record<string, HelpPanelSpec> = {
     ],
     links: [{ label: "Amazon EFS Documentation", href: "https://docs.aws.amazon.com/efs/" }],
   },
+  appsync: {
+    title: "AWS AppSync",
+    summary: "Build managed GraphQL APIs with schemas, API keys, and data sources.",
+    sections: [{ heading: "CLI equivalent", body: "aws appsync list-graphql-apis" }],
+    links: [{ label: "AWS AppSync Documentation", href: "https://docs.aws.amazon.com/appsync/" }],
+  },
+  ses: {
+    title: "Amazon SES",
+    summary: "Verify email identities, configure configuration sets, and send outbound messages.",
+    sections: [{ heading: "CLI equivalent", body: "aws sesv2 list-email-identities" }],
+    links: [{ label: "Amazon SES Documentation", href: "https://docs.aws.amazon.com/ses/" }],
+  },
+  msk: {
+    title: "Amazon MSK",
+    summary: "Manage Apache Kafka clusters with IAM authentication.",
+    sections: [{ heading: "CLI equivalent", body: "aws kafka list-clusters-v2" }],
+    links: [{ label: "Amazon MSK Documentation", href: "https://docs.aws.amazon.com/msk/" }],
+  },
+  mq: {
+    title: "Amazon MQ",
+    summary: "Provision managed ActiveMQ and RabbitMQ message brokers.",
+    sections: [{ heading: "CLI equivalent", body: "aws mq list-brokers" }],
+    links: [{ label: "Amazon MQ Documentation", href: "https://docs.aws.amazon.com/amazon-mq/" }],
+  },
+  codedeploy: {
+    title: "AWS CodeDeploy",
+    summary: "Automate application deployments across compute platforms.",
+    sections: [{ heading: "CLI equivalent", body: "aws deploy list-applications" }],
+    links: [{ label: "AWS CodeDeploy Documentation", href: "https://docs.aws.amazon.com/codedeploy/" }],
+  },
+  batch: {
+    title: "AWS Batch",
+    summary: "Run batch compute jobs using compute environments, queues, and job definitions.",
+    sections: [{ heading: "CLI equivalent", body: "aws batch describe-compute-environments" }],
+    links: [{ label: "AWS Batch Documentation", href: "https://docs.aws.amazon.com/batch/" }],
+  },
+  redshift: {
+    title: "Amazon Redshift",
+    summary: "Deploy and manage cloud data warehouse clusters.",
+    sections: [{ heading: "CLI equivalent", body: "aws redshift describe-clusters" }],
+    links: [{ label: "Amazon Redshift Documentation", href: "https://docs.aws.amazon.com/redshift/" }],
+  },
+  appconfig: {
+    title: "AWS AppConfig",
+    summary: "Manage dynamic application configuration and feature flag rollouts.",
+    sections: [{ heading: "CLI equivalent", body: "aws appconfig list-applications" }],
+    links: [{ label: "AWS AppConfig Documentation", href: "https://docs.aws.amazon.com/appconfig/" }],
+  },
+  sso: {
+    title: "IAM Identity Center",
+    summary: "Manage multi-account SSO users, groups, permission sets, and account assignments.",
+    sections: [{ heading: "CLI equivalent", body: "aws sso-admin list-instances" }],
+    links: [{ label: "IAM Identity Center Documentation", href: "https://docs.aws.amazon.com/singlesignon/" }],
+  },
+  billing: {
+    title: "Billing & Cost Management",
+    summary: "Inspect live estimated spend in Cost Explorer, set Budgets, and check Free Tier usage.",
+    sections: [{ heading: "Global service", body: "Cost Explorer and Budgets always evaluate in us-east-1." }],
+    links: [{ label: "AWS Billing Documentation", href: "https://docs.aws.amazon.com/cost-management/" }],
+  },
+  "resource-groups": {
+    title: "Resource Groups & Tag Editor",
+    summary: "Query and tag resources across services from a single control plane.",
+    sections: [{ heading: "CLI equivalent", body: "aws resourcegroupstaggingapi get-resources" }],
+    links: [{ label: "AWS Resource Groups Documentation", href: "https://docs.aws.amazon.com/ARG/" }],
+  },
+  ram: {
+    title: "AWS RAM",
+    summary: "Share subnets and Transit Gateways across accounts, OUs, or the entire Organization.",
+    sections: [{ heading: "CLI equivalent", body: "aws ram get-resource-shares --resource-owner SELF" }],
+    links: [{ label: "AWS RAM Documentation", href: "https://docs.aws.amazon.com/ram/" }],
+  },
+  securityhub: {
+    title: "AWS Security Hub",
+    summary: "Evaluate live FSBP and CIS controls, suppress findings, and track posture score.",
+    sections: [{ heading: "CLI equivalent", body: "aws securityhub get-findings" }],
+    links: [{ label: "AWS Security Hub Documentation", href: "https://docs.aws.amazon.com/securityhub/" }],
+  },
 };
 
 function humanize(value: string): string {

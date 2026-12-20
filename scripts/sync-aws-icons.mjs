@@ -100,6 +100,27 @@ export const SERVICE_ICON_MAP = {
     "Architecture-Service-Icons_07312026/Arch_Developer-Tools/32/Arch_AWS-CodePipeline_32.svg",
   cloudformation:
     "Architecture-Service-Icons_07312026/Arch_Management-Tools/32/Arch_AWS-CloudFormation_32.svg",
+  appsync:
+    "Architecture-Service-Icons_07312026/Arch_Application-Integration/32/Arch_AWS-AppSync_32.svg",
+  ses: "Architecture-Service-Icons_07312026/Arch_Business-Applications/32/Arch_Amazon-Simple-Email-Service_32.svg",
+  msk: "Architecture-Service-Icons_07312026/Arch_Analytics/32/Arch_Amazon-Managed-Streaming-for-Apache-Kafka_32.svg",
+  mq: "Architecture-Service-Icons_07312026/Arch_Application-Integration/32/Arch_Amazon-MQ_32.svg",
+  codedeploy:
+    "Architecture-Service-Icons_07312026/Arch_Developer-Tools/32/Arch_AWS-CodeDeploy_32.svg",
+  batch:
+    "Architecture-Service-Icons_07312026/Arch_Compute/32/Arch_AWS-Batch_32.svg",
+  redshift:
+    "Architecture-Service-Icons_07312026/Arch_Analytics/32/Arch_Amazon-Redshift_32.svg",
+  appconfig:
+    "Architecture-Service-Icons_07312026/Arch_Management-Tools/32/Arch_AWS-AppConfig_32.svg",
+  sso: "Architecture-Service-Icons_07312026/Arch_Security-Identity/32/Arch_AWS-IAM-Identity-Center_32.svg",
+  billing:
+    "Architecture-Service-Icons_07312026/Arch_Cloud-Financial-Management/32/Arch_AWS-Cost-Explorer_32.svg",
+  "resource-groups":
+    "Architecture-Service-Icons_07312026/Arch_Management-Tools/32/Arch_AWS-Resource-Explorer_32.svg",
+  ram: "Architecture-Service-Icons_07312026/Arch_Security-Identity/32/Arch_AWS-Resource-Access-Manager_32.svg",
+  securityhub:
+    "Architecture-Service-Icons_07312026/Arch_Security-Identity/32/Arch_AWS-Security-Hub_32.svg",
 };
 
 /**
@@ -259,6 +280,12 @@ export const RESOURCE_ICON_MAP = {
     "Resource-Icons_07312026/Res_Management-Governance/Res_AWS-CloudFormation_Stack_48.svg",
   "cfn-changeset":
     "Resource-Icons_07312026/Res_Management-Governance/Res_AWS-CloudFormation_Change-Set_48.svg",
+  "reachability-analyzer":
+    "Resource-Icons_07312026/Res_Networking-Content-Delivery/Res_Amazon-VPC_Reachability-Analyzer_48.svg",
+  "mq-broker":
+    "Resource-Icons_07312026/Res_Application-Integration/Res_Amazon-MQ_Broker_48.svg",
+  "redshift-cluster":
+    "Resource-Icons_07312026/Res_Analytics/Res_Amazon-Redshift_RA3_48.svg",
 };
 
 const ALLOWED_TAGS = new Map([

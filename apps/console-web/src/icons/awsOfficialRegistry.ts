@@ -6,15 +6,20 @@
 // are embedded locally for private/local study use and are NOT MIT-licensed.
 import svc_acm from "./aws-official/svc-acm.svg?raw";
 import svc_apigateway from "./aws-official/svc-apigateway.svg?raw";
+import svc_appconfig from "./aws-official/svc-appconfig.svg?raw";
+import svc_appsync from "./aws-official/svc-appsync.svg?raw";
 import svc_athena from "./aws-official/svc-athena.svg?raw";
 import svc_autoscaling from "./aws-official/svc-autoscaling.svg?raw";
 import svc_backup from "./aws-official/svc-backup.svg?raw";
+import svc_batch from "./aws-official/svc-batch.svg?raw";
+import svc_billing from "./aws-official/svc-billing.svg?raw";
 import svc_cloudformation from "./aws-official/svc-cloudformation.svg?raw";
 import svc_cloudfront from "./aws-official/svc-cloudfront.svg?raw";
 import svc_cloudtrail from "./aws-official/svc-cloudtrail.svg?raw";
 import svc_cloudwatch from "./aws-official/svc-cloudwatch.svg?raw";
 import svc_codebuild from "./aws-official/svc-codebuild.svg?raw";
 import svc_codecommit from "./aws-official/svc-codecommit.svg?raw";
+import svc_codedeploy from "./aws-official/svc-codedeploy.svg?raw";
 import svc_codepipeline from "./aws-official/svc-codepipeline.svg?raw";
 import svc_cognito from "./aws-official/svc-cognito.svg?raw";
 import svc_config from "./aws-official/svc-config.svg?raw";
@@ -36,15 +41,23 @@ import svc_iam from "./aws-official/svc-iam.svg?raw";
 import svc_kinesis from "./aws-official/svc-kinesis.svg?raw";
 import svc_kms from "./aws-official/svc-kms.svg?raw";
 import svc_lambda from "./aws-official/svc-lambda.svg?raw";
+import svc_mq from "./aws-official/svc-mq.svg?raw";
+import svc_msk from "./aws-official/svc-msk.svg?raw";
 import svc_opensearch from "./aws-official/svc-opensearch.svg?raw";
 import svc_organizations from "./aws-official/svc-organizations.svg?raw";
+import svc_ram from "./aws-official/svc-ram.svg?raw";
 import svc_rds from "./aws-official/svc-rds.svg?raw";
+import svc_redshift from "./aws-official/svc-redshift.svg?raw";
+import svc_resource_groups from "./aws-official/svc-resource-groups.svg?raw";
 import svc_route53 from "./aws-official/svc-route53.svg?raw";
 import svc_s3 from "./aws-official/svc-s3.svg?raw";
 import svc_secretsmanager from "./aws-official/svc-secretsmanager.svg?raw";
+import svc_securityhub from "./aws-official/svc-securityhub.svg?raw";
+import svc_ses from "./aws-official/svc-ses.svg?raw";
 import svc_sns from "./aws-official/svc-sns.svg?raw";
 import svc_sqs from "./aws-official/svc-sqs.svg?raw";
 import svc_ssm from "./aws-official/svc-ssm.svg?raw";
+import svc_sso from "./aws-official/svc-sso.svg?raw";
 import svc_stepfunctions from "./aws-official/svc-stepfunctions.svg?raw";
 import svc_transitgateway from "./aws-official/svc-transitgateway.svg?raw";
 import svc_vpc from "./aws-official/svc-vpc.svg?raw";
@@ -100,6 +113,7 @@ import res_launch_template from "./aws-official/res-launch-template.svg?raw";
 import res_log_group from "./aws-official/res-log-group.svg?raw";
 import res_metric from "./aws-official/res-metric.svg?raw";
 import res_mount_target from "./aws-official/res-mount-target.svg?raw";
+import res_mq_broker from "./aws-official/res-mq-broker.svg?raw";
 import res_nacl from "./aws-official/res-nacl.svg?raw";
 import res_nat from "./aws-official/res-nat.svg?raw";
 import res_nodegroup from "./aws-official/res-nodegroup.svg?raw";
@@ -111,6 +125,8 @@ import res_peering from "./aws-official/res-peering.svg?raw";
 import res_pipeline from "./aws-official/res-pipeline.svg?raw";
 import res_policy from "./aws-official/res-policy.svg?raw";
 import res_queue from "./aws-official/res-queue.svg?raw";
+import res_reachability_analyzer from "./aws-official/res-reachability-analyzer.svg?raw";
+import res_redshift_cluster from "./aws-official/res-redshift-cluster.svg?raw";
 import res_repository from "./aws-official/res-repository.svg?raw";
 import res_role from "./aws-official/res-role.svg?raw";
 import res_route_table from "./aws-official/res-route-table.svg?raw";
@@ -143,15 +159,20 @@ import res_xray_group from "./aws-official/res-xray-group.svg?raw";
 export const AWS_OFFICIAL_SERVICE_SVGS: Record<string, string> = {
   "acm": svc_acm,
   "apigateway": svc_apigateway,
+  "appconfig": svc_appconfig,
+  "appsync": svc_appsync,
   "athena": svc_athena,
   "autoscaling": svc_autoscaling,
   "backup": svc_backup,
+  "batch": svc_batch,
+  "billing": svc_billing,
   "cloudformation": svc_cloudformation,
   "cloudfront": svc_cloudfront,
   "cloudtrail": svc_cloudtrail,
   "cloudwatch": svc_cloudwatch,
   "codebuild": svc_codebuild,
   "codecommit": svc_codecommit,
+  "codedeploy": svc_codedeploy,
   "codepipeline": svc_codepipeline,
   "cognito": svc_cognito,
   "config": svc_config,
@@ -173,15 +194,23 @@ export const AWS_OFFICIAL_SERVICE_SVGS: Record<string, string> = {
   "kinesis": svc_kinesis,
   "kms": svc_kms,
   "lambda": svc_lambda,
+  "mq": svc_mq,
+  "msk": svc_msk,
   "opensearch": svc_opensearch,
   "organizations": svc_organizations,
+  "ram": svc_ram,
   "rds": svc_rds,
+  "redshift": svc_redshift,
+  "resource-groups": svc_resource_groups,
   "route53": svc_route53,
   "s3": svc_s3,
   "secretsmanager": svc_secretsmanager,
+  "securityhub": svc_securityhub,
+  "ses": svc_ses,
   "sns": svc_sns,
   "sqs": svc_sqs,
   "ssm": svc_ssm,
+  "sso": svc_sso,
   "stepfunctions": svc_stepfunctions,
   "transitgateway": svc_transitgateway,
   "vpc": svc_vpc,
@@ -240,6 +269,7 @@ export const AWS_OFFICIAL_RESOURCE_SVGS: Record<string, string> = {
   "log-group": res_log_group,
   "metric": res_metric,
   "mount-target": res_mount_target,
+  "mq-broker": res_mq_broker,
   "nacl": res_nacl,
   "nat": res_nat,
   "nodegroup": res_nodegroup,
@@ -251,6 +281,8 @@ export const AWS_OFFICIAL_RESOURCE_SVGS: Record<string, string> = {
   "pipeline": res_pipeline,
   "policy": res_policy,
   "queue": res_queue,
+  "reachability-analyzer": res_reachability_analyzer,
+  "redshift-cluster": res_redshift_cluster,
   "repository": res_repository,
   "role": res_role,
   "route-table": res_route_table,

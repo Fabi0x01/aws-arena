@@ -68,6 +68,18 @@ const VIEW_LABELS: Record<string, string> = {
   workgroups: "Workgroups",
   history: "Recent queries",
   repositories: "Repositories",
+  "reachability-analyzer": "Reachability Analyzer",
+  pipes: "Pipes",
+  resolver: "Resolver",
+  "cost-explorer": "Cost Explorer",
+  budgets: "Budgets",
+  "free-tier": "Free Tier",
+  "tag-editor": "Tag Editor",
+  "shared-by-me": "Shared by me",
+  "shared-with-me": "Shared with me",
+  "permission-sets": "Permission sets",
+  "compute-environments": "Compute environments",
+  "configuration-sets": "Configuration sets",
 };
 
 function humanizeView(view: string): string {
