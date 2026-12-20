@@ -70,6 +70,7 @@ type Route struct {
 	NatGatewayID           string `json:"nat_gateway_id,omitempty"`
 	VpcPeeringConnectionID string `json:"vpc_peering_connection_id,omitempty"`
 	VpcEndpointID          string `json:"vpc_endpoint_id,omitempty"`
+	TransitGatewayID       string `json:"transit_gateway_id,omitempty"`
 }
 
 type RouteTable struct {
@@ -242,4 +243,80 @@ type FlowLog struct {
 	Status             string            `json:"status"`
 	CreatedAt          string            `json:"created_at"`
 	Tags               map[string]string `json:"tags,omitempty"`
+}
+
+type LaunchTemplateVersion struct {
+	VersionNumber      int64             `json:"version_number"`
+	VersionDescription string            `json:"version_description,omitempty"`
+	ImageID            string            `json:"image_id,omitempty"`
+	InstanceType       string            `json:"instance_type,omitempty"`
+	KeyName            string            `json:"key_name,omitempty"`
+	SecurityGroupIDs   []string          `json:"security_group_ids,omitempty"`
+	UserData           string            `json:"user_data,omitempty"`
+	IamInstanceProfile string            `json:"iam_instance_profile,omitempty"`
+	Tags               map[string]string `json:"tags,omitempty"`
+	CreatedAt          string            `json:"created_at"`
+}
+
+type LaunchTemplate struct {
+	ID                   string                  `json:"id"`
+	Name                 string                  `json:"name"`
+	AccountID            string                  `json:"account_id"`
+	Region               string                  `json:"region"`
+	DefaultVersionNumber int64                   `json:"default_version_number"`
+	LatestVersionNumber  int64                   `json:"latest_version_number"`
+	Versions             []LaunchTemplateVersion `json:"versions"`
+	CreatedAt            string                  `json:"created_at"`
+	Tags                 map[string]string       `json:"tags,omitempty"`
+}
+
+type TransitGateway struct {
+	ID                             string            `json:"id"`
+	AccountID                      string            `json:"account_id"`
+	Region                         string            `json:"region"`
+	Description                    string            `json:"description,omitempty"`
+	AmazonSideAsn                  int64             `json:"amazon_side_asn"`
+	State                          string            `json:"state"`
+	AutoAcceptSharedAttachments    string            `json:"auto_accept_shared_attachments"`
+	DefaultRouteTableAssociation   string            `json:"default_route_table_association"`
+	DefaultRouteTablePropagation   string            `json:"default_route_table_propagation"`
+	AssociationDefaultRouteTableID string            `json:"association_default_route_table_id,omitempty"`
+	PropagationDefaultRouteTableID string            `json:"propagation_default_route_table_id,omitempty"`
+	Tags                           map[string]string `json:"tags,omitempty"`
+	CreatedAt                      string            `json:"created_at"`
+}
+
+type TransitGatewayVpcAttachment struct {
+	ID                      string            `json:"id"`
+	TransitGatewayID        string            `json:"transit_gateway_id"`
+	VpcID                   string            `json:"vpc_id"`
+	SubnetIDs               []string          `json:"subnet_ids,omitempty"`
+	AccountID               string            `json:"account_id"`
+	Region                  string            `json:"region"`
+	State                   string            `json:"state"`
+	AssociationRouteTableID string            `json:"association_route_table_id,omitempty"`
+	Tags                    map[string]string `json:"tags,omitempty"`
+	CreatedAt               string            `json:"created_at"`
+}
+
+type TransitGatewayRoute struct {
+	DestinationCidrBlock string `json:"destination_cidr_block"`
+	AttachmentID         string `json:"attachment_id,omitempty"`
+	Type                 string `json:"type"`  // static | propagated
+	State                string `json:"state"` // active | blackhole
+}
+
+type TransitGatewayRouteTable struct {
+	ID                           string                `json:"id"`
+	TransitGatewayID             string                `json:"transit_gateway_id"`
+	AccountID                    string                `json:"account_id"`
+	Region                       string                `json:"region"`
+	DefaultAssociationRouteTable bool                  `json:"default_association_route_table"`
+	DefaultPropagationRouteTable bool                  `json:"default_propagation_route_table"`
+	State                        string                `json:"state"`
+	AssociatedAttachmentIDs      []string              `json:"associated_attachment_ids,omitempty"`
+	PropagatedAttachmentIDs      []string              `json:"propagated_attachment_ids,omitempty"`
+	StaticRoutes                 []TransitGatewayRoute `json:"static_routes,omitempty"`
+	Tags                         map[string]string     `json:"tags,omitempty"`
+	CreatedAt                    string                `json:"created_at"`
 }

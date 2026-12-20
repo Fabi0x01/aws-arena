@@ -202,6 +202,18 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 					}
 				}
 			}
+			if svc == "acm" {
+				if ca, ok := payload["CertificateArn"].(string); ok && ca != "" {
+					p.ResourceARNs = append(p.ResourceARNs, ca)
+				}
+			}
+			if svc == "wafv2" {
+				for _, k := range []string{"ARN", "WebACLArn"} {
+					if v, ok := payload[k].(string); ok && v != "" {
+						p.ResourceARNs = append(p.ResourceARNs, v)
+					}
+				}
+			}
 			if svc == "ecr" {
 				if rn, ok := payload["repositoryName"].(string); ok && rn != "" {
 					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:ecr:"+region+":*:repository/"+rn)
@@ -271,6 +283,11 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 			}
 			if subArn := vals.Get("SubscriptionArn"); subArn != "" {
 				p.ResourceARNs = append(p.ResourceARNs, subArn)
+			}
+			if svc == "autoscaling" {
+				if gn := vals.Get("AutoScalingGroupName"); gn != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:autoscaling:"+region+":*:autoScalingGroup:*:autoScalingGroupName/"+gn)
+				}
 			}
 		}
 		if len(p.ResourceARNs) == 0 {
@@ -367,6 +384,11 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 	if svc == "xray" {
 		p.Protocol = "rest-json"
 		classifyXRay(r, p)
+		return p, nil
+	}
+	if svc == "route53" {
+		p.Protocol = "rest-xml"
+		classifyRoute53(r, p)
 		return p, nil
 	}
 
@@ -1387,4 +1409,91 @@ func classifyS3(r *http.Request, p *ParsedRequest) {
 		p.Operation = r.Method
 		p.Action = "s3:" + r.Method
 	}
+}
+
+func classifyRoute53(r *http.Request, p *ParsedRequest) {
+	path := strings.TrimPrefix(r.URL.EscapedPath(), "/2013-04-01")
+	path = strings.TrimRight(path, "/")
+	if path == "" {
+		path = "/"
+	}
+	segs := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	m := r.Method
+
+	switch segs[0] {
+	case "hostedzone":
+		if len(segs) == 1 {
+			if m == http.MethodPost {
+				p.Operation = "CreateHostedZone"
+			} else {
+				p.Operation = "ListHostedZones"
+			}
+			p.ResourceARNs = []string{"*"}
+		} else {
+			zid := segs[1]
+			if unesc, err := url.PathUnescape(zid); err == nil {
+				zid = unesc
+			}
+			// Cut at first slash identically to route53 handler so %2F cannot bypass IAM Deny.
+			if idx := strings.IndexByte(zid, '/'); idx >= 0 {
+				zid = zid[:idx]
+			}
+			p.ResourceARNs = []string{"arn:aws:route53:::hostedzone/" + zid}
+			if len(segs) == 2 {
+				switch m {
+				case http.MethodGet:
+					p.Operation = "GetHostedZone"
+				case http.MethodDelete:
+					p.Operation = "DeleteHostedZone"
+				default:
+					p.Operation = m
+				}
+			} else {
+				switch segs[2] {
+				case "rrset":
+					if m == http.MethodPost {
+						p.Operation = "ChangeResourceRecordSets"
+					} else {
+						p.Operation = "ListResourceRecordSets"
+					}
+				case "associatevpc":
+					p.Operation = "AssociateVPCWithHostedZone"
+				case "disassociatevpc":
+					p.Operation = "DisassociateVPCFromHostedZone"
+				default:
+					p.Operation = m
+				}
+			}
+		}
+	case "healthcheck":
+		if len(segs) == 1 {
+			if m == http.MethodPost {
+				p.Operation = "CreateHealthCheck"
+			} else {
+				p.Operation = "ListHealthChecks"
+			}
+			p.ResourceARNs = []string{"*"}
+		} else {
+			hcid := segs[1]
+			if unesc, err := url.PathUnescape(hcid); err == nil {
+				hcid = unesc
+			}
+			if idx := strings.IndexByte(hcid, '/'); idx >= 0 {
+				hcid = hcid[:idx]
+			}
+			p.ResourceARNs = []string{"arn:aws:route53:::healthcheck/" + hcid}
+			switch m {
+			case http.MethodGet:
+				p.Operation = "GetHealthCheck"
+			case http.MethodDelete:
+				p.Operation = "DeleteHealthCheck"
+			default:
+				p.Operation = m
+			}
+		}
+	default:
+		p.Operation = m
+		p.ResourceARNs = []string{"*"}
+	}
+	p.Action = "route53:" + p.Operation
 }

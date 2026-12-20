@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -137,7 +138,54 @@ func (r *Reconciler) reconcileSGs(ctx context.Context, sessionID string, sgs []e
 			}
 		}
 		// Always reconcile even when len(attached)==0 so detached SGs flush back to default drop.
-		script := r.BuildSGScript(attached, members)
+		var routePrefix string
+		if r.store != nil && inst.SubnetID != "" {
+			var sub ec2cp.Subnet
+			if ok, _ := r.store.Get(ctx, sessionID, "subnet", inst.SubnetID, &sub); ok {
+				if addr, err := netip.ParseAddr(sub.RouterIP); err == nil && addr.Is4() {
+					rip := addr.String()
+					var vpc ec2cp.VPC
+					if vok, _ := r.store.Get(ctx, sessionID, "vpc", sub.VpcID, &vpc); vok && ec2cp.ValidateCIDR(vpc.CidrBlock) == nil {
+						routePrefix += fmt.Sprintf("ip route replace %s via %s 2>/dev/null || true\n", vpc.CidrBlock, rip)
+					}
+					rtbs, _ := ec2cp.ListTyped[ec2cp.RouteTable](ctx, r.store, sessionID, "rtb")
+					var effRT *ec2cp.RouteTable
+					for i := range rtbs {
+						if rtbs[i].VpcID != sub.VpcID {
+							continue
+						}
+						if slices.Contains(rtbs[i].SubnetIDs, sub.ID) {
+							effRT = &rtbs[i]
+							break
+						}
+						if rtbs[i].IsMain && effRT == nil {
+							effRT = &rtbs[i]
+						}
+					}
+					hasDefault := false
+					if effRT != nil {
+						for _, rt := range effRT.Routes {
+							if rt.GatewayID == "local" || rt.DestinationCidrBlock == "" || ec2cp.ValidateCIDR(rt.DestinationCidrBlock) != nil {
+								continue
+							}
+							if rt.GatewayID == "" && rt.NatGatewayID == "" && rt.VpcPeeringConnectionID == "" && rt.TransitGatewayID == "" {
+								continue
+							}
+							if rt.DestinationCidrBlock == "0.0.0.0/0" {
+								hasDefault = true
+								routePrefix += fmt.Sprintf("ip route replace default via %s 2>/dev/null || true\n", rip)
+							} else {
+								routePrefix += fmt.Sprintf("ip route replace %s via %s 2>/dev/null || true\n", rt.DestinationCidrBlock, rip)
+							}
+						}
+					}
+					if !hasDefault {
+						routePrefix += "ip route del default 2>/dev/null || true\n"
+					}
+				}
+			}
+		}
+		script := routePrefix + r.BuildSGScript(attached, members)
 		// Apply nftables from outside the unprivileged EC2 container using a short-lived netns helper.
 		helperName := fmt.Sprintf("aws-arena-sg-helper-%s", inst.ID)
 		_ = r.docker.StopRemoveContainer(ctx, helperName)

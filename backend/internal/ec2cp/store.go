@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -34,13 +35,20 @@ func (s *Store) Put(ctx context.Context, sessionID, accountID, region, kind, id 
 	if err != nil {
 		return err
 	}
-	_, err = s.db.DB().ExecContext(ctx,
+	res, err := s.db.DB().ExecContext(ctx,
 		`INSERT INTO ec2_resources (session_id, account_id, region, kind, id, data_json, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(session_id, kind, id) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at`,
+		 ON CONFLICT(session_id, kind, id) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at
+		 WHERE ec2_resources.account_id = '' OR ec2_resources.account_id = excluded.account_id`,
 		sessionID, accountID, region, kind, id, string(raw), time.Now().UTC().Format(time.RFC3339),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("cross-account resource overwrite denied for %s/%s", kind, id)
+	}
+	return nil
 }
 
 func (s *Store) Get(ctx context.Context, sessionID, kind, id string, out any) (bool, error) {

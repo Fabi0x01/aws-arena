@@ -979,3 +979,214 @@ export const fetchXRayTrace = (id: string, region?: string) =>
   apiGet<{ Traces?: Array<{ Id?: string; Duration?: number; Segments?: Array<{ Id?: string; Document?: string }> }> }>(
     withRegion(`/api/console/xray/trace?id=${encodeURIComponent(id)}`, region),
   );
+
+// --- Milestone 13: DNS, Certificates, Edge Security, Scaling & Transit Gateway ---
+export interface Route53Zone {
+  id: string;
+  name: string;
+  comment?: string;
+  privateZone: boolean;
+  recordCount: number;
+}
+
+export interface Route53HealthCheck {
+  id: string;
+  type: string;
+  ipAddress?: string;
+  fqdn?: string;
+  port?: number;
+  resourcePath?: string;
+  requestInterval?: number;
+  failureThreshold?: number;
+}
+
+export interface Route53Overview {
+  hosted_zones: Route53Zone[];
+  health_checks: Route53HealthCheck[];
+  errors?: Record<string, string>;
+}
+
+export interface Route53Record {
+  name: string;
+  type: string;
+  ttl?: number;
+  values?: string[];
+  aliasTarget?: {
+    hostedZoneId: string;
+    dnsName: string;
+  };
+}
+
+export interface Route53RecordsResp {
+  zone: Route53Zone | null;
+  vpcs: Array<{ vpcId: string; vpcRegion: string }>;
+  name_servers: string[];
+  records: Route53Record[];
+  errors?: Record<string, string>;
+}
+
+export interface ACMValidationOption {
+  DomainName?: string;
+  ValidationDomain?: string;
+  ValidationStatus?: string;
+  ValidationMethod?: string;
+  ResourceRecord?: {
+    Name?: string;
+    Type?: string;
+    Value?: string;
+  };
+}
+
+export interface ACMCertificate {
+  CertificateArn: string;
+  DomainName?: string;
+  SubjectAlternativeNames?: string[];
+  Status?: string;
+  Type?: string;
+  KeyAlgorithm?: string;
+  DomainValidationOptions?: ACMValidationOption[];
+  CreatedAt?: string | number;
+  IssuedAt?: string | number;
+}
+
+export interface ACMOverview {
+  certificates: ACMCertificate[];
+  truncated?: boolean;
+  errors?: Record<string, string>;
+}
+
+export interface WAFWebACLEntry {
+  summary: {
+    Name?: string;
+    Id?: string;
+    ARN?: string;
+    Description?: string;
+    LockToken?: string;
+  };
+  resourceArns: string[];
+}
+
+export interface WAFIPSet {
+  Name?: string;
+  Id?: string;
+  ARN?: string;
+  Description?: string;
+  IPAddressVersion?: string;
+  Addresses?: string[];
+  LockToken?: string;
+}
+
+export interface WAFv2Overview {
+  web_acls: WAFWebACLEntry[];
+  ip_sets: WAFIPSet[];
+  truncated?: boolean;
+  errors?: Record<string, string>;
+}
+
+export interface LaunchTemplateSummary {
+  id: string;
+  name: string;
+  defaultVersion: number;
+  latestVersion: number;
+  createdAt?: string;
+}
+
+export interface ASGInstance {
+  instanceId: string;
+  instanceType?: string;
+  lifecycleState?: string;
+  healthStatus?: string;
+}
+
+export interface ASGGroup {
+  name: string;
+  arn: string;
+  minSize: number;
+  maxSize: number;
+  desiredCapacity: number;
+  subnets: string;
+  healthCheckType: string;
+  launchTemplateId: string;
+  launchTemplateName: string;
+  launchTemplateVersion: string;
+  targetGroupArns: string[];
+  instances: ASGInstance[];
+}
+
+export interface ASGScalingPolicy {
+  groupName: string;
+  policyName: string;
+  policyType: string;
+  adjustmentType: string;
+  scalingAdjustment: number;
+}
+
+export interface ASGScalingActivity {
+  activityId: string;
+  groupName: string;
+  description: string;
+  statusCode: string;
+  startTime: string;
+}
+
+export interface AutoScalingOverview {
+  launch_templates: LaunchTemplateSummary[];
+  groups: ASGGroup[];
+  policies: ASGScalingPolicy[];
+  activities: ASGScalingActivity[];
+  errors?: Record<string, string>;
+}
+
+export interface TGWSummary {
+  id: string;
+  state: string;
+  description?: string;
+  amazonSideAsn?: number;
+  defaultRouteTableId?: string;
+}
+
+export interface TGWAttachment {
+  id: string;
+  transitGatewayId: string;
+  vpcId: string;
+  state: string;
+  subnetIds: string[];
+}
+
+export interface TGWRoute {
+  cidr: string;
+  type: string;
+  state: string;
+  attachmentId?: string;
+  vpcId?: string;
+}
+
+export interface TGWRouteTable {
+  id: string;
+  transitGatewayId: string;
+  state: string;
+  defaultAssociation: boolean;
+  defaultPropagation: boolean;
+  routes: TGWRoute[];
+}
+
+export interface TGWOverview {
+  transit_gateways: TGWSummary[];
+  attachments: TGWAttachment[];
+  route_tables: TGWRouteTable[];
+  errors?: Record<string, string>;
+}
+
+export const fetchRoute53Overview = () => apiGet<Route53Overview>("/api/console/route53/overview");
+export const fetchRoute53Records = (zoneId: string) =>
+  apiGet<Route53RecordsResp>(`/api/console/route53/records?zoneId=${encodeURIComponent(zoneId)}`);
+export const fetchACMOverview = (region?: string) =>
+  apiGet<ACMOverview>(withRegion("/api/console/acm/overview", region));
+export const postACMValidateRoute53 = (body: { certificateArn: string; hostedZoneId: string; region?: string }) =>
+  apiPost<{ Certificate?: ACMCertificate }>("/api/console/acm/validate-route53", body);
+export const fetchWAFv2Overview = (scope: "REGIONAL" | "CLOUDFRONT" = "REGIONAL", region?: string) =>
+  apiGet<WAFv2Overview>(withRegion(`/api/console/wafv2/overview?scope=${encodeURIComponent(scope)}`, region));
+export const fetchAutoScalingOverview = (region?: string) =>
+  apiGet<AutoScalingOverview>(withRegion("/api/console/autoscaling/overview", region));
+export const fetchTGWOverview = (region?: string) =>
+  apiGet<TGWOverview>(withRegion("/api/console/tgw/overview", region));

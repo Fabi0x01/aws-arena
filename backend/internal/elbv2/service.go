@@ -94,6 +94,79 @@ func (s *Service) RegisterIPTarget(ctx context.Context, sid, acct, reg, tgARN, i
 	return s.store.Put(ctx, sid, acct, reg, "tg", tg.ARN, tg)
 }
 
+// ValidateTargetGroup verifies a TargetGroup exists, belongs to acct, and matches reg.
+func (s *Service) ValidateTargetGroup(ctx context.Context, sid, acct, reg, tgARN string) error {
+	s.tgMu.Lock()
+	defer s.tgMu.Unlock()
+	var tg TargetGroup
+	ok, err := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+	if err != nil || !ok || !ownsAccount(tg.AccountID, acct) || (reg != "" && tg.Region != "" && tg.Region != reg) {
+		return fmt.Errorf("target group not found: %s", tgARN)
+	}
+	return nil
+}
+
+// RegisterASGInstance registers an Auto Scaling EC2 instance with either an IP-type or instance-type TargetGroup.
+func (s *Service) RegisterASGInstance(ctx context.Context, sid, acct, reg, tgARN, instanceID, ip string) error {
+	s.tgMu.Lock()
+	defer s.tgMu.Unlock()
+	var tg TargetGroup
+	ok, err := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+	if err != nil || !ok || !ownsAccount(tg.AccountID, acct) || (reg != "" && tg.Region != "" && tg.Region != reg) {
+		return fmt.Errorf("target group not found: %s", tgARN)
+	}
+	targetID := instanceID
+	if tg.TargetType == "ip" {
+		addr, err := netip.ParseAddr(ip)
+		if err != nil || !addr.Is4() {
+			return fmt.Errorf("invalid IPv4 target address: %q", ip)
+		}
+		var vpc ec2cp.VPC
+		if vok, _ := s.ec2Store.Get(ctx, sid, "vpc", tg.VpcID, &vpc); vok && vpc.CidrBlock != "" {
+			if pfx, err := netip.ParsePrefix(vpc.CidrBlock); err == nil && !pfx.Contains(addr) {
+				return fmt.Errorf("IP target %s is outside VPC CIDR %s", addr.String(), vpc.CidrBlock)
+			}
+		}
+		targetID = addr.String()
+	}
+	if targetID == "" {
+		return fmt.Errorf("target ID is empty")
+	}
+	port := tg.Port
+	for _, t := range tg.Targets {
+		if t.ID == targetID && t.Port == port {
+			return nil
+		}
+	}
+	tg.Targets = append(tg.Targets, Target{ID: targetID, Port: port})
+	return s.store.Put(ctx, sid, acct, reg, "tg", tg.ARN, tg)
+}
+
+// DeregisterASGInstance removes an Auto Scaling EC2 instance from either an IP-type or instance-type TargetGroup.
+func (s *Service) DeregisterASGInstance(ctx context.Context, sid, acct, reg, tgARN, instanceID, ip string) error {
+	s.tgMu.Lock()
+	defer s.tgMu.Unlock()
+	var tg TargetGroup
+	ok, err := s.store.Get(ctx, sid, "tg", tgARN, &tg)
+	if err != nil || !ok || !ownsAccount(tg.AccountID, acct) {
+		return nil
+	}
+	kept := make([]Target, 0, len(tg.Targets))
+	changed := false
+	for _, t := range tg.Targets {
+		if (instanceID != "" && t.ID == instanceID) || (ip != "" && t.ID == ip) {
+			changed = true
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if !changed {
+		return nil
+	}
+	tg.Targets = kept
+	return s.store.Put(ctx, sid, acct, reg, "tg", tg.ARN, tg)
+}
+
 // DeregisterIPTarget removes an IPv4 target from a TargetGroup under tgMu.
 func (s *Service) DeregisterIPTarget(ctx context.Context, sid, acct, reg, tgARN, ip string) error {
 	s.tgMu.Lock()

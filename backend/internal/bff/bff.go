@@ -883,6 +883,7 @@ func (h *Handler) routes() {
 	h.registerM9Routes()
 	h.registerM10Routes()
 	h.registerM12Routes()
+	h.registerM13Routes()
 
 	h.mux.HandleFunc("GET /api/console/s3/buckets", func(w http.ResponseWriter, r *http.Request) {
 		sess := h.deps.Sessions.Active()
@@ -1408,6 +1409,10 @@ func (h *Handler) routes() {
 		if svcLower == "s3" || svcLower == "cloudfront" {
 			// Global emulator-backed services always execute in the session's primary region.
 			reg = primaryRegion(sess)
+		} else if svcLower == "route53" {
+			reg = "us-east-1"
+		} else if svcLower == "wafv2" && reg == "us-east-1" && strings.Contains(req.Body, `"CLOUDFRONT"`) {
+			reg = "us-east-1"
 		} else if reg != "" {
 			if !isValidSessionRegion(reg, sess) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("InvalidRegion: region %q is not enabled for this session", reg)})

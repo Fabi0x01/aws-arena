@@ -120,6 +120,15 @@ func (r *Reconciler) reconcileVPCs(
 			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", vpceScript})
 		}
 
+		// Sync Route 53 private hosted zone records into dnsmasq on this VPC router.
+		r.mu.RLock()
+		r53Fn := r.route53Resolver
+		r.mu.RUnlock()
+		if r53Fn != nil {
+			dnsScript := buildRoute53DNSScript(r53Fn(ctx, sessionID, v.AccountID, v.ID))
+			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", dnsScript})
+		}
+
 		// Non-transitive VPC peering links (single-hop only).
 		for _, pcx := range pcxs {
 			if pcx.Status == "active" && (pcx.RequesterVpcID == v.ID || pcx.AccepterVpcID == v.ID) {

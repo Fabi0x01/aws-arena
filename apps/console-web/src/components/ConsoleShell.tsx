@@ -41,6 +41,11 @@ const VIEW_LABELS: Record<string, string> = {
   "user-pools": "User pools",
   rest: "REST APIs (v1)",
   http: "HTTP APIs (v2)",
+  "web-acls": "Web ACLs",
+  "ip-sets": "IP sets",
+  "hosted-zones": "Hosted zones",
+  "health-checks": "Health checks",
+  "launch-templates": "Launch templates",
 };
 
 function humanizeView(view: string): string {

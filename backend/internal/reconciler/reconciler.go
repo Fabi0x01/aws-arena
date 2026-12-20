@@ -28,8 +28,13 @@ type Reconciler struct {
 	ingressTargets map[string]ingressEntry // key: public IP / EIP
 	routerByVPC    map[string]string       // key: vpcID -> container name
 	ec2Containers  map[string]string       // key: instanceID -> container ID
-	extraSGMembers func(ctx context.Context, sessionID, accountID string) map[string][]string
-	postReconcile  func(ctx context.Context, sessionID string)
+	extraSGMembers  func(ctx context.Context, sessionID, accountID string) map[string][]string
+	route53Resolver func(ctx context.Context, sessionID, accountID, vpcID string) []Route53Record
+	tgwRoutesByVPC  map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed CIDRs
+	tgwAttIP        map[string]string            // key: sessionID|tgwID|attID -> stable 100.64.x.y IP
+	tgwSlot         map[string]int               // key: sessionID|tgwID -> stable slot (1..250)
+	tgwConnected    map[string]map[string]string // key: sessionID|tgwID -> routerName -> attID
+	postReconcile   func(ctx context.Context, sessionID string)
 }
 
 type ingressEntry struct {
@@ -47,6 +52,10 @@ func New(docker dockerctl.Client, store *ec2cp.Store, cfg Config) *Reconciler {
 		ingressTargets: make(map[string]ingressEntry),
 		routerByVPC:    make(map[string]string),
 		ec2Containers:  make(map[string]string),
+		tgwRoutesByVPC: make(map[string]map[string]bool),
+		tgwAttIP:       make(map[string]string),
+		tgwSlot:        make(map[string]int),
+		tgwConnected:   make(map[string]map[string]string),
 	}
 }
 
@@ -62,6 +71,13 @@ func (r *Reconciler) SetExtraSGMembers(fn func(ctx context.Context, sessionID, a
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.extraSGMembers = fn
+}
+
+// SetRoute53Resolver registers a callback returning private hosted zone records for a VPC.
+func (r *Reconciler) SetRoute53Resolver(fn func(ctx context.Context, sessionID, accountID, vpcID string) []Route53Record) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.route53Resolver = fn
 }
 
 // SetPostReconcileHook registers a callback run after ReconcileNow finishes updating VPC/EC2/SG state.
@@ -123,6 +139,10 @@ func (r *Reconciler) ReconcileNow(ctx context.Context, sessionID string) error {
 	if err := r.reconcileVPCs(ctx, sessionID, vpcs, subnets, igws, nats, rtbs, acls, vpces, pcxs); err != nil {
 		return err
 	}
+	tgws, _ := ec2cp.ListTyped[ec2cp.TransitGateway](ctx, r.store, sessionID, "tgw")
+	tgwAtts, _ := ec2cp.ListTyped[ec2cp.TransitGatewayVpcAttachment](ctx, r.store, sessionID, "tgw_attach")
+	tgwRTBs, _ := ec2cp.ListTyped[ec2cp.TransitGatewayRouteTable](ctx, r.store, sessionID, "tgw_rtb")
+	r.reconcileTransitGateways(ctx, sessionID, vpcs, rtbs, tgws, tgwAtts, tgwRTBs)
 	for i := range insts {
 		_ = r.ReconcileInstance(ctx, sessionID, insts[i])
 	}
@@ -161,6 +181,10 @@ func (r *Reconciler) TeardownSession(ctx context.Context, sessionID string) erro
 	r.ingressTargets = make(map[string]ingressEntry)
 	r.routerByVPC = make(map[string]string)
 	r.ec2Containers = make(map[string]string)
+	r.tgwRoutesByVPC = make(map[string]map[string]bool)
+	r.tgwAttIP = make(map[string]string)
+	r.tgwSlot = make(map[string]int)
+	r.tgwConnected = make(map[string]map[string]string)
 	r.mu.Unlock()
 	return nil
 }

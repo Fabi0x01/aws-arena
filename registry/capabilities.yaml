@@ -135,6 +135,29 @@ services:
       - { name: CreateNetworkAclEntry, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
       - { name: ReplaceNetworkAclEntry, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
       - { name: DeleteNetworkAclEntry, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: CreateLaunchTemplate, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeLaunchTemplates, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeLaunchTemplateVersions, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateLaunchTemplateVersion, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteLaunchTemplate, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateTransitGateway, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeTransitGateways, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteTransitGateway, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateTransitGatewayVpcAttachment, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: DescribeTransitGatewayVpcAttachments, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteTransitGatewayVpcAttachment, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateTransitGatewayRouteTable, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeTransitGatewayRouteTables, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteTransitGatewayRouteTable, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AssociateTransitGatewayRouteTable, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DisassociateTransitGatewayRouteTable, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetTransitGatewayRouteTableAssociations, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: EnableTransitGatewayRouteTablePropagation, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DisableTransitGatewayRouteTablePropagation, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetTransitGatewayRouteTablePropagations, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateTransitGatewayRoute, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: DeleteTransitGatewayRoute, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: SearchTransitGatewayRoutes, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: ReplaceNetworkAclAssociation, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
       - { name: DescribeNetworkAcls, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: CreateVpcEndpoint, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, dns_resolve_assert] }
@@ -1016,3 +1039,72 @@ services:
       - { name: TagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: UntagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: ListTagsForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: route53
+    display_name: Route 53
+    protocol: rest-xml
+    tier: go-authoritative
+    operations:
+      - { name: CreateHostedZone, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListHostedZones, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetHostedZone, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteHostedZone, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ChangeResourceRecordSets, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: ListResourceRecordSets, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AssociateVPCWithHostedZone, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, vpc_probe] }
+      - { name: DisassociateVPCFromHostedZone, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateHealthCheck, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListHealthChecks, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetHealthCheck, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteHealthCheck, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: acm
+    display_name: Certificate Manager
+    protocol: json-1.1
+    tier: emulator-native-dataplane
+    operations:
+      - { name: RequestCertificate, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListCertificates, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCertificate, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCertificate, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: AddTagsToCertificate, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForCertificate, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RemoveTagsFromCertificate, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+
+  - id: wafv2
+    display_name: AWS WAFv2
+    protocol: json-1.1
+    tier: emulator-native-dataplane
+    operations:
+      - { name: CreateWebACL, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListWebACLs, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetWebACL, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateWebACL, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteWebACL, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateIPSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListIPSets, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetIPSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateIPSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteIPSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: AssociateWebACL, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DisassociateWebACL, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListResourcesForWebACL, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetWebACLForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: autoscaling
+    display_name: EC2 Auto Scaling
+    protocol: query
+    tier: go-authoritative
+    operations:
+      - { name: CreateAutoScalingGroup, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeAutoScalingGroups, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateAutoScalingGroup, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteAutoScalingGroup, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: SetDesiredCapacity, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutScalingPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribePolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ExecutePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeletePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeScalingActivities, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AttachLoadBalancerTargetGroups, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DetachLoadBalancerTargetGroups, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }

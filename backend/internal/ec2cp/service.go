@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -19,6 +20,7 @@ type Service struct {
 	eval      *iam.Evaluator
 	hostCIDRs func(ctx context.Context) ([]string, error)
 	events    chan ReconcileEvent
+	mu        sync.Mutex
 }
 
 func NewService(store *Store, iamStore *iam.Store, eval *iam.Evaluator, hostCIDRs func(ctx context.Context) ([]string, error)) *Service {
@@ -59,6 +61,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 	}
 	if s.handleEBSAndTags(w, r, p, caller) {
+		return true
+	}
+	if s.handleLaunchTemplates(w, r, p, caller) {
+		return true
+	}
+	if s.handleTransitGateway(w, r, p, caller) {
 		return true
 	}
 	return false
