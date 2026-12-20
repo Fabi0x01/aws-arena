@@ -2,21 +2,21 @@ package bff
 
 import (
 	"encoding/json"
-	"math"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/Fabi0x01/aws-arena/backend/internal/billing"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 )
 
 const (
-	natGatewayHourlyRate  = 0.045
-	elbHourlyRate         = 0.0225
-	rdsHourlyRate         = 0.06
-	elasticacheHourlyRate = 0.034
+	natGatewayHourlyRate  = billing.NATGatewayHourlyRate
+	elbHourlyRate         = billing.ELBHourlyRate
+	rdsHourlyRate         = billing.RDSHourlyRate
+	elasticacheHourlyRate = billing.ElastiCacheHourlyRate
 )
 
 type HomeCostServiceItem struct {
@@ -77,49 +77,16 @@ type HomeWidgetsResponse struct {
 	Errors       map[string]string   `json:"errors,omitempty"`
 }
 
-var ec2HourlyRates = map[string]float64{
-	"t2.nano":   0.0058,
-	"t2.micro":  0.0116,
-	"t2.small":  0.0230,
-	"t2.medium": 0.0464,
-	"t2.large":  0.0928,
-	"t3.nano":   0.0052,
-	"t3.micro":  0.0104,
-	"t3.small":  0.0208,
-	"t3.medium": 0.0416,
-	"t3.large":  0.0832,
-	"t3.xlarge": 0.1664,
-	"m5.large":  0.0960,
-	"m5.xlarge": 0.1920,
-	"c5.large":  0.0850,
-	"c5.xlarge": 0.1700,
-	"r5.large":  0.1260,
-}
-
 func ec2HourlyRate(instanceType string) float64 {
-	if r, ok := ec2HourlyRates[strings.ToLower(strings.TrimSpace(instanceType))]; ok {
-		return r
-	}
-	return 0.0300
+	return billing.EC2HourlyRate(instanceType)
 }
 
 func ebsMonthlyRatePerGB(volumeType string) float64 {
-	switch strings.ToLower(strings.TrimSpace(volumeType)) {
-	case "gp2":
-		return 0.10
-	case "io1", "io2":
-		return 0.125
-	case "st1":
-		return 0.045
-	case "sc1":
-		return 0.015
-	default:
-		return 0.08
-	}
+	return billing.EBSMonthlyRatePerGB(volumeType)
 }
 
 func roundUSD(v float64) float64 {
-	return math.Round(v*100) / 100
+	return billing.RoundUSD(v)
 }
 
 func (h *Handler) registerHomeWidgetsRoutes() {
@@ -149,18 +116,7 @@ func (h *Handler) registerHomeWidgetsRoutes() {
 			return
 		}
 
-		now := time.Now().UTC()
-		daysInMonth := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
-		daysElapsed := now.Day()
-		if daysElapsed < 1 {
-			daysElapsed = 1
-		}
-		if daysElapsed > daysInMonth {
-			daysElapsed = daysInMonth
-		}
-		hoursElapsed := float64(daysElapsed * 24)
-		hoursInMonth := float64(daysInMonth * 24)
-		fractionElapsed := hoursElapsed / hoursInMonth
+		hoursElapsed, hoursInMonth, fractionElapsed := billing.MonthClock(time.Now().UTC())
 
 		currentByService := map[string]float64{}
 		forecastByService := map[string]float64{}

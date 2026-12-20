@@ -30,6 +30,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/autoscaling"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bff"
+	"github.com/Fabi0x01/aws-arena/backend/internal/billing"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bridge"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
@@ -1244,6 +1245,13 @@ func main() {
 	gw.RegisterService("identitystore", ssoSvc)
 	internalGW.RegisterService("sso", ssoSvc)
 	internalGW.RegisterService("identitystore", ssoSvc)
+
+	billingEst := billing.NewEstimator(store)
+	billingSvc := billing.NewService(store, billingEst)
+	for _, bSvc := range []string{"ce", "budgets", "billing", "freetier"} {
+		gw.RegisterService(bSvc, billingSvc)
+		internalGW.RegisterService(bSvc, billingSvc)
+	}
 
 	cliEnvForSession := func(sess *arena.Session) string {
 		reg := ""
