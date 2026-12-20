@@ -178,7 +178,6 @@ func TestM17ConditionOperatorsAndABAC(t *testing.T) {
 	userARN := "arn:aws:iam::111111111111:user/Alice"
 	_, _ = store.CreateUser(ctx, sid, "111111111111", "Alice")
 	if err := store.TagPrincipal(ctx, sid, userARN, map[string]string{"Team": "Platform", "Env": "Prod"}); err != nil {
-		// If TagPrincipal doesn't exist, check below during compile.
 		t.Fatalf("TagPrincipal: %v", err)
 	}
 
@@ -360,5 +359,136 @@ func TestM17VPCEPolicySkippedWhenNotViaVPCE(t *testing.T) {
 		SourceVpce: "vpce-deny", ViaVPCE: true,
 	}); dec.Allowed {
 		t.Fatalf("expected VPCE explicit deny enforced when ViaVPCE=true, got %+v", dec)
+	}
+}
+
+func TestM17ReviewFixes(t *testing.T) {
+	store, eval := newTestIAM(t)
+	ctx := context.Background()
+	sid := "s-rev-fixes"
+
+	root := "arn:aws:iam::111111111111:root"
+	adminRole := "arn:aws:iam::111111111111:role/Admin"
+	adminAssumed := "arn:aws:sts::111111111111:assumed-role/Admin/sess1"
+	devUser := "arn:aws:iam::111111111111:user/dev"
+	aliceUser := "arn:aws:iam::111111111111:user/alice"
+	_, _ = store.CreateRole(ctx, sid, "111111111111", "Admin", PolicyDoc{})
+	_, _ = store.CreateUser(ctx, sid, "111111111111", "dev")
+	_, _ = store.CreateUser(ctx, sid, "111111111111", "alice")
+	allowAll := PolicyDoc{Version: "2012-10-17", Statement: []Statement{{Effect: "Allow", Action: StringOrSlice{"*"}, Resource: StringOrSlice{"*"}}}}
+	_ = store.PutInlinePolicy(ctx, sid, adminRole, "All", allowAll)
+	_ = store.PutInlinePolicy(ctx, sid, devUser, "All", allowAll)
+
+	// 1. NotPrincipal with :root spares ONLY root (and explicitly listed role/Admin), NOT user/dev.
+	_ = store.SetResourcePolicy(ctx, sid, "arn:aws:s3:::root-lock", PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect:       "Deny",
+			NotPrincipal: map[string]any{"AWS": []string{root, adminRole}},
+			Action:       StringOrSlice{"s3:DeleteObject"},
+			Resource:     StringOrSlice{"arn:aws:s3:::root-lock/*"},
+		}},
+	})
+	// 2. Statement with BOTH Principal and NotPrincipal MUST be skipped.
+	_ = store.SetResourcePolicy(ctx, sid, "arn:aws:s3:::both-prin", PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect:       "Deny",
+			Principal:    "*",
+			NotPrincipal: map[string]any{"AWS": aliceUser},
+			Action:       StringOrSlice{"s3:GetObject"},
+			Resource:     StringOrSlice{"arn:aws:s3:::both-prin/*"},
+		}},
+	})
+	// 3. Same-account direct allow for user/alice with zero identity policies.
+	_ = store.SetResourcePolicy(ctx, sid, "arn:aws:s3:::direct-alice", PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"AWS": aliceUser},
+			Action:    StringOrSlice{"s3:GetObject"},
+			Resource:  StringOrSlice{"arn:aws:s3:::direct-alice/*"},
+		}},
+	})
+	eval.Invalidate(sid)
+
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "111111111111", PrincipalARN: root, Action: "s3:DeleteObject", Resource: "arn:aws:s3:::root-lock/a"}); !dec.Allowed {
+		t.Fatalf("expected :root spared by NotPrincipal :root, got %+v", dec)
+	}
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "111111111111", PrincipalARN: adminRole, Action: "s3:DeleteObject", Resource: "arn:aws:s3:::root-lock/a"}); !dec.Allowed {
+		t.Fatalf("expected Admin role spared by NotPrincipal, got %+v", dec)
+	}
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "111111111111", PrincipalARN: adminAssumed, Action: "s3:DeleteObject", Resource: "arn:aws:s3:::root-lock/a"}); !dec.Allowed {
+		t.Fatalf("expected assumed Admin role spared by NotPrincipal, got %+v", dec)
+	}
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "111111111111", PrincipalARN: devUser, Action: "s3:DeleteObject", Resource: "arn:aws:s3:::root-lock/a"}); dec.Allowed || dec.MatchedSource != "explicit_deny" {
+		t.Fatalf("expected dev user DENIED by NotPrincipal [:root, role/Admin], got %+v", dec)
+	}
+
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "111111111111", PrincipalARN: devUser, Action: "s3:GetObject", Resource: "arn:aws:s3:::both-prin/a"}); !dec.Allowed {
+		t.Fatalf("expected statement with both Principal and NotPrincipal skipped, got %+v", dec)
+	}
+
+	if dec := eval.Evaluate(ctx, sid, EvalRequest{AccountID: "111111111111", PrincipalARN: aliceUser, Action: "s3:GetObject", Resource: "arn:aws:s3:::direct-alice/a"}); !dec.Allowed || dec.MatchedSource != "resource_policy" {
+		t.Fatalf("expected direct same-account allow for alice with zero identity policy, got %+v", dec)
+	}
+
+	// 4. federatedOnly NotPrincipal without "Federated" key must skip statement.
+	fedNonFedTrust := &PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect:       "Allow",
+			NotPrincipal: map[string]any{"AWS": "arn:aws:iam::111111111111:user/dev"},
+			Action:       StringOrSlice{"sts:AssumeRoleWithWebIdentity"},
+		}},
+	}
+	if EvaluateFederatedTrustPolicy(fedNonFedTrust, "arn:aws:iam::111111111111:oidc-provider/example.com", "sts:AssumeRoleWithWebIdentity", nil) {
+		t.Fatalf("expected federatedOnly NotPrincipal without Federated key skipped")
+	}
+	fedStrTrust := &PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect:       "Allow",
+			NotPrincipal: "arn:aws:iam::111111111111:user/dev",
+			Action:       StringOrSlice{"sts:AssumeRoleWithWebIdentity"},
+		}},
+	}
+	if EvaluateFederatedTrustPolicy(fedStrTrust, "arn:aws:iam::111111111111:oidc-provider/example.com", "sts:AssumeRoleWithWebIdentity", nil) {
+		t.Fatalf("expected federatedOnly string NotPrincipal skipped")
+	}
+
+	// 5. ForAllValues:BogusOp must return false even on empty/missing input.
+	if evalConditionOp("ForAllValues:BogusOp", "", false, []string{"a"}, map[string]string{}) {
+		t.Fatalf("expected ForAllValues:BogusOp to return false for missing input")
+	}
+	if evalConditionOp("ForAllValues:BogusOp", "", true, []string{"a"}, map[string]string{}) {
+		t.Fatalf("expected ForAllValues:BogusOp to return false for empty input")
+	}
+
+	// 6. IpAddress / NotIpAddress bare IPs.
+	if !evalConditionOp("IpAddress", "203.0.113.10", true, "203.0.113.10", map[string]string{}) {
+		t.Fatalf("expected IpAddress to match bare IP")
+	}
+	if evalConditionOp("NotIpAddress", "203.0.113.10", true, "203.0.113.10", map[string]string{}) {
+		t.Fatalf("expected NotIpAddress to reject matching bare IP")
+	}
+	if !evalConditionOp("NotIpAddress", "203.0.113.11", true, "203.0.113.10", map[string]string{}) {
+		t.Fatalf("expected NotIpAddress to allow non-matching bare IP")
+	}
+
+	// 7. Numeric* and Date* reject NaN/Inf.
+	for _, bad := range []string{"NaN", "Inf", "+Inf", "-Inf"} {
+		if evalConditionOp("NumericNotEquals", bad, true, "1", map[string]string{}) {
+			t.Fatalf("expected NumericNotEquals to reject %q", bad)
+		}
+		if evalConditionOp("NumericEquals", bad, true, bad, map[string]string{}) {
+			t.Fatalf("expected NumericEquals to reject %q", bad)
+		}
+		if evalConditionOp("DateNotEquals", bad, true, "1700000000", map[string]string{}) {
+			t.Fatalf("expected DateNotEquals to reject %q", bad)
+		}
+		if evalConditionOp("DateGreaterThan", "1700000000", true, bad, map[string]string{}) {
+			t.Fatalf("expected DateGreaterThan to reject %q", bad)
+		}
 	}
 }

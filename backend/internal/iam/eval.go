@@ -3,6 +3,7 @@ package iam
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/netip"
 	"path"
 	"regexp"
@@ -111,7 +112,17 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	if len(levels) == 0 && len(req.SCPs) > 0 {
 		levels = [][]PolicyDoc{req.SCPs}
 	}
-	scpsApply := len(levels) > 0 && req.AccountID != mgmtAcct
+	callerAcct := ""
+	if principal != nil {
+		callerAcct = principal.AccountID
+	} else if acct := extractARNAccount(req.PrincipalARN); acct != "" {
+		callerAcct = acct
+	}
+	scpAcct := callerAcct
+	if scpAcct == "" {
+		scpAcct = req.AccountID
+	}
+	scpsApply := len(levels) > 0 && scpAcct != mgmtAcct
 
 	// Step 1: Explicit Deny across all applicable policies.
 	// Identity, SCP, boundary, and session policies omit Principal; resource/VPCE policies scope Deny by Principal.
@@ -189,12 +200,6 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	// Same-account allow if identity policy allows OR resource policy directly allows.
 	// Delegated resource allow (:root / bare account ID) always requires identity allow for non-root callers.
 	// Cross-account requires both resource policy allow AND identity policy allow (except caller account :root).
-	callerAcct := ""
-	if principal != nil {
-		callerAcct = principal.AccountID
-	} else if parts := strings.Split(req.PrincipalARN, ":"); len(parts) >= 5 {
-		callerAcct = parts[4]
-	}
 	sameAccount := callerAcct != "" && callerAcct == req.AccountID
 	isCallerRoot := strings.HasSuffix(req.PrincipalARN, ":root") && callerAcct != "" && callerAcct == extractARNAccount(req.PrincipalARN)
 	if resourceAllowDirect && (sameAccount || identityAllow || isCallerRoot) {
@@ -437,12 +442,27 @@ func matchesEffectMode(doc PolicyDoc, effect string, req EvalRequest, vars map[s
 			continue
 		}
 		if checkPrincipal {
+			// Principal and NotPrincipal are mutually exclusive in AWS IAM; skip malformed statements containing both.
+			if st.Principal != nil && st.NotPrincipal != nil {
+				continue
+			}
 			if st.Principal != nil && !matchPrincipalMode(st.Principal, req.PrincipalARN, req.AccountID, federatedOnly, allowDelegation) {
 				continue
 			}
-			// NotPrincipal matches every principal that does NOT match NotPrincipal (delegation always honored for exclusion).
-			if st.NotPrincipal != nil && matchPrincipalMode(st.NotPrincipal, req.PrincipalARN, req.AccountID, federatedOnly, true) {
-				continue
+			if st.NotPrincipal != nil {
+				if federatedOnly {
+					m, ok := st.NotPrincipal.(map[string]any)
+					if !ok {
+						continue
+					}
+					if _, hasFed := m["Federated"]; !hasFed {
+						continue
+					}
+				}
+				// NotPrincipal matches strictly the named principal(s); :root does NOT delegate to IAM users/roles.
+				if matchPrincipalMode(st.NotPrincipal, req.PrincipalARN, req.AccountID, federatedOnly, false) {
+					continue
+				}
 			}
 		}
 		if !matchAction(st, req.Action) {
@@ -648,6 +668,10 @@ func evalConditionOp(op, actual string, exists bool, expected any, vars map[stri
 		op = strings.TrimSuffix(op, "IfExists")
 	}
 
+	if !isKnownBaseConditionOp(op) {
+		return false
+	}
+
 	rawVals := toStringSlice(expected)
 	vals := make([]string, len(rawVals))
 	for i, rv := range rawVals {
@@ -708,6 +732,40 @@ func splitMultiValue(s string) []string {
 	return out
 }
 
+func isKnownBaseConditionOp(op string) bool {
+	switch op {
+	case "StringEquals", "StringNotEquals",
+		"StringEqualsIgnoreCase", "StringNotEqualsIgnoreCase",
+		"StringLike", "StringNotLike",
+		"ArnEquals", "ArnNotEquals", "ArnLike", "ArnNotLike",
+		"Bool", "Null",
+		"IpAddress", "NotIpAddress",
+		"NumericEquals", "NumericNotEquals", "NumericLessThan", "NumericLessThanEquals", "NumericGreaterThan", "NumericGreaterThanEquals",
+		"DateEquals", "DateNotEquals", "DateLessThan", "DateLessThanEquals", "DateGreaterThan", "DateGreaterThanEquals":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchIPOrCIDR(addr netip.Addr, raw string) bool {
+	if p, err := netip.ParsePrefix(raw); err == nil {
+		return p.Contains(addr)
+	}
+	if ip, err := netip.ParseAddr(raw); err == nil {
+		return addr == ip
+	}
+	return false
+}
+
+func parseConditionNumber(s string) (float64, bool) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
 func evalBaseConditionOp(op, actual string, vals []string) bool {
 	switch op {
 	case "StringEquals", "ArnEquals":
@@ -765,7 +823,7 @@ func evalBaseConditionOp(op, actual string, vals []string) bool {
 			return false
 		}
 		for _, v := range vals {
-			if p, err := netip.ParsePrefix(v); err == nil && p.Contains(addr) {
+			if matchIPOrCIDR(addr, v) {
 				return true
 			}
 		}
@@ -776,28 +834,27 @@ func evalBaseConditionOp(op, actual string, vals []string) bool {
 			return false
 		}
 		for _, v := range vals {
-			if p, err := netip.ParsePrefix(v); err == nil && p.Contains(addr) {
+			if matchIPOrCIDR(addr, v) {
 				return false
 			}
 		}
 		return true
 	case "NumericEquals", "NumericNotEquals", "NumericLessThan", "NumericLessThanEquals", "NumericGreaterThan", "NumericGreaterThanEquals":
-		a, err := strconv.ParseFloat(strings.TrimSpace(actual), 64)
-		if err != nil {
+		a, ok := parseConditionNumber(actual)
+		if !ok {
 			return false
 		}
 		if op == "NumericNotEquals" {
 			for _, v := range vals {
-				b, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-				if err == nil && a == b {
+				if b, ok := parseConditionNumber(v); ok && a == b {
 					return false
 				}
 			}
 			return true
 		}
 		for _, v := range vals {
-			b, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-			if err != nil {
+			b, ok := parseConditionNumber(v)
+			if !ok {
 				continue
 			}
 			switch op {
@@ -885,7 +942,7 @@ func parseConditionTime(s string) (time.Time, bool) {
 	if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return time.Unix(secs, 0).UTC(), true
 	}
-	if secs, err := strconv.ParseFloat(s, 64); err == nil {
+	if secs, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) {
 		sec := int64(secs)
 		nsec := int64((secs - float64(sec)) * 1e9)
 		return time.Unix(sec, nsec).UTC(), true

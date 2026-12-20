@@ -525,7 +525,7 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			keyARN := payload.KeyId
 			if strings.HasPrefix(keyARN, "arn:") {
 				parts := strings.Split(keyARN, ":")
-				if len(parts) >= 5 && parts[4] != "" && parts[4] != accountID {
+				if len(parts) < 5 || parts[4] == "" || parts[4] != accountID {
 					writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account KMS key policy modification is not allowed")
 					return true, nil
 				}
@@ -549,7 +549,7 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			keyARN := payload.KeyId
 			if strings.HasPrefix(keyARN, "arn:") {
 				parts := strings.Split(keyARN, ":")
-				if len(parts) >= 5 && parts[4] != "" && parts[4] != accountID {
+				if len(parts) < 5 || parts[4] == "" || parts[4] != accountID {
 					writeProtocolError(w, "json-1.1", http.StatusForbidden, "AccessDeniedException", "cross-account KMS key policy access is not allowed")
 					return true, nil
 				}
@@ -580,7 +580,7 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 				qURL = body.QueueUrl
 				polStr, hasPol = body.Attributes["Policy"]
 			}
-		} else if vals, err := url.ParseQuery(string(p.RawBody)); err == nil {
+		} else if vals, err := parseFormOrQuery(p, r); err == nil {
 			qURL = vals.Get("QueueUrl")
 			for i := 1; i <= 100; i++ {
 				if vals.Get(fmt.Sprintf("Attribute.%d.Name", i)) == "Policy" {
@@ -613,7 +613,7 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if p.Service == "sns" && p.Operation == "SetTopicAttributes" {
-		if vals, err := url.ParseQuery(string(p.RawBody)); err == nil && vals.Get("AttributeName") == "Policy" {
+		if vals, err := parseFormOrQuery(p, r); err == nil && vals.Get("AttributeName") == "Policy" {
 			topicARN := vals.Get("TopicArn")
 			polStr := vals.Get("AttributeValue")
 			if topicARN != "" {
@@ -653,6 +653,13 @@ func isAWSAccountID(s string) bool {
 		}
 	}
 	return true
+}
+
+func parseFormOrQuery(p *ParsedRequest, r *http.Request) (url.Values, error) {
+	if len(bytes.TrimSpace(p.RawBody)) > 0 {
+		return url.ParseQuery(string(p.RawBody))
+	}
+	return url.ParseQuery(r.URL.RawQuery)
 }
 
 func extractSQSQueueURLFromBody(p *ParsedRequest) string {

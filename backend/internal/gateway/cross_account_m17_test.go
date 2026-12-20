@@ -218,4 +218,113 @@ func TestM17ResourcePolicyInterceptionBugsAndPostSuccessCommit(t *testing.T) {
 	if pol, _ := iamStore.GetResourcePolicy(ctx, sess.ID, "arn:aws:sns:us-east-1:111111111111:ghost-topic"); pol != nil {
 		t.Fatalf("expected failed SNS SetTopicAttributes NOT to persist ghost policy, got %+v", pol)
 	}
+
+	// 5. KMS empty-account ARN MUST be rejected with 403 on PutKeyPolicy and GetKeyPolicy.
+	for _, target := range []string{"TrentService.PutKeyPolicy", "TrentService.GetKeyPolicy"} {
+		body := `{"KeyId":"arn:aws:kms:us-east-1::key/k-1","Policy":"{\"Version\":\"2012-10-17\",\"Statement\":[]}"}`
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("X-Amz-Target", target)
+		req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		SignRequestV4(req, []byte(body), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "kms", time.Now().UTC())
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected %s with empty-account KMS ARN rejected (403), got %d: %s", target, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 6. SQS/SNS query-string fallback (empty body, params in URL query).
+	sqsStatus = http.StatusOK
+	snsStatus = http.StatusOK
+	qsSQS := url.Values{
+		"Action":           {"SetQueueAttributes"},
+		"QueueUrl":         {"http://127.0.0.1:4566/111111111111/qs-q"},
+		"Attribute.1.Name": {"Policy"},
+		"Attribute.1.Value": {polJSON},
+	}.Encode()
+	qsSQSReq := httptest.NewRequest(http.MethodGet, "/?"+qsSQS, nil)
+	SignRequestV4(qsSQSReq, nil, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "sqs", time.Now().UTC())
+	qsSQSRec := httptest.NewRecorder()
+	gw.ServeHTTP(qsSQSRec, qsSQSReq)
+	if qsSQSRec.Code != http.StatusOK {
+		t.Fatalf("expected GET SQS SetQueueAttributes 200, got %d: %s", qsSQSRec.Code, qsSQSRec.Body.String())
+	}
+	if pol, _ := iamStore.GetResourcePolicy(ctx, sess.ID, "arn:aws:sqs:us-east-1:111111111111:qs-q"); pol == nil || len(pol.Statement) != 1 {
+		t.Fatalf("expected SQS query-string policy persisted, got %+v", pol)
+	}
+
+	qsSNS := url.Values{
+		"Action":         {"SetTopicAttributes"},
+		"TopicArn":       {"arn:aws:sns:us-east-1:111111111111:qs-topic"},
+		"AttributeName":  {"Policy"},
+		"AttributeValue": {snsPolJSON},
+	}.Encode()
+	qsSNSReq := httptest.NewRequest(http.MethodGet, "/?"+qsSNS, nil)
+	SignRequestV4(qsSNSReq, nil, caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "sns", time.Now().UTC())
+	qsSNSRec := httptest.NewRecorder()
+	gw.ServeHTTP(qsSNSRec, qsSNSReq)
+	if qsSNSRec.Code != http.StatusOK {
+		t.Fatalf("expected GET SNS SetTopicAttributes 200, got %d: %s", qsSNSRec.Code, qsSNSRec.Body.String())
+	}
+	if pol, _ := iamStore.GetResourcePolicy(ctx, sess.ID, "arn:aws:sns:us-east-1:111111111111:qs-topic"); pol == nil || len(pol.Statement) != 1 {
+		t.Fatalf("expected SNS query-string policy persisted, got %+v", pol)
+	}
+}
+
+func TestM17CrossAccountMemberToManagementSCPDenied(t *testing.T) {
+	gw, _, sess, _, iamStore, eval := setupTestGateway(t)
+	ctx := context.Background()
+
+	mgmtAcct := "111111111111"
+	memberAcct := "222222222222"
+	memberRole := "arn:aws:iam::" + memberAcct + ":role/MemberAdmin"
+	_, _ = iamStore.CreateRole(ctx, sess.ID, memberAcct, "MemberAdmin", iam.PolicyDoc{})
+	_ = iamStore.PutInlinePolicy(ctx, sess.ID, memberRole, "All", iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	})
+	// Management account KMS key explicitly allows memberRole.
+	mgmtKey := "arn:aws:kms:us-east-1:" + mgmtAcct + ":key/mgmt-shared"
+	_ = iamStore.SetResourcePolicy(ctx, sess.ID, mgmtKey, iam.PolicyDoc{
+		Version: "2012-10-17",
+		Statement: []iam.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]any{"AWS": memberRole},
+			Action:    iam.StringOrSlice{"kms:Decrypt"},
+			Resource:  iam.StringOrSlice{"*"},
+		}},
+	})
+	eval.Invalidate(sess.ID)
+	memberCaller, _ := gw.stsSvc.SeedPrincipal(ctx, sess.ID, memberAcct, memberRole, false)
+
+	allowAll := iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Allow", Action: iam.StringOrSlice{"*"}, Resource: iam.StringOrSlice{"*"}}},
+	}
+	denyKMS := iam.PolicyDoc{
+		Version:   "2012-10-17",
+		Statement: []iam.Statement{{Effect: "Deny", Action: iam.StringOrSlice{"kms:Decrypt"}, Resource: iam.StringOrSlice{"*"}}},
+	}
+	gw.SetSCPLookup(func(_ context.Context, _, acctID string) (string, [][]iam.PolicyDoc, error) {
+		if acctID == memberAcct {
+			return mgmtAcct, [][]iam.PolicyDoc{{allowAll, denyKMS}}, nil
+		}
+		return mgmtAcct, nil, nil
+	})
+	gw.RegisterService("kms", handlerFunc(func(w http.ResponseWriter, _ *http.Request, _ *ParsedRequest, _ *sts.CallerIdentity) bool {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+		return true
+	}))
+
+	body := `{"KeyId":"` + mgmtKey + `","CiphertextBlob":"AAAA"}`
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("X-Amz-Target", "TrentService.Decrypt")
+	req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+	SignRequestV4(req, []byte(body), memberCaller.AccessKeyID, memberCaller.SecretAccessKey, "us-east-1", "kms", time.Now().UTC())
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected member→mgmt cross-account KMS Decrypt DENIED by member SCP (403), got %d: %s", rec.Code, rec.Body.String())
+	}
 }
