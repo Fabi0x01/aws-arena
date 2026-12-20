@@ -208,7 +208,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DescribeVpcAttribute":
 		id := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+id)
 			return true
 		}
@@ -228,7 +228,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "ModifyVpcAttribute":
 		id := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+id)
 			return true
 		}
@@ -250,7 +250,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteVpc":
 		id := f.Get("VpcId")
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", id, &v); !ok || !ownsAccount(v.AccountID, acct) || !sameRegion(v.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+id)
 			return true
 		}
@@ -323,7 +323,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "ModifySubnetAttribute":
 		var sub Subnet
-		if ok, _ := s.store.Get(ctx, sid, "subnet", f.Get("SubnetId"), &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "subnet", f.Get("SubnetId"), &sub); !ok || !ownsAccount(sub.AccountID, acct) || !sameRegion(sub.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+f.Get("SubnetId"))
 			return true
 		}
@@ -338,7 +338,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteSubnet":
 		id := f.Get("SubnetId")
 		var sub Subnet
-		if ok, _ := s.store.Get(ctx, sid, "subnet", id, &sub); !ok || !ownsAccount(sub.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "subnet", id, &sub); !ok || !ownsAccount(sub.AccountID, acct) || !sameRegion(sub.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found: "+id)
 			return true
 		}
@@ -373,7 +373,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DetachInternetGateway":
 		var igw InternetGateway
-		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); !ok || !ownsAccount(igw.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "igw", f.Get("InternetGatewayId"), &igw); !ok || !ownsAccount(igw.AccountID, acct) || !sameRegion(igw.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidInternetGatewayID.NotFound", "internet gateway not found: "+f.Get("InternetGatewayId"))
 			return true
 		}
@@ -386,7 +386,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteInternetGateway":
 		id := f.Get("InternetGatewayId")
 		var igw InternetGateway
-		if ok, _ := s.store.Get(ctx, sid, "igw", id, &igw); !ok || !ownsAccount(igw.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "igw", id, &igw); !ok || !ownsAccount(igw.AccountID, acct) || !sameRegion(igw.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidInternetGatewayID.NotFound", "internet gateway not found: "+id)
 			return true
 		}
@@ -677,7 +677,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteNatGateway":
 		id := f.Get("NatGatewayId")
 		var nat NatGateway
-		if ok, _ := s.store.Get(ctx, sid, "nat", id, &nat); !ok || !ownsAccount(nat.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nat", id, &nat); !ok || !ownsAccount(nat.AccountID, acct) || !sameRegion(nat.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "NatGatewayNotFound", "nat gateway not found: "+id)
 			return true
 		}
@@ -746,7 +746,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DeleteRoute":
 		var rtb RouteTable
-		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "rtb", f.Get("RouteTableId"), &rtb); !ok || !ownsAccount(rtb.AccountID, acct) || !sameRegion(rtb.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+f.Get("RouteTableId"))
 			return true
 		}
@@ -817,7 +817,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		var rtb RouteTable
-		if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "rtb", rtbID, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) || !sameRegion(rtb.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidAssociationID.NotFound", "route table association not found: "+assocID)
 			return true
 		}
@@ -847,7 +847,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteRouteTable":
 		id := f.Get("RouteTableId")
 		var rtb RouteTable
-		if ok, _ := s.store.Get(ctx, sid, "rtb", id, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "rtb", id, &rtb); !ok || !ownsAccount(rtb.AccountID, acct) || !sameRegion(rtb.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidRouteTableID.NotFound", "route table not found: "+id)
 			return true
 		}
@@ -1145,7 +1145,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		var sg SecurityGroup
-		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); !ok || !ownsAccount(sg.AccountID, acct) || !sameRegion(sg.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+f.Get("GroupId"))
 			return true
 		}
@@ -1161,7 +1161,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "RevokeSecurityGroupIngress", "RevokeSecurityGroupEgress":
 		var sg SecurityGroup
-		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "sg", f.Get("GroupId"), &sg); !ok || !ownsAccount(sg.AccountID, acct) || !sameRegion(sg.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+f.Get("GroupId"))
 			return true
 		}
@@ -1194,7 +1194,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteSecurityGroup":
 		id := f.Get("GroupId")
 		var sg SecurityGroup
-		if ok, _ := s.store.Get(ctx, sid, "sg", id, &sg); !ok || !ownsAccount(sg.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "sg", id, &sg); !ok || !ownsAccount(sg.AccountID, acct) || !sameRegion(sg.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+id)
 			return true
 		}
@@ -1251,7 +1251,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			}
 		}
 		var acl NetworkAcl
-		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); !ok || !ownsAccount(acl.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); !ok || !ownsAccount(acl.AccountID, acct) || !sameRegion(acl.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkAclID.NotFound", "network ACL not found: "+f.Get("NetworkAclId"))
 			return true
 		}
@@ -1282,7 +1282,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 
 	case "DeleteNetworkAclEntry":
 		var acl NetworkAcl
-		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); !ok || !ownsAccount(acl.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nacl", f.Get("NetworkAclId"), &acl); !ok || !ownsAccount(acl.AccountID, acct) || !sameRegion(acl.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkAclID.NotFound", "network ACL not found: "+f.Get("NetworkAclId"))
 			return true
 		}
@@ -1404,7 +1404,7 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 	case "DeleteNetworkAcl":
 		id := f.Get("NetworkAclId")
 		var acl NetworkAcl
-		if ok, _ := s.store.Get(ctx, sid, "nacl", id, &acl); !ok || !ownsAccount(acl.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "nacl", id, &acl); !ok || !ownsAccount(acl.AccountID, acct) || !sameRegion(acl.Region, reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidNetworkAclID.NotFound", "network ACL not found: "+id)
 			return true
 		}

@@ -93,4 +93,21 @@ func TestEC2MultiRegionIsolationAndCIDRCollision(t *testing.T) {
 	if r := callEC2Region(svc, caller, "eu-west-1", url.Values{"Action": {"RunInstances"}, "SubnetId": {subWest}, "SecurityGroupId.1": {sgEast}}); r.Code != 400 {
 		t.Fatalf("expected cross-region RunInstances SG rejected, got %d: %s", r.Code, r.Body.String())
 	}
+
+	// Single-region mutation/delete handlers must reject cross-region targets.
+	for _, tc := range []struct {
+		name string
+		vals url.Values
+	}{
+		{"DeleteVpc", url.Values{"Action": {"DeleteVpc"}, "VpcId": {vEast}}},
+		{"DeleteSubnet", url.Values{"Action": {"DeleteSubnet"}, "SubnetId": {subEast}}},
+		{"DeleteSecurityGroup", url.Values{"Action": {"DeleteSecurityGroup"}, "GroupId": {sgEast}}},
+		{"AuthorizeSecurityGroupIngress", url.Values{"Action": {"AuthorizeSecurityGroupIngress"}, "GroupId": {sgEast}, "IpProtocol": {"tcp"}, "FromPort": {"80"}, "ToPort": {"80"}, "CidrIp": {"0.0.0.0/0"}}},
+		{"DeleteRouteTable", url.Values{"Action": {"DeleteRouteTable"}, "RouteTableId": {rtbEast}}},
+		{"ModifyVpcAttribute", url.Values{"Action": {"ModifyVpcAttribute"}, "VpcId": {vEast}, "EnableDnsHostnames.Value": {"false"}}},
+	} {
+		if r := callEC2Region(svc, caller, "eu-west-1", tc.vals); r.Code != 400 {
+			t.Fatalf("expected cross-region %s rejected with 400, got %d: %s", tc.name, r.Code, r.Body.String())
+		}
+	}
 }

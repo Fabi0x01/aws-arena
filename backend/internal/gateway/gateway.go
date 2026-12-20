@@ -1176,14 +1176,11 @@ func isWAFv2CloudFront(parsed *ParsedRequest, r *http.Request) bool {
 	if parsed == nil || parsed.Service != "wafv2" || parsed.Region != "us-east-1" {
 		return false
 	}
-	if r != nil && strings.EqualFold(r.URL.Query().Get("Scope"), "CLOUDFRONT") {
-		return true
-	}
 	var wf struct {
 		Scope string `json:"Scope"`
 	}
-	if len(parsed.RawBody) > 0 && json.Unmarshal(parsed.RawBody, &wf) == nil {
+	if len(parsed.RawBody) > 0 && json.Unmarshal(parsed.RawBody, &wf) == nil && wf.Scope != "" {
 		return strings.EqualFold(wf.Scope, "CLOUDFRONT")
 	}
-	return false
+	return r != nil && strings.EqualFold(r.URL.Query().Get("Scope"), "CLOUDFRONT")
 }

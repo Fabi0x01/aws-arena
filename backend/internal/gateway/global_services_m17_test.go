@@ -135,4 +135,34 @@ func TestGlobalServicesExemptFromRegionGuard(t *testing.T) {
 			}
 		})
 	}
+
+	// Query ?Scope=CLOUDFRONT must NOT override JSON body {"Scope":"REGIONAL"}.
+	t.Run("wafv2-query-cannot-override-json-regional", func(t *testing.T) {
+		body := `{"Scope":"REGIONAL"}`
+		req := httptest.NewRequest(http.MethodPost, "/?Scope=CLOUDFRONT", strings.NewReader(body))
+		req.Header.Set("X-Amz-Target", "AWSWAF_20190729.ListWebACLs")
+		req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		SignRequestV4(req, []byte(body), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "wafv2", now)
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "InvalidRegion") {
+			t.Fatalf("expected ?Scope=CLOUDFRONT NOT to override JSON REGIONAL, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	// sts:AssumeRole targeting a suspended cross-account member must still be denied with 403.
+	t.Run("sts-assumerole-suspended-target-denied", func(t *testing.T) {
+		gw.SetAccountValidator(func(_ context.Context, _, acctID string) bool {
+			return acctID != "999999999999"
+		})
+		body := "Action=AssumeRole&Version=2011-06-15&RoleArn=arn%3Aaws%3Aiam%3A%3A999999999999%3Arole%2FAdmin&RoleSessionName=s1"
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		SignRequestV4(req, []byte(body), caller.AccessKeyID, caller.SecretAccessKey, "us-east-1", "sts", now)
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for AssumeRole targeting suspended account, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
 }

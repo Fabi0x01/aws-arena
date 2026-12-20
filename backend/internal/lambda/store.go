@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -92,14 +93,20 @@ func (s *Store) PutEventSource(ctx context.Context, sessionID, accountID string,
 	if err != nil {
 		return err
 	}
-	_, err = s.db.DB().ExecContext(ctx,
+	res, err := s.db.DB().ExecContext(ctx,
 		`INSERT INTO lambda_event_sources (session_id, account_id, region, uuid, data_json, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(session_id, uuid) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at
 		 WHERE lambda_event_sources.account_id = excluded.account_id AND lambda_event_sources.region = excluded.region`,
 		sessionID, accountID, reg, esm.UUID, string(raw), time.Now().UTC().Format(time.RFC3339),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("cross-account or cross-region event source overwrite denied for %s", esm.UUID)
+	}
+	return nil
 }
 
 func (s *Store) GetEventSource(ctx context.Context, sessionID, accountID, region, id string) (*EventSourceMapping, error) {

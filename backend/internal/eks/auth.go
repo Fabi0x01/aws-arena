@@ -156,8 +156,7 @@ func (s *Service) HandleTokenReview(w http.ResponseWriter, r *http.Request) {
 	exists := false
 	if credReg != "" {
 		cl, exists, _ = s.store.GetCluster(ctx, sid, caller.AccountID, credReg, clusterName)
-	}
-	if !exists {
+	} else {
 		all, _ := s.store.ListClusters(ctx, sid, caller.AccountID)
 		for _, c := range all {
 			if c.Name != clusterName {

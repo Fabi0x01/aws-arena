@@ -55,4 +55,18 @@ func TestLambdaEventSourceRegionIsolation(t *testing.T) {
 	if got, err := st.GetEventSource(ctx, sid, acct, "us-east-1", "esm-east"); err != nil || got == nil {
 		t.Fatalf("expected esm-east intact after cross-region delete, got %+v err=%v", got, err)
 	}
+
+	// PutEventSource must reject cross-account or cross-region overwrite of existing UUID.
+	if err := st.PutEventSource(ctx, sid, "222222222222", EventSourceMapping{
+		UUID: "esm-east", AccountID: "222222222222", Region: "us-east-1",
+		FunctionName: "fn-evil", State: "Enabled",
+	}); err == nil {
+		t.Fatalf("expected cross-account PutEventSource overwrite denied")
+	}
+	if err := st.PutEventSource(ctx, sid, acct, EventSourceMapping{
+		UUID: "esm-east", AccountID: acct, Region: "eu-west-1",
+		FunctionName: "fn-evil", State: "Enabled",
+	}); err == nil {
+		t.Fatalf("expected cross-region PutEventSource overwrite denied")
+	}
 }
