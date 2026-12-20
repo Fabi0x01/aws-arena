@@ -144,4 +144,14 @@ func TestReconcileTransitGatewayStableIPsAcrossNewAttachment(t *testing.T) {
 	if !foundAToB || !foundBToA {
 		t.Fatalf("expected stable routes A->B(.11) and B->A(.10), got exec=%v", execCalls)
 	}
+
+	// Remove att-a -> router for vpc-b must be disconnected, and deleting all attachments cleans up TGW network.
+	_ = store.Delete(ctx, sid, "tgw_attach", "att-a")
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw_rtb", "tgw-rtb-1", ec2cp.TransitGatewayRouteTable{ID: "tgw-rtb-1", TransitGatewayID: "tgw-1", State: "available", AssociatedAttachmentIDs: []string{"att-z"}, PropagatedAttachmentIDs: []string{"att-z"}})
+	if err := rec.ReconcileNow(ctx, sid); err != nil {
+		t.Fatalf("third ReconcileNow: %v", err)
+	}
+	if _, stillConnected := rec.tgwConnected[sid+"|tgw-1"]["aws-arena-router-"+sid+"-vpc-b"]; stillConnected {
+		t.Fatalf("expected vpc-b router disconnected from tgwConnected after att-a removal")
+	}
 }

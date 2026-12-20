@@ -165,7 +165,7 @@ export function ACMPage() {
             <Button
               variant="primary"
               loading={busy}
-              disabled={!zoneChoice || opts.length === 0}
+              disabled={!zoneChoice || selectedCert.Status === "ISSUED" || !opts.some((o) => Boolean(o.ResourceRecord?.Name))}
               onClick={() =>
                 zoneChoice &&
                 run(`Created DNS validation records in ${zoneChoice.name}`, () =>
@@ -246,7 +246,7 @@ export function ACMPage() {
             description="Request public TLS certificates and validate with one click using Route 53."
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => q.refetch()} />
+                <Button iconName="refresh" onClick={() => { void q.refetch(); void zonesQ.refetch(); }} />
                 <Button
                   disabled={!selectedCert || busy}
                   onClick={() =>

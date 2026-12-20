@@ -163,4 +163,16 @@ func TestRoute53FullLifecycleAndIsolation(t *testing.T) {
 	if !strings.Contains(string(listOut2), `certificate/c1","Status":"ISSUED"`) || !strings.Contains(string(listOut2), `certificate/c2","Status":"PENDING_VALIDATION"`) {
 		t.Fatalf("expected ListCertificates c1=ISSUED and c2=PENDING_VALIDATION, got %s", string(listOut2))
 	}
+
+	// Encoded slash rejected by handler & ClearSession drops certExpected entries.
+	badReq := httptest.NewRequest(http.MethodDelete, "/2013-04-01/hostedzone/"+zoneID+"%2Fbypass", nil)
+	badRec := httptest.NewRecorder()
+	svc.HandleAWS(badRec, badReq, &gateway.ParsedRequest{Service: "route53", Operation: "DeleteHostedZone"}, c1)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on encoded slash, got %d", badRec.Code)
+	}
+	svc.ClearSession(sid)
+	if svc.isCertValidated(ctx, sid, acct1, "arn:aws:acm:us-east-1:111111111111:certificate/c1") {
+		t.Fatalf("expected certExpected cleared after ClearSession")
+	}
 }

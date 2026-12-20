@@ -183,11 +183,18 @@ LT_ID=$(aws --endpoint-url "$GW" --region us-east-1 ec2 create-launch-template \
   --launch-template-name m13-lt \
   --launch-template-data "{\"ImageId\":\"ami-arena-al2023\",\"InstanceType\":\"t3.micro\",\"SecurityGroupIds\":[\"$SG0\"]}" \
   --query 'LaunchTemplate.LaunchTemplateId' --output text)
+aws --endpoint-url "$GW" --region us-east-1 ec2 describe-launch-template-versions --launch-template-id "$LT_ID" --versions '$Latest' \
+  --query 'LaunchTemplateVersions[0].LaunchTemplateData.SecurityGroupIds' --output text | grep -q "$SG0"
+
+TG_ARN=$(aws --endpoint-url "$GW" --region us-east-1 elbv2 create-target-group \
+  --name m13-inst-tg --protocol HTTP --port 80 --vpc-id "$VPC0" --target-type instance \
+  --query 'TargetGroups[0].TargetGroupArn' --output text)
 
 aws --endpoint-url "$GW" --region us-east-1 autoscaling create-auto-scaling-group \
   --auto-scaling-group-name m13-asg \
   --launch-template "LaunchTemplateId=$LT_ID,Version=\$Latest" \
   --min-size 1 --max-size 3 --desired-capacity 1 \
+  --target-group-arns "$TG_ARN" \
   --vpc-zone-identifier "$SUB0" >/dev/null
 
 ASG_INST_1=""
@@ -214,6 +221,8 @@ for i in $(seq 1 20); do
   sleep 1
 done
 [ "$CNT" = "2" ] || { echo "FAIL: expected 2 ASG instances after ExecutePolicy, got $CNT" >&2; exit 1; }
+TG_CNT=$(aws --endpoint-url "$GW" --region us-east-1 elbv2 describe-target-health --target-group-arn "$TG_ARN" --query 'length(TargetHealthDescriptions)' --output text)
+[ "$TG_CNT" = "2" ] || { echo "FAIL: expected 2 instance targets registered in TG, got $TG_CNT" >&2; exit 1; }
 
 curl -fsS "${RESOLVE_ARGS[@]}" "$CONSOLE/api/console/autoscaling/overview?region=us-east-1" | python3 -c '
 import json, sys
@@ -268,8 +277,8 @@ TGW_JSON=$(aws --endpoint-url "$GW" --region us-east-1 ec2 create-transit-gatewa
 TGW_ID=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["TransitGateway"]["TransitGatewayId"])' <<<"$TGW_JSON")
 TGW_RTB_ID=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["TransitGateway"]["Options"]["AssociationDefaultRouteTableId"])' <<<"$TGW_JSON")
 
-aws --endpoint-url "$GW" --region us-east-1 ec2 create-transit-gateway-vpc-attachment --transit-gateway-id "$TGW_ID" --vpc-id "$VPC_A" --subnet-ids "$SUB_A" >/dev/null
-aws --endpoint-url "$GW" --region us-east-1 ec2 create-transit-gateway-vpc-attachment --transit-gateway-id "$TGW_ID" --vpc-id "$VPC_B" --subnet-ids "$SUB_B" >/dev/null
+aws --endpoint-url "$GW" --region us-east-1 ec2 create-transit-gateway-vpc-attachment --transit-gateway-id "$TGW_ID" --vpc-id "$VPC_A" --subnet-ids "$SUB_A" | grep -q "$SUB_A"
+aws --endpoint-url "$GW" --region us-east-1 ec2 create-transit-gateway-vpc-attachment --transit-gateway-id "$TGW_ID" --vpc-id "$VPC_B" --subnet-ids "$SUB_B" | grep -q "$SUB_B"
 
 RTB_A=$(aws --endpoint-url "$GW" --region us-east-1 ec2 describe-route-tables --filters "Name=vpc-id,Values=$VPC_A" --query 'RouteTables[0].RouteTableId' --output text)
 RTB_B=$(aws --endpoint-url "$GW" --region us-east-1 ec2 describe-route-tables --filters "Name=vpc-id,Values=$VPC_B" --query 'RouteTables[0].RouteTableId' --output text)

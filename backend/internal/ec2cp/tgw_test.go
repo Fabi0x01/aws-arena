@@ -52,12 +52,16 @@ func TestLaunchTemplatesAndTransitGateway(t *testing.T) {
 		return rec
 	}
 
+	// Seed SG for Launch Template validation.
+	_ = store.Put(ctx, sid, c1.AccountID, "us-east-1", "sg", "sg-1", SecurityGroup{ID: "sg-1", AccountID: c1.AccountID, Region: "us-east-1", VpcID: "vpc-a", Name: "web"})
+
 	// 1. Launch Template CRUD + versioning.
 	rec := call(c1, "CreateLaunchTemplate", url.Values{
-		"LaunchTemplateName":                {"web-lt"},
-		"LaunchTemplateData.ImageId":        {"ami-ubuntu"},
-		"LaunchTemplateData.InstanceType":   {"t3.small"},
-		"LaunchTemplateData.SecurityGroupId.1": {"sg-1"},
+		"LaunchTemplateName":                    {"web-lt"},
+		"LaunchTemplateData.ImageId":            {"ami-ubuntu"},
+		"LaunchTemplateData.InstanceType":       {"t3.small"},
+		"LaunchTemplateData.SecurityGroupId.1":  {"sg-1"},
+		"LaunchTemplateData.IamInstanceProfile.Arn": {"arn:aws:iam::111111111111:instance-profile/web"},
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("CreateLaunchTemplate: %d %s", rec.Code, rec.Body.String())
@@ -69,8 +73,12 @@ func TestLaunchTemplatesAndTransitGateway(t *testing.T) {
 	if v2 := call(c1, "CreateLaunchTemplateVersion", url.Values{"LaunchTemplateId": {ltID}, "LaunchTemplateData.InstanceType": {"t3.micro"}}); v2.Code != http.StatusOK || extractTag(v2.Body.String(), "versionNumber") != "2" {
 		t.Fatalf("CreateLaunchTemplateVersion: %d %s", v2.Code, v2.Body.String())
 	}
-	if dv := call(c1, "DescribeLaunchTemplateVersions", url.Values{"LaunchTemplateId": {ltID}, "LaunchTemplateVersion.1": {"$Latest"}}); dv.Code != http.StatusOK || !strings.Contains(dv.Body.String(), "t3.micro") {
-		t.Fatalf("DescribeLaunchTemplateVersions: %d %s", dv.Code, dv.Body.String())
+	// Verify $Latest returns ONLY v2 (not v1) and version 1 retains sg-1 + iamInstanceProfile.
+	if dv := call(c1, "DescribeLaunchTemplateVersions", url.Values{"LaunchTemplateId": {ltID}, "LaunchTemplateVersion.1": {"$Latest"}}); dv.Code != http.StatusOK || !strings.Contains(dv.Body.String(), "t3.micro") || strings.Contains(dv.Body.String(), "t3.small") {
+		t.Fatalf("DescribeLaunchTemplateVersions $Latest filter failed: %d %s", dv.Code, dv.Body.String())
+	}
+	if dv1 := call(c1, "DescribeLaunchTemplateVersions", url.Values{"LaunchTemplateId": {ltID}, "LaunchTemplateVersion.1": {"1"}}); dv1.Code != http.StatusOK || !strings.Contains(dv1.Body.String(), "<item>sg-1</item>") || !strings.Contains(dv1.Body.String(), "instance-profile/web") {
+		t.Fatalf("DescribeLaunchTemplateVersions v1 missing SG/profile: %d %s", dv1.Code, dv1.Body.String())
 	}
 	if x := call(c2, "DeleteLaunchTemplate", url.Values{"LaunchTemplateId": {ltID}}); x.Code != http.StatusBadRequest {
 		t.Fatalf("expected cross-account DeleteLaunchTemplate 400, got %d", x.Code)
@@ -97,13 +105,20 @@ func TestLaunchTemplatesAndTransitGateway(t *testing.T) {
 		t.Fatalf("missing tgw/rtb IDs: %s", tgwRec.Body.String())
 	}
 
+	// Attach requires SubnetIds and rejects duplicates.
+	if bad := call(c1, "CreateTransitGatewayVpcAttachment", url.Values{"TransitGatewayId": {tgwID}, "VpcId": {"vpc-a"}}); bad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 missing SubnetIds, got %d", bad.Code)
+	}
 	// Attach both VPCs (auto-associates & auto-propagates into default RTB).
 	attARec := call(c1, "CreateTransitGatewayVpcAttachment", url.Values{"TransitGatewayId": {tgwID}, "VpcId": {"vpc-a"}, "SubnetIds.1": {"sub-a"}})
 	attBRec := call(c1, "CreateTransitGatewayVpcAttachment", url.Values{"TransitGatewayId": {tgwID}, "VpcId": {"vpc-b"}, "SubnetIds.1": {"sub-b"}})
 	attA := extractTag(attARec.Body.String(), "transitGatewayAttachmentId")
 	attB := extractTag(attBRec.Body.String(), "transitGatewayAttachmentId")
-	if attARec.Code != 200 || attBRec.Code != 200 {
-		t.Fatalf("attachments failed: %s / %s", attARec.Body.String(), attBRec.Body.String())
+	if attARec.Code != 200 || attBRec.Code != 200 || !strings.Contains(attARec.Body.String(), "<item>sub-a</item>") {
+		t.Fatalf("attachments failed or missing subnetIds: %s / %s", attARec.Body.String(), attBRec.Body.String())
+	}
+	if dup := call(c1, "CreateTransitGatewayVpcAttachment", url.Values{"TransitGatewayId": {tgwID}, "VpcId": {"vpc-a"}, "SubnetIds.1": {"sub-a"}}); dup.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 duplicate VPC attachment, got %d", dup.Code)
 	}
 
 	// VPC CreateRoute targeting TGW.

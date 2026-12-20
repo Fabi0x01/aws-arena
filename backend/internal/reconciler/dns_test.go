@@ -20,12 +20,14 @@ func TestBuildRoute53DNSScript(t *testing.T) {
 		"cname=www.arena.internal,api.arena.internal",
 		`txt-record=txt.arena.internal,"hello (id) world"`,
 		"cmp -s /etc/dnsmasq.d/arena-route53.conf.new /etc/dnsmasq.d/arena-route53.conf",
+		"dnsmasq --test --conf-dir=",
+		"pgrep -x dnsmasq",
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("expected %q in script:\n%s", want, script)
 		}
 	}
-	for _, bad := range []string{"not-an-ip", "rm -rf", "address=/google.com", "$("} {
+	for _, bad := range []string{"not-an-ip", "bad;rm -rf /", "address=/google.com", "$(id)"} {
 		if strings.Contains(script, bad) {
 			t.Fatalf("unexpected injected token %q in script:\n%s", bad, script)
 		}

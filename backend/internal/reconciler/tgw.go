@@ -52,9 +52,11 @@ func (r *Reconciler) reconcileTransitGateways(
 	}
 
 	desiredByVPC := make(map[string]map[string]string) // vpcID -> destCIDR -> nextHopIP
+	activeSlotKeys := make(map[string]bool, len(activeTGWs))
 
 	for _, tgw := range activeTGWs {
 		slotKey := sessionID + "|" + tgw.ID
+		activeSlotKeys[slotKey] = true
 		r.mu.Lock()
 		slot, hasSlot := r.tgwSlot[slotKey]
 		if !hasSlot {
@@ -87,6 +89,21 @@ func (r *Reconciler) reconcileTransitGateways(
 			}
 		}
 		if len(tgwAtts) == 0 {
+			r.mu.Lock()
+			prevConn := r.tgwConnected[slotKey]
+			delete(r.tgwConnected, slotKey)
+			delete(r.tgwSlot, slotKey)
+			attPrefix := slotKey + "|"
+			for k := range r.tgwAttIP {
+				if strings.HasPrefix(k, attPrefix) {
+					delete(r.tgwAttIP, k)
+				}
+			}
+			r.mu.Unlock()
+			for routerName := range prevConn {
+				_ = r.docker.DisconnectNetwork(ctx, tgwNet, routerName)
+			}
+			_ = r.docker.RemoveNetwork(ctx, tgwNet)
 			continue
 		}
 		sort.Slice(tgwAtts, func(i, j int) bool {
@@ -99,6 +116,28 @@ func (r *Reconciler) reconcileTransitGateways(
 
 		attIP := make(map[string]string, len(tgwAtts))
 		attPrefix := slotKey + "|"
+		activeAttIDs := make(map[string]bool, len(tgwAtts))
+		for _, att := range tgwAtts {
+			activeAttIDs[att.ID] = true
+		}
+
+		// Disconnect removed attachments BEFORE freeing their IPs for reuse.
+		var toDisconnect []string
+		r.mu.Lock()
+		prevConn := r.tgwConnected[slotKey]
+		nextConn := make(map[string]string, len(tgwAtts))
+		for routerName, attID := range prevConn {
+			if !activeAttIDs[attID] {
+				toDisconnect = append(toDisconnect, routerName)
+			} else {
+				nextConn[routerName] = attID
+			}
+		}
+		r.mu.Unlock()
+		for _, routerName := range toDisconnect {
+			_ = r.docker.DisconnectNetwork(ctx, tgwNet, routerName)
+		}
+
 		r.mu.Lock()
 		usedIPs := make(map[string]bool)
 		activeAttKeys := make(map[string]bool, len(tgwAtts))
@@ -110,7 +149,6 @@ func (r *Reconciler) reconcileTransitGateways(
 				usedIPs[existing] = true
 			}
 		}
-		// Prune deleted attachments so their IPs can be reused safely.
 		for k := range r.tgwAttIP {
 			if strings.HasPrefix(k, attPrefix) && !activeAttKeys[k] {
 				delete(r.tgwAttIP, k)
@@ -130,6 +168,12 @@ func (r *Reconciler) reconcileTransitGateways(
 				}
 			}
 		}
+		for _, att := range tgwAtts {
+			if rn := r.routerByVPC[att.VpcID]; rn != "" {
+				nextConn[rn] = att.ID
+			}
+		}
+		r.tgwConnected[slotKey] = nextConn
 		r.mu.Unlock()
 
 		for _, att := range tgwAtts {
@@ -177,6 +221,10 @@ func (r *Reconciler) reconcileTransitGateways(
 				if ec2cp.ValidateCIDR(rr.DestinationCidrBlock) != nil {
 					continue
 				}
+				// Never let a TGW route override vpc-router's default egress route.
+				if rr.DestinationCidrBlock == "0.0.0.0/0" {
+					continue
+				}
 				if rr.State == "blackhole" {
 					for _, vr := range vpcRoutes {
 						if vr.DestinationCidrBlock == rr.DestinationCidrBlock || cidrContains(vr.DestinationCidrBlock, rr.DestinationCidrBlock) {
@@ -206,12 +254,41 @@ func (r *Reconciler) reconcileTransitGateways(
 		}
 	}
 
+	// Clean up deleted TGWs for this session.
+	var staleTGWs []string
+	prefix := sessionID + "|"
+	r.mu.Lock()
+	for k := range r.tgwSlot {
+		if strings.HasPrefix(k, prefix) && !activeSlotKeys[k] {
+			staleTGWs = append(staleTGWs, k)
+		}
+	}
+	for _, sk := range staleTGWs {
+		tgwID := strings.TrimPrefix(sk, prefix)
+		prevConn := r.tgwConnected[sk]
+		delete(r.tgwConnected, sk)
+		delete(r.tgwSlot, sk)
+		attPrefix := sk + "|"
+		for ak := range r.tgwAttIP {
+			if strings.HasPrefix(ak, attPrefix) {
+				delete(r.tgwAttIP, ak)
+			}
+		}
+		tgwNet := fmt.Sprintf("aws-arena-tgw-%s-%s", sessionID, tgwID)
+		r.mu.Unlock()
+		for routerName := range prevConn {
+			_ = r.docker.DisconnectNetwork(ctx, tgwNet, routerName)
+		}
+		_ = r.docker.RemoveNetwork(ctx, tgwNet)
+		r.mu.Lock()
+	}
+	r.mu.Unlock()
+
 	// Reconcile pushed routes (delete removed/blackholed CIDRs, replace active routes).
 	seenVPCs := make(map[string]bool)
 	for vpcID := range desiredByVPC {
 		seenVPCs[vpcID] = true
 	}
-	prefix := sessionID + "|"
 	r.mu.RLock()
 	for k := range r.tgwRoutesByVPC {
 		if strings.HasPrefix(k, prefix) {
@@ -251,8 +328,15 @@ func (r *Reconciler) reconcileTransitGateways(
 			}
 			nextSet[c] = true
 		}
+		ok := true
 		if len(cmds) > 0 {
-			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", strings.Join(cmds, "\n")})
+			_, _, code, err := r.docker.Exec(ctx, routerName, []string{"bash", "-c", strings.Join(cmds, "\n")})
+			if err != nil || code != 0 {
+				ok = false
+			}
+		}
+		if !ok {
+			continue
 		}
 		r.mu.Lock()
 		if len(nextSet) == 0 {

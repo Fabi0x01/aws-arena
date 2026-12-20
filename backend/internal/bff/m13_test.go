@@ -52,6 +52,31 @@ func TestM13RoutesNilSessionReturn410(t *testing.T) {
 	}
 }
 
+func TestM13RejectsInvalidZoneID(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(filepath.Join(t.TempDir(), "bff-m13-z.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
+	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
+	sm := arena.NewSessionManager(d, fake, emulator.NewManager(fake, "img"), nil)
+	sess, err := sm.StartSession(ctx, arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"eu-west-1"}})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	h := New(Deps{Sessions: sm})
+	req := httptest.NewRequest(http.MethodGet, "/api/console/route53/records?zoneId=Z123/bypass", nil)
+	req.Host = sess.ID + ".console.localhost:8080"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid zoneId, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 type fakeACMHandler struct {
 	r53 *route53.Service
 }

@@ -1434,6 +1434,10 @@ func classifyRoute53(r *http.Request, p *ParsedRequest) {
 			if unesc, err := url.PathUnescape(zid); err == nil {
 				zid = unesc
 			}
+			// Cut at first slash identically to route53 handler so %2F cannot bypass IAM Deny.
+			if idx := strings.IndexByte(zid, '/'); idx >= 0 {
+				zid = zid[:idx]
+			}
 			p.ResourceARNs = []string{"arn:aws:route53:::hostedzone/" + zid}
 			if len(segs) == 2 {
 				switch m {
@@ -1473,6 +1477,9 @@ func classifyRoute53(r *http.Request, p *ParsedRequest) {
 			hcid := segs[1]
 			if unesc, err := url.PathUnescape(hcid); err == nil {
 				hcid = unesc
+			}
+			if idx := strings.IndexByte(hcid, '/'); idx >= 0 {
+				hcid = hcid[:idx]
 			}
 			p.ResourceARNs = []string{"arn:aws:route53:::healthcheck/" + hcid}
 			switch m {

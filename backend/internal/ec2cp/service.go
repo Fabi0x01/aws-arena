@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -19,6 +20,7 @@ type Service struct {
 	eval      *iam.Evaluator
 	hostCIDRs func(ctx context.Context) ([]string, error)
 	events    chan ReconcileEvent
+	mu        sync.Mutex
 }
 
 func NewService(store *Store, iamStore *iam.Store, eval *iam.Evaluator, hostCIDRs func(ctx context.Context) ([]string, error)) *Service {

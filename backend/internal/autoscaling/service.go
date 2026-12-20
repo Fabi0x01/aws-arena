@@ -67,10 +67,11 @@ type Group struct {
 	CreatedAt              string            `json:"created_at"`
 }
 
-// TargetRegistrar registers/deregisters ASG EC2 instances against ELBv2 target groups.
+// TargetRegistrar validates and registers/deregisters ASG EC2 instances against ELBv2 target groups.
 type TargetRegistrar interface {
-	RegisterIPTarget(ctx context.Context, sid, acct, reg, tgARN, ip string, port int) error
-	DeregisterIPTarget(ctx context.Context, sid, acct, reg, tgARN, ip string) error
+	ValidateTargetGroup(ctx context.Context, sid, acct, reg, tgARN string) error
+	RegisterASGInstance(ctx context.Context, sid, acct, reg, tgARN, instanceID, ip string) error
+	DeregisterASGInstance(ctx context.Context, sid, acct, reg, tgARN, instanceID, ip string) error
 }
 
 type Service struct {
@@ -101,8 +102,8 @@ func (s *Service) triggerReconcile(sessionID string) {
 	}
 }
 
-func asgKey(region, name string) string {
-	return region + ":" + name
+func asgKey(accountID, region, name string) string {
+	return accountID + ":" + region + ":" + name
 }
 
 func newHexID(prefix string, n int) string {
@@ -161,13 +162,44 @@ func parseMembers(f url.Values, prefix string) []string {
 	return out
 }
 
-func (s *Service) resolveLT(ctx context.Context, sid, acct, reg, ltID, ltName string) (*ec2cp.LaunchTemplate, *ec2cp.LaunchTemplateVersion, error) {
+func pickLTVersion(lt *ec2cp.LaunchTemplate, version string) (*ec2cp.LaunchTemplateVersion, error) {
+	if len(lt.Versions) == 0 {
+		return nil, fmt.Errorf("launch template %s has no versions", lt.ID)
+	}
+	v := strings.TrimSpace(version)
+	switch v {
+	case "", "$Latest":
+		return &lt.Versions[len(lt.Versions)-1], nil
+	case "$Default":
+		for i := range lt.Versions {
+			if lt.Versions[i].VersionNumber == lt.DefaultVersionNumber {
+				return &lt.Versions[i], nil
+			}
+		}
+		return &lt.Versions[0], nil
+	default:
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid launch template version: %s", v)
+		}
+		for i := range lt.Versions {
+			if lt.Versions[i].VersionNumber == n {
+				return &lt.Versions[i], nil
+			}
+		}
+		return nil, fmt.Errorf("launch template %s version %d not found", lt.ID, n)
+	}
+}
+
+func (s *Service) resolveLT(ctx context.Context, sid, acct, reg, ltID, ltName, version string) (*ec2cp.LaunchTemplate, *ec2cp.LaunchTemplateVersion, error) {
 	if ltID != "" {
 		var lt ec2cp.LaunchTemplate
 		if ok, _ := s.ec2Store.Get(ctx, sid, "launch_template", ltID, &lt); ok && (lt.AccountID == "" || lt.AccountID == acct) && (lt.Region == "" || lt.Region == reg) {
-			if len(lt.Versions) > 0 {
-				return &lt, &lt.Versions[len(lt.Versions)-1], nil
+			ver, err := pickLTVersion(&lt, version)
+			if err != nil {
+				return nil, nil, err
 			}
+			return &lt, ver, nil
 		}
 		return nil, nil, fmt.Errorf("launch template not found: %s", ltID)
 	}
@@ -175,9 +207,11 @@ func (s *Service) resolveLT(ctx context.Context, sid, acct, reg, ltID, ltName st
 		all, _ := ec2cp.ListTypedByAccount[ec2cp.LaunchTemplate](ctx, s.ec2Store, sid, acct, "launch_template")
 		for i := range all {
 			if all[i].Name == ltName && (all[i].Region == "" || all[i].Region == reg) {
-				if len(all[i].Versions) > 0 {
-					return &all[i], &all[i].Versions[len(all[i].Versions)-1], nil
+				ver, err := pickLTVersion(&all[i], version)
+				if err != nil {
+					return nil, nil, err
 				}
+				return &all[i], ver, nil
 			}
 		}
 		return nil, nil, fmt.Errorf("launch template not found: %s", ltName)
@@ -212,23 +246,38 @@ func (s *Service) reconcileCapacity(ctx context.Context, sid string, g *Group, c
 	g.InstanceIDs = liveIDs
 
 	if len(live) < g.DesiredCapacity {
-		_, ver, err := s.resolveLT(ctx, sid, g.AccountID, g.Region, g.LaunchTemplateID, g.LaunchTemplateName)
+		_, ver, err := s.resolveLT(ctx, sid, g.AccountID, g.Region, g.LaunchTemplateID, g.LaunchTemplateName, g.LaunchTemplateVersion)
 		if err != nil {
 			return err
 		}
 		need := g.DesiredCapacity - len(live)
+		var created []ec2cp.Instance
+		rollback := func() {
+			for _, ci := range created {
+				if s.tgReg != nil {
+					for _, tgARN := range g.TargetGroupARNs {
+						_ = s.tgReg.DeregisterASGInstance(ctx, sid, g.AccountID, g.Region, tgARN, ci.ID, ci.PrivateIP)
+					}
+				}
+				_ = s.ec2Store.Delete(ctx, sid, "instance", ci.ID)
+			}
+			g.InstanceIDs = liveIDs
+		}
 		for i := 0; i < need; i++ {
 			if len(g.SubnetIDs) == 0 {
+				rollback()
 				return fmt.Errorf("no subnets configured for Auto Scaling group %s", g.Name)
 			}
 			subID := g.SubnetIDs[(len(live)+i)%len(g.SubnetIDs)]
 			var sub ec2cp.Subnet
 			if ok, _ := s.ec2Store.Get(ctx, sid, "subnet", subID, &sub); !ok {
+				rollback()
 				return fmt.Errorf("subnet not found: %s", subID)
 			}
 			used := s.ec2Store.UsedSubnetIPs(ctx, sid, subID)
 			privIP, err := ec2cp.AllocateNextIP(sub.CidrBlock, used)
 			if err != nil {
+				rollback()
 				return err
 			}
 			tags := map[string]string{
@@ -246,29 +295,35 @@ func (s *Service) reconcileCapacity(ctx context.Context, sid string, g *Group, c
 				}
 			}
 			inst := ec2cp.Instance{
-				ID:               newHexID("i", 4),
-				AccountID:        g.AccountID,
-				Region:           g.Region,
-				VpcID:            sub.VpcID,
-				SubnetID:         sub.ID,
-				AvailabilityZone: sub.AvailabilityZone,
-				ImageID:          ver.ImageID,
-				InstanceType:     ver.InstanceType,
-				KeyName:          ver.KeyName,
-				PrivateIP:        privIP,
-				SecurityGroupIDs: sgs,
-				UserData:         ver.UserData,
-				HttpTokens:       "required",
-				State:            "running",
-				Tags:             tags,
+				ID:                    newHexID("i", 4),
+				AccountID:             g.AccountID,
+				Region:                g.Region,
+				VpcID:                 sub.VpcID,
+				SubnetID:              sub.ID,
+				AvailabilityZone:      sub.AvailabilityZone,
+				ImageID:               ver.ImageID,
+				InstanceType:          ver.InstanceType,
+				KeyName:               ver.KeyName,
+				PrivateIP:             privIP,
+				SecurityGroupIDs:      sgs,
+				IamInstanceProfileARN: ver.IamInstanceProfile,
+				UserData:              ver.UserData,
+				HttpTokens:            "required",
+				State:                 "running",
+				Tags:                  tags,
 			}
 			if err := s.ec2Store.Put(ctx, sid, g.AccountID, g.Region, "instance", inst.ID, inst); err != nil {
+				rollback()
 				return err
 			}
+			created = append(created, inst)
 			g.InstanceIDs = append(g.InstanceIDs, inst.ID)
 			if s.tgReg != nil {
 				for _, tgARN := range g.TargetGroupARNs {
-					_ = s.tgReg.RegisterIPTarget(ctx, sid, g.AccountID, g.Region, tgARN, inst.PrivateIP, 0)
+					if err := s.tgReg.RegisterASGInstance(ctx, sid, g.AccountID, g.Region, tgARN, inst.ID, inst.PrivateIP); err != nil {
+						rollback()
+						return fmt.Errorf("failed to register instance %s with target group %s: %w", inst.ID, tgARN, err)
+					}
 				}
 			}
 			s.addActivity(g, cause, "Launching a new EC2 instance: "+inst.ID)
@@ -282,7 +337,7 @@ func (s *Service) reconcileCapacity(ctx context.Context, sid string, g *Group, c
 			_ = s.ec2Store.Put(ctx, sid, g.AccountID, g.Region, "instance", victim.ID, victim)
 			if s.tgReg != nil {
 				for _, tgARN := range g.TargetGroupARNs {
-					_ = s.tgReg.DeregisterIPTarget(ctx, sid, g.AccountID, g.Region, tgARN, victim.PrivateIP)
+					_ = s.tgReg.DeregisterASGInstance(ctx, sid, g.AccountID, g.Region, tgARN, victim.ID, victim.PrivateIP)
 				}
 			}
 			s.addActivity(g, cause, "Terminating EC2 instance: "+victim.ID)
@@ -295,7 +350,7 @@ func (s *Service) reconcileCapacity(ctx context.Context, sid string, g *Group, c
 
 func (s *Service) loadOwnedGroup(ctx context.Context, sid, acct, reg, name string) (*Group, bool) {
 	var g Group
-	ok, err := s.ec2Store.Get(ctx, sid, asgKind, asgKey(reg, name), &g)
+	ok, err := s.ec2Store.Get(ctx, sid, asgKind, asgKey(acct, reg, name), &g)
 	if err != nil || !ok || g.AccountID != acct {
 		return nil, false
 	}
@@ -344,20 +399,31 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			}
 			desired = d
 		}
-		lt, _, err := s.resolveLT(ctx, sid, acct, reg, f.Get("LaunchTemplate.LaunchTemplateId"), f.Get("LaunchTemplate.LaunchTemplateName"))
+		ver := strings.TrimSpace(f.Get("LaunchTemplate.Version"))
+		if ver == "" {
+			ver = "$Latest"
+		}
+		lt, _, err := s.resolveLT(ctx, sid, acct, reg, f.Get("LaunchTemplate.LaunchTemplateId"), f.Get("LaunchTemplate.LaunchTemplateName"), ver)
 		if err != nil {
 			writeASGError(w, http.StatusBadRequest, "ValidationError", err.Error())
 			return true
 		}
 		var subIDs []string
+		vpcID := ""
 		for _, raw := range strings.Split(f.Get("VPCZoneIdentifier"), ",") {
 			subID := strings.TrimSpace(raw)
 			if subID == "" {
 				continue
 			}
 			var sub ec2cp.Subnet
-			if ok, _ := s.ec2Store.Get(ctx, sid, "subnet", subID, &sub); !ok || (sub.AccountID != "" && sub.AccountID != acct) {
-				writeASGError(w, http.StatusBadRequest, "ValidationError", "subnet not found in account: "+subID)
+			if ok, _ := s.ec2Store.Get(ctx, sid, "subnet", subID, &sub); !ok || (sub.AccountID != "" && sub.AccountID != acct) || (reg != "" && sub.Region != "" && sub.Region != reg) {
+				writeASGError(w, http.StatusBadRequest, "ValidationError", "subnet not found in account/region: "+subID)
+				return true
+			}
+			if vpcID == "" {
+				vpcID = sub.VpcID
+			} else if sub.VpcID != vpcID {
+				writeASGError(w, http.StatusBadRequest, "ValidationError", "all subnets must belong to the same VPC")
 				return true
 			}
 			subIDs = append(subIDs, subID)
@@ -366,15 +432,24 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeASGError(w, http.StatusBadRequest, "ValidationError", "VPCZoneIdentifier is required")
 			return true
 		}
+		tgARNs := parseMembers(f, "TargetGroupARNs.member.")
+		if s.tgReg != nil {
+			for _, tg := range tgARNs {
+				if err := s.tgReg.ValidateTargetGroup(ctx, sid, acct, reg, tg); err != nil {
+					writeASGError(w, http.StatusBadRequest, "ValidationError", err.Error())
+					return true
+				}
+			}
+		}
 		hcType := strings.TrimSpace(f.Get("HealthCheckType"))
 		if hcType == "" {
 			hcType = "EC2"
 		}
-		grace, _ := strconv.Atoi(f.Get("HealthCheckGracePeriod"))
-		ver := strings.TrimSpace(f.Get("LaunchTemplate.Version"))
-		if ver == "" {
-			ver = "$Latest"
+		if hcType != "EC2" && hcType != "ELB" {
+			writeASGError(w, http.StatusBadRequest, "ValidationError", "HealthCheckType must be EC2 or ELB")
+			return true
 		}
+		grace, _ := strconv.Atoi(f.Get("HealthCheckGracePeriod"))
 		g := Group{
 			Name:                   name,
 			ARN:                    fmt.Sprintf("arn:aws:autoscaling:%s:%s:autoScalingGroup:%s:autoScalingGroupName/%s", reg, acct, newHexID("asg", 4), name),
@@ -387,7 +462,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			MaxSize:                maxSz,
 			DesiredCapacity:        desired,
 			SubnetIDs:              subIDs,
-			TargetGroupARNs:        parseMembers(f, "TargetGroupARNs.member."),
+			TargetGroupARNs:        tgARNs,
 			HealthCheckType:        hcType,
 			HealthCheckGracePeriod: grace,
 			CreatedAt:              time.Now().UTC().Format(time.RFC3339),
@@ -396,7 +471,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeASGError(w, http.StatusBadRequest, "ValidationError", err.Error())
 			return true
 		}
-		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(reg, g.Name), g)
+		if err := s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), g); err != nil {
+			writeASGError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<CreateAutoScalingGroupResponse xmlns="%s"><ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></CreateAutoScalingGroupResponse>`, xmlNS, newHexID("req", 6)))
 		return true
 
@@ -480,7 +558,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeASGError(w, http.StatusBadRequest, "ValidationError", err.Error())
 			return true
 		}
-		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(reg, g.Name), *g)
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<UpdateAutoScalingGroupResponse xmlns="%s"></UpdateAutoScalingGroupResponse>`, xmlNS))
 		return true
 
@@ -501,7 +579,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeASGError(w, http.StatusBadRequest, "ValidationError", err.Error())
 			return true
 		}
-		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(reg, g.Name), *g)
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<SetDesiredCapacityResponse xmlns="%s"></SetDesiredCapacityResponse>`, xmlNS))
 		return true
 
@@ -519,7 +597,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		g.DesiredCapacity = 0
 		_ = s.reconcileCapacity(ctx, sid, g, "Deleting AutoScalingGroup.")
-		_ = s.ec2Store.Delete(ctx, sid, asgKind, asgKey(reg, g.Name))
+		_ = s.ec2Store.Delete(ctx, sid, asgKind, asgKey(acct, reg, g.Name))
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<DeleteAutoScalingGroupResponse xmlns="%s"></DeleteAutoScalingGroupResponse>`, xmlNS))
 		return true
 
@@ -562,7 +640,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if !replaced {
 			g.Policies = append(g.Policies, pol)
 		}
-		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(reg, g.Name), *g)
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<PutScalingPolicyResponse xmlns="%s"><PutScalingPolicyResult><PolicyARN>%s</PolicyARN></PutScalingPolicyResult></PutScalingPolicyResponse>`, xmlNS, xmlEsc(pol.PolicyARN)))
 		return true
 
@@ -634,7 +712,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeASGError(w, http.StatusBadRequest, "ValidationError", err.Error())
 			return true
 		}
-		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(reg, g.Name), *g)
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<ExecutePolicyResponse xmlns="%s"></ExecutePolicyResponse>`, xmlNS))
 		return true
 
@@ -653,7 +731,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			}
 		}
 		g.Policies = next
-		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(reg, g.Name), *g)
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<DeletePolicyResponse xmlns="%s"></DeletePolicyResponse>`, xmlNS))
 		return true
 
@@ -692,20 +770,32 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeASGError(w, http.StatusBadRequest, "ValidationError", "AutoScalingGroup name not found: "+name)
 			return true
 		}
-		for _, tg := range parseMembers(f, "TargetGroupARNs.member.") {
+		tgs := parseMembers(f, "TargetGroupARNs.member.")
+		if s.tgReg != nil {
+			for _, tg := range tgs {
+				if err := s.tgReg.ValidateTargetGroup(ctx, sid, acct, reg, tg); err != nil {
+					writeASGError(w, http.StatusBadRequest, "ValidationError", err.Error())
+					return true
+				}
+			}
+		}
+		for _, tg := range tgs {
 			if !slices.Contains(g.TargetGroupARNs, tg) {
 				g.TargetGroupARNs = append(g.TargetGroupARNs, tg)
 				if s.tgReg != nil {
 					for _, id := range g.InstanceIDs {
 						var inst ec2cp.Instance
 						if ok, _ := s.ec2Store.Get(ctx, sid, "instance", id, &inst); ok && inst.State != "terminated" {
-							_ = s.tgReg.RegisterIPTarget(ctx, sid, acct, reg, tg, inst.PrivateIP, 0)
+							if err := s.tgReg.RegisterASGInstance(ctx, sid, acct, reg, tg, inst.ID, inst.PrivateIP); err != nil {
+								writeASGError(w, http.StatusBadRequest, "ValidationError", err.Error())
+								return true
+							}
 						}
 					}
 				}
 			}
 		}
-		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(reg, g.Name), *g)
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<AttachLoadBalancerTargetGroupsResponse xmlns="%s"></AttachLoadBalancerTargetGroupsResponse>`, xmlNS))
 		return true
 
@@ -723,8 +813,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				if s.tgReg != nil {
 					for _, id := range g.InstanceIDs {
 						var inst ec2cp.Instance
-						if ok, _ := s.ec2Store.Get(ctx, sid, "instance", id, &inst); ok && inst.PrivateIP != "" {
-							_ = s.tgReg.DeregisterIPTarget(ctx, sid, acct, reg, tg, inst.PrivateIP)
+						if ok, _ := s.ec2Store.Get(ctx, sid, "instance", id, &inst); ok && inst.State != "terminated" {
+							_ = s.tgReg.DeregisterASGInstance(ctx, sid, acct, reg, tg, inst.ID, inst.PrivateIP)
 						}
 					}
 				}
@@ -733,7 +823,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			next = append(next, tg)
 		}
 		g.TargetGroupARNs = next
-		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(reg, g.Name), *g)
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<DetachLoadBalancerTargetGroupsResponse xmlns="%s"></DetachLoadBalancerTargetGroupsResponse>`, xmlNS))
 		return true
 	}

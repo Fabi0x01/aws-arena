@@ -3,6 +3,7 @@ package ec2cp
 import (
 	"fmt"
 	"net/http"
+	"net/netip"
 	"slices"
 	"sort"
 	"strconv"
@@ -49,6 +50,9 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 	reg := p.Region
 	f := r.Form
 	now := time.Now().UTC().Format(time.RFC3339)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	switch p.Operation {
 	case "CreateTransitGateway":
@@ -109,7 +113,7 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 		return true
 
 	case "DescribeTransitGateways":
-		ids := parseListParams(f, "TransitGatewayIds.")
+		ids := parseListParams(f, "TransitGatewayIds")
 		all, _ := ListTypedByAccount[TransitGateway](ctx, s.store, sid, acct, "tgw")
 		sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
 		var items strings.Builder
@@ -155,20 +159,31 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 	case "CreateTransitGatewayVpcAttachment":
 		tgwID := f.Get("TransitGatewayId")
 		vpcID := f.Get("VpcId")
-		subIDs := parseListParams(f, "SubnetIds.")
+		subIDs := parseListParams(f, "SubnetIds")
+		if len(subIDs) == 0 {
+			writeEC2Error(w, http.StatusBadRequest, "MissingParameter", "SubnetIds is required")
+			return true
+		}
 		var tgw TransitGateway
-		if ok, _ := s.store.Get(ctx, sid, "tgw", tgwID, &tgw); !ok || !ownsAccount(tgw.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "tgw", tgwID, &tgw); !ok || !ownsAccount(tgw.AccountID, acct) || (reg != "" && tgw.Region != "" && tgw.Region != reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayID.NotFound", "transit gateway not found: "+tgwID)
 			return true
 		}
 		var v VPC
-		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) {
+		if ok, _ := s.store.Get(ctx, sid, "vpc", vpcID, &v); !ok || !ownsAccount(v.AccountID, acct) || (reg != "" && v.Region != "" && v.Region != reg) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidVpcID.NotFound", "vpc not found: "+vpcID)
 			return true
 		}
+		existingAtts, _ := ListTypedByAccount[TransitGatewayVpcAttachment](ctx, s.store, sid, acct, "tgw_attach")
+		for _, ea := range existingAtts {
+			if ea.TransitGatewayID == tgwID && ea.VpcID == vpcID && ea.State == "available" {
+				writeEC2Error(w, http.StatusBadRequest, "DuplicateTransitGatewayAttachment", "VPC is already attached to this transit gateway: "+ea.ID)
+				return true
+			}
+		}
 		for _, subID := range subIDs {
 			var sub Subnet
-			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || sub.VpcID != vpcID || !ownsAccount(sub.AccountID, acct) {
+			if ok, _ := s.store.Get(ctx, sid, "subnet", subID, &sub); !ok || sub.VpcID != vpcID || !ownsAccount(sub.AccountID, acct) || (reg != "" && sub.Region != "" && sub.Region != reg) {
 				writeEC2Error(w, http.StatusBadRequest, "InvalidSubnetID.NotFound", "subnet not found in VPC: "+subID)
 				return true
 			}
@@ -210,7 +225,7 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 		return true
 
 	case "DescribeTransitGatewayVpcAttachments":
-		ids := parseListParams(f, "TransitGatewayAttachmentIds.")
+		ids := parseListParams(f, "TransitGatewayAttachmentIds")
 		all, _ := ListTypedByAccount[TransitGatewayVpcAttachment](ctx, s.store, sid, acct, "tgw_attach")
 		sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
 		var items strings.Builder
@@ -255,9 +270,18 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 				}
 				nextP = append(nextP, x)
 			}
+			nextS := make([]TransitGatewayRoute, 0, len(rt.StaticRoutes))
+			for _, sr := range rt.StaticRoutes {
+				if sr.AttachmentID == id {
+					changed = true
+					continue
+				}
+				nextS = append(nextS, sr)
+			}
 			if changed {
 				rt.AssociatedAttachmentIDs = nextA
 				rt.PropagatedAttachmentIDs = nextP
+				rt.StaticRoutes = nextS
 				_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rt.ID, rt)
 			}
 		}
@@ -290,7 +314,7 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 		return true
 
 	case "DescribeTransitGatewayRouteTables":
-		ids := parseListParams(f, "TransitGatewayRouteTableIds.")
+		ids := parseListParams(f, "TransitGatewayRouteTableIds")
 		all, _ := ListTypedByAccount[TransitGatewayRouteTable](ctx, s.store, sid, acct, "tgw_rtb")
 		sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
 		var items strings.Builder
@@ -387,7 +411,9 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 		var items strings.Builder
 		for _, aid := range rt.AssociatedAttachmentIDs {
 			var att TransitGatewayVpcAttachment
-			_, _ = s.store.Get(ctx, sid, "tgw_attach", aid, &att)
+			if ok, _ := s.store.Get(ctx, sid, "tgw_attach", aid, &att); !ok || !ownsAccount(att.AccountID, acct) {
+				continue
+			}
 			fmt.Fprintf(&items, `<item><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><resourceId>%s</resourceId><resourceType>vpc</resourceType><state>associated</state></item>`, xmlEsc(aid), xmlEsc(att.VpcID))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<GetTransitGatewayRouteTableAssociationsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><associations>%s</associations></GetTransitGatewayRouteTableAssociationsResponse>`, items.String()))
@@ -432,7 +458,10 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 		rt.PropagatedAttachmentIDs = next
 		_ = s.store.Put(ctx, sid, acct, reg, "tgw_rtb", rt.ID, rt)
 		var att TransitGatewayVpcAttachment
-		_, _ = s.store.Get(ctx, sid, "tgw_attach", attID, &att)
+		if ok, _ := s.store.Get(ctx, sid, "tgw_attach", attID, &att); !ok || !ownsAccount(att.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayAttachmentID.NotFound", "attachment not found: "+attID)
+			return true
+		}
 		s.emit(sid, "tgw_rtb", rt.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DisableTransitGatewayRouteTablePropagationResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><propagation><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><transitGatewayRouteTableId>%s</transitGatewayRouteTableId><resourceId>%s</resourceId><resourceType>vpc</resourceType><state>disabled</state></propagation></DisableTransitGatewayRouteTablePropagationResponse>`,
 			xmlEsc(attID), xmlEsc(rtbID), xmlEsc(att.VpcID)))
@@ -448,7 +477,9 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 		var items strings.Builder
 		for _, aid := range rt.PropagatedAttachmentIDs {
 			var att TransitGatewayVpcAttachment
-			_, _ = s.store.Get(ctx, sid, "tgw_attach", aid, &att)
+			if ok, _ := s.store.Get(ctx, sid, "tgw_attach", aid, &att); !ok || !ownsAccount(att.AccountID, acct) {
+				continue
+			}
 			fmt.Fprintf(&items, `<item><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><resourceId>%s</resourceId><resourceType>vpc</resourceType><state>enabled</state></item>`, xmlEsc(aid), xmlEsc(att.VpcID))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<GetTransitGatewayRouteTablePropagationsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayRouteTablePropagations>%s</transitGatewayRouteTablePropagations></GetTransitGatewayRouteTablePropagationsResponse>`, items.String()))
@@ -457,10 +488,12 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 	case "CreateTransitGatewayRoute":
 		rtbID := f.Get("TransitGatewayRouteTableId")
 		dst := strings.TrimSpace(f.Get("DestinationCidrBlock"))
-		if err := ValidateCIDR(dst); err != nil {
-			writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", err.Error())
+		pfx, err := netip.ParsePrefix(dst)
+		if err != nil {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", fmt.Sprintf("invalid CIDR %q: %v", dst, err))
 			return true
 		}
+		dst = pfx.Masked().String()
 		var rt TransitGatewayRouteTable
 		if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", rtbID, &rt); !ok || !ownsAccount(rt.AccountID, acct) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayRouteTableID.NotFound", "tgw route table not found: "+rtbID)
@@ -499,6 +532,9 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 	case "DeleteTransitGatewayRoute":
 		rtbID := f.Get("TransitGatewayRouteTableId")
 		dst := strings.TrimSpace(f.Get("DestinationCidrBlock"))
+		if pfx, err := netip.ParsePrefix(dst); err == nil {
+			dst = pfx.Masked().String()
+		}
 		var rt TransitGatewayRouteTable
 		if ok, _ := s.store.Get(ctx, sid, "tgw_rtb", rtbID, &rt); !ok || !ownsAccount(rt.AccountID, acct) {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayRouteTableID.NotFound", "tgw route table not found: "+rtbID)

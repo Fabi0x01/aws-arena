@@ -1409,6 +1409,10 @@ func (h *Handler) routes() {
 		if svcLower == "s3" || svcLower == "cloudfront" {
 			// Global emulator-backed services always execute in the session's primary region.
 			reg = primaryRegion(sess)
+		} else if svcLower == "route53" {
+			reg = "us-east-1"
+		} else if svcLower == "wafv2" && reg == "us-east-1" && strings.Contains(req.Body, `"CLOUDFRONT"`) {
+			reg = "us-east-1"
 		} else if reg != "" {
 			if !isValidSessionRegion(reg, sess) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("InvalidRegion: region %q is not enabled for this session", reg)})

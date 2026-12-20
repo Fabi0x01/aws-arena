@@ -57,6 +57,14 @@ func TestM13Route53ACMWAFAndASGClassification(t *testing.T) {
 		t.Fatalf("wafv2 classify: err=%v p=%+v", err, wp)
 	}
 
+	// Encoded %2F bypass attempt must classify to the same zone ID the handler cuts at.
+	bypassReq := httptest.NewRequest(http.MethodDelete, "/2013-04-01/hostedzone/Z123%2Fbypass", nil)
+	bypassReq.Header.Set("Authorization", sigAuth("route53", "us-east-1"))
+	bp, err := ClassifyRequest(bypassReq, nil)
+	if err != nil || bp.ResourceARNs[0] != "arn:aws:route53:::hostedzone/Z123" {
+		t.Fatalf("expected %%2F normalized to Z123, got err=%v arns=%v", err, bp.ResourceARNs)
+	}
+
 	// Auto Scaling Query XML ARN.
 	asgBody := []byte("Action=SetDesiredCapacity&AutoScalingGroupName=web-asg&DesiredCapacity=2")
 	asgReq := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(asgBody))

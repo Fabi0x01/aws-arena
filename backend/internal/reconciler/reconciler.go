@@ -30,9 +30,10 @@ type Reconciler struct {
 	ec2Containers  map[string]string       // key: instanceID -> container ID
 	extraSGMembers  func(ctx context.Context, sessionID, accountID string) map[string][]string
 	route53Resolver func(ctx context.Context, sessionID, accountID, vpcID string) []Route53Record
-	tgwRoutesByVPC  map[string]map[string]bool // key: sessionID|vpcID -> set of pushed CIDRs
-	tgwAttIP        map[string]string          // key: sessionID|tgwID|attID -> stable 100.64.x.y IP
-	tgwSlot         map[string]int             // key: sessionID|tgwID -> stable slot (1..250)
+	tgwRoutesByVPC  map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed CIDRs
+	tgwAttIP        map[string]string            // key: sessionID|tgwID|attID -> stable 100.64.x.y IP
+	tgwSlot         map[string]int               // key: sessionID|tgwID -> stable slot (1..250)
+	tgwConnected    map[string]map[string]string // key: sessionID|tgwID -> routerName -> attID
 	postReconcile   func(ctx context.Context, sessionID string)
 }
 
@@ -54,6 +55,7 @@ func New(docker dockerctl.Client, store *ec2cp.Store, cfg Config) *Reconciler {
 		tgwRoutesByVPC: make(map[string]map[string]bool),
 		tgwAttIP:       make(map[string]string),
 		tgwSlot:        make(map[string]int),
+		tgwConnected:   make(map[string]map[string]string),
 	}
 }
 
@@ -182,6 +184,7 @@ func (r *Reconciler) TeardownSession(ctx context.Context, sessionID string) erro
 	r.tgwRoutesByVPC = make(map[string]map[string]bool)
 	r.tgwAttIP = make(map[string]string)
 	r.tgwSlot = make(map[string]int)
+	r.tgwConnected = make(map[string]map[string]string)
 	r.mu.Unlock()
 	return nil
 }

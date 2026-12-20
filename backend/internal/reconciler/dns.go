@@ -14,12 +14,17 @@ type Route53Record struct {
 	Values []string
 }
 
-var safeDNSNameRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$`)
+var safeDNSLabelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9_-]*[a-z0-9])?$`)
 
 func sanitizeDNSHost(raw string) (string, bool) {
 	h := strings.TrimSuffix(strings.TrimSpace(strings.ToLower(raw)), ".")
-	if h == "" || len(h) > 253 || strings.Contains(h, "..") || !safeDNSNameRe.MatchString(h) {
+	if h == "" || len(h) > 253 {
 		return "", false
+	}
+	for _, lbl := range strings.Split(h, ".") {
+		if len(lbl) == 0 || len(lbl) > 63 || !safeDNSLabelRe.MatchString(lbl) {
+			return "", false
+		}
 	}
 	return h, true
 }
@@ -35,8 +40,8 @@ func sanitizeTXTValue(raw string) string {
 	return b.String()
 }
 
-// buildRoute53DNSScript builds an idempotent script that writes /etc/dnsmasq.d/arena-route53.conf
-// and restarts dnsmasq only if the rendered configuration changed.
+// buildRoute53DNSScript builds an idempotent script that writes /etc/dnsmasq.d/arena-route53.conf,
+// validates it with dnsmasq --test before swapping, and restarts dnsmasq only if the config changed.
 func buildRoute53DNSScript(records []Route53Record) string {
 	var lines []string
 	for _, rr := range records {
@@ -53,7 +58,7 @@ func buildRoute53DNSScript(records []Route53Record) string {
 			}
 		case "AAAA":
 			for _, v := range rr.Values {
-				if addr, err := netip.ParseAddr(strings.TrimSpace(v)); err == nil && addr.Is6() {
+				if addr, err := netip.ParseAddr(strings.TrimSpace(v)); err == nil && addr.Is6() && addr.Zone() == "" {
 					lines = append(lines, fmt.Sprintf("host-record=%s,%s", host, addr.String()))
 				}
 			}
@@ -82,10 +87,21 @@ cat > /etc/dnsmasq.d/arena-route53.conf.new <<'ARENA_R53_EOF'
 %sARENA_R53_EOF
 touch /etc/dnsmasq.d/arena-route53.conf
 if ! cmp -s /etc/dnsmasq.d/arena-route53.conf.new /etc/dnsmasq.d/arena-route53.conf; then
-  mv /etc/dnsmasq.d/arena-route53.conf.new /etc/dnsmasq.d/arena-route53.conf
-  pkill -x dnsmasq 2>/dev/null || true
-  sleep 0.1
-  setsid dnsmasq --conf-dir=/etc/dnsmasq.d --no-daemon --log-facility=/var/log/dnsmasq.log </dev/null >/dev/null 2>&1 &
+  TMPDIR=$(mktemp -d)
+  cp /etc/dnsmasq.d/*.conf "$TMPDIR/" 2>/dev/null || true
+  cp /etc/dnsmasq.d/arena-route53.conf.new "$TMPDIR/arena-route53.conf"
+  if dnsmasq --test --conf-dir="$TMPDIR" >>/var/log/dnsmasq.log 2>&1; then
+    rm -rf "$TMPDIR"
+    mv /etc/dnsmasq.d/arena-route53.conf.new /etc/dnsmasq.d/arena-route53.conf
+    pkill -x dnsmasq 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      pgrep -x dnsmasq >/dev/null 2>&1 || break
+      sleep 0.05
+    done
+    setsid dnsmasq --conf-dir=/etc/dnsmasq.d --no-daemon --log-facility=/var/log/dnsmasq.log </dev/null >>/var/log/dnsmasq.log 2>&1 &
+  else
+    rm -rf "$TMPDIR" /etc/dnsmasq.d/arena-route53.conf.new
+  fi
 else
   rm -f /etc/dnsmasq.d/arena-route53.conf.new
 fi

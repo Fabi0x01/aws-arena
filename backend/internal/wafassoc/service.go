@@ -29,12 +29,43 @@ func NewService(ec2Store *ec2cp.Store) *Service {
 	return &Service{ec2Store: ec2Store}
 }
 
-func arnAccount(arn string) string {
-	parts := strings.Split(arn, ":")
-	if len(parts) >= 5 {
-		return parts[4]
+func parseARNAccountRegion(arn string) (acct, reg string, ok bool) {
+	if !strings.HasPrefix(arn, "arn:") {
+		return "", "", false
 	}
-	return ""
+	parts := strings.Split(arn, ":")
+	if len(parts) < 6 {
+		return "", "", false
+	}
+	reg = parts[3]
+	acct = parts[4]
+	if len(acct) != 12 {
+		return "", "", false
+	}
+	for _, ch := range acct {
+		if ch < '0' || ch > '9' {
+			return "", "", false
+		}
+	}
+	return acct, reg, true
+}
+
+func validateOwnedARN(arn, wantAcct, wantReg string) (int, string) {
+	acct, reg, ok := parseARNAccountRegion(arn)
+	if !ok {
+		return http.StatusBadRequest, "invalid ARN: " + arn
+	}
+	if acct != wantAcct {
+		return http.StatusForbidden, "cross-account ARN denied"
+	}
+	if reg == "" {
+		if wantReg != "us-east-1" {
+			return http.StatusBadRequest, "global ARN requires us-east-1 region"
+		}
+	} else if reg != wantReg {
+		return http.StatusBadRequest, "ARN region mismatch: " + arn
+	}
+	return 0, ""
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -43,8 +74,8 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func assocID(region, resourceARN string) string {
-	return region + "|" + resourceARN
+func assocID(accountID, region, resourceARN string) string {
+	return accountID + "|" + region + "|" + resourceARN
 }
 
 func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
@@ -66,16 +97,22 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeJSON(w, http.StatusBadRequest, map[string]string{"__type": "WAFInvalidParameterException", "message": "WebACLArn and ResourceArn are required"})
 			return true
 		}
-		if a := arnAccount(req.WebACLArn); a != "" && a != acct {
-			writeJSON(w, http.StatusForbidden, map[string]string{"__type": "WAFInvalidParameterException", "message": "cross-account WebACLArn denied"})
+		if code, msg := validateOwnedARN(req.WebACLArn, acct, reg); code != 0 {
+			writeJSON(w, code, map[string]string{"__type": "WAFInvalidParameterException", "message": msg})
 			return true
 		}
-		if a := arnAccount(req.ResourceArn); a != "" && a != acct {
+		if code, msg := validateOwnedARN(req.ResourceArn, acct, reg); code != 0 {
+			writeJSON(w, code, map[string]string{"__type": "WAFInvalidParameterException", "message": msg})
+			return true
+		}
+		id := assocID(acct, reg, req.ResourceArn)
+		var existing Association
+		if ok, _ := s.ec2Store.Get(ctx, sid, assocKind, id, &existing); ok && existing.AccountID != "" && existing.AccountID != acct {
 			writeJSON(w, http.StatusForbidden, map[string]string{"__type": "WAFInvalidParameterException", "message": "cross-account ResourceArn denied"})
 			return true
 		}
 		rec := Association{ResourceARN: req.ResourceArn, WebACLARN: req.WebACLArn, AccountID: acct, Region: reg}
-		if err := s.ec2Store.Put(ctx, sid, acct, reg, assocKind, assocID(reg, req.ResourceArn), rec); err != nil {
+		if err := s.ec2Store.Put(ctx, sid, acct, reg, assocKind, id, rec); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"__type": "WAFInternalErrorException", "message": err.Error()})
 			return true
 		}
@@ -90,12 +127,20 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeJSON(w, http.StatusBadRequest, map[string]string{"__type": "WAFInvalidParameterException", "message": "ResourceArn is required"})
 			return true
 		}
+		if code, msg := validateOwnedARN(req.ResourceArn, acct, reg); code != 0 {
+			writeJSON(w, code, map[string]string{"__type": "WAFInvalidParameterException", "message": msg})
+			return true
+		}
+		id := assocID(acct, reg, req.ResourceArn)
 		var existing Association
-		if ok, _ := s.ec2Store.Get(ctx, sid, assocKind, assocID(reg, req.ResourceArn), &existing); ok && existing.AccountID != acct {
+		if ok, _ := s.ec2Store.Get(ctx, sid, assocKind, id, &existing); ok && existing.AccountID != acct {
 			writeJSON(w, http.StatusForbidden, map[string]string{"__type": "WAFInvalidParameterException", "message": "cross-account ResourceArn denied"})
 			return true
 		}
-		_ = s.ec2Store.Delete(ctx, sid, assocKind, assocID(reg, req.ResourceArn))
+		if err := s.ec2Store.Delete(ctx, sid, assocKind, id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"__type": "WAFInternalErrorException", "message": err.Error()})
+			return true
+		}
 		writeJSON(w, http.StatusOK, map[string]any{})
 		return true
 
@@ -107,7 +152,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeJSON(w, http.StatusBadRequest, map[string]string{"__type": "WAFInvalidParameterException", "message": "WebACLArn is required"})
 			return true
 		}
-		all, _ := ec2cp.ListTypedByAccount[Association](ctx, s.ec2Store, sid, acct, assocKind)
+		all, err := ec2cp.ListTypedByAccount[Association](ctx, s.ec2Store, sid, acct, assocKind)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"__type": "WAFInternalErrorException", "message": err.Error()})
+			return true
+		}
 		res := make([]string, 0)
 		for _, a := range all {
 			if a.Region == reg && a.WebACLARN == req.WebACLArn {
@@ -126,8 +175,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeJSON(w, http.StatusBadRequest, map[string]string{"__type": "WAFInvalidParameterException", "message": "ResourceArn is required"})
 			return true
 		}
+		if code, msg := validateOwnedARN(req.ResourceArn, acct, reg); code != 0 {
+			writeJSON(w, code, map[string]string{"__type": "WAFInvalidParameterException", "message": msg})
+			return true
+		}
 		var existing Association
-		ok, _ := s.ec2Store.Get(ctx, sid, assocKind, assocID(reg, req.ResourceArn), &existing)
+		ok, _ := s.ec2Store.Get(ctx, sid, assocKind, assocID(acct, reg, req.ResourceArn), &existing)
 		if !ok || existing.AccountID != acct {
 			writeJSON(w, http.StatusOK, map[string]any{})
 			return true

@@ -5,8 +5,11 @@ import (
 	"encoding/xml"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 )
+
+var validZoneIDRe = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 
 func acmHeaders(op string) map[string]string {
 	return map[string]string{
@@ -118,8 +121,8 @@ func (h *Handler) registerM13Routes() {
 			return
 		}
 		zoneID := strings.TrimPrefix(strings.TrimSpace(r.URL.Query().Get("zoneId")), "/hostedzone/")
-		if zoneID == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "zoneId is required"})
+		if !validZoneIDRe.MatchString(zoneID) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid zoneId"})
 			return
 		}
 		caller := h.resolveCaller(r, sess.ID)
@@ -289,8 +292,8 @@ func (h *Handler) registerM13Routes() {
 		}
 		certARN := strings.TrimSpace(req.CertificateArn)
 		zoneID := strings.TrimPrefix(strings.TrimSpace(req.HostedZoneId), "/hostedzone/")
-		if certARN == "" || zoneID == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "certificateArn and hostedZoneId are required"})
+		if certARN == "" || !validZoneIDRe.MatchString(zoneID) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid certificateArn and hostedZoneId are required"})
 			return
 		}
 		reg := strings.TrimSpace(req.Region)
@@ -324,10 +327,19 @@ func (h *Handler) registerM13Routes() {
 		var changes strings.Builder
 		changes.WriteString(`<ChangeResourceRecordSetsRequest xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><ChangeBatch><Changes>`)
 		count := 0
+		seen := map[string]bool{}
 		for _, opt := range desc.Certificate.DomainValidationOptions {
 			if opt.ResourceRecord.Name == "" || opt.ResourceRecord.Value == "" {
 				continue
 			}
+			if opt.ResourceRecord.Type != "" && !strings.EqualFold(opt.ResourceRecord.Type, "CNAME") {
+				continue
+			}
+			key := strings.ToLower(opt.ResourceRecord.Name) + "|" + strings.ToLower(opt.ResourceRecord.Value)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
 			count++
 			changes.WriteString(`<Change><Action>UPSERT</Action><ResourceRecordSet><Name>`)
 			_ = xml.EscapeText(&changes, []byte(opt.ResourceRecord.Name))
@@ -369,7 +381,9 @@ func (h *Handler) registerM13Routes() {
 		}
 		reg := h.resolveRegion(r, sess)
 		scope := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("scope")))
-		if scope != "CLOUDFRONT" {
+		if scope == "CLOUDFRONT" {
+			reg = "us-east-1"
+		} else {
 			scope = "REGIONAL"
 		}
 		ac, ab := h.callGateway(r.Context(), caller, reg, "wafv2", http.MethodPost, "/", wafHeaders("ListWebACLs"), mustJSON(map[string]any{"Scope": scope}))
@@ -385,6 +399,20 @@ func (h *Handler) registerM13Routes() {
 				}
 				if item == nil {
 					continue
+				}
+				if lt, _ := item["LockToken"].(string); lt == "" {
+					name, _ := item["Name"].(string)
+					id, _ := item["Id"].(string)
+					if name != "" && id != "" {
+						if gc, gb := h.callGateway(r.Context(), caller, reg, "wafv2", http.MethodPost, "/", wafHeaders("GetWebACL"), mustJSON(map[string]any{"Name": name, "Id": id, "Scope": scope})); gc < 400 {
+							var gr struct {
+								LockToken string `json:"LockToken"`
+							}
+							if json.Unmarshal([]byte(gb), &gr) == nil && gr.LockToken != "" {
+								item["LockToken"] = gr.LockToken
+							}
+						}
+					}
 				}
 				aclARN, _ := item["ARN"].(string)
 				entry := map[string]any{
@@ -647,7 +675,11 @@ func (h *Handler) registerM13Routes() {
 			}
 			if xml.Unmarshal([]byte(b), &parsed) == nil {
 				for _, a := range parsed.Items {
-					atts = append(atts, map[string]any{"id": a.ID, "transitGatewayId": a.TGWID, "vpcId": a.VpcID, "state": a.State, "subnetIds": a.Subnets})
+					subs := a.Subnets
+					if subs == nil {
+						subs = []string{}
+					}
+					atts = append(atts, map[string]any{"id": a.ID, "transitGatewayId": a.TGWID, "vpcId": a.VpcID, "state": a.State, "subnetIds": subs})
 				}
 			}
 		} else {
@@ -665,7 +697,11 @@ func (h *Handler) registerM13Routes() {
 				} `xml:"transitGatewayRouteTables>item"`
 			}
 			if xml.Unmarshal([]byte(b), &parsed) == nil {
-				for _, rt := range parsed.Items {
+				for i, rt := range parsed.Items {
+					if i >= 50 || r.Context().Err() != nil {
+						out["truncated"] = true
+						break
+					}
 					routes := make([]map[string]any, 0)
 					body := "Action=SearchTransitGatewayRoutes&Version=2016-11-15&TransitGatewayRouteTableId=" + url.QueryEscape(rt.ID)
 					if rc, rb := h.callGateway(r.Context(), caller, reg, "ec2", http.MethodPost, "/", formHdr, []byte(body)); rc < 400 {

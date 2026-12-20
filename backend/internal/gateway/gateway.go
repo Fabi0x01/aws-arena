@@ -272,8 +272,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Undeclared-region guard (exempt global Route 53 signed in us-east-1).
-	if parsed.Region != "" && !slices.Contains(sess.Regions, parsed.Region) && !(parsed.Service == "route53" && parsed.Region == "us-east-1") {
+	// Undeclared-region guard (exempt global Route 53 and WAFv2 CLOUDFRONT signed in us-east-1).
+	wafCloudFront := parsed.Service == "wafv2" && parsed.Region == "us-east-1" && strings.Contains(string(parsed.RawBody), `"CLOUDFRONT"`)
+	if parsed.Region != "" && !slices.Contains(sess.Regions, parsed.Region) && !(parsed.Service == "route53" && parsed.Region == "us-east-1") && !wafCloudFront {
 		recordAudit(r.Context(), g.store, AuditEvent{
 			SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
 			Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,

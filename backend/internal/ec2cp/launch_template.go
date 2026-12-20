@@ -21,7 +21,7 @@ func parseLTVersionData(f url.Values, verNum int64) LaunchTemplateVersion {
 	}
 	img := strings.TrimSpace(f.Get("LaunchTemplateData.ImageId"))
 	if img == "" {
-		img = "ami-al2023"
+		img = "ami-arena-al2023"
 	}
 	profile := strings.TrimSpace(f.Get("LaunchTemplateData.IamInstanceProfile.Name"))
 	if profile == "" {
@@ -33,7 +33,7 @@ func parseLTVersionData(f url.Values, verNum int64) LaunchTemplateVersion {
 		ImageID:            img,
 		InstanceType:       it,
 		KeyName:            strings.TrimSpace(f.Get("LaunchTemplateData.KeyName")),
-		SecurityGroupIDs:   parseListParams(f, "LaunchTemplateData.SecurityGroupId."),
+		SecurityGroupIDs:   parseListParams(f, "LaunchTemplateData.SecurityGroupId"),
 		UserData:           f.Get("LaunchTemplateData.UserData"),
 		IamInstanceProfile: profile,
 		CreatedAt:          time.Now().UTC().Format(time.RFC3339),
@@ -53,11 +53,19 @@ func formatLTVersionXML(lt LaunchTemplate, v LaunchTemplateVersion) string {
 	for _, sg := range v.SecurityGroupIDs {
 		fmt.Fprintf(&sgs, `<item>%s</item>`, xmlEsc(sg))
 	}
+	profXML := ""
+	if v.IamInstanceProfile != "" {
+		if strings.HasPrefix(v.IamInstanceProfile, "arn:") {
+			profXML = fmt.Sprintf(`<iamInstanceProfile><arn>%s</arn></iamInstanceProfile>`, xmlEsc(v.IamInstanceProfile))
+		} else {
+			profXML = fmt.Sprintf(`<iamInstanceProfile><name>%s</name></iamInstanceProfile>`, xmlEsc(v.IamInstanceProfile))
+		}
+	}
 	return fmt.Sprintf(
-		`<item><launchTemplateId>%s</launchTemplateId><launchTemplateName>%s</launchTemplateName><versionNumber>%d</versionNumber><versionDescription>%s</versionDescription><createTime>%s</createTime><defaultVersion>%t</defaultVersion><launchTemplateData><imageId>%s</imageId><instanceType>%s</instanceType><keyName>%s</keyName><securityGroupIdSet>%s</securityGroupIdSet><userData>%s</userData></launchTemplateData></item>`,
+		`<item><launchTemplateId>%s</launchTemplateId><launchTemplateName>%s</launchTemplateName><versionNumber>%d</versionNumber><versionDescription>%s</versionDescription><createTime>%s</createTime><defaultVersion>%t</defaultVersion><launchTemplateData><imageId>%s</imageId><instanceType>%s</instanceType><keyName>%s</keyName><securityGroupIdSet>%s</securityGroupIdSet>%s<userData>%s</userData></launchTemplateData></item>`,
 		xmlEsc(lt.ID), xmlEsc(lt.Name), v.VersionNumber, xmlEsc(v.VersionDescription), xmlEsc(v.CreatedAt),
 		v.VersionNumber == lt.DefaultVersionNumber, xmlEsc(v.ImageID), xmlEsc(v.InstanceType),
-		xmlEsc(v.KeyName), sgs.String(), xmlEsc(v.UserData),
+		xmlEsc(v.KeyName), sgs.String(), profXML, xmlEsc(v.UserData),
 	)
 }
 
@@ -90,6 +98,8 @@ func (s *Service) handleLaunchTemplates(w http.ResponseWriter, r *http.Request, 
 
 	switch p.Operation {
 	case "CreateLaunchTemplate":
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		name := strings.TrimSpace(f.Get("LaunchTemplateName"))
 		if name == "" {
 			writeEC2Error(w, http.StatusBadRequest, "MissingParameter", "LaunchTemplateName is required")
@@ -100,6 +110,13 @@ func (s *Service) handleLaunchTemplates(w http.ResponseWriter, r *http.Request, 
 			return true
 		}
 		ver := parseLTVersionData(f, 1)
+		for _, sgID := range ver.SecurityGroupIDs {
+			var sg SecurityGroup
+			if ok, _ := s.store.Get(ctx, sid, "sg", sgID, &sg); !ok || !ownsAccount(sg.AccountID, acct) || (reg != "" && sg.Region != "" && sg.Region != reg) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+sgID)
+				return true
+			}
+		}
 		lt := LaunchTemplate{
 			ID:                   newID("lt"),
 			Name:                 name,
@@ -111,14 +128,17 @@ func (s *Service) handleLaunchTemplates(w http.ResponseWriter, r *http.Request, 
 			CreatedAt:            ver.CreatedAt,
 			Tags:                 parseTagSpecs(f),
 		}
-		_ = s.store.Put(ctx, sid, acct, reg, "launch_template", lt.ID, lt)
+		if err := s.store.Put(ctx, sid, acct, reg, "launch_template", lt.ID, lt); err != nil {
+			writeEC2Error(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateLaunchTemplateResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><launchTemplate>%s</launchTemplate></CreateLaunchTemplateResponse>`,
 			strings.TrimSuffix(strings.TrimPrefix(formatLaunchTemplateXML(lt), "<item>"), "</item>")))
 		return true
 
 	case "DescribeLaunchTemplates":
-		ids := parseListParams(f, "LaunchTemplateId.")
-		names := parseListParams(f, "LaunchTemplateName.")
+		ids := parseListParams(f, "LaunchTemplateId")
+		names := parseListParams(f, "LaunchTemplateName")
 		all, _ := ListTypedByAccount[LaunchTemplate](ctx, s.store, sid, acct, "launch_template")
 		sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
 		var items strings.Builder
@@ -143,7 +163,7 @@ func (s *Service) handleLaunchTemplates(w http.ResponseWriter, r *http.Request, 
 			writeEC2Error(w, http.StatusBadRequest, "InvalidLaunchTemplateId.NotFound", "launch template not found")
 			return true
 		}
-		wantVers := parseListParams(f, "LaunchTemplateVersion.")
+		wantVers := parseListParams(f, "LaunchTemplateVersion")
 		var items strings.Builder
 		for _, v := range lt.Versions {
 			if len(wantVers) > 0 {
@@ -167,6 +187,8 @@ func (s *Service) handleLaunchTemplates(w http.ResponseWriter, r *http.Request, 
 		return true
 
 	case "CreateLaunchTemplateVersion":
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		lt, ok := s.findLaunchTemplate(r, sid, acct, reg, f.Get("LaunchTemplateId"), f.Get("LaunchTemplateName"))
 		if !ok {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidLaunchTemplateId.NotFound", "launch template not found")
@@ -174,20 +196,35 @@ func (s *Service) handleLaunchTemplates(w http.ResponseWriter, r *http.Request, 
 		}
 		nextNum := lt.LatestVersionNumber + 1
 		ver := parseLTVersionData(f, nextNum)
+		for _, sgID := range ver.SecurityGroupIDs {
+			var sg SecurityGroup
+			if ok, _ := s.store.Get(ctx, sid, "sg", sgID, &sg); !ok || !ownsAccount(sg.AccountID, acct) || (reg != "" && sg.Region != "" && sg.Region != reg) {
+				writeEC2Error(w, http.StatusBadRequest, "InvalidGroup.NotFound", "security group not found: "+sgID)
+				return true
+			}
+		}
 		lt.LatestVersionNumber = nextNum
 		lt.Versions = append(lt.Versions, ver)
-		_ = s.store.Put(ctx, sid, acct, reg, "launch_template", lt.ID, *lt)
+		if err := s.store.Put(ctx, sid, acct, reg, "launch_template", lt.ID, *lt); err != nil {
+			writeEC2Error(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateLaunchTemplateVersionResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><launchTemplateVersion>%s</launchTemplateVersion></CreateLaunchTemplateVersionResponse>`,
 			strings.TrimSuffix(strings.TrimPrefix(formatLTVersionXML(*lt, ver), "<item>"), "</item>")))
 		return true
 
 	case "DeleteLaunchTemplate":
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		lt, ok := s.findLaunchTemplate(r, sid, acct, reg, f.Get("LaunchTemplateId"), f.Get("LaunchTemplateName"))
 		if !ok {
 			writeEC2Error(w, http.StatusBadRequest, "InvalidLaunchTemplateId.NotFound", "launch template not found")
 			return true
 		}
-		_ = s.store.Delete(ctx, sid, "launch_template", lt.ID)
+		if err := s.store.Delete(ctx, sid, "launch_template", lt.ID); err != nil {
+			writeEC2Error(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DeleteLaunchTemplateResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><launchTemplate>%s</launchTemplate></DeleteLaunchTemplateResponse>`,
 			strings.TrimSuffix(strings.TrimPrefix(formatLaunchTemplateXML(*lt), "<item>"), "</item>")))
 		return true

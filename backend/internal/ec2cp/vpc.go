@@ -51,6 +51,7 @@ func formatTagSet(tags map[string]string) string {
 }
 
 func parseListParams(f url.Values, prefix string) []string {
+	prefix = strings.TrimSuffix(prefix, ".")
 	var out []string
 	for i := 1; i <= 100; i++ {
 		v := f.Get(fmt.Sprintf("%s.%d", prefix, i))

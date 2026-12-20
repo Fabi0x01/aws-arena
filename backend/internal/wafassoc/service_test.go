@@ -39,9 +39,18 @@ func TestWAFv2AssociationOverlayAndIsolation(t *testing.T) {
 		t.Fatalf("CreateWebACL must return false to proxy to aws-emulator")
 	}
 
-	// Cross-account resource rejected.
+	// Cross-account, malformed non-ARN, empty account, and wrong-region resources rejected.
 	if rec, ok := call(c1, "AssociateWebACL", `{"WebACLArn":"`+acl1+`","ResourceArn":"`+alb2+`"}`); !ok || rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 cross-account AssociateWebACL, got ok=%v code=%d", ok, rec.Code)
+	}
+	if rec, _ := call(c1, "AssociateWebACL", `{"WebACLArn":"`+acl1+`","ResourceArn":"not-an-arn"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 malformed ResourceArn, got %d", rec.Code)
+	}
+	if rec, _ := call(c1, "AssociateWebACL", `{"WebACLArn":"`+acl1+`","ResourceArn":"arn:aws:elasticloadbalancing:us-east-1::loadbalancer/app/empty/1"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 empty-account ResourceArn, got %d", rec.Code)
+	}
+	if rec, _ := call(c1, "AssociateWebACL", `{"WebACLArn":"`+acl1+`","ResourceArn":"arn:aws:elasticloadbalancing:eu-west-1:111111111111:loadbalancer/app/other/1"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 wrong-region ResourceArn, got %d", rec.Code)
 	}
 
 	// Associate + List + Get + Disassociate.

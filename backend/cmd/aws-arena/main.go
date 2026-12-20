@@ -137,6 +137,7 @@ func main() {
 	var ecrSvc *ecr.Service
 	var ecsSvc *ecs.Service
 	var eksSvc *eks.Service
+	var route53Svc *route53.Service
 
 	sm := arena.NewSessionManager(store, docker, emu, func(ctx context.Context, sid string) error {
 		defaultCallersMu.Lock()
@@ -158,6 +159,9 @@ func main() {
 		_ = tcpProxies.StopSession(ctx, sid)
 		if edgeBridge != nil {
 			edgeBridge.ClearSession(sid)
+		}
+		if route53Svc != nil {
+			route53Svc.ClearSession(sid)
 		}
 		stsSvc.PurgeSession(sid)
 		eval.Invalidate(sid)
@@ -248,7 +252,7 @@ func main() {
 	}
 	rec.Start(ctx, ec2Svc.Events())
 
-	route53Svc := route53.NewService(ec2Store)
+	route53Svc = route53.NewService(ec2Store)
 	route53Svc.SetOnChange(func(sid string) {
 		go func() { _ = rec.ReconcileNow(ctx, sid) }()
 	})

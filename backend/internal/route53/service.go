@@ -91,9 +91,21 @@ type VPCPrivateRecord struct {
 type Service struct {
 	ec2Store *ec2cp.Store
 
+	writeMu      sync.Mutex
 	mu           sync.RWMutex
 	onChange     func(sessionID string)
 	certExpected map[string][]validationCNAME // key: sessionID|accountID|certARN
+}
+
+func (s *Service) ClearSession(sessionID string) {
+	prefix := sessionID + "|"
+	s.mu.Lock()
+	for k := range s.certExpected {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.certExpected, k)
+		}
+	}
+	s.mu.Unlock()
 }
 
 type validationCNAME struct {
@@ -184,7 +196,7 @@ func writeR53Error(w http.ResponseWriter, status int, code, msg string) {
 	))
 }
 
-func (s *Service) verifyVPCOwned(ctx context.Context, sid, acct, vpcID string) bool {
+func (s *Service) verifyVPCOwned(ctx context.Context, sid, acct, vpcID, vpcReg string) bool {
 	if s.ec2Store == nil || strings.TrimSpace(vpcID) == "" {
 		return false
 	}
@@ -193,7 +205,10 @@ func (s *Service) verifyVPCOwned(ctx context.Context, sid, acct, vpcID string) b
 	if err != nil || !ok {
 		return false
 	}
-	return v.AccountID == "" || v.AccountID == acct
+	if v.AccountID != "" && v.AccountID != acct {
+		return false
+	}
+	return v.Region == "" || vpcReg == "" || v.Region == vpcReg
 }
 
 func (s *Service) RecordsForVPC(ctx context.Context, sessionID, accountID, vpcID string) []VPCPrivateRecord {
@@ -276,31 +291,50 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	if s.ec2Store == nil || caller == nil || p == nil {
 		return false
 	}
+	esc := r.URL.EscapedPath()
+	if strings.Contains(esc, "%2F") || strings.Contains(esc, "%2f") {
+		writeR53Error(w, http.StatusBadRequest, "InvalidInput", "encoded slash is not allowed in Route 53 resource path")
+		return true
+	}
 	switch p.Operation {
 	case "CreateHostedZone":
+		s.writeMu.Lock()
 		s.createHostedZone(w, r, p, caller)
+		s.writeMu.Unlock()
 	case "ListHostedZones":
 		s.listHostedZones(w, r, caller)
 	case "GetHostedZone":
 		s.getHostedZone(w, r, p, caller)
 	case "DeleteHostedZone":
+		s.writeMu.Lock()
 		s.deleteHostedZone(w, r, p, caller)
+		s.writeMu.Unlock()
 	case "ChangeResourceRecordSets":
+		s.writeMu.Lock()
 		s.changeRRSets(w, r, p, caller)
+		s.writeMu.Unlock()
 	case "ListResourceRecordSets":
 		s.listRRSets(w, r, p, caller)
 	case "AssociateVPCWithHostedZone":
+		s.writeMu.Lock()
 		s.associateVPC(w, r, p, caller)
+		s.writeMu.Unlock()
 	case "DisassociateVPCFromHostedZone":
+		s.writeMu.Lock()
 		s.disassociateVPC(w, r, p, caller)
+		s.writeMu.Unlock()
 	case "CreateHealthCheck":
+		s.writeMu.Lock()
 		s.createHealthCheck(w, r, p, caller)
+		s.writeMu.Unlock()
 	case "ListHealthChecks":
 		s.listHealthChecks(w, r, caller)
 	case "GetHealthCheck":
 		s.getHealthCheck(w, r, p, caller)
 	case "DeleteHealthCheck":
+		s.writeMu.Lock()
 		s.deleteHealthCheck(w, r, p, caller)
+		s.writeMu.Unlock()
 	default:
 		return false
 	}
@@ -362,7 +396,7 @@ func (s *Service) createHostedZone(w http.ResponseWriter, r *http.Request, p *ga
 		if vpcReg == "" {
 			vpcReg = "us-east-1"
 		}
-		if !s.verifyVPCOwned(r.Context(), caller.SessionID, caller.AccountID, vpcID) {
+		if !s.verifyVPCOwned(r.Context(), caller.SessionID, caller.AccountID, vpcID, vpcReg) {
 			writeR53Error(w, http.StatusBadRequest, "InvalidVPCId", fmt.Sprintf("VPC %s not found or not owned by account %s", vpcID, caller.AccountID))
 			return
 		}
@@ -682,7 +716,7 @@ func (s *Service) associateVPC(w http.ResponseWriter, r *http.Request, p *gatewa
 	if vpcReg == "" {
 		vpcReg = "us-east-1"
 	}
-	if !s.verifyVPCOwned(r.Context(), caller.SessionID, caller.AccountID, vpcID) {
+	if !s.verifyVPCOwned(r.Context(), caller.SessionID, caller.AccountID, vpcID, vpcReg) {
 		writeR53Error(w, http.StatusBadRequest, "InvalidVPCId", fmt.Sprintf("VPC %s not found or not owned by account %s", vpcID, caller.AccountID))
 		return
 	}
