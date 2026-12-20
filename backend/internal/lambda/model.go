@@ -14,6 +14,11 @@ type VpcConfig struct {
 	VpcId            string   `json:"VpcId,omitempty"`
 }
 
+type FileSystemConfig struct {
+	Arn            string `json:"Arn"`
+	LocalMountPath string `json:"LocalMountPath"`
+}
+
 type Environment struct {
 	Variables map[string]string `json:"Variables,omitempty"`
 }
@@ -77,9 +82,10 @@ type FunctionConfig struct {
 	Version                      string            `json:"Version"`
 	State                        string            `json:"State"`
 	LastModified                 string            `json:"LastModified"`
-	Environment                  Environment       `json:"Environment,omitempty"`
-	VpcConfig                    VpcConfig         `json:"VpcConfig,omitempty"`
-	DeadLetterConfig             *DeadLetterConfig `json:"DeadLetterConfig,omitempty"`
+	Environment                  Environment        `json:"Environment,omitempty"`
+	VpcConfig                    VpcConfig          `json:"VpcConfig,omitempty"`
+	FileSystemConfigs            []FileSystemConfig `json:"FileSystemConfigs,omitempty"`
+	DeadLetterConfig             *DeadLetterConfig  `json:"DeadLetterConfig,omitempty"`
 	ReservedConcurrentExecutions *int              `json:"ReservedConcurrentExecutions,omitempty"`
 	Layers                       []LayerRef        `json:"Layers,omitempty"`
 }

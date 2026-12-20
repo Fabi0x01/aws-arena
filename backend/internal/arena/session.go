@@ -125,6 +125,13 @@ func (sm *SessionManager) SweepOrphans(ctx context.Context) (int, error) {
 			removed++
 		}
 	}
+	if imgs, err := sm.docker.ListImagesByLabel(ctx, "aws-arena.session", ""); err == nil {
+		for _, id := range imgs {
+			if err := sm.docker.RemoveImage(ctx, id, true); err == nil {
+				removed++
+			}
+		}
+	}
 	return removed, nil
 }
 

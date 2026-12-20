@@ -31,6 +31,7 @@ type Reconciler struct {
 	ingressTargets map[string]ingressEntry // key: sessionID|publicIP-or-dashed
 	routerByVPC    map[string]string       // key: sessionID|vpcID -> container name
 	ec2Containers  map[string]string       // key: sessionID|instanceID -> container ID
+	ec2Binds       map[string][]string     // key: sessionID|instanceID -> sorted mounted binds
 	extraSGMembers  func(ctx context.Context, sessionID, accountID string) map[string][]string
 	route53Resolver func(ctx context.Context, sessionID, accountID, vpcID string) []Route53Record
 	tgwRoutesByVPC       map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed CIDRs
@@ -63,6 +64,7 @@ func New(docker dockerctl.Client, store *ec2cp.Store, cfg Config) *Reconciler {
 		ingressTargets:      make(map[string]ingressEntry),
 		routerByVPC:         make(map[string]string),
 		ec2Containers:       make(map[string]string),
+		ec2Binds:            make(map[string][]string),
 		tgwRoutesByVPC:       make(map[string]map[string]bool),
 		tgwPolicyRulesByVPC:  make(map[string]map[string]bool),
 		tgwPolicyTablesByVPC: make(map[string]map[int]bool),
@@ -257,6 +259,11 @@ func (r *Reconciler) TeardownSession(ctx context.Context, sessionID string) erro
 	for _, v := range vols {
 		_ = r.docker.RemoveVolume(ctx, v)
 	}
+	if imgs, err := r.docker.ListImagesByLabel(ctx, "aws-arena.session", sessionID); err == nil {
+		for _, id := range imgs {
+			_ = r.docker.RemoveImage(ctx, id, true)
+		}
+	}
 	prefix := sessionID + "|"
 	r.mu.Lock()
 	for k := range r.ingressTargets {
@@ -272,6 +279,11 @@ func (r *Reconciler) TeardownSession(ctx context.Context, sessionID string) erro
 	for k := range r.ec2Containers {
 		if strings.HasPrefix(k, prefix) {
 			delete(r.ec2Containers, k)
+		}
+	}
+	for k := range r.ec2Binds {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.ec2Binds, k)
 		}
 	}
 	for k := range r.tgwRoutesByVPC {

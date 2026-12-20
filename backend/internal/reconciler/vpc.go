@@ -57,6 +57,11 @@ func (r *Reconciler) reconcileVPCs(
 		}
 	}
 
+	var efsMTs []efsMountTargetRecord
+	if r.store != nil {
+		efsMTs, _ = ec2cp.ListTyped[efsMountTargetRecord](ctx, r.store, sessionID, "efs_mount_target")
+	}
+
 	egressNet := ""
 	for _, v := range vpcs {
 		var vpcSubs []ec2cp.Subnet
@@ -200,9 +205,17 @@ func (r *Reconciler) reconcileVPCs(
 			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", vpceScript})
 		}
 
-		// Sync Route 53 private hosted zone records into dnsmasq on this VPC router.
+		// Sync Route 53 private hosted zone records and EFS mount target DNS records into dnsmasq on this VPC router.
+		var dnsRecords []Route53Record
 		if r53Fn != nil {
-			dnsScript := buildRoute53DNSScript(r53Fn(ctx, sessionID, v.AccountID, v.ID))
+			dnsRecords = append(dnsRecords, r53Fn(ctx, sessionID, v.AccountID, v.ID)...)
+		}
+		efsRecs := efsDNSRecordsForVPC(v.ID, v.AccountID, v.Region, efsMTs)
+		if len(efsRecs) > 0 {
+			dnsRecords = append(dnsRecords, efsRecs...)
+		}
+		if r53Fn != nil || len(efsRecs) > 0 {
+			dnsScript := buildRoute53DNSScript(dnsRecords)
 			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", dnsScript})
 		}
 	}

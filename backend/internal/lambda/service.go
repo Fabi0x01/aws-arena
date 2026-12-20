@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -72,6 +73,96 @@ func (s *Service) Store() *Store        { return s.store }
 func (s *Service) Pool() *Pool          { return s.pool }
 func (s *Service) SetLogSink(fn LogSink) { s.logSink = fn }
 func (s *Service) SetPoller(p *Poller)   { s.poller = p }
+
+func parseEFSFileSystemARN(rawARN, acct, reg string) (string, error) {
+	parts := strings.Split(strings.TrimSpace(rawARN), ":")
+	if len(parts) != 6 || parts[0] != "arn" || parts[2] != "elasticfilesystem" {
+		return "", fmt.Errorf("InvalidParameterValueException: invalid EFS ARN: %s", rawARN)
+	}
+	if parts[4] != acct || parts[3] != reg {
+		return "", fmt.Errorf("InvalidParameterValueException: EFS ARN must belong to account %s and region %s", acct, reg)
+	}
+	if !strings.HasPrefix(parts[5], "file-system/") {
+		return "", fmt.Errorf("InvalidParameterValueException: EFS ARN must reference a file-system resource: %s", rawARN)
+	}
+	fsID := strings.TrimPrefix(parts[5], "file-system/")
+	if !strings.HasPrefix(fsID, "fs-") || ec2cp.ValidateSafeID(fsID) != nil {
+		return "", fmt.Errorf("InvalidParameterValueException: invalid EFS file system ID: %s", fsID)
+	}
+	return fsID, nil
+}
+
+func validateLocalMountPath(raw string) (string, error) {
+	if raw == "" || !strings.HasPrefix(raw, "/mnt/") {
+		return "", fmt.Errorf("InvalidParameterValueException: LocalMountPath must start with /mnt/")
+	}
+	if strings.ContainsAny(raw, "\\:\x00") {
+		return "", fmt.Errorf("InvalidParameterValueException: LocalMountPath contains invalid characters")
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("InvalidParameterValueException: LocalMountPath must not contain '..'")
+		}
+	}
+	cleaned := path.Clean(raw)
+	if !strings.HasPrefix(cleaned, "/mnt/") || len(cleaned) <= len("/mnt/") {
+		return "", fmt.Errorf("InvalidParameterValueException: LocalMountPath must be a subdirectory under /mnt/")
+	}
+	return cleaned, nil
+}
+
+func efsMountTargetExists(ctx context.Context, ec2Store *ec2cp.Store, sid, acct, reg, fsID string) bool {
+	if ec2Store == nil || !strings.HasPrefix(fsID, "fs-") || ec2cp.ValidateSafeID(fsID) != nil {
+		return false
+	}
+	type efsMT struct {
+		FileSystemId string `json:"FileSystemId"`
+		OwnerId      string `json:"OwnerId"`
+		Region       string `json:"_region"`
+	}
+	mts, err := ec2cp.ListTypedByAccount[efsMT](ctx, ec2Store, sid, acct, "efs_mount_target")
+	if err != nil {
+		return false
+	}
+	for _, mt := range mts {
+		if mt.FileSystemId == fsID && mt.OwnerId == acct && mt.Region == reg {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) parseAndValidateFileSystemConfigs(ctx context.Context, sid, acct, reg string, raw any) ([]FileSystemConfig, error) {
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("InvalidParameterValueException: FileSystemConfigs must be a list")
+	}
+	out := make([]FileSystemConfig, 0, len(list))
+	for _, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("InvalidParameterValueException: invalid FileSystemConfigs entry")
+		}
+		arn, _ := m["Arn"].(string)
+		mountRaw, _ := m["LocalMountPath"].(string)
+		fsID, err := parseEFSFileSystemARN(arn, acct, reg)
+		if err != nil {
+			return nil, err
+		}
+		mountPath, err := validateLocalMountPath(mountRaw)
+		if err != nil {
+			return nil, err
+		}
+		if s.ec2Store != nil && !efsMountTargetExists(ctx, s.ec2Store, sid, acct, reg, fsID) {
+			return nil, fmt.Errorf("InvalidParameterValueException: EFS file system %s has no mount target in account %s region %s", fsID, acct, reg)
+		}
+		out = append(out, FileSystemConfig{
+			Arn:            strings.TrimSpace(arn),
+			LocalMountPath: mountPath,
+		})
+	}
+	return out, nil
+}
 
 func (s *Service) CreateFunction(ctx context.Context, sid, acct, reg string, req map[string]any) (*FunctionConfig, error) {
 	return s.CreateFunctionWithCaller(ctx, sid, acct, reg, req, nil)
@@ -179,6 +270,15 @@ func (s *Service) CreateFunctionWithCaller(ctx context.Context, sid, acct, reg s
 		}
 	}
 
+	var fsConfigs []FileSystemConfig
+	if rawFS, exists := req["FileSystemConfigs"]; exists && rawFS != nil {
+		var err error
+		fsConfigs, err = s.parseAndValidateFileSystemConfigs(ctx, sid, acct, reg, rawFS)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var layerRefs []LayerRef
 	if rawLayers, ok := req["Layers"].([]any); ok {
 		for _, x := range rawLayers {
@@ -221,9 +321,10 @@ func (s *Service) CreateFunctionWithCaller(ctx context.Context, sid, acct, reg s
 		Version:      "$LATEST",
 		State:        "Active",
 		LastModified: time.Now().UTC().Format(time.RFC3339),
-		Environment:      envCfg,
-		VpcConfig:        vpcCfg,
-		DeadLetterConfig: dlqCfg,
+		Environment:       envCfg,
+		VpcConfig:         vpcCfg,
+		FileSystemConfigs: fsConfigs,
+		DeadLetterConfig:  dlqCfg,
 		Layers:           layerRefs,
 	}
 	if err := s.store.PutFunction(ctx, sid, acct, reg, fn, zipBytes); err != nil {
@@ -507,6 +608,14 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				}
 			}
 			fn.VpcConfig = newVPC
+		}
+		if rawFS, exists := req["FileSystemConfigs"]; exists && rawFS != nil {
+			fsConfigs, err := s.parseAndValidateFileSystemConfigs(ctx, sid, acct, reg, rawFS)
+			if err != nil {
+				writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
+				return true
+			}
+			fn.FileSystemConfigs = fsConfigs
 		}
 		if rawDLQ, ok := req["DeadLetterConfig"].(map[string]any); ok {
 			if target, ok := rawDLQ["TargetArn"].(string); ok && strings.TrimSpace(target) != "" {

@@ -159,6 +159,14 @@ func main() {
 		EC2UbuntuImage:      envOr("ARENA_EC2_UBUNTU_IMAGE", "aws-arena/ec2-ubuntu:local"),
 		GatewayInternalAddr: envOr("ARENA_INTERNAL_GW", "aws-arena-core:4568"),
 	})
+	ec2Svc.SetRebootHook(rec.RebootInstance)
+	ec2Svc.SetCreateImageHook(rec.CreateImageFromInstance)
+	ec2Svc.SetRemoveImageHook(rec.RemoveImage)
+	ec2Svc.SetVolumeEnsureHook(rec.EnsureEBSVolume)
+	ec2Svc.SetVolumeRemoveHook(rec.RemoveEBSVolume)
+	ec2Svc.SetSnapshotCreateHook(rec.CreateEBSSnapshot)
+	ec2Svc.SetSnapshotRestoreHook(rec.RestoreEBSSnapshot)
+	ec2Svc.SetSnapshotRemoveHook(rec.RemoveEBSSnapshot)
 
 	var defaultCallersMu sync.RWMutex
 	defaultCallers := make(map[string]*sts.CallerIdentity)
@@ -363,6 +371,10 @@ func main() {
 	})
 	wafAssocSvc = wafassoc.NewService(ec2Store)
 	efsmtSvc := efsmt.NewService(ec2Store)
+	efsmtSvc.SetDocker(docker)
+	efsmtSvc.SetOnChange(func(sid string) {
+		go func() { _ = rec.ReconcileNow(ctx, sid) }()
+	})
 
 	services := map[string]gateway.ServiceHandler{
 		"ec2":                  ec2Svc,

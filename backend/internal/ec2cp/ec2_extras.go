@@ -73,6 +73,9 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 			writeEC2Error(w, http.StatusBadRequest, "MissingParameter", "InstanceId is required")
 			return true
 		}
+		s.mu.Lock()
+		rebootHook := s.rebootHook
+		s.mu.Unlock()
 		for _, id := range ids {
 			var inst Instance
 			ok, _ := s.store.Get(ctx, sid, "instance", id, &inst)
@@ -83,6 +86,13 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 			if inst.State != "running" {
 				writeEC2Error(w, http.StatusBadRequest, "IncorrectInstanceState", fmt.Sprintf("instance %s is not running (state: %s)", id, inst.State))
 				return true
+			}
+			if rebootHook != nil {
+				if err := rebootHook(ctx, sid, inst); err != nil {
+					s.emit(sid, "instance", inst.ID)
+					writeEC2Error(w, http.StatusInternalServerError, "InternalError", fmt.Sprintf("failed to reboot instance %s: %v", id, err))
+					return true
+				}
 			}
 			s.emit(sid, "instance", inst.ID)
 		}
@@ -385,14 +395,32 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 			writeEC2Error(w, http.StatusBadRequest, "InvalidInstanceID.NotFound", "instance not found: "+instID)
 			return true
 		}
+		if inst.State == "terminated" {
+			writeEC2Error(w, http.StatusBadRequest, "IncorrectInstanceState", fmt.Sprintf("instance %s is terminated and cannot be imaged", instID))
+			return true
+		}
+		amiID := newID("ami")
+		s.mu.Lock()
+		createImgHook := s.createImageHook
+		s.mu.Unlock()
+		dockerImage := ""
+		if createImgHook != nil {
+			var err error
+			dockerImage, err = createImgHook(ctx, sid, inst, amiID)
+			if err != nil {
+				writeEC2Error(w, http.StatusInternalServerError, "InternalError", fmt.Sprintf("failed to create image from instance %s: %v", instID, err))
+				return true
+			}
+		}
 		snap := Snapshot{
 			ID: newID("snap"), VolumeID: "root-" + inst.ID, AccountID: acct, Region: reg, SizeGB: 8,
 			Description: "Created by CreateImage for " + inst.ID, State: "completed",
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "snapshot", snap.ID, snap)
 		img := Image{
-			ID: newID("ami"), AccountID: acct, Region: reg, Name: name, Description: f.Get("Description"),
+			ID: amiID, AccountID: acct, Region: reg, Name: name, Description: f.Get("Description"),
 			State: "available", Architecture: "x86_64", OwnerID: acct, RootSnapshotID: snap.ID,
+			DockerImage: dockerImage, SourceInstanceID: inst.ID,
 			CreatedAt: time.Now().UTC().Format(time.RFC3339), Tags: parseTagSpecs(f),
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "image", img.ID, img)
@@ -407,6 +435,14 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 			return true
 		}
 		_ = s.store.Delete(ctx, sid, "image", id)
+		if img.DockerImage != "" {
+			s.mu.Lock()
+			rmImgHook := s.removeImageHook
+			s.mu.Unlock()
+			if rmImgHook != nil {
+				_ = rmImgHook(ctx, img.DockerImage)
+			}
+		}
 		writeEC2XML(w, http.StatusOK, `<DeregisterImageResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeregisterImageResponse>`)
 		return true
 

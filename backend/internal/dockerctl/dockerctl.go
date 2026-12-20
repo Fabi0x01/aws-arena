@@ -44,13 +44,20 @@ type ContainerSpec struct {
 // Client abstracts Docker Engine operations for testability.
 type Client interface {
 	RunContainer(ctx context.Context, spec ContainerSpec) (string, error)
+	StopContainer(ctx context.Context, idOrName string) error
+	StartContainer(ctx context.Context, idOrName string) error
+	RestartContainer(ctx context.Context, idOrName string) error
 	StopRemoveContainer(ctx context.Context, idOrName string) error
+	CommitContainer(ctx context.Context, idOrName, repoTag string, labels map[string]string) (string, error)
+	RemoveImage(ctx context.Context, idOrTag string, force bool) error
+	ListImagesByLabel(ctx context.Context, key, val string) ([]string, error)
 	EnsureNetwork(ctx context.Context, name, subnet string, internal bool, labels map[string]string) (string, error)
 	RemoveNetwork(ctx context.Context, idOrName string) error
 	ConnectNetwork(ctx context.Context, netID, containerID, ip string) error
 	DisconnectNetwork(ctx context.Context, netID, containerID string) error
 	EnsureVolume(ctx context.Context, name string, labels map[string]string) error
 	RemoveVolume(ctx context.Context, name string) error
+	CopyVolume(ctx context.Context, sessionID, srcVol, dstVol, helperImage string) error
 	Exec(ctx context.Context, containerID string, cmd []string) (stdout, stderr string, code int, err error)
 	ExecInteractive(ctx context.Context, containerID string, cmd, env []string, rows, cols int) (PTYSession, error)
 	ResizeExec(ctx context.Context, execID string, rows, cols int) error

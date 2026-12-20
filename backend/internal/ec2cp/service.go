@@ -21,6 +21,15 @@ type Service struct {
 	hostCIDRs func(ctx context.Context) ([]string, error)
 	events    chan ReconcileEvent
 	mu        sync.Mutex
+
+	rebootHook          func(ctx context.Context, sessionID string, inst Instance) error
+	createImageHook     func(ctx context.Context, sessionID string, inst Instance, amiID string) (string, error)
+	removeImageHook     func(ctx context.Context, dockerImage string) error
+	volumeEnsureHook    func(ctx context.Context, sessionID, volID string) error
+	volumeRemoveHook    func(ctx context.Context, sessionID, volID string) error
+	snapshotCreateHook  func(ctx context.Context, sessionID, volID, snapID string) error
+	snapshotRestoreHook func(ctx context.Context, sessionID, snapID, volID string) error
+	snapshotRemoveHook  func(ctx context.Context, sessionID, snapID string) error
 }
 
 func NewService(store *Store, iamStore *iam.Store, eval *iam.Evaluator, hostCIDRs func(ctx context.Context) ([]string, error)) *Service {
@@ -31,6 +40,54 @@ func NewService(store *Store, iamStore *iam.Store, eval *iam.Evaluator, hostCIDR
 		hostCIDRs: hostCIDRs,
 		events:    make(chan ReconcileEvent, 256),
 	}
+}
+
+func (s *Service) SetRebootHook(fn func(ctx context.Context, sessionID string, inst Instance) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rebootHook = fn
+}
+
+func (s *Service) SetCreateImageHook(fn func(ctx context.Context, sessionID string, inst Instance, amiID string) (string, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.createImageHook = fn
+}
+
+func (s *Service) SetRemoveImageHook(fn func(ctx context.Context, dockerImage string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removeImageHook = fn
+}
+
+func (s *Service) SetVolumeEnsureHook(fn func(ctx context.Context, sessionID, volID string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.volumeEnsureHook = fn
+}
+
+func (s *Service) SetVolumeRemoveHook(fn func(ctx context.Context, sessionID, volID string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.volumeRemoveHook = fn
+}
+
+func (s *Service) SetSnapshotCreateHook(fn func(ctx context.Context, sessionID, volID, snapID string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.snapshotCreateHook = fn
+}
+
+func (s *Service) SetSnapshotRestoreHook(fn func(ctx context.Context, sessionID, snapID, volID string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.snapshotRestoreHook = fn
+}
+
+func (s *Service) SetSnapshotRemoveHook(fn func(ctx context.Context, sessionID, snapID string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.snapshotRemoveHook = fn
 }
 
 func (s *Service) Events() <-chan ReconcileEvent {

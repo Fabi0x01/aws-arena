@@ -326,11 +326,26 @@ func (p *Pool) ensure(ctx context.Context, sid string, fn FunctionConfig, zipByt
 	return p.ensureWithLayers(ctx, sid, fn, zipBytes, layers)
 }
 
+func poolKeyWithConfig(sid, acct, reg, name, sha string, layers []LayerCode, fsConfigs []FileSystemConfig) string {
+	base := poolKeyWithLayers(sid, acct, reg, name, sha, layers)
+	if len(fsConfigs) == 0 {
+		return base
+	}
+	h := sha256.New()
+	for _, fsc := range fsConfigs {
+		h.Write([]byte(fsc.Arn))
+		h.Write([]byte{0})
+		h.Write([]byte(fsc.LocalMountPath))
+		h.Write([]byte{0})
+	}
+	return base + "|efs:" + hex.EncodeToString(h.Sum(nil)[:8])
+}
+
 func (p *Pool) ensureWithLayers(ctx context.Context, sid string, fn FunctionConfig, zipBytes []byte, layers []LayerCode) (*warmEntry, error) {
 	if p.isStopped(sid) {
 		return nil, fmt.Errorf("session %s stopped", sid)
 	}
-	key := poolKeyWithLayers(sid, fn.AccountID, fn.Region, fn.FunctionName, fn.CodeSha256, layers)
+	key := poolKeyWithConfig(sid, fn.AccountID, fn.Region, fn.FunctionName, fn.CodeSha256, layers, fn.FileSystemConfigs)
 	p.mu.RLock()
 	if e, ok := p.entries[key]; ok {
 		e.lastUsed = time.Now().UTC()
@@ -439,6 +454,34 @@ func (p *Pool) ensureWithLayers(ctx context.Context, sid string, fn FunctionConf
 		env = append(env, "AWS_ENDPOINT_URL=http://aws-arena-core:4566")
 	}
 
+	var binds []string
+	ensuredVols := map[string]bool{}
+	for _, fsc := range fn.FileSystemConfigs {
+		fsID, err := parseEFSFileSystemARN(fsc.Arn, fn.AccountID, fn.Region)
+		if err != nil {
+			return nil, err
+		}
+		mountPath, err := validateLocalMountPath(fsc.LocalMountPath)
+		if err != nil {
+			return nil, err
+		}
+		if p.ec2Store != nil && !efsMountTargetExists(ctx, p.ec2Store, sid, fn.AccountID, fn.Region, fsID) {
+			return nil, fmt.Errorf("EFS file system %s not found in account %s region %s", fsID, fn.AccountID, fn.Region)
+		}
+		volName := fmt.Sprintf("aws-arena-efs-%s-%s", sid, fsID)
+		if !ensuredVols[volName] {
+			if err := p.docker.EnsureVolume(ctx, volName, map[string]string{
+				"aws-arena.session": sid,
+				"aws-arena.role":    "efs",
+				"aws-arena.efs":     fsID,
+			}); err != nil {
+				return nil, fmt.Errorf("prepare EFS volume %s: %w", fsID, err)
+			}
+			ensuredVols[volName] = true
+		}
+		binds = append(binds, volName+":"+mountPath)
+	}
+
 	mem := int64(fn.MemorySize)
 	if mem < 128 {
 		mem = 128
@@ -451,6 +494,7 @@ func (p *Pool) ensureWithLayers(ctx context.Context, sid string, fn FunctionConf
 		IP:          ip,
 		DNS:         dns,
 		Env:         env,
+		Binds:       binds,
 		CapDrop:     []string{"ALL"},
 		SecurityOpt: []string{"no-new-privileges"},
 		MemoryBytes: mem * 1024 * 1024,

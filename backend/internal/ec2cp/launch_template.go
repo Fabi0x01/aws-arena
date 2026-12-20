@@ -1,6 +1,7 @@
 package ec2cp
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,6 +14,40 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
+
+func parseBlockDeviceMappings(f url.Values, prefix string) []BlockDeviceMapping {
+	var out []BlockDeviceMapping
+	for i := 1; i <= 20; i++ {
+		base := fmt.Sprintf("%s.%d.", prefix, i)
+		dev := strings.TrimSpace(f.Get(base + "DeviceName"))
+		snap := strings.TrimSpace(f.Get(base + "Ebs.SnapshotId"))
+		szStr := strings.TrimSpace(f.Get(base + "Ebs.VolumeSize"))
+		vt := strings.TrimSpace(f.Get(base + "Ebs.VolumeType"))
+		if dev == "" && snap == "" && szStr == "" && vt == "" {
+			continue
+		}
+		if dev == "" {
+			dev = fmt.Sprintf("/dev/xvd%c", 'f'+i-1)
+		}
+		sz, _ := strconv.Atoi(szStr)
+		iops, _ := strconv.Atoi(strings.TrimSpace(f.Get(base + "Ebs.Iops")))
+		delOnTerm := strings.EqualFold(strings.TrimSpace(f.Get(base+"Ebs.DeleteOnTermination")), "true")
+		if f.Get(base+"Ebs.DeleteOnTermination") == "" {
+			delOnTerm = true // AWS defaults EBS root/BDM DeleteOnTermination to true unless explicitly false.
+		}
+		out = append(out, BlockDeviceMapping{
+			DeviceName:          dev,
+			VolumeSize:          sz,
+			VolumeType:          vt,
+			Iops:                iops,
+			SnapshotID:          snap,
+			Encrypted:           strings.EqualFold(strings.TrimSpace(f.Get(base+"Ebs.Encrypted")), "true"),
+			KmsKeyID:            strings.TrimSpace(f.Get(base + "Ebs.KmsKeyId")),
+			DeleteOnTermination: delOnTerm,
+		})
+	}
+	return out
+}
 
 func parseLTVersionData(f url.Values, verNum int64) LaunchTemplateVersion {
 	it := strings.TrimSpace(f.Get("LaunchTemplateData.InstanceType"))
@@ -28,15 +63,16 @@ func parseLTVersionData(f url.Values, verNum int64) LaunchTemplateVersion {
 		profile = strings.TrimSpace(f.Get("LaunchTemplateData.IamInstanceProfile.Arn"))
 	}
 	return LaunchTemplateVersion{
-		VersionNumber:      verNum,
-		VersionDescription: f.Get("VersionDescription"),
-		ImageID:            img,
-		InstanceType:       it,
-		KeyName:            strings.TrimSpace(f.Get("LaunchTemplateData.KeyName")),
-		SecurityGroupIDs:   parseListParams(f, "LaunchTemplateData.SecurityGroupId"),
-		UserData:           f.Get("LaunchTemplateData.UserData"),
-		IamInstanceProfile: profile,
-		CreatedAt:          time.Now().UTC().Format(time.RFC3339),
+		VersionNumber:       verNum,
+		VersionDescription:  f.Get("VersionDescription"),
+		ImageID:             img,
+		InstanceType:        it,
+		KeyName:             strings.TrimSpace(f.Get("LaunchTemplateData.KeyName")),
+		SecurityGroupIDs:    parseListParams(f, "LaunchTemplateData.SecurityGroupId"),
+		UserData:            f.Get("LaunchTemplateData.UserData"),
+		IamInstanceProfile:  profile,
+		BlockDeviceMappings: parseBlockDeviceMappings(f, "LaunchTemplateData.BlockDeviceMapping"),
+		CreatedAt:           time.Now().UTC().Format(time.RFC3339),
 	}
 }
 
@@ -70,16 +106,20 @@ func formatLTVersionXML(lt LaunchTemplate, v LaunchTemplateVersion) string {
 }
 
 func (s *Service) findLaunchTemplate(r *http.Request, sid, acct, reg, id, name string) (*LaunchTemplate, bool) {
-	ctx := r.Context()
+	lt, ok := findLaunchTemplateInStore(r.Context(), s.store, sid, acct, reg, id, name)
+	return lt, ok
+}
+
+func findLaunchTemplateInStore(ctx context.Context, store *Store, sid, acct, reg, id, name string) (*LaunchTemplate, bool) {
 	if id != "" {
 		var lt LaunchTemplate
-		if ok, _ := s.store.Get(ctx, sid, "launch_template", id, &lt); ok && ownsAccount(lt.AccountID, acct) && (lt.Region == "" || reg == "" || lt.Region == reg) {
+		if ok, _ := store.Get(ctx, sid, "launch_template", id, &lt); ok && ownsAccount(lt.AccountID, acct) && (lt.Region == "" || reg == "" || lt.Region == reg) {
 			return &lt, true
 		}
 		return nil, false
 	}
 	if name != "" {
-		all, _ := ListTypedByAccount[LaunchTemplate](ctx, s.store, sid, acct, "launch_template")
+		all, _ := ListTypedByAccount[LaunchTemplate](ctx, store, sid, acct, "launch_template")
 		for i := range all {
 			if all[i].Name == name && (all[i].Region == "" || reg == "" || all[i].Region == reg) {
 				return &all[i], true
@@ -87,6 +127,39 @@ func (s *Service) findLaunchTemplate(r *http.Request, sid, acct, reg, id, name s
 		}
 	}
 	return nil, false
+}
+
+// ResolveLaunchTemplate resolves a launch template and requested version ($Default, $Latest, or numeric)
+// scoped strictly to (sid, acct, reg).
+func ResolveLaunchTemplate(ctx context.Context, store *Store, sid, acct, reg, id, name, version string) (*LaunchTemplate, *LaunchTemplateVersion, error) {
+	lt, ok := findLaunchTemplateInStore(ctx, store, sid, acct, reg, id, name)
+	if !ok || lt == nil {
+		if id != "" {
+			return nil, nil, fmt.Errorf("InvalidLaunchTemplateId.NotFound: launch template not found: %s", id)
+		}
+		return nil, nil, fmt.Errorf("InvalidLaunchTemplateName.NotFound: launch template not found: %s", name)
+	}
+	verStr := strings.TrimSpace(version)
+	var targetNum int64
+	switch verStr {
+	case "", "$Default":
+		targetNum = lt.DefaultVersionNumber
+	case "$Latest":
+		targetNum = lt.LatestVersionNumber
+	default:
+		n, err := strconv.ParseInt(verStr, 10, 64)
+		if err != nil || n <= 0 {
+			return nil, nil, fmt.Errorf("InvalidParameterValue: invalid launch template version: %s", version)
+		}
+		targetNum = n
+	}
+	for i := range lt.Versions {
+		if lt.Versions[i].VersionNumber == targetNum {
+			v := lt.Versions[i]
+			return lt, &v, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("InvalidLaunchTemplateVersion.NotFound: version %s not found for %s", version, lt.ID)
 }
 
 func (s *Service) handleLaunchTemplates(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
