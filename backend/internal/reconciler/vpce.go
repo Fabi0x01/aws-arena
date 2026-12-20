@@ -380,7 +380,6 @@ fi
 		declared := map[string]bool{}
 		for _, tgt := range sgTargets {
 			if tgt.failClosed {
-				fmt.Fprintf(&b, "nft add rule inet arena_vpce_sg input ip daddr %s tcp dport %d drop\n", tgt.bindIP, tgt.port)
 				continue
 			}
 			for _, sg := range tgt.sgs {
