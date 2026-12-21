@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -21,8 +22,15 @@ import {
   type WAFWebACLEntry,
 } from "../api";
 import { awsJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 const SCOPE_OPTIONS = [
@@ -38,6 +46,7 @@ export function WAFv2Page() {
 
   const [scope, setScope] = useState<"REGIONAL" | "CLOUDFRONT">("REGIONAL");
   const wafRegion = scope === "CLOUDFRONT" ? "us-east-1" : activeRegion;
+  useLayoutContentType("table");
 
   const q = useQuery({
     queryKey: ["wafv2-overview", scope, wafRegion],
@@ -52,23 +61,98 @@ export function WAFv2Page() {
   const ipSets = q.data?.ip_sets ?? [];
   const loadBalancers = elbQ.data?.load_balancers ?? [];
 
-  const aclCol = useResourceCollection({
-    items: webACLs,
-    filterText: (w) => `${w.summary.Name || ""} ${w.summary.Id || ""} ${w.summary.ARN || ""}`,
-    resetKey: `${scope}-${wafRegion}-${view}`,
-  });
-  const ipCol = useResourceCollection({
-    items: ipSets,
-    filterText: (s) => `${s.Name || ""} ${s.Id || ""} ${(s.Addresses ?? []).join(" ")}`,
-    resetKey: `${scope}-${wafRegion}-${view}`,
-  });
-
-  const [selectedAclId, setSelectedAclId] = useState<string | null>(null);
-  const [selectedIpSetId, setSelectedIpSetId] = useState<string | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
   const lastAclRef = useRef<string | null>(null);
+  const selectAclRef = useRef<((items: readonly WAFWebACLEntry[]) => void) | null>(null);
+  const [deleteAclsModal, setDeleteAclsModal] = useState<WAFWebACLEntry[] | null>(null);
+  const [deleteIpsModal, setDeleteIpsModal] = useState<WAFIPSet[] | null>(null);
+
+  const aclColumns = useMemo<AwsColumnDef<WAFWebACLEntry>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Name",
+        alwaysVisible: true,
+        sortValue: (w) => w.summary.Name || w.summary.Id || "",
+        cell: (w) => (
+          <ResourceLabel type="web-acl">
+            <Link
+              onFollow={(ev) => {
+                ev.preventDefault();
+                selectAclRef.current?.([w]);
+                lastAclRef.current = null;
+                setPanelOpenNonce((n) => n + 1);
+              }}
+            >
+              {w.summary.Name || w.summary.Id || "—"}
+            </Link>
+          </ResourceLabel>
+        ),
+      },
+      { id: "id", header: "ID", sortValue: (w) => w.summary.Id || "", cell: (w) => <AwsCopyableValue value={w.summary.Id} copyLabel="Web ACL ID" /> },
+      {
+        id: "assoc",
+        header: "Associated resources",
+        sortValue: (w) => w.resourceArns.length,
+        cell: (w) => (w.resourceArns.length > 0 ? <StatusIndicator type="success">{w.resourceArns.length} attached</StatusIndicator> : "0"),
+      },
+      { id: "arn", header: "ARN", sortValue: (w) => w.summary.ARN || "", cell: (w) => <AwsCopyableValue value={w.summary.ARN} copyLabel="Web ACL ARN" /> },
+    ],
+    [],
+  );
+
+  const ipColumns = useMemo<AwsColumnDef<WAFIPSet>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (s) => s.Name || s.Id || "", cell: (s) => <ResourceLabel type="ip-set" name={s.Name || s.Id || "—"} /> },
+      { id: "ver", header: "IP version", sortValue: (s) => s.IPAddressVersion || "IPV4", cell: (s) => s.IPAddressVersion || "IPV4" },
+      { id: "addrs", header: "CIDR addresses", cell: (s) => <span className="aws-mono">{(s.Addresses ?? []).join(", ") || "—"}</span> },
+      { id: "id", header: "ID", sortValue: (s) => s.Id || "", cell: (s) => <AwsCopyableValue value={s.Id} copyLabel="IP set ID" /> },
+    ],
+    [],
+  );
+
+  const aclCol = useAwsCollection<WAFWebACLEntry>({
+    items: webACLs,
+    columnDefinitions: aclColumns,
+    trackBy: (w) => w.summary.Id || w.summary.ARN || w.summary.Name || "",
+    storageKey: "wafv2.web-acls",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter web ACLs",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (w) => w.summary.Name },
+      { key: "id", propertyLabel: "ID", getValue: (w) => w.summary.Id },
+    ],
+    resetKey: `${scope}-${wafRegion}-${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No Web ACLs",
+    emptySubtitle: `No Web ACLs found for scope ${scope}.`,
+    tableLabel: "WAFv2 Web ACLs",
+  });
+  selectAclRef.current = aclCol.setSelectedItems;
+
+  const ipCol = useAwsCollection<WAFIPSet>({
+    items: ipSets,
+    columnDefinitions: ipColumns,
+    trackBy: (s) => s.Id || s.ARN || s.Name || "",
+    storageKey: "wafv2.ip-sets",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter IP sets",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (s) => s.Name },
+      { key: "version", propertyLabel: "IP version", getValue: (s) => s.IPAddressVersion || "IPV4" },
+    ],
+    resetKey: `${scope}-${wafRegion}-${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No IP sets",
+    emptySubtitle: `No IP sets found for scope ${scope}.`,
+    tableLabel: "WAFv2 IP sets",
+  });
 
   // Create WebACL modal
   const [createAclOpen, setCreateAclOpen] = useState(false);
@@ -89,22 +173,19 @@ export function WAFv2Page() {
 
   const [busy, setBusy] = useState(false);
 
-  const selectedAcl = selectedAclId
-    ? webACLs.find((w) => (w.summary.Id || w.summary.ARN) === selectedAclId) ?? null
-    : null;
-  const selectedIpSet = selectedIpSetId
-    ? ipSets.find((s) => (s.Id || s.ARN) === selectedIpSetId) ?? null
-    : null;
+  const selectedAcl = aclCol.selectedItems.length === 1 ? aclCol.selectedItems[0] : null;
+  const selectedIpSet = ipCol.selectedItems.length === 1 ? ipCol.selectedItems[0] : null;
 
   useEffect(() => {
-    setSelectedAclId(null);
-    setSelectedIpSetId(null);
+    aclCol.setSelectedItems([]);
+    ipCol.setSelectedItems([]);
     setCreateAclOpen(false);
     setAssocOpen(false);
     setCreateIpOpen(false);
     setEditIpTarget(null);
     lastAclRef.current = null;
     clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, scope, activeRegion, clearSplitPanel]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
@@ -238,55 +319,35 @@ export function WAFv2Page() {
       <SpaceBetween size="l">
         {banners}
         <Table<WAFIPSet>
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={selectedIpSet ? ipSets.filter((s) => (s.Id || s.ARN) === (selectedIpSet.Id || selectedIpSet.ARN)) : []}
-          onSelectionChange={({ detail }) =>
-            setSelectedIpSetId(detail.selectedItems[0]?.Id || detail.selectedItems[0]?.ARN || null)
-          }
-          trackBy={(s) => s.Id || s.ARN || s.Name || ""}
+          {...ipCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${ipCol.filteredItems.length}/${ipSets.length})`}
+              counter={ipCol.headerCounter}
+              info={<AwsInfoLink service="wafv2" view="ip-sets" />}
+              description={scope === "CLOUDFRONT" ? "Scope: Global (CloudFront — us-east-1)" : `Scope: Regional (${wafRegion})`}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   {scopeSelector}
                   <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button
-                    disabled={!selectedIpSet || busy}
-                    onClick={() => {
-                      if (!selectedIpSet) return;
-                      setIpAddrs((selectedIpSet.Addresses ?? []).join("\n"));
-                      setEditIpTarget(selectedIpSet);
+                  <ButtonDropdown
+                    disabled={ipCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "edit" && selectedIpSet) {
+                        setIpAddrs((selectedIpSet.Addresses ?? []).join("\n"));
+                        setEditIpTarget(selectedIpSet);
+                      } else if (detail.id === "delete") {
+                        setDeleteIpsModal([...ipCol.selectedItems]);
+                      }
                     }}
+                    items={[
+                      { id: "edit", text: "Edit CIDRs", disabled: !selectedIpSet },
+                      { id: "delete", text: ipCol.selectedItems.length > 1 ? `Delete (${ipCol.selectedItems.length})` : "Delete" },
+                    ]}
                   >
-                    Edit CIDRs
-                  </Button>
-                  <Button
-                    disabled={!selectedIpSet || busy}
-                    onClick={() =>
-                      selectedIpSet &&
-                      run(`Deleted IP set ${selectedIpSet.Name || selectedIpSet.Id}`, async () => {
-                        await awsJson(
-                          "wafv2",
-                          "AWSWAF_20190729",
-                          "DeleteIPSet",
-                          {
-                            Name: selectedIpSet.Name,
-                            Id: selectedIpSet.Id,
-                            Scope: scope,
-                            LockToken: selectedIpSet.LockToken || "",
-                          },
-                          "1.1",
-                          wafRegion,
-                        );
-                        setSelectedIpSetId(null);
-                      })
-                    }
-                  >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button
                     variant="primary"
                     onClick={() => {
@@ -307,21 +368,26 @@ export function WAFv2Page() {
               </span>
             </Header>
           }
-          filter={ipCol.filterControl("Filter IP sets")}
-          pagination={ipCol.paginationControl()}
-          preferences={ipCol.preferencesControl()}
-          items={ipCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Name", cell: (s) => <ResourceLabel type="ip-set" name={s.Name || s.Id || "—"} /> },
-            { id: "ver", header: "IP version", cell: (s) => s.IPAddressVersion || "IPV4" },
-            {
-              id: "addrs",
-              header: "CIDR addresses",
-              cell: (s) => <span className="aws-mono">{(s.Addresses ?? []).join(", ") || "—"}</span>,
-            },
-            { id: "id", header: "ID", cell: (s) => <span className="aws-mono">{s.Id || "—"}</span> },
-          ]}
-          empty={<Box textAlign="center">No IP sets found for scope {scope}.</Box>}
+        />
+        <AwsConfirmDeleteModal
+          visible={deleteIpsModal !== null}
+          title={`Delete IP set${(deleteIpsModal?.length ?? 0) === 1 ? "" : "s"}`}
+          resourceType="IP set"
+          resourceNames={(deleteIpsModal ?? []).map((s) => s.Name || s.Id || "")}
+          confirmWord={(deleteIpsModal?.length ?? 0) === 1 ? deleteIpsModal![0].Name || "delete" : "delete"}
+          loading={busy}
+          onDismiss={() => setDeleteIpsModal(null)}
+          onConfirm={async () => {
+            const items = deleteIpsModal ?? [];
+            if (items.length === 0) return;
+            await run(`Deleted ${items.length} IP set(s)`, async () => {
+              for (const s of items) {
+                await awsJson("wafv2", "AWSWAF_20190729", "DeleteIPSet", { Name: s.Name, Id: s.Id, Scope: scope, LockToken: s.LockToken || "" }, "1.1", wafRegion);
+              }
+              ipCol.setSelectedItems([]);
+              setDeleteIpsModal(null);
+            });
+          }}
         />
 
         <Modal
@@ -439,55 +505,34 @@ export function WAFv2Page() {
     <SpaceBetween size="l">
       {banners}
       <Table<WAFWebACLEntry>
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={
-          selectedAcl
-            ? webACLs.filter((w) => (w.summary.Id || w.summary.ARN) === (selectedAcl.summary.Id || selectedAcl.summary.ARN))
-            : []
-        }
+        {...aclCol.tableProps}
+        stickyHeader={false}
         onSelectionChange={({ detail }) => {
-          const item = detail.selectedItems[0];
-          const next = item ? item.summary.Id || item.summary.ARN || null : null;
-          setSelectedAclId(next);
-          if (next) {
+          aclCol.setSelectedItems(detail.selectedItems);
+          if (detail.selectedItems.length === 1) {
             lastAclRef.current = null;
             setPanelOpenNonce((n) => n + 1);
           }
         }}
-        trackBy={(w) => w.summary.Id || w.summary.ARN || w.summary.Name || ""}
         header={
           <Header
             variant="h1"
-            counter={`(${aclCol.filteredItems.length}/${webACLs.length})`}
+            counter={aclCol.headerCounter}
+            info={<AwsInfoLink service="wafv2" view="web-acls" />}
+            description={scope === "CLOUDFRONT" ? "Scope: Global (CloudFront — us-east-1)" : `Scope: Regional (${wafRegion})`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 {scopeSelector}
                 <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button
-                  disabled={!selectedAcl || busy}
-                  onClick={() =>
-                    selectedAcl &&
-                    run(`Deleted Web ACL ${selectedAcl.summary.Name || selectedAcl.summary.Id}`, async () => {
-                      await awsJson(
-                        "wafv2",
-                        "AWSWAF_20190729",
-                        "DeleteWebACL",
-                        {
-                          Name: selectedAcl.summary.Name,
-                          Id: selectedAcl.summary.Id,
-                          Scope: scope,
-                          LockToken: selectedAcl.summary.LockToken || "",
-                        },
-                        "1.1",
-                        wafRegion,
-                      );
-                      setSelectedAclId(null);
-                    })
-                  }
+                <ButtonDropdown
+                  disabled={aclCol.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteAclsModal([...aclCol.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: aclCol.selectedItems.length > 1 ? `Delete (${aclCol.selectedItems.length})` : "Delete" }]}
                 >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button
                   variant="primary"
                   onClick={() => {
@@ -508,43 +553,26 @@ export function WAFv2Page() {
             </span>
           </Header>
         }
-        filter={aclCol.filterControl("Filter web ACLs")}
-        pagination={aclCol.paginationControl()}
-        preferences={aclCol.preferencesControl()}
-        items={aclCol.pageItems}
-        columnDefinitions={[
-          {
-            id: "name",
-            header: "Name",
-            cell: (w) => (
-              <ResourceLabel type="web-acl">
-                <Link
-                  onFollow={(ev) => {
-                    ev.preventDefault();
-                    setSelectedAclId(w.summary.Id || w.summary.ARN || null);
-                    lastAclRef.current = null;
-                    setPanelOpenNonce((n) => n + 1);
-                  }}
-                >
-                  {w.summary.Name || w.summary.Id || "—"}
-                </Link>
-              </ResourceLabel>
-            ),
-          },
-          { id: "id", header: "ID", cell: (w) => <span className="aws-mono">{w.summary.Id || "—"}</span> },
-          {
-            id: "assoc",
-            header: "Associated resources",
-            cell: (w) =>
-              w.resourceArns.length > 0 ? (
-                <StatusIndicator type="success">{w.resourceArns.length} attached</StatusIndicator>
-              ) : (
-                "0"
-              ),
-          },
-          { id: "arn", header: "ARN", cell: (w) => <span className="aws-mono">{w.summary.ARN || "—"}</span> },
-        ]}
-        empty={<Box textAlign="center">No Web ACLs found for scope {scope}.</Box>}
+      />
+      <AwsConfirmDeleteModal
+        visible={deleteAclsModal !== null}
+        title={`Delete web ACL${(deleteAclsModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="web ACL"
+        resourceNames={(deleteAclsModal ?? []).map((w) => w.summary.Name || w.summary.Id || "")}
+        confirmWord={(deleteAclsModal?.length ?? 0) === 1 ? deleteAclsModal![0].summary.Name || "delete" : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteAclsModal(null)}
+        onConfirm={async () => {
+          const items = deleteAclsModal ?? [];
+          if (items.length === 0) return;
+          await run(`Deleted ${items.length} Web ACL(s)`, async () => {
+            for (const w of items) {
+              await awsJson("wafv2", "AWSWAF_20190729", "DeleteWebACL", { Name: w.summary.Name, Id: w.summary.Id, Scope: scope, LockToken: w.summary.LockToken || "" }, "1.1", wafRegion);
+            }
+            aclCol.setSelectedItems([]);
+            setDeleteAclsModal(null);
+          });
+        }}
       />
 
       <Modal

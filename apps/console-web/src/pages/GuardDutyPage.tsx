@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -15,8 +16,15 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import { fetchGuardDutyOverview, type GuardDutyDetector, type GuardDutyFinding } from "../api";
 import { awsRest, prettyJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 const SAMPLE_TYPES = [
@@ -38,6 +46,7 @@ export function GuardDutyPage() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "detectors" ? "detectors" : "findings";
+  useLayoutContentType("table");
 
   const q = useQuery({
     queryKey: ["guardduty-overview", activeRegion],
@@ -46,38 +55,113 @@ export function GuardDutyPage() {
   const detectors = q.data?.detectors ?? [];
   const findings = q.data?.findings ?? [];
 
-  const detCol = useResourceCollection({
-    items: detectors,
-    filterText: (d) => `${d.detectorId} ${d.status || ""}`,
-    resetKey: activeRegion,
-  });
-  const findCol = useResourceCollection({
-    items: findings,
-    filterText: (f) => `${f.type || ""} ${f.title || ""} ${f.id}`,
-    resetKey: activeRegion,
-  });
-
-  const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
   const lastFindingRef = useRef<string | null>(null);
-  const [selectedDet, setSelectedDet] = useState<GuardDutyDetector | null>(null);
+  const selectFindingRef = useRef<((items: readonly GuardDutyFinding[]) => void) | null>(null);
+
   const [sampleOpen, setSampleOpen] = useState(false);
   const [sampleType, setSampleType] = useState(SAMPLE_TYPES[0].value);
   const [editDet, setEditDet] = useState<GuardDutyDetector | null>(null);
   const [freq, setFreq] = useState("FIFTEEN_MINUTES");
+  const [deleteDetsModal, setDeleteDetsModal] = useState<GuardDutyDetector[] | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const selectedFinding = selectedFindingId ? findings.find((f) => f.id === selectedFindingId) ?? null : null;
+  const detColumns = useMemo<AwsColumnDef<GuardDutyDetector>[]>(
+    () => [
+      { id: "id", header: "Detector ID", alwaysVisible: true, sortValue: (d) => d.detectorId, cell: (d) => <ResourceLabel type="detector"><AwsCopyableValue value={d.detectorId} copyLabel="Detector ID" /></ResourceLabel> },
+      { id: "st", header: "Status", sortValue: (d) => d.status || "ENABLED", cell: (d) => <StatusIndicator type={d.status === "ENABLED" ? "success" : "stopped"}>{d.status || "ENABLED"}</StatusIndicator> },
+      { id: "freq", header: "Publishing frequency", sortValue: (d) => d.findingPublishingFrequency || "SIX_HOURS", cell: (d) => d.findingPublishingFrequency || "SIX_HOURS" },
+      { id: "created", header: "Created at", sortValue: (d) => d.createdAt || "", cell: (d) => d.createdAt || "—" },
+    ],
+    [],
+  );
+
+  const findColumns = useMemo<AwsColumnDef<GuardDutyFinding>[]>(
+    () => [
+      { id: "sev", header: "Severity", sortValue: (f) => f.severity ?? 0, cell: (f) => severityBadge(f.severity) },
+      {
+        id: "type",
+        header: "Type",
+        alwaysVisible: true,
+        sortValue: (f) => f.type || f.id,
+        cell: (f) => (
+          <ResourceLabel type="finding">
+            <Link
+              onFollow={() => {
+                selectFindingRef.current?.([f]);
+                lastFindingRef.current = null;
+                setPanelOpenNonce((n) => n + 1);
+              }}
+            >
+              {f.type || f.id}
+            </Link>
+          </ResourceLabel>
+        ),
+      },
+      { id: "title", header: "Title", sortValue: (f) => f.title || "", cell: (f) => f.title || "—" },
+      { id: "st", header: "Status", sortValue: (f) => (f.service?.archived ? "Archived" : "Active"), cell: (f) => (f.service?.archived ? "Archived" : "Active") },
+      { id: "upd", header: "Updated", sortValue: (f) => f.updatedAt || "", cell: (f) => f.updatedAt || "—" },
+    ],
+    [],
+  );
+
+  const detCol = useAwsCollection<GuardDutyDetector>({
+    items: detectors,
+    columnDefinitions: detColumns,
+    trackBy: (d) => d.detectorId,
+    storageKey: "guardduty.detectors",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter detectors",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Detector ID", getValue: (d) => d.detectorId },
+      { key: "status", propertyLabel: "Status", getValue: (d) => d.status || "ENABLED" },
+      { key: "frequency", propertyLabel: "Publishing frequency", getValue: (d) => d.findingPublishingFrequency },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No detectors",
+    emptySubtitle: `No GuardDuty detectors enabled in ${activeRegion}.`,
+    tableLabel: "GuardDuty detectors",
+  });
+
+  const findCol = useAwsCollection<GuardDutyFinding>({
+    items: findings,
+    columnDefinitions: findColumns,
+    trackBy: (f) => f.id,
+    storageKey: "guardduty.findings",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter findings",
+    filteringProperties: [
+      { key: "type", propertyLabel: "Type", getValue: (f) => f.type },
+      { key: "title", propertyLabel: "Title", getValue: (f) => f.title },
+      { key: "status", propertyLabel: "Status", getValue: (f) => (f.service?.archived ? "Archived" : "Active") },
+      { key: "severity", propertyLabel: "Severity", getValue: (f) => ((f.severity ?? 0) >= 7 ? "High" : (f.severity ?? 0) >= 4 ? "Medium" : "Low") },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No findings",
+    emptySubtitle: "No findings recorded yet.",
+    tableLabel: "GuardDuty findings",
+  });
+  selectFindingRef.current = findCol.setSelectedItems;
+
+  const selectedFinding = findCol.selectedItems.length === 1 ? findCol.selectedItems[0] : null;
+  const selectedDet = detCol.selectedItems.length === 1 ? detCol.selectedItems[0] : null;
 
   useEffect(() => {
-    setSelectedFindingId(null);
-    setSelectedDet(null);
+    findCol.setSelectedItems([]);
+    detCol.setSelectedItems([]);
     setSampleOpen(false);
     setEditDet(null);
     lastFindingRef.current = null;
     clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion, view, clearSplitPanel]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
@@ -114,7 +198,7 @@ export function GuardDutyPage() {
             items={[
               { label: "Severity", value: severityBadge(selectedFinding.severity) },
               { label: "Status", value: selectedFinding.service?.archived ? "Archived" : "Active" },
-              { label: "Detector", value: <span className="aws-mono">{selectedFinding.detectorId || "—"}</span> },
+              { label: "Detector", value: <AwsCopyableValue value={selectedFinding.detectorId} copyLabel="Detector ID" /> },
             ]}
           />
           {selectedFinding.description && <Box>{selectedFinding.description}</Box>}
@@ -148,40 +232,33 @@ export function GuardDutyPage() {
       <SpaceBetween size="l">
         {errorBanner}
         <Table<GuardDutyDetector>
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={selectedDet ? detectors.filter((d) => d.detectorId === selectedDet.detectorId) : []}
-          onSelectionChange={({ detail }) => setSelectedDet(detail.selectedItems[0] || null)}
-          trackBy="detectorId"
+          {...detCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${detCol.filteredItems.length}/${detectors.length})`}
+              counter={detCol.headerCounter}
+              info={<AwsInfoLink service="guardduty" view="detectors" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button
-                    disabled={!selectedDet || busy}
-                    onClick={() => {
-                      if (!selectedDet) return;
-                      setFreq(selectedDet.findingPublishingFrequency || "SIX_HOURS");
-                      setEditDet(selectedDet);
+                  <ButtonDropdown
+                    disabled={detCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "edit" && selectedDet) {
+                        setFreq(selectedDet.findingPublishingFrequency || "SIX_HOURS");
+                        setEditDet(selectedDet);
+                      } else if (detail.id === "delete") {
+                        setDeleteDetsModal([...detCol.selectedItems]);
+                      }
                     }}
+                    items={[
+                      { id: "edit", text: "Edit frequency", disabled: !selectedDet },
+                      { id: "delete", text: detCol.selectedItems.length > 1 ? `Delete (${detCol.selectedItems.length})` : "Delete" },
+                    ]}
                   >
-                    Edit frequency
-                  </Button>
-                  <Button
-                    disabled={!selectedDet || busy}
-                    onClick={() =>
-                      selectedDet &&
-                      run(`Deleted detector ${selectedDet.detectorId}`, async () => {
-                        await awsRest("guardduty", "DeleteDetector", "DELETE", `/detector/${encodeURIComponent(selectedDet.detectorId)}`, { region: activeRegion });
-                        setSelectedDet(null);
-                      })
-                    }
-                  >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button
                     variant="primary"
                     loading={busy}
@@ -199,17 +276,6 @@ export function GuardDutyPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="guardduty" size="md" /><span>Detectors</span></span>
             </Header>
           }
-          filter={detCol.filterControl("Filter detectors")}
-          pagination={detCol.paginationControl()}
-          preferences={detCol.preferencesControl()}
-          items={detCol.pageItems}
-          columnDefinitions={[
-            { id: "id", header: "Detector ID", cell: (d) => <ResourceLabel type="detector" name={d.detectorId} /> },
-            { id: "st", header: "Status", cell: (d) => <StatusIndicator type={d.status === "ENABLED" ? "success" : "stopped"}>{d.status || "ENABLED"}</StatusIndicator> },
-            { id: "freq", header: "Publishing frequency", cell: (d) => d.findingPublishingFrequency || "SIX_HOURS" },
-            { id: "created", header: "Created at", cell: (d) => d.createdAt || "—" },
-          ]}
-          empty={<Box textAlign="center">No GuardDuty detectors enabled in {activeRegion}.</Box>}
         />
         <Modal
           visible={Boolean(editDet)}
@@ -225,49 +291,73 @@ export function GuardDutyPage() {
             />
           </FormField>
         </Modal>
+        <AwsConfirmDeleteModal
+          visible={deleteDetsModal !== null}
+          title={`Delete detector${(deleteDetsModal?.length ?? 0) === 1 ? "" : "s"}`}
+          resourceType="detector"
+          resourceNames={(deleteDetsModal ?? []).map((d) => d.detectorId)}
+          confirmWord={(deleteDetsModal?.length ?? 0) === 1 ? deleteDetsModal![0].detectorId : "delete"}
+          loading={busy}
+          onDismiss={() => setDeleteDetsModal(null)}
+          onConfirm={async () => {
+            const items = deleteDetsModal ?? [];
+            if (items.length === 0) return;
+            await run(`Deleted ${items.length} detector(s)`, async () => {
+              for (const d of items) {
+                await awsRest("guardduty", "DeleteDetector", "DELETE", `/detector/${encodeURIComponent(d.detectorId)}`, { region: activeRegion });
+              }
+              detCol.setSelectedItems([]);
+              setDeleteDetsModal(null);
+            });
+          }}
+        />
       </SpaceBetween>
     );
   }
 
   const activeDetectorId = detectors[0]?.detectorId || "";
+  const bulkArchive = async (archive: boolean) => {
+    const grouped = new Map<string, string[]>();
+    for (const f of findCol.selectedItems) {
+      if (!f.detectorId) continue;
+      grouped.set(f.detectorId, [...(grouped.get(f.detectorId) ?? []), f.id]);
+    }
+    await run(archive ? "Archived finding(s)" : "Unarchived finding(s)", async () => {
+      for (const [detId, ids] of grouped.entries()) {
+        const path = `/detector/${encodeURIComponent(detId)}/findings/${archive ? "archive" : "unarchive"}`;
+        await awsRest("guardduty", archive ? "ArchiveFindings" : "UnarchiveFindings", "POST", path, {
+          body: { findingIds: ids },
+          region: activeRegion,
+        });
+      }
+    });
+  };
 
   return (
     <SpaceBetween size="l">
       {errorBanner}
       <Table<GuardDutyFinding>
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={selectedFinding ? findings.filter((f) => f.id === selectedFinding.id) : []}
+        {...findCol.tableProps}
+        stickyHeader={false}
         onSelectionChange={({ detail }) => {
-          const next = detail.selectedItems[0]?.id || null;
-          setSelectedFindingId(next);
-          if (next) {
+          findCol.setSelectedItems(detail.selectedItems);
+          if (detail.selectedItems.length === 1) {
             lastFindingRef.current = null;
             setPanelOpenNonce((n) => n + 1);
           }
         }}
-        trackBy="id"
         header={
           <Header
             variant="h1"
-            counter={`(${findCol.filteredItems.length}/${findings.length})`}
+            counter={findCol.headerCounter}
+            info={<AwsInfoLink service="guardduty" view="findings" />}
             description={activeDetectorId ? `Detector: ${activeDetectorId} (${detectors[0]?.status || "ENABLED"})` : undefined}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
                 <Button
-                  disabled={!selectedFinding || !selectedFinding.detectorId || busy}
-                  onClick={() => {
-                    if (!selectedFinding?.detectorId) return;
-                    const arch = Boolean(selectedFinding.service?.archived);
-                    const path = `/detector/${encodeURIComponent(selectedFinding.detectorId)}/findings/${arch ? "unarchive" : "archive"}`;
-                    void run(arch ? "Unarchived finding" : "Archived finding", () =>
-                      awsRest("guardduty", arch ? "UnarchiveFindings" : "ArchiveFindings", "POST", path, {
-                        body: { findingIds: [selectedFinding.id] },
-                        region: activeRegion,
-                      }),
-                    );
-                  }}
+                  disabled={findCol.selectedItems.length === 0 || busy}
+                  onClick={() => void bulkArchive(!selectedFinding?.service?.archived)}
                 >
                   {selectedFinding?.service?.archived ? "Unarchive" : "Archive"}
                 </Button>
@@ -284,34 +374,6 @@ export function GuardDutyPage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="guardduty" size="md" /><span>Findings</span></span>
           </Header>
         }
-        filter={findCol.filterControl("Filter findings")}
-        pagination={findCol.paginationControl()}
-        preferences={findCol.preferencesControl()}
-        items={findCol.pageItems}
-        columnDefinitions={[
-          { id: "sev", header: "Severity", cell: (f) => severityBadge(f.severity) },
-          {
-            id: "type",
-            header: "Type",
-            cell: (f) => (
-              <ResourceLabel type="finding">
-                <Link
-                  onFollow={() => {
-                    setSelectedFindingId(f.id);
-                    lastFindingRef.current = null;
-                    setPanelOpenNonce((n) => n + 1);
-                  }}
-                >
-                  {f.type || f.id}
-                </Link>
-              </ResourceLabel>
-            ),
-          },
-          { id: "title", header: "Title", cell: (f) => f.title || "—" },
-          { id: "st", header: "Status", cell: (f) => (f.service?.archived ? "Archived" : "Active") },
-          { id: "upd", header: "Updated", cell: (f) => f.updatedAt || "—" },
-        ]}
-        empty={<Box textAlign="center">{activeDetectorId ? "No findings recorded yet. Generate sample findings to inspect." : "Enable a detector in Detectors & settings first."}</Box>}
       />
       <Modal
         visible={sampleOpen}

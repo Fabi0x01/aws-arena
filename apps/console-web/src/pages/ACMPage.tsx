@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
-import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -23,8 +23,15 @@ import {
   type ACMValidationOption,
 } from "../api";
 import { awsJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 function certStatusBadge(status?: string) {
@@ -46,6 +53,7 @@ export function ACMPage() {
   const { activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
+  useLayoutContentType("table");
 
   const q = useQuery({
     queryKey: ["acm-overview", activeRegion],
@@ -59,31 +67,84 @@ export function ACMPage() {
   const certs = q.data?.certificates ?? [];
   const zones = zonesQ.data?.hosted_zones ?? [];
 
-  const col = useResourceCollection({
-    items: certs,
-    filterText: (c) => `${c.DomainName || ""} ${c.CertificateArn} ${c.Status || ""}`,
-    resetKey: activeRegion,
-  });
-
-  const [selectedArn, setSelectedArn] = useState<string | null>(null);
   const [selectedZoneId, setSelectedZoneId] = useState<string>("");
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
   const lastArnRef = useRef<string | null>(null);
+  const selectCertRef = useRef<((items: readonly ACMCertificate[]) => void) | null>(null);
 
   const [reqOpen, setReqOpen] = useState(false);
+  const [deleteCertsModal, setDeleteCertsModal] = useState<ACMCertificate[] | null>(null);
   const [domainName, setDomainName] = useState("");
   const [sansText, setSansText] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const selectedCert = selectedArn ? certs.find((c) => c.CertificateArn === selectedArn) ?? null : null;
+  const columns = useMemo<AwsColumnDef<ACMCertificate>[]>(
+    () => [
+      {
+        id: "domain",
+        header: "Domain name",
+        alwaysVisible: true,
+        sortValue: (c) => c.DomainName || c.CertificateArn,
+        cell: (c) => (
+          <ResourceLabel type="certificate">
+            <Link
+              onFollow={(ev) => {
+                ev.preventDefault();
+                selectCertRef.current?.([c]);
+                lastArnRef.current = null;
+                setPanelOpenNonce((n) => n + 1);
+              }}
+            >
+              {c.DomainName || c.CertificateArn}
+            </Link>
+          </ResourceLabel>
+        ),
+      },
+      { id: "status", header: "Status", sortValue: (c) => c.Status || "", cell: (c) => certStatusBadge(c.Status) },
+      { id: "type", header: "Type", sortValue: (c) => c.Type || "AMAZON_ISSUED", cell: (c) => c.Type || "AMAZON_ISSUED" },
+      {
+        id: "method",
+        header: "Validation method",
+        sortValue: (c) => c.DomainValidationOptions?.[0]?.ValidationMethod || "DNS",
+        cell: (c) => c.DomainValidationOptions?.[0]?.ValidationMethod || "DNS",
+      },
+      { id: "arn", header: "Certificate ARN", sortValue: (c) => c.CertificateArn, cell: (c) => <AwsCopyableValue value={c.CertificateArn} copyLabel="Certificate ARN" /> },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<ACMCertificate>({
+    items: certs,
+    columnDefinitions: columns,
+    trackBy: (c) => c.CertificateArn,
+    storageKey: "acm.certificates",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter certificates",
+    filteringProperties: [
+      { key: "domain", propertyLabel: "Domain name", getValue: (c) => c.DomainName },
+      { key: "status", propertyLabel: "Status", getValue: (c) => c.Status },
+      { key: "type", propertyLabel: "Type", getValue: (c) => c.Type || "AMAZON_ISSUED" },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No certificates",
+    emptySubtitle: `No certificates in ${activeRegion}.`,
+    tableLabel: "ACM certificates",
+  });
+  selectCertRef.current = col.setSelectedItems;
+
+  const selectedCert = col.selectedItems.length === 1 ? col.selectedItems[0] : null;
 
   useEffect(() => {
-    setSelectedArn(null);
+    col.setSelectedItems([]);
     setReqOpen(false);
     lastArnRef.current = null;
     clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion, clearSplitPanel]);
 
   useEffect(() => {
@@ -130,18 +191,7 @@ export function ACMPage() {
               { label: "Status", value: certStatusBadge(selectedCert.Status) },
               { label: "Type", value: selectedCert.Type || "AMAZON_ISSUED" },
               { label: "Key algorithm", value: selectedCert.KeyAlgorithm || "RSA-2048" },
-              {
-                label: "ARN",
-                value: (
-                  <CopyToClipboard
-                    variant="inline"
-                    textToCopy={selectedCert.CertificateArn}
-                    copyButtonText={selectedCert.CertificateArn}
-                    copySuccessText="Copied"
-                    copyErrorText="Failed"
-                  />
-                ),
-              },
+              { label: "ARN", value: <AwsCopyableValue value={selectedCert.CertificateArn} copyLabel="Certificate ARN" /> },
             ]}
           />
 
@@ -189,16 +239,8 @@ export function ACMPage() {
             columnDefinitions={[
               { id: "dom", header: "Domain", cell: (o) => o.DomainName || "—" },
               { id: "st", header: "Validation status", cell: (o) => certStatusBadge(o.ValidationStatus) },
-              {
-                id: "cname",
-                header: "CNAME name",
-                cell: (o) => <span className="aws-mono">{o.ResourceRecord?.Name || "—"}</span>,
-              },
-              {
-                id: "val",
-                header: "CNAME value",
-                cell: (o) => <span className="aws-mono">{o.ResourceRecord?.Value || "—"}</span>,
-              },
+              { id: "cname", header: "CNAME name", cell: (o) => <AwsCopyableValue value={o.ResourceRecord?.Name} copyLabel="CNAME name" /> },
+              { id: "val", header: "CNAME value", cell: (o) => <AwsCopyableValue value={o.ResourceRecord?.Value} copyLabel="CNAME value" /> },
             ]}
             empty={<Box>No DNS validation records.</Box>}
           />
@@ -227,40 +269,33 @@ export function ACMPage() {
       )}
 
       <Table<ACMCertificate>
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={selectedCert ? certs.filter((c) => c.CertificateArn === selectedCert.CertificateArn) : []}
+        {...col.tableProps}
+        stickyHeader={false}
         onSelectionChange={({ detail }) => {
-          const next = detail.selectedItems[0]?.CertificateArn || null;
-          setSelectedArn(next);
-          if (next) {
+          col.setSelectedItems(detail.selectedItems);
+          if (detail.selectedItems.length === 1) {
             lastArnRef.current = null;
             setPanelOpenNonce((n) => n + 1);
           }
         }}
-        trackBy="CertificateArn"
         header={
           <Header
             variant="h1"
-            counter={`(${col.filteredItems.length}/${certs.length})`}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="acm" view="certificates" />}
             description="Request public TLS certificates and validate with one click using Route 53."
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => { void q.refetch(); void zonesQ.refetch(); }} />
-                <Button
-                  disabled={!selectedCert || busy}
-                  onClick={() =>
-                    selectedCert &&
-                    run(`Deleted certificate ${selectedCert.DomainName || selectedCert.CertificateArn}`, async () => {
-                      await awsJson("acm", "CertificateManager", "DeleteCertificate", {
-                        CertificateArn: selectedCert.CertificateArn,
-                      }, "1.1", activeRegion);
-                      setSelectedArn(null);
-                    })
-                  }
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteCertsModal([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" }]}
                 >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button
                   variant="primary"
                   onClick={() => {
@@ -280,39 +315,6 @@ export function ACMPage() {
             </span>
           </Header>
         }
-        filter={col.filterControl("Filter certificates")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        items={col.pageItems}
-        columnDefinitions={[
-          {
-            id: "domain",
-            header: "Domain name",
-            cell: (c) => (
-              <ResourceLabel type="certificate">
-                <Link
-                  onFollow={(ev) => {
-                    ev.preventDefault();
-                    setSelectedArn(c.CertificateArn);
-                    lastArnRef.current = null;
-                    setPanelOpenNonce((n) => n + 1);
-                  }}
-                >
-                  {c.DomainName || c.CertificateArn}
-                </Link>
-              </ResourceLabel>
-            ),
-          },
-          { id: "status", header: "Status", cell: (c) => certStatusBadge(c.Status) },
-          { id: "type", header: "Type", cell: (c) => c.Type || "AMAZON_ISSUED" },
-          {
-            id: "method",
-            header: "Validation method",
-            cell: (c) => c.DomainValidationOptions?.[0]?.ValidationMethod || "DNS",
-          },
-          { id: "arn", header: "Certificate ARN", cell: (c) => <span className="aws-mono">{c.CertificateArn}</span> },
-        ]}
-        empty={<Box textAlign="center">No certificates in {activeRegion}.</Box>}
       />
 
       <Modal
@@ -373,6 +375,27 @@ export function ACMPage() {
           </FormField>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteCertsModal !== null}
+        title={`Delete certificate${(deleteCertsModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="certificate"
+        resourceNames={(deleteCertsModal ?? []).map((c) => c.DomainName || c.CertificateArn)}
+        confirmWord={(deleteCertsModal?.length ?? 0) === 1 ? deleteCertsModal![0].DomainName || "delete" : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteCertsModal(null)}
+        onConfirm={async () => {
+          const items = deleteCertsModal ?? [];
+          if (items.length === 0) return;
+          await run(`Deleted ${items.length} certificate(s)`, async () => {
+            for (const c of items) {
+              await awsJson("acm", "CertificateManager", "DeleteCertificate", { CertificateArn: c.CertificateArn }, "1.1", activeRegion);
+            }
+            col.setSelectedItems([]);
+            setDeleteCertsModal(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }

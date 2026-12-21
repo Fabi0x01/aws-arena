@@ -1,12 +1,14 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
+import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import ProgressBar from "@cloudscape-design/components/progress-bar";
 import Select from "@cloudscape-design/components/select";
@@ -14,13 +16,24 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import { awsJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import {
+  AwsConfirmDeleteModal,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface CostGroup {
   Keys?: string[];
   Metrics?: Record<string, { Amount?: string; Unit?: string }>;
+}
+
+interface CostRow {
+  id: string;
+  key: string;
+  amount: string;
 }
 
 interface BudgetRow {
@@ -45,10 +58,11 @@ const GROUP_OPTS = [
 ];
 
 export function BillingPage() {
-  const { route } = useConsole();
+  const { route, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "budgets" ? "budgets" : route.view === "free-tier" ? "free-tier" : "cost-explorer";
+  useLayoutContentType(view === "budgets" ? "table" : "default");
   const [groupBy, setGroupBy] = useState("SERVICE");
 
   const ceQ = useQuery({
@@ -91,12 +105,125 @@ export function BillingPage() {
 
   const groups = ceQ.data?.ResultsByTime?.[0]?.Groups ?? [];
   const totalUSD = groups.reduce((acc, g) => acc + parseFloat(g.Metrics?.UnblendedCost?.Amount || "0"), 0);
-  const budgetsCol = useResourceCollection({ items: budgetsQ.data?.Budgets ?? [], filterText: (b) => b.BudgetName || "", resetKey: view });
+  const costRows: CostRow[] = useMemo(
+    () => groups.map((g, i) => ({ id: (g.Keys ?? [String(i)]).join("/"), key: (g.Keys ?? []).join(" / "), amount: g.Metrics?.UnblendedCost?.Amount || "0.00" })),
+    [groups],
+  );
+
+  const selectBudgetRef = useRef<((items: readonly BudgetRow[]) => void) | null>(null);
+  const costColumns = useMemo<AwsColumnDef<CostRow>[]>(
+    () => [
+      { id: "key", header: "Dimension", alwaysVisible: true, sortValue: (r) => r.key, cell: (r) => r.key },
+      { id: "amt", header: "UnblendedCost (USD)", sortValue: (r) => Number(r.amount) || 0, cell: (r) => `$${r.amount}` },
+    ],
+    [],
+  );
+  const budgetColumns = useMemo<AwsColumnDef<BudgetRow>[]>(
+    () => [
+      { id: "name", header: "Budget name", alwaysVisible: true, sortValue: (b) => b.BudgetName || "", cell: (b) => <Link onFollow={() => selectBudgetRef.current?.([b])}>{b.BudgetName || "—"}</Link> },
+      { id: "limit", header: "Limit", sortValue: (b) => Number(b.BudgetLimit?.Amount || 0), cell: (b) => `$${b.BudgetLimit?.Amount || "0.00"}` },
+      {
+        id: "progress",
+        header: "Actual vs Limit",
+        cell: (b) => {
+          const actual = parseFloat(b.CalculatedSpend?.ActualSpend?.Amount || "0");
+          const lim = Math.max(0.01, parseFloat(b.BudgetLimit?.Amount || "1"));
+          const pct = Math.min(100, Math.round((actual / lim) * 100));
+          return <ProgressBar value={pct} description={`$${actual.toFixed(2)} / $${lim.toFixed(2)}`} status={actual > lim ? "error" : "in-progress"} />;
+        },
+      },
+    ],
+    [],
+  );
+  const ftColumns = useMemo<AwsColumnDef<FreeTierRow>[]>(
+    () => [
+      { id: "service", header: "Service", alwaysVisible: true, sortValue: (u) => u.service || "", cell: (u) => u.service || "—" },
+      { id: "usage", header: "Usage type", sortValue: (u) => u.usageType || "", cell: (u) => u.usageType || "—" },
+      { id: "actual", header: "Actual", sortValue: (u) => u.actualUsageAmount ?? 0, cell: (u) => `${u.actualUsageAmount ?? 0} ${u.unit || ""}` },
+      { id: "limit", header: "Monthly limit", sortValue: (u) => u.limit ?? 0, cell: (u) => `${u.limit ?? 0} ${u.unit || ""}` },
+    ],
+    [],
+  );
+
+  const costCol = useAwsCollection<CostRow>({
+    items: costRows,
+    columnDefinitions: costColumns,
+    trackBy: (r) => r.id,
+    storageKey: "billing.cost",
+    filterMode: "property",
+    filteringPlaceholder: "Filter cost dimensions",
+    filteringProperties: [{ key: "dimension", propertyLabel: "Dimension", getValue: (r) => r.key }],
+    resetKey: `${view}:${groupBy}`,
+    stickyHeader: false,
+    loading: ceQ.isLoading,
+    emptyTitle: "No billable resources",
+    emptySubtitle: "No billable resources detected yet.",
+    tableLabel: "Cost breakdown",
+  });
+
+  const budgetsCol = useAwsCollection<BudgetRow>({
+    items: budgetsQ.data?.Budgets ?? [],
+    columnDefinitions: budgetColumns,
+    trackBy: (b) => b.BudgetName || "",
+    storageKey: "billing.budgets",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter budgets",
+    filteringProperties: [{ key: "name", propertyLabel: "Budget name", getValue: (b) => b.BudgetName }],
+    resetKey: view,
+    stickyHeader: false,
+    loading: budgetsQ.isLoading,
+    emptyTitle: "No budgets",
+    emptySubtitle: "No budgets configured.",
+    tableLabel: "AWS Budgets",
+  });
+  selectBudgetRef.current = budgetsCol.setSelectedItems;
+
+  const ftCol = useAwsCollection<FreeTierRow>({
+    items: ftQ.data?.freeTierUsages ?? [],
+    columnDefinitions: ftColumns,
+    trackBy: (u) => u.usageType || u.service || "",
+    storageKey: "billing.free-tier",
+    filterMode: "property",
+    filteringPlaceholder: "Filter Free Tier usage",
+    filteringProperties: [
+      { key: "service", propertyLabel: "Service", getValue: (u) => u.service },
+      { key: "usageType", propertyLabel: "Usage type", getValue: (u) => u.usageType },
+    ],
+    resetKey: view,
+    stickyHeader: false,
+    loading: ftQ.isLoading,
+    emptyTitle: "No Free Tier usage",
+    emptySubtitle: "No Free Tier usage reported.",
+    tableLabel: "Free Tier usage",
+  });
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteBudgetsModal, setDeleteBudgetsModal] = useState<BudgetRow[] | null>(null);
   const [budgetName, setBudgetName] = useState("");
   const [limitAmt, setLimitAmt] = useState("100.00");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (view !== "budgets" || budgetsCol.selectedItems.length !== 1) {
+      clearSplitPanel();
+      return;
+    }
+    const b = budgetsCol.selectedItems[0];
+    setSplitPanel({
+      header: `Budget: ${b.BudgetName || ""}`,
+      content: (
+        <KeyValuePairs
+          columns={3}
+          items={[
+            { label: "Budget name", value: b.BudgetName || "—" },
+            { label: "Monthly limit", value: `$${b.BudgetLimit?.Amount || "0.00"}` },
+            { label: "Actual spend", value: `$${b.CalculatedSpend?.ActualSpend?.Amount || "0.00"}` },
+          ]}
+        />
+      ),
+    });
+  }, [view, budgetsCol.selectedItems, setSplitPanel, clearSplitPanel]);
 
   const handleCreateBudget = async () => {
     setBusy(true);
@@ -120,44 +247,25 @@ export function BillingPage() {
     }
   };
 
-  const handleDeleteBudget = async (name: string) => {
-    setBusy(true);
-    try {
-      await awsJson("budgets", "AWSBudgetServiceGateway", "DeleteBudget", { BudgetName: name }, "1.1", "us-east-1");
-      notifySuccess(`Deleted budget ${name}`);
-      qc.invalidateQueries({ queryKey: ["billing", "budgets"] });
-    } catch (e) {
-      notifyError("Delete budget failed", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const activeErr = view === "cost-explorer" ? ceQ.error : view === "budgets" ? budgetsQ.error : ftQ.error;
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Estimated cost analytics, budgets, and Free Tier usage (global — us-east-1)."
-        actions={
-          view === "budgets" ? (
-            <Button variant="primary" onClick={() => setCreateOpen(true)}>Create budget</Button>
-          ) : (
-            <Button iconName="refresh" onClick={() => qc.invalidateQueries({ queryKey: ["billing"] })}>Refresh</Button>
-          )
-        }
-      >
-        <SpaceBetween direction="horizontal" size="xs">
-          <ServiceIcon id="billing" size="sm" />
-          <span>{view === "cost-explorer" ? "Cost Explorer" : view === "budgets" ? "AWS Budgets" : "Free Tier Usage"}</span>
-        </SpaceBetween>
-      </Header>
-
       {activeErr && <AccessDeniedAlert error={activeErr} />}
 
       {view === "cost-explorer" && (
-        <SpaceBetween size="m">
+        <>
+          <Header
+            variant="h1"
+            info={<AwsInfoLink service="billing" view="cost-explorer" />}
+            description="Estimated cost analytics, budgets, and Free Tier usage (global — us-east-1)."
+            actions={<Button iconName="refresh" onClick={() => qc.invalidateQueries({ queryKey: ["billing"] })}>Refresh</Button>}
+          >
+            <SpaceBetween direction="horizontal" size="xs">
+              <ServiceIcon id="billing" size="sm" />
+              <span>Cost Explorer</span>
+            </SpaceBetween>
+          </Header>
           <Container>
             <KeyValuePairs
               columns={3}
@@ -177,58 +285,67 @@ export function BillingPage() {
               ]}
             />
           </Container>
-          <Table
-            loading={ceQ.isLoading}
-            items={groups.map((g, i) => ({ id: (g.Keys ?? [String(i)]).join("/"), key: (g.Keys ?? []).join(" / "), amount: g.Metrics?.UnblendedCost?.Amount || "0.00" }))}
-            trackBy="id"
-            empty={<Box textAlign="center" color="text-body-secondary">No billable resources detected yet.</Box>}
-            columnDefinitions={[
-              { id: "key", header: "Dimension", cell: (r) => r.key },
-              { id: "amt", header: "UnblendedCost (USD)", cell: (r) => `$${r.amount}` },
-            ]}
+          <Table<CostRow>
+            {...costCol.tableProps}
+            stickyHeader={false}
+            header={<Header variant="h2" counter={costCol.headerCounter}>Cost breakdown</Header>}
           />
-        </SpaceBetween>
+        </>
       )}
 
       {view === "budgets" && (
-        <Table
-          loading={budgetsQ.isLoading}
-          items={budgetsCol.pageItems}
-          trackBy="BudgetName"
-          filter={budgetsCol.filterControl("Filter budgets")}
-          pagination={budgetsCol.paginationControl()}
-          preferences={budgetsCol.preferencesControl()}
-          empty={<Box textAlign="center" color="text-body-secondary">No budgets configured.</Box>}
-          columnDefinitions={[
-            { id: "name", header: "Budget name", cell: (b) => b.BudgetName || "—" },
-            { id: "limit", header: "Limit", cell: (b) => `$${b.BudgetLimit?.Amount || "0.00"}` },
-            {
-              id: "progress",
-              header: "Actual vs Limit",
-              cell: (b) => {
-                const actual = parseFloat(b.CalculatedSpend?.ActualSpend?.Amount || "0");
-                const lim = Math.max(0.01, parseFloat(b.BudgetLimit?.Amount || "1"));
-                const pct = Math.min(100, Math.round((actual / lim) * 100));
-                return <ProgressBar value={pct} description={`$${actual.toFixed(2)} / $${lim.toFixed(2)}`} status={actual > lim ? "error" : "in-progress"} />;
-              },
-            },
-            { id: "actions", header: "Actions", cell: (b) => b.BudgetName ? <Button disabled={busy} onClick={() => void handleDeleteBudget(b.BudgetName!)}>Delete</Button> : null },
-          ]}
+        <Table<BudgetRow>
+          {...budgetsCol.tableProps}
+          stickyHeader={false}
+          header={
+            <Header
+              variant="h1"
+              counter={budgetsCol.headerCounter}
+              info={<AwsInfoLink service="billing" view="budgets" />}
+              description="Estimated cost analytics, budgets, and Free Tier usage (global — us-east-1)."
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" onClick={() => qc.invalidateQueries({ queryKey: ["billing"] })} />
+                  <ButtonDropdown
+                    disabled={budgetsCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteBudgetsModal([...budgetsCol.selectedItems]);
+                    }}
+                    items={[{ id: "delete", text: budgetsCol.selectedItems.length > 1 ? `Delete (${budgetsCol.selectedItems.length})` : "Delete" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
+                  <Button variant="primary" onClick={() => setCreateOpen(true)}>Create budget</Button>
+                </SpaceBetween>
+              }
+            >
+              <SpaceBetween direction="horizontal" size="xs">
+                <ServiceIcon id="billing" size="sm" />
+                <span>AWS Budgets</span>
+              </SpaceBetween>
+            </Header>
+          }
         />
       )}
 
       {view === "free-tier" && (
-        <Table
-          loading={ftQ.isLoading}
-          items={ftQ.data?.freeTierUsages ?? []}
-          trackBy="usageType"
-          empty={<Box textAlign="center" color="text-body-secondary">No Free Tier usage reported.</Box>}
-          columnDefinitions={[
-            { id: "service", header: "Service", cell: (u) => u.service || "—" },
-            { id: "usage", header: "Usage type", cell: (u) => u.usageType || "—" },
-            { id: "actual", header: "Actual", cell: (u) => `${u.actualUsageAmount ?? 0} ${u.unit || ""}` },
-            { id: "limit", header: "Monthly limit", cell: (u) => `${u.limit ?? 0} ${u.unit || ""}` },
-          ]}
+        <Table<FreeTierRow>
+          {...ftCol.tableProps}
+          stickyHeader={false}
+          header={
+            <Header
+              variant="h1"
+              counter={ftCol.headerCounter}
+              info={<AwsInfoLink service="billing" view="free-tier" />}
+              description="Estimated cost analytics, budgets, and Free Tier usage (global — us-east-1)."
+              actions={<Button iconName="refresh" onClick={() => qc.invalidateQueries({ queryKey: ["billing"] })}>Refresh</Button>}
+            >
+              <SpaceBetween direction="horizontal" size="xs">
+                <ServiceIcon id="billing" size="sm" />
+                <span>Free Tier Usage</span>
+              </SpaceBetween>
+            </Header>
+          }
         />
       )}
 
@@ -252,6 +369,34 @@ export function BillingPage() {
           </SpaceBetween>
         </Modal>
       )}
+
+      <AwsConfirmDeleteModal
+        visible={deleteBudgetsModal !== null}
+        title={`Delete budget${(deleteBudgetsModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="budget"
+        resourceNames={(deleteBudgetsModal ?? []).map((b) => b.BudgetName || "")}
+        confirmWord={(deleteBudgetsModal?.length ?? 0) === 1 ? deleteBudgetsModal![0].BudgetName || "delete" : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteBudgetsModal(null)}
+        onConfirm={async () => {
+          const items = deleteBudgetsModal ?? [];
+          if (items.length === 0) return;
+          setBusy(true);
+          try {
+            for (const b of items) {
+              if (b.BudgetName) await awsJson("budgets", "AWSBudgetServiceGateway", "DeleteBudget", { BudgetName: b.BudgetName }, "1.1", "us-east-1");
+            }
+            notifySuccess(`Deleted ${items.length} budget(s)`);
+            budgetsCol.setSelectedItems([]);
+            setDeleteBudgetsModal(null);
+            qc.invalidateQueries({ queryKey: ["billing", "budgets"] });
+          } catch (e) {
+            notifyError("Delete budget failed", e instanceof Error ? e.message : String(e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </SpaceBetween>
   );
 }

@@ -1,18 +1,27 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
+import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import { awsRest } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface ShareRow {
@@ -23,10 +32,11 @@ interface ShareRow {
 }
 
 export function RAMPage() {
-  const { route, activeRegion } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const owner = route.view === "shared-with-me" ? "OTHER-ACCOUNTS" : "SELF";
+  useLayoutContentType("table");
 
   const q = useQuery({
     queryKey: ["ram", owner, activeRegion],
@@ -36,17 +46,65 @@ export function RAMPage() {
       parseJson: true,
     }),
   });
-  const col = useResourceCollection({
+
+  const selectRef = useRef<((items: readonly ShareRow[]) => void) | null>(null);
+  const columns = useMemo<AwsColumnDef<ShareRow>[]>(
+    () => [
+      { id: "name", header: "Share name", alwaysVisible: true, sortValue: (s) => s.name, cell: (s) => <Link onFollow={() => selectRef.current?.([s])}>{s.name}</Link> },
+      { id: "owner", header: "Owner account", sortValue: (s) => s.owningAccountId, cell: (s) => <AwsCopyableValue value={s.owningAccountId} copyLabel="Owner account ID" /> },
+      { id: "status", header: "Status", sortValue: (s) => s.status, cell: (s) => <StatusIndicator type="success">{s.status}</StatusIndicator> },
+      { id: "arn", header: "ARN", defaultVisible: false, sortValue: (s) => s.resourceShareArn, cell: (s) => <AwsCopyableValue value={s.resourceShareArn} copyLabel="Share ARN" /> },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<ShareRow>({
     items: q.data?.resourceShares ?? [],
-    filterText: (s) => `${s.name} ${s.resourceShareArn} ${s.owningAccountId}`,
+    columnDefinitions: columns,
+    trackBy: (s) => s.resourceShareArn,
+    storageKey: `ram.${owner}`,
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter resource shares",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Share name", getValue: (s) => s.name },
+      { key: "owner", propertyLabel: "Owner account", getValue: (s) => s.owningAccountId },
+      { key: "status", propertyLabel: "Status", getValue: (s) => s.status },
+    ],
     resetKey: `${activeRegion}:${owner}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No resource shares",
+    emptySubtitle: "No resource shares found.",
+    tableLabel: "RAM resource shares",
   });
+  selectRef.current = col.setSelectedItems;
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteModal, setDeleteModal] = useState<ShareRow[] | null>(null);
   const [name, setName] = useState("");
   const [resourceArn, setResourceArn] = useState("");
   const [principal, setPrincipal] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (col.selectedItems.length !== 1) { clearSplitPanel(); return; }
+    const s = col.selectedItems[0];
+    setSplitPanel({
+      header: `Resource share: ${s.name}`,
+      content: (
+        <KeyValuePairs
+          columns={2}
+          items={[
+            { label: "Share name", value: s.name },
+            { label: "Status", value: <StatusIndicator type="success">{s.status}</StatusIndicator> },
+            { label: "Owner account", value: <AwsCopyableValue value={s.owningAccountId} copyLabel="Owner account ID" /> },
+            { label: "Share ARN", value: <AwsCopyableValue value={s.resourceShareArn} copyLabel="Share ARN" /> },
+          ]}
+        />
+      ),
+    });
+  }, [col.selectedItems, setSplitPanel, clearSplitPanel]);
 
   const handleCreate = async () => {
     setBusy(true);
@@ -71,59 +129,45 @@ export function RAMPage() {
     }
   };
 
-  const handleDelete = async (shareArn: string) => {
-    setBusy(true);
-    try {
-      await awsRest("ram", "DeleteResourceShare", "DELETE", `/deleteresourceshare?resourceShareArn=${encodeURIComponent(shareArn)}`, { region: activeRegion });
-      notifySuccess("Deleted resource share");
-      qc.invalidateQueries({ queryKey: ["ram"] });
-    } catch (e) {
-      notifyError("Delete share failed", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Share Subnets and Transit Gateways across accounts, OUs, and Organizations."
-        actions={
-          <SpaceBetween direction="horizontal" size="xs">
-            <Button iconName="refresh" onClick={() => void q.refetch()}>Refresh</Button>
-            {owner === "SELF" && <Button variant="primary" onClick={() => setCreateOpen(true)}>Create resource share</Button>}
-          </SpaceBetween>
-        }
-      >
-        <SpaceBetween direction="horizontal" size="xs">
-          <ServiceIcon id="ram" size="sm" />
-          <span>{owner === "SELF" ? "RAM: Shared by me" : "RAM: Shared with me"}</span>
-        </SpaceBetween>
-      </Header>
-
       {q.error && <AccessDeniedAlert error={q.error} />}
 
-      <Table
-        loading={q.isLoading}
-        items={col.pageItems}
-        trackBy="resourceShareArn"
-        filter={col.filterControl("Filter resource shares")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        empty={<Box textAlign="center" color="text-body-secondary">No resource shares found.</Box>}
-        columnDefinitions={[
-          { id: "name", header: "Share name", cell: (s) => s.name },
-          { id: "owner", header: "Owner account", cell: (s) => s.owningAccountId },
-          { id: "status", header: "Status", cell: (s) => <StatusIndicator type="success">{s.status}</StatusIndicator> },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (s) => owner === "SELF" ? (
-              <Button disabled={busy} onClick={() => void handleDelete(s.resourceShareArn)}>Delete</Button>
-            ) : null,
-          },
-        ]}
+      <Table<ShareRow>
+        {...col.tableProps}
+        stickyHeader={false}
+        header={
+          <Header
+            variant="h1"
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="ram" view={route.view || "shared-by-me"} />}
+            description="Share Subnets and Transit Gateways across accounts, OUs, and Organizations."
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" onClick={() => void q.refetch()}>Refresh</Button>
+                {owner === "SELF" && (
+                  <>
+                    <ButtonDropdown
+                      disabled={col.selectedItems.length === 0 || busy}
+                      onItemClick={({ detail }) => {
+                        if (detail.id === "delete") setDeleteModal([...col.selectedItems]);
+                      }}
+                      items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" }]}
+                    >
+                      Actions
+                    </ButtonDropdown>
+                    <Button variant="primary" onClick={() => setCreateOpen(true)}>Create resource share</Button>
+                  </>
+                )}
+              </SpaceBetween>
+            }
+          >
+            <SpaceBetween direction="horizontal" size="xs">
+              <ServiceIcon id="ram" size="sm" />
+              <span>{owner === "SELF" ? "RAM: Shared by me" : "RAM: Shared with me"}</span>
+            </SpaceBetween>
+          </Header>
+        }
       />
 
       {createOpen && (
@@ -147,6 +191,34 @@ export function RAMPage() {
           </SpaceBetween>
         </Modal>
       )}
+
+      <AwsConfirmDeleteModal
+        visible={deleteModal !== null}
+        title={`Delete resource share${(deleteModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="resource share"
+        resourceNames={(deleteModal ?? []).map((s) => s.name)}
+        confirmWord={(deleteModal?.length ?? 0) === 1 ? deleteModal![0].name : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteModal(null)}
+        onConfirm={async () => {
+          const items = deleteModal ?? [];
+          if (items.length === 0) return;
+          setBusy(true);
+          try {
+            for (const s of items) {
+              await awsRest("ram", "DeleteResourceShare", "DELETE", `/deleteresourceshare?resourceShareArn=${encodeURIComponent(s.resourceShareArn)}`, { region: activeRegion });
+            }
+            notifySuccess(`Deleted ${items.length} resource share(s)`);
+            col.setSelectedItems([]);
+            setDeleteModal(null);
+            qc.invalidateQueries({ queryKey: ["ram"] });
+          } catch (e) {
+            notifyError("Delete share failed", e instanceof Error ? e.message : String(e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </SpaceBetween>
   );
 }

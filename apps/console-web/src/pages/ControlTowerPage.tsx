@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Badge from "@cloudscape-design/components/badge";
@@ -21,32 +21,53 @@ import {
   toggleCTControl,
 } from "../api";
 import { awsRest } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+
+interface CTControlRow {
+  identifier: string;
+  name: string;
+  behavior: string;
+  severity: string;
+}
+
+interface CTFindingRow {
+  control_name: string;
+  account_id: string;
+  resource_id: string;
+  status: string;
+  message: string;
+}
 
 export function ControlTowerPage() {
   const qc = useQueryClient();
-  const { route, navigate } = useConsole();
+  const { route, navigate, setSplitPanel, clearSplitPanel } = useConsole();
   const q = useQuery({ queryKey: ["controltower"], queryFn: fetchCTOverview });
   const activeView = route.view || "dashboard";
+  useLayoutContentType("default");
   const [behaviorFilter, setBehaviorFilter] = useState("ALL");
-  const filteredCatalog = (q.data?.catalog ?? []).filter((c) => behaviorFilter === "ALL" || c.behavior === behaviorFilter);
-  const ctrlCol = useResourceCollection({
-    items: filteredCatalog,
-    filterText: (c) => `${c.identifier} ${c.name} ${c.behavior} ${c.severity}`,
-    resetKey: behaviorFilter,
-  });
-  const findingCol = useResourceCollection({
-    items: q.data?.findings ?? [],
-    filterText: (f) => `${f.control_name} ${f.account_id} ${f.resource_id} ${f.status} ${f.message}`,
-  });
   const [err, setErr] = useState("");
   const [targetOU, setTargetOU] = useState("");
   const [factoryOpen, setFactoryOpen] = useState(false);
   const [acctName, setAcctName] = useState("");
   const [acctEmail, setAcctEmail] = useState("");
   const [confirmDeleteLZ, setConfirmDeleteLZ] = useState(false);
+
+  const data = q.data;
+  const lz = data?.landing_zone;
+  const selectedOU = targetOU || lz?.sandbox_ou_id || "";
+  const enabledControls = useMemo(() => data?.enabled_controls ?? [], [data?.enabled_controls]);
+  const filteredCatalog = useMemo(
+    () => (data?.catalog ?? []).filter((c) => behaviorFilter === "ALL" || c.behavior === behaviorFilter),
+    [data?.catalog, behaviorFilter],
+  );
 
   const refresh = async () => {
     await qc.invalidateQueries({ queryKey: ["controltower"] });
@@ -66,6 +87,135 @@ export function ControlTowerPage() {
     }
   };
 
+  const ctrlColumns = useMemo<AwsColumnDef<CTControlRow>[]>(
+    () => [
+      { id: "name", header: "Control", alwaysVisible: true, sortValue: (c) => c.name, cell: (c) => <ResourceLabel type="guardrail" name={c.name} subtext={c.identifier} /> },
+      { id: "behavior", header: "Behavior", width: 130, sortValue: (c) => c.behavior, cell: (c) => <Badge color={c.behavior === "PREVENTIVE" ? "blue" : "grey"}>{c.behavior}</Badge> },
+      { id: "severity", header: "Severity", width: 100, sortValue: (c) => c.severity, cell: (c) => <Badge color={c.severity === "HIGH" ? "red" : "blue"}>{c.severity}</Badge> },
+      {
+        id: "status",
+        header: "Status",
+        width: 110,
+        sortValue: (c) => (enabledControls.some((ec) => ec.controlIdentifier === c.identifier && ec.target_ou_id === selectedOU) ? "Enabled" : "Disabled"),
+        cell: (c) => {
+          const on = enabledControls.some((ec) => ec.controlIdentifier === c.identifier && ec.target_ou_id === selectedOU);
+          return on ? <StatusIndicator type="success">Enabled</StatusIndicator> : <StatusIndicator type="stopped">Disabled</StatusIndicator>;
+        },
+      },
+      {
+        id: "actions",
+        header: "Action",
+        width: 110,
+        cell: (c) => {
+          const on = enabledControls.some((ec) => ec.controlIdentifier === c.identifier && ec.target_ou_id === selectedOU);
+          return on ? (
+            <Button onClick={() => run(() => toggleCTControl("disable", c.identifier, selectedOU))}>Disable</Button>
+          ) : (
+            <Button variant="primary" onClick={() => run(() => toggleCTControl("enable", c.identifier, selectedOU))}>Enable</Button>
+          );
+        },
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [enabledControls, selectedOU],
+  );
+
+  const findingColumns = useMemo<AwsColumnDef<CTFindingRow>[]>(
+    () => [
+      { id: "control", header: "Control", alwaysVisible: true, sortValue: (f) => f.control_name, cell: (f) => <ResourceLabel type="guardrail" name={f.control_name} /> },
+      { id: "account", header: "Account", sortValue: (f) => f.account_id, cell: (f) => <AwsCopyableValue value={f.account_id} copyLabel="Account ID" /> },
+      { id: "resource", header: "Resource", sortValue: (f) => f.resource_id, cell: (f) => <AwsCopyableValue value={f.resource_id} copyLabel="Resource ID" /> },
+      {
+        id: "status",
+        header: "Status",
+        sortValue: (f) => f.status,
+        cell: (f) => <StatusIndicator type={f.status === "COMPLIANT" ? "success" : "error"}>{f.status}</StatusIndicator>,
+      },
+      { id: "msg", header: "Detail", sortValue: (f) => f.message, cell: (f) => f.message },
+    ],
+    [],
+  );
+
+  const ctrlCol = useAwsCollection<CTControlRow>({
+    items: filteredCatalog,
+    columnDefinitions: ctrlColumns,
+    trackBy: (c) => c.identifier,
+    storageKey: "controltower.controls",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter controls",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Control", getValue: (c) => c.name },
+      { key: "identifier", propertyLabel: "Identifier", getValue: (c) => c.identifier },
+      { key: "behavior", propertyLabel: "Behavior", getValue: (c) => c.behavior },
+      { key: "severity", propertyLabel: "Severity", getValue: (c) => c.severity },
+    ],
+    resetKey: behaviorFilter,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No controls",
+    emptySubtitle: "No matching controls found.",
+    tableLabel: "Control Tower guardrails",
+  });
+
+  const findingCol = useAwsCollection<CTFindingRow>({
+    items: (data?.findings ?? []) as CTFindingRow[],
+    columnDefinitions: findingColumns,
+    trackBy: (f) => `${f.control_name}:${f.account_id}:${f.resource_id}`,
+    storageKey: "controltower.findings",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter findings",
+    filteringProperties: [
+      { key: "control", propertyLabel: "Control", getValue: (f) => f.control_name },
+      { key: "account", propertyLabel: "Account", getValue: (f) => f.account_id },
+      { key: "status", propertyLabel: "Status", getValue: (f) => f.status },
+    ],
+    resetKey: activeView,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No findings",
+    emptySubtitle: "No detective guardrail findings yet.",
+    tableLabel: "Compliance findings",
+  });
+
+  useEffect(() => {
+    if (activeView === "controls" && ctrlCol.selectedItems.length === 1) {
+      const c = ctrlCol.selectedItems[0];
+      setSplitPanel({
+        header: `Control: ${c.name}`,
+        content: (
+          <KeyValuePairs
+            columns={2}
+            items={[
+              { label: "Identifier", value: <AwsCopyableValue value={c.identifier} copyLabel="Control identifier" /> },
+              { label: "Behavior", value: c.behavior },
+              { label: "Severity", value: c.severity },
+            ]}
+          />
+        ),
+      });
+    } else if (activeView === "findings" && findingCol.selectedItems.length === 1) {
+      const f = findingCol.selectedItems[0];
+      setSplitPanel({
+        header: `Finding: ${f.control_name}`,
+        content: (
+          <KeyValuePairs
+            columns={2}
+            items={[
+              { label: "Account", value: <AwsCopyableValue value={f.account_id} copyLabel="Account ID" /> },
+              { label: "Resource", value: <AwsCopyableValue value={f.resource_id} copyLabel="Resource ID" /> },
+              { label: "Status", value: f.status },
+              { label: "Detail", value: f.message },
+            ]}
+          />
+        ),
+      });
+    } else {
+      clearSplitPanel();
+    }
+  }, [activeView, ctrlCol.selectedItems, findingCol.selectedItems, setSplitPanel, clearSplitPanel]);
+
   if (q.isLoading) return <Box padding="l">Loading Control Tower…</Box>;
   if (q.isError) {
     return (
@@ -79,8 +229,7 @@ export function ControlTowerPage() {
       </Container>
     );
   }
-  const data = q.data;
-  if (!data || !data.landing_zone) {
+  if (!data || !lz) {
     return (
       <Container header={<Header variant="h1">Control Tower</Header>}>
         <SpaceBetween size="m">
@@ -94,9 +243,7 @@ export function ControlTowerPage() {
     );
   }
 
-  const lz = data.landing_zone;
   const ouOptions = (data.ous || []).map((o) => ({ label: `${o.Name} (${o.Id})`, value: o.Id }));
-  const selectedOU = targetOU || lz.sandbox_ou_id;
 
   return (
     <SpaceBetween size="l">
@@ -105,6 +252,7 @@ export function ControlTowerPage() {
         header={
           <Header
             variant="h1"
+            info={<AwsInfoLink service="controltower" view={activeView} />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button variant={activeView === "dashboard" ? "primary" : "normal"} onClick={() => navigate("controltower", "dashboard")}>
@@ -141,102 +289,51 @@ export function ControlTowerPage() {
           items={[
             { label: "Status", value: <StatusIndicator type="success">{lz.status}</StatusIndicator> },
             { label: "Version", value: lz.version },
-            { label: "Security OU", value: lz.security_ou_id },
-            { label: "Sandbox OU", value: lz.sandbox_ou_id },
+            { label: "Security OU", value: <AwsCopyableValue value={lz.security_ou_id} copyLabel="Security OU ID" /> },
+            { label: "Sandbox OU", value: <AwsCopyableValue value={lz.sandbox_ou_id} copyLabel="Sandbox OU ID" /> },
           ]}
         />
       </Container>
 
       {(activeView === "dashboard" || activeView === "controls") && (
-      <Table
-        wrapLines
-        header={
-          <Header
-            counter={`(${ctrlCol.filteredItems.length}/${data.catalog.length})`}
-            actions={
-              <SpaceBetween direction="horizontal" size="xs">
-                <Select
-                  selectedOption={{ value: behaviorFilter, label: behaviorFilter === "ALL" ? "All behaviors" : behaviorFilter }}
-                  onChange={({ detail }) => setBehaviorFilter(detail.selectedOption.value || "ALL")}
-                  options={[
-                    { value: "ALL", label: "All behaviors" },
-                    { value: "PREVENTIVE", label: "PREVENTIVE" },
-                    { value: "DETECTIVE", label: "DETECTIVE" },
-                  ]}
-                />
-                <Select
-                  options={ouOptions}
-                  selectedOption={ouOptions.find((o) => o.value === selectedOU) ?? null}
-                  onChange={({ detail }) => setTargetOU(detail.selectedOption.value || "")}
-                />
-              </SpaceBetween>
-            }
-          >
-            Guardrails
-          </Header>
-        }
-        filter={ctrlCol.filterControl("Filter controls")}
-        pagination={ctrlCol.paginationControl()}
-        preferences={ctrlCol.preferencesControl()}
-        items={ctrlCol.pageItems}
-        columnDefinitions={[
-          { id: "name", header: "Control", cell: (c) => <ResourceLabel type="guardrail" name={c.name} subtext={c.identifier} /> },
-          { id: "behavior", header: "Behavior", width: 130, cell: (c) => <Badge color={c.behavior === "PREVENTIVE" ? "blue" : "grey"}>{c.behavior}</Badge> },
-          { id: "severity", header: "Severity", width: 100, cell: (c) => <Badge color={c.severity === "HIGH" ? "red" : "blue"}>{c.severity}</Badge> },
-          {
-            id: "status",
-            header: "Status",
-            width: 110,
-            cell: (c) => {
-              const on = data.enabled_controls.some(
-                (ec) => ec.controlIdentifier === c.identifier && ec.target_ou_id === selectedOU
-              );
-              return on ? <StatusIndicator type="success">Enabled</StatusIndicator> : <StatusIndicator type="stopped">Disabled</StatusIndicator>;
-            },
-          },
-          {
-            id: "actions",
-            header: "Action",
-            width: 110,
-            cell: (c) => {
-              const on = data.enabled_controls.some(
-                (ec) => ec.controlIdentifier === c.identifier && ec.target_ou_id === selectedOU
-              );
-              return on ? (
-                <Button onClick={() => run(() => toggleCTControl("disable", c.identifier, selectedOU))}>Disable</Button>
-              ) : (
-                <Button variant="primary" onClick={() => run(() => toggleCTControl("enable", c.identifier, selectedOU))}>Enable</Button>
-              );
-            },
-          },
-        ]}
-      />
+        <Table<CTControlRow>
+          {...ctrlCol.tableProps}
+          stickyHeader={false}
+          wrapLines
+          header={
+            <Header
+              counter={ctrlCol.headerCounter}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Select
+                    selectedOption={{ value: behaviorFilter, label: behaviorFilter === "ALL" ? "All behaviors" : behaviorFilter }}
+                    onChange={({ detail }) => setBehaviorFilter(detail.selectedOption.value || "ALL")}
+                    options={[
+                      { value: "ALL", label: "All behaviors" },
+                      { value: "PREVENTIVE", label: "PREVENTIVE" },
+                      { value: "DETECTIVE", label: "DETECTIVE" },
+                    ]}
+                  />
+                  <Select
+                    options={ouOptions}
+                    selectedOption={ouOptions.find((o) => o.value === selectedOU) ?? null}
+                    onChange={({ detail }) => setTargetOU(detail.selectedOption.value || "")}
+                  />
+                </SpaceBetween>
+              }
+            >
+              Guardrails
+            </Header>
+          }
+        />
       )}
 
       {(activeView === "dashboard" || activeView === "findings") && (
-      <Table
-        header={<Header counter={`(${findingCol.filteredItems.length}/${data.findings.length})`}>Compliance Findings</Header>}
-        filter={findingCol.filterControl("Filter findings")}
-        pagination={findingCol.paginationControl()}
-        preferences={findingCol.preferencesControl()}
-        items={findingCol.pageItems}
-        empty={<Box textAlign="center">No detective guardrail findings yet.</Box>}
-        columnDefinitions={[
-          { id: "control", header: "Control", cell: (f) => <ResourceLabel type="guardrail" name={f.control_name} /> },
-          { id: "account", header: "Account", cell: (f) => f.account_id },
-          { id: "resource", header: "Resource", cell: (f) => f.resource_id },
-          {
-            id: "status",
-            header: "Status",
-            cell: (f) => (
-              <StatusIndicator type={f.status === "COMPLIANT" ? "success" : "error"}>
-                {f.status}
-              </StatusIndicator>
-            ),
-          },
-          { id: "msg", header: "Detail", cell: (f) => f.message },
-        ]}
-      />
+        <Table<CTFindingRow>
+          {...findingCol.tableProps}
+          stickyHeader={false}
+          header={<Header counter={findingCol.headerCounter}>Compliance Findings</Header>}
+        />
       )}
 
       <Modal

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Badge from "@cloudscape-design/components/badge";
@@ -25,8 +25,14 @@ import {
   updateSCPAttachment,
 } from "../api";
 import { awsJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function OrganizationsPage() {
@@ -34,6 +40,7 @@ export function OrganizationsPage() {
   const { route, navigate, setSplitPanel, clearSplitPanel } = useConsole();
   const q = useQuery({ queryKey: ["organizations"], queryFn: fetchOrgsOverview });
   const activeView = route.view === "policies" ? "policies" : route.view === "hierarchy" ? "hierarchy" : route.view === "delegated" ? "delegated" : "accounts";
+  useLayoutContentType("default");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const lastDeepLinkRef = useRef<string | null>(null);
 
@@ -138,17 +145,148 @@ export function OrganizationsPage() {
       });
     }
   }, [selectedId, activeView, q.data, setSplitPanel, clearSplitPanel]);
-  const acctCol = useResourceCollection({
+  const masterAcctId = q.data?.organization?.MasterAccountId;
+  const acctColumns = useMemo<AwsColumnDef<{ id: string; name: string; email: string; parent_id: string; status: string }>[]>(
+    () => [
+      { id: "id", header: "Account ID", alwaysVisible: true, sortValue: (a) => a.id, cell: (a) => <ResourceLabel type="account"><AwsCopyableValue value={a.id} copyLabel="Account ID" /></ResourceLabel> },
+      { id: "name", header: "Name", sortValue: (a) => a.name, cell: (a) => a.name },
+      { id: "email", header: "Email", sortValue: (a) => a.email, cell: (a) => a.email },
+      { id: "parent", header: "Parent", sortValue: (a) => a.parent_id, cell: (a) => <AwsCopyableValue value={a.parent_id} copyLabel="Parent ID" /> },
+      { id: "status", header: "Status", sortValue: (a) => a.status, cell: (a) => <StatusIndicator type={a.status === "SUSPENDED" ? "stopped" : "success"}>{a.status}</StatusIndicator> },
+      {
+        id: "actions",
+        header: "Actions",
+        cell: (a) => (
+          <SpaceBetween direction="horizontal" size="xs">
+            <Button onClick={() => { setMoveAcct(a.id); setMoveTarget(a.parent_id); }}>
+              Move
+            </Button>
+            <Button onClick={() => setTagRes({ id: a.id, key: "", val: "" })}>
+              Tag
+            </Button>
+            {a.id !== masterAcctId && a.status !== "SUSPENDED" && (
+              <Button onClick={() => setConfirmAction({ title: `Close account ${a.id}`, message: `Are you sure you want to close account ${a.name} (${a.id})? Its status will become SUSPENDED.`, fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "CloseAccount", { AccountId: a.id }, "1.1") })}>
+                Close
+              </Button>
+            )}
+          </SpaceBetween>
+        ),
+      },
+    ],
+    [masterAcctId],
+  );
+  const ouColumns = useMemo<AwsColumnDef<{ id: string; name: string; parent_id: string }>[]>(
+    () => [
+      { id: "id", header: "OU ID", alwaysVisible: true, sortValue: (o) => o.id, cell: (o) => <ResourceLabel type="ou"><AwsCopyableValue value={o.id} copyLabel="OU ID" /></ResourceLabel> },
+      { id: "name", header: "Name", sortValue: (o) => o.name, cell: (o) => o.name },
+      { id: "parent", header: "Parent", sortValue: (o) => o.parent_id, cell: (o) => o.parent_id },
+      {
+        id: "actions",
+        header: "Actions",
+        cell: (o) => (
+          <SpaceBetween direction="horizontal" size="xs">
+            <Button onClick={() => setRenameOU({ id: o.id, name: o.name })}>Rename</Button>
+            <Button onClick={() => setTagRes({ id: o.id, key: "", val: "" })}>Tag</Button>
+            <Button onClick={() => setConfirmAction({ title: `Delete OU ${o.name}`, message: `Are you sure you want to delete organizational unit ${o.name} (${o.id})?`, fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "DeleteOrganizationalUnit", { OrganizationalUnitId: o.id }, "1.1") })}>Delete</Button>
+          </SpaceBetween>
+        ),
+      },
+    ],
+    [],
+  );
+  const orgAttachments = q.data?.attachments ?? [];
+  const orgRootId = q.data?.roots?.[0]?.Id ?? "";
+  type PolicyRow = { PolicySummary: { Id: string; Name: string; Type?: string; AwsManaged?: boolean; Description?: string }; Content?: string };
+  const scpColumns = useMemo<AwsColumnDef<PolicyRow>[]>(
+    () => [
+      { id: "id", header: "Policy ID", alwaysVisible: true, sortValue: (p) => p.PolicySummary.Id, cell: (p) => <ResourceLabel type="scp"><AwsCopyableValue value={p.PolicySummary.Id} copyLabel="Policy ID" /></ResourceLabel> },
+      { id: "name", header: "Name", sortValue: (p) => p.PolicySummary.Name, cell: (p) => p.PolicySummary.Name },
+      { id: "managed", header: "Managed", sortValue: (p) => (p.PolicySummary.AwsManaged ? "AWS" : "Customer"), cell: (p) => (p.PolicySummary.AwsManaged ? "AWS" : "Customer") },
+      {
+        id: "targets",
+        header: "Attached Targets",
+        cell: (p) => {
+          const tids = orgAttachments.filter((a) => a.policy_id === p.PolicySummary.Id).map((a) => a.target_id);
+          return tids.length ? tids.join(", ") : "None";
+        },
+      },
+      {
+        id: "actions",
+        header: "Actions",
+        cell: (p) => (
+          <SpaceBetween direction="horizontal" size="xs">
+            <Button onClick={() => { setAttachPolicy(p.PolicySummary.Id); setAttachTarget(orgRootId); }}>
+              Manage
+            </Button>
+            {!p.PolicySummary.AwsManaged && (
+              <>
+                <Button onClick={() => setEditScp({ id: p.PolicySummary.Id, name: p.PolicySummary.Name, description: p.PolicySummary.Description || "", content: p.Content || "{}" })}>
+                  Edit
+                </Button>
+                <Button onClick={() => setConfirmAction({ title: `Delete SCP ${p.PolicySummary.Name}`, message: `Are you sure you want to delete SCP ${p.PolicySummary.Name} (${p.PolicySummary.Id})?`, fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "DeletePolicy", { PolicyId: p.PolicySummary.Id }, "1.1") })}>
+                  Delete
+                </Button>
+              </>
+            )}
+          </SpaceBetween>
+        ),
+      },
+    ],
+    [orgAttachments, orgRootId],
+  );
+  const acctCol = useAwsCollection({
     items: q.data?.accounts ?? [],
-    filterText: (a) => `${a.id} ${a.name} ${a.email} ${a.parent_id} ${a.status}`,
+    columnDefinitions: acctColumns,
+    trackBy: (a) => a.id,
+    storageKey: "orgs.accounts",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter accounts",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Account ID", getValue: (a) => a.id },
+      { key: "name", propertyLabel: "Name", getValue: (a) => a.name },
+      { key: "email", propertyLabel: "Email", getValue: (a) => a.email },
+      { key: "status", propertyLabel: "Status", getValue: (a) => a.status },
+    ],
+    stickyHeader: false,
+    emptyTitle: "No accounts",
+    emptySubtitle: "No accounts in this organization.",
+    tableLabel: "Organization accounts",
   });
-  const ouCol = useResourceCollection({
+  const ouCol = useAwsCollection({
     items: q.data?.ous ?? [],
-    filterText: (o) => `${o.id} ${o.name} ${o.parent_id}`,
+    columnDefinitions: ouColumns,
+    trackBy: (o) => o.id,
+    storageKey: "orgs.ous",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter OUs",
+    filteringProperties: [
+      { key: "id", propertyLabel: "OU ID", getValue: (o) => o.id },
+      { key: "name", propertyLabel: "Name", getValue: (o) => o.name },
+    ],
+    stickyHeader: false,
+    emptyTitle: "No OUs",
+    emptySubtitle: "No organizational units created.",
+    tableLabel: "Organizational units",
   });
-  const scpCol = useResourceCollection({
-    items: q.data?.policies ?? [],
-    filterText: (p) => `${p.PolicySummary?.Id || ""} ${p.PolicySummary?.Name || ""} ${p.PolicySummary?.Type || ""}`,
+  const scpCol = useAwsCollection<PolicyRow>({
+    items: (q.data?.policies ?? []) as PolicyRow[],
+    columnDefinitions: scpColumns,
+    trackBy: (p) => p.PolicySummary.Id,
+    storageKey: "orgs.policies",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter policies",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Policy ID", getValue: (p) => p.PolicySummary?.Id },
+      { key: "name", propertyLabel: "Name", getValue: (p) => p.PolicySummary?.Name },
+      { key: "type", propertyLabel: "Type", getValue: (p) => p.PolicySummary?.Type },
+    ],
+    stickyHeader: false,
+    emptyTitle: "No policies",
+    emptySubtitle: "No service control policies found.",
+    tableLabel: "Service control policies",
   });
   const [err, setErr] = useState("");
   const [ouOpen, setOuOpen] = useState(false);
@@ -245,6 +383,7 @@ export function OrganizationsPage() {
         header={
           <Header
             variant="h1"
+            info={<AwsInfoLink service="organizations" view={activeView} />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button variant={activeView === "accounts" ? "primary" : "normal"} onClick={() => navigate("organizations", "accounts")}>
@@ -281,9 +420,13 @@ export function OrganizationsPage() {
 
       {activeView === "accounts" && (
       <Table
+        {...acctCol.tableProps}
+        stickyHeader={false}
+        selectedItems={data.accounts.filter((a) => a.id === selectedId)}
+        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id ?? null)}
         header={
           <Header
-            counter={`(${acctCol.filteredItems.length}/${data.accounts.length})`}
+            counter={acctCol.headerCounter}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button onClick={() => setOuOpen(true)}>Create OU</Button>
@@ -294,70 +437,16 @@ export function OrganizationsPage() {
             Accounts
           </Header>
         }
-        filter={acctCol.filterControl("Filter accounts")}
-        pagination={acctCol.paginationControl()}
-        preferences={acctCol.preferencesControl()}
-        selectionType="single"
-        trackBy="id"
-        selectedItems={data.accounts.filter((a) => a.id === selectedId)}
-        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id ?? null)}
-        items={acctCol.pageItems}
-        columnDefinitions={[
-          { id: "id", header: "Account ID", cell: (a) => <ResourceLabel type="account" name={a.id} /> },
-          { id: "name", header: "Name", cell: (a) => a.name },
-          { id: "email", header: "Email", cell: (a) => a.email },
-          { id: "parent", header: "Parent", cell: (a) => a.parent_id },
-          { id: "status", header: "Status", cell: (a) => <StatusIndicator type={a.status === "SUSPENDED" ? "stopped" : "success"}>{a.status}</StatusIndicator> },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (a) => (
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button onClick={() => { setMoveAcct(a.id); setMoveTarget(a.parent_id); }}>
-                  Move
-                </Button>
-                <Button onClick={() => setTagRes({ id: a.id, key: "", val: "" })}>
-                  Tag
-                </Button>
-                {a.id !== data.organization?.MasterAccountId && a.status !== "SUSPENDED" && (
-                  <Button onClick={() => setConfirmAction({ title: `Close account ${a.id}`, message: `Are you sure you want to close account ${a.name} (${a.id})? Its status will become SUSPENDED.`, fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "CloseAccount", { AccountId: a.id }, "1.1") })}>
-                    Close
-                  </Button>
-                )}
-              </SpaceBetween>
-            ),
-          },
-        ]}
       />
       )}
 
       {activeView === "accounts" && (
       <Table
-        header={<Header counter={`(${ouCol.filteredItems.length}/${data.ous.length})`}>Organizational Units</Header>}
-        filter={ouCol.filterControl("Filter OUs")}
-        pagination={ouCol.paginationControl()}
-        preferences={ouCol.preferencesControl()}
-        selectionType="single"
-        trackBy="id"
+        {...ouCol.tableProps}
+        stickyHeader={false}
         selectedItems={data.ous.filter((o) => o.id === selectedId)}
         onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id ?? null)}
-        items={ouCol.pageItems}
-        columnDefinitions={[
-          { id: "id", header: "OU ID", cell: (o) => <ResourceLabel type="ou" name={o.id} /> },
-          { id: "name", header: "Name", cell: (o) => o.name },
-          { id: "parent", header: "Parent", cell: (o) => o.parent_id },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (o) => (
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button onClick={() => setRenameOU({ id: o.id, name: o.name })}>Rename</Button>
-                <Button onClick={() => setTagRes({ id: o.id, key: "", val: "" })}>Tag</Button>
-                <Button onClick={() => setConfirmAction({ title: `Delete OU ${o.name}`, message: `Are you sure you want to delete organizational unit ${o.name} (${o.id})?`, fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "DeleteOrganizationalUnit", { OrganizationalUnitId: o.id }, "1.1") })}>Delete</Button>
-              </SpaceBetween>
-            ),
-          },
-        ]}
+        header={<Header counter={ouCol.headerCounter}>Organizational Units</Header>}
       />
       )}
 
@@ -488,56 +577,18 @@ export function OrganizationsPage() {
 
       {activeView === "policies" && (
       <Table
+        {...scpCol.tableProps}
+        stickyHeader={false}
+        selectedItems={data.policies.filter((p) => p.PolicySummary.Id === selectedId)}
+        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.PolicySummary.Id ?? null)}
         header={
           <Header
-            counter={`(${scpCol.filteredItems.length}/${data.policies.length})`}
+            counter={scpCol.headerCounter}
             actions={<Button variant="primary" onClick={() => setScpOpen(true)}>Create SCP</Button>}
           >
             Service Control Policies
           </Header>
         }
-        filter={scpCol.filterControl("Filter policies")}
-        pagination={scpCol.paginationControl()}
-        preferences={scpCol.preferencesControl()}
-        selectionType="single"
-        trackBy={(p) => p.PolicySummary.Id}
-        selectedItems={data.policies.filter((p) => p.PolicySummary.Id === selectedId)}
-        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.PolicySummary.Id ?? null)}
-        items={scpCol.pageItems}
-        columnDefinitions={[
-          { id: "id", header: "Policy ID", cell: (p) => <ResourceLabel type="scp" name={p.PolicySummary.Id} /> },
-          { id: "name", header: "Name", cell: (p) => p.PolicySummary.Name },
-          { id: "managed", header: "Managed", cell: (p) => (p.PolicySummary.AwsManaged ? "AWS" : "Customer") },
-          {
-            id: "targets",
-            header: "Attached Targets",
-            cell: (p) => {
-              const tids = data.attachments.filter((a) => a.policy_id === p.PolicySummary.Id).map((a) => a.target_id);
-              return tids.length ? tids.join(", ") : "None";
-            },
-          },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (p) => (
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button onClick={() => { setAttachPolicy(p.PolicySummary.Id); setAttachTarget(rootID); }}>
-                  Manage
-                </Button>
-                {!p.PolicySummary.AwsManaged && (
-                  <>
-                    <Button onClick={() => setEditScp({ id: p.PolicySummary.Id, name: p.PolicySummary.Name, description: p.PolicySummary.Description || "", content: p.Content || "{}" })}>
-                      Edit
-                    </Button>
-                    <Button onClick={() => setConfirmAction({ title: `Delete SCP ${p.PolicySummary.Name}`, message: `Are you sure you want to delete SCP ${p.PolicySummary.Name} (${p.PolicySummary.Id})?`, fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "DeletePolicy", { PolicyId: p.PolicySummary.Id }, "1.1") })}>
-                      Delete
-                    </Button>
-                  </>
-                )}
-              </SpaceBetween>
-            ),
-          },
-        ]}
       />
       )}
 
