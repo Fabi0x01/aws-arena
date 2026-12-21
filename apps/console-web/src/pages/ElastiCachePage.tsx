@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -15,26 +16,84 @@ import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import { fetchDataOverview, fetchElastiCacheExtras } from "../api";
 import { awsQuery } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 import { TCPProxySection } from "./RDSPage";
+
+interface ReplicationGroupRow {
+  ReplicationGroupId?: string;
+  Description?: string;
+  Status?: string;
+  PrimaryEndpoint?: string;
+}
+
+interface CacheSnapshotRow {
+  SnapshotName?: string;
+  CacheClusterId?: string;
+  Engine?: string;
+  SnapshotStatus?: string;
+}
+
+interface CacheClusterRow {
+  CacheClusterId?: string;
+  Engine?: string;
+  CacheClusterStatus?: string;
+  Address?: string;
+  Port?: number | string;
+}
 
 function ReplicationGroupsView() {
   const { activeRegion } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["elasticache-extras", activeRegion], queryFn: () => fetchElastiCacheExtras(activeRegion) });
-  const groups = q.data?.replication_groups ?? [];
-  const col = useResourceCollection({
-    items: groups,
-    filterText: (g) => `${g.ReplicationGroupId || ""} ${g.Description || ""} ${g.Status || ""}`,
-  });
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const groups = (q.data?.replication_groups ?? []) as ReplicationGroupRow[];
+  const [deleteTargets, setDeleteTargets] = useState<ReplicationGroupRow[] | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [rgId, setRgId] = useState("");
   const [rgDesc, setRgDesc] = useState("Arena Redis replication group");
   const [busy, setBusy] = useState(false);
+
+  const columns = useMemo<AwsColumnDef<ReplicationGroupRow>[]>(
+    () => [
+      { id: "id", header: "Replication group ID", alwaysVisible: true, sortValue: (g) => g.ReplicationGroupId || "", cell: (g) => g.ReplicationGroupId || "—" },
+      { id: "desc", header: "Description", sortValue: (g) => g.Description || "", cell: (g) => g.Description || "—" },
+      { id: "st", header: "Status", sortValue: (g) => g.Status || "available", cell: (g) => <StatusIndicator type="success">{g.Status || "available"}</StatusIndicator> },
+      { id: "ep", header: "Primary endpoint", sortValue: (g) => g.PrimaryEndpoint || "", cell: (g) => <AwsCopyableValue value={g.PrimaryEndpoint} copyLabel="Primary endpoint" /> },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<ReplicationGroupRow>({
+    items: groups,
+    columnDefinitions: columns,
+    trackBy: (g) => g.ReplicationGroupId || "",
+    storageKey: "elasticache.replication-groups",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter replication groups",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Replication group ID", getValue: (g) => g.ReplicationGroupId },
+      { key: "desc", propertyLabel: "Description", getValue: (g) => g.Description },
+      { key: "status", propertyLabel: "Status", getValue: (g) => g.Status || "available" },
+      { key: "endpoint", propertyLabel: "Primary endpoint", getValue: (g) => g.PrimaryEndpoint },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No replication groups",
+    emptySubtitle: "No replication groups yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setRgId(""); setCreateOpen(true); }}>Create replication group</Button>,
+    tableLabel: "Replication groups",
+  });
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -46,30 +105,25 @@ function ReplicationGroupsView() {
   return (
     <SpaceBetween size="l">
       <Table
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={groups.filter((g) => g.ReplicationGroupId === selectedId)}
-        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.ReplicationGroupId || null)}
-        trackBy="ReplicationGroupId"
+        {...col.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${col.filteredItems.length}/${groups.length})`}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="elasticache" view="replication-groups" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button
-                  disabled={!selectedId}
-                  onClick={() =>
-                    selectedId &&
-                    run("Deleted replication group", async () => {
-                      await awsQuery("elasticache", "DeleteReplicationGroup", { ReplicationGroupId: selectedId }, activeRegion);
-                      setSelectedId(null);
-                    })
-                  }
+                <Button iconName="refresh" ariaLabel="Refresh replication groups" onClick={() => q.refetch()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteTargets([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" }]}
                 >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => { setRgId(""); setCreateOpen(true); }}>Create replication group</Button>
               </SpaceBetween>
             }
@@ -77,17 +131,6 @@ function ReplicationGroupsView() {
             <span className="aws-page-title-wrap"><ServiceIcon id="elasticache" size="md" /><span>Replication groups</span></span>
           </Header>
         }
-        filter={col.filterControl("Filter replication groups")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        items={col.pageItems}
-        columnDefinitions={[
-          { id: "id", header: "Replication group ID", cell: (g) => g.ReplicationGroupId || "—" },
-          { id: "desc", header: "Description", cell: (g) => g.Description || "—" },
-          { id: "st", header: "Status", cell: (g) => <StatusIndicator type="success">{g.Status || "available"}</StatusIndicator> },
-          { id: "ep", header: "Primary endpoint", cell: (g) => g.PrimaryEndpoint || "—" },
-        ]}
-        empty={<Box textAlign="center">No replication groups yet.</Box>}
       />
 
       <Modal
@@ -101,6 +144,29 @@ function ReplicationGroupsView() {
           <FormField label="Description"><Input value={rgDesc} onChange={({ detail }) => setRgDesc(detail.value)} /></FormField>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteTargets !== null}
+        title={`Delete replication group${(deleteTargets?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="replication group"
+        resourceNames={(deleteTargets ?? []).map((g) => g.ReplicationGroupId || "")}
+        confirmWord="delete"
+        loading={busy}
+        onDismiss={() => setDeleteTargets(null)}
+        onConfirm={() => {
+          const items = deleteTargets ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} replication group(s)`, async () => {
+            for (const g of items) {
+              if (g.ReplicationGroupId) {
+                await awsQuery("elasticache", "DeleteReplicationGroup", { ReplicationGroupId: g.ReplicationGroupId }, activeRegion);
+              }
+            }
+            col.setSelectedItems([]);
+            setDeleteTargets(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }
@@ -110,13 +176,41 @@ function ElastiCacheSnapshotsView() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["elasticache-extras", activeRegion], queryFn: () => fetchElastiCacheExtras(activeRegion) });
-  const snapshots = q.data?.snapshots ?? [];
-  const col = useResourceCollection({
-    items: snapshots,
-    filterText: (s) => `${s.SnapshotName || ""} ${s.CacheClusterId || ""} ${s.SnapshotStatus || ""}`,
-  });
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const snapshots = (q.data?.snapshots ?? []) as CacheSnapshotRow[];
+  const [deleteTargets, setDeleteTargets] = useState<CacheSnapshotRow[] | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const columns = useMemo<AwsColumnDef<CacheSnapshotRow>[]>(
+    () => [
+      { id: "name", header: "Snapshot name", alwaysVisible: true, sortValue: (s) => s.SnapshotName || "", cell: (s) => s.SnapshotName || "—" },
+      { id: "cid", header: "Cluster ID", sortValue: (s) => s.CacheClusterId || "", cell: (s) => s.CacheClusterId || "—" },
+      { id: "eng", header: "Engine", sortValue: (s) => s.Engine || "", cell: (s) => s.Engine || "—" },
+      { id: "st", header: "Status", sortValue: (s) => s.SnapshotStatus || "available", cell: (s) => <StatusIndicator type="success">{s.SnapshotStatus || "available"}</StatusIndicator> },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<CacheSnapshotRow>({
+    items: snapshots,
+    columnDefinitions: columns,
+    trackBy: (s) => s.SnapshotName || "",
+    storageKey: "elasticache.snapshots",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter snapshots",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Snapshot name", getValue: (s) => s.SnapshotName },
+      { key: "cluster", propertyLabel: "Cluster ID", getValue: (s) => s.CacheClusterId },
+      { key: "engine", propertyLabel: "Engine", getValue: (s) => s.Engine },
+      { key: "status", propertyLabel: "Status", getValue: (s) => s.SnapshotStatus || "available" },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No snapshots",
+    emptySubtitle: "No ElastiCache snapshots yet.",
+    tableLabel: "ElastiCache Snapshots",
+  });
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -126,50 +220,57 @@ function ElastiCacheSnapshotsView() {
   };
 
   return (
-    <Table
-      loading={q.isLoading}
-      selectionType="single"
-      selectedItems={snapshots.filter((s) => s.SnapshotName === selectedId)}
-      onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.SnapshotName || null)}
-      trackBy="SnapshotName"
-      header={
-        <Header
-          variant="h1"
-          counter={`(${col.filteredItems.length}/${snapshots.length})`}
-          actions={
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button iconName="refresh" onClick={() => q.refetch()} />
-              <Button
-                disabled={!selectedId}
-                loading={busy}
-                onClick={() =>
-                  selectedId &&
-                  run("Deleted snapshot", async () => {
-                    await awsQuery("elasticache", "DeleteSnapshot", { SnapshotName: selectedId }, activeRegion);
-                    setSelectedId(null);
-                  })
-                }
-              >
-                Delete snapshot
-              </Button>
-            </SpaceBetween>
-          }
-        >
-          <span className="aws-page-title-wrap"><ServiceIcon id="elasticache" size="md" /><span>ElastiCache Backups / Snapshots</span></span>
-        </Header>
-      }
-      filter={col.filterControl("Filter snapshots")}
-      pagination={col.paginationControl()}
-      preferences={col.preferencesControl()}
-      items={col.pageItems}
-      columnDefinitions={[
-        { id: "name", header: "Snapshot name", cell: (s) => s.SnapshotName || "—" },
-        { id: "cid", header: "Cluster ID", cell: (s) => s.CacheClusterId || "—" },
-        { id: "eng", header: "Engine", cell: (s) => s.Engine || "—" },
-        { id: "st", header: "Status", cell: (s) => <StatusIndicator type="success">{s.SnapshotStatus || "available"}</StatusIndicator> },
-      ]}
-      empty={<Box textAlign="center">No ElastiCache snapshots yet.</Box>}
-    />
+    <SpaceBetween size="l">
+      <Table
+        {...col.tableProps}
+        stickyHeader={false}
+        header={
+          <Header
+            variant="h1"
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="elasticache" view="snapshots" />}
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" ariaLabel="Refresh snapshots" onClick={() => q.refetch()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteTargets([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete snapshots (${col.selectedItems.length})` : "Delete snapshot" }]}
+                >
+                  Actions
+                </ButtonDropdown>
+              </SpaceBetween>
+            }
+          >
+            <span className="aws-page-title-wrap"><ServiceIcon id="elasticache" size="md" /><span>ElastiCache Backups / Snapshots</span></span>
+          </Header>
+        }
+      />
+      <AwsConfirmDeleteModal
+        visible={deleteTargets !== null}
+        title={`Delete snapshot${(deleteTargets?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="snapshot"
+        resourceNames={(deleteTargets ?? []).map((s) => s.SnapshotName || "")}
+        confirmWord="delete"
+        loading={busy}
+        onDismiss={() => setDeleteTargets(null)}
+        onConfirm={() => {
+          const items = deleteTargets ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} snapshot(s)`, async () => {
+            for (const s of items) {
+              if (s.SnapshotName) {
+                await awsQuery("elasticache", "DeleteSnapshot", { SnapshotName: s.SnapshotName }, activeRegion);
+              }
+            }
+            col.setSelectedItems([]);
+            setDeleteTargets(null);
+          });
+        }}
+      />
+    </SpaceBetween>
   );
 }
 
@@ -177,15 +278,65 @@ export function ElastiCachePage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
+  useLayoutContentType("table");
+
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
-  const clusters = q.data?.cache_clusters ?? [];
-  const col = useResourceCollection({
+  const clusters = (q.data?.cache_clusters ?? []) as CacheClusterRow[];
+  const selectClusterRef = useRef<((items: readonly CacheClusterRow[]) => void) | null>(null);
+
+  const clusterColumns = useMemo<AwsColumnDef<CacheClusterRow>[]>(
+    () => [
+      {
+        id: "id",
+        header: "Cluster ID",
+        alwaysVisible: true,
+        sortValue: (c) => c.CacheClusterId || "",
+        cell: (c) => (
+          <ResourceLabel type="cache-cluster">
+            <Link onFollow={() => selectClusterRef.current?.([c])}>{c.CacheClusterId || "—"}</Link>
+          </ResourceLabel>
+        ),
+      },
+      { id: "eng", header: "Engine", sortValue: (c) => c.Engine || "", cell: (c) => c.Engine || "—" },
+      { id: "st", header: "Status", sortValue: (c) => c.CacheClusterStatus || "available", cell: (c) => <StatusIndicator type="success">{c.CacheClusterStatus || "available"}</StatusIndicator> },
+      {
+        id: "ep",
+        header: "Endpoint",
+        sortValue: (c) => (c.Address ? `${c.Address}:${c.Port || ""}` : ""),
+        cell: (c) => <AwsCopyableValue value={c.Address ? `${c.Address}:${c.Port || ""}` : undefined} copyLabel="Endpoint" />,
+      },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<CacheClusterRow>({
     items: clusters,
-    filterText: (c) => `${c.CacheClusterId || ""} ${c.Engine || ""} ${c.CacheClusterStatus || ""}`,
+    columnDefinitions: clusterColumns,
+    trackBy: (c) => c.CacheClusterId || "",
+    storageKey: "elasticache.caches",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter caches",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Cluster ID", getValue: (c) => c.CacheClusterId },
+      { key: "engine", propertyLabel: "Engine", getValue: (c) => c.Engine },
+      { key: "status", propertyLabel: "Status", getValue: (c) => c.CacheClusterStatus || "available" },
+      { key: "endpoint", propertyLabel: "Endpoint", getValue: (c) => (c.Address ? `${c.Address}:${c.Port || ""}` : "") },
+    ],
+    resetKey: `${activeRegion}:${route.view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No caches",
+    emptySubtitle: "No ElastiCache clusters yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setClusterId(""); setCreateOpen(true); }}>Create cache</Button>,
+    tableLabel: "Caches",
   });
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  selectClusterRef.current = col.setSelectedItems;
+
+  const selectedId = col.selectedItems.length === 1 ? (col.selectedItems[0].CacheClusterId || null) : null;
   const [panelTab, setPanelTab] = useState("overview");
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteTargets, setDeleteTargets] = useState<CacheClusterRow[] | null>(null);
   const [clusterId, setClusterId] = useState("");
   const [engine, setEngine] = useState("redis");
   const [modNodes, setModNodes] = useState("2");
@@ -193,14 +344,9 @@ export function ElastiCachePage() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setSelectedId(null);
+    col.setSelectedItems([]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion, route.view]);
-
-  useEffect(() => {
-    if (selectedId && clusters.length > 0 && !clusters.some((c) => c.CacheClusterId === selectedId)) {
-      setSelectedId(null);
-    }
-  }, [clusters, selectedId]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -239,11 +385,11 @@ export function ElastiCachePage() {
                     items={[
                       { label: "Engine", value: c.Engine || "—" },
                       { label: "Status", value: <StatusIndicator type="success">{c.CacheClusterStatus || "available"}</StatusIndicator> },
-                      { label: "Endpoint", value: <span className="aws-mono">{endpoint}</span> },
+                      { label: "Endpoint", value: <AwsCopyableValue value={endpoint !== "—" ? endpoint : undefined} copyLabel="Endpoint" /> },
                     ]}
                   />
                   <FormField label="CLI connection helper">
-                    <Box variant="code">{cliCmd}</Box>
+                    <AwsCopyableValue value={cliCmd} copyLabel="CLI command" />
                   </FormField>
                 </SpaceBetween>
               ),
@@ -303,30 +449,25 @@ export function ElastiCachePage() {
   return (
     <SpaceBetween size="l">
       <Table
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={clusters.filter((c) => c.CacheClusterId === selectedId)}
-        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.CacheClusterId || null)}
-        trackBy="CacheClusterId"
+        {...col.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${col.filteredItems.length}/${clusters.length})`}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="elasticache" view="caches" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button
-                  disabled={!selectedId}
-                  onClick={() =>
-                    selectedId &&
-                    run("Deleted cache cluster", async () => {
-                      await awsQuery("elasticache", "DeleteCacheCluster", { CacheClusterId: selectedId }, activeRegion);
-                      setSelectedId(null);
-                    })
-                  }
+                <Button iconName="refresh" ariaLabel="Refresh caches" onClick={() => q.refetch()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteTargets([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete caches (${col.selectedItems.length})` : "Delete" }]}
                 >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => { setClusterId(""); setCreateOpen(true); }}>Create cache</Button>
               </SpaceBetween>
             }
@@ -334,17 +475,6 @@ export function ElastiCachePage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="elasticache" size="md" /><span>Caches (Redis / Valkey)</span></span>
           </Header>
         }
-        filter={col.filterControl("Filter caches")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        items={col.pageItems}
-        columnDefinitions={[
-          { id: "id", header: "Cluster ID", cell: (c) => <ResourceLabel type="cache-cluster"><Link onFollow={() => setSelectedId(c.CacheClusterId || null)}>{c.CacheClusterId || "—"}</Link></ResourceLabel> },
-          { id: "eng", header: "Engine", cell: (c) => c.Engine || "—" },
-          { id: "st", header: "Status", cell: (c) => <StatusIndicator type="success">{c.CacheClusterStatus || "available"}</StatusIndicator> },
-          { id: "ep", header: "Endpoint", cell: (c) => c.Address ? `${c.Address}:${c.Port || ""}` : "—" },
-        ]}
-        empty={<Box textAlign="center">No ElastiCache clusters yet.</Box>}
       />
 
       <Modal
@@ -358,6 +488,29 @@ export function ElastiCachePage() {
           <FormField label="Engine"><Select selectedOption={{ value: engine, label: engine }} onChange={({ detail }) => setEngine(detail.selectedOption.value || "redis")} options={[{ value: "redis", label: "Redis" }, { value: "valkey", label: "Valkey" }]} /></FormField>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteTargets !== null}
+        title={`Delete cache${(deleteTargets?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="cache cluster"
+        resourceNames={(deleteTargets ?? []).map((c) => c.CacheClusterId || "")}
+        confirmWord={(deleteTargets?.length ?? 0) === 1 ? (deleteTargets?.[0].CacheClusterId || "delete") : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteTargets(null)}
+        onConfirm={() => {
+          const items = deleteTargets ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} cache cluster(s)`, async () => {
+            for (const c of items) {
+              if (c.CacheClusterId) {
+                await awsQuery("elasticache", "DeleteCacheCluster", { CacheClusterId: c.CacheClusterId }, activeRegion);
+              }
+            }
+            col.setSelectedItems([]);
+            setDeleteTargets(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }

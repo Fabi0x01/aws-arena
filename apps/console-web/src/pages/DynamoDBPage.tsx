@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
@@ -18,25 +19,95 @@ import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { fetchDataOverview, fetchDynamoDBTableDetail } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+
+interface BackupSummaryRow {
+  BackupArn?: string;
+  BackupName?: string;
+  TableName?: string;
+  BackupStatus?: string;
+}
 
 export function DynamoDBPage() {
   const { route, navigate, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view || "tables";
+  useLayoutContentType(view === "dashboard" || view === "explore" ? "default" : "table");
+
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const tables = q.data?.tables ?? [];
-  const tblCol = useResourceCollection({
-    items: tables.map((name) => ({ name })),
-    filterText: (t) => t.name,
-    resetKey: activeRegion,
-  });
+  const tableRows = useMemo(() => tables.map((name) => ({ name })), [tables]);
+  const selectTableRef = useRef<((items: readonly { name: string }[]) => void) | null>(null);
 
-  const [selectedTable, setSelectedTable] = useState<string | null>(null);
+  const tblColumns = useMemo<AwsColumnDef<{ name: string }>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Name",
+        alwaysVisible: true,
+        sortValue: (t) => t.name,
+        cell: (t) => (
+          <ResourceLabel type="table">
+            <Link onFollow={() => selectTableRef.current?.([t])}>{t.name}</Link>
+          </ResourceLabel>
+        ),
+      },
+      {
+        id: "explore",
+        header: "Actions",
+        cell: (t) => (
+          <Button
+            variant="inline-link"
+            onClick={() => {
+              setExploreTable(t.name);
+              navigate("dynamodb", "explore");
+            }}
+          >
+            Explore items
+          </Button>
+        ),
+      },
+    ],
+    [navigate],
+  );
+
+  const tblCol = useAwsCollection<{ name: string }>({
+    items: tableRows,
+    columnDefinitions: tblColumns,
+    trackBy: (t) => t.name,
+    storageKey: "dynamodb.tables",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter tables",
+    filteringProperties: [{ key: "name", propertyLabel: "Table name", getValue: (t) => t.name }],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No tables",
+    emptySubtitle: "No DynamoDB tables yet.",
+    emptyAction: (
+      <Button variant="primary" onClick={() => { setTblName(""); setSkName(""); setGsiName(""); setGsiPk(""); setCreateOpen(true); }}>
+        Create table
+      </Button>
+    ),
+    tableLabel: "DynamoDB tables",
+  });
+  selectTableRef.current = tblCol.setSelectedItems;
+
+  const selectedTable = tblCol.selectedItems.length === 1 ? tblCol.selectedItems[0].name : null;
   const lastDeepLinkRef = useRef<string | null>(null);
+  const [deleteTablesModal, setDeleteTablesModal] = useState<string[] | null>(null);
+  const [deleteBackupsModal, setDeleteBackupsModal] = useState<BackupSummaryRow[] | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [tblName, setTblName] = useState("");
   const [pkName, setPkName] = useState("pk");
@@ -71,27 +142,61 @@ export function DynamoDBPage() {
 
   const backupsQ = useQuery({
     queryKey: ["ddb-backups", activeRegion],
-    queryFn: () => awsJson<{ BackupSummaries?: Array<{ BackupArn?: string; BackupName?: string; TableName?: string; BackupStatus?: string }> }>("dynamodb", "DynamoDB_20120810", "ListBackups", {}, "1.0", activeRegion),
+    queryFn: () => awsJson<{ BackupSummaries?: BackupSummaryRow[] }>("dynamodb", "DynamoDB_20120810", "ListBackups", {}, "1.0", activeRegion),
     enabled: view === "backups",
+  });
+
+  const backupColumns = useMemo<AwsColumnDef<BackupSummaryRow>[]>(
+    () => [
+      { id: "name", header: "Backup name", alwaysVisible: true, sortValue: (b) => b.BackupName || "", cell: (b) => b.BackupName || "—" },
+      { id: "tbl", header: "Table", sortValue: (b) => b.TableName || "", cell: (b) => b.TableName || "—" },
+      { id: "st", header: "Status", sortValue: (b) => b.BackupStatus || "AVAILABLE", cell: (b) => <StatusIndicator type="success">{b.BackupStatus || "AVAILABLE"}</StatusIndicator> },
+      { id: "arn", header: "ARN", defaultVisible: false, sortValue: (b) => b.BackupArn || "", cell: (b) => <AwsCopyableValue value={b.BackupArn} copyLabel="Backup ARN" /> },
+    ],
+    [],
+  );
+
+  const backupsCol = useAwsCollection<BackupSummaryRow>({
+    items: backupsQ.data?.BackupSummaries ?? [],
+    columnDefinitions: backupColumns,
+    trackBy: (b) => b.BackupArn || b.BackupName || "",
+    storageKey: "dynamodb.backups",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter backups",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Backup name", getValue: (b) => b.BackupName },
+      { key: "table", propertyLabel: "Table", getValue: (b) => b.TableName },
+      { key: "status", propertyLabel: "Status", getValue: (b) => b.BackupStatus || "AVAILABLE" },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: backupsQ.isLoading,
+    emptyTitle: "No backups",
+    emptySubtitle: "No DynamoDB backups yet.",
+    tableLabel: "DynamoDB backups",
   });
 
   const [hydratedTable, setHydratedTable] = useState<string | null>(null);
   useEffect(() => {
-    setSelectedTable(null);
+    tblCol.setSelectedItems([]);
+    backupsCol.setSelectedItems([]);
     setExploreTable("");
     setItems([]);
     setHydratedTable(null);
     clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion, clearSplitPanel]);
 
   useEffect(() => {
     if (view !== "tables") {
-      setSelectedTable(null);
+      tblCol.setSelectedItems([]);
       clearSplitPanel();
     }
     if (view !== "explore") {
       setItems([]);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, clearSplitPanel]);
 
   useEffect(() => {
@@ -106,7 +211,7 @@ export function DynamoDBPage() {
       const match = tables.find((t) => t === rid);
       if (match) {
         lastDeepLinkRef.current = key;
-        setSelectedTable(match);
+        tblCol.setSelectedItems([{ name: match }]);
       }
     } else if (view === "explore") {
       const match = tables.find((t) => t === rid);
@@ -115,6 +220,7 @@ export function DynamoDBPage() {
         setExploreTable(match);
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.resourceId, view, activeRegion, tables]);
 
   useEffect(() => {
@@ -192,7 +298,7 @@ export function DynamoDBPage() {
                     items={[
                       { label: "Status", value: <StatusIndicator type="success">{tbl?.TableStatus || "ACTIVE"}</StatusIndicator> },
                       { label: "Items", value: tbl?.ItemCount ?? 0 },
-                      { label: "ARN", value: <span className="aws-mono">{tableArn || "—"}</span> },
+                      { label: "ARN", value: <AwsCopyableValue value={tableArn} copyLabel="Table ARN" /> },
                       { label: "TTL", value: ttlStatus },
                       { label: "PITR", value: pitrStatus },
                     ]}
@@ -328,20 +434,57 @@ export function DynamoDBPage() {
   }, [view, selectedTable, tables, detailQ.data, items, itemJson, keyJson, updateExpr, updateNames, updateVals, queryExpr, queryVals, ttlAttr, backupName, tagKey, tagVal, busy, activeRegion]);
 
   if (view === "backups") {
-    const allBackups = backupsQ.data?.BackupSummaries ?? [];
     return (
       <SpaceBetween size="l">
         <Table
-          loading={backupsQ.isLoading}
-          items={allBackups}
-          header={<Header variant="h1" counter={`(${allBackups.length})`} actions={<Button iconName="refresh" onClick={() => backupsQ.refetch()} />}><span className="aws-page-title-wrap"><ServiceIcon id="dynamodb" size="md" /><span>Backups</span></span></Header>}
-          columnDefinitions={[
-            { id: "name", header: "Backup name", cell: (b) => b.BackupName || "—" },
-            { id: "tbl", header: "Table", cell: (b) => b.TableName || "—" },
-            { id: "st", header: "Status", cell: (b) => <StatusIndicator type="success">{b.BackupStatus || "AVAILABLE"}</StatusIndicator> },
-            { id: "act", header: "Action", cell: (b) => b.BackupArn && <Button variant="inline-link" onClick={() => run("Deleted backup", () => awsJson("dynamodb", "DynamoDB_20120810", "DeleteBackup", { BackupArn: b.BackupArn }, "1.0", activeRegion))}>Delete</Button> },
-          ]}
-          empty={<Box textAlign="center">No DynamoDB backups yet.</Box>}
+          {...backupsCol.tableProps}
+          stickyHeader={false}
+          header={
+            <Header
+              variant="h1"
+              counter={backupsCol.headerCounter}
+              info={<AwsInfoLink service="dynamodb" view="backups" />}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" ariaLabel="Refresh backups" onClick={() => backupsQ.refetch()} />
+                  <ButtonDropdown
+                    disabled={backupsCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteBackupsModal([...backupsCol.selectedItems]);
+                    }}
+                    items={[{ id: "delete", text: backupsCol.selectedItems.length > 1 ? `Delete backups (${backupsCol.selectedItems.length})` : "Delete" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
+                </SpaceBetween>
+              }
+            >
+              <span className="aws-page-title-wrap"><ServiceIcon id="dynamodb" size="md" /><span>Backups</span></span>
+            </Header>
+          }
+        />
+
+        <AwsConfirmDeleteModal
+          visible={deleteBackupsModal !== null}
+          title={`Delete backup${(deleteBackupsModal?.length ?? 0) === 1 ? "" : "s"}`}
+          resourceType="backup"
+          resourceNames={(deleteBackupsModal ?? []).map((b) => b.BackupName || b.BackupArn || "")}
+          confirmWord="delete"
+          loading={busy}
+          onDismiss={() => setDeleteBackupsModal(null)}
+          onConfirm={() => {
+            const list = deleteBackupsModal ?? [];
+            if (list.length === 0) return;
+            void run(`Deleted ${list.length} backup(s)`, async () => {
+              for (const b of list) {
+                if (b.BackupArn) {
+                  await awsJson("dynamodb", "DynamoDB_20120810", "DeleteBackup", { BackupArn: b.BackupArn }, "1.0", activeRegion);
+                }
+              }
+              backupsCol.setSelectedItems([]);
+              setDeleteBackupsModal(null);
+            });
+          }}
         />
       </SpaceBetween>
     );
@@ -351,7 +494,9 @@ export function DynamoDBPage() {
     <SpaceBetween size="l">
       {view === "dashboard" && (
         <>
-          <Header variant="h1"><span className="aws-page-title-wrap"><ServiceIcon id="dynamodb" size="md" /><span>DynamoDB Dashboard</span></span></Header>
+          <Header variant="h1" info={<AwsInfoLink service="dynamodb" view="dashboard" />}>
+            <span className="aws-page-title-wrap"><ServiceIcon id="dynamodb" size="md" /><span>DynamoDB Dashboard</span></span>
+          </Header>
           <Container>
             <ColumnLayout columns={2}>
               <div><Box variant="awsui-key-label">Tables</Box><Link fontSize="heading-xl" onFollow={() => navigate("dynamodb", "tables")}>{tables.length}</Link></div>
@@ -363,13 +508,61 @@ export function DynamoDBPage() {
 
       {view === "explore" ? (
         <SpaceBetween size="l">
-          <Header variant="h1">Explore items</Header>
+          <Header variant="h1" info={<AwsInfoLink service="dynamodb" view="explore" />}>Explore items</Header>
           <Container>
             <SpaceBetween size="m">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Select selectedOption={exploreTable ? { value: exploreTable, label: exploreTable } : null} onChange={({ detail }) => setExploreTable(detail.selectedOption.value || "")} options={tables.map((t) => ({ value: t, label: t }))} placeholder="Select table" />
-                <Button variant="primary" disabled={!exploreTable} loading={busy} onClick={() => scanTable(exploreTable)}>Scan table</Button>
-              </SpaceBetween>
+              <FormField label="Table">
+                <Select
+                  selectedOption={exploreTable ? { value: exploreTable, label: exploreTable } : null}
+                  onChange={({ detail }) => setExploreTable(detail.selectedOption.value || "")}
+                  options={tables.map((t) => ({ value: t, label: t }))}
+                  placeholder="Select table"
+                />
+              </FormField>
+              <Tabs
+                tabs={[
+                  {
+                    id: "scan",
+                    label: "Scan",
+                    content: (
+                      <SpaceBetween size="s">
+                        <Box color="text-body-secondary">Scan returns all items in the table.</Box>
+                        <Button variant="primary" disabled={!exploreTable} loading={busy} onClick={() => scanTable(exploreTable)}>
+                          Run scan
+                        </Button>
+                      </SpaceBetween>
+                    ),
+                  },
+                  {
+                    id: "query",
+                    label: "Query",
+                    content: (
+                      <SpaceBetween size="s">
+                        <ColumnLayout columns={2}>
+                          <FormField label="KeyConditionExpression"><Input value={queryExpr} onChange={({ detail: d }) => setQueryExpr(d.value)} /></FormField>
+                          <FormField label="ExpressionAttributeValues JSON"><Input value={queryVals} onChange={({ detail: d }) => setQueryVals(d.value)} /></FormField>
+                        </ColumnLayout>
+                        <Button
+                          variant="primary"
+                          disabled={!exploreTable}
+                          loading={busy}
+                          onClick={() =>
+                            run("Queried table", async () => {
+                              const vals = queryVals.trim() ? (JSON.parse(queryVals) as Record<string, unknown>) : {};
+                              const payload: Record<string, unknown> = { TableName: exploreTable, KeyConditionExpression: queryExpr };
+                              if (Object.keys(vals).length > 0) payload.ExpressionAttributeValues = vals;
+                              const res = await awsJson<{ Items?: Array<Record<string, unknown>> }>("dynamodb", "DynamoDB_20120810", "Query", payload, "1.0", activeRegion);
+                              setItems(res.Items ?? []);
+                            })
+                          }
+                        >
+                          Run query
+                        </Button>
+                      </SpaceBetween>
+                    ),
+                  },
+                ]}
+              />
               <FormField label="PutItem JSON (DynamoDB AttributeValue format)">
                 <Textarea rows={4} className="aws-code-editor" value={itemJson} onChange={({ detail }) => setItemJson(detail.value)} />
               </FormField>
@@ -380,26 +573,40 @@ export function DynamoDBPage() {
                 variant="embedded"
                 items={items}
                 columnDefinitions={[{ id: "raw", header: "Item JSON", cell: (it) => <pre className="aws-mono" style={{ margin: 0, fontSize: 12 }}>{prettyJson(it)}</pre> }]}
-                empty={<Box textAlign="center">Scan a table to inspect items.</Box>}
+                empty={<Box textAlign="center">Run a Scan or Query to inspect items.</Box>}
               />
             </SpaceBetween>
           </Container>
         </SpaceBetween>
       ) : (
         <Table
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={tables.filter((t) => t === selectedTable).map((name) => ({ name }))}
-          onSelectionChange={({ detail }) => setSelectedTable(detail.selectedItems[0]?.name || null)}
-          trackBy="name"
+          {...tblCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${tblCol.filteredItems.length}/${tables.length})`}
+              counter={tblCol.headerCounter}
+              info={<AwsInfoLink service="dynamodb" view="tables" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button disabled={!selectedTable} onClick={() => selectedTable && run(`Deleted table ${selectedTable}`, async () => { await awsJson("dynamodb", "DynamoDB_20120810", "DeleteTable", { TableName: selectedTable }, "1.0", activeRegion); setSelectedTable(null); })}>Delete</Button>
+                  <Button iconName="refresh" ariaLabel="Refresh tables" onClick={() => q.refetch()} />
+                  <ButtonDropdown
+                    disabled={tblCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "explore" && selectedTable) {
+                        setExploreTable(selectedTable);
+                        navigate("dynamodb", "explore");
+                      } else if (detail.id === "delete") {
+                        setDeleteTablesModal(tblCol.selectedItems.map((t) => t.name));
+                      }
+                    }}
+                    items={[
+                      { id: "explore", text: "Explore items", disabled: !selectedTable },
+                      { id: "delete", text: tblCol.selectedItems.length > 1 ? `Delete tables (${tblCol.selectedItems.length})` : "Delete" },
+                    ]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setTblName(""); setSkName(""); setGsiName(""); setGsiPk(""); setCreateOpen(true); }}>Create table</Button>
                 </SpaceBetween>
               }
@@ -407,15 +614,6 @@ export function DynamoDBPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="dynamodb" size="md" /><span>Tables</span></span>
             </Header>
           }
-          filter={tblCol.filterControl("Filter tables")}
-          pagination={tblCol.paginationControl()}
-          preferences={tblCol.preferencesControl()}
-          items={tblCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Name", cell: (t) => <ResourceLabel type="table"><Link onFollow={() => setSelectedTable(t.name)}>{t.name}</Link></ResourceLabel> },
-            { id: "explore", header: "Actions", cell: (t) => <Button variant="inline-link" onClick={() => { setExploreTable(t.name); navigate("dynamodb", "explore"); }}>Explore items</Button> },
-          ]}
-          empty={<Box textAlign="center">No DynamoDB tables yet.</Box>}
         />
       )}
 
@@ -478,6 +676,27 @@ export function DynamoDBPage() {
           </ColumnLayout>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteTablesModal !== null}
+        title={`Delete table${(deleteTablesModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="table"
+        resourceNames={deleteTablesModal ?? []}
+        confirmWord={(deleteTablesModal?.length ?? 0) === 1 ? deleteTablesModal![0] : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteTablesModal(null)}
+        onConfirm={() => {
+          const names = deleteTablesModal ?? [];
+          if (names.length === 0) return;
+          void run(`Deleted ${names.length} table(s)`, async () => {
+            for (const name of names) {
+              await awsJson("dynamodb", "DynamoDB_20120810", "DeleteTable", { TableName: name }, "1.0", activeRegion);
+            }
+            tblCol.setSelectedItems([]);
+            setDeleteTablesModal(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }

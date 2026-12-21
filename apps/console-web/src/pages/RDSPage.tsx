@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -21,10 +22,44 @@ import {
   setTCPProxyHostPort,
 } from "../api";
 import { awsQuery } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
+
+interface DBInstanceRow {
+  DBInstanceIdentifier?: string;
+  Engine?: string;
+  DBInstanceStatus?: string;
+  Address?: string;
+  Port?: number | string;
+}
+
+interface RDSSnapshotRow {
+  DBSnapshotIdentifier?: string;
+  DBInstanceIdentifier?: string;
+  Engine?: string;
+  Status?: string;
+}
+
+interface RDSParamGroupRow {
+  DBParameterGroupName?: string;
+  DBParameterGroupFamily?: string;
+  Description?: string;
+}
+
+interface RDSSubnetGroupRow {
+  DBSubnetGroupName?: string;
+  VpcId?: string;
+  SubnetGroupStatus?: string;
+}
 
 export function TCPProxySection({ kind }: { kind: "rds" | "elasticache" }) {
   const { activeRegion } = useConsole();
@@ -49,6 +84,7 @@ export function TCPProxySection({ kind }: { kind: "rds" | "elasticache" }) {
           <Header
             variant="h1"
             counter={`(${proxies.length})`}
+            info={<AwsInfoLink service={kind} view="proxies" />}
             actions={<Button variant="primary" onClick={() => { setSubnetId(subnets[0]?.id || ""); setOpen(true); }}>Attach VPC TCP proxy</Button>}
           >
             {kind === "rds" ? "RDS" : "ElastiCache"} VPC TCP Proxies
@@ -57,7 +93,7 @@ export function TCPProxySection({ kind }: { kind: "rds" | "elasticache" }) {
         items={proxies}
         columnDefinitions={[
           { id: "res", header: "Resource ID", cell: (p) => p.resource_id },
-          { id: "ip", header: "VPC IP:Port", cell: (p) => <span className="aws-mono">{p.private_ip}:{p.listen_port}</span> },
+          { id: "ip", header: "VPC IP:Port", cell: (p) => <AwsCopyableValue value={`${p.private_ip}:${p.listen_port}`} copyLabel="VPC IP:Port" /> },
           { id: "up", header: "Upstream", cell: (p) => <span className="aws-mono">{p.upstream_addr}</span> },
           { id: "hp", header: "127.0.0.1 Host Port", cell: (p) => p.host_port > 0 ? `127.0.0.1:${p.host_port}` : "VPC-only" },
           {
@@ -139,14 +175,42 @@ function RDSSnapshotsView() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["rds-extras", activeRegion], queryFn: () => fetchRDSExtras(activeRegion) });
-  const snapshots = q.data?.snapshots ?? [];
-  const col = useResourceCollection({
-    items: snapshots,
-    filterText: (s) => `${s.DBSnapshotIdentifier || ""} ${s.DBInstanceIdentifier || ""} ${s.Status || ""}`,
-  });
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const snapshots = (q.data?.snapshots ?? []) as RDSSnapshotRow[];
   const lastDeepLinkRef = useRef<string | null>(null);
+  const [deleteTargets, setDeleteTargets] = useState<RDSSnapshotRow[] | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const columns = useMemo<AwsColumnDef<RDSSnapshotRow>[]>(
+    () => [
+      { id: "id", header: "Snapshot ID", alwaysVisible: true, sortValue: (s) => s.DBSnapshotIdentifier || "", cell: (s) => <AwsCopyableValue value={s.DBSnapshotIdentifier} copyLabel="Snapshot ID" /> },
+      { id: "db", header: "DB instance", sortValue: (s) => s.DBInstanceIdentifier || "", cell: (s) => s.DBInstanceIdentifier || "—" },
+      { id: "eng", header: "Engine", sortValue: (s) => s.Engine || "", cell: (s) => s.Engine || "—" },
+      { id: "st", header: "Status", sortValue: (s) => s.Status || "available", cell: (s) => <StatusIndicator type="success">{s.Status || "available"}</StatusIndicator> },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<RDSSnapshotRow>({
+    items: snapshots,
+    columnDefinitions: columns,
+    trackBy: (s) => s.DBSnapshotIdentifier || "",
+    storageKey: "rds.snapshots",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter snapshots",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Snapshot ID", getValue: (s) => s.DBSnapshotIdentifier },
+      { key: "db", propertyLabel: "DB instance", getValue: (s) => s.DBInstanceIdentifier },
+      { key: "engine", propertyLabel: "Engine", getValue: (s) => s.Engine },
+      { key: "status", propertyLabel: "Status", getValue: (s) => s.Status || "available" },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No snapshots",
+    emptySubtitle: "No RDS snapshots yet.",
+    tableLabel: "RDS Snapshots",
+  });
 
   useEffect(() => {
     const rid = route.resourceId;
@@ -159,84 +223,10 @@ function RDSSnapshotsView() {
     const match = snapshots.find((s) => s.DBSnapshotIdentifier === rid || s.DBInstanceIdentifier === rid);
     if (match?.DBSnapshotIdentifier) {
       lastDeepLinkRef.current = key;
-      setSelectedId(match.DBSnapshotIdentifier);
+      col.setSelectedItems([match]);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.resourceId, activeRegion, snapshots]);
-
-  const run = async (label: string, fn: () => Promise<unknown>) => {
-    setBusy(true);
-    try { await fn(); notifySuccess(label); await qc.invalidateQueries({ queryKey: ["rds-extras"] }); }
-    catch (e) { notifyError(`${label} failed`, e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(false); }
-  };
-
-  return (
-    <Table
-      loading={q.isLoading}
-      selectionType="single"
-      selectedItems={snapshots.filter((s) => s.DBSnapshotIdentifier === selectedId)}
-      onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.DBSnapshotIdentifier || null)}
-      trackBy="DBSnapshotIdentifier"
-      header={
-        <Header
-          variant="h1"
-          counter={`(${col.filteredItems.length}/${snapshots.length})`}
-          actions={
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button iconName="refresh" onClick={() => q.refetch()} />
-              <Button
-                disabled={!selectedId}
-                loading={busy}
-                onClick={() =>
-                  selectedId &&
-                  run("Deleted DB snapshot", async () => {
-                    await awsQuery("rds", "DeleteDBSnapshot", { DBSnapshotIdentifier: selectedId }, activeRegion);
-                    setSelectedId(null);
-                  })
-                }
-              >
-                Delete snapshot
-              </Button>
-            </SpaceBetween>
-          }
-        >
-          <span className="aws-page-title-wrap"><ServiceIcon id="rds" size="md" /><span>RDS Snapshots</span></span>
-        </Header>
-      }
-      filter={col.filterControl("Filter snapshots")}
-      pagination={col.paginationControl()}
-      preferences={col.preferencesControl()}
-      items={col.pageItems}
-      columnDefinitions={[
-        { id: "id", header: "Snapshot ID", cell: (s) => s.DBSnapshotIdentifier || "—" },
-        { id: "db", header: "DB instance", cell: (s) => s.DBInstanceIdentifier || "—" },
-        { id: "eng", header: "Engine", cell: (s) => s.Engine || "—" },
-        { id: "st", header: "Status", cell: (s) => <StatusIndicator type="success">{s.Status || "available"}</StatusIndicator> },
-      ]}
-      empty={<Box textAlign="center">No RDS snapshots yet.</Box>}
-    />
-  );
-}
-
-function RDSGroupsView() {
-  const { activeRegion } = useConsole();
-  const { notifySuccess, notifyError } = useFlash();
-  const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["rds-extras", activeRegion], queryFn: () => fetchRDSExtras(activeRegion) });
-  const vpcQ = useVPCOverview();
-  const subnetGroups = q.data?.subnet_groups ?? [];
-  const paramGroups = q.data?.parameter_groups ?? [];
-  const subnets = vpcQ.data?.subnets ?? [];
-
-  const [pgOpen, setPgOpen] = useState(false);
-  const [pgName, setPgName] = useState("");
-  const [pgFamily, setPgFamily] = useState("postgres15");
-  const [pgDesc, setPgDesc] = useState("Arena parameter group");
-  const [sgOpen, setSgOpen] = useState(false);
-  const [sgName, setSgName] = useState("");
-  const [sgDesc, setSgDesc] = useState("Arena subnet group");
-  const [sgSubnetIds, setSgSubnetIds] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -248,67 +238,250 @@ function RDSGroupsView() {
   return (
     <SpaceBetween size="l">
       <Table
-        loading={q.isLoading}
+        {...col.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${paramGroups.length})`}
-            actions={<Button variant="primary" onClick={() => { setPgName(""); setPgOpen(true); }}>Create parameter group</Button>}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="rds" view="snapshots" />}
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" ariaLabel="Refresh snapshots" onClick={() => q.refetch()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteTargets([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete snapshots (${col.selectedItems.length})` : "Delete snapshot" }]}
+                >
+                  Actions
+                </ButtonDropdown>
+              </SpaceBetween>
+            }
+          >
+            <span className="aws-page-title-wrap"><ServiceIcon id="rds" size="md" /><span>RDS Snapshots</span></span>
+          </Header>
+        }
+      />
+      <AwsConfirmDeleteModal
+        visible={deleteTargets !== null}
+        title={`Delete snapshot${(deleteTargets?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="snapshot"
+        resourceNames={(deleteTargets ?? []).map((s) => s.DBSnapshotIdentifier || "")}
+        confirmWord="delete"
+        loading={busy}
+        onDismiss={() => setDeleteTargets(null)}
+        onConfirm={() => {
+          const items = deleteTargets ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} snapshot(s)`, async () => {
+            for (const s of items) {
+              if (s.DBSnapshotIdentifier) {
+                await awsQuery("rds", "DeleteDBSnapshot", { DBSnapshotIdentifier: s.DBSnapshotIdentifier }, activeRegion);
+              }
+            }
+            col.setSelectedItems([]);
+            setDeleteTargets(null);
+          });
+        }}
+      />
+    </SpaceBetween>
+  );
+}
+
+function RDSGroupsView() {
+  const { activeRegion } = useConsole();
+  const { notifySuccess, notifyError } = useFlash();
+  const qc = useQueryClient();
+  const q = useQuery({ queryKey: ["rds-extras", activeRegion], queryFn: () => fetchRDSExtras(activeRegion) });
+  const vpcQ = useVPCOverview();
+  const subnetGroups = (q.data?.subnet_groups ?? []) as RDSSubnetGroupRow[];
+  const paramGroups = (q.data?.parameter_groups ?? []) as RDSParamGroupRow[];
+  const subnets = vpcQ.data?.subnets ?? [];
+
+  const [pgOpen, setPgOpen] = useState(false);
+  const [pgName, setPgName] = useState("");
+  const [pgFamily, setPgFamily] = useState("postgres15");
+  const [pgDesc, setPgDesc] = useState("Arena parameter group");
+  const [sgOpen, setSgOpen] = useState(false);
+  const [sgName, setSgName] = useState("");
+  const [sgDesc, setSgDesc] = useState("Arena subnet group");
+  const [sgSubnetIds, setSgSubnetIds] = useState<string[]>([]);
+  const [deletePgModal, setDeletePgModal] = useState<RDSParamGroupRow[] | null>(null);
+  const [deleteSgModal, setDeleteSgModal] = useState<RDSSubnetGroupRow[] | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const pgColumns = useMemo<AwsColumnDef<RDSParamGroupRow>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (p) => p.DBParameterGroupName || "", cell: (p) => p.DBParameterGroupName || "—" },
+      { id: "fam", header: "Family", sortValue: (p) => p.DBParameterGroupFamily || "", cell: (p) => p.DBParameterGroupFamily || "—" },
+      { id: "desc", header: "Description", sortValue: (p) => p.Description || "", cell: (p) => p.Description || "—" },
+    ],
+    [],
+  );
+
+  const sgColumns = useMemo<AwsColumnDef<RDSSubnetGroupRow>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (s) => s.DBSubnetGroupName || "", cell: (s) => s.DBSubnetGroupName || "—" },
+      { id: "vpc", header: "VPC ID", sortValue: (s) => s.VpcId || "", cell: (s) => <AwsCopyableValue value={s.VpcId} copyLabel="VPC ID" /> },
+      { id: "st", header: "Status", sortValue: (s) => s.SubnetGroupStatus || "Complete", cell: (s) => s.SubnetGroupStatus || "Complete" },
+    ],
+    [],
+  );
+
+  const pgCol = useAwsCollection<RDSParamGroupRow>({
+    items: paramGroups,
+    columnDefinitions: pgColumns,
+    trackBy: (p) => p.DBParameterGroupName || "",
+    storageKey: "rds.param-groups",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter parameter groups",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (p) => p.DBParameterGroupName },
+      { key: "family", propertyLabel: "Family", getValue: (p) => p.DBParameterGroupFamily },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No parameter groups",
+    emptySubtitle: "No parameter groups.",
+    tableLabel: "Parameter groups",
+  });
+
+  const sgCol = useAwsCollection<RDSSubnetGroupRow>({
+    items: subnetGroups,
+    columnDefinitions: sgColumns,
+    trackBy: (s) => s.DBSubnetGroupName || "",
+    storageKey: "rds.subnet-groups",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter subnet groups",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (s) => s.DBSubnetGroupName },
+      { key: "vpc", propertyLabel: "VPC ID", getValue: (s) => s.VpcId },
+      { key: "status", propertyLabel: "Status", getValue: (s) => s.SubnetGroupStatus || "Complete" },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No DB subnet groups",
+    emptySubtitle: "No DB subnet groups.",
+    tableLabel: "DB subnet groups",
+  });
+
+  const run = async (label: string, fn: () => Promise<unknown>) => {
+    setBusy(true);
+    try { await fn(); notifySuccess(label); await qc.invalidateQueries({ queryKey: ["rds-extras"] }); }
+    catch (e) { notifyError(`${label} failed`, e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <SpaceBetween size="l">
+      <Table
+        {...pgCol.tableProps}
+        variant="container"
+        stickyHeader={false}
+        header={
+          <Header
+            variant="h1"
+            counter={pgCol.headerCounter}
+            info={<AwsInfoLink service="rds" view="groups" />}
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" ariaLabel="Refresh parameter groups" onClick={() => q.refetch()} />
+                <ButtonDropdown
+                  disabled={pgCol.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeletePgModal([...pgCol.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: pgCol.selectedItems.length > 1 ? `Delete (${pgCol.selectedItems.length})` : "Delete" }]}
+                >
+                  Actions
+                </ButtonDropdown>
+                <Button variant="primary" onClick={() => { setPgName(""); setPgOpen(true); }}>Create parameter group</Button>
+              </SpaceBetween>
+            }
           >
             <span className="aws-page-title-wrap"><ServiceIcon id="rds" size="md" /><span>Parameter groups</span></span>
           </Header>
         }
-        items={paramGroups}
-        columnDefinitions={[
-          { id: "name", header: "Name", cell: (p) => p.DBParameterGroupName || "—" },
-          { id: "fam", header: "Family", cell: (p) => p.DBParameterGroupFamily || "—" },
-          { id: "desc", header: "Description", cell: (p) => p.Description || "—" },
-          {
-            id: "act",
-            header: "Action",
-            cell: (p) => (
-              <Button
-                variant="inline-link"
-                onClick={() => p.DBParameterGroupName && run("Deleted parameter group", () => awsQuery("rds", "DeleteDBParameterGroup", { DBParameterGroupName: p.DBParameterGroupName }, activeRegion))}
-              >
-                Delete
-              </Button>
-            ),
-          },
-        ]}
-        empty={<Box textAlign="center">No parameter groups.</Box>}
       />
 
       <Table
-        loading={q.isLoading}
+        {...sgCol.tableProps}
+        variant="container"
+        stickyHeader={false}
         header={
           <Header
             variant="h2"
-            counter={`(${subnetGroups.length})`}
-            actions={<Button onClick={() => { setSgName(""); setSgSubnetIds(subnets.slice(0, 2).map((s) => s.id)); setSgOpen(true); }}>Create subnet group</Button>}
+            counter={sgCol.headerCounter}
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <ButtonDropdown
+                  disabled={sgCol.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteSgModal([...sgCol.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: sgCol.selectedItems.length > 1 ? `Delete (${sgCol.selectedItems.length})` : "Delete" }]}
+                >
+                  Actions
+                </ButtonDropdown>
+                <Button onClick={() => { setSgName(""); setSgSubnetIds(subnets.slice(0, 2).map((s) => s.id)); setSgOpen(true); }}>Create subnet group</Button>
+              </SpaceBetween>
+            }
           >
             DB subnet groups
           </Header>
         }
-        items={subnetGroups}
-        columnDefinitions={[
-          { id: "name", header: "Name", cell: (s) => s.DBSubnetGroupName || "—" },
-          { id: "vpc", header: "VPC ID", cell: (s) => <span className="aws-mono">{s.VpcId || "—"}</span> },
-          { id: "st", header: "Status", cell: (s) => s.SubnetGroupStatus || "Complete" },
-          {
-            id: "act",
-            header: "Action",
-            cell: (s) => (
-              <Button
-                variant="inline-link"
-                onClick={() => s.DBSubnetGroupName && run("Deleted subnet group", () => awsQuery("rds", "DeleteDBSubnetGroup", { DBSubnetGroupName: s.DBSubnetGroupName }, activeRegion))}
-              >
-                Delete
-              </Button>
-            ),
-          },
-        ]}
-        empty={<Box textAlign="center">No DB subnet groups.</Box>}
+      />
+
+      <AwsConfirmDeleteModal
+        visible={deletePgModal !== null}
+        title={`Delete parameter group${(deletePgModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="parameter group"
+        resourceNames={(deletePgModal ?? []).map((p) => p.DBParameterGroupName || "")}
+        confirmWord="delete"
+        loading={busy}
+        onDismiss={() => setDeletePgModal(null)}
+        onConfirm={() => {
+          const items = deletePgModal ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} parameter group(s)`, async () => {
+            for (const p of items) {
+              if (p.DBParameterGroupName) {
+                await awsQuery("rds", "DeleteDBParameterGroup", { DBParameterGroupName: p.DBParameterGroupName }, activeRegion);
+              }
+            }
+            pgCol.setSelectedItems([]);
+            setDeletePgModal(null);
+          });
+        }}
+      />
+
+      <AwsConfirmDeleteModal
+        visible={deleteSgModal !== null}
+        title={`Delete subnet group${(deleteSgModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="subnet group"
+        resourceNames={(deleteSgModal ?? []).map((s) => s.DBSubnetGroupName || "")}
+        confirmWord="delete"
+        loading={busy}
+        onDismiss={() => setDeleteSgModal(null)}
+        onConfirm={() => {
+          const items = deleteSgModal ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} subnet group(s)`, async () => {
+            for (const s of items) {
+              if (s.DBSubnetGroupName) {
+                await awsQuery("rds", "DeleteDBSubnetGroup", { DBSubnetGroupName: s.DBSubnetGroupName }, activeRegion);
+              }
+            }
+            sgCol.setSelectedItems([]);
+            setDeleteSgModal(null);
+          });
+        }}
       />
 
       <Modal
@@ -377,16 +550,66 @@ export function RDSPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
+  useLayoutContentType(route.view === "groups" ? "default" : "table");
+
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
-  const dbs = q.data?.db_instances ?? [];
-  const col = useResourceCollection({
+  const dbs = (q.data?.db_instances ?? []) as DBInstanceRow[];
+  const selectDbRef = useRef<((items: readonly DBInstanceRow[]) => void) | null>(null);
+
+  const dbColumns = useMemo<AwsColumnDef<DBInstanceRow>[]>(
+    () => [
+      {
+        id: "id",
+        header: "DB identifier",
+        alwaysVisible: true,
+        sortValue: (d) => d.DBInstanceIdentifier || "",
+        cell: (d) => (
+          <ResourceLabel type="db-instance">
+            <Link onFollow={() => selectDbRef.current?.([d])}>{d.DBInstanceIdentifier || "—"}</Link>
+          </ResourceLabel>
+        ),
+      },
+      { id: "eng", header: "Engine", sortValue: (d) => d.Engine || "", cell: (d) => d.Engine || "—" },
+      { id: "st", header: "Status", sortValue: (d) => d.DBInstanceStatus || "available", cell: (d) => <StatusIndicator type="success">{d.DBInstanceStatus || "available"}</StatusIndicator> },
+      {
+        id: "ep",
+        header: "Endpoint",
+        sortValue: (d) => (d.Address ? `${d.Address}:${d.Port || ""}` : ""),
+        cell: (d) => <AwsCopyableValue value={d.Address ? `${d.Address}:${d.Port || ""}` : undefined} copyLabel="Endpoint" />,
+      },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<DBInstanceRow>({
     items: dbs,
-    filterText: (d) => `${d.DBInstanceIdentifier || ""} ${d.Engine || ""} ${d.DBInstanceStatus || ""}`,
+    columnDefinitions: dbColumns,
+    trackBy: (d) => d.DBInstanceIdentifier || "",
+    storageKey: "rds.databases",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter databases",
+    filteringProperties: [
+      { key: "id", propertyLabel: "DB identifier", getValue: (d) => d.DBInstanceIdentifier },
+      { key: "engine", propertyLabel: "Engine", getValue: (d) => d.Engine },
+      { key: "status", propertyLabel: "Status", getValue: (d) => d.DBInstanceStatus || "available" },
+      { key: "endpoint", propertyLabel: "Endpoint", getValue: (d) => (d.Address ? `${d.Address}:${d.Port || ""}` : "") },
+    ],
+    resetKey: `${activeRegion}:${route.view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No databases",
+    emptySubtitle: "No RDS databases yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setDbId(""); setCreateOpen(true); }}>Create database</Button>,
+    tableLabel: "Databases",
   });
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  selectDbRef.current = col.setSelectedItems;
+
+  const selectedId = col.selectedItems.length === 1 ? (col.selectedItems[0].DBInstanceIdentifier || null) : null;
   const lastDeepLinkRef = useRef<string | null>(null);
   const [panelTab, setPanelTab] = useState("overview");
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteTargets, setDeleteTargets] = useState<DBInstanceRow[] | null>(null);
   const [dbId, setDbId] = useState("");
   const [engine, setEngine] = useState("postgres");
   const [user, setUser] = useState("admin");
@@ -396,7 +619,8 @@ export function RDSPage() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setSelectedId(null);
+    col.setSelectedItems([]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion, route.view]);
 
   useEffect(() => {
@@ -411,15 +635,10 @@ export function RDSPage() {
     const match = dbs.find((d) => d.DBInstanceIdentifier === rid);
     if (match?.DBInstanceIdentifier) {
       lastDeepLinkRef.current = key;
-      setSelectedId(match.DBInstanceIdentifier);
+      col.setSelectedItems([match]);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.resourceId, route.view, activeRegion, dbs]);
-
-  useEffect(() => {
-    if (selectedId && dbs.length > 0 && !dbs.some((d) => d.DBInstanceIdentifier === selectedId)) {
-      setSelectedId(null);
-    }
-  }, [dbs, selectedId]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -460,11 +679,11 @@ export function RDSPage() {
                     items={[
                       { label: "Engine", value: db.Engine || "—" },
                       { label: "Status", value: <StatusIndicator type="success">{db.DBInstanceStatus || "available"}</StatusIndicator> },
-                      { label: "Endpoint", value: <span className="aws-mono">{endpoint}</span> },
+                      { label: "Endpoint", value: <AwsCopyableValue value={endpoint !== "—" ? endpoint : undefined} copyLabel="Endpoint" /> },
                     ]}
                   />
                   <FormField label="Connection helper">
-                    <Box variant="code">{sqlCmd}</Box>
+                    <AwsCopyableValue value={sqlCmd} copyLabel="Connection command" />
                   </FormField>
                 </SpaceBetween>
               ),
@@ -541,30 +760,35 @@ export function RDSPage() {
   return (
     <SpaceBetween size="l">
       <Table
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={dbs.filter((d) => d.DBInstanceIdentifier === selectedId)}
-        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.DBInstanceIdentifier || null)}
-        trackBy="DBInstanceIdentifier"
+        {...col.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${col.filteredItems.length}/${dbs.length})`}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="rds" view="databases" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button
-                  disabled={!selectedId}
-                  onClick={() =>
-                    selectedId &&
-                    run("Deleted DB instance", async () => {
-                      await awsQuery("rds", "DeleteDBInstance", { DBInstanceIdentifier: selectedId, SkipFinalSnapshot: true }, activeRegion);
-                      setSelectedId(null);
-                    })
-                  }
+                <Button iconName="refresh" ariaLabel="Refresh databases" onClick={() => q.refetch()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "reboot" && selectedId) {
+                      void run("Rebooted DB instance", () => awsQuery("rds", "RebootDBInstance", { DBInstanceIdentifier: selectedId }, activeRegion));
+                    } else if (detail.id === "snapshot" && selectedId) {
+                      setPanelTab("snapshot");
+                    } else if (detail.id === "delete") {
+                      setDeleteTargets([...col.selectedItems]);
+                    }
+                  }}
+                  items={[
+                    { id: "reboot", text: "Reboot", disabled: !selectedId },
+                    { id: "snapshot", text: "Take snapshot", disabled: !selectedId },
+                    { id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" },
+                  ]}
                 >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => { setDbId(""); setCreateOpen(true); }}>Create database</Button>
               </SpaceBetween>
             }
@@ -572,17 +796,6 @@ export function RDSPage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="rds" size="md" /><span>Databases</span></span>
           </Header>
         }
-        filter={col.filterControl("Filter databases")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        items={col.pageItems}
-        columnDefinitions={[
-          { id: "id", header: "DB identifier", cell: (d) => <ResourceLabel type="db-instance"><Link onFollow={() => setSelectedId(d.DBInstanceIdentifier || null)}>{d.DBInstanceIdentifier || "—"}</Link></ResourceLabel> },
-          { id: "eng", header: "Engine", cell: (d) => d.Engine || "—" },
-          { id: "st", header: "Status", cell: (d) => <StatusIndicator type="success">{d.DBInstanceStatus || "available"}</StatusIndicator> },
-          { id: "ep", header: "Endpoint", cell: (d) => d.Address ? `${d.Address}:${d.Port || ""}` : "—" },
-        ]}
-        empty={<Box textAlign="center">No RDS databases yet.</Box>}
       />
 
       <Modal
@@ -598,6 +811,29 @@ export function RDSPage() {
           <FormField label="Master password"><Input type="password" value={pass} onChange={({ detail }) => setPass(detail.value)} /></FormField>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteTargets !== null}
+        title={`Delete database${(deleteTargets?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="DB instance"
+        resourceNames={(deleteTargets ?? []).map((d) => d.DBInstanceIdentifier || "")}
+        confirmWord={(deleteTargets?.length ?? 0) === 1 ? "delete me" : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteTargets(null)}
+        onConfirm={() => {
+          const items = deleteTargets ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} DB instance(s)`, async () => {
+            for (const d of items) {
+              if (d.DBInstanceIdentifier) {
+                await awsQuery("rds", "DeleteDBInstance", { DBInstanceIdentifier: d.DBInstanceIdentifier, SkipFinalSnapshot: true }, activeRegion);
+              }
+            }
+            col.setSelectedItems([]);
+            setDeleteTargets(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }
