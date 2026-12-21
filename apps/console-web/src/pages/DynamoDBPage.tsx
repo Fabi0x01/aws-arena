@@ -5,6 +5,7 @@ import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
+import ExpandableSection from "@cloudscape-design/components/expandable-section";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -17,12 +18,14 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
+import Tiles from "@cloudscape-design/components/tiles";
 import { fetchDataOverview, fetchDynamoDBTableDetail } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -490,6 +493,111 @@ export function DynamoDBPage() {
     );
   }
 
+  if (createOpen) {
+    const handleCreateTable = () =>
+      void run("Created table", async () => {
+        const attrDefs = [{ AttributeName: pkName.trim(), AttributeType: pkType }];
+        const keySchema = [{ AttributeName: pkName.trim(), KeyType: "HASH" }];
+        if (skName.trim()) {
+          attrDefs.push({ AttributeName: skName.trim(), AttributeType: "S" });
+          keySchema.push({ AttributeName: skName.trim(), KeyType: "RANGE" });
+        }
+        const payload: Record<string, unknown> = {
+          TableName: tblName.trim(),
+          BillingMode: "PAY_PER_REQUEST",
+          AttributeDefinitions: attrDefs,
+          KeySchema: keySchema,
+        };
+        if (gsiName.trim() && gsiPk.trim()) {
+          if (!attrDefs.some((a) => a.AttributeName === gsiPk.trim())) {
+            attrDefs.push({ AttributeName: gsiPk.trim(), AttributeType: "S" });
+          }
+          payload.GlobalSecondaryIndexes = [{
+            IndexName: gsiName.trim(),
+            KeySchema: [{ AttributeName: gsiPk.trim(), KeyType: "HASH" }],
+            Projection: { ProjectionType: "ALL" },
+          }];
+        }
+        await awsJson("dynamodb", "DynamoDB_20120810", "CreateTable", payload, "1.0", activeRegion);
+        setCreateOpen(false);
+      });
+    return (
+      <AwsCreatePage
+        title="Create table"
+        description="DynamoDB is a schemaless database that requires only a table name and a primary key."
+        service="dynamodb"
+        view="tables"
+        iconId="dynamodb"
+        submitLabel="Create table"
+        loading={busy}
+        submitDisabled={!tblName.trim() || !pkName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={handleCreateTable}
+        summary={
+          <Container header={<Header variant="h2">Table summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Table name", value: tblName.trim() || "—" },
+                { label: "Partition key", value: `${pkName || "—"} (${pkType})` },
+                { label: "Sort key", value: skName.trim() || "None" },
+                { label: "Capacity mode", value: "On-demand (PAY_PER_REQUEST)" },
+                { label: "GSI", value: gsiName.trim() || "None" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Table details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Table name" description="3 to 255 characters.">
+              <Input value={tblName} onChange={({ detail }) => setTblName(detail.value)} placeholder="orders" />
+            </FormField>
+            <ColumnLayout columns={2}>
+              <FormField label="Partition key">
+                <Input value={pkName} onChange={({ detail }) => setPkName(detail.value)} />
+              </FormField>
+              <FormField label="Type">
+                <Select
+                  selectedOption={{ value: pkType, label: pkType === "N" ? "Number (N)" : "String (S)" }}
+                  onChange={({ detail }) => setPkType(detail.selectedOption.value || "S")}
+                  options={[{ value: "S", label: "String (S)" }, { value: "N", label: "Number (N)" }]}
+                />
+              </FormField>
+            </ColumnLayout>
+            <FormField label="Sort key - optional">
+              <Input value={skName} onChange={({ detail }) => setSkName(detail.value)} placeholder="sk" />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Table settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Capacity mode">
+              <Tiles
+                value="PAY_PER_REQUEST"
+                onChange={() => {}}
+                columns={2}
+                items={[
+                  { value: "PAY_PER_REQUEST", label: "On-demand", description: "Pay per request with instant scaling." },
+                  { value: "PROVISIONED", label: "Provisioned (preview)", description: "Managed via AWS defaults in Arena.", disabled: true },
+                ]}
+              />
+            </FormField>
+            <ExpandableSection headerText="Global secondary index (optional)" defaultExpanded={Boolean(gsiName)}>
+              <ColumnLayout columns={2}>
+                <FormField label="GSI name">
+                  <Input value={gsiName} onChange={({ detail }) => setGsiName(detail.value)} placeholder="gsi1" />
+                </FormField>
+                <FormField label="GSI partition key">
+                  <Input value={gsiPk} onChange={({ detail }) => setGsiPk(detail.value)} placeholder="status" />
+                </FormField>
+              </ColumnLayout>
+            </ExpandableSection>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {view === "dashboard" && (
@@ -616,66 +724,6 @@ export function DynamoDBPage() {
           }
         />
       )}
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create DynamoDB table"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() =>
-                  run("Created table", async () => {
-                    const attrDefs = [{ AttributeName: pkName.trim(), AttributeType: pkType }];
-                    const keySchema = [{ AttributeName: pkName.trim(), KeyType: "HASH" }];
-                    if (skName.trim()) {
-                      attrDefs.push({ AttributeName: skName.trim(), AttributeType: "S" });
-                      keySchema.push({ AttributeName: skName.trim(), KeyType: "RANGE" });
-                    }
-                    const payload: Record<string, unknown> = {
-                      TableName: tblName.trim(),
-                      BillingMode: "PAY_PER_REQUEST",
-                      AttributeDefinitions: attrDefs,
-                      KeySchema: keySchema,
-                    };
-                    if (gsiName.trim() && gsiPk.trim()) {
-                      if (!attrDefs.some((a) => a.AttributeName === gsiPk.trim())) {
-                        attrDefs.push({ AttributeName: gsiPk.trim(), AttributeType: "S" });
-                      }
-                      payload.GlobalSecondaryIndexes = [{
-                        IndexName: gsiName.trim(),
-                        KeySchema: [{ AttributeName: gsiPk.trim(), KeyType: "HASH" }],
-                        Projection: { ProjectionType: "ALL" },
-                      }];
-                    }
-                    await awsJson("dynamodb", "DynamoDB_20120810", "CreateTable", payload, "1.0", activeRegion);
-                    setCreateOpen(false);
-                  })
-                }
-              >
-                Create table
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Table name"><Input value={tblName} onChange={({ detail }) => setTblName(detail.value)} placeholder="orders" /></FormField>
-          <ColumnLayout columns={2}>
-            <FormField label="Partition key"><Input value={pkName} onChange={({ detail }) => setPkName(detail.value)} /></FormField>
-            <FormField label="Type"><Select selectedOption={{ value: pkType, label: pkType }} onChange={({ detail }) => setPkType(detail.selectedOption.value || "S")} options={[{ value: "S", label: "String (S)" }, { value: "N", label: "Number (N)" }]} /></FormField>
-          </ColumnLayout>
-          <FormField label="Sort key (optional)"><Input value={skName} onChange={({ detail }) => setSkName(detail.value)} placeholder="sk" /></FormField>
-          <ColumnLayout columns={2}>
-            <FormField label="GSI name (optional)"><Input value={gsiName} onChange={({ detail }) => setGsiName(detail.value)} placeholder="gsi1" /></FormField>
-            <FormField label="GSI partition key"><Input value={gsiPk} onChange={({ detail }) => setGsiPk(detail.value)} placeholder="status" /></FormField>
-          </ColumnLayout>
-        </SpaceBetween>
-      </Modal>
 
       <AwsConfirmDeleteModal
         visible={deleteTablesModal !== null}

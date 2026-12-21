@@ -28,6 +28,7 @@ import { awsJson } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -365,6 +366,88 @@ export function OrganizationsPage() {
     ...data.accounts.map((a) => ({ label: `Account: ${a.name} (${a.id})`, value: a.id })),
   ];
 
+  if (acctOpen) {
+    return (
+      <AwsCreatePage
+        title="Add an AWS account"
+        description="Create a new member account in your AWS Organization."
+        service="organizations"
+        view="accounts"
+        iconId="organizations"
+        submitLabel="Create"
+        submitDisabled={!acctName.trim() || !acctEmail.trim()}
+        errorText={err || undefined}
+        onCancel={() => { setAcctOpen(false); setErr(""); }}
+        onSubmit={() => {
+          void (async () => {
+            if (await run(() => createOrgAccount(acctName, acctEmail))) {
+              setAcctOpen(false);
+              setAcctName("");
+              setAcctEmail("");
+            }
+          })();
+        }}
+        summary={
+          <Container header={<Header variant="h2">Account summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Account name", value: acctName.trim() || "—" },
+                { label: "Email", value: acctEmail.trim() || "—" },
+                { label: "Organization", value: data.organization.Id },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Member account details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Account Name">
+              <Input value={acctName} onChange={({ detail }) => setAcctName(detail.value)} placeholder="Workload" />
+            </FormField>
+            <FormField label="Email" description="Must be unique across AWS Organizations.">
+              <Input value={acctEmail} onChange={({ detail }) => setAcctEmail(detail.value)} placeholder="workload@arena.local" />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
+  if (scpOpen) {
+    return (
+      <AwsCreatePage
+        title="Create Service Control Policy"
+        description="Define guardrails that apply to accounts and OUs in your organization."
+        service="organizations"
+        view="policies"
+        iconId="organizations"
+        submitLabel="Create"
+        submitDisabled={!scpName.trim()}
+        errorText={err || undefined}
+        onCancel={() => { setScpOpen(false); setErr(""); }}
+        onSubmit={() => {
+          void (async () => {
+            if (await run(() => createSCP(scpName, "Custom SCP", scpJson))) {
+              setScpOpen(false);
+              setScpName("");
+            }
+          })();
+        }}
+      >
+        <Container header={<Header variant="h2">Policy details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Policy Name">
+              <Input value={scpName} onChange={({ detail }) => setScpName(detail.value)} placeholder="DenyTerminate" />
+            </FormField>
+            <FormField label="JSON Policy Document">
+              <Textarea rows={12} className="aws-code-editor" value={scpJson} onChange={({ detail }) => setScpJson(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   const anyModalOpen =
     ouOpen ||
     acctOpen ||
@@ -622,38 +705,6 @@ export function OrganizationsPage() {
       </Modal>
 
       <Modal
-        visible={acctOpen}
-        onDismiss={() => setAcctOpen(false)}
-        header="Create Member Account"
-        footer={
-          <SpaceBetween direction="horizontal" size="xs">
-            <Button onClick={() => setAcctOpen(false)}>Cancel</Button>
-            <Button
-              variant="primary"
-              onClick={async () => {
-                if (await run(() => createOrgAccount(acctName, acctEmail))) {
-                  setAcctOpen(false);
-                  setAcctName("");
-                  setAcctEmail("");
-                }
-              }}
-            >
-              Create
-            </Button>
-          </SpaceBetween>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Account Name">
-            <Input value={acctName} onChange={({ detail }) => setAcctName(detail.value)} placeholder="Workload" />
-          </FormField>
-          <FormField label="Email">
-            <Input value={acctEmail} onChange={({ detail }) => setAcctEmail(detail.value)} placeholder="workload@arena.local" />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
-
-      <Modal
         visible={Boolean(moveAcct)}
         onDismiss={() => setMoveAcct("")}
         header={`Move Account ${moveAcct}`}
@@ -680,37 +731,6 @@ export function OrganizationsPage() {
             onChange={({ detail }) => setMoveTarget(detail.selectedOption.value || "")}
           />
         </FormField>
-      </Modal>
-
-      <Modal
-        visible={scpOpen}
-        onDismiss={() => setScpOpen(false)}
-        header="Create Service Control Policy"
-        footer={
-          <SpaceBetween direction="horizontal" size="xs">
-            <Button onClick={() => setScpOpen(false)}>Cancel</Button>
-            <Button
-              variant="primary"
-              onClick={async () => {
-                if (await run(() => createSCP(scpName, "Custom SCP", scpJson))) {
-                  setScpOpen(false);
-                  setScpName("");
-                }
-              }}
-            >
-              Create
-            </Button>
-          </SpaceBetween>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Policy Name">
-            <Input value={scpName} onChange={({ detail }) => setScpName(detail.value)} placeholder="DenyTerminate" />
-          </FormField>
-          <FormField label="JSON Policy Document">
-            <Textarea rows={6} value={scpJson} onChange={({ detail }) => setScpJson(detail.value)} />
-          </FormField>
-        </SpaceBetween>
       </Modal>
 
       <Modal

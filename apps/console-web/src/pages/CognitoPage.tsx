@@ -4,6 +4,7 @@ import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -21,6 +22,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -373,6 +375,44 @@ export function CognitoPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId, q.data, detailQ.data, clientName, newUsername, newPassword, newGroupName, assignUser, assignGroup, authClientId, authUser, authPass, authResult, busy, activeRegion]);
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create user pool"
+        description="Configure an Amazon Cognito user directory for authentication and federation."
+        service="cognito"
+        view="pools"
+        iconId="cognito"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!poolName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          void run("Created user pool", async () => {
+            await awsJson("cognito-idp", "AWSCognitoIdentityProviderService", "CreateUserPool", { PoolName: poolName.trim() }, "1.1", activeRegion);
+            setCreateOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Pool name", value: poolName.trim() || "—" },
+                { label: "Region", value: activeRegion },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Define your application</Header>}>
+          <FormField label="Pool name" description="A friendly name for your user pool.">
+            <Input value={poolName} onChange={({ detail }) => setPoolName(detail.value)} placeholder="arena-users" />
+          </FormField>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table
@@ -405,33 +445,6 @@ export function CognitoPage() {
           </Header>
         }
       />
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create user pool"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() =>
-                  run("Created user pool", async () => {
-                    await awsJson("cognito-idp", "AWSCognitoIdentityProviderService", "CreateUserPool", { PoolName: poolName.trim() }, "1.1", activeRegion);
-                    setCreateOpen(false);
-                  })
-                }
-              >
-                Create
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <FormField label="Pool name"><Input value={poolName} onChange={({ detail }) => setPoolName(detail.value)} placeholder="arena-users" /></FormField>
-      </Modal>
 
       <AwsConfirmDeleteModal
         visible={deleteTargets !== null}

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -16,7 +17,9 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
+import Tiles from "@cloudscape-design/components/tiles";
 import Toggle from "@cloudscape-design/components/toggle";
+import Wizard from "@cloudscape-design/components/wizard";
 import { apiGet } from "../api";
 import { awsJson, base64ToUtf8, prettyJson, utf8ToBase64 } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
@@ -85,8 +88,9 @@ export function KMSPage() {
   const [tagKey, setTagKey] = useState("");
   const [tagVal, setTagVal] = useState("");
   const [busy, setBusy] = useState(false);
+  const [createStep, setCreateStep] = useState(0);
 
-  useLayoutContentType("table");
+  useLayoutContentType(createOpen ? "wizard" : "table");
 
   const keysQ = useQuery({
     queryKey: ["kms-keys", activeRegion],
@@ -505,6 +509,108 @@ export function KMSPage() {
   }, [selectedKeyId, detailQ.data, policyDraft, plaintext, ciphertext, decrypted, dataKeyOut, newAlias, grantee, tagKey, tagVal, busy, activeRegion]);
 
   const keys = keysQ.data?.Keys ?? [];
+
+  if (createOpen) {
+    return (
+      <Wizard
+        activeStepIndex={createStep}
+        onNavigate={({ detail }) => setCreateStep(detail.requestedStepIndex)}
+        onCancel={() => { setCreateOpen(false); setCreateStep(0); }}
+        onSubmit={() => { setCreateStep(0); void handleCreate(); }}
+        isLoadingNextStep={busy}
+        submitButtonText="Create key"
+        i18nStrings={{
+          stepNumberLabel: (n) => `Step ${n}`,
+          collapsedStepsLabel: (n, total) => `Step ${n} of ${total}`,
+          cancelButton: "Cancel",
+          previousButton: "Previous",
+          nextButton: "Next",
+          submitButton: "Create key",
+          optional: "optional",
+        }}
+        steps={[
+          {
+            title: "Configure key",
+            description: "Choose key type and key usage.",
+            content: (
+              <Container header={<Header variant="h2">Key type &amp; usage</Header>}>
+                <SpaceBetween size="l">
+                  <FormField label="Key type">
+                    <Tiles
+                      value={keyType}
+                      onChange={({ detail }) => setKeyType((detail.value as "SYMMETRIC_DEFAULT" | "RSA_2048") || "SYMMETRIC_DEFAULT")}
+                      columns={2}
+                      items={[
+                        { value: "SYMMETRIC_DEFAULT", label: "Symmetric", description: "A single encryption key for encrypt and decrypt operations." },
+                        { value: "RSA_2048", label: "Asymmetric (RSA_2048)", description: "Public and private key pair for encryption or signing." },
+                      ]}
+                    />
+                  </FormField>
+                  <FormField label="Key usage">
+                    <Select
+                      selectedOption={{ value: keyUsage, label: keyUsage === "ENCRYPT_DECRYPT" ? "Encrypt and decrypt" : "Sign and verify" }}
+                      onChange={({ detail }) => setKeyUsage((detail.selectedOption.value as "ENCRYPT_DECRYPT" | "SIGN_VERIFY") || "ENCRYPT_DECRYPT")}
+                      options={[
+                        { value: "ENCRYPT_DECRYPT", label: "Encrypt and decrypt" },
+                        { value: "SIGN_VERIFY", label: "Sign and verify" },
+                      ]}
+                    />
+                  </FormField>
+                </SpaceBetween>
+              </Container>
+            ),
+          },
+          {
+            title: "Add labels",
+            isOptional: true,
+            description: "Create an alias and description for your KMS key.",
+            content: (
+              <Container header={<Header variant="h2">Alias &amp; description</Header>}>
+                <SpaceBetween size="m">
+                  <FormField label="Alias - optional" description="Must start with alias/ (added automatically if omitted).">
+                    <Input value={createAlias} onChange={({ detail }) => setCreateAlias(detail.value)} placeholder="alias/my-app-key" />
+                  </FormField>
+                  <FormField label="Description">
+                    <Input value={desc} onChange={({ detail }) => setDesc(detail.value)} placeholder="App encryption key" />
+                  </FormField>
+                </SpaceBetween>
+              </Container>
+            ),
+          },
+          {
+            title: "Define key administrative permissions",
+            isOptional: true,
+            description: "Review default IAM account root permissions for this key.",
+            content: (
+              <Container header={<Header variant="h2">Key policy defaults</Header>}>
+                <Box color="text-body-secondary">
+                  By default, AWS Arena grants administrative access to the account root principal. You can customize the full key policy JSON after creation from the SplitPanel Policy tab.
+                </Box>
+              </Container>
+            ),
+          },
+          {
+            title: "Review and create",
+            description: "Verify your KMS key settings before creating.",
+            content: (
+              <Container header={<Header variant="h2">Key configuration summary</Header>}>
+                <KeyValuePairs
+                  columns={2}
+                  items={[
+                    { label: "Key type", value: keyType === "SYMMETRIC_DEFAULT" ? "Symmetric" : "Asymmetric (RSA_2048)" },
+                    { label: "Key usage", value: keyUsage === "ENCRYPT_DECRYPT" ? "Encrypt and decrypt" : "Sign and verify" },
+                    { label: "Alias", value: createAlias || "None" },
+                    { label: "Description", value: desc || "Arena CMK" },
+                  ]}
+                />
+              </Container>
+            ),
+          },
+        ]}
+      />
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table
@@ -556,49 +662,6 @@ export function KMSPage() {
           </Header>
         }
       />
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create KMS key"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} onClick={handleCreate}>Create key</Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Key type">
-            <Select
-              selectedOption={{ value: keyType, label: keyType === "SYMMETRIC_DEFAULT" ? "Symmetric" : "Asymmetric (RSA_2048)" }}
-              onChange={({ detail }) => setKeyType((detail.selectedOption.value as "SYMMETRIC_DEFAULT" | "RSA_2048") || "SYMMETRIC_DEFAULT")}
-              options={[
-                { value: "SYMMETRIC_DEFAULT", label: "Symmetric" },
-                { value: "RSA_2048", label: "Asymmetric (RSA_2048)" },
-              ]}
-            />
-          </FormField>
-          <FormField label="Key usage">
-            <Select
-              selectedOption={{ value: keyUsage, label: keyUsage === "ENCRYPT_DECRYPT" ? "Encrypt and decrypt" : "Sign and verify" }}
-              onChange={({ detail }) => setKeyUsage((detail.selectedOption.value as "ENCRYPT_DECRYPT" | "SIGN_VERIFY") || "ENCRYPT_DECRYPT")}
-              options={[
-                { value: "ENCRYPT_DECRYPT", label: "Encrypt and decrypt" },
-                { value: "SIGN_VERIFY", label: "Sign and verify" },
-              ]}
-            />
-          </FormField>
-          <FormField label="Alias - optional" description="Must start with alias/ (added automatically if omitted).">
-            <Input value={createAlias} onChange={({ detail }) => setCreateAlias(detail.value)} placeholder="alias/my-app-key" />
-          </FormField>
-          <FormField label="Description">
-            <Input value={desc} onChange={({ detail }) => setDesc(detail.value)} placeholder="App encryption key" />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
 
       <AwsConfirmDeleteModal
         visible={scheduleDeleteOpen}

@@ -4,6 +4,7 @@ import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -27,6 +28,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -252,6 +254,76 @@ export function ACMPage() {
 
   const errEntries = Object.entries(q.data?.errors ?? {});
 
+  if (reqOpen) {
+    return (
+      <AwsCreatePage
+        title="Request a public certificate"
+        description="Request a free SSL/TLS certificate validated through DNS."
+        service="acm"
+        view="certificates"
+        iconId="acm"
+        submitLabel="Request"
+        loading={busy}
+        submitDisabled={!domainName.trim()}
+        onCancel={() => setReqOpen(false)}
+        onSubmit={() =>
+          void run(`Requested certificate for ${domainName.trim()}`, async () => {
+            const sans = sansText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+            await awsJson(
+              "acm",
+              "CertificateManager",
+              "RequestCertificate",
+              {
+                DomainName: domainName.trim(),
+                ValidationMethod: "DNS",
+                ...(sans.length > 0 ? { SubjectAlternativeNames: sans } : {}),
+              },
+              "1.1",
+              activeRegion,
+            );
+            setReqOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Certificate summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Domain name", value: domainName.trim() || "—" },
+                { label: "Validation method", value: "DNS validation" },
+                { label: "Region", value: activeRegion },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Domain names</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Fully qualified domain name">
+              <Input
+                value={domainName}
+                onChange={({ detail }) => setDomainName(detail.value)}
+                placeholder="app.arena.example.com"
+              />
+            </FormField>
+            <FormField label="Subject Alternative Names (optional)" description="One domain per line.">
+              <Textarea
+                rows={4}
+                value={sansText}
+                onChange={({ detail }) => setSansText(detail.value)}
+                placeholder="*.arena.example.com"
+              />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Validation method</Header>}>
+          <Box color="text-body-secondary">
+            DNS validation is enabled by default. After requesting the certificate, use the SplitPanel to create Route 53 validation records with one click.
+          </Box>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {q.isError && <Alert type="error">{String(q.error)}</Alert>}
@@ -316,65 +388,6 @@ export function ACMPage() {
           </Header>
         }
       />
-
-      <Modal
-        visible={reqOpen}
-        onDismiss={() => setReqOpen(false)}
-        header="Request a public certificate"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setReqOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                disabled={!domainName.trim()}
-                onClick={() =>
-                  run(`Requested certificate for ${domainName.trim()}`, async () => {
-                    const sans = sansText
-                      .split(/\r?\n/)
-                      .map((s) => s.trim())
-                      .filter(Boolean);
-                    await awsJson(
-                      "acm",
-                      "CertificateManager",
-                      "RequestCertificate",
-                      {
-                        DomainName: domainName.trim(),
-                        ValidationMethod: "DNS",
-                        ...(sans.length > 0 ? { SubjectAlternativeNames: sans } : {}),
-                      },
-                      "1.1",
-                      activeRegion,
-                    );
-                    setReqOpen(false);
-                  })
-                }
-              >
-                Request
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Fully qualified domain name">
-            <Input
-              value={domainName}
-              onChange={({ detail }) => setDomainName(detail.value)}
-              placeholder="app.arena.example.com"
-            />
-          </FormField>
-          <FormField label="Subject Alternative Names (optional)" description="One domain per line.">
-            <Textarea
-              rows={3}
-              value={sansText}
-              onChange={({ detail }) => setSansText(detail.value)}
-              placeholder="*.arena.example.com"
-            />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
 
       <AwsConfirmDeleteModal
         visible={deleteCertsModal !== null}

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -14,12 +15,14 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
+import Tiles from "@cloudscape-design/components/tiles";
 import { fetchDataOverview, fetchElastiCacheExtras } from "../api";
 import { awsQuery } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -102,6 +105,51 @@ function ReplicationGroupsView() {
     finally { setBusy(false); }
   };
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create replication group"
+        description="Configure a multi-node Redis replication group."
+        service="elasticache"
+        view="replication-groups"
+        iconId="elasticache"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!rgId.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          void run("Created replication group", async () => {
+            await awsQuery("elasticache", "CreateReplicationGroup", { ReplicationGroupId: rgId.trim(), ReplicationGroupDescription: rgDesc, Engine: "redis", CacheNodeType: "cache.t3.micro", NumCacheClusters: 2 }, activeRegion);
+            setCreateOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Replication group ID", value: rgId.trim() || "—" },
+                { label: "Engine", value: "Redis" },
+                { label: "Node type", value: "cache.t3.micro" },
+                { label: "Cache clusters", value: "2" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Replication group settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Replication group ID">
+              <Input value={rgId} onChange={({ detail }) => setRgId(detail.value)} placeholder="app-redis-rg" />
+            </FormField>
+            <FormField label="Description">
+              <Input value={rgDesc} onChange={({ detail }) => setRgDesc(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table
@@ -132,18 +180,6 @@ function ReplicationGroupsView() {
           </Header>
         }
       />
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create replication group"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setCreateOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created replication group", async () => { await awsQuery("elasticache", "CreateReplicationGroup", { ReplicationGroupId: rgId.trim(), ReplicationGroupDescription: rgDesc, Engine: "redis", CacheNodeType: "cache.t3.micro", NumCacheClusters: 2 }, activeRegion); setCreateOpen(false); })}>Create</Button></SpaceBetween></Box>}
-      >
-        <SpaceBetween size="m">
-          <FormField label="Replication group ID"><Input value={rgId} onChange={({ detail }) => setRgId(detail.value)} placeholder="app-redis-rg" /></FormField>
-          <FormField label="Description"><Input value={rgDesc} onChange={({ detail }) => setRgDesc(detail.value)} /></FormField>
-        </SpaceBetween>
-      </Modal>
 
       <AwsConfirmDeleteModal
         visible={deleteTargets !== null}
@@ -446,6 +482,57 @@ export function ElastiCachePage() {
   if (route.view === "replication-groups") return <ReplicationGroupsView />;
   if (route.view === "snapshots") return <ElastiCacheSnapshotsView />;
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create cache"
+        description="Deploy an in-memory Redis or Valkey cache cluster."
+        service="elasticache"
+        view="caches"
+        iconId="elasticache"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!clusterId.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          void run("Created cache cluster", async () => {
+            await awsQuery("elasticache", "CreateCacheCluster", { CacheClusterId: clusterId.trim(), Engine: engine, CacheNodeType: "cache.t3.micro", NumCacheNodes: 1 }, activeRegion);
+            setCreateOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Cluster ID", value: clusterId.trim() || "—" },
+                { label: "Engine", value: engine === "valkey" ? "Valkey" : "Redis" },
+                { label: "Node type", value: "cache.t3.micro" },
+                { label: "Region", value: activeRegion },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Cache engine</Header>}>
+          <Tiles
+            value={engine}
+            onChange={({ detail }) => setEngine(detail.value || "redis")}
+            columns={2}
+            items={[
+              { value: "redis", label: "Redis OSS", description: "Compatible with Redis OSS clients and tooling." },
+              { value: "valkey", label: "Valkey", description: "High-performance open source key-value datastore." },
+            ]}
+          />
+        </Container>
+        <Container header={<Header variant="h2">Cluster settings</Header>}>
+          <FormField label="Cluster ID">
+            <Input value={clusterId} onChange={({ detail }) => setClusterId(detail.value)} placeholder="app-redis" />
+          </FormField>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table
@@ -476,18 +563,6 @@ export function ElastiCachePage() {
           </Header>
         }
       />
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create cache cluster"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setCreateOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created cache cluster", async () => { await awsQuery("elasticache", "CreateCacheCluster", { CacheClusterId: clusterId.trim(), Engine: engine, CacheNodeType: "cache.t3.micro", NumCacheNodes: 1 }, activeRegion); setCreateOpen(false); })}>Create</Button></SpaceBetween></Box>}
-      >
-        <SpaceBetween size="m">
-          <FormField label="Cluster ID"><Input value={clusterId} onChange={({ detail }) => setClusterId(detail.value)} placeholder="app-redis" /></FormField>
-          <FormField label="Engine"><Select selectedOption={{ value: engine, label: engine }} onChange={({ detail }) => setEngine(detail.selectedOption.value || "redis")} options={[{ value: "redis", label: "Redis" }, { value: "valkey", label: "Valkey" }]} /></FormField>
-        </SpaceBetween>
-      </Modal>
 
       <AwsConfirmDeleteModal
         visible={deleteTargets !== null}

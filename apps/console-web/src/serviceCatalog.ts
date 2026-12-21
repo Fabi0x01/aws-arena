@@ -244,6 +244,7 @@ export const SERVICE_CATALOG: ServiceDef[] = [
     defaultView: "databases",
     requiredServices: ["rds"],
     sidebar: [
+      { type: "link", text: "Dashboard", href: "#rds/dashboard" },
       { type: "link", text: "Databases", href: "#rds/databases" },
       { type: "link", text: "Snapshots", href: "#rds/snapshots" },
       { type: "link", text: "Subnet & parameter groups", href: "#rds/groups" },

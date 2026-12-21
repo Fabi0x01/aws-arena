@@ -4,6 +4,7 @@ import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -25,6 +26,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -487,6 +489,82 @@ export function BackupPage() {
 
   const errors = Object.entries(q.data?.errors ?? {});
 
+  if (vaultOpen) {
+    return (
+      <AwsCreatePage
+        title="Create backup vault"
+        description="A backup vault stores and organizes your recovery points."
+        service="backup"
+        view="vaults"
+        iconId="backup"
+        submitLabel="Create vault"
+        loading={busy}
+        submitDisabled={!vaultName.trim()}
+        onCancel={() => setVaultOpen(false)}
+        onSubmit={() => void handleCreateVault()}
+      >
+        <Container header={<Header variant="h2">Backup vault details</Header>}>
+          <FormField label="Backup vault name" description="Must contain 2 to 50 alphanumeric characters, hyphens, or underscores.">
+            <Input value={vaultName} onChange={({ detail }) => setVaultName(detail.value)} placeholder="primary-vault" />
+          </FormField>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
+  if (planOpen) {
+    return (
+      <AwsCreatePage
+        title="Create backup plan"
+        description="Define when and how AWS Backup backs up your AWS resources."
+        service="backup"
+        view="plans"
+        iconId="backup"
+        submitLabel="Create plan"
+        loading={busy}
+        submitDisabled={!planName.trim() || !ruleVault}
+        onCancel={() => setPlanOpen(false)}
+        onSubmit={() => void handleCreatePlan()}
+        summary={
+          <Container header={<Header variant="h2">Plan summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Plan name", value: planName.trim() || "—" },
+                { label: "Rule name", value: ruleName || "—" },
+                { label: "Target vault", value: ruleVault || "—" },
+                { label: "Schedule", value: ruleCron || "—" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Backup plan name</Header>}>
+          <FormField label="Backup plan name">
+            <Input value={planName} onChange={({ detail }) => setPlanName(detail.value)} placeholder="daily-plan" />
+          </FormField>
+        </Container>
+        <Container header={<Header variant="h2">Backup rule configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Rule name">
+              <Input value={ruleName} onChange={({ detail }) => setRuleName(detail.value)} />
+            </FormField>
+            <FormField label="Target backup vault">
+              <Select
+                selectedOption={ruleVault ? { value: ruleVault, label: ruleVault } : null}
+                onChange={({ detail }) => setRuleVault(detail.selectedOption.value || "")}
+                options={vaults.map((v) => ({ value: v.BackupVaultName, label: v.BackupVaultName }))}
+                placeholder="Select vault"
+              />
+            </FormField>
+            <FormField label="Schedule expression">
+              <Input value={ruleCron} onChange={({ detail }) => setRuleCron(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {q.data?.truncated && <Alert type="warning">Results were truncated.</Alert>}
@@ -630,62 +708,6 @@ export function BackupPage() {
           }
         />
       )}
-
-      <Modal
-        visible={vaultOpen}
-        onDismiss={() => setVaultOpen(false)}
-        header="Create backup vault"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setVaultOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} disabled={!vaultName.trim()} onClick={handleCreateVault}>
-                Create vault
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <FormField label="Backup vault name">
-          <Input value={vaultName} onChange={({ detail }) => setVaultName(detail.value)} placeholder="primary-vault" />
-        </FormField>
-      </Modal>
-
-      <Modal
-        visible={planOpen}
-        onDismiss={() => setPlanOpen(false)}
-        header="Create backup plan"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setPlanOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} disabled={!planName.trim() || !ruleVault} onClick={handleCreatePlan}>
-                Create plan
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Backup plan name">
-            <Input value={planName} onChange={({ detail }) => setPlanName(detail.value)} placeholder="daily-plan" />
-          </FormField>
-          <FormField label="Rule name">
-            <Input value={ruleName} onChange={({ detail }) => setRuleName(detail.value)} />
-          </FormField>
-          <FormField label="Target backup vault">
-            <Select
-              selectedOption={ruleVault ? { value: ruleVault, label: ruleVault } : null}
-              onChange={({ detail }) => setRuleVault(detail.selectedOption.value || "")}
-              options={vaults.map((v) => ({ value: v.BackupVaultName, label: v.BackupVaultName }))}
-              placeholder="Select vault"
-            />
-          </FormField>
-          <FormField label="Schedule expression">
-            <Input value={ruleCron} onChange={({ detail }) => setRuleCron(detail.value)} />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
 
       <Modal
         visible={selOpen}

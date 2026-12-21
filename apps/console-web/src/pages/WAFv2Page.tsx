@@ -4,6 +4,7 @@ import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -15,6 +16,7 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Textarea from "@cloudscape-design/components/textarea";
+import Tiles from "@cloudscape-design/components/tiles";
 import {
   fetchELBv2Overview,
   fetchWAFv2Overview,
@@ -26,6 +28,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -315,6 +318,61 @@ export function WAFv2Page() {
   );
 
   if (view === "ip-sets") {
+    if (createIpOpen) {
+      return (
+        <AwsCreatePage
+          title="Create IP set"
+          description="Define a set of IPv4 or IPv6 CIDR addresses to reuse in web ACL rules."
+          service="wafv2"
+          view="ip-sets"
+          iconId="wafv2"
+          submitLabel="Create IP set"
+          loading={busy}
+          submitDisabled={!ipName.trim()}
+          onCancel={() => setCreateIpOpen(false)}
+          onSubmit={() =>
+            void run(`Created IP set ${ipName.trim()}`, async () => {
+              const addrs = ipAddrs.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+              await awsJson(
+                "wafv2",
+                "AWSWAF_20190729",
+                "CreateIPSet",
+                { Name: ipName.trim(), Scope: scope, IPAddressVersion: ipVersion, Addresses: addrs },
+                "1.1",
+                wafRegion,
+              );
+              setCreateIpOpen(false);
+            })
+          }
+        >
+          <Container header={<Header variant="h2">IP set details</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="IP set name">
+                <Input value={ipName} onChange={({ detail }) => setIpName(detail.value)} placeholder="blocked-cidrs" />
+              </FormField>
+              <FormField label="Scope">
+                <Box>{scope === "CLOUDFRONT" ? "Global (CloudFront — us-east-1)" : `Regional (${wafRegion})`}</Box>
+              </FormField>
+              <FormField label="IP version">
+                <Tiles
+                  value={ipVersion}
+                  onChange={({ detail }) => setIpVersion(detail.value === "IPV6" ? "IPV6" : "IPV4")}
+                  columns={2}
+                  items={[
+                    { value: "IPV4", label: "IPv4", description: "CIDR blocks like 10.0.0.0/8." },
+                    { value: "IPV6", label: "IPv6", description: "CIDR blocks like 2001:db8::/32." },
+                  ]}
+                />
+              </FormField>
+              <FormField label="IP addresses (CIDR)" description="One CIDR block per line.">
+                <Textarea rows={5} value={ipAddrs} onChange={({ detail }) => setIpAddrs(detail.value)} />
+              </FormField>
+            </SpaceBetween>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
+
     return (
       <SpaceBetween size="l">
         {banners}
@@ -391,67 +449,6 @@ export function WAFv2Page() {
         />
 
         <Modal
-          visible={createIpOpen}
-          onDismiss={() => setCreateIpOpen(false)}
-          header="Create IP set"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button onClick={() => setCreateIpOpen(false)}>Cancel</Button>
-                <Button
-                  variant="primary"
-                  loading={busy}
-                  disabled={!ipName.trim()}
-                  onClick={() =>
-                    run(`Created IP set ${ipName.trim()}`, async () => {
-                      const addrs = ipAddrs
-                        .split(/\r?\n/)
-                        .map((s) => s.trim())
-                        .filter(Boolean);
-                      await awsJson(
-                        "wafv2",
-                        "AWSWAF_20190729",
-                        "CreateIPSet",
-                        {
-                          Name: ipName.trim(),
-                          Scope: scope,
-                          IPAddressVersion: ipVersion,
-                          Addresses: addrs,
-                        },
-                        "1.1",
-                        wafRegion,
-                      );
-                      setCreateIpOpen(false);
-                    })
-                  }
-                >
-                  Create IP set
-                </Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="IP set name">
-              <Input value={ipName} onChange={({ detail }) => setIpName(detail.value)} placeholder="blocked-cidrs" />
-            </FormField>
-            <FormField label="IP version">
-              <Select
-                selectedOption={{ value: ipVersion, label: ipVersion }}
-                onChange={({ detail }) => setIpVersion(detail.selectedOption.value === "IPV6" ? "IPV6" : "IPV4")}
-                options={[
-                  { value: "IPV4", label: "IPv4" },
-                  { value: "IPV6", label: "IPv6" },
-                ]}
-              />
-            </FormField>
-            <FormField label="IP addresses (CIDR)" description="One CIDR block per line.">
-              <Textarea rows={4} value={ipAddrs} onChange={({ detail }) => setIpAddrs(detail.value)} />
-            </FormField>
-          </SpaceBetween>
-        </Modal>
-
-        <Modal
           visible={Boolean(editIpTarget)}
           onDismiss={() => setEditIpTarget(null)}
           header={`Edit CIDRs: ${editIpTarget?.Name || ""}`}
@@ -498,6 +495,81 @@ export function WAFv2Page() {
           </FormField>
         </Modal>
       </SpaceBetween>
+    );
+  }
+
+  if (createAclOpen) {
+    return (
+      <AwsCreatePage
+        title="Create web ACL"
+        description="Protect your regional or CloudFront web applications against common exploits."
+        service="wafv2"
+        view="web-acls"
+        iconId="wafv2"
+        submitLabel="Create web ACL"
+        loading={busy}
+        submitDisabled={!aclName.trim()}
+        onCancel={() => setCreateAclOpen(false)}
+        onSubmit={() =>
+          void run(`Created Web ACL ${aclName.trim()}`, async () => {
+            const name = aclName.trim();
+            await awsJson(
+              "wafv2",
+              "AWSWAF_20190729",
+              "CreateWebACL",
+              {
+                Name: name,
+                Scope: scope,
+                Description: aclDesc.trim() || undefined,
+                DefaultAction: aclDefault === "BLOCK" ? { Block: {} } : { Allow: {} },
+                Rules: [],
+                VisibilityConfig: {
+                  SampledRequestsEnabled: true,
+                  CloudWatchMetricsEnabled: true,
+                  MetricName: name.replace(/[^a-zA-Z0-9_-]/g, "_"),
+                },
+              },
+              "1.1",
+              wafRegion,
+            );
+            setCreateAclOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Name", value: aclName.trim() || "—" },
+                { label: "Scope", value: scope },
+                { label: "Default action", value: aclDefault === "BLOCK" ? "Block" : "Allow" },
+                { label: "Region", value: wafRegion },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Web ACL details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Web ACL name">
+              <Input value={aclName} onChange={({ detail }) => setAclName(detail.value)} placeholder="edge-protect" />
+            </FormField>
+            <FormField label="Description - optional">
+              <Input value={aclDesc} onChange={({ detail }) => setAclDesc(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Default web ACL action</Header>}>
+          <Tiles
+            value={aclDefault}
+            onChange={({ detail }) => setAclDefault(detail.value === "BLOCK" ? "BLOCK" : "ALLOW")}
+            columns={2}
+            items={[
+              { value: "ALLOW", label: "Allow", description: "Allow requests that do not match any rule." },
+              { value: "BLOCK", label: "Block", description: "Block requests that do not match any rule." },
+            ]}
+          />
+        </Container>
+      </AwsCreatePage>
     );
   }
 
@@ -574,70 +646,6 @@ export function WAFv2Page() {
           });
         }}
       />
-
-      <Modal
-        visible={createAclOpen}
-        onDismiss={() => setCreateAclOpen(false)}
-        header="Create web ACL"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateAclOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                disabled={!aclName.trim()}
-                onClick={() =>
-                  run(`Created Web ACL ${aclName.trim()}`, async () => {
-                    const name = aclName.trim();
-                    await awsJson(
-                      "wafv2",
-                      "AWSWAF_20190729",
-                      "CreateWebACL",
-                      {
-                        Name: name,
-                        Scope: scope,
-                        Description: aclDesc.trim() || undefined,
-                        DefaultAction: aclDefault === "BLOCK" ? { Block: {} } : { Allow: {} },
-                        Rules: [],
-                        VisibilityConfig: {
-                          SampledRequestsEnabled: true,
-                          CloudWatchMetricsEnabled: true,
-                          MetricName: name.replace(/[^a-zA-Z0-9_-]/g, "_"),
-                        },
-                      },
-                      "1.1",
-                      wafRegion,
-                    );
-                    setCreateAclOpen(false);
-                  })
-                }
-              >
-                Create web ACL
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Web ACL name">
-            <Input value={aclName} onChange={({ detail }) => setAclName(detail.value)} placeholder="edge-protect" />
-          </FormField>
-          <FormField label="Description">
-            <Input value={aclDesc} onChange={({ detail }) => setAclDesc(detail.value)} />
-          </FormField>
-          <FormField label="Default action">
-            <Select
-              selectedOption={{ value: aclDefault, label: aclDefault === "BLOCK" ? "Block" : "Allow" }}
-              onChange={({ detail }) => setAclDefault(detail.selectedOption.value === "BLOCK" ? "BLOCK" : "ALLOW")}
-              options={[
-                { value: "ALLOW", label: "Allow" },
-                { value: "BLOCK", label: "Block" },
-              ]}
-            />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
 
       <Modal
         visible={assocOpen}

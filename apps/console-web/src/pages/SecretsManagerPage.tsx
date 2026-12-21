@@ -6,6 +6,7 @@ import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
+import Container from "@cloudscape-design/components/container";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -17,6 +18,8 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
+import Tiles from "@cloudscape-design/components/tiles";
+import Wizard from "@cloudscape-design/components/wizard";
 import { apiGet, fetchOpsOverview } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
@@ -131,6 +134,8 @@ export function SecretsManagerPage() {
   const [newDesc, setNewDesc] = useState("");
   const [newVal, setNewVal] = useState('{"password":"change-me"}');
   const [busy, setBusy] = useState(false);
+  const [createStep, setCreateStep] = useState(0);
+  const [secretType, setSecretType] = useState("other");
   const activeSelRef = useRef<string>("");
   const seededKeyRef = useRef<string>("");
 
@@ -363,6 +368,98 @@ export function SecretsManagerPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedName, secrets, detailQ.data, detailQ.isError, detailQ.error, revealed, editVal, editDesc, policyDraft, tagKey, tagVal, busy, activeRegion]);
 
+  if (createOpen) {
+    return (
+      <Wizard
+        activeStepIndex={createStep}
+        onNavigate={({ detail }) => setCreateStep(detail.requestedStepIndex)}
+        onCancel={() => { setCreateOpen(false); setCreateStep(0); }}
+        onSubmit={() =>
+          void run("Created secret", async () => {
+            await awsJson(
+              "secretsmanager",
+              "secretsmanager",
+              "CreateSecret",
+              { Name: newName.trim(), Description: newDesc, SecretString: newVal },
+              "1.1",
+              activeRegion,
+            );
+            setCreateOpen(false);
+            setCreateStep(0);
+          })
+        }
+        isLoadingNextStep={busy}
+        submitButtonText="Store"
+        i18nStrings={{
+          stepNumberLabel: (n) => `Step ${n}`,
+          collapsedStepsLabel: (n, total) => `Step ${n} of ${total}`,
+          cancelButton: "Cancel",
+          previousButton: "Previous",
+          nextButton: "Next",
+          submitButton: "Store",
+          optional: "optional",
+        }}
+        steps={[
+          {
+            title: "Choose secret type",
+            description: "Select the type of secret and enter its key/value or plaintext value.",
+            content: (
+              <Container header={<Header variant="h2">Secret type &amp; value</Header>}>
+                <SpaceBetween size="l">
+                  <Tiles
+                    value={secretType}
+                    onChange={({ detail }) => setSecretType(detail.value || "other")}
+                    columns={2}
+                    items={[
+                      { value: "other", label: "Other type of secret", description: "API keys, OAuth tokens, JSON key/value pairs, or plaintext." },
+                      { value: "rds", label: "Credentials for Amazon RDS database", description: "Store database username, password, and host metadata." },
+                    ]}
+                  />
+                  <FormField label="Secret value">
+                    <Textarea rows={6} className="aws-code-editor" value={newVal} onChange={({ detail }) => setNewVal(detail.value)} />
+                  </FormField>
+                </SpaceBetween>
+              </Container>
+            ),
+          },
+          {
+            title: "Configure secret",
+            description: "Provide a name and description for your secret.",
+            content: (
+              <Container header={<Header variant="h2">Secret name and description</Header>}>
+                <SpaceBetween size="m">
+                  <FormField label="Secret name" description="Up to 512 characters (e.g. app/db/password).">
+                    <Input value={newName} onChange={({ detail }) => setNewName(detail.value)} placeholder="app/db/password" />
+                  </FormField>
+                  <FormField label="Description - optional">
+                    <Input value={newDesc} onChange={({ detail }) => setNewDesc(detail.value)} placeholder="Database credentials" />
+                  </FormField>
+                </SpaceBetween>
+              </Container>
+            ),
+          },
+          {
+            title: "Review and store",
+            description: "Confirm secret details before storing in Secrets Manager.",
+            content: (
+              <Container header={<Header variant="h2">Review</Header>}>
+                <KeyValuePairs
+                  columns={2}
+                  items={[
+                    { label: "Secret name", value: newName.trim() || "—" },
+                    { label: "Secret type", value: secretType === "rds" ? "RDS credentials" : "Other type of secret" },
+                    { label: "Description", value: newDesc || "—" },
+                    { label: "Region", value: activeRegion },
+                  ]}
+                />
+              </Container>
+            ),
+          },
+        ]}
+      />
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table
@@ -398,19 +495,6 @@ export function SecretsManagerPage() {
           </Header>
         }
       />
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Store a new secret"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setCreateOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!newName.trim()} onClick={() => run("Created secret", async () => { await awsJson("secretsmanager", "secretsmanager", "CreateSecret", { Name: newName.trim(), Description: newDesc, SecretString: newVal }, "1.1", activeRegion); setCreateOpen(false); })}>Store</Button></SpaceBetween></Box>}
-      >
-        <SpaceBetween size="m">
-          <FormField label="Secret name"><Input value={newName} onChange={({ detail }) => setNewName(detail.value)} placeholder="app/db/password" /></FormField>
-          <FormField label="Description"><Input value={newDesc} onChange={({ detail }) => setNewDesc(detail.value)} placeholder="Database credentials" /></FormField>
-          <FormField label="Secret value"><Textarea rows={5} className="aws-code-editor" value={newVal} onChange={({ detail }) => setNewVal(detail.value)} /></FormField>
-        </SpaceBetween>
-      </Modal>
 
       <AwsConfirmDeleteModal
         visible={deleteTargets !== null}

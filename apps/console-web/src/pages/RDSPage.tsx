@@ -3,6 +3,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
+import ExpandableSection from "@cloudscape-design/components/expandable-section";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -15,6 +18,7 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
+import Tiles from "@cloudscape-design/components/tiles";
 import {
   attachTCPProxy,
   fetchDataOverview,
@@ -26,6 +30,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -757,6 +762,150 @@ export function RDSPage() {
   if (route.view === "snapshots") return <RDSSnapshotsView />;
   if (route.view === "groups") return <RDSGroupsView />;
 
+  if (route.view === "dashboard") {
+    const pgCount = dbs.filter((d) => (d.Engine || "").toLowerCase().includes("postgres")).length;
+    const mysqlCount = dbs.filter((d) => (d.Engine || "").toLowerCase().includes("mysql")).length;
+    const availCount = dbs.filter((d) => (d.DBInstanceStatus || "available").toLowerCase() === "available").length;
+    return (
+      <SpaceBetween size="l">
+        <Header
+          variant="h1"
+          info={<AwsInfoLink service="rds" view="dashboard" />}
+          description="Monitor and manage your Amazon RDS databases, snapshots, and connectivity."
+          actions={
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button iconName="refresh" ariaLabel="Refresh dashboard" onClick={() => q.refetch()} />
+              <Button variant="primary" onClick={() => { setDbId(""); setCreateOpen(true); }}>Create database</Button>
+            </SpaceBetween>
+          }
+        >
+          <span className="aws-page-title-wrap"><ServiceIcon id="rds" size="md" /><span>RDS Dashboard</span></span>
+        </Header>
+        <Container header={<Header variant="h2">Resources ({activeRegion})</Header>}>
+          <ColumnLayout columns={4} variant="text-grid">
+            <div>
+              <Box variant="awsui-key-label">DB instances</Box>
+              <Link href="#rds/databases" fontSize="display-l">{dbs.length}</Link>
+            </div>
+            <div>
+              <Box variant="awsui-key-label">Available</Box>
+              <Box fontSize="display-l" fontWeight="bold">{availCount}</Box>
+            </div>
+            <div>
+              <Box variant="awsui-key-label">PostgreSQL</Box>
+              <Box fontSize="display-l" fontWeight="bold">{pgCount}</Box>
+            </div>
+            <div>
+              <Box variant="awsui-key-label">MySQL</Box>
+              <Box fontSize="display-l" fontWeight="bold">{mysqlCount}</Box>
+            </div>
+          </ColumnLayout>
+        </Container>
+        <Container header={<Header variant="h2">Quick actions</Header>}>
+          <SpaceBetween direction="horizontal" size="s">
+            <Button onClick={() => { setDbId(""); setCreateOpen(true); }}>Create database</Button>
+            <Button href="#rds/snapshots">View snapshots</Button>
+            <Button href="#rds/groups">Subnet &amp; parameter groups</Button>
+            <Button href="#rds/proxies">VPC TCP proxies</Button>
+          </SpaceBetween>
+        </Container>
+      </SpaceBetween>
+    );
+  }
+
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create database"
+        description="Launch a managed relational database instance in your active region."
+        service="rds"
+        view="databases"
+        iconId="rds"
+        submitLabel="Create database"
+        loading={busy}
+        submitDisabled={!dbId.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          void run("Created DB instance", async () => {
+            await awsQuery(
+              "rds",
+              "CreateDBInstance",
+              {
+                DBInstanceIdentifier: dbId.trim(),
+                DBInstanceClass: "db.t3.micro",
+                Engine: engine,
+                MasterUsername: user,
+                MasterUserPassword: pass,
+                AllocatedStorage: 20,
+              },
+              activeRegion,
+            );
+            setCreateOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "DB identifier", value: dbId.trim() || "—" },
+                { label: "Engine", value: engine === "mysql" ? "MySQL" : "PostgreSQL" },
+                { label: "Instance class", value: "db.t3.micro" },
+                { label: "Storage", value: "20 GiB gp3" },
+                { label: "Region", value: activeRegion },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Engine options</Header>}>
+          <FormField label="Engine type">
+            <Tiles
+              value={engine}
+              onChange={({ detail }) => setEngine(detail.value || "postgres")}
+              columns={2}
+              items={[
+                { value: "postgres", label: "PostgreSQL", description: "Open source object-relational database system." },
+                { value: "mysql", label: "MySQL", description: "Popular open source relational database." },
+              ]}
+            />
+          </FormField>
+        </Container>
+        <Container header={<Header variant="h2">Settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="DB instance identifier" description="Must be unique for your account in this region.">
+              <Input value={dbId} onChange={({ detail }) => setDbId(detail.value)} placeholder="app-pg" />
+            </FormField>
+            <ColumnLayout columns={2}>
+              <FormField label="Master username">
+                <Input value={user} onChange={({ detail }) => setUser(detail.value)} />
+              </FormField>
+              <FormField label="Master password">
+                <Input type="password" value={pass} onChange={({ detail }) => setPass(detail.value)} />
+              </FormField>
+            </ColumnLayout>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Instance configuration &amp; storage</Header>}>
+          <KeyValuePairs
+            columns={3}
+            items={[
+              { label: "DB instance class", value: "db.t3.micro (2 vCPU, 1 GiB RAM)" },
+              { label: "Allocated storage", value: "20 GiB General Purpose SSD (gp3)" },
+              { label: "Template", value: "Free tier / Dev & Test" },
+            ]}
+          />
+          <Box margin={{ top: "m" }}>
+            <ExpandableSection headerText="Additional configuration">
+              <Box color="text-body-secondary">
+                Automated backups, default VPC security group, and encryption at rest are configured with Arena defaults.
+              </Box>
+            </ExpandableSection>
+          </Box>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table
@@ -797,20 +946,6 @@ export function RDSPage() {
           </Header>
         }
       />
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create DB instance"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setCreateOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created DB instance", async () => { await awsQuery("rds", "CreateDBInstance", { DBInstanceIdentifier: dbId.trim(), DBInstanceClass: "db.t3.micro", Engine: engine, MasterUsername: user, MasterUserPassword: pass, AllocatedStorage: 20 }, activeRegion); setCreateOpen(false); })}>Create database</Button></SpaceBetween></Box>}
-      >
-        <SpaceBetween size="m">
-          <FormField label="DB instance identifier"><Input value={dbId} onChange={({ detail }) => setDbId(detail.value)} placeholder="app-pg" /></FormField>
-          <FormField label="Engine"><Select selectedOption={{ value: engine, label: engine }} onChange={({ detail }) => setEngine(detail.selectedOption.value || "postgres")} options={[{ value: "postgres", label: "PostgreSQL" }, { value: "mysql", label: "MySQL" }]} /></FormField>
-          <FormField label="Master username"><Input value={user} onChange={({ detail }) => setUser(detail.value)} /></FormField>
-          <FormField label="Master password"><Input type="password" value={pass} onChange={({ detail }) => setPass(detail.value)} /></FormField>
-        </SpaceBetween>
-      </Modal>
 
       <AwsConfirmDeleteModal
         visible={deleteTargets !== null}

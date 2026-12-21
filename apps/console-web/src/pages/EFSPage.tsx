@@ -5,6 +5,7 @@ import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -16,6 +17,7 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
+import Tiles from "@cloudscape-design/components/tiles";
 import {
   fetchEFSOverview,
   type EFSFileSystem,
@@ -26,6 +28,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -432,6 +435,69 @@ export function EFSPage() {
 
   const errors = Object.entries(q.data?.errors ?? {});
 
+  if (createFSOpen) {
+    return (
+      <AwsCreatePage
+        title="Create file system"
+        description="Configure an Amazon EFS elastic network file system."
+        service="efs"
+        view="file-systems"
+        iconId="efs"
+        submitLabel="Create"
+        loading={busy}
+        onCancel={() => setCreateFSOpen(false)}
+        onSubmit={() => void handleCreateFS()}
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Name", value: fsName.trim() || "(unnamed)" },
+                { label: "Performance mode", value: perfMode === "maxIO" ? "Max I/O" : "General Purpose" },
+                { label: "Throughput mode", value: tputMode === "elastic" ? "Elastic" : "Bursting" },
+                { label: "Encryption at rest", value: encrypted ? "Enabled" : "Disabled" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">File system settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Name - optional">
+              <Input value={fsName} onChange={({ detail }) => setFsName(detail.value)} placeholder="shared-efs" />
+            </FormField>
+            <FormField label="Performance mode">
+              <Tiles
+                value={perfMode}
+                onChange={({ detail }) => setPerfMode(detail.value || "generalPurpose")}
+                columns={2}
+                items={[
+                  { value: "generalPurpose", label: "General Purpose", description: "Recommended for most workloads and low latency." },
+                  { value: "maxIO", label: "Max I/O", description: "Higher aggregate operations for large-scale workloads." },
+                ]}
+              />
+            </FormField>
+            <FormField label="Throughput mode">
+              <Tiles
+                value={tputMode}
+                onChange={({ detail }) => setTputMode(detail.value || "bursting")}
+                columns={2}
+                items={[
+                  { value: "bursting", label: "Bursting", description: "Scales automatically with storage size." },
+                  { value: "elastic", label: "Elastic", description: "Automatically scales throughput up or down." },
+                ]}
+              />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Encryption</Header>}>
+          <Checkbox checked={encrypted} onChange={({ detail }) => setEncrypted(detail.checked)}>
+            Enable encryption of data at rest
+          </Checkbox>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {q.data?.truncated && <Alert type="warning">Results were truncated (max 25 file systems).</Alert>}
@@ -492,51 +558,6 @@ export function EFSPage() {
           </Header>
         }
       />
-
-      <Modal
-        visible={createFSOpen}
-        onDismiss={() => setCreateFSOpen(false)}
-        header="Create file system"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setCreateFSOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} onClick={handleCreateFS}>
-                Create
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Name (optional)">
-            <Input value={fsName} onChange={({ detail }) => setFsName(detail.value)} placeholder="shared-efs" />
-          </FormField>
-          <FormField label="Performance mode">
-            <Select
-              selectedOption={{ value: perfMode, label: perfMode }}
-              onChange={({ detail }) => setPerfMode(detail.selectedOption.value || "generalPurpose")}
-              options={[
-                { value: "generalPurpose", label: "General Purpose" },
-                { value: "maxIO", label: "Max I/O" },
-              ]}
-            />
-          </FormField>
-          <FormField label="Throughput mode">
-            <Select
-              selectedOption={{ value: tputMode, label: tputMode }}
-              onChange={({ detail }) => setTputMode(detail.selectedOption.value || "bursting")}
-              options={[
-                { value: "bursting", label: "Bursting" },
-                { value: "elastic", label: "Elastic" },
-              ]}
-            />
-          </FormField>
-          <Checkbox checked={encrypted} onChange={({ detail }) => setEncrypted(detail.checked)}>
-            Enable encryption of data at rest
-          </Checkbox>
-        </SpaceBetween>
-      </Modal>
 
       <Modal
         visible={mtOpen}

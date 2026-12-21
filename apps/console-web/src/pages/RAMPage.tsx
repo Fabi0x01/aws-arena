@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -17,6 +18,7 @@ import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -129,6 +131,37 @@ export function RAMPage() {
     }
   };
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create resource share"
+        description="Share AWS resources across accounts, organizational units, or your entire organization."
+        service="ram"
+        view={route.view || "shared-by-me"}
+        iconId="ram"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!name.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreate()}
+      >
+        <Container header={<Header variant="h2">Resource share details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Share name">
+              <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="shared-tgw" />
+            </FormField>
+            <FormField label="Resource ARNs (comma-separated)">
+              <Input value={resourceArn} onChange={({ detail }) => setResourceArn(detail.value)} placeholder="arn:aws:ec2:us-east-1:111111111111:transit-gateway/tgw-..." />
+            </FormField>
+            <FormField label="Principals (Account ID, OU ARN, or Org ARN)">
+              <Input value={principal} onChange={({ detail }) => setPrincipal(detail.value)} placeholder="222222222222" />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {q.error && <AccessDeniedAlert error={q.error} />}
@@ -169,28 +202,6 @@ export function RAMPage() {
           </Header>
         }
       />
-
-      {createOpen && (
-        <Modal
-          visible
-          onDismiss={() => setCreateOpen(false)}
-          header="Create resource share"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!name.trim()} onClick={() => void handleCreate()}>Create</Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Share name"><Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="shared-tgw" /></FormField>
-            <FormField label="Resource ARNs (comma-separated)"><Input value={resourceArn} onChange={({ detail }) => setResourceArn(detail.value)} placeholder="arn:aws:ec2:us-east-1:111111111111:transit-gateway/tgw-..." /></FormField>
-            <FormField label="Principals (Account ID, OU ARN, or Org ARN)"><Input value={principal} onChange={({ detail }) => setPrincipal(detail.value)} placeholder="222222222222" /></FormField>
-          </SpaceBetween>
-        </Modal>
-      )}
 
       <AwsConfirmDeleteModal
         visible={deleteModal !== null}

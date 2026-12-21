@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -19,6 +21,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -229,6 +232,61 @@ export function RedshiftPage() {
     }
   };
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create cluster"
+        description="Provision an Amazon Redshift data warehouse cluster."
+        service="redshift"
+        view="clusters"
+        iconId="redshift"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!id.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreate()}
+        summary={
+          <Container header={<Header variant="h2">Cluster summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Cluster identifier", value: id.trim() || "—" },
+                { label: "Node type", value: nodeType || "dc2.large" },
+                { label: "Database name", value: dbName || "dev" },
+                { label: "Master username", value: user || "awsuser" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Cluster configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Cluster identifier">
+              <Input value={id} onChange={({ detail }) => setId(detail.value)} placeholder="analytics-dw" />
+            </FormField>
+            <FormField label="Node type">
+              <Input value={nodeType} onChange={({ detail }) => setNodeType(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Database configurations</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Database name">
+              <Input value={dbName} onChange={({ detail }) => setDbName(detail.value)} />
+            </FormField>
+            <ColumnLayout columns={2}>
+              <FormField label="Master username">
+                <Input value={user} onChange={({ detail }) => setUser(detail.value)} />
+              </FormField>
+              <FormField label="Master password">
+                <Input type="password" value={pass} onChange={({ detail }) => setPass(detail.value)} />
+              </FormField>
+            </ColumnLayout>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {q.isError && <AccessDeniedAlert error={q.error} />}
@@ -265,40 +323,6 @@ export function RedshiftPage() {
           </Header>
         }
       />
-
-      {createOpen && (
-        <Modal
-          visible
-          onDismiss={() => setCreateOpen(false)}
-          header="Create Redshift cluster"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!id.trim()} onClick={() => void handleCreate()}>Create</Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Cluster identifier">
-              <Input value={id} onChange={({ detail }) => setId(detail.value)} placeholder="analytics-dw" />
-            </FormField>
-            <FormField label="Node type">
-              <Input value={nodeType} onChange={({ detail }) => setNodeType(detail.value)} />
-            </FormField>
-            <FormField label="Database name">
-              <Input value={dbName} onChange={({ detail }) => setDbName(detail.value)} />
-            </FormField>
-            <FormField label="Master username">
-              <Input value={user} onChange={({ detail }) => setUser(detail.value)} />
-            </FormField>
-            <FormField label="Master password">
-              <Input type="password" value={pass} onChange={({ detail }) => setPass(detail.value)} />
-            </FormField>
-          </SpaceBetween>
-        </Modal>
-      )}
 
       <AwsConfirmDeleteModal
         visible={deleteTargets !== null}
