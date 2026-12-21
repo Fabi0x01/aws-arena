@@ -103,9 +103,12 @@ export function ConsoleShell({
     navigate,
     activeRegion,
     flashItems,
+    contentType,
     splitPanel,
     splitPanelOpen,
+    splitPanelPosition,
     setSplitPanelOpen,
+    setSplitPanelPosition,
     toolsOpen,
     setToolsOpen,
     helpTopic,
@@ -180,6 +183,7 @@ export function ConsoleShell({
       />
       <AppLayoutToolbar
         headerSelector="#aws-arena-top-chrome"
+        contentType={contentType}
         navigationHide={!currentService}
         navigationOpen={Boolean(currentService) && navOpen}
         onNavigationChange={({ detail }) => setNavOpen(detail.open)}
@@ -219,9 +223,27 @@ export function ConsoleShell({
         content={children}
         splitPanelOpen={Boolean(splitPanel) && splitPanelOpen}
         onSplitPanelToggle={({ detail }) => setSplitPanelOpen(detail.open)}
+        splitPanelPreferences={{ position: splitPanelPosition }}
+        onSplitPanelPreferencesChange={({ detail }) => setSplitPanelPosition(detail.position)}
         splitPanel={
           splitPanel ? (
-            <SplitPanel header={splitPanel.header} closeBehavior="hide">
+            <SplitPanel
+              header={splitPanel.header}
+              closeBehavior="hide"
+              i18nStrings={{
+                preferencesTitle: "Split panel preferences",
+                preferencesPositionLabel: "Split panel position",
+                preferencesPositionDescription:
+                  "Choose the default split panel position for the service.",
+                preferencesPositionSide: "Side",
+                preferencesPositionBottom: "Bottom",
+                preferencesConfirm: "Confirm",
+                preferencesCancel: "Cancel",
+                closeButtonAriaLabel: "Close panel",
+                openButtonAriaLabel: "Open panel",
+                resizeHandleAriaLabel: "Resize split panel",
+              }}
+            >
               {splitPanel.content}
             </SplitPanel>
           ) : undefined

@@ -29,6 +29,9 @@ export interface ConsoleRoute {
   resourceId?: string;
 }
 
+export type ConsoleContentType = "default" | "table" | "cards" | "form" | "wizard";
+export type SplitPanelPosition = "bottom" | "side";
+
 export interface SplitPanelPayload {
   header: string;
   content: ReactNode;
@@ -56,10 +59,14 @@ interface ConsoleContextValue {
   notifyError: (header: string, content?: ReactNode) => void;
   notifyInfo: (header: string, content?: ReactNode) => void;
   dismissFlash: (id: string) => void;
+  contentType: ConsoleContentType;
+  setContentType: (type: ConsoleContentType) => void;
   splitPanel: SplitPanelPayload | null;
   splitPanelOpen: boolean;
+  splitPanelPosition: SplitPanelPosition;
   setSplitPanel: (payload: SplitPanelPayload | null) => void;
   setSplitPanelOpen: (open: boolean) => void;
+  setSplitPanelPosition: (pos: SplitPanelPosition) => void;
   clearSplitPanel: () => void;
   toolsOpen: boolean;
   setToolsOpen: (open: boolean) => void;
@@ -71,6 +78,7 @@ const ConsoleContext = createContext<ConsoleContextValue | null>(null);
 
 const FAV_KEY = "arena.console.favorites";
 const RECENT_KEY = "arena.console.recent";
+const SPLIT_PANEL_POS_KEY = "arena.console.splitPanelPosition";
 const DEFAULT_FAVS = ["iam", "vpc", "ec2", "s3", "lambda", "cloudwatch"];
 const DEFAULT_RECENT = ["ec2", "vpc", "iam", "s3"];
 const DEFAULT_LAYOUT: HomeWidgetLayout[] = [
@@ -295,8 +303,25 @@ export function ConsoleProvider({
     role_history: [],
   }));
   const [flashItems, setFlashItems] = useState<FlashbarProps.MessageDefinition[]>([]);
+  const [contentType, setContentType] = useState<ConsoleContentType>("default");
   const [splitPanel, setSplitPanelState] = useState<SplitPanelPayload | null>(null);
   const [splitPanelOpen, setSplitPanelOpen] = useState(false);
+  const [splitPanelPosition, setSplitPanelPositionState] = useState<SplitPanelPosition>(() => {
+    try {
+      const saved = window.localStorage.getItem(SPLIT_PANEL_POS_KEY);
+      return saved === "side" ? "side" : "bottom";
+    } catch {
+      return "bottom";
+    }
+  });
+  const setSplitPanelPosition = useCallback((pos: SplitPanelPosition) => {
+    setSplitPanelPositionState(pos);
+    try {
+      window.localStorage.setItem(SPLIT_PANEL_POS_KEY, pos);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [helpTopic, setHelpTopic] = useState<{ service: string; view: string } | null>(null);
 
@@ -486,6 +511,7 @@ export function ConsoleProvider({
         setActiveRegionState(hashRegion);
         syncRegionInUrl(hashRegion);
       }
+      setContentType("default");
       setSplitPanelState(null);
       setSplitPanelOpen(false);
       setHelpTopic(null);
@@ -510,6 +536,7 @@ export function ConsoleProvider({
         syncRegionInUrl(targetRegion);
       }
       setRoute(next);
+      setContentType("default");
       setSplitPanelState(null);
       setSplitPanelOpen(false);
       setHelpTopic(null);
@@ -719,10 +746,14 @@ export function ConsoleProvider({
       notifyError,
       notifyInfo,
       dismissFlash,
+      contentType,
+      setContentType,
       splitPanel,
       splitPanelOpen,
+      splitPanelPosition,
       setSplitPanel,
       setSplitPanelOpen,
+      setSplitPanelPosition,
       clearSplitPanel,
       toolsOpen,
       setToolsOpen,
@@ -747,9 +778,12 @@ export function ConsoleProvider({
       notifyError,
       notifyInfo,
       dismissFlash,
+      contentType,
       splitPanel,
       splitPanelOpen,
+      splitPanelPosition,
       setSplitPanel,
+      setSplitPanelPosition,
       clearSplitPanel,
       toolsOpen,
       helpTopic,
@@ -773,4 +807,16 @@ export function useOptionalConsole(): ConsoleContextValue | null {
 export function useFlash() {
   const { notifySuccess, notifyError, notifyInfo } = useConsole();
   return { notifySuccess, notifyError, notifyInfo };
+}
+
+export function useLayoutContentType(type: ConsoleContentType): void {
+  const ctx = useOptionalConsole();
+  const setContentType = ctx?.setContentType;
+  useEffect(() => {
+    if (!setContentType) return;
+    setContentType(type);
+    return () => {
+      setContentType("default");
+    };
+  }, [setContentType, type]);
 }
