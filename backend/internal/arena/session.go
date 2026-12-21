@@ -394,16 +394,14 @@ func (sm *SessionManager) StartSession(ctx context.Context, req StartSessionRequ
 	sm.emit("sweep", "Sweeping leftover session resources", "info")
 	_, _ = sm.SweepOrphans(ctx)
 
-	sm.emit("emulator", fmt.Sprintf("Starting aws-emulator for account %s (%s)", accountID, regions[0]), "info")
-	for _, region := range regions {
-		if _, err := sm.emu.Start(ctx, sid, accountID, region); err != nil {
-			_ = sm.emu.StopSession(ctx, sid)
-			sm.mu.Lock()
-			sm.active = nil
-			sm.mu.Unlock()
-			sm.emit("error", err.Error(), "error")
-			return nil, err
-		}
+	sm.emit("emulator", fmt.Sprintf("Starting Floci emulator for account %s (%s)", accountID, regions[0]), "info")
+	if _, err := sm.emu.StartWithOptions(ctx, sid, accountID, regions[0], req.Persistent); err != nil {
+		_ = sm.emu.StopSession(ctx, sid)
+		sm.mu.Lock()
+		sm.active = nil
+		sm.mu.Unlock()
+		sm.emit("error", err.Error(), "error")
+		return nil, err
 	}
 
 	sm.mu.Lock()

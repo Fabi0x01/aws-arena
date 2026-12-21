@@ -134,8 +134,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("docker client: %v", err)
 	}
-	emu := emulator.NewManager(docker, envOr("ARENA_EMULATOR_IMAGE", "aws-arena/aws-emulator:local"))
+	emu := emulator.NewManager(docker, envOr("ARENA_EMULATOR_IMAGE", "floci/floci:2.7.0"))
 	emu.SetNetwork(envOr("ARENA_MGMT_NETWORK", "aws-arena-mgmt"))
+	emu.SetDuckImage(envOr("ARENA_DUCK_IMAGE", "floci/floci-duck:1.2.0"))
 
 	if cmd == "doctor" {
 		rep, err := doctor.VerifyEmulator(context.Background(), emu, reg)
@@ -1480,9 +1481,7 @@ func main() {
 		internalGW.RegisterService(pair.name, pair.h)
 	}
 
-	cfgSvc := observability.NewConfigService(store)
 	gdSvc = observability.NewGuardDutyService(store)
-	bkSvc := observability.NewBackupService(store)
 	extraStore := extraservices.NewStore(store)
 	ssoOIDCSvc := extraservices.NewSSOOIDCService(extraStore)
 	extraSvc := extraservices.NewService(extraStore)
@@ -1490,17 +1489,10 @@ func main() {
 		name string
 		h    gateway.ServiceHandler
 	}{
-		{"config", cfgSvc},
 		{"guardduty", gdSvc},
-		{"backup", bkSvc},
 		{"sso-oidc", ssoOIDCSvc},
 		{"portal.sso", ssoOIDCSvc},
-		{"cognito-identity", extraSvc},
-		{"appconfigdata", extraSvc},
-		{"accessanalyzer", extraSvc},
-		{"network-firewall", extraSvc},
 		{"acm-pca", extraSvc},
-		{"dms", extraSvc},
 	} {
 		gw.RegisterService(pair.name, pair.h)
 		internalGW.RegisterService(pair.name, pair.h)
@@ -1740,7 +1732,11 @@ func main() {
 			return warnings, fmt.Errorf("resume emulator: %w", emuErr)
 		}
 		if recreated {
-			warnings = append(warnings, "aws-emulator container was missing or exited and was recreated; in-memory S3/DynamoDB/SQS/KMS state was reset.")
+			if sess.Persistent {
+				warnings = append(warnings, "Floci container was missing or exited and was recreated from persistent volume storage.")
+			} else {
+				warnings = append(warnings, "Floci container was missing or exited and was recreated; in-memory S3/DynamoDB/SQS/KMS state was reset.")
+			}
 		}
 		if gw != nil {
 			gw.ResetClients()

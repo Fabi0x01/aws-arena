@@ -12,10 +12,10 @@ Third-Party Components:
    License: Apache License 2.0
    Source: https://github.com/cloudscape-design/components
 
-2. AWS Emulator (aws/aws-emulator)
-   License: CC0-1.0 Universal (Public Domain Dedication; certain dependencies Apache-2.0)
-   Source: https://github.com/aws/aws-emulator
-   Distributed via official AWS LTS RPM packages downloaded at container build time.
+2. Floci (floci-io/floci)
+   License: MIT License
+   Source: https://github.com/floci-io/floci
+   Official container images (floci/floci, floci/floci-duck) pulled at setup time.
 
 3. Go & JavaScript Dependencies
    See backend/go.mod and apps/*/package.json for respective open-source licenses.

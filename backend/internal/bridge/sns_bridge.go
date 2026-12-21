@@ -326,7 +326,7 @@ func (m *Manager) fanoutSNSPublish(sid, acct, reg, topicARN, msgID, subject, mes
 	}
 	subs := make([]snsSubscription, 0, len(entry.Subs))
 	for _, s := range entry.Subs {
-		// SQS delivery is handled natively inside aws-emulator; avoid duplicate delivery.
+		// SQS delivery is handled natively inside Floci; avoid duplicate delivery.
 		if s.Protocol == "sqs" {
 			continue
 		}

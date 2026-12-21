@@ -40,24 +40,9 @@ func TestB6ExtraServicesEndToEnd(t *testing.T) {
 		t.Fatalf("expected ASIA creds: %s", out)
 	}
 
+	// ACM-PCA real self-signed X.509 cert (delegated services cognito-identity, appconfigdata,
+	// accessanalyzer, network-firewall, and dms now proxy directly to Floci).
 	svc := NewService(st)
-	// Cognito Identity
-	if out := call(svc, "cognito-identity", "CreateIdentityPool", "/", `{"IdentityPoolName":"pool1"}`); !strings.Contains(out, "IdentityPoolId") {
-		t.Fatalf("cognito-identity failed: %s", out)
-	}
-	// AppConfigData
-	if out := call(svc, "appconfigdata", "StartConfigurationSession", "/configurationsessions", `{}`); !strings.Contains(out, "InitialConfigurationToken") {
-		t.Fatalf("appconfigdata failed: %s", out)
-	}
-	// Access Analyzer
-	if out := call(svc, "accessanalyzer", "ValidatePolicy", "/policy/validation", `{"policyDocument":"{\"Action\":\"*\"}"}`); !strings.Contains(out, "OVERLY_PERMISSIVE_ACTION") {
-		t.Fatalf("accessanalyzer failed: %s", out)
-	}
-	// Network Firewall
-	if out := call(svc, "network-firewall", "CreateFirewall", "/", `{"FirewallName":"fw1","VpcId":"vpc-1"}`); !strings.Contains(out, "READY") {
-		t.Fatalf("network-firewall failed: %s", out)
-	}
-	// ACM-PCA real self-signed X.509 cert
 	caOut := call(svc, "acm-pca", "CreateCertificateAuthority", "/", `{"CertificateAuthorityType":"ROOT"}`)
 	var caResp struct{ CertificateAuthorityArn string }
 	_ = json.Unmarshal([]byte(caOut), &caResp)
@@ -66,10 +51,6 @@ func TestB6ExtraServicesEndToEnd(t *testing.T) {
 	_ = json.Unmarshal([]byte(certOut), &certResp)
 	if pemOut := call(svc, "acm-pca", "GetCertificate", "/", `{"CertificateArn":"`+certResp.CertificateArn+`"}`); !strings.Contains(pemOut, "BEGIN CERTIFICATE") {
 		t.Fatalf("acm-pca missing PEM cert: %s", pemOut)
-	}
-	// DMS
-	if out := call(svc, "dms", "CreateReplicationInstance", "/", `{"ReplicationInstanceIdentifier":"ri1"}`); !strings.Contains(out, "available") {
-		t.Fatalf("dms failed: %s", out)
 	}
 	// Organizations RCP evaluator
 	if EvaluateRCP(`{"Statement":[{"Effect":"Deny","Action":"s3:DeleteBucket"}]}`, "s3:DeleteBucket") {

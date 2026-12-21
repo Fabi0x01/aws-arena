@@ -38,7 +38,7 @@ func TestSSMRunCommandAndFallthrough(t *testing.T) {
 	})
 	caller := &sts.CallerIdentity{SessionID: sid, AccountID: acct}
 
-	// Parameter Store op MUST return false so gateway falls through to aws-emulator.
+	// Parameter Store op MUST return false so gateway falls through to Floci.
 	pReq := &gateway.ParsedRequest{Service: "ssm", Operation: "PutParameter", Region: "us-east-1"}
 	if svc.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil), pReq, caller) {
 		t.Fatalf("expected PutParameter to fall through (return false)")

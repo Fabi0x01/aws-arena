@@ -30,9 +30,7 @@ func TestBFFMultiAccountGovernanceAndSwitchBack(t *testing.T) {
 	}
 	defer d.Close()
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
 	iamStore := iam.NewStore(d)
@@ -97,9 +95,7 @@ func TestBFFProxyRequiresActionAndValidatesPath(t *testing.T) {
 	}
 	defer d.Close()
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
 	iamStore := iam.NewStore(d)
@@ -148,9 +144,7 @@ func setupTestBFF(t *testing.T) (*Handler, *arena.Session, *iam.Store, *iam.Eval
 	t.Cleanup(func() { _ = d.Close() })
 
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	reg, err := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
 	if err != nil {
@@ -274,9 +268,7 @@ func TestBFFSwitchRoleForwardsASIATokenAndRoutesViaGateway(t *testing.T) {
 	}
 	defer d.Close()
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
 	iamStore := iam.NewStore(d)
@@ -388,9 +380,7 @@ func TestBFFEnrichedOverviewsAndProxyAliases(t *testing.T) {
 	}
 	defer d.Close()
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
 	iamStore := iam.NewStore(d)
@@ -485,9 +475,7 @@ func TestBFFMultiRegionAndSearch(t *testing.T) {
 	}
 	defer d.Close()
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
 	iamStore := iam.NewStore(d)
@@ -627,9 +615,7 @@ func TestM7BFFEndpoints(t *testing.T) {
 	}
 	defer d.Close()
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
 	iamStore := iam.NewStore(d)
@@ -852,9 +838,7 @@ func TestM8BFFEndpoints(t *testing.T) {
 	}
 	defer d.Close()
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	reg, _ := registry.Load(filepath.Join("..", "..", "..", "registry", "capabilities.yaml"))
 	iamStore := iam.NewStore(d)
@@ -970,9 +954,7 @@ func TestM9BFFEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	sess, err := sm.StartSession(context.Background(), arena.StartSessionRequest{
 		AccountID: "111111111111", Regions: []string{"us-east-1"}, StartingPrincipalARN: "arn:aws:iam::111111111111:root",
@@ -1091,9 +1073,7 @@ func TestM10BFFEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	sess, err := sm.StartSession(context.Background(), arena.StartSessionRequest{
 		AccountID: "111111111111", Regions: []string{"us-east-1"}, StartingPrincipalARN: "arn:aws:iam::111111111111:root",

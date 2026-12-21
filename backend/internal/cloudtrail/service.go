@@ -44,7 +44,7 @@ type EventResource struct {
 }
 
 // Service implements Go-authoritative CloudTrail LookupEvents backed by SQLite audit_events.
-// All other CloudTrail control-plane operations return false so the Gateway proxies them to aws-emulator.
+// All other CloudTrail control-plane operations return false so the Gateway proxies them to Floci.
 type Service struct {
 	db             *db.Store
 	mu             sync.RWMutex

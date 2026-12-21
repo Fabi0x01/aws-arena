@@ -36,7 +36,7 @@ func TestWAFv2AssociationOverlayAndIsolation(t *testing.T) {
 
 	// Non-association op returns false (proxies to emulator).
 	if _, ok := call(c1, "CreateWebACL", `{}`); ok {
-		t.Fatalf("CreateWebACL must return false to proxy to aws-emulator")
+		t.Fatalf("CreateWebACL must return false to proxy to Floci")
 	}
 
 	// Cross-account, malformed non-ARN, empty account, and wrong-region resources rejected.

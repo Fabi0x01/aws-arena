@@ -281,7 +281,7 @@ func TransformACMResponse(ctx context.Context, s *Service, p *gateway.ParsedRequ
 			return out
 		}
 		if emulatorTimedOut {
-			// Mask aws-emulator's background public-DNS timeout so users can validate via Route 53.
+			// Mask background public-DNS timeout so users can validate via Route 53.
 			for _, o := range optsRaw {
 				if opt, ok := o.(map[string]any); ok {
 					if vs, _ := opt["ValidationStatus"].(string); vs == "FAILED" {

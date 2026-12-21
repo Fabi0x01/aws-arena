@@ -251,7 +251,30 @@ func (h *Handler) registerM14Routes() {
 					execs = res.QueryExecutions
 				}
 			} else {
-				errs["batch_query_executions"] = b
+				// Floci 2.7.0 does not implement BatchGetQueryExecution; fall back to per-ID GetQueryExecution.
+				var lastErr string
+				for _, qid := range qeIDs {
+					if r.Context().Err() != nil {
+						out["truncated"] = true
+						break
+					}
+					gc, gb := h.callGateway(r.Context(), caller, reg, "athena", http.MethodPost, "/", jsonTargetHeaders("AmazonAthena", "GetQueryExecution"), mustJSON(map[string]string{"QueryExecutionId": qid}))
+					if gc < 400 {
+						var single struct {
+							QueryExecution map[string]any `json:"QueryExecution"`
+						}
+						if json.Unmarshal([]byte(gb), &single) == nil && single.QueryExecution != nil {
+							execs = append(execs, single.QueryExecution)
+						}
+					} else {
+						lastErr = gb
+					}
+				}
+				if len(execs) == 0 && lastErr != "" {
+					errs["batch_query_executions"] = lastErr
+				} else if len(execs) == 0 {
+					errs["batch_query_executions"] = b
+				}
 			}
 		}
 		out["work_groups"] = wgs

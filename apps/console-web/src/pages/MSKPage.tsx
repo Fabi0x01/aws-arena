@@ -142,7 +142,7 @@ export function MSKPage() {
   const handleCreate = async () => {
     setBusy(true);
     try {
-      // aws-emulator Serverless MSK requires ClientAuthentication.Sasl.Iam.Enabled = true
+      // Serverless MSK requires ClientAuthentication.Sasl.Iam.Enabled = true
       await awsRest("kafka", "CreateClusterV2", "POST", "/api/v2/clusters", {
         body: {
           ClusterName: name.trim(),

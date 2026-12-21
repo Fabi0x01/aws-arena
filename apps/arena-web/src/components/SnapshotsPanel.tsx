@@ -201,8 +201,8 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
       <SpaceBetween size="m">
         <Alert type="info" header="Snapshot Scope: control-plane-sqlite">
           Snapshots capture <code>control-plane-sqlite</code> state only (IAM, EC2/VPC, Lambda, ELBv2,
-          ECS/EKS metadata, Organizations, Control Tower, etc.). <strong>aws-emulator</strong> in-memory
-          state (S3/DynamoDB/SQS/KMS), live container rootfs/EBS/EFS/ECR disk bytes, and EKS kind cluster
+          ECS/EKS metadata, Organizations, Control Tower, etc.). <strong>Floci</strong> emulator
+          state (S3/DynamoDB/SQS/KMS; persisted on disk for persistent sandboxes), live container rootfs/EBS/EFS/ECR disk bytes, and EKS kind cluster
           etcd are <strong>NOT</strong> captured in SQLite snapshots (they <strong>ARE</strong> preserved
           while paused via Docker pause/unpause).
         </Alert>
@@ -378,7 +378,7 @@ export function SnapshotsPanel({ sessionId }: SnapshotsPanelProps) {
               <code>control-plane-sqlite</code> tables for this session.
             </Box>
             <Alert type="warning">
-              aws-emulator in-memory state (S3/DynamoDB/SQS/KMS), live container rootfs/volume bytes, and
+              Floci emulator state (S3/DynamoDB/SQS/KMS; persisted on disk for persistent sandboxes), live container rootfs/volume bytes, and
               EKS kind cluster etcd are outside snapshot scope and will not be restored.
             </Alert>
           </SpaceBetween>

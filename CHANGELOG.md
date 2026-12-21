@@ -1,6 +1,14 @@
 # Changelog
 
-All notable milestones delivered in AWS Arena leading up to `v1.0.0`.
+All notable milestones delivered in AWS Arena leading up to `v1.0.0` and beyond.
+
+## Unreleased — Migrate Emulator Backend from `aws/aws-emulator` to `floci/floci:2.7.0`
+- Replaced the 2.03 GB `aws/aws-emulator` RPM sidecar (HTTPS `:9297`, `ca.pem`/`emulator_credentials`, one container per `(session, account, region)`) with **`floci/floci:2.7.0`** (~100 MB GraalVM native image, MIT license, HTTP `:4566`, `/_floci/health`, **single container per session** with native 12-digit multi-account & multi-region isolation).
+- Added optional session-labeled **`floci/floci-duck:1.2.0`** DuckDB sidecar for real Athena SQL execution (with graceful mock-mode fallback).
+- Added persistent-volume support (`aws-arena-floci-<sid>` with `FLOCI_STORAGE_MODE=persistent`) for Persistent Sandbox sessions, surviving container recreation and `aws-arena-core` restarts.
+- Simplified `gateway` to use plain HTTP clients for Floci, sign with the caller's 12-digit account ID, drop outgoing `accountID -> 000000000000` body rewrites, and forward CloudWatch Smithy RPC v2 CBOR natively.
+- Delegated 7 standalone Go stub services (`config`, `backup`, `cognito-identity`, `appconfigdata`, `accessanalyzer`, `network-firewall`, `dms`) directly to Floci, removing redundant Go handler code and updating `registry/capabilities.yaml`.
+- Removed `runtime/aws-emulator/` and updated `doctor`, `setup.sh`, `Dockerfile`, `NOTICE`, `SECURITY.md`, `README.md`, and Arena UI copy.
 
 ## v1.0.0 — Milestone 15: Certification Mastery Arena & Study Guides
 - Expanded curated scenario bank from **30 → 62** scenarios (`scenarios/m15/`) covering all 6 certification tracks (`SAA-C03`, `SOA-C02`, `DVA-C02`, `SAP-C02`, `SCS-C02`, `ANS-C01`) and exercising M7–M14 services with 5-stage Live Prove-Out.

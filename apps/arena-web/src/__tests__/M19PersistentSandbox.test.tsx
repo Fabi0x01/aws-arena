@@ -176,7 +176,7 @@ describe("M19 Persistent Sandboxes & State Snapshots", () => {
         created_at: "2026-12-20T12:00:00Z",
         schema_version: 2,
         scope: "control-plane-sqlite",
-        excluded: ["aws-emulator in-memory state (S3/DynamoDB/SQS/KMS/etc.)"],
+        excluded: ["Floci emulator state (S3/DynamoDB/SQS/KMS/etc.; persisted on disk for persistent sandboxes)"],
         resource_counts: { iam_principals: 4, ec2_resources: 7 },
         size_bytes: 2048,
       },
@@ -257,7 +257,7 @@ describe("M19 Persistent Sandboxes & State Snapshots", () => {
     expect(screen.queryByRole("button", { name: /stop session/i })).not.toBeInTheDocument();
     expect(screen.getByText(/Snapshot Scope: control-plane-sqlite/i)).toBeInTheDocument();
     const scopeAlert = screen.getByText(/Snapshot Scope: control-plane-sqlite/i).closest<HTMLElement>('[role="alert"]') ?? document.body;
-    expect(within(scopeAlert).getByText(/aws-emulator/i)).toBeInTheDocument();
+    expect(within(scopeAlert).getByText(/Floci/i)).toBeInTheDocument();
     expect(scopeAlert.textContent).toMatch(/rootfs/i);
     expect(scopeAlert.textContent).toMatch(/etcd/i);
     expect(screen.getByText(/captured in SQLite snapshots/i)).toBeInTheDocument();

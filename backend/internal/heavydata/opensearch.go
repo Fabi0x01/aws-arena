@@ -86,6 +86,21 @@ func (s *OpenSearchService) HandleAWS(w http.ResponseWriter, r *http.Request, p 
 		writeJSON(w, http.StatusOK, map[string]any{"DomainStatus": dom})
 		return true
 
+	case "DescribeDomains", "DescribeElasticsearchDomains":
+		var req struct {
+			DomainNames []string `json:"DomainNames"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		list := make([]OSDomain, 0, len(req.DomainNames))
+		for _, name := range req.DomainNames {
+			var dom OSDomain
+			if ok, _ := s.store.Get(ctx, sid, acct, reg, kindOSDomain, name, &dom); ok {
+				list = append(list, dom)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"DomainStatusList": list})
+		return true
+
 	case "ListDomainNames":
 		list, _ := ListTyped[OSDomain](ctx, s.store, sid, acct, reg, kindOSDomain)
 		names := make([]map[string]string, 0, len(list))

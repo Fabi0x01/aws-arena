@@ -232,6 +232,10 @@ func NewFakeClient() *FakeClient {
 	}
 }
 
+// IsFakeClient marks FakeClient (and wrappers embedding it) so emulator.Manager
+// skips real network health polling unless a custom HealthCheck hook is set.
+func (f *FakeClient) IsFakeClient() bool { return true }
+
 func (f *FakeClient) RunContainer(_ context.Context, spec ContainerSpec) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

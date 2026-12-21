@@ -8,22 +8,24 @@ import (
 	"testing"
 )
 
-func TestSQSProxyRewritesDefaultAccountInQueueUrl(t *testing.T) {
+func TestSQSProxyPreservesRealAccountAndRewritesFallbackResponse(t *testing.T) {
 	var seenReqBody string
+	var seenAuth string
 	emu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		seenReqBody = string(raw)
+		seenAuth = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 		switch r.Header.Get("X-Amz-Target") {
 		case "AmazonSQS.CreateQueue":
 			_, _ = io.WriteString(w, `{"QueueUrl":"http://127.0.0.1:4566/000000000000/m20-queue"}`)
 		case "AmazonSQS.GetQueueAttributes":
-			if !strings.Contains(seenReqBody, "/000000000000/m20-queue") {
+			if !strings.Contains(seenReqBody, "/111111111111/m20-queue") {
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = io.WriteString(w, `{"__type":"AWS.SimpleQueueService.NonExistentQueue"}`)
 				return
 			}
-			_, _ = io.WriteString(w, `{"Attributes":{"QueueArn":"arn:aws:sqs:us-east-1:000000000000:m20-queue"}}`)
+			_, _ = io.WriteString(w, `{"Attributes":{"QueueArn":"arn:aws:sqs:us-east-1:111111111111:m20-queue"}}`)
 		default:
 			_, _ = io.WriteString(w, `{"Path":"/000000000000/keep-me"}`)
 		}
@@ -31,14 +33,9 @@ func TestSQSProxyRewritesDefaultAccountInQueueUrl(t *testing.T) {
 	defer emu.Close()
 
 	gw, _, sess, _, _, _ := setupTestGateway(t)
-	inst, ok := gw.emu.Get(sess.ID, "111111111111", "us-east-1")
-	if !ok {
-		t.Fatalf("expected emulator instance registered for session %s", sess.ID)
-	}
-	inst.BaseURL = emu.URL
-	inst.CAPEM = nil
+	gw.emu.SetBaseURL(sess.ID, emu.URL)
 
-	// 1. SQS response slash path /000000000000/ MUST be rewritten to /111111111111/.
+	// 1. Defensive response rewrite: any fallback /000000000000/ in SQS QueueUrl is mapped to /111111111111/.
 	body := []byte(`{"QueueName":"m20-queue"}`)
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(body)))
 	req.Header.Set("Content-Type", "application/x-amz-json-1.0")
@@ -48,8 +45,11 @@ func TestSQSProxyRewritesDefaultAccountInQueueUrl(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "/111111111111/m20-queue") {
 		t.Fatalf("expected SQS QueueUrl rewritten to 111111111111, got: %s", rec.Body.String())
 	}
+	if !strings.Contains(seenAuth, "Credential=111111111111/") {
+		t.Fatalf("expected request signed with 12-digit account ID 111111111111, got: %s", seenAuth)
+	}
 
-	// 2. SQS request QueueUrl /111111111111/ MUST be rewritten back to /000000000000/ for emulator.
+	// 2. Outgoing SQS request QueueUrl MUST preserve real 12-digit account ID for Floci.
 	attrBody := []byte(`{"QueueUrl":"http://127.0.0.1:4566/111111111111/m20-queue","AttributeNames":["QueueArn"]}`)
 	attrReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(attrBody)))
 	attrReq.Header.Set("Content-Type", "application/x-amz-json-1.0")
@@ -57,7 +57,7 @@ func TestSQSProxyRewritesDefaultAccountInQueueUrl(t *testing.T) {
 	attrRec := httptest.NewRecorder()
 	gw.proxyToEmulator(attrRec, attrReq, &ParsedRequest{Service: "sqs", Region: "us-east-1", RawBody: attrBody}, sess.ID, "111111111111", attrBody, false)
 	if attrRec.Code != http.StatusOK || !strings.Contains(attrRec.Body.String(), "arn:aws:sqs:us-east-1:111111111111:m20-queue") {
-		t.Fatalf("expected GetQueueAttributes 200 with rewritten QueueArn, got %d: %s (emu saw %s)", attrRec.Code, attrRec.Body.String(), seenReqBody)
+		t.Fatalf("expected GetQueueAttributes 200 with real QueueArn, got %d: %s (floci saw %s)", attrRec.Code, attrRec.Body.String(), seenReqBody)
 	}
 
 	// 3. Non-SQS response slash path /000000000000/ MUST be preserved.

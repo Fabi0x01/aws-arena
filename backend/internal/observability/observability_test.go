@@ -23,27 +23,7 @@ func TestB6ObservabilityAndComplianceEngines(t *testing.T) {
 	defer d.Close()
 	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "123456789012", PrincipalARN: "arn:aws:iam::123456789012:root"}
 
-	// AWS Config
-	cfg := NewConfigService(d)
-	cfg.SetEvaluator(func(_ context.Context, _, _, _ string, rule ConfigRule) []ConfigEvaluation {
-		return []ConfigEvaluation{{ComplianceResourceType: "AWS::S3::Bucket", ComplianceResourceId: "b1", ComplianceType: "NON_COMPLIANT", Annotation: "public"}}
-	})
-	callCfg := func(op string, body string) string {
-		rr := httptest.NewRecorder()
-		cfg.HandleAWS(rr, httptest.NewRequest(http.MethodPost, "/", nil), &gateway.ParsedRequest{Service: "config", Operation: op, Region: "us-east-1", RawBody: []byte(body)}, caller)
-		if rr.Code != http.StatusOK {
-			t.Fatalf("config.%s: %d %s", op, rr.Code, rr.Body.String())
-		}
-		return rr.Body.String()
-	}
-	callCfg("PutConfigurationRecorder", `{"ConfigurationRecorder":{"name":"default","roleARN":"arn:aws:iam::123456789012:role/r"}}`)
-	callCfg("PutConfigRule", `{"ConfigRule":{"ConfigRuleName":"s3-no-public"}}`)
-	callCfg("StartConfigRulesEvaluation", `{"ConfigRuleNames":["s3-no-public"]}`)
-	if out := callCfg("DescribeComplianceByConfigRule", `{}`); !strings.Contains(out, "NON_COMPLIANT") {
-		t.Fatalf("expected NON_COMPLIANT, got %s", out)
-	}
-
-	// GuardDuty
+	// GuardDuty (AWS Config and AWS Backup now proxy directly to Floci).
 	gd := NewGuardDutyService(d)
 	rrDet := httptest.NewRecorder()
 	gd.HandleAWS(rrDet, httptest.NewRequest(http.MethodPost, "/detector", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "CreateDetector", Region: "us-east-1", RawBody: []byte(`{"enable":true}`)}, caller)
@@ -56,16 +36,6 @@ func TestB6ObservabilityAndComplianceEngines(t *testing.T) {
 	gd.HandleAWS(rrLF, httptest.NewRequest(http.MethodPost, "/detector/"+detResp.DetectorId+"/findings", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "ListFindings", Region: "us-east-1", RawBody: []byte(`{}`)}, caller)
 	if !strings.Contains(rrLF.Body.String(), `"findingIds":["`) {
 		t.Fatalf("expected GuardDuty finding emitted, got %s", rrLF.Body.String())
-	}
-
-	// AWS Backup
-	bk := NewBackupService(d)
-	rrV := httptest.NewRecorder()
-	bk.HandleAWS(rrV, httptest.NewRequest(http.MethodPut, "/backup-vaults/default", nil), &gateway.ParsedRequest{Service: "backup", Operation: "CreateBackupVault", Region: "us-east-1", RawBody: []byte(`{}`)}, caller)
-	rrJob := httptest.NewRecorder()
-	bk.HandleAWS(rrJob, httptest.NewRequest(http.MethodPut, "/backup-jobs", nil), &gateway.ParsedRequest{Service: "backup", Operation: "StartBackupJob", Region: "us-east-1", RawBody: []byte(`{"BackupVaultName":"default","ResourceArn":"arn:aws:rds:us-east-1:123456789012:db:db1"}`)}, caller)
-	if !strings.Contains(rrJob.Body.String(), "COMPLETED") {
-		t.Fatalf("expected backup job COMPLETED, got %s", rrJob.Body.String())
 	}
 
 	// Composite Alarms, VPC Flow Log, CloudTrail Digest

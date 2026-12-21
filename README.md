@@ -1,6 +1,6 @@
 # AWS Arena
 
-Independent, local-first, open-source cloud simulation platform, Cloudscape Web Console, hands-on certification Arena, FSRS spaced-repetition Study Guides, and Timed Exam Simulator powered by [`aws/aws-emulator`](https://github.com/aws/aws-emulator) and a Go control plane.
+Independent, local-first, open-source cloud simulation platform, Cloudscape Web Console, hands-on certification Arena, FSRS spaced-repetition Study Guides, and Timed Exam Simulator powered by [`floci-io/floci`](https://github.com/floci-io/floci) and a Go control plane.
 
 > **Independence, Trademark & Icon Assets Disclaimer:** AWS Arena is an independent open-source study and local simulation tool. It is **not** affiliated with, sponsored by, or endorsed by Amazon Web Services, Inc. "AWS" and AWS service names are trademarks of Amazon.com, Inc. or its affiliates. The console UI uses the Apache 2.0-licensed [Cloudscape Design System](https://cloudscape.design/). Per **Decision `1a`**, official AWS Architecture Icons (`Icon-package_07312026`, sanitized via `scripts/sync-aws-icons.mjs`) are embedded locally in `apps/console-web/src/icons/aws-official/` for local/private study use. Those official AWS icon SVGs are **not** MIT-licensed and remain subject to AWS Architecture Icons / Trademark Guidelines; if this repository is redistributed publicly as pure open source, replace them with Apache 2.0 fallback icons or remove the embedded bundle.
 
@@ -37,13 +37,13 @@ See [docs/quickstart.md](./docs/quickstart.md) for the complete study workflow, 
 
 | Category | Services | Execution Model |
 | --- | --- | --- |
-| Identity, Security & Governance | `iam`, `sts`, `organizations`, `controltower`, `kms`, `secretsmanager`, `ssm`, `acm`, `wafv2`, `guardduty`, `config` | Go-authoritative (`iam`, `sts`, `orgs`, `controltower`, `ssm` Run Command, `wafv2` assoc, `acm` DNS validation) + `aws-emulator` |
+| Identity, Security & Governance | `iam`, `sts`, `organizations`, `controltower`, `kms`, `secretsmanager`, `ssm`, `acm`, `wafv2`, `guardduty`, `config`, `accessanalyzer`, `network-firewall` | Go-authoritative (`iam`, `sts`, `orgs`, `controltower`, `guardduty`, `ssm` Run Command, `wafv2` assoc, `acm` DNS validation, `acm-pca`, `sso-oidc`, `portal.sso`) + `floci` (`config`, `accessanalyzer`, `network-firewall`, `kms`, `secretsmanager`, ...) |
 | Compute & Containers | `ec2`, `autoscaling`, `ebs`, `ecr`, `ecs`, `eks`, `lambda` | Go-authoritative + real Docker EC2, `awsvpc` ECS tasks, `kind` EKS clusters, Lambda RIE warm pool (Python/Node/provided) |
-| Networking & Edge | `vpc`, `vpce`, `route53`, `elbv2`, `cloudfront`, `apigateway`, `apigatewayv2` | Go-authoritative `vpc-router` (`iptables`, `dnsmasq` private DNS, Transit Gateway hub-and-spoke, blackhole routes, ALB/NLB) + `aws-emulator` |
-| Storage & Databases | `s3`, `elasticfilesystem`, `backup`, `dynamodb`, `dynamodbstreams`, `rds`, `elasticache` | `aws-emulator` + Go-authoritative `efsmt` Mount Target overlay + VPC TCP proxies for RDS/ElastiCache |
-| Messaging & Integration | `sqs`, `sns`, `events`, `scheduler`, `states`, `kinesis`, `firehose`, `cognito-idp` | `aws-emulator` + IAM execution role mirroring (`role_sync.go` + `iam:PassRole`) |
-| Observability & Auditing | `logs`, `monitoring`, `cloudtrail`, `xray` | `aws-emulator` + Go-authoritative SQLite CloudTrail audit log + SVG Metric Charts & X-Ray Service Map |
-| Analytics, DevOps & IaC | `glue`, `athena`, `es` (OpenSearch), `codecommit`, `codebuild`, `codepipeline`, `cloudformation` | `aws-emulator` + IAM execution role sync + real Athena SQL CSV output to S3 & CloudFormation ChangeSets |
+| Networking & Edge | `vpc`, `vpce`, `route53`, `elbv2`, `cloudfront`, `apigateway`, `apigatewayv2` | Go-authoritative `vpc-router` (`iptables`, `dnsmasq` private DNS, Transit Gateway hub-and-spoke, blackhole routes, ALB/NLB) + `floci` |
+| Storage & Databases | `s3`, `elasticfilesystem`, `backup`, `dynamodb`, `dynamodbstreams`, `rds`, `elasticache`, `dms` | `floci` (`s3`, `backup`, `dynamodb`, `dynamodbstreams`, `dms`) + Go-authoritative `efsmt` Mount Target overlay + VPC TCP proxies for RDS/ElastiCache |
+| Messaging & Integration | `sqs`, `sns`, `events`, `scheduler`, `states`, `kinesis`, `firehose`, `cognito-idp`, `cognito-identity`, `appconfigdata` | `floci` + IAM execution role mirroring (`role_sync.go` + `iam:PassRole`) |
+| Observability & Auditing | `logs`, `monitoring`, `cloudtrail`, `xray` | `floci` + Go-authoritative SQLite CloudTrail audit log + SVG Metric Charts & X-Ray Service Map |
+| Analytics, DevOps & IaC | `glue`, `athena`, `es` (OpenSearch), `codecommit`, `codebuild`, `codepipeline`, `cloudformation` | `floci` (+ optional `floci-duck` DuckDB sidecar for Athena SQL CSV output to S3) + Go-authoritative CodeCommit/CI/CD/CFN |
 
 ## Arena Portal & Certification Mastery Features
 
@@ -64,7 +64,7 @@ Host CLI / Terraform / Browser
    ├── :4566  AWS API Gateway (SigV4 + IAM 8-step + SCP + iam:PassRole + role_sync)
    │          ├── Go-authoritative control plane (IAM, STS, Orgs, CT, EC2/VPC/TGW, Route 53,
    │          │   ELBv2, ASG, WAFv2 assoc, EFS MT, Lambda, ECR, ECS, EKS, CloudTrail)
-   │          └── Per-account aws-emulator sidecar containers (S3, KMS, DDB, SQS, SNS, ...)
+   │          └── Single per-session Floci container (native 12-digit multi-account/multi-region isolation; S3, KMS, DDB, SQS, SNS, Config, Backup, DMS, ...) + optional floci-duck Athena sidecar
    ├── :4568  Internal VPC / EKS TokenReview / ECS Task Creds listener
    ├── :4569  IMDSv2 metadata service
    └── :5000  Embedded ECR OCI v2 Registry

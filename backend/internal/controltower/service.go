@@ -329,7 +329,7 @@ func (s *Service) ListEnabledControls(ctx context.Context, sessionID string) ([]
 }
 
 // ProvisionAccount implements Control Tower Account Factory: creates a member account, moves it
-// into the governed OU, and optionally warms its isolated aws-emulator container.
+// into the governed OU, and optionally warms its Floci account namespace.
 func (s *Service) ProvisionAccount(ctx context.Context, sessionID, callerAcct, name, email, ouID, region string) (*orgs.Account, error) {
 	if ouID == "" {
 		if lz, _ := s.GetLandingZone(ctx, sessionID); lz != nil {

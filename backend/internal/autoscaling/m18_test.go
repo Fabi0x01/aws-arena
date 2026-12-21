@@ -318,7 +318,7 @@ func TestM18ASGAlarmFailureDeleteAndTerminatePersistOnReconcileErr(t *testing.T)
 		}
 		return "200", "", 0, nil
 	}
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(st, fake, emu, nil)
 	acct := "111111111111"
 	reg := "us-east-1"

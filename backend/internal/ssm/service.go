@@ -128,7 +128,7 @@ func writeSSMJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-// HandleAWS intercepts ONLY Run Command operations; Parameter Store falls through (returns false) to aws-emulator.
+// HandleAWS intercepts ONLY Run Command operations; Parameter Store falls through (returns false) to Floci.
 func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
 	switch p.Operation {
 	case "SendCommand", "GetCommandInvocation", "ListCommands", "ListCommandInvocations":

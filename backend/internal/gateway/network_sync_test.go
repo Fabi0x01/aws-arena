@@ -49,12 +49,7 @@ func TestNetworkSyncTranslatesArenaEC2IDsBidirectionally(t *testing.T) {
 	defer emu.Close()
 
 	gw, st, sess, _, _, _ := setupTestGateway(t)
-	inst, ok := gw.emu.Get(sess.ID, "111111111111", "us-east-1")
-	if !ok {
-		t.Fatalf("expected emulator instance registered for session %s", sess.ID)
-	}
-	inst.BaseURL = emu.URL
-	inst.CAPEM = nil
+	gw.emu.SetBaseURL(sess.ID, emu.URL)
 
 	ctx := context.Background()
 	now := "2026-12-20T00:00:00Z"

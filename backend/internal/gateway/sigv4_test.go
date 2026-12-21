@@ -11,7 +11,7 @@ import (
 )
 
 func TestSignRequestV4SignsAllXAmzHeaders(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPut, "https://172.18.0.2:9297/bucket/hello.txt", strings.NewReader("hi"))
+	req := httptest.NewRequest(http.MethodPut, "http://172.18.0.2:4566/bucket/hello.txt", strings.NewReader("hi"))
 	req.Header.Set("Content-Type", "text/plain")
 	req.Header.Set("X-Amz-Sdk-Checksum-Algorithm", "CRC32")
 	req.Header.Set("X-Amz-Checksum-Crc32", "abcdef==")

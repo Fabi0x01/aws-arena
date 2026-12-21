@@ -38,9 +38,7 @@ func newTestSM(t *testing.T) (*SessionManager, *db.Store) {
 	}
 	t.Cleanup(func() { _ = d.Close() })
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("FAKECA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AKIAEMU\naws_secret_access_key = SECEMU\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := NewSessionManager(d, fake, emu, nil)
 	return sm, d
 }

@@ -185,6 +185,24 @@ func (s *CodeCommitService) HandleAWS(w http.ResponseWriter, r *http.Request, p 
 		writeJSON11(w, http.StatusOK, map[string]any{"repositoryMetadata": repo})
 		return true
 
+	case "BatchGetRepositories":
+		var req struct {
+			RepositoryNames []string `json:"repositoryNames"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		found := make([]CCRepository, 0, len(req.RepositoryNames))
+		notFound := make([]string, 0)
+		for _, name := range req.RepositoryNames {
+			var repo CCRepository
+			if ok, _ := s.store.Get(ctx, sid, acct, reg, kindCCRepo, name, &repo); ok {
+				found = append(found, repo)
+			} else {
+				notFound = append(notFound, name)
+			}
+		}
+		writeJSON11(w, http.StatusOK, map[string]any{"repositories": found, "repositoriesNotFound": notFound})
+		return true
+
 	case "ListRepositories":
 		repos, _ := ListTyped[CCRepository](ctx, s.store, sid, acct, reg, kindCCRepo)
 		items := make([]map[string]string, 0, len(repos))
@@ -452,6 +470,68 @@ func (s *CodeCommitService) HandleAWS(w http.ResponseWriter, r *http.Request, p 
 			"author":    cm.Author,
 			"committer": cm.Committer,
 		}})
+		return true
+
+	case "GetFolder":
+		var req struct {
+			RepositoryName  string `json:"repositoryName"`
+			CommitSpecifier string `json:"commitSpecifier"`
+			FolderPath      string `json:"folderPath"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		cm, ok := s.resolveCommit(ctx, sid, acct, reg, req.RepositoryName, req.CommitSpecifier)
+		if !ok {
+			writeJSON11Err(w, http.StatusBadRequest, "CommitDoesNotExistException", "Commit not found")
+			return true
+		}
+		prefix := strings.Trim(req.FolderPath, "/")
+		if prefix != "" {
+			prefix += "/"
+		}
+		seenDirs := map[string]bool{}
+		subFolders := make([]map[string]string, 0)
+		files := make([]map[string]string, 0)
+		for fp := range cm.Files {
+			clean := strings.TrimPrefix(fp, "/")
+			if prefix != "" && !strings.HasPrefix(clean, prefix) {
+				continue
+			}
+			rel := strings.TrimPrefix(clean, prefix)
+			if rel == "" {
+				continue
+			}
+			if slash := strings.IndexByte(rel, '/'); slash >= 0 {
+				dir := rel[:slash]
+				if !seenDirs[dir] {
+					seenDirs[dir] = true
+					subFolders = append(subFolders, map[string]string{
+						"treeId":       cm.TreeId,
+						"absolutePath": prefix + dir,
+						"relativePath": dir,
+					})
+				}
+			} else {
+				files = append(files, map[string]string{
+					"blobId":       cm.CommitId[:12],
+					"absolutePath": clean,
+					"relativePath": rel,
+					"fileMode":     "NORMAL",
+				})
+			}
+		}
+		folderOut := strings.Trim(req.FolderPath, "/")
+		if folderOut == "" {
+			folderOut = "/"
+		}
+		writeJSON11(w, http.StatusOK, map[string]any{
+			"commitId":      cm.CommitId,
+			"folderPath":    folderOut,
+			"treeId":        cm.TreeId,
+			"subFolders":    subFolders,
+			"files":         files,
+			"symbolicLinks": []any{},
+			"subModules":    []any{},
+		})
 		return true
 
 	case "GetDifferences":

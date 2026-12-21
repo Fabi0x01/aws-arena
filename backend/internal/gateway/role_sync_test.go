@@ -561,11 +561,11 @@ func TestSyncBucketPoliciesToEmulator(t *testing.T) {
 	if c.method != http.MethodPut || c.path != "/"+bucket || c.query != "policy" {
 		t.Fatalf("unexpected request: %s %s?%s", c.method, c.path, c.query)
 	}
-	if !strings.Contains(c.body, emulatorDefaultAccount) || strings.Contains(c.body, acct) {
-		t.Fatalf("expected account ID normalized to %s, got body=%s", emulatorDefaultAccount, c.body)
+	if !strings.Contains(c.body, acct) || strings.Contains(c.body, emulatorDefaultAccount) {
+		t.Fatalf("expected real account ID %s preserved for Floci, got body=%s", acct, c.body)
 	}
-	if !strings.Contains(c.auth, "/s3/aws4_request") {
-		t.Fatalf("expected SigV4 s3 scope in Authorization header, got %q", c.auth)
+	if !strings.Contains(c.auth, "Credential="+acct+"/") || !strings.Contains(c.auth, "/s3/aws4_request") {
+		t.Fatalf("expected SigV4 Credential=%s and s3 scope in Authorization header, got %q", acct, c.auth)
 	}
 
 	// 2. Policy deleted -> DELETE /audit-bkt?policy so stale policies do not linger.

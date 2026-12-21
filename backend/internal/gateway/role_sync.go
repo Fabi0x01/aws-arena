@@ -327,7 +327,7 @@ func (g *Gateway) syncExecutionRolesToEmulator(ctx context.Context, r *http.Requ
 		if err != nil {
 			continue
 		}
-		normDoc := string(NormalizeAccountID(docBytes, "application/json", accountID, emulatorDefaultAccount))
+		normDoc := string(docBytes)
 
 		form := url.Values{}
 		form.Set("Action", "CreateRole")
@@ -337,14 +337,14 @@ func (g *Gateway) syncExecutionRolesToEmulator(ctx context.Context, r *http.Requ
 		if path != "" {
 			form.Set("Path", path)
 		}
-		code, respBody := g.postEmulatorIAM(ctx, client, endpoint, inst, form)
+		code, respBody := g.postEmulatorIAM(ctx, client, endpoint, inst, accountID, form)
 		if code == http.StatusConflict || strings.Contains(string(respBody), "EntityAlreadyExists") {
 			upd := url.Values{}
 			upd.Set("Action", "UpdateAssumeRolePolicy")
 			upd.Set("Version", "2010-05-08")
 			upd.Set("RoleName", roleName)
 			upd.Set("PolicyDocument", normDoc)
-			uCode, uBody := g.postEmulatorIAM(ctx, client, endpoint, inst, upd)
+			uCode, uBody := g.postEmulatorIAM(ctx, client, endpoint, inst, accountID, upd)
 			if uCode < 200 || uCode >= 300 {
 				log.Printf("role_sync UpdateAssumeRolePolicy(%s) failed: status=%d body=%s", roleName, uCode, strings.TrimSpace(string(uBody)))
 			}
@@ -354,7 +354,7 @@ func (g *Gateway) syncExecutionRolesToEmulator(ctx context.Context, r *http.Requ
 	}
 }
 
-func (g *Gateway) postEmulatorIAM(ctx context.Context, client *http.Client, endpoint string, inst *emulator.Instance, form url.Values) (int, []byte) {
+func (g *Gateway) postEmulatorIAM(ctx context.Context, client *http.Client, endpoint string, inst *emulator.Instance, accountID string, form url.Values) (int, []byte) {
 	payload := []byte(form.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -362,7 +362,15 @@ func (g *Gateway) postEmulatorIAM(ctx context.Context, client *http.Client, endp
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
 	req.ContentLength = int64(len(payload))
-	SignRequestV4(req, payload, inst.AccessKeyID, inst.SecretAccessKey, "us-east-1", "iam", time.Now().UTC())
+	signAK := inst.AccessKeyID
+	if isAWSAccountID(accountID) {
+		signAK = accountID
+	}
+	signSK := inst.SecretAccessKey
+	if signSK == "" {
+		signSK = emulator.DefaultFlociSecret
+	}
+	SignRequestV4(req, payload, signAK, signSK, "us-east-1", "iam", time.Now().UTC())
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Printf("role_sync postEmulatorIAM(%s) transport error: %v", form.Get("Action"), err)
@@ -483,13 +491,21 @@ func (g *Gateway) syncSingleBucketPolicy(ctx context.Context, inst *emulator.Ins
 		return
 	}
 	targetURL := base + "/" + url.PathEscape(bucket) + "?policy"
+	signAK := inst.AccessKeyID
+	if isAWSAccountID(accountID) {
+		signAK = accountID
+	}
+	signSK := inst.SecretAccessKey
+	if signSK == "" {
+		signSK = emulator.DefaultFlociSecret
+	}
 	if doc == nil || len(doc.Statement) == 0 {
 		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
 		if err != nil {
 			log.Printf("bucket_policy_sync NewRequest DELETE(%s) error: %v", bucket, err)
 			return
 		}
-		SignRequestV4(req, nil, inst.AccessKeyID, inst.SecretAccessKey, region, "s3", time.Now().UTC())
+		SignRequestV4(req, nil, signAK, signSK, region, "s3", time.Now().UTC())
 		resp, err := client.Do(req)
 		if err != nil {
 			log.Printf("bucket_policy_sync DELETE(%s) transport error: %v", bucket, err)
@@ -512,18 +528,14 @@ func (g *Gateway) syncSingleBucketPolicy(ctx context.Context, inst *emulator.Ins
 	if err != nil {
 		return
 	}
-	normDoc := NormalizeAccountID(docBytes, "application/json", accountID, emulatorDefaultAccount)
-	// Scoped AWSLogs account-ID rewrite inside S3 bucket policy documents only.
-	normDoc = bytes.ReplaceAll(normDoc, []byte("/AWSLogs/"+accountID+"/"), []byte("/AWSLogs/"+emulatorDefaultAccount+"/"))
-	normDoc = bytes.ReplaceAll(normDoc, []byte("/AWSLogs/"+accountID+"\""), []byte("/AWSLogs/"+emulatorDefaultAccount+"\""))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, bytes.NewReader(normDoc))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, bytes.NewReader(docBytes))
 	if err != nil {
 		log.Printf("bucket_policy_sync NewRequest PUT(%s) error: %v", bucket, err)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.ContentLength = int64(len(normDoc))
-	SignRequestV4(req, normDoc, inst.AccessKeyID, inst.SecretAccessKey, region, "s3", time.Now().UTC())
+	req.ContentLength = int64(len(docBytes))
+	SignRequestV4(req, docBytes, signAK, signSK, region, "s3", time.Now().UTC())
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Printf("bucket_policy_sync PUT(%s) transport error: %v", bucket, err)

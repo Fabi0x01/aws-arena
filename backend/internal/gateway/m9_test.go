@@ -99,7 +99,7 @@ func TestM9ProtocolRoutesAndPostResponseHook(t *testing.T) {
 		}
 		return "", "", 0, nil
 	}
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	sess, err := sm.StartSession(context.Background(), arena.StartSessionRequest{
 		AccountID: "111111111111", Regions: []string{"us-east-1"}, StartingPrincipalARN: "arn:aws:iam::111111111111:root",

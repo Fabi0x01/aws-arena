@@ -343,7 +343,7 @@ export function SESPage() {
   const handleCreateCS = async () => {
     setBusy(true);
     try {
-      // aws-emulator returns empty HTTP 200 on CreateConfigurationSet
+      // CreateConfigurationSet may return empty HTTP 200
       await awsRest("ses", "CreateConfigurationSet", "POST", "/v2/email/configuration-sets", { body: { ConfigurationSetName: csName.trim() }, region: activeRegion });
       notifySuccess(`Created configuration set ${csName.trim()}`);
       setCreateCSOpen(false);

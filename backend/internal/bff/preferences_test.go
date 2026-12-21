@@ -27,9 +27,7 @@ func newPrefsTestEnv(t *testing.T) (*db.Store, *arena.SessionManager, *arena.Ses
 	}
 	t.Cleanup(func() { _ = d.Close() })
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	sess, err := sm.StartSession(context.Background(), arena.StartSessionRequest{
 		AccountID: "111111111111",

@@ -39,9 +39,7 @@ func setupTestGateway(t *testing.T) (*Gateway, *db.Store, *arena.Session, *sts.C
 	t.Cleanup(func() { _ = store.Close() })
 
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("FAKECA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AKIAEMU\naws_secret_access_key = SECEMU\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(store, fake, emu, nil)
 
 	iamStore := iam.NewStore(store)
@@ -283,7 +281,7 @@ func TestGatewayEnforcesSCPLevelsAndLazyMemberEmulator(t *testing.T) {
 func TestProxyPreservesHeadContentLengthAndSetsGetContentLength(t *testing.T) {
 	gw, _, sess, caller, _, _ := setupTestGateway(t)
 
-	// Self-signed ECDSA cert with SAN DNS:localhost matching real aws-emulator.
+	// Self-signed ECDSA cert with SAN DNS:localhost for TLS helper test.
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
@@ -311,7 +309,7 @@ func TestProxyPreservesHeadContentLengthAndSetsGetContentLength(t *testing.T) {
 		t.Fatalf("X509KeyPair: %v", err)
 	}
 
-	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		if r.Method == http.MethodHead {
 			w.Header().Set("Content-Length", "12")
@@ -320,16 +318,12 @@ func TestProxyPreservesHeadContentLengthAndSetsGetContentLength(t *testing.T) {
 		}
 		_, _ = w.Write([]byte("hello-arena\n"))
 	}))
-	upstream.TLS = &tls.Config{Certificates: []tls.Certificate{tlsCert}}
-	upstream.StartTLS()
 	defer upstream.Close()
+	_ = certPEM
+	_ = keyPEM
+	_ = tlsCert
 
-	inst, ok := gw.emu.Get(sess.ID, "111111111111", "us-east-1")
-	if !ok {
-		t.Fatalf("expected emulator instance registered for session %s", sess.ID)
-	}
-	inst.BaseURL = upstream.URL
-	inst.CAPEM = certPEM
+	gw.emu.SetBaseURL(sess.ID, upstream.URL)
 
 	// HEAD must preserve upstream Content-Length: 12 with empty body.
 	headReq := httptest.NewRequest(http.MethodHead, "/my-bucket/hello.txt", nil)

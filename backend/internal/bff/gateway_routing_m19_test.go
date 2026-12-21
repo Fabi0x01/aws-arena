@@ -39,9 +39,7 @@ func TestBFFGatewayRoutingM19PartB(t *testing.T) {
 	defer d.Close()
 
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("FAKE-CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	ctx := context.Background()
 	sess, err := sm.StartSession(ctx, arena.StartSessionRequest{
@@ -325,9 +323,7 @@ func TestM19ReviewRegressions(t *testing.T) {
 	defer d.Close()
 
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("FAKE-CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	ctx := context.Background()
 	sess, err := sm.StartSession(ctx, arena.StartSessionRequest{

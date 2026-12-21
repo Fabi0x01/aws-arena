@@ -34,7 +34,7 @@ var ErrSnapshotNotFound = errors.New("snapshot not found")
 var ErrInvalidSnapshot = errors.New("invalid snapshot")
 
 var snapshotExcluded = []string{
-	"aws-emulator in-memory state (S3/DynamoDB/SQS/KMS/etc.)",
+	"Floci emulator state (S3/DynamoDB/SQS/KMS/etc.; persisted on disk for persistent sandboxes)",
 	"live container rootfs & EBS/EFS/ECR disk bytes",
 	"EKS kind cluster etcd",
 }
@@ -680,7 +680,7 @@ func (sm *SessionManager) RestoreSnapshot(ctx context.Context, sid, snapID strin
 	}
 
 	warnings := []string{
-		"aws-emulator in-memory state (S3/DynamoDB/SQS/KMS/etc.), live container rootfs/volume bytes, and EKS kind cluster etcd are outside control-plane snapshot scope and were not restored.",
+		"Floci emulator state (S3/DynamoDB/SQS/KMS/etc.; persisted on disk for persistent sandboxes), live container rootfs/volume bytes, and EKS kind cluster etcd are outside control-plane snapshot scope and were not restored.",
 	}
 	if !isActive && sm.docker != nil {
 		ctrs, _, _, lErr := sm.docker.ListResourcesByLabel(ctx, "aws-arena.session", sid)

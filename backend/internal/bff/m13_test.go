@@ -60,8 +60,6 @@ func TestM13RejectsInvalidZoneID(t *testing.T) {
 	}
 	defer d.Close()
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
 	sm := arena.NewSessionManager(d, fake, emulator.NewManager(fake, "img"), nil)
 	sess, err := sm.StartSession(ctx, arena.StartSessionRequest{AccountID: "111111111111", Regions: []string{"eu-west-1"}})
 	if err != nil {
@@ -101,9 +99,7 @@ func TestM13ACMOneClickRoute53Validation(t *testing.T) {
 	}
 	defer d.Close()
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("CA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AK\naws_secret_access_key = SK\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	iamStore := iam.NewStore(d)
 	eval := iam.NewEvaluator(iamStore)

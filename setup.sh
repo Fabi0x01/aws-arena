@@ -166,7 +166,8 @@ if [ "$YES" -eq 0 ]; then
 fi
 
 echo "[aws-arena] Building runtime images..."
-docker build -t aws-arena/aws-emulator:local "$ROOT/runtime/aws-emulator"
+docker image inspect floci/floci:2.7.0 >/dev/null 2>&1 || docker pull floci/floci:2.7.0
+docker image inspect floci/floci-duck:1.2.0 >/dev/null 2>&1 || docker pull floci/floci-duck:1.2.0 || echo "  [WARN] Could not pull floci/floci-duck:1.2.0 (Athena will run in mock mode)"
 docker build -t aws-arena/vpc-router:local -f "$ROOT/runtime/vpc-router/Dockerfile" "$ROOT"
 docker build -t aws-arena/ec2-al2023:local -f "$ROOT/runtime/ec2-al2023/Dockerfile" "$ROOT/runtime"
 docker build -t aws-arena/ec2-ubuntu:local -f "$ROOT/runtime/ec2-ubuntu/Dockerfile" "$ROOT/runtime"

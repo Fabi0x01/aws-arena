@@ -200,29 +200,39 @@ func (g *Gateway) SetResponseTransform(fn func(ctx context.Context, p *ParsedReq
 }
 
 func (g *Gateway) emulatorClient(containerID string, caPEM []byte) *http.Client {
+	key := containerID
+	if len(caPEM) == 0 {
+		key = "http:" + containerID
+	}
 	g.clientMu.RLock()
-	c, ok := g.clients[containerID]
+	c, ok := g.clients[key]
 	g.clientMu.RUnlock()
 	if ok {
 		return c
 	}
-	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(caPEM)
-	c = &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				RootCAs:    pool,
-				ServerName: "localhost",
-				MinVersion: tls.VersionTLS12,
+	if len(caPEM) == 0 {
+		c = &http.Client{
+			Timeout: 30 * time.Second,
+		}
+	} else {
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(caPEM)
+		c = &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{
+					RootCAs:    pool,
+					ServerName: "localhost",
+					MinVersion: tls.VersionTLS12,
+				},
 			},
-		},
+		}
 	}
 	g.clientMu.Lock()
 	if g.clients == nil {
 		g.clients = map[string]*http.Client{}
 	}
-	g.clients[containerID] = c
+	g.clients[key] = c
 	g.clientMu.Unlock()
 	return c
 }
@@ -807,7 +817,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Proxy remaining services (S3 data plane, KMS crypto, etc.) to managed aws-emulator.
+	// Proxy remaining services (S3 data plane, KMS crypto, etc.) to managed Floci emulator.
 	g.proxyToEmulator(sw, r, parsed, sess.ID, caller.AccountID, body, isChunked)
 }
 
@@ -1356,31 +1366,24 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 		}
 	}
 	if !ok {
-		writeProtocolError(w, p.Protocol, http.StatusBadGateway, "EmulatorUnavailable", "managed aws-emulator instance not running")
+		writeProtocolError(w, p.Protocol, http.StatusBadGateway, "EmulatorUnavailable", "managed Floci emulator instance not running")
 		return
+	}
+	signAK := inst.AccessKeyID
+	if isAWSAccountID(accountID) {
+		signAK = accountID
+	}
+	signSK := inst.SecretAccessKey
+	if signSK == "" {
+		signSK = emulator.DefaultFlociSecret
 	}
 	g.syncExecutionRolesToEmulator(r.Context(), r, inst, p, sid, accountID, body)
 	g.syncBucketPoliciesToEmulator(r.Context(), inst, p, sid, accountID, body)
 	skipRewrite := isS3ObjectDataOp(p)
 	isCBOR := p.Protocol == smithyRPCV2CBORProtocol
 	normBody := body
-	reqCT := r.Header.Get("Content-Type")
-	if isCBOR {
-		jsonBody, err := marshalCBORPayloadAsJSON(body)
-		if err != nil {
-			writeCBORError(w, http.StatusBadRequest, "SerializationException", err.Error())
-			return
-		}
-		normBody = jsonBody
-		reqCT = "application/x-amz-json-1.0"
-	}
-	if !skipRewrite {
-		normBody = NormalizeAccountID(normBody, reqCT, accountID, emulatorDefaultAccount)
-		if p.Service == "sqs" && accountID != "" && accountID != emulatorDefaultAccount {
-			normBody = bytes.ReplaceAll(normBody, []byte("/"+accountID+"/"), []byte("/"+emulatorDefaultAccount+"/"))
-			normBody = bytes.ReplaceAll(normBody, []byte("%2F"+accountID+"%2F"), []byte("%2F"+emulatorDefaultAccount+"%2F"))
-		}
-		normBody = g.syncAndRewriteNetworkRequest(r.Context(), inst, p, sid, normBody)
+	if !skipRewrite && !isCBOR {
+		normBody = g.syncAndRewriteNetworkRequest(r.Context(), inst, p, sid, accountID, normBody)
 	}
 
 	reqPath := r.URL.EscapedPath()
@@ -1388,10 +1391,7 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 		reqPath = "/"
 	}
 	rawQuery := stripSigV4QueryParams(r.URL.RawQuery)
-	if isCBOR {
-		reqPath = "/"
-		rawQuery = ""
-	} else if p.Service == "s3" && p.IsVirtualHosted && p.Bucket != "" {
+	if !isCBOR && p.Service == "s3" && p.IsVirtualHosted && p.Bucket != "" {
 		if !strings.HasPrefix(reqPath, "/") {
 			reqPath = "/" + reqPath
 		}
@@ -1414,12 +1414,8 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 		switch lk {
 		case "authorization", "host", "content-length", "x-amz-date", "x-amz-security-token", "x-amz-content-sha256", "x-arena-session", "x-arena-source-vpce":
 			continue
-		case "smithy-protocol", "content-type", "accept", "x-amz-target", "x-amzn-query-mode",
-			"content-md5", "x-amz-crc32", "x-amz-sdk-checksum-algorithm":
-			if isCBOR {
-				continue
-			}
-			if lk == "x-amz-sdk-checksum-algorithm" && isChunked {
+		case "x-amz-sdk-checksum-algorithm":
+			if isChunked {
 				continue
 			}
 		case "content-encoding", "x-amz-decoded-content-length", "x-amz-trailer", "transfer-encoding":
@@ -1427,20 +1423,11 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 				continue
 			}
 		}
-		if isCBOR && strings.HasPrefix(lk, "x-amz-checksum-") {
-			continue
-		}
 		for _, v := range vals {
 			outReq.Header.Add(k, v)
 		}
 	}
-	if isCBOR {
-		outReq.Header.Set("X-Amz-Target", p.TargetPrefix+"."+p.Operation)
-		outReq.Header.Set("Content-Type", "application/x-amz-json-1.0")
-		outReq.Header.Set("X-Amzn-Query-Mode", "true")
-		outReq.Header.Set("Accept", "application/json")
-	}
-	SignRequestV4(outReq, normBody, inst.AccessKeyID, inst.SecretAccessKey, p.Region, p.Service, time.Now().UTC())
+	SignRequestV4(outReq, normBody, signAK, signSK, p.Region, p.Service, time.Now().UTC())
 
 	client := g.emulatorClient(inst.ContainerID, inst.CAPEM)
 	resp, err := client.Do(outReq)
@@ -1450,11 +1437,14 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(resp.Body)
-	if !skipRewrite {
+	if !skipRewrite && !isCBOR {
 		origLen := len(respBody)
-		rewritten := NormalizeAccountID(respBody, resp.Header.Get("Content-Type"), emulatorDefaultAccount, accountID)
-		if p.Service == "sqs" && accountID != "" && accountID != emulatorDefaultAccount {
-			rewritten = bytes.ReplaceAll(rewritten, []byte("/"+emulatorDefaultAccount+"/"), []byte("/"+accountID+"/"))
+		rewritten := respBody
+		if accountID != "" && accountID != emulatorDefaultAccount && bytes.Contains(rewritten, []byte(emulatorDefaultAccount)) {
+			rewritten = NormalizeAccountID(rewritten, resp.Header.Get("Content-Type"), emulatorDefaultAccount, accountID)
+			if p.Service == "sqs" {
+				rewritten = bytes.ReplaceAll(rewritten, []byte("/"+emulatorDefaultAccount+"/"), []byte("/"+accountID+"/"))
+			}
 		}
 		rewritten = g.rewriteNetworkResponse(inst, p, rewritten)
 		if !bytes.Equal(rewritten, respBody) || len(rewritten) != origLen {
@@ -1466,29 +1456,13 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 	g.mu.RLock()
 	rtFn := g.responseTransform
 	g.mu.RUnlock()
-	if rtFn != nil {
+	if rtFn != nil && !isCBOR {
 		transformed := rtFn(r.Context(), p, sid, accountID, resp.StatusCode, respBody)
 		if !bytes.Equal(transformed, respBody) {
 			resp.Header.Del("X-Amz-Crc32")
 			resp.Header.Del("Content-Md5")
 			respBody = transformed
 		}
-	}
-	if isCBOR {
-		cborResp, err := transcodeJSONToCBOR(respBody)
-		if err != nil {
-			if resp.StatusCode >= 400 {
-				writeCBORError(w, resp.StatusCode, "InternalFailure", truncateCBORErrorMessage(respBody))
-				return
-			}
-			writeCBORError(w, http.StatusBadGateway, "SerializationException", "failed encoding emulator response as CBOR: "+err.Error())
-			return
-		}
-		resp.Header.Del("X-Amz-Crc32")
-		resp.Header.Del("Content-Md5")
-		resp.Header.Set("Content-Type", "application/cbor")
-		resp.Header.Set("Smithy-Protocol", "rpc-v2-cbor")
-		respBody = cborResp
 	}
 
 	for k, vals := range resp.Header {

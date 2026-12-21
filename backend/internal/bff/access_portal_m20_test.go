@@ -43,8 +43,6 @@ func TestAccessPortalReflectsControlTowerAndSSOProfilesAndCredentials(t *testing
 	ssoSvc := sso.NewService(st, iamStore, eval, orgsStore)
 
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("FAKECA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AKIAEMU\naws_secret_access_key = SECEMU\n")
 	emu := emulator.NewManager(fake, "emu")
 	sm := arena.NewSessionManager(st, fake, emu, nil)
 
@@ -256,8 +254,6 @@ func TestStartSessionDefaultBootstrapOrgFalse(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	fake := dockerctl.NewFakeClient()
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("FAKECA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AKIAEMU\naws_secret_access_key = SECEMU\n")
 	emu := emulator.NewManager(fake, "emu")
 	sm := arena.NewSessionManager(st, fake, emu, nil)
 

@@ -69,7 +69,7 @@ func newBridgeTestEnv(t *testing.T, extra map[string]gateway.ServiceHandler) *br
 		}
 		return "", "", 0, nil
 	}
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(store, fake, emu, nil)
 
 	ctx := context.Background()

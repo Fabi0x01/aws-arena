@@ -44,7 +44,9 @@ ENV ARENA_DB_PATH=/app/data/aws_arena.db \
     CONSOLE_WEB_DIST=/app/web/console \
     ARENA_MGMT_NETWORK=aws-arena-mgmt \
     ARENA_ECR_ENDPOINT=127.0.0.1:5000 \
-    ARENA_EKS_NODE_IMAGE=kindest/node:v1.32.2
+    ARENA_EKS_NODE_IMAGE=kindest/node:v1.32.2 \
+    ARENA_EMULATOR_IMAGE=floci/floci:2.7.0 \
+    ARENA_DUCK_IMAGE=floci/floci-duck:1.2.0
 
 EXPOSE 8080 4566 4567 4568 4569 5000 8443
 ENTRYPOINT ["aws-arena"]

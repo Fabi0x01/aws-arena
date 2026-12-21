@@ -7,7 +7,7 @@ AWS Arena is designed **strictly for local single-user study and troubleshooting
 - **Do NOT expose** ports `8080`, `4566`, `4568`, `4569`, or `5000` to the public internet or place an unauthenticated reverse proxy in front of them.
 - `aws-arena-core` mounts `/var/run/docker.sock` to orchestrate VPC routers, EC2 containers, Lambda RIE pools, ECS tasks, and `kind` clusters.
 - Hardening controls enforced by default:
-  - `aws/aws-emulator` runs with `--cap-drop ALL --security-opt no-new-privileges --read-only` and telemetry disabled (`EMULATOR_TELEMETRY=off`).
+  - `floci/floci:2.7.0` runs with `--cap-drop ALL --security-opt no-new-privileges --read-only` (ephemeral mode bypasses entrypoint directly to `/app/application` with tmpfs `/app/data`; persistent mode adds only `SETUID`/`SETGID`/`CHOWN`/`DAC_OVERRIDE`/`SYS_CHROOT` for `chroot`/`gosu` and volume ownership setup) and local-only IAM/gateway enforcement in front of it.
   - EC2 and ECS task containers run unprivileged (`--cap-drop ALL`, no Docker socket).
   - Air-gapped session toggle detaches internet egress bridges from VPC routers.
   - BYOK LLM API keys in AI Scenario Studio are never persisted or logged.

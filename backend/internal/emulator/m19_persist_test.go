@@ -2,7 +2,6 @@ package emulator
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
@@ -11,29 +10,22 @@ import (
 func TestM19EmulatorPauseReattachAndRecreate(t *testing.T) {
 	ctx := context.Background()
 	fake := dockerctl.NewFakeClient()
-	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
-		line := strings.Join(cmd, " ")
-		if strings.Contains(line, "ca.pem") {
-			return "PEM-CA-DATA", "", 0, nil
-		}
-		if strings.Contains(line, "emulator_credentials") {
-			return "[default]\naws_access_key_id = emuak1\naws_secret_access_key = emusk1\n", "", 0, nil
-		}
-		return "", "", 0, nil
-	}
 
-	mgr := NewManager(fake, "aws-arena/aws-emulator:local")
-	inst, err := mgr.Start(ctx, "s-m19", "111111111111", "us-east-1")
+	mgr := NewManager(fake, "floci/floci:2.7.0")
+	inst, err := mgr.StartWithOptions(ctx, "s-m19", "111111111111", "us-east-1", true)
 	if err != nil {
-		t.Fatalf("Start: %v", err)
+		t.Fatalf("StartWithOptions: %v", err)
 	}
 
-	// Pause must freeze without deleting the container.
+	// Pause must freeze without deleting the container or persistent volume.
 	if err := mgr.PauseSession(ctx, "s-m19"); err != nil {
 		t.Fatalf("PauseSession: %v", err)
 	}
 	if len(fake.Removed) != 0 {
 		t.Fatalf("expected no container removal on PauseSession, got %v", fake.Removed)
+	}
+	if _, ok := fake.Volumes["aws-arena-floci-s-m19"]; !ok {
+		t.Fatalf("expected persistent volume preserved on PauseSession")
 	}
 	info, err := fake.InspectContainer(ctx, inst.ContainerID)
 	if err != nil || !info.Paused {
@@ -57,7 +49,7 @@ func TestM19EmulatorPauseReattachAndRecreate(t *testing.T) {
 		t.Fatalf("expected recreated=false when reattaching paused container")
 	}
 	reattached, ok := mgr.Get("s-m19", "111111111111", "us-east-1")
-	if !ok || reattached.ContainerID != inst.ContainerID || reattached.AccessKeyID != "emuak1" {
+	if !ok || reattached.ContainerID != inst.ContainerID || reattached.AccessKeyID != "111111111111" {
 		t.Fatalf("unexpected reattached instance: ok=%v inst=%+v", ok, reattached)
 	}
 	info, _ = fake.InspectContainer(ctx, inst.ContainerID)
@@ -65,7 +57,7 @@ func TestM19EmulatorPauseReattachAndRecreate(t *testing.T) {
 		t.Fatalf("expected container unpaused after ResumeOrReattachSession")
 	}
 
-	// Simulate exited container after Docker daemon reboot: recreated=true.
+	// Simulate exited container after Docker daemon reboot: recreated=true and persistent volume kept.
 	fake.Running[inst.ContainerID] = false
 	fake.ExitCodes[inst.ContainerID] = 137
 	recreated, err = mgr.ResumeOrReattachSession(ctx, "s-m19")
@@ -77,5 +69,8 @@ func TestM19EmulatorPauseReattachAndRecreate(t *testing.T) {
 	}
 	if len(fake.Removed) == 0 {
 		t.Fatalf("expected dead container removed before recreation")
+	}
+	if _, ok := fake.Volumes["aws-arena-floci-s-m19"]; !ok {
+		t.Fatalf("expected persistent volume preserved across exited-container recreate")
 	}
 }

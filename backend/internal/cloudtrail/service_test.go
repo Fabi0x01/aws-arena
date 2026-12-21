@@ -41,7 +41,7 @@ func TestLookupEventsAccountIsolationAndFilters(t *testing.T) {
 	svc := NewService(d)
 	c1 := &sts.CallerIdentity{SessionID: "s1", AccountID: "111111111111"}
 
-	// Non-LookupEvents ops must return false so Gateway proxies them to aws-emulator.
+	// Non-LookupEvents ops must return false so Gateway proxies them to Floci.
 	reqCT := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader([]byte(`{}`)))
 	rrCT := httptest.NewRecorder()
 	if svc.HandleAWS(rrCT, reqCT, &gateway.ParsedRequest{Service: "cloudtrail", Operation: "CreateTrail"}, c1) {

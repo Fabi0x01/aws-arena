@@ -19,9 +19,7 @@ func newTestSessionManager(t *testing.T, fake *dockerctl.FakeClient) *SessionMan
 		t.Fatalf("db.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	fake.Files["any:/home/emulator/.aws/emulator/ca.pem"] = []byte("FAKECA")
-	fake.Files["any:/home/emulator/.aws/emulator/emulator_credentials"] = []byte("[default]\naws_access_key_id = AKIAEMU\naws_secret_access_key = SECEMU\n")
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	return NewSessionManager(store, fake, emu, nil)
 }
 
@@ -94,25 +92,35 @@ func TestSessionManagerSweepOrphansOnStartup(t *testing.T) {
 	}
 }
 
-func TestSessionManagerCleansUpFirstRegionWhenSecondRegionFails(t *testing.T) {
+func TestSessionManagerSingleFlociContainerForMultiRegionAndCleanupOnFail(t *testing.T) {
 	fake := dockerctl.NewFakeClient()
 	sm := newTestSessionManager(t, fake)
-	// Fail on second emulator container start.
-	fake.ExecFn = func(_ context.Context, _ string, _ []string) (string, string, int, error) {
-		return "", "", 0, nil
+	sess, err := sm.StartSession(context.Background(), StartSessionRequest{
+		AccountID: "111111111111",
+		Regions:   []string{"us-east-1", "us-west-2"},
+	})
+	if err != nil {
+		t.Fatalf("StartSession multi-region failed: %v", err)
 	}
-	sm2 := &failingSecondEmulatorFake{FakeClient: fake}
+	if len(fake.Containers) != 1 {
+		t.Fatalf("expected 1 Floci container for multi-region session, got %d", len(fake.Containers))
+	}
+	_ = sm.StopSession(context.Background())
+
+	sm2 := &failingSecondEmulatorFake{FakeClient: dockerctl.NewFakeClient()}
 	emu := newFailingEmulatorManager(sm2)
-	sm = NewSessionManager(sm.store, sm2, emu, nil)
-	_, err := sm.StartSession(context.Background(), StartSessionRequest{
+	smFail := NewSessionManager(sm.store, sm2, emu, nil)
+	smFail.active = nil
+	_ = sess
+	_, err = smFail.StartSession(context.Background(), StartSessionRequest{
 		AccountID: "111111111111",
 		Regions:   []string{"us-east-1", "us-west-2"},
 	})
 	if err == nil {
-		t.Fatalf("expected error on second region failure")
+		t.Fatalf("expected error on Floci start failure")
 	}
 	if len(sm2.Containers) != 0 {
-		t.Fatalf("expected region 1 emulator cleaned up on region 2 failure, got %v", sm2.Containers)
+		t.Fatalf("expected 0 leftover containers on start failure, got %v", sm2.Containers)
 	}
 }
 
@@ -123,12 +131,9 @@ type failingSecondEmulatorFake struct {
 
 func (f *failingSecondEmulatorFake) RunContainer(ctx context.Context, spec dockerctl.ContainerSpec) (string, error) {
 	f.runs++
-	if f.runs == 2 {
-		return "", errors.New("boom region 2")
-	}
-	return f.FakeClient.RunContainer(ctx, spec)
+	return "", errors.New("boom floci start")
 }
 
 func newFailingEmulatorManager(d dockerctl.Client) *emulator.Manager {
-	return emulator.NewManager(d, "aws-arena/aws-emulator:local")
+	return emulator.NewManager(d, "floci/floci:2.7.0")
 }

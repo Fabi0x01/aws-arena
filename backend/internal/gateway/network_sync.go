@@ -95,7 +95,7 @@ func (g *Gateway) setMappedNetID(cacheKey, arenaID, emuID string) {
 	m.emuToArena[emuID] = arenaID
 }
 
-func (g *Gateway) callEmulatorEC2Query(ctx context.Context, inst *emulator.Instance, region string, vals url.Values) (int, string, error) {
+func (g *Gateway) callEmulatorEC2Query(ctx context.Context, inst *emulator.Instance, accountID, region string, vals url.Values) (int, string, error) {
 	if region == "" {
 		region = "us-east-1"
 	}
@@ -108,7 +108,15 @@ func (g *Gateway) callEmulatorEC2Query(ctx context.Context, inst *emulator.Insta
 	}
 	req.ContentLength = int64(len(encoded))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
-	SignRequestV4(req, encoded, inst.AccessKeyID, inst.SecretAccessKey, region, "ec2", time.Now().UTC())
+	signAK := inst.AccessKeyID
+	if isAWSAccountID(accountID) {
+		signAK = accountID
+	}
+	signSK := inst.SecretAccessKey
+	if signSK == "" {
+		signSK = emulator.DefaultFlociSecret
+	}
+	SignRequestV4(req, encoded, signAK, signSK, region, "ec2", time.Now().UTC())
 
 	client := defaultRoleSyncClient
 	if len(inst.CAPEM) > 0 {
@@ -123,7 +131,7 @@ func (g *Gateway) callEmulatorEC2Query(ctx context.Context, inst *emulator.Insta
 	return resp.StatusCode, string(b), nil
 }
 
-func (g *Gateway) ensureEmulatorVPC(ctx context.Context, inst *emulator.Instance, sid, region, cacheKey, vpcID string) string {
+func (g *Gateway) ensureEmulatorVPC(ctx context.Context, inst *emulator.Instance, sid, accountID, region, cacheKey, vpcID string) string {
 	if vpcID == "" {
 		return ""
 	}
@@ -149,7 +157,7 @@ func (g *Gateway) ensureEmulatorVPC(ctx context.Context, inst *emulator.Instance
 	if cidr == "" {
 		cidr = "10.200.0.0/16"
 	}
-	code, respXML, err := g.callEmulatorEC2Query(ctx, inst, region, url.Values{
+	code, respXML, err := g.callEmulatorEC2Query(ctx, inst, accountID, region, url.Values{
 		"Action":    {"CreateVpc"},
 		"CidrBlock": {cidr},
 	})
@@ -164,7 +172,7 @@ func (g *Gateway) ensureEmulatorVPC(ctx context.Context, inst *emulator.Instance
 	return emuID
 }
 
-func (g *Gateway) ensureEmulatorSubnet(ctx context.Context, inst *emulator.Instance, sid, region, cacheKey, subID string) string {
+func (g *Gateway) ensureEmulatorSubnet(ctx context.Context, inst *emulator.Instance, sid, accountID, region, cacheKey, subID string) string {
 	if subID == "" {
 		return ""
 	}
@@ -188,7 +196,7 @@ func (g *Gateway) ensureEmulatorSubnet(ctx context.Context, inst *emulator.Insta
 	if json.Unmarshal([]byte(raw), &sub) != nil {
 		return ""
 	}
-	emuVPC := g.ensureEmulatorVPC(ctx, inst, sid, region, cacheKey, sub.VpcID)
+	emuVPC := g.ensureEmulatorVPC(ctx, inst, sid, accountID, region, cacheKey, sub.VpcID)
 	if emuVPC == "" {
 		return ""
 	}
@@ -200,7 +208,7 @@ func (g *Gateway) ensureEmulatorSubnet(ctx context.Context, inst *emulator.Insta
 	if sub.AvailabilityZone != "" {
 		vals.Set("AvailabilityZone", sub.AvailabilityZone)
 	}
-	code, respXML, err := g.callEmulatorEC2Query(ctx, inst, region, vals)
+	code, respXML, err := g.callEmulatorEC2Query(ctx, inst, accountID, region, vals)
 	if err != nil || code >= 400 {
 		return ""
 	}
@@ -212,7 +220,7 @@ func (g *Gateway) ensureEmulatorSubnet(ctx context.Context, inst *emulator.Insta
 	return emuID
 }
 
-func (g *Gateway) ensureEmulatorSG(ctx context.Context, inst *emulator.Instance, sid, region, cacheKey, sgID string) string {
+func (g *Gateway) ensureEmulatorSG(ctx context.Context, inst *emulator.Instance, sid, accountID, region, cacheKey, sgID string) string {
 	if sgID == "" {
 		return ""
 	}
@@ -236,7 +244,7 @@ func (g *Gateway) ensureEmulatorSG(ctx context.Context, inst *emulator.Instance,
 	if json.Unmarshal([]byte(raw), &sg) != nil {
 		return ""
 	}
-	emuVPC := g.ensureEmulatorVPC(ctx, inst, sid, region, cacheKey, sg.VpcID)
+	emuVPC := g.ensureEmulatorVPC(ctx, inst, sid, accountID, region, cacheKey, sg.VpcID)
 	if emuVPC == "" {
 		return ""
 	}
@@ -244,7 +252,7 @@ func (g *Gateway) ensureEmulatorSG(ctx context.Context, inst *emulator.Instance,
 	if desc == "" {
 		desc = "Synced from AWS Arena"
 	}
-	code, respXML, err := g.callEmulatorEC2Query(ctx, inst, region, url.Values{
+	code, respXML, err := g.callEmulatorEC2Query(ctx, inst, accountID, region, url.Values{
 		"Action":           {"CreateSecurityGroup"},
 		"VpcId":            {emuVPC},
 		"GroupName":        {"arena-" + sgID},
@@ -261,7 +269,7 @@ func (g *Gateway) ensureEmulatorSG(ctx context.Context, inst *emulator.Instance,
 	return emuID
 }
 
-func (g *Gateway) syncAndRewriteNetworkRequest(ctx context.Context, inst *emulator.Instance, p *ParsedRequest, sid string, body []byte) []byte {
+func (g *Gateway) syncAndRewriteNetworkRequest(ctx context.Context, inst *emulator.Instance, p *ParsedRequest, sid, accountID string, body []byte) []byte {
 	if g.store == nil || inst == nil || p == nil || !shouldSyncEC2Network(p.Service) || len(body) == 0 {
 		return body
 	}
@@ -271,21 +279,21 @@ func (g *Gateway) syncAndRewriteNetworkRequest(ctx context.Context, inst *emulat
 	if len(vpcIDs) == 0 && len(subIDs) == 0 && len(sgIDs) == 0 {
 		return body
 	}
-	cacheKey := inst.ContainerID + "|" + p.Region
+	cacheKey := inst.ContainerID + "|" + accountID + "|" + p.Region
 	replacements := make(map[string]string, len(vpcIDs)+len(subIDs)+len(sgIDs))
 
 	for _, id := range vpcIDs {
-		if emu := g.ensureEmulatorVPC(ctx, inst, sid, p.Region, cacheKey, id); emu != "" {
+		if emu := g.ensureEmulatorVPC(ctx, inst, sid, accountID, p.Region, cacheKey, id); emu != "" {
 			replacements[id] = emu
 		}
 	}
 	for _, id := range subIDs {
-		if emu := g.ensureEmulatorSubnet(ctx, inst, sid, p.Region, cacheKey, id); emu != "" {
+		if emu := g.ensureEmulatorSubnet(ctx, inst, sid, accountID, p.Region, cacheKey, id); emu != "" {
 			replacements[id] = emu
 		}
 	}
 	for _, id := range sgIDs {
-		if emu := g.ensureEmulatorSG(ctx, inst, sid, p.Region, cacheKey, id); emu != "" {
+		if emu := g.ensureEmulatorSG(ctx, inst, sid, accountID, p.Region, cacheKey, id); emu != "" {
 			replacements[id] = emu
 		}
 	}
@@ -303,7 +311,7 @@ func (g *Gateway) rewriteNetworkResponse(inst *emulator.Instance, p *ParsedReque
 	if inst == nil || p == nil || !shouldSyncEC2Network(p.Service) || len(body) == 0 {
 		return body
 	}
-	cacheKey := inst.ContainerID + "|" + p.Region
+	cacheKey := inst.ContainerID + "|" + inst.AccountID + "|" + p.Region
 	g.netSyncMu.Lock()
 	m := g.netMaps[cacheKey]
 	if m == nil || len(m.emuToArena) == 0 {

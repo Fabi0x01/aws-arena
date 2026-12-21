@@ -60,7 +60,7 @@ func TestBFFM3EndpointsAccountIsolationAndSSMReadiness(t *testing.T) {
 		}
 		return "", "", 0, nil
 	}
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	sess, err := sm.StartSession(context.Background(), arena.StartSessionRequest{
 		AccountID:            "111111111111",
@@ -256,7 +256,7 @@ func newLambdaTestBFF(t *testing.T, lamHandler gateway.ServiceHandler) (*Handler
 		}
 		return "", "", 0, nil
 	}
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	sess, err := sm.StartSession(context.Background(), arena.StartSessionRequest{
 		AccountID:            "111111111111",
@@ -480,7 +480,7 @@ func TestLambdaCodeMergePreservesBinaryAndSupportsDeletedFiles(t *testing.T) {
 		}
 		return "", "", 0, nil
 	}
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	sess, err := sm.StartSession(context.Background(), arena.StartSessionRequest{
 		AccountID:            "111111111111",

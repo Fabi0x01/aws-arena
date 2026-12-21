@@ -49,7 +49,7 @@ RESOLVE_ARGS=(--resolve "${SID}.console.localhost:8080:127.0.0.1")
 export AWS_PAGER=""
 echo "[verify-m14] Active session: $SID"
 
-# Seed Go-only IAM Role (proves role_sync.go mirrors into aws-emulator) + S3 bucket
+# Seed Go-only IAM Role (proves role_sync.go mirrors into Floci) + S3 bucket
 ROLE_ARN=$(aws --endpoint-url "$GW" iam create-role \
   --role-name m14-service-role \
   --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":["glue.amazonaws.com","codebuild.amazonaws.com","codepipeline.amazonaws.com","backup.amazonaws.com","cloudformation.amazonaws.com"]},"Action":"sts:AssumeRole"}]}' \

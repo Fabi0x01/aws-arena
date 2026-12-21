@@ -87,7 +87,7 @@ func setupECSM18(t *testing.T, secretHandler funcGWHandler) (*Service, *orderRec
 	eval := iam.NewEvaluator(iamStore)
 	iamSvc := iam.NewService(iamStore, eval)
 	stsSvc := sts.NewService(d, iamStore, eval)
-	emu := emulator.NewManager(fake, "aws-arena/aws-emulator:local")
+	emu := emulator.NewManager(fake, "floci/floci:2.7.0")
 	sm := arena.NewSessionManager(d, fake, emu, nil)
 	acct := "111111111111"
 	reg := "us-east-1"

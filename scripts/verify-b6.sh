@@ -20,11 +20,12 @@ import sys
 path = "registry/capabilities.yaml"
 current = None
 tiers = {}
-targets = {
-    "config", "guardduty", "backup", "sso-oidc", "portal.sso",
-    "cognito-identity", "appconfigdata", "accessanalyzer",
-    "network-firewall", "acm-pca", "dms",
+go_targets = {"guardduty", "sso-oidc", "portal.sso", "acm-pca"}
+floci_targets = {
+    "config", "backup", "cognito-identity", "appconfigdata",
+    "accessanalyzer", "network-firewall", "dms",
 }
+targets = go_targets | floci_targets
 with open(path, "r", encoding="utf-8") as f:
     for line in f:
         s = line.strip()
@@ -33,9 +34,13 @@ with open(path, "r", encoding="utf-8") as f:
         elif current in targets and s.startswith("tier: ") and current not in tiers:
             tiers[current] = s.split("tier: ", 1)[1].strip()
 
-for svc in sorted(targets):
+for svc in sorted(go_targets):
     if tiers.get(svc) != "go-authoritative":
         print(f"ERROR: expected {svc} tier=go-authoritative, got {tiers.get(svc)}")
+        sys.exit(1)
+for svc in sorted(floci_targets):
+    if tiers.get(svc) != "emulator-native-dataplane":
+        print(f"ERROR: expected {svc} tier=emulator-native-dataplane, got {tiers.get(svc)}")
         sys.exit(1)
 print("OK: B6 registry tiers verified:", len(tiers), "services")
 PY

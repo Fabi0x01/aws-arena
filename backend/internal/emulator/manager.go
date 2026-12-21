@@ -1,10 +1,14 @@
 package emulator
 
 import (
-	"bufio"
-	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -12,18 +16,22 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 )
 
-var (
-	caPaths = []string{
-		"/home/emulator/.aws/emulator/9297/ca.pem",
-		"/home/emulator/.aws/emulator/ca.pem",
-	}
-	credsPaths = []string{
-		"/home/emulator/.aws/emulator/9297/emulator_credentials",
-		"/home/emulator/.aws/emulator/emulator_credentials",
-	}
+const (
+	// FlociPort is the default HTTP port exposed by floci/floci.
+	FlociPort = "4566"
+	// FlociDuckPort is the default HTTP port exposed by floci/floci-duck.
+	FlociDuckPort = "3000"
+	// DefaultAccountID is used when callers do not pass a 12-digit AWS account ID.
+	DefaultAccountID = "111111111111"
+	// DefaultRegion is used when callers do not pass a region.
+	DefaultRegion = "us-east-1"
+	// DefaultFlociSecret is the non-empty secret key used for internal Floci signing.
+	DefaultFlociSecret = "floci"
+	// flociUID matches the unprivileged `floci` user inside floci/floci:2.7.0.
+	flociUID = "1001"
 )
 
-// Instance describes one running aws/aws-emulator container managed by AWS Arena.
+// Instance describes a logical view of the session's Floci container bound to (AccountID, Region).
 type Instance struct {
 	AccountID       string
 	Region          string
@@ -34,60 +42,116 @@ type Instance struct {
 	CAPEM           []byte
 }
 
-// Manager manages hardened aws/aws-emulator sidecar containers.
+type sessionRuntime struct {
+	sessionID       string
+	containerID     string
+	duckContainerID string
+	duckToken       string
+	baseURL         string
+	defaultAccount  string
+	defaultRegion   string
+	persistent      bool
+	volumeName      string
+}
+
+type fakeClientMarker interface {
+	IsFakeClient() bool
+}
+
+func isFakeDocker(d dockerctl.Client) bool {
+	if d == nil {
+		return false
+	}
+	fc, ok := d.(fakeClientMarker)
+	return ok && fc.IsFakeClient()
+}
+
+func is12DigitAccount(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	for i := 0; i < 12; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeAccount(acct string) string {
+	acct = strings.TrimSpace(acct)
+	if is12DigitAccount(acct) {
+		return acct
+	}
+	return DefaultAccountID
+}
+
+func normalizeRegion(reg string) string {
+	reg = strings.TrimSpace(reg)
+	if reg == "" {
+		return DefaultRegion
+	}
+	return reg
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+func (rt *sessionRuntime) instanceFor(accountID, region string) *Instance {
+	acct := accountID
+	if !is12DigitAccount(acct) {
+		acct = rt.defaultAccount
+	}
+	if !is12DigitAccount(acct) {
+		acct = DefaultAccountID
+	}
+	reg := normalizeRegion(region)
+	if region == "" {
+		reg = rt.defaultRegion
+	}
+	return &Instance{
+		AccountID:       acct,
+		Region:          reg,
+		ContainerID:     rt.containerID,
+		BaseURL:         rt.baseURL,
+		AccessKeyID:     acct,
+		SecretAccessKey: DefaultFlociSecret,
+		CAPEM:           nil,
+	}
+}
+
+// Manager manages hardened floci/floci containers (one container per session with native
+// 12-digit multi-account and multi-region isolation) plus an optional floci-duck sidecar for Athena.
 type Manager struct {
-	docker     dockerctl.Client
-	image      string
-	network    string
+	docker      dockerctl.Client
+	image       string
+	duckImage   string
+	network     string
+	healthCheck func(ctx context.Context, baseURL string) error
+	httpClient  *http.Client
+
 	mu         sync.RWMutex
-	instances  map[string]*Instance // key: sessionID|accountID|region
-	stopped    map[string]bool      // stopped session IDs to block late Ensure/Start
+	containers map[string]*sessionRuntime // key: sessionID
+	stopped    map[string]bool            // stopped/paused session IDs to block late Ensure/Start
 	startingMu sync.Mutex
 	starting   map[string]*sync.Mutex
 }
 
 func NewManager(d dockerctl.Client, image string) *Manager {
 	return &Manager{
-		docker:    d,
-		image:     image,
-		network:   "aws-arena-mgmt",
-		instances: make(map[string]*Instance),
-		stopped:   make(map[string]bool),
-		starting:  make(map[string]*sync.Mutex),
+		docker:     d,
+		image:      image,
+		network:    "aws-arena-mgmt",
+		httpClient: &http.Client{Timeout: 2 * time.Second},
+		containers: make(map[string]*sessionRuntime),
+		stopped:    make(map[string]bool),
+		starting:   make(map[string]*sync.Mutex),
 	}
-}
-
-func (m *Manager) isStopped(sessionID string) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.stopped[sessionID]
-}
-
-func (m *Manager) keyLock(key string) *sync.Mutex {
-	m.startingMu.Lock()
-	defer m.startingMu.Unlock()
-	l, ok := m.starting[key]
-	if !ok {
-		l = &sync.Mutex{}
-		m.starting[key] = l
-	}
-	return l
-}
-
-// Ensure returns the running emulator for (sessionID, accountID, region), lazily starting
-// exactly one hardened container per key even under concurrent calls.
-func (m *Manager) Ensure(ctx context.Context, sessionID, accountID, region string) (*Instance, error) {
-	if inst, ok := m.Get(sessionID, accountID, region); ok {
-		return inst, nil
-	}
-	key := instanceKey(sessionID, accountID, region)
-	lk := m.keyLock(key)
-	lk.Lock()
-	defer lk.Unlock()
-	if inst, ok := m.Get(sessionID, accountID, region); ok {
-		return inst, nil
-	}
-	return m.Start(ctx, sessionID, accountID, region)
 }
 
 func (m *Manager) SetNetwork(name string) {
@@ -96,148 +160,338 @@ func (m *Manager) SetNetwork(name string) {
 	m.network = name
 }
 
-func instanceKey(sessionID, accountID, region string) string {
-	return sessionID + "|" + accountID + "|" + region
+// SetDuckImage configures the optional floci/floci-duck image used for real Athena SQL execution.
+func (m *Manager) SetDuckImage(image string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.duckImage = strings.TrimSpace(image)
 }
 
-// Start launches a hardened aws/aws-emulator container for (sessionID, accountID, region).
+// SetHealthCheck overrides the default HTTP /_floci/health probe (used by unit tests).
+func (m *Manager) SetHealthCheck(fn func(ctx context.Context, baseURL string) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.healthCheck = fn
+}
+
+func (m *Manager) isStopped(sessionID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.stopped[sessionID]
+}
+
+func (m *Manager) keyLock(sessionID string) *sync.Mutex {
+	m.startingMu.Lock()
+	defer m.startingMu.Unlock()
+	l, ok := m.starting[sessionID]
+	if !ok {
+		l = &sync.Mutex{}
+		m.starting[sessionID] = l
+	}
+	return l
+}
+
+func (m *Manager) getConfig() (image, duckImage, network string, hc func(context.Context, string) error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.image, m.duckImage, m.network, m.healthCheck
+}
+
+// Ensure returns a Floci Instance bound to (accountID, region), lazily starting
+// exactly one hardened Floci container per sessionID even under concurrent calls.
+func (m *Manager) Ensure(ctx context.Context, sessionID, accountID, region string) (*Instance, error) {
+	if inst, ok := m.Get(sessionID, accountID, region); ok {
+		return inst, nil
+	}
+	lk := m.keyLock(sessionID)
+	lk.Lock()
+	defer lk.Unlock()
+	if inst, ok := m.Get(sessionID, accountID, region); ok {
+		return inst, nil
+	}
+	return m.startLocked(ctx, sessionID, accountID, region, false, false)
+}
+
+// Start launches an ephemeral hardened floci/floci container for sessionID.
 func (m *Manager) Start(ctx context.Context, sessionID, accountID, region string) (*Instance, error) {
+	return m.StartWithOptions(ctx, sessionID, accountID, region, false)
+}
+
+// StartWithOptions launches a hardened floci/floci container for sessionID. When persistent is true,
+// a session-labeled Docker volume is mounted at /app/data with FLOCI_STORAGE_MODE=persistent.
+func (m *Manager) StartWithOptions(ctx context.Context, sessionID, accountID, region string, persistent bool) (*Instance, error) {
+	if inst, ok := m.Get(sessionID, accountID, region); ok {
+		return inst, nil
+	}
+	lk := m.keyLock(sessionID)
+	lk.Lock()
+	defer lk.Unlock()
+	if inst, ok := m.Get(sessionID, accountID, region); ok {
+		return inst, nil
+	}
+	return m.startLocked(ctx, sessionID, accountID, region, persistent, false)
+}
+
+func (m *Manager) startLocked(ctx context.Context, sessionID, accountID, region string, persistent, keepVolumeOnFail bool) (*Instance, error) {
 	if m.isStopped(sessionID) {
 		return nil, fmt.Errorf("session %s stopped", sessionID)
 	}
-	name := fmt.Sprintf("aws-arena-emu-%s-%s-%s", sessionID, accountID, region)
+	acct := normalizeAccount(accountID)
+	reg := normalizeRegion(region)
+	image, duckImage, network, _ := m.getConfig()
+
+	enableDuck := duckImage != "" && !isFakeDocker(m.docker) && m.docker.ImageExists(ctx, duckImage)
+	duckName := fmt.Sprintf("aws-arena-duck-%s", sessionID)
+	duckToken := ""
+	duckCID := ""
+	if enableDuck {
+		duckToken = randomHex(16)
+	}
+
+	var volName string
+	createdVol := false
+	cleanupFail := func(flociCID string) {
+		bg := context.Background()
+		if duckCID != "" {
+			_ = m.docker.StopRemoveContainer(bg, duckCID)
+		}
+		if flociCID != "" {
+			_ = m.docker.StopRemoveContainer(bg, flociCID)
+		}
+		if createdVol && volName != "" && !keepVolumeOnFail {
+			_ = m.docker.RemoveVolume(bg, volName)
+		}
+	}
+
+	storageMode := "memory"
+	persistentStr := "false"
+	if persistent {
+		storageMode = "persistent"
+		persistentStr = "true"
+		volName = fmt.Sprintf("aws-arena-floci-%s", sessionID)
+		if err := m.docker.EnsureVolume(ctx, volName, map[string]string{
+			"aws-arena.session": sessionID,
+			"aws-arena.role":    "emulator-data",
+		}); err != nil {
+			cleanupFail("")
+			return nil, fmt.Errorf("ensure floci volume: %w", err)
+		}
+		createdVol = true
+	}
+
+	env := []string{
+		"FLOCI_PORT=" + FlociPort,
+		"FLOCI_BASE_URL=http://127.0.0.1:" + FlociPort,
+		"FLOCI_DEFAULT_ACCOUNT_ID=" + acct,
+		"FLOCI_DEFAULT_REGION=" + reg,
+		"FLOCI_STORAGE_MODE=" + storageMode,
+		"FLOCI_STORAGE_PERSISTENT_PATH=/app/data",
+		"FLOCI_SECURITY_ALLOW_UNSAFE_NETWORK_EXPOSURE=true",
+		"FLOCI_SERVICES_IAM_ENFORCEMENT_ENABLED=false",
+		"FLOCI_AUTH_VALIDATE_SIGNATURES=false",
+		"FLOCI_SERVICES_FIREHOSE_FLUSH_RECORD_COUNT=1",
+	}
+	if enableDuck {
+		// Resolve floci-duck by Docker container name so Floci can start first and we can pass
+		// Floci's IP via --add-host localhost.floci.io:<flociIP> without altering SQS QueueUrls.
+		env = append(env,
+			"FLOCI_SERVICES_DUCK_URL=http://"+duckName+":"+FlociDuckPort,
+			"FLOCI_SERVICES_DUCK_TOKEN="+duckToken,
+			"FLOCI_SERVICES_ATHENA_MOCK=false",
+		)
+	} else {
+		env = append(env, "FLOCI_SERVICES_ATHENA_MOCK=true")
+	}
+
+	name := fmt.Sprintf("aws-arena-floci-%s", sessionID)
 	spec := dockerctl.ContainerSpec{
 		Name:    name,
-		Image:   m.image,
-		Network: m.network,
-		Env: []string{
-			"EMULATOR_TELEMETRY=off",
-			"EMULATOR_BIND_ADDRESS=0.0.0.0",
-			"HOME=/home/emulator",
-		},
+		Image:   image,
+		Network: network,
+		Env:     env,
 		Labels: map[string]string{
-			"aws-arena.session": sessionID,
-			"aws-arena.role":    "emulator",
-			"aws-arena.account": accountID,
-			"aws-arena.region":  region,
+			"aws-arena.session":    sessionID,
+			"aws-arena.role":       "emulator",
+			"aws-arena.engine":     "floci",
+			"aws-arena.account":    acct,
+			"aws-arena.region":     reg,
+			"aws-arena.persistent": persistentStr,
 		},
-		CapDrop:     []string{"ALL"},
 		SecurityOpt: []string{"no-new-privileges"},
 		ReadOnly:    true,
-		Tmpfs: map[string]string{
-			"/home/emulator": "rw,uid=1000,gid=1000",
-			"/tmp":           "rw",
-		},
+	}
+	if persistent {
+		// Default docker-entrypoint.sh runs chown on /app/data and chroot/gosu to uid 1001.
+		spec.CapDrop = []string{"ALL"}
+		spec.CapAdd = []string{"SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "SYS_CHROOT"}
+		spec.Tmpfs = map[string]string{"/tmp": "rw"}
+		spec.Binds = []string{volName + ":/app/data"}
+	} else {
+		// Ephemeral mode skips entrypoint directly into the native binary with strict --cap-drop ALL.
+		spec.Entrypoint = []string{"/app/application"}
+		spec.Cmd = []string{"-Dquarkus.http.host=0.0.0.0", "-Dfloci.security.allow-unsafe-network-exposure=true"}
+		spec.CapDrop = []string{"ALL"}
+		spec.Tmpfs = map[string]string{
+			"/tmp":      "rw",
+			"/app/data": "rw,mode=1777",
+		}
 	}
 
 	cid, err := m.docker.RunContainer(ctx, spec)
 	if err != nil {
-		return nil, fmt.Errorf("start emulator container: %w", err)
-	}
-
-	ca, creds, err := m.waitForBootstrapFiles(ctx, cid)
-	if err != nil {
-		_ = m.docker.StopRemoveContainer(ctx, cid)
-		return nil, err
-	}
-	ak, sk := parseCredentialsINI(creds)
-	if ak == "" || sk == "" {
-		_ = m.docker.StopRemoveContainer(ctx, cid)
-		return nil, fmt.Errorf("emulator credentials missing access key or secret key")
+		cleanupFail("")
+		return nil, fmt.Errorf("start floci container: %w", err)
 	}
 
 	ip, err := m.docker.ContainerIP(ctx, cid)
 	if err != nil || ip == "" {
 		ip = name
 	}
+	baseURL := "http://" + ip + ":" + FlociPort
 
-	inst := &Instance{
-		AccountID:       accountID,
-		Region:          region,
-		ContainerID:     cid,
-		BaseURL:         "https://" + ip + ":9297",
-		AccessKeyID:     ak,
-		SecretAccessKey: sk,
-		CAPEM:           ca,
+	if err := m.waitForHealth(ctx, baseURL); err != nil {
+		cleanupFail(cid)
+		return nil, err
+	}
+
+	if enableDuck {
+		var extraHosts []string
+		if net.ParseIP(ip) != nil {
+			extraHosts = []string{"localhost.floci.io:" + ip}
+		}
+		dSpec := dockerctl.ContainerSpec{
+			Name:    duckName,
+			Image:   duckImage,
+			Network: network,
+			Env: []string{
+				"FLOCI_DUCK_TOKEN=" + duckToken,
+			},
+			Labels: map[string]string{
+				"aws-arena.session": sessionID,
+				"aws-arena.role":    "athena-duck",
+			},
+			CapDrop:     []string{"ALL"},
+			SecurityOpt: []string{"no-new-privileges"},
+			ReadOnly:    true,
+			ExtraHosts:  extraHosts,
+			Tmpfs: map[string]string{
+				"/tmp":          "rw",
+				"/root/.duckdb": "rw,exec",
+			},
+		}
+		if dcid, dErr := m.docker.RunContainer(ctx, dSpec); dErr == nil {
+			dip, dipErr := m.docker.ContainerIP(ctx, dcid)
+			if dipErr != nil || dip == "" {
+				dip = duckName
+			}
+			dBase := "http://" + dip + ":" + FlociDuckPort
+			if wErr := m.waitForHTTPURL(ctx, dBase+"/health", 25*time.Second); wErr == nil {
+				duckCID = dcid
+			} else {
+				log.Printf("floci-duck sidecar for session %s failed health check (%v)", sessionID, wErr)
+				_ = m.docker.StopRemoveContainer(context.Background(), dcid)
+			}
+		} else {
+			log.Printf("floci-duck sidecar launch failed for session %s (%v)", sessionID, dErr)
+		}
+	}
+
+	rt := &sessionRuntime{
+		sessionID:       sessionID,
+		containerID:     cid,
+		duckContainerID: duckCID,
+		duckToken:       duckToken,
+		baseURL:         baseURL,
+		defaultAccount:  acct,
+		defaultRegion:   reg,
+		persistent:      persistent,
+		volumeName:      volName,
 	}
 
 	m.mu.Lock()
 	if m.stopped[sessionID] {
 		m.mu.Unlock()
-		_ = m.docker.StopRemoveContainer(context.Background(), cid)
+		cleanupFail(cid)
 		return nil, fmt.Errorf("session %s stopped", sessionID)
 	}
-	m.instances[instanceKey(sessionID, accountID, region)] = inst
+	m.containers[sessionID] = rt
 	m.mu.Unlock()
-	return inst, nil
+
+	return rt.instanceFor(acct, reg), nil
 }
 
 func (m *Manager) Get(sessionID, accountID, region string) (*Instance, bool) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	inst, ok := m.instances[instanceKey(sessionID, accountID, region)]
-	return inst, ok
+	rt, ok := m.containers[sessionID]
+	m.mu.RUnlock()
+	if !ok || rt == nil {
+		return nil, false
+	}
+	return rt.instanceFor(accountID, region), true
 }
 
-func (m *Manager) readFileAny(ctx context.Context, containerID string, paths []string) ([]byte, error) {
-	var lastErr error
-	for _, p := range paths {
-		if b, err := m.docker.CopyFromContainer(ctx, containerID, p); err == nil && len(b) > 0 {
-			return b, nil
-		} else if err != nil {
-			lastErr = err
-		}
-		// Docker /archive cannot read files inside --tmpfs mounts; fall back to exec cat.
-		if stdout, stderr, code, err := m.docker.Exec(ctx, containerID, []string{"cat", p}); err == nil && code == 0 && len(stdout) > 0 {
-			return []byte(stdout), nil
-		} else if err != nil {
-			lastErr = err
-		} else if stderr != "" {
-			lastErr = fmt.Errorf("cat %s (%d): %s", p, code, strings.TrimSpace(stderr))
+// SetBaseURL overrides the running Floci BaseURL for sessionID (used in unit tests with httptest.Server).
+func (m *Manager) SetBaseURL(sessionID, baseURL string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rt, ok := m.containers[sessionID]; ok && rt != nil {
+		rt.baseURL = strings.TrimRight(baseURL, "/")
+	}
+}
+
+func (m *Manager) waitForHealth(ctx context.Context, baseURL string) error {
+	_, _, _, hc := m.getConfig()
+	if hc != nil {
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			err := hc(ctx, baseURL)
+			if err == nil {
+				return nil
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("timed out waiting for floci health at %s: %w", baseURL, err)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
 		}
 	}
-	return nil, lastErr
+	if isFakeDocker(m.docker) {
+		return nil
+	}
+	return m.waitForHTTPURL(ctx, strings.TrimRight(baseURL, "/")+"/_floci/health", 20*time.Second)
 }
 
-func (m *Manager) waitForBootstrapFiles(ctx context.Context, containerID string) ([]byte, []byte, error) {
-	deadline := time.Now().Add(20 * time.Second)
+func (m *Manager) waitForHTTPURL(ctx context.Context, targetURL string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
 	for {
-		ca, caErr := m.readFileAny(ctx, containerID, caPaths)
-		creds, crErr := m.readFileAny(ctx, containerID, credsPaths)
-		if caErr == nil && crErr == nil && len(ca) > 0 && len(creds) > 0 {
-			return ca, creds, nil
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := m.httpClient.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+		} else {
+			lastErr = err
 		}
 		if time.Now().After(deadline) {
-			return nil, nil, fmt.Errorf("timed out waiting for emulator bootstrap files: ca=%v creds=%v", caErr, crErr)
+			return fmt.Errorf("timed out waiting for %s: %v", targetURL, lastErr)
 		}
 		select {
 		case <-ctx.Done():
-			return nil, nil, ctx.Err()
-		case <-time.After(150 * time.Millisecond):
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
-}
-
-func parseCredentialsINI(raw []byte) (string, string) {
-	var ak, sk string
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		switch strings.TrimSpace(k) {
-		case "aws_access_key_id":
-			ak = strings.TrimSpace(v)
-		case "aws_secret_access_key":
-			sk = strings.TrimSpace(v)
-		}
-	}
-	return ak, sk
 }
 
 // ClearStopped allows new Ensure/Start calls for sessionID after a pause or prior stop.
@@ -247,128 +501,126 @@ func (m *Manager) ClearStopped(sessionID string) {
 	m.mu.Unlock()
 }
 
-// PauseSession blocks new emulator launches for sessionID and pauses all tracked emulator
-// containers without removing them, preserving in-memory state and tmpfs bootstrap files.
+// PauseSession blocks new emulator launches for sessionID and pauses the session's Floci
+// (and optional floci-duck) container without removing them or any persistent volume.
 func (m *Manager) PauseSession(ctx context.Context, sessionID string) error {
-	prefix := sessionID + "|"
-
 	m.mu.Lock()
 	m.stopped[sessionID] = true
-	var toPause []*Instance
-	for k, inst := range m.instances {
-		if strings.HasPrefix(k, prefix) {
-			toPause = append(toPause, inst)
-			delete(m.instances, k)
-		}
-	}
+	rt := m.containers[sessionID]
+	delete(m.containers, sessionID)
 	m.mu.Unlock()
 
-	// Drain any in-flight Ensure calls for this session.
+	// Drain any in-flight Ensure/Start for this session.
 	m.startingMu.Lock()
-	var locks []*sync.Mutex
-	for k, lk := range m.starting {
-		if strings.HasPrefix(k, prefix) {
-			locks = append(locks, lk)
-		}
-	}
+	lk := m.starting[sessionID]
 	m.startingMu.Unlock()
-	for _, lk := range locks {
+	if lk != nil {
 		lk.Lock()
 		lk.Unlock()
 	}
 
 	m.mu.Lock()
-	for k, inst := range m.instances {
-		if strings.HasPrefix(k, prefix) {
-			toPause = append(toPause, inst)
-			delete(m.instances, k)
-		}
+	if rt == nil {
+		rt = m.containers[sessionID]
 	}
+	delete(m.containers, sessionID)
 	m.mu.Unlock()
 
+	if rt == nil {
+		return nil
+	}
 	var firstErr error
-	for _, inst := range toPause {
-		if err := m.docker.PauseContainer(ctx, inst.ContainerID); err != nil && firstErr == nil {
+	if rt.containerID != "" {
+		if err := m.docker.PauseContainer(ctx, rt.containerID); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if rt.duckContainerID != "" {
+		if err := m.docker.PauseContainer(ctx, rt.duckContainerID); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
 }
 
-// ResumeOrReattachSession clears the stopped guard for sessionID and reattaches to any existing
-// emulator containers labeled with aws-arena.session=<sessionID> and aws-arena.role=emulator.
-// Paused containers are unpaused in place; running containers are re-read; exited/dead containers
-// are removed and cleanly recreated (returning recreated=true).
+// ResumeOrReattachSession clears the stopped guard for sessionID and reattaches to existing
+// Floci (and optional floci-duck) containers labeled aws-arena.session=<sessionID>.
+// Paused containers are unpaused in place; running containers are health-checked; exited/dead
+// containers are removed and cleanly recreated (reattaching the persistent volume when
+// aws-arena.persistent=true), returning recreated=true.
 func (m *Manager) ResumeOrReattachSession(ctx context.Context, sessionID string) (recreated bool, err error) {
 	m.ClearStopped(sessionID)
 
-	ctrs, _, _, err := m.docker.ListResourcesByLabel(ctx, "aws-arena.session", sessionID)
-	if err != nil {
-		return false, err
-	}
-	for _, ctr := range ctrs {
-		if ctr.Labels["aws-arena.role"] != "emulator" {
-			continue
-		}
-		acct := ctr.Labels["aws-arena.account"]
-		reg := ctr.Labels["aws-arena.region"]
-		if acct == "" || reg == "" {
-			continue
-		}
-		didRecreate, rErr := m.reattachContainer(ctx, sessionID, acct, reg, ctr.ID)
-		if didRecreate {
-			recreated = true
-		}
-		if rErr != nil {
-			return recreated, rErr
-		}
-	}
-	return recreated, nil
-}
-
-func (m *Manager) reattachContainer(ctx context.Context, sessionID, acct, reg, ctrID string) (recreated bool, err error) {
-	key := instanceKey(sessionID, acct, reg)
-	lk := m.keyLock(key)
+	lk := m.keyLock(sessionID)
 	lk.Lock()
 	defer lk.Unlock()
 
 	if m.isStopped(sessionID) {
 		return false, fmt.Errorf("session %s stopped", sessionID)
 	}
-	info, iErr := m.docker.InspectContainer(ctx, ctrID)
-	if iErr != nil {
-		if _, sErr := m.Start(ctx, sessionID, acct, reg); sErr != nil {
-			return false, sErr
-		}
-		return true, nil
+
+	ctrs, _, _, err := m.docker.ListResourcesByLabel(ctx, "aws-arena.session", sessionID)
+	if err != nil {
+		return false, err
 	}
-	if info.Paused {
-		if m.isStopped(sessionID) {
-			return false, fmt.Errorf("session %s stopped", sessionID)
+	var emuCtr, duckCtr *dockerctl.LabeledResource
+	for i := range ctrs {
+		switch ctrs[i].Labels["aws-arena.role"] {
+		case "emulator":
+			c := ctrs[i]
+			emuCtr = &c
+		case "athena-duck":
+			c := ctrs[i]
+			duckCtr = &c
 		}
-		if uErr := m.docker.UnpauseContainer(ctx, ctrID); uErr != nil {
-			return false, uErr
+	}
+	if emuCtr == nil {
+		return false, nil
+	}
+
+	acct := normalizeAccount(emuCtr.Labels["aws-arena.account"])
+	reg := normalizeRegion(emuCtr.Labels["aws-arena.region"])
+	persistent := emuCtr.Labels["aws-arena.persistent"] == "true"
+
+	recreateAll := func() (bool, error) {
+		if emuCtr != nil {
+			_ = m.docker.StopRemoveContainer(ctx, emuCtr.ID)
 		}
-	} else if !info.Running {
-		if m.isStopped(sessionID) {
-			return false, fmt.Errorf("session %s stopped", sessionID)
+		if duckCtr != nil {
+			_ = m.docker.StopRemoveContainer(ctx, duckCtr.ID)
 		}
-		_ = m.docker.StopRemoveContainer(ctx, ctrID)
-		if _, sErr := m.Start(ctx, sessionID, acct, reg); sErr != nil {
+		if _, sErr := m.startLocked(ctx, sessionID, acct, reg, persistent, true); sErr != nil {
 			return false, sErr
 		}
 		return true, nil
 	}
 
-	ca, creds, wErr := m.waitForBootstrapFiles(ctx, ctrID)
-	if wErr != nil {
-		return false, wErr
+	info, iErr := m.docker.InspectContainer(ctx, emuCtr.ID)
+	if iErr != nil {
+		return recreateAll()
 	}
-	ak, sk := parseCredentialsINI(creds)
-	if ak == "" || sk == "" {
-		return false, fmt.Errorf("emulator credentials missing access key or secret key for %s", ctrID)
+	if info.Paused {
+		if uErr := m.docker.UnpauseContainer(ctx, emuCtr.ID); uErr != nil {
+			return recreateAll()
+		}
+	} else if !info.Running {
+		return recreateAll()
 	}
-	ip, ipErr := m.docker.ContainerIP(ctx, ctrID)
+
+	duckCID := ""
+	if duckCtr != nil {
+		if dInfo, dErr := m.docker.InspectContainer(ctx, duckCtr.ID); dErr == nil {
+			if dInfo.Paused {
+				if uErr := m.docker.UnpauseContainer(ctx, duckCtr.ID); uErr == nil {
+					duckCID = duckCtr.ID
+				}
+			} else if dInfo.Running {
+				duckCID = duckCtr.ID
+			}
+		}
+	}
+
+	ip, ipErr := m.docker.ContainerIP(ctx, emuCtr.ID)
 	if ipErr != nil || ip == "" {
 		for _, nip := range info.Networks {
 			if nip != "" {
@@ -381,71 +633,81 @@ func (m *Manager) reattachContainer(ctx context.Context, sessionID, acct, reg, c
 		if info.Name != "" {
 			ip = info.Name
 		} else {
-			ip = ctrID
+			ip = emuCtr.ID
 		}
 	}
-	inst := &Instance{
-		AccountID:       acct,
-		Region:          reg,
-		ContainerID:     ctrID,
-		BaseURL:         "https://" + ip + ":9297",
-		AccessKeyID:     ak,
-		SecretAccessKey: sk,
-		CAPEM:           ca,
+	baseURL := "http://" + ip + ":" + FlociPort
+	if wErr := m.waitForHealth(ctx, baseURL); wErr != nil {
+		return recreateAll()
 	}
+
+	volName := ""
+	if persistent {
+		volName = fmt.Sprintf("aws-arena-floci-%s", sessionID)
+	}
+	rt := &sessionRuntime{
+		sessionID:       sessionID,
+		containerID:     emuCtr.ID,
+		duckContainerID: duckCID,
+		baseURL:         baseURL,
+		defaultAccount:  acct,
+		defaultRegion:   reg,
+		persistent:      persistent,
+		volumeName:      volName,
+	}
+
 	m.mu.Lock()
 	if m.stopped[sessionID] {
 		m.mu.Unlock()
 		return false, fmt.Errorf("session %s stopped", sessionID)
 	}
-	m.instances[key] = inst
+	m.containers[sessionID] = rt
 	m.mu.Unlock()
 	return false, nil
 }
 
-// StopSession stops and removes all emulator instances for sessionID and blocks late Ensure/Start races.
+// StopSession stops and removes the Floci container, optional floci-duck sidecar,
+// and persistent Floci data volume for sessionID, blocking late Ensure/Start races.
 func (m *Manager) StopSession(ctx context.Context, sessionID string) error {
-	prefix := sessionID + "|"
-
 	m.mu.Lock()
 	m.stopped[sessionID] = true
-	var toStop []*Instance
-	for k, inst := range m.instances {
-		if strings.HasPrefix(k, prefix) {
-			toStop = append(toStop, inst)
-			delete(m.instances, k)
-		}
-	}
+	rt := m.containers[sessionID]
+	delete(m.containers, sessionID)
 	m.mu.Unlock()
 
-	// Drain any in-flight Ensure calls for this session and prune their mutexes.
+	// Drain any in-flight Ensure/Start for this session and prune its mutex.
 	m.startingMu.Lock()
-	var locks []*sync.Mutex
-	for k, lk := range m.starting {
-		if strings.HasPrefix(k, prefix) {
-			locks = append(locks, lk)
-			delete(m.starting, k)
-		}
-	}
+	lk := m.starting[sessionID]
+	delete(m.starting, sessionID)
 	m.startingMu.Unlock()
-	for _, lk := range locks {
+	if lk != nil {
 		lk.Lock()
 		lk.Unlock()
 	}
 
 	m.mu.Lock()
-	for k, inst := range m.instances {
-		if strings.HasPrefix(k, prefix) {
-			toStop = append(toStop, inst)
-			delete(m.instances, k)
-		}
+	if rt == nil {
+		rt = m.containers[sessionID]
 	}
+	delete(m.containers, sessionID)
 	m.mu.Unlock()
 
 	var firstErr error
-	for _, inst := range toStop {
-		if err := m.docker.StopRemoveContainer(ctx, inst.ContainerID); err != nil && firstErr == nil {
-			firstErr = err
+	if rt != nil {
+		if rt.containerID != "" {
+			if err := m.docker.StopRemoveContainer(ctx, rt.containerID); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if rt.duckContainerID != "" {
+			if err := m.docker.StopRemoveContainer(ctx, rt.duckContainerID); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if rt.volumeName != "" {
+			if err := m.docker.RemoveVolume(ctx, rt.volumeName); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	return firstErr
