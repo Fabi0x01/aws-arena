@@ -31,6 +31,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/events"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/heavydata"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
@@ -109,6 +110,7 @@ type Deps struct {
 	SSM           *ssm.Service
 	SSO           *sso.Service
 	SecurityHub   *securityhub.Service
+	SESInbox      *heavydata.SESInbox
 	Events        *events.Broker
 	DefaultCaller func(sessionID string) *sts.CallerIdentity
 }
@@ -128,6 +130,7 @@ func New(deps Deps) *Handler {
 func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /api/console/events", h.handleEventsSSE)
 	h.registerAccessPortalRoutes()
+	h.registerB7Routes()
 
 	h.mux.HandleFunc("GET /api/console/capabilities", func(w http.ResponseWriter, _ *http.Request) {
 		raw, err := h.deps.Registry.MarshalJSON()

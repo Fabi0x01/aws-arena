@@ -63,6 +63,11 @@ import svc_transitgateway from "./aws-official/svc-transitgateway.svg?raw";
 import svc_vpc from "./aws-official/svc-vpc.svg?raw";
 import svc_vpce from "./aws-official/svc-vpce.svg?raw";
 import svc_wafv2 from "./aws-official/svc-wafv2.svg?raw";
+import svc_cloudmap from "./aws-official/svc-cloudmap.svg?raw";
+import svc_accessanalyzer from "./aws-official/svc-accessanalyzer.svg?raw";
+import svc_networkfirewall from "./aws-official/svc-networkfirewall.svg?raw";
+import svc_acmpca from "./aws-official/svc-acmpca.svg?raw";
+import svc_dms from "./aws-official/svc-dms.svg?raw";
 import svc_xray from "./aws-official/svc-xray.svg?raw";
 import res_access_point from "./aws-official/res-access-point.svg?raw";
 import res_account from "./aws-official/res-account.svg?raw";
@@ -217,6 +222,11 @@ export const AWS_OFFICIAL_SERVICE_SVGS: Record<string, string> = {
   "vpce": svc_vpce,
   "wafv2": svc_wafv2,
   "xray": svc_xray,
+  "cloudmap": svc_cloudmap,
+  "accessanalyzer": svc_accessanalyzer,
+  "networkfirewall": svc_networkfirewall,
+  "acmpca": svc_acmpca,
+  "dms": svc_dms,
 };
 
 export const AWS_OFFICIAL_RESOURCE_SVGS: Record<string, string> = {

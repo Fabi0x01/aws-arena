@@ -80,6 +80,16 @@ const VIEW_LABELS: Record<string, string> = {
   "permission-sets": "Permission sets",
   "compute-environments": "Compute environments",
   "configuration-sets": "Configuration sets",
+  inbox: "Mock inbox",
+  vpn: "Site-to-Site VPN",
+  namespaces: "Namespaces",
+  analyzers: "Analyzers",
+  validator: "Policy validator",
+  firewalls: "Firewalls",
+  cas: "Certificate authorities",
+  "replication-instances": "Replication instances",
+  endpoints: "Endpoints",
+  tasks: "Replication tasks",
 };
 
 function humanizeView(view: string): string {

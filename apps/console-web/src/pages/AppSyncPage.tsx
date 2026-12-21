@@ -140,6 +140,7 @@ export function AppSyncPage() {
             { label: "Authentication type", value: api.authenticationType || "—" },
             { label: "GraphQL URL", value: <AwsCopyableValue value={api.uris?.GRAPHQL} copyLabel="GraphQL URL" /> },
             { label: "Realtime URL", value: <AwsCopyableValue value={api.uris?.REALTIME} copyLabel="Realtime URL" /> },
+            { label: "Live query example", value: <AwsCopyableValue value={`curl -X POST ${api.uris?.GRAPHQL || `http://${api.apiId}.appsync.ingress.localhost/graphql`} -H "x-api-key: <KEY>" -H "Content-Type: application/json" -d '{"query":"query { hello }"}'`} copyLabel="GraphQL curl" /> },
           ]}
         />
       ),

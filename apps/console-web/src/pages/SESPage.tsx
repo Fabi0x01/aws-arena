@@ -35,12 +35,28 @@ interface ConfigSetRow {
   name: string;
 }
 
+interface SESInboxMessage {
+  id: string;
+  from: string;
+  to?: string[];
+  subject: string;
+  bodyText?: string;
+  bodyHtml?: string;
+  raw?: string;
+  sentAt: string;
+}
+
 export function SESPage() {
   useLayoutContentType("table");
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const view = route.view === "configuration-sets" ? "configuration-sets" : "identities";
+  const view =
+    route.view === "configuration-sets"
+      ? "configuration-sets"
+      : route.view === "inbox"
+        ? "inbox"
+        : "identities";
 
   const idQ = useQuery({
     queryKey: ["ses", "identities", activeRegion],
@@ -52,12 +68,22 @@ export function SESPage() {
     queryFn: () => awsRest<{ ConfigurationSets?: string[] }>("ses", "ListConfigurationSets", "GET", "/v2/email/configuration-sets", { region: activeRegion, parseJson: true }),
     enabled: view === "configuration-sets",
   });
+  const inboxQ = useQuery({
+    queryKey: ["ses", "inbox"],
+    queryFn: async () => {
+      const res = await fetch("/api/console/ses/inbox", { credentials: "same-origin" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return (await res.json()) as { messages?: SESInboxMessage[] };
+    },
+    enabled: view === "inbox",
+  });
 
   const identities = useMemo(() => idQ.data?.EmailIdentities ?? [], [idQ.data?.EmailIdentities]);
   const configSets = useMemo<ConfigSetRow[]>(
     () => (csQ.data?.ConfigurationSets ?? []).map((name) => ({ name })),
     [csQ.data?.ConfigurationSets],
   );
+  const inboxMessages = useMemo(() => inboxQ.data?.messages ?? [], [inboxQ.data?.messages]);
 
   const [createIdOpen, setCreateIdOpen] = useState(false);
   const [emailIdentity, setEmailIdentity] = useState("");
@@ -157,6 +183,46 @@ export function SESPage() {
     loading: idQ.isLoading,
     tableLabel: "SES verified identities",
   });
+
+  const inboxColumns = useMemo<AwsColumnDef<SESInboxMessage>[]>(
+    () => [
+      { id: "subject", header: "Subject", alwaysVisible: true, sortValue: (m) => m.subject || "", cell: (m) => m.subject || "(no subject)" },
+      { id: "from", header: "From", sortValue: (m) => m.from || "", cell: (m) => m.from || "—" },
+      { id: "to", header: "To", cell: (m) => (m.to ?? []).join(", ") || "—" },
+      { id: "sentAt", header: "Sent at", sortValue: (m) => m.sentAt || "", cell: (m) => m.sentAt || "—" },
+    ],
+    [],
+  );
+
+  const inboxCol = useAwsCollection<SESInboxMessage>({
+    items: inboxMessages,
+    columnDefinitions: inboxColumns,
+    trackBy: (m) => m.id,
+    storageKey: "ses.inbox",
+    selectionType: "single",
+    filterMode: "property",
+    stickyHeader: false,
+    filteringPlaceholder: "Filter captured emails",
+    emptyTitle: "Mock inbox is empty",
+    emptySubtitle: "Emails sent via SES SendEmail appear here.",
+    resetKey: `${activeRegion}-${view}`,
+    loading: inboxQ.isLoading,
+    tableLabel: "SES mock inbox",
+  });
+
+  const handleClearInbox = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch("/api/console/ses/inbox", { method: "DELETE", credentials: "same-origin" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      notifySuccess("Cleared SES mock inbox");
+      await qc.invalidateQueries({ queryKey: ["ses", "inbox"] });
+    } catch (e) {
+      notifyError("Clear inbox failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const csCol = useAwsCollection<ConfigSetRow>({
     items: configSets,
@@ -372,7 +438,31 @@ export function SESPage() {
 
       {activeErr && <AccessDeniedAlert error={activeErr} />}
 
-      {view === "identities" ? (
+      {view === "inbox" ? (
+        <Table
+          {...inboxCol.tableProps}
+          header={
+            <Header
+              variant="awsui-h1-sticky"
+              counter={inboxCol.headerCounter}
+              info={<AwsInfoLink service="ses" view="inbox" ariaLabel="SES mock inbox info" />}
+              description="Local mock inbox capturing outbound emails sent through Amazon SES."
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" ariaLabel="Refresh" onClick={() => void inboxQ.refetch()} />
+                  <Button disabled={inboxMessages.length === 0 || busy} onClick={() => void handleClearInbox()}>Clear inbox</Button>
+                  <Button variant="primary" onClick={() => setSendOpen(true)}>Send test email</Button>
+                </SpaceBetween>
+              }
+            >
+              <SpaceBetween direction="horizontal" size="xs">
+                <ServiceIcon id="ses" size="sm" />
+                <span>SES Mock Inbox</span>
+              </SpaceBetween>
+            </Header>
+          }
+        />
+      ) : view === "identities" ? (
         <Table
           {...idCol.tableProps}
           header={

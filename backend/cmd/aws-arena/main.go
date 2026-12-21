@@ -1998,6 +1998,7 @@ func main() {
 		SSM:           ssmSvc,
 		SSO:           ssoSvc,
 		SecurityHub:   sechubSvc,
+		SESInbox:      sesInbox,
 		Events:        eventBroker,
 		DefaultCaller: seedCaller,
 	})

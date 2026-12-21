@@ -65,6 +65,11 @@ import { BillingPage } from "./pages/BillingPage";
 import { ResourceGroupsPage } from "./pages/ResourceGroupsPage";
 import { RAMPage } from "./pages/RAMPage";
 import { SecurityHubPage } from "./pages/SecurityHubPage";
+import { CloudMapPage } from "./pages/CloudMapPage";
+import { AccessAnalyzerPage } from "./pages/AccessAnalyzerPage";
+import { NetworkFirewallPage } from "./pages/NetworkFirewallPage";
+import { ACMPCAPage } from "./pages/ACMPCAPage";
+import { DMSPage } from "./pages/DMSPage";
 import { UnifiedSettingsPage } from "./pages/UnifiedSettingsPage";
 import { AccessPortalPage } from "./pages/AccessPortalPage";
 import type { CapabilityManifest } from "./capabilities";
@@ -275,6 +280,21 @@ function ConsoleRouter({
       break;
     case "securityhub":
       body = <SecurityHubPage />;
+      break;
+    case "cloudmap":
+      body = <CloudMapPage />;
+      break;
+    case "accessanalyzer":
+      body = <AccessAnalyzerPage />;
+      break;
+    case "networkfirewall":
+      body = <NetworkFirewallPage />;
+      break;
+    case "acmpca":
+      body = <ACMPCAPage />;
+      break;
+    case "dms":
+      body = <DMSPage />;
       break;
     case "settings":
       body = <UnifiedSettingsPage accountId={session.account_id} />;

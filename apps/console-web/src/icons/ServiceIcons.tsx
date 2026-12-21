@@ -81,6 +81,11 @@ const SERVICE_COLORS: Record<string, string> = {
   "resource-groups": "#E7157B",
   ram: "#DD344C",
   securityhub: "#DD344C",
+  cloudmap: "#8C4FFF",
+  accessanalyzer: "#DD344C",
+  networkfirewall: "#8C4FFF",
+  acmpca: "#DD344C",
+  dms: "#3B48CC",
 };
 
 function renderGlyph(id: string): ReactNode {

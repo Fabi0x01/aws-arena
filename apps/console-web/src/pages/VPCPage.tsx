@@ -35,6 +35,7 @@ import {
 } from "../components/aws";
 import { ResourceLabel } from "../components/ResourceTable";
 import { ReachabilityAnalyzerPanel } from "../components/ReachabilityAnalyzerPanel";
+import { VpnConnectionsPanel } from "../components/VpnConnectionsPanel";
 import { VpcResourceMap } from "../components/VpcResourceMap";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -1676,6 +1677,7 @@ export function VPCPage() {
   if (view === "security-groups") return <SecurityGroupsPanel />;
   if (view === "eips") return <ElasticIPsPanel />;
   if (view === "reachability-analyzer") return <ReachabilityAnalyzerPanel />;
+  if (view === "vpn") return <VpnConnectionsPanel />;
 
   if (modal === "vpc") {
     const preview = vpcMode === "vpc-and-more" ? buildVpcAndMorePlan({

@@ -144,7 +144,8 @@ export function OpenSearchPage() {
             items={[
               { label: "ARN", value: selectedDomain.ARN || "—" },
               { label: "Engine version", value: selectedDomain.EngineVersion || "—" },
-              { label: "Endpoint", value: selectedDomain.Endpoint || selectedDomain.Endpoints?.vpc || "Pending" },
+              { label: "Endpoint", value: <AwsCopyableValue value={selectedDomain.Endpoint || selectedDomain.Endpoints?.vpc || "Pending"} copyLabel="Endpoint" /> },
+              { label: "Search example", value: <AwsCopyableValue value={`curl http://${selectedDomain.Endpoint || `${selectedDomain.DomainName.toLowerCase()}.opensearch.ingress.localhost`}/_search`} copyLabel="OpenSearch curl" /> },
               {
                 label: "Cluster config",
                 value: `${selectedDomain.ClusterConfig?.InstanceType || "—"} × ${selectedDomain.ClusterConfig?.InstanceCount ?? 0}`,
