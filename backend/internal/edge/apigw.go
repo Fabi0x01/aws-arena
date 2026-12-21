@@ -37,19 +37,30 @@ type APIGWIntegration struct {
 }
 
 type APIGWRouteDef struct {
-	Method      string
-	Path        string
-	Integration *APIGWIntegration
+	Method         string
+	Path           string
+	Integration    *APIGWIntegration
+	AuthorizerType string // NONE | AWS_IAM | JWT | TOKEN | REQUEST
+	AuthorizerURI  string
+	IdentitySource string
+	JWTAudience    []string
+	JWTIssuer      string
+	APIKeyRequired bool
 }
 
 type APIGWConfig struct {
-	APIID     string
-	AccountID string
-	Region    string
-	Version   string // "v1" or "v2"
-	Stages    map[string]bool
-	Routes    []APIGWRouteDef
-	CORS      *APIGWCORSConfig
+	APIID          string
+	AccountID      string
+	Region         string
+	Version        string // "v1" or "v2"
+	Stages         map[string]bool
+	Routes         []APIGWRouteDef
+	CORS           *APIGWCORSConfig
+	StageVariables map[string]string
+	APIKeys        map[string]bool
+	RateLimit      float64
+	BurstLimit     int
+	ProtocolType   string // HTTP | WEBSOCKET
 }
 
 type APIGWFetcher func(ctx context.Context, sessionID, accountID, region, apiID string) (*APIGWConfig, error)
@@ -112,12 +123,19 @@ func (b *Bridge) resolveAPIGWConfig(ctx context.Context, sess *arena.Session, ap
 	if fetcher == nil {
 		return nil, false
 	}
-	reg := ""
-	if len(sess.Regions) > 0 {
-		reg = sess.Regions[0]
+	regions := sess.Regions
+	if len(regions) == 0 {
+		regions = []string{"us-east-1"}
 	}
-	cfg, err := fetcher(ctx, sess.ID, sess.AccountID, reg, apiID)
-	if err != nil || cfg == nil {
+	var cfg *APIGWConfig
+	var err error
+	for _, reg := range regions {
+		cfg, err = fetcher(ctx, sess.ID, sess.AccountID, reg, apiID)
+		if err == nil && cfg != nil {
+			break
+		}
+	}
+	if cfg == nil {
 		return nil, false
 	}
 	b.mu.Lock()
@@ -522,11 +540,39 @@ func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, se
 		http.Error(w, "no integration configured for route", http.StatusNotFound)
 		return
 	}
+	if thCode, thBody := b.checkAPIKeyAndThrottle(sess.ID, cfg, *rt, r); thCode != 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(thCode)
+		_, _ = w.Write([]byte(thBody))
+		return
+	}
+	if okAuth, authCode, _ := b.evaluateAPIGWAuthorizer(r.Context(), sess, cfg, *rt, stage, r); !okAuth {
+		if authCode == 0 {
+			authCode = http.StatusUnauthorized
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(authCode)
+		_, _ = w.Write([]byte(`{"message":"Unauthorized"}`))
+		return
+	}
 	applyAPIGWCORS(w, r, cfg.CORS)
-	integ := rt.Integration
+	integCopy := *rt.Integration
+	integCopy.URI = substituteStageVariables(integCopy.URI, cfg.StageVariables)
+	integ := &integCopy
 	switch strings.ToUpper(strings.TrimSpace(integ.Type)) {
+	case "AWS":
+		stCode, respBody, err := b.dispatchAWSServiceIntegration(r.Context(), sess, cfg, integ, rawBody)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(stCode)
+		_, _ = w.Write([]byte(respBody))
+		return
+
 	case "MOCK":
-		status := integ.StatusCode
+		status, mockBody := renderMockResponse(integ, r, rawBody)
 		if status < 100 || status > 599 {
 			status = http.StatusOK
 		}
@@ -537,7 +583,7 @@ func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, se
 			w.Header().Set(k, v)
 		}
 		w.WriteHeader(status)
-		_, _ = w.Write([]byte(integ.ResponseBody))
+		_, _ = w.Write([]byte(mockBody))
 		return
 
 	case "HTTP_PROXY", "HTTP":

@@ -153,6 +153,44 @@ func (m *NLBListenerManager) StopSession(sid string) {
 	}
 }
 
+func isNLBTCPListener(lbType, proto string) bool {
+	if strings.EqualFold(lbType, "network") {
+		return true
+	}
+	switch strings.ToUpper(strings.TrimSpace(proto)) {
+	case "TCP", "TLS", "TCP_UDP":
+		return true
+	default:
+		return false
+	}
+}
+
+// RehydrateNLBListeners re-opens live L4 TCP listeners for all persisted NLB/TCP listeners in sid.
+func (s *Service) RehydrateNLBListeners(ctx context.Context, sid string) {
+	if s.nlb == nil || s.store == nil || sid == "" {
+		return
+	}
+	lbs, err := ListByAccount[LoadBalancer](ctx, s.store, sid, "", "lb")
+	if err != nil {
+		return
+	}
+	lbByARN := make(map[string]LoadBalancer, len(lbs))
+	for _, lb := range lbs {
+		lbByARN[lb.ARN] = lb
+	}
+	listeners, err := ListByAccount[Listener](ctx, s.store, sid, "", "listener")
+	if err != nil {
+		return
+	}
+	for _, ls := range listeners {
+		lb, ok := lbByARN[ls.LoadBalancerARN]
+		if !ok || !isNLBTCPListener(lb.Type, ls.Protocol) {
+			continue
+		}
+		_, _ = s.nlb.StartListener(context.Background(), sid, lb.DNSName, ls.ARN, "127.0.0.1:0", ls.Port)
+	}
+}
+
 func (m *NLBListenerManager) Addr(sid, listenerARN string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()

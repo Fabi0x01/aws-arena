@@ -19,6 +19,8 @@ func classifyM20REST(svc string, r *http.Request, p *ParsedRequest) bool {
 	switch svc {
 	case "appsync":
 		op = classifyAppSyncOp(m, path)
+	case "es", "opensearch":
+		op = classifyOpenSearchOp(m, path)
 	case "pipes":
 		op = classifyPipesOp(m, path)
 	case "ses":
@@ -37,6 +39,18 @@ func classifyM20REST(svc string, r *http.Request, p *ParsedRequest) bool {
 		op = classifyRAMOp(m, path)
 	case "securityhub":
 		op = classifySecurityHubOp(m, path)
+	case "guardduty":
+		op = classifyGuardDutyOp(m, path)
+	case "backup":
+		op = classifyBackupOp(m, path)
+	case "sso-oidc":
+		op = classifySSOOIDCOp(m, path)
+	case "portal.sso":
+		op = classifyPortalSSOOp(m, path)
+	case "appconfigdata":
+		op = classifyAppConfigDataOp(m, path)
+	case "accessanalyzer":
+		op = classifyAccessAnalyzerOp(m, path)
 	default:
 		return false
 	}
@@ -97,6 +111,34 @@ func classifyAppSyncOp(m, path string) string {
 				return "CreateDataSource"
 			}
 		}
+		if len(parts) == 4 && parts[1] == "types" && parts[3] == "resolvers" {
+			if m == http.MethodGet {
+				return "ListResolvers"
+			}
+			if m == http.MethodPost {
+				return "CreateResolver"
+			}
+		}
+	}
+	return ""
+}
+
+func classifyOpenSearchOp(m, path string) string {
+	switch {
+	case (path == "/2021-01-01/opensearch/domain" || path == "/2015-01-01/es/domain") && m == http.MethodPost:
+		return "CreateDomain"
+	case (path == "/2021-01-01/domain" || path == "/2015-01-01/domain") && m == http.MethodGet:
+		return "ListDomainNames"
+	case strings.HasPrefix(path, "/2021-01-01/opensearch/domain/") || strings.HasPrefix(path, "/2015-01-01/es/domain/"):
+		if strings.HasSuffix(path, "/config") && m == http.MethodPost {
+			return "UpdateDomainConfig"
+		}
+		switch m {
+		case http.MethodGet:
+			return "DescribeDomain"
+		case http.MethodDelete:
+			return "DeleteDomain"
+		}
 	}
 	return ""
 }
@@ -105,6 +147,15 @@ func classifyPipesOp(m, path string) string {
 	switch {
 	case path == "/v1/pipes" && m == http.MethodGet:
 		return "ListPipes"
+	case strings.HasPrefix(path, "/tags/"):
+		switch m {
+		case http.MethodGet:
+			return "ListTagsForResource"
+		case http.MethodPost:
+			return "TagResource"
+		case http.MethodDelete:
+			return "UntagResource"
+		}
 	case strings.HasPrefix(path, "/v1/pipes/"):
 		rest := strings.TrimPrefix(path, "/v1/pipes/")
 		parts := strings.Split(rest, "/")
@@ -415,6 +466,8 @@ func classifyRAMOp(m, path string) string {
 		return "GetResourceShareAssociations"
 	case path == "/enablesharingwithawsorganization" && m == http.MethodPost:
 		return "EnableSharingWithAwsOrganization"
+	case path == "/getresourceshareinvitations" && m == http.MethodPost:
+		return "GetResourceShareInvitations"
 	}
 	return ""
 }
@@ -433,7 +486,11 @@ func classifySecurityHubOp(m, path string) string {
 		return "BatchDisableStandards"
 	case path == "/standards/get" && m == http.MethodPost:
 		return "GetEnabledStandards"
-	case strings.HasPrefix(path, "/standards/controls/") && m == http.MethodPost:
+	case path == "/standards" && m == http.MethodGet:
+		return "DescribeStandards"
+	case path == "/standards/subscriptions" && m == http.MethodGet:
+		return "GetEnabledStandards"
+	case strings.HasPrefix(path, "/standards/controls/") && (m == http.MethodPost || m == http.MethodGet):
 		return "DescribeStandardsControls"
 	case strings.HasPrefix(path, "/standards/control/") && m == http.MethodPatch:
 		return "UpdateStandardsControl"
@@ -445,6 +502,132 @@ func classifySecurityHubOp(m, path string) string {
 		return "BatchImportFindings"
 	case path == "/insights/get" && m == http.MethodPost:
 		return "GetInsights"
+	}
+	return ""
+}
+
+func classifyGuardDutyOp(m, path string) string {
+	switch {
+	case path == "/detector" && m == http.MethodPost:
+		return "CreateDetector"
+	case path == "/detector" && m == http.MethodGet:
+		return "ListDetectors"
+	case strings.HasPrefix(path, "/detector/"):
+		rest := strings.TrimPrefix(path, "/detector/")
+		parts := strings.Split(rest, "/")
+		if len(parts) == 1 {
+			switch m {
+			case http.MethodGet:
+				return "GetDetector"
+			case http.MethodDelete:
+				return "DeleteDetector"
+			}
+		}
+		if len(parts) == 2 && parts[1] == "findings" && m == http.MethodPost {
+			return "ListFindings"
+		}
+		if len(parts) == 3 && parts[1] == "findings" && m == http.MethodPost {
+			switch parts[2] {
+			case "create":
+				return "CreateSampleFindings"
+			case "get":
+				return "GetFindings"
+			case "archive":
+				return "ArchiveFindings"
+			}
+		}
+	}
+	return ""
+}
+
+func classifyBackupOp(m, path string) string {
+	switch {
+	case path == "/backup-vaults" && m == http.MethodGet:
+		return "ListBackupVaults"
+	case strings.HasPrefix(path, "/backup-vaults/"):
+		rest := strings.TrimPrefix(path, "/backup-vaults/")
+		parts := strings.Split(rest, "/")
+		if len(parts) == 1 {
+			switch m {
+			case http.MethodPut:
+				return "CreateBackupVault"
+			case http.MethodGet:
+				return "DescribeBackupVault"
+			case http.MethodDelete:
+				return "DeleteBackupVault"
+			}
+		}
+		if len(parts) == 2 && parts[1] == "recovery-points" && m == http.MethodGet {
+			return "ListRecoveryPointsByBackupVault"
+		}
+	case path == "/backup/plans" && m == http.MethodPut:
+		return "CreateBackupPlan"
+	case path == "/backup/plans" && m == http.MethodGet:
+		return "ListBackupPlans"
+	case strings.HasPrefix(path, "/backup/plans/"):
+		switch m {
+		case http.MethodGet:
+			return "GetBackupPlan"
+		case http.MethodDelete:
+			return "DeleteBackupPlan"
+		}
+	case path == "/backup-jobs" && m == http.MethodPut:
+		return "StartBackupJob"
+	case path == "/backup-jobs" && m == http.MethodGet:
+		return "ListBackupJobs"
+	}
+	return ""
+}
+
+func classifySSOOIDCOp(m, path string) string {
+	if m != http.MethodPost {
+		return ""
+	}
+	switch path {
+	case "/client/register":
+		return "RegisterClient"
+	case "/device_authorization":
+		return "StartDeviceAuthorization"
+	case "/token":
+		return "CreateToken"
+	}
+	return ""
+}
+
+func classifyPortalSSOOp(m, path string) string {
+	switch {
+	case path == "/assignment/accounts" && m == http.MethodGet:
+		return "ListAccounts"
+	case path == "/assignment/roles" && m == http.MethodGet:
+		return "ListAccountRoles"
+	case path == "/federation/credentials" && m == http.MethodGet:
+		return "GetRoleCredentials"
+	case path == "/logout" && m == http.MethodPost:
+		return "Logout"
+	}
+	return ""
+}
+
+func classifyAppConfigDataOp(m, path string) string {
+	switch {
+	case path == "/configurationsessions" && m == http.MethodPost:
+		return "StartConfigurationSession"
+	case path == "/configuration" && m == http.MethodGet:
+		return "GetLatestConfiguration"
+	}
+	return ""
+}
+
+func classifyAccessAnalyzerOp(m, path string) string {
+	switch {
+	case path == "/analyzer" && m == http.MethodPut:
+		return "CreateAnalyzer"
+	case path == "/analyzer" && m == http.MethodGet:
+		return "ListAnalyzers"
+	case path == "/policy/validation" && m == http.MethodPost:
+		return "ValidatePolicy"
+	case path == "/finding" && m == http.MethodPost:
+		return "ListFindings"
 	}
 	return ""
 }

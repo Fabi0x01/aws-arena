@@ -64,6 +64,14 @@ type FilterCriteria struct {
 	Filters []EventFilter `json:"Filters,omitempty"`
 }
 
+type TracingConfig struct {
+	Mode string `json:"Mode,omitempty"` // Active | PassThrough
+}
+
+type AliasRoutingConfig struct {
+	AdditionalVersionWeights map[string]float64 `json:"AdditionalVersionWeights,omitempty"`
+}
+
 type FunctionConfig struct {
 	FunctionName                 string            `json:"FunctionName"`
 	FunctionArn                  string            `json:"FunctionArn"`
@@ -86,16 +94,18 @@ type FunctionConfig struct {
 	VpcConfig                    VpcConfig          `json:"VpcConfig,omitempty"`
 	FileSystemConfigs            []FileSystemConfig `json:"FileSystemConfigs,omitempty"`
 	DeadLetterConfig             *DeadLetterConfig  `json:"DeadLetterConfig,omitempty"`
-	ReservedConcurrentExecutions *int              `json:"ReservedConcurrentExecutions,omitempty"`
-	Layers                       []LayerRef        `json:"Layers,omitempty"`
+	TracingConfig                *TracingConfig     `json:"TracingConfig,omitempty"`
+	ReservedConcurrentExecutions *int               `json:"ReservedConcurrentExecutions,omitempty"`
+	Layers                       []LayerRef         `json:"Layers,omitempty"`
 }
 
 type AliasConfig struct {
-	AliasArn        string `json:"AliasArn"`
-	Name            string `json:"Name"`
-	FunctionVersion string `json:"FunctionVersion"`
-	Description     string `json:"Description,omitempty"`
-	RevisionId      string `json:"RevisionId,omitempty"`
+	AliasArn        string              `json:"AliasArn"`
+	Name            string              `json:"Name"`
+	FunctionVersion string              `json:"FunctionVersion"`
+	Description     string              `json:"Description,omitempty"`
+	RevisionId      string              `json:"RevisionId,omitempty"`
+	RoutingConfig   *AliasRoutingConfig `json:"RoutingConfig,omitempty"`
 }
 
 type FunctionUrlCors struct {

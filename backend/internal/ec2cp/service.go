@@ -36,6 +36,7 @@ type Service struct {
 	volumeEnsureHook    func(ctx context.Context, sessionID, volID string) error
 	volumeRemoveHook    func(ctx context.Context, sessionID, volID string) error
 	snapshotCreateHook  func(ctx context.Context, sessionID, volID, snapID string) error
+	snapshotCopyHook    func(ctx context.Context, sessionID, srcSnapID, dstSnapID string) error
 	snapshotRestoreHook func(ctx context.Context, sessionID, snapID, volID string) error
 	snapshotRemoveHook  func(ctx context.Context, sessionID, snapID string) error
 }
@@ -110,6 +111,12 @@ func (s *Service) SetSnapshotCreateHook(fn func(ctx context.Context, sessionID, 
 	s.snapshotCreateHook = fn
 }
 
+func (s *Service) SetSnapshotCopyHook(fn func(ctx context.Context, sessionID, srcSnapID, dstSnapID string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.snapshotCopyHook = fn
+}
+
 func (s *Service) SetSnapshotRestoreHook(fn func(ctx context.Context, sessionID, snapID, volID string) error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -159,6 +166,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 	}
 	if s.handleNetworkInsights(w, r, p, caller) {
+		return true
+	}
+	if s.handleVPN(w, r, p, caller) {
 		return true
 	}
 	return false

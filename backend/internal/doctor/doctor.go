@@ -104,10 +104,28 @@ func VerifyEmulator(ctx context.Context, emu *emulator.Manager, _ *registry.Regi
 	}
 
 	bucket := "/arena-doctor-smoke"
-	var keyID, cipherB64 string
+	var keyID, cipherB64, queueURL, receiptHandle string
 	kmsHdr := func(op string) map[string]string {
 		return map[string]string{
 			"X-Amz-Target": "TrentService." + op,
+			"Content-Type": "application/x-amz-json-1.1",
+		}
+	}
+	ddbHdr := func(op string) map[string]string {
+		return map[string]string{
+			"X-Amz-Target": "DynamoDB_20120810." + op,
+			"Content-Type": "application/x-amz-json-1.0",
+		}
+	}
+	sqsHdr := func(op string) map[string]string {
+		return map[string]string{
+			"X-Amz-Target": "AmazonSQS." + op,
+			"Content-Type": "application/x-amz-json-1.0",
+		}
+	}
+	smHdr := func(op string) map[string]string {
+		return map[string]string{
+			"X-Amz-Target": "secretsmanager." + op,
 			"Content-Type": "application/x-amz-json-1.1",
 		}
 	}
@@ -189,6 +207,108 @@ func VerifyEmulator(ctx context.Context, emu *emulator.Manager, _ *registry.Regi
 			raw, _ := base64.StdEncoding.DecodeString(out.Plaintext)
 			if string(raw) != "secret-payload" {
 				return errStatus(code, "decrypted mismatch: "+string(raw))
+			}
+			return nil
+		}},
+		{Name: "dynamodb:CreateTable", Fn: func(context.Context) error {
+			payload := []byte(`{"TableName":"arena-doctor-ddb","KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"BillingMode":"PAY_PER_REQUEST"}`)
+			code, b, err := do("dynamodb", http.MethodPost, "/", ddbHdr("CreateTable"), payload)
+			if err != nil || code >= 300 {
+				return errStatus(code, string(b)+fmt.Sprint(err))
+			}
+			return nil
+		}},
+		{Name: "dynamodb:PutItem", Fn: func(context.Context) error {
+			payload := []byte(`{"TableName":"arena-doctor-ddb","Item":{"pk":{"S":"k1"},"v":{"S":"ok"}}}`)
+			code, b, err := do("dynamodb", http.MethodPost, "/", ddbHdr("PutItem"), payload)
+			if err != nil || code >= 300 {
+				return errStatus(code, string(b)+fmt.Sprint(err))
+			}
+			return nil
+		}},
+		{Name: "dynamodb:GetItem", Fn: func(context.Context) error {
+			payload := []byte(`{"TableName":"arena-doctor-ddb","Key":{"pk":{"S":"k1"}}}`)
+			code, b, err := do("dynamodb", http.MethodPost, "/", ddbHdr("GetItem"), payload)
+			if err != nil || code >= 300 || !strings.Contains(string(b), `"ok"`) {
+				return errStatus(code, string(b)+fmt.Sprint(err))
+			}
+			return nil
+		}},
+		{Name: "dynamodb:DeleteTable", Fn: func(context.Context) error {
+			code, b, err := do("dynamodb", http.MethodPost, "/", ddbHdr("DeleteTable"), []byte(`{"TableName":"arena-doctor-ddb"}`))
+			if err != nil || code >= 300 {
+				return errStatus(code, string(b)+fmt.Sprint(err))
+			}
+			return nil
+		}},
+		{Name: "sqs:CreateQueue", Fn: func(context.Context) error {
+			code, b, err := do("sqs", http.MethodPost, "/", sqsHdr("CreateQueue"), []byte(`{"QueueName":"arena-doctor-q"}`))
+			if err != nil || code >= 300 {
+				return errStatus(code, string(b)+fmt.Sprint(err))
+			}
+			var out struct {
+				QueueUrl string `json:"QueueUrl"`
+			}
+			if err := json.Unmarshal(b, &out); err != nil || out.QueueUrl == "" {
+				return errStatus(code, "missing QueueUrl: "+string(b))
+			}
+			queueURL = out.QueueUrl
+			return nil
+		}},
+		{Name: "sqs:SendMessage", Fn: func(context.Context) error {
+			payload, _ := json.Marshal(map[string]string{"QueueUrl": queueURL, "MessageBody": "doctor-msg"})
+			code, b, err := do("sqs", http.MethodPost, "/", sqsHdr("SendMessage"), payload)
+			if err != nil || code >= 300 {
+				return errStatus(code, string(b)+fmt.Sprint(err))
+			}
+			return nil
+		}},
+		{Name: "sqs:ReceiveMessage", Fn: func(context.Context) error {
+			payload, _ := json.Marshal(map[string]any{"QueueUrl": queueURL, "MaxNumberOfMessages": 1})
+			code, b, err := do("sqs", http.MethodPost, "/", sqsHdr("ReceiveMessage"), payload)
+			if err != nil || code >= 300 || !strings.Contains(string(b), "doctor-msg") {
+				return errStatus(code, string(b)+fmt.Sprint(err))
+			}
+			var out struct {
+				Messages []struct {
+					ReceiptHandle string `json:"ReceiptHandle"`
+				} `json:"Messages"`
+			}
+			if json.Unmarshal(b, &out) == nil && len(out.Messages) > 0 {
+				receiptHandle = out.Messages[0].ReceiptHandle
+			}
+			return nil
+		}},
+		{Name: "sqs:DeleteQueue", Fn: func(context.Context) error {
+			if receiptHandle != "" {
+				delMsg, _ := json.Marshal(map[string]string{"QueueUrl": queueURL, "ReceiptHandle": receiptHandle})
+				_, _, _ = do("sqs", http.MethodPost, "/", sqsHdr("DeleteMessage"), delMsg)
+			}
+			payload, _ := json.Marshal(map[string]string{"QueueUrl": queueURL})
+			code, b, err := do("sqs", http.MethodPost, "/", sqsHdr("DeleteQueue"), payload)
+			if err != nil || code >= 300 {
+				return errStatus(code, string(b)+fmt.Sprint(err))
+			}
+			return nil
+		}},
+		{Name: "secretsmanager:CreateSecret", Fn: func(context.Context) error {
+			code, b, err := do("secretsmanager", http.MethodPost, "/", smHdr("CreateSecret"), []byte(`{"Name":"arena-doctor-secret","SecretString":"s3cr3t"}`))
+			if err != nil || code >= 300 {
+				return errStatus(code, string(b)+fmt.Sprint(err))
+			}
+			return nil
+		}},
+		{Name: "secretsmanager:GetSecretValue", Fn: func(context.Context) error {
+			code, b, err := do("secretsmanager", http.MethodPost, "/", smHdr("GetSecretValue"), []byte(`{"SecretId":"arena-doctor-secret"}`))
+			if err != nil || code >= 300 || !strings.Contains(string(b), "s3cr3t") {
+				return errStatus(code, string(b)+fmt.Sprint(err))
+			}
+			return nil
+		}},
+		{Name: "secretsmanager:DeleteSecret", Fn: func(context.Context) error {
+			code, b, err := do("secretsmanager", http.MethodPost, "/", smHdr("DeleteSecret"), []byte(`{"SecretId":"arena-doctor-secret","ForceDeleteWithoutRecovery":true}`))
+			if err != nil || code >= 300 {
+				return errStatus(code, string(b)+fmt.Sprint(err))
 			}
 			return nil
 		}},

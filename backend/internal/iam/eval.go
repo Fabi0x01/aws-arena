@@ -179,6 +179,14 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	// Split direct allows (specific principal ARN, "*", or NotPrincipal) from delegated allows (:root / bare account ID).
 	resourceAllowDirect := anyAllowDirect(resDocs, req, vars)
 	resourceAllowDelegated := anyAllow(resDocs, req, vars, true)
+	sameAccount := callerAcct != "" && callerAcct == req.AccountID
+	isCallerRoot := strings.HasSuffix(req.PrincipalARN, ":root") && callerAcct != "" && callerAcct == extractARNAccount(req.PrincipalARN)
+
+	// In real AWS, a same-account resource-based policy directly granting access to the principal
+	// is NOT blocked by a permissions boundary (explicit denies / SCPs / VPCE policies still apply above).
+	if resourceAllowDirect && sameAccount && req.SessionPolicy == nil {
+		return EvalDecision{Allowed: true, MatchedSource: "resource_policy", Reason: "allowed by resource-based policy"}
+	}
 
 	// Step 5: Permissions Boundary (if set on principal).
 	if boundaryDoc != nil {
@@ -187,7 +195,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 		}
 	}
 
-	// Step 6: Session Policy (from sts:AssumeRole).
+	// Step 6: Session Policy (from sts:AssumeRole / sts:GetFederationToken).
 	if req.SessionPolicy != nil {
 		if !matchesEffect(*req.SessionPolicy, "Allow", req, vars, false) {
 			return EvalDecision{Allowed: false, MatchedSource: "session_deny", Reason: "not allowed by session policy"}
@@ -200,8 +208,6 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	// Same-account allow if identity policy allows OR resource policy directly allows.
 	// Delegated resource allow (:root / bare account ID) always requires identity allow for non-root callers.
 	// Cross-account requires both resource policy allow AND identity policy allow (except caller account :root).
-	sameAccount := callerAcct != "" && callerAcct == req.AccountID
-	isCallerRoot := strings.HasSuffix(req.PrincipalARN, ":root") && callerAcct != "" && callerAcct == extractARNAccount(req.PrincipalARN)
 	if resourceAllowDirect && (sameAccount || identityAllow || isCallerRoot || isServicePrincipal(req.PrincipalARN)) {
 		return EvalDecision{Allowed: true, MatchedSource: "resource_policy", Reason: "allowed by resource-based policy"}
 	}
@@ -455,6 +461,13 @@ func buildVars(req EvalRequest, principal *Principal) map[string]string {
 	v := map[string]string{}
 	for k, val := range req.Context {
 		v[strings.ToLower(k)] = val
+	}
+	now := time.Now().UTC()
+	if _, ok := v["aws:currenttime"]; !ok {
+		v["aws:currenttime"] = now.Format(time.RFC3339)
+	}
+	if _, ok := v["aws:epochtime"]; !ok {
+		v["aws:epochtime"] = strconv.FormatInt(now.Unix(), 10)
 	}
 	if principal != nil {
 		for k, val := range principal.Tags {

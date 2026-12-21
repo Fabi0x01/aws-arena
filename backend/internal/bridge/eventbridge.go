@@ -3,10 +3,12 @@ package bridge
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -24,12 +26,40 @@ type ebEcsParameters struct {
 	NetworkConfiguration ecs.NetworkConfiguration `json:"NetworkConfiguration"`
 }
 
+type ebInputTransformer struct {
+	InputPathsMap map[string]string `json:"InputPathsMap,omitempty"`
+	InputTemplate string            `json:"InputTemplate,omitempty"`
+}
+
+type ebRetryPolicy struct {
+	MaximumRetryAttempts     int `json:"MaximumRetryAttempts,omitempty"`
+	MaximumEventAgeInSeconds int `json:"MaximumEventAgeInSeconds,omitempty"`
+}
+
+type ebDeadLetterConfig struct {
+	ARN string `json:"Arn,omitempty"`
+}
+
+type ebSqsParameters struct {
+	MessageGroupId string `json:"MessageGroupId,omitempty"`
+}
+
+type ebKinesisParameters struct {
+	PartitionKeyPath string `json:"PartitionKeyPath,omitempty"`
+}
+
 type ebTarget struct {
-	ID            string           `json:"Id"`
-	ARN           string           `json:"Arn"`
-	Input         string           `json:"Input"`
-	RoleARN       string           `json:"RoleArn"`
-	EcsParameters *ebEcsParameters `json:"EcsParameters"`
+	ID                string               `json:"Id"`
+	ARN               string               `json:"Arn"`
+	Input             string               `json:"Input"`
+	InputPath         string               `json:"InputPath,omitempty"`
+	InputTransformer  *ebInputTransformer  `json:"InputTransformer,omitempty"`
+	RetryPolicy       *ebRetryPolicy       `json:"RetryPolicy,omitempty"`
+	DeadLetterConfig  *ebDeadLetterConfig  `json:"DeadLetterConfig,omitempty"`
+	SqsParameters     *ebSqsParameters     `json:"SqsParameters,omitempty"`
+	KinesisParameters *ebKinesisParameters `json:"KinesisParameters,omitempty"`
+	RoleARN           string               `json:"RoleArn"`
+	EcsParameters     *ebEcsParameters     `json:"EcsParameters"`
 }
 
 type ebRule struct {
@@ -46,16 +76,17 @@ type ebRule struct {
 }
 
 type ebSchedule struct {
-	Name               string
-	GroupName          string
-	ARN                string
-	AccountID          string
-	Region             string
-	ScheduleExpression string
-	State              string // ENABLED | DISABLED
-	Target             ebTarget
-	lastFired          time.Time
-	firedOnce          bool
+	Name                       string
+	GroupName                  string
+	ARN                        string
+	AccountID                  string
+	Region                     string
+	ScheduleExpression         string
+	ScheduleExpressionTimezone string
+	State                      string // ENABLED | DISABLED
+	Target                     ebTarget
+	lastFired                  time.Time
+	firedOnce                  bool
 }
 
 type persistedEBRule struct {
@@ -72,16 +103,17 @@ type persistedEBRule struct {
 }
 
 type persistedEBSchedule struct {
-	Name               string   `json:"name"`
-	GroupName          string   `json:"group_name"`
-	ARN                string   `json:"arn"`
-	AccountID          string   `json:"account_id"`
-	Region             string   `json:"region"`
-	ScheduleExpression string   `json:"schedule_expression"`
-	State              string   `json:"state"`
-	Target             ebTarget `json:"target"`
-	LastFired          string   `json:"last_fired,omitempty"`
-	FiredOnce          bool     `json:"fired_once,omitempty"`
+	Name                       string   `json:"name"`
+	GroupName                  string   `json:"group_name"`
+	ARN                        string   `json:"arn"`
+	AccountID                  string   `json:"account_id"`
+	Region                     string   `json:"region"`
+	ScheduleExpression         string   `json:"schedule_expression"`
+	ScheduleExpressionTimezone string   `json:"schedule_expression_timezone,omitempty"`
+	State                      string   `json:"state"`
+	Target                     ebTarget `json:"target"`
+	LastFired                  string   `json:"last_fired,omitempty"`
+	FiredOnce                  bool     `json:"fired_once,omitempty"`
 }
 
 func cloneEBRule(r *ebRule) persistedEBRule {
@@ -113,16 +145,17 @@ func cloneEBSchedule(s *ebSchedule) persistedEBSchedule {
 		lf = s.lastFired.UTC().Format(time.RFC3339Nano)
 	}
 	return persistedEBSchedule{
-		Name:               s.Name,
-		GroupName:          s.GroupName,
-		ARN:                s.ARN,
-		AccountID:          s.AccountID,
-		Region:             s.Region,
-		ScheduleExpression: s.ScheduleExpression,
-		State:              s.State,
-		Target:             s.Target,
-		LastFired:          lf,
-		FiredOnce:          s.FiredOnceOrFalse(),
+		Name:                       s.Name,
+		GroupName:                  s.GroupName,
+		ARN:                        s.ARN,
+		AccountID:                  s.AccountID,
+		Region:                     s.Region,
+		ScheduleExpression:         s.ScheduleExpression,
+		ScheduleExpressionTimezone: s.ScheduleExpressionTimezone,
+		State:                      s.State,
+		Target:                     s.Target,
+		LastFired:                  lf,
+		FiredOnce:                  s.FiredOnceOrFalse(),
 	}
 }
 
@@ -200,7 +233,7 @@ func (m *Manager) loadSessionState(sid string, ss *sessionState, expectedGen uin
 	snapKeyGen := make(map[string]uint64)
 	prefix := sid + "|"
 	for kk, g := range m.keyGen {
-		if strings.HasPrefix(kk, "eb_rule|"+prefix) || strings.HasPrefix(kk, "eb_schedule|"+prefix) {
+		if strings.HasPrefix(kk, "eb_rule|"+prefix) || strings.HasPrefix(kk, "eb_schedule|"+prefix) || strings.HasPrefix(kk, "sns_sub|"+prefix) {
 			snapKeyGen[kk] = g
 		}
 	}
@@ -218,6 +251,7 @@ func (m *Manager) loadSessionState(sid string, ss *sessionState, expectedGen uin
 
 	rules := make(map[string]*ebRule)
 	scheds := make(map[string]*ebSchedule)
+	snsSubs := make(map[string]*snsSubEntry)
 	for rows.Next() {
 		var kind, key, raw string
 		if err := rows.Scan(&kind, &key, &raw); err != nil {
@@ -266,17 +300,28 @@ func (m *Manager) loadSessionState(sid string, ss *sessionState, expectedGen uin
 				}
 			}
 			scheds[key] = &ebSchedule{
-				Name:               p.Name,
-				GroupName:          p.GroupName,
-				ARN:                p.ARN,
-				AccountID:          p.AccountID,
-				Region:             p.Region,
-				ScheduleExpression: p.ScheduleExpression,
-				State:              p.State,
-				Target:             p.Target,
-				lastFired:          lf,
-				firedOnce:          p.FiredOnce,
+				Name:                       p.Name,
+				GroupName:                  p.GroupName,
+				ARN:                        p.ARN,
+				AccountID:                  p.AccountID,
+				Region:                     p.Region,
+				ScheduleExpression:         p.ScheduleExpression,
+				ScheduleExpressionTimezone: p.ScheduleExpressionTimezone,
+				State:                      p.State,
+				Target:                     p.Target,
+				lastFired:                  lf,
+				firedOnce:                  p.FiredOnce,
 			}
+		case "sns_sub":
+			var p snsSubEntry
+			if err := json.Unmarshal([]byte(raw), &p); err != nil {
+				log.Printf("bridge loadSessionState %s: unmarshal sns_sub %s: %v", sid, key, err)
+				continue
+			}
+			if p.Subs == nil {
+				p.Subs = make(map[string]*snsSubscription)
+			}
+			snsSubs[key] = &p
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -303,6 +348,14 @@ func (m *Manager) loadSessionState(sid string, ss *sessionState, expectedGen uin
 		}
 		if _, exists := m.ebSchedules[k]; !exists {
 			m.ebSchedules[k] = s
+		}
+	}
+	for k, e := range snsSubs {
+		if m.keyGen["sns_sub|"+k] != snapKeyGen["sns_sub|"+k] {
+			continue
+		}
+		if _, exists := m.snsSubs[k]; !exists {
+			m.snsSubs[k] = e
 		}
 	}
 }
@@ -532,16 +585,6 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 			return
 		}
 		nowStr := m.now().Format(time.RFC3339)
-		type matchJob struct {
-			ruleARN     string
-			ruleAccount string
-			targets     []ebTarget
-			eventJSON   []byte
-		}
-		var jobs []matchJob
-
-		m.mu.Lock()
-		prefix := sid + "|" + acct + "|" + reg + "|"
 		for _, ent := range req.Entries {
 			bus := normalizeBusName(ent.EventBusName)
 			var detail any = map[string]any{}
@@ -566,46 +609,136 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 				"resources":   resources,
 				"detail":      detail,
 			}
-			eventJSON, _ := json.Marshal(eventObj)
-
-			for k, rule := range m.ebRules {
-				if !strings.HasPrefix(k, prefix) || rule.EventBusName != bus || rule.State != "ENABLED" {
-					continue
-				}
-				if strings.TrimSpace(rule.EventPattern) == "" || len(rule.Targets) == 0 {
-					continue
-				}
-				if !MatchEventPattern(rule.EventPattern, eventObj) {
-					continue
-				}
-				targets := make([]ebTarget, 0, len(rule.Targets))
-				for _, t := range rule.Targets {
-					targets = append(targets, t)
-				}
-				jobs = append(jobs, matchJob{
-					ruleARN:     rule.ARN,
-					ruleAccount: rule.AccountID,
-					targets:     targets,
-					eventJSON:   eventJSON,
-				})
-			}
+			m.dispatchEventBridgeEvent(sid, acct, reg, bus, eventObj)
 		}
-		m.mu.Unlock()
+	}
+}
 
-		for _, j := range jobs {
-			job := j
-			rlKey := sid + "|eb|" + acct + "|" + reg + "|" + job.ruleARN
-			if !m.allowDispatch(rlKey) {
-				log.Printf("bridge events: rate limit exceeded for rule %s; dropping dispatch", job.ruleARN)
-				continue
+func (m *Manager) hasEnabledDefaultBusRule(sid, acct, reg string) bool {
+	prefix := sid + "|" + acct + "|" + reg + "|"
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, rule := range m.ebRules {
+		if strings.HasPrefix(k, prefix) && rule.EventBusName == "default" && rule.State == "ENABLED" && strings.TrimSpace(rule.EventPattern) != "" && len(rule.Targets) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) dispatchEventBridgeEvent(sid, acct, reg, bus string, eventObj map[string]any) {
+	eventJSON, _ := json.Marshal(eventObj)
+	type matchJob struct {
+		ruleARN     string
+		ruleAccount string
+		targets     []ebTarget
+	}
+	var jobs []matchJob
+	prefix := sid + "|" + acct + "|" + reg + "|"
+
+	m.mu.Lock()
+	for k, rule := range m.ebRules {
+		if !strings.HasPrefix(k, prefix) || rule.EventBusName != bus || rule.State != "ENABLED" {
+			continue
+		}
+		if strings.TrimSpace(rule.EventPattern) == "" || len(rule.Targets) == 0 {
+			continue
+		}
+		if !MatchEventPattern(rule.EventPattern, eventObj) {
+			continue
+		}
+		targets := make([]ebTarget, 0, len(rule.Targets))
+		for _, t := range rule.Targets {
+			targets = append(targets, t)
+		}
+		jobs = append(jobs, matchJob{
+			ruleARN:     rule.ARN,
+			ruleAccount: rule.AccountID,
+			targets:     targets,
+		})
+	}
+	m.mu.Unlock()
+
+	for _, j := range jobs {
+		job := j
+		rlKey := sid + "|eb|" + acct + "|" + reg + "|" + job.ruleARN
+		if !m.allowDispatch(rlKey) {
+			log.Printf("bridge events: rate limit exceeded for rule %s; dropping dispatch", job.ruleARN)
+			continue
+		}
+		m.spawnAsync(sid, func(ctx context.Context) {
+			for _, t := range job.targets {
+				m.dispatchTargetWithRetryAndDLQ(ctx, sid, acct, reg, "events.amazonaws.com", job.ruleARN, job.ruleAccount, t, eventJSON)
 			}
-			m.spawnAsync(sid, func(ctx context.Context) {
-				for _, t := range job.targets {
-					m.dispatchTarget(ctx, sid, acct, reg, "events.amazonaws.com", job.ruleARN, job.ruleAccount, t, job.eventJSON)
-				}
+		})
+	}
+}
+
+func (m *Manager) emitNativeEvent(ev gateway.PostResponseEvent) {
+	if ev.Status >= 400 || ev.Service == "events" || ev.Service == "monitoring" || ev.Service == "logs" {
+		return
+	}
+	if !m.hasEnabledDefaultBusRule(ev.SessionID, ev.AccountID, ev.Region) {
+		return
+	}
+	nowStr := m.now().Format(time.RFC3339)
+	switch ev.Service {
+	case "ec2":
+		stateMap := map[string]string{
+			"RunInstances":       "running",
+			"StartInstances":     "running",
+			"StopInstances":      "stopped",
+			"TerminateInstances": "terminated",
+			"RebootInstances":    "running",
+		}
+		if st, ok := stateMap[ev.Operation]; ok {
+			m.dispatchEventBridgeEvent(ev.SessionID, ev.AccountID, ev.Region, "default", map[string]any{
+				"version":     "0",
+				"id":          newEventID(),
+				"detail-type": "EC2 Instance State-change Notification",
+				"source":      "aws.ec2",
+				"account":     ev.AccountID,
+				"time":        nowStr,
+				"region":      ev.Region,
+				"resources":   []string{},
+				"detail":      map[string]any{"state": st, "operation": ev.Operation},
+			})
+		}
+	case "ecs":
+		if ev.Operation == "RunTask" || ev.Operation == "StopTask" {
+			lastStatus := "RUNNING"
+			if ev.Operation == "StopTask" {
+				lastStatus = "STOPPED"
+			}
+			m.dispatchEventBridgeEvent(ev.SessionID, ev.AccountID, ev.Region, "default", map[string]any{
+				"version":     "0",
+				"id":          newEventID(),
+				"detail-type": "ECS Task State Change",
+				"source":      "aws.ecs",
+				"account":     ev.AccountID,
+				"time":        nowStr,
+				"region":      ev.Region,
+				"resources":   []string{},
+				"detail":      map[string]any{"lastStatus": lastStatus, "operation": ev.Operation},
 			})
 		}
 	}
+	// Emit generic CloudTrail API call summary for mutating operations.
+	m.dispatchEventBridgeEvent(ev.SessionID, ev.AccountID, ev.Region, "default", map[string]any{
+		"version":     "0",
+		"id":          newEventID(),
+		"detail-type": "AWS API Call via CloudTrail",
+		"source":      "aws." + ev.Service,
+		"account":     ev.AccountID,
+		"time":        nowStr,
+		"region":      ev.Region,
+		"resources":   []string{},
+		"detail": map[string]any{
+			"eventSource": ev.Service + ".amazonaws.com",
+			"eventName":   ev.Operation,
+			"awsRegion":   ev.Region,
+		},
+	})
 }
 
 func (m *Manager) handleSchedulerPostResponse(ev gateway.PostResponseEvent) {
@@ -629,14 +762,19 @@ func (m *Manager) handleSchedulerPostResponse(ev gateway.PostResponseEvent) {
 	switch ev.Operation {
 	case "CreateSchedule", "UpdateSchedule":
 		var req struct {
-			GroupName          string `json:"GroupName"`
-			ScheduleExpression string `json:"ScheduleExpression"`
-			State              string `json:"State"`
-			Target             struct {
-				ARN           string           `json:"Arn"`
-				RoleARN       string           `json:"RoleArn"`
-				Input         string           `json:"Input"`
-				EcsParameters *ebEcsParameters `json:"EcsParameters"`
+			GroupName                  string `json:"GroupName"`
+			ScheduleExpression         string `json:"ScheduleExpression"`
+			ScheduleExpressionTimezone string `json:"ScheduleExpressionTimezone"`
+			State                      string `json:"State"`
+			Target                     struct {
+				ARN                string               `json:"Arn"`
+				RoleARN            string               `json:"RoleArn"`
+				Input              string               `json:"Input"`
+				EcsParameters      *ebEcsParameters     `json:"EcsParameters"`
+				SqsParameters      *ebSqsParameters     `json:"SqsParameters"`
+				KinesisParameters  *ebKinesisParameters `json:"KinesisParameters"`
+				RetryPolicy        *ebRetryPolicy       `json:"RetryPolicy"`
+				DeadLetterConfig   *ebDeadLetterConfig  `json:"DeadLetterConfig"`
 			} `json:"Target"`
 		}
 		if json.Unmarshal(ev.ReqBody, &req) != nil {
@@ -670,19 +808,24 @@ func (m *Manager) handleSchedulerPostResponse(ev gateway.PostResponseEvent) {
 			}
 		}
 		sched := &ebSchedule{
-			Name:               name,
-			GroupName:          group,
-			ARN:                schedARN,
-			AccountID:          acct,
-			Region:             reg,
-			ScheduleExpression: req.ScheduleExpression,
-			State:              state,
+			Name:                       name,
+			GroupName:                  group,
+			ARN:                        schedARN,
+			AccountID:                  acct,
+			Region:                     reg,
+			ScheduleExpression:         req.ScheduleExpression,
+			ScheduleExpressionTimezone: req.ScheduleExpressionTimezone,
+			State:                      state,
 			Target: ebTarget{
-				ID:            name,
-				ARN:           req.Target.ARN,
-				Input:         req.Target.Input,
-				RoleARN:       req.Target.RoleARN,
-				EcsParameters: req.Target.EcsParameters,
+				ID:                name,
+				ARN:               req.Target.ARN,
+				Input:             req.Target.Input,
+				RoleARN:           req.Target.RoleARN,
+				EcsParameters:     req.Target.EcsParameters,
+				SqsParameters:     req.Target.SqsParameters,
+				KinesisParameters: req.Target.KinesisParameters,
+				RetryPolicy:       req.Target.RetryPolicy,
+				DeadLetterConfig:  req.Target.DeadLetterConfig,
 			},
 			lastFired: lastFired,
 			firedOnce: firedOnce,
@@ -705,44 +848,167 @@ func (m *Manager) handleSchedulerPostResponse(ev gateway.PostResponseEvent) {
 	}
 }
 
-func (m *Manager) dispatchTarget(ctx context.Context, sid, acct, reg, svcPrincipal, sourceARN, sourceAcct string, t ebTarget, defaultPayload []byte) {
-	if t.ARN == "" {
-		return
+func extractJSONPath(doc any, path string) (any, bool) {
+	path = strings.TrimSpace(path)
+	if path == "" || path == "$" {
+		return doc, true
 	}
-	payload := defaultPayload
+	if !strings.HasPrefix(path, "$.") {
+		return nil, false
+	}
+	cur := doc
+	parts := strings.Split(strings.TrimPrefix(path, "$."), ".")
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		if idxStart := strings.IndexByte(p, '['); idxStart >= 0 && strings.HasSuffix(p, "]") {
+			field := p[:idxStart]
+			idxStr := p[idxStart+1 : len(p)-1]
+			if field != "" {
+				m, ok := cur.(map[string]any)
+				if !ok {
+					return nil, false
+				}
+				cur = m[field]
+			}
+			arr, ok := cur.([]any)
+			if !ok {
+				return nil, false
+			}
+			idx, err := strconv.Atoi(idxStr)
+			if err != nil || idx < 0 || idx >= len(arr) {
+				return nil, false
+			}
+			cur = arr[idx]
+			continue
+		}
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		var exists bool
+		cur, exists = m[p]
+		if !exists {
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func transformTargetPayload(t ebTarget, defaultPayload []byte) []byte {
 	if strings.TrimSpace(t.Input) != "" {
-		payload = []byte(t.Input)
+		return []byte(t.Input)
 	}
+	if strings.TrimSpace(t.InputPath) != "" {
+		var doc any
+		if json.Unmarshal(defaultPayload, &doc) == nil {
+			if val, ok := extractJSONPath(doc, t.InputPath); ok {
+				if raw, err := json.Marshal(val); err == nil {
+					return raw
+				}
+			}
+		}
+	}
+	if t.InputTransformer != nil && strings.TrimSpace(t.InputTransformer.InputTemplate) != "" {
+		var doc any
+		_ = json.Unmarshal(defaultPayload, &doc)
+		out := t.InputTransformer.InputTemplate
+		for k, path := range t.InputTransformer.InputPathsMap {
+			valStr := ""
+			if val, ok := extractJSONPath(doc, path); ok {
+				switch v := val.(type) {
+				case string:
+					valStr = v
+				default:
+					if raw, err := json.Marshal(v); err == nil {
+						valStr = string(raw)
+					}
+				}
+			}
+			out = strings.ReplaceAll(out, "<"+k+">", valStr)
+		}
+		return []byte(out)
+	}
+	return defaultPayload
+}
+
+func (m *Manager) dispatchTargetWithRetryAndDLQ(ctx context.Context, sid, acct, reg, svcPrincipal, sourceARN, sourceAcct string, t ebTarget, defaultPayload []byte) {
+	maxAttempts := 1
+	if t.RetryPolicy != nil && t.RetryPolicy.MaximumRetryAttempts > 0 {
+		retries := t.RetryPolicy.MaximumRetryAttempts
+		if retries > 2 {
+			retries = 2
+		}
+		maxAttempts = 1 + retries
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+		lastErr = m.dispatchTargetErr(ctx, sid, acct, reg, svcPrincipal, sourceARN, sourceAcct, t, defaultPayload)
+		if lastErr == nil {
+			return
+		}
+	}
+	if lastErr != nil && t.DeadLetterConfig != nil && strings.TrimSpace(t.DeadLetterConfig.ARN) != "" {
+		dlqBody, _ := json.Marshal(map[string]any{
+			"source":    sourceARN,
+			"target":    t.ARN,
+			"error":     lastErr.Error(),
+			"timestamp": m.now().Format(time.RFC3339),
+			"event":     json.RawMessage(defaultPayload),
+		})
+		if err := m.sendSQSByARN(ctx, sid, t.DeadLetterConfig.ARN, string(dlqBody), ""); err != nil {
+			log.Printf("bridge %s: failed sending to DLQ %s: %v", svcPrincipal, t.DeadLetterConfig.ARN, err)
+		}
+	}
+}
+
+func (m *Manager) dispatchTarget(ctx context.Context, sid, acct, reg, svcPrincipal, sourceARN, sourceAcct string, t ebTarget, defaultPayload []byte) {
+	m.dispatchTargetWithRetryAndDLQ(ctx, sid, acct, reg, svcPrincipal, sourceARN, sourceAcct, t, defaultPayload)
+}
+
+func (m *Manager) dispatchTargetErr(ctx context.Context, sid, acct, reg, svcPrincipal, sourceARN, sourceAcct string, t ebTarget, defaultPayload []byte) error {
+	if t.ARN == "" {
+		return nil
+	}
+	payload := transformTargetPayload(t, defaultPayload)
 
 	if fnReg, fnAcct, fnName, ok := parseLambdaARN(t.ARN); ok {
 		// Enforce Lambda resource-based policy (fail closed).
 		if m.lambdaPolicy == nil || !m.lambdaPolicy(ctx, sid, fnAcct, fnReg, t.ARN, svcPrincipal, sourceARN, sourceAcct) {
-			log.Printf("bridge %s: denied invoking Lambda %s from %s (missing/invalid resource policy)", svcPrincipal, t.ARN, sourceARN)
-			return
+			err := fmt.Errorf("denied invoking Lambda %s from %s (missing/invalid resource policy)", t.ARN, sourceARN)
+			log.Printf("bridge %s: %v", svcPrincipal, err)
+			return err
 		}
 		if m.lambdaInvoker == nil {
-			return
+			return nil
 		}
 		if err := m.lambdaInvoker(ctx, sid, fnAcct, fnReg, fnName, payload, true); err != nil {
 			log.Printf("bridge %s: failed invoking Lambda %s: %v", svcPrincipal, t.ARN, err)
-		} else {
-			m.notifyStateChange(sid, fnAcct, fnReg, "lambda", "Invoke")
+			return err
 		}
-		return
+		m.notifyStateChange(sid, fnAcct, fnReg, "lambda", "Invoke")
+		return nil
 	}
 
 	if clReg, clAcct, clName, ok := parseECSClusterARN(t.ARN); ok {
 		if clAcct != sourceAcct || clReg != reg {
-			log.Printf("bridge %s: denied cross-account/region ECS RunTask target %s from %s (source=%s/%s)", svcPrincipal, t.ARN, sourceARN, sourceAcct, reg)
-			return
+			err := fmt.Errorf("denied cross-account/region ECS RunTask target %s from %s (source=%s/%s)", t.ARN, sourceARN, sourceAcct, reg)
+			log.Printf("bridge %s: %v", svcPrincipal, err)
+			return err
 		}
 		if m.ecsRunner == nil {
-			log.Printf("bridge %s: ECS runner not configured for target %s", svcPrincipal, t.ARN)
-			return
+			return fmt.Errorf("ECS runner not configured for target %s", t.ARN)
 		}
 		if t.EcsParameters == nil || t.EcsParameters.TaskDefinitionArn == "" {
-			log.Printf("bridge %s: missing EcsParameters.TaskDefinitionArn for target %s", svcPrincipal, t.ARN)
-			return
+			return fmt.Errorf("missing EcsParameters.TaskDefinitionArn for target %s", t.ARN)
 		}
 		count := t.EcsParameters.TaskCount
 		if count <= 0 {
@@ -757,11 +1023,205 @@ func (m *Manager) dispatchTarget(ctx context.Context, sid, acct, reg, svcPrincip
 		}
 		if err := m.ecsRunner(ctx, sid, clAcct, clReg, req); err != nil {
 			log.Printf("bridge %s: ECS RunTask failed on %s: %v", svcPrincipal, t.ARN, err)
-		} else {
-			m.notifyStateChange(sid, clAcct, clReg, "ecs", "RunTask")
+			return err
 		}
-		return
+		m.notifyStateChange(sid, clAcct, clReg, "ecs", "RunTask")
+		return nil
 	}
+
+	if strings.HasPrefix(t.ARN, "arn:aws:sqs:") {
+		groupID := ""
+		if t.SqsParameters != nil {
+			groupID = t.SqsParameters.MessageGroupId
+		}
+		if err := m.sendSQSByARN(ctx, sid, t.ARN, string(payload), groupID); err != nil {
+			log.Printf("bridge %s: SQS target %s failed: %v", svcPrincipal, t.ARN, err)
+			return err
+		}
+		return nil
+	}
+
+	if strings.HasPrefix(t.ARN, "arn:aws:sns:") {
+		if err := m.publishSNSByARN(ctx, sid, t.ARN, string(payload)); err != nil {
+			log.Printf("bridge %s: SNS target %s failed: %v", svcPrincipal, t.ARN, err)
+			return err
+		}
+		return nil
+	}
+
+	if smReg, smAcct, _, ok := parseSFNARN(t.ARN); ok {
+		reqBody, _ := json.Marshal(map[string]string{
+			"stateMachineArn": t.ARN,
+			"input":           string(payload),
+		})
+		code, respBody, err := m.callGateway(ctx, sid, smAcct, smReg, "states", http.MethodPost, "/", map[string]string{
+			"Content-Type": "application/x-amz-json-1.0",
+			"X-Amz-Target": "AWSStepFunctions.StartExecution",
+		}, reqBody)
+		if err != nil || code >= 400 {
+			return fmt.Errorf("SFN StartExecution failed: code=%d err=%v body=%s", code, err, string(respBody))
+		}
+		m.notifyStateChange(sid, smAcct, smReg, "states", "StartExecution")
+		return nil
+	}
+
+	if kReg, kAcct, streamName, ok := parseKinesisARN(t.ARN); ok {
+		partKey := newEventID()
+		if t.KinesisParameters != nil && strings.TrimSpace(t.KinesisParameters.PartitionKeyPath) != "" {
+			var doc any
+			if json.Unmarshal(defaultPayload, &doc) == nil {
+				if v, ok := extractJSONPath(doc, t.KinesisParameters.PartitionKeyPath); ok && v != nil {
+					partKey = fmt.Sprint(v)
+				}
+			}
+		}
+		reqBody, _ := json.Marshal(map[string]string{
+			"StreamName":   streamName,
+			"Data":         base64.StdEncoding.EncodeToString(payload),
+			"PartitionKey": partKey,
+		})
+		code, respBody, err := m.callGateway(ctx, sid, kAcct, kReg, "kinesis", http.MethodPost, "/", map[string]string{
+			"Content-Type": "application/x-amz-json-1.1",
+			"X-Amz-Target": "Kinesis_20131202.PutRecord",
+		}, reqBody)
+		if err != nil || code >= 400 {
+			return fmt.Errorf("Kinesis PutRecord failed: code=%d err=%v body=%s", code, err, string(respBody))
+		}
+		return nil
+	}
+
+	if fhReg, fhAcct, streamName, ok := parseFirehoseARN(t.ARN); ok {
+		reqBody, _ := json.Marshal(map[string]any{
+			"DeliveryStreamName": streamName,
+			"Record":             map[string]string{"Data": base64.StdEncoding.EncodeToString(payload)},
+		})
+		code, respBody, err := m.callGateway(ctx, sid, fhAcct, fhReg, "firehose", http.MethodPost, "/", map[string]string{
+			"Content-Type": "application/x-amz-json-1.1",
+			"X-Amz-Target": "Firehose_20150804.PutRecord",
+		}, reqBody)
+		if err != nil || code >= 400 {
+			return fmt.Errorf("Firehose PutRecord failed: code=%d err=%v body=%s", code, err, string(respBody))
+		}
+		return nil
+	}
+
+	if lgReg, lgAcct, logGroup, ok := parseLogGroupARN(t.ARN); ok {
+		streamName := "events/" + m.now().Format("2006-01-02")
+		crBody, _ := json.Marshal(map[string]string{"logGroupName": logGroup, "logStreamName": streamName})
+		_, _, _ = m.callGateway(ctx, sid, lgAcct, lgReg, "logs", http.MethodPost, "/", map[string]string{
+			"Content-Type": "application/x-amz-json-1.1",
+			"X-Amz-Target": "Logs_20140328.CreateLogStream",
+		}, crBody)
+		putBody, _ := json.Marshal(map[string]any{
+			"logGroupName":  logGroup,
+			"logStreamName": streamName,
+			"logEvents": []map[string]any{{
+				"timestamp": m.now().UnixMilli(),
+				"message":   string(payload),
+			}},
+		})
+		code, respBody, err := m.callGateway(ctx, sid, lgAcct, lgReg, "logs", http.MethodPost, "/", map[string]string{
+			"Content-Type": "application/x-amz-json-1.1",
+			"X-Amz-Target": "Logs_20140328.PutLogEvents",
+		}, putBody)
+		if err != nil || code >= 400 {
+			return fmt.Errorf("Logs PutLogEvents failed: code=%d err=%v body=%s", code, err, string(respBody))
+		}
+		return nil
+	}
+
+	return nil
+}
+
+func (m *Manager) sendSQSByARN(ctx context.Context, sid, queueARN, messageBody, messageGroupID string) error {
+	parts := strings.Split(queueARN, ":")
+	if len(parts) < 6 || parts[0] != "arn" || parts[2] != "sqs" {
+		return fmt.Errorf("invalid SQS ARN %q", queueARN)
+	}
+	qReg, qAcct, qName := parts[3], parts[4], parts[5]
+	urlReq, _ := json.Marshal(map[string]string{"QueueName": qName})
+	code, body, err := m.callGateway(ctx, sid, qAcct, qReg, "sqs", http.MethodPost, "/", map[string]string{
+		"Content-Type": "application/x-amz-json-1.0",
+		"X-Amz-Target": "AmazonSQS.GetQueueUrl",
+	}, urlReq)
+	if err != nil || code >= 400 {
+		return fmt.Errorf("GetQueueUrl(%s): code=%d err=%v body=%s", qName, code, err, string(body))
+	}
+	var urlResp struct {
+		QueueUrl string `json:"QueueUrl"`
+	}
+	if err := json.Unmarshal(body, &urlResp); err != nil || urlResp.QueueUrl == "" {
+		return fmt.Errorf("GetQueueUrl(%s): invalid response %s", qName, string(body))
+	}
+	sendMap := map[string]string{
+		"QueueUrl":    urlResp.QueueUrl,
+		"MessageBody": messageBody,
+	}
+	if messageGroupID != "" {
+		sendMap["MessageGroupId"] = messageGroupID
+	}
+	sendReq, _ := json.Marshal(sendMap)
+	code, body, err = m.callGateway(ctx, sid, qAcct, qReg, "sqs", http.MethodPost, "/", map[string]string{
+		"Content-Type": "application/x-amz-json-1.0",
+		"X-Amz-Target": "AmazonSQS.SendMessage",
+	}, sendReq)
+	if err != nil || code >= 400 {
+		return fmt.Errorf("SendMessage(%s): code=%d err=%v body=%s", qName, code, err, string(body))
+	}
+	return nil
+}
+
+func (m *Manager) publishSNSByARN(ctx context.Context, sid, topicARN, message string) error {
+	parts := strings.Split(topicARN, ":")
+	if len(parts) < 6 || parts[0] != "arn" || parts[2] != "sns" {
+		return fmt.Errorf("invalid SNS ARN %q", topicARN)
+	}
+	tReg, tAcct := parts[3], parts[4]
+	form := url.Values{
+		"Action":   {"Publish"},
+		"TopicArn": {topicARN},
+		"Message":  {message},
+	}
+	code, body, err := m.callGateway(ctx, sid, tAcct, tReg, "sns", http.MethodPost, "/", map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	}, []byte(form.Encode()))
+	if err != nil || code >= 400 {
+		return fmt.Errorf("SNS Publish(%s): code=%d err=%v body=%s", topicARN, code, err, string(body))
+	}
+	// Also fan out to any Go-bridged SNS subscriptions (Lambda/HTTP/Firehose),
+	// because internal Gateway calls bypass PostResponse hooks.
+	m.fanoutSNSPublish(sid, tAcct, tReg, topicARN, newEventID(), "", message, nil)
+	return nil
+}
+
+func parseSFNARN(arn string) (reg, acct, name string, ok bool) {
+	parts := strings.Split(arn, ":")
+	if len(parts) < 7 || parts[0] != "arn" || parts[2] != "states" || parts[5] != "stateMachine" {
+		return "", "", "", false
+	}
+	return parts[3], parts[4], parts[6], parts[6] != ""
+}
+
+func parseKinesisARN(arn string) (reg, acct, stream string, ok bool) {
+	parts := strings.Split(arn, ":")
+	if len(parts) < 6 || parts[0] != "arn" || parts[2] != "kinesis" {
+		return "", "", "", false
+	}
+	res := strings.Join(parts[5:], ":")
+	if !strings.HasPrefix(res, "stream/") {
+		return "", "", "", false
+	}
+	stream = strings.TrimPrefix(res, "stream/")
+	return parts[3], parts[4], stream, stream != ""
+}
+
+func parseLogGroupARN(arn string) (reg, acct, group string, ok bool) {
+	parts := strings.Split(arn, ":")
+	if len(parts) < 7 || parts[0] != "arn" || parts[2] != "logs" || parts[5] != "log-group" {
+		return "", "", "", false
+	}
+	group = parts[6]
+	return parts[3], parts[4], group, group != ""
 }
 
 // TickSchedules evaluates all enabled EventBridge rule schedules and EventBridge Scheduler
@@ -831,7 +1291,7 @@ func (m *Manager) TickSchedules(ctx context.Context, sid string, now time.Time) 
 		if !strings.HasPrefix(k, prefix) || sched.State != "ENABLED" || strings.TrimSpace(sched.ScheduleExpression) == "" || sched.Target.ARN == "" {
 			continue
 		}
-		due, oneShot := shouldFireSchedule(sched.ScheduleExpression, sched.lastFired, sched.firedOnce, now)
+		due, oneShot := shouldFireScheduleInTZ(sched.ScheduleExpression, sched.ScheduleExpressionTimezone, sched.lastFired, sched.firedOnce, now)
 		if !due {
 			continue
 		}
@@ -880,6 +1340,16 @@ func (m *Manager) TickSchedules(ctx context.Context, sid string, now time.Time) 
 }
 
 func shouldFireSchedule(expr string, lastFired time.Time, firedOnce bool, now time.Time) (due bool, oneShot bool) {
+	return shouldFireScheduleInTZ(expr, "", lastFired, firedOnce, now)
+}
+
+func shouldFireScheduleInTZ(expr, tz string, lastFired time.Time, firedOnce bool, now time.Time) (due bool, oneShot bool) {
+	loc := time.UTC
+	if strings.TrimSpace(tz) != "" {
+		if loaded, err := time.LoadLocation(strings.TrimSpace(tz)); err == nil {
+			loc = loaded
+		}
+	}
 	expr = strings.TrimSpace(expr)
 	lower := strings.ToLower(expr)
 	switch {
@@ -919,10 +1389,11 @@ func shouldFireSchedule(expr string, lastFired time.Time, firedOnce bool, now ti
 			return false, true
 		}
 		inner := strings.TrimSpace(expr[3 : len(expr)-1])
-		for _, layout := range []string{"2006-01-02T15:04:05", time.RFC3339} {
-			if ts, err := time.Parse(layout, inner); err == nil {
-				return !now.Before(ts.UTC()), true
-			}
+		if ts, err := time.ParseInLocation("2006-01-02T15:04:05", inner, loc); err == nil {
+			return !now.Before(ts.UTC()), true
+		}
+		if ts, err := time.Parse(time.RFC3339, inner); err == nil {
+			return !now.Before(ts.UTC()), true
 		}
 		return false, true
 
@@ -932,10 +1403,10 @@ func shouldFireSchedule(expr string, lastFired time.Time, firedOnce bool, now ti
 		if len(fields) != 6 {
 			return false, false
 		}
-		if !lastFired.IsZero() && lastFired.UTC().Truncate(time.Minute).Equal(now.UTC().Truncate(time.Minute)) {
+		t := now.In(loc)
+		if !lastFired.IsZero() && lastFired.In(loc).Truncate(time.Minute).Equal(t.Truncate(time.Minute)) {
 			return false, false
 		}
-		t := now.UTC()
 		if !matchCronField(fields[0], t.Minute(), 0, 59) {
 			return false, false
 		}

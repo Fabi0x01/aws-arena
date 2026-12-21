@@ -521,6 +521,15 @@ func (s *Service) handleEBSAndTags(w http.ResponseWriter, r *http.Request, p *ga
 			ID: newID("snap"), VolumeID: src.VolumeID, AccountID: acct, Region: reg, SizeGB: src.SizeGB,
 			Encrypted: encrypted, KmsKeyID: kmsKey, Description: desc, State: "completed", Tags: parseTagSpecs(f),
 		}
+		s.mu.Lock()
+		copyHook := s.snapshotCopyHook
+		s.mu.Unlock()
+		if copyHook != nil {
+			if err := copyHook(ctx, sid, srcID, dst.ID); err != nil {
+				writeEC2Error(w, http.StatusInternalServerError, "InternalError", "failed copying snapshot data: "+err.Error())
+				return true
+			}
+		}
 		_ = s.store.Put(ctx, sid, acct, reg, "snapshot", dst.ID, dst)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CopySnapshotResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><snapshotId>%s</snapshotId></CopySnapshotResponse>`, dst.ID))
 		return true

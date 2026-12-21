@@ -227,6 +227,14 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 			writeELBError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
 			return true
 		}
+		if s.nlb != nil {
+			var lb LoadBalancer
+			if foundLB, _ := s.store.Get(ctx, sid, "lb", ls.LoadBalancerARN, &lb); foundLB && isNLBTCPListener(lb.Type, ls.Protocol) {
+				_, _ = s.nlb.StartListener(context.Background(), sid, lb.DNSName, ls.ARN, "127.0.0.1:0", ls.Port)
+			} else {
+				s.nlb.StopListener(sid, ls.ARN)
+			}
+		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<ModifyListenerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><ModifyListenerResult><Listeners>%s</Listeners></ModifyListenerResult></ModifyListenerResponse>`, formatListenerXML(ls)))
 		return true
 

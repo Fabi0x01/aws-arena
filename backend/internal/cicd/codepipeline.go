@@ -1,0 +1,370 @@
+package cicd
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
+)
+
+const (
+	kindCPPipeline = "cp_pipeline"
+	kindCPExec     = "cp_execution"
+)
+
+type CPPipeline struct {
+	Name    string           `json:"name"`
+	RoleArn string           `json:"roleArn,omitempty"`
+	Stages  []CPStageDef     `json:"stages"`
+	Version int              `json:"version"`
+	Created float64          `json:"created"`
+	Updated float64          `json:"updated"`
+	Raw     map[string]any   `json:"-"`
+}
+
+type CPStageDef struct {
+	Name    string        `json:"name"`
+	Actions []CPActionDef `json:"actions"`
+}
+
+type CPActionDef struct {
+	Name          string            `json:"name"`
+	ActionTypeId  map[string]string `json:"actionTypeId"`
+	Configuration map[string]any    `json:"configuration,omitempty"`
+}
+
+type CPExecution struct {
+	PipelineExecutionId string             `json:"pipelineExecutionId"`
+	PipelineName        string             `json:"pipelineName"`
+	PipelineVersion     int                `json:"pipelineVersion"`
+	Status              string             `json:"status"` // InProgress, Succeeded, Failed
+	StartTime           float64            `json:"startTime"`
+	LastUpdateTime      float64            `json:"lastUpdateTime"`
+	StageStates         []CPStageExecState `json:"stageStates"`
+}
+
+type CPStageExecState struct {
+	StageName       string              `json:"stageName"`
+	ActionStates    []CPActionExecState `json:"actionStates"`
+	LatestExecution map[string]any      `json:"latestExecution"`
+}
+
+type CPActionExecState struct {
+	ActionName      string         `json:"actionName"`
+	LatestExecution map[string]any `json:"latestExecution"`
+}
+
+type CodePipelineService struct {
+	store      *Store
+	codeBuild  *CodeBuildService
+	codeDeploy *CodeDeployService
+}
+
+func NewCodePipelineService(store *Store, cb *CodeBuildService, cd *CodeDeployService) *CodePipelineService {
+	return &CodePipelineService{store: store, codeBuild: cb, codeDeploy: cd}
+}
+
+func (s *CodePipelineService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+	if caller == nil || s.store == nil {
+		return false
+	}
+	ctx := r.Context()
+	sid := caller.SessionID
+	acct := caller.AccountID
+	reg := p.Region
+	if reg == "" {
+		reg = "us-east-1"
+	}
+
+	switch p.Operation {
+	case "CreatePipeline":
+		var req struct {
+			Pipeline CPPipeline `json:"pipeline"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil || strings.TrimSpace(req.Pipeline.Name) == "" {
+			writeJSON11Err(w, http.StatusBadRequest, "InvalidStructureException", "pipeline.name is required")
+			return true
+		}
+		now := float64(time.Now().UTC().Unix())
+		req.Pipeline.Version = 1
+		req.Pipeline.Created = now
+		req.Pipeline.Updated = now
+		_ = s.store.Put(ctx, sid, acct, reg, kindCPPipeline, req.Pipeline.Name, req.Pipeline)
+		writeJSON11(w, http.StatusOK, map[string]any{
+			"pipeline": req.Pipeline,
+			"metadata": map[string]any{"pipelineArn": fmt.Sprintf("arn:aws:codepipeline:%s:%s:%s", reg, acct, req.Pipeline.Name), "created": now, "updated": now},
+		})
+		return true
+
+	case "GetPipeline":
+		var req struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		var pl CPPipeline
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindCPPipeline, req.Name, &pl); !ok {
+			writeJSON11Err(w, http.StatusBadRequest, "PipelineNotFoundException", "Pipeline not found: "+req.Name)
+			return true
+		}
+		writeJSON11(w, http.StatusOK, map[string]any{
+			"pipeline": pl,
+			"metadata": map[string]any{"pipelineArn": fmt.Sprintf("arn:aws:codepipeline:%s:%s:%s", reg, acct, pl.Name), "created": pl.Created, "updated": pl.Updated},
+		})
+		return true
+
+	case "UpdatePipeline":
+		var req struct {
+			Pipeline CPPipeline `json:"pipeline"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		var existing CPPipeline
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindCPPipeline, req.Pipeline.Name, &existing); !ok {
+			writeJSON11Err(w, http.StatusBadRequest, "PipelineNotFoundException", "Pipeline not found")
+			return true
+		}
+		req.Pipeline.Version = existing.Version + 1
+		req.Pipeline.Created = existing.Created
+		req.Pipeline.Updated = float64(time.Now().UTC().Unix())
+		_ = s.store.Put(ctx, sid, acct, reg, kindCPPipeline, req.Pipeline.Name, req.Pipeline)
+		writeJSON11(w, http.StatusOK, map[string]any{"pipeline": req.Pipeline})
+		return true
+
+	case "DeletePipeline":
+		var req struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		_ = s.store.Delete(ctx, sid, acct, reg, kindCPPipeline, req.Name)
+		writeJSON11(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "ListPipelines":
+		list, _ := ListTyped[CPPipeline](ctx, s.store, sid, acct, reg, kindCPPipeline)
+		summaries := make([]map[string]any, 0, len(list))
+		for _, pl := range list {
+			summaries = append(summaries, map[string]any{"name": pl.Name, "version": pl.Version, "created": pl.Created, "updated": pl.Updated})
+		}
+		writeJSON11(w, http.StatusOK, map[string]any{"pipelines": summaries})
+		return true
+
+	case "StartPipelineExecution":
+		var req struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		exec, err := s.executePipeline(ctx, sid, acct, reg, req.Name)
+		if err != nil {
+			writeJSON11Err(w, http.StatusBadRequest, "PipelineNotFoundException", err.Error())
+			return true
+		}
+		writeJSON11(w, http.StatusOK, map[string]any{"pipelineExecutionId": exec.PipelineExecutionId})
+		return true
+
+	case "GetPipelineState":
+		var req struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		var pl CPPipeline
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindCPPipeline, req.Name, &pl); !ok {
+			writeJSON11Err(w, http.StatusBadRequest, "PipelineNotFoundException", "Pipeline not found")
+			return true
+		}
+		execs, _ := ListTyped[CPExecution](ctx, s.store, sid, acct, reg, kindCPExec)
+		var latest *CPExecution
+		for i := range execs {
+			if execs[i].PipelineName == req.Name {
+				if latest == nil || execs[i].StartTime >= latest.StartTime {
+					latest = &execs[i]
+				}
+			}
+		}
+		stages := []CPStageExecState{}
+		if latest != nil {
+			stages = latest.StageStates
+		}
+		writeJSON11(w, http.StatusOK, map[string]any{"pipelineName": pl.Name, "pipelineVersion": pl.Version, "stageStates": stages})
+		return true
+
+	case "GetPipelineExecution":
+		var req struct {
+			PipelineName        string `json:"pipelineName"`
+			PipelineExecutionId string `json:"pipelineExecutionId"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		var exec CPExecution
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindCPExec, req.PipelineExecutionId, &exec); !ok {
+			writeJSON11Err(w, http.StatusBadRequest, "PipelineExecutionNotFoundException", "Execution not found")
+			return true
+		}
+		writeJSON11(w, http.StatusOK, map[string]any{"pipelineExecution": exec})
+		return true
+
+	case "ListPipelineExecutions":
+		var req struct {
+			PipelineName string `json:"pipelineName"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		execs, _ := ListTyped[CPExecution](ctx, s.store, sid, acct, reg, kindCPExec)
+		out := make([]CPExecution, 0)
+		for _, e := range execs {
+			if e.PipelineName == req.PipelineName {
+				out = append(out, e)
+			}
+		}
+		writeJSON11(w, http.StatusOK, map[string]any{"pipelineExecutionSummaries": out})
+		return true
+
+	case "PutApprovalResult":
+		var req struct {
+			PipelineName string `json:"pipelineName"`
+			StageName    string `json:"stageName"`
+			ActionName   string `json:"actionName"`
+			Result       struct {
+				Summary string `json:"summary"`
+				Status  string `json:"status"` // Approved, Rejected
+			} `json:"result"`
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		execs, _ := ListTyped[CPExecution](ctx, s.store, sid, acct, reg, kindCPExec)
+		for i := range execs {
+			if execs[i].PipelineName != req.PipelineName || execs[i].Status != "InProgress" {
+				continue
+			}
+			updated := false
+			for si := range execs[i].StageStates {
+				st := &execs[i].StageStates[si]
+				if st.StageName != req.StageName {
+					continue
+				}
+				for ai := range st.ActionStates {
+					if st.ActionStates[ai].ActionName == req.ActionName {
+						newSt := "Succeeded"
+						if strings.EqualFold(req.Result.Status, "Rejected") {
+							newSt = "Failed"
+						}
+						st.ActionStates[ai].LatestExecution = map[string]any{"status": newSt, "summary": req.Result.Summary}
+						st.LatestExecution = map[string]any{"pipelineExecutionId": execs[i].PipelineExecutionId, "status": newSt}
+						updated = true
+					}
+				}
+			}
+			if updated {
+				// Resume remaining stages if approved.
+				if strings.EqualFold(req.Result.Status, "Approved") {
+					var pl CPPipeline
+					if ok, _ := s.store.Get(ctx, sid, acct, reg, kindCPPipeline, req.PipelineName, &pl); ok {
+						s.advanceExecution(ctx, sid, acct, reg, pl, &execs[i])
+					}
+				} else {
+					execs[i].Status = "Failed"
+				}
+				execs[i].LastUpdateTime = float64(time.Now().UTC().Unix())
+				_ = s.store.Put(ctx, sid, acct, reg, kindCPExec, execs[i].PipelineExecutionId, execs[i])
+				writeJSON11(w, http.StatusOK, map[string]any{"approvedAt": execs[i].LastUpdateTime})
+				return true
+			}
+		}
+		writeJSON11Err(w, http.StatusBadRequest, "InvalidApprovalTokenException", "No pending approval action found")
+		return true
+	}
+	return false
+}
+
+func (s *CodePipelineService) executePipeline(ctx context.Context, sid, acct, reg, name string) (CPExecution, error) {
+	var pl CPPipeline
+	if ok, _ := s.store.Get(ctx, sid, acct, reg, kindCPPipeline, name, &pl); !ok {
+		return CPExecution{}, fmt.Errorf("pipeline not found: %s", name)
+	}
+	now := float64(time.Now().UTC().Unix())
+	exec := CPExecution{
+		PipelineExecutionId: randID(16),
+		PipelineName:        name,
+		PipelineVersion:     pl.Version,
+		Status:              "InProgress",
+		StartTime:           now,
+		LastUpdateTime:      now,
+		StageStates:         make([]CPStageExecState, 0, len(pl.Stages)),
+	}
+	for _, st := range pl.Stages {
+		as := make([]CPActionExecState, 0, len(st.Actions))
+		for _, a := range st.Actions {
+			as = append(as, CPActionExecState{ActionName: a.Name, LatestExecution: map[string]any{"status": "Pending"}})
+		}
+		exec.StageStates = append(exec.StageStates, CPStageExecState{
+			StageName:       st.Name,
+			ActionStates:    as,
+			LatestExecution: map[string]any{"pipelineExecutionId": exec.PipelineExecutionId, "status": "Pending"},
+		})
+	}
+	s.advanceExecution(ctx, sid, acct, reg, pl, &exec)
+	_ = s.store.Put(ctx, sid, acct, reg, kindCPExec, exec.PipelineExecutionId, exec)
+	return exec, nil
+}
+
+func (s *CodePipelineService) advanceExecution(ctx context.Context, sid, acct, reg string, pl CPPipeline, exec *CPExecution) {
+	for si, stDef := range pl.Stages {
+		stState := &exec.StageStates[si]
+		if cur, _ := stState.LatestExecution["status"].(string); cur == "Succeeded" {
+			continue
+		}
+		stageStatus := "Succeeded"
+		for ai, aDef := range stDef.Actions {
+			aState := &stState.ActionStates[ai]
+			if cur, _ := aState.LatestExecution["status"].(string); cur == "Succeeded" {
+				continue
+			}
+			category := aDef.ActionTypeId["category"]
+			provider := aDef.ActionTypeId["provider"]
+			switch {
+			case category == "Approval":
+				aState.LatestExecution = map[string]any{"status": "InProgress", "token": randID(8)}
+				stState.LatestExecution = map[string]any{"pipelineExecutionId": exec.PipelineExecutionId, "status": "InProgress"}
+				exec.Status = "InProgress"
+				return
+			case category == "Build" && provider == "CodeBuild" && s.codeBuild != nil:
+				projName, _ := aDef.Configuration["ProjectName"].(string)
+				if projName != "" {
+					b, err := s.codeBuild.StartBuildSyncOrAsync(ctx, sid, acct, reg, projName, "", true)
+					if err != nil || b.BuildStatus != "SUCCEEDED" {
+						aState.LatestExecution = map[string]any{"status": "Failed", "externalExecutionId": b.Id}
+						stageStatus = "Failed"
+						break
+					}
+					aState.LatestExecution = map[string]any{"status": "Succeeded", "externalExecutionId": b.Id}
+					continue
+				}
+				aState.LatestExecution = map[string]any{"status": "Succeeded"}
+			case category == "Deploy" && provider == "CodeDeploy" && s.codeDeploy != nil:
+				appName, _ := aDef.Configuration["ApplicationName"].(string)
+				dgName, _ := aDef.Configuration["DeploymentGroupName"].(string)
+				if appName != "" && dgName != "" {
+					dep, err := s.codeDeploy.RunDeployment(ctx, sid, acct, reg, appName, dgName, nil)
+					if err != nil || dep.Status != "Succeeded" {
+						aState.LatestExecution = map[string]any{"status": "Failed", "externalExecutionId": dep.DeploymentId}
+						stageStatus = "Failed"
+						break
+					}
+					aState.LatestExecution = map[string]any{"status": "Succeeded", "externalExecutionId": dep.DeploymentId}
+					continue
+				}
+				aState.LatestExecution = map[string]any{"status": "Succeeded"}
+			default:
+				aState.LatestExecution = map[string]any{"status": "Succeeded"}
+			}
+		}
+		stState.LatestExecution = map[string]any{"pipelineExecutionId": exec.PipelineExecutionId, "status": stageStatus}
+		if stageStatus != "Succeeded" {
+			exec.Status = "Failed"
+			return
+		}
+	}
+	exec.Status = "Succeeded"
+	exec.LastUpdateTime = float64(time.Now().UTC().Unix())
+}

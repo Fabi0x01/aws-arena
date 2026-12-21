@@ -74,6 +74,12 @@ type Bridge struct {
 	cfOrigins   map[string]CFOrigin     // key: sessionID|distID (legacy fallback)
 	cfDistCache map[string]cachedCFDist // key: sessionID|distID
 	cache       map[string]cacheEntry   // key: sessionID|distID|path
+
+	wsMu          sync.Mutex
+	wsConns       map[string]*wsConn
+	rateMu        sync.Mutex
+	apigwRates    map[string]*tokenBucket
+	authInvokeFn  APIGWAuthorizerInvoker
 }
 
 func NewBridge(lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, gw *gateway.Gateway, getCaller func(string) *sts.CallerIdentity, sm *arena.SessionManager) *Bridge {
@@ -89,6 +95,8 @@ func NewBridge(lambdaSvc *lambda.Service, elbv2Svc *elbv2.Service, gw *gateway.G
 		cfOrigins:   make(map[string]CFOrigin),
 		cfDistCache: make(map[string]cachedCFDist),
 		cache:       make(map[string]cacheEntry),
+		wsConns:     make(map[string]*wsConn),
+		apigwRates:  make(map[string]*tokenBucket),
 	}
 }
 
@@ -241,6 +249,14 @@ func isValidRedirectHost(h string) bool {
 }
 
 func (b *Bridge) ServeAPIGW(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/@connections/") {
+		b.HandleAPIGWManagement(w, r)
+		return
+	}
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		b.ServeAPIGWWebSocket(w, r, nil)
+		return
+	}
 	sess := b.sm.Active()
 	if sess == nil {
 		http.Error(w, "no active session", http.StatusServiceUnavailable)
@@ -637,7 +653,19 @@ func (b *Bridge) ServeCloudFront(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Enforce ViewerProtocolPolicy: redirect-to-https.
+	// Enforce ViewerProtocolPolicy: redirect-to-https & https-only, AllowedMethods, Signed URLs/Cookies.
+	if hasDist && !checkCFHTTPSOnly(behavior, r) {
+		http.Error(w, "Forbidden: HTTPS required", http.StatusForbidden)
+		return
+	}
+	if hasDist && !checkCFMethodAllowed(behavior, r.Method) {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if hasDist && behavior.TrustedSigners && !ValidateCFSignedRequest(r, time.Now().UTC()) {
+		http.Error(w, "Forbidden: valid CloudFront signature required", http.StatusForbidden)
+		return
+	}
 	if hasDist && strings.EqualFold(behavior.ViewerProtocolPolicy, "redirect-to-https") {
 		if r.TLS == nil {
 			if !isValidRedirectHost(r.Host) {

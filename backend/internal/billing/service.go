@@ -15,8 +15,22 @@ import (
 )
 
 type Service struct {
-	store *Store
-	est   *Estimator
+	store         *Store
+	est           *Estimator
+	mgmtAccountFn func(ctx context.Context, sid string) string
+}
+
+func (s *Service) SetManagementAccountFunc(fn func(ctx context.Context, sid string) string) {
+	s.mgmtAccountFn = fn
+}
+
+func (s *Service) estimateForCaller(ctx context.Context, caller *sts.CallerIdentity) ([]LineItem, CostSummary) {
+	if s.mgmtAccountFn != nil {
+		if mgmt := s.mgmtAccountFn(ctx, caller.SessionID); mgmt != "" && caller.AccountID != "" && caller.AccountID != mgmt {
+			return s.est.EstimateFiltered(ctx, caller.SessionID, caller.AccountID, "")
+		}
+	}
+	return s.est.EstimateSession(ctx, caller.SessionID)
 }
 
 func NewService(d *db.Store, est *Estimator) *Service {
@@ -83,7 +97,7 @@ func (s *Service) handleCE(w http.ResponseWriter, pr *gateway.ParsedRequest, cal
 			req.Metrics = []string{"UnblendedCost"}
 		}
 
-		items, summary := s.est.EstimateSession(ctx, caller.SessionID)
+		items, summary := s.estimateForCaller(ctx, caller)
 		result := map[string]any{
 			"TimePeriod": map[string]string{"Start": req.TimePeriod.Start, "End": req.TimePeriod.End},
 			"Estimated":  true,
@@ -174,7 +188,7 @@ func (s *Service) handleCE(w http.ResponseWriter, pr *gateway.ParsedRequest, cal
 			} `json:"TimePeriod"`
 		}
 		_ = json.Unmarshal(pr.RawBody, &req)
-		_, summary := s.est.EstimateSession(ctx, caller.SessionID)
+		_, summary := s.estimateForCaller(ctx, caller)
 		if req.TimePeriod.Start == "" {
 			now := time.Now().UTC()
 			req.TimePeriod.Start = now.Format("2006-01-02")
@@ -195,7 +209,7 @@ func (s *Service) handleCE(w http.ResponseWriter, pr *gateway.ParsedRequest, cal
 			Dimension string `json:"Dimension"`
 		}
 		_ = json.Unmarshal(pr.RawBody, &req)
-		items, _ := s.est.EstimateSession(ctx, caller.SessionID)
+		items, _ := s.estimateForCaller(ctx, caller)
 		seen := map[string]bool{}
 		vals := []map[string]any{}
 		for _, it := range items {
@@ -221,7 +235,7 @@ func (s *Service) handleCE(w http.ResponseWriter, pr *gateway.ParsedRequest, cal
 		return true
 
 	case "GetTags":
-		items, _ := s.est.EstimateSession(ctx, caller.SessionID)
+		items, _ := s.estimateForCaller(ctx, caller)
 		seen := map[string]bool{}
 		keys := []string{}
 		for _, it := range items {
@@ -394,9 +408,9 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 			Subscribers  []Subscriber `json:"Subscribers"`
 		}
 		_ = json.Unmarshal(pr.RawBody, &req)
-		acct := req.AccountId
-		if acct == "" {
-			acct = caller.AccountID
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
 		}
 		b, notifs, _ := s.store.GetBudget(ctx, caller.SessionID, acct, req.BudgetName)
 		if b == nil {
@@ -414,9 +428,9 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 			BudgetName string `json:"BudgetName"`
 		}
 		_ = json.Unmarshal(pr.RawBody, &req)
-		acct := req.AccountId
-		if acct == "" {
-			acct = caller.AccountID
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
 		}
 		_, notifs, _ := s.store.GetBudget(ctx, caller.SessionID, acct, req.BudgetName)
 		out := make([]Notification, 0, len(notifs))
@@ -433,9 +447,9 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 			Notification Notification `json:"Notification"`
 		}
 		_ = json.Unmarshal(pr.RawBody, &req)
-		acct := req.AccountId
-		if acct == "" {
-			acct = caller.AccountID
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
 		}
 		b, notifs, _ := s.store.GetBudget(ctx, caller.SessionID, acct, req.BudgetName)
 		if b == nil {

@@ -520,7 +520,7 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 	var ip, pubIP, routerIP, vpcID, subID string
 	var dns, sgIDs []string
 	if netCfg.AwsvpcConfiguration != nil && len(netCfg.AwsvpcConfiguration.Subnets) > 0 && s.ec2Store != nil {
-		subID = netCfg.AwsvpcConfiguration.Subnets[0]
+		subID = pickSubnetRoundRobin(netCfg.AwsvpcConfiguration.Subnets)
 		sgIDs = append([]string(nil), netCfg.AwsvpcConfiguration.SecurityGroups...)
 		var sub ec2cp.Subnet
 		ok, err := s.ec2Store.Get(ctx, sid, "subnet", subID, &sub)
@@ -804,13 +804,23 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 		}
 	}
 
-	for i, cd := range td.ContainerDefinitions {
+	orderedDefs, depErr := sortContainersByDependsOn(td.ContainerDefinitions)
+	if depErr != nil {
+		s.dropCredToken(taskARN, credToken)
+		return failTask("ResourceInitializationError: " + depErr.Error())
+	}
+	origIdxByName := make(map[string]int, len(td.ContainerDefinitions))
+	for idx, d := range td.ContainerDefinitions {
+		origIdxByName[d.Name] = idx
+	}
+	for i, cd := range orderedDefs {
+		origIdx := origIdxByName[cd.Name]
 		env := append([]string(nil), baseEnv...)
 		for _, kv := range cd.Environment {
 			env = append(env, kv.Name+"="+kv.Value)
 		}
-		if len(resolvedSecrets[i]) > 0 {
-			env = append(env, resolvedSecrets[i]...)
+		if len(resolvedSecrets[origIdx]) > 0 {
+			env = append(env, resolvedSecrets[origIdx]...)
 		}
 		mem := taskMem
 		if cd.Memory > 0 {
@@ -826,10 +836,11 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 			Entrypoint:  cd.EntryPoint,
 			Cmd:         cd.Command,
 			Env:         env,
-			Binds:       containerBinds[i],
+			Binds:       containerBinds[origIdx],
 			CapDrop:     []string{"ALL"},
 			CapAdd:      []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID", "NET_BIND_SERVICE"},
 			SecurityOpt: []string{"no-new-privileges"},
+			CPUs:        ecsCPUToDocker(cd.Cpu, td.Cpu),
 			MemoryBytes: mem,
 			PidsLimit:   256,
 			Labels: map[string]string{

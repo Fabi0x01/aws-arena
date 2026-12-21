@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -85,13 +86,18 @@ func (m *Manager) RecordLambdaMetric(sid, acct, reg, fnName string, isError bool
 
 // RecordSQSMetric queues automatic AWS/SQS NumberOfMessagesSent metric.
 func (m *Manager) RecordSQSMetric(sid, acct, reg, queueName string) {
-	if sid == "" || acct == "" || reg == "" || queueName == "" {
+	m.RecordSQSMetricCount(sid, acct, reg, queueName, 1)
+}
+
+// RecordSQSMetricCount queues automatic AWS/SQS NumberOfMessagesSent metric with an explicit count.
+func (m *Manager) RecordSQSMetricCount(sid, acct, reg, queueName string, count float64) {
+	if sid == "" || acct == "" || reg == "" || queueName == "" || count <= 0 {
 		return
 	}
 	dims := []metricDimension{{Name: "QueueName", Value: queueName}}
 	ts := float64(m.now().Unix())
 	m.appendMetricPoints(sid, acct, reg, "AWS/SQS", []metricPoint{
-		{MetricName: "NumberOfMessagesSent", Dimensions: dims, Timestamp: ts, Value: 1, Unit: "Count"},
+		{MetricName: "NumberOfMessagesSent", Dimensions: dims, Timestamp: ts, Value: count, Unit: "Count"},
 	})
 }
 
@@ -129,26 +135,50 @@ func (m *Manager) handleMetricsPostResponse(ev gateway.PostResponseEvent) {
 		if !isErr && ev.RespHeader != nil && ev.RespHeader.Get("X-Amz-Function-Error") != "" {
 			isErr = true
 		}
-		m.RecordLambdaMetric(ev.SessionID, ev.AccountID, ev.Region, fnName, isErr, 1.0)
+		durMs := float64(ev.Duration.Microseconds()) / 1000.0
+		if durMs < 0.1 {
+			durMs = 0.1
+		}
+		m.RecordLambdaMetric(ev.SessionID, ev.AccountID, ev.Region, fnName, isErr, durMs)
 
 	case "sqs":
-		if ev.Operation != "SendMessage" || ev.Status >= 400 {
+		if (ev.Operation != "SendMessage" && ev.Operation != "SendMessageBatch") || ev.Status >= 400 {
 			return
 		}
 		qName := ""
+		count := 1.0
 		var body struct {
-			QueueUrl string `json:"QueueUrl"`
+			QueueUrl string            `json:"QueueUrl"`
+			Entries  []json.RawMessage `json:"Entries"`
 		}
-		if json.Unmarshal(ev.ReqBody, &body) == nil && body.QueueUrl != "" {
-			if idx := strings.LastIndex(body.QueueUrl, "/"); idx >= 0 {
-				qName = body.QueueUrl[idx+1:]
+		if json.Unmarshal(ev.ReqBody, &body) == nil {
+			if body.QueueUrl != "" {
+				if idx := strings.LastIndex(body.QueueUrl, "/"); idx >= 0 {
+					qName = body.QueueUrl[idx+1:]
+				}
+			}
+			if ev.Operation == "SendMessageBatch" && len(body.Entries) > 0 {
+				count = float64(len(body.Entries))
 			}
 		}
-		if qName == "" && len(ev.ReqBody) > 0 {
+		if (qName == "" || (ev.Operation == "SendMessageBatch" && count == 1.0)) && len(ev.ReqBody) > 0 {
 			if vals, err := url.ParseQuery(string(ev.ReqBody)); err == nil {
-				if q := vals.Get("QueueUrl"); q != "" {
-					if idx := strings.LastIndex(q, "/"); idx >= 0 {
-						qName = q[idx+1:]
+				if qName == "" {
+					if q := vals.Get("QueueUrl"); q != "" {
+						if idx := strings.LastIndex(q, "/"); idx >= 0 {
+							qName = q[idx+1:]
+						}
+					}
+				}
+				if ev.Operation == "SendMessageBatch" {
+					n := 0
+					for i := 1; i <= 10; i++ {
+						if vals.Get(fmt.Sprintf("SendMessageBatchRequestEntry.%d.Id", i)) != "" {
+							n++
+						}
+					}
+					if n > 0 {
+						count = float64(n)
 					}
 				}
 			}
@@ -161,7 +191,7 @@ func (m *Manager) handleMetricsPostResponse(ev gateway.PostResponseEvent) {
 			}
 		}
 		if qName != "" {
-			m.RecordSQSMetric(ev.SessionID, ev.AccountID, ev.Region, qName)
+			m.RecordSQSMetricCount(ev.SessionID, ev.AccountID, ev.Region, qName, count)
 		}
 	}
 }

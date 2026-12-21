@@ -79,6 +79,7 @@ type HealthCheck struct {
 	FullyQualifiedDomainName string `json:"fqdn,omitempty"`
 	Port                     int    `json:"port,omitempty"`
 	ResourcePath             string `json:"resource_path,omitempty"`
+	SearchString             string `json:"search_string,omitempty"`
 	RequestInterval          int    `json:"request_interval"`
 	FailureThreshold         int    `json:"failure_threshold"`
 	Inverted                 bool   `json:"inverted"`
@@ -357,7 +358,8 @@ func (s *Service) pickEffectiveRecords(sessionID string, rrs []RecordSet, lookup
 	if len(selected) == 0 {
 		selected = rrs
 	}
-	// If weighted records exist and at least one has positive weight, skip weight=0 records.
+	// If weighted records exist and at least one has positive weight, skip weight=0 records
+	// and sort deterministically by descending weight so highest-weight targets are preferred.
 	var nonZero []RecordSet
 	hasWeighted := false
 	for _, rr := range selected {
@@ -369,6 +371,9 @@ func (s *Service) pickEffectiveRecords(sessionID string, rrs []RecordSet, lookup
 		}
 	}
 	if hasWeighted && len(nonZero) > 0 {
+		sort.SliceStable(nonZero, func(i, j int) bool {
+			return *nonZero[i].Weight > *nonZero[j].Weight
+		})
 		return nonZero
 	}
 	return selected
@@ -447,7 +452,7 @@ func (s *Service) RecordsForVPC(ctx context.Context, sessionID, accountID, vpcID
 	collect := func(dst map[rrKey][]RecordSet, z HostedZone) {
 		for _, rr := range z.Records {
 			t := strings.ToUpper(rr.Type)
-			if t != "A" && t != "AAAA" && t != "CNAME" && t != "TXT" {
+			if t != "A" && t != "AAAA" && t != "CNAME" && t != "TXT" && t != "MX" && t != "SRV" && t != "CAA" && t != "PTR" {
 				continue
 			}
 			k := rrKey{name: normalizeDomain(rr.Name), typ: t}
@@ -1154,6 +1159,9 @@ func healthCheckXML(hc HealthCheck) string {
 	if hc.ResourcePath != "" {
 		fmt.Fprintf(&cfg, `<ResourcePath>%s</ResourcePath>`, xmlEsc(hc.ResourcePath))
 	}
+	if hc.SearchString != "" {
+		fmt.Fprintf(&cfg, `<SearchString>%s</SearchString>`, xmlEsc(hc.SearchString))
+	}
 	ver := hc.HealthCheckVersion
 	if ver <= 0 {
 		ver = 1
@@ -1173,6 +1181,7 @@ func (s *Service) createHealthCheck(w http.ResponseWriter, r *http.Request, p *g
 			Port                     int    `xml:"Port"`
 			Type                     string `xml:"Type"`
 			ResourcePath             string `xml:"ResourcePath"`
+			SearchString             string `xml:"SearchString"`
 			RequestInterval          int    `xml:"RequestInterval"`
 			FailureThreshold         int    `xml:"FailureThreshold"`
 			Inverted                 bool   `xml:"Inverted"`
@@ -1210,6 +1219,7 @@ func (s *Service) createHealthCheck(w http.ResponseWriter, r *http.Request, p *g
 		FullyQualifiedDomainName: strings.TrimSpace(req.HealthCheckConfig.FullyQualifiedDomainName),
 		Port:                     req.HealthCheckConfig.Port,
 		ResourcePath:             strings.TrimSpace(rawPath),
+		SearchString:             req.HealthCheckConfig.SearchString,
 		RequestInterval:          interval,
 		FailureThreshold:         thresh,
 		Inverted:                 req.HealthCheckConfig.Inverted,

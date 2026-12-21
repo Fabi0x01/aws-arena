@@ -67,6 +67,16 @@ func (s *Service) handleTagging(w http.ResponseWriter, pr *gateway.ParsedRequest
 			return true
 		}
 		matched := FilterResources(all, req.ResourceTypeFilters, req.TagFilters, true)
+		if pr.Region != "" {
+			regFiltered := make([]TaggedResource, 0, len(matched))
+			for _, m := range matched {
+				isGlobal := strings.HasPrefix(m.ResourceType, "iam:") || strings.HasPrefix(m.ResourceType, "organizations:") || m.Region == ""
+				if m.Region == pr.Region || (isGlobal && pr.Region == "us-east-1") {
+					regFiltered = append(regFiltered, m)
+				}
+			}
+			matched = regFiltered
+		}
 		list := make([]map[string]any, 0, len(matched))
 		for _, m := range matched {
 			tags := make([]Tag, 0, len(m.Tags))

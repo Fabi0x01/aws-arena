@@ -303,7 +303,13 @@ func (s *Service) CreateFunctionWithCaller(ctx context.Context, sid, acct, reg s
 	}
 	mem := 128
 	if m, ok := req["MemorySize"].(float64); ok && m >= 128 {
-		mem = min(int(m), 3008)
+		mem = min(int(m), 10240)
+	}
+	var tracingCfg *TracingConfig
+	if tc, ok := req["TracingConfig"].(map[string]any); ok {
+		if mode, ok := tc["Mode"].(string); ok && mode != "" {
+			tracingCfg = &TracingConfig{Mode: mode}
+		}
 	}
 	sum := sha256.Sum256(append(zipBytes, []byte(imgURI)...))
 	sha := base64.StdEncoding.EncodeToString(sum[:])
@@ -330,10 +336,16 @@ func (s *Service) CreateFunctionWithCaller(ctx context.Context, sid, acct, reg s
 		VpcConfig:         vpcCfg,
 		FileSystemConfigs: fsConfigs,
 		DeadLetterConfig:  dlqCfg,
-		Layers:           layerRefs,
+		TracingConfig:     tracingCfg,
+		Layers:            layerRefs,
 	}
 	if err := s.store.PutFunction(ctx, sid, acct, reg, fn, zipBytes); err != nil {
 		return nil, err
+	}
+	if pub, ok := req["Publish"].(bool); ok && pub {
+		if verFn, vErr := s.store.PublishVersion(ctx, sid, acct, reg, name, fn, zipBytes); vErr == nil && verFn != nil {
+			fn = *verFn
+		}
 	}
 	return &fn, nil
 }
@@ -571,7 +583,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			fn.Timeout = min(int(t), 900)
 		}
 		if m, ok := req["MemorySize"].(float64); ok && m >= 128 {
-			fn.MemorySize = min(int(m), 3008)
+			fn.MemorySize = min(int(m), 10240)
+		}
+		if tc, ok := req["TracingConfig"].(map[string]any); ok {
+			if mode, ok := tc["Mode"].(string); ok && mode != "" {
+				fn.TracingConfig = &TracingConfig{Mode: mode}
+			}
 		}
 		if rawEnv, ok := req["Environment"].(map[string]any); ok {
 			if vars, ok := rawEnv["Variables"].(map[string]any); ok {

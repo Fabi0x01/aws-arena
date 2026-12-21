@@ -255,6 +255,16 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 		}
 		sub := Subnet{ID: newID("subnet"), VpcID: vpcID, AccountID: acct, Region: reg, CidrBlock: cidr, AvailabilityZone: az, RouterIP: routerIP, DNSIP: dnsIP, Tags: parseTagSpecs(f)}
 		_ = s.store.Put(ctx, sid, acct, reg, "subnet", sub.ID, sub)
+		// In real AWS, every newly created subnet is automatically associated with the VPC's default NACL.
+		if acls, err := ListTypedByAccount[NetworkAcl](ctx, s.store, sid, acct, "nacl"); err == nil {
+			for _, a := range acls {
+				if a.VpcID == vpcID && a.IsDefault && !slices.Contains(a.SubnetIDs, sub.ID) {
+					a.SubnetIDs = append(a.SubnetIDs, sub.ID)
+					_ = s.store.Put(ctx, sid, acct, a.Region, "nacl", a.ID, a)
+					break
+				}
+			}
+		}
 		s.emit(sid, "subnet", sub.ID)
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateSubnetResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><subnet><subnetId>%s</subnetId><ownerId>%s</ownerId><vpcId>%s</vpcId><cidrBlock>%s</cidrBlock><availabilityZone>%s</availabilityZone><mapPublicIpOnLaunch>%t</mapPublicIpOnLaunch><state>available</state>%s</subnet></CreateSubnetResponse>`, sub.ID, xmlEsc(acct), sub.VpcID, xmlEsc(sub.CidrBlock), xmlEsc(sub.AvailabilityZone), sub.MapPublicIPOnLaunch, formatTagSet(sub.Tags)))
 		return true
@@ -342,6 +352,20 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			return true
 		}
 		_ = s.store.Delete(ctx, sid, "subnet", id)
+		if acls, err := ListTypedByAccount[NetworkAcl](ctx, s.store, sid, acct, "nacl"); err == nil {
+			for _, a := range acls {
+				if slices.Contains(a.SubnetIDs, id) {
+					kept := make([]string, 0, len(a.SubnetIDs))
+					for _, sidEntry := range a.SubnetIDs {
+						if sidEntry != id {
+							kept = append(kept, sidEntry)
+						}
+					}
+					a.SubnetIDs = kept
+					_ = s.store.Put(ctx, sid, acct, a.Region, "nacl", a.ID, a)
+				}
+			}
+		}
 		s.emit(sid, "subnet", id)
 		writeEC2XML(w, http.StatusOK, `<DeleteSubnetResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></DeleteSubnetResponse>`)
 		return true

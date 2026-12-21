@@ -29,6 +29,8 @@ services:
       - { name: DeleteRolePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: PutRolePermissionsBoundary, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteRolePermissionsBoundary, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutUserPermissionsBoundary, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteUserPermissionsBoundary, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: CreateInstanceProfile, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteInstanceProfile, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: AddRoleToInstanceProfile, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
@@ -522,6 +524,9 @@ services:
       - { name: TagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: UntagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListTagsOfResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: TransactWriteItems, tier: emulator-native-dataplane, verified: false, check_types: [aws_resource_assert] }
+      - { name: TransactGetItems, tier: emulator-native-dataplane, verified: false, check_types: [aws_resource_assert] }
+      - { name: ExecuteStatement, tier: emulator-native-dataplane, verified: false, check_types: [aws_resource_assert] }
 
   - id: sqs
     display_name: SQS
@@ -606,21 +611,25 @@ services:
   - id: states
     display_name: Step Functions
     protocol: json-1.0
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: CreateStateMachine, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListStateMachines, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: StartExecution, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeExecution, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListExecutions, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteStateMachine, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeStateMachine, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: UpdateStateMachine, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: StopExecution, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetExecutionHistory, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: TagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: UntagResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListTagsForResource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateStateMachine, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListStateMachines, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartExecution, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartSyncExecution, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeExecution, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListExecutions, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteStateMachine, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeStateMachine, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateStateMachine, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StopExecution, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetExecutionHistory, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: SendTaskSuccess, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: SendTaskFailure, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: SendTaskHeartbeat, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: kinesis
     display_name: Kinesis
@@ -783,41 +792,62 @@ services:
   - id: rds
     display_name: RDS
     protocol: query
-    tier: emulator-native-dataplane
+    tier: docker-dataplane
     operations:
-      - { name: CreateDBInstance, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeDBInstances, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteDBInstance, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ModifyDBInstance, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: RebootDBInstance, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateDBSnapshot, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeDBSnapshots, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteDBSnapshot, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateDBSubnetGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeDBSubnetGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteDBSubnetGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateDBParameterGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeDBParameterGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteDBParameterGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBInstance, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBInstances, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBInstance, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyDBInstance, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RebootDBInstance, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartDBInstance, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StopDBInstance, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBInstanceReadReplica, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PromoteReadReplica, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBClusters, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyDBCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: FailoverDBCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBSnapshots, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RestoreDBInstanceFromDBSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBSubnetGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBSubnetGroups, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBSubnetGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBParameterGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBParameterGroups, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBParameterGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBProxy, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBProxies, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBProxy, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RegisterDBProxyTargets, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBProxyTargets, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: elasticache
     display_name: ElastiCache
     protocol: query
-    tier: emulator-native-dataplane
+    tier: docker-dataplane
     operations:
-      - { name: CreateCacheCluster, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeCacheClusters, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteCacheCluster, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ModifyCacheCluster, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateReplicationGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeReplicationGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteReplicationGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateSnapshot, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeSnapshots, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteSnapshot, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateCacheSubnetGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeCacheSubnetGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteCacheSubnetGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateCacheCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCacheClusters, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCacheCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyCacheCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RebootCacheCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateReplicationGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeReplicationGroups, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyReplicationGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteReplicationGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: TestFailover, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeSnapshots, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateCacheSubnetGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCacheSubnetGroups, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCacheSubnetGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateCacheParameterGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCacheParameterGroups, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCacheParameterGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: secretsmanager
     display_name: Secrets Manager
@@ -918,36 +948,36 @@ services:
   - id: config
     display_name: AWS Config
     protocol: json-1.1
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: PutConfigurationRecorder, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeConfigurationRecorders, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeConfigurationRecorderStatus, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: StartConfigurationRecorder, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: StopConfigurationRecorder, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: PutDeliveryChannel, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeDeliveryChannels, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: PutConfigRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeConfigRules, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteConfigRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeComplianceByConfigRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetComplianceSummaryByConfigRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutConfigurationRecorder, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeConfigurationRecorders, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeConfigurationRecorderStatus, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartConfigurationRecorder, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StopConfigurationRecorder, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutDeliveryChannel, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDeliveryChannels, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutConfigRule, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeConfigRules, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteConfigRule, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeComplianceByConfigRule, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetComplianceSummaryByConfigRule, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: guardduty
     display_name: Amazon GuardDuty
     protocol: rest-json
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: CreateDetector, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListDetectors, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetDetector, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: UpdateDetector, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteDetector, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateSampleFindings, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListFindings, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetFindings, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ArchiveFindings, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: UnarchiveFindings, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDetector, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListDetectors, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetDetector, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateDetector, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDetector, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateSampleFindings, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListFindings, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetFindings, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ArchiveFindings, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UnarchiveFindings, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: xray
     display_name: AWS X-Ray
@@ -975,6 +1005,10 @@ services:
       - { name: DescribeImages, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: PutImage, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: BatchGetImage, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
+      - { name: PutLifecyclePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetLifecyclePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteLifecyclePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartLifecyclePolicyPreview, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: BatchDeleteImage, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: SetRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
       - { name: GetRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
@@ -1096,6 +1130,7 @@ services:
       - { name: CreateIPSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListIPSets, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: GetIPSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetSampledRequests, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: UpdateIPSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteIPSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: AssociateWebACL, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
@@ -1161,19 +1196,19 @@ services:
   - id: es
     display_name: Amazon OpenSearch Service
     protocol: rest-json
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: CreateDomain, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListDomainNames, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeDomain, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeDomains, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: UpdateDomainConfig, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteDomain, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDomain, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListDomainNames, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDomain, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDomains, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateDomainConfig, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDomain, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: codecommit
     display_name: AWS CodeCommit
     protocol: json-1.1
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
       - { name: CreateRepository, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListRepositories, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
@@ -1192,52 +1227,52 @@ services:
   - id: codebuild
     display_name: AWS CodeBuild
     protocol: json-1.1
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: CreateProject, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
-      - { name: UpdateProject, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
-      - { name: ListProjects, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: BatchGetProjects, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteProject, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: StartBuild, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListBuilds, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListBuildsForProject, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: BatchGetBuilds, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateProject, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: UpdateProject, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: ListProjects, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: BatchGetProjects, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteProject, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartBuild, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListBuilds, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListBuildsForProject, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: BatchGetBuilds, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: codepipeline
     display_name: AWS CodePipeline
     protocol: json-1.1
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: CreatePipeline, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
-      - { name: UpdatePipeline, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
-      - { name: ListPipelines, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetPipeline, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetPipelineState, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeletePipeline, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: StartPipelineExecution, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListPipelineExecutions, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreatePipeline, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: UpdatePipeline, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: ListPipelines, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetPipeline, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetPipelineState, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeletePipeline, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartPipelineExecution, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListPipelineExecutions, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: backup
     display_name: AWS Backup
     protocol: rest-json
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: CreateBackupVault, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListBackupVaults, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeBackupVault, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteBackupVault, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateBackupPlan, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListBackupPlans, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetBackupPlan, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteBackupPlan, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateBackupSelection, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
-      - { name: ListBackupSelections, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteBackupSelection, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: StartBackupJob, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
-      - { name: ListBackupJobs, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListRecoveryPointsByBackupVault, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteRecoveryPoint, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateBackupVault, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListBackupVaults, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeBackupVault, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteBackupVault, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateBackupPlan, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListBackupPlans, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetBackupPlan, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteBackupPlan, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateBackupSelection, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: ListBackupSelections, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteBackupSelection, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartBackupJob, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
+      - { name: ListBackupJobs, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListRecoveryPointsByBackupVault, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteRecoveryPoint, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: elasticfilesystem
     display_name: Amazon EFS
@@ -1259,53 +1294,55 @@ services:
   - id: cloudformation
     display_name: AWS CloudFormation
     protocol: query
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: ValidateTemplate, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateStack, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: UpdateStack, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteStack, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListStacks, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeStacks, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeStackResources, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeStackEvents, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetTemplate, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateChangeSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListChangeSets, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeChangeSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ExecuteChangeSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteChangeSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ValidateTemplate, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateStack, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateStack, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteStack, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListStacks, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeStacks, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeStackResources, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeStackResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeStackEvents, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetTemplate, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListExports, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateChangeSet, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListChangeSets, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeChangeSet, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ExecuteChangeSet, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteChangeSet, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: appsync
     display_name: AWS AppSync
     protocol: rest-json
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: ListGraphqlApis, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateGraphqlApi, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetGraphqlApi, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: UpdateGraphqlApi, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteGraphqlApi, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListApiKeys, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateApiKey, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteApiKey, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: StartSchemaCreation, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetSchemaCreationStatus, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListDataSources, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateDataSource, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListGraphqlApis, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateGraphqlApi, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetGraphqlApi, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateGraphqlApi, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteGraphqlApi, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListApiKeys, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateApiKey, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteApiKey, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartSchemaCreation, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetSchemaCreationStatus, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListDataSources, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDataSource, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: pipes
     display_name: Amazon EventBridge Pipes
     protocol: rest-json
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: ListPipes, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreatePipe, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribePipe, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: UpdatePipe, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeletePipe, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: StartPipe, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: StopPipe, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListPipes, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreatePipe, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribePipe, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdatePipe, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeletePipe, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartPipe, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StopPipe, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: ses
     display_name: Amazon SES
@@ -1328,99 +1365,120 @@ services:
   - id: kafka
     display_name: Amazon MSK
     protocol: rest-json
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: ListClustersV2, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateClusterV2, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeClusterV2, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListClusters, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateCluster, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeCluster, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteCluster, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListConfigurations, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateConfiguration, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeConfiguration, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteConfiguration, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListClustersV2, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateClusterV2, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeClusterV2, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListClusters, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateCluster, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCluster, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCluster, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListConfigurations, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateConfiguration, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeConfiguration, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteConfiguration, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: mq
     display_name: Amazon MQ
     protocol: rest-json
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: ListBrokers, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateBroker, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeBroker, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: UpdateBroker, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteBroker, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: RebootBroker, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListConfigurations, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateConfiguration, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeConfiguration, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: UpdateConfiguration, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListBrokers, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateBroker, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeBroker, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateBroker, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteBroker, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RebootBroker, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListConfigurations, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateConfiguration, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeConfiguration, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateConfiguration, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: route53resolver
     display_name: Amazon Route 53 Resolver
     protocol: json-1.1
-    tier: emulator-native-dataplane
+    tier: emulator-controlplane
     operations:
-      - { name: ListResolverEndpoints, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateResolverEndpoint, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetResolverEndpoint, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteResolverEndpoint, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListResolverRules, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateResolverRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetResolverRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteResolverRule, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListResolverEndpoints, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateResolverEndpoint, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetResolverEndpoint, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteResolverEndpoint, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListResolverRules, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateResolverRule, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetResolverRule, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteResolverRule, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: codedeploy
     display_name: AWS CodeDeploy
     protocol: json-1.1
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: ListApplications, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateApplication, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetApplication, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteApplication, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListDeploymentGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateDeploymentGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetDeploymentGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteDeploymentGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListDeployments, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateDeployment, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListApplications, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateApplication, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetApplication, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteApplication, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListDeploymentGroups, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDeploymentGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetDeploymentGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDeploymentGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListDeployments, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDeployment, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: batch
     display_name: AWS Batch
     protocol: rest-json
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: CreateComputeEnvironment, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeComputeEnvironments, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: UpdateComputeEnvironment, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteComputeEnvironment, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateJobQueue, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeJobQueues, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: UpdateJobQueue, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteJobQueue, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: RegisterJobDefinition, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeJobDefinitions, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeregisterJobDefinition, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: SubmitJob, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeJobs, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ListJobs, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: TerminateJob, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CancelJob, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateComputeEnvironment, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeComputeEnvironments, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateComputeEnvironment, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteComputeEnvironment, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateJobQueue, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeJobQueues, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateJobQueue, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteJobQueue, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RegisterJobDefinition, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeJobDefinitions, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeregisterJobDefinition, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: SubmitJob, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeJobs, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListJobs, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: TerminateJob, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CancelJob, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: redshift
     display_name: Amazon Redshift
     protocol: query
-    tier: emulator-native-dataplane
+    tier: docker-dataplane
     operations:
-      - { name: CreateCluster, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeClusters, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteCluster, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateClusterSubnetGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeClusterSubnetGroups, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteClusterSubnetGroup, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeClusters, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RebootCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PauseCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ResumeCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateClusterSubnetGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeClusterSubnetGroups, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteClusterSubnetGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateClusterSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeClusterSnapshots, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteClusterSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+
+  - id: redshift-data
+    display_name: Amazon Redshift Data API
+    protocol: json-1.1
+    tier: docker-dataplane
+    operations:
+      - { name: ExecuteStatement, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeStatement, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetStatementResult, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListStatements, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CancelStatement, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListDatabases, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListSchemas, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTables, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: appconfig
     display_name: AWS AppConfig
@@ -1571,6 +1629,7 @@ services:
       - { name: ListPrincipals, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: GetResourceShareAssociations, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: EnableSharingWithAwsOrganization, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetResourceShareInvitations, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: securityhub
     display_name: AWS Security Hub
@@ -1580,6 +1639,7 @@ services:
       - { name: EnableSecurityHub, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DisableSecurityHub, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: DescribeHub, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeStandards, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: BatchEnableStandards, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: BatchDisableStandards, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: GetEnabledStandards, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
@@ -1589,3 +1649,118 @@ services:
       - { name: BatchUpdateFindings, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: BatchImportFindings, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: GetInsights, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: servicediscovery
+    display_name: AWS Cloud Map
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: CreatePrivateDnsNamespace, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreatePublicDnsNamespace, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateHttpNamespace, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetNamespace, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListNamespaces, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteNamespace, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateService, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetService, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListServices, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateService, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteService, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: RegisterInstance, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeregisterInstance, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetInstance, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListInstances, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DiscoverInstances, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetOperation, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListOperations, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: sso-oidc
+    display_name: IAM Identity Center OIDC
+    protocol: rest-json
+    tier: go-authoritative
+    operations:
+      - { name: RegisterClient, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartDeviceAuthorization, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateToken, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: portal.sso
+    display_name: AWS SSO Portal
+    protocol: rest-json
+    tier: go-authoritative
+    operations:
+      - { name: ListAccounts, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAccountRoles, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetRoleCredentials, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: Logout, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: cognito-identity
+    display_name: Amazon Cognito Identity
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: CreateIdentityPool, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeIdentityPool, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListIdentityPools, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteIdentityPool, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetId, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetCredentialsForIdentity, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: SetIdentityPoolRoles, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetIdentityPoolRoles, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: appconfigdata
+    display_name: AWS AppConfig Data
+    protocol: rest-json
+    tier: go-authoritative
+    operations:
+      - { name: StartConfigurationSession, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetLatestConfiguration, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: accessanalyzer
+    display_name: IAM Access Analyzer
+    protocol: rest-json
+    tier: go-authoritative
+    operations:
+      - { name: CreateAnalyzer, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAnalyzers, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ValidatePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListFindings, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: network-firewall
+    display_name: AWS Network Firewall
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: CreateFirewall, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeFirewall, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListFirewalls, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteFirewall, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateFirewallPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: acm-pca
+    display_name: AWS Private CA
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: CreateCertificateAuthority, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCertificateAuthority, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListCertificateAuthorities, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: IssueCertificate, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetCertificate, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCertificateAuthority, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: dms
+    display_name: AWS Database Migration Service
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: CreateReplicationInstance, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeReplicationInstances, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateEndpoint, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeEndpoints, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateReplicationTask, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartReplicationTask, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeReplicationTasks, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteReplicationTask, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -174,7 +175,24 @@ func (p *Poller) PollOnce(ctx context.Context, sessionID string) {
 				fnName = esm.FunctionArn[idx+len(":function:"):]
 			}
 		}
-		fn, zipBytes, err := p.svc.store.GetFunction(ctx, sessionID, esm.AccountID, esm.Region, fnName)
+		var fn *FunctionConfig
+		var zipBytes []byte
+		var err error
+		if base, qual, hasQual := strings.Cut(fnName, ":"); hasQual && qual != "" && qual != "$LATEST" {
+			if vNum, atoiErr := strconv.Atoi(qual); atoiErr == nil {
+				fn, zipBytes, err = p.svc.store.GetVersion(ctx, sessionID, esm.AccountID, esm.Region, base, vNum)
+			} else if al, aErr := p.svc.store.GetAlias(ctx, sessionID, esm.AccountID, esm.Region, base, qual); aErr == nil && al != nil {
+				if al.FunctionVersion == "$LATEST" || al.FunctionVersion == "" {
+					fn, zipBytes, err = p.svc.store.GetFunction(ctx, sessionID, esm.AccountID, esm.Region, base)
+				} else if vNum, vErr := strconv.Atoi(al.FunctionVersion); vErr == nil {
+					fn, zipBytes, err = p.svc.store.GetVersion(ctx, sessionID, esm.AccountID, esm.Region, base, vNum)
+				}
+			}
+		}
+		if fn == nil {
+			base, _, _ := strings.Cut(fnName, ":")
+			fn, zipBytes, err = p.svc.store.GetFunction(ctx, sessionID, esm.AccountID, esm.Region, base)
+		}
 		if err != nil || fn == nil {
 			continue
 		}
@@ -353,12 +371,7 @@ func (p *Poller) pollSQS(ctx context.Context, sid string, fn FunctionConfig, zip
 	}
 	p.notifyStateChange(sid, fn.AccountID, fn.Region, "Invoke")
 	if p.svc.logSink != nil && res.LogTail != "" {
-		logTail := res.LogTail
-		go func() {
-			logCtx, cancel := context.WithTimeout(ctx, asyncSideEffectLimit)
-			defer cancel()
-			p.svc.logSink(logCtx, sid, fn.AccountID, fn.Region, "/aws/lambda/"+fn.FunctionName, logTail)
-		}()
+		p.shipDecodedLogs(sid, fn, res.LogTail)
 	}
 	if res.FunctionError != "" {
 		return

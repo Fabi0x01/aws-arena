@@ -33,6 +33,9 @@ type LambdaPolicyChecker func(ctx context.Context, sid, acct, reg, fnARN, servic
 // LambdaInvoker invokes a Lambda function.
 type LambdaInvoker func(ctx context.Context, sid, acct, reg, fnName string, payload []byte, async bool) error
 
+// LambdaInvokerSync invokes a Lambda function synchronously and returns the response payload.
+type LambdaInvokerSync func(ctx context.Context, sid, acct, reg, fnName string, payload []byte) ([]byte, error)
+
 // ECSRunner runs one or more ECS tasks for an EventBridge / Scheduler target.
 type ECSRunner func(ctx context.Context, sid, acct, reg string, req ecs.RunTaskRequest) error
 
@@ -50,6 +53,8 @@ type Config struct {
 	AccountRegions      func(sid string) []string
 	LambdaPolicyChecker LambdaPolicyChecker
 	LambdaInvoker       LambdaInvoker
+	LambdaInvokerSync   LambdaInvokerSync
+	HTTPClient          *http.Client
 	ECSRunner           ECSRunner
 	ASGScaler           ASGScaler
 	ScheduleInterval    time.Duration
@@ -88,6 +93,8 @@ type Manager struct {
 	accountRegions      func(sid string) []string
 	lambdaPolicy        LambdaPolicyChecker
 	lambdaInvoker       LambdaInvoker
+	lambdaInvokerSync   LambdaInvokerSync
+	httpClient          *http.Client
 	ecsRunner           ECSRunner
 	asgScaler           ASGScaler
 	scheduleInterval    time.Duration
@@ -106,6 +113,7 @@ type Manager struct {
 	s3Notifs       map[string]*s3NotifEntry   // key: sid|acct|reg|bucket
 	ebRules        map[string]*ebRule         // key: sid|acct|reg|bus|name
 	ebSchedules    map[string]*ebSchedule     // key: sid|acct|reg|group|name
+	snsSubs        map[string]*snsSubEntry    // key: sid|acct|reg|topicARN
 	metricsBuf     map[string][]metricPoint   // key: sid|acct|reg|namespace
 	dispatchLimits map[string]*dispatchWindow // key: sid|kind|...
 }
@@ -135,6 +143,8 @@ func NewManager(cfg Config) *Manager {
 		accountRegions:      cfg.AccountRegions,
 		lambdaPolicy:        cfg.LambdaPolicyChecker,
 		lambdaInvoker:       cfg.LambdaInvoker,
+		lambdaInvokerSync:   cfg.LambdaInvokerSync,
+		httpClient:          cfg.HTTPClient,
 		ecsRunner:           cfg.ECSRunner,
 		asgScaler:           cfg.ASGScaler,
 		scheduleInterval:    schedInt,
@@ -149,6 +159,7 @@ func NewManager(cfg Config) *Manager {
 		s3Notifs:            make(map[string]*s3NotifEntry),
 		ebRules:             make(map[string]*ebRule),
 		ebSchedules:         make(map[string]*ebSchedule),
+		snsSubs:             make(map[string]*snsSubEntry),
 		metricsBuf:          make(map[string][]metricPoint),
 		dispatchLimits:      make(map[string]*dispatchWindow),
 	}
@@ -351,6 +362,11 @@ func (m *Manager) StopSession(sid string) {
 			delete(m.ebSchedules, k)
 		}
 	}
+	for k := range m.snsSubs {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.snsSubs, k)
+		}
+	}
 	for k := range m.metricsBuf {
 		if strings.HasPrefix(k, prefix) {
 			delete(m.metricsBuf, k)
@@ -362,7 +378,7 @@ func (m *Manager) StopSession(sid string) {
 		}
 	}
 	for k := range m.keyGen {
-		if strings.HasPrefix(k, "eb_rule|"+prefix) || strings.HasPrefix(k, "eb_schedule|"+prefix) {
+		if strings.HasPrefix(k, "eb_rule|"+prefix) || strings.HasPrefix(k, "eb_schedule|"+prefix) || strings.HasPrefix(k, "sns_sub|"+prefix) {
 			delete(m.keyGen, k)
 		}
 	}
@@ -524,7 +540,12 @@ func (m *Manager) HandlePostResponse(ev gateway.PostResponseEvent) {
 		m.handleEventBridgePostResponse(ev)
 	case "scheduler":
 		m.handleSchedulerPostResponse(ev)
+	case "sns":
+		m.handleSNSPostResponse(ev)
+	case "secretsmanager":
+		m.handleSecretsPostResponse(ev)
 	}
+	m.emitNativeEvent(ev)
 	m.handleMetricsPostResponse(ev)
 }
 

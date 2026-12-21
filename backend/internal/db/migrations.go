@@ -6,7 +6,7 @@ import (
 )
 
 // CurrentSchemaVersion is the monotonic PRAGMA user_version targeted by this binary.
-const CurrentSchemaVersion = 3
+const CurrentSchemaVersion = 8
 
 var v1IndexStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_audit_events_session_acct_id ON audit_events(session_id, account_id, id DESC)`,
@@ -236,6 +236,41 @@ func runMigrations(sqldb *sql.DB) error {
 		if err := migrateV2ToV3(sqldb); err != nil {
 			return fmt.Errorf("migrate v2->v3: %w", err)
 		}
+		ver = 3
+	}
+
+	if ver < 4 {
+		if err := migrateV3ToV4(sqldb); err != nil {
+			return fmt.Errorf("migrate v3->v4: %w", err)
+		}
+		ver = 4
+	}
+
+	if ver < 5 {
+		if err := migrateV4ToV5(sqldb); err != nil {
+			return fmt.Errorf("migrate v4->v5: %w", err)
+		}
+		ver = 5
+	}
+
+	if ver < 6 {
+		if err := migrateV5ToV6(sqldb); err != nil {
+			return fmt.Errorf("migrate v5->v6: %w", err)
+		}
+		ver = 6
+	}
+
+	if ver < 7 {
+		if err := migrateV6ToV7(sqldb); err != nil {
+			return fmt.Errorf("migrate v6->v7: %w", err)
+		}
+		ver = 7
+	}
+
+	if ver < 8 {
+		if err := migrateV7ToV8(sqldb); err != nil {
+			return fmt.Errorf("migrate v7->v8: %w", err)
+		}
 	}
 
 	return nil
@@ -280,6 +315,109 @@ func migrateV1ToV2(sqldb *sql.DB) error {
 	return nil
 }
 
+var v4TablesSQL = `
+CREATE TABLE IF NOT EXISTS sfn_state_machines (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    arn TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, arn)
+);
+CREATE INDEX IF NOT EXISTS idx_sfn_sm_acct_reg ON sfn_state_machines(session_id, account_id, region);
+
+CREATE TABLE IF NOT EXISTS sfn_executions (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    execution_arn TEXT NOT NULL,
+    state_machine_arn TEXT NOT NULL,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    stop_date TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (session_id, execution_arn)
+);
+CREATE INDEX IF NOT EXISTS idx_sfn_exec_sm ON sfn_executions(session_id, state_machine_arn, start_date DESC);
+
+CREATE TABLE IF NOT EXISTS sfn_execution_history (
+    session_id TEXT NOT NULL,
+    execution_arn TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    PRIMARY KEY (session_id, execution_arn, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS cfn_stacks (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    stack_id TEXT NOT NULL,
+    stack_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    template_body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, stack_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cfn_stacks_name ON cfn_stacks(session_id, account_id, region, stack_name);
+
+CREATE TABLE IF NOT EXISTS cfn_stack_resources (
+    session_id TEXT NOT NULL,
+    stack_id TEXT NOT NULL,
+    logical_id TEXT NOT NULL,
+    physical_id TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, stack_id, logical_id)
+);
+
+CREATE TABLE IF NOT EXISTS cfn_stack_events (
+    session_id TEXT NOT NULL,
+    stack_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    data_json TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    PRIMARY KEY (session_id, stack_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cfn_events_stack_seq ON cfn_stack_events(session_id, stack_id, seq DESC);
+
+CREATE TABLE IF NOT EXISTS cfn_change_sets (
+    session_id TEXT NOT NULL,
+    stack_id TEXT NOT NULL,
+    change_set_id TEXT NOT NULL,
+    change_set_name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    template_body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, change_set_id)
+);
+
+CREATE TABLE IF NOT EXISTS eb_pipes (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    name TEXT NOT NULL,
+    arn TEXT NOT NULL,
+    state TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, name)
+);
+`
+
 func migrateV2ToV3(sqldb *sql.DB) error {
 	if err := addColumnIfMissing(sqldb, "sessions", "bootstrap_org", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
@@ -289,6 +427,187 @@ func migrateV2ToV3(sqldb *sql.DB) error {
 	}
 	if _, err := sqldb.Exec(`PRAGMA user_version = 3;`); err != nil {
 		return fmt.Errorf("set user_version=3: %w", err)
+	}
+	return nil
+}
+
+var v5TablesSQL = `
+CREATE TABLE IF NOT EXISTS rds_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_rds_resources_sess_kind ON rds_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS elasticache_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_ec_resources_sess_kind ON elasticache_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS redshift_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_rs_resources_sess_kind ON redshift_resources(session_id, kind, account_id, region);
+`
+
+func migrateV3ToV4(sqldb *sql.DB) error {
+	if _, err := sqldb.Exec(v4TablesSQL); err != nil {
+		return fmt.Errorf("create v4 tables: %w", err)
+	}
+	if _, err := sqldb.Exec(`PRAGMA user_version = 4;`); err != nil {
+		return fmt.Errorf("set user_version=4: %w", err)
+	}
+	return nil
+}
+
+var v6TablesSQL = `
+CREATE TABLE IF NOT EXISTS cloudmap_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_cloudmap_sess_kind ON cloudmap_resources(session_id, kind, account_id, region);
+`
+
+func migrateV4ToV5(sqldb *sql.DB) error {
+	if _, err := sqldb.Exec(v5TablesSQL); err != nil {
+		return fmt.Errorf("create v5 tables: %w", err)
+	}
+	if _, err := sqldb.Exec(`PRAGMA user_version = 5;`); err != nil {
+		return fmt.Errorf("set user_version=5: %w", err)
+	}
+	return nil
+}
+
+func migrateV5ToV6(sqldb *sql.DB) error {
+	if _, err := sqldb.Exec(v6TablesSQL); err != nil {
+		return fmt.Errorf("create v6 tables: %w", err)
+	}
+	if _, err := sqldb.Exec(`PRAGMA user_version = 6;`); err != nil {
+		return fmt.Errorf("set user_version=6: %w", err)
+	}
+	return nil
+}
+
+var v7TablesSQL = `
+CREATE TABLE IF NOT EXISTS cicd_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_cicd_sess_kind ON cicd_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS dataplane_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_dataplane_sess_kind ON dataplane_resources(session_id, kind, account_id, region);
+`
+
+func migrateV6ToV7(sqldb *sql.DB) error {
+	if _, err := sqldb.Exec(v7TablesSQL); err != nil {
+		return fmt.Errorf("create v7 tables: %w", err)
+	}
+	if _, err := sqldb.Exec(`PRAGMA user_version = 7;`); err != nil {
+		return fmt.Errorf("set user_version=7: %w", err)
+	}
+	return nil
+}
+
+var v8TablesSQL = `
+CREATE TABLE IF NOT EXISTS config_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_config_sess_kind ON config_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS guardduty_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_guardduty_sess_kind ON guardduty_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS backup_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_backup_sess_kind ON backup_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS extra_services_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_extra_services_sess_kind ON extra_services_resources(session_id, kind, account_id, region);
+`
+
+func migrateV7ToV8(sqldb *sql.DB) error {
+	if _, err := sqldb.Exec(v8TablesSQL); err != nil {
+		return fmt.Errorf("create v8 tables: %w", err)
+	}
+	if _, err := sqldb.Exec(`PRAGMA user_version = 8;`); err != nil {
+		return fmt.Errorf("set user_version=8: %w", err)
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -61,6 +62,7 @@ type HealthCheckProber struct {
 	stopEpoch      uint64
 	generations   map[string]uint64
 	statuses      map[string]map[string]HealthCheckStatus // sessionID -> hcID -> status
+	lastProbed    map[string]map[string]time.Time         // sessionID -> hcID -> last probe time
 	cancels       map[string]context.CancelFunc
 }
 
@@ -74,6 +76,7 @@ func NewHealthCheckProber(svc *Service, interval time.Duration) *HealthCheckProb
 		timeout:     2 * time.Second,
 		generations: make(map[string]uint64),
 		statuses:    make(map[string]map[string]HealthCheckStatus),
+		lastProbed:  make(map[string]map[string]time.Time),
 		cancels:     make(map[string]context.CancelFunc),
 	}
 }
@@ -217,7 +220,7 @@ func (p *HealthCheckProber) Start(ctx context.Context, sessionID string) {
 	p.mu.Unlock()
 
 	go func() {
-		p.ProbeNow(sctx, sessionID)
+		p.probeIfDue(sctx, sessionID, true)
 		ticker := time.NewTicker(p.interval)
 		defer ticker.Stop()
 		for {
@@ -225,7 +228,7 @@ func (p *HealthCheckProber) Start(ctx context.Context, sessionID string) {
 			case <-sctx.Done():
 				return
 			case <-ticker.C:
-				p.ProbeNow(sctx, sessionID)
+				p.probeIfDue(sctx, sessionID, false)
 			}
 		}
 	}()
@@ -240,6 +243,7 @@ func (p *HealthCheckProber) Stop(sessionID string) {
 		delete(p.cancels, sessionID)
 	}
 	delete(p.statuses, sessionID)
+	delete(p.lastProbed, sessionID)
 	p.mu.Unlock()
 }
 
@@ -258,6 +262,7 @@ func (p *HealthCheckProber) StopAll() {
 		delete(p.cancels, sid)
 	}
 	p.statuses = make(map[string]map[string]HealthCheckStatus)
+	p.lastProbed = make(map[string]map[string]time.Time)
 	p.mu.Unlock()
 }
 
@@ -285,6 +290,10 @@ func (p *HealthCheckProber) IsHealthy(sessionID, hcID string) (healthy bool, kno
 // ProbeNow synchronously probes every health check belonging to sessionID.
 // If any health check transitions between healthy and unhealthy, it triggers Service.notifyChange.
 func (p *HealthCheckProber) ProbeNow(ctx context.Context, sessionID string) {
+	p.probeIfDue(ctx, sessionID, true)
+}
+
+func (p *HealthCheckProber) probeIfDue(ctx context.Context, sessionID string, force bool) {
 	if p.svc == nil || p.svc.ec2Store == nil || sessionID == "" {
 		return
 	}
@@ -301,7 +310,8 @@ func (p *HealthCheckProber) ProbeNow(ctx context.Context, sessionID string) {
 	if err != nil {
 		return
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
+	nowTime := time.Now().UTC()
+	now := nowTime.Format(time.RFC3339)
 	activeIDs := make(map[string]bool, len(hcs))
 	changed := false
 	type hcChange struct{ acct string }
@@ -312,6 +322,14 @@ func (p *HealthCheckProber) ProbeNow(ctx context.Context, sessionID string) {
 			return
 		}
 		activeIDs[hc.ID] = true
+		if !force && hc.RequestInterval > 0 {
+			p.mu.RLock()
+			lp := p.lastProbed[sessionID][hc.ID]
+			p.mu.RUnlock()
+			if !lp.IsZero() && nowTime.Sub(lp) < time.Duration(hc.RequestInterval)*time.Second {
+				continue
+			}
+		}
 		ok, msg := p.probeOne(ctx, hc)
 		thresh := hc.FailureThreshold
 		if thresh <= 0 {
@@ -328,6 +346,12 @@ func (p *HealthCheckProber) ProbeNow(ctx context.Context, sessionID string) {
 			sm = make(map[string]HealthCheckStatus)
 			p.statuses[sessionID] = sm
 		}
+		lpm := p.lastProbed[sessionID]
+		if lpm == nil {
+			lpm = make(map[string]time.Time)
+			p.lastProbed[sessionID] = lpm
+		}
+		lpm[hc.ID] = nowTime
 		prev, hadPrev := sm[hc.ID]
 		next := HealthCheckStatus{
 			CheckedTime: now,
@@ -371,6 +395,13 @@ func (p *HealthCheckProber) ProbeNow(ctx context.Context, sessionID string) {
 		for id := range sm {
 			if !activeIDs[id] {
 				delete(sm, id)
+			}
+		}
+	}
+	if lpm := p.lastProbed[sessionID]; lpm != nil {
+		for id := range lpm {
+			if !activeIDs[id] {
+				delete(lpm, id)
 			}
 		}
 	}
@@ -459,7 +490,11 @@ func (p *HealthCheckProber) probeOne(ctx context.Context, hc HealthCheck) (bool,
 		if err != nil {
 			ok, msg = false, err.Error()
 		} else {
-			ok, msg = p.probeHTTP(ctx, "http", dialIP, origHost, port, hc.ResourcePath)
+			matchStr := ""
+			if hcType == "HTTP_STR_MATCH" {
+				matchStr = hc.SearchString
+			}
+			ok, msg = p.probeHTTP(ctx, "http", dialIP, origHost, port, hc.ResourcePath, matchStr)
 		}
 	case "HTTPS", "HTTPS_STR_MATCH":
 		if port <= 0 {
@@ -472,7 +507,11 @@ func (p *HealthCheckProber) probeOne(ctx context.Context, hc HealthCheck) (bool,
 		if err != nil {
 			ok, msg = false, err.Error()
 		} else {
-			ok, msg = p.probeHTTP(ctx, "https", dialIP, origHost, port, hc.ResourcePath)
+			matchStr := ""
+			if hcType == "HTTPS_STR_MATCH" {
+				matchStr = hc.SearchString
+			}
+			ok, msg = p.probeHTTP(ctx, "https", dialIP, origHost, port, hc.ResourcePath, matchStr)
 		}
 	case "TCP":
 		if port <= 0 {
@@ -510,7 +549,7 @@ func (p *HealthCheckProber) probeOne(ctx context.Context, hc HealthCheck) (bool,
 	return ok, msg
 }
 
-func (p *HealthCheckProber) probeHTTP(ctx context.Context, scheme, dialIP, origHost string, port int, resourcePath string) (bool, string) {
+func (p *HealthCheckProber) probeHTTP(ctx context.Context, scheme, dialIP, origHost string, port int, resourcePath, searchString string) (bool, string) {
 	path := strings.TrimSpace(resourcePath)
 	if path == "" {
 		path = "/"
@@ -551,9 +590,20 @@ func (p *HealthCheckProber) probeHTTP(ctx context.Context, scheme, dialIP, origH
 	if err != nil {
 		return false, err.Error()
 	}
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-		return true, fmt.Sprintf("HTTP Status Code %d, %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return false, fmt.Sprintf("HTTP Status Code %d, %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
-	return false, fmt.Sprintf("HTTP Status Code %d, %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	if searchString != "" {
+		const maxSearchBytes = 512 << 10
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSearchBytes))
+		if readErr != nil {
+			return false, readErr.Error()
+		}
+		if !strings.Contains(string(body), searchString) {
+			return false, fmt.Sprintf("HTTP Status Code %d, search string not found", resp.StatusCode)
+		}
+		return true, fmt.Sprintf("HTTP Status Code %d, search string matched", resp.StatusCode)
+	}
+	return true, fmt.Sprintf("HTTP Status Code %d, %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 }

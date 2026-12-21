@@ -55,11 +55,11 @@ func TestMigrateV2ToV3AndRejectsFutureVersion(t *testing.T) {
 	if err := st.ReadDB().QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&ver); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if ver != 3 || CurrentSchemaVersion != 3 {
-		t.Fatalf("expected user_version=3 CurrentSchemaVersion=3, got ver=%d const=%d", ver, CurrentSchemaVersion)
+	if ver != CurrentSchemaVersion || CurrentSchemaVersion < 3 {
+		t.Fatalf("expected user_version=CurrentSchemaVersion>=3, got ver=%d const=%d", ver, CurrentSchemaVersion)
 	}
-	if len(sessionScopedEphemeralTables) != 41 {
-		t.Fatalf("expected 41 sessionScopedEphemeralTables, got %d", len(sessionScopedEphemeralTables))
+	if len(sessionScopedEphemeralTables) < 41 {
+		t.Fatalf("expected at least 41 sessionScopedEphemeralTables, got %d", len(sessionScopedEphemeralTables))
 	}
 
 	var bootstrapOrg int

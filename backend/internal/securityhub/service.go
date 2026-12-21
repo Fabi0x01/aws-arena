@@ -37,6 +37,35 @@ func (s *Service) SetExtraCheck(fn func(context.Context, string, string, string)
 
 func (s *Service) Store() *Store { return s.store }
 
+type stringFilter struct {
+	Value      string `json:"Value"`
+	Comparison string `json:"Comparison"`
+}
+
+func matchStrFilters(filters []stringFilter, val string) bool {
+	if len(filters) == 0 {
+		return true
+	}
+	for _, fl := range filters {
+		cmp := strings.ToUpper(strings.TrimSpace(fl.Comparison))
+		switch cmp {
+		case "", "EQUALS":
+			if strings.EqualFold(val, fl.Value) {
+				return true
+			}
+		case "NOT_EQUALS":
+			if !strings.EqualFold(val, fl.Value) {
+				return true
+			}
+		case "PREFIX":
+			if strings.HasPrefix(strings.ToLower(val), strings.ToLower(fl.Value)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
@@ -93,6 +122,23 @@ func (s *Service) controlStatuses(ctx context.Context, sid, acct, reg string) ma
 
 func (s *Service) allFindings(ctx context.Context, sid, acct, reg string) []Finding {
 	ctrls := s.controlStatuses(ctx, sid, acct, reg)
+	enabledStds := map[string]bool{}
+	if rows, err := s.store.List(ctx, sid, acct, reg, "standard"); err == nil {
+		for _, row := range rows {
+			var sub StandardSubscription
+			if json.Unmarshal(row, &sub) == nil && strings.EqualFold(sub.StandardsStatus, "READY") {
+				if sub.StandardsArn == FSBPStandardARN {
+					enabledStds["fsbp"] = true
+				} else if sub.StandardsArn == CISStandardARN {
+					enabledStds["cis"] = true
+				}
+			}
+		}
+	}
+	ctrlStd := map[string]string{}
+	for _, c := range BuiltInControls() {
+		ctrlStd[c.ID] = c.Standard
+	}
 	raw := evaluateLiveControls(ctx, s.db, s.iamStore, s.eval, sid, acct, reg, s.extraCheck)
 
 	overrides := map[string]struct {
@@ -117,6 +163,9 @@ func (s *Service) allFindings(ctx context.Context, sid, acct, reg string) []Find
 
 	out := make([]Finding, 0, len(raw))
 	for _, f := range raw {
+		if std, ok := ctrlStd[f.GeneratorId]; ok && !enabledStds[std] {
+			continue
+		}
 		if cs, ok := ctrls[f.GeneratorId]; ok && strings.EqualFold(cs.ControlStatus, "DISABLED") {
 			continue
 		}
@@ -368,7 +417,58 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 		if _, ok := s.requireEnabled(w, ctx, caller.SessionID, caller.AccountID, reg); !ok {
 			return true
 		}
-		findings := s.allFindings(ctx, caller.SessionID, caller.AccountID, reg)
+		var req struct {
+			Filters struct {
+				SeverityLabel    []stringFilter `json:"SeverityLabel"`
+				ComplianceStatus []stringFilter `json:"ComplianceStatus"`
+				WorkflowStatus   []stringFilter `json:"WorkflowStatus"`
+				GeneratorId      []stringFilter `json:"GeneratorId"`
+				ResourceType     []stringFilter `json:"ResourceType"`
+				ResourceId       []stringFilter `json:"ResourceId"`
+				RecordState      []stringFilter `json:"RecordState"`
+			} `json:"Filters"`
+			MaxResults int `json:"MaxResults"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		all := s.allFindings(ctx, caller.SessionID, caller.AccountID, reg)
+		findings := make([]Finding, 0, len(all))
+		for _, f := range all {
+			if !matchStrFilters(req.Filters.SeverityLabel, f.Severity.Label) ||
+				!matchStrFilters(req.Filters.ComplianceStatus, f.Compliance.Status) ||
+				!matchStrFilters(req.Filters.WorkflowStatus, f.Workflow.Status) ||
+				!matchStrFilters(req.Filters.GeneratorId, f.GeneratorId) ||
+				!matchStrFilters(req.Filters.RecordState, f.RecordState) {
+				continue
+			}
+			if len(req.Filters.ResourceType) > 0 {
+				okRes := false
+				for _, res := range f.Resources {
+					if matchStrFilters(req.Filters.ResourceType, res.Type) {
+						okRes = true
+						break
+					}
+				}
+				if !okRes {
+					continue
+				}
+			}
+			if len(req.Filters.ResourceId) > 0 {
+				okRes := false
+				for _, res := range f.Resources {
+					if matchStrFilters(req.Filters.ResourceId, res.ID) {
+						okRes = true
+						break
+					}
+				}
+				if !okRes {
+					continue
+				}
+			}
+			findings = append(findings, f)
+			if req.MaxResults > 0 && len(findings) >= req.MaxResults {
+				break
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"Findings": findings})
 		return true
 

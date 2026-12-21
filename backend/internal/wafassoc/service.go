@@ -37,6 +37,9 @@ type Service struct {
 
 	regexMu    sync.RWMutex
 	regexCache map[string]cachedRegex
+
+	sampleMu sync.Mutex
+	samples  map[string][]SampledHTTPRequest
 }
 
 func NewService(ec2Store *ec2cp.Store) *Service {
@@ -46,6 +49,7 @@ func NewService(ec2Store *ec2cp.Store) *Service {
 		aclCache:    make(map[string]cachedACL),
 		rateWindows: make(map[string]rateBucket),
 		regexCache:  make(map[string]cachedRegex),
+		samples:     make(map[string][]SampledHTTPRequest),
 	}
 }
 
@@ -215,6 +219,21 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"WebACL": map[string]any{"ARN": existing.WebACLARN}})
+		return true
+
+	case "GetSampledRequests":
+		var req struct {
+			WebAclArn  string `json:"WebAclArn"`
+			MaxItems   int    `json:"MaxItems"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		list := s.getSampledRequests(sid, req.WebAclArn, req.MaxItems)
+		now := float64(time.Now().UTC().Unix())
+		writeJSON(w, http.StatusOK, map[string]any{
+			"SampledRequests": list,
+			"PopulationSize":  len(list),
+			"TimeWindow":      map[string]float64{"StartTime": now - 3600, "EndTime": now},
+		})
 		return true
 	}
 	return false
