@@ -1674,3 +1674,374 @@
 .aws-console-footer-link:hover {
   text-decoration: underline;
 }
+
+/* AWS Access Portal (*.awsapps.com/start) Visual Refresh styles */
+.aws-portal-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--color-background-layout-main-795633, #f2f3f3);
+  color: var(--color-text-body-default-b2us04, #0f141a);
+  font-family: "Amazon Ember", "Helvetica Neue", Roboto, Arial, sans-serif;
+}
+
+.aws-portal-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 1002;
+  min-height: 48px;
+  padding: 6px 20px;
+  background-color: #0f141a;
+  border-bottom: 1px solid #2a3441;
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  box-sizing: border-box;
+}
+
+.aws-portal-topbar-left,
+.aws-portal-topbar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.aws-portal-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: #ffffff;
+}
+
+.aws-portal-url-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #354150;
+  background-color: #161d26;
+  color: #d1d5db;
+  font-size: 11px;
+}
+
+.aws-portal-container {
+  flex: 1;
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 24px 24px 40px;
+  box-sizing: border-box;
+}
+
+.aws-portal-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border-divider-default-diwd4w, #d5dbdb);
+  background-color: var(--color-background-cell-shaded-twxsbz, #f6f6f9);
+}
+
+[data-arena-theme="dark"] .aws-portal-subtabs {
+  border-color: var(--color-border-divider-default-diwd4w, #354150);
+  background-color: var(--color-background-cell-shaded-twxsbz, #131920);
+}
+
+.aws-portal-subtab {
+  border: none;
+  background: transparent;
+  color: var(--color-text-body-secondary-66ygbb, #414d5c);
+  border-radius: 6px;
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.aws-portal-subtab:hover {
+  color: var(--color-text-body-default-b2us04, #0f141a);
+}
+
+[data-arena-theme="dark"] .aws-portal-subtab {
+  color: var(--color-text-body-secondary-66ygbb, #b6bec9);
+}
+
+[data-arena-theme="dark"] .aws-portal-subtab:hover {
+  color: #ffffff;
+}
+
+.aws-portal-subtab.active {
+  background-color: var(--color-background-container-content-mjfil9, #ffffff);
+  color: #0972d3;
+  box-shadow: 0 1px 2px rgba(0, 7, 22, 0.12);
+}
+
+[data-arena-theme="dark"] .aws-portal-subtab.active {
+  background-color: var(--color-background-container-content-mjfil9, #1f2937);
+  color: #539fe5;
+}
+
+.aws-portal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.aws-portal-list {
+  border: 1px solid var(--color-border-divider-default-diwd4w, #d5dbdb);
+  border-radius: 12px;
+  background-color: var(--color-background-container-content-mjfil9, #ffffff);
+  overflow: hidden;
+  box-shadow: 0 1px 3px rgba(0, 7, 22, 0.06);
+}
+
+[data-arena-theme="dark"] .aws-portal-list {
+  border-color: var(--color-border-divider-default-diwd4w, #354150);
+  background-color: var(--color-background-container-content-mjfil9, #161d26);
+  box-shadow: none;
+}
+
+.aws-portal-acct-item + .aws-portal-acct-item {
+  border-top: 1px solid var(--color-border-divider-default-diwd4w, #eaeded);
+}
+
+[data-arena-theme="dark"] .aws-portal-acct-item + .aws-portal-acct-item {
+  border-top-color: var(--color-border-divider-default-diwd4w, #2a3441);
+}
+
+.aws-portal-acct-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 16px;
+  transition: background-color 0.12s ease;
+}
+
+.aws-portal-acct-header:hover {
+  background-color: var(--color-background-dropdown-item-hover-pvfsrg, rgba(0, 108, 224, 0.04));
+}
+
+[data-arena-theme="dark"] .aws-portal-acct-header:hover {
+  background-color: var(--color-background-dropdown-item-hover-pvfsrg, rgba(83, 159, 229, 0.07));
+}
+
+.aws-portal-acct-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 240px;
+  flex: 1 1 360px;
+}
+
+.aws-portal-acct-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-body-secondary-66ygbb, #414d5c);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.15s ease, background-color 0.12s ease;
+}
+
+.aws-portal-acct-toggle:hover {
+  background-color: var(--color-background-cell-shaded-twxsbz, #f0f2f4);
+}
+
+[data-arena-theme="dark"] .aws-portal-acct-toggle {
+  color: var(--color-text-body-secondary-66ygbb, #b6bec9);
+}
+
+[data-arena-theme="dark"] .aws-portal-acct-toggle:hover {
+  background-color: #232f3e;
+}
+
+.aws-portal-acct-toggle svg {
+  transition: transform 0.15s ease;
+}
+
+.aws-portal-acct-toggle.expanded svg {
+  transform: rotate(90deg);
+}
+
+.aws-portal-acct-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #232f3e 0%, #37475a 100%);
+  border: 1px solid rgba(255, 153, 0, 0.35);
+  color: #ff9900;
+  flex-shrink: 0;
+}
+
+.aws-portal-acct-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.aws-portal-acct-title {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: inherit;
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  padding: 0;
+  text-align: left;
+}
+
+.aws-portal-acct-title:hover {
+  color: #0972d3;
+  text-decoration: underline;
+}
+
+[data-arena-theme="dark"] .aws-portal-acct-title:hover {
+  color: #539fe5;
+}
+
+.aws-portal-acct-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--color-text-body-secondary-66ygbb, #5f6b7a);
+}
+
+[data-arena-theme="dark"] .aws-portal-acct-meta {
+  color: var(--color-text-body-secondary-66ygbb, #9ba7b6);
+}
+
+.aws-portal-acct-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.aws-portal-roles-wrap {
+  padding: 0 16px 14px 56px;
+}
+
+.aws-portal-roles-tree {
+  border-left: 2px solid var(--color-border-divider-default-diwd4w, #d5dbdb);
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+[data-arena-theme="dark"] .aws-portal-roles-tree {
+  border-left-color: var(--color-border-divider-default-diwd4w, #354150);
+}
+
+.aws-portal-scp-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 0 6px;
+}
+
+.aws-portal-role-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--color-border-divider-default-diwd4w, #eaeded);
+  border-radius: 6px;
+  background-color: var(--color-background-cell-shaded-twxsbz, #fafafa);
+  transition: background-color 0.12s ease;
+}
+
+.aws-portal-role-row:first-of-type {
+  border-top: 1px solid var(--color-border-divider-default-diwd4w, #eaeded);
+}
+
+.aws-portal-role-row:hover {
+  background-color: var(--color-background-dropdown-item-hover-pvfsrg, rgba(0, 108, 224, 0.05));
+}
+
+[data-arena-theme="dark"] .aws-portal-role-row {
+  border-top-color: var(--color-border-divider-default-diwd4w, #2a3441);
+  background-color: var(--color-background-cell-shaded-twxsbz, #1c2530);
+}
+
+[data-arena-theme="dark"] .aws-portal-role-row:hover {
+  background-color: var(--color-background-dropdown-item-hover-pvfsrg, rgba(83, 159, 229, 0.09));
+}
+
+.aws-portal-role-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.aws-portal-role-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.aws-portal-role-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.aws-portal-action-divider {
+  width: 1px;
+  height: 18px;
+  background-color: var(--color-border-divider-default-diwd4w, #c6c6cd);
+}
+
+[data-arena-theme="dark"] .aws-portal-action-divider {
+  background-color: var(--color-border-divider-default-diwd4w, #414d5c);
+}
+
+.aws-portal-code-block {
+  background-color: var(--color-background-container-header-a7f1q7, #f4f4f6);
+  color: var(--color-text-body-default-b2us04, #0f141a);
+  border: 1px solid var(--color-border-divider-default-diwd4w, #d5dbdb);
+  padding: 12px;
+  border-radius: 6px;
+  overflow-x: auto;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+[data-arena-theme="dark"] .aws-portal-code-block {
+  background-color: #0f141a;
+  color: #e9ebed;
+  border-color: #354150;
+}

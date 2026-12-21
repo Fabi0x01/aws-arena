@@ -63,11 +63,14 @@
 - `All services` directory (`data-testid="all-services-directory"`) with search input **and** category filter pills (`All`, plus active catalog categories) with star toggle per service.
 
 ### B. AWS Access Portal (`AccessPortalPage.tsx`)
-- Uses Cloudscape design tokens (`colorBackgroundLayoutMain`, `colorBackgroundContainerContent`, `colorBorderDividerDefault`, `colorBackgroundContainerHeader`) for seamless Light & Dark mode rendering.
-- Two `<Tabs>`:
-  - `AWS Account`: search input, OU quick-filter pills (`All OUs` + unique `ou_path` values), `Expand all` / `Collapse all` buttons, controlled `ExpandableSection` per account with `<AwsCopyableValue>` for Account ID, SCP badges, and `Access keys` / `Management console` actions.
-  - `Shortcuts`: quick-launch cards to `Console Home`, `Organizations`, `Control Tower`, `IAM Identity Center`, `CloudTrail Event History`, and `Unified Settings`.
-- `Get credentials` modal uses `<AwsCopyableValue>` for `Principal ARN` and token-styled code blocks.
+- Mirrors the real AWS Access Portal (`*.awsapps.com/start` Cloudscape Visual Refresh) using Light/Dark design tokens and dedicated `.aws-portal-*` styles in `console-chrome.css`.
+- Sticky dark top bar with Arena Cube mark, copyable IAM Identity Center start URL pill, Org/Control Tower badges, quick links (`Organizations`, `Control Tower`, `IAM Identity Center`), theme toggle, Settings link, and user badge.
+- Three `<Tabs>`:
+  - `Accounts`: `All accounts (N)` / `Favorites (M)` segmented switcher (persisted in `localStorage`), Sort selector (`Account name (A–Z)` / `Z–A` / `Account ID` / `OU path`), `Expand all` / `Collapse all`, search input, OU quick-filter pills (`All OUs` + unique `ou_path` values), and a single unified card container (`.aws-portal-list`) with hairline dividers, expand/collapse chevron, favorite star toggle, AWS Account glyph, `${name} (${id})`, copyable Account ID, status indicator, role count, and indented tree of SCP badges + role rows (`Access keys` / `Management console`).
+  - `Applications`: Cloudscape `<Cards>` launcher grid with `<ServiceIcon>` tiles for AWS Management Console, Organizations, Control Tower, IAM Identity Center, CloudTrail, and Security Hub.
+  - `Shortcuts`: quick-launch cards to `Console Home`, `Organizations`, `Control Tower`, `IAM Identity Center`, `CloudTrail Event history`, and `Unified Settings`.
+- `Get credentials` modal with OS-tabbed shell formats (`macOS and Linux`, `Windows command prompt`, `PowerShell`), `Option 3: Individual credential values` expandable section (`AwsCopyableValue`), `KeyValuePairs` header summary (`Principal ARN` & expiration), and token-styled code blocks.
+- Subtle portal footer matching `ConsoleShell`.
 
 ### C. Unified Settings (`UnifiedSettingsPage.tsx`)
 - `Header variant="h1"` with `<AwsInfoLink service="settings" view={activeTabId} />`.

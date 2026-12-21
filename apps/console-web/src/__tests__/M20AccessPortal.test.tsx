@@ -137,16 +137,18 @@ describe("M20 AWS Access Portal", () => {
     expect(screen.getByText("DenyLeaveOrg")).toBeInTheDocument();
     expect(screen.getByText("Governed · 3 controls")).toBeInTheDocument();
 
-    // Access keys modal
-    const accessKeyButtons = screen.getAllByRole("button", { name: /access keys/i });
-    fireEvent.click(accessKeyButtons[1]);
+    // Access keys modal (scoped to Audit account row regardless of sort order)
+    const auditItem = (await screen.findByText(/Audit \(222222222222\)/)).closest('[role="listitem"]') as HTMLElement;
+    const accessKeyButtons = auditItem.querySelectorAll("button");
+    const auditAccessKeyBtn = Array.from(accessKeyButtons).find((b) => /access keys/i.test(b.textContent || ""))!;
+    fireEvent.click(auditAccessKeyBtn);
     const keyMatches = await screen.findAllByText(/ASIATEMP123/);
     expect(keyMatches.length).toBeGreaterThanOrEqual(2);
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
     // Management console button switches role and navigates to #home
-    const mgmtConsoleButtons = screen.getAllByRole("button", { name: /management console/i });
-    fireEvent.click(mgmtConsoleButtons[1]);
+    const auditConsoleBtn = Array.from(auditItem.querySelectorAll("button")).find((b) => /management console/i.test(b.textContent || ""))!;
+    fireEvent.click(auditConsoleBtn);
     await waitFor(() => expect(switchRoleBodies.length).toBe(1));
     expect(switchRoleBodies[0].from_management).toBe(true);
     expect(window.location.hash).toBe("#home");

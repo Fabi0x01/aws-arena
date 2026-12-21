@@ -257,6 +257,105 @@ describe("M22 Chrome, Home, Access Portal & Unified Settings", () => {
     expect(screen.getByText("Unified Settings")).toBeInTheDocument();
   });
 
+  it("supports AccessPortalPage favorites, sorting, Applications tab, and OS-tabbed Get credentials modal", async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/console/preferences")) return makeJson(BASE_PREFS);
+      if (url.includes("/api/console/access-portal/credentials") && init?.method === "POST") {
+        return makeJson({
+          account_id: "222222222222",
+          principal_arn: "arn:aws:sts::222222222222:assumed-role/ReadOnly/access-portal",
+          access_key_id: "ASIAKEY999",
+          secret_access_key: "SECKEY999",
+          session_token: "TOK999",
+          cli_env: "export AWS_ACCESS_KEY_ID=ASIAKEY999\nexport AWS_SECRET_ACCESS_KEY=SECKEY999",
+          credentials_ini: "[arena-222222222222]\naws_access_key_id = ASIAKEY999\n",
+        });
+      }
+      if (url.includes("/api/console/access-portal")) {
+        return makeJson({
+          organization: { id: "o-m22", master_account_id: "111111111111" },
+          identity_store_id: "d-arena123",
+          portal_user: "arena-admin",
+          landing_zone: { status: "ACTIVE", regions: ["us-east-1"] },
+          accounts: [
+            {
+              id: "111111111111",
+              name: "Alpha",
+              email: "alpha@arena.local",
+              status: "ACTIVE",
+              ou_path: "Root",
+              control_tower_governed: true,
+              enabled_controls_count: 1,
+              scps: [],
+              profiles: [
+                { role_name: "ArenaAdmin", display_name: "ArenaAdmin", role_arn: "arn:aws:iam::111111111111:role/ArenaAdmin", source: "management" },
+              ],
+            },
+            {
+              id: "222222222222",
+              name: "Zulu",
+              email: "zulu@arena.local",
+              status: "ACTIVE",
+              ou_path: "Root / Security",
+              control_tower_governed: true,
+              enabled_controls_count: 2,
+              scps: [],
+              profiles: [
+                { role_name: "ReadOnly", display_name: "ReadOnly", role_arn: "arn:aws:iam::222222222222:role/ReadOnly", source: "sso" },
+              ],
+            },
+          ],
+        });
+      }
+      return makeJson({});
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ConsoleProvider regions={TEST_SESSION.regions}>
+          <AccessPortalPage session={TEST_SESSION} onRoleChanged={() => {}} />
+        </ConsoleProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Alpha (111111111111)")).toBeInTheDocument();
+    expect(screen.getByText("Zulu (222222222222)")).toBeInTheDocument();
+    expect(screen.getAllByText("https://d-arena123.awsapps.com/start").length).toBeGreaterThanOrEqual(1);
+
+    // Sort Z-A
+    const sortTrigger = screen.getByRole("button", { name: /Sort accounts/i });
+    fireEvent.mouseDown(sortTrigger);
+    const zaOption = await screen.findByRole("option", { name: "Account name (Z–A)" });
+    fireEvent.mouseUp(zaOption);
+    fireEvent.click(zaOption);
+    const items = screen.getAllByRole("listitem");
+    expect(items[0]).toHaveTextContent("Zulu (222222222222)");
+    expect(items[1]).toHaveTextContent("Alpha (111111111111)");
+
+    // Star Zulu and filter Favorites
+    fireEvent.click(screen.getByRole("button", { name: "Add Zulu to favorites" }));
+    fireEvent.click(screen.getByRole("button", { name: "Favorites (1)" }));
+    expect(screen.getByText("Zulu (222222222222)")).toBeInTheDocument();
+    expect(screen.queryByText("Alpha (111111111111)")).not.toBeInTheDocument();
+
+    // Open Access keys modal and switch OS tabs
+    fireEvent.click(screen.getByRole("button", { name: /access keys/i }));
+    const dlg = await screen.findByRole("dialog", { name: /Get credentials for Zulu/i });
+    expect(within(dlg).getByText(/export AWS_ACCESS_KEY_ID=ASIAKEY999/)).toBeInTheDocument();
+    fireEvent.click(within(dlg).getByRole("tab", { name: "Windows command prompt" }));
+    expect(within(dlg).getByText(/SET AWS_ACCESS_KEY_ID=ASIAKEY999/)).toBeInTheDocument();
+    fireEvent.click(within(dlg).getByRole("tab", { name: "PowerShell" }));
+    expect(within(dlg).getByText(/\$Env:AWS_ACCESS_KEY_ID="ASIAKEY999"/)).toBeInTheDocument();
+    fireEvent.click(within(dlg).getByRole("button", { name: "Close" }));
+
+    // Applications tab
+    fireEvent.click(screen.getByRole("tab", { name: "Applications" }));
+    expect(screen.getByText("AWS Management Console")).toBeInTheDocument();
+    expect(screen.getByText("AWS Security Hub")).toBeInTheDocument();
+  });
+
   it("filters UnifiedSettingsPage region visibility and restores hidden regions with Show all", async () => {
     window.location.hash = "#settings/account";
     render(
