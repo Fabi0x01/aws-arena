@@ -46,6 +46,7 @@ import {
 } from "../components/aws";
 import { useConsole, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+import { EksCreateClusterWizard } from "./eks/EksCreateClusterWizard";
 
 const EKS_POLICIES = [
   { label: "AmazonEKSClusterAdminPolicy", value: "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy" },
@@ -63,8 +64,9 @@ const MANAGED_ADDONS = [
 
 export function EKSPage() {
   const qc = useQueryClient();
-  const { route, activeRegion, notifySuccess, notifyError } = useConsole();
-  useLayoutContentType("table");
+  const { route, navigate, activeRegion, notifySuccess, notifyError } = useConsole();
+  const view = route.view || "clusters";
+  useLayoutContentType(view === "overview" ? "default" : "table");
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["eks-overview", activeRegion],
     queryFn: () => fetchEKSOverview(activeRegion),
@@ -175,12 +177,6 @@ export function EKSPage() {
   });
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [version, setVersion] = useState("1.32");
-  const [roleArn, setRoleArn] = useState("");
-  const [subnets, setSubnets] = useState("");
-  const [sgs, setSGs] = useState("");
-  const [bootstrapAdmin, setBootstrapAdmin] = useState(true);
 
   const [updClusterOpen, setUpdClusterOpen] = useState(false);
   const [updVersion, setUpdVersion] = useState("1.32");
@@ -231,6 +227,102 @@ export function EKSPage() {
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["eks-overview"] });
 
+  const allNodegroups = data?.nodegroups ?? [];
+  const allAddons = data?.addons ?? [];
+  const allEntries = data?.access_entries ?? [];
+
+  const ngCols = useMemo<AwsColumnDef<EKSNodegroup>[]>(
+    () => [
+      { id: "name", header: "Node group name", alwaysVisible: true, sortValue: (n) => n.nodegroupName, cell: (n) => n.nodegroupName },
+      { id: "cluster", header: "Cluster", sortValue: (n) => n.clusterName, cell: (n) => <Link onFollow={() => { const match = clusters.find((c) => c.name === n.clusterName); if (match) clusterCol.setSelectedItems([match]); navigate("eks", "clusters", n.clusterName); }}>{n.clusterName}</Link> },
+      { id: "ver", header: "Version", sortValue: (n) => n.version || "", cell: (n) => n.version || "—" },
+      { id: "status", header: "Status", sortValue: (n) => n.status || "", cell: (n) => <StatusIndicator type="success">{n.status}</StatusIndicator> },
+      { id: "scale", header: "Desired / Min / Max", cell: (n) => `${n.scalingConfig?.desiredSize ?? 1} / ${n.scalingConfig?.minSize ?? 1} / ${n.scalingConfig?.maxSize ?? 2}` },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [clusters, navigate],
+  );
+  const globalNgCol = useAwsCollection<EKSNodegroup>({
+    items: allNodegroups,
+    columnDefinitions: ngCols,
+    trackBy: (n) => `${n.clusterName}:${n.nodegroupName}`,
+    storageKey: "eks.all-nodegroups",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter node groups",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Node group name", getValue: (n) => n.nodegroupName },
+      { key: "cluster", propertyLabel: "Cluster", getValue: (n) => n.clusterName },
+      { key: "status", propertyLabel: "Status", getValue: (n) => n.status },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: isLoading,
+    emptyTitle: "No node groups",
+    emptySubtitle: "No managed node groups created yet.",
+    tableLabel: "All EKS node groups",
+  });
+
+  const addonCols = useMemo<AwsColumnDef<EKSAddon>[]>(
+    () => [
+      { id: "name", header: "Add-on", alwaysVisible: true, sortValue: (a) => a.addonName, cell: (a) => a.addonName },
+      { id: "cluster", header: "Cluster", sortValue: (a) => a.clusterName, cell: (a) => <Link onFollow={() => { const match = clusters.find((c) => c.name === a.clusterName); if (match) clusterCol.setSelectedItems([match]); navigate("eks", "clusters", a.clusterName); }}>{a.clusterName}</Link> },
+      { id: "ver", header: "Version", sortValue: (a) => a.addonVersion || "", cell: (a) => a.addonVersion || "—" },
+      { id: "status", header: "Status", sortValue: (a) => a.status || "", cell: (a) => <StatusIndicator type="success">{a.status}</StatusIndicator> },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [clusters, navigate],
+  );
+  const globalAddonCol = useAwsCollection<EKSAddon>({
+    items: allAddons,
+    columnDefinitions: addonCols,
+    trackBy: (a) => `${a.clusterName}:${a.addonName}`,
+    storageKey: "eks.all-addons",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter add-ons",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Add-on", getValue: (a) => a.addonName },
+      { key: "cluster", propertyLabel: "Cluster", getValue: (a) => a.clusterName },
+      { key: "status", propertyLabel: "Status", getValue: (a) => a.status },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: isLoading,
+    emptyTitle: "No add-ons",
+    emptySubtitle: "No managed add-ons installed yet.",
+    tableLabel: "All EKS add-ons",
+  });
+
+  const accessCols = useMemo<AwsColumnDef<EKSAccessEntry>[]>(
+    () => [
+      { id: "principal", header: "Principal ARN", alwaysVisible: true, sortValue: (e) => e.principalArn, cell: (e) => <AwsCopyableValue value={e.principalArn} copyLabel="Principal ARN" /> },
+      { id: "cluster", header: "Cluster", sortValue: (e) => e.clusterName, cell: (e) => <Link onFollow={() => { const match = clusters.find((c) => c.name === e.clusterName); if (match) clusterCol.setSelectedItems([match]); navigate("eks", "clusters", e.clusterName); }}>{e.clusterName}</Link> },
+      { id: "user", header: "Username", sortValue: (e) => e.username || "", cell: (e) => e.username || "—" },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [clusters, navigate],
+  );
+  const globalAccessCol = useAwsCollection<EKSAccessEntry>({
+    items: allEntries,
+    columnDefinitions: accessCols,
+    trackBy: (e) => `${e.clusterName}:${e.principalArn}`,
+    storageKey: "eks.all-access",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter access entries",
+    filteringProperties: [
+      { key: "principal", propertyLabel: "Principal ARN", getValue: (e) => e.principalArn },
+      { key: "cluster", propertyLabel: "Cluster", getValue: (e) => e.clusterName },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: isLoading,
+    emptyTitle: "No access entries",
+    emptySubtitle: "No IAM access entries configured yet.",
+    tableLabel: "All EKS access entries",
+  });
+
   const loadPodLogs = async (ns: string, pod: string, tailStr: string) => {
     if (!activeCluster) return;
     const reqId = ++podLogsReqRef.current;
@@ -244,33 +336,6 @@ export function EKSPage() {
     } catch (e) {
       if (podLogsReqRef.current !== reqId) return;
       setPodLogsModal({ open: true, ns, pod, tail: tailStr, logs: String(e), loading: false });
-    }
-  };
-
-  const handleCreateCluster = async () => {
-    setBusy(true);
-    try {
-      await awsRest("eks", "CreateCluster", "POST", "/clusters", {
-        body: {
-          name: name.trim(),
-          version: version.trim() || "1.32",
-          roleArn: roleArn.trim(),
-          resourcesVpcConfig: {
-            subnetIds: subnets.split(",").map((s) => s.trim()).filter(Boolean),
-            securityGroupIds: sgs.split(",").map((s) => s.trim()).filter(Boolean),
-          },
-          accessConfig: { bootstrapClusterCreatorAdminPermissions: bootstrapAdmin },
-        },
-        region: activeRegion,
-      });
-      notifySuccess(`Created EKS cluster ${name.trim()}`);
-      setName("");
-      setCreateOpen(false);
-      await refresh();
-    } catch (e) {
-      notifyError("CreateCluster failed", String(e));
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -359,6 +424,126 @@ export function EKSPage() {
   const updateCmd = activeCluster
     ? `aws --endpoint-url http://127.0.0.1:4566 eks update-kubeconfig --name ${activeCluster.name} --region ${activeRegion}`
     : "";
+
+  if (createOpen || view === "create") {
+    return (
+      <EksCreateClusterWizard
+        onCancel={() => {
+          setCreateOpen(false);
+          if (view === "create") navigate("eks", "clusters");
+        }}
+        onCreated={async () => {
+          setCreateOpen(false);
+          await refresh();
+          navigate("eks", "clusters");
+        }}
+      />
+    );
+  }
+
+  if (view === "overview") {
+    return (
+      <SpaceBetween size="l">
+        <AccessDeniedAlert error={error} errors={data?.errors} />
+        <Header
+          variant="h1"
+          info={<AwsInfoLink service="eks" view="overview" />}
+          description="Monitor Kubernetes clusters, managed node groups, add-ons, and IAM access entries."
+          actions={
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button iconName="refresh" ariaLabel="Refresh overview" onClick={() => refetch()} />
+              <Button variant="primary" onClick={() => setCreateOpen(true)}>
+                Create cluster
+              </Button>
+            </SpaceBetween>
+          }
+        >
+          <span className="aws-page-title-wrap"><ServiceIcon id="eks" size="md" /><span>Amazon EKS Overview</span></span>
+        </Header>
+
+        <Container header={<Header variant="h2">Resource summary</Header>}>
+          <ColumnLayout columns={4} variant="text-grid">
+            <div><Box variant="awsui-key-label">Clusters</Box><Link fontSize="heading-xl" onFollow={() => navigate("eks", "clusters")}>{clusters.length}</Link></div>
+            <div><Box variant="awsui-key-label">Node groups</Box><Link fontSize="heading-xl" onFollow={() => navigate("eks", "nodegroups")}>{allNodegroups.length}</Link></div>
+            <div><Box variant="awsui-key-label">Managed add-ons</Box><Link fontSize="heading-xl" onFollow={() => navigate("eks", "addons")}>{allAddons.length}</Link></div>
+            <div><Box variant="awsui-key-label">Access entries</Box><Link fontSize="heading-xl" onFollow={() => navigate("eks", "access")}>{allEntries.length}</Link></div>
+          </ColumnLayout>
+        </Container>
+
+        <Table<EKSCluster>
+          {...clusterCol.tableProps}
+          stickyHeader={false}
+          header={<Header variant="h2" counter={`(${clusters.length})`}>Clusters</Header>}
+        />
+      </SpaceBetween>
+    );
+  }
+
+  if (view === "nodegroups") {
+    return (
+      <SpaceBetween size="l">
+        <AccessDeniedAlert error={error} errors={data?.errors} />
+        <Table<EKSNodegroup>
+          {...globalNgCol.tableProps}
+          stickyHeader={false}
+          header={
+            <Header
+              variant="h1"
+              counter={globalNgCol.headerCounter}
+              info={<AwsInfoLink service="eks" view="nodegroups" />}
+              actions={<Button iconName="refresh" ariaLabel="Refresh node groups" onClick={() => refetch()} />}
+            >
+              <span className="aws-page-title-wrap"><ServiceIcon id="eks" size="md" /><span>Node groups</span></span>
+            </Header>
+          }
+        />
+      </SpaceBetween>
+    );
+  }
+
+  if (view === "addons") {
+    return (
+      <SpaceBetween size="l">
+        <AccessDeniedAlert error={error} errors={data?.errors} />
+        <Table<EKSAddon>
+          {...globalAddonCol.tableProps}
+          stickyHeader={false}
+          header={
+            <Header
+              variant="h1"
+              counter={globalAddonCol.headerCounter}
+              info={<AwsInfoLink service="eks" view="addons" />}
+              actions={<Button iconName="refresh" ariaLabel="Refresh add-ons" onClick={() => refetch()} />}
+            >
+              <span className="aws-page-title-wrap"><ServiceIcon id="eks" size="md" /><span>Add-ons</span></span>
+            </Header>
+          }
+        />
+      </SpaceBetween>
+    );
+  }
+
+  if (view === "access") {
+    return (
+      <SpaceBetween size="l">
+        <AccessDeniedAlert error={error} errors={data?.errors} />
+        <Table<EKSAccessEntry>
+          {...globalAccessCol.tableProps}
+          stickyHeader={false}
+          header={
+            <Header
+              variant="h1"
+              counter={globalAccessCol.headerCounter}
+              info={<AwsInfoLink service="eks" view="access" />}
+              actions={<Button iconName="refresh" ariaLabel="Refresh access entries" onClick={() => refetch()} />}
+            >
+              <span className="aws-page-title-wrap"><ServiceIcon id="eks" size="md" /><span>Access entries</span></span>
+            </Header>
+          }
+        />
+      </SpaceBetween>
+    );
+  }
 
   return (
     <SpaceBetween size="l">
@@ -505,6 +690,22 @@ export function EKSPage() {
                       },
                     ]}
                     empty={<Box color="text-body-secondary">No node groups attached.</Box>}
+                  />
+                ),
+              },
+              {
+                id: "networking",
+                label: "Networking",
+                content: (
+                  <KeyValuePairs
+                    columns={2}
+                    items={[
+                      { label: "API server endpoint", value: <AwsCopyableValue value={activeCluster.endpoint} copyLabel="Endpoint" /> },
+                      { label: "Public access", value: activeCluster.resourcesVpcConfig?.endpointPublicAccess !== false ? "Enabled" : "Disabled" },
+                      { label: "Private access", value: activeCluster.resourcesVpcConfig?.endpointPrivateAccess ? "Enabled" : "Disabled" },
+                      { label: "Subnets", value: activeCluster.resourcesVpcConfig?.subnetIds?.join(", ") || "—" },
+                      { label: "Security groups", value: activeCluster.resourcesVpcConfig?.securityGroupIds?.join(", ") || "—" },
+                    ]}
                   />
                 ),
               },
@@ -764,33 +965,6 @@ export function EKSPage() {
           />
         </Container>
       )}
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create EKS cluster"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} disabled={!name.trim() || !roleArn.trim()} onClick={handleCreateCluster}>
-                Create cluster
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Cluster name"><Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="demo-eks" /></FormField>
-          <FormField label="Kubernetes version"><Input value={version} onChange={({ detail }) => setVersion(detail.value)} /></FormField>
-          <FormField label="Cluster IAM Role ARN"><Input value={roleArn} onChange={({ detail }) => setRoleArn(detail.value)} placeholder="arn:aws:iam::111111111111:role/ArenaAdmin" /></FormField>
-          <FormField label="Subnet IDs (comma-separated, optional)"><Input value={subnets} onChange={({ detail }) => setSubnets(detail.value)} /></FormField>
-          <FormField label="Security Group IDs (comma-separated, optional)"><Input value={sgs} onChange={({ detail }) => setSGs(detail.value)} /></FormField>
-          <Checkbox checked={bootstrapAdmin} onChange={({ detail }) => setBootstrapAdmin(detail.checked)}>
-            Bootstrap cluster creator with AmazonEKSClusterAdminPolicy
-          </Checkbox>
-        </SpaceBetween>
-      </Modal>
 
       <Modal
         visible={updClusterOpen}

@@ -692,7 +692,17 @@ export const SERVICE_CATALOG: ServiceDef[] = [
     defaultView: "clusters",
     requiredServices: ["eks"],
     sidebar: [
+      { type: "link", text: "Overview", href: "#eks/overview" },
       { type: "link", text: "Clusters", href: "#eks/clusters" },
+      {
+        type: "section",
+        text: "Cluster resources",
+        items: [
+          { type: "link", text: "Node groups", href: "#eks/nodegroups" },
+          { type: "link", text: "Add-ons", href: "#eks/addons" },
+          { type: "link", text: "Access entries", href: "#eks/access" },
+        ],
+      },
     ],
   },
   {
@@ -1171,7 +1181,11 @@ export const FEATURE_SEARCH_INDEX: FeatureSearchItem[] = [
   { serviceId: "ecr", view: "repositories", title: "ECR > Repositories", keywords: "ecr container registry docker image push pull policy" },
   { serviceId: "ecs", view: "clusters", title: "ECS > Clusters", keywords: "ecs cluster service task fargate container" },
   { serviceId: "ecs", view: "task-definitions", title: "ECS > Task definitions", keywords: "ecs task definition json image role awslogs" },
+  { serviceId: "eks", view: "overview", title: "EKS > Overview", keywords: "eks kubernetes dashboard overview summary" },
   { serviceId: "eks", view: "clusters", title: "EKS > Clusters", keywords: "eks kubernetes k8s kind nodegroup access entry kubeconfig" },
+  { serviceId: "eks", view: "nodegroups", title: "EKS > Node groups", keywords: "eks managed node groups compute scaling" },
+  { serviceId: "eks", view: "addons", title: "EKS > Add-ons", keywords: "eks addons coredns vpc-cni kube-proxy ebs csi" },
+  { serviceId: "eks", view: "access", title: "EKS > Access entries", keywords: "eks iam access entries policies rbac" },
   { serviceId: "route53", view: "hosted-zones", title: "Route 53 > Hosted zones", keywords: "route53 dns hosted zone private public record cname alias" },
   { serviceId: "route53", view: "health-checks", title: "Route 53 > Health checks", keywords: "route53 health check http tcp fqdn" },
   { serviceId: "acm", view: "certificates", title: "ACM > Certificates", keywords: "acm tls ssl certificate dns validation route53" },

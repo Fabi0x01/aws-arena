@@ -7,6 +7,10 @@ export {
   type AwsCopyableValueProps,
 } from "./AwsCopyableValue";
 export {
+  AwsCreatePage,
+  type AwsCreatePageProps,
+} from "./AwsCreatePage";
+export {
   AwsEmptyState,
   type AwsEmptyStateProps,
 } from "./AwsEmptyState";

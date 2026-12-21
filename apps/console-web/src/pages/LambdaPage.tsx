@@ -46,8 +46,9 @@ import {
 import { awsRest, prettyJson } from "../awsClient";
 import type { CapabilityManifest } from "../capabilities";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { CodeEditorPanel, inferCodeLanguage } from "../components/CodeEditorPanel";
+import { LambdaCodeIde } from "../components/LambdaCodeIde";
 import { ResourceLabel } from "../components/ResourceTable";
+import { LambdaCreateFunctionView } from "./lambda/LambdaCreateFunctionView";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
@@ -315,7 +316,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
     emptyTitle: "No functions",
     emptySubtitle: "No Lambda functions yet.",
     emptyAction: (
-      <Button variant="primary" onClick={() => { setFnRole(roles[0]?.arn || ""); setFnName(""); setFnCode(STARTER_PY); setCreateOpen(true); }}>
+      <Button variant="primary" onClick={() => setCreateOpen(true)}>
         Create function
       </Button>
     ),
@@ -424,13 +425,10 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   layerSelectRef.current = layersCol.setSelectedItems;
   const selectedLayer = layersCol.selectedItems[0]?.LayerName ?? null;
 
-  // Create function modal
+  // Create function full-page view
   const [createOpen, setCreateOpen] = useState(false);
-  const [fnName, setFnName] = useState("");
-  const [fnRuntime, setFnRuntime] = useState("python3.12");
-  const [fnHandler, setFnHandler] = useState("index.handler");
-  const [fnRole, setFnRole] = useState("");
-  const [fnCode, setFnCode] = useState(STARTER_PY);
+  const [detailTabId, setDetailTabId] = useState("code");
+  const [configSubTab, setConfigSubTab] = useState("general");
 
   // Detail state
   const detailQ = useQuery({
@@ -534,6 +532,8 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
     setNewFilename("");
     setNewFileError(null);
     codeDirtyRef.current = false;
+    setDetailTabId("code");
+    setConfigSubTab("general");
     setSelectedTemplateId("");
     setTestResult(null);
     setTestQualifier("$LATEST");
@@ -598,6 +598,28 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
     }
   };
 
+  if (createOpen || view === "create") {
+    return (
+      <LambdaCreateFunctionView
+        roles={roles}
+        iamError={iamQ.isError}
+        defaultRoleArn={roles[0]?.arn || ""}
+        busy={busy}
+        onCancel={() => {
+          setCreateOpen(false);
+          if (view === "create") navigate("lambda", "functions");
+        }}
+        onSubmit={(payload) => {
+          void run(`Created Lambda ${payload.function_name}`, async () => {
+            await createLambdaFunction(payload, activeRegion);
+            setCreateOpen(false);
+            navigate("lambda", "functions", payload.function_name);
+          });
+        }}
+      />
+    );
+  }
+
   if (activeFnName) {
     const fn = functions.find((f) => f.FunctionName === activeFnName);
     const fnEsms = esms.filter((e) => e.FunctionName === activeFnName);
@@ -634,23 +656,91 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
           <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>{activeFnName}</span></span>
         </Header>
 
-        {/* AWS-style Function overview */}
+        {/* AWS-style Function overview with visual architecture diagram */}
         <Container header={<Header variant="h2">Function overview</Header>}>
-          <KeyValuePairs
-            columns={4}
-            items={[
-              { label: "Function ARN", value: <AwsCopyableValue value={cfg?.FunctionArn || fn?.FunctionArn} copyLabel="Function ARN" /> },
-              { label: "Runtime", value: cfg?.Runtime || fn?.Runtime || "—" },
-              { label: "Triggers (ESM)", value: fnEsms.length },
-              { label: "State", value: <StatusIndicator type="success">{fn?.State || "Active"}</StatusIndicator> },
-              ...(fnUrl?.FunctionUrl
-                ? [{ label: "Function URL", value: <AwsCopyableValue value={fnUrl.FunctionUrl} copyLabel="Function URL" /> }]
-                : []),
-            ]}
-          />
+          <SpaceBetween size="l">
+            <div className="aws-lambda-diagram" aria-label="Function overview diagram">
+              <div className="aws-lambda-diagram-col">
+                <Box variant="awsui-key-label">Triggers ({fnEsms.length})</Box>
+                {fnEsms.slice(0, 3).map((esm) => (
+                  <div key={esm.UUID || esm.EventSourceArn} className="aws-lambda-diagram-node">
+                    <span className="aws-mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {esm.EventSourceArn.split(":").pop() || esm.EventSourceArn}
+                    </span>
+                  </div>
+                ))}
+                <Button
+                  iconName="add-plus"
+                  onClick={() => {
+                    setDetailTabId("config");
+                    setConfigSubTab("triggers");
+                  }}
+                >
+                  Add trigger
+                </Button>
+              </div>
+
+              <div className="aws-lambda-diagram-arrow" aria-hidden="true" />
+
+              <div className="aws-lambda-diagram-fn">
+                <div className="aws-lambda-diagram-fn-head">
+                  <ServiceIcon id="lambda" size="sm" />
+                  <span>{activeFnName}</span>
+                </div>
+                <Box fontSize="body-s" color="text-body-secondary">
+                  {cfg?.Runtime || fn?.Runtime || "python3.12"} · {cfg?.MemorySize ?? fn?.MemorySize ?? 128} MB
+                </Box>
+                <button
+                  type="button"
+                  className="aws-lambda-layers-pill"
+                  onClick={() => {
+                    setDetailTabId("config");
+                    setConfigSubTab("layers");
+                  }}
+                >
+                  Layers ({cfg?.Layers?.length ?? 0})
+                </button>
+              </div>
+
+              <div className="aws-lambda-diagram-arrow" aria-hidden="true" />
+
+              <div className="aws-lambda-diagram-col">
+                <Box variant="awsui-key-label">Destinations</Box>
+                {fnUrl?.FunctionUrl && (
+                  <div className="aws-lambda-diagram-node">
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Function URL ({fnUrl.AuthType})</span>
+                  </div>
+                )}
+                <Button
+                  iconName="add-plus"
+                  onClick={() => {
+                    setDetailTabId("config");
+                    setConfigSubTab("fn-url");
+                  }}
+                >
+                  Add destination
+                </Button>
+              </div>
+            </div>
+
+            <KeyValuePairs
+              columns={4}
+              items={[
+                { label: "Function ARN", value: <AwsCopyableValue value={cfg?.FunctionArn || fn?.FunctionArn} copyLabel="Function ARN" /> },
+                { label: "Runtime", value: cfg?.Runtime || fn?.Runtime || "—" },
+                { label: "Triggers (ESM)", value: fnEsms.length },
+                { label: "State", value: <StatusIndicator type="success">{fn?.State || "Active"}</StatusIndicator> },
+                ...(fnUrl?.FunctionUrl
+                  ? [{ label: "Function URL", value: <AwsCopyableValue value={fnUrl.FunctionUrl} copyLabel="Function URL" /> }]
+                  : []),
+              ]}
+            />
+          </SpaceBetween>
         </Container>
 
         <Tabs
+          activeTabId={detailTabId}
+          onChange={({ detail }) => setDetailTabId(detail.activeTabId)}
           tabs={[
             {
               id: "code",
@@ -660,20 +750,14 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                 const currentFile = activeFilename && Object.prototype.hasOwnProperty.call(codeFiles, activeFilename)
                   ? activeFilename
                   : sortedFiles[0] || "";
-                const currentContent = currentFile ? (codeFiles[currentFile] ?? "") : "";
-                const currentLang = inferCodeLanguage(currentFile, cfg?.Runtime || fn?.Runtime);
-                const handleAddFile = () => {
-                  const err = validateNewLambdaPath(newFilename, codeFiles);
-                  if (err) {
-                    setNewFileError(err);
-                    return;
-                  }
-                  const trimmed = newFilename.trim();
-                  setNewFileError(null);
-                  setNewFilename("");
+                const handleAddFile = (raw: string): string | null => {
+                  const err = validateNewLambdaPath(raw, codeFiles);
+                  if (err) return err;
+                  const trimmed = raw.trim();
                   codeDirtyRef.current = true;
                   updateCodeFiles((prev) => ({ ...prev, [trimmed]: "" }));
                   setActiveFilename(trimmed);
+                  return null;
                 };
                 const handleDeleteFile = (fname: string) => {
                   if (sortedFiles.length <= 1) return;
@@ -688,143 +772,128 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                     setActiveFilename(remaining[0] || "");
                   }
                 };
-                const hasAnyChanges = sortedFiles.some((f) => codeFiles[f] !== serverCodeFiles[f])
-                  || Object.keys(serverCodeFiles).some((f) => !Object.prototype.hasOwnProperty.call(codeFiles, f));
+                const attachedLayers = cfg?.Layers ?? [];
                 return (
-                  <Container
-                    header={
-                      <Header
-                        variant="h2"
-                        description={hasAnyChanges ? "Unsaved changes — deploy to update function package." : "All files match the last deployed package."}
-                        actions={
-                          <Button
-                            variant="primary"
-                            loading={busy}
-                            disabled={sortedFiles.length === 0}
-                            onClick={() =>
-                              run("Deployed updated code", async () => {
-                                const deployedFiles = { ...codeFilesRef.current };
-                                const deletedFiles = Object.keys(serverCodeFiles).filter(
-                                  (f) => !Object.prototype.hasOwnProperty.call(deployedFiles, f),
-                                );
-                                await apiPost(`/api/console/lambda/functions/${encodeURIComponent(activeFnName)}/code?region=${encodeURIComponent(activeRegion)}`, {
-                                  files: deployedFiles,
-                                  ...(deletedFiles.length > 0 ? { deleted_files: deletedFiles } : {}),
-                                  runtime: cfg?.Runtime || fn?.Runtime || "python3.12",
-                                });
-                                setServerCodeFiles(deployedFiles);
-                                codeDirtyRef.current = !recordsEqual(codeFilesRef.current, deployedFiles);
-                              })
-                            }
-                          >
-                            Deploy
-                          </Button>
-                        }
-                      >
-                        Code source ({sortedFiles.length} {sortedFiles.length === 1 ? "file" : "files"})
-                      </Header>
-                    }
-                  >
-                    <SpaceBetween size="m">
-                      {detailQ.data?.code_files_truncated && (
-                        <Alert type="warning" header="Some package files are hidden">
-                          This function contains binary, oversized, or additional files beyond the browser editor limit. Untouched hidden files are preserved on deploy unless explicitly deleted.
-                        </Alert>
-                      )}
-                    <div style={{ display: "grid", gridTemplateColumns: "240px 1fr", gap: 16, alignItems: "start" }}>
-                      <div
-                        style={{
-                          border: `1px solid ${colorBorderDividerDefault}`,
-                          borderRadius: 8,
-                          background: colorBackgroundContainerContent,
-                          overflow: "hidden",
-                        }}
-                      >
-                        <div
-                          style={{
-                            padding: "8px 10px",
-                            background: colorBackgroundContainerHeader,
-                            borderBottom: `1px solid ${colorBorderDividerDefault}`,
-                            fontSize: 12,
-                            fontWeight: 700,
-                            color: colorTextBodySecondary,
-                          }}
+                  <SpaceBetween size="l">
+                    <LambdaCodeIde
+                      functionName={activeFnName}
+                      runtime={cfg?.Runtime || fn?.Runtime}
+                      files={codeFiles}
+                      serverFiles={serverCodeFiles}
+                      activeFile={currentFile}
+                      onSelectFile={setActiveFilename}
+                      onChangeFile={(fname, nextVal) => {
+                        codeDirtyRef.current = true;
+                        updateCodeFiles((prev) => ({ ...prev, [fname]: nextVal }));
+                      }}
+                      onAddFile={handleAddFile}
+                      onDeleteFile={handleDeleteFile}
+                      deployBusy={busy}
+                      testBusy={busy}
+                      truncated={Boolean(detailQ.data?.code_files_truncated)}
+                      testResult={testResult}
+                      logEvents={logsQ.data?.events ?? []}
+                      onDeploy={() =>
+                        run("Deployed updated code", async () => {
+                          const deployedFiles = { ...codeFilesRef.current };
+                          const deletedFiles = Object.keys(serverCodeFiles).filter(
+                            (f) => !Object.prototype.hasOwnProperty.call(deployedFiles, f),
+                          );
+                          await apiPost(`/api/console/lambda/functions/${encodeURIComponent(activeFnName)}/code?region=${encodeURIComponent(activeRegion)}`, {
+                            files: deployedFiles,
+                            ...(deletedFiles.length > 0 ? { deleted_files: deletedFiles } : {}),
+                            runtime: cfg?.Runtime || fn?.Runtime || "python3.12",
+                          });
+                          setServerCodeFiles(deployedFiles);
+                          codeDirtyRef.current = !recordsEqual(codeFilesRef.current, deployedFiles);
+                        })
+                      }
+                      onQuickTest={() => {
+                        void (async () => {
+                          setBusy(true);
+                          try {
+                            const res = await invokeLambdaFunction(activeFnName, testPayload, activeRegion, testQualifier === "$LATEST" ? undefined : testQualifier);
+                            setTestResult({
+                              status: res.status_code,
+                              body: res.payload,
+                              functionError: res.function_error || undefined,
+                              logResult: res.log_result || undefined,
+                            });
+                            notifySuccess(`Invoked ${activeFnName} (HTTP ${res.status_code})`);
+                            logsQ.refetch();
+                          } catch (e) {
+                            notifyError("Invoke failed", e instanceof Error ? e.message : String(e));
+                          } finally {
+                            setBusy(false);
+                          }
+                        })();
+                      }}
+                    />
+
+                    <Container
+                      header={
+                        <Header
+                          variant="h2"
+                          actions={
+                            <Button
+                              onClick={() => {
+                                setDetailTabId("config");
+                                setConfigSubTab("general");
+                              }}
+                            >
+                              Edit
+                            </Button>
+                          }
                         >
-                          Package files
-                        </div>
-                        <div style={{ padding: 6, display: "flex", flexDirection: "column", gap: 4 }}>
-                          {sortedFiles.length === 0 ? (
-                            <Box color="text-body-secondary" fontSize="body-s" padding="xs">No files yet. Add one below.</Box>
-                          ) : (
-                            sortedFiles.map((fname) => {
-                              const isActive = fname === currentFile;
-                              const isDirty = codeFiles[fname] !== serverCodeFiles[fname];
-                              return (
-                                <div key={fname} style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                                  <button
-                                    type="button"
-                                    onClick={() => setActiveFilename(fname)}
-                                    className="aws-mono"
-                                    style={{
-                                      flex: 1,
-                                      textAlign: "left",
-                                      padding: "6px 8px",
-                                      borderRadius: 4,
-                                      border: "none",
-                                      cursor: "pointer",
-                                      fontSize: 12,
-                                      wordBreak: "break-all",
-                                      background: isActive ? colorBackgroundItemSelected : "transparent",
-                                      color: isActive ? colorTextAccent : colorTextBodyDefault,
-                                      fontWeight: isActive ? 700 : 400,
-                                    }}
-                                  >
-                                    {fname}{isDirty ? " •" : ""}
-                                  </button>
-                                  {sortedFiles.length > 1 && (
-                                    <Button
-                                      iconName="close"
-                                      variant="icon"
-                                      ariaLabel={`Delete ${fname}`}
-                                      onClick={() => handleDeleteFile(fname)}
-                                    />
-                                  )}
-                                </div>
-                              );
-                            })
-                          )}
-                        </div>
-                        <div style={{ padding: 8, borderTop: `1px solid ${colorBorderDividerDefault}` }}>
-                          <SpaceBetween size="xs">
-                            <FormField errorText={newFileError || undefined}>
-                              <Input
-                                value={newFilename}
-                                placeholder="utils.py"
-                                ariaLabel="New file path"
-                                onChange={({ detail }) => {
-                                  setNewFilename(detail.value);
-                                  if (newFileError) setNewFileError(null);
-                                }}
-                              />
-                            </FormField>
-                            <Button fullWidth onClick={handleAddFile}>Add file</Button>
-                          </SpaceBetween>
-                        </div>
-                      </div>
-                      <CodeEditorPanel
-                        filename={currentFile || undefined}
-                        language={currentLang}
-                        value={currentContent}
-                        ariaLabel="Code editor"
-                        onChange={(nextVal) => {
-                          if (!currentFile) return;
-                          codeDirtyRef.current = true;
-                          updateCodeFiles((prev) => ({ ...prev, [currentFile]: nextVal }));
-                        }}
+                          Runtime settings
+                        </Header>
+                      }
+                    >
+                      <KeyValuePairs
+                        columns={4}
+                        items={[
+                          { label: "Runtime", value: cfg?.Runtime || fn?.Runtime || "—" },
+                          { label: "Handler", value: <span className="aws-mono">{cfg?.Handler || fn?.Handler || "index.handler"}</span> },
+                          { label: "Memory", value: `${cfg?.MemorySize ?? fn?.MemorySize ?? 128} MB` },
+                          { label: "Timeout", value: `${cfg?.Timeout ?? fn?.Timeout ?? 3} sec` },
+                        ]}
                       />
-                    </div>
-                    </SpaceBetween>
-                  </Container>
+                    </Container>
+
+                    <Container
+                      header={
+                        <Header
+                          variant="h2"
+                          counter={`(${attachedLayers.length})`}
+                          actions={
+                            <Button
+                              onClick={() => {
+                                setDetailTabId("config");
+                                setConfigSubTab("layers");
+                              }}
+                            >
+                              Add a layer
+                            </Button>
+                          }
+                        >
+                          Layers
+                        </Header>
+                      }
+                    >
+                      {attachedLayers.length === 0 ? (
+                        <Box color="text-body-secondary">No layers attached to this function.</Box>
+                      ) : (
+                        <Table
+                          variant="embedded"
+                          items={attachedLayers}
+                          columnDefinitions={[
+                            { id: "arn", header: "Layer version ARN", cell: (l) => <AwsCopyableValue value={l.Arn} copyLabel="Layer ARN" /> },
+                            { id: "size", header: "Code size", cell: (l) => `${l.CodeSize ?? 0} B` },
+                          ]}
+                        />
+                      )}
+                    </Container>
+                  </SpaceBetween>
                 );
               })(),
             },
@@ -1094,14 +1163,36 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
             {
               id: "config",
               label: "Configuration",
-              content: (
-                <Tabs
-                  tabs={[
-                    {
-                      id: "general",
-                      label: "General configuration",
-                      content: (
-                        <Container>
+              content: (() => {
+                const configItems = [
+                  { id: "general", label: "General configuration" },
+                  { id: "triggers", label: `Triggers (${fnEsms.length})` },
+                  { id: "perms", label: "Permissions" },
+                  { id: "fn-url", label: "Function URL" },
+                  { id: "env", label: "Environment variables" },
+                  { id: "tags", label: `Tags (${Object.keys(fnTags).length})` },
+                  { id: "vpc", label: "VPC" },
+                  { id: "concurrency", label: "Concurrency" },
+                  { id: "layers", label: "Layers" },
+                ];
+                return (
+                  <div className="aws-vertical-config">
+                    <nav className="aws-vertical-config-nav" aria-label="Configuration sections">
+                      {configItems.map((it) => (
+                        <button
+                          key={it.id}
+                          type="button"
+                          className={`aws-vertical-config-btn ${configSubTab === it.id ? "active" : ""}`}
+                          aria-current={configSubTab === it.id ? "true" : undefined}
+                          onClick={() => setConfigSubTab(it.id)}
+                        >
+                          {it.label}
+                        </button>
+                      ))}
+                    </nav>
+                    <div className="aws-vertical-config-body">
+                      {configSubTab === "general" && (
+                        <Container header={<Header variant="h2">General configuration</Header>}>
                           <SpaceBetween size="m">
                             <ColumnLayout columns={3}>
                               <FormField label="Handler"><Input value={cfgHandler} onChange={({ detail }) => setCfgHandler(detail.value)} /></FormField>
@@ -1124,14 +1215,9 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                             </Button>
                           </SpaceBetween>
                         </Container>
-                      ),
-                    },
-                    {
-                      id: "triggers",
-                      label: `Triggers (${fnEsms.length})`,
-                      content: (
-                        <SpaceBetween size="s">
-                          <Button onClick={() => { setEsmFn(activeFnName); setEsmOpen(true); }}>Add trigger</Button>
+                      )}
+                      {configSubTab === "triggers" && (
+                        <Container header={<Header variant="h2" actions={<Button onClick={() => { setEsmFn(activeFnName); setEsmOpen(true); }}>Add trigger</Button>}>Triggers</Header>}>
                           <Table
                             variant="embedded"
                             items={fnEsms}
@@ -1154,47 +1240,40 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                             ]}
                             empty={<Box textAlign="center">No event source mappings.</Box>}
                           />
-                        </SpaceBetween>
-                      ),
-                    },
-                    {
-                      id: "perms",
-                      label: "Permissions",
-                      content: (
-                        <SpaceBetween size="m">
-                          <Box>Execution role: <span className="aws-mono">{cfg?.Role || fn?.Role}</span></Box>
-                          <Header variant="h3" actions={<Button onClick={() => setPermOpen(true)}>Add permission</Button>}>Resource-based policy</Header>
-                          {policyStatements.length > 0 && (
-                            <Table
-                              variant="embedded"
-                              items={policyStatements}
-                              columnDefinitions={[
-                                { id: "sid", header: "Statement ID", cell: (s) => <span className="aws-mono">{s.Sid || "—"}</span> },
-                                { id: "prin", header: "Principal", cell: (s) => <span className="aws-mono">{typeof s.Principal === "string" ? s.Principal : JSON.stringify(s.Principal)}</span> },
-                                { id: "act", header: "Action", cell: (s) => <span className="aws-mono">{String(s.Action || "")}</span> },
-                                {
-                                  id: "del",
-                                  header: "Remove",
-                                  cell: (s) => s.Sid && (
-                                    <Button variant="inline-link" onClick={() => run(`Removed permission ${s.Sid}`, () => awsRest("lambda", "RemovePermission", "DELETE", `/2015-03-31/functions/${encodeURIComponent(activeFnName)}/policy/${encodeURIComponent(s.Sid!)}`, { region: activeRegion }))}>
-                                      Remove
-                                    </Button>
-                                  ),
-                                },
-                              ]}
-                            />
-                          )}
-                          <pre className="aws-mono" style={{ margin: 0, fontSize: 12, overflowX: "auto" }}>
-                            {detailQ.data?.policy ? prettyJson(detailQ.data.policy) : "No resource-based policy statements."}
-                          </pre>
-                        </SpaceBetween>
-                      ),
-                    },
-                    {
-                      id: "fn-url",
-                      label: "Function URL",
-                      content: (
-                        <Container>
+                        </Container>
+                      )}
+                      {configSubTab === "perms" && (
+                        <Container header={<Header variant="h2" actions={<Button onClick={() => setPermOpen(true)}>Add permission</Button>}>Permissions</Header>}>
+                          <SpaceBetween size="m">
+                            <Box>Execution role: <AwsCopyableValue value={cfg?.Role || fn?.Role} copyLabel="Execution role ARN" /></Box>
+                            {policyStatements.length > 0 && (
+                              <Table
+                                variant="embedded"
+                                items={policyStatements}
+                                columnDefinitions={[
+                                  { id: "sid", header: "Statement ID", cell: (s) => <span className="aws-mono">{s.Sid || "—"}</span> },
+                                  { id: "prin", header: "Principal", cell: (s) => <span className="aws-mono">{typeof s.Principal === "string" ? s.Principal : JSON.stringify(s.Principal)}</span> },
+                                  { id: "act", header: "Action", cell: (s) => <span className="aws-mono">{String(s.Action || "")}</span> },
+                                  {
+                                    id: "del",
+                                    header: "Remove",
+                                    cell: (s) => s.Sid && (
+                                      <Button variant="inline-link" onClick={() => run(`Removed permission ${s.Sid}`, () => awsRest("lambda", "RemovePermission", "DELETE", `/2015-03-31/functions/${encodeURIComponent(activeFnName)}/policy/${encodeURIComponent(s.Sid!)}`, { region: activeRegion }))}>
+                                        Remove
+                                      </Button>
+                                    ),
+                                  },
+                                ]}
+                              />
+                            )}
+                            <pre className="aws-mono" style={{ margin: 0, fontSize: 12, overflowX: "auto" }}>
+                              {detailQ.data?.policy ? prettyJson(detailQ.data.policy) : "No resource-based policy statements."}
+                            </pre>
+                          </SpaceBetween>
+                        </Container>
+                      )}
+                      {configSubTab === "fn-url" && (
+                        <Container header={<Header variant="h2">Function URL</Header>}>
                           <SpaceBetween size="m">
                             {fnUrl && (
                               <KeyValuePairs columns={2} items={[
@@ -1238,13 +1317,9 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                             </SpaceBetween>
                           </SpaceBetween>
                         </Container>
-                      ),
-                    },
-                    {
-                      id: "concurrency",
-                      label: "Concurrency",
-                      content: (
-                        <Container>
+                      )}
+                      {configSubTab === "concurrency" && (
+                        <Container header={<Header variant="h2">Concurrency</Header>}>
                           <SpaceBetween size="m">
                             <FormField label="Reserved concurrent executions" description="Set 0 to throttle invocations (returns HTTP 429).">
                               <Input value={concVal} onChange={({ detail }) => setConcVal(detail.value)} placeholder="Unreserved" />
@@ -1259,13 +1334,9 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                             </SpaceBetween>
                           </SpaceBetween>
                         </Container>
-                      ),
-                    },
-                    {
-                      id: "layers",
-                      label: "Layers",
-                      content: (
-                        <Container>
+                      )}
+                      {configSubTab === "layers" && (
+                        <Container header={<Header variant="h2">Layers</Header>}>
                           <SpaceBetween size="m">
                             <FormField label="Layer version ARNs (one per line)">
                               <Textarea rows={4} className="aws-code-editor" value={cfgLayersText} onChange={({ detail }) => setCfgLayersText(detail.value)} />
@@ -1286,13 +1357,9 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                             </Button>
                           </SpaceBetween>
                         </Container>
-                      ),
-                    },
-                    {
-                      id: "tags",
-                      label: `Tags (${Object.keys(fnTags).length})`,
-                      content: (
-                        <Container>
+                      )}
+                      {configSubTab === "tags" && (
+                        <Container header={<Header variant="h2">Tags</Header>}>
                           <SpaceBetween size="m">
                             <ColumnLayout columns={3}>
                               <FormField label="Key"><Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} placeholder="env" /></FormField>
@@ -1333,65 +1400,61 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                             />
                           </SpaceBetween>
                         </Container>
-                      ),
-                    },
-                    {
-                      id: "env",
-                      label: "Environment variables",
-                      content: (
-                        <SpaceBetween size="s">
-                          <FormField label="Variables (JSON map)">
-                            <Textarea rows={6} className="aws-code-editor" value={cfgEnvJson} onChange={({ detail }) => setCfgEnvJson(detail.value)} />
-                          </FormField>
-                          <Button
-                            variant="primary"
-                            loading={busy}
-                            onClick={() =>
-                              run("Updated environment variables", async () => {
-                                const parsed = JSON.parse(cfgEnvJson);
-                                await awsRest("lambda", "UpdateFunctionConfiguration", "PUT", `/2015-03-31/functions/${encodeURIComponent(activeFnName)}/configuration`, {
-                                  region: activeRegion,
-                                  body: { Environment: { Variables: parsed } },
-                                });
-                              })
-                            }
-                          >
-                            Save variables
-                          </Button>
-                        </SpaceBetween>
-                      ),
-                    },
-                    {
-                      id: "vpc",
-                      label: "VPC",
-                      content: (
-                        <SpaceBetween size="m">
-                          <FormField label="Subnets">
-                            <Multiselect selectedOptions={cfgSubs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setCfgSubs(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
-                          </FormField>
-                          <FormField label="Security groups">
-                            <Multiselect selectedOptions={cfgSgs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setCfgSgs(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
-                          </FormField>
-                          <Button
-                            variant="primary"
-                            loading={busy}
-                            onClick={() =>
-                              run("Updated Lambda VPC config", () =>
-                                awsRest("lambda", "UpdateFunctionConfiguration", "PUT", `/2015-03-31/functions/${encodeURIComponent(activeFnName)}/configuration`, {
-                                  region: activeRegion,
-                                  body: { VpcConfig: { SubnetIds: cfgSubs, SecurityGroupIds: cfgSgs } },
-                                }),
-                              )
-                            }
-                          >
-                            Save VPC config
-                          </Button>
-                        </SpaceBetween>
-                      ),
-                    },
-                  ]}
-                />
-              ),
+                      )}
+                      {configSubTab === "env" && (
+                        <Container header={<Header variant="h2">Environment variables</Header>}>
+                          <SpaceBetween size="s">
+                            <FormField label="Variables (JSON map)">
+                              <Textarea rows={6} className="aws-code-editor" value={cfgEnvJson} onChange={({ detail }) => setCfgEnvJson(detail.value)} />
+                            </FormField>
+                            <Button
+                              variant="primary"
+                              loading={busy}
+                              onClick={() =>
+                                run("Updated environment variables", async () => {
+                                  const parsed = JSON.parse(cfgEnvJson);
+                                  await awsRest("lambda", "UpdateFunctionConfiguration", "PUT", `/2015-03-31/functions/${encodeURIComponent(activeFnName)}/configuration`, {
+                                    region: activeRegion,
+                                    body: { Environment: { Variables: parsed } },
+                                  });
+                                })
+                              }
+                            >
+                              Save variables
+                            </Button>
+                          </SpaceBetween>
+                        </Container>
+                      )}
+                      {configSubTab === "vpc" && (
+                        <Container header={<Header variant="h2">VPC</Header>}>
+                          <SpaceBetween size="m">
+                            <FormField label="Subnets">
+                              <Multiselect selectedOptions={cfgSubs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setCfgSubs(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
+                            </FormField>
+                            <FormField label="Security groups">
+                              <Multiselect selectedOptions={cfgSgs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setCfgSgs(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
+                            </FormField>
+                            <Button
+                              variant="primary"
+                              loading={busy}
+                              onClick={() =>
+                                run("Updated Lambda VPC config", () =>
+                                  awsRest("lambda", "UpdateFunctionConfiguration", "PUT", `/2015-03-31/functions/${encodeURIComponent(activeFnName)}/configuration`, {
+                                    region: activeRegion,
+                                    body: { VpcConfig: { SubnetIds: cfgSubs, SecurityGroupIds: cfgSgs } },
+                                  }),
+                                )
+                              }
+                            >
+                              Save VPC config
+                            </Button>
+                          </SpaceBetween>
+                        </Container>
+                      )}
+                    </div>
+                  </div>
+                );
+              })(),
             },
           ]}
         />
@@ -1431,7 +1494,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
           <Header
             variant="h1"
             info={<AwsInfoLink service="lambda" view="dashboard" />}
-            actions={<Button variant="primary" onClick={() => { setFnRole(roles[0]?.arn || ""); setCreateOpen(true); }}>Create function</Button>}
+            actions={<Button variant="primary" onClick={() => setCreateOpen(true)}>Create function</Button>}
           >
             <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Lambda Dashboard</span></span>
           </Header>
@@ -1560,7 +1623,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                   >
                     Actions
                   </ButtonDropdown>
-                  <Button variant="primary" onClick={() => { setFnRole(roles[0]?.arn || ""); setFnName(""); setFnCode(STARTER_PY); setCreateOpen(true); }}>
+                  <Button variant="primary" onClick={() => setCreateOpen(true)}>
                     Create function
                   </Button>
                 </SpaceBetween>
@@ -1571,75 +1634,6 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
           }
         />
       )}
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create function"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() =>
-                  run(`Created Lambda ${fnName}`, async () => {
-                    await createLambdaFunction(
-                      {
-                        function_name: fnName.trim(),
-                        runtime: fnRuntime,
-                        handler: fnHandler.trim(),
-                        role: fnRole.trim(),
-                        code_text: fnCode,
-                      },
-                      activeRegion,
-                    );
-                    setCreateOpen(false);
-                    navigate("lambda", "functions", fnName.trim());
-                  })
-                }
-              >
-                Create function
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Function name"><Input value={fnName} onChange={({ detail }) => setFnName(detail.value)} placeholder="hello-fn" /></FormField>
-          <ColumnLayout columns={2}>
-            <FormField label="Runtime">
-              <Select
-                selectedOption={{ value: fnRuntime, label: fnRuntime }}
-                onChange={({ detail }) => {
-                  const rt = detail.selectedOption.value || "python3.12";
-                  setFnRuntime(rt);
-                  setFnCode(rt.startsWith("node") ? STARTER_JS : STARTER_PY);
-                }}
-                options={[
-                  { value: "python3.12", label: "Python 3.12" },
-                  { value: "nodejs20.x", label: "Node.js 20.x" },
-                  { value: "provided.al2023", label: "Custom runtime (provided.al2023)" },
-                ]}
-              />
-            </FormField>
-            <FormField label="Handler"><Input value={fnHandler} onChange={({ detail }) => setFnHandler(detail.value)} /></FormField>
-          </ColumnLayout>
-          <FormField
-            label="Execution role ARN"
-            description={iamQ.isError ? "IAM roles unavailable (access denied or error); you can enter a role ARN once access is granted." : undefined}
-          >
-            <Select
-              selectedOption={fnRole ? { value: fnRole, label: fnRole } : null}
-              onChange={({ detail }) => setFnRole(detail.selectedOption.value || "")}
-              options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
-              placeholder="Select an IAM role"
-            />
-          </FormField>
-          <FormField label="Initial code"><Textarea rows={8} className="aws-code-editor" value={fnCode} onChange={({ detail }) => setFnCode(detail.value)} /></FormField>
-        </SpaceBetween>
-      </Modal>
 
       <AwsConfirmDeleteModal
         visible={deleteFnsModal !== null}
