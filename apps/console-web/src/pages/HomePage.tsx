@@ -12,6 +12,7 @@ import { fetchHomeCounts, fetchHomeWidgets, type SessionInfo } from "../api";
 import type { CapabilityManifest } from "../capabilities";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ServiceTile } from "../components/AwsTopHeader";
+import { AwsInfoLink } from "../components/aws";
 import {
   DEFAULT_HOME_LAYOUT,
   HomeBoardWidgets,
@@ -20,7 +21,7 @@ import {
 } from "../components/HomeBoardWidgets";
 import { useConsole } from "../context/ConsoleContext";
 import { StarSvg } from "../icons/ResourceIcons";
-import { availableServices, regionDisplayName, SERVICE_CATALOG } from "../serviceCatalog";
+import { availableServices, regionDisplayName, SERVICE_CATALOG, SERVICE_CATEGORIES } from "../serviceCatalog";
 
 export function HomePage({
   session,
@@ -37,9 +38,9 @@ export function HomePage({
     activeRegion,
     preferences,
     updatePreferences,
-    openHelp,
   } = useConsole();
   const [svcQuery, setSvcQuery] = useState("");
+  const [svcCat, setSvcCat] = useState("All");
   const [paletteOpen, setPaletteOpen] = useState(false);
 
   const countsQ = useQuery({
@@ -58,16 +59,23 @@ export function HomePage({
     [manifest],
   );
 
+  const enabledCategories = useMemo(() => {
+    const present = new Set(enabledCatalog.map((s) => s.category));
+    return ["All", ...SERVICE_CATEGORIES.filter((c) => present.has(c))];
+  }, [enabledCatalog]);
+
   const dirServices = useMemo(() => {
     const q = svcQuery.trim().toLowerCase();
-    if (!q) return enabledCatalog;
-    return enabledCatalog.filter(
-      (s) =>
+    return enabledCatalog.filter((s) => {
+      if (svcCat !== "All" && s.category !== svcCat) return false;
+      if (!q) return true;
+      return (
         s.name.toLowerCase().includes(q) ||
         s.category.toLowerCase().includes(q) ||
-        s.description.toLowerCase().includes(q),
-    );
-  }, [enabledCatalog, svcQuery]);
+        s.description.toLowerCase().includes(q)
+      );
+    });
+  }, [enabledCatalog, svcQuery, svcCat]);
 
   const layout = preferences.home_layout;
   const activeIds = useMemo(() => new Set(layout.map((w) => w.id)), [layout]);
@@ -100,11 +108,7 @@ export function HomePage({
     <SpaceBetween size="l">
       <Header
         variant="h1"
-        info={
-          <Link variant="info" onFollow={() => openHelp("home", "overview")}>
-            Info
-          </Link>
-        }
+        info={<AwsInfoLink service="home" view="overview" />}
         description={`Local AWS cloud simulator — ${regionDisplayName(activeRegion)} (${activeRegion})`}
         actions={
           <SpaceBetween direction="horizontal" size="xs">
@@ -157,6 +161,19 @@ export function HomePage({
             </Header>
           }
         >
+          <div className="aws-category-pills" role="group" aria-label="Filter services by category">
+            {enabledCategories.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                aria-pressed={svcCat === cat}
+                className={`aws-category-pill ${svcCat === cat ? "active" : ""}`}
+                onClick={() => setSvcCat(cat)}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
           <div className="aws-service-dir-grid">
             {dirServices.map((s) => {
               const starred = favorites.includes(s.id);

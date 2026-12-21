@@ -17,7 +17,7 @@ export interface HelpPanelSpec {
 
 const VIEW_HELP: Record<string, HelpPanelSpec> = {
   "home": {
-    title: "Arena Cloud Console Home",
+    title: "AWS Arena Console Home",
     summary: "Central overview of your emulated AWS account, active region, recently visited services, and quick navigation.",
     sections: [
       {
@@ -980,7 +980,7 @@ export function getHelpContent(service: string, view: string): HelpPanelSpec {
   const byService = Object.hasOwn(SERVICE_HELP, svc) ? SERVICE_HELP[svc] : undefined;
   if (byService) return byService;
 
-  const label = svc && svc !== "unknown" ? `${humanize(svc)} (${humanize(vw || "overview")})` : "Arena Cloud Console Help";
+  const label = svc && svc !== "unknown" ? `${humanize(svc)} (${humanize(vw || "overview")})` : "AWS Arena Console Help";
   return {
     title: label,
     summary: "Contextual documentation and CLI hints for the active console view.",

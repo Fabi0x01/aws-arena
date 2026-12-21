@@ -112,6 +112,7 @@ export function ConsoleShell({
     toolsOpen,
     setToolsOpen,
     helpTopic,
+    openHelp,
   } = useConsole();
 
   const isCloudShellTarget = Boolean(
@@ -183,6 +184,7 @@ export function ConsoleShell({
       />
       <AppLayoutToolbar
         headerSelector="#aws-arena-top-chrome"
+        footerSelector="#aws-arena-footer"
         contentType={contentType}
         navigationHide={!currentService}
         navigationOpen={Boolean(currentService) && navOpen}
@@ -296,6 +298,41 @@ export function ConsoleShell({
         onDismiss={() => setSwitchOpen(false)}
         onSwitched={onRoleChanged}
       />
+      <footer id="aws-arena-footer" className="aws-console-footer">
+        <div className="aws-console-footer-left">
+          <span>&copy; AWS Arena (Local Simulator)</span>
+          <span className="aws-console-footer-sep">&middot;</span>
+          <span className="aws-mono">{activeRegion}</span>
+        </div>
+        <div className="aws-console-footer-right">
+          <button
+            type="button"
+            className="aws-console-footer-link"
+            onClick={() => navigate("settings", "user")}
+          >
+            Unified Settings
+          </button>
+          <button
+            type="button"
+            className="aws-console-footer-link"
+            onClick={() =>
+              onOpenShell({
+                path: `/ws/terminal/cloudshell?region=${encodeURIComponent(activeRegion)}`,
+                title: "CloudShell",
+              })
+            }
+          >
+            CloudShell
+          </button>
+          <button
+            type="button"
+            className="aws-console-footer-link"
+            onClick={() => openHelp(currentService?.id, route.view)}
+          >
+            Help
+          </button>
+        </div>
+      </footer>
     </>
   );
 }

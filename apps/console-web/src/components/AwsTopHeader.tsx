@@ -105,6 +105,7 @@ export function AwsTopHeader({
     densityMode,
     toggleDensityMode,
     preferences,
+    updatePreferences,
     openHelp,
     notifySuccess,
     notifyError,
@@ -123,6 +124,10 @@ export function AwsTopHeader({
   const [megaFilter, setMegaFilter] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchScope, setSearchScope] = useState<"all" | "services" | "features" | "resources">("all");
+  const [activeSearchIdx, setActiveSearchIdx] = useState(0);
+  const [regionFilter, setRegionFilter] = useState("");
+  const [dragFavId, setDragFavId] = useState<string | null>(null);
   const [liveResults, setLiveResults] = useState<SearchResultItem[]>([]);
   const [openPopover, setOpenPopover] = useState<"notif" | "help" | "settings" | "region" | "account" | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -131,7 +136,12 @@ export function AwsTopHeader({
     setMegaOpen(false);
     setSearchOpen(false);
     setOpenPopover(null);
+    setRegionFilter("");
   }, [route.service, route.view, route.resourceId]);
+
+  useEffect(() => {
+    setActiveSearchIdx(0);
+  }, [searchTerm, searchScope, searchOpen]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -327,34 +337,84 @@ export function AwsTopHeader({
   // Grouped region visibility calculations
   const hiddenSet = useMemo(() => new Set(preferences.hidden_regions), [preferences.hidden_regions]);
   const sessionSet = useMemo(() => new Set(session.regions), [session.regions]);
+  const regionQuery = regionFilter.trim().toLowerCase();
+  const matchesRegion = (code: string, label: string) =>
+    !regionQuery || code.toLowerCase().includes(regionQuery) || label.toLowerCase().includes(regionQuery);
+
   const groupedEnabledRegions = useMemo(
     () =>
       REGION_GROUPS.map((g) => ({
         group: g.group,
-        regions: g.regions.filter((r) => sessionSet.has(r.code) && !hiddenSet.has(r.code)),
+        regions: g.regions.filter(
+          (r) => sessionSet.has(r.code) && !hiddenSet.has(r.code) && matchesRegion(r.code, r.label),
+        ),
       })).filter((g) => g.regions.length > 0),
-    [sessionSet, hiddenSet],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sessionSet, hiddenSet, regionQuery],
   );
-  const extraSessionRegions = useMemo(
-    () => {
-      const catalogSet = new Set(REGION_GROUPS.flatMap((g) => g.regions.map((r) => r.code)));
-      return session.regions.filter((r) => !catalogSet.has(r) && !hiddenSet.has(r));
-    },
-    [session.regions, hiddenSet],
-  );
+  const extraSessionRegions = useMemo(() => {
+    const catalogSet = new Set(REGION_GROUPS.flatMap((g) => g.regions.map((r) => r.code)));
+    return session.regions.filter(
+      (r) => !catalogSet.has(r) && !hiddenSet.has(r) && matchesRegion(r, regionDisplayName(r)),
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.regions, hiddenSet, regionQuery]);
   const disabledOrOptInRegions = useMemo(
     () =>
       REGION_GROUPS.flatMap((g) =>
         g.regions
-          .filter((r) => !sessionSet.has(r.code) || hiddenSet.has(r.code))
+          .filter(
+            (r) =>
+              (!sessionSet.has(r.code) || hiddenSet.has(r.code)) &&
+              matchesRegion(r.code, r.label),
+          )
           .map((r) => ({
             ...r,
             group: g.group,
             statusLabel: hiddenSet.has(r.code) && sessionSet.has(r.code) ? "Hidden" : r.optIn ? "Opt-in" : "Disabled",
           })),
       ),
-    [sessionSet, hiddenSet],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sessionSet, hiddenSet, regionQuery],
   );
+
+  // Scoped unified search items for display + keyboard navigation
+  const visibleServices = searchScope === "all" || searchScope === "services" ? searchResults.services : [];
+  const visibleFeatures = searchScope === "all" || searchScope === "features" ? searchResults.features : [];
+  const visibleLiveResources = searchScope === "all" || searchScope === "resources" ? liveResults : [];
+  const visibleCachedResources =
+    (searchScope === "all" || searchScope === "resources") && liveResults.length === 0
+      ? searchResults.resources
+      : [];
+
+  const selectableResults = useMemo(() => {
+    const list: Array<{ go: () => void }> = [];
+    for (const s of visibleServices) {
+      list.push({ go: () => navigate(s.id, s.defaultView) });
+    }
+    for (const f of visibleFeatures) {
+      list.push({ go: () => navigate(f.serviceId, f.view) });
+    }
+    for (const lr of visibleLiveResources) {
+      const resourceId = lr.service === "s3" || lr.service === "lambda" ? lr.name : lr.id || lr.name;
+      list.push({ go: () => navigate(lr.service, lr.view, resourceId || undefined) });
+    }
+    for (const res of visibleCachedResources) {
+      list.push({ go: res.go });
+    }
+    return list;
+  }, [visibleServices, visibleFeatures, visibleLiveResources, visibleCachedResources, navigate]);
+
+  const handleReorderFavorite = (fromId: string, toId: string) => {
+    if (!fromId || !toId || fromId === toId) return;
+    const fromIdx = favorites.indexOf(fromId);
+    const toIdx = favorites.indexOf(toId);
+    if (fromIdx === -1 || toIdx === -1) return;
+    const next = [...favorites];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    updatePreferences({ favorites: next });
+  };
 
   const copyText = async (text: string, label: string) => {
     try {
@@ -414,14 +474,14 @@ export function AwsTopHeader({
           <button
             type="button"
             className="aws-home-btn"
-            aria-label="Arena Cloud Console Home"
+            aria-label="AWS Arena Console Home"
             onClick={() => {
               navigate("home");
               setMegaOpen(false);
             }}
           >
             <ArenaCubeIcon />
-            <span>Arena Cloud</span>
+            <span>AWS Arena</span>
           </button>
 
           <button
@@ -460,6 +520,25 @@ export function AwsTopHeader({
                 setSearchTerm(e.target.value);
                 setSearchOpen(true);
               }}
+              onKeyDown={(e) => {
+                if (!searchOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+                  setSearchOpen(true);
+                  return;
+                }
+                if (e.key === "ArrowDown" && selectableResults.length > 0) {
+                  e.preventDefault();
+                  setActiveSearchIdx((idx) => (idx + 1) % selectableResults.length);
+                } else if (e.key === "ArrowUp" && selectableResults.length > 0) {
+                  e.preventDefault();
+                  setActiveSearchIdx((idx) => (idx - 1 + selectableResults.length) % selectableResults.length);
+                } else if (e.key === "Enter" && selectableResults.length > 0) {
+                  e.preventDefault();
+                  const clampedIdx = activeSearchIdx % selectableResults.length;
+                  selectableResults[clampedIdx]?.go();
+                  setSearchOpen(false);
+                  setSearchTerm("");
+                }
+              }}
             />
             {searchTerm ? (
               <button
@@ -476,113 +555,165 @@ export function AwsTopHeader({
           </div>
           {searchOpen && (
             <div className="aws-search-dropdown" role="listbox" aria-label="Search results">
-              {searchResults.services.length > 0 && (
-                <>
-                  <div className="aws-search-group-label">Services</div>
-                  {searchResults.services.map((s) => (
-                    <button
-                      key={s.id}
-                      type="button"
-                      role="option"
-                      aria-selected="false"
-                      className="aws-search-result"
-                      onClick={() => {
-                        navigate(s.id, s.defaultView);
-                        setSearchOpen(false);
-                        setSearchTerm("");
-                      }}
-                    >
-                      <ServiceTile id={s.id} />
-                      <div style={{ flex: 1 }}>
-                        <div style={{ fontWeight: 700, fontSize: 13 }}>{s.name}</div>
-                        <div style={{ fontSize: 11, opacity: 0.75 }}>{s.description}</div>
+              <div className="aws-search-tabs" role="tablist" aria-label="Search scope">
+                {(
+                  [
+                    { id: "all", label: "All" },
+                    { id: "services", label: "Services" },
+                    { id: "features", label: "Features" },
+                    { id: "resources", label: "Resources" },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={searchScope === tab.id}
+                    className={`aws-search-tab ${searchScope === tab.id ? "active" : ""}`}
+                    onClick={() => setSearchScope(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              {(() => {
+                let optionCursor = 0;
+                const clampedActive =
+                  selectableResults.length > 0 ? activeSearchIdx % selectableResults.length : -1;
+                return (
+                  <>
+                    {visibleServices.length > 0 && (
+                      <>
+                        <div className="aws-search-group-label">Services</div>
+                        {visibleServices.map((s) => {
+                          const myIdx = optionCursor++;
+                          const isActive = myIdx === clampedActive;
+                          return (
+                            <button
+                              key={s.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isActive}
+                              className={`aws-search-result ${isActive ? "active" : ""}`}
+                              onMouseEnter={() => setActiveSearchIdx(myIdx)}
+                              onClick={() => {
+                                navigate(s.id, s.defaultView);
+                                setSearchOpen(false);
+                                setSearchTerm("");
+                              }}
+                            >
+                              <ServiceTile id={s.id} />
+                              <div style={{ flex: 1 }}>
+                                <div style={{ fontWeight: 700, fontSize: 13 }}>{s.name}</div>
+                                <div style={{ fontSize: 11, opacity: 0.75 }}>{s.description}</div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </>
+                    )}
+                    {visibleFeatures.length > 0 && (
+                      <>
+                        <div className="aws-search-group-label">Features</div>
+                        {visibleFeatures.map((f) => {
+                          const myIdx = optionCursor++;
+                          const isActive = myIdx === clampedActive;
+                          return (
+                            <button
+                              key={`${f.serviceId}:${f.view}`}
+                              type="button"
+                              role="option"
+                              aria-selected={isActive}
+                              className={`aws-search-result ${isActive ? "active" : ""}`}
+                              onMouseEnter={() => setActiveSearchIdx(myIdx)}
+                              onClick={() => {
+                                navigate(f.serviceId, f.view);
+                                setSearchOpen(false);
+                                setSearchTerm("");
+                              }}
+                            >
+                              <ServiceTile id={f.serviceId} size="sm" />
+                              <span style={{ fontSize: 13 }}>{f.title}</span>
+                            </button>
+                          );
+                        })}
+                      </>
+                    )}
+                    {visibleLiveResources.length > 0 && (
+                      <>
+                        <div className="aws-search-group-label">Live resources ({activeRegion})</div>
+                        {visibleLiveResources.map((lr) => {
+                          const myIdx = optionCursor++;
+                          const isActive = myIdx === clampedActive;
+                          return (
+                            <button
+                              key={`${lr.service}:${lr.resource_type}:${lr.id}`}
+                              type="button"
+                              role="option"
+                              aria-selected={isActive}
+                              className={`aws-search-result ${isActive ? "active" : ""}`}
+                              onMouseEnter={() => setActiveSearchIdx(myIdx)}
+                              onClick={() => {
+                                const resourceId =
+                                  lr.service === "s3" || lr.service === "lambda" ? lr.name : lr.id || lr.name;
+                                navigate(lr.service, lr.view, resourceId || undefined);
+                                setSearchOpen(false);
+                                setSearchTerm("");
+                              }}
+                            >
+                              <ResourceIcon type={lr.resource_type} size={18} />
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div className="aws-mono" style={{ fontWeight: 600, fontSize: 12 }}>
+                                  {lr.name}
+                                </div>
+                                <div style={{ fontSize: 11, opacity: 0.72 }}>
+                                  {lr.service.toUpperCase()}
+                                  {lr.id && lr.id !== lr.name ? ` · ${lr.id}` : ""}
+                                  {lr.detail ? ` · ${lr.detail}` : ""}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </>
+                    )}
+                    {visibleCachedResources.length > 0 && (
+                      <>
+                        <div className="aws-search-group-label">Session Resources</div>
+                        {visibleCachedResources.map((res, idx) => {
+                          const myIdx = optionCursor++;
+                          const isActive = myIdx === clampedActive;
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              role="option"
+                              aria-selected={isActive}
+                              className={`aws-search-result ${isActive ? "active" : ""}`}
+                              onMouseEnter={() => setActiveSearchIdx(myIdx)}
+                              onClick={() => {
+                                res.go();
+                                setSearchOpen(false);
+                                setSearchTerm("");
+                              }}
+                            >
+                              <span className="aws-mono" style={{ fontWeight: 600, fontSize: 12 }}>
+                                {res.label}
+                              </span>
+                              <span style={{ fontSize: 11, opacity: 0.7 }}>{res.sub}</span>
+                            </button>
+                          );
+                        })}
+                      </>
+                    )}
+                    {selectableResults.length === 0 && (
+                      <div style={{ padding: "12px 14px", fontSize: 12, opacity: 0.75 }}>
+                        No matches{searchTerm ? <> for &ldquo;{searchTerm}&rdquo;</> : ""}.
                       </div>
-                    </button>
-                  ))}
-                </>
-              )}
-              {searchResults.features.length > 0 && (
-                <>
-                  <div className="aws-search-group-label">Features</div>
-                  {searchResults.features.map((f) => (
-                    <button
-                      key={`${f.serviceId}:${f.view}`}
-                      type="button"
-                      role="option"
-                      aria-selected="false"
-                      className="aws-search-result"
-                      onClick={() => {
-                        navigate(f.serviceId, f.view);
-                        setSearchOpen(false);
-                        setSearchTerm("");
-                      }}
-                    >
-                      <ServiceTile id={f.serviceId} size="sm" />
-                      <span style={{ fontSize: 13 }}>{f.title}</span>
-                    </button>
-                  ))}
-                </>
-              )}
-              {liveResults.length > 0 && (
-                <>
-                  <div className="aws-search-group-label">Live resources ({activeRegion})</div>
-                  {liveResults.map((lr) => (
-                    <button
-                      key={`${lr.service}:${lr.resource_type}:${lr.id}`}
-                      type="button"
-                      role="option"
-                      aria-selected="false"
-                      className="aws-search-result"
-                      onClick={() => {
-                        const resourceId = lr.service === "s3" || lr.service === "lambda" ? lr.name : lr.id || lr.name;
-                        navigate(lr.service, lr.view, resourceId || undefined);
-                        setSearchOpen(false);
-                        setSearchTerm("");
-                      }}
-                    >
-                      <ResourceIcon type={lr.resource_type} size={18} />
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div className="aws-mono" style={{ fontWeight: 600, fontSize: 12 }}>{lr.name}</div>
-                        <div style={{ fontSize: 11, opacity: 0.72 }}>
-                          {lr.service.toUpperCase()}
-                          {lr.id && lr.id !== lr.name ? ` · ${lr.id}` : ""}
-                          {lr.detail ? ` · ${lr.detail}` : ""}
-                        </div>
-                      </div>
-                    </button>
-                  ))}
-                </>
-              )}
-              {liveResults.length === 0 && searchResults.resources.length > 0 && (
-                <>
-                  <div className="aws-search-group-label">Session Resources</div>
-                  {searchResults.resources.map((res, idx) => (
-                    <button
-                      key={idx}
-                      type="button"
-                      role="option"
-                      aria-selected="false"
-                      className="aws-search-result"
-                      onClick={() => {
-                        res.go();
-                        setSearchOpen(false);
-                        setSearchTerm("");
-                      }}
-                    >
-                      <span className="aws-mono" style={{ fontWeight: 600, fontSize: 12 }}>{res.label}</span>
-                      <span style={{ fontSize: 11, opacity: 0.7 }}>{res.sub}</span>
-                    </button>
-                  ))}
-                </>
-              )}
-              {searchResults.services.length === 0 &&
-                searchResults.features.length === 0 &&
-                searchResults.resources.length === 0 &&
-                liveResults.length === 0 && (
-                  <div style={{ padding: "12px 14px", fontSize: 12, opacity: 0.75 }}>
-                    No matches for &ldquo;{searchTerm}&rdquo;.
-                  </div>
-                )}
+                    )}
+                  </>
+                );
+              })()}
             </div>
           )}
         </div>
@@ -869,7 +1000,11 @@ export function AwsTopHeader({
               className={`aws-bar-btn ${openPopover === "region" ? "active" : ""}`}
               aria-label="Region selector"
               onClick={() => {
-                setOpenPopover((p) => (p === "region" ? null : "region"));
+                setOpenPopover((p) => {
+                  const next = p === "region" ? null : "region";
+                  if (next === null) setRegionFilter("");
+                  return next;
+                });
                 setMegaOpen(false);
               }}
             >
@@ -887,6 +1022,14 @@ export function AwsTopHeader({
                     ? `${currentService?.name} does not require region selection.`
                     : "Locked to regions enabled for this session."}
                 </div>
+                <input
+                  type="text"
+                  className="aws-region-search"
+                  aria-label="Filter regions"
+                  placeholder="Filter regions..."
+                  value={regionFilter}
+                  onChange={(e) => setRegionFilter(e.target.value)}
+                />
 
                 {groupedEnabledRegions.map((g) => (
                   <div key={g.group} className="aws-region-group">
@@ -1053,6 +1196,37 @@ export function AwsTopHeader({
                   <span>Copy CLI environment exports</span>
                   <span>Copy</span>
                 </button>
+                <div className="aws-popover-sep" />
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => {
+                    navigate("billing", "cost-explorer");
+                    setOpenPopover(null);
+                  }}
+                >
+                  <span>Billing and Cost Management</span>
+                </button>
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => {
+                    navigate("iam", "users");
+                    setOpenPopover(null);
+                  }}
+                >
+                  <span>Security credentials</span>
+                </button>
+                <button
+                  type="button"
+                  className="aws-popover-item"
+                  onClick={() => {
+                    navigate("organizations", "accounts");
+                    setOpenPopover(null);
+                  }}
+                >
+                  <span>Organization</span>
+                </button>
                 {memberAccounts.length > 0 && (
                   <>
                     <div className="aws-popover-sep" />
@@ -1168,9 +1342,24 @@ export function AwsTopHeader({
             <button
               key={s.id}
               type="button"
-              className={`aws-fav-chip ${route.service === s.id ? "active" : ""}`}
-              title={s.name}
+              draggable
+              className={`aws-fav-chip ${route.service === s.id ? "active" : ""} ${dragFavId === s.id ? "dragging" : ""}`}
+              title={`${s.name} (drag to reorder)`}
               aria-label={s.name}
+              onDragStart={(e) => {
+                setDragFavId(s.id);
+                e.dataTransfer?.setData("text/plain", s.id);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const fromId = dragFavId || e.dataTransfer?.getData("text/plain") || "";
+                handleReorderFavorite(fromId, s.id);
+                setDragFavId(null);
+              }}
+              onDragEnd={() => setDragFavId(null)}
               onClick={() => {
                 setOpenPopover(null);
                 setMegaOpen(false);

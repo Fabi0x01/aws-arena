@@ -4,14 +4,24 @@ import Alert from "@cloudscape-design/components/alert";
 import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import Cards from "@cloudscape-design/components/cards";
 import Container from "@cloudscape-design/components/container";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import ExpandableSection from "@cloudscape-design/components/expandable-section";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Spinner from "@cloudscape-design/components/spinner";
+import Tabs from "@cloudscape-design/components/tabs";
+import {
+  colorBackgroundContainerContent,
+  colorBackgroundContainerHeader,
+  colorBackgroundLayoutMain,
+  colorBorderDividerDefault,
+  colorTextBodyDefault,
+} from "@cloudscape-design/design-tokens";
 import {
   fetchAccessPortal,
   fetchAccessPortalCredentials,
@@ -22,12 +32,58 @@ import {
   type AccessPortalProfile,
   type SessionInfo,
 } from "../api";
+import { AwsCopyableValue } from "../components/aws";
 import { useConsole } from "../context/ConsoleContext";
 
 interface AccessPortalPageProps {
   session: SessionInfo;
   onRoleChanged: () => void | Promise<unknown>;
 }
+
+const PORTAL_SHORTCUTS = [
+  {
+    id: "home",
+    title: "Console Home",
+    description: "Open the main AWS Arena dashboard and modular widgets.",
+    service: "home",
+    view: "home",
+  },
+  {
+    id: "organizations",
+    title: "AWS Organizations",
+    description: "Inspect OUs, member accounts, and Service Control Policies (SCPs).",
+    service: "organizations",
+    view: "hierarchy",
+  },
+  {
+    id: "controltower",
+    title: "AWS Control Tower",
+    description: "Review landing zone status, controls library, and compliance findings.",
+    service: "controltower",
+    view: "overview",
+  },
+  {
+    id: "sso",
+    title: "IAM Identity Center",
+    description: "Manage SSO users, groups, permission sets, and account assignments.",
+    service: "sso",
+    view: "overview",
+  },
+  {
+    id: "cloudtrail",
+    title: "CloudTrail Event history",
+    description: "Audit API calls, assumed roles, and AccessDenied events.",
+    service: "cloudtrail",
+    view: "events",
+  },
+  {
+    id: "settings",
+    title: "Unified Settings",
+    description: "Configure Light/Dark mode, density, account colors, and visible regions.",
+    service: "settings",
+    view: "user",
+  },
+];
 
 function sourceBadgeColor(source: string): "blue" | "green" | "grey" | "red" {
   if (source === "sso") return "blue";
@@ -45,7 +101,10 @@ function sourceLabel(source: string): string {
 
 export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPageProps) {
   const { navigate, notifyError, notifySuccess } = useConsole();
+  const [activeTabId, setActiveTabId] = useState<"accounts" | "shortcuts">("accounts");
   const [filter, setFilter] = useState("");
+  const [selectedOu, setSelectedOu] = useState<string>("All");
+  const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [credsModal, setCredsModal] = useState<{
@@ -61,23 +120,43 @@ export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPagePro
   });
 
   const mgmtId = session.management_account_id || session.account_id;
+  const allAccounts = portalQ.data?.accounts ?? [];
+
+  const ouOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of allAccounts) {
+      set.add(a.ou_path || "Root");
+    }
+    return ["All", ...Array.from(set).sort((a, b) => a.localeCompare(b))];
+  }, [allAccounts]);
+
   const accounts = useMemo(() => {
-    const list = portalQ.data?.accounts ?? [];
     const q = filter.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
-      (a) =>
+    return allAccounts.filter((a) => {
+      const ou = a.ou_path || "Root";
+      if (selectedOu !== "All" && ou !== selectedOu) return false;
+      if (!q) return true;
+      return (
         a.name.toLowerCase().includes(q) ||
         a.id.toLowerCase().includes(q) ||
         a.email.toLowerCase().includes(q) ||
-        a.ou_path.toLowerCase().includes(q) ||
+        ou.toLowerCase().includes(q) ||
         a.profiles.some(
           (p) =>
             p.display_name.toLowerCase().includes(q) ||
             p.role_name.toLowerCase().includes(q),
-        ),
-    );
-  }, [portalQ.data?.accounts, filter]);
+        )
+      );
+    });
+  }, [allAccounts, filter, selectedOu]);
+
+  const setAllExpanded = (expanded: boolean) => {
+    const next: Record<string, boolean> = {};
+    for (const a of allAccounts) {
+      next[a.id] = !expanded;
+    }
+    setCollapsedIds(next);
+  };
 
   const handleOpenConsole = async (acct: AccessPortalAccount, prof: AccessPortalProfile) => {
     const key = `console:${acct.id}:${prof.role_arn}`;
@@ -130,10 +209,11 @@ export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPagePro
   const portalUser = portalQ.data?.portal_user || "arena-admin";
 
   return (
-    <div style={{ minHeight: "100vh", background: "var(--aws-surface-bg, #f2f3f3)" }}>
+    <div style={{ minHeight: "100vh", background: colorBackgroundLayoutMain }}>
       <header
         style={{
-          background: "#232f3e",
+          background: "#0f141a",
+          borderBottom: "1px solid #2a3441",
           color: "#ffffff",
           padding: "12px 24px",
           display: "flex",
@@ -145,9 +225,7 @@ export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPagePro
       >
         <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
           <strong style={{ fontSize: 18, letterSpacing: "0.01em" }}>AWS access portal</strong>
-          {org && (
-            <Badge color="grey">Org {org.id}</Badge>
-          )}
+          {org && <Badge color="grey">Org {org.id}</Badge>}
           {lz && (
             <Badge color={lz.status === "ACTIVE" ? "green" : "blue"}>
               Control Tower: {lz.status}
@@ -188,121 +266,213 @@ export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPagePro
             </Alert>
           )}
 
-          <Input
-            type="search"
-            value={filter}
-            onChange={({ detail }) => setFilter(detail.value)}
-            placeholder="Filter accounts by name, ID, email, OU, or role..."
-          />
-
-          {portalQ.isLoading ? (
-            <Box padding="xl" textAlign="center">
-              <Spinner size="large" />
-            </Box>
-          ) : portalQ.isError ? (
-            <Alert type="error" header="Unable to load AWS access portal">
-              {portalQ.error instanceof Error ? portalQ.error.message : String(portalQ.error)}
-            </Alert>
-          ) : accounts.length === 0 ? (
-            <Container>
-              <Box textAlign="center" color="text-body-secondary">
-                No matching accounts found.
-              </Box>
-            </Container>
-          ) : (
-            <SpaceBetween size="m">
-              {accounts.map((acct) => (
-                <ExpandableSection
-                  key={acct.id}
-                  defaultExpanded
-                  variant="container"
-                  headerText={`${acct.name} (${acct.id})`}
-                  headerDescription={acct.email}
-                  headerActions={
-                    <SpaceBetween direction="horizontal" size="xs">
-                      <Badge color="grey">{acct.ou_path || "Root"}</Badge>
-                      {acct.control_tower_governed && (
-                        <Badge color="green">
-                          Governed · {acct.enabled_controls_count} controls
-                        </Badge>
-                      )}
-                      <Badge color={acct.status === "ACTIVE" ? "blue" : "grey"}>
-                        {acct.status}
-                      </Badge>
-                    </SpaceBetween>
-                  }
-                >
+          <Tabs
+            activeTabId={activeTabId}
+            onChange={({ detail }) =>
+              setActiveTabId(detail.activeTabId === "shortcuts" ? "shortcuts" : "accounts")
+            }
+            tabs={[
+              {
+                id: "accounts",
+                label: "AWS Account",
+                content: (
                   <SpaceBetween size="m">
-                    {acct.scps && acct.scps.length > 0 && (
-                      <Box>
-                        <SpaceBetween direction="horizontal" size="xs">
-                          <Box variant="small" color="text-body-secondary">
-                            Active SCPs:
-                          </Box>
-                          {acct.scps.map((scp) => (
-                            <Badge key={scp} color="red">
-                              {scp}
-                            </Badge>
-                          ))}
-                        </SpaceBetween>
-                      </Box>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ flex: "1 1 320px" }}>
+                        <Input
+                          type="search"
+                          value={filter}
+                          onChange={({ detail }) => setFilter(detail.value)}
+                          placeholder="Filter accounts by name, ID, email, OU, or role..."
+                        />
+                      </div>
+                      <SpaceBetween direction="horizontal" size="xs">
+                        <Button onClick={() => setAllExpanded(true)}>Expand all</Button>
+                        <Button onClick={() => setAllExpanded(false)}>Collapse all</Button>
+                      </SpaceBetween>
+                    </div>
+
+                    {ouOptions.length > 1 && (
+                      <div className="aws-category-pills" role="group" aria-label="Filter by OU" style={{ marginBottom: 0 }}>
+                        {ouOptions.map((ou) => (
+                          <button
+                            key={ou}
+                            type="button"
+                            aria-pressed={selectedOu === ou}
+                            className={`aws-category-pill ${selectedOu === ou ? "active" : ""}`}
+                            onClick={() => setSelectedOu(ou)}
+                          >
+                            {ou === "All" ? "All OUs" : `OU: ${ou}`}
+                          </button>
+                        ))}
+                      </div>
                     )}
-                    {acct.profiles.length === 0 ? (
-                      <Box color="text-body-secondary">No assumable profiles available for this account.</Box>
+
+                    {portalQ.isLoading ? (
+                      <Box padding="xl" textAlign="center">
+                        <Spinner size="large" />
+                      </Box>
+                    ) : portalQ.isError ? (
+                      <Alert type="error" header="Unable to load AWS access portal">
+                        {portalQ.error instanceof Error ? portalQ.error.message : String(portalQ.error)}
+                      </Alert>
+                    ) : accounts.length === 0 ? (
+                      <Container>
+                        <Box textAlign="center" color="text-body-secondary">
+                          No matching accounts found.
+                        </Box>
+                      </Container>
                     ) : (
-                      <SpaceBetween size="xs">
-                        {acct.profiles.map((prof) => {
-                          const consoleBusy = busyKey === `console:${acct.id}:${prof.role_arn}`;
-                          const credsBusy = busyKey === `creds:${acct.id}:${prof.role_arn}`;
+                      <SpaceBetween size="m">
+                        {accounts.map((acct) => {
+                          const isExpanded = !collapsedIds[acct.id];
                           return (
-                            <div
-                              key={prof.role_arn}
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                flexWrap: "wrap",
-                                gap: 8,
-                                padding: "10px 12px",
-                                border: "1px solid #d5dbdb",
-                                borderRadius: 6,
-                                background: "var(--aws-card-bg, #ffffff)",
-                              }}
+                            <ExpandableSection
+                              key={acct.id}
+                              expanded={isExpanded}
+                              onChange={({ detail }) =>
+                                setCollapsedIds((prev) => ({
+                                  ...prev,
+                                  [acct.id]: !detail.expanded,
+                                }))
+                              }
+                              variant="container"
+                              headerText={`${acct.name} (${acct.id})`}
+                              headerDescription={acct.email}
+                              headerActions={
+                                <SpaceBetween direction="horizontal" size="xs">
+                                  <AwsCopyableValue value={acct.id} copyLabel={`Account ID ${acct.id}`}>
+                                    <span className="aws-mono">{acct.id}</span>
+                                  </AwsCopyableValue>
+                                  <Badge color="grey">{acct.ou_path || "Root"}</Badge>
+                                  {acct.control_tower_governed && (
+                                    <Badge color="green">
+                                      Governed · {acct.enabled_controls_count} controls
+                                    </Badge>
+                                  )}
+                                  <Badge color={acct.status === "ACTIVE" ? "blue" : "grey"}>
+                                    {acct.status}
+                                  </Badge>
+                                </SpaceBetween>
+                              }
                             >
-                              <SpaceBetween direction="horizontal" size="xs">
-                                <strong>{prof.display_name || prof.role_name}</strong>
-                                <Badge color={sourceBadgeColor(prof.source)}>
-                                  {sourceLabel(prof.source)}
-                                </Badge>
+                              <SpaceBetween size="m">
+                                {acct.scps && acct.scps.length > 0 && (
+                                  <Box>
+                                    <SpaceBetween direction="horizontal" size="xs">
+                                      <Box variant="small" color="text-body-secondary">
+                                        Active SCPs:
+                                      </Box>
+                                      {acct.scps.map((scp) => (
+                                        <Badge key={scp} color="red">
+                                          {scp}
+                                        </Badge>
+                                      ))}
+                                    </SpaceBetween>
+                                  </Box>
+                                )}
+                                {acct.profiles.length === 0 ? (
+                                  <Box color="text-body-secondary">
+                                    No assumable profiles available for this account.
+                                  </Box>
+                                ) : (
+                                  <SpaceBetween size="xs">
+                                    {acct.profiles.map((prof) => {
+                                      const consoleBusy = busyKey === `console:${acct.id}:${prof.role_arn}`;
+                                      const credsBusy = busyKey === `creds:${acct.id}:${prof.role_arn}`;
+                                      return (
+                                        <div
+                                          key={prof.role_arn}
+                                          style={{
+                                            display: "flex",
+                                            alignItems: "center",
+                                            justifyContent: "space-between",
+                                            flexWrap: "wrap",
+                                            gap: 8,
+                                            padding: "10px 12px",
+                                            border: `1px solid ${colorBorderDividerDefault}`,
+                                            borderRadius: 6,
+                                            background: colorBackgroundContainerContent,
+                                          }}
+                                        >
+                                          <SpaceBetween direction="horizontal" size="xs">
+                                            <strong>{prof.display_name || prof.role_name}</strong>
+                                            <Badge color={sourceBadgeColor(prof.source)}>
+                                              {sourceLabel(prof.source)}
+                                            </Badge>
+                                          </SpaceBetween>
+                                          <SpaceBetween direction="horizontal" size="xs">
+                                            <Button
+                                              variant="link"
+                                              loading={credsBusy}
+                                              disabled={busyKey !== null}
+                                              onClick={() => void handleOpenCreds(acct, prof)}
+                                            >
+                                              Access keys
+                                            </Button>
+                                            <Button
+                                              variant="primary"
+                                              loading={consoleBusy}
+                                              disabled={busyKey !== null}
+                                              onClick={() => void handleOpenConsole(acct, prof)}
+                                            >
+                                              Management console
+                                            </Button>
+                                          </SpaceBetween>
+                                        </div>
+                                      );
+                                    })}
+                                  </SpaceBetween>
+                                )}
                               </SpaceBetween>
-                              <SpaceBetween direction="horizontal" size="xs">
-                                <Button
-                                  variant="link"
-                                  loading={credsBusy}
-                                  disabled={busyKey !== null}
-                                  onClick={() => void handleOpenCreds(acct, prof)}
-                                >
-                                  Access keys
-                                </Button>
-                                <Button
-                                  variant="primary"
-                                  loading={consoleBusy}
-                                  disabled={busyKey !== null}
-                                  onClick={() => void handleOpenConsole(acct, prof)}
-                                >
-                                  Management console
-                                </Button>
-                              </SpaceBetween>
-                            </div>
+                            </ExpandableSection>
                           );
                         })}
                       </SpaceBetween>
                     )}
                   </SpaceBetween>
-                </ExpandableSection>
-              ))}
-            </SpaceBetween>
-          )}
+                ),
+              },
+              {
+                id: "shortcuts",
+                label: "Shortcuts",
+                content: (
+                  <Cards
+                    items={PORTAL_SHORTCUTS}
+                    trackBy="id"
+                    cardsPerRow={[{ cards: 1 }, { minWidth: 500, cards: 2 }, { minWidth: 900, cards: 3 }]}
+                    cardDefinition={{
+                      header: (item) => (
+                        <Link
+                          fontSize="heading-m"
+                          onFollow={(e) => {
+                            e.preventDefault();
+                            navigate(item.service, item.view);
+                          }}
+                        >
+                          {item.title}
+                        </Link>
+                      ),
+                      sections: [
+                        {
+                          id: "desc",
+                          content: (item) => item.description,
+                        },
+                      ],
+                    }}
+                  />
+                ),
+              },
+            ]}
+          />
         </SpaceBetween>
       </main>
 
@@ -323,7 +493,7 @@ export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPagePro
           <SpaceBetween size="m">
             <Box>
               <strong>Principal ARN:</strong>{" "}
-              <span style={{ fontFamily: "monospace" }}>{credsModal.creds.principal_arn}</span>
+              <AwsCopyableValue value={credsModal.creds.principal_arn} copyLabel="Principal ARN" />
             </Box>
             <Box>
               <SpaceBetween size="xs">
@@ -337,7 +507,17 @@ export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPagePro
                     variant="button"
                   />
                 </SpaceBetween>
-                <pre style={{ background: "#0f1b2a", color: "#e6edf3", padding: 12, borderRadius: 4, overflowX: "auto", margin: 0 }}>
+                <pre
+                  style={{
+                    background: colorBackgroundContainerHeader,
+                    color: colorTextBodyDefault,
+                    border: `1px solid ${colorBorderDividerDefault}`,
+                    padding: 12,
+                    borderRadius: 6,
+                    overflowX: "auto",
+                    margin: 0,
+                  }}
+                >
                   {credsModal.creds.cli_env}
                 </pre>
               </SpaceBetween>
@@ -354,7 +534,17 @@ export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPagePro
                     variant="button"
                   />
                 </SpaceBetween>
-                <pre style={{ background: "#0f1b2a", color: "#e6edf3", padding: 12, borderRadius: 4, overflowX: "auto", margin: 0 }}>
+                <pre
+                  style={{
+                    background: colorBackgroundContainerHeader,
+                    color: colorTextBodyDefault,
+                    border: `1px solid ${colorBorderDividerDefault}`,
+                    padding: 12,
+                    borderRadius: 6,
+                    overflowX: "auto",
+                    margin: 0,
+                  }}
+                >
                   {credsModal.creds.credentials_ini}
                 </pre>
               </SpaceBetween>

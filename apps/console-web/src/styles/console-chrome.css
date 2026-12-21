@@ -1,4 +1,4 @@
-/* AWS Management Console Visual Refresh inspired chrome (independent Arena Cloud branding) */
+/* AWS Management Console Visual Refresh inspired chrome (AWS Arena branding) */
 
 #aws-arena-top-chrome {
   position: sticky;
@@ -1521,4 +1521,156 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+/* M22: Unified Search scope tabs, keyboard active highlight, region search, draggable favorites & console footer */
+.aws-search-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px 8px;
+  border-bottom: 1px solid var(--color-border-divider-default-diwd4w, #eaeded);
+  flex-wrap: wrap;
+}
+
+[data-arena-theme="dark"] .aws-search-tabs {
+  border-bottom-color: var(--color-border-divider-default-diwd4w, #2a3441);
+}
+
+.aws-search-tab {
+  border: 1px solid var(--color-border-divider-default-diwd4w, #d5dbdb);
+  background: transparent;
+  color: var(--color-text-body-secondary-66ygbb, #414d5c);
+  border-radius: 12px;
+  padding: 2px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.aws-search-tab.active {
+  background-color: #0972d3;
+  border-color: #0972d3;
+  color: #ffffff;
+}
+
+[data-arena-theme="dark"] .aws-search-tab {
+  border-color: var(--color-border-divider-default-diwd4w, #414d5c);
+  color: var(--color-text-body-secondary-66ygbb, #d1d5db);
+}
+
+[data-arena-theme="dark"] .aws-search-tab.active {
+  background-color: #539fe5;
+  border-color: #539fe5;
+  color: #0f141a;
+}
+
+.aws-search-result.active {
+  background-color: rgba(9, 114, 211, 0.12);
+  outline: 1px solid #0972d3;
+  outline-offset: -1px;
+}
+
+[data-arena-theme="dark"] .aws-search-result.active {
+  background-color: rgba(83, 159, 229, 0.18);
+  outline-color: #539fe5;
+}
+
+.aws-region-search {
+  width: 100%;
+  box-sizing: border-box;
+  margin-bottom: 8px;
+  padding: 5px 8px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid #5f6b7a;
+  background-color: #161d26;
+  color: #ffffff;
+  outline: none;
+}
+
+.aws-region-search:focus {
+  border-color: #539fe5;
+  box-shadow: 0 0 0 1px #539fe5;
+}
+
+.aws-fav-chip.dragging {
+  opacity: 0.45;
+  outline: 1px dashed #539fe5;
+}
+
+.aws-category-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.aws-category-pill {
+  border: 1px solid var(--color-border-divider-default-diwd4w, #c6c6cd);
+  background-color: var(--color-background-container-content-mjfil9, #ffffff);
+  color: var(--color-text-body-default-b2us04, #0f141a);
+  border-radius: 14px;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.aws-category-pill.active {
+  background-color: #ec7211;
+  border-color: #ec7211;
+  color: #0f141a;
+  font-weight: 700;
+}
+
+[data-arena-theme="dark"] .aws-category-pill {
+  background-color: var(--color-background-container-content-mjfil9, #161d26);
+  color: var(--color-text-body-default-b2us04, #e9ebed);
+  border-color: var(--color-border-divider-default-diwd4w, #414d5c);
+}
+
+[data-arena-theme="dark"] .aws-category-pill.active {
+  background-color: #ec7211;
+  border-color: #ec7211;
+  color: #0f141a;
+}
+
+.aws-console-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 20px;
+  font-size: 11px;
+  background-color: #0f141a;
+  border-top: 1px solid #2a3441;
+  color: #9ba7b6;
+  box-sizing: border-box;
+}
+
+.aws-console-footer-left,
+.aws-console-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.aws-console-footer-sep {
+  opacity: 0.6;
+}
+
+.aws-console-footer-link {
+  border: none;
+  background: transparent;
+  color: #539fe5;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.aws-console-footer-link:hover {
+  text-decoration: underline;
 }

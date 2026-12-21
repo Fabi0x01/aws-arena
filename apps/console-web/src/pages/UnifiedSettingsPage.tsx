@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import Box from "@cloudscape-design/components/box";
+import Button from "@cloudscape-design/components/button";
 import Container from "@cloudscape-design/components/container";
 import ContentLayout from "@cloudscape-design/components/content-layout";
 import FormField from "@cloudscape-design/components/form-field";
@@ -9,6 +10,7 @@ import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
+import TextFilter from "@cloudscape-design/components/text-filter";
 import Toggle from "@cloudscape-design/components/toggle";
 import {
   colorBorderControlDefault,
@@ -20,6 +22,8 @@ import {
   type ConsoleFavoritesDisplay,
   type ConsoleFavoritesSize,
 } from "../api";
+import { formatAccountId } from "../awsClient";
+import { AwsCopyableValue, AwsInfoLink } from "../components/aws";
 import { useConsole } from "../context/ConsoleContext";
 import { regionDisplayName } from "../serviceCatalog";
 import type { ConsoleDensityMode, ConsoleThemeMode } from "../theme";
@@ -48,6 +52,7 @@ export function UnifiedSettingsPage({ accountId = "111111111111" }: UnifiedSetti
 
   const initialTab = route.service === "settings" && route.view === "account" ? "account" : "user";
   const [activeTabId, setActiveTabId] = useState<"user" | "account">(initialTab);
+  const [regionSearch, setRegionSearch] = useState("");
 
   useEffect(() => {
     if (route.service === "settings") {
@@ -79,6 +84,14 @@ export function UnifiedSettingsPage({ accountId = "111111111111" }: UnifiedSetti
 
   const hiddenSet = useMemo(() => new Set(preferences.hidden_regions), [preferences.hidden_regions]);
 
+  const filteredRegions = useMemo(() => {
+    const q = regionSearch.trim().toLowerCase();
+    if (!q) return regions;
+    return regions.filter(
+      (r) => r.toLowerCase().includes(q) || regionDisplayName(r).toLowerCase().includes(q),
+    );
+  }, [regions, regionSearch]);
+
   const toggleRegionVisibility = (region: string, visible: boolean) => {
     const nextHidden = visible
       ? preferences.hidden_regions.filter((r) => r !== region)
@@ -91,6 +104,7 @@ export function UnifiedSettingsPage({ accountId = "111111111111" }: UnifiedSetti
       header={
         <Header
           variant="h1"
+          info={<AwsInfoLink service="settings" view={activeTabId} />}
           description="Customize display preferences, favorites bar layout, default region, and account visuals across sessions."
         >
           Unified Settings
@@ -234,7 +248,15 @@ export function UnifiedSettingsPage({ accountId = "111111111111" }: UnifiedSetti
                   header={
                     <Header
                       variant="h2"
-                      description={`Visual color indicator for account ${accountId} in the navigation bar.`}
+                      description={
+                        <>
+                          Visual color indicator for account{" "}
+                          <AwsCopyableValue value={accountId} copyLabel="Account ID">
+                            <span className="aws-mono">{formatAccountId(accountId)}</span>
+                          </AwsCopyableValue>{" "}
+                          in the navigation bar.
+                        </>
+                      }
                     >
                       Account color
                     </Header>
@@ -280,25 +302,47 @@ export function UnifiedSettingsPage({ accountId = "111111111111" }: UnifiedSetti
                   header={
                     <Header
                       variant="h2"
+                      counter={`(${regions.length - hiddenSet.size}/${regions.length})`}
                       description="Hide unused regions from the top navigation Region selector."
+                      actions={
+                        <SpaceBetween direction="horizontal" size="xs">
+                          <Button
+                            disabled={preferences.hidden_regions.length === 0}
+                            onClick={() => updatePreferences({ hidden_regions: [] })}
+                          >
+                            Show all
+                          </Button>
+                        </SpaceBetween>
+                      }
                     >
                       Region visibility
                     </Header>
                   }
                 >
-                  <SpaceBetween size="s">
-                    {regions.map((region) => {
-                      const isVisible = !hiddenSet.has(region);
-                      return (
-                        <Toggle
-                          key={region}
-                          checked={isVisible}
-                          onChange={({ detail }) => toggleRegionVisibility(region, detail.checked)}
-                        >
-                          {regionDisplayName(region)} ({region})
-                        </Toggle>
-                      );
-                    })}
+                  <SpaceBetween size="m">
+                    <TextFilter
+                      filteringPlaceholder="Filter regions"
+                      filteringText={regionSearch}
+                      onChange={({ detail }) => setRegionSearch(detail.filteringText)}
+                      countText={`${filteredRegions.length} match${filteredRegions.length === 1 ? "" : "es"}`}
+                    />
+                    <SpaceBetween size="s">
+                      {filteredRegions.map((region) => {
+                        const isVisible = !hiddenSet.has(region);
+                        return (
+                          <Toggle
+                            key={region}
+                            checked={isVisible}
+                            onChange={({ detail }) => toggleRegionVisibility(region, detail.checked)}
+                          >
+                            {regionDisplayName(region)} ({region})
+                          </Toggle>
+                        );
+                      })}
+                      {filteredRegions.length === 0 && (
+                        <Box color="text-body-secondary">No matching regions.</Box>
+                      )}
+                    </SpaceBetween>
                   </SpaceBetween>
                 </Container>
               </SpaceBetween>
