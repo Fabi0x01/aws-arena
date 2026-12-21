@@ -705,4 +705,52 @@ CREATE TABLE IF NOT EXISTS dataplane_resources (
     PRIMARY KEY (session_id, account_id, region, kind, id)
 );
 CREATE INDEX IF NOT EXISTS idx_dataplane_sess_kind ON dataplane_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS config_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_config_sess_kind ON config_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS guardduty_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_guardduty_sess_kind ON guardduty_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS backup_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_backup_sess_kind ON backup_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS extra_services_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_extra_services_sess_kind ON extra_services_resources(session_id, kind, account_id, region);
 `

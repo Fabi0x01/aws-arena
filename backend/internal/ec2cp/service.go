@@ -168,6 +168,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	if s.handleNetworkInsights(w, r, p, caller) {
 		return true
 	}
+	if s.handleVPN(w, r, p, caller) {
+		return true
+	}
 	return false
 }
 

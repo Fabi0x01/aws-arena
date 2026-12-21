@@ -948,7 +948,7 @@ services:
   - id: config
     display_name: AWS Config
     protocol: json-1.1
-    tier: emulator-controlplane
+    tier: go-authoritative
     operations:
       - { name: PutConfigurationRecorder, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DescribeConfigurationRecorders, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
@@ -966,7 +966,7 @@ services:
   - id: guardduty
     display_name: Amazon GuardDuty
     protocol: rest-json
-    tier: emulator-controlplane
+    tier: go-authoritative
     operations:
       - { name: CreateDetector, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListDetectors, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
@@ -1256,7 +1256,7 @@ services:
   - id: backup
     display_name: AWS Backup
     protocol: rest-json
-    tier: emulator-controlplane
+    tier: go-authoritative
     operations:
       - { name: CreateBackupVault, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListBackupVaults, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
@@ -1676,3 +1676,91 @@ services:
       - { name: TagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: UntagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: ListTagsForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: sso-oidc
+    display_name: IAM Identity Center OIDC
+    protocol: rest-json
+    tier: go-authoritative
+    operations:
+      - { name: RegisterClient, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartDeviceAuthorization, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateToken, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: portal.sso
+    display_name: AWS SSO Portal
+    protocol: rest-json
+    tier: go-authoritative
+    operations:
+      - { name: ListAccounts, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAccountRoles, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetRoleCredentials, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: Logout, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: cognito-identity
+    display_name: Amazon Cognito Identity
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: CreateIdentityPool, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeIdentityPool, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListIdentityPools, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteIdentityPool, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetId, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetCredentialsForIdentity, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: SetIdentityPoolRoles, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetIdentityPoolRoles, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: appconfigdata
+    display_name: AWS AppConfig Data
+    protocol: rest-json
+    tier: go-authoritative
+    operations:
+      - { name: StartConfigurationSession, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetLatestConfiguration, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: accessanalyzer
+    display_name: IAM Access Analyzer
+    protocol: rest-json
+    tier: go-authoritative
+    operations:
+      - { name: CreateAnalyzer, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListAnalyzers, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ValidatePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListFindings, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: network-firewall
+    display_name: AWS Network Firewall
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: CreateFirewall, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeFirewall, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListFirewalls, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteFirewall, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateFirewallPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: acm-pca
+    display_name: AWS Private CA
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: CreateCertificateAuthority, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCertificateAuthority, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListCertificateAuthorities, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: IssueCertificate, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetCertificate, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCertificateAuthority, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: dms
+    display_name: AWS Database Migration Service
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: CreateReplicationInstance, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeReplicationInstances, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateEndpoint, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeEndpoints, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateReplicationTask, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartReplicationTask, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeReplicationTasks, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteReplicationTask, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }

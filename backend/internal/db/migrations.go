@@ -6,7 +6,7 @@ import (
 )
 
 // CurrentSchemaVersion is the monotonic PRAGMA user_version targeted by this binary.
-const CurrentSchemaVersion = 7
+const CurrentSchemaVersion = 8
 
 var v1IndexStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_audit_events_session_acct_id ON audit_events(session_id, account_id, id DESC)`,
@@ -263,6 +263,13 @@ func runMigrations(sqldb *sql.DB) error {
 	if ver < 7 {
 		if err := migrateV6ToV7(sqldb); err != nil {
 			return fmt.Errorf("migrate v6->v7: %w", err)
+		}
+		ver = 7
+	}
+
+	if ver < 8 {
+		if err := migrateV7ToV8(sqldb); err != nil {
+			return fmt.Errorf("migrate v7->v8: %w", err)
 		}
 	}
 
@@ -541,6 +548,66 @@ func migrateV6ToV7(sqldb *sql.DB) error {
 	}
 	if _, err := sqldb.Exec(`PRAGMA user_version = 7;`); err != nil {
 		return fmt.Errorf("set user_version=7: %w", err)
+	}
+	return nil
+}
+
+var v8TablesSQL = `
+CREATE TABLE IF NOT EXISTS config_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_config_sess_kind ON config_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS guardduty_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_guardduty_sess_kind ON guardduty_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS backup_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_backup_sess_kind ON backup_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS extra_services_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_extra_services_sess_kind ON extra_services_resources(session_id, kind, account_id, region);
+`
+
+func migrateV7ToV8(sqldb *sql.DB) error {
+	if _, err := sqldb.Exec(v8TablesSQL); err != nil {
+		return fmt.Errorf("create v8 tables: %w", err)
+	}
+	if _, err := sqldb.Exec(`PRAGMA user_version = 8;`); err != nil {
+		return fmt.Errorf("set user_version=8: %w", err)
 	}
 	return nil
 }

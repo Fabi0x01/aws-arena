@@ -50,11 +50,13 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
 	"github.com/Fabi0x01/aws-arena/backend/internal/events"
+	"github.com/Fabi0x01/aws-arena/backend/internal/extraservices"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/heavydata"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/imds"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
+	"github.com/Fabi0x01/aws-arena/backend/internal/observability"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/pipes"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ram"
@@ -265,6 +267,7 @@ func main() {
 	var osSvc *heavydata.OpenSearchService
 	var appsyncSvc *heavydata.AppSyncService
 	var sesInbox *heavydata.SESInbox
+	var gdSvc *observability.GuardDutyService
 	var ecrSvc *ecr.Service
 	var ecsSvc *ecs.Service
 	var eksSvc *eks.Service
@@ -1476,6 +1479,46 @@ func main() {
 		gw.RegisterService(pair.name, pair.h)
 		internalGW.RegisterService(pair.name, pair.h)
 	}
+
+	cfgSvc := observability.NewConfigService(store)
+	gdSvc = observability.NewGuardDutyService(store)
+	bkSvc := observability.NewBackupService(store)
+	extraStore := extraservices.NewStore(store)
+	ssoOIDCSvc := extraservices.NewSSOOIDCService(extraStore)
+	extraSvc := extraservices.NewService(extraStore)
+	for _, pair := range []struct {
+		name string
+		h    gateway.ServiceHandler
+	}{
+		{"config", cfgSvc},
+		{"guardduty", gdSvc},
+		{"backup", bkSvc},
+		{"sso-oidc", ssoOIDCSvc},
+		{"portal.sso", ssoOIDCSvc},
+		{"cognito-identity", extraSvc},
+		{"appconfigdata", extraSvc},
+		{"accessanalyzer", extraSvc},
+		{"network-firewall", extraSvc},
+		{"acm-pca", extraSvc},
+		{"dms", extraSvc},
+	} {
+		gw.RegisterService(pair.name, pair.h)
+		internalGW.RegisterService(pair.name, pair.h)
+	}
+	b6Hook := func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int) {
+		if sesInbox != nil && service == "ses" && (op == "SendEmail" || op == "SendRawEmail") && status >= 200 && status < 300 {
+			sesInbox.CaptureFromRequest(r.Context(), sessID, acctID, region, reqBody)
+		}
+		if gdSvc != nil && (service == "iam" || service == "sts") {
+			principal := ""
+			if c := seedCaller(sessID); c != nil {
+				principal = c.PrincipalARN
+			}
+			gdSvc.AnalyzeAuditEvent(r.Context(), sessID, acctID, region, principal, service, op, status < 400)
+		}
+	}
+	gw.AddPostResponseHook(b6Hook)
+	internalGW.AddPostResponseHook(b6Hook)
 
 	billingEst := billing.NewEstimator(store)
 	billingEst.WithExtraItems(func(bctx context.Context, sid string) []billing.LineItem {

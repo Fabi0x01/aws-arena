@@ -39,6 +39,18 @@ func classifyM20REST(svc string, r *http.Request, p *ParsedRequest) bool {
 		op = classifyRAMOp(m, path)
 	case "securityhub":
 		op = classifySecurityHubOp(m, path)
+	case "guardduty":
+		op = classifyGuardDutyOp(m, path)
+	case "backup":
+		op = classifyBackupOp(m, path)
+	case "sso-oidc":
+		op = classifySSOOIDCOp(m, path)
+	case "portal.sso":
+		op = classifyPortalSSOOp(m, path)
+	case "appconfigdata":
+		op = classifyAppConfigDataOp(m, path)
+	case "accessanalyzer":
+		op = classifyAccessAnalyzerOp(m, path)
 	default:
 		return false
 	}
@@ -490,6 +502,132 @@ func classifySecurityHubOp(m, path string) string {
 		return "BatchImportFindings"
 	case path == "/insights/get" && m == http.MethodPost:
 		return "GetInsights"
+	}
+	return ""
+}
+
+func classifyGuardDutyOp(m, path string) string {
+	switch {
+	case path == "/detector" && m == http.MethodPost:
+		return "CreateDetector"
+	case path == "/detector" && m == http.MethodGet:
+		return "ListDetectors"
+	case strings.HasPrefix(path, "/detector/"):
+		rest := strings.TrimPrefix(path, "/detector/")
+		parts := strings.Split(rest, "/")
+		if len(parts) == 1 {
+			switch m {
+			case http.MethodGet:
+				return "GetDetector"
+			case http.MethodDelete:
+				return "DeleteDetector"
+			}
+		}
+		if len(parts) == 2 && parts[1] == "findings" && m == http.MethodPost {
+			return "ListFindings"
+		}
+		if len(parts) == 3 && parts[1] == "findings" && m == http.MethodPost {
+			switch parts[2] {
+			case "create":
+				return "CreateSampleFindings"
+			case "get":
+				return "GetFindings"
+			case "archive":
+				return "ArchiveFindings"
+			}
+		}
+	}
+	return ""
+}
+
+func classifyBackupOp(m, path string) string {
+	switch {
+	case path == "/backup-vaults" && m == http.MethodGet:
+		return "ListBackupVaults"
+	case strings.HasPrefix(path, "/backup-vaults/"):
+		rest := strings.TrimPrefix(path, "/backup-vaults/")
+		parts := strings.Split(rest, "/")
+		if len(parts) == 1 {
+			switch m {
+			case http.MethodPut:
+				return "CreateBackupVault"
+			case http.MethodGet:
+				return "DescribeBackupVault"
+			case http.MethodDelete:
+				return "DeleteBackupVault"
+			}
+		}
+		if len(parts) == 2 && parts[1] == "recovery-points" && m == http.MethodGet {
+			return "ListRecoveryPointsByBackupVault"
+		}
+	case path == "/backup/plans" && m == http.MethodPut:
+		return "CreateBackupPlan"
+	case path == "/backup/plans" && m == http.MethodGet:
+		return "ListBackupPlans"
+	case strings.HasPrefix(path, "/backup/plans/"):
+		switch m {
+		case http.MethodGet:
+			return "GetBackupPlan"
+		case http.MethodDelete:
+			return "DeleteBackupPlan"
+		}
+	case path == "/backup-jobs" && m == http.MethodPut:
+		return "StartBackupJob"
+	case path == "/backup-jobs" && m == http.MethodGet:
+		return "ListBackupJobs"
+	}
+	return ""
+}
+
+func classifySSOOIDCOp(m, path string) string {
+	if m != http.MethodPost {
+		return ""
+	}
+	switch path {
+	case "/client/register":
+		return "RegisterClient"
+	case "/device_authorization":
+		return "StartDeviceAuthorization"
+	case "/token":
+		return "CreateToken"
+	}
+	return ""
+}
+
+func classifyPortalSSOOp(m, path string) string {
+	switch {
+	case path == "/assignment/accounts" && m == http.MethodGet:
+		return "ListAccounts"
+	case path == "/assignment/roles" && m == http.MethodGet:
+		return "ListAccountRoles"
+	case path == "/federation/credentials" && m == http.MethodGet:
+		return "GetRoleCredentials"
+	case path == "/logout" && m == http.MethodPost:
+		return "Logout"
+	}
+	return ""
+}
+
+func classifyAppConfigDataOp(m, path string) string {
+	switch {
+	case path == "/configurationsessions" && m == http.MethodPost:
+		return "StartConfigurationSession"
+	case path == "/configuration" && m == http.MethodGet:
+		return "GetLatestConfiguration"
+	}
+	return ""
+}
+
+func classifyAccessAnalyzerOp(m, path string) string {
+	switch {
+	case path == "/analyzer" && m == http.MethodPut:
+		return "CreateAnalyzer"
+	case path == "/analyzer" && m == http.MethodGet:
+		return "ListAnalyzers"
+	case path == "/policy/validation" && m == http.MethodPost:
+		return "ValidatePolicy"
+	case path == "/finding" && m == http.MethodPost:
+		return "ListFindings"
 	}
 	return ""
 }
