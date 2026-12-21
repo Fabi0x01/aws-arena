@@ -669,4 +669,16 @@ CREATE TABLE IF NOT EXISTS redshift_resources (
     PRIMARY KEY (session_id, account_id, region, kind, id)
 );
 CREATE INDEX IF NOT EXISTS idx_rs_resources_sess_kind ON redshift_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS cloudmap_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_cloudmap_sess_kind ON cloudmap_resources(session_id, kind, account_id, region);
 `

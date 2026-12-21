@@ -1005,6 +1005,10 @@ services:
       - { name: DescribeImages, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: PutImage, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: BatchGetImage, tier: go-authoritative, verified: true, check_types: [iam_simulate_call] }
+      - { name: PutLifecyclePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetLifecyclePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteLifecyclePolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartLifecyclePolicyPreview, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: BatchDeleteImage, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: SetRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
       - { name: GetRepositoryPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
@@ -1126,6 +1130,7 @@ services:
       - { name: CreateIPSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListIPSets, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: GetIPSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetSampledRequests, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: UpdateIPSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DeleteIPSet, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: AssociateWebACL, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
@@ -1644,3 +1649,30 @@ services:
       - { name: BatchUpdateFindings, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: BatchImportFindings, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
       - { name: GetInsights, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: servicediscovery
+    display_name: AWS Cloud Map
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: CreatePrivateDnsNamespace, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreatePublicDnsNamespace, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateHttpNamespace, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetNamespace, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListNamespaces, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteNamespace, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateService, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetService, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListServices, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateService, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteService, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: RegisterInstance, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeregisterInstance, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetInstance, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListInstances, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DiscoverInstances, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetOperation, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListOperations, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }

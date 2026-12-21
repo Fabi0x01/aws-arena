@@ -30,7 +30,7 @@ func (s *Service) resolveQualifiedFunction(ctx context.Context, sid, acct, reg, 
 		return s.store.GetFunction(ctx, sid, acct, reg, name)
 	}
 	if a, _ := s.store.GetAlias(ctx, sid, acct, reg, name, qualifier); a != nil {
-		qualifier = a.FunctionVersion
+		qualifier = pickWeightedAliasVersion(a)
 		if qualifier == "" || qualifier == "$LATEST" {
 			return s.store.GetFunction(ctx, sid, acct, reg, name)
 		}
@@ -147,9 +147,10 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 			return true
 		}
 		var req struct {
-			Name            string `json:"Name"`
-			FunctionVersion string `json:"FunctionVersion"`
-			Description     string `json:"Description"`
+			Name            string              `json:"Name"`
+			FunctionVersion string              `json:"FunctionVersion"`
+			Description     string              `json:"Description"`
+			RoutingConfig   *AliasRoutingConfig `json:"RoutingConfig"`
 		}
 		if err := json.Unmarshal(p.RawBody, &req); err != nil || req.Name == "" || req.FunctionVersion == "" {
 			writeErr(http.StatusBadRequest, "InvalidParameterValueException", "Name and FunctionVersion are required")
@@ -186,6 +187,7 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 			FunctionVersion: req.FunctionVersion,
 			Description:     req.Description,
 			RevisionId:      "rev-" + shortRand(4),
+			RoutingConfig:   req.RoutingConfig,
 		}
 		if err := s.store.PutAlias(ctx, sid, acct, reg, name, alias); err != nil {
 			writeErr(http.StatusInternalServerError, "ServiceException", err.Error())
@@ -233,8 +235,9 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 			return true
 		}
 		var req struct {
-			FunctionVersion string  `json:"FunctionVersion"`
-			Description     *string `json:"Description"`
+			FunctionVersion string              `json:"FunctionVersion"`
+			Description     *string             `json:"Description"`
+			RoutingConfig   *AliasRoutingConfig `json:"RoutingConfig"`
 		}
 		if err := json.Unmarshal(p.RawBody, &req); err != nil {
 			writeErr(http.StatusBadRequest, "InvalidParameterValueException", err.Error())
@@ -261,6 +264,9 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, p *gateway.
 		}
 		if req.Description != nil {
 			a.Description = *req.Description
+		}
+		if req.RoutingConfig != nil {
+			a.RoutingConfig = req.RoutingConfig
 		}
 		a.RevisionId = "rev-" + shortRand(4)
 		if err := s.store.PutAlias(ctx, sid, acct, reg, name, *a); err != nil {

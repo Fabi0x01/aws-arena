@@ -80,8 +80,9 @@ type ContainerDefinition struct {
 	Environment      []KeyValuePair    `json:"environment,omitempty"`
 	Secrets          []Secret          `json:"secrets,omitempty"`
 	MountPoints      []MountPoint      `json:"mountPoints,omitempty"`
-	PortMappings     []PortMapping     `json:"portMappings,omitempty"`
-	LogConfiguration *LogConfiguration `json:"logConfiguration,omitempty"`
+	PortMappings     []PortMapping         `json:"portMappings,omitempty"`
+	DependsOn        []ContainerDependency `json:"dependsOn,omitempty"`
+	LogConfiguration *LogConfiguration     `json:"logConfiguration,omitempty"`
 }
 
 type TaskDefinition struct {

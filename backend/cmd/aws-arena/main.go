@@ -33,6 +33,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/billing"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bridge"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cfn"
+	"github.com/Fabi0x01/aws-arena/backend/internal/cloudmap"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -255,6 +256,7 @@ func main() {
 	var rdsSvc *rds.Service
 	var ecSvc *elasticache.Service
 	var rsSvc *redshift.Service
+	var cloudmapSvc *cloudmap.Service
 	var ecrSvc *ecr.Service
 	var ecsSvc *ecs.Service
 	var eksSvc *eks.Service
@@ -427,6 +429,11 @@ func main() {
 				out[k] = append(out[k], vs...)
 			}
 		}
+		if lambdaPool != nil {
+			for k, vs := range lambdaPool.ActiveSGMembers(sid, acctID) {
+				out[k] = append(out[k], vs...)
+			}
+		}
 		return out
 	})
 	rec.SetPostReconcileHook(func(rctx context.Context, sid string) {
@@ -517,6 +524,11 @@ func main() {
 		}
 		if rsSvc != nil {
 			for _, rr := range rsSvc.DNSRecordsForVPC(rctx, sid, acctID, vpcID) {
+				out = append(out, reconciler.Route53Record{Name: rr.Name, Type: rr.Type, Values: rr.Values})
+			}
+		}
+		if cloudmapSvc != nil {
+			for _, rr := range cloudmapSvc.DNSRecordsForVPC(rctx, sid, acctID, vpcID) {
 				out = append(out, reconciler.Route53Record{Name: rr.Name, Type: rr.Type, Values: rr.Values})
 			}
 		}
@@ -1364,6 +1376,9 @@ func main() {
 
 	pipesSvc = pipes.NewService(store, gw, stsSvc, seedCaller, assumeAccountCaller)
 	pipesSvc.SetLambdaInvokerSync(lambdaInvokeSyncFn)
+	if edgeBridge != nil {
+		edgeBridge.SetAPIGWAuthorizerInvoker(lambdaInvokeSyncFn)
+	}
 	gw.RegisterService("pipes", pipesSvc)
 	internalGW.RegisterService("pipes", pipesSvc)
 
@@ -1383,6 +1398,11 @@ func main() {
 	gw.RegisterService("redshift-data", rsSvc)
 	internalGW.RegisterService("redshift", rsSvc)
 	internalGW.RegisterService("redshift-data", rsSvc)
+
+	cloudmapSvc = cloudmap.NewService(cloudmap.NewStore(store))
+	cloudmapSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })
+	gw.RegisterService("servicediscovery", cloudmapSvc)
+	internalGW.RegisterService("servicediscovery", cloudmapSvc)
 
 	billingEst := billing.NewEstimator(store)
 	billingEst.WithExtraItems(func(bctx context.Context, sid string) []billing.LineItem {
@@ -1575,6 +1595,9 @@ func main() {
 		if rsSvc != nil {
 			_ = rsSvc.PauseSession(pctx, sid)
 		}
+		if eksSvc != nil {
+			_ = eksSvc.PauseSession(pctx, sid)
+		}
 		if err := emu.PauseSession(pctx, sid); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -1640,6 +1663,7 @@ func main() {
 		}
 		if eksSvc != nil {
 			eksSvc.ClearStopped(sid)
+			_ = eksSvc.ResumeSession(rctx, sid)
 		}
 		lambdaPool.ClearStopped(sid)
 		lambdaSvc.ClearStopped(sid)
@@ -1759,6 +1783,7 @@ func main() {
 		}
 		if eksSvc != nil {
 			eksSvc.ClearStopped(sid)
+			_ = eksSvc.ResumeSession(actx, sid)
 		}
 		lambdaPool.ClearStopped(sid)
 		lambdaSvc.ClearStopped(sid)
@@ -2068,6 +2093,10 @@ func main() {
 			}
 			elbv2.NewStreamingReverseProxy(mgmtIP, token, targetIP, port, inProto, inPort).ServeHTTP(w, r)
 		default:
+			if strings.HasPrefix(r.URL.Path, "/eks-oidc/") && eksSvc != nil {
+				eksSvc.OIDCHandler().ServeHTTP(w, r)
+				return
+			}
 			if r.Method == http.MethodGet && r.URL.Path == "/api/arena/ca.pem" {
 				w.Header().Set("Content-Type", "application/x-pem-file")
 				w.WriteHeader(http.StatusOK)
@@ -2086,6 +2115,7 @@ func main() {
 	internalMux.HandleFunc("/internal/eks/authenticate/{session}/{cluster}/{secret}", eksSvc.HandleTokenReview)
 	internalMux.HandleFunc("/internal/eks/authenticate/{session}/{cluster}", eksSvc.HandleTokenReview)
 	internalMux.HandleFunc("/internal/eks/authenticate", eksSvc.HandleTokenReview)
+	internalMux.Handle("/eks-oidc/", eksSvc.OIDCHandler())
 	internalMux.HandleFunc("/v2/credentials/", ecsSvc.HandleContainerCredentials)
 	internalMux.HandleFunc("/v4/", ecsSvc.HandleTaskMetadataV4)
 	internalMux.HandleFunc("/internal/ecs/credentials/", ecsSvc.HandleContainerCredentials)

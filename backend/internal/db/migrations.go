@@ -6,7 +6,7 @@ import (
 )
 
 // CurrentSchemaVersion is the monotonic PRAGMA user_version targeted by this binary.
-const CurrentSchemaVersion = 5
+const CurrentSchemaVersion = 6
 
 var v1IndexStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_audit_events_session_acct_id ON audit_events(session_id, account_id, id DESC)`,
@@ -250,6 +250,13 @@ func runMigrations(sqldb *sql.DB) error {
 		if err := migrateV4ToV5(sqldb); err != nil {
 			return fmt.Errorf("migrate v4->v5: %w", err)
 		}
+		ver = 5
+	}
+
+	if ver < 6 {
+		if err := migrateV5ToV6(sqldb); err != nil {
+			return fmt.Errorf("migrate v5->v6: %w", err)
+		}
 	}
 
 	return nil
@@ -461,12 +468,36 @@ func migrateV3ToV4(sqldb *sql.DB) error {
 	return nil
 }
 
+var v6TablesSQL = `
+CREATE TABLE IF NOT EXISTS cloudmap_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_cloudmap_sess_kind ON cloudmap_resources(session_id, kind, account_id, region);
+`
+
 func migrateV4ToV5(sqldb *sql.DB) error {
 	if _, err := sqldb.Exec(v5TablesSQL); err != nil {
 		return fmt.Errorf("create v5 tables: %w", err)
 	}
 	if _, err := sqldb.Exec(`PRAGMA user_version = 5;`); err != nil {
 		return fmt.Errorf("set user_version=5: %w", err)
+	}
+	return nil
+}
+
+func migrateV5ToV6(sqldb *sql.DB) error {
+	if _, err := sqldb.Exec(v6TablesSQL); err != nil {
+		return fmt.Errorf("create v6 tables: %w", err)
+	}
+	if _, err := sqldb.Exec(`PRAGMA user_version = 6;`); err != nil {
+		return fmt.Errorf("set user_version=6: %w", err)
 	}
 	return nil
 }

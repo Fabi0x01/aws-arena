@@ -613,28 +613,33 @@ func (s *Service) startLogShipper(sid string, task Task) {
 			delete(s.shippers, key)
 			s.mu.Unlock()
 		}()
-		cid := task.ContainerIDs[0]
-		lastSeen := ""
+		lastSeen := make([]string, len(task.ContainerIDs))
 		flush := func() {
 			sink := s.getLogSink()
 			if sink == nil {
 				return
 			}
-			raw, err := s.docker.ContainerLogs(ctx, cid, 200)
-			if err != nil || raw == "" {
-				return
-			}
-			chunk := raw
-			if lastSeen != "" {
-				if idx := strings.LastIndex(raw, lastSeen); idx >= 0 {
-					chunk = raw[idx+len(lastSeen):]
+			for i, cid := range task.ContainerIDs {
+				raw, err := s.docker.ContainerLogs(ctx, cid, 200)
+				if err != nil || raw == "" {
+					continue
 				}
-			}
-			chunk = strings.TrimSpace(chunk)
-			if chunk != "" {
-				lines := strings.Split(chunk, "\n")
-				lastSeen = lines[len(lines)-1]
-				sink(ctx, sid, task.AccountID, task.Region, task.LogGroup, task.LogStream, chunk)
+				chunk := raw
+				if lastSeen[i] != "" {
+					if idx := strings.LastIndex(raw, lastSeen[i]); idx >= 0 {
+						chunk = raw[idx+len(lastSeen[i]):]
+					}
+				}
+				chunk = strings.TrimSpace(chunk)
+				if chunk != "" {
+					lines := strings.Split(chunk, "\n")
+					lastSeen[i] = lines[len(lines)-1]
+					stream := task.LogStream
+					if i > 0 && i < len(task.Containers) {
+						stream = fmt.Sprintf("%s-%s", task.LogStream, task.Containers[i].Name)
+					}
+					sink(ctx, sid, task.AccountID, task.Region, task.LogGroup, stream, chunk)
+				}
 			}
 		}
 		flush()

@@ -75,6 +75,7 @@ var sessionScopedEphemeralTables = []string{
 	"rds_resources",
 	"elasticache_resources",
 	"redshift_resources",
+	"cloudmap_resources",
 }
 
 // Store wraps the local SQLite WAL database used by aws-arena-core with

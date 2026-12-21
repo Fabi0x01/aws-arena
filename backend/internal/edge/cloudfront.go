@@ -40,6 +40,15 @@ type CFCacheBehavior struct {
 	MaxTTL               int64
 	HasMaxTTL            bool
 	AllowedMethods       []string
+	TrustedSigners       bool
+	Compress             bool
+}
+
+type CFOriginGroup struct {
+	ID                  string
+	PrimaryOriginID     string
+	SecondaryOriginID   string
+	FailoverStatusCodes []int
 }
 
 type CFCustomErrorResponse struct {
@@ -55,6 +64,7 @@ type CFDistribution struct {
 	Region               string
 	DefaultRootObject    string
 	Origins              []CFOriginDef
+	OriginGroups         []CFOriginGroup
 	DefaultCacheBehavior CFCacheBehavior
 	CacheBehaviors       []CFCacheBehavior
 	CustomErrorResponses []CFCustomErrorResponse

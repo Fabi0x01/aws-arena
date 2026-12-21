@@ -75,6 +75,9 @@ type FieldToMatch struct {
 	SingleHeader        *SingleHeader        `json:"SingleHeader"`
 	SingleQueryArgument *SingleQueryArgument `json:"SingleQueryArgument"`
 	Body                *EmptyStruct         `json:"Body"`
+	JsonBody            *EmptyStruct         `json:"JsonBody"`
+	Cookies             *EmptyStruct         `json:"Cookies"`
+	Headers             *EmptyStruct         `json:"Headers"`
 	Method              *EmptyStruct         `json:"Method"`
 }
 
@@ -136,16 +139,18 @@ type NotStatement struct {
 }
 
 type Statement struct {
-	IPSetReferenceStatement *IPSetReferenceStatement `json:"IPSetReferenceStatement"`
-	ByteMatchStatement      *ByteMatchStatement      `json:"ByteMatchStatement"`
-	RegexMatchStatement     *RegexMatchStatement     `json:"RegexMatchStatement"`
-	SizeConstraintStatement *SizeConstraintStatement `json:"SizeConstraintStatement"`
-	SqliMatchStatement      *SqliMatchStatement      `json:"SqliMatchStatement"`
-	XssMatchStatement       *XssMatchStatement       `json:"XssMatchStatement"`
-	RateBasedStatement      *RateBasedStatement      `json:"RateBasedStatement"`
-	AndStatement            *AndStatement            `json:"AndStatement"`
-	OrStatement             *OrStatement             `json:"OrStatement"`
-	NotStatement            *NotStatement            `json:"NotStatement"`
+	IPSetReferenceStatement   *IPSetReferenceStatement   `json:"IPSetReferenceStatement"`
+	ByteMatchStatement        *ByteMatchStatement        `json:"ByteMatchStatement"`
+	RegexMatchStatement       *RegexMatchStatement       `json:"RegexMatchStatement"`
+	SizeConstraintStatement   *SizeConstraintStatement   `json:"SizeConstraintStatement"`
+	SqliMatchStatement        *SqliMatchStatement        `json:"SqliMatchStatement"`
+	XssMatchStatement         *XssMatchStatement         `json:"XssMatchStatement"`
+	RateBasedStatement        *RateBasedStatement        `json:"RateBasedStatement"`
+	ManagedRuleGroupStatement *ManagedRuleGroupStatement `json:"ManagedRuleGroupStatement"`
+	GeoMatchStatement         *GeoMatchStatement         `json:"GeoMatchStatement"`
+	AndStatement              *AndStatement              `json:"AndStatement"`
+	OrStatement               *OrStatement               `json:"OrStatement"`
+	NotStatement              *NotStatement              `json:"NotStatement"`
 }
 
 type Rule struct {
@@ -527,21 +532,34 @@ func (s *Service) EvaluateRequestForAccount(ctx context.Context, sessionID, acco
 		}
 		if rule.Action != nil {
 			if rule.Action.Allow != nil {
+				s.recordSample(sessionID, assoc.WebACLARN, rule.Name, "ALLOW", clientIP, r)
 				return false, 0, nil, ""
 			}
 			if rule.Action.Block != nil {
+				s.recordSample(sessionID, assoc.WebACLARN, rule.Name, "BLOCK", clientIP, r)
 				st, hdrs, rb := buildBlockResponse(rule.Action.Block.CustomResponse, acl.CustomResponseBodies)
 				return true, st, hdrs, rb
 			}
+			s.recordSample(sessionID, assoc.WebACLARN, rule.Name, "COUNT", clientIP, r)
 			// Count action falls through to next rule.
 			continue
 		}
-		// OverrideAction (managed rule groups) falls through in local evaluation.
+		if rule.Statement.ManagedRuleGroupStatement != nil {
+			if rule.OverrideAction != nil && rule.OverrideAction.Count != nil {
+				s.recordSample(sessionID, assoc.WebACLARN, rule.Name, "COUNT", clientIP, r)
+				continue
+			}
+			s.recordSample(sessionID, assoc.WebACLARN, rule.Name, "BLOCK", clientIP, r)
+			st, hdrs, rb := buildBlockResponse(nil, acl.CustomResponseBodies)
+			return true, st, hdrs, rb
+		}
 	}
 	if acl.DefaultAction.Block != nil {
+		s.recordSample(sessionID, assoc.WebACLARN, "Default_Action", "BLOCK", clientIP, r)
 		st, hdrs, rb := buildBlockResponse(acl.DefaultAction.Block.CustomResponse, acl.CustomResponseBodies)
 		return true, st, hdrs, rb
 	}
+	s.recordSample(sessionID, assoc.WebACLARN, "Default_Action", "ALLOW", clientIP, r)
 	return false, 0, nil, ""
 }
 
@@ -615,6 +633,10 @@ func (s *Service) evalStatement(rateScope, ruleName string, st *Statement, r *ht
 		return evalSqliMatch(st.SqliMatchStatement, r, body), nil
 	case st.XssMatchStatement != nil:
 		return evalXssMatch(st.XssMatchStatement, r, body), nil
+	case st.ManagedRuleGroupStatement != nil:
+		return evalManagedRuleGroup(st.ManagedRuleGroupStatement, r, body, clientIP), nil
+	case st.GeoMatchStatement != nil:
+		return evalGeoMatch(st.GeoMatchStatement, r), nil
 	case st.RateBasedStatement != nil:
 		rb := st.RateBasedStatement
 		if rb.ScopeDownStatement != nil {

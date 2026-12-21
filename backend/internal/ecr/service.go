@@ -741,6 +741,40 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		})
 		return true
 
+	case "StartLifecyclePolicyPreview":
+		var req struct {
+			RepositoryName      string `json:"repositoryName"`
+			LifecyclePolicyText string `json:"lifecyclePolicyText"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		repo, ok, _ := s.store.GetRepo(ctx, sid, acct, reg, req.RepositoryName)
+		if !ok {
+			writeECRError(w, http.StatusBadRequest, "RepositoryNotFoundException", "repository not found: "+req.RepositoryName)
+			return true
+		}
+		policyText := req.LifecyclePolicyText
+		if strings.TrimSpace(policyText) == "" {
+			policyText = repo.LifecyclePolicyText
+		}
+		if strings.TrimSpace(policyText) == "" {
+			writeECRError(w, http.StatusBadRequest, "LifecyclePolicyNotFoundException", "Lifecycle policy does not exist for the repository with name '"+req.RepositoryName+"'")
+			return true
+		}
+		imgs, _ := s.store.ListImagesGrouped(ctx, sid, acct, reg, req.RepositoryName)
+		preview, err := EvaluateLifecyclePolicy(policyText, imgs, time.Now().UTC())
+		if err != nil {
+			writeECRError(w, http.StatusBadRequest, "InvalidParameterException", "invalid lifecyclePolicyText: "+err.Error())
+			return true
+		}
+		writeECRJSON(w, http.StatusOK, map[string]any{
+			"registryId":          acct,
+			"repositoryName":      req.RepositoryName,
+			"lifecyclePolicyText": policyText,
+			"status":              "COMPLETE",
+			"previewResults":      preview,
+		})
+		return true
+
 	case "PutImageTagMutability":
 		var req struct {
 			RepositoryName     string `json:"repositoryName"`

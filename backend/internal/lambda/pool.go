@@ -33,12 +33,13 @@ const (
 )
 
 type warmEntry struct {
-	key         string
-	sessionID   string
-	containerID string
-	vpcID       string
-	ip          string
-	lastUsed    time.Time
+	key            string
+	sessionID      string
+	containerID    string
+	vpcID          string
+	ip             string
+	securityGroups []string
+	lastUsed       time.Time
 }
 
 type Pool struct {
