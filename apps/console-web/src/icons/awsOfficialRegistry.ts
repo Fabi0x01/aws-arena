@@ -68,6 +68,19 @@ import svc_accessanalyzer from "./aws-official/svc-accessanalyzer.svg?raw";
 import svc_networkfirewall from "./aws-official/svc-networkfirewall.svg?raw";
 import svc_acmpca from "./aws-official/svc-acmpca.svg?raw";
 import svc_dms from "./aws-official/svc-dms.svg?raw";
+import svc_bedrock from "./aws-official/svc-bedrock.svg?raw";
+import svc_iot from "./aws-official/svc-iot.svg?raw";
+import svc_codeartifact from "./aws-official/svc-codeartifact.svg?raw";
+import svc_verifiedpermissions from "./aws-official/svc-verifiedpermissions.svg?raw";
+import svc_lakeformation from "./aws-official/svc-lakeformation.svg?raw";
+import svc_globalaccelerator from "./aws-official/svc-globalaccelerator.svg?raw";
+import svc_datasync from "./aws-official/svc-datasync.svg?raw";
+import svc_transfer from "./aws-official/svc-transfer.svg?raw";
+import svc_servicecatalog from "./aws-official/svc-servicecatalog.svg?raw";
+import svc_elasticbeanstalk from "./aws-official/svc-elasticbeanstalk.svg?raw";
+import svc_cloudhsmv2 from "./aws-official/svc-cloudhsmv2.svg?raw";
+import svc_docdb from "./aws-official/svc-docdb.svg?raw";
+import svc_memorydb from "./aws-official/svc-memorydb.svg?raw";
 import svc_xray from "./aws-official/svc-xray.svg?raw";
 import res_access_point from "./aws-official/res-access-point.svg?raw";
 import res_account from "./aws-official/res-account.svg?raw";
@@ -227,6 +240,19 @@ export const AWS_OFFICIAL_SERVICE_SVGS: Record<string, string> = {
   "networkfirewall": svc_networkfirewall,
   "acmpca": svc_acmpca,
   "dms": svc_dms,
+  "bedrock": svc_bedrock,
+  "iot": svc_iot,
+  "codeartifact": svc_codeartifact,
+  "verifiedpermissions": svc_verifiedpermissions,
+  "lakeformation": svc_lakeformation,
+  "globalaccelerator": svc_globalaccelerator,
+  "datasync": svc_datasync,
+  "transfer": svc_transfer,
+  "servicecatalog": svc_servicecatalog,
+  "elasticbeanstalk": svc_elasticbeanstalk,
+  "cloudhsmv2": svc_cloudhsmv2,
+  "docdb": svc_docdb,
+  "memorydb": svc_memorydb,
 };
 
 export const AWS_OFFICIAL_RESOURCE_SVGS: Record<string, string> = {

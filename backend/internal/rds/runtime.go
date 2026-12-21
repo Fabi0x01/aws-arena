@@ -336,6 +336,23 @@ func (s *Service) ActiveSGMembers(ctx context.Context, sid, acctID string) map[s
 			out[sg] = append(out[sg], inst.PrivateIP)
 		}
 	}
+	if docRaws, err := s.store.ListAllBySession(ctx, sid, kindDocDBCluster); err == nil {
+		for _, raw := range docRaws {
+			var cl DocDBCluster
+			if json.Unmarshal([]byte(raw), &cl) != nil {
+				continue
+			}
+			if acctID != "" && cl.AccountID != acctID {
+				continue
+			}
+			if cl.PrivateIP == "" || cl.Status == "stopped" || cl.Status == "deleting" {
+				continue
+			}
+			for _, sg := range cl.VpcSecurityGroupIds {
+				out[sg] = append(out[sg], cl.PrivateIP)
+			}
+		}
+	}
 	return out
 }
 
@@ -409,6 +426,26 @@ func (s *Service) DNSRecordsForVPC(ctx context.Context, sid, acctID, vpcID strin
 			}
 		}
 	}
+	if raws, err := s.store.ListAllBySession(ctx, sid, kindDocDBCluster); err == nil {
+		for _, raw := range raws {
+			var cl DocDBCluster
+			if json.Unmarshal([]byte(raw), &cl) != nil {
+				continue
+			}
+			if acctID != "" && cl.AccountID != acctID {
+				continue
+			}
+			if vpcID != "" && cl.VpcId != vpcID {
+				continue
+			}
+			if cl.Endpoint != "" && cl.PrivateIP != "" {
+				out = append(out, DNSRecord{Name: cl.Endpoint, Type: "A", Values: []string{cl.PrivateIP}})
+				if cl.ReaderEndpoint != "" {
+					out = append(out, DNSRecord{Name: cl.ReaderEndpoint, Type: "A", Values: []string{cl.PrivateIP}})
+				}
+			}
+		}
+	}
 	return out
 }
 
@@ -458,6 +495,14 @@ func (s *Service) PauseSession(ctx context.Context, sid string) error {
 			_ = s.docker.StopContainer(ctx, inst.ContainerID)
 		}
 	}
+	if docRaws, err := s.store.ListAllBySession(ctx, sid, kindDocDBCluster); err == nil {
+		for _, raw := range docRaws {
+			var cl DocDBCluster
+			if json.Unmarshal([]byte(raw), &cl) == nil && cl.ContainerID != "" {
+				_ = s.docker.StopContainer(ctx, cl.ContainerID)
+			}
+		}
+	}
 	return nil
 }
 
@@ -472,10 +517,19 @@ func (s *Service) ResumeSession(ctx context.Context, sid string) error {
 			_ = s.docker.StartContainer(ctx, inst.ContainerID)
 		}
 	}
+	if docRaws, err := s.store.ListAllBySession(ctx, sid, kindDocDBCluster); err == nil {
+		for _, raw := range docRaws {
+			var cl DocDBCluster
+			if json.Unmarshal([]byte(raw), &cl) == nil && cl.ContainerID != "" && cl.Status == "available" {
+				_ = s.docker.StartContainer(ctx, cl.ContainerID)
+			}
+		}
+	}
 	return nil
 }
 
 func (s *Service) StopSession(ctx context.Context, sid string) error {
+	s.closeDataAPIResourcesForSession(sid)
 	if s.docker == nil {
 		return nil
 	}
@@ -486,20 +540,34 @@ func (s *Service) StopSession(ctx context.Context, sid string) error {
 			_ = s.docker.StopRemoveContainer(ctx, inst.ContainerID)
 		}
 	}
+	if docRaws, err := s.store.ListAllBySession(ctx, sid, kindDocDBCluster); err == nil {
+		for _, raw := range docRaws {
+			var cl DocDBCluster
+			if json.Unmarshal([]byte(raw), &cl) == nil && cl.ContainerID != "" {
+				_ = s.docker.StopRemoveContainer(ctx, cl.ContainerID)
+			}
+		}
+	}
 	return nil
 }
 
-// UsedSubnetIPs reports PrivateIPs held by non-deleting RDS instances in subnetID.
+// UsedSubnetIPs reports PrivateIPs held by non-deleting RDS instances and DocumentDB clusters in subnetID.
 func (s *Service) UsedSubnetIPs(ctx context.Context, sid, subnetID string) []string {
-	raws, err := s.store.ListAllBySession(ctx, sid, "instance")
-	if err != nil {
-		return nil
-	}
 	var out []string
-	for _, raw := range raws {
-		var inst DBInstance
-		if json.Unmarshal([]byte(raw), &inst) == nil && inst.SubnetId == subnetID && inst.PrivateIP != "" && inst.DBInstanceStatus != "deleting" {
-			out = append(out, inst.PrivateIP)
+	if raws, err := s.store.ListAllBySession(ctx, sid, "instance"); err == nil {
+		for _, raw := range raws {
+			var inst DBInstance
+			if json.Unmarshal([]byte(raw), &inst) == nil && inst.SubnetId == subnetID && inst.PrivateIP != "" && inst.DBInstanceStatus != "deleting" {
+				out = append(out, inst.PrivateIP)
+			}
+		}
+	}
+	if docRaws, err := s.store.ListAllBySession(ctx, sid, kindDocDBCluster); err == nil {
+		for _, raw := range docRaws {
+			var cl DocDBCluster
+			if json.Unmarshal([]byte(raw), &cl) == nil && cl.SubnetId == subnetID && cl.PrivateIP != "" && cl.Status != "deleting" {
+				out = append(out, cl.PrivateIP)
+			}
 		}
 	}
 	return out

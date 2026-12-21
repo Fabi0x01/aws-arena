@@ -93,6 +93,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 	if parsed == nil || caller == nil {
 		return false
 	}
+	if parsed.Service == "memorydb" {
+		return s.handleMemoryDB(w, r, parsed, caller)
+	}
 	ctx := r.Context()
 	sid, acct, reg := caller.SessionID, caller.AccountID, parsed.Region
 	if reg == "" {

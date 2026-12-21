@@ -25,6 +25,7 @@ import {
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+import { BillingCurView, BillingPricingView } from "./billing/BillingCurPricingViews";
 
 interface CostGroup {
   Keys?: string[];
@@ -62,7 +63,16 @@ export function BillingPage() {
   const { route, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const view = route.view === "budgets" ? "budgets" : route.view === "free-tier" ? "free-tier" : "cost-explorer";
+  const view =
+    route.view === "budgets"
+      ? "budgets"
+      : route.view === "free-tier"
+        ? "free-tier"
+        : route.view === "cur"
+          ? "cur"
+          : route.view === "pricing"
+            ? "pricing"
+            : "cost-explorer";
   useLayoutContentType(view === "budgets" ? "table" : "default");
   const [groupBy, setGroupBy] = useState("SERVICE");
 
@@ -377,6 +387,9 @@ export function BillingPage() {
           }
         />
       )}
+
+      {view === "cur" && <BillingCurView />}
+      {view === "pricing" && <BillingPricingView />}
 
       <AwsConfirmDeleteModal
         visible={deleteBudgetsModal !== null}

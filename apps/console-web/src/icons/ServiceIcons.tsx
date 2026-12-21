@@ -86,6 +86,20 @@ const SERVICE_COLORS: Record<string, string> = {
   networkfirewall: "#8C4FFF",
   acmpca: "#DD344C",
   dms: "#3B48CC",
+  // Floci expansion packs 1-3
+  bedrock: "#01A88D",
+  iot: "#3F8624",
+  codeartifact: "#C925D1",
+  verifiedpermissions: "#DD344C",
+  lakeformation: "#8C4FFF",
+  globalaccelerator: "#8C4FFF",
+  datasync: "#01A88D",
+  transfer: "#01A88D",
+  servicecatalog: "#E7157B",
+  elasticbeanstalk: "#ED7100",
+  cloudhsmv2: "#DD344C",
+  docdb: "#3B48CC",
+  memorydb: "#3B48CC",
 };
 
 function renderGlyph(id: string): ReactNode {

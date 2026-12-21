@@ -2,6 +2,7 @@ package rds
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -28,6 +30,10 @@ type Service struct {
 	rec      *reconciler.Reconciler
 	snapDir  string
 	onChange func(sid string)
+
+	dataMu   sync.Mutex
+	embedDBs map[string]*sql.DB
+	txs      map[string]*dataAPITx
 }
 
 func NewService(d *db.Store, docker dockerctl.Client, ec2Store *ec2cp.Store, rec *reconciler.Reconciler, snapDir string) *Service {
@@ -37,6 +43,8 @@ func NewService(d *db.Store, docker dockerctl.Client, ec2Store *ec2cp.Store, rec
 		ec2Store: ec2Store,
 		rec:      rec,
 		snapDir:  snapDir,
+		embedDBs: make(map[string]*sql.DB),
+		txs:      make(map[string]*dataAPITx),
 	}
 }
 
@@ -102,6 +110,12 @@ func intVal(s string, def int) int {
 func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
 	if parsed == nil || caller == nil {
 		return false
+	}
+	if parsed.Service == "rds-data" {
+		return s.handleDataAPI(w, r, parsed, caller)
+	}
+	if parsed.Service == "docdb" {
+		return s.handleDocDB(w, r, parsed, caller)
 	}
 	ctx := r.Context()
 	sid, acct, reg := caller.SessionID, caller.AccountID, parsed.Region

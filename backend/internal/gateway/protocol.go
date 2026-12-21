@@ -117,13 +117,19 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		return p, nil
 	}
 
-	// Query/XML (IAM, STS, EC2).
-	if strings.Contains(r.Header.Get("Content-Type"), "x-www-form-urlencoded") || r.URL.Query().Get("Action") != "" {
+	// Query/XML (IAM, STS, EC2, Elastic Beanstalk).
+	if strings.Contains(r.Header.Get("Content-Type"), "x-www-form-urlencoded") || r.URL.Query().Get("Action") != "" || r.URL.Query().Get("Operation") != "" {
 		p.Protocol = "query"
 		op := r.URL.Query().Get("Action")
+		if op == "" {
+			op = r.URL.Query().Get("Operation")
+		}
 		if vals, err := url.ParseQuery(string(body)); err == nil {
 			if op == "" {
 				op = vals.Get("Action")
+			}
+			if op == "" {
+				op = vals.Get("Operation")
 			}
 			if rArn := vals.Get("RoleArn"); rArn != "" {
 				p.ResourceARNs = append(p.ResourceARNs, rArn)
@@ -298,6 +304,9 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 		return p, nil
 	}
 	if classifyM20REST(svc, r, p) {
+		return p, nil
+	}
+	if classifyFlociPackREST(svc, r, p) {
 		return p, nil
 	}
 

@@ -236,6 +236,53 @@ func extractExecutionRoleARNs(r *http.Request, p *ParsedRequest, accountID strin
 			}
 		}
 		return out
+	case "lakeformation":
+		if p.Operation != "RegisterResource" {
+			return nil
+		}
+		jsonKey = "rolearn"
+	case "iot":
+		if p.Operation != "CreateTopicRule" && p.Operation != "ReplaceTopicRule" {
+			return nil
+		}
+		jsonKey = "rolearn"
+	case "datasync":
+		if p.Operation != "CreateLocationS3" && p.Operation != "CreateTask" && p.Operation != "UpdateTask" {
+			return nil
+		}
+		var out []string
+		seen := map[string]bool{}
+		for _, k := range []string{"bucketaccessrolearn", "rolearn"} {
+			for _, arn := range extractAllJSONStringsByKey(body, k) {
+				arn = strings.TrimSpace(arn)
+				if arn != "" && !seen[arn] {
+					seen[arn] = true
+					out = append(out, arn)
+				}
+			}
+		}
+		return out
+	case "transfer":
+		if p.Operation != "CreateServer" && p.Operation != "UpdateServer" && p.Operation != "CreateUser" && p.Operation != "UpdateUser" {
+			return nil
+		}
+		var out []string
+		seen := map[string]bool{}
+		for _, k := range []string{"loggingrole", "role"} {
+			for _, arn := range extractAllJSONStringsByKey(body, k) {
+				arn = strings.TrimSpace(arn)
+				if arn != "" && !seen[arn] {
+					seen[arn] = true
+					out = append(out, arn)
+				}
+			}
+		}
+		return out
+	case "servicecatalog":
+		if p.Operation != "CreateConstraint" && p.Operation != "UpdateConstraint" {
+			return nil
+		}
+		jsonKey = "rolearn"
 	case "cloudformation":
 		if p.Operation != "CreateStack" && p.Operation != "UpdateStack" && p.Operation != "CreateChangeSet" {
 			return nil

@@ -36,6 +36,8 @@ import {
 import { ResourceLabel } from "../components/ResourceTable";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+import { S3TablesView } from "./s3/S3TablesView";
+import { S3VectorsView } from "./s3/S3VectorsView";
 
 interface S3ObjectItem {
   Key: string;
@@ -632,6 +634,12 @@ export function S3Page() {
     notifySuccess(`Copied ${label}`);
   };
 
+  if (route.view === "table-buckets") {
+    return <S3TablesView />;
+  }
+  if (route.view === "vector-buckets") {
+    return <S3VectorsView />;
+  }
   if (activeBucket) {
     const allObjects = objectsQ.data?.objects ?? [];
     const versioningEnabled = extractXmlFirst(configQ.data?.versioning_xml || "", "Status") === "Enabled";

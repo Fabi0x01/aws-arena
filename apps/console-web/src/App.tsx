@@ -70,6 +70,19 @@ import { AccessAnalyzerPage } from "./pages/AccessAnalyzerPage";
 import { NetworkFirewallPage } from "./pages/NetworkFirewallPage";
 import { ACMPCAPage } from "./pages/ACMPCAPage";
 import { DMSPage } from "./pages/DMSPage";
+import { BedrockPage } from "./pages/BedrockPage";
+import { IoTCorePage } from "./pages/IoTCorePage";
+import { CodeArtifactPage } from "./pages/CodeArtifactPage";
+import { VerifiedPermissionsPage } from "./pages/VerifiedPermissionsPage";
+import { LakeFormationPage } from "./pages/LakeFormationPage";
+import { GlobalAcceleratorPage } from "./pages/GlobalAcceleratorPage";
+import { DataSyncPage } from "./pages/DataSyncPage";
+import { TransferFamilyPage } from "./pages/TransferFamilyPage";
+import { ServiceCatalogPage } from "./pages/ServiceCatalogPage";
+import { ElasticBeanstalkPage } from "./pages/ElasticBeanstalkPage";
+import { CloudHSMPage } from "./pages/CloudHSMPage";
+import { DocumentDBPage } from "./pages/DocumentDBPage";
+import { MemoryDBPage } from "./pages/MemoryDBPage";
 import { UnifiedSettingsPage } from "./pages/UnifiedSettingsPage";
 import { AccessPortalPage } from "./pages/AccessPortalPage";
 import type { CapabilityManifest } from "./capabilities";
@@ -295,6 +308,45 @@ function ConsoleRouter({
       break;
     case "dms":
       body = <DMSPage />;
+      break;
+    case "bedrock":
+      body = <BedrockPage />;
+      break;
+    case "iot":
+      body = <IoTCorePage />;
+      break;
+    case "codeartifact":
+      body = <CodeArtifactPage />;
+      break;
+    case "verifiedpermissions":
+      body = <VerifiedPermissionsPage />;
+      break;
+    case "lakeformation":
+      body = <LakeFormationPage />;
+      break;
+    case "globalaccelerator":
+      body = <GlobalAcceleratorPage />;
+      break;
+    case "datasync":
+      body = <DataSyncPage />;
+      break;
+    case "transfer":
+      body = <TransferFamilyPage />;
+      break;
+    case "servicecatalog":
+      body = <ServiceCatalogPage />;
+      break;
+    case "elasticbeanstalk":
+      body = <ElasticBeanstalkPage />;
+      break;
+    case "cloudhsmv2":
+      body = <CloudHSMPage />;
+      break;
+    case "docdb":
+      body = <DocumentDBPage />;
+      break;
+    case "memorydb":
+      body = <MemoryDBPage />;
       break;
     case "settings":
       body = <UnifiedSettingsPage accountId={session.account_id} />;

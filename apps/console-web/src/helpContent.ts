@@ -960,6 +960,84 @@ const SERVICE_HELP: Record<string, HelpPanelSpec> = {
     sections: [{ heading: "CLI equivalent", body: "aws securityhub get-findings" }],
     links: [{ label: "AWS Security Hub Documentation", href: "https://docs.aws.amazon.com/securityhub/" }],
   },
+  bedrock: {
+    title: "Amazon Bedrock",
+    summary: "Browse foundation models, manage guardrails and inference profiles, and test prompts via Converse.",
+    sections: [{ heading: "CLI equivalent", body: "aws bedrock list-foundation-models" }],
+    links: [{ label: "Amazon Bedrock Documentation", href: "https://docs.aws.amazon.com/bedrock/" }],
+  },
+  iot: {
+    title: "AWS IoT Core",
+    summary: "Manage IoT things, device shadows, X.509 certificates, policies, SQL topic rules, and MQTT publishing.",
+    sections: [{ heading: "CLI equivalent", body: "aws iot list-things" }],
+    links: [{ label: "AWS IoT Core Documentation", href: "https://docs.aws.amazon.com/iot/" }],
+  },
+  codeartifact: {
+    title: "AWS CodeArtifact",
+    summary: "Manage domains, repositories, authorization tokens, and packages for npm, pip, and maven.",
+    sections: [{ heading: "CLI equivalent", body: "aws codeartifact list-domains" }],
+    links: [{ label: "AWS CodeArtifact Documentation", href: "https://docs.aws.amazon.com/codeartifact/" }],
+  },
+  verifiedpermissions: {
+    title: "Amazon Verified Permissions",
+    summary: "Author Cedar policies and schemas in policy stores and evaluate decisions live with IsAuthorized.",
+    sections: [{ heading: "CLI equivalent", body: "aws verifiedpermissions list-policy-stores" }],
+    links: [{ label: "Amazon Verified Permissions Documentation", href: "https://docs.aws.amazon.com/verifiedpermissions/" }],
+  },
+  lakeformation: {
+    title: "AWS Lake Formation",
+    summary: "Configure data lake settings, register S3 locations, manage permissions, and define LF-Tags over Glue.",
+    sections: [{ heading: "CLI equivalent", body: "aws lakeformation get-data-lake-settings" }],
+    links: [{ label: "AWS Lake Formation Documentation", href: "https://docs.aws.amazon.com/lake-formation/" }],
+  },
+  globalaccelerator: {
+    title: "AWS Global Accelerator",
+    summary: "Create global static IP accelerators, listeners, and regional endpoint groups.",
+    sections: [{ heading: "CLI equivalent", body: "aws globalaccelerator list-accelerators --region us-west-2" }],
+    links: [{ label: "AWS Global Accelerator Documentation", href: "https://docs.aws.amazon.com/global-accelerator/" }],
+  },
+  datasync: {
+    title: "AWS DataSync",
+    summary: "Configure automated data transfer tasks, S3/EFS locations, and DataSync agents.",
+    sections: [{ heading: "CLI equivalent", body: "aws datasync list-tasks" }],
+    links: [{ label: "AWS DataSync Documentation", href: "https://docs.aws.amazon.com/datasync/" }],
+  },
+  transfer: {
+    title: "AWS Transfer Family",
+    summary: "Manage SFTP, FTPS, and FTP file transfer servers, users, and SSH public keys.",
+    sections: [{ heading: "CLI equivalent", body: "aws transfer list-servers" }],
+    links: [{ label: "AWS Transfer Family Documentation", href: "https://docs.aws.amazon.com/transfer/" }],
+  },
+  servicecatalog: {
+    title: "AWS Service Catalog",
+    summary: "Organize portfolios, products, and provisioned products for self-service governance.",
+    sections: [{ heading: "CLI equivalent", body: "aws servicecatalog list-portfolios" }],
+    links: [{ label: "AWS Service Catalog Documentation", href: "https://docs.aws.amazon.com/servicecatalog/" }],
+  },
+  elasticbeanstalk: {
+    title: "AWS Elastic Beanstalk",
+    summary: "Create and manage PaaS applications and environments.",
+    sections: [{ heading: "CLI equivalent", body: "aws elasticbeanstalk describe-applications" }],
+    links: [{ label: "AWS Elastic Beanstalk Documentation", href: "https://docs.aws.amazon.com/elasticbeanstalk/" }],
+  },
+  cloudhsmv2: {
+    title: "AWS CloudHSM",
+    summary: "Manage dedicated hardware security module clusters and backups.",
+    sections: [{ heading: "CLI equivalent", body: "aws cloudhsmv2 describe-clusters" }],
+    links: [{ label: "AWS CloudHSM Documentation", href: "https://docs.aws.amazon.com/cloudhsm/" }],
+  },
+  docdb: {
+    title: "Amazon DocumentDB",
+    summary: "Launch MongoDB-compatible document database clusters backed by real Docker containers.",
+    sections: [{ heading: "CLI equivalent", body: "aws docdb describe-db-clusters" }],
+    links: [{ label: "Amazon DocumentDB Documentation", href: "https://docs.aws.amazon.com/documentdb/" }],
+  },
+  memorydb: {
+    title: "Amazon MemoryDB",
+    summary: "Launch durable Valkey/Redis-compatible clusters with ACLs, users, and snapshots.",
+    sections: [{ heading: "CLI equivalent", body: "aws memorydb describe-clusters" }],
+    links: [{ label: "Amazon MemoryDB Documentation", href: "https://docs.aws.amazon.com/memorydb/" }],
+  },
 };
 
 function humanize(value: string): string {

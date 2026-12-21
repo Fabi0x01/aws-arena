@@ -1432,12 +1432,18 @@ func main() {
 	rdsSvc = rds.NewService(store, docker, ec2Store, rec, filepath.Join(filepath.Dir(dbPath), "rds-snapshots"))
 	rdsSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })
 	gw.RegisterService("rds", rdsSvc)
+	gw.RegisterService("rds-data", rdsSvc)
+	gw.RegisterService("docdb", rdsSvc)
 	internalGW.RegisterService("rds", rdsSvc)
+	internalGW.RegisterService("rds-data", rdsSvc)
+	internalGW.RegisterService("docdb", rdsSvc)
 
 	ecSvc = elasticache.NewService(store, docker, ec2Store, rec)
 	ecSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })
 	gw.RegisterService("elasticache", ecSvc)
+	gw.RegisterService("memorydb", ecSvc)
 	internalGW.RegisterService("elasticache", ecSvc)
+	internalGW.RegisterService("memorydb", ecSvc)
 
 	rsSvc = redshift.NewService(store, docker, ec2Store, rec, gw, seedCaller)
 	rsSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })

@@ -47,7 +47,11 @@ export function getDefaultAwsRegion(): string | undefined {
   return defaultAwsRegion;
 }
 
-const GLOBAL_AWS_SERVICES = new Set(["iam", "sts", "organizations", "controltower", "s3", "cloudfront", "route53", "ce", "budgets", "billing", "freetier"]);
+const GLOBAL_AWS_SERVICES = new Set([
+  "iam", "sts", "organizations", "controltower", "s3", "cloudfront", "route53",
+  "ce", "budgets", "billing", "freetier",
+  "globalaccelerator", "cur", "pricing", "bcm-data-exports", "bcm-pricing-calculator",
+]);
 
 export async function awsProxy(req: ProxyRequest): Promise<ProxyResponse> {
   const isGlobal = GLOBAL_AWS_SERVICES.has(req.service.toLowerCase());

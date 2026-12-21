@@ -145,6 +145,20 @@ func (s *Service) ActiveSGMembers(ctx context.Context, sid, acctID string) map[s
 			out[sg] = append(out[sg], cc.PrivateIP)
 		}
 	}
+	if mdbRaws, err := s.store.ListAllBySession(ctx, sid, kindMemoryDBCluster); err == nil {
+		for _, raw := range mdbRaws {
+			var cl MemoryDBCluster
+			if json.Unmarshal([]byte(raw), &cl) != nil || cl.PrivateIP == "" {
+				continue
+			}
+			if acctID != "" && cl.AccountID != acctID {
+				continue
+			}
+			for _, sg := range cl.SecurityGroupIds {
+				out[sg] = append(out[sg], cl.PrivateIP)
+			}
+		}
+	}
 	return out
 }
 
@@ -196,6 +210,23 @@ func (s *Service) DNSRecordsForVPC(ctx context.Context, sid, acctID, vpcID strin
 			}
 		}
 	}
+	if raws, err := s.store.ListAllBySession(ctx, sid, kindMemoryDBCluster); err == nil {
+		for _, raw := range raws {
+			var cl MemoryDBCluster
+			if json.Unmarshal([]byte(raw), &cl) != nil {
+				continue
+			}
+			if acctID != "" && cl.AccountID != acctID {
+				continue
+			}
+			if vpcID != "" && cl.VpcId != vpcID {
+				continue
+			}
+			if cl.ClusterEndpoint != "" && cl.PrivateIP != "" {
+				out = append(out, DNSRecord{Name: cl.ClusterEndpoint, Type: "A", Values: []string{cl.PrivateIP}})
+			}
+		}
+	}
 	return out
 }
 
@@ -208,6 +239,14 @@ func (s *Service) PauseSession(ctx context.Context, sid string) error {
 		var cc CacheCluster
 		if json.Unmarshal([]byte(raw), &cc) == nil && cc.ContainerID != "" {
 			_ = s.docker.StopContainer(ctx, cc.ContainerID)
+		}
+	}
+	if mdbRaws, err := s.store.ListAllBySession(ctx, sid, kindMemoryDBCluster); err == nil {
+		for _, raw := range mdbRaws {
+			var cl MemoryDBCluster
+			if json.Unmarshal([]byte(raw), &cl) == nil && cl.ContainerID != "" {
+				_ = s.docker.StopContainer(ctx, cl.ContainerID)
+			}
 		}
 	}
 	return nil
@@ -224,6 +263,14 @@ func (s *Service) ResumeSession(ctx context.Context, sid string) error {
 			_ = s.docker.StartContainer(ctx, cc.ContainerID)
 		}
 	}
+	if mdbRaws, err := s.store.ListAllBySession(ctx, sid, kindMemoryDBCluster); err == nil {
+		for _, raw := range mdbRaws {
+			var cl MemoryDBCluster
+			if json.Unmarshal([]byte(raw), &cl) == nil && cl.ContainerID != "" {
+				_ = s.docker.StartContainer(ctx, cl.ContainerID)
+			}
+		}
+	}
 	return nil
 }
 
@@ -238,20 +285,34 @@ func (s *Service) StopSession(ctx context.Context, sid string) error {
 			_ = s.docker.StopRemoveContainer(ctx, cc.ContainerID)
 		}
 	}
+	if mdbRaws, err := s.store.ListAllBySession(ctx, sid, kindMemoryDBCluster); err == nil {
+		for _, raw := range mdbRaws {
+			var cl MemoryDBCluster
+			if json.Unmarshal([]byte(raw), &cl) == nil && cl.ContainerID != "" {
+				_ = s.docker.StopRemoveContainer(ctx, cl.ContainerID)
+			}
+		}
+	}
 	return nil
 }
 
-// UsedSubnetIPs reports PrivateIPs held by ElastiCache clusters in subnetID.
+// UsedSubnetIPs reports PrivateIPs held by ElastiCache and MemoryDB clusters in subnetID.
 func (s *Service) UsedSubnetIPs(ctx context.Context, sid, subnetID string) []string {
-	raws, err := s.store.ListAllBySession(ctx, sid, "cluster")
-	if err != nil {
-		return nil
-	}
 	var out []string
-	for _, raw := range raws {
-		var cc CacheCluster
-		if json.Unmarshal([]byte(raw), &cc) == nil && cc.SubnetId == subnetID && cc.PrivateIP != "" {
-			out = append(out, cc.PrivateIP)
+	if raws, err := s.store.ListAllBySession(ctx, sid, "cluster"); err == nil {
+		for _, raw := range raws {
+			var cc CacheCluster
+			if json.Unmarshal([]byte(raw), &cc) == nil && cc.SubnetId == subnetID && cc.PrivateIP != "" {
+				out = append(out, cc.PrivateIP)
+			}
+		}
+	}
+	if mdbRaws, err := s.store.ListAllBySession(ctx, sid, kindMemoryDBCluster); err == nil {
+		for _, raw := range mdbRaws {
+			var cl MemoryDBCluster
+			if json.Unmarshal([]byte(raw), &cl) == nil && cl.SubnetId == subnetID && cl.PrivateIP != "" {
+				out = append(out, cl.PrivateIP)
+			}
 		}
 	}
 	return out

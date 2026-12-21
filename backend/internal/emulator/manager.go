@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -301,6 +302,16 @@ func (m *Manager) startLocked(ctx context.Context, sessionID, accountID, region 
 		)
 	} else {
 		env = append(env, "FLOCI_SERVICES_ATHENA_MOCK=true")
+	}
+	for _, mapping := range [][2]string{
+		{"ARENA_BEDROCK_BACKEND", "FLOCI_SERVICES_BEDROCK_RUNTIME_BACKEND"},
+		{"ARENA_BEDROCK_PROXY_URL", "FLOCI_SERVICES_BEDROCK_RUNTIME_PROXY_URL"},
+		{"ARENA_BEDROCK_PROXY_API_KEY", "FLOCI_SERVICES_BEDROCK_RUNTIME_PROXY_API_KEY"},
+		{"ARENA_BEDROCK_PROXY_MODEL", "FLOCI_SERVICES_BEDROCK_RUNTIME_PROXY_MODEL"},
+	} {
+		if v := strings.TrimSpace(os.Getenv(mapping[0])); v != "" {
+			env = append(env, mapping[1]+"="+v)
+		}
 	}
 
 	name := fmt.Sprintf("aws-arena-floci-%s", sessionID)

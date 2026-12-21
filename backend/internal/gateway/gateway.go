@@ -363,6 +363,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
+	// CodeArtifact package-manager protocol passthrough (npm, pip, maven, nuget, cargo).
+	// These clients authenticate with Bearer/Basic tokens from GetAuthorizationToken rather than SigV4.
+	if strings.HasPrefix(r.URL.EscapedPath(), "/codeartifact/") && !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256") {
+		g.proxyCodeArtifactPassthrough(w, r, body)
+		return
+	}
+
 	// In real AWS, sts:AssumeRoleWithWebIdentity is unsigned (authenticated by the OIDC JWT).
 	if r.Header.Get("Authorization") == "" && r.URL.Query().Get("X-Amz-Signature") == "" {
 		vals, qErr := url.ParseQuery(string(body))
@@ -1546,10 +1553,74 @@ func writeServiceProtocolError(w http.ResponseWriter, service, protocol string, 
 	_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>%s</Message><RequestId>req-arena</RequestId></Error>`, code, b.String())
 }
 
+func (g *Gateway) proxyCodeArtifactPassthrough(w http.ResponseWriter, r *http.Request, body []byte) {
+	sess := g.sm.Active()
+	if sess == nil || sess.Status != arena.StatusReady {
+		writeProtocolError(w, "rest-json", http.StatusServiceUnavailable, "SessionUnavailable", "no active AWS Arena session")
+		return
+	}
+	region := "us-east-1"
+	if len(sess.Regions) > 0 && sess.Regions[0] != "" {
+		region = sess.Regions[0]
+	}
+	inst, err := g.emu.Ensure(r.Context(), sess.ID, sess.AccountID, region)
+	if err != nil || inst == nil {
+		writeProtocolError(w, "rest-json", http.StatusBadGateway, "EmulatorUnavailable", "managed Floci emulator instance not running")
+		return
+	}
+	reqURI := r.URL.EscapedPath()
+	if r.URL.RawQuery != "" {
+		reqURI += "?" + r.URL.RawQuery
+	}
+	targetURL := strings.TrimRight(inst.BaseURL, "/") + reqURI
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
+	if err != nil {
+		writeProtocolError(w, "rest-json", http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	outReq.ContentLength = int64(len(body))
+	for k, vals := range r.Header {
+		switch strings.ToLower(k) {
+		case "host", "content-length", "x-arena-session", "x-arena-source-vpce", "x-arena-real-source-ip", "x-arena-tunnel-token":
+			continue
+		}
+		for _, v := range vals {
+			outReq.Header.Add(k, v)
+		}
+	}
+	client := g.emulatorClient(inst.ContainerID, inst.CAPEM)
+	resp, err := client.Do(outReq)
+	if err != nil {
+		writeProtocolError(w, "rest-json", http.StatusBadGateway, "EmulatorError", err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	for k, vals := range resp.Header {
+		switch strings.ToLower(k) {
+		case "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade":
+			continue
+		case "content-length":
+			if r.Method != http.MethodHead {
+				continue
+			}
+		}
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	if r.Method != http.MethodHead {
+		w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(respBody)
+}
+
 func isGlobalService(service string) bool {
 	switch service {
 	case "iam", "sts", "organizations", "cloudfront", "route53", "controltower",
-		"ce", "budgets", "billing", "freetier":
+		"ce", "budgets", "billing", "freetier",
+		"globalaccelerator", "cur", "pricing", "bcm-data-exports", "bcm-pricing-calculator":
 		return true
 	default:
 		return false

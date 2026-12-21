@@ -20,6 +20,7 @@ import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Tiles from "@cloudscape-design/components/tiles";
 import Toggle from "@cloudscape-design/components/toggle";
+import { RDSQueryEditorView } from "./rds/RDSQueryEditorView";
 import {
   attachTCPProxy,
   fetchDataOverview,
@@ -668,7 +669,7 @@ export function RDSPage() {
   };
 
   useEffect(() => {
-    if (route.view === "proxies" || route.view === "snapshots" || route.view === "groups") {
+    if (route.view === "proxies" || route.view === "snapshots" || route.view === "groups" || route.view === "query-editor") {
       clearSplitPanel();
       return;
     }
@@ -785,6 +786,7 @@ export function RDSPage() {
   if (route.view === "proxies") return <TCPProxySection kind="rds" />;
   if (route.view === "snapshots") return <RDSSnapshotsView />;
   if (route.view === "groups") return <RDSGroupsView />;
+  if (route.view === "query-editor") return <RDSQueryEditorView defaultResourceArn={dbs[0]?.DBInstanceArn || ""} />;
 
   if (route.view === "dashboard") {
     const pgCount = dbs.filter((d) => (d.Engine || "").toLowerCase().includes("postgres")).length;
