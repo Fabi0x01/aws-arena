@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
@@ -30,8 +31,15 @@ import {
 } from "@cloudscape-design/design-tokens";
 import { awsJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useLayoutContentType } from "../context/ConsoleContext";
 import { useConsoleEvents } from "../hooks/useConsoleEvents";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
@@ -53,6 +61,7 @@ export function ECSPage({
   const { route, activeRegion, notifySuccess, notifyError } = useConsole();
   const { status: sseStatus } = useConsoleEvents();
   const view = route.view || "clusters";
+  useLayoutContentType("table");
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["ecs-overview", activeRegion],
@@ -65,22 +74,92 @@ export function ECSPage({
   const filteredByFam = familyFilter === "ALL" ? allTaskDefs : allTaskDefs.filter((td) => td.family === familyFilter);
   const families = data?.families ?? Array.from(new Set(allTaskDefs.map((td) => td.family))).sort();
 
-  const tdCol = useResourceCollection({
-    items: filteredByFam,
-    filterText: (td) => `${td.family}:${td.revision} ${td.status} ${td.containerDefinitions?.[0]?.image ?? ""}`,
-    resetKey: `${activeRegion}:${familyFilter}`,
-  });
-  const clusterCol = useResourceCollection({
+  const [deleteClustersModal, setDeleteClustersModal] = useState<ECSCluster[] | null>(null);
+  const [deregisterTdsModal, setDeregisterTdsModal] = useState<ECSTaskDef[] | null>(null);
+  const clusterSelectRef = useRef<((items: readonly ECSCluster[]) => void) | null>(null);
+
+  const clusterColumns = useMemo<AwsColumnDef<ECSCluster>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Cluster name",
+        alwaysVisible: true,
+        sortValue: (c) => c.clusterName,
+        cell: (c) => (
+          <ResourceLabel type="cluster">
+            <Link onFollow={() => { clusterSelectRef.current?.([c]); setSelServiceArn(null); }}>{c.clusterName}</Link>
+          </ResourceLabel>
+        ),
+      },
+      { id: "status", header: "Status", sortValue: (c) => c.status, cell: (c) => <StatusIndicator type={statusType(c.status)}>{c.status}</StatusIndicator> },
+      { id: "svcs", header: "Services", sortValue: (c) => c.activeServicesCount || 0, cell: (c) => c.activeServicesCount },
+      { id: "run", header: "Running tasks", sortValue: (c) => c.runningTasksCount || 0, cell: (c) => c.runningTasksCount },
+      { id: "pend", header: "Pending tasks", sortValue: (c) => c.pendingTasksCount || 0, cell: (c) => c.pendingTasksCount },
+    ],
+    [],
+  );
+
+  const tdColumns = useMemo<AwsColumnDef<ECSTaskDef>[]>(
+    () => [
+      { id: "family", header: "Family:Revision", alwaysVisible: true, sortValue: (td) => `${td.family}:${td.revision}`, cell: (td) => <ResourceLabel type="task" name={`${td.family}:${td.revision}`} /> },
+      { id: "status", header: "Status", sortValue: (td) => td.status, cell: (td) => <StatusIndicator type={statusType(td.status)}>{td.status}</StatusIndicator> },
+      { id: "cpu", header: "CPU / Mem", sortValue: (td) => Number(td.cpu || 0), cell: (td) => `${td.cpu || "—"} / ${td.memory || "—"}` },
+      { id: "image", header: "Primary image", sortValue: (td) => td.containerDefinitions?.[0]?.image ?? "", cell: (td) => td.containerDefinitions?.[0]?.image ?? "-" },
+      { id: "exec", header: "Execution role", sortValue: (td) => td.executionRoleArn?.split("/").pop() || "", cell: (td) => td.executionRoleArn?.split("/").pop() || "-" },
+      { id: "task", header: "Task role", sortValue: (td) => td.taskRoleArn?.split("/").pop() || "", cell: (td) => td.taskRoleArn?.split("/").pop() || "-" },
+    ],
+    [],
+  );
+
+  const clusterCol = useAwsCollection<ECSCluster>({
     items: data?.clusters ?? [],
-    filterText: (c) => `${c.clusterName} ${c.status}`,
+    columnDefinitions: clusterColumns,
+    trackBy: (c) => c.clusterArn,
+    storageKey: "ecs.clusters",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter clusters",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Cluster name", getValue: (c) => c.clusterName },
+      { key: "status", propertyLabel: "Status", getValue: (c) => c.status },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: isLoading,
+    emptyTitle: "No clusters",
+    emptySubtitle: "No ECS clusters created yet.",
+    emptyAction: <Button variant="primary" onClick={() => setCreateClusterOpen(true)}>Create cluster</Button>,
+    tableLabel: "ECS clusters",
+  });
+  clusterSelectRef.current = clusterCol.setSelectedItems;
+
+  const tdCol = useAwsCollection<ECSTaskDef>({
+    items: filteredByFam,
+    columnDefinitions: tdColumns,
+    trackBy: (td) => td.taskDefinitionArn,
+    storageKey: "ecs.task-definitions",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter task definitions",
+    filteringProperties: [
+      { key: "family", propertyLabel: "Family", getValue: (td) => td.family },
+      { key: "status", propertyLabel: "Status", getValue: (td) => td.status },
+      { key: "image", propertyLabel: "Primary image", getValue: (td) => td.containerDefinitions?.[0]?.image },
+    ],
+    resetKey: `${activeRegion}:${familyFilter}`,
+    stickyHeader: false,
+    loading: isLoading,
+    emptyTitle: "No task definitions",
+    emptySubtitle: "No task definitions registered yet.",
+    emptyAction: <Button variant="primary" onClick={() => { resetTdModal(); setRegTdOpen(true); }}>Register task definition</Button>,
+    tableLabel: "Task definitions",
   });
 
-  const [selClusterArn, setSelClusterArn] = useState<string | null>(null);
   const [selServiceArn, setSelServiceArn] = useState<string | null>(null);
   const lastDeepLinkRef = useRef<string | null>(null);
   useEffect(() => {
-    setSelClusterArn(null);
+    clusterCol.setSelectedItems([]);
+    tdCol.setSelectedItems([]);
     setSelServiceArn(null);
     setFamilyFilter("ALL");
     setCreateSvcOpen(false);
@@ -92,6 +171,7 @@ export function ECSPage({
     setTagVal("");
     logsReqRef.current += 1;
     setLogsModal({ open: false, title: "", logs: "", loading: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion]);
 
   const [createClusterOpen, setCreateClusterOpen] = useState(false);
@@ -177,7 +257,7 @@ export function ECSPage({
 
   const clusters = data?.clusters ?? [];
   const activeTaskDefs = allTaskDefs.filter((td) => td.status === "ACTIVE");
-  const activeCluster: ECSCluster | null = selClusterArn ? clusters.find((c) => c.clusterArn === selClusterArn) ?? null : null;
+  const activeCluster: ECSCluster | null = clusterCol.selectedItems.length === 1 ? clusterCol.selectedItems[0] : null;
   const clusterServices = (data?.services ?? []).filter((s) => !activeCluster || s.clusterArn === activeCluster.clusterArn);
   const activeService: ECSServiceDef | null = selServiceArn ? clusterServices.find((s) => s.serviceArn === selServiceArn) ?? null : null;
   const clusterTasks = (data?.tasks ?? []).filter((t) => !activeCluster || t.clusterArn === activeCluster.clusterArn);
@@ -194,16 +274,18 @@ export function ECSPage({
       const matchedCluster = clusters.find((c) => c.clusterArn === rid || c.clusterName === rid);
       if (matchedCluster) {
         lastDeepLinkRef.current = key;
-        setSelClusterArn(matchedCluster.clusterArn);
+        clusterCol.setSelectedItems([matchedCluster]);
         return;
       }
       const matchedService = (data?.services ?? []).find((s) => s.serviceArn === rid || s.serviceName === rid);
       if (matchedService) {
+        const parent = clusters.find((c) => c.clusterArn === matchedService.clusterArn);
+        if (parent) clusterCol.setSelectedItems([parent]);
         lastDeepLinkRef.current = key;
-        setSelClusterArn(matchedService.clusterArn);
         setSelServiceArn(matchedService.serviceArn);
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.resourceId, view, activeRegion, clusters, data?.services]);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["ecs-overview"] });
@@ -220,18 +302,6 @@ export function ECSPage({
       notifyError("CreateCluster failed", String(e));
     } finally {
       setBusy(false);
-    }
-  };
-
-  const handleDeleteCluster = async () => {
-    if (!activeCluster) return;
-    try {
-      await awsJson("ecs", TARGET, "DeleteCluster", { cluster: activeCluster.clusterName }, "1.1", activeRegion);
-      notifySuccess(`Deleted cluster ${activeCluster.clusterName}`);
-      setSelClusterArn(null);
-      await refresh();
-    } catch (e) {
-      notifyError("DeleteCluster failed", String(e));
     }
   };
 
@@ -432,13 +502,17 @@ export function ECSPage({
   };
 
   if (view === "task-definitions") {
+    const activeSelectedTds = tdCol.selectedItems.filter((td) => td.status === "ACTIVE");
     return (
       <SpaceBetween size="l">
         <Table<ECSTaskDef>
+          {...tdCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${tdCol.filteredItems.length}/${allTaskDefs.length})`}
+              counter={tdCol.headerCounter}
+              info={<AwsInfoLink service="ecs" view="task-definitions" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Select
@@ -447,7 +521,16 @@ export function ECSPage({
                     onChange={({ detail }) => setFamilyFilter(detail.selectedOption.value || "ALL")}
                     options={[{ value: "ALL", label: "All families" }, ...families.map((f) => ({ value: f, label: f }))]}
                   />
-                  <Button iconName="refresh" onClick={() => refetch()} />
+                  <Button iconName="refresh" ariaLabel="Refresh task definitions" onClick={() => refetch()} />
+                  <ButtonDropdown
+                    disabled={activeSelectedTds.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "deregister") setDeregisterTdsModal(activeSelectedTds);
+                    }}
+                    items={[{ id: "deregister", text: activeSelectedTds.length > 1 ? `Deregister (${activeSelectedTds.length})` : "Deregister" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { resetTdModal(); setRegTdOpen(true); }}>
                     Register task definition
                   </Button>
@@ -457,41 +540,6 @@ export function ECSPage({
               <span className="aws-page-title-wrap"><ServiceIcon id="ecs" size="md" /><span>Task definitions</span></span>
             </Header>
           }
-          loading={isLoading}
-          filter={tdCol.filterControl("Filter task definitions")}
-          pagination={tdCol.paginationControl()}
-          preferences={tdCol.preferencesControl()}
-          items={tdCol.pageItems}
-          columnDefinitions={[
-            { id: "family", header: "Family:Revision", cell: (td) => <ResourceLabel type="task" name={`${td.family}:${td.revision}`} /> },
-            { id: "status", header: "Status", cell: (td) => <StatusIndicator type={statusType(td.status)}>{td.status}</StatusIndicator> },
-            { id: "cpu", header: "CPU / Mem", cell: (td) => `${td.cpu || "—"} / ${td.memory || "—"}` },
-            { id: "image", header: "Primary image", cell: (td) => td.containerDefinitions?.[0]?.image ?? "-" },
-            { id: "exec", header: "Execution role", cell: (td) => td.executionRoleArn?.split("/").pop() || "-" },
-            { id: "task", header: "Task role", cell: (td) => td.taskRoleArn?.split("/").pop() || "-" },
-            {
-              id: "act",
-              header: "Action",
-              minWidth: 160,
-              cell: (td) =>
-                td.status === "ACTIVE" ? (
-                  <Button
-                    onClick={async () => {
-                      try {
-                        await awsJson("ecs", TARGET, "DeregisterTaskDefinition", { taskDefinition: td.taskDefinitionArn }, "1.1", activeRegion);
-                        notifySuccess(`Deregistered ${td.family}:${td.revision}`);
-                        await refresh();
-                      } catch (e) {
-                        notifyError("DeregisterTaskDefinition failed", String(e));
-                      }
-                    }}
-                  >
-                    Deregister
-                  </Button>
-                ) : null,
-            },
-          ]}
-          empty={<Box color="text-body-secondary">No task definitions registered yet.</Box>}
         />
 
         <Modal
@@ -578,6 +626,35 @@ export function ECSPage({
             </FormField>
           </SpaceBetween>
         </Modal>
+
+        <AwsConfirmDeleteModal
+          visible={deregisterTdsModal !== null}
+          title={`Deregister task definition${(deregisterTdsModal?.length ?? 0) === 1 ? "" : "s"}`}
+          resourceType="task definition"
+          resourceNames={(deregisterTdsModal ?? []).map((td) => `${td.family}:${td.revision}`)}
+          confirmWord="delete"
+          confirmLabel="Deregister"
+          loading={busy}
+          onDismiss={() => setDeregisterTdsModal(null)}
+          onConfirm={async () => {
+            const items = deregisterTdsModal ?? [];
+            if (items.length === 0) return;
+            setBusy(true);
+            try {
+              for (const td of items) {
+                await awsJson("ecs", TARGET, "DeregisterTaskDefinition", { taskDefinition: td.taskDefinitionArn }, "1.1", activeRegion);
+              }
+              notifySuccess(`Deregistered ${items.length} task definition(s)`);
+              tdCol.setSelectedItems([]);
+              setDeregisterTdsModal(null);
+              await refresh();
+            } catch (e) {
+              notifyError("DeregisterTaskDefinition failed", String(e));
+            } finally {
+              setBusy(false);
+            }
+          }}
+        />
       </SpaceBetween>
     );
   }
@@ -586,17 +663,30 @@ export function ECSPage({
     <SpaceBetween size="l">
       <AccessDeniedAlert error={error} errors={data?.errors} />
       <Table<ECSCluster>
+        {...clusterCol.tableProps}
+        stickyHeader={false}
+        onSelectionChange={({ detail }) => {
+          clusterCol.setSelectedItems(detail.selectedItems);
+          setSelServiceArn(null);
+        }}
         header={
           <Header
             variant="h1"
-            counter={`(${clusterCol.filteredItems.length}/${clusters.length})`}
+            counter={clusterCol.headerCounter}
+            info={<AwsInfoLink service="ecs" view="clusters" />}
             description="Container clusters running real Docker tasks inside your VPC subnets"
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => refetch()} />
-                <Button disabled={!activeCluster} onClick={handleDeleteCluster}>
-                  Delete cluster
-                </Button>
+                <Button iconName="refresh" ariaLabel="Refresh clusters" onClick={() => refetch()} />
+                <ButtonDropdown
+                  disabled={clusterCol.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteClustersModal([...clusterCol.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: clusterCol.selectedItems.length > 1 ? `Delete clusters (${clusterCol.selectedItems.length})` : "Delete cluster" }]}
+                >
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => setCreateClusterOpen(true)}>
                   Create cluster
                 </Button>
@@ -606,26 +696,6 @@ export function ECSPage({
             <span className="aws-page-title-wrap"><ServiceIcon id="ecs" size="md" /><span>Clusters</span></span>
           </Header>
         }
-        loading={isLoading}
-        filter={clusterCol.filterControl("Filter clusters")}
-        pagination={clusterCol.paginationControl()}
-        preferences={clusterCol.preferencesControl()}
-        items={clusterCol.pageItems}
-        selectionType="single"
-        selectedItems={activeCluster ? [activeCluster] : []}
-        onSelectionChange={({ detail }) => {
-          setSelClusterArn(detail.selectedItems[0]?.clusterArn || null);
-          setSelServiceArn(null);
-        }}
-        trackBy="clusterArn"
-        columnDefinitions={[
-          { id: "name", header: "Cluster name", cell: (c) => <ResourceLabel type="cluster"><Link onFollow={() => { setSelClusterArn(c.clusterArn); setSelServiceArn(null); }}>{c.clusterName}</Link></ResourceLabel> },
-          { id: "status", header: "Status", cell: (c) => <StatusIndicator type={statusType(c.status)}>{c.status}</StatusIndicator> },
-          { id: "svcs", header: "Services", cell: (c) => c.activeServicesCount },
-          { id: "run", header: "Running tasks", cell: (c) => c.runningTasksCount },
-          { id: "pend", header: "Pending tasks", cell: (c) => c.pendingTasksCount },
-        ]}
-        empty={<Box color="text-body-secondary">No ECS clusters created yet.</Box>}
       />
 
       {activeCluster && (
@@ -709,7 +779,7 @@ export function ECSPage({
                     }
                     items={clusterTasks}
                     columnDefinitions={[
-                      { id: "id", header: "Task ID", cell: (t) => <span className="aws-mono">{t.taskArn.split("/").pop()?.slice(0, 12)}</span> },
+                      { id: "id", header: "Task ID", cell: (t) => <AwsCopyableValue value={t.taskArn.split("/").pop()?.slice(0, 12)} copyLabel="Task ID" /> },
                       { id: "status", header: "Last status", cell: (t) => <StatusIndicator type={statusType(t.lastStatus)}>{t.lastStatus}</StatusIndicator> },
                       { id: "exec", header: "Exec", cell: (t) => t.enableExecuteCommand ? "Enabled" : "Off" },
                       { id: "ip", header: "Private IP", cell: (t) => t.privateIp || "-" },
@@ -936,6 +1006,34 @@ export function ECSPage({
           {logsModal.loading ? "Loading logs..." : logsModal.logs}
         </pre>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteClustersModal !== null}
+        title={`Delete cluster${(deleteClustersModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="cluster"
+        resourceNames={(deleteClustersModal ?? []).map((c) => c.clusterName)}
+        confirmWord={(deleteClustersModal?.length ?? 0) === 1 ? deleteClustersModal![0].clusterName : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteClustersModal(null)}
+        onConfirm={async () => {
+          const items = deleteClustersModal ?? [];
+          if (items.length === 0) return;
+          setBusy(true);
+          try {
+            for (const c of items) {
+              await awsJson("ecs", TARGET, "DeleteCluster", { cluster: c.clusterName }, "1.1", activeRegion);
+            }
+            notifySuccess(`Deleted ${items.length} cluster(s)`);
+            clusterCol.setSelectedItems([]);
+            setDeleteClustersModal(null);
+            await refresh();
+          } catch (e) {
+            notifyError("DeleteCluster failed", String(e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </SpaceBetween>
   );
 }

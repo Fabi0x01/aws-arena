@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
@@ -23,8 +24,15 @@ import Toggle from "@cloudscape-design/components/toggle";
 import { fetchECROverview, type ECRImage, type ECRRepository } from "../api";
 import { awsJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 const TARGET = "AmazonEC2ContainerRegistry_V20150921";
@@ -60,12 +68,12 @@ function fmtBytes(n: number): string {
 export function ECRPage() {
   const qc = useQueryClient();
   const { activeRegion, notifySuccess, notifyError, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
+  useLayoutContentType("table");
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["ecr-overview", activeRegion],
     queryFn: () => fetchECROverview(activeRegion),
   });
 
-  const [selectedName, setSelectedName] = useState<string | null>(null);
   const [selectedDigest, setSelectedDigest] = useState<string | null>(null);
   const [scanFindings, setScanFindings] = useState<ScanFinding[]>([]);
   const [scanStatus, setScanStatus] = useState<string>("");
@@ -73,7 +81,7 @@ export function ECRPage() {
   const lastSplitDigestRef = useRef<string | null>(null);
   const selectedDigestRef = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteTargets, setDeleteTargets] = useState<ECRRepository[] | null>(null);
   const [pushOpen, setPushOpen] = useState(false);
   const [repoName, setRepoName] = useState("");
   const [mutability, setMutability] = useState("MUTABLE");
@@ -87,13 +95,84 @@ export function ECRPage() {
   const [busy, setBusy] = useState(false);
 
   const repos = data?.repositories ?? [];
-  const repoCol = useResourceCollection({
+  const selectRepoRef = useRef<((items: readonly ECRRepository[]) => void) | null>(null);
+  const repoColumns = useMemo<AwsColumnDef<ECRRepository>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Repository name",
+        alwaysVisible: true,
+        sortValue: (r) => r.repositoryName,
+        cell: (r) => (
+          <ResourceLabel type="repository">
+            <Link onFollow={() => selectRepoRef.current?.([r])}>{r.repositoryName}</Link>
+          </ResourceLabel>
+        ),
+      },
+      {
+        id: "uri",
+        header: "URI",
+        sortValue: (r) => r.repositoryUri,
+        cell: (r) => <AwsCopyableValue value={r.repositoryUri} copyLabel="Repository URI" />,
+      },
+      {
+        id: "mut",
+        header: "Tag mutability",
+        sortValue: (r) => r.imageTagMutability || "MUTABLE",
+        cell: (r) => r.imageTagMutability || "MUTABLE",
+      },
+      {
+        id: "scan",
+        header: "Scan on push",
+        sortValue: (r) => (r.imageScanningConfiguration?.scanOnPush ? "Enabled" : "Disabled"),
+        cell: (r) => (r.imageScanningConfiguration?.scanOnPush ? "Enabled" : "Disabled"),
+      },
+      {
+        id: "imgs",
+        header: "Images",
+        sortValue: (r) => (data?.images?.[r.repositoryName] ?? []).length,
+        cell: (r) => (data?.images?.[r.repositoryName] ?? []).length,
+      },
+      {
+        id: "created",
+        header: "Created at",
+        sortValue: (r) => r.createdAt || 0,
+        cell: (r) => (r.createdAt ? new Date(r.createdAt * 1000).toLocaleString() : "-"),
+      },
+    ],
+    [data?.images],
+  );
+
+  const repoCol = useAwsCollection<ECRRepository>({
     items: repos,
-    filterText: (r) => `${r.repositoryName} ${r.repositoryUri} ${r.imageTagMutability}`,
+    columnDefinitions: repoColumns,
+    trackBy: (r) => r.repositoryName,
+    storageKey: "ecr.repositories",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter repositories",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Repository name", getValue: (r) => r.repositoryName },
+      { key: "uri", propertyLabel: "URI", getValue: (r) => r.repositoryUri },
+      { key: "mutability", propertyLabel: "Tag mutability", getValue: (r) => r.imageTagMutability || "MUTABLE" },
+      { key: "scanOnPush", propertyLabel: "Scan on push", getValue: (r) => (r.imageScanningConfiguration?.scanOnPush ? "Enabled" : "Disabled") },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: isLoading,
+    emptyTitle: "No repositories",
+    emptySubtitle: "Create a private repository to push and pull Docker images locally.",
+    emptyAction: (
+      <Button variant="primary" onClick={() => { setRepoName(""); setMutability("MUTABLE"); setScanOnPushCreate(false); setCreateOpen(true); }}>
+        Create repository
+      </Button>
+    ),
+    tableLabel: "ECR repositories",
   });
+  selectRepoRef.current = repoCol.setSelectedItems;
+
   const endpoint = data?.registry_endpoint || "127.0.0.1:5000";
-  const activeRepo: ECRRepository | null = selectedName ? repos.find((r) => r.repositoryName === selectedName) ?? null : null;
+  const activeRepo: ECRRepository | null = repoCol.selectedItems.length === 1 ? repoCol.selectedItems[0] : null;
   const activeImages: ECRImage[] = activeRepo ? data?.images?.[activeRepo.repositoryName] ?? [] : [];
   const activePolicy = activeRepo ? data?.policies?.[activeRepo.repositoryName] ?? "" : "";
   const activeLifecycle = activeRepo ? data?.lifecycle_policies?.[activeRepo.repositoryName] ?? "" : "";
@@ -102,7 +181,7 @@ export function ECRPage() {
   selectedDigestRef.current = activeImage?.imageDigest ?? null;
 
   useEffect(() => {
-    setSelectedName(null);
+    repoCol.setSelectedItems([]);
     setSelectedDigest(null);
     setHydratedRepo(null);
     setTagKey("");
@@ -110,15 +189,8 @@ export function ECRPage() {
     setScanError("");
     lastSplitDigestRef.current = null;
     clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion, clearSplitPanel]);
-
-  useEffect(() => {
-    if (selectedName && repos.length > 0 && !repos.some((r) => r.repositoryName === selectedName)) {
-      setSelectedName(null);
-      setSelectedDigest(null);
-      setHydratedRepo(null);
-    }
-  }, [repos, selectedName]);
 
   useEffect(() => {
     if (!activeRepo) {
@@ -215,7 +287,7 @@ export function ECRPage() {
           <KeyValuePairs
             columns={2}
             items={[
-              { label: "Digest", value: <span className="aws-mono" style={{ overflowWrap: "anywhere" }}>{activeImage.imageDigest}</span> },
+              { label: "Digest", value: <AwsCopyableValue value={activeImage.imageDigest} copyLabel="Digest" /> },
               { label: "Size", value: fmtBytes(activeImage.imageSizeInBytes) },
               { label: "Media type", value: <span className="aws-mono" style={{ overflowWrap: "anywhere" }}>{activeImage.imageManifestMediaType || "—"}</span> },
               { label: "Scan status", value: <StatusIndicator type={scanError ? "error" : scanStatus === "COMPLETE" ? "success" : "info"}>{scanError ? "ERROR" : scanStatus || "Not scanned"}</StatusIndicator> },
@@ -268,33 +340,66 @@ export function ECRPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRepo, activeImage, scanStatus, scanFindings, scanError, busy, activeRegion, splitPanelOpen]);
 
-  const pushCommands = activeRepo
+  const linuxSteps = activeRepo
     ? [
-        `aws --endpoint-url http://127.0.0.1:4566 ecr get-login-password --region ${activeRegion} | docker login --username AWS --password-stdin ${endpoint}`,
-        `docker build -t ${activeRepo.repositoryName}:latest .`,
-        `docker tag ${activeRepo.repositoryName}:latest ${activeRepo.repositoryUri}:latest`,
-        `docker push ${activeRepo.repositoryUri}:latest`,
-      ].join("\n")
-    : "";
+        { title: "1. Retrieve an authentication token and authenticate your Docker client to your registry.", cmd: `aws --endpoint-url http://127.0.0.1:4566 ecr get-login-password --region ${activeRegion} | docker login --username AWS --password-stdin ${endpoint}` },
+        { title: "2. Build your Docker image using the following command.", cmd: `docker build -t ${activeRepo.repositoryName}:latest .` },
+        { title: "3. After the build completes, tag your image so you can push the image to this repository.", cmd: `docker tag ${activeRepo.repositoryName}:latest ${activeRepo.repositoryUri}:latest` },
+        { title: "4. Run the following command to push this image to your newly created AWS repository.", cmd: `docker push ${activeRepo.repositoryUri}:latest` },
+      ]
+    : [];
+  const winSteps = activeRepo
+    ? [
+        { title: "1. Retrieve an authentication token and authenticate your Docker client to your registry.", cmd: `(Get-ECRLoginCommand -Region ${activeRegion}).Password | docker login --username AWS --password-stdin ${endpoint}` },
+        { title: "2. Build your Docker image using the following command.", cmd: `docker build -t ${activeRepo.repositoryName}:latest .` },
+        { title: "3. After the build completes, tag your image so you can push the image to this repository.", cmd: `docker tag ${activeRepo.repositoryName}:latest ${activeRepo.repositoryUri}:latest` },
+        { title: "4. Run the following command to push this image to your newly created AWS repository.", cmd: `docker push ${activeRepo.repositoryUri}:latest` },
+      ]
+    : [];
+  const pushCommands = linuxSteps.map((s) => s.cmd).join("\n");
+  const winPushCommands = winSteps.map((s) => s.cmd).join("\n");
+
+  const codeBlockStyle = {
+    margin: 0,
+    padding: 10,
+    background: "var(--color-background-container-header, rgba(128,128,128,0.12))",
+    border: "1px solid var(--color-border-divider-default, rgba(128,128,128,0.25))",
+    borderRadius: 6,
+    whiteSpace: "pre-wrap" as const,
+    fontSize: 12,
+  };
 
   return (
     <SpaceBetween size="l">
       <AccessDeniedAlert error={error} errors={data?.errors} />
       <Table
+        {...repoCol.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${repoCol.filteredItems.length}/${repos.length})`}
+            counter={repoCol.headerCounter}
+            info={<AwsInfoLink service="ecr" view="repositories" />}
             description={`Local OCI v2 container registry at ${endpoint}`}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => refetch()} />
+                <Button iconName="refresh" ariaLabel="Refresh repositories" onClick={() => refetch()} />
                 <Button disabled={!activeRepo} onClick={() => setPushOpen(true)}>
                   View push commands
                 </Button>
-                <Button disabled={!activeRepo} onClick={() => setDeleteOpen(true)}>
-                  Delete
-                </Button>
+                <ButtonDropdown
+                  disabled={repoCol.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "push" && activeRepo) setPushOpen(true);
+                    else if (detail.id === "delete") setDeleteTargets([...repoCol.selectedItems]);
+                  }}
+                  items={[
+                    { id: "push", text: "View push commands", disabled: !activeRepo },
+                    { id: "delete", text: repoCol.selectedItems.length > 1 ? `Delete (${repoCol.selectedItems.length})` : "Delete" },
+                  ]}
+                >
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => { setRepoName(""); setMutability("MUTABLE"); setScanOnPushCreate(false); setCreateOpen(true); }}>
                   Create repository
                 </Button>
@@ -303,47 +408,6 @@ export function ECRPage() {
           >
             <span className="aws-page-title-wrap"><ServiceIcon id="ecr" size="md" /><span>Repositories</span></span>
           </Header>
-        }
-        loading={isLoading}
-        filter={repoCol.filterControl("Filter repositories")}
-        pagination={repoCol.paginationControl()}
-        preferences={repoCol.preferencesControl()}
-        items={repoCol.pageItems}
-        selectionType="single"
-        selectedItems={activeRepo ? [activeRepo] : []}
-        onSelectionChange={({ detail }) => setSelectedName(detail.selectedItems[0]?.repositoryName || null)}
-        trackBy="repositoryName"
-        columnDefinitions={[
-          { id: "name", header: "Repository name", cell: (r) => <ResourceLabel type="repository"><Link onFollow={() => setSelectedName(r.repositoryName)}>{r.repositoryName}</Link></ResourceLabel> },
-          {
-            id: "uri",
-            header: "URI",
-            cell: (r) => (
-              <CopyToClipboard
-                textToCopy={r.repositoryUri}
-                copyButtonText={r.repositoryUri}
-                copySuccessText="Copied URI"
-                copyErrorText="Failed"
-                variant="inline"
-              />
-            ),
-          },
-          { id: "mut", header: "Tag mutability", cell: (r) => r.imageTagMutability || "MUTABLE" },
-          { id: "scan", header: "Scan on push", cell: (r) => r.imageScanningConfiguration?.scanOnPush ? "Enabled" : "Disabled" },
-          { id: "imgs", header: "Images", cell: (r) => (data?.images?.[r.repositoryName] ?? []).length },
-          {
-            id: "created",
-            header: "Created at",
-            cell: (r) => (r.createdAt ? new Date(r.createdAt * 1000).toLocaleString() : "-"),
-          },
-        ]}
-        empty={
-          <Box textAlign="center" color="inherit">
-            <b>No repositories</b>
-            <Box variant="p" color="text-body-secondary">
-              Create a private repository to push and pull Docker images locally.
-            </Box>
-          </Box>
         }
       />
 
@@ -639,57 +703,78 @@ export function ECRPage() {
         </SpaceBetween>
       </Modal>
 
-      <Modal
-        visible={deleteOpen}
-        onDismiss={() => setDeleteOpen(false)}
-        header={`Delete ${activeRepo?.repositoryName ?? ""}`}
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setDeleteOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() =>
-                  activeRepo &&
-                  run(`Deleted repository ${activeRepo.repositoryName}`, async () => {
-                    await awsJson("ecr", TARGET, "DeleteRepository", { repositoryName: activeRepo.repositoryName, force: forceDelete }, "1.1", activeRegion);
-                    setSelectedName(null);
-                    setDeleteOpen(false);
-                  })
-                }
-              >
-                Delete
-              </Button>
-            </SpaceBetween>
-          </Box>
+      <AwsConfirmDeleteModal
+        visible={deleteTargets !== null}
+        title={`Delete repositor${(deleteTargets?.length ?? 0) === 1 ? "y" : "ies"}`}
+        resourceType="repository"
+        resourceNames={(deleteTargets ?? []).map((r) => r.repositoryName)}
+        confirmWord={(deleteTargets?.length ?? 0) === 1 ? deleteTargets![0].repositoryName : "delete"}
+        loading={busy}
+        warningMessage={
+          <SpaceBetween size="s">
+            <Box>Deleting a repository cannot be undone.</Box>
+            <Checkbox checked={forceDelete} onChange={({ detail }) => setForceDelete(detail.checked)}>
+              Force delete repository including all images
+            </Checkbox>
+          </SpaceBetween>
         }
-      >
-        <Checkbox checked={forceDelete} onChange={({ detail }) => setForceDelete(detail.checked)}>
-          Force delete repository including all images
-        </Checkbox>
-      </Modal>
+        onDismiss={() => setDeleteTargets(null)}
+        onConfirm={() => {
+          const items = deleteTargets ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} repository(ies)`, async () => {
+            for (const r of items) {
+              await awsJson("ecr", TARGET, "DeleteRepository", { repositoryName: r.repositoryName, force: forceDelete }, "1.1", activeRegion);
+            }
+            repoCol.setSelectedItems([]);
+            setDeleteTargets(null);
+          });
+        }}
+      />
 
       <Modal
         visible={pushOpen}
         onDismiss={() => setPushOpen(false)}
+        closeAriaLabel="Close modal"
         header={`Push commands for ${activeRepo?.repositoryName ?? ""}`}
         size="large"
       >
-        <SpaceBetween size="m">
-          <pre
-            className="aws-mono"
-            style={{ margin: 0, padding: 12, background: "rgba(15,20,26,0.06)", borderRadius: 6, whiteSpace: "pre-wrap" }}
-          >
-            {pushCommands}
-          </pre>
-          <CopyToClipboard
-            textToCopy={pushCommands}
-            copyButtonText="Copy commands"
-            copySuccessText="Copied"
-            copyErrorText="Failed"
-          />
-        </SpaceBetween>
+        <Tabs
+          tabs={[
+            {
+              id: "linux",
+              label: "macOS / Linux",
+              content: (
+                <SpaceBetween size="m">
+                  {linuxSteps.map((s) => (
+                    <SpaceBetween key={s.title} size="xs">
+                      <Box variant="strong">{s.title}</Box>
+                      <pre className="aws-mono" style={codeBlockStyle}>{s.cmd}</pre>
+                      <CopyToClipboard textToCopy={s.cmd} copyButtonText="Copy" copySuccessText="Copied" copyErrorText="Failed" variant="inline" />
+                    </SpaceBetween>
+                  ))}
+                  <CopyToClipboard textToCopy={pushCommands} copyButtonText="Copy all commands" copySuccessText="Copied" copyErrorText="Failed" />
+                </SpaceBetween>
+              ),
+            },
+            {
+              id: "windows",
+              label: "Windows (PowerShell)",
+              content: (
+                <SpaceBetween size="m">
+                  {winSteps.map((s) => (
+                    <SpaceBetween key={s.title} size="xs">
+                      <Box variant="strong">{s.title}</Box>
+                      <pre className="aws-mono" style={codeBlockStyle}>{s.cmd}</pre>
+                      <CopyToClipboard textToCopy={s.cmd} copyButtonText="Copy" copySuccessText="Copied" copyErrorText="Failed" variant="inline" />
+                    </SpaceBetween>
+                  ))}
+                  <CopyToClipboard textToCopy={winPushCommands} copyButtonText="Copy all commands" copySuccessText="Copied" copyErrorText="Failed" />
+                </SpaceBetween>
+              ),
+            },
+          ]}
+        />
       </Modal>
     </SpaceBetween>
   );

@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
@@ -35,8 +36,15 @@ import {
 } from "../api";
 import { awsRest } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 const EKS_POLICIES = [
@@ -56,21 +64,78 @@ const MANAGED_ADDONS = [
 export function EKSPage() {
   const qc = useQueryClient();
   const { route, activeRegion, notifySuccess, notifyError } = useConsole();
+  useLayoutContentType("table");
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["eks-overview", activeRegion],
     queryFn: () => fetchEKSOverview(activeRegion),
   });
-  const clusterCol = useResourceCollection({
-    items: data?.clusters ?? [],
-    filterText: (c) => `${c.name} ${c.version} ${c.status}`,
-    resetKey: activeRegion,
-  });
+  const [deleteTargets, setDeleteTargets] = useState<EKSCluster[] | null>(null);
+  const clusterSelectRef = useRef<((items: readonly EKSCluster[]) => void) | null>(null);
 
-  const [selectedName, setSelectedName] = useState<string | null>(null);
+  const clusterColumns = useMemo<AwsColumnDef<EKSCluster>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Cluster name",
+        alwaysVisible: true,
+        sortValue: (c) => c.name,
+        cell: (c) => (
+          <ResourceLabel type="nodegroup">
+            <Link onFollow={() => clusterSelectRef.current?.([c])}>{c.name}</Link>
+          </ResourceLabel>
+        ),
+      },
+      { id: "ver", header: "Kubernetes version", sortValue: (c) => c.version || "", cell: (c) => c.version },
+      {
+        id: "status",
+        header: "Status",
+        sortValue: (c) => c.status || "",
+        cell: (c) => <StatusIndicator type={c.status === "ACTIVE" ? "success" : "pending"}>{c.status}</StatusIndicator>,
+      },
+      {
+        id: "ep",
+        header: "API server endpoint",
+        sortValue: (c) => c.endpoint || "",
+        cell: (c) => <AwsCopyableValue value={c.endpoint} copyLabel="API server endpoint" />,
+      },
+      {
+        id: "mode",
+        header: "Auth mode",
+        sortValue: (c) => c.accessConfig?.authenticationMode || "API_AND_CONFIG_MAP",
+        cell: (c) => c.accessConfig?.authenticationMode || "API_AND_CONFIG_MAP",
+      },
+    ],
+    [],
+  );
+
+  const clusterCol = useAwsCollection<EKSCluster>({
+    items: data?.clusters ?? [],
+    columnDefinitions: clusterColumns,
+    trackBy: (c) => c.name,
+    storageKey: "eks.clusters",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter clusters",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Cluster name", getValue: (c) => c.name },
+      { key: "version", propertyLabel: "Kubernetes version", getValue: (c) => c.version },
+      { key: "status", propertyLabel: "Status", getValue: (c) => c.status },
+      { key: "authMode", propertyLabel: "Auth mode", getValue: (c) => c.accessConfig?.authenticationMode || "API_AND_CONFIG_MAP" },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: isLoading,
+    emptyTitle: "No clusters",
+    emptySubtitle: "No EKS clusters created yet.",
+    emptyAction: <Button variant="primary" onClick={() => setCreateOpen(true)}>Create cluster</Button>,
+    tableLabel: "EKS clusters",
+  });
+  clusterSelectRef.current = clusterCol.setSelectedItems;
+
   const lastDeepLinkRef = useRef<string | null>(null);
   const podLogsReqRef = useRef(0);
   useEffect(() => {
-    setSelectedName(null);
+    clusterCol.setSelectedItems([]);
     setCreateOpen(false);
     setUpdClusterOpen(false);
     setNgOpen(false);
@@ -82,9 +147,10 @@ export function EKSPage() {
     setTagVal("");
     podLogsReqRef.current += 1;
     setPodLogsModal({ open: false, ns: "", pod: "", tail: "200", logs: "", loading: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion]);
   const clusters = data?.clusters ?? [];
-  const activeCluster: EKSCluster | null = selectedName ? clusters.find((c) => c.name === selectedName) ?? null : null;
+  const activeCluster: EKSCluster | null = clusterCol.selectedItems.length === 1 ? clusterCol.selectedItems[0] : null;
 
   useEffect(() => {
     const rid = route.resourceId;
@@ -97,8 +163,9 @@ export function EKSPage() {
     const match = clusters.find((c) => c.name === rid || c.arn === rid);
     if (match) {
       lastDeepLinkRef.current = key;
-      setSelectedName(match.name);
+      clusterCol.setSelectedItems([match]);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.resourceId, activeRegion, clusters]);
 
   const workloadsQ = useQuery({
@@ -207,21 +274,6 @@ export function EKSPage() {
     }
   };
 
-  const handleDeleteCluster = async () => {
-    if (!activeCluster) return;
-    setBusy(true);
-    try {
-      await awsRest("eks", "DeleteCluster", "DELETE", `/clusters/${encodeURIComponent(activeCluster.name)}`, { region: activeRegion });
-      notifySuccess(`Deleted EKS cluster ${activeCluster.name}`);
-      setSelectedName(null);
-      await refresh();
-    } catch (e) {
-      notifyError("DeleteCluster failed", String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleAddNodegroup = async () => {
     if (!activeCluster) return;
     setBusy(true);
@@ -312,17 +364,39 @@ export function EKSPage() {
     <SpaceBetween size="l">
       <AccessDeniedAlert error={error} errors={data?.errors} />
       <Table<EKSCluster>
+        {...clusterCol.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${clusterCol.filteredItems.length}/${clusters.length})`}
+            counter={clusterCol.headerCounter}
+            info={<AwsInfoLink service="eks" view="clusters" />}
             description="Kubernetes clusters powered by real kind nodes with IAM TokenReview authentication"
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => refetch()} />
-                <Button disabled={!activeCluster} loading={busy} onClick={handleDeleteCluster}>
-                  Delete
-                </Button>
+                <Button iconName="refresh" ariaLabel="Refresh clusters" onClick={() => refetch()} />
+                <ButtonDropdown
+                  disabled={clusterCol.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "update" && activeCluster) {
+                      setUpdVersion(activeCluster.version || "1.32");
+                      setUpdPubAccess(activeCluster.resourcesVpcConfig?.endpointPublicAccess !== false);
+                      setUpdPrivAccess(Boolean(activeCluster.resourcesVpcConfig?.endpointPrivateAccess));
+                      setUpdClusterOpen(true);
+                    } else if (detail.id === "kubeconfig" && activeCluster) {
+                      void handleDownloadKubeconfig();
+                    } else if (detail.id === "delete") {
+                      setDeleteTargets([...clusterCol.selectedItems]);
+                    }
+                  }}
+                  items={[
+                    { id: "update", text: "Update cluster", disabled: !activeCluster },
+                    { id: "kubeconfig", text: "Download kubeconfig", disabled: !activeCluster },
+                    { id: "delete", text: clusterCol.selectedItems.length > 1 ? `Delete clusters (${clusterCol.selectedItems.length})` : "Delete" },
+                  ]}
+                >
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => setCreateOpen(true)}>
                   Create cluster
                 </Button>
@@ -332,27 +406,6 @@ export function EKSPage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="eks" size="md" /><span>Clusters</span></span>
           </Header>
         }
-        loading={isLoading}
-        filter={clusterCol.filterControl("Filter clusters")}
-        pagination={clusterCol.paginationControl()}
-        preferences={clusterCol.preferencesControl()}
-        items={clusterCol.pageItems}
-        selectionType="single"
-        selectedItems={activeCluster ? [activeCluster] : []}
-        onSelectionChange={({ detail }) => setSelectedName(detail.selectedItems[0]?.name || null)}
-        trackBy="name"
-        columnDefinitions={[
-          { id: "name", header: "Cluster name", cell: (c) => <ResourceLabel type="nodegroup"><Link onFollow={() => setSelectedName(c.name)}>{c.name}</Link></ResourceLabel> },
-          { id: "ver", header: "Kubernetes version", cell: (c) => c.version },
-          {
-            id: "status",
-            header: "Status",
-            cell: (c) => <StatusIndicator type={c.status === "ACTIVE" ? "success" : "pending"}>{c.status}</StatusIndicator>,
-          },
-          { id: "ep", header: "API server endpoint", cell: (c) => <span className="aws-mono">{c.endpoint}</span> },
-          { id: "mode", header: "Auth mode", cell: (c) => c.accessConfig?.authenticationMode || "API_AND_CONFIG_MAP" },
-        ]}
-        empty={<Box color="text-body-secondary">No EKS clusters created yet.</Box>}
       />
 
       {activeCluster && (
@@ -367,9 +420,9 @@ export function EKSPage() {
                     <KeyValuePairs
                       columns={2}
                       items={[
-                        { label: "ARN", value: <span className="aws-mono">{activeCluster.arn}</span> },
-                        { label: "Endpoint", value: <span className="aws-mono">{activeCluster.endpoint}</span> },
-                        { label: "IAM Role", value: <span className="aws-mono">{activeCluster.roleArn}</span> },
+                        { label: "ARN", value: <AwsCopyableValue value={activeCluster.arn} copyLabel="Cluster ARN" /> },
+                        { label: "Endpoint", value: <AwsCopyableValue value={activeCluster.endpoint} copyLabel="Endpoint" /> },
+                        { label: "IAM Role", value: <AwsCopyableValue value={activeCluster.roleArn} copyLabel="IAM Role ARN" /> },
                         { label: "Subnets", value: activeCluster.resourcesVpcConfig?.subnetIds?.join(", ") || "-" },
                         {
                           label: "OIDC provider URL",
@@ -985,6 +1038,34 @@ export function EKSPage() {
           </pre>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteTargets !== null}
+        title={`Delete cluster${(deleteTargets?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="EKS cluster"
+        resourceNames={(deleteTargets ?? []).map((c) => c.name)}
+        confirmWord={(deleteTargets?.length ?? 0) === 1 ? deleteTargets![0].name : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteTargets(null)}
+        onConfirm={async () => {
+          const items = deleteTargets ?? [];
+          if (items.length === 0) return;
+          setBusy(true);
+          try {
+            for (const c of items) {
+              await awsRest("eks", "DeleteCluster", "DELETE", `/clusters/${encodeURIComponent(c.name)}`, { region: activeRegion });
+            }
+            notifySuccess(`Deleted ${items.length} EKS cluster(s)`);
+            clusterCol.setSelectedItems([]);
+            setDeleteTargets(null);
+            await refresh();
+          } catch (e) {
+            notifyError("DeleteCluster failed", String(e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </SpaceBetween>
   );
 }
