@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Checkbox from "@cloudscape-design/components/checkbox";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -17,9 +19,22 @@ import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { apiGet, fetchOpsOverview } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+
+interface SecretSummaryRow {
+  Name?: string;
+  ARN?: string;
+  Description?: string;
+}
 
 interface SecretDetailResp {
   description?: {
@@ -39,15 +54,69 @@ export function SecretsManagerPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["ops", activeRegion], queryFn: () => fetchOpsOverview("", "", activeRegion) });
-  const secrets = q.data?.secrets ?? [];
-  const col = useResourceCollection({
-    items: secrets,
-    filterText: (s) => `${s.Name || ""} ${s.ARN || ""}`,
-    resetKey: activeRegion,
-  });
+  useLayoutContentType("table");
 
-  const [selectedName, setSelectedName] = useState<string | null>(null);
+  const q = useQuery({ queryKey: ["ops", activeRegion], queryFn: () => fetchOpsOverview("", "", activeRegion) });
+  const secrets = (q.data?.secrets ?? []) as SecretSummaryRow[];
+
+  const selectSecretRef = useRef<((items: readonly SecretSummaryRow[]) => void) | null>(null);
+  const secretColumns = useMemo<AwsColumnDef<SecretSummaryRow>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Secret name",
+        alwaysVisible: true,
+        sortValue: (s) => s.Name || "",
+        cell: (s) => (
+          <ResourceLabel type="secret">
+            <Link onFollow={() => selectSecretRef.current?.([s])}>{s.Name}</Link>
+          </ResourceLabel>
+        ),
+      },
+      {
+        id: "description",
+        header: "Description",
+        sortValue: (s) => s.Description || "",
+        cell: (s) => s.Description || "—",
+      },
+      {
+        id: "arn",
+        header: "ARN",
+        sortValue: (s) => s.ARN || "",
+        cell: (s) => <AwsCopyableValue value={s.ARN} copyLabel="Secret ARN" />,
+      },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<SecretSummaryRow>({
+    items: secrets,
+    columnDefinitions: secretColumns,
+    trackBy: (s) => s.Name || s.ARN || "",
+    storageKey: "secretsmanager.secrets",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter secrets",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Secret name", getValue: (s) => s.Name },
+      { key: "description", propertyLabel: "Description", getValue: (s) => s.Description },
+      { key: "arn", propertyLabel: "ARN", getValue: (s) => s.ARN },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No secrets",
+    emptySubtitle: "No secrets yet.",
+    emptyAction: (
+      <Button variant="primary" onClick={() => { setNewName(""); setNewDesc(""); setCreateOpen(true); }}>
+        Store a new secret
+      </Button>
+    ),
+    tableLabel: "Secrets",
+  });
+  selectSecretRef.current = col.setSelectedItems;
+
+  const selectedName = col.selectedItems.length === 1 ? (col.selectedItems[0].Name || null) : null;
   const lastDeepLinkRef = useRef<string | null>(null);
   const [revealed, setRevealed] = useState<string | null>(null);
   const [editVal, setEditVal] = useState("");
@@ -56,6 +125,8 @@ export function SecretsManagerPage() {
   const [tagKey, setTagKey] = useState("");
   const [tagVal, setTagVal] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteTargets, setDeleteTargets] = useState<SecretSummaryRow[] | null>(null);
+  const [forceDelete, setForceDelete] = useState(false);
   const [newName, setNewName] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [newVal, setNewVal] = useState('{"password":"change-me"}');
@@ -87,7 +158,8 @@ export function SecretsManagerPage() {
   };
 
   useEffect(() => {
-    setSelectedName(null);
+    col.setSelectedItems([]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion]);
 
   useEffect(() => {
@@ -101,8 +173,9 @@ export function SecretsManagerPage() {
     const match = secrets.find((s) => s.Name === rid || s.ARN === rid);
     if (match?.Name) {
       lastDeepLinkRef.current = key;
-      setSelectedName(match.Name);
+      col.setSelectedItems([match]);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.resourceId, activeRegion, secrets]);
 
   useEffect(() => {
@@ -151,7 +224,7 @@ export function SecretsManagerPage() {
                   <KeyValuePairs
                     columns={2}
                     items={[
-                      { label: "ARN", value: <span className="aws-mono">{desc?.ARN || "—"}</span> },
+                      { label: "ARN", value: <AwsCopyableValue value={desc?.ARN || col.selectedItems[0]?.ARN} copyLabel="Secret ARN" /> },
                       { label: "Description", value: desc?.Description || "—" },
                     ]}
                   />
@@ -195,7 +268,17 @@ export function SecretsManagerPage() {
                     )}
                   </SpaceBetween>
                   {revealed !== null && (
-                    <pre className="aws-mono" style={{ margin: 0, padding: 10, borderRadius: 6, background: "rgba(15,20,26,0.06)", fontSize: 12 }}>
+                    <pre
+                      className="aws-mono"
+                      style={{
+                        margin: 0,
+                        padding: 10,
+                        borderRadius: 6,
+                        background: "var(--color-background-container-header, rgba(128, 128, 128, 0.12))",
+                        border: "1px solid var(--color-border-divider-default, rgba(128, 128, 128, 0.25))",
+                        fontSize: 12,
+                      }}
+                    >
                       {revealed}
                     </pre>
                   )}
@@ -283,19 +366,30 @@ export function SecretsManagerPage() {
   return (
     <SpaceBetween size="l">
       <Table
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={secrets.filter((s) => s.Name === selectedName)}
-        onSelectionChange={({ detail }) => setSelectedName(detail.selectedItems[0]?.Name || null)}
-        trackBy="Name"
+        {...col.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${col.filteredItems.length}/${secrets.length})`}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="secretsmanager" view="secrets" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button disabled={!selectedName} onClick={() => selectedName && run("Deleted secret", () => awsJson("secretsmanager", "secretsmanager", "DeleteSecret", { SecretId: selectedName, RecoveryWindowInDays: 7 }, "1.1", activeRegion))}>Delete</Button>
+                <Button iconName="refresh" ariaLabel="Refresh secrets" onClick={() => q.refetch()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") {
+                      setForceDelete(false);
+                      setDeleteTargets([...col.selectedItems]);
+                    }
+                  }}
+                  items={[
+                    { id: "delete", text: col.selectedItems.length > 1 ? `Delete secrets (${col.selectedItems.length})` : "Delete secret" },
+                  ]}
+                >
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => { setNewName(""); setNewDesc(""); setCreateOpen(true); }}>Store a new secret</Button>
               </SpaceBetween>
             }
@@ -303,15 +397,6 @@ export function SecretsManagerPage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="secretsmanager" size="md" /><span>Secrets</span></span>
           </Header>
         }
-        filter={col.filterControl("Filter secrets")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        items={col.pageItems}
-        columnDefinitions={[
-          { id: "name", header: "Secret name", cell: (s) => <ResourceLabel type="secret"><Link onFollow={() => setSelectedName(s.Name || null)}>{s.Name}</Link></ResourceLabel> },
-          { id: "arn", header: "ARN", cell: (s) => <span className="aws-mono">{s.ARN || "—"}</span> },
-        ]}
-        empty={<Box textAlign="center">No secrets yet.</Box>}
       />
 
       <Modal
@@ -326,6 +411,47 @@ export function SecretsManagerPage() {
           <FormField label="Secret value"><Textarea rows={5} className="aws-code-editor" value={newVal} onChange={({ detail }) => setNewVal(detail.value)} /></FormField>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteTargets !== null}
+        title={`Delete secret${(deleteTargets?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="secret"
+        resourceNames={(deleteTargets ?? []).map((s) => s.Name || s.ARN || "")}
+        confirmWord={(deleteTargets?.length ?? 0) === 1 ? (deleteTargets?.[0].Name || "delete") : "delete"}
+        confirmLabel="Delete"
+        loading={busy}
+        warningMessage={
+          <SpaceBetween size="s">
+            <Box>Scheduled deletion retains secrets for a recovery window unless force delete is enabled.</Box>
+            <Checkbox checked={forceDelete} onChange={({ detail }) => setForceDelete(detail.checked)}>
+              Force delete without recovery window
+            </Checkbox>
+          </SpaceBetween>
+        }
+        onDismiss={() => setDeleteTargets(null)}
+        onConfirm={() => {
+          const items = deleteTargets ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} secret(s)`, async () => {
+            for (const s of items) {
+              const id = s.Name || s.ARN;
+              if (!id) continue;
+              await awsJson(
+                "secretsmanager",
+                "secretsmanager",
+                "DeleteSecret",
+                forceDelete
+                  ? { SecretId: id, ForceDeleteWithoutRecovery: true }
+                  : { SecretId: id, RecoveryWindowInDays: 7 },
+                "1.1",
+                activeRegion,
+              );
+            }
+            col.setSelectedItems([]);
+            setDeleteTargets(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }

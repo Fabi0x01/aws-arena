@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -17,6 +17,13 @@ import {
   colorTextBodyDefault,
 } from "@cloudscape-design/design-tokens";
 import { awsQuery, extractXmlFirst, prettyJson } from "../awsClient";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "./aws";
 import { useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
@@ -33,7 +40,63 @@ export function OIDCProvidersView({ providers }: { providers: OIDCPrincipal[] })
   const [urlVal, setUrlVal] = useState("https://token.actions.githubusercontent.com");
   const [audVal, setAudVal] = useState("sts.amazonaws.com");
   const [tpVal, setTpVal] = useState("6938fd4d98bab03faadb97b34396831e3780aea1");
+  const [deleteTargets, setDeleteTargets] = useState<OIDCPrincipal[] | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const columns = useMemo<AwsColumnDef<OIDCPrincipal>[]>(
+    () => [
+      {
+        id: "url",
+        header: "Provider",
+        alwaysVisible: true,
+        sortValue: (p) => p.oidc?.url || p.name,
+        cell: (p) => <span style={{ wordBreak: "break-all" }}>{p.oidc?.url || p.name}</span>,
+      },
+      {
+        id: "arn",
+        header: "Provider ARN",
+        sortValue: (p) => p.arn,
+        cell: (p) => <AwsCopyableValue value={p.arn} copyLabel="Provider ARN" />,
+      },
+      {
+        id: "aud",
+        header: "Audiences",
+        sortValue: (p) => (p.oidc?.client_id_list ?? []).join(", "),
+        cell: (p) => (p.oidc?.client_id_list ?? []).join(", ") || "—",
+      },
+      {
+        id: "act",
+        header: "Action",
+        width: 100,
+        cell: (p) => (
+          <Button variant="inline-link" disabled={busy} onClick={() => setDeleteTargets([p])}>
+            Delete
+          </Button>
+        ),
+      },
+    ],
+    [busy],
+  );
+
+  const col = useAwsCollection<OIDCPrincipal>({
+    items: providers,
+    columnDefinitions: columns,
+    trackBy: (p) => p.arn,
+    storageKey: "iam.oidc",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Find identity providers",
+    filteringProperties: [
+      { key: "url", propertyLabel: "URL", getValue: (p) => p.oidc?.url || p.name },
+      { key: "arn", propertyLabel: "ARN", getValue: (p) => p.arn },
+      { key: "aud", propertyLabel: "Audience", getValue: (p) => p.oidc?.client_id_list ?? [] },
+    ],
+    stickyHeader: false,
+    emptyTitle: "No identity providers",
+    emptySubtitle: "No OIDC identity providers registered yet.",
+    emptyAction: <Button variant="primary" onClick={() => setOpen(true)}>Add provider</Button>,
+    tableLabel: "Identity providers",
+  });
 
   const create = async () => {
     setBusy(true);
@@ -53,11 +116,16 @@ export function OIDCProvidersView({ providers }: { providers: OIDCPrincipal[] })
     }
   };
 
-  const remove = async (arn: string) => {
+  const confirmRemove = async () => {
+    if (!deleteTargets || deleteTargets.length === 0) return;
     setBusy(true);
     try {
-      await awsQuery("iam", "DeleteOpenIDConnectProvider", { OpenIDConnectProviderArn: arn });
-      notifySuccess("Deleted OIDC provider");
+      for (const p of deleteTargets) {
+        await awsQuery("iam", "DeleteOpenIDConnectProvider", { OpenIDConnectProviderArn: p.arn });
+      }
+      notifySuccess(`Deleted ${deleteTargets.length} OIDC provider(s)`);
+      col.setSelectedItems([]);
+      setDeleteTargets(null);
       qc.invalidateQueries({ queryKey: ["iam"] });
     } catch (e) {
       notifyError("Failed to delete OIDC provider", e instanceof Error ? e.message : String(e));
@@ -69,24 +137,30 @@ export function OIDCProvidersView({ providers }: { providers: OIDCPrincipal[] })
   return (
     <SpaceBetween size="l">
       <Table
+        {...col.tableProps}
         wrapLines
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${providers.length})`}
-            actions={<Button variant="primary" onClick={() => setOpen(true)}>Add provider</Button>}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="iam" view="oidc" />}
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" ariaLabel="Refresh providers" onClick={() => qc.invalidateQueries({ queryKey: ["iam"] })} />
+                <Button
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onClick={() => setDeleteTargets([...col.selectedItems])}
+                >
+                  Delete
+                </Button>
+                <Button variant="primary" onClick={() => setOpen(true)}>Add provider</Button>
+              </SpaceBetween>
+            }
           >
             <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Identity providers (OIDC)</span></span>
           </Header>
         }
-        items={providers}
-        columnDefinitions={[
-          { id: "arn", header: "Provider ARN", cell: (p) => <span className="aws-mono" style={{ wordBreak: "break-all" }}>{p.arn}</span> },
-          { id: "url", header: "URL", cell: (p) => <span style={{ wordBreak: "break-all" }}>{p.oidc?.url || p.name}</span> },
-          { id: "aud", header: "Audiences", cell: (p) => (p.oidc?.client_id_list ?? []).join(", ") || "—" },
-          { id: "act", header: "Action", width: 90, cell: (p) => <Button variant="inline-link" disabled={busy} onClick={() => remove(p.arn)}>Delete</Button> },
-        ]}
-        empty={<Box textAlign="center">No OIDC identity providers registered yet.</Box>}
       />
 
       <Modal
@@ -101,6 +175,17 @@ export function OIDCProvidersView({ providers }: { providers: OIDCPrincipal[] })
           <FormField label="Thumbprint"><Input value={tpVal} onChange={({ detail }) => setTpVal(detail.value)} /></FormField>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteTargets !== null}
+        title={`Delete identity provider${(deleteTargets?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="identity provider"
+        resourceNames={(deleteTargets ?? []).map((p) => p.oidc?.url || p.name)}
+        confirmWord={(deleteTargets?.length ?? 0) === 1 ? (deleteTargets?.[0].name || "delete") : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteTargets(null)}
+        onConfirm={() => void confirmRemove()}
+      />
     </SpaceBetween>
   );
 }

@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -9,6 +10,7 @@ import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
+import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
@@ -17,8 +19,15 @@ import Textarea from "@cloudscape-design/components/textarea";
 import Toggle from "@cloudscape-design/components/toggle";
 import { apiGet } from "../api";
 import { awsJson, base64ToUtf8, prettyJson, utf8ToBase64 } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface KMSKeySummary {
@@ -61,6 +70,11 @@ export function KMSPage() {
   const lastDeepLinkRef = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [desc, setDesc] = useState("");
+  const [keyType, setKeyType] = useState<"SYMMETRIC_DEFAULT" | "RSA_2048">("SYMMETRIC_DEFAULT");
+  const [keyUsage, setKeyUsage] = useState<"ENCRYPT_DECRYPT" | "SIGN_VERIFY">("ENCRYPT_DECRYPT");
+  const [createAlias, setCreateAlias] = useState("");
+  const [scheduleDeleteOpen, setScheduleDeleteOpen] = useState(false);
+  const [pendingDays, setPendingDays] = useState("7");
   const [policyDraft, setPolicyDraft] = useState("");
   const [plaintext, setPlaintext] = useState("hello aws-arena");
   const [ciphertext, setCiphertext] = useState("");
@@ -72,6 +86,8 @@ export function KMSPage() {
   const [tagVal, setTagVal] = useState("");
   const [busy, setBusy] = useState(false);
 
+  useLayoutContentType("table");
+
   const keysQ = useQuery({
     queryKey: ["kms-keys", activeRegion],
     queryFn: () => apiGet<{ Keys?: KMSKeySummary[]; Aliases?: KMSAlias[] }>(`/api/console/kms/keys?region=${encodeURIComponent(activeRegion)}`),
@@ -81,11 +97,67 @@ export function KMSPage() {
     queryFn: () => apiGet<KMSKeyDetail>(`/api/console/kms/key?keyId=${encodeURIComponent(selectedKeyId!)}&region=${encodeURIComponent(activeRegion)}`),
     enabled: Boolean(selectedKeyId),
   });
-  const allAliases = keysQ.data?.Aliases ?? [];
-  const keysCol = useResourceCollection({
+  const allAliases = useMemo(() => keysQ.data?.Aliases ?? [], [keysQ.data?.Aliases]);
+  const keyAliasesText = (keyId: string) =>
+    allAliases
+      .filter((a) => a.TargetKeyId === keyId)
+      .map((a) => a.AliasName)
+      .join(", ");
+
+  const keyColumns = useMemo<AwsColumnDef<KMSKeySummary>[]>(
+    () => [
+      {
+        id: "id",
+        header: "Key ID",
+        alwaysVisible: true,
+        sortValue: (k) => k.KeyId,
+        cell: (k) => (
+          <ResourceLabel type="key">
+            <Link onFollow={() => setSelectedKeyId(k.KeyId)}>{k.KeyId}</Link>
+          </ResourceLabel>
+        ),
+      },
+      {
+        id: "alias",
+        header: "Alias",
+        sortValue: (k) => keyAliasesText(k.KeyId),
+        cell: (k) => <span className="aws-mono">{keyAliasesText(k.KeyId) || "—"}</span>,
+      },
+      {
+        id: "arn",
+        header: "ARN",
+        sortValue: (k) => k.KeyArn,
+        cell: (k) => <AwsCopyableValue value={k.KeyArn} copyLabel="Key ARN" />,
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allAliases],
+  );
+
+  const keysCol = useAwsCollection<KMSKeySummary>({
     items: keysQ.data?.Keys ?? [],
-    filterText: (k) => `${k.KeyId} ${k.KeyArn} ${allAliases.filter((a) => a.TargetKeyId === k.KeyId).map((a) => a.AliasName).join(" ")}`,
+    columnDefinitions: keyColumns,
+    trackBy: (k) => k.KeyId,
+    storageKey: "kms.keys",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter keys",
+    filteringProperties: [
+      { key: "keyId", propertyLabel: "Key ID", getValue: (k) => k.KeyId },
+      {
+        key: "alias",
+        propertyLabel: "Alias",
+        getValue: (k) => allAliases.filter((a) => a.TargetKeyId === k.KeyId).map((a) => a.AliasName),
+      },
+      { key: "arn", propertyLabel: "ARN", getValue: (k) => k.KeyArn },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: keysQ.isLoading,
+    emptyTitle: "No customer managed keys",
+    emptySubtitle: "No customer managed keys yet.",
+    emptyAction: <Button variant="primary" onClick={() => setCreateOpen(true)}>Create key</Button>,
+    tableLabel: "Customer managed keys",
   });
 
   useEffect(() => {
@@ -147,9 +219,29 @@ export function KMSPage() {
 
   const handleCreate = () =>
     runKMS("Created KMS key", async () => {
-      await awsJson("kms", "TrentService", "CreateKey", { Description: desc || "Arena CMK", KeyUsage: "ENCRYPT_DECRYPT" }, "1.1", activeRegion);
+      const res = await awsJson<{ KeyMetadata?: { KeyId?: string } }>(
+        "kms",
+        "TrentService",
+        "CreateKey",
+        {
+          Description: desc || "Arena CMK",
+          KeySpec: keyType,
+          KeyUsage: keyUsage,
+        },
+        "1.1",
+        activeRegion,
+      );
+      const newKeyId = res?.KeyMetadata?.KeyId;
+      const trimmedAlias = createAlias.trim();
+      if (newKeyId && trimmedAlias) {
+        const aliasName = trimmedAlias.startsWith("alias/") ? trimmedAlias : `alias/${trimmedAlias}`;
+        await awsJson("kms", "TrentService", "CreateAlias", { AliasName: aliasName, TargetKeyId: newKeyId }, "1.1", activeRegion);
+      }
       setCreateOpen(false);
       setDesc("");
+      setCreateAlias("");
+      setKeyType("SYMMETRIC_DEFAULT");
+      setKeyUsage("ENCRYPT_DECRYPT");
     });
 
   const handleSavePolicy = () =>
@@ -216,6 +308,8 @@ export function KMSPage() {
                   <KeyValuePairs
                     columns={3}
                     items={[
+                      { label: "Key ID", value: <AwsCopyableValue value={selectedKeyId} copyLabel="Key ID" /> },
+                      { label: "Key ARN", value: <AwsCopyableValue value={meta?.Arn || keysQ.data?.Keys?.find((k) => k.KeyId === selectedKeyId)?.KeyArn} copyLabel="Key ARN" /> },
                       { label: "Key state", value: detailQ.isLoading ? <StatusIndicator type="loading">Loading</StatusIndicator> : <StatusIndicator type={meta?.KeyState === "Enabled" ? "success" : "warning"}>{meta?.KeyState || "Unknown"}</StatusIndicator> },
                       { label: "Usage", value: meta?.KeyUsage || "ENCRYPT_DECRYPT" },
                       { label: "Description", value: meta?.Description || "—" },
@@ -414,22 +508,46 @@ export function KMSPage() {
   return (
     <SpaceBetween size="l">
       <Table
-        loading={keysQ.isLoading}
-        selectionType="single"
+        {...keysCol.tableProps}
+        stickyHeader={false}
         selectedItems={keys.filter((k) => k.KeyId === selectedKeyId)}
-        onSelectionChange={({ detail }) => setSelectedKeyId(detail.selectedItems[0]?.KeyId || null)}
-        trackBy="KeyId"
+        onSelectionChange={({ detail }) => {
+          const next = detail.selectedItems[0]?.KeyId || null;
+          setSelectedKeyId(next);
+          keysCol.setSelectedItems(detail.selectedItems);
+        }}
         header={
           <Header
             variant="h1"
-            counter={`(${keysCol.filteredItems.length}/${keys.length})`}
+            counter={keysCol.headerCounter}
+            info={<AwsInfoLink service="kms" view="keys" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => keysQ.refetch()} />
-                <Button disabled={!selectedKeyId || busy} onClick={() => selectedKeyId && runKMS("Enabled key", async () => { await awsJson("kms", "TrentService", "EnableKey", { KeyId: selectedKeyId }, "1.1", activeRegion); })}>Enable</Button>
-                <Button disabled={!selectedKeyId || busy} onClick={() => selectedKeyId && runKMS("Disabled key", async () => { await awsJson("kms", "TrentService", "DisableKey", { KeyId: selectedKeyId }, "1.1", activeRegion); })}>Disable</Button>
-                <Button disabled={!selectedKeyId || busy} onClick={() => selectedKeyId && runKMS("Scheduled deletion (7 days)", async () => { await awsJson("kms", "TrentService", "ScheduleKeyDeletion", { KeyId: selectedKeyId, PendingWindowInDays: 7 }, "1.1", activeRegion); })}>Schedule deletion</Button>
-                <Button disabled={!selectedKeyId || busy} onClick={() => selectedKeyId && runKMS("Cancelled deletion", async () => { await awsJson("kms", "TrentService", "CancelKeyDeletion", { KeyId: selectedKeyId }, "1.1", activeRegion); })}>Cancel deletion</Button>
+                <Button iconName="refresh" ariaLabel="Refresh keys" onClick={() => keysQ.refetch()} />
+                <ButtonDropdown
+                  disabled={!selectedKeyId || busy}
+                  onItemClick={({ detail }) => {
+                    if (!selectedKeyId) return;
+                    if (detail.id === "enable") {
+                      void runKMS("Enabled key", async () => { await awsJson("kms", "TrentService", "EnableKey", { KeyId: selectedKeyId }, "1.1", activeRegion); });
+                    } else if (detail.id === "disable") {
+                      void runKMS("Disabled key", async () => { await awsJson("kms", "TrentService", "DisableKey", { KeyId: selectedKeyId }, "1.1", activeRegion); });
+                    } else if (detail.id === "schedule-delete") {
+                      setPendingDays("7");
+                      setScheduleDeleteOpen(true);
+                    } else if (detail.id === "cancel-delete") {
+                      void runKMS("Cancelled deletion", async () => { await awsJson("kms", "TrentService", "CancelKeyDeletion", { KeyId: selectedKeyId }, "1.1", activeRegion); });
+                    }
+                  }}
+                  items={[
+                    { id: "enable", text: "Enable" },
+                    { id: "disable", text: "Disable" },
+                    { id: "schedule-delete", text: "Schedule key deletion" },
+                    { id: "cancel-delete", text: "Cancel key deletion" },
+                  ]}
+                >
+                  Key actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => setCreateOpen(true)}>Create key</Button>
               </SpaceBetween>
             }
@@ -437,16 +555,6 @@ export function KMSPage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="kms" size="md" /><span>Customer managed keys</span></span>
           </Header>
         }
-        filter={keysCol.filterControl("Filter keys")}
-        pagination={keysCol.paginationControl()}
-        preferences={keysCol.preferencesControl()}
-        items={keysCol.pageItems}
-        columnDefinitions={[
-          { id: "id", header: "Key ID", cell: (k) => <ResourceLabel type="key"><Link onFollow={() => setSelectedKeyId(k.KeyId)}>{k.KeyId}</Link></ResourceLabel> },
-          { id: "alias", header: "Alias", cell: (k) => <span className="aws-mono">{allAliases.filter((a) => a.TargetKeyId === k.KeyId).map((a) => a.AliasName).join(", ") || "—"}</span> },
-          { id: "arn", header: "ARN", cell: (k) => <span className="aws-mono">{k.KeyArn}</span> },
-        ]}
-        empty={<Box textAlign="center">No customer managed keys yet.</Box>}
       />
 
       <Modal
@@ -462,10 +570,71 @@ export function KMSPage() {
           </Box>
         }
       >
-        <FormField label="Description">
-          <Input value={desc} onChange={({ detail }) => setDesc(detail.value)} placeholder="App encryption key" />
-        </FormField>
+        <SpaceBetween size="m">
+          <FormField label="Key type">
+            <Select
+              selectedOption={{ value: keyType, label: keyType === "SYMMETRIC_DEFAULT" ? "Symmetric" : "Asymmetric (RSA_2048)" }}
+              onChange={({ detail }) => setKeyType((detail.selectedOption.value as "SYMMETRIC_DEFAULT" | "RSA_2048") || "SYMMETRIC_DEFAULT")}
+              options={[
+                { value: "SYMMETRIC_DEFAULT", label: "Symmetric" },
+                { value: "RSA_2048", label: "Asymmetric (RSA_2048)" },
+              ]}
+            />
+          </FormField>
+          <FormField label="Key usage">
+            <Select
+              selectedOption={{ value: keyUsage, label: keyUsage === "ENCRYPT_DECRYPT" ? "Encrypt and decrypt" : "Sign and verify" }}
+              onChange={({ detail }) => setKeyUsage((detail.selectedOption.value as "ENCRYPT_DECRYPT" | "SIGN_VERIFY") || "ENCRYPT_DECRYPT")}
+              options={[
+                { value: "ENCRYPT_DECRYPT", label: "Encrypt and decrypt" },
+                { value: "SIGN_VERIFY", label: "Sign and verify" },
+              ]}
+            />
+          </FormField>
+          <FormField label="Alias - optional" description="Must start with alias/ (added automatically if omitted).">
+            <Input value={createAlias} onChange={({ detail }) => setCreateAlias(detail.value)} placeholder="alias/my-app-key" />
+          </FormField>
+          <FormField label="Description">
+            <Input value={desc} onChange={({ detail }) => setDesc(detail.value)} placeholder="App encryption key" />
+          </FormField>
+        </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={scheduleDeleteOpen}
+        title="Schedule key deletion"
+        resourceType="KMS key"
+        resourceNames={selectedKeyId ? [selectedKeyId] : []}
+        confirmWord="confirm"
+        confirmLabel="Schedule deletion"
+        loading={busy}
+        warningMessage={
+          <SpaceBetween size="s">
+            <Box>Scheduling deletion disables the key and deletes it permanently after the waiting period.</Box>
+            <FormField label="Waiting period (days)">
+              <Select
+                selectedOption={{ value: pendingDays, label: `${pendingDays} days` }}
+                onChange={({ detail }) => setPendingDays(detail.selectedOption.value || "7")}
+                options={[
+                  { value: "7", label: "7 days" },
+                  { value: "14", label: "14 days" },
+                  { value: "21", label: "21 days" },
+                  { value: "30", label: "30 days" },
+                ]}
+              />
+            </FormField>
+          </SpaceBetween>
+        }
+        onDismiss={() => setScheduleDeleteOpen(false)}
+        onConfirm={() => {
+          if (!selectedKeyId) return;
+          const days = Number(pendingDays) || 7;
+          void runKMS(`Scheduled deletion (${days} days)`, async () => {
+            await awsJson("kms", "TrentService", "ScheduleKeyDeletion", { KeyId: selectedKeyId, PendingWindowInDays: days }, "1.1", activeRegion);
+            setScheduleDeleteOpen(false);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }

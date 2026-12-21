@@ -23,8 +23,15 @@ import { apiGet } from "../api";
 import { awsQuery, extractXmlBlocks, extractXmlFirst, prettyJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { OIDCProvidersView, STSDecoderView, VisualPolicyBuilder, type OIDCPrincipal } from "../components/IAMExtras";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface IAMAccessKey {
@@ -110,9 +117,18 @@ export function IAMPage() {
     queryFn: () => apiGet<IAMOverview>("/api/console/iam/overview"),
   });
 
-  const [selectedArn, setSelectedArn] = useState<string | null>(null);
   const lastDeepLinkRef = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Bulk delete modal state
+  const [deleteModal, setDeleteModal] = useState<{
+    kind: "user" | "group" | "role" | "policy" | "profile";
+    items: Array<{ arn: string; name: string }>;
+  } | null>(null);
+
+  useLayoutContentType(
+    view === "dashboard" || view === "simulator" || view === "sts" ? "default" : "table",
+  );
 
   // Create modals
   const [createKind, setCreateKind] = useState<null | "user" | "group" | "role" | "policy" | "profile">(null);
@@ -158,31 +174,296 @@ export function IAMPage() {
   const profiles = data?.instance_profiles ?? [];
   const policies = data?.policies ?? [];
 
+  const accountId =
+    users[0]?.account_id ||
+    roles[0]?.account_id ||
+    groups[0]?.account_id ||
+    policies[0]?.account_id ||
+    "111111111111";
+
+  const selectRef = useRef<{
+    user?: (items: readonly IAMPrincipal[]) => void;
+    group?: (items: readonly IAMPrincipal[]) => void;
+    role?: (items: readonly IAMPrincipal[]) => void;
+    policy?: (items: readonly IAMPolicy[]) => void;
+    profile?: (items: readonly IAMPrincipal[]) => void;
+  }>({});
+
+  const userColumns = useMemo<AwsColumnDef<IAMPrincipal>[]>(
+    () => [
+      {
+        id: "name",
+        header: "User name",
+        alwaysVisible: true,
+        sortValue: (u) => u.name,
+        cell: (u) => <Link onFollow={() => selectRef.current.user?.([u])}><ResourceLabel type="user" name={u.name} /></Link>,
+      },
+      {
+        id: "groups",
+        header: "Groups",
+        sortValue: (u) => u.groups?.length || 0,
+        cell: (u) => u.groups?.length || 0,
+      },
+      {
+        id: "policies",
+        header: "Policies",
+        sortValue: (u) => (u.attached_policies?.length || 0) + Object.keys(u.inline_policies || {}).length,
+        cell: (u) => (u.attached_policies?.length || 0) + Object.keys(u.inline_policies || {}).length,
+      },
+      {
+        id: "arn",
+        header: "ARN",
+        sortValue: (u) => u.arn,
+        cell: (u) => <AwsCopyableValue value={u.arn} copyLabel="User ARN" />,
+      },
+    ],
+    [],
+  );
+
+  const groupColumns = useMemo<AwsColumnDef<IAMPrincipal>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Group name",
+        alwaysVisible: true,
+        sortValue: (g) => g.name,
+        cell: (g) => <Link onFollow={() => selectRef.current.group?.([g])}><ResourceLabel type="group" name={g.name} /></Link>,
+      },
+      {
+        id: "members",
+        header: "Users",
+        sortValue: (g) => users.filter((u) => (u.groups || []).includes(g.arn)).length,
+        cell: (g) => users.filter((u) => (u.groups || []).includes(g.arn)).length,
+      },
+      {
+        id: "arn",
+        header: "ARN",
+        sortValue: (g) => g.arn,
+        cell: (g) => <AwsCopyableValue value={g.arn} copyLabel="Group ARN" />,
+      },
+    ],
+    [users],
+  );
+
+  const roleColumns = useMemo<AwsColumnDef<IAMPrincipal>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Role name",
+        alwaysVisible: true,
+        sortValue: (r) => r.name,
+        cell: (r) => <Link onFollow={() => selectRef.current.role?.([r])}><ResourceLabel type="role" name={r.name} /></Link>,
+      },
+      {
+        id: "boundary",
+        header: "Permissions boundary",
+        sortValue: (r) => (r.permissions_boundary ? r.permissions_boundary.split("/").pop() || "" : ""),
+        cell: (r) => (r.permissions_boundary ? r.permissions_boundary.split("/").pop() : "—"),
+      },
+      {
+        id: "policies",
+        header: "Policies",
+        sortValue: (r) => (r.attached_policies?.length || 0) + Object.keys(r.inline_policies || {}).length,
+        cell: (r) => (r.attached_policies?.length || 0) + Object.keys(r.inline_policies || {}).length,
+      },
+      {
+        id: "arn",
+        header: "ARN",
+        sortValue: (r) => r.arn,
+        cell: (r) => <AwsCopyableValue value={r.arn} copyLabel="Role ARN" />,
+      },
+    ],
+    [],
+  );
+
+  const policyType = (p: IAMPolicy) => (p.arn.includes("::aws:policy/") ? "AWS managed" : "Customer managed");
+
+  const policyColumns = useMemo<AwsColumnDef<IAMPolicy>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Policy name",
+        alwaysVisible: true,
+        sortValue: (p) => p.name,
+        cell: (p) => <Link onFollow={() => selectRef.current.policy?.([p])}><ResourceLabel type="policy" name={p.name} /></Link>,
+      },
+      {
+        id: "type",
+        header: "Type",
+        sortValue: (p) => policyType(p),
+        cell: (p) => policyType(p),
+      },
+      {
+        id: "arn",
+        header: "ARN",
+        sortValue: (p) => p.arn,
+        cell: (p) => <AwsCopyableValue value={p.arn} copyLabel="Policy ARN" />,
+      },
+    ],
+    [],
+  );
+
+  const profileColumns = useMemo<AwsColumnDef<IAMPrincipal>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Profile name",
+        alwaysVisible: true,
+        sortValue: (p) => p.name,
+        cell: (p) => <Link onFollow={() => selectRef.current.profile?.([p])}><ResourceLabel type="instance-profile" name={p.name} /></Link>,
+      },
+      {
+        id: "roles",
+        header: "Attached roles",
+        sortValue: (p) => (p.roles || []).map((r) => r.split("/").pop()).join(", "),
+        cell: (p) => (p.roles || []).map((r) => r.split("/").pop()).join(", ") || "—",
+      },
+      {
+        id: "arn",
+        header: "ARN",
+        sortValue: (p) => p.arn,
+        cell: (p) => <AwsCopyableValue value={p.arn} copyLabel="Instance profile ARN" />,
+      },
+    ],
+    [],
+  );
+
+  const usersCol = useAwsCollection<IAMPrincipal>({
+    items: users,
+    columnDefinitions: userColumns,
+    trackBy: (u) => u.arn,
+    storageKey: "iam.users",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Find users",
+    filteringProperties: [
+      { key: "name", propertyLabel: "User name", getValue: (u) => u.name },
+      { key: "arn", propertyLabel: "ARN", getValue: (u) => u.arn },
+      { key: "groups", propertyLabel: "Groups count", getValue: (u) => u.groups?.length || 0 },
+    ],
+    extractTags: (u) => u.tags,
+    initialPageSize: 10,
+    stickyHeader: false,
+    loading: isLoading,
+    emptyTitle: "No users",
+    emptySubtitle: "No IAM users yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setFormName(""); setCreateKind("user"); }}>Create user</Button>,
+    tableLabel: "IAM users",
+  });
+
+  const groupsCol = useAwsCollection<IAMPrincipal>({
+    items: groups,
+    columnDefinitions: groupColumns,
+    trackBy: (g) => g.arn,
+    storageKey: "iam.groups",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Find user groups",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Group name", getValue: (g) => g.name },
+      { key: "arn", propertyLabel: "ARN", getValue: (g) => g.arn },
+    ],
+    initialPageSize: 10,
+    stickyHeader: false,
+    loading: isLoading,
+    emptyTitle: "No user groups",
+    emptySubtitle: "No user groups yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setFormName(""); setCreateKind("group"); }}>Create group</Button>,
+    tableLabel: "User groups",
+  });
+
+  const rolesCol = useAwsCollection<IAMPrincipal>({
+    items: roles,
+    columnDefinitions: roleColumns,
+    trackBy: (r) => r.arn,
+    storageKey: "iam.roles",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Find roles",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Role name", getValue: (r) => r.name },
+      { key: "arn", propertyLabel: "ARN", getValue: (r) => r.arn },
+      { key: "boundary", propertyLabel: "Permissions boundary", getValue: (r) => r.permissions_boundary?.split("/").pop() || "None" },
+    ],
+    extractTags: (r) => r.tags,
+    initialPageSize: 10,
+    stickyHeader: false,
+    loading: isLoading,
+    emptyTitle: "No roles",
+    emptySubtitle: "No IAM roles yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setFormName(""); setFormDoc(TRUST_PRESETS.ec2); setCreateKind("role"); }}>Create role</Button>,
+    tableLabel: "IAM roles",
+  });
+
+  const policiesCol = useAwsCollection<IAMPolicy>({
+    items: policies,
+    columnDefinitions: policyColumns,
+    trackBy: (p) => p.arn,
+    storageKey: "iam.policies",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Find policies",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Policy name", getValue: (p) => p.name },
+      { key: "type", propertyLabel: "Type", getValue: (p) => policyType(p) },
+      { key: "arn", propertyLabel: "ARN", getValue: (p) => p.arn },
+    ],
+    initialPageSize: 10,
+    stickyHeader: false,
+    loading: isLoading,
+    emptyTitle: "No policies",
+    emptySubtitle: "No customer managed policies yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setFormName(""); setFormDoc(DEFAULT_POLICY_DOC); setCreateKind("policy"); }}>Create policy</Button>,
+    tableLabel: "IAM policies",
+  });
+
+  const profilesCol = useAwsCollection<IAMPrincipal>({
+    items: profiles,
+    columnDefinitions: profileColumns,
+    trackBy: (p) => p.arn,
+    storageKey: "iam.instance-profiles",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Find instance profiles",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Profile name", getValue: (p) => p.name },
+      { key: "arn", propertyLabel: "ARN", getValue: (p) => p.arn },
+      { key: "roles", propertyLabel: "Attached role", getValue: (p) => (p.roles || []).map((r) => r.split("/").pop() || r) },
+    ],
+    initialPageSize: 10,
+    stickyHeader: false,
+    loading: isLoading,
+    emptyTitle: "No instance profiles",
+    emptySubtitle: "No instance profiles yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setFormName(""); setCreateKind("profile"); }}>Create instance profile</Button>,
+    tableLabel: "Instance profiles",
+  });
+
+  selectRef.current = {
+    user: usersCol.setSelectedItems,
+    group: groupsCol.setSelectedItems,
+    role: rolesCol.setSelectedItems,
+    policy: policiesCol.setSelectedItems,
+    profile: profilesCol.setSelectedItems,
+  };
+
+  const selectedArn =
+    view === "users"
+      ? (usersCol.selectedItems.length === 1 ? usersCol.selectedItems[0].arn : null)
+      : view === "groups"
+        ? (groupsCol.selectedItems.length === 1 ? groupsCol.selectedItems[0].arn : null)
+        : view === "roles"
+          ? (rolesCol.selectedItems.length === 1 ? rolesCol.selectedItems[0].arn : null)
+          : view === "policies"
+            ? (policiesCol.selectedItems.length === 1 ? policiesCol.selectedItems[0].arn : null)
+            : view === "instance-profiles"
+              ? (profilesCol.selectedItems.length === 1 ? profilesCol.selectedItems[0].arn : null)
+              : null;
+
   const polDetailQ = useQuery({
     queryKey: ["iam-policy-detail", selectedArn],
     queryFn: () => apiGet<PolicyDetailResp>(`/api/console/iam/policy/detail?arn=${encodeURIComponent(selectedArn!)}`),
     enabled: view === "policies" && Boolean(selectedArn && selectedArn.includes(":policy/")),
-  });
-
-  const usersCol = useResourceCollection({
-    items: users,
-    filterText: (u) => `${u.name} ${u.arn}`,
-  });
-  const groupsCol = useResourceCollection({
-    items: groups,
-    filterText: (g) => `${g.name} ${g.arn}`,
-  });
-  const rolesCol = useResourceCollection({
-    items: roles,
-    filterText: (r) => `${r.name} ${r.arn}`,
-  });
-  const policiesCol = useResourceCollection({
-    items: policies,
-    filterText: (p) => `${p.name} ${p.arn}`,
-  });
-  const profilesCol = useResourceCollection({
-    items: profiles,
-    filterText: (p) => `${p.name} ${p.arn} ${(p.roles || []).join(" ")}`,
   });
 
   const allPrincipals = useMemo(() => [...roles, ...users], [roles, users]);
@@ -208,15 +489,20 @@ export function IAMPage() {
 
   // Clear selection when switching sub-views
   useEffect(() => {
-    setSelectedArn(null);
     setTagKey("");
     setTagVal("");
     clearSplitPanel();
-    usersCol.setFilteringText("");
-    groupsCol.setFilteringText("");
-    rolesCol.setFilteringText("");
-    policiesCol.setFilteringText("");
-    profilesCol.setFilteringText("");
+    usersCol.setSelectedItems([]);
+    groupsCol.setSelectedItems([]);
+    rolesCol.setSelectedItems([]);
+    policiesCol.setSelectedItems([]);
+    profilesCol.setSelectedItems([]);
+    usersCol.clearFilters();
+    groupsCol.clearFilters();
+    rolesCol.clearFilters();
+    policiesCol.clearFilters();
+    profilesCol.clearFilters();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, clearSplitPanel]);
 
   useEffect(() => {
@@ -227,22 +513,23 @@ export function IAMPage() {
     }
     const key = `${view}:${rid}`;
     if (lastDeepLinkRef.current === key) return;
-    let matchedArn: string | undefined;
     if (view === "users") {
-      matchedArn = users.find((x) => x.arn === rid || x.name === rid)?.arn;
+      const m = users.find((x) => x.arn === rid || x.name === rid);
+      if (m) { lastDeepLinkRef.current = key; usersCol.setSelectedItems([m]); }
     } else if (view === "groups") {
-      matchedArn = groups.find((x) => x.arn === rid || x.name === rid)?.arn;
+      const m = groups.find((x) => x.arn === rid || x.name === rid);
+      if (m) { lastDeepLinkRef.current = key; groupsCol.setSelectedItems([m]); }
     } else if (view === "roles") {
-      matchedArn = roles.find((x) => x.arn === rid || x.name === rid)?.arn;
+      const m = roles.find((x) => x.arn === rid || x.name === rid);
+      if (m) { lastDeepLinkRef.current = key; rolesCol.setSelectedItems([m]); }
     } else if (view === "policies") {
-      matchedArn = policies.find((x) => x.arn === rid || x.name === rid)?.arn;
+      const m = policies.find((x) => x.arn === rid || x.name === rid);
+      if (m) { lastDeepLinkRef.current = key; policiesCol.setSelectedItems([m]); }
     } else if (view === "instance-profiles") {
-      matchedArn = profiles.find((x) => x.arn === rid || x.name === rid)?.arn;
+      const m = profiles.find((x) => x.arn === rid || x.name === rid);
+      if (m) { lastDeepLinkRef.current = key; profilesCol.setSelectedItems([m]); }
     }
-    if (matchedArn) {
-      lastDeepLinkRef.current = key;
-      setSelectedArn(matchedArn);
-    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.resourceId, view, users, groups, roles, policies, profiles]);
 
   useEffect(() => {
@@ -505,7 +792,10 @@ export function IAMPage() {
                 label: "Security credentials",
                 content: (
                   <SpaceBetween size="m">
-                    <Box>ARN: <span className="aws-mono">{u.arn}</span></Box>
+                    <KeyValuePairs
+                      columns={1}
+                      items={[{ label: "ARN", value: <AwsCopyableValue value={u.arn} copyLabel="User ARN" /> }]}
+                    />
                     <Button
                       variant="primary"
                       onClick={async () => {
@@ -624,7 +914,10 @@ export function IAMPage() {
                 label: "Permissions",
                 content: (
                   <SpaceBetween size="s">
-                    <Box>ARN: <span className="aws-mono">{p.arn}</span></Box>
+                    <KeyValuePairs columns={2} items={[
+                      { label: "ARN", value: <AwsCopyableValue value={p.arn} copyLabel="Policy ARN" /> },
+                      { label: "Type", value: policyType(p) },
+                    ]} />
                     <pre className="aws-mono" style={{ margin: 0, fontSize: 12, overflowX: "auto" }}>{prettyJson(p.document)}</pre>
                   </SpaceBetween>
                 ),
@@ -871,9 +1164,22 @@ export function IAMPage() {
       <AccessDeniedAlert error={error} errors={data?.errors} />
       {view === "dashboard" && (
         <>
-          <Header variant="h1" actions={<Button iconName="refresh" onClick={() => refetch()}>Refresh</Button>}>
+          <Header
+            variant="h1"
+            info={<AwsInfoLink service="iam" view="dashboard" />}
+            actions={<Button iconName="refresh" ariaLabel="Refresh dashboard" onClick={() => refetch()}>Refresh</Button>}
+          >
             <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>IAM Dashboard</span></span>
           </Header>
+          <Container header={<Header variant="h2">AWS Account</Header>}>
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "Account ID", value: <AwsCopyableValue value={accountId} copyLabel="Account ID" /> },
+                { label: "Scope", value: "Global" },
+              ]}
+            />
+          </Container>
           <Container header={<Header variant="h2">IAM resources</Header>}>
             <ColumnLayout columns={5} variant="text-grid">
               <div><Box variant="awsui-key-label">Users</Box><Link fontSize="heading-xl" onFollow={() => navigate("iam", "users")}>{users.length}</Link></div>
@@ -906,27 +1212,19 @@ export function IAMPage() {
 
       {view === "users" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={users.filter((u) => u.arn === selectedArn)}
-          onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
-          trackBy="arn"
-          filter={usersCol.filterControl("Find users")}
-          pagination={usersCol.paginationControl()}
-          preferences={usersCol.preferencesControl()}
+          {...usersCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${users.length})`}
+              counter={usersCol.headerCounter}
+              info={<AwsInfoLink service="iam" view="users" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => refetch()} />
+                  <Button iconName="refresh" ariaLabel="Refresh users" onClick={() => refetch()} />
                   <Button
-                    disabled={!selectedArn}
-                    onClick={() => {
-                      const u = users.find((x) => x.arn === selectedArn);
-                      if (u) runAction(`Deleted user ${u.name}`, () => awsQuery("iam", "DeleteUser", { UserName: u.name }));
-                    }}
+                    disabled={usersCol.selectedItems.length === 0 || busy}
+                    onClick={() => setDeleteModal({ kind: "user", items: usersCol.selectedItems.map((u) => ({ arn: u.arn, name: u.name })) })}
                   >
                     Delete
                   </Button>
@@ -939,39 +1237,24 @@ export function IAMPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Users</span></span>
             </Header>
           }
-          items={usersCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "User name", cell: (u) => <Link onFollow={() => setSelectedArn(u.arn)}><ResourceLabel type="user" name={u.name} /></Link> },
-            { id: "groups", header: "Groups", cell: (u) => u.groups?.length || 0 },
-            { id: "policies", header: "Policies", cell: (u) => (u.attached_policies?.length || 0) + Object.keys(u.inline_policies || {}).length },
-            { id: "arn", header: "ARN", cell: (u) => <span className="aws-mono">{u.arn}</span> },
-          ]}
-          empty={<Box textAlign="center">No IAM users yet.</Box>}
         />
       )}
 
       {view === "groups" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={groups.filter((g) => g.arn === selectedArn)}
-          onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
-          trackBy="arn"
-          filter={groupsCol.filterControl("Find user groups")}
-          pagination={groupsCol.paginationControl()}
-          preferences={groupsCol.preferencesControl()}
+          {...groupsCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${groups.length})`}
+              counter={groupsCol.headerCounter}
+              info={<AwsInfoLink service="iam" view="groups" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" ariaLabel="Refresh groups" onClick={() => refetch()} />
                   <Button
-                    disabled={!selectedArn}
-                    onClick={() => {
-                      const g = groups.find((x) => x.arn === selectedArn);
-                      if (g) runAction(`Deleted group ${g.name}`, () => awsQuery("iam", "DeleteGroup", { GroupName: g.name }));
-                    }}
+                    disabled={groupsCol.selectedItems.length === 0 || busy}
+                    onClick={() => setDeleteModal({ kind: "group", items: groupsCol.selectedItems.map((g) => ({ arn: g.arn, name: g.name })) })}
                   >
                     Delete
                   </Button>
@@ -984,38 +1267,24 @@ export function IAMPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>User groups</span></span>
             </Header>
           }
-          items={groupsCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Group name", cell: (g) => <Link onFollow={() => setSelectedArn(g.arn)}><ResourceLabel type="group" name={g.name} /></Link> },
-            { id: "members", header: "Users", cell: (g) => users.filter((u) => (u.groups || []).includes(g.arn)).length },
-            { id: "arn", header: "ARN", cell: (g) => <span className="aws-mono">{g.arn}</span> },
-          ]}
-          empty={<Box textAlign="center">No user groups yet.</Box>}
         />
       )}
 
       {view === "roles" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={roles.filter((r) => r.arn === selectedArn)}
-          onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
-          trackBy="arn"
-          filter={rolesCol.filterControl("Find roles")}
-          pagination={rolesCol.paginationControl()}
-          preferences={rolesCol.preferencesControl()}
+          {...rolesCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${roles.length})`}
+              counter={rolesCol.headerCounter}
+              info={<AwsInfoLink service="iam" view="roles" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" ariaLabel="Refresh roles" onClick={() => refetch()} />
                   <Button
-                    disabled={!selectedArn}
-                    onClick={() => {
-                      const r = roles.find((x) => x.arn === selectedArn);
-                      if (r) runAction(`Deleted role ${r.name}`, () => awsQuery("iam", "DeleteRole", { RoleName: r.name }));
-                    }}
+                    disabled={rolesCol.selectedItems.length === 0 || busy}
+                    onClick={() => setDeleteModal({ kind: "role", items: rolesCol.selectedItems.map((r) => ({ arn: r.arn, name: r.name })) })}
                   >
                     Delete
                   </Button>
@@ -1028,39 +1297,24 @@ export function IAMPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Roles</span></span>
             </Header>
           }
-          items={rolesCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Role name", cell: (r) => <Link onFollow={() => setSelectedArn(r.arn)}><ResourceLabel type="role" name={r.name} /></Link> },
-            { id: "boundary", header: "Permissions boundary", cell: (r) => r.permissions_boundary ? r.permissions_boundary.split("/").pop() : "—" },
-            { id: "policies", header: "Policies", cell: (r) => (r.attached_policies?.length || 0) + Object.keys(r.inline_policies || {}).length },
-            { id: "arn", header: "ARN", cell: (r) => <span className="aws-mono">{r.arn}</span> },
-          ]}
-          empty={<Box textAlign="center">No IAM roles yet.</Box>}
         />
       )}
 
       {view === "policies" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={policies.filter((p) => p.arn === selectedArn)}
-          onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
-          trackBy="arn"
-          filter={policiesCol.filterControl("Find policies")}
-          pagination={policiesCol.paginationControl()}
-          preferences={policiesCol.preferencesControl()}
+          {...policiesCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${policies.length})`}
+              counter={policiesCol.headerCounter}
+              info={<AwsInfoLink service="iam" view="policies" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" ariaLabel="Refresh policies" onClick={() => refetch()} />
                   <Button
-                    disabled={!selectedArn}
-                    onClick={() => {
-                      const p = policies.find((x) => x.arn === selectedArn);
-                      if (p) runAction(`Deleted policy ${p.name}`, () => awsQuery("iam", "DeletePolicy", { PolicyArn: p.arn }));
-                    }}
+                    disabled={policiesCol.selectedItems.length === 0 || busy}
+                    onClick={() => setDeleteModal({ kind: "policy", items: policiesCol.selectedItems.map((p) => ({ arn: p.arn, name: p.name })) })}
                   >
                     Delete
                   </Button>
@@ -1073,37 +1327,24 @@ export function IAMPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Policies</span></span>
             </Header>
           }
-          items={policiesCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Policy name", cell: (p) => <Link onFollow={() => setSelectedArn(p.arn)}><ResourceLabel type="policy" name={p.name} /></Link> },
-            { id: "arn", header: "ARN", cell: (p) => <span className="aws-mono">{p.arn}</span> },
-          ]}
-          empty={<Box textAlign="center">No customer managed policies yet.</Box>}
         />
       )}
 
       {view === "instance-profiles" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={profiles.filter((p) => p.arn === selectedArn)}
-          onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
-          trackBy="arn"
-          filter={profilesCol.filterControl("Find instance profiles")}
-          pagination={profilesCol.paginationControl()}
-          preferences={profilesCol.preferencesControl()}
+          {...profilesCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${profiles.length})`}
+              counter={profilesCol.headerCounter}
+              info={<AwsInfoLink service="iam" view="instance-profiles" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" ariaLabel="Refresh instance profiles" onClick={() => refetch()} />
                   <Button
-                    disabled={!selectedArn}
-                    onClick={() => {
-                      const p = profiles.find((x) => x.arn === selectedArn);
-                      if (p) runAction(`Deleted profile ${p.name}`, () => awsQuery("iam", "DeleteInstanceProfile", { InstanceProfileName: p.name }));
-                    }}
+                    disabled={profilesCol.selectedItems.length === 0 || busy}
+                    onClick={() => setDeleteModal({ kind: "profile", items: profilesCol.selectedItems.map((p) => ({ arn: p.arn, name: p.name })) })}
                   >
                     Delete
                   </Button>
@@ -1116,13 +1357,6 @@ export function IAMPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Instance profiles</span></span>
             </Header>
           }
-          items={profilesCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Profile name", cell: (p) => <Link onFollow={() => setSelectedArn(p.arn)}><ResourceLabel type="instance-profile" name={p.name} /></Link> },
-            { id: "roles", header: "Attached roles", cell: (p) => (p.roles || []).map((r) => r.split("/").pop()).join(", ") || "—" },
-            { id: "arn", header: "ARN", cell: (p) => <span className="aws-mono">{p.arn}</span> },
-          ]}
-          empty={<Box textAlign="center">No instance profiles yet.</Box>}
         />
       )}
 
@@ -1507,6 +1741,47 @@ export function IAMPage() {
           </Checkbox>
         </SpaceBetween>
       </Modal>
+      {/* Bulk Delete Confirmation Modal */}
+      <AwsConfirmDeleteModal
+        visible={deleteModal !== null}
+        title={`Delete ${
+          deleteModal?.kind === "profile"
+            ? (deleteModal.items.length === 1 ? "instance profile" : "instance profiles")
+            : deleteModal?.kind === "policy"
+              ? (deleteModal.items.length === 1 ? "policy" : "policies")
+              : `${deleteModal?.kind || "resource"}${(deleteModal?.items.length ?? 0) === 1 ? "" : "s"}`
+        }`}
+        resourceType={deleteModal?.kind === "profile" ? "instance profile" : deleteModal?.kind || "resource"}
+        resourceNames={(deleteModal?.items ?? []).map((x) => x.name)}
+        confirmWord={(deleteModal?.items.length ?? 0) === 1 ? deleteModal!.items[0].name : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteModal(null)}
+        onConfirm={() => {
+          if (!deleteModal) return;
+          const { kind, items } = deleteModal;
+          void runAction(`Deleted ${items.length} ${kind}(s)`, async () => {
+            for (const item of items) {
+              if (kind === "user") {
+                await awsQuery("iam", "DeleteUser", { UserName: item.name });
+              } else if (kind === "group") {
+                await awsQuery("iam", "DeleteGroup", { GroupName: item.name });
+              } else if (kind === "role") {
+                await awsQuery("iam", "DeleteRole", { RoleName: item.name });
+              } else if (kind === "policy") {
+                await awsQuery("iam", "DeletePolicy", { PolicyArn: item.arn });
+              } else if (kind === "profile") {
+                await awsQuery("iam", "DeleteInstanceProfile", { InstanceProfileName: item.name });
+              }
+            }
+            if (kind === "user") usersCol.setSelectedItems([]);
+            if (kind === "group") groupsCol.setSelectedItems([]);
+            if (kind === "role") rolesCol.setSelectedItems([]);
+            if (kind === "policy") policiesCol.setSelectedItems([]);
+            if (kind === "profile") profilesCol.setSelectedItems([]);
+            setDeleteModal(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }
