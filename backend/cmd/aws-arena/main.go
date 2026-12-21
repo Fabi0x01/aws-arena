@@ -200,6 +200,7 @@ func main() {
 	ec2Svc.SetVolumeEnsureHook(rec.EnsureEBSVolume)
 	ec2Svc.SetVolumeRemoveHook(rec.RemoveEBSVolume)
 	ec2Svc.SetSnapshotCreateHook(rec.CreateEBSSnapshot)
+	ec2Svc.SetSnapshotCopyHook(rec.CopyEBSSnapshot)
 	ec2Svc.SetSnapshotRestoreHook(rec.RestoreEBSSnapshot)
 	ec2Svc.SetSnapshotRemoveHook(rec.RemoveEBSSnapshot)
 
@@ -432,6 +433,15 @@ func main() {
 	rec.Start(ctx, ec2Svc.Events())
 
 	route53Svc = route53.NewService(ec2Store)
+	route53Svc.SetAliasIPResolver(func(target string) []string {
+		t := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(target)), ".")
+		for _, suffix := range []string{".alb.ingress.localhost", ".nlb.ingress.localhost", ".cf.ingress.localhost", ".apigw.ingress.localhost", ".lambda-url.ingress.localhost"} {
+			if strings.HasSuffix(t, suffix) {
+				return []string{"127.0.0.1"}
+			}
+		}
+		return nil
+	})
 	r53Prober := route53.NewHealthCheckProber(route53Svc, 15*time.Second)
 	r53Prober.SetOnStateChange(func(sid, acct, reg, op string) {
 		eventBroker.PublishResourceChanged(events.ResourceChangedEvent{
@@ -516,14 +526,31 @@ func main() {
 		body = efsmt.TransformEFSResponse(tctx, efsmtSvc, p, sid, acctID, status, body)
 		return body
 	}
+	orgIDLookup := func(octx context.Context, sid string) string {
+		if org, err := orgsStore.GetOrganization(octx, sid); err == nil && org != nil {
+			return org.ID
+		}
+		return ""
+	}
+	vpceVpcLookup := func(vctx context.Context, sid, vpceID string) string {
+		var ep ec2cp.VpcEndpoint
+		if ok, _ := ec2Store.Get(vctx, sid, "vpce", vpceID, &ep); ok {
+			return ep.VpcID
+		}
+		return ""
+	}
 	gw = gateway.New(gateway.Config{TrustInternalVPCE: false}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
 	gw.SetAuditWriter(auditWriter)
 	gw.SetSCPLookup(scpLookup)
+	gw.SetOrgIDLookup(orgIDLookup)
+	gw.SetVPCEVpcLookup(vpceVpcLookup)
 	gw.SetAccountValidator(acctValidator)
 	gw.SetResponseTransform(respTransform)
 	internalGW = gateway.New(gateway.Config{TrustInternalVPCE: true}, sm, stsSvc, iamSvc, iamStore, eval, emu, store, services)
 	internalGW.SetAuditWriter(auditWriter)
 	internalGW.SetSCPLookup(scpLookup)
+	internalGW.SetOrgIDLookup(orgIDLookup)
+	internalGW.SetVPCEVpcLookup(vpceVpcLookup)
 	internalGW.SetAccountValidator(acctValidator)
 	internalGW.SetResponseTransform(respTransform)
 	internalGW.SetTunnelTokenFunc(rec.TunnelToken)
@@ -1250,7 +1277,123 @@ func main() {
 	internalGW.RegisterService("identitystore", ssoSvc)
 
 	billingEst := billing.NewEstimator(store)
+	billingEst.WithExtraItems(func(bctx context.Context, sid string) []billing.LineItem {
+		sess := sm.Active()
+		if sess == nil || sess.ID != sid {
+			return nil
+		}
+		caller := seedCaller(sid)
+		if caller == nil {
+			return nil
+		}
+		var out []billing.LineItem
+		now := time.Now().UTC()
+		daysInMonth := float64(time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day())
+		hoursElapsed := float64(now.Day()) * 24.0
+		hoursMonth := daysInMonth * 24.0
+		for _, reg := range sess.Regions {
+			// Only query emulator-backed billing items when an emulator is already running (never cold-start).
+			if _, ok := emu.Get(sid, sess.AccountID, reg); !ok {
+				continue
+			}
+			qctx, qcancel := context.WithTimeout(bctx, 2*time.Second)
+			doCall := func(svc, method, path string, hdrs map[string]string, body []byte) []byte {
+				req, err := http.NewRequestWithContext(gateway.WithInternalCall(qctx), method, path, bytes.NewReader(body))
+				if err != nil {
+					return nil
+				}
+				for k, v := range hdrs {
+					req.Header.Set(k, v)
+				}
+				if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
+					req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+				}
+				gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, reg, svc, time.Now().UTC())
+				rr := httptest.NewRecorder()
+				gw.ServeHTTP(rr, req)
+				if rr.Code >= 300 {
+					return nil
+				}
+				return rr.Body.Bytes()
+			}
+			if raw := doCall("rds", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte("Action=DescribeDBInstances&Version=2014-10-31")); len(raw) > 0 {
+				var resp struct {
+					Instances []struct {
+						ID string `xml:"DBInstanceIdentifier"`
+					} `xml:"DescribeDBInstancesResult>DBInstances>DBInstance"`
+				}
+				if xml.Unmarshal(raw, &resp) == nil {
+					for _, dbInst := range resp.Instances {
+						out = append(out, billing.LineItem{
+							Service: "RDS", AccountID: sess.AccountID, Region: reg, ResourceID: dbInst.ID,
+							UsageQty: hoursElapsed, UsageUnit: "Hrs",
+							CurrentUSD: billing.RoundUSD(billing.RDSHourlyRate * hoursElapsed),
+							MonthlyUSD: billing.RoundUSD(billing.RDSHourlyRate * hoursMonth),
+						})
+					}
+				}
+			}
+			if raw := doCall("elasticache", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte("Action=DescribeCacheClusters&Version=2015-02-02")); len(raw) > 0 {
+				var resp struct {
+					Clusters []struct {
+						ID string `xml:"CacheClusterId"`
+					} `xml:"DescribeCacheClustersResult>CacheClusters>CacheCluster"`
+				}
+				if xml.Unmarshal(raw, &resp) == nil {
+					for _, cl := range resp.Clusters {
+						out = append(out, billing.LineItem{
+							Service: "ElastiCache", AccountID: sess.AccountID, Region: reg, ResourceID: cl.ID,
+							UsageQty: hoursElapsed, UsageUnit: "Hrs",
+							CurrentUSD: billing.RoundUSD(billing.ElastiCacheHourlyRate * hoursElapsed),
+							MonthlyUSD: billing.RoundUSD(billing.ElastiCacheHourlyRate * hoursMonth),
+						})
+					}
+				}
+			}
+			if raw := doCall("dynamodb", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "DynamoDB_20120810.ListTables"}, []byte(`{}`)); len(raw) > 0 {
+				var resp struct {
+					TableNames []string `json:"TableNames"`
+				}
+				if json.Unmarshal(raw, &resp) == nil {
+					for _, tn := range resp.TableNames {
+						out = append(out, billing.LineItem{
+							Service: "DynamoDB", AccountID: sess.AccountID, Region: reg, ResourceID: tn,
+							UsageQty: 1, UsageUnit: "GB-Mo",
+							CurrentUSD: 0.25, MonthlyUSD: 0.25,
+						})
+					}
+				}
+			}
+			if raw := doCall("s3", http.MethodGet, "/", nil, nil); len(raw) > 0 && reg == sess.Regions[0] {
+				var resp struct {
+					Buckets []struct {
+						Name string `xml:"Name"`
+					} `xml:"Buckets>Bucket"`
+				}
+				if xml.Unmarshal(raw, &resp) == nil {
+					for _, bkt := range resp.Buckets {
+						out = append(out, billing.LineItem{
+							Service: "S3", AccountID: sess.AccountID, Region: reg, ResourceID: bkt.Name,
+							UsageQty: 1, UsageUnit: "GB-Mo",
+							CurrentUSD: 0.02, MonthlyUSD: 0.02,
+						})
+					}
+				}
+			}
+			qcancel()
+		}
+		return out
+	})
 	billingSvc := billing.NewService(store, billingEst)
+	billingSvc.SetManagementAccountFunc(func(mctx context.Context, sid string) string {
+		if org, err := orgsStore.GetOrganization(mctx, sid); err == nil && org != nil && org.MasterAccountID != "" {
+			return org.MasterAccountID
+		}
+		if sess := sm.Active(); sess != nil && sess.ID == sid {
+			return sess.AccountID
+		}
+		return ""
+	})
 	for _, bSvc := range []string{"ce", "budgets", "billing", "freetier"} {
 		gw.RegisterService(bSvc, billingSvc)
 		internalGW.RegisterService(bSvc, billingSvc)
@@ -1392,6 +1535,7 @@ func main() {
 		if err := rec.ReconcileNow(rctx, sid); err != nil {
 			warnings = append(warnings, fmt.Sprintf("reconcile warning: %v", err))
 		}
+		elbv2Svc.RehydrateNLBListeners(rctx, sid)
 		if err := tcpProxies.ResumeSession(rctx, sid); err != nil {
 			warnings = append(warnings, fmt.Sprintf("tcp proxy resume warning: %v", err))
 		}
@@ -1504,6 +1648,7 @@ func main() {
 		if err := rec.ReconcileNow(actx, sid); err != nil {
 			warnings = append(warnings, fmt.Sprintf("reconcile warning after restore: %v", err))
 		}
+		elbv2Svc.RehydrateNLBListeners(actx, sid)
 		if ecsSvc != nil {
 			if err := ecsSvc.ResumeSession(actx, sid); err != nil {
 				warnings = append(warnings, fmt.Sprintf("ecs resume warning after restore: %v", err))

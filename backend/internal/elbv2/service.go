@@ -698,6 +698,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			Certificates: certs, DefaultActions: acts,
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "listener", arn, ls)
+		if s.nlb != nil && isNLBTCPListener(lb.Type, proto) {
+			_, _ = s.nlb.StartListener(context.Background(), sid, lb.DNSName, arn, "127.0.0.1:0", port)
+		}
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<CreateListenerResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><CreateListenerResult><Listeners>%s</Listeners></CreateListenerResult></CreateListenerResponse>`, formatListenerXML(ls)))
 		return true
 

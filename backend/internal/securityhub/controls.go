@@ -115,8 +115,8 @@ func evaluateLiveControls(ctx context.Context, d *db.Store, iamStore *iam.Store,
 				}
 			case "instance":
 				var inst ec2cp.Instance
-				if json.Unmarshal([]byte(raw), &inst) == nil {
-					imdsv1 := strings.EqualFold(inst.HttpTokens, "optional")
+				if json.Unmarshal([]byte(raw), &inst) == nil && inst.State != "terminated" {
+					imdsv1 := !strings.EqualFold(inst.HttpTokens, "required")
 					add(ctrlByID["EC2.8"], "AwsEc2Instance", id, imdsv1, fmt.Sprintf("Instance %s http_tokens=%s", id, inst.HttpTokens))
 				}
 			case "volume":
@@ -185,8 +185,32 @@ func evaluateLiveControls(ctx context.Context, d *db.Store, iamStore *iam.Store,
 						hasAdmin = true
 					}
 				}
+				if !hasAdmin {
+					for _, doc := range role.InlinePolicies {
+						for _, st := range doc.Statement {
+							if !strings.EqualFold(st.Effect, "Allow") {
+								continue
+							}
+							wildAct := false
+							for _, a := range st.Action {
+								if a == "*" {
+									wildAct = true
+								}
+							}
+							wildRes := false
+							for _, r := range st.Resource {
+								if r == "*" {
+									wildRes = true
+								}
+							}
+							if wildAct && wildRes {
+								hasAdmin = true
+							}
+						}
+					}
+				}
 				if hasAdmin && role.PermissionsBoundary == "" {
-					add(ctrlByID["IAM.1"], "AwsIamRole", role.ARN, true, fmt.Sprintf("Role %s has AdministratorAccess without permissions boundary", role.Name))
+					add(ctrlByID["IAM.1"], "AwsIamRole", role.ARN, true, fmt.Sprintf("Role %s has full admin privileges without permissions boundary", role.Name))
 					add(ctrlByID["CIS.1.16"], "AwsIamRole", role.ARN, true, fmt.Sprintf("Role %s grants full admin privileges", role.Name))
 				}
 			}

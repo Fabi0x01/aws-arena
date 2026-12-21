@@ -361,14 +361,26 @@ func buildNATScript(vpcCIDR string, active bool, gwHost string) string {
 }
 
 func buildNATScriptWithExtra(vpcCIDR string, extraCIDRs []string, active bool, gwHost string) string {
-	if !active || ec2cp.ValidateCIDR(vpcCIDR) != nil {
+	var all []string
+	if ec2cp.ValidateCIDR(vpcCIDR) == nil {
+		all = append(all, vpcCIDR)
+	}
+	return buildNATScriptScoped(all, extraCIDRs, active && len(all) > 0, gwHost)
+}
+
+func buildNATScriptScoped(primaryCIDRs, extraCIDRs []string, active bool, gwHost string) string {
+	if !active || (len(primaryCIDRs) == 0 && len(extraCIDRs) == 0) {
 		return "nft delete table ip arena_nat 2>/dev/null || true"
 	}
 	if gwHost == "" || !safeGWHostRe.MatchString(gwHost) {
 		gwHost = "aws-arena-core"
 	}
 	var rules strings.Builder
-	fmt.Fprintf(&rules, "  nft add rule ip arena_nat postrouting oifname \"$EGRESS_IF\" ip saddr %s masquerade\n", vpcCIDR)
+	for _, sc := range primaryCIDRs {
+		if ec2cp.ValidateCIDR(sc) == nil {
+			fmt.Fprintf(&rules, "  nft add rule ip arena_nat postrouting oifname \"$EGRESS_IF\" ip saddr %s masquerade\n", sc)
+		}
+	}
 	for _, sc := range extraCIDRs {
 		if ec2cp.ValidateCIDR(sc) == nil {
 			fmt.Fprintf(&rules, "  nft add rule ip arena_nat postrouting oifname \"$EGRESS_IF\" ip saddr %s masquerade\n", sc)

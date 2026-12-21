@@ -715,6 +715,35 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, accountID, 
 		writeXML(w, http.StatusOK, `<DeleteRolePermissionsBoundaryResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 
+	case "PutUserPermissionsBoundary":
+		uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, r.Form.Get("UserName"))
+		bARN := r.Form.Get("PermissionsBoundary")
+		if !canReferencePolicy(accountID, bARN) {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+bARN)
+			return true
+		}
+		if pol, _ := s.store.GetPolicy(ctx, sid, bARN); pol == nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", "Policy not found: "+bARN)
+			return true
+		}
+		if err := s.store.SetPermissionsBoundary(ctx, sid, uARN, bARN); err != nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
+			return true
+		}
+		s.eval.Invalidate(sid)
+		writeXML(w, http.StatusOK, `<PutUserPermissionsBoundaryResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
+		return true
+
+	case "DeleteUserPermissionsBoundary":
+		uARN := fmt.Sprintf("arn:aws:iam::%s:user/%s", accountID, r.Form.Get("UserName"))
+		if err := s.store.SetPermissionsBoundary(ctx, sid, uARN, ""); err != nil {
+			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
+			return true
+		}
+		s.eval.Invalidate(sid)
+		writeXML(w, http.StatusOK, `<DeleteUserPermissionsBoundaryResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
+		return true
+
 	case "CreateInstanceProfile":
 		name := r.Form.Get("InstanceProfileName")
 		arn, err := s.store.CreateInstanceProfile(ctx, sid, accountID, name)

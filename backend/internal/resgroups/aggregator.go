@@ -189,7 +189,11 @@ func (a *Aggregator) ListAll(ctx context.Context, sid, acct string) ([]TaggedRes
 			}
 			var m map[string]any
 			_ = json.Unmarshal([]byte(raw), &m)
-			mergeResource(byARN, TaggedResource{ARN: arn, ResourceType: "iam:" + kind, AccountID: aID, Region: "us-east-1", Tags: extractTagsMap(m["Tags"])})
+			tags := extractTagsMap(m["tags"])
+			if len(tags) == 0 {
+				tags = extractTagsMap(m["Tags"])
+			}
+			mergeResource(byARN, TaggedResource{ARN: arn, ResourceType: "iam:" + kind, AccountID: aID, Region: "us-east-1", Tags: tags})
 		}
 		rows.Close()
 	}
@@ -542,18 +546,18 @@ func (a *Aggregator) mutateIAMTags(ctx context.Context, sid, callerAcct, arn str
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return err
 	}
-	tags := extractTagsMap(m["Tags"])
+	tags := extractTagsMap(m["tags"])
+	if len(tags) == 0 {
+		tags = extractTagsMap(m["Tags"])
+	}
 	for k, v := range add {
 		tags[k] = v
 	}
 	for _, k := range del {
 		delete(tags, k)
 	}
-	arr := make([]map[string]string, 0, len(tags))
-	for k, v := range tags {
-		arr = append(arr, map[string]string{"Key": k, "Value": v})
-	}
-	m["Tags"] = arr
+	m["tags"] = tags
+	delete(m, "Tags")
 	updated, err := json.Marshal(m)
 	if err != nil {
 		return err

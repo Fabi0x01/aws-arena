@@ -382,14 +382,25 @@ func (h *Handler) CheckSSMReadiness(ctx context.Context, sid, callerAcct, instan
 				return http.StatusInternalServerError, "failed resolving SCP chain"
 			}
 		}
-		for _, act := range []string{"ssm:StartSession", "ssmmessages:CreateControlChannel"} {
-			dec := h.eval.Evaluate(ctx, sid, iam.EvalRequest{
-				AccountID: inst.AccountID, ManagementAccountID: mgmt,
-				PrincipalARN: roleARN, Action: act, Resource: "*", SCPLevels: levels,
-			})
-			if !dec.Allowed {
-				return http.StatusForbidden, fmt.Sprintf("instance profile denied %s: %s", act, dec.Reason)
-			}
+		// Real AWS checks ssmmessages:CreateControlChannel + ssm:UpdateInstanceInformation on the instance role
+		// (AmazonSSMManagedInstanceCore). Accept ssm:StartSession as well for backward compatibility with M3 labs.
+		ctrlDec := h.eval.Evaluate(ctx, sid, iam.EvalRequest{
+			AccountID: inst.AccountID, ManagementAccountID: mgmt,
+			PrincipalARN: roleARN, Action: "ssmmessages:CreateControlChannel", Resource: "*", SCPLevels: levels,
+		})
+		if !ctrlDec.Allowed {
+			return http.StatusForbidden, fmt.Sprintf("instance profile denied ssmmessages:CreateControlChannel: %s", ctrlDec.Reason)
+		}
+		updateDec := h.eval.Evaluate(ctx, sid, iam.EvalRequest{
+			AccountID: inst.AccountID, ManagementAccountID: mgmt,
+			PrincipalARN: roleARN, Action: "ssm:UpdateInstanceInformation", Resource: "*", SCPLevels: levels,
+		})
+		startDec := h.eval.Evaluate(ctx, sid, iam.EvalRequest{
+			AccountID: inst.AccountID, ManagementAccountID: mgmt,
+			PrincipalARN: roleARN, Action: "ssm:StartSession", Resource: "*", SCPLevels: levels,
+		})
+		if !updateDec.Allowed && !startDec.Allowed {
+			return http.StatusForbidden, fmt.Sprintf("instance profile denied ssm:UpdateInstanceInformation / ssm:StartSession: %s", updateDec.Reason)
 		}
 	}
 
@@ -444,6 +455,7 @@ func (h *Handler) ServeSSM(w http.ResponseWriter, r *http.Request, instanceID st
 		return
 	}
 	acct := sess.AccountID
+	var callerPrincipal string
 	if h.callerResolver != nil {
 		c := h.callerResolver(r, sess.ID)
 		if c == nil {
@@ -451,10 +463,35 @@ func (h *Handler) ServeSSM(w http.ResponseWriter, r *http.Request, instanceID st
 			return
 		}
 		acct = c.AccountID
+		callerPrincipal = c.PrincipalARN
 	}
 	if status, msg := h.CheckSSMReadiness(r.Context(), sess.ID, acct, instanceID); status != http.StatusOK {
 		http.Error(w, msg, status)
 		return
+	}
+	if callerPrincipal != "" && h.eval != nil {
+		var inst ec2cp.Instance
+		if found, _ := h.ec2Store.Get(r.Context(), sess.ID, "instance", instanceID, &inst); found {
+			var mgmt string
+			var levels [][]iam.PolicyDoc
+			if h.scpLookup != nil {
+				var scpErr error
+				mgmt, levels, scpErr = h.scpLookup(r.Context(), sess.ID, acct)
+				if scpErr != nil {
+					http.Error(w, "failed resolving SCP chain", http.StatusInternalServerError)
+					return
+				}
+			}
+			instARN := fmt.Sprintf("arn:aws:ec2:%s:%s:instance/%s", inst.Region, inst.AccountID, instanceID)
+			dec := h.eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
+				AccountID: acct, ManagementAccountID: mgmt,
+				PrincipalARN: callerPrincipal, Action: "ssm:StartSession", Resource: instARN, SCPLevels: levels,
+			})
+			if !dec.Allowed {
+				http.Error(w, fmt.Sprintf("caller denied ssm:StartSession: %s", dec.Reason), http.StatusForbidden)
+				return
+			}
+		}
 	}
 	h.ServeEC2(w, r, instanceID)
 }

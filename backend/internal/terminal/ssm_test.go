@@ -67,7 +67,18 @@ func TestCheckSSMReadinessGatesProfileIAMAndVPCPath(t *testing.T) {
 		t.Fatalf("expected 200 with IAM + 3 SSM VPCEs, got %d: %s", code, msg)
 	}
 
-	// 5. Cross-account caller denied -> 404.
+	// 5. AWS-managed AmazonSSMManagedInstanceCore passes readiness (ssmmessages:CreateControlChannel + ssm:UpdateInstanceInformation).
+	managedRole, _ := iamStore.CreateRole(ctx, sid, acct, "ManagedSSMRole", iam.PolicyDoc{})
+	_ = iamStore.AttachManagedPolicy(ctx, sid, managedRole, "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore")
+	eval.Invalidate(sid)
+	_ = ec2Store.Put(ctx, sid, acct, "us-east-1", "instance", "i-managed", ec2cp.Instance{
+		ID: "i-managed", AccountID: acct, VpcID: "vpc-1", SubnetID: "sub-priv", State: "running", IamInstanceProfileARN: managedRole,
+	})
+	if code, msg := h.CheckSSMReadiness(ctx, sid, acct, "i-managed"); code != http.StatusOK {
+		t.Fatalf("expected 200 for AmazonSSMManagedInstanceCore, got %d: %s", code, msg)
+	}
+
+	// 6. Cross-account caller denied -> 404.
 	if code, _ := h.CheckSSMReadiness(ctx, sid, "222222222222", "i-1"); code != http.StatusNotFound {
 		t.Fatalf("expected 404 for cross-account SSM access, got %d", code)
 	}

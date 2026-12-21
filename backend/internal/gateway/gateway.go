@@ -80,6 +80,7 @@ type PostResponseEvent struct {
 	RespHeader    http.Header
 	RespTruncated bool
 	Status        int
+	Duration      time.Duration
 }
 
 // PostResponseHookFull is invoked after an AWS API request completes (including >= 400 errors).
@@ -104,6 +105,8 @@ type Gateway struct {
 	store            *db.Store
 	auditWriter      *AuditWriter
 	vpceLookup       func(vpceID string) *iam.PolicyDoc
+	vpceVpcLookup    func(ctx context.Context, sessionID, vpceID string) string
+	orgIDLookup      func(ctx context.Context, sessionID string) string
 	tunnelTokenFn    func(sessionID string) string
 	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
 	accountValidator func(ctx context.Context, sessionID, accountID string) bool
@@ -266,6 +269,18 @@ func (g *Gateway) SetVPCEPolicyLookup(fn func(vpceID string) *iam.PolicyDoc) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.vpceLookup = fn
+}
+
+func (g *Gateway) SetVPCEVpcLookup(fn func(ctx context.Context, sessionID, vpceID string) string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.vpceVpcLookup = fn
+}
+
+func (g *Gateway) SetOrgIDLookup(fn func(ctx context.Context, sessionID string) string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.orgIDLookup = fn
 }
 
 // SetTunnelTokenFunc registers a per-session tunnel token lookup used to authenticate
@@ -434,6 +449,25 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if sourceIP != "" {
 		parsed.Context["aws:SourceIp"] = sourceIP
+	}
+	if r.TLS != nil {
+		parsed.Context["aws:SecureTransport"] = "true"
+	} else {
+		parsed.Context["aws:SecureTransport"] = "false"
+	}
+	g.mu.RLock()
+	orgFn := g.orgIDLookup
+	vpceVpcFn := g.vpceVpcLookup
+	g.mu.RUnlock()
+	if orgFn != nil {
+		if orgID := orgFn(r.Context(), sess.ID); orgID != "" {
+			parsed.Context["aws:PrincipalOrgID"] = orgID
+		}
+	}
+	if sourceVpce != "" && vpceVpcFn != nil {
+		if vpcID := vpceVpcFn(r.Context(), sess.ID, sourceVpce); vpcID != "" {
+			parsed.Context["aws:SourceVpc"] = vpcID
+		}
 	}
 
 	caller, ok := g.stsSvc.ResolveAccessKey(parsed.AccessKeyID)
@@ -663,6 +697,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.mu.RLock()
 	hasFullHooks := len(g.postResponseHooksFull) > 0
 	g.mu.RUnlock()
+	dispatchStart := time.Now()
 	sw := &statusWriter{
 		ResponseWriter: w,
 		code:           http.StatusOK,
@@ -734,6 +769,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					RespHeader:    respHdr,
 					RespTruncated: sw.truncated,
 					Status:        sw.code,
+					Duration:      time.Since(dispatchStart),
 				}
 				invokeHookSafe(func() {
 					h(ev)

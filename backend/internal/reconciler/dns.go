@@ -14,7 +14,7 @@ type Route53Record struct {
 	Values []string
 }
 
-var safeDNSLabelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9_-]*[a-z0-9])?$`)
+var safeDNSLabelRe = regexp.MustCompile(`^_?[a-z0-9]([a-z0-9_-]*[a-z0-9])?$`)
 
 func sanitizeDNSHost(raw string) (string, bool) {
 	h := strings.TrimSuffix(strings.TrimSpace(strings.ToLower(raw)), ".")
@@ -128,6 +128,30 @@ func buildRoute53DNSScript(records []Route53Record) string {
 				clean := sanitizeTXTValue(v)
 				if clean != "" {
 					lines = append(lines, fmt.Sprintf("txt-record=%s,\"%s\"", host, clean))
+				}
+			}
+		case "MX":
+			for _, v := range rr.Values {
+				fields := strings.Fields(v)
+				if len(fields) >= 2 {
+					if target, ok := sanitizeDNSHost(fields[1]); ok {
+						lines = append(lines, fmt.Sprintf("mx-host=%s,%s,%s", host, target, sanitizeTXTValue(fields[0])))
+					}
+				}
+			}
+		case "SRV":
+			for _, v := range rr.Values {
+				fields := strings.Fields(v)
+				if len(fields) >= 4 {
+					if target, ok := sanitizeDNSHost(fields[3]); ok {
+						lines = append(lines, fmt.Sprintf("srv-host=%s,%s,%s,%s,%s", host, target, sanitizeTXTValue(fields[2]), sanitizeTXTValue(fields[0]), sanitizeTXTValue(fields[1])))
+					}
+				}
+			}
+		case "PTR":
+			for _, v := range rr.Values {
+				if target, ok := sanitizeDNSHost(v); ok {
+					lines = append(lines, fmt.Sprintf("ptr-record=%s,%s", host, target))
 				}
 			}
 		}

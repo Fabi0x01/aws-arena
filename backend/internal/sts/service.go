@@ -643,6 +643,9 @@ func (s *Service) ServeQuery(w http.ResponseWriter, r *http.Request, caller *Cal
 				return true
 			}
 			sessPol = &p
+		} else {
+			// In real AWS, GetFederationToken without Policy/PolicyArns yields implicit deny on all actions.
+			sessPol = &iam.PolicyDoc{Version: "2012-10-17"}
 		}
 		parentARN := caller.PrincipalARN
 		if caller.ParentPrincipalARN != "" {

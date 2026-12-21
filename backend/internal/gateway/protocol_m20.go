@@ -415,6 +415,8 @@ func classifyRAMOp(m, path string) string {
 		return "GetResourceShareAssociations"
 	case path == "/enablesharingwithawsorganization" && m == http.MethodPost:
 		return "EnableSharingWithAwsOrganization"
+	case path == "/getresourceshareinvitations" && m == http.MethodPost:
+		return "GetResourceShareInvitations"
 	}
 	return ""
 }
@@ -433,7 +435,11 @@ func classifySecurityHubOp(m, path string) string {
 		return "BatchDisableStandards"
 	case path == "/standards/get" && m == http.MethodPost:
 		return "GetEnabledStandards"
-	case strings.HasPrefix(path, "/standards/controls/") && m == http.MethodPost:
+	case path == "/standards" && m == http.MethodGet:
+		return "DescribeStandards"
+	case path == "/standards/subscriptions" && m == http.MethodGet:
+		return "GetEnabledStandards"
+	case strings.HasPrefix(path, "/standards/controls/") && (m == http.MethodPost || m == http.MethodGet):
 		return "DescribeStandardsControls"
 	case strings.HasPrefix(path, "/standards/control/") && m == http.MethodPatch:
 		return "UpdateStandardsControl"

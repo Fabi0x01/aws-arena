@@ -130,6 +130,23 @@ func (r *Reconciler) CreateEBSSnapshot(ctx context.Context, sessionID, volID, sn
 	return nil
 }
 
+func (r *Reconciler) CopyEBSSnapshot(ctx context.Context, sessionID, srcSnapID, dstSnapID string) error {
+	srcVol := ebsSnapshotVolumeName(sessionID, srcSnapID)
+	dstVol := ebsSnapshotVolumeName(sessionID, dstSnapID)
+	if err := r.docker.EnsureVolume(ctx, dstVol, map[string]string{
+		"aws-arena.session":  sessionID,
+		"aws-arena.role":     "ebs-snapshot",
+		"aws-arena.snapshot": dstSnapID,
+	}); err != nil {
+		return err
+	}
+	if err := r.docker.CopyVolume(ctx, sessionID, srcVol, dstVol, r.cfg.RouterImage); err != nil {
+		_ = r.docker.RemoveVolume(context.Background(), dstVol)
+		return err
+	}
+	return nil
+}
+
 func (r *Reconciler) RestoreEBSSnapshot(ctx context.Context, sessionID, snapID, volID string) error {
 	srcVol := ebsSnapshotVolumeName(sessionID, snapID)
 	dstVol := ebsVolumeName(sessionID, volID)
@@ -308,6 +325,14 @@ func (r *Reconciler) computeInstanceBindsAndDNS(ctx context.Context, sessionID s
 	return binds, dnsServers
 }
 
+func userDataSHA(userData string) string {
+	if userData == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(userData))
+	return hex.EncodeToString(sum[:8])
+}
+
 func (r *Reconciler) instanceContainerSpec(sessionID string, inst ec2cp.Instance, image string, binds, dnsServers []string) dockerctl.ContainerSpec {
 	lim := limitsForType(inst.InstanceType)
 	return dockerctl.ContainerSpec{
@@ -327,9 +352,11 @@ func (r *Reconciler) instanceContainerSpec(sessionID string, inst ec2cp.Instance
 			"ARENA_INSTANCE_ID=" + inst.ID,
 		},
 		Labels: map[string]string{
-			"aws-arena.session":  sessionID,
-			"aws-arena.role":     "ec2",
-			"aws-arena.instance": inst.ID,
+			"aws-arena.session":       sessionID,
+			"aws-arena.role":          "ec2",
+			"aws-arena.instance":      inst.ID,
+			"aws-arena.instance-type": inst.InstanceType,
+			"aws-arena.userdata-sha":  userDataSHA(inst.UserData),
 		},
 	}
 }
@@ -356,10 +383,12 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 
 	binds, dnsServers := r.computeInstanceBindsAndDNS(ctx, sessionID, inst)
 	var exists, running, paused bool
+	var existingLabels map[string]string
 	if info, iErr := r.docker.InspectContainer(ctx, name); iErr == nil && info != nil {
 		exists = true
 		running = info.Running
 		paused = info.Paused
+		existingLabels = info.Labels
 	} else {
 		var exitCode int
 		running, exitCode, _ = r.docker.ContainerRunning(ctx, name)
@@ -372,7 +401,12 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 
 	if exists {
 		bindsChanged := hasPrevBinds && !slices.Equal(prevBinds, binds)
-		if !bindsChanged {
+		prevType := existingLabels["aws-arena.instance-type"]
+		typeChanged := prevType != "" && inst.InstanceType != "" && prevType != inst.InstanceType
+		prevUDSHA := existingLabels["aws-arena.userdata-sha"]
+		curUDSHA := userDataSHA(inst.UserData)
+		userDataChanged := existingLabels != nil && curUDSHA != "" && prevUDSHA != curUDSHA
+		if !bindsChanged && !typeChanged {
 			if paused {
 				if r.isStopped(sessionID) {
 					return nil
@@ -393,6 +427,12 @@ func (r *Reconciler) ReconcileInstance(ctx context.Context, sessionID string, in
 					}
 					// Fall through to recreate if container disappeared concurrently.
 					exists = false
+				} else if userDataChanged {
+					if decoded, decErr := base64.StdEncoding.DecodeString(inst.UserData); decErr == nil {
+						b64 := base64.StdEncoding.EncodeToString(decoded)
+						cmd := fmt.Sprintf("if [ \"$(cat /var/lib/arena/.user-data-done 2>/dev/null)\" != \"%s\" ]; then echo %s | base64 -d > /var/lib/arena/user-data && chmod +x /var/lib/arena/user-data && bash /var/lib/arena/user-data >> /var/log/cloud-init-output.log 2>&1; echo %s > /var/lib/arena/.user-data-done; fi", curUDSHA, b64, curUDSHA)
+						_, _, _, _ = r.docker.Exec(ctx, name, []string{"bash", "-c", cmd})
+					}
 				}
 			}
 			if exists {
