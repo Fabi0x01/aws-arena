@@ -27,10 +27,11 @@ import { useConsole, useLayoutContentType } from "../../context/ConsoleContext";
 import { useVPCOverview } from "../VPCPage";
 
 const K8S_VERSIONS = [
+  { value: "1.35", label: "1.35 — Standard support (default)" },
+  { value: "1.34", label: "1.34 — Standard support" },
+  { value: "1.33", label: "1.33 — Standard support" },
   { value: "1.32", label: "1.32 — Standard support" },
-  { value: "1.31", label: "1.31 — Standard support" },
-  { value: "1.30", label: "1.30 — Standard support" },
-  { value: "1.29", label: "1.29 — Extended support" },
+  { value: "1.31", label: "1.31 — Extended support" },
 ];
 
 const EKS_ADDONS = [
@@ -66,7 +67,7 @@ export function EksCreateClusterWizard({ onCancel, onCreated }: EksCreateCluster
   // Step 1
   const [configMode, setConfigMode] = useState("quick");
   const [clusterName, setClusterName] = useState("");
-  const [version, setVersion] = useState("1.32");
+  const [version, setVersion] = useState("1.35");
   const [roleArn, setRoleArn] = useState("");
   const [authMode, setAuthMode] = useState("API_AND_CONFIG_MAP");
   const [bootstrapAdmin, setBootstrapAdmin] = useState(true);
@@ -117,7 +118,7 @@ export function EksCreateClusterWizard({ onCancel, onCreated }: EksCreateCluster
       await awsRest("eks", "CreateCluster", "POST", "/clusters", {
         body: {
           name: clusterName.trim(),
-          version: version || "1.32",
+          version: version || "1.35",
           roleArn: effectiveRoleArn,
           resourcesVpcConfig: {
             subnetIds: resolvedSubnetIds,
@@ -219,7 +220,7 @@ export function EksCreateClusterWizard({ onCancel, onCreated }: EksCreateCluster
                   <FormField label="Kubernetes version">
                     <Select
                       selectedOption={K8S_VERSIONS.find((v) => v.value === version) ?? K8S_VERSIONS[0]}
-                      onChange={({ detail }) => setVersion(detail.selectedOption.value || "1.32")}
+                      onChange={({ detail }) => setVersion(detail.selectedOption.value || "1.35")}
                       options={K8S_VERSIONS}
                     />
                   </FormField>

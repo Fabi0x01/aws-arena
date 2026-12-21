@@ -84,9 +84,18 @@ func (s *Service) startClusterContainer(ctx context.Context, sid, acct, reg stri
 	if pass == "" {
 		pass = "arena-rs-pass"
 	}
+	img := rsImage()
+	if !s.docker.ImageExists(ctx, img) {
+		pullCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+		err := s.docker.PullImage(pullCtx, img, "")
+		cancel()
+		if err != nil {
+			return fmt.Errorf("pull Redshift image %s: %w", img, err)
+		}
+	}
 	spec := dockerctl.ContainerSpec{
 		Name:        fmt.Sprintf("aws-arena-rs-%s-%s", sid, sanitizeID(cl.ClusterIdentifier)),
-		Image:       rsImage(),
+		Image:       img,
 		Cmd:         []string{"-p", "5439"},
 		Env:         []string{"POSTGRES_USER=" + cl.MasterUsername, "POSTGRES_PASSWORD=" + pass, "POSTGRES_DB=" + cl.DBName},
 		MemoryBytes: 512 << 20,
@@ -372,4 +381,20 @@ func (s *Service) StopSession(ctx context.Context, sid string) error {
 		}
 	}
 	return nil
+}
+
+// UsedSubnetIPs reports PrivateIPs held by Redshift clusters in subnetID.
+func (s *Service) UsedSubnetIPs(ctx context.Context, sid, subnetID string) []string {
+	raws, err := s.store.ListAllBySession(ctx, sid, "cluster")
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, raw := range raws {
+		var cl Cluster
+		if json.Unmarshal([]byte(raw), &cl) == nil && cl.SubnetId == subnetID && cl.PrivateIP != "" {
+			out = append(out, cl.PrivateIP)
+		}
+	}
+	return out
 }

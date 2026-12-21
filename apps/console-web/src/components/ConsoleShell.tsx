@@ -15,7 +15,6 @@ import { ServiceIcon } from "../icons/ServiceIcons";
 import { findService } from "../serviceCatalog";
 import { AwsTopHeader } from "./AwsTopHeader";
 import { CloudShellDrawer } from "./CloudShellDrawer";
-import { CloudTrailActivityDrawer } from "./CloudTrailActivityDrawer";
 import { SwitchRoleModal } from "./SwitchRoleModal";
 
 interface ConsoleShellProps {
@@ -301,7 +300,6 @@ export function ConsoleShell({
         title={shellTarget?.title || "CloudShell"}
         onClose={() => onOpenShell(null)}
       />
-      <CloudTrailActivityDrawer />
       <SwitchRoleModal
         visible={switchOpen}
         accounts={memberAccounts}

@@ -823,11 +823,3 @@ export function HelpSvg({ size = 16 }: { size?: number }) {
     </svg>
   );
 }
-
-export function ActivitySvg({ size = 16 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M2 10h3.2l2.1-5.5 3.6 11 2.2-5.5H18" />
-    </svg>
-  );
-}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
@@ -85,9 +86,18 @@ func (s *Service) startClusterContainer(ctx context.Context, sid, acct, reg stri
 	if !strings.EqualFold(cc.Engine, "memcached") && cc.AuthToken != "" {
 		cmd = []string{"valkey-server", "--requirepass", cc.AuthToken}
 	}
+	img := engineImage(cc.Engine)
+	if !s.docker.ImageExists(ctx, img) {
+		pullCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+		err := s.docker.PullImage(pullCtx, img, "")
+		cancel()
+		if err != nil {
+			return fmt.Errorf("pull ElastiCache image %s: %w", img, err)
+		}
+	}
 	spec := dockerctl.ContainerSpec{
 		Name:        fmt.Sprintf("aws-arena-ec-%s-%s", sid, sanitizeID(cc.CacheClusterId)),
-		Image:       engineImage(cc.Engine),
+		Image:       img,
 		Cmd:         cmd,
 		MemoryBytes: 256 << 20,
 		CPUs:        0.5,
@@ -229,4 +239,20 @@ func (s *Service) StopSession(ctx context.Context, sid string) error {
 		}
 	}
 	return nil
+}
+
+// UsedSubnetIPs reports PrivateIPs held by ElastiCache clusters in subnetID.
+func (s *Service) UsedSubnetIPs(ctx context.Context, sid, subnetID string) []string {
+	raws, err := s.store.ListAllBySession(ctx, sid, "cluster")
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, raw := range raws {
+		var cc CacheCluster
+		if json.Unmarshal([]byte(raw), &cc) == nil && cc.SubnetId == subnetID && cc.PrivateIP != "" {
+			out = append(out, cc.PrivateIP)
+		}
+	}
+	return out
 }

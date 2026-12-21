@@ -3,7 +3,6 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionInfo } from "../api";
 import { AwsTopHeader } from "../components/AwsTopHeader";
-import { CloudTrailActivityDrawer } from "../components/CloudTrailActivityDrawer";
 import { ConsoleProvider } from "../context/ConsoleContext";
 import {
   ConsoleEventsProvider,
@@ -343,7 +342,7 @@ describe("M19 useConsoleEvents SSE hook & CloudTrail Activity Drawer", () => {
     expect(MockEventSource.instances[1].closed).toBe(false);
   });
 
-  it("supports Activity Drawer filters, pause/resume, clear, expand details, and quick navigation links", () => {
+  it("does not render Activity button or drawer indicators in AwsTopHeader", () => {
     expect(isWriteAction("GetObject")).toBe(false);
     expect(isWriteAction("s3:ListBuckets")).toBe(false);
     expect(isWriteAction("LookupEvents")).toBe(false);
@@ -365,7 +364,6 @@ describe("M19 useConsoleEvents SSE hook & CloudTrail Activity Drawer", () => {
               onOpenSwitchRole={() => {}}
               onOpenCloudShell={() => {}}
             />
-            <CloudTrailActivityDrawer />
           </ConsoleEventsProvider>
         </ConsoleProvider>
       </QueryClientProvider>,
@@ -389,66 +387,12 @@ describe("M19 useConsoleEvents SSE hook & CloudTrail Activity Drawer", () => {
           source_vpce: "vpce-0abc123",
         }),
       );
-      es.emit("audit", makeAudit({ id: 3, service: "ec2", action: "RunInstances", allowed: true }));
     });
 
-    // Denied badge visible before opening drawer
-    expect(screen.getByTestId("activity-denied-badge").textContent).toBe("1");
-    expect(screen.getByTestId("activity-sse-dot").className).toContain("connected");
-
-    // Open drawer via top header Activity button
-    fireEvent.click(screen.getByRole("button", { name: "Activity" }));
+    expect(screen.queryByRole("button", { name: "Activity" })).toBeNull();
     expect(screen.queryByTestId("activity-denied-badge")).toBeNull();
-    expect(screen.getByRole("region", { name: "CloudTrail Activity" })).toBeInTheDocument();
-
-    expect(screen.getAllByRole("listitem")).toHaveLength(3);
-
-    // Filter: Denied only
-    fireEvent.click(screen.getByRole("button", { name: "Denied only" }));
-    expect(screen.getAllByRole("listitem")).toHaveLength(1);
-    expect(screen.getByText("ecs:CreateCluster")).toBeInTheDocument();
-
-    // Filter: Writes only
-    fireEvent.click(screen.getByRole("button", { name: "Writes only" }));
-    expect(screen.getAllByRole("listitem")).toHaveLength(2);
-
-    // Filter: All + search
-    fireEvent.click(screen.getByRole("button", { name: "All" }));
-    fireEvent.change(screen.getByLabelText("Filter activity events"), { target: { value: "cluster/prod" } });
-    expect(screen.getAllByRole("listitem")).toHaveLength(1);
-
-    // Expand row to inspect decoded deny details & quick links
-    fireEvent.click(screen.getByRole("button", { name: /ecs:CreateCluster/i }));
-    expect(screen.getByText("Blocked by Organizations SCP")).toBeInTheDocument();
-    expect(screen.getByText("SCP:p-restrict-ecs")).toBeInTheDocument();
-    expect(screen.getByText("vpce-0abc123")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "IAM Policy Simulator" }));
-    expect(window.location.hash).toBe("#iam/simulator");
-    fireEvent.click(screen.getByRole("button", { name: "STS Decoder" }));
-    expect(window.location.hash).toBe("#iam/sts");
-    fireEvent.click(screen.getByRole("button", { name: "CloudTrail Event History" }));
-    expect(window.location.hash).toBe("#cloudtrail/events");
-
-    // Clear search and test Pause/Resume
-    fireEvent.change(screen.getByLabelText("Filter activity events"), { target: { value: "" } });
-    expect(screen.getAllByRole("listitem")).toHaveLength(3);
-
-    fireEvent.click(screen.getByRole("button", { name: "Pause activity stream" }));
-    act(() => {
-      es.emit("audit", makeAudit({ id: 4, service: "iam", action: "CreateRole", allowed: true }));
-    });
-    expect(screen.getAllByRole("listitem")).toHaveLength(3);
-
-    fireEvent.click(screen.getByRole("button", { name: "Resume activity stream" }));
-    act(() => {
-      es.emit("audit", makeAudit({ id: 5, service: "iam", action: "CreateRole", allowed: true }));
-    });
-    expect(screen.getAllByRole("listitem")).toHaveLength(4);
-
-    // Clear events
-    fireEvent.click(screen.getByRole("button", { name: "Clear activity events" }));
-    expect(screen.queryAllByRole("listitem")).toHaveLength(0);
+    expect(screen.queryByTestId("activity-sse-dot")).toBeNull();
+    expect(screen.queryByRole("region", { name: "CloudTrail Activity" })).toBeNull();
   });
 
   it("disables ECSPage polling when SSE is connected and falls back to 8000ms when disconnected", () => {

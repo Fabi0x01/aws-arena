@@ -28,7 +28,7 @@ ARG TARGETARCH
 RUN apk add --no-cache ca-certificates docker-cli curl \
  && curl -fsSL "https://kind.sigs.k8s.io/dl/v0.31.0/kind-linux-${TARGETARCH}" -o /usr/local/bin/kind \
  && chmod +x /usr/local/bin/kind \
- && curl -fsSL "https://dl.k8s.io/release/v1.32.3/bin/linux/${TARGETARCH}/kubectl" -o /usr/local/bin/kubectl \
+ && curl -fsSL "https://dl.k8s.io/release/v1.35.0/bin/linux/${TARGETARCH}/kubectl" -o /usr/local/bin/kubectl \
  && chmod +x /usr/local/bin/kubectl
 WORKDIR /app
 COPY --from=go-build /out/aws-arena /usr/local/bin/aws-arena
@@ -44,7 +44,7 @@ ENV ARENA_DB_PATH=/app/data/aws_arena.db \
     CONSOLE_WEB_DIST=/app/web/console \
     ARENA_MGMT_NETWORK=aws-arena-mgmt \
     ARENA_ECR_ENDPOINT=127.0.0.1:5000 \
-    ARENA_EKS_NODE_IMAGE=kindest/node:v1.32.2 \
+    ARENA_EKS_NODE_IMAGE=kindest/node:v1.35.0 \
     ARENA_EMULATOR_IMAGE=floci/floci:2.7.0 \
     ARENA_DUCK_IMAGE=floci/floci-duck:1.2.0
 

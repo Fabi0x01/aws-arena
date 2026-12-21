@@ -28,8 +28,8 @@ const BLUEPRINTS = [
   {
     id: "api-gateway-proxy-node",
     label: "api-gateway-proxy-node",
-    description: "HTTP API / REST API proxy response handler in Node.js 20.x.",
-    runtime: "nodejs20.x",
+    description: "HTTP API / REST API proxy response handler in Node.js 22.x.",
+    runtime: "nodejs22.x",
     handler: "index.handler",
     code: `export const handler = async (event) => {\n  return {\n    statusCode: 200,\n    headers: { "Content-Type": "application/json" },\n    body: JSON.stringify({ path: event.path || "/", ok: true }),\n  };\n};\n`,
   },
@@ -198,10 +198,11 @@ export function LambdaCreateFunctionView({
                 }
               }}
               options={[
+                { value: "python3.13", label: "Python 3.13" },
                 { value: "python3.12", label: "Python 3.12" },
                 { value: "python3.11", label: "Python 3.11" },
+                { value: "nodejs22.x", label: "Node.js 22.x" },
                 { value: "nodejs20.x", label: "Node.js 20.x" },
-                { value: "nodejs18.x", label: "Node.js 18.x" },
                 { value: "provided.al2023", label: "Custom runtime (provided.al2023)" },
               ]}
             />

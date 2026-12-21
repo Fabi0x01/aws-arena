@@ -194,7 +194,7 @@ export function ECSPage({
   const [tdCpu, setTdCpu] = useState("256");
   const [tdMemory, setTdMemory] = useState("512");
   const [tdContainerName, setTdContainerName] = useState("app");
-  const [tdImage, setTdImage] = useState("nginx:1.25-alpine");
+  const [tdImage, setTdImage] = useState("nginx:1.27-alpine");
   const [tdPort, setTdPort] = useState("80");
   const [tdEnvRows, setTdEnvRows] = useState<Array<{ name: string; value: string }>>([]);
   const [tdSecretRows, setTdSecretRows] = useState<Array<{ name: string; valueFrom: string }>>([]);
@@ -235,7 +235,7 @@ export function ECSPage({
     setTdCpu("256");
     setTdMemory("512");
     setTdContainerName("app");
-    setTdImage("nginx:1.25-alpine");
+    setTdImage("nginx:1.27-alpine");
     setTdPort("80");
     setTdEnvRows([]);
     setTdSecretRows([]);

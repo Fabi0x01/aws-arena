@@ -1572,7 +1572,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
               <FormField label="Layer name"><Input value={layerName} onChange={({ detail }) => setLayerName(detail.value)} placeholder="shared-utils" /></FormField>
               <FormField label="Description"><Input value={layerDesc} onChange={({ detail }) => setLayerDesc(detail.value)} /></FormField>
               <FormField label="Compatible runtime">
-                <Select selectedOption={{ value: layerRuntime, label: layerRuntime }} onChange={({ detail }) => setLayerRuntime(detail.selectedOption.value || "python3.12")} options={[{ value: "python3.12", label: "python3.12" }, { value: "nodejs20.x", label: "nodejs20.x" }]} />
+                <Select selectedOption={{ value: layerRuntime, label: layerRuntime }} onChange={({ detail }) => setLayerRuntime(detail.selectedOption.value || "python3.12")} options={[{ value: "python3.13", label: "python3.13" }, { value: "python3.12", label: "python3.12" }, { value: "nodejs22.x", label: "nodejs22.x" }, { value: "nodejs20.x", label: "nodejs20.x" }]} />
               </FormField>
               <FormField label="Layer code"><Textarea rows={6} className="aws-code-editor" value={layerContent} onChange={({ detail }) => setLayerContent(detail.value)} /></FormField>
             </SpaceBetween>

@@ -94,9 +94,39 @@ type KindDriver struct {
 	webhookBase string // e.g. "http://aws-arena-core:4568"
 }
 
+const (
+	// DefaultEKSVersion is the default Kubernetes minor version for new EKS clusters.
+	DefaultEKSVersion = "1.35"
+	// DefaultNodeImage is the default kindest/node image matching DefaultEKSVersion.
+	DefaultNodeImage = "kindest/node:v1.35.0"
+)
+
+// NodeImageForVersion maps an EKS minor version (e.g. "1.35") to its matching kindest/node image.
+func NodeImageForVersion(version string) string {
+	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	parts := strings.Split(v, ".")
+	if len(parts) >= 2 {
+		v = parts[0] + "." + parts[1]
+	}
+	switch v {
+	case "1.35":
+		return "kindest/node:v1.35.0"
+	case "1.34":
+		return "kindest/node:v1.34.0"
+	case "1.33":
+		return "kindest/node:v1.33.1"
+	case "1.32":
+		return "kindest/node:v1.32.2"
+	case "1.31":
+		return "kindest/node:v1.31.4"
+	default:
+		return ""
+	}
+}
+
 func NewKindDriver(docker dockerctl.Client, ec2Store *ec2cp.Store, rec *reconciler.Reconciler, nodeImage, webhookBase string) *KindDriver {
 	if nodeImage == "" {
-		nodeImage = "kindest/node:v1.32.2"
+		nodeImage = DefaultNodeImage
 	}
 	if webhookBase == "" {
 		webhookBase = "http://aws-arena-core:4568"
@@ -141,6 +171,14 @@ func (d *KindDriver) CreateCluster(ctx context.Context, req CreateKindClusterReq
 	img := req.NodeImage
 	if img == "" {
 		img = d.nodeImage
+	}
+	if d.docker != nil && !d.docker.ImageExists(ctx, img) {
+		pullCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Minute)
+		err := d.docker.PullImage(pullCtx, img, "")
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("pull EKS node image %s: %w", img, err)
+		}
 	}
 	cfgYAML := fmt.Sprintf(`kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -743,7 +781,7 @@ func (f *FakeDriver) LabelNodegroup(_ context.Context, _, _ string) error {
 
 func (f *FakeDriver) GetWorkloads(_ context.Context, _ string) (*WorkloadsSnapshot, error) {
 	return &WorkloadsSnapshot{
-		Nodes:    []K8sNodeSummary{{Name: "fake-control-plane", Status: "Ready", Roles: "control-plane", Version: "v1.32.2"}},
+		Nodes:    []K8sNodeSummary{{Name: "fake-control-plane", Status: "Ready", Roles: "control-plane", Version: "v1.35.0"}},
 		Pods:     []K8sPodSummary{{Namespace: "kube-system", Name: "coredns-1", Status: "Running", Ready: "1/1", Node: "fake-control-plane"}},
 		Services: []K8sServiceSummary{{Namespace: "default", Name: "kubernetes", Type: "ClusterIP", ClusterIP: "10.96.0.1", Ports: "443/TCP"}},
 	}, nil

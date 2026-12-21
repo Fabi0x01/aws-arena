@@ -864,7 +864,7 @@ func (h *Handler) registerM3Routes() {
 		}
 		if code, body := h.callGateway(r.Context(), caller, reg, "rds", http.MethodPost, "/",
 			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte("Action=DescribeDBInstances")); code < 400 {
-			out["db_instances"] = parseXMLBlocks(body, "DBInstance", []string{"DBInstanceIdentifier", "Engine", "DBInstanceStatus", "Address", "Port"})
+			out["db_instances"] = parseXMLBlocks(body, "DBInstance", []string{"DBInstanceIdentifier", "Engine", "EngineVersion", "DBInstanceStatus", "MasterUsername", "PubliclyAccessible", "Address", "Port", "LocalPort"})
 		} else {
 			errs["rds"] = body
 		}

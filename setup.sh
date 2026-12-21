@@ -174,7 +174,9 @@ docker build -t aws-arena/ec2-ubuntu:local -f "$ROOT/runtime/ec2-ubuntu/Dockerfi
 docker build -t aws-arena/cloudshell:local "$ROOT/runtime/cloudshell"
 docker build -t aws-arena/lambda-runtime:local "$ROOT/runtime/lambda-runtime"
 docker build -t aws-arena/core:local "$ROOT"
-docker image inspect kindest/node:v1.32.2 >/dev/null 2>&1 || docker pull kindest/node:v1.32.2 || echo "  [WARN] Could not pull kindest/node:v1.32.2 (EKS labs require it)"
+docker image inspect kindest/node:v1.35.0 >/dev/null 2>&1 || docker pull kindest/node:v1.35.0 || echo "  [WARN] Could not pull kindest/node:v1.35.0 (EKS labs require it)"
+docker image inspect postgres:16-alpine >/dev/null 2>&1 || docker pull postgres:16-alpine || echo "  [WARN] Could not pull postgres:16-alpine (RDS/Redshift will pull on demand)"
+docker image inspect valkey/valkey:7.2-alpine >/dev/null 2>&1 || docker pull valkey/valkey:7.2-alpine || echo "  [WARN] Could not pull valkey/valkey:7.2-alpine (ElastiCache will pull on demand)"
 
 docker network inspect aws-arena-mgmt >/dev/null 2>&1 || docker network create aws-arena-mgmt >/dev/null
 mkdir -p "$ROOT/data"

@@ -43,6 +43,7 @@ type DBInstance struct {
 	DeletionProtection                 bool     `json:"deletion_protection"`
 	ContainerID                        string   `json:"container_id,omitempty"`
 	PrivateIP                          string   `json:"private_ip,omitempty"`
+	LocalPort                          int      `json:"local_port,omitempty"`
 	CreatedAt                          string   `json:"created_at"`
 	AccountID                          string   `json:"account_id"`
 	Region                             string   `json:"region"`

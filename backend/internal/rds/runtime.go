@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -41,32 +42,61 @@ func defaultPort(engine string) int {
 func defaultEngineVersion(engine string) string {
 	switch strings.ToLower(engine) {
 	case "mysql", "aurora-mysql":
-		return "8.0.35"
+		return "8.0.41"
 	case "mariadb":
-		return "11.4.2"
+		return "11.4.5"
 	default:
-		return "16.3"
+		return "16.8"
 	}
 }
 
-func engineImage(engine string) string {
+func engineImage(engine, engineVersion string) string {
+	v := strings.TrimSpace(engineVersion)
 	switch strings.ToLower(engine) {
 	case "mysql", "aurora-mysql":
-		if v := os.Getenv("ARENA_RDS_MYSQL_IMAGE"); v != "" {
-			return v
+		if env := os.Getenv("ARENA_RDS_MYSQL_IMAGE"); env != "" {
+			return env
+		}
+		if strings.HasPrefix(v, "8.4") {
+			return "mysql:8.4"
 		}
 		return "mysql:8.0"
 	case "mariadb":
-		if v := os.Getenv("ARENA_RDS_MARIADB_IMAGE"); v != "" {
-			return v
+		if env := os.Getenv("ARENA_RDS_MARIADB_IMAGE"); env != "" {
+			return env
 		}
 		return "mariadb:11"
 	default:
-		if v := os.Getenv("ARENA_RDS_POSTGRES_IMAGE"); v != "" {
-			return v
+		if env := os.Getenv("ARENA_RDS_POSTGRES_IMAGE"); env != "" {
+			return env
+		}
+		if strings.HasPrefix(v, "17") {
+			return "postgres:17-alpine"
+		}
+		if strings.HasPrefix(v, "15") {
+			return "postgres:15-alpine"
 		}
 		return "postgres:16-alpine"
 	}
+}
+
+type fakeClientMarker interface {
+	IsFakeClient() bool
+}
+
+func isFakeDocker(d dockerctl.Client) bool {
+	fc, ok := d.(fakeClientMarker)
+	return ok && fc.IsFakeClient()
+}
+
+func allocateLocalPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port, nil
 }
 
 func (s *Service) resolveSubnet(ctx context.Context, sid, acct, reg, subnetGroupName string) (ec2cp.Subnet, bool) {
@@ -147,9 +177,18 @@ func (s *Service) startInstanceContainer(ctx context.Context, sid, acct, reg str
 			"POSTGRES_DB=" + dbName,
 		}
 	}
+	img := engineImage(inst.Engine, inst.EngineVersion)
+	if !s.docker.ImageExists(ctx, img) {
+		pullCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+		err := s.docker.PullImage(pullCtx, img, "")
+		cancel()
+		if err != nil {
+			return fmt.Errorf("pull RDS image %s: %w", img, err)
+		}
+	}
 	spec := dockerctl.ContainerSpec{
 		Name:        fmt.Sprintf("aws-arena-rds-%s-%s", sid, sanitizeID(inst.DBInstanceIdentifier)),
-		Image:       engineImage(inst.Engine),
+		Image:       img,
 		Env:         env,
 		MemoryBytes: 512 << 20,
 		CPUs:        1.0,
@@ -159,9 +198,42 @@ func (s *Service) startInstanceContainer(ctx context.Context, sid, acct, reg str
 			"aws-arena.rds-id":  inst.DBInstanceIdentifier,
 		},
 	}
+	if inst.PubliclyAccessible && !isFakeDocker(s.docker) {
+		if hp, pErr := allocateLocalPort(); pErr == nil {
+			cPort := defaultPort(inst.Engine)
+			if inst.EndpointPort > 0 {
+				cPort = inst.EndpointPort
+			}
+			spec.PortBindings = map[string]string{
+				fmt.Sprintf("%d/tcp", cPort): fmt.Sprintf("127.0.0.1:%d", hp),
+			}
+			inst.LocalPort = hp
+		} else {
+			log.Printf("rds %s: allocate local port warning: %v", inst.DBInstanceIdentifier, pErr)
+		}
+	}
+	attachedLater := false
 	if hasSub {
-		spec.Network = fmt.Sprintf("aws-arena-%s-%s", sid, sub.ID)
-		spec.IP = inst.PrivateIP
+		subNet := fmt.Sprintf("aws-arena-%s-%s", sid, sub.ID)
+		if inst.PubliclyAccessible && inst.LocalPort > 0 && !isFakeDocker(s.docker) {
+			// Docker silently ignores PortBindings when attached only to --internal networks;
+			// start on the per-session non-internal egress network, then connect to the VPC subnet.
+			egressNet := "aws-arena-egress-" + sid
+			if _, nErr := s.docker.EnsureNetwork(ctx, egressNet, "", false, map[string]string{
+				"aws-arena.session": sid,
+				"aws-arena.role":    "vpc-egress",
+			}); nErr == nil {
+				spec.Network = egressNet
+				attachedLater = true
+			} else {
+				log.Printf("rds %s: ensure egress network warning: %v", inst.DBInstanceIdentifier, nErr)
+				spec.Network = subNet
+				spec.IP = inst.PrivateIP
+			}
+		} else {
+			spec.Network = subNet
+			spec.IP = inst.PrivateIP
+		}
 		if sub.RouterIP != "" {
 			spec.DNS = []string{sub.RouterIP}
 		}
@@ -169,6 +241,12 @@ func (s *Service) startInstanceContainer(ctx context.Context, sid, acct, reg str
 	cid, err := s.docker.RunContainer(ctx, spec)
 	if err != nil {
 		return err
+	}
+	if attachedLater && hasSub {
+		subNet := fmt.Sprintf("aws-arena-%s-%s", sid, sub.ID)
+		if cErr := s.docker.ConnectNetwork(ctx, subNet, cid, inst.PrivateIP); cErr != nil {
+			log.Printf("rds %s: connect subnet %s warning: %v", inst.DBInstanceIdentifier, subNet, cErr)
+		}
 	}
 	inst.ContainerID = cid
 	if s.rec != nil && hasSub && sub.RouterIP != "" && len(inst.VpcSecurityGroupIds) > 0 {
@@ -409,4 +487,20 @@ func (s *Service) StopSession(ctx context.Context, sid string) error {
 		}
 	}
 	return nil
+}
+
+// UsedSubnetIPs reports PrivateIPs held by non-deleting RDS instances in subnetID.
+func (s *Service) UsedSubnetIPs(ctx context.Context, sid, subnetID string) []string {
+	raws, err := s.store.ListAllBySession(ctx, sid, "instance")
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, raw := range raws {
+		var inst DBInstance
+		if json.Unmarshal([]byte(raw), &inst) == nil && inst.SubnetId == subnetID && inst.PrivateIP != "" && inst.DBInstanceStatus != "deleting" {
+			out = append(out, inst.PrivateIP)
+		}
+	}
+	return out
 }

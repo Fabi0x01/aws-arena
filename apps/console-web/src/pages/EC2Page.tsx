@@ -395,6 +395,7 @@ export function EC2Page({
                 href={`http://${i.public_ip.replaceAll(".", "-")}.ingress.localhost:8080`}
                 target="_blank"
                 rel="noreferrer"
+                title={`Host ingress: http://${i.public_ip.replaceAll(".", "-")}.ingress.localhost:8080 (custom port: -p<PORT>.ingress.localhost:8080)`}
               >
                 {i.public_ip}
               </a>
@@ -718,11 +719,18 @@ export function EC2Page({
                     { label: "State", value: <StatusIndicator type={ec2StateIndicatorType(inst.state)}>{inst.state}</StatusIndicator> },
                     { label: "Instance type", value: inst.instance_type },
                     {
-                      label: "Public IP / Ingress URL",
+                      label: "Public IPv4 (simulated RFC 5737)",
+                      value: inst.public_ip ? <AwsCopyableValue value={inst.public_ip} copyLabel="Public IP" /> : "—",
+                    },
+                    {
+                      label: "Host Ingress URL",
                       value: inst.public_ip ? (
-                        <AwsCopyableValue value={inst.public_ip} copyLabel="Public IP">
+                        <AwsCopyableValue
+                          value={`http://${inst.public_ip.replaceAll(".", "-")}.ingress.localhost:8080`}
+                          copyLabel="Host Ingress URL"
+                        >
                           <a href={`http://${inst.public_ip.replaceAll(".", "-")}.ingress.localhost:8080`} target="_blank" rel="noreferrer">
-                            {inst.public_ip}
+                            {`http://${inst.public_ip.replaceAll(".", "-")}.ingress.localhost:8080`}
                           </a>
                         </AwsCopyableValue>
                       ) : "—",
@@ -784,7 +792,13 @@ export function EC2Page({
                     { label: "Subnet ID", value: <AwsCopyableValue value={inst.subnet_id} copyLabel="Subnet ID" /> },
                     { label: "Availability Zone", value: inst.availability_zone || "—" },
                     { label: "Private IPv4 address", value: <AwsCopyableValue value={inst.private_ip} copyLabel="Private IP" /> },
-                    { label: "Public IPv4 address", value: <AwsCopyableValue value={inst.public_ip} copyLabel="Public IP" /> },
+                    { label: "Public IPv4 address", value: <AwsCopyableValue value={inst.public_ip} copyLabel="Private/Public IP" /> },
+                    {
+                      label: "Local ingress (use -p<PORT> for custom ports)",
+                      value: inst.public_ip ? (
+                        <AwsCopyableValue value={`http://${inst.public_ip.replaceAll(".", "-")}.ingress.localhost:8080`} copyLabel="Local ingress URL" />
+                      ) : "—",
+                    },
                   ]}
                 />
               ),

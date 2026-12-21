@@ -38,6 +38,7 @@ type ContainerSpec struct {
 	MemoryBytes int64
 	PidsLimit    int64
 	ExtraHosts   []string
+	Sysctls      map[string]string
 	PortBindings map[string]string // containerPort (e.g. "5432/tcp") -> hostAddr ("127.0.0.1:15432")
 }
 
@@ -177,6 +178,9 @@ func (c *MobyClient) RunContainer(ctx context.Context, spec ContainerSpec) (stri
 	}
 	if len(spec.DNS) > 0 {
 		hostCfg["Dns"] = spec.DNS
+	}
+	if len(spec.Sysctls) > 0 {
+		hostCfg["Sysctls"] = spec.Sysctls
 	}
 	if spec.CPUs > 0 {
 		hostCfg["NanoCpus"] = int64(spec.CPUs * 1e9)

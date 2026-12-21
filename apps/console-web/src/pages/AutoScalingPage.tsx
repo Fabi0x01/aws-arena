@@ -476,7 +476,7 @@ export function AutoScalingPage() {
                   onChange={({ detail }) => setLtImage(detail.selectedOption.value || "ami-arena-al2023")}
                   options={[
                     { value: "ami-arena-al2023", label: "Amazon Linux 2023 (ami-arena-al2023)" },
-                    { value: "ami-arena-ubuntu", label: "Ubuntu 24.04 (ami-arena-ubuntu)" },
+                    { value: "ami-arena-ubuntu2404", label: "Ubuntu 24.04 (ami-arena-ubuntu2404)" },
                   ]}
                 />
               </FormField>

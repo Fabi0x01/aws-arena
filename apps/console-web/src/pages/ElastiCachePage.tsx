@@ -374,7 +374,7 @@ export function ElastiCachePage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTargets, setDeleteTargets] = useState<CacheClusterRow[] | null>(null);
   const [clusterId, setClusterId] = useState("");
-  const [engine, setEngine] = useState("redis");
+  const [engine, setEngine] = useState("valkey");
   const [modNodes, setModNodes] = useState("2");
   const [snapName, setSnapName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -401,8 +401,12 @@ export function ElastiCachePage() {
       clearSplitPanel();
       return;
     }
-    const endpoint = c.Address ? `${c.Address}:${c.Port || "6379"}` : "—";
-    const cliCmd = `redis-cli -h ${c.Address || "127.0.0.1"} -p ${c.Port || "6379"} ping`;
+    const isMemcached = (c.Engine || "").toLowerCase() === "memcached";
+    const defaultPort = isMemcached ? "11211" : "6379";
+    const endpoint = c.Address ? `${c.Address}:${c.Port || defaultPort}` : "—";
+    const cliCmd = isMemcached
+      ? `nc ${c.Address || "127.0.0.1"} ${c.Port || defaultPort}`
+      : `${(c.Engine || "").toLowerCase() === "valkey" ? "valkey-cli" : "redis-cli"} -h ${c.Address || "127.0.0.1"} -p ${c.Port || defaultPort} ping`;
 
     setSplitPanel({
       header: `Cache cluster: ${c.CacheClusterId}`,
@@ -424,7 +428,7 @@ export function ElastiCachePage() {
                       { label: "Endpoint", value: <AwsCopyableValue value={endpoint !== "—" ? endpoint : undefined} copyLabel="Endpoint" /> },
                     ]}
                   />
-                  <FormField label="CLI connection helper">
+                  <FormField label="CLI connection helper" description="VPC-internal endpoint: reachable from containers inside the VPC (or attach a TCP proxy on the Proxies tab for host access).">
                     <AwsCopyableValue value={cliCmd} copyLabel="CLI command" />
                   </FormField>
                 </SpaceBetween>
@@ -505,7 +509,7 @@ export function ElastiCachePage() {
             <KeyValuePairs
               items={[
                 { label: "Cluster ID", value: clusterId.trim() || "—" },
-                { label: "Engine", value: engine === "valkey" ? "Valkey" : "Redis" },
+                { label: "Engine", value: engine === "valkey" ? "Valkey" : engine === "memcached" ? "Memcached" : "Redis OSS" },
                 { label: "Node type", value: "cache.t3.micro" },
                 { label: "Region", value: activeRegion },
               ]}
@@ -516,11 +520,12 @@ export function ElastiCachePage() {
         <Container header={<Header variant="h2">Cache engine</Header>}>
           <Tiles
             value={engine}
-            onChange={({ detail }) => setEngine(detail.value || "redis")}
-            columns={2}
+            onChange={({ detail }) => setEngine(detail.value || "valkey")}
+            columns={3}
             items={[
+              { value: "valkey", label: "Valkey", description: "High-performance open source key-value datastore (default)." },
               { value: "redis", label: "Redis OSS", description: "Compatible with Redis OSS clients and tooling." },
-              { value: "valkey", label: "Valkey", description: "High-performance open source key-value datastore." },
+              { value: "memcached", label: "Memcached", description: "Distributed in-memory object caching system." },
             ]}
           />
         </Container>

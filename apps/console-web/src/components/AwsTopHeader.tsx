@@ -14,9 +14,7 @@ import {
 } from "../api";
 import { formatAccountId } from "../awsClient";
 import { useConsole } from "../context/ConsoleContext";
-import { useConsoleEvents } from "../hooks/useConsoleEvents";
 import {
-  ActivitySvg,
   BellSvg,
   ChevronDownSvg,
   GlobeSvg,
@@ -111,13 +109,6 @@ export function AwsTopHeader({
     notifyError,
   } = useConsole();
   const qc = useQueryClient();
-  const {
-    status: sseStatus,
-    unreadDeniedCount,
-    drawerOpen: activityOpen,
-    setDrawerOpen: setActivityOpen,
-    resetUnreadDenied,
-  } = useConsoleEvents();
 
   const [megaOpen, setMegaOpen] = useState(false);
   const [activeCat, setActiveCat] = useState<string>("All");
@@ -735,34 +726,6 @@ export function AwsTopHeader({
           >
             <TerminalSvg />
             <span>CloudShell</span>
-          </button>
-
-          <button
-            type="button"
-            className={`aws-bar-btn ${activityOpen ? "active" : ""}`}
-            title={`Live Activity (${sseStatus})`}
-            aria-label="Activity"
-            aria-pressed={activityOpen}
-            onClick={() => {
-              const next = !activityOpen;
-              setActivityOpen(next);
-              if (next) resetUnreadDenied();
-            }}
-          >
-            <span className="aws-activity-btn-icon">
-              <ActivitySvg />
-              <span
-                className={`aws-sse-dot ${sseStatus}`}
-                aria-hidden="true"
-                data-testid="activity-sse-dot"
-              />
-            </span>
-            <span>Activity</span>
-            {unreadDeniedCount > 0 && (
-              <span className="aws-badge-dot" data-testid="activity-denied-badge">
-                {unreadDeniedCount}
-              </span>
-            )}
           </button>
 
           <div className="aws-popover-anchor">

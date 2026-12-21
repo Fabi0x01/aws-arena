@@ -179,7 +179,7 @@ export function EKSPage() {
   const [createOpen, setCreateOpen] = useState(false);
 
   const [updClusterOpen, setUpdClusterOpen] = useState(false);
-  const [updVersion, setUpdVersion] = useState("1.32");
+  const [updVersion, setUpdVersion] = useState("1.35");
   const [updPubAccess, setUpdPubAccess] = useState(true);
   const [updPrivAccess, setUpdPrivAccess] = useState(false);
 
@@ -191,7 +191,7 @@ export function EKSPage() {
   const [ngMin, setNgMin] = useState("1");
   const [ngDes, setNgDes] = useState("1");
   const [ngMax, setNgMax] = useState("2");
-  const [ngVer, setNgVer] = useState("1.32");
+  const [ngVer, setNgVer] = useState("1.35");
 
   const [addonOpen, setAddonOpen] = useState(false);
   const [addonName, setAddonName] = useState("coredns");
@@ -564,7 +564,7 @@ export function EKSPage() {
                   disabled={clusterCol.selectedItems.length === 0 || busy}
                   onItemClick={({ detail }) => {
                     if (detail.id === "update" && activeCluster) {
-                      setUpdVersion(activeCluster.version || "1.32");
+                      setUpdVersion(activeCluster.version || "1.35");
                       setUpdPubAccess(activeCluster.resourcesVpcConfig?.endpointPublicAccess !== false);
                       setUpdPrivAccess(Boolean(activeCluster.resourcesVpcConfig?.endpointPrivateAccess));
                       setUpdClusterOpen(true);
@@ -628,7 +628,7 @@ export function EKSPage() {
                       <Button onClick={handleDownloadKubeconfig}>Download kubeconfig</Button>
                       <Button
                         onClick={() => {
-                          setUpdVersion(activeCluster.version || "1.32");
+                          setUpdVersion(activeCluster.version || "1.35");
                           setUpdPubAccess(activeCluster.resourcesVpcConfig?.endpointPublicAccess !== false);
                           setUpdPrivAccess(Boolean(activeCluster.resourcesVpcConfig?.endpointPrivateAccess));
                           setUpdClusterOpen(true);
@@ -663,7 +663,7 @@ export function EKSPage() {
                                 setNgMin(String(n.scalingConfig?.minSize ?? 1));
                                 setNgDes(String(n.scalingConfig?.desiredSize ?? 1));
                                 setNgMax(String(n.scalingConfig?.maxSize ?? 2));
-                                setNgVer(n.version || activeCluster.version || "1.32");
+                                setNgVer(n.version || activeCluster.version || "1.35");
                               }}
                             >
                               Edit

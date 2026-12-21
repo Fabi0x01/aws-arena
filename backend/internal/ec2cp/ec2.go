@@ -88,8 +88,11 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 			ltVer = ver
 		}
 
-		// 3. Resolve SubnetId (fall back to default VPC's subnet in (sid, acct, reg)).
+		// 3. Resolve SubnetId (also check NetworkInterface.1.SubnetId used by AWS CLI --associate-public-ip-address).
 		subID := strings.TrimSpace(f.Get("SubnetId"))
+		if subID == "" {
+			subID = strings.TrimSpace(f.Get("NetworkInterface.1.SubnetId"))
+		}
 		var sub Subnet
 		if subID == "" {
 			allVPCs, _ := ListTypedByAccount[VPC](ctx, s.store, sid, acct, "vpc")
@@ -183,6 +186,15 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 				sgCandidates = append(sgCandidates, sgID)
 			}
 		}
+		if len(sgCandidates) == 0 {
+			for i := 1; i <= 10; i++ {
+				if sgID := f.Get(fmt.Sprintf("NetworkInterface.1.SecurityGroupId.%d", i)); sgID != "" {
+					sgCandidates = append(sgCandidates, sgID)
+				} else if sgID := f.Get(fmt.Sprintf("NetworkInterface.1.Groups.%d", i)); sgID != "" {
+					sgCandidates = append(sgCandidates, sgID)
+				}
+			}
+		}
 		if len(sgCandidates) == 0 && ltVer != nil && len(ltVer.SecurityGroupIDs) > 0 {
 			sgCandidates = append(sgCandidates, ltVer.SecurityGroupIDs...)
 		}
@@ -247,7 +259,7 @@ func (s *Service) handleInstances(w http.ResponseWriter, r *http.Request, p *gat
 		volRemoveHook := s.volumeRemoveHook
 		s.mu.Unlock()
 
-		wantPub := f.Get("AssociatePublicIpAddress") == "true" || sub.MapPublicIPOnLaunch
+		wantPub := f.Get("AssociatePublicIpAddress") == "true" || f.Get("NetworkInterface.1.AssociatePublicIpAddress") == "true" || sub.MapPublicIPOnLaunch
 		usedPriv := s.store.UsedSubnetIPs(ctx, sid, subID)
 		usedPub := map[string]bool{}
 		if wantPub {

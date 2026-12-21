@@ -91,6 +91,13 @@ func (r *Reconciler) reconcileVPCs(
 			Network: firstNet,
 			IP:      vpcSubs[0].RouterIP,
 			CapAdd:  []string{"NET_ADMIN"},
+			Sysctls: map[string]string{
+				"net.ipv4.ip_forward":                "1",
+				"net.ipv4.conf.all.rp_filter":        "0",
+				"net.ipv4.conf.default.rp_filter":    "0",
+				"net.ipv4.conf.all.send_redirects":   "0",
+				"net.ipv4.conf.default.send_redirects": "0",
+			},
 			Env: []string{
 				"ARENA_TUNNEL_TOKEN=" + tunnelTok,
 				"ARENA_VPC_ID=" + v.ID,
@@ -243,6 +250,22 @@ func (r *Reconciler) reconcileVPCs(
 		}
 		natCmd := buildNATScriptWithExtra(v.CidrBlock, spokeCIDRs, hasValidNAT, gwHost)
 		_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", natCmd})
+
+		var pubMappings []publicIPMapping
+		for _, inst := range insts {
+			if inst.VpcID != v.ID || inst.State != "running" || inst.PublicIP == "" || inst.PrivateIP == "" {
+				continue
+			}
+			inPubSub := hasIGW && subnetHasIGWDefaultRoute(v.ID, inst.SubnetID, rtbs, vpcIGWIDs)
+			pubMappings = append(pubMappings, publicIPMapping{
+				PublicIP:       inst.PublicIP,
+				PrivateIP:      inst.PrivateIP,
+				InPublicSubnet: inPubSub,
+			})
+		}
+		sort.Slice(pubMappings, func(i, j int) bool { return pubMappings[i].PublicIP < pubMappings[j].PublicIP })
+		pubCmd := buildPublicIPScript(v.CidrBlock, pubMappings, !airGapped && hasIGW, gwHost)
+		_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", pubCmd})
 
 		// Configure Gateway & Interface VPC Endpoints, private DNS, SG rules, and vpc-agent JSON config.
 		vpceScript, _ := r.buildVPCEScript(v, vpcSubs, rtbs, vpces, sgs, sgMembers)
@@ -400,6 +423,61 @@ if [ -n "$EGRESS_IF" ] && [ "$EGRESS_IF" != "lo" ] && [ "$EGRESS_IF" != "$MGMT_I
   nft delete table ip arena_nat 2>/dev/null || true
 fi
 `, gwHost, rules.String())
+}
+
+type publicIPMapping struct {
+	PublicIP       string
+	PrivateIP      string
+	InPublicSubnet bool
+}
+
+// buildPublicIPScript configures an independent nftables table (ip arena_public_ip) so:
+//   - Simulated EC2 Public IPs (e.g. 203.0.113.x / 198.51.100.x) DNAT to PrivateIP inside the VPC
+//     with hairpin SNAT for intra-VPC traffic.
+//   - Public-IP EC2 instances in subnets with a default route to an IGW receive direct egress
+//     masquerade without requiring a NAT Gateway (private subnets remain isolated).
+func buildPublicIPScript(vpcCIDR string, mappings []publicIPMapping, allowIGWEgress bool, gwHost string) string {
+	var valid []publicIPMapping
+	for _, m := range mappings {
+		if a, err := netip.ParseAddr(m.PublicIP); err != nil || !a.Is4() {
+			continue
+		}
+		if a, err := netip.ParseAddr(m.PrivateIP); err != nil || !a.Is4() {
+			continue
+		}
+		valid = append(valid, m)
+	}
+	if len(valid) == 0 || ec2cp.ValidateCIDR(vpcCIDR) != nil {
+		return "nft delete table ip arena_public_ip 2>/dev/null || true"
+	}
+	if gwHost == "" || !safeGWHostRe.MatchString(gwHost) {
+		gwHost = "aws-arena-core"
+	}
+	var preRules, postRules, egressRules strings.Builder
+	for _, m := range valid {
+		fmt.Fprintf(&preRules, "nft add rule ip arena_public_ip prerouting ip daddr %s dnat to %s\n", m.PublicIP, m.PrivateIP)
+		fmt.Fprintf(&postRules, "nft add rule ip arena_public_ip postrouting ip saddr %s ip daddr %s masquerade\n", vpcCIDR, m.PrivateIP)
+		if allowIGWEgress && m.InPublicSubnet {
+			fmt.Fprintf(&egressRules, "  nft add rule ip arena_public_ip postrouting oifname \"$EGRESS_IF\" ip saddr %s/32 masquerade\n", m.PrivateIP)
+		}
+	}
+	egressBlock := ""
+	if egressRules.Len() > 0 {
+		egressBlock = fmt.Sprintf(`MGMT_IP=$(getent hosts %s 2>/dev/null | awk '{print $1; exit}' || true)
+MGMT_IF=""
+if [ -n "$MGMT_IP" ]; then
+  MGMT_IF=$(ip -4 route get "$MGMT_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)
+fi
+EGRESS_IF=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)
+if [ -n "$EGRESS_IF" ] && [ "$EGRESS_IF" != "lo" ] && [ "$EGRESS_IF" != "$MGMT_IF" ]; then
+%sfi
+`, gwHost, egressRules.String())
+	}
+	return fmt.Sprintf(`nft add table ip arena_public_ip 2>/dev/null || true
+nft flush table ip arena_public_ip
+nft add chain ip arena_public_ip prerouting '{ type nat hook prerouting priority -100 ; }'
+nft add chain ip arena_public_ip postrouting '{ type nat hook postrouting priority 100 ; }'
+%s%s%s`, preRules.String(), postRules.String(), egressBlock)
 }
 
 func (r *Reconciler) reconcilePeerings(

@@ -356,24 +356,35 @@ func (s *CodeBuildService) StartBuildSyncOrAsync(ctx context.Context, sid, acct,
 					script := strings.Join(pDef.Commands, "\n")
 					if s.docker != nil && proj.Environment != nil {
 						if img, ok := proj.Environment["image"].(string); ok && img != "" && !strings.HasPrefix(img, "aws/codebuild/") {
-							cid, rErr := s.docker.RunContainer(runCtx, dockerctl.ContainerSpec{
-								Name:  "aws-arena-cb-" + randID(6),
-								Image: img,
-								Cmd:   []string{"sh", "-c", script},
-								Binds: []string{workDir + ":/src"},
-								Labels: map[string]string{
-									"aws-arena.session": sid,
-									"aws-arena.role":    "codebuild",
-								},
-							})
-							if rErr != nil {
+							var pErr error
+							if !s.docker.ImageExists(runCtx, img) {
+								pullCtx, cancel := context.WithTimeout(context.WithoutCancel(runCtx), 5*time.Minute)
+								pErr = s.docker.PullImage(pullCtx, img, "")
+								cancel()
+							}
+							if pErr != nil {
 								phStatus = "FAILED"
-								logBuf.WriteString("docker run error: " + rErr.Error() + "\n")
+								logBuf.WriteString("docker pull error: " + pErr.Error() + "\n")
 							} else {
-								time.Sleep(300 * time.Millisecond)
-								out, _ := s.docker.ContainerLogs(runCtx, cid, 200)
-								logBuf.WriteString(out + "\n")
-								_ = s.docker.StopRemoveContainer(context.Background(), cid)
+								cid, rErr := s.docker.RunContainer(runCtx, dockerctl.ContainerSpec{
+									Name:  "aws-arena-cb-" + randID(6),
+									Image: img,
+									Cmd:   []string{"sh", "-c", script},
+									Binds: []string{workDir + ":/src"},
+									Labels: map[string]string{
+										"aws-arena.session": sid,
+										"aws-arena.role":    "codebuild",
+									},
+								})
+								if rErr != nil {
+									phStatus = "FAILED"
+									logBuf.WriteString("docker run error: " + rErr.Error() + "\n")
+								} else {
+									time.Sleep(300 * time.Millisecond)
+									out, _ := s.docker.ContainerLogs(runCtx, cid, 200)
+									logBuf.WriteString(out + "\n")
+									_ = s.docker.StopRemoveContainer(context.Background(), cid)
+								}
 							}
 						} else {
 							phStatus, logBuf = runLocalPhase(runCtx, workDir, bs.Env.Variables, script, logBuf)

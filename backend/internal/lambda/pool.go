@@ -487,10 +487,19 @@ func (p *Pool) ensureWithLayers(ctx context.Context, sid string, fn FunctionConf
 	if mem < 128 {
 		mem = 128
 	}
+	img := p.imageFor(fn)
+	if !p.docker.ImageExists(ctx, img) {
+		pullCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+		err := p.docker.PullImage(pullCtx, img, "")
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("pull lambda image %s: %w", img, err)
+		}
+	}
 	name := fmt.Sprintf("aws-arena-lambda-%s-%s", sid, shortRand(4))
 	cid, err := p.docker.RunContainer(ctx, dockerctl.ContainerSpec{
 		Name:        name,
-		Image:       p.imageFor(fn),
+		Image:       img,
 		Network:     network,
 		IP:          ip,
 		DNS:         dns,

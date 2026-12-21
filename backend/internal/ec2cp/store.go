@@ -7,13 +7,25 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 )
 
 type Store struct {
-	db *db.Store
+	db               *db.Store
+	mu               sync.RWMutex
+	extraIPProviders []func(ctx context.Context, sessionID, subnetID string) []string
+}
+
+func (s *Store) AddExtraIPsProvider(fn func(ctx context.Context, sessionID, subnetID string) []string) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.extraIPProviders = append(s.extraIPProviders, fn)
+	s.mu.Unlock()
 }
 
 func NewStore(d *db.Store) *Store {
@@ -179,6 +191,16 @@ func (s *Store) UsedSubnetIPs(ctx context.Context, sessionID, subnetID string) m
 			}
 			if json.Unmarshal(r, &mt) == nil && mt.SubnetId == subnetID && mt.IpAddress != "" {
 				used[mt.IpAddress] = true
+			}
+		}
+	}
+	s.mu.RLock()
+	providers := append([]func(context.Context, string, string) []string(nil), s.extraIPProviders...)
+	s.mu.RUnlock()
+	for _, fn := range providers {
+		for _, ip := range fn(ctx, sessionID, subnetID) {
+			if ip != "" {
+				used[ip] = true
 			}
 		}
 	}

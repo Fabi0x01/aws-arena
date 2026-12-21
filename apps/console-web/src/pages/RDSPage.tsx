@@ -19,6 +19,7 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Tiles from "@cloudscape-design/components/tiles";
+import Toggle from "@cloudscape-design/components/toggle";
 import {
   attachTCPProxy,
   fetchDataOverview,
@@ -44,9 +45,13 @@ import { useVPCOverview } from "./VPCPage";
 interface DBInstanceRow {
   DBInstanceIdentifier?: string;
   Engine?: string;
+  EngineVersion?: string;
   DBInstanceStatus?: string;
+  MasterUsername?: string;
+  PubliclyAccessible?: string | boolean;
   Address?: string;
   Port?: number | string;
+  LocalPort?: number | string;
 }
 
 interface RDSSnapshotRow {
@@ -315,7 +320,7 @@ function RDSGroupsView() {
 
   const [pgOpen, setPgOpen] = useState(false);
   const [pgName, setPgName] = useState("");
-  const [pgFamily, setPgFamily] = useState("postgres15");
+  const [pgFamily, setPgFamily] = useState("postgres16");
   const [pgDesc, setPgDesc] = useState("Arena parameter group");
   const [sgOpen, setSgOpen] = useState(false);
   const [sgName, setSgName] = useState("");
@@ -505,7 +510,7 @@ function RDSGroupsView() {
       >
         <SpaceBetween size="m">
           <FormField label="Name"><Input value={pgName} onChange={({ detail }) => setPgName(detail.value)} placeholder="app-pg15" /></FormField>
-          <FormField label="Family"><Select selectedOption={{ value: pgFamily, label: pgFamily }} onChange={({ detail }) => setPgFamily(detail.selectedOption.value || "postgres15")} options={[{ value: "postgres15", label: "postgres15" }, { value: "postgres16", label: "postgres16" }, { value: "mysql8.0", label: "mysql8.0" }]} /></FormField>
+          <FormField label="Family"><Select selectedOption={{ value: pgFamily, label: pgFamily }} onChange={({ detail }) => setPgFamily(detail.selectedOption.value || "postgres16")} options={[{ value: "postgres17", label: "postgres17" }, { value: "postgres16", label: "postgres16" }, { value: "postgres15", label: "postgres15" }, { value: "mysql8.4", label: "mysql8.4" }, { value: "mysql8.0", label: "mysql8.0" }, { value: "mariadb11.4", label: "mariadb11.4" }]} /></FormField>
           <FormField label="Description"><Input value={pgDesc} onChange={({ detail }) => setPgDesc(detail.value)} /></FormField>
         </SpaceBetween>
       </Modal>
@@ -625,6 +630,8 @@ export function RDSPage() {
   const [deleteTargets, setDeleteTargets] = useState<DBInstanceRow[] | null>(null);
   const [dbId, setDbId] = useState("");
   const [engine, setEngine] = useState("postgres");
+  const [engineVersion, setEngineVersion] = useState("16.8");
+  const [publiclyAccessible, setPubliclyAccessible] = useState(true);
   const [user, setUser] = useState("admin");
   const [pass, setPass] = useState("ArenaPass123!");
   const [modClass, setModClass] = useState("db.t3.small");
@@ -670,10 +677,15 @@ export function RDSPage() {
       clearSplitPanel();
       return;
     }
-    const endpoint = db.Address ? `${db.Address}:${db.Port || (db.Engine === "mysql" ? "3306" : "5432")}` : "—";
-    const sqlCmd = db.Engine === "mysql"
-      ? `mysql -h ${db.Address || "127.0.0.1"} -P ${db.Port || "3306"} -u admin -p`
-      : `psql -h ${db.Address || "127.0.0.1"} -p ${db.Port || "5432"} -U admin postgres`;
+    const isMySQLFamily = (db.Engine || "").toLowerCase().includes("mysql") || (db.Engine || "").toLowerCase().includes("mariadb");
+    const dbUser = db.MasterUsername || "admin";
+    const endpoint = db.Address ? `${db.Address}:${db.Port || (isMySQLFamily ? "3306" : "5432")}` : "—";
+    const localPort = db.LocalPort ? String(db.LocalPort) : "";
+    const hostForCmd = localPort ? "127.0.0.1" : (db.Address || "127.0.0.1");
+    const portForCmd = localPort || String(db.Port || (isMySQLFamily ? "3306" : "5432"));
+    const sqlCmd = isMySQLFamily
+      ? `mysql -h ${hostForCmd} -P ${portForCmd} -u ${dbUser} -p`
+      : `psql -h ${hostForCmd} -p ${portForCmd} -U ${dbUser} postgres`;
 
     setSplitPanel({
       header: `DB instance: ${db.DBInstanceIdentifier}`,
@@ -690,12 +702,16 @@ export function RDSPage() {
                   <KeyValuePairs
                     columns={3}
                     items={[
-                      { label: "Engine", value: db.Engine || "—" },
+                      { label: "Engine", value: `${db.Engine || "—"}${db.EngineVersion ? ` ${db.EngineVersion}` : ""}` },
                       { label: "Status", value: <StatusIndicator type="success">{db.DBInstanceStatus || "available"}</StatusIndicator> },
-                      { label: "Endpoint", value: <AwsCopyableValue value={endpoint !== "—" ? endpoint : undefined} copyLabel="Endpoint" /> },
+                      { label: "VPC Endpoint", value: <AwsCopyableValue value={endpoint !== "—" ? endpoint : undefined} copyLabel="Endpoint" /> },
+                      { label: "Host access", value: localPort ? <AwsCopyableValue value={`127.0.0.1:${localPort}`} copyLabel="Host endpoint" /> : "VPC-only (private)" },
                     ]}
                   />
-                  <FormField label="Connection helper">
+                  <FormField
+                    label="Connection helper"
+                    description={localPort ? "Connects directly from your host via the published local port." : "Private instance: run this command from inside the VPC (EC2 Connect / CloudShell)."}
+                  >
                     <AwsCopyableValue value={sqlCmd} copyLabel="Connection command" />
                   </FormField>
                 </SpaceBetween>
@@ -842,6 +858,8 @@ export function RDSPage() {
                 DBInstanceIdentifier: dbId.trim(),
                 DBInstanceClass: "db.t3.micro",
                 Engine: engine,
+                EngineVersion: engineVersion,
+                PubliclyAccessible: publiclyAccessible,
                 MasterUsername: user,
                 MasterUserPassword: pass,
                 AllocatedStorage: 20,
@@ -856,7 +874,8 @@ export function RDSPage() {
             <KeyValuePairs
               items={[
                 { label: "DB identifier", value: dbId.trim() || "—" },
-                { label: "Engine", value: engine === "mysql" ? "MySQL" : "PostgreSQL" },
+                { label: "Engine", value: `${engine === "mysql" ? "MySQL" : engine === "mariadb" ? "MariaDB" : "PostgreSQL"} ${engineVersion}` },
+                { label: "Public access", value: publiclyAccessible ? "Yes (127.0.0.1 local port)" : "No (VPC-only)" },
                 { label: "Instance class", value: "db.t3.micro" },
                 { label: "Storage", value: "20 GiB gp3" },
                 { label: "Region", value: activeRegion },
@@ -866,17 +885,49 @@ export function RDSPage() {
         }
       >
         <Container header={<Header variant="h2">Engine options</Header>}>
-          <FormField label="Engine type">
-            <Tiles
-              value={engine}
-              onChange={({ detail }) => setEngine(detail.value || "postgres")}
-              columns={2}
-              items={[
-                { value: "postgres", label: "PostgreSQL", description: "Open source object-relational database system." },
-                { value: "mysql", label: "MySQL", description: "Popular open source relational database." },
-              ]}
-            />
-          </FormField>
+          <SpaceBetween size="m">
+            <FormField label="Engine type">
+              <Tiles
+                value={engine}
+                onChange={({ detail }) => {
+                  const next = detail.value || "postgres";
+                  setEngine(next);
+                  setEngineVersion(next === "mysql" ? "8.0.41" : next === "mariadb" ? "11.4.5" : "16.8");
+                }}
+                columns={3}
+                items={[
+                  { value: "postgres", label: "PostgreSQL", description: "Open source object-relational database system." },
+                  { value: "mysql", label: "MySQL", description: "Popular open source relational database." },
+                  { value: "mariadb", label: "MariaDB", description: "Community-developed MySQL-compatible database." },
+                ]}
+              />
+            </FormField>
+            <FormField label="Engine version">
+              <Select
+                selectedOption={{ value: engineVersion, label: engineVersion }}
+                onChange={({ detail }) => setEngineVersion(detail.selectedOption.value || "16.8")}
+                options={
+                  engine === "mysql"
+                    ? [
+                        { value: "8.0.41", label: "8.0.41 (mysql:8.0)" },
+                        { value: "8.4.4", label: "8.4.4 (mysql:8.4)" },
+                      ]
+                    : engine === "mariadb"
+                      ? [{ value: "11.4.5", label: "11.4.5 (mariadb:11)" }]
+                      : [
+                          { value: "17.4", label: "17.4 (postgres:17-alpine)" },
+                          { value: "16.8", label: "16.8 (postgres:16-alpine)" },
+                          { value: "15.10", label: "15.10 (postgres:15-alpine)" },
+                        ]
+                }
+              />
+            </FormField>
+            <FormField label="Connectivity">
+              <Toggle checked={publiclyAccessible} onChange={({ detail }) => setPubliclyAccessible(detail.checked)}>
+                Publicly accessible (binds a local 127.0.0.1 port for direct host psql/mysql access)
+              </Toggle>
+            </FormField>
+          </SpaceBetween>
         </Container>
         <Container header={<Header variant="h2">Settings</Header>}>
           <SpaceBetween size="m">

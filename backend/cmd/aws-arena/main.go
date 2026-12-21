@@ -352,11 +352,13 @@ func main() {
 		if internalGW != nil {
 			internalGW.ResetClients()
 		}
-		_ = docker.DisconnectNetwork(ctx, "aws-arena-cs-"+sid, "aws-arena-core")
-		teardownErr := rec.TeardownSession(ctx, sid)
-		_ = auditWriter.Flush(ctx)
-		if !isSessionPersistent(ctx, store, sid) {
-			if err := store.PurgeSessionData(ctx, sid); err != nil {
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+		defer stopCancel()
+		_ = docker.DisconnectNetwork(stopCtx, "aws-arena-cs-"+sid, "aws-arena-core")
+		teardownErr := rec.TeardownSession(stopCtx, sid)
+		_ = auditWriter.Flush(stopCtx)
+		if !isSessionPersistent(stopCtx, store, sid) {
+			if err := store.PurgeSessionData(stopCtx, sid); err != nil {
 				log.Printf("purge session data (%s): %v", sid, err)
 			}
 		}
@@ -414,7 +416,7 @@ func main() {
 	ecsSvc.SetActiveSessionFunc(activeSessionID)
 	elbv2Svc.SetIPTargetResolver(ecsSvc.ResolveIPTarget)
 	eksStore := eks.NewStore(store)
-	eksDriver := eks.NewKindDriver(docker, ec2Store, rec, envOr("ARENA_EKS_NODE_IMAGE", "kindest/node:v1.32.2"), "http://"+envOr("ARENA_INTERNAL_GW", "aws-arena-core:4568"))
+	eksDriver := eks.NewKindDriver(docker, ec2Store, rec, envOr("ARENA_EKS_NODE_IMAGE", "kindest/node:v1.35.0"), "http://"+envOr("ARENA_INTERNAL_GW", "aws-arena-core:4568"))
 	eksSvc = eks.NewService(eksStore, eksDriver, docker, ec2Store, stsSvc)
 	eksSvc.SetIAM(eval)
 	eksSvc.SetActiveSessionFunc(activeSessionID)
@@ -455,6 +457,19 @@ func main() {
 			for k, vs := range mqSvc.ActiveSGMembers(sctx, sid, acctID) {
 				out[k] = append(out[k], vs...)
 			}
+		}
+		return out
+	})
+	ec2Store.AddExtraIPsProvider(func(ictx context.Context, sid, subnetID string) []string {
+		var out []string
+		if rdsSvc != nil {
+			out = append(out, rdsSvc.UsedSubnetIPs(ictx, sid, subnetID)...)
+		}
+		if ecSvc != nil {
+			out = append(out, ecSvc.UsedSubnetIPs(ictx, sid, subnetID)...)
+		}
+		if rsSvc != nil {
+			out = append(out, rsSvc.UsedSubnetIPs(ictx, sid, subnetID)...)
 		}
 		return out
 	})
@@ -2208,7 +2223,12 @@ func main() {
 					inPort = p
 				}
 			}
-			elbv2.NewStreamingReverseProxy(mgmtIP, token, targetIP, port, inProto, inPort).ServeHTTP(w, r)
+			rp := elbv2.NewStreamingReverseProxy(mgmtIP, token, targetIP, port, inProto, inPort)
+			rp.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, err error) {
+				msg := fmt.Sprintf("EC2 target %s:%d unreachable via VPC (%v). Ensure a service is listening on port %d inside the instance (use Connect/CloudShell), Security Group allows inbound TCP %d, and for custom ports use <public-ip-dashed>-p<PORT>.ingress.localhost:8080.", targetIP, port, err, port, port)
+				http.Error(rw, msg, http.StatusBadGateway)
+			}
+			rp.ServeHTTP(w, r)
 		default:
 			if strings.HasPrefix(r.URL.Path, "/eks-oidc/") && eksSvc != nil {
 				eksSvc.OIDCHandler().ServeHTTP(w, r)

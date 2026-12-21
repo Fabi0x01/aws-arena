@@ -264,7 +264,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		ver := req.Version
 		if ver == "" {
-			ver = "1.32"
+			ver = DefaultEKSVersion
 		}
 		if s.isStopped(sid) {
 			writeEKSError(w, http.StatusServiceUnavailable, "ServerException", "session stopped")
@@ -280,6 +280,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			ClusterName:   req.Name,
 			KindName:      kindName,
 			WebhookSecret: webhookSecret,
+			NodeImage:     NodeImageForVersion(ver),
 			SubnetIDs:     req.ResourcesVpcConfig.SubnetIds,
 			SGIDs:         req.ResourcesVpcConfig.SecurityGroupIds,
 		})
@@ -936,13 +937,13 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if ver == "" {
 			switch req.AddonName {
 			case "vpc-cni":
-				ver = "v1.18.3-eksbuild.2"
+				ver = "v1.19.3-eksbuild.1"
 			case "coredns":
-				ver = "v1.11.3-eksbuild.1"
+				ver = "v1.12.1-eksbuild.2"
 			case "kube-proxy":
-				ver = "v1.31.2-eksbuild.2"
+				ver = "v1.35.0-eksbuild.1"
 			case "aws-ebs-csi-driver":
-				ver = "v1.36.0-eksbuild.1"
+				ver = "v1.41.0-eksbuild.1"
 			default:
 				ver = "v1.0.0-eksbuild.1"
 			}
