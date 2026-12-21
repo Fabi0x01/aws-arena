@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
@@ -13,7 +13,12 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import { awsJson } from "../awsClient";
 import { AccessDeniedAlert } from "./AccessDeniedAlert";
-import { useResourceCollection } from "./ResourceTable";
+import {
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "./aws";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
@@ -52,15 +57,68 @@ export function Route53ResolverPanel() {
     queryFn: () => awsJson<{ ResolverRules?: ResolverRule[] }>("route53resolver", "Route53Resolver", "ListResolverRules", {}, "1.1", activeRegion),
   });
 
-  const epCol = useResourceCollection({
+  const epColumns = useMemo<AwsColumnDef<ResolverEndpoint>[]>(
+    () => [
+      { id: "id", header: "ID", alwaysVisible: true, sortValue: (e) => e.Id || "", cell: (e) => <AwsCopyableValue value={e.Id} copyLabel="Endpoint ID" /> },
+      { id: "name", header: "Name", sortValue: (e) => e.Name || "", cell: (e) => e.Name || "—" },
+      { id: "dir", header: "Direction", sortValue: (e) => e.Direction || "", cell: (e) => e.Direction || "—" },
+      { id: "vpc", header: "VPC", sortValue: (e) => e.HostVPCId || "", cell: (e) => <AwsCopyableValue value={e.HostVPCId} copyLabel="VPC ID" /> },
+      { id: "status", header: "Status", sortValue: (e) => e.Status || "OPERATIONAL", cell: (e) => <StatusIndicator type="success">{e.Status || "OPERATIONAL"}</StatusIndicator> },
+    ],
+    [],
+  );
+
+  const ruleColumns = useMemo<AwsColumnDef<ResolverRule>[]>(
+    () => [
+      { id: "id", header: "Rule ID", alwaysVisible: true, sortValue: (r) => r.Id || "", cell: (r) => <AwsCopyableValue value={r.Id} copyLabel="Rule ID" /> },
+      { id: "name", header: "Name", sortValue: (r) => r.Name || "", cell: (r) => r.Name || "—" },
+      { id: "domain", header: "Domain", sortValue: (r) => r.DomainName || "", cell: (r) => r.DomainName || "—" },
+      { id: "type", header: "Type", sortValue: (r) => r.RuleType || "", cell: (r) => r.RuleType || "—" },
+    ],
+    [],
+  );
+
+  const epCol = useAwsCollection<ResolverEndpoint>({
     items: epQ.data?.ResolverEndpoints ?? [],
-    filterText: (e) => `${e.Name || ""} ${e.Id || ""} ${e.Direction || ""}`,
+    columnDefinitions: epColumns,
+    trackBy: (e) => e.Id || e.Name || "",
+    storageKey: "route53.resolver.endpoints",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter endpoints",
+    filteringProperties: [
+      { key: "id", propertyLabel: "ID", getValue: (e) => e.Id },
+      { key: "name", propertyLabel: "Name", getValue: (e) => e.Name },
+      { key: "direction", propertyLabel: "Direction", getValue: (e) => e.Direction },
+      { key: "vpc", propertyLabel: "VPC", getValue: (e) => e.HostVPCId },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: epQ.isLoading,
+    emptyTitle: "No Resolver endpoints",
+    emptySubtitle: "No Resolver endpoints found.",
+    tableLabel: "Resolver endpoints",
   });
-  const ruleCol = useResourceCollection({
+  const ruleCol = useAwsCollection<ResolverRule>({
     items: rulesQ.data?.ResolverRules ?? [],
-    filterText: (r) => `${r.Name || ""} ${r.Id || ""} ${r.DomainName || ""}`,
+    columnDefinitions: ruleColumns,
+    trackBy: (r) => r.Id || r.Name || "",
+    storageKey: "route53.resolver.rules",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter rules",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Rule ID", getValue: (r) => r.Id },
+      { key: "name", propertyLabel: "Name", getValue: (r) => r.Name },
+      { key: "domain", propertyLabel: "Domain", getValue: (r) => r.DomainName },
+      { key: "type", propertyLabel: "Type", getValue: (r) => r.RuleType },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: rulesQ.isLoading,
+    emptyTitle: "No Resolver rules",
+    emptySubtitle: "No Resolver rules found.",
+    tableLabel: "Resolver rules",
   });
 
   const [createOpen, setCreateOpen] = useState(false);
@@ -96,6 +154,7 @@ export function Route53ResolverPanel() {
     <SpaceBetween size="l">
       <Header
         variant="h1"
+        info={<AwsInfoLink service="route53" view="resolver" />}
         description="Manage hybrid DNS Resolver endpoints and forwarding rules."
         actions={
           <SpaceBetween direction="horizontal" size="xs">
@@ -117,38 +176,15 @@ export function Route53ResolverPanel() {
       {(epQ.error || rulesQ.error) && <AccessDeniedAlert error={epQ.error || rulesQ.error} />}
 
       <Table
-        header={<Header variant="h2">Resolver endpoints</Header>}
-        loading={epQ.isLoading}
-        items={epCol.pageItems}
-        trackBy="Id"
-        filter={epCol.filterControl("Filter endpoints")}
-        pagination={epCol.paginationControl()}
-        preferences={epCol.preferencesControl()}
-        empty={<Box textAlign="center" color="text-body-secondary">No Resolver endpoints found.</Box>}
-        columnDefinitions={[
-          { id: "id", header: "ID", cell: (e) => e.Id || "—" },
-          { id: "name", header: "Name", cell: (e) => e.Name || "—" },
-          { id: "dir", header: "Direction", cell: (e) => e.Direction || "—" },
-          { id: "vpc", header: "VPC", cell: (e) => e.HostVPCId || "—" },
-          { id: "status", header: "Status", cell: (e) => <StatusIndicator type="success">{e.Status || "OPERATIONAL"}</StatusIndicator> },
-        ]}
+        {...epCol.tableProps}
+        stickyHeader={false}
+        header={<Header variant="h2" counter={epCol.headerCounter}>Resolver endpoints</Header>}
       />
 
       <Table
-        header={<Header variant="h2">Resolver rules</Header>}
-        loading={rulesQ.isLoading}
-        items={ruleCol.pageItems}
-        trackBy="Id"
-        filter={ruleCol.filterControl("Filter rules")}
-        pagination={ruleCol.paginationControl()}
-        preferences={ruleCol.preferencesControl()}
-        empty={<Box textAlign="center" color="text-body-secondary">No Resolver rules found.</Box>}
-        columnDefinitions={[
-          { id: "id", header: "Rule ID", cell: (r) => r.Id || "—" },
-          { id: "name", header: "Name", cell: (r) => r.Name || "—" },
-          { id: "domain", header: "Domain", cell: (r) => r.DomainName || "—" },
-          { id: "type", header: "Type", cell: (r) => r.RuleType || "—" },
-        ]}
+        {...ruleCol.tableProps}
+        stickyHeader={false}
+        header={<Header variant="h2" counter={ruleCol.headerCounter}>Resolver rules</Header>}
       />
 
       {createOpen && (

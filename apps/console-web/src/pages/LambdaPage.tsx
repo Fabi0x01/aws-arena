@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
@@ -38,13 +39,23 @@ import {
   fetchLambdaFunctions,
   fetchLambdaLayers,
   invokeLambdaFunction,
+  type EventSourceMapping,
+  type LambdaFunction,
+  type LambdaLayerSummary,
 } from "../api";
 import { awsRest, prettyJson } from "../awsClient";
 import type { CapabilityManifest } from "../capabilities";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { CodeEditorPanel, inferCodeLanguage } from "../components/CodeEditorPanel";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 import { buildSingleFileZipBase64 } from "../zipUtil";
 import { useVPCOverview } from "./VPCPage";
@@ -236,22 +247,182 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
 
   const functions = listQ.data?.functions ?? [];
   const esms = listQ.data?.event_sources ?? [];
-  const esmCol = useResourceCollection({
-    items: esms,
-    filterText: (e) => `${e.FunctionName} ${e.EventSourceArn} ${e.State}`,
-    resetKey: activeRegion,
-  });
-  const fnCol = useResourceCollection({
-    items: functions,
-    filterText: (f) => `${f.FunctionName} ${f.Runtime} ${f.State || ""}`,
-    resetKey: activeRegion,
-  });
+  const layers = layersQ.data?.layers ?? [];
   const roles = iamQ.data?.roles ?? [];
   const subnets = vpcQ.data?.subnets ?? [];
   const sgs = vpcQ.data?.security_groups ?? [];
 
-  const [selectedName, setSelectedName] = useState<string | null>(null);
+  useLayoutContentType(activeFnName || view === "dashboard" ? "default" : "table");
+
   const [busy, setBusy] = useState(false);
+  const [deleteFnsModal, setDeleteFnsModal] = useState<LambdaFunction[] | null>(null);
+  const [deleteEsmsModal, setDeleteEsmsModal] = useState<EventSourceMapping[] | null>(null);
+
+  const fnColumns = useMemo<AwsColumnDef<LambdaFunction>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Function name",
+        alwaysVisible: true,
+        sortValue: (f) => f.FunctionName,
+        cell: (f) => (
+          <ResourceLabel type="function">
+            <Link
+              href={`#lambda/functions/${encodeURIComponent(f.FunctionName)}`}
+              onFollow={(e) => {
+                e.preventDefault();
+                navigate("lambda", "functions", f.FunctionName);
+              }}
+            >
+              {f.FunctionName}
+            </Link>
+          </ResourceLabel>
+        ),
+      },
+      { id: "rt", header: "Runtime", sortValue: (f) => f.Runtime || "", cell: (f) => f.Runtime },
+      { id: "mem", header: "Memory (MB)", sortValue: (f) => f.MemorySize || 0, cell: (f) => f.MemorySize },
+      { id: "to", header: "Timeout (s)", sortValue: (f) => f.Timeout || 0, cell: (f) => f.Timeout },
+      { id: "st", header: "State", sortValue: (f) => f.State || "Active", cell: (f) => <StatusIndicator type="success">{f.State || "Active"}</StatusIndicator> },
+      {
+        id: "arn",
+        header: "Function ARN",
+        defaultVisible: false,
+        sortValue: (f) => f.FunctionArn || "",
+        cell: (f) => <AwsCopyableValue value={f.FunctionArn} copyLabel="Function ARN" />,
+      },
+    ],
+    [navigate],
+  );
+
+  const fnCol = useAwsCollection<LambdaFunction>({
+    items: functions,
+    columnDefinitions: fnColumns,
+    trackBy: (f) => f.FunctionName,
+    storageKey: "lambda.functions",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Find functions",
+    filteringProperties: [
+      { key: "name", propertyLabel: "FunctionName", getValue: (f) => f.FunctionName },
+      { key: "runtime", propertyLabel: "Runtime", getValue: (f) => f.Runtime },
+      { key: "state", propertyLabel: "State", getValue: (f) => f.State || "Active" },
+      { key: "memory", propertyLabel: "MemorySize", getValue: (f) => f.MemorySize },
+      { key: "timeout", propertyLabel: "Timeout", getValue: (f) => f.Timeout },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: listQ.isLoading,
+    emptyTitle: "No functions",
+    emptySubtitle: "No Lambda functions yet.",
+    emptyAction: (
+      <Button variant="primary" onClick={() => { setFnRole(roles[0]?.arn || ""); setFnName(""); setFnCode(STARTER_PY); setCreateOpen(true); }}>
+        Create function
+      </Button>
+    ),
+    tableLabel: "Lambda functions",
+  });
+
+  const esmColumns = useMemo<AwsColumnDef<EventSourceMapping>[]>(
+    () => [
+      {
+        id: "fn",
+        header: "Function",
+        alwaysVisible: true,
+        sortValue: (e) => e.FunctionName || "",
+        cell: (e) => (
+          <ResourceLabel type="event-source">
+            <Link onFollow={() => navigate("lambda", "functions", e.FunctionName)}>{e.FunctionName}</Link>
+          </ResourceLabel>
+        ),
+      },
+      {
+        id: "src",
+        header: "Event source ARN",
+        sortValue: (e) => e.EventSourceArn || "",
+        cell: (e) => <AwsCopyableValue value={e.EventSourceArn} copyLabel="Event source ARN" />,
+      },
+      { id: "batch", header: "Batch size", sortValue: (e) => e.BatchSize || 0, cell: (e) => e.BatchSize },
+      { id: "st", header: "State", sortValue: (e) => e.State || "", cell: (e) => <StatusIndicator type="success">{e.State}</StatusIndicator> },
+    ],
+    [navigate],
+  );
+
+  const esmCol = useAwsCollection<EventSourceMapping>({
+    items: esms,
+    columnDefinitions: esmColumns,
+    trackBy: (e) => e.UUID || `${e.FunctionName}:${e.EventSourceArn}`,
+    storageKey: "lambda.esm",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter event source mappings",
+    filteringProperties: [
+      { key: "function", propertyLabel: "Function", getValue: (e) => e.FunctionName },
+      { key: "source", propertyLabel: "Event source ARN", getValue: (e) => e.EventSourceArn },
+      { key: "state", propertyLabel: "State", getValue: (e) => e.State },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: listQ.isLoading,
+    emptyTitle: "No event source mappings",
+    emptySubtitle: "No event source mappings yet.",
+    tableLabel: "Event source mappings",
+  });
+
+  const layerColumns = useMemo<AwsColumnDef<LambdaLayerSummary>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Layer name",
+        alwaysVisible: true,
+        sortValue: (l) => l.LayerName,
+        cell: (l) => <Link onFollow={() => layerSelectRef.current?.([l])}>{l.LayerName}</Link>,
+      },
+      {
+        id: "ver",
+        header: "Latest version",
+        sortValue: (l) => l.LatestMatchingVersion?.Version ?? 0,
+        cell: (l) => l.LatestMatchingVersion?.Version ?? "—",
+      },
+      {
+        id: "arn",
+        header: "Version ARN",
+        sortValue: (l) => l.LatestMatchingVersion?.LayerVersionArn || l.LayerArn,
+        cell: (l) => <AwsCopyableValue value={l.LatestMatchingVersion?.LayerVersionArn || l.LayerArn} copyLabel="Layer ARN" />,
+      },
+      {
+        id: "rt",
+        header: "Runtimes",
+        sortValue: (l) => (l.LatestMatchingVersion?.CompatibleRuntimes || []).join(", "),
+        cell: (l) => (l.LatestMatchingVersion?.CompatibleRuntimes || []).join(", ") || "—",
+      },
+    ],
+    [],
+  );
+
+  const layerSelectRef = useRef<((items: readonly LambdaLayerSummary[]) => void) | null>(null);
+  const layersCol = useAwsCollection<LambdaLayerSummary>({
+    items: layers,
+    columnDefinitions: layerColumns,
+    trackBy: (l) => l.LayerName,
+    storageKey: "lambda.layers",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter layers",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Layer name", getValue: (l) => l.LayerName },
+      { key: "runtime", propertyLabel: "Runtime", getValue: (l) => l.LatestMatchingVersion?.CompatibleRuntimes ?? [] },
+      { key: "arn", propertyLabel: "ARN", getValue: (l) => l.LatestMatchingVersion?.LayerVersionArn || l.LayerArn },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: layersQ.isLoading,
+    emptyTitle: "No layers",
+    emptySubtitle: "No Lambda layers yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setLayerName(""); setLayerDesc(""); setLayerOpen(true); }}>Create layer</Button>,
+    tableLabel: "Lambda layers",
+  });
+  layerSelectRef.current = layersCol.setSelectedItems;
+  const selectedLayer = layersCol.selectedItems[0]?.LayerName ?? null;
 
   // Create function modal
   const [createOpen, setCreateOpen] = useState(false);
@@ -345,7 +516,6 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   const [layerDesc, setLayerDesc] = useState("");
   const [layerRuntime, setLayerRuntime] = useState("python3.12");
   const [layerContent, setLayerContent] = useState("# helper module\ndef greet():\n    return 'hello'\n");
-  const [selectedLayer, setSelectedLayer] = useState<string | null>(null);
   const layerVersQ = useQuery({
     queryKey: ["lambda-layer-versions", activeRegion, selectedLayer],
     queryFn: () => awsRest<{ LayerVersions?: Array<{ Version: number; LayerVersionArn: string; Description?: string; CompatibleRuntimes?: string[] }> }>("lambda", "ListLayerVersions", "GET", `/2018-10-31/layers/${encodeURIComponent(selectedLayer!)}/versions`, { region: activeRegion, parseJson: true }),
@@ -353,7 +523,8 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
   });
 
   useEffect(() => {
-    setSelectedLayer(null);
+    layersCol.setSelectedItems([]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion]);
 
   useEffect(() => {
@@ -452,10 +623,11 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
       <SpaceBetween size="l">
         <Header
           variant="h1"
+          info={<AwsInfoLink service="lambda" view="functions" />}
           actions={
             <SpaceBetween direction="horizontal" size="xs">
               <Button onClick={() => navigate("lambda", "functions")}>Back to functions</Button>
-              <Button iconName="refresh" onClick={() => { detailQ.refetch(); logsQ.refetch(); }} />
+              <Button iconName="refresh" ariaLabel="Refresh function" onClick={() => { detailQ.refetch(); logsQ.refetch(); }} />
             </SpaceBetween>
           }
         >
@@ -467,10 +639,13 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
           <KeyValuePairs
             columns={4}
             items={[
-              { label: "Function ARN", value: <CopyToClipboard textToCopy={cfg?.FunctionArn || fn?.FunctionArn || ""} copyButtonText={cfg?.FunctionArn || fn?.FunctionArn || "—"} copySuccessText="Copied" copyErrorText="Failed" variant="inline" /> },
+              { label: "Function ARN", value: <AwsCopyableValue value={cfg?.FunctionArn || fn?.FunctionArn} copyLabel="Function ARN" /> },
               { label: "Runtime", value: cfg?.Runtime || fn?.Runtime || "—" },
               { label: "Triggers (ESM)", value: fnEsms.length },
               { label: "State", value: <StatusIndicator type="success">{fn?.State || "Active"}</StatusIndicator> },
+              ...(fnUrl?.FunctionUrl
+                ? [{ label: "Function URL", value: <AwsCopyableValue value={fnUrl.FunctionUrl} copyLabel="Function URL" /> }]
+                : []),
             ]}
           />
         </Container>
@@ -1253,13 +1428,18 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
       <AccessDeniedAlert error={listQ.error} errors={listQ.data?.errors} />
       {view === "dashboard" && (
         <>
-          <Header variant="h1" actions={<Button variant="primary" onClick={() => { setFnRole(roles[0]?.arn || ""); setCreateOpen(true); }}>Create function</Button>}>
+          <Header
+            variant="h1"
+            info={<AwsInfoLink service="lambda" view="dashboard" />}
+            actions={<Button variant="primary" onClick={() => { setFnRole(roles[0]?.arn || ""); setCreateOpen(true); }}>Create function</Button>}
+          >
             <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Lambda Dashboard</span></span>
           </Header>
           <Container>
-            <ColumnLayout columns={2} variant="text-grid">
+            <ColumnLayout columns={3} variant="text-grid">
               <div><Box variant="awsui-key-label">Functions</Box><Link fontSize="heading-xl" onFollow={() => navigate("lambda", "functions")}>{functions.length}</Link></div>
               <div><Box variant="awsui-key-label">Event source mappings</Box><Link fontSize="heading-xl" onFollow={() => navigate("lambda", "event-sources")}>{esms.length}</Link></div>
+              <div><Box variant="awsui-key-label">Layers</Box><Link fontSize="heading-xl" onFollow={() => navigate("lambda", "layers")}>{layers.length}</Link></div>
             </ColumnLayout>
           </Container>
         </>
@@ -1268,19 +1448,16 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
       {view === "layers" ? (
         <SpaceBetween size="l">
           <Table
-            loading={layersQ.isLoading}
-            items={layersQ.data?.layers ?? []}
-            selectionType="single"
-            selectedItems={(layersQ.data?.layers ?? []).filter((l) => l.LayerName === selectedLayer)}
-            onSelectionChange={({ detail }) => setSelectedLayer(detail.selectedItems[0]?.LayerName || null)}
-            trackBy="LayerName"
+            {...layersCol.tableProps}
+            stickyHeader={false}
             header={
               <Header
                 variant="h1"
-                counter={`(${(layersQ.data?.layers ?? []).length})`}
+                counter={layersCol.headerCounter}
+                info={<AwsInfoLink service="lambda" view="layers" />}
                 actions={
                   <SpaceBetween direction="horizontal" size="xs">
-                    <Button iconName="refresh" onClick={() => layersQ.refetch()} />
+                    <Button iconName="refresh" ariaLabel="Refresh layers" onClick={() => layersQ.refetch()} />
                     <Button variant="primary" onClick={() => { setLayerName(""); setLayerDesc(""); setLayerOpen(true); }}>Create layer</Button>
                   </SpaceBetween>
                 }
@@ -1288,13 +1465,6 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                 <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Layers</span></span>
               </Header>
             }
-            columnDefinitions={[
-              { id: "name", header: "Layer name", cell: (l) => <Link onFollow={() => setSelectedLayer(l.LayerName)}>{l.LayerName}</Link> },
-              { id: "ver", header: "Latest version", cell: (l) => l.LatestMatchingVersion?.Version ?? "—" },
-              { id: "arn", header: "Version ARN", cell: (l) => <span className="aws-mono" style={{ wordBreak: "break-all" }}>{l.LatestMatchingVersion?.LayerVersionArn || l.LayerArn}</span> },
-              { id: "rt", header: "Runtimes", cell: (l) => (l.LatestMatchingVersion?.CompatibleRuntimes || []).join(", ") || "—" },
-            ]}
-            empty={<Box textAlign="center">No Lambda layers yet.</Box>}
           />
           {selectedLayer && (
             <Container header={<Header variant="h2">Versions for {selectedLayer}</Header>}>
@@ -1303,7 +1473,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                 items={layerVersQ.data?.LayerVersions ?? []}
                 columnDefinitions={[
                   { id: "v", header: "Version", cell: (lv) => lv.Version },
-                  { id: "arn", header: "ARN", cell: (lv) => <span className="aws-mono">{lv.LayerVersionArn}</span> },
+                  { id: "arn", header: "ARN", cell: (lv) => <AwsCopyableValue value={lv.LayerVersionArn} copyLabel="Layer Version ARN" /> },
                   { id: "desc", header: "Description", cell: (lv) => lv.Description || "—" },
                   {
                     id: "act",
@@ -1337,43 +1507,59 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
         </SpaceBetween>
       ) : view === "event-sources" ? (
         <Table
-          loading={listQ.isLoading}
-          header={<Header variant="h1" counter={`(${esmCol.filteredItems.length}/${esms.length})`}><span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Event source mappings</span></span></Header>}
-          filter={esmCol.filterControl("Filter event source mappings")}
-          pagination={esmCol.paginationControl()}
-          preferences={esmCol.preferencesControl()}
-          items={esmCol.pageItems}
-          columnDefinitions={[
-            { id: "fn", header: "Function", cell: (e) => <ResourceLabel type="event-source"><Link onFollow={() => navigate("lambda", "functions", e.FunctionName)}>{e.FunctionName}</Link></ResourceLabel> },
-            { id: "src", header: "Event source ARN", cell: (e) => <span className="aws-mono">{e.EventSourceArn}</span> },
-            { id: "batch", header: "Batch size", cell: (e) => e.BatchSize },
-            { id: "st", header: "State", cell: (e) => <StatusIndicator type="success">{e.State}</StatusIndicator> },
-          ]}
-          empty={<Box textAlign="center">No event source mappings yet.</Box>}
-        />
-      ) : (
-        <Table
-          loading={listQ.isLoading}
-          selectionType="single"
-          selectedItems={functions.filter((f) => f.FunctionName === selectedName)}
-          onSelectionChange={({ detail }) => setSelectedName(detail.selectedItems[0]?.FunctionName || null)}
-          trackBy="FunctionName"
-          filter={fnCol.filterControl("Find functions")}
-          pagination={fnCol.paginationControl()}
-          preferences={fnCol.preferencesControl()}
+          {...esmCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${fnCol.filteredItems.length}/${functions.length})`}
+              counter={esmCol.headerCounter}
+              info={<AwsInfoLink service="lambda" view="event-sources" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => listQ.refetch()} />
-                  <Button
-                    disabled={!selectedName}
-                    onClick={() => selectedName && run(`Deleted ${selectedName}`, () => deleteLambdaFunction(selectedName, activeRegion))}
+                  <Button iconName="refresh" ariaLabel="Refresh event sources" onClick={() => listQ.refetch()} />
+                  <ButtonDropdown
+                    disabled={esmCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        setDeleteEsmsModal([...esmCol.selectedItems]);
+                      }
+                    }}
+                    items={[{ id: "delete", text: esmCol.selectedItems.length > 1 ? `Delete (${esmCol.selectedItems.length})` : "Delete" }]}
                   >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
+                </SpaceBetween>
+              }
+            >
+              <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Event source mappings</span></span>
+            </Header>
+          }
+        />
+      ) : (
+        <Table
+          {...fnCol.tableProps}
+          stickyHeader={false}
+          header={
+            <Header
+              variant="h1"
+              counter={fnCol.headerCounter}
+              info={<AwsInfoLink service="lambda" view="functions" />}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" ariaLabel="Refresh functions" onClick={() => listQ.refetch()} />
+                  <ButtonDropdown
+                    disabled={fnCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        setDeleteFnsModal([...fnCol.selectedItems]);
+                      }
+                    }}
+                    items={[
+                      { id: "delete", text: fnCol.selectedItems.length > 1 ? `Delete functions (${fnCol.selectedItems.length})` : "Delete" },
+                    ]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setFnRole(roles[0]?.arn || ""); setFnName(""); setFnCode(STARTER_PY); setCreateOpen(true); }}>
                     Create function
                   </Button>
@@ -1383,31 +1569,6 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
               <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Functions</span></span>
             </Header>
           }
-          items={fnCol.pageItems}
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Function name",
-              cell: (f) => (
-                <ResourceLabel type="function">
-                  <Link
-                    href={`#lambda/functions/${encodeURIComponent(f.FunctionName)}`}
-                    onFollow={(e) => {
-                      e.preventDefault();
-                      navigate("lambda", "functions", f.FunctionName);
-                    }}
-                  >
-                    {f.FunctionName}
-                  </Link>
-                </ResourceLabel>
-              ),
-            },
-            { id: "rt", header: "Runtime", cell: (f) => f.Runtime },
-            { id: "mem", header: "Memory (MB)", cell: (f) => f.MemorySize },
-            { id: "to", header: "Timeout (s)", cell: (f) => f.Timeout },
-            { id: "st", header: "State", cell: (f) => <StatusIndicator type="success">{f.State || "Active"}</StatusIndicator> },
-          ]}
-          empty={<Box textAlign="center">No Lambda functions yet.</Box>}
         />
       )}
 
@@ -1479,6 +1640,49 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
           <FormField label="Initial code"><Textarea rows={8} className="aws-code-editor" value={fnCode} onChange={({ detail }) => setFnCode(detail.value)} /></FormField>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteFnsModal !== null}
+        title={`Delete function${(deleteFnsModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="function"
+        resourceNames={(deleteFnsModal ?? []).map((f) => f.FunctionName)}
+        confirmWord={(deleteFnsModal?.length ?? 0) === 1 ? deleteFnsModal![0].FunctionName : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteFnsModal(null)}
+        onConfirm={() => {
+          const items = deleteFnsModal ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} function(s)`, async () => {
+            for (const f of items) {
+              await deleteLambdaFunction(f.FunctionName, activeRegion);
+            }
+            fnCol.setSelectedItems([]);
+            setDeleteFnsModal(null);
+          });
+        }}
+      />
+
+      <AwsConfirmDeleteModal
+        visible={deleteEsmsModal !== null}
+        title={`Delete event source mapping${(deleteEsmsModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="event source mapping"
+        resourceNames={(deleteEsmsModal ?? []).map((e) => e.UUID || e.FunctionName)}
+        confirmWord="delete"
+        loading={busy}
+        onDismiss={() => setDeleteEsmsModal(null)}
+        onConfirm={() => {
+          const items = deleteEsmsModal ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} event source mapping(s)`, async () => {
+            for (const e of items) {
+              if (!e.UUID) continue;
+              await awsRest("lambda", "DeleteEventSourceMapping", "DELETE", `/2015-03-31/event-source-mappings/${encodeURIComponent(e.UUID)}`, { region: activeRegion });
+            }
+            esmCol.setSelectedItems([]);
+            setDeleteEsmsModal(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }

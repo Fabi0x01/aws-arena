@@ -1,18 +1,28 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
+import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import { awsRest } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface GraphqlApi {
@@ -30,9 +40,11 @@ const AUTH_OPTIONS = [
 ];
 
 export function AppSyncPage() {
-  const { activeRegion } = useConsole();
+  const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
+
+  useLayoutContentType("table");
 
   const q = useQuery({
     queryKey: ["appsync", activeRegion],
@@ -40,16 +52,97 @@ export function AppSyncPage() {
   });
 
   const apis = q.data?.graphqlApis ?? [];
-  const col = useResourceCollection({
-    items: apis,
-    filterText: (a) => `${a.name || ""} ${a.apiId || ""} ${a.authenticationType || ""}`,
-    resetKey: activeRegion,
-  });
+  const selectRef = useRef<((items: readonly GraphqlApi[]) => void) | null>(null);
+
+  const columns = useMemo<AwsColumnDef<GraphqlApi>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Name",
+        alwaysVisible: true,
+        sortValue: (a) => a.name || a.apiId || "",
+        cell: (a) => (
+          <ResourceLabel type="api">
+            <Link onFollow={() => selectRef.current?.([a])}>{a.name || a.apiId || "—"}</Link>
+          </ResourceLabel>
+        ),
+      },
+      {
+        id: "id",
+        header: "API ID",
+        sortValue: (a) => a.apiId || "",
+        cell: (a) => <AwsCopyableValue value={a.apiId} copyLabel="API ID" />,
+      },
+      {
+        id: "auth",
+        header: "Authentication",
+        sortValue: (a) => a.authenticationType || "",
+        cell: (a) => a.authenticationType || "—",
+      },
+      {
+        id: "uri",
+        header: "Endpoint",
+        sortValue: (a) => a.uris?.GRAPHQL || "",
+        cell: (a) => <AwsCopyableValue value={a.uris?.GRAPHQL} copyLabel="GraphQL URL" />,
+      },
+    ],
+    [],
+  );
 
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState("");
   const [authType, setAuthType] = useState("API_KEY");
+  const [deleteTargets, setDeleteTargets] = useState<GraphqlApi[] | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const col = useAwsCollection<GraphqlApi>({
+    items: apis,
+    columnDefinitions: columns,
+    trackBy: (a) => a.apiId || a.name || "",
+    storageKey: "appsync.apis",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter GraphQL APIs",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (a) => a.name },
+      { key: "id", propertyLabel: "API ID", getValue: (a) => a.apiId },
+      { key: "auth", propertyLabel: "Authentication", getValue: (a) => a.authenticationType },
+      { key: "endpoint", propertyLabel: "Endpoint", getValue: (a) => a.uris?.GRAPHQL },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No GraphQL APIs",
+    emptySubtitle: "No GraphQL APIs found.",
+    emptyAction: <Button variant="primary" onClick={() => setCreateOpen(true)}>Create API</Button>,
+    tableLabel: "AWS AppSync APIs",
+  });
+  selectRef.current = col.setSelectedItems;
+
+  useEffect(() => {
+    if (col.selectedItems.length !== 1) {
+      clearSplitPanel();
+      return;
+    }
+    const api = col.selectedItems[0];
+    setSplitPanel({
+      header: `API: ${api.name || api.apiId || ""}`,
+      content: (
+        <KeyValuePairs
+          columns={2}
+          items={[
+            { label: "API name", value: api.name || "—" },
+            { label: "API ID", value: <AwsCopyableValue value={api.apiId} copyLabel="API ID" /> },
+            { label: "ARN", value: <AwsCopyableValue value={api.arn} copyLabel="API ARN" /> },
+            { label: "Authentication type", value: api.authenticationType || "—" },
+            { label: "GraphQL URL", value: <AwsCopyableValue value={api.uris?.GRAPHQL} copyLabel="GraphQL URL" /> },
+            { label: "Realtime URL", value: <AwsCopyableValue value={api.uris?.REALTIME} copyLabel="Realtime URL" /> },
+          ]}
+        />
+      ),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [col.selectedItems]);
 
   const handleCreate = async () => {
     setBusy(true);
@@ -66,11 +159,17 @@ export function AppSyncPage() {
     }
   };
 
-  const handleDelete = async (apiId: string) => {
+  const handleConfirmDelete = async () => {
+    if (!deleteTargets || deleteTargets.length === 0) return;
     setBusy(true);
     try {
-      await awsRest("appsync", "DeleteGraphqlApi", "DELETE", `/v1/apis/${encodeURIComponent(apiId)}`, { region: activeRegion });
-      notifySuccess(`Deleted AppSync API ${apiId}`);
+      for (const a of deleteTargets) {
+        if (!a.apiId) continue;
+        await awsRest("appsync", "DeleteGraphqlApi", "DELETE", `/v1/apis/${encodeURIComponent(a.apiId)}`, { region: activeRegion });
+      }
+      notifySuccess(`Deleted ${deleteTargets.length} AppSync API(s)`);
+      col.setSelectedItems([]);
+      setDeleteTargets(null);
       qc.invalidateQueries({ queryKey: ["appsync"] });
     } catch (e) {
       notifyError("Delete API failed", e instanceof Error ? e.message : String(e));
@@ -81,45 +180,39 @@ export function AppSyncPage() {
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Build and manage GraphQL APIs."
-        actions={
-          <SpaceBetween direction="horizontal" size="xs">
-            <Button iconName="refresh" onClick={() => void q.refetch()}>Refresh</Button>
-            <Button variant="primary" onClick={() => setCreateOpen(true)}>Create API</Button>
-          </SpaceBetween>
-        }
-      >
-        <SpaceBetween direction="horizontal" size="xs">
-          <ServiceIcon id="appsync" size="sm" />
-          <span>AWS AppSync APIs</span>
-        </SpaceBetween>
-      </Header>
-
       {q.isError && <AccessDeniedAlert error={q.error} />}
 
       <Table
-        loading={q.isLoading}
-        items={col.pageItems}
-        trackBy="apiId"
-        filter={col.filterControl("Filter GraphQL APIs")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        empty={<Box textAlign="center" color="text-body-secondary">No GraphQL APIs found.</Box>}
-        columnDefinitions={[
-          { id: "name", header: "Name", cell: (a) => <ResourceLabel type="api" name={a.name || a.apiId || "—"} /> },
-          { id: "id", header: "API ID", cell: (a) => a.apiId || "—" },
-          { id: "auth", header: "Authentication", cell: (a) => a.authenticationType || "—" },
-          { id: "uri", header: "Endpoint", cell: (a) => a.uris?.GRAPHQL || "—" },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (a) => a.apiId ? (
-              <Button disabled={busy} onClick={() => void handleDelete(a.apiId!)}>Delete</Button>
-            ) : null,
-          },
-        ]}
+        {...col.tableProps}
+        stickyHeader={false}
+        header={
+          <Header
+            variant="h1"
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="appsync" view="apis" />}
+            description="Build and manage GraphQL APIs."
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" ariaLabel="Refresh APIs" onClick={() => void q.refetch()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteTargets([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete APIs (${col.selectedItems.length})` : "Delete" }]}
+                >
+                  Actions
+                </ButtonDropdown>
+                <Button variant="primary" onClick={() => setCreateOpen(true)}>Create API</Button>
+              </SpaceBetween>
+            }
+          >
+            <SpaceBetween direction="horizontal" size="xs">
+              <ServiceIcon id="appsync" size="sm" />
+              <span>AWS AppSync APIs</span>
+            </SpaceBetween>
+          </Header>
+        }
       />
 
       {createOpen && (
@@ -150,6 +243,17 @@ export function AppSyncPage() {
           </SpaceBetween>
         </Modal>
       )}
+
+      <AwsConfirmDeleteModal
+        visible={deleteTargets !== null}
+        title={`Delete API${(deleteTargets?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="GraphQL API"
+        resourceNames={(deleteTargets ?? []).map((a) => a.name || a.apiId || "")}
+        confirmWord={(deleteTargets?.length ?? 0) === 1 ? (deleteTargets?.[0].name || "delete") : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteTargets(null)}
+        onConfirm={() => void handleConfirmDelete()}
+      />
     </SpaceBetween>
   );
 }

@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import FormField from "@cloudscape-design/components/form-field";
@@ -17,6 +18,7 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
+import TextFilter from "@cloudscape-design/components/text-filter";
 import {
   fetchRoute53Overview,
   fetchRoute53Records,
@@ -25,8 +27,15 @@ import {
   type Route53Zone,
 } from "../api";
 import { awsRest, escapeXml } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 import { Route53ResolverPanel } from "../components/Route53ResolverPanel";
@@ -43,6 +52,7 @@ export function Route53Page() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "health-checks" ? "health-checks" : route.view === "resolver" ? "resolver" : "hosted-zones";
+  useLayoutContentType("table");
 
   const ovQ = useQuery({
     queryKey: ["route53-overview"],
@@ -53,29 +63,144 @@ export function Route53Page() {
   const healthChecks = ovQ.data?.health_checks ?? [];
   const vpcs = vpcQ.data?.vpcs ?? [];
 
-  const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
-  const [selectedHCId, setSelectedHCId] = useState<string | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
+  const [recordFilterText, setRecordFilterText] = useState("");
+  const [recordTypeFilter, setRecordTypeFilter] = useState("ALL");
+  const [deleteZonesModal, setDeleteZonesModal] = useState<Route53Zone[] | null>(null);
+  const [deleteHCModal, setDeleteHCModal] = useState<Route53HealthCheck[] | null>(null);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
   const lastZoneRef = useRef<string | null>(null);
   const lastDeepLinkRef = useRef<string | null>(null);
 
+  const zoneSelectRef = useRef<((items: readonly Route53Zone[]) => void) | null>(null);
+
+  const zoneColumns = useMemo<AwsColumnDef<Route53Zone>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Hosted zone name",
+        alwaysVisible: true,
+        sortValue: (z) => z.name,
+        cell: (z) => (
+          <ResourceLabel type="hosted-zone">
+            <Link
+              onFollow={(ev) => {
+                ev.preventDefault();
+                zoneSelectRef.current?.([z]);
+                lastZoneRef.current = null;
+                setPanelOpenNonce((n) => n + 1);
+              }}
+            >
+              {z.name}
+            </Link>
+          </ResourceLabel>
+        ),
+      },
+      {
+        id: "type",
+        header: "Type",
+        sortValue: (z) => (z.privateZone ? "Private" : "Public"),
+        cell: (z) =>
+          z.privateZone ? (
+            <StatusIndicator type="info">Private</StatusIndicator>
+          ) : (
+            <StatusIndicator type="success">Public</StatusIndicator>
+          ),
+      },
+      { id: "count", header: "Record count", sortValue: (z) => z.recordCount || 0, cell: (z) => String(z.recordCount) },
+      { id: "id", header: "Hosted zone ID", sortValue: (z) => z.id, cell: (z) => <AwsCopyableValue value={z.id} copyLabel="Hosted zone ID" /> },
+      { id: "comment", header: "Description", sortValue: (z) => z.comment || "", cell: (z) => z.comment || "—" },
+    ],
+    [],
+  );
+
+  const hcColumns = useMemo<AwsColumnDef<Route53HealthCheck>[]>(
+    () => [
+      { id: "id", header: "Health check ID", alwaysVisible: true, sortValue: (h) => h.id, cell: (h) => <ResourceLabel type="health-check" name={h.id} /> },
+      { id: "type", header: "Protocol", sortValue: (h) => h.type, cell: (h) => h.type },
+      {
+        id: "target",
+        header: "Endpoint",
+        sortValue: (h) => `${h.fqdn || h.ipAddress || ""}${h.port ? `:${h.port}` : ""}${h.resourcePath || ""}`,
+        cell: (h) => {
+          const host = h.fqdn || h.ipAddress || "—";
+          const port = h.port ? `:${h.port}` : "";
+          return <span className="aws-mono">{`${host}${port}${h.resourcePath || ""}`}</span>;
+        },
+      },
+      { id: "int", header: "Request interval", sortValue: (h) => h.requestInterval ?? 30, cell: (h) => `${h.requestInterval ?? 30}s` },
+      { id: "thr", header: "Failure threshold", sortValue: (h) => h.failureThreshold ?? 3, cell: (h) => String(h.failureThreshold ?? 3) },
+    ],
+    [],
+  );
+
+  const zoneCol = useAwsCollection<Route53Zone>({
+    items: zones,
+    columnDefinitions: zoneColumns,
+    trackBy: (z) => z.id,
+    storageKey: "route53.hosted-zones",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Find hosted zones",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Hosted zone name", getValue: (z) => z.name },
+      { key: "type", propertyLabel: "Type", getValue: (z) => (z.privateZone ? "Private" : "Public") },
+      { key: "id", propertyLabel: "Hosted zone ID", getValue: (z) => z.id },
+      { key: "comment", propertyLabel: "Description", getValue: (z) => z.comment },
+    ],
+    resetKey: view,
+    stickyHeader: false,
+    loading: ovQ.isLoading,
+    emptyTitle: "No hosted zones",
+    emptySubtitle: "No hosted zones yet. Create a public or private hosted zone.",
+    emptyAction: (
+      <Button
+        variant="primary"
+        onClick={() => {
+          setZoneName("");
+          setZoneComment("");
+          setZonePrivate(false);
+          setZoneVpcId(vpcs[0]?.id || "");
+          setCreateZoneOpen(true);
+        }}
+      >
+        Create hosted zone
+      </Button>
+    ),
+    tableLabel: "Hosted zones",
+  });
+
+  const hcCol = useAwsCollection<Route53HealthCheck>({
+    items: healthChecks,
+    columnDefinitions: hcColumns,
+    trackBy: (h) => h.id,
+    storageKey: "route53.health-checks",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter health checks",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Health check ID", getValue: (h) => h.id },
+      { key: "protocol", propertyLabel: "Protocol", getValue: (h) => h.type },
+      { key: "endpoint", propertyLabel: "Endpoint", getValue: (h) => `${h.fqdn || h.ipAddress || ""}${h.port ? `:${h.port}` : ""}${h.resourcePath || ""}` },
+    ],
+    resetKey: view,
+    stickyHeader: false,
+    loading: ovQ.isLoading,
+    emptyTitle: "No health checks",
+    emptySubtitle: "No Route 53 health checks configured.",
+    tableLabel: "Health checks",
+  });
+
+  zoneSelectRef.current = zoneCol.setSelectedItems;
+
+  const selectedZoneId = zoneCol.selectedItems.length === 1 ? zoneCol.selectedItems[0].id : null;
+  const selectedHCId = hcCol.selectedItems.length === 1 ? hcCol.selectedItems[0].id : null;
+
   const recQ = useQuery({
     queryKey: ["route53-records", selectedZoneId],
     queryFn: () => fetchRoute53Records(selectedZoneId!),
     enabled: Boolean(view === "hosted-zones" && selectedZoneId),
-  });
-
-  const zoneCol = useResourceCollection({
-    items: zones,
-    filterText: (z) => `${z.name} ${z.id} ${z.comment || ""} ${z.privateZone ? "private" : "public"}`,
-    resetKey: view,
-  });
-  const hcCol = useResourceCollection({
-    items: healthChecks,
-    filterText: (h) => `${h.id} ${h.type} ${h.fqdn || ""} ${h.ipAddress || ""}`,
-    resetKey: view,
   });
 
   // Create Hosted Zone modal
@@ -113,17 +238,19 @@ export function Route53Page() {
   const [busy, setBusy] = useState(false);
 
   const selectedZone = selectedZoneId ? zones.find((z) => z.id === selectedZoneId) ?? null : null;
-  const selectedHC = selectedHCId ? healthChecks.find((h) => h.id === selectedHCId) ?? null : null;
 
   useEffect(() => {
-    setSelectedZoneId(null);
-    setSelectedHCId(null);
     setCreateZoneOpen(false);
     setRecordModalOpen(false);
     setAssocVpcOpen(false);
     setHcModalOpen(false);
+    setRecordFilterText("");
+    setRecordTypeFilter("ALL");
     lastZoneRef.current = null;
     clearSplitPanel();
+    zoneCol.setSelectedItems([]);
+    hcCol.setSelectedItems([]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, activeRegion, clearSplitPanel]);
 
   useEffect(() => {
@@ -141,17 +268,18 @@ export function Route53Page() {
       );
       if (match) {
         lastDeepLinkRef.current = key;
-        setSelectedZoneId(match.id);
+        zoneCol.setSelectedItems([match]);
         setPanelOpenNonce((n) => n + 1);
       }
     } else if (view === "health-checks") {
       const match = healthChecks.find((h) => h.id === rid || h.fqdn === rid);
       if (match) {
         lastDeepLinkRef.current = key;
-        setSelectedHCId(match.id);
+        hcCol.setSelectedItems([match]);
         setPanelOpenNonce((n) => n + 1);
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.resourceId, view, zones, healthChecks]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
@@ -214,6 +342,13 @@ export function Route53Page() {
     const records = recQ.data?.records ?? [];
     const zoneVpcs = recQ.data?.vpcs ?? [];
     const nameServers = recQ.data?.name_servers ?? [];
+    const filteredRecords = records.filter((r) => {
+      if (recordTypeFilter !== "ALL" && r.type !== recordTypeFilter) return false;
+      const q = recordFilterText.trim().toLowerCase();
+      if (!q) return true;
+      const hay = `${r.name} ${r.type} ${(r.values ?? []).join(" ")} ${r.aliasTarget?.dnsName || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
 
     setSplitPanel({
       open: isNew ? true : splitOpenRef.current,
@@ -223,7 +358,7 @@ export function Route53Page() {
           <KeyValuePairs
             columns={3}
             items={[
-              { label: "Hosted zone ID", value: <span className="aws-mono">{selectedZone.id}</span> },
+              { label: "Hosted zone ID", value: <AwsCopyableValue value={selectedZone.id} copyLabel="Hosted zone ID" /> },
               {
                 label: "Type",
                 value: selectedZone.privateZone ? (
@@ -243,15 +378,32 @@ export function Route53Page() {
                 label: `Records (${records.length})`,
                 content: (
                   <SpaceBetween size="s">
-                    <Box>
+                    <SpaceBetween direction="horizontal" size="xs">
                       <Button variant="primary" onClick={() => openRecordModal()}>
                         Create record
                       </Button>
-                    </Box>
+                      {(["ALL", "A", "AAAA", "CNAME", "TXT", "MX", "NS", "SOA"] as const).map((t) => (
+                        <Button
+                          key={t}
+                          variant={recordTypeFilter === t ? "primary" : "normal"}
+                          onClick={() => setRecordTypeFilter(t)}
+                        >
+                          {t === "ALL" ? "All" : t}
+                        </Button>
+                      ))}
+                    </SpaceBetween>
                     <Table<Route53Record>
                       variant="embedded"
                       loading={recQ.isLoading}
-                      items={records}
+                      filter={
+                        <TextFilter
+                          filteringText={recordFilterText}
+                          onChange={({ detail }) => setRecordFilterText(detail.filteringText)}
+                          filteringPlaceholder="Filter records by name, type, or value"
+                          countText={`${filteredRecords.length} match${filteredRecords.length === 1 ? "" : "es"}`}
+                        />
+                      }
+                      items={filteredRecords}
                       trackBy={(r) => `${r.name}:${r.type}`}
                       columnDefinitions={[
                         { id: "name", header: "Record name", cell: (r) => <ResourceLabel type="dns-record" name={r.name} /> },
@@ -401,7 +553,7 @@ export function Route53Page() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, selectedZone, recQ.data, recQ.isLoading, recQ.isError, vpcs, busy, panelOpenNonce]);
+  }, [view, selectedZone, recQ.data, recQ.isLoading, recQ.isError, vpcs, busy, panelOpenNonce, recordFilterText, recordTypeFilter]);
 
   const errEntries = Object.entries(ovQ.data?.errors ?? {});
   const errorBanner = (
@@ -428,36 +580,25 @@ export function Route53Page() {
       <SpaceBetween size="l">
         {errorBanner}
         <Table<Route53HealthCheck>
-          loading={ovQ.isLoading}
-          selectionType="single"
-          selectedItems={selectedHC ? healthChecks.filter((h) => h.id === selectedHC.id) : []}
-          onSelectionChange={({ detail }) => setSelectedHCId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
+          {...hcCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${hcCol.filteredItems.length}/${healthChecks.length})`}
+              counter={hcCol.headerCounter}
+              info={<AwsInfoLink service="route53" view="health-checks" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => ovQ.refetch()} />
-                  <Button
-                    disabled={!selectedHC || busy}
-                    onClick={() =>
-                      selectedHC &&
-                      run(`Deleted health check ${selectedHC.id}`, async () => {
-                        await awsRest(
-                          "route53",
-                          "DeleteHealthCheck",
-                          "DELETE",
-                          `/2013-04-01/healthcheck/${encodeURIComponent(selectedHC.id)}`,
-                          { region: "us-east-1" },
-                        );
-                        setSelectedHCId(null);
-                      })
-                    }
+                  <Button iconName="refresh" ariaLabel="Refresh health checks" onClick={() => ovQ.refetch()} />
+                  <ButtonDropdown
+                    disabled={hcCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteHCModal([...hcCol.selectedItems]);
+                    }}
+                    items={[{ id: "delete", text: hcCol.selectedItems.length > 1 ? `Delete (${hcCol.selectedItems.length})` : "Delete" }]}
                   >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button
                     variant="primary"
                     onClick={() => {
@@ -483,26 +624,6 @@ export function Route53Page() {
               </span>
             </Header>
           }
-          filter={hcCol.filterControl("Filter health checks")}
-          pagination={hcCol.paginationControl()}
-          preferences={hcCol.preferencesControl()}
-          items={hcCol.pageItems}
-          columnDefinitions={[
-            { id: "id", header: "Health check ID", cell: (h) => <ResourceLabel type="health-check" name={h.id} /> },
-            { id: "type", header: "Protocol", cell: (h) => h.type },
-            {
-              id: "target",
-              header: "Endpoint",
-              cell: (h) => {
-                const host = h.fqdn || h.ipAddress || "—";
-                const port = h.port ? `:${h.port}` : "";
-                return <span className="aws-mono">{`${host}${port}${h.resourcePath || ""}`}</span>;
-              },
-            },
-            { id: "int", header: "Request interval", cell: (h) => `${h.requestInterval ?? 30}s` },
-            { id: "thr", header: "Failure threshold", cell: (h) => String(h.failureThreshold ?? 3) },
-          ]}
-          empty={<Box textAlign="center">No Route 53 health checks configured.</Box>}
         />
         <Modal
           visible={hcModalOpen}
@@ -598,6 +719,32 @@ export function Route53Page() {
             </FormField>
           </SpaceBetween>
         </Modal>
+        <AwsConfirmDeleteModal
+          visible={deleteHCModal !== null}
+          title={`Delete health check${(deleteHCModal?.length ?? 0) === 1 ? "" : "s"}`}
+          resourceType="health check"
+          resourceNames={(deleteHCModal ?? []).map((h) => h.id)}
+          confirmWord="delete"
+          loading={busy}
+          onDismiss={() => setDeleteHCModal(null)}
+          onConfirm={() => {
+            const items = deleteHCModal ?? [];
+            if (items.length === 0) return;
+            void run(`Deleted ${items.length} health check(s)`, async () => {
+              for (const h of items) {
+                await awsRest(
+                  "route53",
+                  "DeleteHealthCheck",
+                  "DELETE",
+                  `/2013-04-01/healthcheck/${encodeURIComponent(h.id)}`,
+                  { region: "us-east-1" },
+                );
+              }
+              hcCol.setSelectedItems([]);
+              setDeleteHCModal(null);
+            });
+          }}
+        />
       </SpaceBetween>
     );
   }
@@ -606,44 +753,33 @@ export function Route53Page() {
     <SpaceBetween size="l">
       {errorBanner}
       <Table<Route53Zone>
-        loading={ovQ.isLoading}
-        selectionType="single"
-        selectedItems={selectedZone ? zones.filter((z) => z.id === selectedZone.id) : []}
+        {...zoneCol.tableProps}
+        stickyHeader={false}
         onSelectionChange={({ detail }) => {
-          const next = detail.selectedItems[0]?.id || null;
-          setSelectedZoneId(next);
-          if (next) {
+          zoneCol.setSelectedItems(detail.selectedItems);
+          if (detail.selectedItems.length === 1) {
             lastZoneRef.current = null;
             setPanelOpenNonce((n) => n + 1);
           }
         }}
-        trackBy="id"
         header={
           <Header
             variant="h1"
-            counter={`(${zoneCol.filteredItems.length}/${zones.length})`}
+            counter={zoneCol.headerCounter}
+            info={<AwsInfoLink service="route53" view="hosted-zones" />}
             description="Global DNS management with real Private Hosted Zone resolution inside VPCs."
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => ovQ.refetch()} />
-                <Button
-                  disabled={!selectedZone || busy}
-                  onClick={() =>
-                    selectedZone &&
-                    run(`Deleted hosted zone ${selectedZone.name}`, async () => {
-                      await awsRest(
-                        "route53",
-                        "DeleteHostedZone",
-                        "DELETE",
-                        `/2013-04-01/hostedzone/${encodeURIComponent(selectedZone.id)}`,
-                        { region: "us-east-1" },
-                      );
-                      setSelectedZoneId(null);
-                    })
-                  }
+                <Button iconName="refresh" ariaLabel="Refresh hosted zones" onClick={() => ovQ.refetch()} />
+                <ButtonDropdown
+                  disabled={zoneCol.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteZonesModal([...zoneCol.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: zoneCol.selectedItems.length > 1 ? `Delete (${zoneCol.selectedItems.length})` : "Delete" }]}
                 >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button
                   variant="primary"
                   onClick={() => {
@@ -665,44 +801,6 @@ export function Route53Page() {
             </span>
           </Header>
         }
-        filter={zoneCol.filterControl("Find hosted zones")}
-        pagination={zoneCol.paginationControl()}
-        preferences={zoneCol.preferencesControl()}
-        items={zoneCol.pageItems}
-        columnDefinitions={[
-          {
-            id: "name",
-            header: "Hosted zone name",
-            cell: (z) => (
-              <ResourceLabel type="hosted-zone">
-                <Link
-                  onFollow={(ev) => {
-                    ev.preventDefault();
-                    setSelectedZoneId(z.id);
-                    lastZoneRef.current = null;
-                    setPanelOpenNonce((n) => n + 1);
-                  }}
-                >
-                  {z.name}
-                </Link>
-              </ResourceLabel>
-            ),
-          },
-          {
-            id: "type",
-            header: "Type",
-            cell: (z) =>
-              z.privateZone ? (
-                <StatusIndicator type="info">Private</StatusIndicator>
-              ) : (
-                <StatusIndicator type="success">Public</StatusIndicator>
-              ),
-          },
-          { id: "count", header: "Record count", cell: (z) => String(z.recordCount) },
-          { id: "id", header: "Hosted zone ID", cell: (z) => <span className="aws-mono">{z.id}</span> },
-          { id: "comment", header: "Description", cell: (z) => z.comment || "—" },
-        ]}
-        empty={<Box textAlign="center">No hosted zones yet. Create a public or private hosted zone.</Box>}
       />
 
       <Modal
@@ -898,6 +996,33 @@ export function Route53Page() {
           />
         </FormField>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteZonesModal !== null}
+        title={`Delete hosted zone${(deleteZonesModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="hosted zone"
+        resourceNames={(deleteZonesModal ?? []).map((z) => z.name)}
+        confirmWord="delete"
+        loading={busy}
+        onDismiss={() => setDeleteZonesModal(null)}
+        onConfirm={() => {
+          const items = deleteZonesModal ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} hosted zone(s)`, async () => {
+            for (const z of items) {
+              await awsRest(
+                "route53",
+                "DeleteHostedZone",
+                "DELETE",
+                `/2013-04-01/hostedzone/${encodeURIComponent(z.id)}`,
+                { region: "us-east-1" },
+              );
+            }
+            zoneCol.setSelectedItems([]);
+            setDeleteZonesModal(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }

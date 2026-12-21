@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -16,9 +17,21 @@ import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { fetchCognitoPoolDetail, fetchEdgeOverview } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+
+interface UserPoolRow {
+  Id?: string;
+  Name?: string;
+}
 
 function decodeJwtClaims(token: string): string {
   try {
@@ -38,16 +51,57 @@ export function CognitoPage() {
   const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["edge", activeRegion], queryFn: () => fetchEdgeOverview(activeRegion) });
-  const pools = q.data?.user_pools ?? [];
-  const col = useResourceCollection({
-    items: pools,
-    filterText: (p) => `${p.Name || ""} ${p.Id || ""}`,
-  });
+  useLayoutContentType("table");
 
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const q = useQuery({ queryKey: ["edge", activeRegion], queryFn: () => fetchEdgeOverview(activeRegion) });
+  const pools = (q.data?.user_pools ?? []) as UserPoolRow[];
+
+  const poolSelectRef = useRef<((items: readonly UserPoolRow[]) => void) | null>(null);
+  const poolColumns = useMemo<AwsColumnDef<UserPoolRow>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Name",
+        alwaysVisible: true,
+        sortValue: (p) => p.Name || p.Id || "",
+        cell: (p) => <ResourceLabel type="user-pool"><Link onFollow={() => poolSelectRef.current?.([p])}>{p.Name || p.Id}</Link></ResourceLabel>,
+      },
+      {
+        id: "id",
+        header: "User pool ID",
+        sortValue: (p) => p.Id || "",
+        cell: (p) => <AwsCopyableValue value={p.Id} copyLabel="User pool ID" />,
+      },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<UserPoolRow>({
+    items: pools,
+    columnDefinitions: poolColumns,
+    trackBy: (p) => p.Id || p.Name || "",
+    storageKey: "cognito.user-pools",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter user pools",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (p) => p.Name },
+      { key: "id", propertyLabel: "User pool ID", getValue: (p) => p.Id },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No user pools",
+    emptySubtitle: "No Cognito user pools yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setPoolName(""); setCreateOpen(true); }}>Create user pool</Button>,
+    tableLabel: "User pools",
+  });
+  poolSelectRef.current = col.setSelectedItems;
+
+  const selectedId = col.selectedItems.length === 1 ? (col.selectedItems[0].Id || null) : null;
   const [createOpen, setCreateOpen] = useState(false);
   const [poolName, setPoolName] = useState("");
+  const [deleteTargets, setDeleteTargets] = useState<UserPoolRow[] | null>(null);
   const [busy, setBusy] = useState(false);
 
   const detailQ = useQuery({
@@ -83,10 +137,11 @@ export function CognitoPage() {
   };
 
   useEffect(() => {
-    setSelectedId(null);
+    col.setSelectedItems([]);
     setAuthClientId("");
     setAuthResult(null);
     clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion, clearSplitPanel]);
 
   useEffect(() => {
@@ -125,9 +180,9 @@ export function CognitoPage() {
                 <KeyValuePairs
                   columns={3}
                   items={[
-                    { label: "User pool ID", value: <span className="aws-mono">{pool.Id}</span> },
+                    { label: "User pool ID", value: <AwsCopyableValue value={pool.Id} copyLabel="User pool ID" /> },
                     { label: "Name", value: detail?.pool?.Name || pool.Name || "—" },
-                    { label: "ARN", value: <span className="aws-mono">{detail?.pool?.Arn || "—"}</span> },
+                    { label: "ARN", value: <AwsCopyableValue value={detail?.pool?.Arn} copyLabel="User pool ARN" /> },
                     { label: "Users", value: users.length },
                     { label: "Groups", value: groups.length },
                     { label: "App clients", value: clients.length },
@@ -321,30 +376,25 @@ export function CognitoPage() {
   return (
     <SpaceBetween size="l">
       <Table
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={pools.filter((p) => p.Id === selectedId)}
-        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.Id || null)}
-        trackBy="Id"
+        {...col.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${col.filteredItems.length}/${pools.length})`}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="cognito" view="user-pools" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button
-                  disabled={!selectedId}
-                  onClick={() =>
-                    selectedId &&
-                    run("Deleted user pool", async () => {
-                      await awsJson("cognito-idp", "AWSCognitoIdentityProviderService", "DeleteUserPool", { UserPoolId: selectedId }, "1.1", activeRegion);
-                      setSelectedId(null);
-                    })
-                  }
+                <Button iconName="refresh" ariaLabel="Refresh user pools" onClick={() => q.refetch()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteTargets([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete pools (${col.selectedItems.length})` : "Delete" }]}
                 >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => { setPoolName(""); setCreateOpen(true); }}>
                   Create user pool
                 </Button>
@@ -354,15 +404,6 @@ export function CognitoPage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="cognito" size="md" /><span>User pools</span></span>
           </Header>
         }
-        filter={col.filterControl("Filter user pools")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        items={col.pageItems}
-        columnDefinitions={[
-          { id: "name", header: "Name", cell: (p) => <ResourceLabel type="user-pool"><Link onFollow={() => setSelectedId(p.Id || null)}>{p.Name || p.Id}</Link></ResourceLabel> },
-          { id: "id", header: "User pool ID", cell: (p) => <span className="aws-mono">{p.Id || "—"}</span> },
-        ]}
-        empty={<Box textAlign="center">No Cognito user pools yet.</Box>}
       />
 
       <Modal
@@ -391,6 +432,28 @@ export function CognitoPage() {
       >
         <FormField label="Pool name"><Input value={poolName} onChange={({ detail }) => setPoolName(detail.value)} placeholder="arena-users" /></FormField>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteTargets !== null}
+        title={`Delete user pool${(deleteTargets?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="user pool"
+        resourceNames={(deleteTargets ?? []).map((p) => p.Name || p.Id || "")}
+        confirmWord="delete"
+        loading={busy}
+        onDismiss={() => setDeleteTargets(null)}
+        onConfirm={() => {
+          const items = deleteTargets ?? [];
+          if (items.length === 0) return;
+          void run(`Deleted ${items.length} user pool(s)`, async () => {
+            for (const p of items) {
+              if (!p.Id) continue;
+              await awsJson("cognito-idp", "AWSCognitoIdentityProviderService", "DeleteUserPool", { UserPoolId: p.Id }, "1.1", activeRegion);
+            }
+            col.setSelectedItems([]);
+            setDeleteTargets(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }

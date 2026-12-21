@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -15,9 +16,23 @@ import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import { fetchCloudFrontDetail, fetchEdgeOverview } from "../api";
 import { awsProxy, awsRest, escapeXml, extractXmlBlocks } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+
+interface DistributionRow {
+  Id?: string;
+  DomainName?: string;
+  Status?: string;
+  Comment?: string;
+}
 
 interface OACItem {
   Id: string;
@@ -32,22 +47,77 @@ export function CloudFrontPage() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "oac" ? "oac" : "distributions";
+  useLayoutContentType("table");
 
   // CloudFront is global — always pass region: undefined so BFF uses primaryRegion.
   const q = useQuery({ queryKey: ["edge", activeRegion], queryFn: () => fetchEdgeOverview(activeRegion) });
-  const dists = q.data?.distributions ?? [];
-  const col = useResourceCollection({
-    items: dists,
-    filterText: (d) => `${d.Id || ""} ${d.DomainName || ""} ${d.Status || ""} ${d.Comment || ""}`,
-  });
+  const dists = (q.data?.distributions ?? []) as DistributionRow[];
 
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const distSelectRef = useRef<((items: readonly DistributionRow[]) => void) | null>(null);
+  const distColumns = useMemo<AwsColumnDef<DistributionRow>[]>(
+    () => [
+      {
+        id: "id",
+        header: "ID",
+        alwaysVisible: true,
+        sortValue: (d) => d.Id || "",
+        cell: (d) => <ResourceLabel type="distribution"><Link onFollow={() => distSelectRef.current?.([d])}>{d.Id || "—"}</Link></ResourceLabel>,
+      },
+      {
+        id: "domain",
+        header: "Domain name",
+        sortValue: (d) => d.DomainName || "",
+        cell: (d) => <AwsCopyableValue value={d.DomainName} copyLabel="Domain name" />,
+      },
+      {
+        id: "status",
+        header: "Status",
+        sortValue: (d) => d.Status || "Deployed",
+        cell: (d) => <StatusIndicator type="success">{d.Status || "Deployed"}</StatusIndicator>,
+      },
+      {
+        id: "comment",
+        header: "Comment",
+        sortValue: (d) => d.Comment || "",
+        cell: (d) => d.Comment || "—",
+      },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<DistributionRow>({
+    items: dists,
+    columnDefinitions: distColumns,
+    trackBy: (d) => d.Id || d.DomainName || "",
+    storageKey: "cloudfront.distributions",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter distributions",
+    filteringProperties: [
+      { key: "id", propertyLabel: "ID", getValue: (d) => d.Id },
+      { key: "domain", propertyLabel: "Domain name", getValue: (d) => d.DomainName },
+      { key: "status", propertyLabel: "Status", getValue: (d) => d.Status || "Deployed" },
+      { key: "comment", propertyLabel: "Comment", getValue: (d) => d.Comment },
+    ],
+    resetKey: view,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No distributions",
+    emptySubtitle: "No CloudFront distributions yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setOriginDomain(""); setCreateOpen(true); }}>Create distribution</Button>,
+    tableLabel: "CloudFront distributions",
+  });
+  distSelectRef.current = col.setSelectedItems;
+
+  const selectedId = col.selectedItems.length === 1 ? (col.selectedItems[0].Id || null) : null;
   const [createOpen, setCreateOpen] = useState(false);
   const [originDomain, setOriginDomain] = useState("");
   const [comment, setComment] = useState("Arena CloudFront distribution");
   const [invPath, setInvPath] = useState("/*");
   const [editComment, setEditComment] = useState("");
   const [editEnabled, setEditEnabled] = useState(true);
+  const [deleteDistModal, setDeleteDistModal] = useState<DistributionRow | null>(null);
+  const [deleteOacModal, setDeleteOacModal] = useState<OACItem[] | null>(null);
   const [busy, setBusy] = useState(false);
 
   const detailQ = useQuery({
@@ -73,6 +143,39 @@ export function CloudFrontPage() {
   const [oacOpen, setOacOpen] = useState(false);
   const [oacName, setOacName] = useState("");
 
+  const oacColumns = useMemo<AwsColumnDef<OACItem>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (o) => o.Name || "", cell: (o) => o.Name || "—" },
+      { id: "id", header: "ID", sortValue: (o) => o.Id, cell: (o) => <AwsCopyableValue value={o.Id} copyLabel="OAC ID" /> },
+      { id: "type", header: "Origin type", sortValue: (o) => o.OriginAccessControlOriginType, cell: (o) => o.OriginAccessControlOriginType },
+      { id: "sig", header: "Signing", sortValue: (o) => `${o.SigningBehavior} (${o.SigningProtocol})`, cell: (o) => `${o.SigningBehavior} (${o.SigningProtocol})` },
+    ],
+    [],
+  );
+
+  const oacCol = useAwsCollection<OACItem>({
+    items: oacQ.data ?? [],
+    columnDefinitions: oacColumns,
+    trackBy: (o) => o.Id,
+    storageKey: "cloudfront.oac",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter origin access controls",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (o) => o.Name },
+      { key: "id", propertyLabel: "ID", getValue: (o) => o.Id },
+      { key: "type", propertyLabel: "Origin type", getValue: (o) => o.OriginAccessControlOriginType },
+      { key: "signing", propertyLabel: "Signing", getValue: (o) => `${o.SigningBehavior} (${o.SigningProtocol})` },
+    ],
+    resetKey: view,
+    stickyHeader: false,
+    loading: oacQ.isLoading,
+    emptyTitle: "No origin access controls",
+    emptySubtitle: "No origin access controls yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setOacName(""); setOacOpen(true); }}>Create origin access control</Button>,
+    tableLabel: "Origin access controls",
+  });
+
   useEffect(() => {
     const s = detailQ.data?.summary;
     if (!s) return;
@@ -96,8 +199,10 @@ export function CloudFrontPage() {
   };
 
   useEffect(() => {
-    setSelectedId(null);
+    col.setSelectedItems([]);
+    oacCol.setSelectedItems([]);
     clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, clearSplitPanel]);
 
   useEffect(() => {
@@ -148,13 +253,13 @@ export function CloudFrontPage() {
                   <KeyValuePairs
                     columns={3}
                     items={[
-                      { label: "Distribution ID", value: <span className="aws-mono">{d.Id}</span> },
+                      { label: "Distribution ID", value: <AwsCopyableValue value={d.Id} copyLabel="Distribution ID" /> },
                       {
                         label: "Edge URL",
                         value: <a href={`http://${edgeHost}/`} target="_blank" rel="noreferrer">{edgeHost}</a>,
                       },
                       { label: "Status", value: <StatusIndicator type="success">{detail?.summary?.status || d.Status || "Deployed"}</StatusIndicator> },
-                      { label: "ETag", value: <span className="aws-mono">{etag || "—"}</span> },
+                      { label: "ETag", value: <AwsCopyableValue value={etag} copyLabel="ETag" /> },
                     ]}
                   />
                   <FormField label="Comment"><Input value={editComment} onChange={({ detail: ev }) => setEditComment(ev.value)} /></FormField>
@@ -177,14 +282,7 @@ export function CloudFrontPage() {
                     </Button>
                     <Button
                       disabled={!etag || (detail?.summary?.enabled || "true").toLowerCase() !== "false"}
-                      onClick={() =>
-                        run("Deleted distribution", async () => {
-                          await awsRest("cloudfront", "DeleteDistribution", "DELETE", `/2020-05-31/distribution/${encodeURIComponent(d.Id!)}`, {
-                            headers: { "If-Match": etag },
-                          });
-                          setSelectedId(null);
-                        })
-                      }
+                      onClick={() => setDeleteDistModal(d)}
                     >
                       Delete (requires disabled)
                     </Button>
@@ -236,19 +334,28 @@ export function CloudFrontPage() {
   }, [selectedId, view, q.data, detailQ.data, invPath, editComment, editEnabled, busy]);
 
   if (view === "oac") {
-    const oacs = oacQ.data ?? [];
     return (
       <SpaceBetween size="l">
         <Table
-          loading={oacQ.isLoading}
-          items={oacs}
+          {...oacCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${oacs.length})`}
+              counter={oacCol.headerCounter}
+              info={<AwsInfoLink service="cloudfront" view="oac" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => oacQ.refetch()} />
+                  <Button iconName="refresh" ariaLabel="Refresh OAC" onClick={() => oacQ.refetch()} />
+                  <ButtonDropdown
+                    disabled={oacCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteOacModal([...oacCol.selectedItems]);
+                    }}
+                    items={[{ id: "delete", text: oacCol.selectedItems.length > 1 ? `Delete (${oacCol.selectedItems.length})` : "Delete" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setOacName(""); setOacOpen(true); }}>Create origin access control</Button>
                 </SpaceBetween>
               }
@@ -256,39 +363,6 @@ export function CloudFrontPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="cloudfront" size="md" /><span>Origin access controls</span></span>
             </Header>
           }
-          columnDefinitions={[
-            { id: "name", header: "Name", cell: (o) => o.Name || "—" },
-            { id: "id", header: "ID", cell: (o) => <span className="aws-mono">{o.Id}</span> },
-            { id: "type", header: "Origin type", cell: (o) => o.OriginAccessControlOriginType },
-            { id: "sig", header: "Signing", cell: (o) => `${o.SigningBehavior} (${o.SigningProtocol})` },
-            {
-              id: "act",
-              header: "Action",
-              cell: (o) => (
-                <Button
-                  variant="inline-link"
-                  onClick={() =>
-                    run("Deleted OAC", async () => {
-                      const getResp = await awsProxy({ service: "cloudfront", action: "GetOriginAccessControl", method: "GET", path: `/2020-05-31/origin-access-control/${encodeURIComponent(o.Id)}` });
-                      if (getResp.status >= 400) {
-                        throw new Error(`Failed to fetch OAC ETag (HTTP ${getResp.status})`);
-                      }
-                      const etag = getResp.headers.get("ETag") || getResp.headers.get("etag") || "";
-                      if (!etag) {
-                        throw new Error("Missing ETag header from GetOriginAccessControl");
-                      }
-                      await awsRest("cloudfront", "DeleteOriginAccessControl", "DELETE", `/2020-05-31/origin-access-control/${encodeURIComponent(o.Id)}`, {
-                        headers: { "If-Match": etag },
-                      });
-                    })
-                  }
-                >
-                  Delete
-                </Button>
-              ),
-            },
-          ]}
-          empty={<Box textAlign="center">No origin access controls yet.</Box>}
         />
         <Modal
           visible={oacOpen}
@@ -321,6 +395,37 @@ export function CloudFrontPage() {
         >
           <FormField label="Name"><Input value={oacName} onChange={({ detail }) => setOacName(detail.value)} placeholder="s3-oac" /></FormField>
         </Modal>
+
+        <AwsConfirmDeleteModal
+          visible={deleteOacModal !== null}
+          title={`Delete origin access control${(deleteOacModal?.length ?? 0) === 1 ? "" : "s"}`}
+          resourceType="origin access control"
+          resourceNames={(deleteOacModal ?? []).map((o) => o.Name || o.Id)}
+          confirmWord="delete"
+          loading={busy}
+          onDismiss={() => setDeleteOacModal(null)}
+          onConfirm={() => {
+            const items = deleteOacModal ?? [];
+            if (items.length === 0) return;
+            void run(`Deleted ${items.length} OAC(s)`, async () => {
+              for (const o of items) {
+                const getResp = await awsProxy({ service: "cloudfront", action: "GetOriginAccessControl", method: "GET", path: `/2020-05-31/origin-access-control/${encodeURIComponent(o.Id)}` });
+                if (getResp.status >= 400) {
+                  throw new Error(`Failed to fetch OAC ETag (HTTP ${getResp.status})`);
+                }
+                const etag = getResp.headers.get("ETag") || getResp.headers.get("etag") || "";
+                if (!etag) {
+                  throw new Error("Missing ETag header from GetOriginAccessControl");
+                }
+                await awsRest("cloudfront", "DeleteOriginAccessControl", "DELETE", `/2020-05-31/origin-access-control/${encodeURIComponent(o.Id)}`, {
+                  headers: { "If-Match": etag },
+                });
+              }
+              oacCol.setSelectedItems([]);
+              setDeleteOacModal(null);
+            });
+          }}
+        />
       </SpaceBetween>
     );
   }
@@ -328,18 +433,33 @@ export function CloudFrontPage() {
   return (
     <SpaceBetween size="l">
       <Table
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={dists.filter((d) => d.Id === selectedId)}
-        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.Id || null)}
-        trackBy="Id"
+        {...col.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${col.filteredItems.length}/${dists.length})`}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="cloudfront" view="distributions" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => q.refetch()} />
+                <Button iconName="refresh" ariaLabel="Refresh distributions" onClick={() => q.refetch()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length !== 1 || busy}
+                  onItemClick={({ detail }) => {
+                    const target = col.selectedItems[0];
+                    if (!target) return;
+                    if (detail.id === "delete") setDeleteDistModal(target);
+                  }}
+                  items={[
+                    {
+                      id: "delete",
+                      text: "Delete (requires disabled)",
+                      disabled: !detailQ.data?.etag || (detailQ.data?.summary?.enabled || "true").toLowerCase() !== "false",
+                    },
+                  ]}
+                >
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => { setOriginDomain(""); setCreateOpen(true); }}>
                   Create distribution
                 </Button>
@@ -349,17 +469,6 @@ export function CloudFrontPage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="cloudfront" size="md" /><span>Distributions</span></span>
           </Header>
         }
-        filter={col.filterControl("Filter distributions")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        items={col.pageItems}
-        columnDefinitions={[
-          { id: "id", header: "ID", cell: (d) => <ResourceLabel type="distribution"><Link onFollow={() => setSelectedId(d.Id || null)}>{d.Id || "—"}</Link></ResourceLabel> },
-          { id: "domain", header: "Domain name", cell: (d) => <span className="aws-mono">{d.DomainName || "—"}</span> },
-          { id: "status", header: "Status", cell: (d) => <StatusIndicator type="success">{d.Status || "Deployed"}</StatusIndicator> },
-          { id: "comment", header: "Comment", cell: (d) => d.Comment || "—" },
-        ]}
-        empty={<Box textAlign="center">No CloudFront distributions yet.</Box>}
       />
 
       <Modal
@@ -397,6 +506,28 @@ export function CloudFrontPage() {
           <FormField label="Comment"><Input value={comment} onChange={({ detail }) => setComment(detail.value)} /></FormField>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteDistModal !== null}
+        title="Delete distribution"
+        resourceType="distribution"
+        resourceNames={deleteDistModal?.Id ? [deleteDistModal.Id] : []}
+        confirmWord={deleteDistModal?.Id || "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteDistModal(null)}
+        onConfirm={() => {
+          const target = deleteDistModal;
+          const etag = detailQ.data?.etag || "";
+          if (!target?.Id || !etag) return;
+          void run("Deleted distribution", async () => {
+            await awsRest("cloudfront", "DeleteDistribution", "DELETE", `/2020-05-31/distribution/${encodeURIComponent(target.Id!)}`, {
+              headers: { "If-Match": etag },
+            });
+            col.setSelectedItems([]);
+            setDeleteDistModal(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }

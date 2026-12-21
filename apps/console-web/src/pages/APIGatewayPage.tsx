@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
@@ -21,9 +22,29 @@ import {
   fetchEdgeOverview,
 } from "../api";
 import { awsRest, prettyJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+
+interface RestApiRow {
+  id?: string;
+  name?: string;
+  description?: string;
+}
+
+interface HttpApiRow {
+  apiId?: string;
+  name?: string;
+  protocolType?: string;
+  apiEndpoint?: string;
+}
 
 interface APIKeyItem {
   id?: string;
@@ -43,18 +64,139 @@ export function APIGatewayPage() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "http" ? "http" : route.view === "keys" ? "keys" : "rest";
+  useLayoutContentType(view === "keys" ? "default" : "table");
   const q = useQuery({ queryKey: ["edge", activeRegion], queryFn: () => fetchEdgeOverview(activeRegion) });
 
-  const [selectedId, setSelectedId] = useState<string | null>(null);
   const lastDeepLinkRef = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");
   const [stageName, setStageName] = useState("prod");
   const [busy, setBusy] = useState(false);
+  const [deleteModal, setDeleteModal] = useState<
+    | { kind: "rest"; items: RestApiRow[] }
+    | { kind: "http"; items: HttpApiRow[] }
+    | { kind: "keys"; items: APIKeyItem[] }
+    | { kind: "plans"; items: UsagePlanItem[] }
+    | null
+  >(null);
 
-  const restApis = q.data?.rest_apis ?? [];
-  const httpApis = q.data?.http_apis ?? [];
+  const restApis = (q.data?.rest_apis ?? []) as RestApiRow[];
+  const httpApis = (q.data?.http_apis ?? []) as HttpApiRow[];
+
+  const restSelectRef = useRef<((items: readonly RestApiRow[]) => void) | null>(null);
+  const httpSelectRef = useRef<((items: readonly HttpApiRow[]) => void) | null>(null);
+
+  const restColumns = useMemo<AwsColumnDef<RestApiRow>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Name",
+        alwaysVisible: true,
+        sortValue: (a) => a.name || a.id || "",
+        cell: (a) => <ResourceLabel type="api"><Link onFollow={() => restSelectRef.current?.([a])}>{a.name || a.id}</Link></ResourceLabel>,
+      },
+      {
+        id: "id",
+        header: "ID",
+        sortValue: (a) => a.id || "",
+        cell: (a) => <AwsCopyableValue value={a.id} copyLabel="API ID" />,
+      },
+      {
+        id: "desc",
+        header: "Description",
+        sortValue: (a) => a.description || "",
+        cell: (a) => a.description || "—",
+      },
+    ],
+    [],
+  );
+
+  const httpColumns = useMemo<AwsColumnDef<HttpApiRow>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Name",
+        alwaysVisible: true,
+        sortValue: (a) => a.name || a.apiId || "",
+        cell: (a) => <ResourceLabel type="api"><Link onFollow={() => httpSelectRef.current?.([a])}>{a.name || a.apiId}</Link></ResourceLabel>,
+      },
+      {
+        id: "id",
+        header: "API ID",
+        sortValue: (a) => a.apiId || "",
+        cell: (a) => <AwsCopyableValue value={a.apiId} copyLabel="API ID" />,
+      },
+      {
+        id: "proto",
+        header: "Protocol",
+        sortValue: (a) => a.protocolType || "HTTP",
+        cell: (a) => a.protocolType || "HTTP",
+      },
+      {
+        id: "ep",
+        header: "Endpoint",
+        sortValue: (a) => a.apiEndpoint || "",
+        cell: (a) => <AwsCopyableValue value={a.apiEndpoint} copyLabel="API Endpoint" />,
+      },
+    ],
+    [],
+  );
+
+  const restCol = useAwsCollection<RestApiRow>({
+    items: restApis,
+    columnDefinitions: restColumns,
+    trackBy: (a) => a.id || a.name || "",
+    storageKey: "apigateway.rest",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter REST APIs",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (a) => a.name },
+      { key: "id", propertyLabel: "API ID", getValue: (a) => a.id },
+      { key: "description", propertyLabel: "Description", getValue: (a) => a.description },
+    ],
+    resetKey: `${activeRegion}:${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No REST APIs",
+    emptySubtitle: "No REST APIs yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setName(""); setDesc(""); setCreateOpen(true); }}>Create API</Button>,
+    tableLabel: "REST APIs",
+  });
+
+  const httpCol = useAwsCollection<HttpApiRow>({
+    items: httpApis,
+    columnDefinitions: httpColumns,
+    trackBy: (a) => a.apiId || a.name || "",
+    storageKey: "apigateway.http",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter HTTP APIs",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (a) => a.name },
+      { key: "id", propertyLabel: "API ID", getValue: (a) => a.apiId },
+      { key: "protocol", propertyLabel: "Protocol", getValue: (a) => a.protocolType || "HTTP" },
+      { key: "endpoint", propertyLabel: "Endpoint", getValue: (a) => a.apiEndpoint },
+    ],
+    resetKey: `${activeRegion}:${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No HTTP APIs",
+    emptySubtitle: "No HTTP APIs yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setName(""); setDesc(""); setCreateOpen(true); }}>Create API</Button>,
+    tableLabel: "HTTP APIs",
+  });
+
+  restSelectRef.current = restCol.setSelectedItems;
+  httpSelectRef.current = httpCol.setSelectedItems;
+
+  const selectedId =
+    view === "rest"
+      ? (restCol.selectedItems.length === 1 ? (restCol.selectedItems[0].id || null) : null)
+      : view === "http"
+        ? (httpCol.selectedItems.length === 1 ? (httpCol.selectedItems[0].apiId || null) : null)
+        : null;
 
   // REST v1 detail state
   const restDetailQ = useQuery({
@@ -108,13 +250,62 @@ export function APIGatewayPage() {
   const [linkPlanId, setLinkPlanId] = useState("");
   const [linkKeyId, setLinkKeyId] = useState("");
 
-  const restCol = useResourceCollection({
-    items: restApis,
-    filterText: (a) => `${a.name || ""} ${a.id || ""} ${a.description || ""}`,
+  const keyColumns = useMemo<AwsColumnDef<APIKeyItem>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (k) => k.name || "", cell: (k) => k.name || "—" },
+      { id: "id", header: "Key ID", sortValue: (k) => k.id || "", cell: (k) => <AwsCopyableValue value={k.id} copyLabel="Key ID" /> },
+      { id: "val", header: "Value", sortValue: (k) => k.value || "", cell: (k) => <AwsCopyableValue value={k.value} copyLabel="Key value" /> },
+    ],
+    [],
+  );
+
+  const planColumns = useMemo<AwsColumnDef<UsagePlanItem>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (p) => p.name || "", cell: (p) => p.name || "—" },
+      { id: "id", header: "Plan ID", sortValue: (p) => p.id || "", cell: (p) => <AwsCopyableValue value={p.id} copyLabel="Plan ID" /> },
+      { id: "desc", header: "Description", sortValue: (p) => p.description || "", cell: (p) => p.description || "—" },
+    ],
+    [],
+  );
+
+  const keysCol = useAwsCollection<APIKeyItem>({
+    items: keysQ.data ?? [],
+    columnDefinitions: keyColumns,
+    trackBy: (k) => k.id || k.name || "",
+    storageKey: "apigateway.keys",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter API keys",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (k) => k.name },
+      { key: "id", propertyLabel: "Key ID", getValue: (k) => k.id },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: keysQ.isLoading,
+    emptyTitle: "No API keys",
+    emptySubtitle: "No API keys yet.",
+    tableLabel: "API keys",
   });
-  const httpCol = useResourceCollection({
-    items: httpApis,
-    filterText: (a) => `${a.name || ""} ${a.apiId || ""} ${a.protocolType || ""} ${a.apiEndpoint || ""}`,
+
+  const plansCol = useAwsCollection<UsagePlanItem>({
+    items: plansQ.data ?? [],
+    columnDefinitions: planColumns,
+    trackBy: (p) => p.id || p.name || "",
+    storageKey: "apigateway.plans",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter usage plans",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (p) => p.name },
+      { key: "id", propertyLabel: "Plan ID", getValue: (p) => p.id },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: plansQ.isLoading,
+    emptyTitle: "No usage plans",
+    emptySubtitle: "No usage plans yet.",
+    tableLabel: "Usage plans",
   });
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
@@ -135,13 +326,15 @@ export function APIGatewayPage() {
   };
 
   useEffect(() => {
-    setSelectedId(null);
     setResParentId("");
     setMethodResId("");
     setTestResult("");
     setLinkPlanId("");
     setLinkKeyId("");
     clearSplitPanel();
+    restCol.setSelectedItems([]);
+    httpCol.setSelectedItems([]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, activeRegion, clearSplitPanel]);
 
   useEffect(() => {
@@ -156,15 +349,16 @@ export function APIGatewayPage() {
       const match = restApis.find((a) => a.id === rid || a.name === rid);
       if (match?.id) {
         lastDeepLinkRef.current = key;
-        setSelectedId(match.id);
+        restCol.setSelectedItems([match]);
       }
     } else if (view === "http") {
       const match = httpApis.find((a) => a.apiId === rid || a.name === rid);
       if (match?.apiId) {
         lastDeepLinkRef.current = key;
-        setSelectedId(match.apiId);
+        httpCol.setSelectedItems([match]);
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.resourceId, view, activeRegion, restApis, httpApis]);
 
   useEffect(() => {
@@ -201,7 +395,7 @@ export function APIGatewayPage() {
                 label: `Resources (${resources.length})`,
                 content: (
                   <SpaceBetween size="m">
-                    <KeyValuePairs columns={2} items={[{ label: "API ID", value: <span className="aws-mono">{api.id}</span> }, { label: "Description", value: api.description || "—" }]} />
+                    <KeyValuePairs columns={2} items={[{ label: "API ID", value: <AwsCopyableValue value={api.id} copyLabel="API ID" /> }, { label: "Description", value: api.description || "—" }]} />
                     <Table
                       variant="embedded"
                       items={resources}
@@ -389,7 +583,7 @@ export function APIGatewayPage() {
                 label: `Routes (${routes.length})`,
                 content: (
                   <SpaceBetween size="m">
-                    <KeyValuePairs columns={3} items={[{ label: "API ID", value: <span className="aws-mono">{api.apiId}</span> }, { label: "Protocol", value: api.protocolType || "HTTP" }, { label: "Endpoint", value: api.apiEndpoint || "—" }]} />
+                    <KeyValuePairs columns={3} items={[{ label: "API ID", value: <AwsCopyableValue value={api.apiId} copyLabel="API ID" /> }, { label: "Protocol", value: api.protocolType || "HTTP" }, { label: "Endpoint", value: <AwsCopyableValue value={api.apiEndpoint} copyLabel="Endpoint" /> }]} />
                     <ColumnLayout columns={3}>
                       <FormField label="Route key"><Input value={routeKey} onChange={({ detail: d }) => setRouteKey(d.value)} placeholder="GET /items" /></FormField>
                       <FormField label="Target (optional)"><Input value={routeTarget} onChange={({ detail: d }) => setRouteTarget(d.value)} placeholder="integrations/<id>" /></FormField>
@@ -555,21 +749,96 @@ export function APIGatewayPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId, view, q.data, restDetailQ.data, httpDetailQ.data, stageName, routeKey, routeTarget, resParentId, resPathPart, methodResId, methodVerb, intType, intUri, authName, authArn, testResult, v2IntType, v2IntUri, v2AuthName, v2AuthIssuer, v2AuthAud, activeRegion]);
 
+  const confirmDeleteModal = (
+    <AwsConfirmDeleteModal
+      visible={deleteModal !== null}
+      title={`Delete ${
+        deleteModal?.kind === "rest"
+          ? "REST API"
+          : deleteModal?.kind === "http"
+            ? "HTTP API"
+            : deleteModal?.kind === "keys"
+              ? "API key"
+              : "usage plan"
+      }${(deleteModal?.items.length ?? 0) === 1 ? "" : "s"}`}
+      resourceType={
+        deleteModal?.kind === "rest"
+          ? "REST API"
+          : deleteModal?.kind === "http"
+            ? "HTTP API"
+            : deleteModal?.kind === "keys"
+              ? "API key"
+              : "usage plan"
+      }
+      resourceNames={
+        deleteModal?.kind === "rest"
+          ? deleteModal.items.map((a) => a.name || a.id || "")
+          : deleteModal?.kind === "http"
+            ? deleteModal.items.map((a) => a.name || a.apiId || "")
+            : (deleteModal?.items ?? []).map((x) => x.name || x.id || "")
+      }
+      confirmWord="delete"
+      loading={busy}
+      onDismiss={() => setDeleteModal(null)}
+      onConfirm={() => {
+        if (!deleteModal) return;
+        const { kind, items } = deleteModal;
+        void run(`Deleted ${items.length} item(s)`, async () => {
+          if (kind === "rest") {
+            for (const a of items) {
+              if (a.id) await awsRest("apigateway", "DeleteRestApi", "DELETE", `/restapis/${encodeURIComponent(a.id)}`, { region: activeRegion });
+            }
+            restCol.setSelectedItems([]);
+          } else if (kind === "http") {
+            for (const a of items) {
+              if (a.apiId) await awsRest("apigateway", "DeleteApi", "DELETE", `/v2/apis/${encodeURIComponent(a.apiId)}`, { region: activeRegion });
+            }
+            httpCol.setSelectedItems([]);
+          } else if (kind === "keys") {
+            for (const k of items) {
+              if (k.id) await awsRest("apigateway", "DeleteApiKey", "DELETE", `/apikeys/${encodeURIComponent(k.id)}`, { region: activeRegion });
+            }
+            keysCol.setSelectedItems([]);
+          } else if (kind === "plans") {
+            for (const p of items) {
+              if (p.id) await awsRest("apigateway", "DeleteUsagePlan", "DELETE", `/usageplans/${encodeURIComponent(p.id)}`, { region: activeRegion });
+            }
+            plansCol.setSelectedItems([]);
+          }
+          setDeleteModal(null);
+        });
+      }}
+    />
+  );
+
   if (view === "keys") {
     const keys = keysQ.data ?? [];
     const plans = plansQ.data ?? [];
     return (
       <SpaceBetween size="l">
-        <Header variant="h1">
+        <Header variant="h1" info={<AwsInfoLink service="apigateway" view="keys" />}>
           <span className="aws-page-title-wrap"><ServiceIcon id="apigateway" size="md" /><span>API keys & usage plans</span></span>
         </Header>
-        <Container
+        <Table
+          {...keysCol.tableProps}
+          variant="container"
+          stickyHeader={false}
           header={
             <Header
               variant="h2"
-              counter={`(${keys.length})`}
+              counter={keysCol.headerCounter}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" ariaLabel="Refresh API keys" onClick={() => keysQ.refetch()} />
+                  <ButtonDropdown
+                    disabled={keysCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteModal({ kind: "keys", items: [...keysCol.selectedItems] });
+                    }}
+                    items={[{ id: "delete", text: keysCol.selectedItems.length > 1 ? `Delete (${keysCol.selectedItems.length})` : "Delete" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Input value={keyName} onChange={({ detail }) => setKeyName(detail.value)} placeholder="my-api-key" />
                   <Button variant="primary" disabled={!keyName.trim()} loading={busy} onClick={() => run("Created API key", async () => { await awsRest("apigateway", "CreateApiKey", "POST", "/apikeys", { region: activeRegion, body: { name: keyName.trim(), enabled: true } }); setKeyName(""); })}>
                     Create API key
@@ -580,64 +849,40 @@ export function APIGatewayPage() {
               API keys
             </Header>
           }
-        >
+        />
+        <SpaceBetween size="m">
           <Table
-            loading={keysQ.isLoading}
-            items={keys}
-            columnDefinitions={[
-              { id: "name", header: "Name", cell: (k) => k.name || "—" },
-              { id: "id", header: "Key ID", cell: (k) => <span className="aws-mono">{k.id || "—"}</span> },
-              { id: "val", header: "Value", cell: (k) => <span className="aws-mono">{k.value || "—"}</span> },
-              {
-                id: "act",
-                header: "Action",
-                cell: (k) => k.id && (
-                  <Button variant="inline-link" onClick={() => run("Deleted API key", () => awsRest("apigateway", "DeleteApiKey", "DELETE", `/apikeys/${encodeURIComponent(k.id!)}`, { region: activeRegion }))}>
-                    Delete
-                  </Button>
-                ),
-              },
-            ]}
-            empty={<Box textAlign="center">No API keys yet.</Box>}
-          />
-        </Container>
-        <Container
-          header={
-            <Header
-              variant="h2"
-              counter={`(${plans.length})`}
-              actions={
-                <SpaceBetween direction="horizontal" size="xs">
-                  <Input value={planName} onChange={({ detail }) => setPlanName(detail.value)} placeholder="gold-plan" />
-                  <Button variant="primary" disabled={!planName.trim()} loading={busy} onClick={() => run("Created usage plan", async () => { await awsRest("apigateway", "CreateUsagePlan", "POST", "/usageplans", { region: activeRegion, body: { name: planName.trim() } }); setPlanName(""); })}>
-                    Create usage plan
-                  </Button>
-                </SpaceBetween>
-              }
-            >
-              Usage plans
-            </Header>
-          }
-        >
-          <SpaceBetween size="m">
-            <Table
-              loading={plansQ.isLoading}
-              items={plans}
-              columnDefinitions={[
-                { id: "name", header: "Name", cell: (p) => p.name || "—" },
-                { id: "id", header: "Plan ID", cell: (p) => <span className="aws-mono">{p.id || "—"}</span> },
-                {
-                  id: "act",
-                  header: "Action",
-                  cell: (p) => p.id && (
-                    <Button variant="inline-link" onClick={() => run("Deleted usage plan", () => awsRest("apigateway", "DeleteUsagePlan", "DELETE", `/usageplans/${encodeURIComponent(p.id!)}`, { region: activeRegion }))}>
-                      Delete
+            {...plansCol.tableProps}
+            variant="container"
+            stickyHeader={false}
+            header={
+              <Header
+                variant="h2"
+                counter={plansCol.headerCounter}
+                actions={
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Button iconName="refresh" ariaLabel="Refresh usage plans" onClick={() => plansQ.refetch()} />
+                    <ButtonDropdown
+                      disabled={plansCol.selectedItems.length === 0 || busy}
+                      onItemClick={({ detail }) => {
+                        if (detail.id === "delete") setDeleteModal({ kind: "plans", items: [...plansCol.selectedItems] });
+                      }}
+                      items={[{ id: "delete", text: plansCol.selectedItems.length > 1 ? `Delete (${plansCol.selectedItems.length})` : "Delete" }]}
+                    >
+                      Actions
+                    </ButtonDropdown>
+                    <Input value={planName} onChange={({ detail }) => setPlanName(detail.value)} placeholder="gold-plan" />
+                    <Button variant="primary" disabled={!planName.trim()} loading={busy} onClick={() => run("Created usage plan", async () => { await awsRest("apigateway", "CreateUsagePlan", "POST", "/usageplans", { region: activeRegion, body: { name: planName.trim() } }); setPlanName(""); })}>
+                      Create usage plan
                     </Button>
-                  ),
-                },
-              ]}
-              empty={<Box textAlign="center">No usage plans yet.</Box>}
-            />
+                  </SpaceBetween>
+                }
+              >
+                Usage plans
+              </Header>
+            }
+          />
+          <Container header={<Header variant="h3">Link API key to usage plan</Header>}>
             <SpaceBetween direction="horizontal" size="xs">
               <Select selectedOption={linkPlanId ? { value: linkPlanId, label: linkPlanId } : null} onChange={({ detail }) => setLinkPlanId(detail.selectedOption.value || "")} options={plans.map((p) => ({ value: p.id || "", label: `${p.name} (${p.id})` }))} placeholder="Select usage plan" />
               <Select selectedOption={linkKeyId ? { value: linkKeyId, label: linkKeyId } : null} onChange={({ detail }) => setLinkKeyId(detail.selectedOption.value || "")} options={keys.map((k) => ({ value: k.id || "", label: `${k.name} (${k.id})` }))} placeholder="Select API key" />
@@ -645,8 +890,9 @@ export function APIGatewayPage() {
                 Attach key
               </Button>
             </SpaceBetween>
-          </SpaceBetween>
-        </Container>
+          </Container>
+        </SpaceBetween>
+        {confirmDeleteModal}
       </SpaceBetween>
     );
   }
@@ -655,21 +901,25 @@ export function APIGatewayPage() {
     <SpaceBetween size="l">
       {view === "rest" ? (
         <Table
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={restApis.filter((a) => a.id === selectedId)}
-          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
+          {...restCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${restCol.filteredItems.length}/${restApis.length})`}
+              counter={restCol.headerCounter}
+              info={<AwsInfoLink service="apigateway" view="rest" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted REST API", async () => { await awsRest("apigateway", "DeleteRestApi", "DELETE", `/restapis/${encodeURIComponent(selectedId)}`, { region: activeRegion }); setSelectedId(null); })}>
-                    Delete
-                  </Button>
+                  <Button iconName="refresh" ariaLabel="Refresh REST APIs" onClick={() => q.refetch()} />
+                  <ButtonDropdown
+                    disabled={restCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteModal({ kind: "rest", items: [...restCol.selectedItems] });
+                    }}
+                    items={[{ id: "delete", text: restCol.selectedItems.length > 1 ? `Delete APIs (${restCol.selectedItems.length})` : "Delete" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setName(""); setDesc(""); setCreateOpen(true); }}>Create API</Button>
                 </SpaceBetween>
               }
@@ -677,34 +927,28 @@ export function APIGatewayPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="apigateway" size="md" /><span>REST APIs (v1)</span></span>
             </Header>
           }
-          filter={restCol.filterControl("Filter REST APIs")}
-          pagination={restCol.paginationControl()}
-          preferences={restCol.preferencesControl()}
-          items={restCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Name", cell: (a) => <ResourceLabel type="api"><Link onFollow={() => setSelectedId(a.id || null)}>{a.name || a.id}</Link></ResourceLabel> },
-            { id: "id", header: "ID", cell: (a) => <span className="aws-mono">{a.id || "—"}</span> },
-            { id: "desc", header: "Description", cell: (a) => a.description || "—" },
-          ]}
-          empty={<Box textAlign="center">No REST APIs yet.</Box>}
         />
       ) : (
         <Table
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={httpApis.filter((a) => a.apiId === selectedId)}
-          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.apiId || null)}
-          trackBy="apiId"
+          {...httpCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${httpCol.filteredItems.length}/${httpApis.length})`}
+              counter={httpCol.headerCounter}
+              info={<AwsInfoLink service="apigateway" view="http" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted HTTP API", async () => { await awsRest("apigateway", "DeleteApi", "DELETE", `/v2/apis/${encodeURIComponent(selectedId)}`, { region: activeRegion }); setSelectedId(null); })}>
-                    Delete
-                  </Button>
+                  <Button iconName="refresh" ariaLabel="Refresh HTTP APIs" onClick={() => q.refetch()} />
+                  <ButtonDropdown
+                    disabled={httpCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteModal({ kind: "http", items: [...httpCol.selectedItems] });
+                    }}
+                    items={[{ id: "delete", text: httpCol.selectedItems.length > 1 ? `Delete APIs (${httpCol.selectedItems.length})` : "Delete" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setName(""); setDesc(""); setCreateOpen(true); }}>Create API</Button>
                 </SpaceBetween>
               }
@@ -712,17 +956,6 @@ export function APIGatewayPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="apigateway" size="md" /><span>HTTP APIs (v2)</span></span>
             </Header>
           }
-          filter={httpCol.filterControl("Filter HTTP APIs")}
-          pagination={httpCol.paginationControl()}
-          preferences={httpCol.preferencesControl()}
-          items={httpCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Name", cell: (a) => <ResourceLabel type="api"><Link onFollow={() => setSelectedId(a.apiId || null)}>{a.name || a.apiId}</Link></ResourceLabel> },
-            { id: "id", header: "API ID", cell: (a) => <span className="aws-mono">{a.apiId || "—"}</span> },
-            { id: "proto", header: "Protocol", cell: (a) => a.protocolType || "HTTP" },
-            { id: "ep", header: "Endpoint", cell: (a) => <span className="aws-mono">{a.apiEndpoint || "—"}</span> },
-          ]}
-          empty={<Box textAlign="center">No HTTP APIs yet.</Box>}
         />
       )}
 
@@ -759,6 +992,8 @@ export function APIGatewayPage() {
           <FormField label="Description"><Input value={desc} onChange={({ detail }) => setDesc(detail.value)} /></FormField>
         </SpaceBetween>
       </Modal>
+
+      {confirmDeleteModal}
     </SpaceBetween>
   );
 }
