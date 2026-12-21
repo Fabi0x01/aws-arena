@@ -1,18 +1,23 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Modal from "@cloudscape-design/components/modal";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import { awsJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { useAwsCollection, type AwsColumnDef } from "../components/AwsCollection";
+import { AwsConfirmDeleteModal } from "../components/aws/AwsConfirmDeleteModal";
+import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
+import { AwsInfoLink } from "../components/aws/AwsInfoLink";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 const COMPUTE_PLATFORMS = [
@@ -21,8 +26,17 @@ const COMPUTE_PLATFORMS = [
   { label: "Amazon ECS", value: "ECS" },
 ];
 
+interface CodeDeployAppRow {
+  name: string;
+}
+
+interface CodeDeployDeploymentRow {
+  id: string;
+}
+
 export function CodeDeployPage() {
-  const { route, activeRegion } = useConsole();
+  useLayoutContentType("table");
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "deployments" ? "deployments" : "applications";
@@ -38,15 +52,144 @@ export function CodeDeployPage() {
     enabled: view === "deployments",
   });
 
-  const apps = (appsQ.data?.applications ?? []).map((name) => ({ name }));
-  const deployments = (depsQ.data?.deployments ?? []).map((id) => ({ id }));
-  const appCol = useResourceCollection({ items: apps, filterText: (a) => a.name, resetKey: activeRegion });
-  const depCol = useResourceCollection({ items: deployments, filterText: (d) => d.id, resetKey: activeRegion });
+  const apps = useMemo<CodeDeployAppRow[]>(
+    () => (appsQ.data?.applications ?? []).map((name) => ({ name })),
+    [appsQ.data?.applications],
+  );
+  const deployments = useMemo<CodeDeployDeploymentRow[]>(
+    () => (depsQ.data?.deployments ?? []).map((id) => ({ id })),
+    [depsQ.data?.deployments],
+  );
 
   const [createOpen, setCreateOpen] = useState(false);
   const [appName, setAppName] = useState("");
   const [platform, setPlatform] = useState("Server");
+  const [deleteModal, setDeleteModal] = useState<CodeDeployAppRow[] | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const appColumns = useMemo<AwsColumnDef<CodeDeployAppRow>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Application name",
+        alwaysVisible: true,
+        sortValue: (a) => a.name,
+        cell: (a) => (
+          <AwsCopyableValue
+            value={a.name}
+            copyLabel="Application name"
+            monospace={false}
+            onFollow={() => appCol.setSelectedItems([a])}
+          />
+        ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const depColumns = useMemo<AwsColumnDef<CodeDeployDeploymentRow>[]>(
+    () => [
+      {
+        id: "id",
+        header: "Deployment ID",
+        alwaysVisible: true,
+        sortValue: (d) => d.id,
+        cell: (d) => (
+          <AwsCopyableValue
+            value={d.id}
+            copyLabel="Deployment ID"
+            onFollow={() => depCol.setSelectedItems([d])}
+          />
+        ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const appCol = useAwsCollection<CodeDeployAppRow>({
+    items: apps,
+    columnDefinitions: appColumns,
+    trackBy: "name",
+    storageKey: "codedeploy.apps",
+    selectionType: "multi",
+    filterMode: "property",
+    stickyHeader: false,
+    filteringPlaceholder: "Filter applications",
+    defaultSortingColumnId: "name",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Application name", getValue: (a) => a.name },
+    ],
+    emptyTitle: "No applications",
+    emptySubtitle: "No CodeDeploy applications found.",
+    resetKey: `${activeRegion}-${view}`,
+    loading: appsQ.isLoading,
+    tableLabel: "CodeDeploy applications",
+  });
+
+  const depCol = useAwsCollection<CodeDeployDeploymentRow>({
+    items: deployments,
+    columnDefinitions: depColumns,
+    trackBy: "id",
+    storageKey: "codedeploy.deployments",
+    selectionType: "multi",
+    filterMode: "property",
+    stickyHeader: false,
+    filteringPlaceholder: "Filter deployments",
+    defaultSortingColumnId: "id",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Deployment ID", getValue: (d) => d.id },
+    ],
+    emptyTitle: "No deployments",
+    emptySubtitle: "No deployments found.",
+    resetKey: `${activeRegion}-${view}`,
+    loading: depsQ.isLoading,
+    tableLabel: "CodeDeploy deployments",
+  });
+
+  const selectedApp = view === "applications" && appCol.selectedItems.length === 1 ? appCol.selectedItems[0] : undefined;
+  const selectedDep = view === "deployments" && depCol.selectedItems.length === 1 ? depCol.selectedItems[0] : undefined;
+
+  useEffect(() => {
+    if (selectedApp) {
+      setSplitPanel({
+        header: `Application: ${selectedApp.name}`,
+        open: true,
+        content: (
+          <SpaceBetween size="m">
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "Application name", value: <AwsCopyableValue value={selectedApp.name} copyLabel="Application name" monospace={false} /> },
+                { label: "Region", value: activeRegion },
+              ]}
+            />
+            <Button disabled={busy} onClick={() => setDeleteModal([selectedApp])}>
+              Delete application
+            </Button>
+          </SpaceBetween>
+        ),
+      });
+    } else if (selectedDep) {
+      setSplitPanel({
+        header: `Deployment: ${selectedDep.id}`,
+        open: true,
+        content: (
+          <KeyValuePairs
+            columns={2}
+            items={[
+              { label: "Deployment ID", value: <AwsCopyableValue value={selectedDep.id} copyLabel="Deployment ID" /> },
+              { label: "Region", value: activeRegion },
+            ]}
+          />
+        ),
+      });
+    } else {
+      clearSplitPanel();
+    }
+    return () => clearSplitPanel();
+  }, [selectedApp, selectedDep, activeRegion, busy, setSplitPanel, clearSplitPanel]);
 
   const handleCreate = async () => {
     setBusy(true);
@@ -66,11 +209,15 @@ export function CodeDeployPage() {
     }
   };
 
-  const handleDelete = async (name: string) => {
+  const handleDeleteMany = async (rows: CodeDeployAppRow[]) => {
     setBusy(true);
     try {
-      await awsJson("codedeploy", "CodeDeploy_20141006", "DeleteApplication", { applicationName: name }, "1.1", activeRegion);
-      notifySuccess(`Deleted CodeDeploy application ${name}`);
+      for (const r of rows) {
+        await awsJson("codedeploy", "CodeDeploy_20141006", "DeleteApplication", { applicationName: r.name }, "1.1", activeRegion);
+      }
+      notifySuccess(`Deleted ${rows.length} CodeDeploy application(s)`);
+      appCol.setSelectedItems([]);
+      setDeleteModal(null);
       qc.invalidateQueries({ queryKey: ["codedeploy"] });
     } catch (e) {
       notifyError("Delete application failed", e instanceof Error ? e.message : String(e));
@@ -83,55 +230,64 @@ export function CodeDeployPage() {
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Automate application deployments to EC2, Lambda, and ECS."
-        actions={
-          view === "applications" ? (
-            <Button variant="primary" onClick={() => setCreateOpen(true)}>Create application</Button>
-          ) : (
-            <Button iconName="refresh" onClick={() => void depsQ.refetch()}>Refresh</Button>
-          )
-        }
-      >
-        <SpaceBetween direction="horizontal" size="xs">
-          <ServiceIcon id="codedeploy" size="sm" />
-          <span>{view === "applications" ? "CodeDeploy Applications" : "CodeDeploy Deployments"}</span>
-        </SpaceBetween>
-      </Header>
-
       {activeErr && <AccessDeniedAlert error={activeErr} />}
 
       {view === "applications" ? (
         <Table
-          loading={appsQ.isLoading}
-          items={appCol.pageItems}
-          trackBy="name"
-          filter={appCol.filterControl("Filter applications")}
-          pagination={appCol.paginationControl()}
-          preferences={appCol.preferencesControl()}
-          empty={<Box textAlign="center" color="text-body-secondary">No CodeDeploy applications found.</Box>}
-          columnDefinitions={[
-            { id: "name", header: "Application name", cell: (a) => a.name },
-            {
-              id: "actions",
-              header: "Actions",
-              cell: (a) => (
-                <Button disabled={busy} onClick={() => void handleDelete(a.name)}>Delete</Button>
-              ),
-            },
-          ]}
+          {...appCol.tableProps}
+          header={
+            <Header
+              variant="awsui-h1-sticky"
+              counter={appCol.headerCounter}
+              info={<AwsInfoLink service="codedeploy" view="applications" ariaLabel="CodeDeploy info" />}
+              description="Automate application deployments to EC2, Lambda, and ECS."
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" ariaLabel="Refresh" onClick={() => void appsQ.refetch()} />
+                  <ButtonDropdown
+                    disabled={appCol.selectedItems.length === 0 || busy}
+                    items={[
+                      {
+                        id: "delete",
+                        text: appCol.selectedItems.length > 1 ? `Delete (${appCol.selectedItems.length})` : "Delete",
+                      },
+                    ]}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteModal(appCol.selectedItems);
+                    }}
+                  >
+                    Actions
+                  </ButtonDropdown>
+                  <Button variant="primary" onClick={() => setCreateOpen(true)}>Create application</Button>
+                </SpaceBetween>
+              }
+            >
+              <SpaceBetween direction="horizontal" size="xs">
+                <ServiceIcon id="codedeploy" size="sm" />
+                <span>CodeDeploy Applications</span>
+              </SpaceBetween>
+            </Header>
+          }
         />
       ) : (
         <Table
-          loading={depsQ.isLoading}
-          items={depCol.pageItems}
-          trackBy="id"
-          filter={depCol.filterControl("Filter deployments")}
-          pagination={depCol.paginationControl()}
-          preferences={depCol.preferencesControl()}
-          empty={<Box textAlign="center" color="text-body-secondary">No deployments found.</Box>}
-          columnDefinitions={[{ id: "id", header: "Deployment ID", cell: (d) => d.id }]}
+          {...depCol.tableProps}
+          header={
+            <Header
+              variant="awsui-h1-sticky"
+              counter={depCol.headerCounter}
+              info={<AwsInfoLink service="codedeploy" view="deployments" ariaLabel="CodeDeploy deployments info" />}
+              description="Automate application deployments to EC2, Lambda, and ECS."
+              actions={
+                <Button iconName="refresh" onClick={() => void depsQ.refetch()}>Refresh</Button>
+              }
+            >
+              <SpaceBetween direction="horizontal" size="xs">
+                <ServiceIcon id="codedeploy" size="sm" />
+                <span>CodeDeploy Deployments</span>
+              </SpaceBetween>
+            </Header>
+          }
         />
       )}
 
@@ -140,6 +296,7 @@ export function CodeDeployPage() {
           visible
           onDismiss={() => setCreateOpen(false)}
           header="Create CodeDeploy application"
+          closeAriaLabel="Close modal"
           footer={
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
@@ -162,6 +319,18 @@ export function CodeDeployPage() {
             </FormField>
           </SpaceBetween>
         </Modal>
+      )}
+
+      {deleteModal !== null && (
+        <AwsConfirmDeleteModal
+          visible
+          title={deleteModal.length === 1 ? "Delete CodeDeploy application" : "Delete CodeDeploy applications"}
+          resourceType="application"
+          resourceNames={deleteModal.map((a) => a.name)}
+          loading={busy}
+          onDismiss={() => setDeleteModal(null)}
+          onConfirm={() => void handleDeleteMany(deleteModal)}
+        />
       )}
     </SpaceBetween>
   );

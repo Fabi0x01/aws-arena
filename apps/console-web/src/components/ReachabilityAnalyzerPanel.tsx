@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Badge from "@cloudscape-design/components/badge";
@@ -13,7 +13,10 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import { awsQuery } from "../awsClient";
 import { AccessDeniedAlert } from "./AccessDeniedAlert";
-import { ResourceLabel, useResourceCollection } from "./ResourceTable";
+import { useAwsCollection, type AwsColumnDef } from "./AwsCollection";
+import { ResourceLabel } from "./ResourceTable";
+import { AwsCopyableValue } from "./aws/AwsCopyableValue";
+import { AwsInfoLink } from "./aws/AwsInfoLink";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 
 function directChildText(el: Element, tag: string): string {
@@ -99,17 +102,6 @@ export function ReachabilityAnalyzerPanel() {
     },
   });
 
-  const pathsCol = useResourceCollection({
-    items: pathsQ.data ?? [],
-    filterText: (p) => `${p.networkInsightsPathId || ""} ${p.source || ""} ${p.destination || ""}`,
-    resetKey: activeRegion,
-  });
-  const analysesCol = useResourceCollection({
-    items: analysesQ.data ?? [],
-    filterText: (a) => `${a.networkInsightsAnalysisId || ""} ${a.networkInsightsPathId || ""} ${a.explanationCode || ""}`,
-    resetKey: activeRegion,
-  });
-
   const [createOpen, setCreateOpen] = useState(false);
   const [source, setSource] = useState("");
   const [destination, setDestination] = useState("");
@@ -162,10 +154,131 @@ export function ReachabilityAnalyzerPanel() {
     }
   };
 
+  const pathColumns = useMemo<AwsColumnDef<Record<string, string>>[]>(
+    () => [
+      {
+        id: "id",
+        header: "Path ID",
+        alwaysVisible: true,
+        sortValue: (p) => p.networkInsightsPathId || "",
+        cell: (p) => (
+          <AwsCopyableValue value={p.networkInsightsPathId} copyLabel="Path ID">
+            <ResourceLabel type="reachability-analyzer" name={p.networkInsightsPathId || "—"} />
+          </AwsCopyableValue>
+        ),
+      },
+      { id: "source", header: "Source", sortValue: (p) => p.source || "", cell: (p) => p.source || "—" },
+      { id: "dest", header: "Destination", sortValue: (p) => p.destination || "", cell: (p) => p.destination || "—" },
+      {
+        id: "proto",
+        header: "Protocol/Port",
+        sortValue: (p) => `${p.protocol || "tcp"}:${p.destinationPort || "*"}`,
+        cell: (p) => `${p.protocol || "tcp"}:${p.destinationPort || "*"}`,
+      },
+      {
+        id: "actions",
+        header: "Actions",
+        cell: (p) =>
+          p.networkInsightsPathId ? (
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button disabled={busy} onClick={() => void handleRun(p.networkInsightsPathId!)}>Analyze</Button>
+              <Button disabled={busy} onClick={() => void handleDelete(p.networkInsightsPathId!)}>Delete</Button>
+            </SpaceBetween>
+          ) : null,
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy],
+  );
+
+  const analysisColumns = useMemo<AwsColumnDef<Record<string, string>>[]>(
+    () => [
+      {
+        id: "id",
+        header: "Analysis ID",
+        alwaysVisible: true,
+        sortValue: (a) => a.networkInsightsAnalysisId || "",
+        cell: (a) => <AwsCopyableValue value={a.networkInsightsAnalysisId} copyLabel="Analysis ID" />,
+      },
+      {
+        id: "path",
+        header: "Path ID",
+        sortValue: (a) => a.networkInsightsPathId || "",
+        cell: (a) => <AwsCopyableValue value={a.networkInsightsPathId} copyLabel="Path ID" />,
+      },
+      {
+        id: "found",
+        header: "Reachability status",
+        sortValue: (a) => a.networkPathFound || "",
+        cell: (a) =>
+          a.networkPathFound === "true"
+            ? <StatusIndicator type="success">Reachable</StatusIndicator>
+            : <StatusIndicator type="error">Not reachable</StatusIndicator>,
+      },
+      {
+        id: "explanation",
+        header: "Explanation",
+        sortValue: (a) => a.explanationCode || "PATH_FOUND",
+        cell: (a) =>
+          a.explanationCode
+            ? <Badge color="red">{a.explanationCode}</Badge>
+            : <Badge color="green">PATH_FOUND</Badge>,
+      },
+    ],
+    [],
+  );
+
+  const pathsCol = useAwsCollection<Record<string, string>>({
+    items: pathsQ.data ?? [],
+    columnDefinitions: pathColumns,
+    trackBy: (p) => p.networkInsightsPathId || "",
+    storageKey: "vpc.reachability.paths",
+    selectionType: "multi",
+    filterMode: "property",
+    stickyHeader: false,
+    filteringPlaceholder: "Filter paths",
+    defaultSortingColumnId: "id",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Path ID", getValue: (p) => p.networkInsightsPathId },
+      { key: "source", propertyLabel: "Source", getValue: (p) => p.source },
+      { key: "destination", propertyLabel: "Destination", getValue: (p) => p.destination },
+      { key: "protocol", propertyLabel: "Protocol", getValue: (p) => p.protocol },
+    ],
+    emptyTitle: "No paths",
+    emptySubtitle: "No reachability paths defined.",
+    resetKey: activeRegion,
+    loading: pathsQ.isLoading,
+    tableLabel: "Reachability Analyzer paths",
+  });
+
+  const analysesCol = useAwsCollection<Record<string, string>>({
+    items: analysesQ.data ?? [],
+    columnDefinitions: analysisColumns,
+    trackBy: (a) => a.networkInsightsAnalysisId || "",
+    storageKey: "vpc.reachability.analyses",
+    selectionType: "single",
+    filterMode: "property",
+    stickyHeader: false,
+    filteringPlaceholder: "Filter analyses",
+    defaultSortingColumnId: "id",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Analysis ID", getValue: (a) => a.networkInsightsAnalysisId },
+      { key: "path", propertyLabel: "Path ID", getValue: (a) => a.networkInsightsPathId },
+      { key: "found", propertyLabel: "Reachability status", getValue: (a) => (a.networkPathFound === "true" ? "Reachable" : "Not reachable") },
+      { key: "explanation", propertyLabel: "Explanation", getValue: (a) => a.explanationCode || "PATH_FOUND" },
+    ],
+    emptyTitle: "No analyses",
+    emptySubtitle: "Run an analysis to inspect hop-by-hop reachability.",
+    resetKey: activeRegion,
+    loading: analysesQ.isLoading,
+    tableLabel: "Reachability Analyzer analyses",
+  });
+
   return (
     <SpaceBetween size="l">
       <Header
         variant="h1"
+        info={<AwsInfoLink service="vpc" view="reachability-analyzer" ariaLabel="Reachability Analyzer info" />}
         description="Analyze virtual network reachability across Security Groups, NACLs, Route Tables, NAT, Peering, TGW, and VPC Endpoints."
         actions={
           <SpaceBetween direction="horizontal" size="xs">
@@ -180,59 +293,13 @@ export function ReachabilityAnalyzerPanel() {
       {(pathsQ.error || analysesQ.error) && <AccessDeniedAlert error={pathsQ.error || analysesQ.error} />}
 
       <Table
-        header={<Header variant="h2">Paths</Header>}
-        loading={pathsQ.isLoading}
-        items={pathsCol.pageItems}
-        trackBy="networkInsightsPathId"
-        filter={pathsCol.filterControl("Filter paths")}
-        pagination={pathsCol.paginationControl()}
-        preferences={pathsCol.preferencesControl()}
-        empty={<Box textAlign="center" color="text-body-secondary">No reachability paths defined.</Box>}
-        columnDefinitions={[
-          { id: "id", header: "Path ID", cell: (p) => <ResourceLabel type="reachability-analyzer" name={p.networkInsightsPathId || "—"} /> },
-          { id: "source", header: "Source", cell: (p) => p.source || "—" },
-          { id: "dest", header: "Destination", cell: (p) => p.destination || "—" },
-          { id: "proto", header: "Protocol/Port", cell: (p) => `${p.protocol || "tcp"}:${p.destinationPort || "*"}` },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (p) => p.networkInsightsPathId ? (
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button disabled={busy} onClick={() => void handleRun(p.networkInsightsPathId!)}>Analyze</Button>
-                <Button disabled={busy} onClick={() => void handleDelete(p.networkInsightsPathId!)}>Delete</Button>
-              </SpaceBetween>
-            ) : null,
-          },
-        ]}
+        {...pathsCol.tableProps}
+        header={<Header variant="h2" counter={pathsCol.headerCounter}>Paths</Header>}
       />
 
       <Table
-        header={<Header variant="h2">Analyses</Header>}
-        loading={analysesQ.isLoading}
-        items={analysesCol.pageItems}
-        trackBy="networkInsightsAnalysisId"
-        filter={analysesCol.filterControl("Filter analyses")}
-        pagination={analysesCol.paginationControl()}
-        preferences={analysesCol.preferencesControl()}
-        empty={<Box textAlign="center" color="text-body-secondary">Run an analysis to inspect hop-by-hop reachability.</Box>}
-        columnDefinitions={[
-          { id: "id", header: "Analysis ID", cell: (a) => a.networkInsightsAnalysisId || "—" },
-          { id: "path", header: "Path ID", cell: (a) => a.networkInsightsPathId || "—" },
-          {
-            id: "found",
-            header: "Reachability status",
-            cell: (a) => a.networkPathFound === "true"
-              ? <StatusIndicator type="success">Reachable</StatusIndicator>
-              : <StatusIndicator type="error">Not reachable</StatusIndicator>,
-          },
-          {
-            id: "explanation",
-            header: "Explanation",
-            cell: (a) => a.explanationCode
-              ? <Badge color="red">{a.explanationCode}</Badge>
-              : <Badge color="green">PATH_FOUND</Badge>,
-          },
-        ]}
+        {...analysesCol.tableProps}
+        header={<Header variant="h2" counter={analysesCol.headerCounter}>Analyses</Header>}
       />
 
       <Alert type="info">

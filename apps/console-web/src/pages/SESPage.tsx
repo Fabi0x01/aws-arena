@@ -1,11 +1,13 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
@@ -13,8 +15,11 @@ import Table from "@cloudscape-design/components/table";
 import Textarea from "@cloudscape-design/components/textarea";
 import { awsRest } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { useAwsCollection, type AwsColumnDef } from "../components/AwsCollection";
+import { AwsConfirmDeleteModal } from "../components/aws/AwsConfirmDeleteModal";
+import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
+import { AwsInfoLink } from "../components/aws/AwsInfoLink";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface EmailIdentity {
@@ -24,8 +29,13 @@ interface EmailIdentity {
   VerificationStatus?: string;
 }
 
+interface ConfigSetRow {
+  name: string;
+}
+
 export function SESPage() {
-  const { route, activeRegion } = useConsole();
+  useLayoutContentType("table");
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "configuration-sets" ? "configuration-sets" : "identities";
@@ -41,10 +51,11 @@ export function SESPage() {
     enabled: view === "configuration-sets",
   });
 
-  const identities = idQ.data?.EmailIdentities ?? [];
-  const configSets = (csQ.data?.ConfigurationSets ?? []).map((name) => ({ name }));
-  const idCol = useResourceCollection({ items: identities, filterText: (i) => `${i.IdentityName || ""} ${i.IdentityType || ""}`, resetKey: activeRegion });
-  const csCol = useResourceCollection({ items: configSets, filterText: (c) => c.name, resetKey: activeRegion });
+  const identities = useMemo(() => idQ.data?.EmailIdentities ?? [], [idQ.data?.EmailIdentities]);
+  const configSets = useMemo<ConfigSetRow[]>(
+    () => (csQ.data?.ConfigurationSets ?? []).map((name) => ({ name })),
+    [csQ.data?.ConfigurationSets],
+  );
 
   const [createIdOpen, setCreateIdOpen] = useState(false);
   const [emailIdentity, setEmailIdentity] = useState("");
@@ -55,7 +66,178 @@ export function SESPage() {
   const [toAddr, setToAddr] = useState("");
   const [subject, setSubject] = useState("Hello from AWS Arena");
   const [bodyText, setBodyText] = useState("Test message");
+  const [deleteModal, setDeleteModal] = useState<EmailIdentity[] | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const idColumns = useMemo<AwsColumnDef<EmailIdentity>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Identity",
+        alwaysVisible: true,
+        sortValue: (i) => i.IdentityName || "",
+        cell: (i) =>
+          i.IdentityName ? (
+            <AwsCopyableValue
+              value={i.IdentityName}
+              copyLabel="Identity"
+              monospace={false}
+              onFollow={() => idCol.setSelectedItems([i])}
+            />
+          ) : (
+            "—"
+          ),
+      },
+      {
+        id: "type",
+        header: "Type",
+        sortValue: (i) => i.IdentityType || "",
+        cell: (i) => i.IdentityType || "—",
+      },
+      {
+        id: "status",
+        header: "Status",
+        sortValue: (i) => i.VerificationStatus || (i.SendingEnabled ? "VERIFIED" : "PENDING"),
+        cell: (i) => (
+          <StatusIndicator type={i.SendingEnabled || i.VerificationStatus === "SUCCESS" ? "success" : "pending"}>
+            {i.VerificationStatus || (i.SendingEnabled ? "VERIFIED" : "PENDING")}
+          </StatusIndicator>
+        ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const csColumns = useMemo<AwsColumnDef<ConfigSetRow>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Configuration set name",
+        alwaysVisible: true,
+        sortValue: (c) => c.name,
+        cell: (c) => (
+          <AwsCopyableValue
+            value={c.name}
+            copyLabel="Configuration set"
+            monospace={false}
+            onFollow={() => csCol.setSelectedItems([c])}
+          />
+        ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const idCol = useAwsCollection<EmailIdentity>({
+    items: identities,
+    columnDefinitions: idColumns,
+    trackBy: (i) => i.IdentityName || "",
+    storageKey: "ses.identities",
+    selectionType: "multi",
+    filterMode: "property",
+    stickyHeader: false,
+    filteringPlaceholder: "Filter identities",
+    defaultSortingColumnId: "name",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Identity", getValue: (i) => i.IdentityName },
+      { key: "type", propertyLabel: "Type", getValue: (i) => i.IdentityType },
+      {
+        key: "status",
+        propertyLabel: "Status",
+        getValue: (i) => i.VerificationStatus || (i.SendingEnabled ? "VERIFIED" : "PENDING"),
+      },
+    ],
+    emptyTitle: "No verified identities",
+    emptySubtitle: "No verified identities found.",
+    resetKey: `${activeRegion}-${view}`,
+    loading: idQ.isLoading,
+    tableLabel: "SES verified identities",
+  });
+
+  const csCol = useAwsCollection<ConfigSetRow>({
+    items: configSets,
+    columnDefinitions: csColumns,
+    trackBy: "name",
+    storageKey: "ses.configsets",
+    selectionType: "multi",
+    filterMode: "property",
+    stickyHeader: false,
+    filteringPlaceholder: "Filter configuration sets",
+    defaultSortingColumnId: "name",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Configuration set name", getValue: (c) => c.name },
+    ],
+    emptyTitle: "No configuration sets",
+    emptySubtitle: "No configuration sets found.",
+    resetKey: `${activeRegion}-${view}`,
+    loading: csQ.isLoading,
+    tableLabel: "SES configuration sets",
+  });
+
+  const selectedId = view === "identities" && idCol.selectedItems.length === 1 ? idCol.selectedItems[0] : undefined;
+  const selectedCS = view === "configuration-sets" && csCol.selectedItems.length === 1 ? csCol.selectedItems[0] : undefined;
+
+  useEffect(() => {
+    if (selectedId) {
+      setSplitPanel({
+        header: `Identity: ${selectedId.IdentityName || "—"}`,
+        open: true,
+        content: (
+          <SpaceBetween size="m">
+            <KeyValuePairs
+              columns={3}
+              items={[
+                { label: "Identity", value: <AwsCopyableValue value={selectedId.IdentityName} copyLabel="Identity" monospace={false} /> },
+                { label: "Type", value: selectedId.IdentityType || "—" },
+                {
+                  label: "Status",
+                  value: (
+                    <StatusIndicator type={selectedId.SendingEnabled || selectedId.VerificationStatus === "SUCCESS" ? "success" : "pending"}>
+                      {selectedId.VerificationStatus || (selectedId.SendingEnabled ? "VERIFIED" : "PENDING")}
+                    </StatusIndicator>
+                  ),
+                },
+              ]}
+            />
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button
+                onClick={() => {
+                  setFromAddr(selectedId.IdentityName || "");
+                  setSendOpen(true);
+                }}
+              >
+                Send test email
+              </Button>
+              {selectedId.IdentityName && (
+                <Button disabled={busy} onClick={() => setDeleteModal([selectedId])}>
+                  Delete identity
+                </Button>
+              )}
+            </SpaceBetween>
+          </SpaceBetween>
+        ),
+      });
+    } else if (selectedCS) {
+      setSplitPanel({
+        header: `Configuration set: ${selectedCS.name}`,
+        open: true,
+        content: (
+          <KeyValuePairs
+            columns={2}
+            items={[
+              { label: "Configuration set name", value: <AwsCopyableValue value={selectedCS.name} copyLabel="Configuration set" monospace={false} /> },
+              { label: "Region", value: activeRegion },
+            ]}
+          />
+        ),
+      });
+    } else {
+      clearSplitPanel();
+    }
+    return () => clearSplitPanel();
+  }, [selectedId, selectedCS, activeRegion, busy, setSplitPanel, clearSplitPanel]);
 
   const handleCreateIdentity = async () => {
     setBusy(true);
@@ -72,11 +254,16 @@ export function SESPage() {
     }
   };
 
-  const handleDeleteIdentity = async (idName: string) => {
+  const handleDeleteIdentities = async (rows: EmailIdentity[]) => {
     setBusy(true);
     try {
-      await awsRest("ses", "DeleteEmailIdentity", "DELETE", `/v2/email/identities/${encodeURIComponent(idName)}`, { region: activeRegion });
-      notifySuccess(`Deleted SES identity ${idName}`);
+      for (const row of rows) {
+        if (!row.IdentityName) continue;
+        await awsRest("ses", "DeleteEmailIdentity", "DELETE", `/v2/email/identities/${encodeURIComponent(row.IdentityName)}`, { region: activeRegion });
+      }
+      notifySuccess(`Deleted ${rows.length} SES identity(ies)`);
+      idCol.setSelectedItems([]);
+      setDeleteModal(null);
       qc.invalidateQueries({ queryKey: ["ses"] });
     } catch (e) {
       notifyError("Delete identity failed", e instanceof Error ? e.message : String(e));
@@ -131,26 +318,6 @@ export function SESPage() {
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Amazon Simple Email Service (v2) identities, configuration sets, and outbound email."
-        actions={
-          <SpaceBetween direction="horizontal" size="xs">
-            <Button onClick={() => setSendOpen(true)}>Send test email</Button>
-            {view === "identities" ? (
-              <Button variant="primary" onClick={() => setCreateIdOpen(true)}>Create identity</Button>
-            ) : (
-              <Button variant="primary" onClick={() => setCreateCSOpen(true)}>Create configuration set</Button>
-            )}
-          </SpaceBetween>
-        }
-      >
-        <SpaceBetween direction="horizontal" size="xs">
-          <ServiceIcon id="ses" size="sm" />
-          <span>{view === "identities" ? "SES Verified Identities" : "SES Configuration Sets"}</span>
-        </SpaceBetween>
-      </Header>
-
       <Alert type="info">
         Sending outbound email requires a verified sender identity in Amazon SES.
       </Alert>
@@ -159,44 +326,65 @@ export function SESPage() {
 
       {view === "identities" ? (
         <Table
-          loading={idQ.isLoading}
-          items={idCol.pageItems}
-          trackBy="IdentityName"
-          filter={idCol.filterControl("Filter identities")}
-          pagination={idCol.paginationControl()}
-          preferences={idCol.preferencesControl()}
-          empty={<Box textAlign="center" color="text-body-secondary">No verified identities found.</Box>}
-          columnDefinitions={[
-            { id: "name", header: "Identity", cell: (i) => i.IdentityName || "—" },
-            { id: "type", header: "Type", cell: (i) => i.IdentityType || "—" },
-            {
-              id: "status",
-              header: "Status",
-              cell: (i) => (
-                <StatusIndicator type={i.SendingEnabled || i.VerificationStatus === "SUCCESS" ? "success" : "pending"}>
-                  {i.VerificationStatus || (i.SendingEnabled ? "VERIFIED" : "PENDING")}
-                </StatusIndicator>
-              ),
-            },
-            {
-              id: "actions",
-              header: "Actions",
-              cell: (i) => i.IdentityName ? (
-                <Button disabled={busy} onClick={() => void handleDeleteIdentity(i.IdentityName!)}>Delete</Button>
-              ) : null,
-            },
-          ]}
+          {...idCol.tableProps}
+          header={
+            <Header
+              variant="awsui-h1-sticky"
+              counter={idCol.headerCounter}
+              info={<AwsInfoLink service="ses" view="identities" ariaLabel="SES identities info" />}
+              description="Amazon Simple Email Service (v2) identities, configuration sets, and outbound email."
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" ariaLabel="Refresh" onClick={() => void idQ.refetch()} />
+                  <Button onClick={() => setSendOpen(true)}>Send test email</Button>
+                  <ButtonDropdown
+                    disabled={idCol.selectedItems.length === 0 || busy}
+                    items={[
+                      {
+                        id: "delete",
+                        text: idCol.selectedItems.length > 1 ? `Delete (${idCol.selectedItems.length})` : "Delete",
+                      },
+                    ]}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteModal(idCol.selectedItems);
+                    }}
+                  >
+                    Actions
+                  </ButtonDropdown>
+                  <Button variant="primary" onClick={() => setCreateIdOpen(true)}>Create identity</Button>
+                </SpaceBetween>
+              }
+            >
+              <SpaceBetween direction="horizontal" size="xs">
+                <ServiceIcon id="ses" size="sm" />
+                <span>SES Verified Identities</span>
+              </SpaceBetween>
+            </Header>
+          }
         />
       ) : (
         <Table
-          loading={csQ.isLoading}
-          items={csCol.pageItems}
-          trackBy="name"
-          filter={csCol.filterControl("Filter configuration sets")}
-          pagination={csCol.paginationControl()}
-          preferences={csCol.preferencesControl()}
-          empty={<Box textAlign="center" color="text-body-secondary">No configuration sets found.</Box>}
-          columnDefinitions={[{ id: "name", header: "Configuration set name", cell: (c) => c.name }]}
+          {...csCol.tableProps}
+          header={
+            <Header
+              variant="awsui-h1-sticky"
+              counter={csCol.headerCounter}
+              info={<AwsInfoLink service="ses" view="configuration-sets" ariaLabel="SES configuration sets info" />}
+              description="Amazon Simple Email Service (v2) identities, configuration sets, and outbound email."
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" ariaLabel="Refresh" onClick={() => void csQ.refetch()} />
+                  <Button onClick={() => setSendOpen(true)}>Send test email</Button>
+                  <Button variant="primary" onClick={() => setCreateCSOpen(true)}>Create configuration set</Button>
+                </SpaceBetween>
+              }
+            >
+              <SpaceBetween direction="horizontal" size="xs">
+                <ServiceIcon id="ses" size="sm" />
+                <span>SES Configuration Sets</span>
+              </SpaceBetween>
+            </Header>
+          }
         />
       )}
 
@@ -205,6 +393,7 @@ export function SESPage() {
           visible
           onDismiss={() => setCreateIdOpen(false)}
           header="Create email identity"
+          closeAriaLabel="Close modal"
           footer={
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
@@ -225,6 +414,7 @@ export function SESPage() {
           visible
           onDismiss={() => setCreateCSOpen(false)}
           header="Create configuration set"
+          closeAriaLabel="Close modal"
           footer={
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
@@ -245,6 +435,7 @@ export function SESPage() {
           visible
           onDismiss={() => setSendOpen(false)}
           header="Send test email"
+          closeAriaLabel="Close modal"
           footer={
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
@@ -269,6 +460,18 @@ export function SESPage() {
             </FormField>
           </SpaceBetween>
         </Modal>
+      )}
+
+      {deleteModal !== null && (
+        <AwsConfirmDeleteModal
+          visible
+          title={deleteModal.length === 1 ? "Delete email identity" : "Delete email identities"}
+          resourceType="identity"
+          resourceNames={deleteModal.map((i) => i.IdentityName || "")}
+          loading={busy}
+          onDismiss={() => setDeleteModal(null)}
+          onConfirm={() => void handleDeleteIdentities(deleteModal)}
+        />
       )}
     </SpaceBetween>
   );

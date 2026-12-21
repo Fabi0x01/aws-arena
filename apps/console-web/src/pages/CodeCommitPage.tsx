@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -20,11 +21,16 @@ import {
   type CodeCommitRepo,
 } from "../api";
 import { awsJson, utf8ToBase64 } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { useAwsCollection, type AwsColumnDef } from "../components/AwsCollection";
+import { ResourceLabel } from "../components/ResourceTable";
+import { AwsConfirmDeleteModal } from "../components/aws/AwsConfirmDeleteModal";
+import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
+import { AwsInfoLink } from "../components/aws/AwsInfoLink";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function CodeCommitPage() {
+  useLayoutContentType("table");
   const { activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
@@ -34,19 +40,94 @@ export function CodeCommitPage() {
     queryFn: () => fetchCodeCommitOverview(activeRegion),
   });
   const repos = q.data?.repositories ?? [];
-  const col = useResourceCollection({
-    items: repos,
-    filterText: (r) => `${r.repositoryName} ${r.repositoryDescription ?? ""}`,
-    resetKey: activeRegion,
-  });
 
   const [selectedRepoName, setSelectedRepoName] = useState<string | null>(null);
   const [branch, setBranch] = useState<string>("");
   const [folderPath, setFolderPath] = useState<string>("/");
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
+  const [deleteModal, setDeleteModal] = useState<CodeCommitRepo[] | null>(null);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
+
+  const openRepo = (r: CodeCommitRepo) => {
+    setSelectedRepoName(r.repositoryName);
+    setBranch("");
+    setFolderPath("/");
+    setSelectedFilePath(null);
+    setPanelOpenNonce((n) => n + 1);
+  };
+
+  const repoColumns = useMemo<AwsColumnDef<CodeCommitRepo>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Repository name",
+        alwaysVisible: true,
+        sortValue: (r) => r.repositoryName,
+        cell: (r) => (
+          <Link
+            href={`#codecommit/repositories/${encodeURIComponent(r.repositoryName)}`}
+            onFollow={(e) => {
+              e.preventDefault();
+              openRepo(r);
+              col.setSelectedItems([r]);
+            }}
+          >
+            <ResourceLabel type="git-repo" name={r.repositoryName} />
+          </Link>
+        ),
+      },
+      {
+        id: "desc",
+        header: "Description",
+        sortValue: (r) => r.repositoryDescription || "",
+        cell: (r) => r.repositoryDescription || "—",
+      },
+      {
+        id: "branch",
+        header: "Default branch",
+        sortValue: (r) => r.defaultBranch || "",
+        cell: (r) => r.defaultBranch || "—",
+      },
+      {
+        id: "clone",
+        header: "HTTPS clone URL",
+        sortValue: (r) => r.cloneUrlHttp || "",
+        cell: (r) =>
+          r.cloneUrlHttp ? (
+            <AwsCopyableValue value={r.cloneUrlHttp} copyLabel="HTTPS clone URL" />
+          ) : (
+            "—"
+          ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const col = useAwsCollection<CodeCommitRepo>({
+    items: repos,
+    columnDefinitions: repoColumns,
+    trackBy: "repositoryName",
+    storageKey: "codecommit.repos",
+    selectionType: "multi",
+    filterMode: "property",
+    stickyHeader: false,
+    filteringPlaceholder: "Filter repositories",
+    defaultSortingColumnId: "name",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Repository name", getValue: (r) => r.repositoryName },
+      { key: "desc", propertyLabel: "Description", getValue: (r) => r.repositoryDescription },
+      { key: "branch", propertyLabel: "Default branch", getValue: (r) => r.defaultBranch },
+      { key: "clone", propertyLabel: "HTTPS clone URL", getValue: (r) => r.cloneUrlHttp },
+    ],
+    emptyTitle: "No repositories",
+    emptySubtitle: "No CodeCommit repositories found.",
+    resetKey: activeRegion,
+    loading: q.isLoading,
+    tableLabel: "CodeCommit repositories",
+  });
 
   const repoDetailQ = useQuery({
     queryKey: ["codecommit-repo", activeRegion, selectedRepoName, branch, folderPath],
@@ -122,8 +203,8 @@ export function CodeCommitPage() {
           <KeyValuePairs
             columns={2}
             items={[
-              { label: "ARN", value: selectedRepo.Arn || "—" },
-              { label: "Clone URL (HTTPS)", value: selectedRepo.cloneUrlHttp || "—" },
+              { label: "ARN", value: selectedRepo.Arn ? <AwsCopyableValue value={selectedRepo.Arn} copyLabel="ARN" /> : "—" },
+              { label: "Clone URL (HTTPS)", value: selectedRepo.cloneUrlHttp ? <AwsCopyableValue value={selectedRepo.cloneUrlHttp} copyLabel="HTTPS clone URL" /> : "—" },
               { label: "Default branch", value: selectedRepo.defaultBranch || activeBranch || "—" },
               { label: "Head commit", value: headCommitId ? headCommitId.slice(0, 10) : "Empty repository" },
             ]}
@@ -269,14 +350,18 @@ export function CodeCommitPage() {
     }
   };
 
-  const handleDeleteRepo = async (r: CodeCommitRepo) => {
+  const handleDeleteRepos = async (targets: CodeCommitRepo[]) => {
     setBusy(true);
     try {
-      await awsJson("codecommit", "CodeCommit_20150413", "DeleteRepository", {
-        repositoryName: r.repositoryName,
-      }, "1.1", activeRegion);
-      notifySuccess(`Deleted repository ${r.repositoryName}`);
-      if (selectedRepoName === r.repositoryName) setSelectedRepoName(null);
+      for (const r of targets) {
+        await awsJson("codecommit", "CodeCommit_20150413", "DeleteRepository", {
+          repositoryName: r.repositoryName,
+        }, "1.1", activeRegion);
+        if (selectedRepoName === r.repositoryName) setSelectedRepoName(null);
+      }
+      notifySuccess(`Deleted ${targets.length} repository(ies)`);
+      col.setSelectedItems([]);
+      setDeleteModal(null);
       await refresh();
     } catch (e) {
       notifyError("DeleteRepository failed", (e as Error).message);
@@ -375,17 +460,6 @@ export function CodeCommitPage() {
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Managed Git repositories, branches, and file browser"
-        actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
-      >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-          <ServiceIcon id="codecommit" size="md" />
-          AWS CodeCommit
-        </span>
-      </Header>
-
       {q.data?.truncated && <Alert type="warning">Results were truncated (max 25 repositories).</Alert>}
       {errors.length > 0 && (
         <Alert type="warning" header="Some CodeCommit API calls returned errors">
@@ -398,73 +472,73 @@ export function CodeCommitPage() {
       )}
 
       <Table
-        loading={q.isLoading}
-        items={col.pageItems}
-        filter={col.filterControl()} pagination={col.paginationControl()} preferences={col.preferencesControl()}
-        selectionType="single"
-        selectedItems={selectedRepo ? [selectedRepo] : []}
-        onSelectionChange={({ detail }) => {
-          const r = detail.selectedItems[0];
-          setSelectedRepoName(r?.repositoryName ?? null);
-          setBranch("");
-          setFolderPath("/");
-          setSelectedFilePath(null);
-          if (r) setPanelOpenNonce((n) => n + 1);
+        {...col.tableProps}
+        onSelectionChange={(e) => {
+          col.tableProps.onSelectionChange?.(e);
+          const sel = e.detail.selectedItems;
+          if (sel.length === 1) {
+            openRepo(sel[0]);
+          } else {
+            setSelectedRepoName(null);
+          }
         }}
         header={
           <Header
-            counter={`(${repos.length})`}
+            variant="awsui-h1-sticky"
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="codecommit" view="repositories" ariaLabel="CodeCommit info" />}
+            description="Managed Git repositories, branches, and file browser"
             actions={
-              <Button
-                variant="primary"
-                onClick={() => {
-                  setRepoName("");
-                  setRepoDesc("");
-                  setCreateOpen(true);
-                }}
-              >
-                Create repository
-              </Button>
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" ariaLabel="Refresh" onClick={() => refresh()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  items={[
+                    { id: "open", text: "Open file browser", disabled: col.selectedItems.length !== 1 },
+                    {
+                      id: "delete",
+                      text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete",
+                    },
+                  ]}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "open" && col.selectedItems[0]) openRepo(col.selectedItems[0]);
+                    if (detail.id === "delete") setDeleteModal(col.selectedItems);
+                  }}
+                >
+                  Actions
+                </ButtonDropdown>
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    setRepoName("");
+                    setRepoDesc("");
+                    setCreateOpen(true);
+                  }}
+                >
+                  Create repository
+                </Button>
+              </SpaceBetween>
             }
           >
-            Repositories
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+              <ServiceIcon id="codecommit" size="md" />
+              AWS CodeCommit
+            </span>
           </Header>
         }
-        columnDefinitions={[
-          {
-            id: "name",
-            header: "Repository name",
-            cell: (r) => (
-              <Link
-                href={`#codecommit/repositories/${encodeURIComponent(r.repositoryName)}`}
-                onFollow={(e) => {
-                  e.preventDefault();
-                  setSelectedRepoName(r.repositoryName);
-                  setBranch("");
-                  setFolderPath("/");
-                  setSelectedFilePath(null);
-                  setPanelOpenNonce((n) => n + 1);
-                }}
-              >
-                <ResourceLabel type="git-repo" name={r.repositoryName} />
-              </Link>
-            ),
-          },
-          { id: "desc", header: "Description", cell: (r) => r.repositoryDescription || "—" },
-          { id: "branch", header: "Default branch", cell: (r) => r.defaultBranch || "—" },
-          { id: "clone", header: "HTTPS clone URL", cell: (r) => r.cloneUrlHttp || "—" },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (r) => (
-              <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteRepo(r)}>
-                Delete
-              </Button>
-            ),
-          },
-        ]}
-        empty={<Box color="text-body-secondary">No CodeCommit repositories found.</Box>}
       />
+
+      {deleteModal !== null && (
+        <AwsConfirmDeleteModal
+          visible
+          title={deleteModal.length === 1 ? "Delete repository" : "Delete repositories"}
+          resourceType="repository"
+          resourceNames={deleteModal.map((r) => r.repositoryName)}
+          loading={busy}
+          onDismiss={() => setDeleteModal(null)}
+          onConfirm={() => void handleDeleteRepos(deleteModal)}
+        />
+      )}
 
       <Modal
         visible={createOpen}

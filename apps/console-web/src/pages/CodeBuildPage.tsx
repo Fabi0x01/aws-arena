@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -21,8 +22,12 @@ import {
   type CodeBuildProject,
 } from "../api";
 import { awsJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { useAwsCollection, type AwsColumnDef } from "../components/AwsCollection";
+import { ResourceLabel } from "../components/ResourceTable";
+import { AwsConfirmDeleteModal } from "../components/aws/AwsConfirmDeleteModal";
+import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
+import { AwsInfoLink } from "../components/aws/AwsInfoLink";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 function buildStatusType(status?: string): "success" | "error" | "in-progress" | "pending" {
@@ -33,6 +38,7 @@ function buildStatusType(status?: string): "success" | "error" | "in-progress" |
 }
 
 export function CodeBuildPage() {
+  useLayoutContentType("table");
   const { route, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
@@ -51,20 +57,10 @@ export function CodeBuildPage() {
   const builds = q.data?.builds ?? [];
   const roles = iamQ.data?.roles ?? [];
 
-  const projCol = useResourceCollection({
-    items: projects,
-    filterText: (p) => `${p.name} ${p.source?.type ?? ""} ${p.environment?.image ?? ""}`,
-    resetKey: `${activeRegion}-${view}`,
-  });
-  const bldCol = useResourceCollection({
-    items: builds,
-    filterText: (b) => `${b.id} ${b.projectName ?? ""} ${b.buildStatus ?? ""}`,
-    resetKey: `${activeRegion}-${view}`,
-  });
-
   const [selectedProjName, setSelectedProjName] = useState<string | null>(null);
   const [selectedBuildId, setSelectedBuildId] = useState<string | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
+  const [deleteModal, setDeleteModal] = useState<CodeBuildProject[] | null>(null);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
 
@@ -79,6 +75,155 @@ export function CodeBuildPage() {
   const [busy, setBusy] = useState(false);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["codebuild-overview"] });
+
+  const projColumns = useMemo<AwsColumnDef<CodeBuildProject>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Name",
+        alwaysVisible: true,
+        sortValue: (p) => p.name,
+        cell: (p) => (
+          <Link
+            href={`#codebuild/projects/${encodeURIComponent(p.name)}`}
+            onFollow={(e) => {
+              e.preventDefault();
+              setSelectedProjName(p.name);
+              projCol.setSelectedItems([p]);
+              setPanelOpenNonce((n) => n + 1);
+            }}
+          >
+            <ResourceLabel type="build-project" name={p.name} />
+          </Link>
+        ),
+      },
+      {
+        id: "source",
+        header: "Source",
+        sortValue: (p) => p.source?.type || "",
+        cell: (p) => p.source?.type || "—",
+      },
+      {
+        id: "env",
+        header: "Environment",
+        sortValue: (p) => p.environment?.image || "",
+        cell: (p) => p.environment?.image || "—",
+      },
+      {
+        id: "role",
+        header: "Service role",
+        sortValue: (p) => p.serviceRole || "",
+        cell: (p) =>
+          p.serviceRole ? <AwsCopyableValue value={p.serviceRole} copyLabel="Service role ARN" /> : "—",
+      },
+      {
+        id: "actions",
+        header: "Actions",
+        cell: (p) => (
+          <Button variant="inline-link" disabled={busy} onClick={() => handleStartBuild(p.name)}>
+            Start build
+          </Button>
+        ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy],
+  );
+
+  const bldColumns = useMemo<AwsColumnDef<CodeBuildBuild>[]>(
+    () => [
+      {
+        id: "id",
+        header: "Build ID",
+        alwaysVisible: true,
+        sortValue: (b) => b.id,
+        cell: (b) => (
+          <AwsCopyableValue
+            value={b.id}
+            copyLabel="Build ID"
+            href={`#codebuild/builds/${encodeURIComponent(b.id)}`}
+            onFollow={() => {
+              setSelectedBuildId(b.id);
+              bldCol.setSelectedItems([b]);
+              setPanelOpenNonce((n) => n + 1);
+            }}
+          >
+            <ResourceLabel type="build-project" name={b.id} />
+          </AwsCopyableValue>
+        ),
+      },
+      {
+        id: "project",
+        header: "Project",
+        sortValue: (b) => b.projectName || "",
+        cell: (b) => b.projectName || "—",
+      },
+      {
+        id: "status",
+        header: "Status",
+        sortValue: (b) => b.buildStatus || "",
+        cell: (b) => (
+          <StatusIndicator type={buildStatusType(b.buildStatus)}>
+            {b.buildStatus || "IN_PROGRESS"}
+          </StatusIndicator>
+        ),
+      },
+      {
+        id: "phase",
+        header: "Phase",
+        sortValue: (b) => b.currentPhase || "",
+        cell: (b) => b.currentPhase || "—",
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const projCol = useAwsCollection<CodeBuildProject>({
+    items: projects,
+    columnDefinitions: projColumns,
+    trackBy: "name",
+    storageKey: "codebuild.projects",
+    selectionType: "multi",
+    filterMode: "property",
+    stickyHeader: false,
+    filteringPlaceholder: "Filter build projects",
+    defaultSortingColumnId: "name",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (p) => p.name },
+      { key: "source", propertyLabel: "Source", getValue: (p) => p.source?.type },
+      { key: "env", propertyLabel: "Environment", getValue: (p) => p.environment?.image },
+      { key: "role", propertyLabel: "Service role", getValue: (p) => p.serviceRole },
+    ],
+    emptyTitle: "No build projects",
+    emptySubtitle: "No CodeBuild projects found.",
+    resetKey: `${activeRegion}-${view}`,
+    loading: q.isLoading,
+    tableLabel: "CodeBuild projects",
+  });
+
+  const bldCol = useAwsCollection<CodeBuildBuild>({
+    items: builds,
+    columnDefinitions: bldColumns,
+    trackBy: "id",
+    storageKey: "codebuild.builds",
+    selectionType: "single",
+    filterMode: "property",
+    stickyHeader: false,
+    filteringPlaceholder: "Filter builds",
+    defaultSortingColumnId: "id",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Build ID", getValue: (b) => b.id },
+      { key: "project", propertyLabel: "Project", getValue: (b) => b.projectName },
+      { key: "status", propertyLabel: "Status", getValue: (b) => b.buildStatus },
+      { key: "phase", propertyLabel: "Phase", getValue: (b) => b.currentPhase },
+    ],
+    emptyTitle: "No builds",
+    emptySubtitle: "No builds recorded yet.",
+    resetKey: `${activeRegion}-${view}`,
+    loading: q.isLoading,
+    tableLabel: "CodeBuild history",
+  });
   const selectedProject: CodeBuildProject | undefined =
     view === "projects" && selectedProjName ? projects.find((p) => p.name === selectedProjName) : undefined;
   const selectedBuild: CodeBuildBuild | undefined =
@@ -94,8 +239,8 @@ export function CodeBuildPage() {
             <KeyValuePairs
               columns={2}
               items={[
-                { label: "ARN", value: selectedProject.arn || "—" },
-                { label: "Service role", value: selectedProject.serviceRole || "—" },
+                { label: "ARN", value: selectedProject.arn ? <AwsCopyableValue value={selectedProject.arn} copyLabel="ARN" /> : "—" },
+                { label: "Service role", value: selectedProject.serviceRole ? <AwsCopyableValue value={selectedProject.serviceRole} copyLabel="Service role ARN" /> : "—" },
                 { label: "Source", value: `${selectedProject.source?.type || "—"} ${selectedProject.source?.location || ""}` },
                 { label: "Environment", value: `${selectedProject.environment?.image || "—"} (${selectedProject.environment?.computeType || "—"})` },
               ]}
@@ -204,12 +349,16 @@ export function CodeBuildPage() {
     }
   };
 
-  const handleDeleteProject = async (name: string) => {
+  const handleDeleteProjects = async (targets: CodeBuildProject[]) => {
     setBusy(true);
     try {
-      await awsJson("codebuild", "CodeBuild_20161006", "DeleteProject", { name }, "1.1", activeRegion);
-      notifySuccess(`Deleted build project ${name}`);
-      if (selectedProjName === name) setSelectedProjName(null);
+      for (const p of targets) {
+        await awsJson("codebuild", "CodeBuild_20161006", "DeleteProject", { name: p.name }, "1.1", activeRegion);
+        if (selectedProjName === p.name) setSelectedProjName(null);
+      }
+      notifySuccess(`Deleted ${targets.length} build project(s)`);
+      projCol.setSelectedItems([]);
+      setDeleteModal(null);
       await refresh();
     } catch (e) {
       notifyError("DeleteProject failed", (e as Error).message);
@@ -218,21 +367,15 @@ export function CodeBuildPage() {
     }
   };
 
+  const handleDeleteProject = async (name: string) => {
+    const target = projects.find((p) => p.name === name);
+    setDeleteModal(target ? [target] : [{ name }]);
+  };
+
   const errors = Object.entries(q.data?.errors ?? {});
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Build projects, buildspecs, and execution history"
-        actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
-      >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-          <ServiceIcon id="codebuild" size="md" />
-          AWS CodeBuild
-        </span>
-      </Header>
-
       {q.data?.truncated && <Alert type="warning">Results were truncated (max 25 projects/builds).</Alert>}
       {errors.length > 0 && (
         <Alert type="warning" header="Some CodeBuild API calls returned errors">
@@ -246,122 +389,104 @@ export function CodeBuildPage() {
 
       {view === "projects" && (
         <Table
-          loading={q.isLoading}
-          items={projCol.pageItems}
-          filter={projCol.filterControl()} pagination={projCol.paginationControl()} preferences={projCol.preferencesControl()}
-          selectionType="single"
-          selectedItems={selectedProject ? [selectedProject] : []}
-          onSelectionChange={({ detail }) => {
-            const p = detail.selectedItems[0];
-            setSelectedProjName(p?.name ?? null);
-            if (p) setPanelOpenNonce((n) => n + 1);
+          {...projCol.tableProps}
+          onSelectionChange={(e) => {
+            projCol.tableProps.onSelectionChange?.(e);
+            const sel = e.detail.selectedItems;
+            if (sel.length === 1) {
+              setSelectedProjName(sel[0].name);
+              setPanelOpenNonce((n) => n + 1);
+            } else {
+              setSelectedProjName(null);
+            }
           }}
           header={
             <Header
-              counter={`(${projects.length})`}
+              variant="awsui-h1-sticky"
+              counter={projCol.headerCounter}
+              info={<AwsInfoLink service="codebuild" view="projects" ariaLabel="CodeBuild projects info" />}
+              description="Build projects, buildspecs, and execution history"
               actions={
-                <Button
-                  variant="primary"
-                  onClick={() => {
-                    setProjName("");
-                    setSourceType("NO_SOURCE");
-                    setSourceLoc("");
-                    setBuildspec("version: 0.2\nphases:\n  build:\n    commands:\n      - echo Hello AWS Arena\n");
-                    setImage("aws/codebuild/standard:7.0");
-                    setCompute("BUILD_GENERAL1_SMALL");
-                    setRoleArn(roles[0]?.arn ?? "");
-                    setCreateOpen(true);
-                  }}
-                >
-                  Create build project
-                </Button>
-              }
-            >
-              Build projects
-            </Header>
-          }
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Name",
-              cell: (p) => (
-                <Link
-                  href={`#codebuild/projects/${encodeURIComponent(p.name)}`}
-                  onFollow={(e) => {
-                    e.preventDefault();
-                    setSelectedProjName(p.name);
-                    setPanelOpenNonce((n) => n + 1);
-                  }}
-                >
-                  <ResourceLabel type="build-project" name={p.name} />
-                </Link>
-              ),
-            },
-            { id: "source", header: "Source", cell: (p) => p.source?.type || "—" },
-            { id: "env", header: "Environment", cell: (p) => p.environment?.image || "—" },
-            { id: "role", header: "Service role", cell: (p) => p.serviceRole || "—" },
-            {
-              id: "actions",
-              header: "Actions",
-              cell: (p) => (
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button variant="inline-link" disabled={busy} onClick={() => handleStartBuild(p.name)}>
-                    Start build
-                  </Button>
-                  <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteProject(p.name)}>
-                    Delete
+                  <Button iconName="refresh" ariaLabel="Refresh" onClick={() => refresh()} />
+                  <ButtonDropdown
+                    disabled={projCol.selectedItems.length === 0 || busy}
+                    items={[
+                      { id: "start", text: "Start build", disabled: projCol.selectedItems.length !== 1 },
+                      {
+                        id: "delete",
+                        text: projCol.selectedItems.length > 1 ? `Delete (${projCol.selectedItems.length})` : "Delete",
+                      },
+                    ]}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "start" && projCol.selectedItems[0]) void handleStartBuild(projCol.selectedItems[0].name);
+                      if (detail.id === "delete") setDeleteModal(projCol.selectedItems);
+                    }}
+                  >
+                    Actions
+                  </ButtonDropdown>
+                  <Button
+                    variant="primary"
+                    onClick={() => {
+                      setProjName("");
+                      setSourceType("NO_SOURCE");
+                      setSourceLoc("");
+                      setBuildspec("version: 0.2\nphases:\n  build:\n    commands:\n      - echo Hello AWS Arena\n");
+                      setImage("aws/codebuild/standard:7.0");
+                      setCompute("BUILD_GENERAL1_SMALL");
+                      setRoleArn(roles[0]?.arn ?? "");
+                      setCreateOpen(true);
+                    }}
+                  >
+                    Create build project
                   </Button>
                 </SpaceBetween>
-              ),
-            },
-          ]}
-          empty={<Box color="text-body-secondary">No CodeBuild projects found.</Box>}
+              }
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+                <ServiceIcon id="codebuild" size="md" />
+                AWS CodeBuild
+              </span>
+            </Header>
+          }
         />
       )}
 
       {view === "builds" && (
         <Table
-          loading={q.isLoading}
-          items={bldCol.pageItems}
-          filter={bldCol.filterControl()} pagination={bldCol.paginationControl()} preferences={bldCol.preferencesControl()}
-          selectionType="single"
-          selectedItems={selectedBuild ? [selectedBuild] : []}
-          onSelectionChange={({ detail }) => {
-            const b = detail.selectedItems[0];
+          {...bldCol.tableProps}
+          onSelectionChange={(e) => {
+            bldCol.tableProps.onSelectionChange?.(e);
+            const b = e.detail.selectedItems[0];
             setSelectedBuildId(b?.id ?? null);
             if (b) setPanelOpenNonce((n) => n + 1);
           }}
-          header={<Header counter={`(${builds.length})`}>Build history</Header>}
-          columnDefinitions={[
-            {
-              id: "id",
-              header: "Build ID",
-              cell: (b) => (
-                <Link
-                  href={`#codebuild/builds/${encodeURIComponent(b.id)}`}
-                  onFollow={(e) => {
-                    e.preventDefault();
-                    setSelectedBuildId(b.id);
-                    setPanelOpenNonce((n) => n + 1);
-                  }}
-                >
-                  <ResourceLabel type="build-project" name={b.id} />
-                </Link>
-              ),
-            },
-            { id: "project", header: "Project", cell: (b) => b.projectName || "—" },
-            {
-              id: "status",
-              header: "Status",
-              cell: (b) => (
-                <StatusIndicator type={buildStatusType(b.buildStatus)}>
-                  {b.buildStatus || "IN_PROGRESS"}
-                </StatusIndicator>
-              ),
-            },
-            { id: "phase", header: "Phase", cell: (b) => b.currentPhase || "—" },
-          ]}
-          empty={<Box color="text-body-secondary">No builds recorded yet.</Box>}
+          header={
+            <Header
+              variant="awsui-h1-sticky"
+              counter={bldCol.headerCounter}
+              info={<AwsInfoLink service="codebuild" view="builds" ariaLabel="CodeBuild builds info" />}
+              description="Build projects, buildspecs, and execution history"
+              actions={<Button iconName="refresh" ariaLabel="Refresh" onClick={() => refresh()} />}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+                <ServiceIcon id="codebuild" size="md" />
+                AWS CodeBuild — Build history
+              </span>
+            </Header>
+          }
+        />
+      )}
+
+      {deleteModal !== null && (
+        <AwsConfirmDeleteModal
+          visible
+          title={deleteModal.length === 1 ? "Delete build project" : "Delete build projects"}
+          resourceType="build project"
+          resourceNames={deleteModal.map((p) => p.name)}
+          loading={busy}
+          onDismiss={() => setDeleteModal(null)}
+          onConfirm={() => void handleDeleteProjects(deleteModal)}
         />
       )}
 

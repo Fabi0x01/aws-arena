@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -22,8 +23,12 @@ import {
   type CodePipelineEntry,
 } from "../api";
 import { awsJson, extractXmlAll } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { useAwsCollection, type AwsColumnDef } from "../components/AwsCollection";
+import { ResourceLabel } from "../components/ResourceTable";
+import { AwsConfirmDeleteModal } from "../components/aws/AwsConfirmDeleteModal";
+import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
+import { AwsInfoLink } from "../components/aws/AwsInfoLink";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 function pipeStatusType(s?: string): "success" | "error" | "in-progress" | "pending" {
@@ -34,6 +39,7 @@ function pipeStatusType(s?: string): "success" | "error" | "in-progress" | "pend
 }
 
 export function CodePipelinePage() {
+  useLayoutContentType("table");
   const { activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
@@ -60,14 +66,9 @@ export function CodePipelinePage() {
   const buckets = s3Q.data?.xml ? extractXmlAll(s3Q.data.xml, "Name") : [];
   const buildProjects = cbQ.data?.projects ?? [];
 
-  const col = useResourceCollection({
-    items: pipelines,
-    filterText: (p) => p.summary.name,
-    resetKey: activeRegion,
-  });
-
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
+  const [deleteModal, setDeleteModal] = useState<CodePipelineEntry[] | null>(null);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
 
@@ -80,6 +81,86 @@ export function CodePipelinePage() {
   const [busy, setBusy] = useState(false);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["codepipeline-overview"] });
+
+  const pipelineColumns = useMemo<AwsColumnDef<CodePipelineEntry>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Pipeline name",
+        alwaysVisible: true,
+        sortValue: (p) => p.summary.name,
+        cell: (p) => (
+          <Link
+            href={`#codepipeline/pipelines/${encodeURIComponent(p.summary.name)}`}
+            onFollow={(e) => {
+              e.preventDefault();
+              setSelectedName(p.summary.name);
+              col.setSelectedItems([p]);
+              setPanelOpenNonce((n) => n + 1);
+            }}
+          >
+            <ResourceLabel type="pipeline" name={p.summary.name} />
+          </Link>
+        ),
+      },
+      {
+        id: "stages",
+        header: "Stages",
+        sortValue: (p) => p.definition?.stages?.length ?? 0,
+        cell: (p) => p.definition?.stages?.length ?? 0,
+      },
+      {
+        id: "latest",
+        header: "Latest execution",
+        sortValue: (p) => p.executions?.[0]?.status || "",
+        cell: (p) => {
+          const ex = p.executions?.[0];
+          if (!ex) return "Never run";
+          return <StatusIndicator type={pipeStatusType(ex.status)}>{ex.status || "Unknown"}</StatusIndicator>;
+        },
+      },
+      {
+        id: "version",
+        header: "Version",
+        sortValue: (p) => p.summary.version ?? 1,
+        cell: (p) => p.summary.version ?? 1,
+      },
+      {
+        id: "actions",
+        header: "Actions",
+        cell: (p) => (
+          <Button variant="inline-link" disabled={busy} onClick={() => handleRelease(p.summary.name)}>
+            Release change
+          </Button>
+        ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy],
+  );
+
+  const col = useAwsCollection<CodePipelineEntry>({
+    items: pipelines,
+    columnDefinitions: pipelineColumns,
+    trackBy: (p) => p.summary.name,
+    storageKey: "codepipeline.pipelines",
+    selectionType: "multi",
+    filterMode: "property",
+    stickyHeader: false,
+    filteringPlaceholder: "Filter pipelines",
+    defaultSortingColumnId: "name",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Pipeline name", getValue: (p) => p.summary.name },
+      { key: "latest", propertyLabel: "Latest execution", getValue: (p) => p.executions?.[0]?.status || "Never run" },
+      { key: "stages", propertyLabel: "Stages", getValue: (p) => p.definition?.stages?.length ?? 0 },
+      { key: "version", propertyLabel: "Version", getValue: (p) => p.summary.version ?? 1 },
+    ],
+    emptyTitle: "No pipelines",
+    emptySubtitle: "No pipelines found.",
+    resetKey: activeRegion,
+    loading: q.isLoading,
+    tableLabel: "CodePipeline pipelines",
+  });
   const selected: CodePipelineEntry | undefined = selectedName
     ? pipelines.find((p) => p.summary.name === selectedName)
     : undefined;
@@ -116,8 +197,8 @@ export function CodePipelinePage() {
                     <KeyValuePairs
                       columns={3}
                       items={[
-                        { label: "Role ARN", value: selected.definition?.roleArn || "—" },
-                        { label: "Artifact bucket", value: selected.definition?.artifactStore?.location || "—" },
+                        { label: "Role ARN", value: selected.definition?.roleArn ? <AwsCopyableValue value={selected.definition.roleArn} copyLabel="Role ARN" /> : "—" },
+                        { label: "Artifact bucket", value: selected.definition?.artifactStore?.location ? <AwsCopyableValue value={selected.definition.artifactStore.location} copyLabel="Artifact bucket" monospace={false} /> : "—" },
                         { label: "Version", value: String(selected.summary.version ?? 1) },
                       ]}
                     />
@@ -265,12 +346,16 @@ export function CodePipelinePage() {
     }
   };
 
-  const handleDelete = async (name: string) => {
+  const handleDeletePipelines = async (targets: CodePipelineEntry[]) => {
     setBusy(true);
     try {
-      await awsJson("codepipeline", "CodePipeline_20150709", "DeletePipeline", { name }, "1.1", activeRegion);
-      notifySuccess(`Deleted pipeline ${name}`);
-      if (selectedName === name) setSelectedName(null);
+      for (const p of targets) {
+        await awsJson("codepipeline", "CodePipeline_20150709", "DeletePipeline", { name: p.summary.name }, "1.1", activeRegion);
+        if (selectedName === p.summary.name) setSelectedName(null);
+      }
+      notifySuccess(`Deleted ${targets.length} pipeline(s)`);
+      col.setSelectedItems([]);
+      setDeleteModal(null);
       await refresh();
     } catch (e) {
       notifyError("DeletePipeline failed", (e as Error).message);
@@ -279,21 +364,15 @@ export function CodePipelinePage() {
     }
   };
 
+  const handleDelete = (name: string) => {
+    const found = pipelines.find((p) => p.summary.name === name);
+    if (found) setDeleteModal([found]);
+  };
+
   const errors = Object.entries(q.data?.errors ?? {});
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Continuous delivery pipelines with stages, actions, and executions"
-        actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
-      >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-          <ServiceIcon id="codepipeline" size="md" />
-          AWS CodePipeline
-        </span>
-      </Header>
-
       {q.data?.truncated && <Alert type="warning">Results were truncated (max 15 pipelines).</Alert>}
       {errors.length > 0 && (
         <Alert type="warning" header="Some CodePipeline API calls returned errors">
@@ -306,83 +385,77 @@ export function CodePipelinePage() {
       )}
 
       <Table
-        loading={q.isLoading}
-        items={col.pageItems}
-        filter={col.filterControl()} pagination={col.paginationControl()} preferences={col.preferencesControl()}
-        selectionType="single"
-        selectedItems={selected ? [selected] : []}
-        onSelectionChange={({ detail }) => {
-          const p = detail.selectedItems[0];
-          setSelectedName(p?.summary.name ?? null);
-          if (p) setPanelOpenNonce((n) => n + 1);
+        {...col.tableProps}
+        onSelectionChange={(e) => {
+          col.tableProps.onSelectionChange?.(e);
+          const sel = e.detail.selectedItems;
+          if (sel.length === 1) {
+            setSelectedName(sel[0].summary.name);
+            setPanelOpenNonce((n) => n + 1);
+          } else {
+            setSelectedName(null);
+          }
         }}
         header={
           <Header
-            counter={`(${pipelines.length})`}
+            variant="awsui-h1-sticky"
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="codepipeline" view="pipelines" ariaLabel="CodePipeline info" />}
+            description="Continuous delivery pipelines with stages, actions, and executions"
             actions={
-              <Button
-                variant="primary"
-                onClick={() => {
-                  setPipeName("");
-                  setRoleArn(roles[0]?.arn ?? "");
-                  setArtifactBucket(buckets[0] ?? "");
-                  setSourceKey("app.zip");
-                  setBuildProj(buildProjects[0]?.name ?? "");
-                  setCreateOpen(true);
-                }}
-              >
-                Create pipeline
-              </Button>
-            }
-          >
-            Pipelines
-          </Header>
-        }
-        columnDefinitions={[
-          {
-            id: "name",
-            header: "Pipeline name",
-            cell: (p) => (
-              <Link
-                href={`#codepipeline/pipelines/${encodeURIComponent(p.summary.name)}`}
-                onFollow={(e) => {
-                  e.preventDefault();
-                  setSelectedName(p.summary.name);
-                  setPanelOpenNonce((n) => n + 1);
-                }}
-              >
-                <ResourceLabel type="pipeline" name={p.summary.name} />
-              </Link>
-            ),
-          },
-          { id: "stages", header: "Stages", cell: (p) => p.definition?.stages?.length ?? 0 },
-          {
-            id: "latest",
-            header: "Latest execution",
-            cell: (p) => {
-              const ex = p.executions?.[0];
-              if (!ex) return "Never run";
-              return <StatusIndicator type={pipeStatusType(ex.status)}>{ex.status || "Unknown"}</StatusIndicator>;
-            },
-          },
-          { id: "version", header: "Version", cell: (p) => p.summary.version ?? 1 },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (p) => (
               <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="inline-link" disabled={busy} onClick={() => handleRelease(p.summary.name)}>
-                  Release change
-                </Button>
-                <Button variant="inline-link" disabled={busy} onClick={() => handleDelete(p.summary.name)}>
-                  Delete
+                <Button iconName="refresh" ariaLabel="Refresh" onClick={() => refresh()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  items={[
+                    { id: "release", text: "Release change", disabled: col.selectedItems.length !== 1 },
+                    {
+                      id: "delete",
+                      text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete",
+                    },
+                  ]}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "release" && col.selectedItems[0]) void handleRelease(col.selectedItems[0].summary.name);
+                    if (detail.id === "delete") setDeleteModal(col.selectedItems);
+                  }}
+                >
+                  Actions
+                </ButtonDropdown>
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    setPipeName("");
+                    setRoleArn(roles[0]?.arn ?? "");
+                    setArtifactBucket(buckets[0] ?? "");
+                    setSourceKey("app.zip");
+                    setBuildProj(buildProjects[0]?.name ?? "");
+                    setCreateOpen(true);
+                  }}
+                >
+                  Create pipeline
                 </Button>
               </SpaceBetween>
-            ),
-          },
-        ]}
-        empty={<Box color="text-body-secondary">No pipelines found.</Box>}
+            }
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+              <ServiceIcon id="codepipeline" size="md" />
+              AWS CodePipeline
+            </span>
+          </Header>
+        }
       />
+
+      {deleteModal !== null && (
+        <AwsConfirmDeleteModal
+          visible
+          title={deleteModal.length === 1 ? "Delete pipeline" : "Delete pipelines"}
+          resourceType="pipeline"
+          resourceNames={deleteModal.map((p) => p.summary.name)}
+          loading={busy}
+          onDismiss={() => setDeleteModal(null)}
+          onConfirm={() => void handleDeletePipelines(deleteModal)}
+        />
+      )}
 
       <Modal
         visible={createOpen}
