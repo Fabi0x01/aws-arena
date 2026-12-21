@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
@@ -17,9 +18,22 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import { fetchConfigOverview } from "../api";
 import { awsJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+
+interface ConfigRuleRow {
+  ConfigRuleName?: string;
+  ConfigRuleState?: string;
+  Source?: { Owner?: string; SourceIdentifier?: string };
+}
 
 const TARGET = "StarlingDoveService";
 const MANAGED_RULES = [
@@ -42,18 +56,65 @@ export function ConfigPage() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "rules" || route.view === "settings" ? route.view : "dashboard";
+  useLayoutContentType(view === "rules" ? "table" : "default");
 
   const q = useQuery({
     queryKey: ["config-overview", activeRegion],
     queryFn: () => fetchConfigOverview(activeRegion),
   });
-  const rulesCol = useResourceCollection({
-    items: q.data?.rules ?? [],
-    filterText: (r) => `${r.ConfigRuleName || ""} ${r.Source?.SourceIdentifier || ""}`,
+
+  const compMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const rc of q.data?.rule_compliance ?? []) {
+      if (rc.ConfigRuleName && rc.Compliance?.ComplianceType) {
+        m.set(rc.ConfigRuleName, rc.Compliance.ComplianceType);
+      }
+    }
+    return m;
+  }, [q.data?.rule_compliance]);
+
+  const ruleColumns = useMemo<AwsColumnDef<ConfigRuleRow>[]>(
+    () => [
+      { id: "name", header: "Rule name", alwaysVisible: true, sortValue: (r) => r.ConfigRuleName || "", cell: (r) => <ResourceLabel type="config-rule" name={r.ConfigRuleName || "—"} /> },
+      { id: "src", header: "Managed identifier", sortValue: (r) => r.Source?.SourceIdentifier || "", cell: (r) => <span className="aws-mono">{r.Source?.SourceIdentifier || "—"}</span> },
+      { id: "state", header: "State", sortValue: (r) => r.ConfigRuleState || "ACTIVE", cell: (r) => r.ConfigRuleState || "ACTIVE" },
+      {
+        id: "comp",
+        header: "Compliance",
+        sortValue: (r) => (r.ConfigRuleName && compMap.get(r.ConfigRuleName)) || "INSUFFICIENT_DATA",
+        cell: (r) => {
+          const c = (r.ConfigRuleName && compMap.get(r.ConfigRuleName)) || "INSUFFICIENT_DATA";
+          return <StatusIndicator type={complianceType(c)}>{c}</StatusIndicator>;
+        },
+      },
+    ],
+    [compMap],
+  );
+
+  const rulesCol = useAwsCollection<ConfigRuleRow>({
+    items: (q.data?.rules ?? []) as ConfigRuleRow[],
+    columnDefinitions: ruleColumns,
+    trackBy: (r) => r.ConfigRuleName || "",
+    storageKey: "config.rules",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter rules",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Rule name", getValue: (r) => r.ConfigRuleName },
+      { key: "identifier", propertyLabel: "Managed identifier", getValue: (r) => r.Source?.SourceIdentifier },
+      { key: "state", propertyLabel: "State", getValue: (r) => r.ConfigRuleState || "ACTIVE" },
+      { key: "compliance", propertyLabel: "Compliance", getValue: (r) => (r.ConfigRuleName && compMap.get(r.ConfigRuleName)) || "INSUFFICIENT_DATA" },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No Config rules",
+    emptySubtitle: "No AWS Config rules configured yet.",
+    emptyAction: <Button variant="primary" onClick={() => setRuleOpen(true)}>Add rule</Button>,
+    tableLabel: "AWS Config rules",
   });
 
-  const [selectedRule, setSelectedRule] = useState<string | null>(null);
+  const [deleteRulesModal, setDeleteRulesModal] = useState<ConfigRuleRow[] | null>(null);
   const [ruleOpen, setRuleOpen] = useState(false);
   const [ruleName, setRuleName] = useState("s3-public-read-prohibited");
   const [ruleIdent, setRuleIdent] = useState(MANAGED_RULES[0].value);
@@ -66,9 +127,10 @@ export function ConfigPage() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setSelectedRule(null);
+    rulesCol.setSelectedItems([]);
     setRuleOpen(false);
     clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion, view, clearSplitPanel]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
@@ -102,12 +164,6 @@ export function ConfigPage() {
   const statuses = q.data?.recorder_statuses ?? [];
   const channels = q.data?.delivery_channels ?? [];
   const rules = q.data?.rules ?? [];
-  const compMap = new Map<string, string>();
-  for (const rc of q.data?.rule_compliance ?? []) {
-    if (rc.ConfigRuleName && rc.Compliance?.ComplianceType) {
-      compMap.set(rc.ConfigRuleName, rc.Compliance.ComplianceType);
-    }
-  }
   const activeRec = recorders[0];
   const activeStatus = statuses.find((s) => s.name === activeRec?.name) ?? statuses[0];
   const summary = q.data?.compliance_summary;
@@ -115,7 +171,7 @@ export function ConfigPage() {
   if (view === "settings") {
     return (
       <SpaceBetween size="l">
-        <Header variant="h1" actions={<Button iconName="refresh" onClick={() => q.refetch()} />}>
+        <Header variant="h1" info={<AwsInfoLink service="config" view="settings" />} actions={<Button iconName="refresh" onClick={() => q.refetch()} />}>
           <span className="aws-page-title-wrap"><ServiceIcon id="config" size="md" /><span>Settings</span></span>
         </Header>
         {errorBanner}
@@ -153,7 +209,7 @@ export function ConfigPage() {
                 items={[
                   { label: "Name", value: activeRec.name || "—" },
                   { label: "Status", value: <StatusIndicator type={activeStatus?.recording ? "success" : "stopped"}>{activeStatus?.recording ? "Recording" : "Stopped"}</StatusIndicator> },
-                  { label: "Role ARN", value: <span className="aws-mono">{activeRec.roleARN || "—"}</span> },
+                  { label: "Role ARN", value: <AwsCopyableValue value={activeRec.roleARN} copyLabel="Role ARN" /> },
                 ]}
               />
             )}
@@ -227,31 +283,26 @@ export function ConfigPage() {
     return (
       <SpaceBetween size="l">
         {errorBanner}
-        <Table
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={rules.filter((r) => r.ConfigRuleName === selectedRule)}
-          onSelectionChange={({ detail }) => setSelectedRule(detail.selectedItems[0]?.ConfigRuleName || null)}
-          trackBy="ConfigRuleName"
+        <Table<ConfigRuleRow>
+          {...rulesCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${rulesCol.filteredItems.length}/${rules.length})`}
+              counter={rulesCol.headerCounter}
+              info={<AwsInfoLink service="config" view="rules" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button
-                    disabled={!selectedRule || busy}
-                    onClick={() =>
-                      selectedRule &&
-                      run(`Deleted rule ${selectedRule}`, async () => {
-                        await awsJson("config", TARGET, "DeleteConfigRule", { ConfigRuleName: selectedRule }, "1.1", activeRegion);
-                        setSelectedRule(null);
-                      })
-                    }
+                  <ButtonDropdown
+                    disabled={rulesCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteRulesModal([...rulesCol.selectedItems]);
+                    }}
+                    items={[{ id: "delete", text: rulesCol.selectedItems.length > 1 ? `Delete (${rulesCol.selectedItems.length})` : "Delete" }]}
                   >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => setRuleOpen(true)}>Add rule</Button>
                 </SpaceBetween>
               }
@@ -259,24 +310,6 @@ export function ConfigPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="config" size="md" /><span>Config Rules</span></span>
             </Header>
           }
-          filter={rulesCol.filterControl("Filter rules")}
-          pagination={rulesCol.paginationControl()}
-          preferences={rulesCol.preferencesControl()}
-          items={rulesCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Rule name", cell: (r) => <ResourceLabel type="config-rule" name={r.ConfigRuleName || "—"} /> },
-            { id: "src", header: "Managed identifier", cell: (r) => <span className="aws-mono">{r.Source?.SourceIdentifier || "—"}</span> },
-            { id: "state", header: "State", cell: (r) => r.ConfigRuleState || "ACTIVE" },
-            {
-              id: "comp",
-              header: "Compliance",
-              cell: (r) => {
-                const c = (r.ConfigRuleName && compMap.get(r.ConfigRuleName)) || "INSUFFICIENT_DATA";
-                return <StatusIndicator type={complianceType(c)}>{c}</StatusIndicator>;
-              },
-            },
-          ]}
-          empty={<Box textAlign="center">No AWS Config rules configured yet.</Box>}
         />
         <Modal
           visible={ruleOpen}
@@ -295,13 +328,33 @@ export function ConfigPage() {
             </FormField>
           </SpaceBetween>
         </Modal>
+        <AwsConfirmDeleteModal
+          visible={deleteRulesModal !== null}
+          title={`Delete rule${(deleteRulesModal?.length ?? 0) === 1 ? "" : "s"}`}
+          resourceType="Config rule"
+          resourceNames={(deleteRulesModal ?? []).map((r) => r.ConfigRuleName || "")}
+          confirmWord={(deleteRulesModal?.length ?? 0) === 1 ? deleteRulesModal![0].ConfigRuleName || "delete" : "delete"}
+          loading={busy}
+          onDismiss={() => setDeleteRulesModal(null)}
+          onConfirm={async () => {
+            const items = deleteRulesModal ?? [];
+            if (items.length === 0) return;
+            await run(`Deleted ${items.length} rule(s)`, async () => {
+              for (const r of items) {
+                if (r.ConfigRuleName) await awsJson("config", TARGET, "DeleteConfigRule", { ConfigRuleName: r.ConfigRuleName }, "1.1", activeRegion);
+              }
+              rulesCol.setSelectedItems([]);
+              setDeleteRulesModal(null);
+            });
+          }}
+        />
       </SpaceBetween>
     );
   }
 
   return (
     <SpaceBetween size="l">
-      <Header variant="h1" actions={<Button iconName="refresh" onClick={() => q.refetch()} />}>
+      <Header variant="h1" info={<AwsInfoLink service="config" view="dashboard" />} actions={<Button iconName="refresh" onClick={() => q.refetch()} />}>
         <span className="aws-page-title-wrap"><ServiceIcon id="config" size="md" /><span>Config Dashboard</span></span>
       </Header>
       {errorBanner}

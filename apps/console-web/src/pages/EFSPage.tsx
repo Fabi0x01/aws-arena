@@ -1,14 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
-import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import Multiselect from "@cloudscape-design/components/multiselect";
 import Select from "@cloudscape-design/components/select";
@@ -22,8 +22,15 @@ import {
   type EFSMountTarget,
 } from "../api";
 import { awsRest } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
@@ -31,6 +38,7 @@ export function EFSPage() {
   const { activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
+  useLayoutContentType("table");
 
   const q = useQuery({
     queryKey: ["efs-overview", activeRegion],
@@ -44,16 +52,84 @@ export function EFSPage() {
   const subnets = vpcQ.data?.subnets ?? [];
   const sgs = vpcQ.data?.security_groups ?? [];
 
-  const col = useResourceCollection({
-    items: fileSystems,
-    filterText: (fs) => `${fs.FileSystemId} ${fs.Name ?? ""} ${fs.PerformanceMode ?? ""}`,
-    resetKey: activeRegion,
-  });
-
-  const [selectedFSId, setSelectedFSId] = useState<string | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
+  const selectFsRef = useRef<((items: readonly EFSFileSystem[]) => void) | null>(null);
+  const [deleteFsModal, setDeleteFsModal] = useState<EFSFileSystem[] | null>(null);
+
+  const fsColumns = useMemo<AwsColumnDef<EFSFileSystem>[]>(
+    () => [
+      {
+        id: "id",
+        header: "File system ID",
+        alwaysVisible: true,
+        sortValue: (fs) => fs.FileSystemId,
+        cell: (fs) => (
+          <ResourceLabel type="file-system">
+            <AwsCopyableValue
+              value={fs.FileSystemId}
+              copyLabel="File system ID"
+              href={`#efs/file-systems/${encodeURIComponent(fs.FileSystemId)}`}
+              onFollow={() => {
+                selectFsRef.current?.([fs]);
+                setPanelOpenNonce((n) => n + 1);
+              }}
+            />
+          </ResourceLabel>
+        ),
+      },
+      { id: "name", header: "Name", sortValue: (fs) => fs.Name || fs.Tags?.find((t) => t.Key === "Name")?.Value || "", cell: (fs) => fs.Name || fs.Tags?.find((t) => t.Key === "Name")?.Value || "—" },
+      {
+        id: "state",
+        header: "State",
+        sortValue: (fs) => fs.LifeCycleState || "available",
+        cell: (fs) => <StatusIndicator type="success">{fs.LifeCycleState || "available"}</StatusIndicator>,
+      },
+      { id: "mts", header: "Mount targets", sortValue: (fs) => fs.NumberOfMountTargets ?? 0, cell: (fs) => fs.NumberOfMountTargets ?? 0 },
+      { id: "perf", header: "Performance", sortValue: (fs) => fs.PerformanceMode || "generalPurpose", cell: (fs) => fs.PerformanceMode || "generalPurpose" },
+      { id: "enc", header: "Encrypted", sortValue: (fs) => (fs.Encrypted ? "Yes" : "No"), cell: (fs) => (fs.Encrypted ? "Yes" : "No") },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<EFSFileSystem>({
+    items: fileSystems,
+    columnDefinitions: fsColumns,
+    trackBy: (fs) => fs.FileSystemId,
+    storageKey: "efs.file-systems",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter file systems",
+    filteringProperties: [
+      { key: "id", propertyLabel: "File system ID", getValue: (fs) => fs.FileSystemId },
+      { key: "name", propertyLabel: "Name", getValue: (fs) => fs.Name || fs.Tags?.find((t) => t.Key === "Name")?.Value },
+      { key: "state", propertyLabel: "State", getValue: (fs) => fs.LifeCycleState || "available" },
+      { key: "perf", propertyLabel: "Performance", getValue: (fs) => fs.PerformanceMode || "generalPurpose" },
+      { key: "encrypted", propertyLabel: "Encrypted", getValue: (fs) => (fs.Encrypted ? "Yes" : "No") },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No file systems",
+    emptySubtitle: "No EFS file systems found.",
+    emptyAction: (
+      <Button
+        variant="primary"
+        onClick={() => {
+          setFsName("");
+          setPerfMode("generalPurpose");
+          setTputMode("bursting");
+          setEncrypted(true);
+          setCreateFSOpen(true);
+        }}
+      >
+        Create file system
+      </Button>
+    ),
+    tableLabel: "EFS file systems",
+  });
+  selectFsRef.current = col.setSelectedItems;
 
   // Modals
   const [createFSOpen, setCreateFSOpen] = useState(false);
@@ -76,9 +152,8 @@ export function EFSPage() {
   const [busy, setBusy] = useState(false);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["efs-overview"] });
-  const selectedFS: EFSFileSystem | undefined = selectedFSId
-    ? fileSystems.find((f) => f.FileSystemId === selectedFSId)
-    : undefined;
+  const selectedFS: EFSFileSystem | undefined = col.selectedItems.length === 1 ? col.selectedItems[0] : undefined;
+  const selectedFSId = selectedFS?.FileSystemId ?? null;
 
   useEffect(() => {
     if (!selectedFS) {
@@ -95,7 +170,7 @@ export function EFSPage() {
           <KeyValuePairs
             columns={4}
             items={[
-              { label: "File system ID", value: selectedFS.FileSystemId },
+              { label: "File system ID", value: <AwsCopyableValue value={selectedFS.FileSystemId} copyLabel="File system ID" /> },
               { label: "State", value: <StatusIndicator type="success">{selectedFS.LifeCycleState || "available"}</StatusIndicator> },
               { label: "Performance", value: selectedFS.PerformanceMode || "generalPurpose" },
               { label: "Encrypted", value: selectedFS.Encrypted ? "Yes" : "No" },
@@ -242,22 +317,6 @@ export function EFSPage() {
     }
   };
 
-  const handleDeleteFS = async (fsId: string) => {
-    setBusy(true);
-    try {
-      await awsRest("efs", "DeleteFileSystem", "DELETE", `/2015-02-01/file-systems/${encodeURIComponent(fsId)}`, {
-        region: activeRegion,
-      });
-      notifySuccess(`Deleted file system ${fsId}`);
-      if (selectedFSId === fsId) setSelectedFSId(null);
-      await refresh();
-    } catch (e) {
-      notifyError("DeleteFileSystem failed", (e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleCreateMT = async () => {
     if (!selectedFSId || !mtSubnet) return;
     setBusy(true);
@@ -375,17 +434,6 @@ export function EFSPage() {
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Elastic File System backed by Go VPC mount targets and access points"
-        actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
-      >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-          <ServiceIcon id="efs" size="md" />
-          Amazon EFS
-        </span>
-      </Header>
-
       {q.data?.truncated && <Alert type="warning">Results were truncated (max 25 file systems).</Alert>}
       {errors.length > 0 && (
         <Alert type="warning" header="Some EFS API calls returned errors">
@@ -397,75 +445,52 @@ export function EFSPage() {
         </Alert>
       )}
 
-      <Table
-        loading={q.isLoading}
-        items={col.pageItems}
-        filter={col.filterControl()} pagination={col.paginationControl()} preferences={col.preferencesControl()}
-        selectionType="single"
-        selectedItems={selectedFS ? [selectedFS] : []}
+      <Table<EFSFileSystem>
+        {...col.tableProps}
+        stickyHeader={false}
         onSelectionChange={({ detail }) => {
-          const fs = detail.selectedItems[0];
-          setSelectedFSId(fs?.FileSystemId ?? null);
-          if (fs) setPanelOpenNonce((n) => n + 1);
+          col.setSelectedItems(detail.selectedItems);
+          if (detail.selectedItems.length === 1) setPanelOpenNonce((n) => n + 1);
         }}
         header={
           <Header
-            counter={`(${fileSystems.length})`}
+            variant="h1"
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="efs" view="file-systems" />}
+            description="Elastic File System backed by Go VPC mount targets and access points"
             actions={
-              <Button
-                variant="primary"
-                onClick={() => {
-                  setFsName("");
-                  setPerfMode("generalPurpose");
-                  setTputMode("bursting");
-                  setEncrypted(true);
-                  setCreateFSOpen(true);
-                }}
-              >
-                Create file system
-              </Button>
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" onClick={() => refresh()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteFsModal([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" }]}
+                >
+                  Actions
+                </ButtonDropdown>
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    setFsName("");
+                    setPerfMode("generalPurpose");
+                    setTputMode("bursting");
+                    setEncrypted(true);
+                    setCreateFSOpen(true);
+                  }}
+                >
+                  Create file system
+                </Button>
+              </SpaceBetween>
             }
           >
-            File systems
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+              <ServiceIcon id="efs" size="md" />
+              File systems
+            </span>
           </Header>
         }
-        columnDefinitions={[
-          {
-            id: "id",
-            header: "File system ID",
-            cell: (fs) => (
-              <Link
-                href={`#efs/file-systems/${encodeURIComponent(fs.FileSystemId)}`}
-                onFollow={(e) => {
-                  e.preventDefault();
-                  setSelectedFSId(fs.FileSystemId);
-                  setPanelOpenNonce((n) => n + 1);
-                }}
-              >
-                <ResourceLabel type="file-system" name={fs.FileSystemId} />
-              </Link>
-            ),
-          },
-          { id: "name", header: "Name", cell: (fs) => fs.Name || fs.Tags?.find((t) => t.Key === "Name")?.Value || "—" },
-          {
-            id: "state",
-            header: "State",
-            cell: (fs) => <StatusIndicator type="success">{fs.LifeCycleState || "available"}</StatusIndicator>,
-          },
-          { id: "mts", header: "Mount targets", cell: (fs) => fs.NumberOfMountTargets ?? 0 },
-          { id: "perf", header: "Performance", cell: (fs) => fs.PerformanceMode || "generalPurpose" },
-          { id: "enc", header: "Encrypted", cell: (fs) => (fs.Encrypted ? "Yes" : "No") },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (fs) => (
-              <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteFS(fs.FileSystemId)}>
-                Delete
-              </Button>
-            ),
-          },
-        ]}
-        empty={<Box color="text-body-secondary">No EFS file systems found.</Box>}
       />
 
       <Modal
@@ -607,6 +632,34 @@ export function EFSPage() {
           </FormField>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteFsModal !== null}
+        title={`Delete file system${(deleteFsModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="file system"
+        resourceNames={(deleteFsModal ?? []).map((fs) => fs.FileSystemId)}
+        confirmWord={(deleteFsModal?.length ?? 0) === 1 ? deleteFsModal![0].FileSystemId : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteFsModal(null)}
+        onConfirm={async () => {
+          const items = deleteFsModal ?? [];
+          if (items.length === 0) return;
+          setBusy(true);
+          try {
+            for (const fs of items) {
+              await awsRest("efs", "DeleteFileSystem", "DELETE", `/2015-02-01/file-systems/${encodeURIComponent(fs.FileSystemId)}`, { region: activeRegion });
+            }
+            notifySuccess(`Deleted ${items.length} file system(s)`);
+            col.setSelectedItems([]);
+            setDeleteFsModal(null);
+            await refresh();
+          } catch (e) {
+            notifyError("DeleteFileSystem failed", (e as Error).message);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </SpaceBetween>
   );
 }

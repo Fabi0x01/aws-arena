@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
-import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import Multiselect from "@cloudscape-design/components/multiselect";
 import Select from "@cloudscape-design/components/select";
@@ -23,9 +23,29 @@ import {
   colorTextBodyDefault,
 } from "@cloudscape-design/design-tokens";
 import { awsJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+
+interface ParamRow {
+  Name?: string;
+  Type?: string;
+}
+
+interface SSMInstanceRow {
+  id: string;
+  state: string;
+  private_ip: string;
+  ssm_ready: boolean;
+  ssm_reason?: string;
+}
 
 interface ParamHistResp {
   parameters?: Array<{ Name: string; Type?: string; Value?: string; Version?: number }>;
@@ -59,6 +79,8 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
       : route.view === "run-command"
         ? "run-command"
         : "session-manager";
+  useLayoutContentType(view === "run-command" ? "default" : "table");
+
   const q = useQuery({ queryKey: ["ops", activeRegion], queryFn: () => fetchOpsOverview("", "", activeRegion) });
   const cmdsQ = useQuery({
     queryKey: ["ssm-commands", activeRegion],
@@ -67,11 +89,11 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
   });
 
   const [pathPrefix, setPathPrefix] = useState("");
-  const [selectedParam, setSelectedParam] = useState<string | null>(null);
   const [revealedVal, setRevealedVal] = useState<string | null>(null);
   const [pTagKey, setPTagKey] = useState("");
   const [pTagVal, setPTagVal] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteParamsModal, setDeleteParamsModal] = useState<ParamRow[] | null>(null);
   const [pName, setPName] = useState("/app/param");
   const [pType, setPType] = useState("String");
   const [pVal, setPVal] = useState("");
@@ -80,6 +102,139 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
   const [cmdComment, setCmdComment] = useState("");
   const [busy, setBusy] = useState(false);
   const activeParamRef = useRef<string>("");
+  const paramSelectRef = useRef<((items: readonly ParamRow[]) => void) | null>(null);
+
+  const filteredParams: ParamRow[] = (q.data?.parameters ?? []).filter((p) =>
+    pathPrefix.trim() ? (p.Name || "").startsWith(pathPrefix.trim()) : true,
+  );
+
+  const paramColumns = useMemo<AwsColumnDef<ParamRow>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Name",
+        alwaysVisible: true,
+        sortValue: (p) => p.Name || "",
+        cell: (p) => (
+          <ResourceLabel type="parameter">
+            <AwsCopyableValue
+              value={p.Name}
+              copyLabel="Parameter name"
+              onFollow={() => {
+                setRevealedVal(null);
+                paramSelectRef.current?.([p]);
+              }}
+            />
+          </ResourceLabel>
+        ),
+      },
+      { id: "type", header: "Type", sortValue: (p) => p.Type || "String", cell: (p) => p.Type || "String" },
+    ],
+    [],
+  );
+
+  const instColumns = useMemo<AwsColumnDef<SSMInstanceRow>[]>(
+    () => [
+      { id: "id", header: "Instance ID", alwaysVisible: true, sortValue: (i) => i.id, cell: (i) => <ResourceLabel type="instance"><AwsCopyableValue value={i.id} copyLabel="Instance ID" /></ResourceLabel> },
+      { id: "st", header: "State", sortValue: (i) => i.state, cell: (i) => <StatusIndicator type={i.state === "running" ? "success" : "stopped"}>{i.state}</StatusIndicator> },
+      { id: "ip", header: "Private IP", sortValue: (i) => i.private_ip, cell: (i) => <AwsCopyableValue value={i.private_ip} copyLabel="Private IP" /> },
+      { id: "ssm", header: "SSM Agent Readiness", sortValue: (i) => (i.ssm_ready ? "Online" : i.ssm_reason || ""), cell: (i) => <StatusIndicator type={i.ssm_ready ? "success" : "warning"}>{i.ssm_ready ? "Online" : i.ssm_reason}</StatusIndicator> },
+      {
+        id: "conn",
+        header: "Session",
+        cell: (i) => (
+          <Button disabled={!i.ssm_ready} onClick={() => onOpenShell({ path: `/ws/terminal/ssm/${i.id}`, title: `SSM Session: ${i.id}` })}>
+            Start session
+          </Button>
+        ),
+      },
+    ],
+    [onOpenShell],
+  );
+
+  const cmdColumns = useMemo<AwsColumnDef<SSMCommandItem>[]>(
+    () => [
+      { id: "id", header: "Command ID", alwaysVisible: true, sortValue: (c) => c.CommandId, cell: (c) => <AwsCopyableValue value={c.CommandId} copyLabel="Command ID" /> },
+      { id: "st", header: "Status", sortValue: (c) => c.Status, cell: (c) => <StatusIndicator type={c.Status === "Success" ? "success" : "error"}>{c.Status}</StatusIndicator> },
+      { id: "insts", header: "Instances", sortValue: (c) => c.InstanceIds.join(", "), cell: (c) => c.InstanceIds.join(", ") },
+      {
+        id: "out",
+        header: "Output",
+        cell: (c) =>
+          (c.CommandInvocations ?? []).map((inv, idx) => (
+            <pre key={`${inv.InstanceId}-${idx}`} className="aws-mono" style={{ margin: 0, fontSize: 11, whiteSpace: "pre-wrap" }}>
+              [{inv.InstanceId} rc={inv.ResponseCode} {inv.ExecutionElapsedTime}] {inv.StandardOutputContent}{inv.StandardErrorContent}
+            </pre>
+          )),
+      },
+    ],
+    [],
+  );
+
+  const paramCol = useAwsCollection<ParamRow>({
+    items: filteredParams,
+    columnDefinitions: paramColumns,
+    trackBy: (p) => p.Name || "",
+    storageKey: "ssm.parameters",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter parameters",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (p) => p.Name },
+      { key: "type", propertyLabel: "Type", getValue: (p) => p.Type || "String" },
+    ],
+    resetKey: `${activeRegion}-${pathPrefix}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No parameters",
+    emptySubtitle: "No parameters yet.",
+    emptyAction: <Button variant="primary" onClick={() => setCreateOpen(true)}>Create parameter</Button>,
+    tableLabel: "SSM parameters",
+  });
+  paramSelectRef.current = paramCol.setSelectedItems;
+
+  const instCol = useAwsCollection<SSMInstanceRow>({
+    items: (q.data?.instances ?? []) as SSMInstanceRow[],
+    columnDefinitions: instColumns,
+    trackBy: (i) => i.id,
+    storageKey: "ssm.instances",
+    filterMode: "property",
+    filteringPlaceholder: "Filter instances",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Instance ID", getValue: (i) => i.id },
+      { key: "state", propertyLabel: "State", getValue: (i) => i.state },
+      { key: "privateIp", propertyLabel: "Private IP", getValue: (i) => i.private_ip },
+      { key: "readiness", propertyLabel: "Readiness", getValue: (i) => (i.ssm_ready ? "Online" : i.ssm_reason || "") },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No instances",
+    emptySubtitle: "No EC2 instances launched yet.",
+    tableLabel: "Session Manager instances",
+  });
+
+  const cmdCol = useAwsCollection<SSMCommandItem>({
+    items: cmdsQ.data?.commands ?? [],
+    columnDefinitions: cmdColumns,
+    trackBy: (c) => c.CommandId,
+    storageKey: "ssm.commands",
+    filterMode: "property",
+    filteringPlaceholder: "Filter commands",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Command ID", getValue: (c) => c.CommandId },
+      { key: "status", propertyLabel: "Status", getValue: (c) => c.Status },
+      { key: "document", propertyLabel: "Document", getValue: (c) => c.DocumentName },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: cmdsQ.isLoading,
+    emptyTitle: "No commands",
+    emptySubtitle: "No commands executed yet.",
+    tableLabel: "Command history",
+  });
+
+  const selectedParam = paramCol.selectedItems.length === 1 ? paramCol.selectedItems[0].Name ?? null : null;
 
   const histQ = useQuery({
     queryKey: ["ssm-param-hist", activeRegion, selectedParam],
@@ -88,20 +243,6 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
         `/api/console/ssm/parameter/history?name=${encodeURIComponent(selectedParam!)}&region=${encodeURIComponent(activeRegion)}`,
       ),
     enabled: view === "parameter-store" && Boolean(selectedParam),
-  });
-
-  const filteredParams = (q.data?.parameters ?? []).filter((p) =>
-    pathPrefix.trim() ? (p.Name || "").startsWith(pathPrefix.trim()) : true,
-  );
-  const paramCol = useResourceCollection({
-    items: filteredParams,
-    filterText: (p) => `${p.Name || ""} ${p.Type || ""}`,
-    resetKey: `${activeRegion}-${pathPrefix}`,
-  });
-  const instCol = useResourceCollection({
-    items: q.data?.instances ?? [],
-    filterText: (i) => `${i.id} ${i.state} ${i.private_ip} ${i.ssm_reason || ""}`,
-    resetKey: activeRegion,
   });
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
@@ -120,9 +261,10 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
   };
 
   useEffect(() => {
-    setSelectedParam(null);
+    paramCol.setSelectedItems([]);
     setRevealedVal(null);
     setTargetInsts([]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion]);
 
   useEffect(() => {
@@ -236,12 +378,11 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
 
   if (view === "run-command") {
     const insts = q.data?.instances ?? [];
-    const commands = cmdsQ.data?.commands ?? [];
     return (
       <SpaceBetween size="l">
         <Container
           header={
-            <Header variant="h1" actions={<Button iconName="refresh" onClick={() => cmdsQ.refetch()} />}>
+            <Header variant="h1" info={<AwsInfoLink service="ssm" view="run-command" />} actions={<Button iconName="refresh" onClick={() => cmdsQ.refetch()} />}>
               <span className="aws-page-title-wrap"><ServiceIcon id="ssm" size="md" /><span>Run Command (AWS-RunShellScript)</span></span>
             </Header>
           }
@@ -286,26 +427,10 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
             {cmdsQ.error instanceof Error ? cmdsQ.error.message : String(cmdsQ.error)}
           </Alert>
         )}
-        <Table
-          loading={cmdsQ.isLoading}
-          header={<Header variant="h2">Command history ({commands.length})</Header>}
-          items={commands}
-          columnDefinitions={[
-            { id: "id", header: "Command ID", cell: (c) => <span className="aws-mono">{c.CommandId}</span> },
-            { id: "st", header: "Status", cell: (c) => <StatusIndicator type={c.Status === "Success" ? "success" : "error"}>{c.Status}</StatusIndicator> },
-            { id: "insts", header: "Instances", cell: (c) => c.InstanceIds.join(", ") },
-            {
-              id: "out",
-              header: "Output",
-              cell: (c) =>
-                (c.CommandInvocations ?? []).map((inv, idx) => (
-                  <pre key={`${inv.InstanceId}-${idx}`} className="aws-mono" style={{ margin: 0, fontSize: 11, whiteSpace: "pre-wrap" }}>
-                    [{inv.InstanceId} rc={inv.ResponseCode} {inv.ExecutionElapsedTime}] {inv.StandardOutputContent}{inv.StandardErrorContent}
-                  </pre>
-                )),
-            },
-          ]}
-          empty={<Box textAlign="center">No commands executed yet.</Box>}
+        <Table<SSMCommandItem>
+          {...cmdCol.tableProps}
+          stickyHeader={false}
+          header={<Header variant="h2" counter={cmdCol.headerCounter}>Command history</Header>}
         />
       </SpaceBetween>
     );
@@ -314,23 +439,33 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
   if (view === "parameter-store") {
     return (
       <SpaceBetween size="l">
-        <Table
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={filteredParams.filter((p) => p.Name === selectedParam)}
-          onSelectionChange={({ detail }) => { setRevealedVal(null); setSelectedParam(detail.selectedItems[0]?.Name || null); }}
-          trackBy="Name"
+        <Table<ParamRow>
+          {...paramCol.tableProps}
+          stickyHeader={false}
+          onSelectionChange={({ detail }) => {
+            setRevealedVal(null);
+            paramCol.setSelectedItems(detail.selectedItems);
+          }}
           header={
             <Header
               variant="h1"
-              counter={`(${paramCol.filteredItems.length}/${filteredParams.length})`}
+              counter={paramCol.headerCounter}
+              info={<AwsInfoLink service="ssm" view="parameter-store" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <div style={{ minWidth: 230 }}>
                     <Input value={pathPrefix} onChange={({ detail }) => setPathPrefix(detail.value)} placeholder="Path prefix (e.g. /app/prod)" />
                   </div>
                   <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button disabled={!selectedParam} onClick={() => selectedParam && run("Deleted parameter", async () => { await awsJson("ssm", "AmazonSSM", "DeleteParameter", { Name: selectedParam }, "1.1", activeRegion); setSelectedParam(null); setRevealedVal(null); })}>Delete</Button>
+                  <ButtonDropdown
+                    disabled={paramCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteParamsModal([...paramCol.selectedItems]);
+                    }}
+                    items={[{ id: "delete", text: paramCol.selectedItems.length > 1 ? `Delete (${paramCol.selectedItems.length})` : "Delete" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => setCreateOpen(true)}>Create parameter</Button>
                 </SpaceBetween>
               }
@@ -338,15 +473,6 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
               <span className="aws-page-title-wrap"><ServiceIcon id="ssm" size="md" /><span>Parameter Store</span></span>
             </Header>
           }
-          filter={paramCol.filterControl("Filter parameters")}
-          pagination={paramCol.paginationControl()}
-          preferences={paramCol.preferencesControl()}
-          items={paramCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Name", cell: (p) => <ResourceLabel type="parameter"><Link onFollow={() => { setRevealedVal(null); setSelectedParam(p.Name || null); }}><span className="aws-mono">{p.Name}</span></Link></ResourceLabel> },
-            { id: "type", header: "Type", cell: (p) => p.Type || "String" },
-          ]}
-          empty={<Box textAlign="center">No parameters yet.</Box>}
         />
         <Modal
           visible={createOpen}
@@ -360,34 +486,45 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
             <FormField label="Value"><Textarea rows={3} value={pVal} onChange={({ detail }) => setPVal(detail.value)} /></FormField>
           </SpaceBetween>
         </Modal>
+        <AwsConfirmDeleteModal
+          visible={deleteParamsModal !== null}
+          title={`Delete parameter${(deleteParamsModal?.length ?? 0) === 1 ? "" : "s"}`}
+          resourceType="parameter"
+          resourceNames={(deleteParamsModal ?? []).map((p) => p.Name || "")}
+          confirmWord={(deleteParamsModal?.length ?? 0) === 1 ? deleteParamsModal![0].Name || "delete" : "delete"}
+          loading={busy}
+          onDismiss={() => setDeleteParamsModal(null)}
+          onConfirm={async () => {
+            const items = deleteParamsModal ?? [];
+            if (items.length === 0) return;
+            await run(`Deleted ${items.length} parameter(s)`, async () => {
+              for (const p of items) {
+                if (p.Name) await awsJson("ssm", "AmazonSSM", "DeleteParameter", { Name: p.Name }, "1.1", activeRegion);
+              }
+              paramCol.setSelectedItems([]);
+              setRevealedVal(null);
+              setDeleteParamsModal(null);
+            });
+          }}
+        />
       </SpaceBetween>
     );
   }
 
   return (
-    <Table
-      loading={q.isLoading}
-      header={<Header variant="h1" counter={`(${instCol.filteredItems.length}/${(q.data?.instances ?? []).length})`} actions={<Button iconName="refresh" onClick={() => q.refetch()}>Refresh</Button>}><span className="aws-page-title-wrap"><ServiceIcon id="ssm" size="md" /><span>Session Manager</span></span></Header>}
-      filter={instCol.filterControl("Filter instances")}
-      pagination={instCol.paginationControl()}
-      preferences={instCol.preferencesControl()}
-      items={instCol.pageItems}
-      columnDefinitions={[
-        { id: "id", header: "Instance ID", cell: (i) => <ResourceLabel type="instance"><span className="aws-mono">{i.id}</span></ResourceLabel> },
-        { id: "st", header: "State", cell: (i) => <StatusIndicator type={i.state === "running" ? "success" : "stopped"}>{i.state}</StatusIndicator> },
-        { id: "ip", header: "Private IP", cell: (i) => <span className="aws-mono">{i.private_ip}</span> },
-        { id: "ssm", header: "SSM Agent Readiness", cell: (i) => <StatusIndicator type={i.ssm_ready ? "success" : "warning"}>{i.ssm_ready ? "Online" : i.ssm_reason}</StatusIndicator> },
-        {
-          id: "conn",
-          header: "Session",
-          cell: (i) => (
-            <Button disabled={!i.ssm_ready} onClick={() => onOpenShell({ path: `/ws/terminal/ssm/${i.id}`, title: `SSM Session: ${i.id}` })}>
-              Start session
-            </Button>
-          ),
-        },
-      ]}
-      empty={<Box textAlign="center">No EC2 instances launched yet.</Box>}
+    <Table<SSMInstanceRow>
+      {...instCol.tableProps}
+      stickyHeader={false}
+      header={
+        <Header
+          variant="h1"
+          counter={instCol.headerCounter}
+          info={<AwsInfoLink service="ssm" view="session-manager" />}
+          actions={<Button iconName="refresh" onClick={() => q.refetch()}>Refresh</Button>}
+        >
+          <span className="aws-page-title-wrap"><ServiceIcon id="ssm" size="md" /><span>Session Manager</span></span>
+        </Header>
+      }
     />
   );
 }

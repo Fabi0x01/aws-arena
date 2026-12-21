@@ -1,17 +1,26 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
+import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import { awsRest } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface AppConfigApp {
@@ -21,26 +30,72 @@ interface AppConfigApp {
 }
 
 export function AppConfigPage() {
-  const { activeRegion } = useConsole();
+  const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
+  useLayoutContentType("table");
 
   const q = useQuery({
     queryKey: ["appconfig", activeRegion],
     queryFn: () => awsRest<{ Items?: AppConfigApp[] }>("appconfig", "ListApplications", "GET", "/applications", { region: activeRegion, parseJson: true }),
   });
 
-  const apps = q.data?.Items ?? [];
-  const col = useResourceCollection({
-    items: apps,
-    filterText: (a) => `${a.Name || ""} ${a.Id || ""} ${a.Description || ""}`,
+  const selectRef = useRef<((items: readonly AppConfigApp[]) => void) | null>(null);
+  const columns = useMemo<AwsColumnDef<AppConfigApp>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (a) => a.Name || "", cell: (a) => <Link onFollow={() => selectRef.current?.([a])}>{a.Name || "—"}</Link> },
+      { id: "id", header: "ID", sortValue: (a) => a.Id || "", cell: (a) => <AwsCopyableValue value={a.Id} copyLabel="Application ID" /> },
+      { id: "desc", header: "Description", sortValue: (a) => a.Description || "", cell: (a) => a.Description || "—" },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<AppConfigApp>({
+    items: q.data?.Items ?? [],
+    columnDefinitions: columns,
+    trackBy: (a) => a.Id || a.Name || "",
+    storageKey: "appconfig.applications",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter applications",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (a) => a.Name },
+      { key: "id", propertyLabel: "ID", getValue: (a) => a.Id },
+      { key: "description", propertyLabel: "Description", getValue: (a) => a.Description },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No applications",
+    emptySubtitle: "No AppConfig applications found.",
+    emptyAction: <Button variant="primary" onClick={() => setCreateOpen(true)}>Create application</Button>,
+    tableLabel: "AppConfig applications",
   });
+  selectRef.current = col.setSelectedItems;
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteModal, setDeleteModal] = useState<AppConfigApp[] | null>(null);
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (col.selectedItems.length !== 1) { clearSplitPanel(); return; }
+    const a = col.selectedItems[0];
+    setSplitPanel({
+      header: `Application: ${a.Name || a.Id || ""}`,
+      content: (
+        <KeyValuePairs
+          columns={2}
+          items={[
+            { label: "Name", value: a.Name || "—" },
+            { label: "ID", value: <AwsCopyableValue value={a.Id} copyLabel="Application ID" /> },
+            { label: "Description", value: a.Description || "—" },
+          ]}
+        />
+      ),
+    });
+  }, [col.selectedItems, setSplitPanel, clearSplitPanel]);
 
   const handleCreate = async () => {
     setBusy(true);
@@ -58,59 +113,41 @@ export function AppConfigPage() {
     }
   };
 
-  const handleDelete = async (id: string) => {
-    setBusy(true);
-    try {
-      await awsRest("appconfig", "DeleteApplication", "DELETE", `/applications/${encodeURIComponent(id)}`, { region: activeRegion });
-      notifySuccess(`Deleted AppConfig application ${id}`);
-      qc.invalidateQueries({ queryKey: ["appconfig"] });
-    } catch (e) {
-      notifyError("Delete application failed", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Deploy dynamic configuration and feature flags safely."
-        actions={
-          <SpaceBetween direction="horizontal" size="xs">
-            <Button iconName="refresh" onClick={() => void q.refetch()}>Refresh</Button>
-            <Button variant="primary" onClick={() => setCreateOpen(true)}>Create application</Button>
-          </SpaceBetween>
-        }
-      >
-        <SpaceBetween direction="horizontal" size="xs">
-          <ServiceIcon id="appconfig" size="sm" />
-          <span>AWS AppConfig Applications</span>
-        </SpaceBetween>
-      </Header>
-
       {q.isError && <AccessDeniedAlert error={q.error} />}
 
-      <Table
-        loading={q.isLoading}
-        items={col.pageItems}
-        trackBy="Id"
-        filter={col.filterControl("Filter applications")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        empty={<Box textAlign="center" color="text-body-secondary">No AppConfig applications found.</Box>}
-        columnDefinitions={[
-          { id: "name", header: "Name", cell: (a) => a.Name || "—" },
-          { id: "id", header: "ID", cell: (a) => a.Id || "—" },
-          { id: "desc", header: "Description", cell: (a) => a.Description || "—" },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (a) => a.Id ? (
-              <Button disabled={busy} onClick={() => void handleDelete(a.Id!)}>Delete</Button>
-            ) : null,
-          },
-        ]}
+      <Table<AppConfigApp>
+        {...col.tableProps}
+        stickyHeader={false}
+        header={
+          <Header
+            variant="h1"
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="appconfig" view="applications" />}
+            description="Deploy dynamic configuration and feature flags safely."
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" onClick={() => void q.refetch()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteModal([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" }]}
+                >
+                  Actions
+                </ButtonDropdown>
+                <Button variant="primary" onClick={() => setCreateOpen(true)}>Create application</Button>
+              </SpaceBetween>
+            }
+          >
+            <SpaceBetween direction="horizontal" size="xs">
+              <ServiceIcon id="appconfig" size="sm" />
+              <span>AWS AppConfig Applications</span>
+            </SpaceBetween>
+          </Header>
+        }
       />
 
       {createOpen && (
@@ -137,6 +174,34 @@ export function AppConfigPage() {
           </SpaceBetween>
         </Modal>
       )}
+
+      <AwsConfirmDeleteModal
+        visible={deleteModal !== null}
+        title={`Delete application${(deleteModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="application"
+        resourceNames={(deleteModal ?? []).map((a) => a.Name || a.Id || "")}
+        confirmWord={(deleteModal?.length ?? 0) === 1 ? deleteModal![0].Name || deleteModal![0].Id || "delete" : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteModal(null)}
+        onConfirm={async () => {
+          const items = deleteModal ?? [];
+          if (items.length === 0) return;
+          setBusy(true);
+          try {
+            for (const a of items) {
+              if (a.Id) await awsRest("appconfig", "DeleteApplication", "DELETE", `/applications/${encodeURIComponent(a.Id)}`, { region: activeRegion });
+            }
+            notifySuccess(`Deleted ${items.length} application(s)`);
+            col.setSelectedItems([]);
+            setDeleteModal(null);
+            qc.invalidateQueries({ queryKey: ["appconfig"] });
+          } catch (e) {
+            notifyError("Delete application failed", e instanceof Error ? e.message : String(e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </SpaceBetween>
   );
 }

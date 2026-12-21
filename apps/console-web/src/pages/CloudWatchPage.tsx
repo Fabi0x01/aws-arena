@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
@@ -31,8 +32,14 @@ import {
 import { awsCloudWatchJson, awsJson } from "../awsClient";
 import { CloudWatchDashboardCanvas } from "../components/CloudWatchDashboardCanvas";
 import { MetricLineChart } from "../components/MetricLineChart";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 function sampleDashboardBody(region: string): string {
@@ -101,36 +108,164 @@ export function CloudWatchPage() {
       ? route.view
       : "log-groups";
   const activeGroup = route.resourceId;
+  useLayoutContentType(view === "insights" || view === "metrics" ? "default" : "table");
 
   const q = useQuery({
     queryKey: ["cw-overview", activeRegion],
     queryFn: () => fetchCWOverview(activeRegion),
   });
-  const lgCol = useResourceCollection({
+  const [deleteLgsModal, setDeleteLgsModal] = useState<Array<{ logGroupName?: string }> | null>(null);
+  const [deleteAlarmsModal, setDeleteAlarmsModal] = useState<CWAlarm[] | null>(null);
+  const [deleteDashModal, setDeleteDashModal] = useState<CWDashboardEntry[] | null>(null);
+  const alarmSelectRef = useRef<((items: readonly CWAlarm[]) => void) | null>(null);
+  const dashSelectRef = useRef<((items: readonly CWDashboardEntry[]) => void) | null>(null);
+
+  const lgColumns = useMemo<AwsColumnDef<{ logGroupName?: string; retentionInDays?: number; storedBytes?: number }>[]>(
+    () => [
+      { id: "name", header: "Log group", alwaysVisible: true, sortValue: (g) => g.logGroupName || "", cell: (g) => <ResourceLabel type="log-group"><Link onFollow={() => g.logGroupName && navigate("cloudwatch", "log-groups", g.logGroupName)}>{g.logGroupName}</Link></ResourceLabel> },
+      { id: "ret", header: "Retention", sortValue: (g) => g.retentionInDays ?? 999999, cell: (g) => (g.retentionInDays ? `${g.retentionInDays} days` : "Never expire") },
+      { id: "bytes", header: "Stored bytes", sortValue: (g) => g.storedBytes ?? 0, cell: (g) => g.storedBytes ?? 0 },
+    ],
+    [navigate],
+  );
+  const metricColumns = useMemo<AwsColumnDef<{ Namespace?: string; MetricName?: string }>[]>(
+    () => [
+      { id: "ns", header: "Namespace", alwaysVisible: true, sortValue: (m) => m.Namespace || "", cell: (m) => <ResourceLabel type="metric"><Link onFollow={() => m.Namespace && m.MetricName && setChartTarget({ ns: m.Namespace, name: m.MetricName })}>{m.Namespace || "—"}</Link></ResourceLabel> },
+      { id: "mn", header: "Metric name", sortValue: (m) => m.MetricName || "", cell: (m) => m.MetricName || "—" },
+    ],
+    [],
+  );
+  const alarmColumns = useMemo<AwsColumnDef<CWAlarm>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Name",
+        alwaysVisible: true,
+        sortValue: (a) => a.AlarmName || "",
+        cell: (a) => (
+          <ResourceLabel type="alarm">
+            <Link
+              onFollow={() => {
+                alarmSelectRef.current?.([a]);
+                lastAlarmKeyRef.current = null;
+                setPanelOpenNonce((n) => n + 1);
+              }}
+            >
+              {a.AlarmName || "—"}
+            </Link>
+          </ResourceLabel>
+        ),
+      },
+      { id: "state", header: "State", sortValue: (a) => a.StateValue || "", cell: (a) => <StatusIndicator type={alarmStatusType(a.StateValue)}>{a.StateValue || "UNKNOWN"}</StatusIndicator> },
+      { id: "metric", header: "Metric", sortValue: (a) => `${a.Namespace || ""}/${a.MetricName || ""}`, cell: (a) => `${a.Namespace || "—"} / ${a.MetricName || "—"}` },
+      { id: "cond", header: "Condition", sortValue: (a) => a.Threshold ?? 0, cell: (a) => `${a.Statistic || "Average"} ${a.ComparisonOperator || ""} ${a.Threshold ?? ""}` },
+    ],
+    [],
+  );
+  const dashColumns = useMemo<AwsColumnDef<CWDashboardEntry>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Dashboard name",
+        alwaysVisible: true,
+        sortValue: (d) => d.DashboardName || "",
+        cell: (d) => (
+          <ResourceLabel type="dashboard">
+            <Link onFollow={(e) => { e.preventDefault(); dashSelectRef.current?.([d]); }}>{d.DashboardName || "—"}</Link>
+          </ResourceLabel>
+        ),
+      },
+      { id: "size", header: "Size (bytes)", sortValue: (d) => d.Size ?? 0, cell: (d) => d.Size ?? "—" },
+      { id: "mod", header: "Last modified", sortValue: (d) => String(d.LastModified ?? ""), cell: (d) => formatDashboardTimestamp(d.LastModified) },
+    ],
+    [],
+  );
+
+  const lgCol = useAwsCollection<{ logGroupName?: string; retentionInDays?: number; storedBytes?: number }>({
     items: q.data?.log_groups ?? [],
-    filterText: (g) => g.logGroupName || "",
+    columnDefinitions: lgColumns,
+    trackBy: (g) => g.logGroupName || "",
+    storageKey: "cw.log-groups",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter log groups",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Log group", getValue: (g) => g.logGroupName },
+      { key: "retention", propertyLabel: "Retention days", getValue: (g) => g.retentionInDays ?? "Never expire" },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No log groups",
+    emptySubtitle: "No CloudWatch log groups yet.",
+    emptyAction: <Button variant="primary" onClick={() => setLgOpen(true)}>Create log group</Button>,
+    tableLabel: "CloudWatch log groups",
   });
-  const metricsCol = useResourceCollection({
+  const metricsCol = useAwsCollection<{ Namespace?: string; MetricName?: string }>({
     items: q.data?.metrics ?? [],
-    filterText: (m) => `${m.Namespace || ""} ${m.MetricName || ""}`,
+    columnDefinitions: metricColumns,
+    trackBy: (m) => `${m.Namespace || ""}/${m.MetricName || ""}`,
+    storageKey: "cw.metrics",
+    filterMode: "property",
+    filteringPlaceholder: "Filter metrics",
+    filteringProperties: [
+      { key: "namespace", propertyLabel: "Namespace", getValue: (m) => m.Namespace },
+      { key: "metricName", propertyLabel: "Metric name", getValue: (m) => m.MetricName },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No metrics",
+    emptySubtitle: "No metrics published yet.",
+    tableLabel: "CloudWatch metrics",
   });
-  const alarmsCol = useResourceCollection({
+  const alarmsCol = useAwsCollection<CWAlarm>({
     items: q.data?.alarms ?? [],
-    filterText: (a) => `${a.AlarmName || ""} ${a.Namespace || ""} ${a.MetricName || ""} ${a.StateValue || ""}`,
+    columnDefinitions: alarmColumns,
+    trackBy: (a) => a.AlarmName || "",
+    storageKey: "cw.alarms",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter alarms",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Alarm name", getValue: (a) => a.AlarmName },
+      { key: "state", propertyLabel: "State", getValue: (a) => a.StateValue },
+      { key: "namespace", propertyLabel: "Namespace", getValue: (a) => a.Namespace },
+      { key: "metric", propertyLabel: "Metric", getValue: (a) => a.MetricName },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No alarms",
+    emptySubtitle: "No CloudWatch alarms configured.",
+    emptyAction: <Button variant="primary" onClick={() => setAlarmOpen(true)}>Create alarm</Button>,
+    tableLabel: "CloudWatch alarms",
   });
-  const dashCol = useResourceCollection({
+  const dashCol = useAwsCollection<CWDashboardEntry>({
     items: q.data?.dashboards ?? [],
-    filterText: (d) => d.DashboardName || "",
+    columnDefinitions: dashColumns,
+    trackBy: (d) => d.DashboardName || "",
+    storageKey: "cw.dashboards",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter dashboards",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Dashboard name", getValue: (d) => d.DashboardName },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No dashboards",
+    emptySubtitle: "No CloudWatch dashboards created.",
+    emptyAction: <Button variant="primary" onClick={() => { setDashBody(sampleDashboardBody(activeRegion)); setDashOpen(true); }}>Create dashboard</Button>,
+    tableLabel: "CloudWatch dashboards",
   });
+  alarmSelectRef.current = alarmsCol.setSelectedItems;
+  dashSelectRef.current = dashCol.setSelectedItems;
 
   // Log group / stream state
   const [lgOpen, setLgOpen] = useState(false);
   const [lgName, setLgName] = useState("/aws/app/service");
-  const [selectedLg, setSelectedLg] = useState<string | null>(null);
   const [selectedStream, setSelectedStream] = useState<string | null>(null);
   const [retOpen, setRetOpen] = useState(false);
   const [retDays, setRetDays] = useState("7");
@@ -162,7 +297,6 @@ export function CloudWatchPage() {
   const [chartStat, setChartStat] = useState("Average");
 
   // Alarms state
-  const [selectedAlarmName, setSelectedAlarmName] = useState<string | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
@@ -176,25 +310,24 @@ export function CloudWatchPage() {
   const [aStat, setAStat] = useState("Average");
 
   // Dashboards state
-  const [selectedDash, setSelectedDash] = useState<CWDashboardEntry | null>(null);
   const [dashOpen, setDashOpen] = useState(false);
   const [dashName, setDashName] = useState("ops-overview");
   const [dashBody, setDashBody] = useState(() => sampleDashboardBody(activeRegion));
 
   const [busy, setBusy] = useState(false);
 
-  const alarmsList = q.data?.alarms ?? [];
-  const selectedAlarm = selectedAlarmName ? alarmsList.find((a) => a.AlarmName === selectedAlarmName) ?? null : null;
+  const selectedAlarm: CWAlarm | null = alarmsCol.selectedItems.length === 1 ? alarmsCol.selectedItems[0] : null;
+  const selectedDash: CWDashboardEntry | null = dashCol.selectedItems.length === 1 ? dashCol.selectedItems[0] : null;
 
   useEffect(() => {
     setInsGroup("");
   }, [activeRegion]);
 
   useEffect(() => {
-    setSelectedLg(null);
+    lgCol.setSelectedItems([]);
     setSelectedStream(null);
-    setSelectedAlarmName(null);
-    setSelectedDash(null);
+    alarmsCol.setSelectedItems([]);
+    dashCol.setSelectedItems([]);
     setChartTarget(null);
     setFilteredEvents(null);
     setFilterPattern("");
@@ -211,6 +344,7 @@ export function CloudWatchPage() {
     setAlarmOpen(false);
     setDashOpen(false);
     clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion, view, activeGroup, clearSplitPanel]);
 
   const streamsQ = useQuery({
@@ -495,67 +629,44 @@ export function CloudWatchPage() {
           </SpaceBetween>
         </Container>
         <Table
-          header={<Header counter={`(${metricsCol.filteredItems.length}/${metrics.length})`}>Metrics</Header>}
-          filter={metricsCol.filterControl("Filter metrics")}
-          pagination={metricsCol.paginationControl()}
-          preferences={metricsCol.preferencesControl()}
-          items={metricsCol.pageItems}
-          columnDefinitions={[
-            {
-              id: "ns",
-              header: "Namespace",
-              cell: (m) => (
-                <ResourceLabel type="metric">
-                  <Link onFollow={() => m.Namespace && m.MetricName && setChartTarget({ ns: m.Namespace, name: m.MetricName })}>
-                    {m.Namespace || "—"}
-                  </Link>
-                </ResourceLabel>
-              ),
-            },
-            { id: "mn", header: "Metric name", cell: (m) => m.MetricName || "—" },
-          ]}
-          empty={<Box textAlign="center">No metrics published yet.</Box>}
+          {...metricsCol.tableProps}
+          stickyHeader={false}
+          header={<Header counter={metricsCol.headerCounter}>Metrics</Header>}
         />
       </SpaceBetween>
     );
   }
 
   if (view === "alarms") {
-    const alarms = q.data?.alarms ?? [];
     return (
       <SpaceBetween size="l">
         <Table<CWAlarm>
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={selectedAlarm ? alarms.filter((a) => a.AlarmName === selectedAlarm.AlarmName) : []}
+          {...alarmsCol.tableProps}
+          stickyHeader={false}
           onSelectionChange={({ detail }) => {
-            const next = detail.selectedItems[0]?.AlarmName || null;
-            setSelectedAlarmName(next);
-            if (next) {
+            alarmsCol.setSelectedItems(detail.selectedItems);
+            if (detail.selectedItems.length === 1) {
               lastAlarmKeyRef.current = null;
               setPanelOpenNonce((n) => n + 1);
             }
           }}
-          trackBy="AlarmName"
           header={
             <Header
               variant="h1"
-              counter={`(${alarmsCol.filteredItems.length}/${alarms.length})`}
+              counter={alarmsCol.headerCounter}
+              info={<AwsInfoLink service="cloudwatch" view="alarms" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button
-                    disabled={!selectedAlarm || busy}
-                    onClick={() =>
-                      selectedAlarm?.AlarmName &&
-                      run(`Deleted alarm ${selectedAlarm.AlarmName}`, async () => {
-                        await awsCloudWatchJson("DeleteAlarms", { AlarmNames: [selectedAlarm.AlarmName] }, activeRegion);
-                        setSelectedAlarmName(null);
-                      })
-                    }
+                  <ButtonDropdown
+                    disabled={alarmsCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteAlarmsModal([...alarmsCol.selectedItems]);
+                    }}
+                    items={[{ id: "delete", text: alarmsCol.selectedItems.length > 1 ? `Delete (${alarmsCol.selectedItems.length})` : "Delete" }]}
                   >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => setAlarmOpen(true)}>Create alarm</Button>
                 </SpaceBetween>
               }
@@ -563,33 +674,24 @@ export function CloudWatchPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="cloudwatch" size="md" /><span>Alarms</span></span>
             </Header>
           }
-          filter={alarmsCol.filterControl("Filter alarms")}
-          pagination={alarmsCol.paginationControl()}
-          preferences={alarmsCol.preferencesControl()}
-          items={alarmsCol.pageItems}
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Name",
-              cell: (a) => (
-                <ResourceLabel type="alarm">
-                  <Link
-                    onFollow={() => {
-                      setSelectedAlarmName(a.AlarmName || null);
-                      lastAlarmKeyRef.current = null;
-                      setPanelOpenNonce((n) => n + 1);
-                    }}
-                  >
-                    {a.AlarmName || "—"}
-                  </Link>
-                </ResourceLabel>
-              ),
-            },
-            { id: "state", header: "State", cell: (a) => <StatusIndicator type={alarmStatusType(a.StateValue)}>{a.StateValue || "UNKNOWN"}</StatusIndicator> },
-            { id: "metric", header: "Metric", cell: (a) => `${a.Namespace || "—"} / ${a.MetricName || "—"}` },
-            { id: "cond", header: "Condition", cell: (a) => `${a.Statistic || "Average"} ${a.ComparisonOperator || ""} ${a.Threshold ?? ""}` },
-          ]}
-          empty={<Box textAlign="center">No CloudWatch alarms configured.</Box>}
+        />
+        <AwsConfirmDeleteModal
+          visible={deleteAlarmsModal !== null}
+          title={`Delete alarm${(deleteAlarmsModal?.length ?? 0) === 1 ? "" : "s"}`}
+          resourceType="alarm"
+          resourceNames={(deleteAlarmsModal ?? []).map((a) => a.AlarmName || "")}
+          confirmWord={(deleteAlarmsModal?.length ?? 0) === 1 ? deleteAlarmsModal![0].AlarmName || "delete" : "delete"}
+          loading={busy}
+          onDismiss={() => setDeleteAlarmsModal(null)}
+          onConfirm={async () => {
+            const items = deleteAlarmsModal ?? [];
+            if (items.length === 0) return;
+            await run(`Deleted ${items.length} alarm(s)`, async () => {
+              await awsCloudWatchJson("DeleteAlarms", { AlarmNames: items.map((a) => a.AlarmName).filter(Boolean) }, activeRegion);
+              alarmsCol.setSelectedItems([]);
+              setDeleteAlarmsModal(null);
+            });
+          }}
         />
         {errorBanner}
         <Modal
@@ -665,34 +767,28 @@ export function CloudWatchPage() {
   }
 
   if (view === "dashboards") {
-    const dashboards = q.data?.dashboards ?? [];
     return (
       <SpaceBetween size="l">
         <Table<CWDashboardEntry>
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={selectedDash ? dashboards.filter((d) => d.DashboardName === selectedDash.DashboardName) : []}
-          onSelectionChange={({ detail }) => setSelectedDash(detail.selectedItems[0] || null)}
-          trackBy="DashboardName"
+          {...dashCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${dashCol.filteredItems.length}/${dashboards.length})`}
+              counter={dashCol.headerCounter}
+              info={<AwsInfoLink service="cloudwatch" view="dashboards" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button
-                    disabled={!selectedDash || busy}
-                    onClick={() =>
-                      selectedDash?.DashboardName &&
-                      run(`Deleted dashboard ${selectedDash.DashboardName}`, async () => {
-                        await awsCloudWatchJson("DeleteDashboards", { DashboardNames: [selectedDash.DashboardName] }, activeRegion);
-                        setSelectedDash(null);
-                      })
-                    }
+                  <ButtonDropdown
+                    disabled={dashCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteDashModal([...dashCol.selectedItems]);
+                    }}
+                    items={[{ id: "delete", text: dashCol.selectedItems.length > 1 ? `Delete (${dashCol.selectedItems.length})` : "Delete" }]}
                   >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setDashBody(sampleDashboardBody(activeRegion)); setDashOpen(true); }}>
                     Create dashboard
                   </Button>
@@ -702,24 +798,24 @@ export function CloudWatchPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="cloudwatch" size="md" /><span>Dashboards</span></span>
             </Header>
           }
-          filter={dashCol.filterControl("Filter dashboards")}
-          pagination={dashCol.paginationControl()}
-          preferences={dashCol.preferencesControl()}
-          items={dashCol.pageItems}
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Dashboard name",
-              cell: (d) => (
-                <ResourceLabel type="dashboard">
-                  <Link onFollow={(e) => { e.preventDefault(); setSelectedDash(d); }}>{d.DashboardName || "—"}</Link>
-                </ResourceLabel>
-              ),
-            },
-            { id: "size", header: "Size (bytes)", cell: (d) => d.Size ?? "—" },
-            { id: "mod", header: "Last modified", cell: (d) => formatDashboardTimestamp(d.LastModified) },
-          ]}
-          empty={<Box textAlign="center">No CloudWatch dashboards created.</Box>}
+        />
+        <AwsConfirmDeleteModal
+          visible={deleteDashModal !== null}
+          title={`Delete dashboard${(deleteDashModal?.length ?? 0) === 1 ? "" : "s"}`}
+          resourceType="dashboard"
+          resourceNames={(deleteDashModal ?? []).map((d) => d.DashboardName || "")}
+          confirmWord={(deleteDashModal?.length ?? 0) === 1 ? deleteDashModal![0].DashboardName || "delete" : "delete"}
+          loading={busy}
+          onDismiss={() => setDeleteDashModal(null)}
+          onConfirm={async () => {
+            const items = deleteDashModal ?? [];
+            if (items.length === 0) return;
+            await run(`Deleted ${items.length} dashboard(s)`, async () => {
+              await awsCloudWatchJson("DeleteDashboards", { DashboardNames: items.map((d) => d.DashboardName).filter(Boolean) }, activeRegion);
+              dashCol.setSelectedItems([]);
+              setDeleteDashModal(null);
+            });
+          }}
         />
         {errorBanner}
         {selectedDash && (
@@ -984,24 +1080,29 @@ export function CloudWatchPage() {
   }
 
   // Log Groups list view
-  const groups = q.data?.log_groups ?? [];
   return (
     <SpaceBetween size="l">
       {errorBanner}
       <Table
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={groups.filter((g) => g.logGroupName === selectedLg)}
-        onSelectionChange={({ detail }) => setSelectedLg(detail.selectedItems[0]?.logGroupName || null)}
-        trackBy="logGroupName"
+        {...lgCol.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${lgCol.filteredItems.length}/${groups.length})`}
+            counter={lgCol.headerCounter}
+            info={<AwsInfoLink service="cloudwatch" view="log-groups" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button disabled={!selectedLg || busy} onClick={() => selectedLg && run("Deleted log group", async () => { await awsJson("logs", "Logs_20140328", "DeleteLogGroup", { logGroupName: selectedLg }, "1.1", activeRegion); setSelectedLg(null); })}>Delete</Button>
+                <ButtonDropdown
+                  disabled={lgCol.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteLgsModal([...lgCol.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: lgCol.selectedItems.length > 1 ? `Delete (${lgCol.selectedItems.length})` : "Delete" }]}
+                >
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => setLgOpen(true)}>Create log group</Button>
               </SpaceBetween>
             }
@@ -1009,16 +1110,6 @@ export function CloudWatchPage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="cloudwatch" size="md" /><span>Log groups</span></span>
           </Header>
         }
-        filter={lgCol.filterControl("Filter log groups")}
-        pagination={lgCol.paginationControl()}
-        preferences={lgCol.preferencesControl()}
-        items={lgCol.pageItems}
-        columnDefinitions={[
-          { id: "name", header: "Log group", cell: (g) => <ResourceLabel type="log-group"><Link onFollow={() => g.logGroupName && navigate("cloudwatch", "log-groups", g.logGroupName)}>{g.logGroupName}</Link></ResourceLabel> },
-          { id: "ret", header: "Retention", cell: (g) => (g.retentionInDays ? `${g.retentionInDays} days` : "Never expire") },
-          { id: "bytes", header: "Stored bytes", cell: (g) => g.storedBytes ?? 0 },
-        ]}
-        empty={<Box textAlign="center">No CloudWatch log groups yet.</Box>}
       />
       <Modal
         visible={lgOpen}
@@ -1028,6 +1119,26 @@ export function CloudWatchPage() {
       >
         <FormField label="Log group name"><Input value={lgName} onChange={({ detail }) => setLgName(detail.value)} /></FormField>
       </Modal>
+      <AwsConfirmDeleteModal
+        visible={deleteLgsModal !== null}
+        title={`Delete log group${(deleteLgsModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="log group"
+        resourceNames={(deleteLgsModal ?? []).map((g) => g.logGroupName || "")}
+        confirmWord={(deleteLgsModal?.length ?? 0) === 1 ? deleteLgsModal![0].logGroupName || "delete" : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteLgsModal(null)}
+        onConfirm={async () => {
+          const items = deleteLgsModal ?? [];
+          if (items.length === 0) return;
+          await run(`Deleted ${items.length} log group(s)`, async () => {
+            for (const g of items) {
+              if (g.logGroupName) await awsJson("logs", "Logs_20140328", "DeleteLogGroup", { logGroupName: g.logGroupName }, "1.1", activeRegion);
+            }
+            lgCol.setSelectedItems([]);
+            setDeleteLgsModal(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }

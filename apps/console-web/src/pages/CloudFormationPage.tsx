@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -23,8 +24,15 @@ import {
   type CFNStack,
 } from "../api";
 import { awsQuery } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 const STARTER_TEMPLATE = `AWSTemplateFormatVersion: '2010-09-09'
@@ -51,6 +59,7 @@ export function CloudFormationPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
+  useLayoutContentType("table");
 
   const [includeDeleted, setIncludeDeleted] = useState(false);
   const q = useQuery({
@@ -69,22 +78,89 @@ export function CloudFormationPage() {
   const stacks = q.data?.stacks ?? [];
   const roles = iamQ.data?.roles ?? [];
 
-  const col = useResourceCollection({
-    items: stacks,
-    filterText: (s) => `${s.StackName} ${s.StackStatus} ${s.Description ?? ""}`,
-    resetKey: `${activeRegion}-${includeDeleted}`,
-  });
-
-  const [selectedName, setSelectedName] = useState<string | null>(null);
   const lastDeepLinkRef = useRef<string | null>(null);
   const forceOpenRef = useRef(false);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
+  const selectStackRef = useRef<((items: readonly CFNStack[]) => void) | null>(null);
+  const [deleteStacksModal, setDeleteStacksModal] = useState<CFNStack[] | null>(null);
 
-  const selectedStack: CFNStack | undefined = selectedName
-    ? stacks.find((s) => s.StackName === selectedName)
-    : undefined;
+  const stackColumns = useMemo<AwsColumnDef<CFNStack>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Stack name",
+        alwaysVisible: true,
+        sortValue: (s) => s.StackName,
+        cell: (s) => (
+          <Link
+            href={`#cloudformation/stacks/${encodeURIComponent(s.StackName)}`}
+            onFollow={(e) => {
+              e.preventDefault();
+              forceOpenRef.current = true;
+              selectStackRef.current?.([s]);
+              setPanelOpenNonce((n) => n + 1);
+            }}
+          >
+            <ResourceLabel type="cfn-stack" name={s.StackName} />
+          </Link>
+        ),
+      },
+      {
+        id: "status",
+        header: "Status",
+        sortValue: (s) => s.StackStatus || "",
+        cell: (s) => (
+          <StatusIndicator type={cfnStatusType(s.StackStatus)}>{s.StackStatus}</StatusIndicator>
+        ),
+      },
+      { id: "desc", header: "Description", sortValue: (s) => s.Description || "", cell: (s) => s.Description || "—" },
+      { id: "created", header: "Created", sortValue: (s) => s.CreationTime || "", cell: (s) => s.CreationTime || "—" },
+      { id: "id", header: "Stack ID", defaultVisible: false, sortValue: (s) => s.StackId || "", cell: (s) => <AwsCopyableValue value={s.StackId} copyLabel="Stack ID" /> },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<CFNStack>({
+    items: stacks,
+    columnDefinitions: stackColumns,
+    trackBy: (s) => s.StackName,
+    storageKey: "cfn.stacks",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter stacks",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Stack name", getValue: (s) => s.StackName },
+      { key: "status", propertyLabel: "Status", getValue: (s) => s.StackStatus },
+      { key: "description", propertyLabel: "Description", getValue: (s) => s.Description },
+    ],
+    resetKey: `${activeRegion}-${includeDeleted}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No stacks",
+    emptySubtitle: "No CloudFormation stacks found.",
+    emptyAction: (
+      <Button
+        variant="primary"
+        onClick={() => {
+          setStackName("");
+          setTemplateBody(STARTER_TEMPLATE);
+          setParamsText("");
+          setRoleArn("");
+          setValidateMsg(null);
+          setCreateOpen(true);
+        }}
+      >
+        Create stack
+      </Button>
+    ),
+    tableLabel: "CloudFormation stacks",
+  });
+  selectStackRef.current = col.setSelectedItems;
+
+  const selectedStack: CFNStack | undefined = col.selectedItems.length === 1 ? col.selectedItems[0] : undefined;
+  const selectedName = selectedStack?.StackName ?? null;
   const detailLookupKey = selectedStack?.StackId || selectedName;
 
   useEffect(() => {
@@ -99,9 +175,10 @@ export function CloudFormationPage() {
     if (match) {
       lastDeepLinkRef.current = key;
       forceOpenRef.current = true;
-      setSelectedName(match.StackName);
+      col.setSelectedItems([match]);
       setPanelOpenNonce((n) => n + 1);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.resourceId, activeRegion, stacks]);
 
   const detailQ = useQuery({
@@ -172,7 +249,7 @@ export function CloudFormationPage() {
             >
               Create change set
             </Button>
-            <Button disabled={busy || stackObj.StackStatus === "DELETE_COMPLETE"} onClick={() => handleDeleteStack(stackObj.StackName)}>
+            <Button disabled={busy || stackObj.StackStatus === "DELETE_COMPLETE"} onClick={() => setDeleteStacksModal([stackObj])}>
               Delete stack
             </Button>
           </SpaceBetween>
@@ -186,7 +263,7 @@ export function CloudFormationPage() {
                     <KeyValuePairs
                       columns={2}
                       items={[
-                        { label: "Stack ID", value: stackObj.StackId },
+                        { label: "Stack ID", value: <AwsCopyableValue value={stackObj.StackId} copyLabel="Stack ID" /> },
                         {
                           label: "Status",
                           value: (
@@ -205,7 +282,7 @@ export function CloudFormationPage() {
                       items={stackObj.Outputs ?? []}
                       columnDefinitions={[
                         { id: "key", header: "Key", cell: (o) => o.OutputKey },
-                        { id: "val", header: "Value", cell: (o) => o.OutputValue },
+                        { id: "val", header: "Value", cell: (o) => <AwsCopyableValue value={o.OutputValue} copyLabel="Output value" /> },
                         { id: "exp", header: "Export", cell: (o) => o.ExportName || "—" },
                       ]}
                       empty={<Box color="text-body-secondary">No stack outputs.</Box>}
@@ -416,20 +493,6 @@ export function CloudFormationPage() {
     }
   };
 
-  const handleDeleteStack = async (name: string) => {
-    setBusy(true);
-    try {
-      await awsQuery("cloudformation", "DeleteStack", { Version: "2010-05-15", StackName: name }, activeRegion);
-      notifySuccess(`Deleting stack ${name}`);
-      if (selectedName === name) setSelectedName(null);
-      await refresh();
-    } catch (e) {
-      notifyError("DeleteStack failed", (e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleCreateCS = async () => {
     if (!selectedName) return;
     setBusy(true);
@@ -493,20 +556,10 @@ export function CloudFormationPage() {
   };
 
   const errors = Object.entries(q.data?.errors ?? {});
+  const deletableSelected = col.selectedItems.filter((s) => s.StackStatus !== "DELETE_COMPLETE");
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Infrastructure as code stacks, events, resources, templates, and change sets"
-        actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
-      >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-          <ServiceIcon id="cloudformation" size="md" />
-          AWS CloudFormation
-        </span>
-      </Header>
-
       {errors.length > 0 && (
         <Alert type="warning" header="Some CloudFormation API calls returned errors">
           {errors.map(([k, v]) => (
@@ -517,28 +570,37 @@ export function CloudFormationPage() {
         </Alert>
       )}
 
-      <Table
-        loading={q.isLoading}
-        items={col.pageItems}
-        filter={col.filterControl()} pagination={col.paginationControl()} preferences={col.preferencesControl()}
-        selectionType="single"
-        selectedItems={selectedStack ? [selectedStack] : []}
+      <Table<CFNStack>
+        {...col.tableProps}
+        stickyHeader={false}
         onSelectionChange={({ detail }) => {
-          const s = detail.selectedItems[0];
-          setSelectedName(s?.StackName ?? null);
-          if (s) {
+          col.setSelectedItems(detail.selectedItems);
+          if (detail.selectedItems.length === 1) {
             forceOpenRef.current = true;
             setPanelOpenNonce((n) => n + 1);
           }
         }}
         header={
           <Header
-            counter={`(${stacks.length})`}
+            variant="h1"
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="cloudformation" view="stacks" />}
+            description="Infrastructure as code stacks, events, resources, templates, and change sets"
             actions={
-              <SpaceBetween direction="horizontal" size="s">
+              <SpaceBetween direction="horizontal" size="xs">
                 <Checkbox checked={includeDeleted} onChange={({ detail }) => setIncludeDeleted(detail.checked)}>
                   Show deleted
                 </Checkbox>
+                <Button iconName="refresh" onClick={() => refresh()} />
+                <ButtonDropdown
+                  disabled={deletableSelected.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteStacksModal([...deletableSelected]);
+                  }}
+                  items={[{ id: "delete", text: deletableSelected.length > 1 ? `Delete stacks (${deletableSelected.length})` : "Delete" }]}
+                >
+                  Actions
+                </ButtonDropdown>
                 <Button
                   variant="primary"
                   onClick={() => {
@@ -555,50 +617,12 @@ export function CloudFormationPage() {
               </SpaceBetween>
             }
           >
-            Stacks
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+              <ServiceIcon id="cloudformation" size="md" />
+              Stacks
+            </span>
           </Header>
         }
-        columnDefinitions={[
-          {
-            id: "name",
-            header: "Stack name",
-            cell: (s) => (
-              <Link
-                href={`#cloudformation/stacks/${encodeURIComponent(s.StackName)}`}
-                onFollow={(e) => {
-                  e.preventDefault();
-                  forceOpenRef.current = true;
-                  setSelectedName(s.StackName);
-                  setPanelOpenNonce((n) => n + 1);
-                }}
-              >
-                <ResourceLabel type="cfn-stack" name={s.StackName} />
-              </Link>
-            ),
-          },
-          {
-            id: "status",
-            header: "Status",
-            cell: (s) => (
-              <StatusIndicator type={cfnStatusType(s.StackStatus)}>{s.StackStatus}</StatusIndicator>
-            ),
-          },
-          { id: "desc", header: "Description", cell: (s) => s.Description || "—" },
-          { id: "created", header: "Created", cell: (s) => s.CreationTime || "—" },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (s) =>
-              s.StackStatus === "DELETE_COMPLETE" ? (
-                "—"
-              ) : (
-                <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteStack(s.StackName)}>
-                  Delete
-                </Button>
-              ),
-          },
-        ]}
-        empty={<Box color="text-body-secondary">No CloudFormation stacks found.</Box>}
       />
 
       <Modal
@@ -669,6 +693,34 @@ export function CloudFormationPage() {
           </FormField>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteStacksModal !== null}
+        title={`Delete stack${(deleteStacksModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="stack"
+        resourceNames={(deleteStacksModal ?? []).map((s) => s.StackName)}
+        confirmWord={(deleteStacksModal?.length ?? 0) === 1 ? deleteStacksModal![0].StackName : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteStacksModal(null)}
+        onConfirm={async () => {
+          const items = deleteStacksModal ?? [];
+          if (items.length === 0) return;
+          setBusy(true);
+          try {
+            for (const s of items) {
+              await awsQuery("cloudformation", "DeleteStack", { Version: "2010-05-15", StackName: s.StackName }, activeRegion);
+            }
+            notifySuccess(`Deleting ${items.length} stack(s)`);
+            col.setSelectedItems([]);
+            setDeleteStacksModal(null);
+            await refresh();
+          } catch (e) {
+            notifyError("DeleteStack failed", (e as Error).message);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </SpaceBetween>
   );
 }

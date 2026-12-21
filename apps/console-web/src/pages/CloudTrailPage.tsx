@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
@@ -23,8 +24,15 @@ import {
   type AuditEventRecord,
 } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface TrailEntry {
@@ -40,6 +48,7 @@ export function CloudTrailPage() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "trails" ? "trails" : "events";
+  useLayoutContentType("table");
 
   const [svcFilter, setSvcFilter] = useState("");
   const [actFilter, setActFilter] = useState("");
@@ -47,8 +56,6 @@ export function CloudTrailPage() {
   const [statusFilter, setStatusFilter] = useState("");
   const [regionFilter, setRegionFilter] = useState("");
 
-  const [selectedEventId, setSelectedEventId] = useState<string | number | null>(null);
-  const [selectedTrailName, setSelectedTrailName] = useState<string | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
@@ -65,17 +72,9 @@ export function CloudTrailPage() {
   const [editVal, setEditVal] = useState(false);
   const [selRW, setSelRW] = useState("All");
   const [selMgmt, setSelMgmt] = useState(true);
+  const [deleteTrailsModal, setDeleteTrailsModal] = useState<TrailEntry[] | null>(null);
 
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    setSelectedEventId(null);
-    setSelectedTrailName(null);
-    lastPanelKeyRef.current = null;
-    setTrailOpen(false);
-    setEditTrailOpen(false);
-    clearSplitPanel();
-  }, [activeRegion, view, clearSplitPanel]);
 
   const eventsQ = useQuery({
     queryKey: ["cloudtrail-events", svcFilter, actFilter, userFilter, statusFilter, regionFilter],
@@ -95,16 +94,153 @@ export function CloudTrailPage() {
     queryFn: () => apiGet<{ trailList?: TrailEntry[] }>(`/api/console/cloudtrail/trails?region=${encodeURIComponent(activeRegion)}`),
     enabled: view === "trails",
   });
+
+  const eventsList = eventsQ.data?.events ?? [];
+  const trailsList = trailsQ.data?.trailList ?? [];
+
+  const selectRef = useRef<{
+    trail?: (items: readonly TrailEntry[]) => void;
+    event?: (items: readonly AuditEventRecord[]) => void;
+  }>({});
+
+  const trailColumns = useMemo<AwsColumnDef<TrailEntry>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Trail name",
+        alwaysVisible: true,
+        sortValue: (t) => t.Name || "",
+        cell: (t) => (
+          <ResourceLabel type="trail">
+            <Link
+              onFollow={(e) => {
+                e.preventDefault();
+                selectRef.current.trail?.([t]);
+                lastPanelKeyRef.current = null;
+                setPanelOpenNonce((n) => n + 1);
+              }}
+            >
+              {t.Name || "—"}
+            </Link>
+          </ResourceLabel>
+        ),
+      },
+      { id: "bucket", header: "S3 bucket", sortValue: (t) => t.S3BucketName || "", cell: (t) => t.S3BucketName || "—" },
+      { id: "multi", header: "Multi-region", sortValue: (t) => (t.IsMultiRegionTrail ? "Yes" : "No"), cell: (t) => (t.IsMultiRegionTrail ? "Yes" : "No") },
+      { id: "validation", header: "Log file validation", sortValue: (t) => (t.LogFileValidationEnabled ? "Enabled" : "Disabled"), cell: (t) => (t.LogFileValidationEnabled ? "Enabled" : "Disabled") },
+      { id: "arn", header: "ARN", sortValue: (t) => t.TrailARN || "", cell: (t) => <AwsCopyableValue value={t.TrailARN} copyLabel="Trail ARN" /> },
+    ],
+    [],
+  );
+
+  const eventColumns = useMemo<AwsColumnDef<AuditEventRecord>[]>(
+    () => [
+      { id: "time", header: "Event time", alwaysVisible: true, sortValue: (e) => e.timestamp || "", cell: (e) => e.timestamp },
+      { id: "svc", header: "Event source", sortValue: (e) => e.service || "", cell: (e) => e.service },
+      {
+        id: "act",
+        header: "Event name",
+        sortValue: (e) => e.action || "",
+        cell: (e) => (
+          <Link
+            onFollow={(ev) => {
+              ev.preventDefault();
+              selectRef.current.event?.([e]);
+              lastPanelKeyRef.current = null;
+              setPanelOpenNonce((n) => n + 1);
+            }}
+          >
+            {e.action}
+          </Link>
+        ),
+      },
+      { id: "reg", header: "Region", sortValue: (e) => e.region || "", cell: (e) => e.region || "—" },
+      {
+        id: "prin",
+        header: "Principal",
+        sortValue: (e) => e.principal_arn || "",
+        cell: (e) => <AwsCopyableValue value={e.principal_arn} copyLabel="Principal ARN">{(e.principal_arn || "").split("/").pop() || e.principal_arn || "—"}</AwsCopyableValue>,
+      },
+      {
+        id: "st",
+        header: "Status",
+        sortValue: (e) => (e.allowed ? "Allowed" : e.error_code || "Denied"),
+        cell: (e) => <StatusIndicator type={e.allowed ? "success" : "error"}>{e.allowed ? "Allowed" : e.error_code || "Denied"}</StatusIndicator>,
+      },
+    ],
+    [],
+  );
+
+  const trailCol = useAwsCollection<TrailEntry>({
+    items: trailsList,
+    columnDefinitions: trailColumns,
+    trackBy: (t) => t.Name || t.TrailARN || "",
+    storageKey: "cloudtrail.trails",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter trails",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Trail name", getValue: (t) => t.Name },
+      { key: "bucket", propertyLabel: "S3 bucket", getValue: (t) => t.S3BucketName },
+      { key: "multiRegion", propertyLabel: "Multi-region", getValue: (t) => (t.IsMultiRegionTrail ? "Yes" : "No") },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: trailsQ.isLoading,
+    emptyTitle: "No trails",
+    emptySubtitle: "No CloudTrail trails yet.",
+    emptyAction: <Button variant="primary" onClick={() => setTrailOpen(true)}>Create trail</Button>,
+    tableLabel: "CloudTrail trails",
+  });
+
+  const eventCol = useAwsCollection<AuditEventRecord>({
+    items: eventsList,
+    columnDefinitions: eventColumns,
+    trackBy: (e) => String(e.id),
+    storageKey: "cloudtrail.events",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter loaded events",
+    filteringProperties: [
+      { key: "service", propertyLabel: "Event source", getValue: (e) => e.service },
+      { key: "action", propertyLabel: "Event name", getValue: (e) => e.action },
+      { key: "region", propertyLabel: "Region", getValue: (e) => e.region },
+      { key: "status", propertyLabel: "Status", getValue: (e) => (e.allowed ? "Allowed" : e.error_code || "Denied") },
+      { key: "principal", propertyLabel: "Principal", getValue: (e) => e.principal_arn },
+    ],
+    initialPageSize: 25,
+    resetKey: `${activeRegion}:${view}`,
+    stickyHeader: false,
+    loading: eventsQ.isLoading,
+    emptyTitle: "No events",
+    emptySubtitle: "No matching audit events recorded yet.",
+    tableLabel: "CloudTrail events",
+  });
+
+  selectRef.current = {
+    trail: trailCol.setSelectedItems,
+    event: eventCol.setSelectedItems,
+  };
+
+  const selectedEvent = eventCol.selectedItems.length === 1 ? eventCol.selectedItems[0] : null;
+  const selectedTrail = trailCol.selectedItems.length === 1 ? trailCol.selectedItems[0] : null;
+  const selectedTrailName = selectedTrail?.Name ?? null;
+
   const trailDetailQ = useQuery({
     queryKey: ["cloudtrail-detail", activeRegion, selectedTrailName],
     queryFn: () => fetchCloudTrailDetail(selectedTrailName!, activeRegion),
     enabled: Boolean(view === "trails" && selectedTrailName),
   });
 
-  const eventsList = eventsQ.data?.events ?? [];
-  const trailsList = trailsQ.data?.trailList ?? [];
-  const selectedEvent = selectedEventId !== null ? eventsList.find((e) => e.id === selectedEventId) ?? null : null;
-  const selectedTrail = selectedTrailName ? trailsList.find((t) => t.Name === selectedTrailName) ?? null : null;
+  useEffect(() => {
+    eventCol.setSelectedItems([]);
+    trailCol.setSelectedItems([]);
+    lastPanelKeyRef.current = null;
+    setTrailOpen(false);
+    setEditTrailOpen(false);
+    clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeRegion, view, clearSplitPanel]);
 
   useEffect(() => {
     if (view !== "trails" || !selectedTrailName) return;
@@ -114,17 +250,6 @@ export function CloudTrailPage() {
       setSelMgmt(first.IncludeManagementEvents !== false);
     }
   }, [view, selectedTrailName, trailDetailQ.data]);
-
-  const trailCol = useResourceCollection({
-    items: trailsQ.data?.trailList ?? [],
-    filterText: (t) => `${t.Name || ""} ${t.S3BucketName || ""} ${t.TrailARN || ""}`,
-    resetKey: activeRegion,
-  });
-  const eventCol = useResourceCollection({
-    items: eventsQ.data?.events ?? [],
-    filterText: (e) => `${e.service} ${e.action} ${e.principal_arn} ${e.error_code || ""} ${e.source_ip || ""}`,
-    initialPageSize: 25,
-  });
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -240,44 +365,51 @@ export function CloudTrailPage() {
   }, [selectedTrail, view, trailDetailQ.data, trailDetailQ.isLoading, trailDetailQ.isError, trailDetailQ.error, selRW, selMgmt, busy, activeRegion, panelOpenNonce]);
 
   if (view === "trails") {
-    const trails = trailsQ.data?.trailList ?? [];
     return (
       <SpaceBetween size="l">
         {trailsQ.isError && <Alert type="error">{String(trailsQ.error)}</Alert>}
         <Table<TrailEntry>
-          loading={trailsQ.isLoading}
-          selectionType="single"
-          selectedItems={selectedTrail ? trails.filter((t) => t.Name === selectedTrail.Name) : []}
+          {...trailCol.tableProps}
+          stickyHeader={false}
           onSelectionChange={({ detail }) => {
-            const next = detail.selectedItems[0]?.Name || null;
-            setSelectedTrailName(next);
-            if (next) {
+            trailCol.setSelectedItems(detail.selectedItems);
+            if (detail.selectedItems.length === 1) {
               lastPanelKeyRef.current = null;
               setPanelOpenNonce((n) => n + 1);
             }
           }}
-          trackBy="Name"
           header={
             <Header
               variant="h1"
-              counter={`(${trailCol.filteredItems.length}/${trails.length})`}
+              counter={trailCol.headerCounter}
+              info={<AwsInfoLink service="cloudtrail" view="trails" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => trailsQ.refetch()} />
-                  <Button
-                    disabled={!selectedTrail || busy}
-                    onClick={() => {
-                      if (!selectedTrail) return;
-                      setEditMulti(Boolean(selectedTrail.IsMultiRegionTrail));
-                      setEditVal(Boolean(selectedTrail.LogFileValidationEnabled));
-                      setEditTrailOpen(true);
+                  <ButtonDropdown
+                    disabled={trailCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "edit" && selectedTrail) {
+                        setEditMulti(Boolean(selectedTrail.IsMultiRegionTrail));
+                        setEditVal(Boolean(selectedTrail.LogFileValidationEnabled));
+                        setEditTrailOpen(true);
+                      } else if (detail.id === "start" && selectedTrail?.Name) {
+                        void run("Started logging", () => awsJson("cloudtrail", "CloudTrail_20131101", "StartLogging", { Name: selectedTrail.Name }, "1.1", activeRegion));
+                      } else if (detail.id === "stop" && selectedTrail?.Name) {
+                        void run("Stopped logging", () => awsJson("cloudtrail", "CloudTrail_20131101", "StopLogging", { Name: selectedTrail.Name }, "1.1", activeRegion));
+                      } else if (detail.id === "delete") {
+                        setDeleteTrailsModal([...trailCol.selectedItems]);
+                      }
                     }}
+                    items={[
+                      { id: "edit", text: "Edit", disabled: !selectedTrail },
+                      { id: "start", text: "Start logging", disabled: !selectedTrail },
+                      { id: "stop", text: "Stop logging", disabled: !selectedTrail },
+                      { id: "delete", text: trailCol.selectedItems.length > 1 ? `Delete (${trailCol.selectedItems.length})` : "Delete" },
+                    ]}
                   >
-                    Edit
-                  </Button>
-                  <Button disabled={!selectedTrail || busy} onClick={() => selectedTrail?.Name && run("Started logging", () => awsJson("cloudtrail", "CloudTrail_20131101", "StartLogging", { Name: selectedTrail.Name }, "1.1", activeRegion))}>Start logging</Button>
-                  <Button disabled={!selectedTrail || busy} onClick={() => selectedTrail?.Name && run("Stopped logging", () => awsJson("cloudtrail", "CloudTrail_20131101", "StopLogging", { Name: selectedTrail.Name }, "1.1", activeRegion))}>Stop logging</Button>
-                  <Button disabled={!selectedTrail || busy} onClick={() => selectedTrail?.Name && run("Deleted trail", async () => { await awsJson("cloudtrail", "CloudTrail_20131101", "DeleteTrail", { Name: selectedTrail.Name }, "1.1", activeRegion); setSelectedTrailName(null); })}>Delete</Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => setTrailOpen(true)}>Create trail</Button>
                 </SpaceBetween>
               }
@@ -285,34 +417,6 @@ export function CloudTrailPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="cloudtrail" size="md" /><span>Trails</span></span>
             </Header>
           }
-          filter={trailCol.filterControl("Filter trails")}
-          pagination={trailCol.paginationControl()}
-          preferences={trailCol.preferencesControl()}
-          items={trailCol.pageItems}
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Trail name",
-              cell: (t) => (
-                <ResourceLabel type="trail">
-                  <Link
-                    onFollow={(e) => {
-                      e.preventDefault();
-                      setSelectedTrailName(t.Name || null);
-                      lastPanelKeyRef.current = null;
-                      setPanelOpenNonce((n) => n + 1);
-                    }}
-                  >
-                    {t.Name || "—"}
-                  </Link>
-                </ResourceLabel>
-              ),
-            },
-            { id: "bucket", header: "S3 bucket", cell: (t) => t.S3BucketName || "—" },
-            { id: "multi", header: "Multi-region", cell: (t) => (t.IsMultiRegionTrail ? "Yes" : "No") },
-            { id: "arn", header: "ARN", cell: (t) => <span className="aws-mono">{t.TrailARN || "—"}</span> },
-          ]}
-          empty={<Box textAlign="center">No CloudTrail trails yet.</Box>}
         />
         <Modal
           visible={trailOpen}
@@ -339,31 +443,48 @@ export function CloudTrailPage() {
             <Checkbox checked={editVal} onChange={({ detail }) => setEditVal(detail.checked)}>Enable log file validation</Checkbox>
           </SpaceBetween>
         </Modal>
+        <AwsConfirmDeleteModal
+          visible={deleteTrailsModal !== null}
+          title={`Delete trail${(deleteTrailsModal?.length ?? 0) === 1 ? "" : "s"}`}
+          resourceType="trail"
+          resourceNames={(deleteTrailsModal ?? []).map((t) => t.Name || "")}
+          confirmWord={(deleteTrailsModal?.length ?? 0) === 1 ? deleteTrailsModal![0].Name || "delete" : "delete"}
+          loading={busy}
+          onDismiss={() => setDeleteTrailsModal(null)}
+          onConfirm={async () => {
+            const items = deleteTrailsModal ?? [];
+            if (items.length === 0) return;
+            await run(`Deleted ${items.length} trail(s)`, async () => {
+              for (const t of items) {
+                if (t.Name) await awsJson("cloudtrail", "CloudTrail_20131101", "DeleteTrail", { Name: t.Name }, "1.1", activeRegion);
+              }
+              trailCol.setSelectedItems([]);
+              setDeleteTrailsModal(null);
+            });
+          }}
+        />
       </SpaceBetween>
     );
   }
 
-  const events = eventsQ.data?.events ?? [];
   return (
     <SpaceBetween size="l">
       {eventsQ.isError && <Alert type="error">{String(eventsQ.error)}</Alert>}
       <Table<AuditEventRecord>
-        loading={eventsQ.isLoading}
-        selectionType="single"
-        selectedItems={selectedEvent ? [selectedEvent] : []}
+        {...eventCol.tableProps}
+        stickyHeader={false}
         onSelectionChange={({ detail }) => {
-          const next = detail.selectedItems[0]?.id ?? null;
-          setSelectedEventId(next);
-          if (next !== null) {
+          eventCol.setSelectedItems(detail.selectedItems);
+          if (detail.selectedItems.length === 1) {
             lastPanelKeyRef.current = null;
             setPanelOpenNonce((n) => n + 1);
           }
         }}
-        trackBy="id"
         header={
           <Header
             variant="h1"
-            counter={`(${eventCol.filteredItems.length}/${events.length})`}
+            counter={eventCol.headerCounter}
+            info={<AwsInfoLink service="cloudtrail" view="events" />}
             description="Every API call audited by the Go control plane gateway (strictly account-isolated)"
             actions={
               <SpaceBetween direction="horizontal" size="xs">
@@ -388,34 +509,6 @@ export function CloudTrailPage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="cloudtrail" size="md" /><span>Event history</span></span>
           </Header>
         }
-        filter={eventCol.filterControl("Filter loaded events")}
-        pagination={eventCol.paginationControl()}
-        preferences={eventCol.preferencesControl()}
-        items={eventCol.pageItems}
-        columnDefinitions={[
-          { id: "time", header: "Event time", cell: (e) => e.timestamp },
-          { id: "svc", header: "Event source", cell: (e) => e.service },
-          {
-            id: "act",
-            header: "Event name",
-            cell: (e) => (
-              <Link
-                onFollow={(ev) => {
-                  ev.preventDefault();
-                  setSelectedEventId(e.id);
-                  lastPanelKeyRef.current = null;
-                  setPanelOpenNonce((n) => n + 1);
-                }}
-              >
-                {e.action}
-              </Link>
-            ),
-          },
-          { id: "reg", header: "Region", cell: (e) => e.region || "—" },
-          { id: "prin", header: "Principal", cell: (e) => <span className="aws-mono">{(e.principal_arn || "").split("/").pop() || e.principal_arn || "—"}</span> },
-          { id: "st", header: "Status", cell: (e) => <StatusIndicator type={e.allowed ? "success" : "error"}>{e.allowed ? "Allowed" : e.error_code || "Denied"}</StatusIndicator> },
-        ]}
-        empty={<Box textAlign="center">No matching audit events recorded yet.</Box>}
       />
     </SpaceBetween>
   );

@@ -1,18 +1,27 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
+import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import { awsJson, awsRest } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface TagRow {
@@ -27,10 +36,11 @@ interface GroupRow {
 }
 
 export function ResourceGroupsPage() {
-  const { route, activeRegion } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "tag-editor" ? "tag-editor" : "groups";
+  useLayoutContentType("table");
 
   const groupsQ = useQuery({
     queryKey: ["resource-groups", "groups", activeRegion],
@@ -43,14 +53,120 @@ export function ResourceGroupsPage() {
     enabled: view === "tag-editor",
   });
 
-  const groupsCol = useResourceCollection({ items: groupsQ.data?.Groups ?? [], filterText: (g) => `${g.Name} ${g.Description || ""}`, resetKey: view });
-  const tagsCol = useResourceCollection({ items: tagsQ.data?.ResourceTagMappingList ?? [], filterText: (r) => `${r.ResourceARN} ${(r.Tags ?? []).map((t) => `${t.Key}=${t.Value}`).join(" ")}`, resetKey: view });
+  const selectRef = useRef<{
+    group?: (items: readonly GroupRow[]) => void;
+    tag?: (items: readonly TagRow[]) => void;
+  }>({});
+
+  const groupColumns = useMemo<AwsColumnDef<GroupRow>[]>(
+    () => [
+      { id: "name", header: "Group name", alwaysVisible: true, sortValue: (g) => g.Name, cell: (g) => <Link onFollow={() => selectRef.current.group?.([g])}>{g.Name}</Link> },
+      { id: "desc", header: "Description", sortValue: (g) => g.Description || "", cell: (g) => g.Description || "—" },
+      { id: "arn", header: "ARN", sortValue: (g) => g.GroupArn, cell: (g) => <AwsCopyableValue value={g.GroupArn} copyLabel="Group ARN" /> },
+    ],
+    [],
+  );
+
+  const tagColumns = useMemo<AwsColumnDef<TagRow>[]>(
+    () => [
+      { id: "arn", header: "Resource ARN", alwaysVisible: true, sortValue: (r) => r.ResourceARN, cell: (r) => <AwsCopyableValue value={r.ResourceARN} copyLabel="Resource ARN" onFollow={() => selectRef.current.tag?.([r])} /> },
+      {
+        id: "tags",
+        header: "Tags",
+        sortValue: (r) => (r.Tags ?? []).length,
+        cell: (r) => (
+          <SpaceBetween direction="horizontal" size="xxs">
+            {(r.Tags ?? []).map((t) => <Badge key={`${t.Key}=${t.Value}`} color="blue">{t.Key}={t.Value}</Badge>)}
+          </SpaceBetween>
+        ),
+      },
+    ],
+    [],
+  );
+
+  const groupsCol = useAwsCollection<GroupRow>({
+    items: groupsQ.data?.Groups ?? [],
+    columnDefinitions: groupColumns,
+    trackBy: (g) => g.GroupArn,
+    storageKey: "resource-groups.groups",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter groups",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Group name", getValue: (g) => g.Name },
+      { key: "description", propertyLabel: "Description", getValue: (g) => g.Description },
+    ],
+    resetKey: `${activeRegion}-${view}`,
+    stickyHeader: false,
+    loading: groupsQ.isLoading,
+    emptyTitle: "No resource groups",
+    emptySubtitle: "No resource groups created.",
+    emptyAction: <Button variant="primary" onClick={() => setCreateOpen(true)}>Create group</Button>,
+    tableLabel: "Resource groups",
+  });
+
+  const tagsCol = useAwsCollection<TagRow>({
+    items: tagsQ.data?.ResourceTagMappingList ?? [],
+    columnDefinitions: tagColumns,
+    trackBy: (r) => r.ResourceARN,
+    storageKey: "resource-groups.tag-editor",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter resources or tags",
+    filteringProperties: [
+      { key: "arn", propertyLabel: "Resource ARN", getValue: (r) => r.ResourceARN },
+    ],
+    extractTags: (r) => Object.fromEntries((r.Tags ?? []).map((t) => [t.Key, t.Value])),
+    resetKey: `${activeRegion}-${view}`,
+    stickyHeader: false,
+    loading: tagsQ.isLoading,
+    emptyTitle: "No tagged resources",
+    emptySubtitle: "No tagged resources found.",
+    tableLabel: "Tagged resources",
+  });
+
+  selectRef.current = { group: groupsCol.setSelectedItems, tag: tagsCol.setSelectedItems };
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteGroupsModal, setDeleteGroupsModal] = useState<GroupRow[] | null>(null);
   const [gName, setGName] = useState("");
   const [tagKey, setTagKey] = useState("env");
   const [tagVal, setTagVal] = useState("prod");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (view === "groups") {
+      if (groupsCol.selectedItems.length !== 1) { clearSplitPanel(); return; }
+      const g = groupsCol.selectedItems[0];
+      setSplitPanel({
+        header: `Resource group: ${g.Name}`,
+        content: (
+          <KeyValuePairs
+            columns={2}
+            items={[
+              { label: "Name", value: g.Name },
+              { label: "ARN", value: <AwsCopyableValue value={g.GroupArn} copyLabel="Group ARN" /> },
+              { label: "Description", value: g.Description || "—" },
+            ]}
+          />
+        ),
+      });
+    } else {
+      if (tagsCol.selectedItems.length !== 1) { clearSplitPanel(); return; }
+      const r = tagsCol.selectedItems[0];
+      setSplitPanel({
+        header: `Resource tags`,
+        content: (
+          <SpaceBetween size="s">
+            <KeyValuePairs columns={1} items={[{ label: "Resource ARN", value: <AwsCopyableValue value={r.ResourceARN} copyLabel="Resource ARN" /> }]} />
+            <SpaceBetween direction="horizontal" size="xs">
+              {(r.Tags ?? []).map((t) => <Badge key={`${t.Key}=${t.Value}`} color="blue">{t.Key}={t.Value}</Badge>)}
+            </SpaceBetween>
+          </SpaceBetween>
+        ),
+      });
+    }
+  }, [view, groupsCol.selectedItems, tagsCol.selectedItems, setSplitPanel, clearSplitPanel]);
 
   const handleCreateGroup = async () => {
     setBusy(true);
@@ -79,61 +195,59 @@ export function ResourceGroupsPage() {
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Organize and tag AWS resources across services."
-        actions={
-          view === "groups" ? (
-            <Button variant="primary" onClick={() => setCreateOpen(true)}>Create group</Button>
-          ) : (
-            <Button iconName="refresh" onClick={() => void tagsQ.refetch()}>Refresh</Button>
-          )
-        }
-      >
-        <SpaceBetween direction="horizontal" size="xs">
-          <ServiceIcon id="resource-groups" size="sm" />
-          <span>{view === "groups" ? "Resource Groups" : "Tag Editor"}</span>
-        </SpaceBetween>
-      </Header>
-
       {activeErr && <AccessDeniedAlert error={activeErr} />}
 
       {view === "groups" ? (
-        <Table
-          loading={groupsQ.isLoading}
-          items={groupsCol.pageItems}
-          trackBy="GroupArn"
-          filter={groupsCol.filterControl("Filter groups")}
-          pagination={groupsCol.paginationControl()}
-          preferences={groupsCol.preferencesControl()}
-          empty={<Box textAlign="center" color="text-body-secondary">No resource groups created.</Box>}
-          columnDefinitions={[
-            { id: "name", header: "Group name", cell: (g) => g.Name },
-            { id: "desc", header: "Description", cell: (g) => g.Description || "—" },
-            { id: "arn", header: "ARN", cell: (g) => g.GroupArn },
-          ]}
+        <Table<GroupRow>
+          {...groupsCol.tableProps}
+          stickyHeader={false}
+          header={
+            <Header
+              variant="h1"
+              counter={groupsCol.headerCounter}
+              info={<AwsInfoLink service="resource-groups" view="groups" />}
+              description="Organize and tag AWS resources across services."
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" onClick={() => void groupsQ.refetch()} />
+                  <ButtonDropdown
+                    disabled={groupsCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteGroupsModal([...groupsCol.selectedItems]);
+                    }}
+                    items={[{ id: "delete", text: groupsCol.selectedItems.length > 1 ? `Delete (${groupsCol.selectedItems.length})` : "Delete" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
+                  <Button variant="primary" onClick={() => setCreateOpen(true)}>Create group</Button>
+                </SpaceBetween>
+              }
+            >
+              <SpaceBetween direction="horizontal" size="xs">
+                <ServiceIcon id="resource-groups" size="sm" />
+                <span>Resource Groups</span>
+              </SpaceBetween>
+            </Header>
+          }
         />
       ) : (
-        <Table
-          loading={tagsQ.isLoading}
-          items={tagsCol.pageItems}
-          trackBy="ResourceARN"
-          filter={tagsCol.filterControl("Filter resources or tags")}
-          pagination={tagsCol.paginationControl()}
-          preferences={tagsCol.preferencesControl()}
-          empty={<Box textAlign="center" color="text-body-secondary">No tagged resources found.</Box>}
-          columnDefinitions={[
-            { id: "arn", header: "Resource ARN", cell: (r) => r.ResourceARN },
-            {
-              id: "tags",
-              header: "Tags",
-              cell: (r) => (
-                <SpaceBetween direction="horizontal" size="xxs">
-                  {(r.Tags ?? []).map((t) => <Badge key={`${t.Key}=${t.Value}`} color="blue">{t.Key}={t.Value}</Badge>)}
-                </SpaceBetween>
-              ),
-            },
-          ]}
+        <Table<TagRow>
+          {...tagsCol.tableProps}
+          stickyHeader={false}
+          header={
+            <Header
+              variant="h1"
+              counter={tagsCol.headerCounter}
+              info={<AwsInfoLink service="resource-groups" view="tag-editor" />}
+              description="Organize and tag AWS resources across services."
+              actions={<Button iconName="refresh" onClick={() => void tagsQ.refetch()}>Refresh</Button>}
+            >
+              <SpaceBetween direction="horizontal" size="xs">
+                <ServiceIcon id="resource-groups" size="sm" />
+                <span>Tag Editor</span>
+              </SpaceBetween>
+            </Header>
+          }
         />
       )}
 
@@ -158,6 +272,37 @@ export function ResourceGroupsPage() {
           </SpaceBetween>
         </Modal>
       )}
+
+      <AwsConfirmDeleteModal
+        visible={deleteGroupsModal !== null}
+        title={`Delete resource group${(deleteGroupsModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="resource group"
+        resourceNames={(deleteGroupsModal ?? []).map((g) => g.Name)}
+        confirmWord={(deleteGroupsModal?.length ?? 0) === 1 ? deleteGroupsModal![0].Name : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteGroupsModal(null)}
+        onConfirm={async () => {
+          const items = deleteGroupsModal ?? [];
+          if (items.length === 0) return;
+          setBusy(true);
+          try {
+            for (const g of items) {
+              await awsRest("resource-groups", "DeleteGroup", "POST", "/delete-group", {
+                body: { GroupName: g.Name },
+                region: activeRegion,
+              });
+            }
+            notifySuccess(`Deleted ${items.length} resource group(s)`);
+            groupsCol.setSelectedItems([]);
+            setDeleteGroupsModal(null);
+            qc.invalidateQueries({ queryKey: ["resource-groups"] });
+          } catch (e) {
+            notifyError("Delete group failed", e instanceof Error ? e.message : String(e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </SpaceBetween>
   );
 }

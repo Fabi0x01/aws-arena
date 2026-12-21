@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -22,9 +23,16 @@ import {
   type XRayTraceSummary,
 } from "../api";
 import { awsRest, prettyJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
+import { ResourceLabel } from "../components/ResourceTable";
 import { XRayServiceMap } from "../components/XRayServiceMap";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 function buildSampleSegments() {
@@ -58,38 +66,24 @@ export function XRayPage() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "traces" || route.view === "groups" ? route.view : "service-map";
+  useLayoutContentType(view === "service-map" ? "default" : "table");
 
   const [minutes, setMinutes] = useState("60");
   const [selectedNodeId, setSelectedNodeId] = useState<number | null>(null);
-  const [selectedTrace, setSelectedTrace] = useState<XRayTraceSummary | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
   const lastTraceRef = useRef<string | null>(null);
-  const [selectedGroup, setSelectedGroup] = useState<XRayGroup | null>(null);
 
   const [grpOpen, setGrpOpen] = useState(false);
   const [grpName, setGrpName] = useState("errors-only");
   const [grpFilter, setGrpFilter] = useState("fault = true");
+  const [deleteGroupsModal, setDeleteGroupsModal] = useState<XRayGroup[] | null>(null);
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    setSelectedNodeId(null);
-    setSelectedTrace(null);
-    setSelectedGroup(null);
-    setGrpOpen(false);
-    lastTraceRef.current = null;
-    clearSplitPanel();
-  }, [activeRegion, view, clearSplitPanel]);
 
   const q = useQuery({
     queryKey: ["xray-overview", activeRegion, minutes],
     queryFn: () => fetchXRayOverview(Number(minutes) || 60, activeRegion),
-  });
-  const traceDetailQ = useQuery({
-    queryKey: ["xray-trace", activeRegion, selectedTrace?.Id],
-    queryFn: () => fetchXRayTrace(selectedTrace!.Id, activeRegion),
-    enabled: Boolean(view === "traces" && selectedTrace?.Id),
   });
 
   const traces = q.data?.trace_summaries ?? [];
@@ -97,16 +91,114 @@ export function XRayPage() {
   const services = q.data?.service_graph ?? [];
   const selectedNode = selectedNodeId !== null ? services.find((n) => n.ReferenceId === selectedNodeId) ?? null : null;
 
-  const traceCol = useResourceCollection({
+  const selectRef = useRef<{
+    trace?: (items: readonly XRayTraceSummary[]) => void;
+  }>({});
+
+  const traceColumns = useMemo<AwsColumnDef<XRayTraceSummary>[]>(
+    () => [
+      {
+        id: "id",
+        header: "Trace ID",
+        alwaysVisible: true,
+        sortValue: (t) => t.Id,
+        cell: (t) => (
+          <ResourceLabel type="trace">
+            <AwsCopyableValue
+              value={t.Id}
+              copyLabel="Trace ID"
+              onFollow={() => {
+                selectRef.current.trace?.([t]);
+                lastTraceRef.current = null;
+                setPanelOpenNonce((n) => n + 1);
+              }}
+            />
+          </ResourceLabel>
+        ),
+      },
+      { id: "dur", header: "Duration", sortValue: (t) => t.Duration ?? 0, cell: (t) => (t.Duration != null ? `${(t.Duration * 1000).toFixed(1)} ms` : "—") },
+      { id: "http", header: "HTTP", sortValue: (t) => t.Http?.HttpStatus ?? 0, cell: (t) => (t.Http ? `${t.Http.HttpMethod || ""} ${t.Http.HttpStatus ?? ""}` : "—") },
+      {
+        id: "st",
+        header: "Health",
+        sortValue: (t) => (t.HasFault ? "Fault" : t.HasError ? "Error" : "OK"),
+        cell: (t) =>
+          t.HasFault ? <StatusIndicator type="error">Fault</StatusIndicator> : t.HasError ? <StatusIndicator type="warning">Error</StatusIndicator> : <StatusIndicator type="success">OK</StatusIndicator>,
+      },
+    ],
+    [],
+  );
+
+  const groupColumns = useMemo<AwsColumnDef<XRayGroup>[]>(
+    () => [
+      { id: "n", header: "Group name", alwaysVisible: true, sortValue: (g) => g.GroupName || "", cell: (g) => <ResourceLabel type="xray-group" name={g.GroupName} /> },
+      { id: "f", header: "Filter expression", sortValue: (g) => g.FilterExpression || "", cell: (g) => <span className="aws-mono">{g.FilterExpression || "—"}</span> },
+      { id: "arn", header: "ARN", sortValue: (g) => g.GroupARN || "", cell: (g) => <AwsCopyableValue value={g.GroupARN} copyLabel="Group ARN" /> },
+    ],
+    [],
+  );
+
+  const traceCol = useAwsCollection<XRayTraceSummary>({
     items: traces,
-    filterText: (t) => `${t.Id} ${t.Http?.HttpURL || ""} ${t.Http?.HttpMethod || ""}`,
+    columnDefinitions: traceColumns,
+    trackBy: (t) => t.Id,
+    storageKey: "xray.traces",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter traces",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Trace ID", getValue: (t) => t.Id },
+      { key: "health", propertyLabel: "Health", getValue: (t) => (t.HasFault ? "Fault" : t.HasError ? "Error" : "OK") },
+      { key: "method", propertyLabel: "HTTP method", getValue: (t) => t.Http?.HttpMethod },
+      { key: "status", propertyLabel: "HTTP status", getValue: (t) => t.Http?.HttpStatus },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No traces",
+    emptySubtitle: "No trace summaries in the selected window.",
+    tableLabel: "X-Ray traces",
   });
-  const groupCol = useResourceCollection({
+
+  const groupCol = useAwsCollection<XRayGroup>({
     items: groups,
-    filterText: (g) => `${g.GroupName} ${g.FilterExpression || ""}`,
+    columnDefinitions: groupColumns,
+    trackBy: (g) => g.GroupName || g.GroupARN || "",
+    storageKey: "xray.groups",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter groups",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Group name", getValue: (g) => g.GroupName },
+      { key: "filter", propertyLabel: "Filter expression", getValue: (g) => g.FilterExpression },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No groups",
+    emptySubtitle: "No X-Ray groups found.",
+    emptyAction: <Button variant="primary" onClick={() => setGrpOpen(true)}>Create group</Button>,
+    tableLabel: "X-Ray groups",
   });
+
+  selectRef.current = { trace: traceCol.setSelectedItems };
+
+  const selectedTrace = traceCol.selectedItems.length === 1 ? traceCol.selectedItems[0] : null;
+  const traceDetailQ = useQuery({
+    queryKey: ["xray-trace", activeRegion, selectedTrace?.Id],
+    queryFn: () => fetchXRayTrace(selectedTrace!.Id, activeRegion),
+    enabled: Boolean(view === "traces" && selectedTrace?.Id),
+  });
+
+  useEffect(() => {
+    setSelectedNodeId(null);
+    traceCol.setSelectedItems([]);
+    groupCol.setSelectedItems([]);
+    setGrpOpen(false);
+    lastTraceRef.current = null;
+    clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeRegion, view, clearSplitPanel]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -188,37 +280,30 @@ export function XRayPage() {
   );
 
   if (view === "groups") {
+    const deletableGroups = groupCol.selectedItems.filter((g) => g.GroupName !== "Default");
     return (
       <SpaceBetween size="l">
         {errorBanner}
         <Table<XRayGroup>
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={selectedGroup ? groups.filter((g) => g.GroupName === selectedGroup.GroupName) : []}
-          onSelectionChange={({ detail }) => setSelectedGroup(detail.selectedItems[0] || null)}
-          trackBy="GroupName"
+          {...groupCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
               variant="h1"
-              counter={`(${groupCol.filteredItems.length}/${groups.length})`}
+              counter={groupCol.headerCounter}
+              info={<AwsInfoLink service="xray" view="groups" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button
-                    disabled={!selectedGroup || selectedGroup.GroupName === "Default" || busy}
-                    onClick={() =>
-                      selectedGroup &&
-                      run(`Deleted group ${selectedGroup.GroupName}`, async () => {
-                        await awsRest("xray", "DeleteGroup", "POST", "/DeleteGroup", {
-                          body: selectedGroup.GroupARN ? { GroupARN: selectedGroup.GroupARN } : { GroupName: selectedGroup.GroupName },
-                          region: activeRegion,
-                        });
-                        setSelectedGroup(null);
-                      })
-                    }
+                  <ButtonDropdown
+                    disabled={deletableGroups.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteGroupsModal([...deletableGroups]);
+                    }}
+                    items={[{ id: "delete", text: deletableGroups.length > 1 ? `Delete (${deletableGroups.length})` : "Delete" }]}
                   >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => setGrpOpen(true)}>Create group</Button>
                 </SpaceBetween>
               }
@@ -226,16 +311,6 @@ export function XRayPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="xray" size="md" /><span>Groups</span></span>
             </Header>
           }
-          filter={groupCol.filterControl("Filter groups")}
-          pagination={groupCol.paginationControl()}
-          preferences={groupCol.preferencesControl()}
-          items={groupCol.pageItems}
-          columnDefinitions={[
-            { id: "n", header: "Group name", cell: (g) => <ResourceLabel type="xray-group" name={g.GroupName} /> },
-            { id: "f", header: "Filter expression", cell: (g) => <span className="aws-mono">{g.FilterExpression || "—"}</span> },
-            { id: "arn", header: "ARN", cell: (g) => <span className="aws-mono">{g.GroupARN || "—"}</span> },
-          ]}
-          empty={<Box textAlign="center">No X-Ray groups found.</Box>}
         />
         <Modal
           visible={grpOpen}
@@ -248,6 +323,29 @@ export function XRayPage() {
             <FormField label="Filter expression"><Input value={grpFilter} onChange={({ detail }) => setGrpFilter(detail.value)} /></FormField>
           </SpaceBetween>
         </Modal>
+        <AwsConfirmDeleteModal
+          visible={deleteGroupsModal !== null}
+          title={`Delete group${(deleteGroupsModal?.length ?? 0) === 1 ? "" : "s"}`}
+          resourceType="X-Ray group"
+          resourceNames={(deleteGroupsModal ?? []).map((g) => g.GroupName || "")}
+          confirmWord={(deleteGroupsModal?.length ?? 0) === 1 ? deleteGroupsModal![0].GroupName || "delete" : "delete"}
+          loading={busy}
+          onDismiss={() => setDeleteGroupsModal(null)}
+          onConfirm={async () => {
+            const items = deleteGroupsModal ?? [];
+            if (items.length === 0) return;
+            await run(`Deleted ${items.length} group(s)`, async () => {
+              for (const g of items) {
+                await awsRest("xray", "DeleteGroup", "POST", "/DeleteGroup", {
+                  body: g.GroupARN ? { GroupARN: g.GroupARN } : { GroupName: g.GroupName },
+                  region: activeRegion,
+                });
+              }
+              groupCol.setSelectedItems([]);
+              setDeleteGroupsModal(null);
+            });
+          }}
+        />
       </SpaceBetween>
     );
   }
@@ -257,22 +355,20 @@ export function XRayPage() {
       <SpaceBetween size="l">
         {errorBanner}
         <Table<XRayTraceSummary>
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={selectedTrace ? traces.filter((t) => t.Id === selectedTrace.Id) : []}
+          {...traceCol.tableProps}
+          stickyHeader={false}
           onSelectionChange={({ detail }) => {
-            const next = detail.selectedItems[0] || null;
-            setSelectedTrace(next);
-            if (next) {
+            traceCol.setSelectedItems(detail.selectedItems);
+            if (detail.selectedItems.length === 1) {
               lastTraceRef.current = null;
               setPanelOpenNonce((n) => n + 1);
             }
           }}
-          trackBy="Id"
           header={
             <Header
               variant="h1"
-              counter={`(${traceCol.filteredItems.length}/${traces.length})`}
+              counter={traceCol.headerCounter}
+              info={<AwsInfoLink service="xray" view="traces" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Select
@@ -288,38 +384,6 @@ export function XRayPage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="xray" size="md" /><span>Traces</span></span>
             </Header>
           }
-          filter={traceCol.filterControl("Filter traces")}
-          pagination={traceCol.paginationControl()}
-          preferences={traceCol.preferencesControl()}
-          items={traceCol.pageItems}
-          columnDefinitions={[
-            {
-              id: "id",
-              header: "Trace ID",
-              cell: (t) => (
-                <ResourceLabel type="trace">
-                  <Link
-                    onFollow={() => {
-                      setSelectedTrace(t);
-                      lastTraceRef.current = null;
-                      setPanelOpenNonce((n) => n + 1);
-                    }}
-                  >
-                    {t.Id}
-                  </Link>
-                </ResourceLabel>
-              ),
-            },
-            { id: "dur", header: "Duration", cell: (t) => (t.Duration != null ? `${(t.Duration * 1000).toFixed(1)} ms` : "—") },
-            { id: "http", header: "HTTP", cell: (t) => (t.Http ? `${t.Http.HttpMethod || ""} ${t.Http.HttpStatus ?? ""}` : "—") },
-            {
-              id: "st",
-              header: "Health",
-              cell: (t) =>
-                t.HasFault ? <StatusIndicator type="error">Fault</StatusIndicator> : t.HasError ? <StatusIndicator type="warning">Error</StatusIndicator> : <StatusIndicator type="success">OK</StatusIndicator>,
-            },
-          ]}
-          empty={<Box textAlign="center">No trace summaries in the selected window.</Box>}
         />
       </SpaceBetween>
     );
@@ -329,6 +393,7 @@ export function XRayPage() {
     <SpaceBetween size="l">
       <Header
         variant="h1"
+        info={<AwsInfoLink service="xray" view="service-map" />}
         actions={
           <SpaceBetween direction="horizontal" size="xs">
             <Select

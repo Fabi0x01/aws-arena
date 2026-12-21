@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -20,9 +21,23 @@ import {
   type BackupVault,
 } from "../api";
 import { awsRest } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+
+interface BackupJobRow {
+  BackupJobId: string;
+  BackupVaultName?: string;
+  ResourceArn?: string;
+  State?: string;
+}
 
 function jobStatusType(s?: string): "success" | "error" | "in-progress" | "pending" {
   if (s === "COMPLETED") return "success";
@@ -36,6 +51,7 @@ export function BackupPage() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "plans" || route.view === "jobs" ? route.view : "vaults";
+  useLayoutContentType("table");
 
   const q = useQuery({
     queryKey: ["backup-overview", activeRegion],
@@ -48,31 +64,156 @@ export function BackupPage() {
 
   const vaults = q.data?.vaults ?? [];
   const plans = q.data?.plans ?? [];
-  const jobs = q.data?.jobs ?? [];
+  const jobs = (q.data?.jobs ?? []) as BackupJobRow[];
   const recoveryPoints = q.data?.recovery_points ?? [];
   const roles = iamQ.data?.roles ?? [];
 
-  const vCol = useResourceCollection({
-    items: vaults,
-    filterText: (v) => v.BackupVaultName,
-    resetKey: `${activeRegion}-${view}`,
-  });
-  const pCol = useResourceCollection({
-    items: plans,
-    filterText: (p) => `${p.summary.BackupPlanName ?? ""} ${p.summary.BackupPlanId}`,
-    resetKey: `${activeRegion}-${view}`,
-  });
-  const jCol = useResourceCollection({
-    items: jobs,
-    filterText: (j) => `${j.BackupJobId} ${j.BackupVaultName ?? ""} ${j.ResourceArn ?? ""}`,
-    resetKey: `${activeRegion}-${view}`,
-  });
-
-  const [selectedVaultName, setSelectedVaultName] = useState<string | null>(null);
-  const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
+  const selectRef = useRef<{
+    vault?: (items: readonly BackupVault[]) => void;
+    plan?: (items: readonly BackupPlanEntry[]) => void;
+  }>({});
+
+  const [deleteVaultsModal, setDeleteVaultsModal] = useState<BackupVault[] | null>(null);
+  const [deletePlansModal, setDeletePlansModal] = useState<BackupPlanEntry[] | null>(null);
+
+  const vaultColumns = useMemo<AwsColumnDef<BackupVault>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Name",
+        alwaysVisible: true,
+        sortValue: (v) => v.BackupVaultName,
+        cell: (v) => (
+          <Link
+            href={`#backup/vaults/${encodeURIComponent(v.BackupVaultName)}`}
+            onFollow={(e) => {
+              e.preventDefault();
+              selectRef.current.vault?.([v]);
+              setPanelOpenNonce((n) => n + 1);
+            }}
+          >
+            <ResourceLabel type="backup-vault" name={v.BackupVaultName} />
+          </Link>
+        ),
+      },
+      {
+        id: "rps",
+        header: "Recovery points",
+        sortValue: (v) => recoveryPoints.filter((r) => r.BackupVaultName === v.BackupVaultName).length,
+        cell: (v) => recoveryPoints.filter((r) => r.BackupVaultName === v.BackupVaultName).length,
+      },
+      { id: "arn", header: "ARN", sortValue: (v) => v.BackupVaultArn || "", cell: (v) => <AwsCopyableValue value={v.BackupVaultArn} copyLabel="Vault ARN" /> },
+    ],
+    [recoveryPoints],
+  );
+
+  const planColumns = useMemo<AwsColumnDef<BackupPlanEntry>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Plan name",
+        alwaysVisible: true,
+        sortValue: (p) => p.summary.BackupPlanName || p.summary.BackupPlanId,
+        cell: (p) => (
+          <Link
+            href={`#backup/plans/${encodeURIComponent(p.summary.BackupPlanId)}`}
+            onFollow={(e) => {
+              e.preventDefault();
+              selectRef.current.plan?.([p]);
+              setPanelOpenNonce((n) => n + 1);
+            }}
+          >
+            <ResourceLabel type="backup-plan" name={p.summary.BackupPlanName || p.summary.BackupPlanId} />
+          </Link>
+        ),
+      },
+      { id: "rules", header: "Rules", sortValue: (p) => p.detail?.BackupPlan?.Rules?.length ?? 0, cell: (p) => p.detail?.BackupPlan?.Rules?.length ?? 0 },
+      { id: "sels", header: "Assignments", sortValue: (p) => p.selections?.length ?? 0, cell: (p) => p.selections?.length ?? 0 },
+    ],
+    [],
+  );
+
+  const jobColumns = useMemo<AwsColumnDef<BackupJobRow>[]>(
+    () => [
+      { id: "id", header: "Job ID", alwaysVisible: true, sortValue: (j) => j.BackupJobId, cell: (j) => <ResourceLabel type="backup-job"><AwsCopyableValue value={j.BackupJobId} copyLabel="Job ID" /></ResourceLabel> },
+      { id: "vault", header: "Vault", sortValue: (j) => j.BackupVaultName || "", cell: (j) => j.BackupVaultName || "—" },
+      { id: "res", header: "Resource ARN", sortValue: (j) => j.ResourceArn || "", cell: (j) => <AwsCopyableValue value={j.ResourceArn} copyLabel="Resource ARN" /> },
+      {
+        id: "state",
+        header: "Status",
+        sortValue: (j) => j.State || "CREATED",
+        cell: (j) => <StatusIndicator type={jobStatusType(j.State)}>{j.State || "CREATED"}</StatusIndicator>,
+      },
+    ],
+    [],
+  );
+
+  const vCol = useAwsCollection<BackupVault>({
+    items: vaults,
+    columnDefinitions: vaultColumns,
+    trackBy: (v) => v.BackupVaultName,
+    storageKey: "backup.vaults",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter backup vaults",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Vault name", getValue: (v) => v.BackupVaultName },
+    ],
+    resetKey: `${activeRegion}-${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No backup vaults",
+    emptySubtitle: "No backup vaults found.",
+    emptyAction: <Button variant="primary" onClick={() => { setVaultName(""); setVaultOpen(true); }}>Create backup vault</Button>,
+    tableLabel: "Backup vaults",
+  });
+
+  const pCol = useAwsCollection<BackupPlanEntry>({
+    items: plans,
+    columnDefinitions: planColumns,
+    trackBy: (p) => p.summary.BackupPlanId,
+    storageKey: "backup.plans",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter backup plans",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Plan name", getValue: (p) => p.summary.BackupPlanName },
+      { key: "id", propertyLabel: "Plan ID", getValue: (p) => p.summary.BackupPlanId },
+    ],
+    resetKey: `${activeRegion}-${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No backup plans",
+    emptySubtitle: "No backup plans found.",
+    emptyAction: <Button variant="primary" onClick={() => { setPlanName(""); setRuleName("daily-rule"); setRuleVault(vaults[0]?.BackupVaultName ?? ""); setRuleCron("cron(0 5 ? * * *)"); setPlanOpen(true); }}>Create backup plan</Button>,
+    tableLabel: "Backup plans",
+  });
+
+  const jCol = useAwsCollection<BackupJobRow>({
+    items: jobs,
+    columnDefinitions: jobColumns,
+    trackBy: (j) => j.BackupJobId,
+    storageKey: "backup.jobs",
+    filterMode: "property",
+    filteringPlaceholder: "Filter backup jobs",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Job ID", getValue: (j) => j.BackupJobId },
+      { key: "vault", propertyLabel: "Vault", getValue: (j) => j.BackupVaultName },
+      { key: "status", propertyLabel: "Status", getValue: (j) => j.State || "CREATED" },
+    ],
+    resetKey: `${activeRegion}-${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No backup jobs",
+    emptySubtitle: "No backup jobs yet.",
+    emptyAction: <Button variant="primary" onClick={() => { setJobVault(vaults[0]?.BackupVaultName ?? ""); setJobRes(""); setJobRole(roles[0]?.arn ?? ""); setJobOpen(true); }}>Create on-demand backup</Button>,
+    tableLabel: "Backup jobs",
+  });
+
+  selectRef.current = { vault: vCol.setSelectedItems, plan: pCol.setSelectedItems };
 
   // Modals
   const [vaultOpen, setVaultOpen] = useState(false);
@@ -97,10 +238,9 @@ export function BackupPage() {
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["backup-overview"] });
 
-  const selectedVault: BackupVault | undefined =
-    view === "vaults" && selectedVaultName ? vaults.find((v) => v.BackupVaultName === selectedVaultName) : undefined;
-  const selectedPlan: BackupPlanEntry | undefined =
-    view === "plans" && selectedPlanId ? plans.find((p) => p.summary.BackupPlanId === selectedPlanId) : undefined;
+  const selectedVault: BackupVault | undefined = view === "vaults" && vCol.selectedItems.length === 1 ? vCol.selectedItems[0] : undefined;
+  const selectedPlan: BackupPlanEntry | undefined = view === "plans" && pCol.selectedItems.length === 1 ? pCol.selectedItems[0] : undefined;
+  const selectedPlanId = selectedPlan?.summary.BackupPlanId ?? null;
 
   useEffect(() => {
     if (selectedVault) {
@@ -113,7 +253,7 @@ export function BackupPage() {
             <KeyValuePairs
               columns={2}
               items={[
-                { label: "ARN", value: selectedVault.BackupVaultArn || "—" },
+                { label: "ARN", value: <AwsCopyableValue value={selectedVault.BackupVaultArn} copyLabel="Vault ARN" /> },
                 { label: "Encryption key", value: selectedVault.EncryptionKeyArn || "Default" },
               ]}
             />
@@ -122,7 +262,7 @@ export function BackupPage() {
               header={<Header counter={`(${rps.length})`}>Recovery points</Header>}
               items={rps}
               columnDefinitions={[
-                { id: "arn", header: "Recovery point ARN", cell: (r) => r.RecoveryPointArn },
+                { id: "arn", header: "Recovery point ARN", cell: (r) => <AwsCopyableValue value={r.RecoveryPointArn} copyLabel="Recovery point ARN" /> },
                 { id: "res", header: "Resource", cell: (r) => r.ResourceArn || "—" },
                 { id: "status", header: "Status", cell: (r) => r.Status || "COMPLETED" },
                 {
@@ -211,7 +351,7 @@ export function BackupPage() {
       clearSplitPanel();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedVaultName, selectedPlanId, vaults, plans, recoveryPoints, roles, panelOpenNonce, busy, activeRegion, view]);
+  }, [selectedVault?.BackupVaultName, selectedPlanId, vaults, plans, recoveryPoints, roles, panelOpenNonce, busy, activeRegion, view]);
 
   const handleCreateVault = async () => {
     setBusy(true);
@@ -226,22 +366,6 @@ export function BackupPage() {
       await refresh();
     } catch (e) {
       notifyError("CreateBackupVault failed", (e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDeleteVault = async (name: string) => {
-    setBusy(true);
-    try {
-      await awsRest("backup", "DeleteBackupVault", "DELETE", `/backup-vaults/${encodeURIComponent(name)}`, {
-        region: activeRegion,
-      });
-      notifySuccess(`Deleted vault ${name}`);
-      if (selectedVaultName === name) setSelectedVaultName(null);
-      await refresh();
-    } catch (e) {
-      notifyError("DeleteBackupVault failed", (e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -295,22 +419,6 @@ export function BackupPage() {
     }
   };
 
-  const handleDeletePlan = async (id: string) => {
-    setBusy(true);
-    try {
-      await awsRest("backup", "DeleteBackupPlan", "DELETE", `/backup/plans/${encodeURIComponent(id)}`, {
-        region: activeRegion,
-      });
-      notifySuccess("Deleted backup plan");
-      if (selectedPlanId === id) setSelectedPlanId(null);
-      await refresh();
-    } catch (e) {
-      notifyError("DeleteBackupPlan failed", (e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleCreateSelection = async () => {
     if (!selectedPlanId) return;
     setBusy(true);
@@ -326,7 +434,7 @@ export function BackupPage() {
         },
         parseJson: true,
       });
-      notifySuccess(`Assigned resources to plan`);
+      notifySuccess("Assigned resources to plan");
       setSelOpen(false);
       await refresh();
     } catch (e) {
@@ -381,17 +489,6 @@ export function BackupPage() {
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Centralized backup vaults, schedules, recovery points, and jobs"
-        actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
-      >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-          <ServiceIcon id="backup" size="md" />
-          AWS Backup
-        </span>
-      </Header>
-
       {q.data?.truncated && <Alert type="warning">Results were truncated.</Alert>}
       {errors.length > 0 && (
         <Alert type="warning" header="Some Backup API calls returned errors">
@@ -404,176 +501,133 @@ export function BackupPage() {
       )}
 
       {view === "vaults" && (
-        <Table
-          loading={q.isLoading}
-          items={vCol.pageItems}
-          filter={vCol.filterControl()} pagination={vCol.paginationControl()} preferences={vCol.preferencesControl()}
-          selectionType="single"
-          selectedItems={selectedVault ? [selectedVault] : []}
+        <Table<BackupVault>
+          {...vCol.tableProps}
+          stickyHeader={false}
           onSelectionChange={({ detail }) => {
-            const v = detail.selectedItems[0];
-            setSelectedVaultName(v?.BackupVaultName ?? null);
-            if (v) setPanelOpenNonce((n) => n + 1);
+            vCol.setSelectedItems(detail.selectedItems);
+            if (detail.selectedItems.length === 1) setPanelOpenNonce((n) => n + 1);
           }}
           header={
             <Header
-              counter={`(${vaults.length})`}
+              variant="h1"
+              counter={vCol.headerCounter}
+              info={<AwsInfoLink service="backup" view="vaults" />}
+              description="Centralized backup vaults, schedules, recovery points, and jobs"
               actions={
-                <Button
-                  variant="primary"
-                  onClick={() => {
-                    setVaultName("");
-                    setVaultOpen(true);
-                  }}
-                >
-                  Create backup vault
-                </Button>
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" onClick={() => refresh()} />
+                  <ButtonDropdown
+                    disabled={vCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeleteVaultsModal([...vCol.selectedItems]);
+                    }}
+                    items={[{ id: "delete", text: vCol.selectedItems.length > 1 ? `Delete (${vCol.selectedItems.length})` : "Delete" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
+                  <Button
+                    variant="primary"
+                    onClick={() => {
+                      setVaultName("");
+                      setVaultOpen(true);
+                    }}
+                  >
+                    Create backup vault
+                  </Button>
+                </SpaceBetween>
               }
             >
-              Backup vaults
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+                <ServiceIcon id="backup" size="md" />
+                Backup vaults
+              </span>
             </Header>
           }
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Name",
-              cell: (v) => (
-                <Link
-                  href={`#backup/vaults/${encodeURIComponent(v.BackupVaultName)}`}
-                  onFollow={(e) => {
-                    e.preventDefault();
-                    setSelectedVaultName(v.BackupVaultName);
-                    setPanelOpenNonce((n) => n + 1);
-                  }}
-                >
-                  <ResourceLabel type="backup-vault" name={v.BackupVaultName} />
-                </Link>
-              ),
-            },
-            {
-              id: "rps",
-              header: "Recovery points",
-              cell: (v) => recoveryPoints.filter((r) => r.BackupVaultName === v.BackupVaultName).length,
-            },
-            { id: "arn", header: "ARN", cell: (v) => v.BackupVaultArn || "—" },
-            {
-              id: "actions",
-              header: "Actions",
-              cell: (v) => (
-                <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteVault(v.BackupVaultName)}>
-                  Delete
-                </Button>
-              ),
-            },
-          ]}
-          empty={<Box color="text-body-secondary">No backup vaults found.</Box>}
         />
       )}
 
       {view === "plans" && (
-        <Table
-          loading={q.isLoading}
-          items={pCol.pageItems}
-          filter={pCol.filterControl()} pagination={pCol.paginationControl()} preferences={pCol.preferencesControl()}
-          selectionType="single"
-          selectedItems={selectedPlan ? [selectedPlan] : []}
+        <Table<BackupPlanEntry>
+          {...pCol.tableProps}
+          stickyHeader={false}
           onSelectionChange={({ detail }) => {
-            const p = detail.selectedItems[0];
-            setSelectedPlanId(p?.summary.BackupPlanId ?? null);
-            if (p) setPanelOpenNonce((n) => n + 1);
+            pCol.setSelectedItems(detail.selectedItems);
+            if (detail.selectedItems.length === 1) setPanelOpenNonce((n) => n + 1);
           }}
           header={
             <Header
-              counter={`(${plans.length})`}
+              variant="h1"
+              counter={pCol.headerCounter}
+              info={<AwsInfoLink service="backup" view="plans" />}
               actions={
-                <Button
-                  variant="primary"
-                  onClick={() => {
-                    setPlanName("");
-                    setRuleName("daily-rule");
-                    setRuleVault(vaults[0]?.BackupVaultName ?? "");
-                    setRuleCron("cron(0 5 ? * * *)");
-                    setPlanOpen(true);
-                  }}
-                >
-                  Create backup plan
-                </Button>
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" onClick={() => refresh()} />
+                  <ButtonDropdown
+                    disabled={pCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") setDeletePlansModal([...pCol.selectedItems]);
+                    }}
+                    items={[{ id: "delete", text: pCol.selectedItems.length > 1 ? `Delete (${pCol.selectedItems.length})` : "Delete" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
+                  <Button
+                    variant="primary"
+                    onClick={() => {
+                      setPlanName("");
+                      setRuleName("daily-rule");
+                      setRuleVault(vaults[0]?.BackupVaultName ?? "");
+                      setRuleCron("cron(0 5 ? * * *)");
+                      setPlanOpen(true);
+                    }}
+                  >
+                    Create backup plan
+                  </Button>
+                </SpaceBetween>
               }
             >
-              Backup plans
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+                <ServiceIcon id="backup" size="md" />
+                Backup plans
+              </span>
             </Header>
           }
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Plan name",
-              cell: (p) => (
-                <Link
-                  href={`#backup/plans/${encodeURIComponent(p.summary.BackupPlanId)}`}
-                  onFollow={(e) => {
-                    e.preventDefault();
-                    setSelectedPlanId(p.summary.BackupPlanId);
-                    setPanelOpenNonce((n) => n + 1);
-                  }}
-                >
-                  <ResourceLabel type="backup-plan" name={p.summary.BackupPlanName || p.summary.BackupPlanId} />
-                </Link>
-              ),
-            },
-            { id: "rules", header: "Rules", cell: (p) => p.detail?.BackupPlan?.Rules?.length ?? 0 },
-            { id: "sels", header: "Assignments", cell: (p) => p.selections?.length ?? 0 },
-            {
-              id: "actions",
-              header: "Actions",
-              cell: (p) => (
-                <Button variant="inline-link" disabled={busy} onClick={() => handleDeletePlan(p.summary.BackupPlanId)}>
-                  Delete
-                </Button>
-              ),
-            },
-          ]}
-          empty={<Box color="text-body-secondary">No backup plans found.</Box>}
         />
       )}
 
       {view === "jobs" && (
-        <Table
-          loading={q.isLoading}
-          items={jCol.pageItems}
-          filter={jCol.filterControl()} pagination={jCol.paginationControl()} preferences={jCol.preferencesControl()}
+        <Table<BackupJobRow>
+          {...jCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
-              counter={`(${jobs.length})`}
+              variant="h1"
+              counter={jCol.headerCounter}
+              info={<AwsInfoLink service="backup" view="jobs" />}
               actions={
-                <Button
-                  variant="primary"
-                  onClick={() => {
-                    setJobVault(vaults[0]?.BackupVaultName ?? "");
-                    setJobRes("");
-                    setJobRole(roles[0]?.arn ?? "");
-                    setJobOpen(true);
-                  }}
-                >
-                  Create on-demand backup
-                </Button>
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" onClick={() => refresh()} />
+                  <Button
+                    variant="primary"
+                    onClick={() => {
+                      setJobVault(vaults[0]?.BackupVaultName ?? "");
+                      setJobRes("");
+                      setJobRole(roles[0]?.arn ?? "");
+                      setJobOpen(true);
+                    }}
+                  >
+                    Create on-demand backup
+                  </Button>
+                </SpaceBetween>
               }
             >
-              Backup jobs
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+                <ServiceIcon id="backup" size="md" />
+                Backup jobs
+              </span>
             </Header>
           }
-          columnDefinitions={[
-            { id: "id", header: "Job ID", cell: (j) => <ResourceLabel type="backup-job" name={j.BackupJobId} /> },
-            { id: "vault", header: "Vault", cell: (j) => j.BackupVaultName || "—" },
-            { id: "res", header: "Resource ARN", cell: (j) => j.ResourceArn || "—" },
-            {
-              id: "state",
-              header: "Status",
-              cell: (j) => (
-                <StatusIndicator type={jobStatusType(j.State)}>{j.State || "CREATED"}</StatusIndicator>
-              ),
-            },
-          ]}
-          empty={<Box color="text-body-secondary">No backup jobs yet.</Box>}
         />
       )}
 
@@ -700,6 +754,62 @@ export function BackupPage() {
           </FormField>
         </SpaceBetween>
       </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteVaultsModal !== null}
+        title={`Delete backup vault${(deleteVaultsModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="backup vault"
+        resourceNames={(deleteVaultsModal ?? []).map((v) => v.BackupVaultName)}
+        confirmWord={(deleteVaultsModal?.length ?? 0) === 1 ? deleteVaultsModal![0].BackupVaultName : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteVaultsModal(null)}
+        onConfirm={async () => {
+          const items = deleteVaultsModal ?? [];
+          if (items.length === 0) return;
+          setBusy(true);
+          try {
+            for (const v of items) {
+              await awsRest("backup", "DeleteBackupVault", "DELETE", `/backup-vaults/${encodeURIComponent(v.BackupVaultName)}`, { region: activeRegion });
+            }
+            notifySuccess(`Deleted ${items.length} backup vault(s)`);
+            vCol.setSelectedItems([]);
+            setDeleteVaultsModal(null);
+            await refresh();
+          } catch (e) {
+            notifyError("DeleteBackupVault failed", (e as Error).message);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
+
+      <AwsConfirmDeleteModal
+        visible={deletePlansModal !== null}
+        title={`Delete backup plan${(deletePlansModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="backup plan"
+        resourceNames={(deletePlansModal ?? []).map((p) => p.summary.BackupPlanName || p.summary.BackupPlanId)}
+        confirmWord={(deletePlansModal?.length ?? 0) === 1 ? deletePlansModal![0].summary.BackupPlanName || deletePlansModal![0].summary.BackupPlanId : "delete"}
+        loading={busy}
+        onDismiss={() => setDeletePlansModal(null)}
+        onConfirm={async () => {
+          const items = deletePlansModal ?? [];
+          if (items.length === 0) return;
+          setBusy(true);
+          try {
+            for (const p of items) {
+              await awsRest("backup", "DeleteBackupPlan", "DELETE", `/backup/plans/${encodeURIComponent(p.summary.BackupPlanId)}`, { region: activeRegion });
+            }
+            notifySuccess(`Deleted ${items.length} backup plan(s)`);
+            pCol.setSelectedItems([]);
+            setDeletePlansModal(null);
+            await refresh();
+          } catch (e) {
+            notifyError("DeleteBackupPlan failed", (e as Error).message);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </SpaceBetween>
   );
 }
