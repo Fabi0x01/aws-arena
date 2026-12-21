@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
@@ -23,11 +24,100 @@ import Tiles from "@cloudscape-design/components/tiles";
 import { apiGet, fetchTGWOverview } from "../api";
 import { awsQuery, extractXmlFirst, prettyJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+  type AwsPropertyFilterDef,
+} from "../components/aws";
+import { ResourceLabel } from "../components/ResourceTable";
 import { ReachabilityAnalyzerPanel } from "../components/ReachabilityAnalyzerPanel";
 import { VpcResourceMap } from "../components/VpcResourceMap";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+
+function VpcContentTypeMarker({ type }: { type: "default" | "table" }) {
+  useLayoutContentType(type);
+  return null;
+}
+
+const SG_FILTERS: AwsPropertyFilterDef<SGItem>[] = [
+  { key: "id", propertyLabel: "Security group ID", getValue: (g) => g.id },
+  { key: "name", propertyLabel: "Name", getValue: (g) => g.name },
+  { key: "vpc_id", propertyLabel: "VPC ID", getValue: (g) => g.vpc_id },
+  { key: "description", propertyLabel: "Description", getValue: (g) => g.description },
+];
+
+const EIP_FILTERS: AwsPropertyFilterDef<EIPItem>[] = [
+  { key: "allocation_id", propertyLabel: "Allocation ID", getValue: (e) => e.allocation_id },
+  { key: "public_ip", propertyLabel: "Public IPv4", getValue: (e) => e.public_ip },
+  { key: "instance_id", propertyLabel: "Associated instance", getValue: (e) => e.instance_id },
+];
+
+const VPC_FILTERS: AwsPropertyFilterDef<VPCItem>[] = [
+  { key: "id", propertyLabel: "VPC ID", getValue: (v) => v.id },
+  { key: "name", propertyLabel: "Name", getValue: (v) => v.tags?.Name || "" },
+  { key: "cidr_block", propertyLabel: "IPv4 CIDR", getValue: (v) => v.cidr_block },
+  { key: "state", propertyLabel: "State", operators: ["=", "!="], getValue: (v) => v.state },
+];
+
+const SUBNET_FILTERS: AwsPropertyFilterDef<SubnetItem>[] = [
+  { key: "id", propertyLabel: "Subnet ID", getValue: (s) => s.id },
+  { key: "vpc_id", propertyLabel: "VPC ID", getValue: (s) => s.vpc_id },
+  { key: "cidr_block", propertyLabel: "IPv4 CIDR", getValue: (s) => s.cidr_block },
+  { key: "availability_zone", propertyLabel: "Availability Zone", operators: ["=", "!="], getValue: (s) => s.availability_zone },
+  { key: "auto_public_ip", propertyLabel: "Auto public IP", operators: ["=", "!="], getValue: (s) => (s.map_public_ip_on_launch ? "yes" : "no") },
+];
+
+const RTB_FILTERS: AwsPropertyFilterDef<RouteTableItem>[] = [
+  { key: "id", propertyLabel: "Route table ID", getValue: (r) => r.id },
+  { key: "vpc_id", propertyLabel: "VPC ID", getValue: (r) => r.vpc_id },
+  { key: "is_main", propertyLabel: "Main", operators: ["=", "!="], getValue: (r) => (r.is_main ? "yes" : "no") },
+];
+
+const IGW_FILTERS: AwsPropertyFilterDef<IGWItem>[] = [
+  { key: "id", propertyLabel: "Internet gateway ID", getValue: (g) => g.id },
+  { key: "vpc_id", propertyLabel: "VPC ID", getValue: (g) => g.vpc_id },
+  { key: "state", propertyLabel: "State", operators: ["=", "!="], getValue: (g) => (g.vpc_id ? "attached" : "detached") },
+];
+
+const NAT_FILTERS: AwsPropertyFilterDef<NATItem>[] = [
+  { key: "id", propertyLabel: "NAT gateway ID", getValue: (n) => n.id },
+  { key: "vpc_id", propertyLabel: "VPC ID", getValue: (n) => n.vpc_id },
+  { key: "subnet_id", propertyLabel: "Subnet ID", getValue: (n) => n.subnet_id },
+  { key: "private_ip", propertyLabel: "Private IP", getValue: (n) => n.private_ip },
+  { key: "state", propertyLabel: "State", operators: ["=", "!="], getValue: (n) => n.state },
+];
+
+const PEERING_FILTERS: AwsPropertyFilterDef<PeeringItem>[] = [
+  { key: "id", propertyLabel: "Peering ID", getValue: (p) => p.id },
+  { key: "requester_vpc_id", propertyLabel: "Requester VPC", getValue: (p) => p.requester_vpc_id },
+  { key: "accepter_vpc_id", propertyLabel: "Accepter VPC", getValue: (p) => p.accepter_vpc_id },
+  { key: "status", propertyLabel: "Status", operators: ["=", "!="], getValue: (p) => p.status },
+];
+
+const VPCE_FILTERS: AwsPropertyFilterDef<VPCEItem>[] = [
+  { key: "id", propertyLabel: "Endpoint ID", getValue: (v) => v.id },
+  { key: "service_name", propertyLabel: "Service name", getValue: (v) => v.service_name },
+  { key: "type", propertyLabel: "Type", operators: ["=", "!="], getValue: (v) => v.type },
+  { key: "vpc_id", propertyLabel: "VPC ID", getValue: (v) => v.vpc_id },
+  { key: "state", propertyLabel: "State", operators: ["=", "!="], getValue: (v) => v.state },
+];
+
+const NACL_FILTERS: AwsPropertyFilterDef<NACLItem>[] = [
+  { key: "id", propertyLabel: "ACL ID", getValue: (n) => n.id },
+  { key: "vpc_id", propertyLabel: "VPC ID", getValue: (n) => n.vpc_id },
+  { key: "is_default", propertyLabel: "Default", operators: ["=", "!="], getValue: (n) => (n.is_default ? "yes" : "no") },
+];
+
+const FL_FILTERS: AwsPropertyFilterDef<FlowLogItem>[] = [
+  { key: "id", propertyLabel: "Flow log ID", getValue: (fl) => fl.id },
+  { key: "resource_id", propertyLabel: "Resource ID", getValue: (fl) => fl.resource_id },
+  { key: "traffic_type", propertyLabel: "Traffic type", operators: ["=", "!="], getValue: (fl) => fl.traffic_type },
+  { key: "status", propertyLabel: "Status", operators: ["=", "!="], getValue: (fl) => fl.status },
+];
 
 export interface VPCItem { id: string; cidr_block: string; state: string; enable_dns_support?: boolean; enable_dns_hostnames?: boolean; tags?: Record<string, string> }
 export interface SubnetItem { id: string; vpc_id: string; cidr_block: string; availability_zone: string; map_public_ip_on_launch?: boolean; router_ip?: string; dns_ip?: string; tags?: Record<string, string> }
@@ -213,6 +303,7 @@ function buildVpcAndMorePlan(opts: {
 
 export function SecurityGroupsPanel() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
+  useLayoutContentType("table");
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const { data, isLoading, refetch } = useVPCOverview();
@@ -220,12 +311,45 @@ export function SecurityGroupsPanel() {
   const sgs = data?.security_groups ?? [];
   const vpcs = data?.vpcs ?? [];
 
-  const sgCol = useResourceCollection({
-    items: sgs,
-    filterText: (g) => `${g.id} ${g.name} ${g.vpc_id} ${g.description || ""}`,
-  });
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [deleteSgsModal, setDeleteSgsModal] = useState<SGItem[] | null>(null);
   const lastDeepLinkRef = useRef<string | null>(null);
+
+  const sgCols: AwsColumnDef<SGItem>[] = [
+    {
+      id: "id",
+      header: "Security group ID",
+      alwaysVisible: true,
+      sortValue: (g) => g.id,
+      cell: (g) => (
+        <AwsCopyableValue value={g.id} copyLabel={`security group ID ${g.id}`} onFollow={() => { sgCol.setSelectedItems([g]); setSelectedId(g.id); }}>
+          <ResourceLabel type="sg" name={<span className="aws-mono">{g.id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "name", header: "Name", sortValue: (g) => g.name, cell: (g) => g.name },
+    { id: "vpc", header: "VPC ID", sortValue: (g) => g.vpc_id, cell: (g) => <AwsCopyableValue value={g.vpc_id} copyLabel={`VPC ID ${g.vpc_id}`} /> },
+    { id: "in", header: "Inbound", sortValue: (g) => g.ingress?.length || 0, cell: (g) => g.ingress?.length || 0 },
+    { id: "out", header: "Outbound", sortValue: (g) => g.egress?.length || 0, cell: (g) => g.egress?.length || 0 },
+    { id: "desc", header: "Description", sortValue: (g) => g.description || "", cell: (g) => g.description || "—" },
+  ];
+
+  const sgCol = useAwsCollection<SGItem>({
+    items: sgs,
+    columnDefinitions: sgCols,
+    trackBy: "id",
+    storageKey: "vpc.security-groups",
+    selectionType: "multi",
+    filteringProperties: SG_FILTERS,
+    extractTags: (g) => g.tags,
+    freeTextFilter: (g) => `${g.id} ${g.name} ${g.vpc_id} ${g.description || ""}`,
+    filteringPlaceholder: "Find security groups",
+    resetKey: activeRegion,
+    loading: isLoading,
+    emptyTitle: "No security groups",
+    emptySubtitle: "No security groups yet.",
+    tableLabel: "Security groups",
+  });
 
   useEffect(() => {
     const rid = route.resourceId;
@@ -238,8 +362,10 @@ export function SecurityGroupsPanel() {
     const match = sgs.find((g) => g.id === rid || g.name === rid);
     if (match) {
       lastDeepLinkRef.current = key;
+      sgCol.setSelectedItems([match]);
       setSelectedId(match.id);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.resourceId, activeRegion, sgs]);
   const [createOpen, setCreateOpen] = useState(false);
   const [sgName, setSgName] = useState("");
@@ -353,46 +479,58 @@ export function SecurityGroupsPanel() {
   return (
     <SpaceBetween size="l">
       <Table
-        loading={isLoading}
-        selectionType="single"
-        selectedItems={sgs.filter((g) => g.id === selectedId)}
-        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
-        trackBy="id"
-        filter={sgCol.filterControl("Find security groups")}
-        pagination={sgCol.paginationControl()}
-        preferences={sgCol.preferencesControl()}
+        {...sgCol.tableProps}
+        onSelectionChange={({ detail }) => {
+          sgCol.setSelectedItems(detail.selectedItems);
+          setSelectedId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+        }}
         header={
           <Header
-            variant="h1"
-            counter={`(${sgs.length})`}
+            variant="awsui-h1-sticky"
+            counter={sgCol.headerCounter}
+            info={<AwsInfoLink service="vpc" view="security-groups" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => refetch()} />
-                <Button
-                  disabled={!selectedId}
-                  onClick={() => selectedId && run(`Deleted security group ${selectedId}`, () => awsQuery("ec2", "DeleteSecurityGroup", { GroupId: selectedId }))}
+                <Button iconName="refresh" ariaLabel="Refresh security groups" onClick={() => refetch()} />
+                <ButtonDropdown
+                  disabled={sgCol.selectedItems.length === 0}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") {
+                      setDeleteSgsModal([...sgCol.selectedItems]);
+                    }
+                  }}
+                  items={[{ id: "delete", text: "Delete security groups" }]}
                 >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => { setSgVpc(vpcs[0]?.id || ""); setSgName(""); setCreateOpen(true); }}>
                   Create security group
                 </Button>
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Security groups</span></span>
+            Security groups
           </Header>
         }
-        items={sgCol.pageItems}
-        columnDefinitions={[
-          { id: "id", header: "Security group ID", cell: (g) => <Link onFollow={() => setSelectedId(g.id)}><ResourceLabel type="sg" name={<span className="aws-mono">{g.id}</span>} /></Link> },
-          { id: "name", header: "Name", cell: (g) => g.name },
-          { id: "vpc", header: "VPC ID", cell: (g) => <span className="aws-mono">{g.vpc_id}</span> },
-          { id: "in", header: "Inbound", cell: (g) => g.ingress?.length || 0 },
-          { id: "out", header: "Outbound", cell: (g) => g.egress?.length || 0 },
-          { id: "desc", header: "Description", cell: (g) => g.description || "—" },
-        ]}
-        empty={<Box textAlign="center">No security groups yet.</Box>}
+      />
+
+      <AwsConfirmDeleteModal
+        visible={deleteSgsModal !== null}
+        title="Delete security groups"
+        resourceType="security group"
+        resourceNames={(deleteSgsModal ?? []).map((g) => `${g.name} (${g.id})`)}
+        loading={busy}
+        onDismiss={() => setDeleteSgsModal(null)}
+        onConfirm={() => {
+          const list = deleteSgsModal ?? [];
+          void run("Deleted security group(s)", async () => {
+            for (const g of list) {
+              await awsQuery("ec2", "DeleteSecurityGroup", { GroupId: g.id }, activeRegion);
+            }
+            setDeleteSgsModal(null);
+            setSelectedId(null);
+          });
+        }}
       />
 
       <Modal
@@ -505,6 +643,7 @@ export function SecurityGroupsPanel() {
 
 export function ElasticIPsPanel() {
   const { route, activeRegion } = useConsole();
+  useLayoutContentType("table");
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const { data, isLoading, refetch } = useVPCOverview();
@@ -514,11 +653,40 @@ export function ElasticIPsPanel() {
   });
   const eips = data?.elastic_ips ?? [];
   const instances = (instQ.data?.instances ?? []).filter((i) => i.state !== "terminated");
-  const eipCol = useResourceCollection({
+  const eipCols: AwsColumnDef<EIPItem>[] = [
+    {
+      id: "alloc",
+      header: "Allocation ID",
+      alwaysVisible: true,
+      sortValue: (e) => e.allocation_id,
+      cell: (e) => (
+        <AwsCopyableValue value={e.allocation_id} copyLabel={`allocation ID ${e.allocation_id}`}>
+          <ResourceLabel type="eip" name={<span className="aws-mono">{e.allocation_id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "ip", header: "Public IPv4", sortValue: (e) => e.public_ip, cell: (e) => <AwsCopyableValue value={e.public_ip} copyLabel={`public IP ${e.public_ip}`} /> },
+    { id: "inst", header: "Instance ID", sortValue: (e) => e.instance_id || "", cell: (e) => <AwsCopyableValue value={e.instance_id} copyLabel="Instance ID" /> },
+    { id: "assoc", header: "Association ID", sortValue: (e) => e.association_id || "", cell: (e) => <AwsCopyableValue value={e.association_id} copyLabel="Association ID" /> },
+  ];
+  const eipCol = useAwsCollection<EIPItem>({
     items: eips,
-    filterText: (e) => `${e.allocation_id} ${e.public_ip} ${e.instance_id || ""}`,
+    columnDefinitions: eipCols,
+    trackBy: "allocation_id",
+    storageKey: "vpc.eips",
+    selectionType: "multi",
+    filteringProperties: EIP_FILTERS,
+    extractTags: (e) => e.tags,
+    freeTextFilter: (e) => `${e.allocation_id} ${e.public_ip} ${e.instance_id || ""}`,
+    filteringPlaceholder: "Find Elastic IPs",
+    resetKey: activeRegion,
+    loading: isLoading,
+    emptyTitle: "No Elastic IPs",
+    emptySubtitle: "No Elastic IPs allocated.",
+    tableLabel: "Elastic IPs",
   });
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [releaseModal, setReleaseModal] = useState<EIPItem[] | null>(null);
   const lastDeepLinkRef = useRef<string | null>(null);
   useEffect(() => {
     const rid = route.resourceId;
@@ -531,8 +699,10 @@ export function ElasticIPsPanel() {
     const match = eips.find((e) => e.allocation_id === rid || e.public_ip === rid);
     if (match) {
       lastDeepLinkRef.current = key;
+      eipCol.setSelectedItems([match]);
       setSelectedId(match.allocation_id);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.resourceId, activeRegion, eips]);
   const [assocOpen, setAssocOpen] = useState(false);
   const [targetInst, setTargetInst] = useState("");
@@ -556,58 +726,70 @@ export function ElasticIPsPanel() {
   return (
     <SpaceBetween size="l">
       <Table
-        loading={isLoading}
-        selectionType="single"
-        selectedItems={selectedEip ? [selectedEip] : []}
-        onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.allocation_id || null)}
-        trackBy="allocation_id"
-        filter={eipCol.filterControl("Find Elastic IPs")}
-        pagination={eipCol.paginationControl()}
-        preferences={eipCol.preferencesControl()}
+        {...eipCol.tableProps}
+        onSelectionChange={({ detail }) => {
+          eipCol.setSelectedItems(detail.selectedItems);
+          setSelectedId(detail.selectedItems.length === 1 ? detail.selectedItems[0].allocation_id : null);
+        }}
         header={
           <Header
-            variant="h1"
-            counter={`(${eips.length})`}
+            variant="awsui-h1-sticky"
+            counter={eipCol.headerCounter}
+            info={<AwsInfoLink service="vpc" view="eips" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => refetch()} />
-                <Button
-                  disabled={!selectedEip || Boolean(selectedEip.instance_id)}
-                  onClick={() => { setTargetInst(instances[0]?.id || ""); setAssocOpen(true); }}
+                <Button iconName="refresh" ariaLabel="Refresh Elastic IPs" onClick={() => refetch()} />
+                <ButtonDropdown
+                  disabled={eipCol.selectedItems.length === 0}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "associate" && selectedEip && !selectedEip.instance_id) {
+                      setTargetInst(instances[0]?.id || "");
+                      setAssocOpen(true);
+                    }
+                    if (detail.id === "disassociate" && selectedEip?.association_id) {
+                      void run("Disassociated Elastic IP", () => awsQuery("ec2", "DisassociateAddress", { AssociationId: selectedEip.association_id }, activeRegion));
+                    }
+                    if (detail.id === "release") {
+                      setReleaseModal([...eipCol.selectedItems]);
+                    }
+                  }}
+                  items={[
+                    { id: "associate", text: "Associate Elastic IP", disabled: !selectedEip || Boolean(selectedEip.instance_id) },
+                    { id: "disassociate", text: "Disassociate Elastic IP", disabled: !selectedEip || !selectedEip.association_id },
+                    { id: "release", text: "Release Elastic IP" },
+                  ]}
                 >
-                  Associate
-                </Button>
-                <Button
-                  disabled={!selectedEip || !selectedEip.association_id}
-                  loading={busy}
-                  onClick={() => selectedEip?.association_id && run("Disassociated Elastic IP", () => awsQuery("ec2", "DisassociateAddress", { AssociationId: selectedEip.association_id }, activeRegion))}
-                >
-                  Disassociate
-                </Button>
-                <Button
-                  disabled={!selectedId}
-                  loading={busy}
-                  onClick={() => selectedId && run("Released Elastic IP", () => awsQuery("ec2", "ReleaseAddress", { AllocationId: selectedId }, activeRegion))}
-                >
-                  Release
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" loading={busy} onClick={() => run("Allocated Elastic IP", () => awsQuery("ec2", "AllocateAddress", {}, activeRegion))}>
                   Allocate Elastic IP
                 </Button>
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Elastic IPs</span></span>
+            Elastic IPs
           </Header>
         }
-        items={eipCol.pageItems}
-        columnDefinitions={[
-          { id: "alloc", header: "Allocation ID", cell: (e) => <ResourceLabel type="eip" name={<span className="aws-mono">{e.allocation_id}</span>} /> },
-          { id: "ip", header: "Public IPv4", cell: (e) => <span className="aws-mono">{e.public_ip}</span> },
-          { id: "inst", header: "Instance ID", cell: (e) => e.instance_id || "—" },
-          { id: "assoc", header: "Association ID", cell: (e) => <span className="aws-mono">{e.association_id || "—"}</span> },
-        ]}
-        empty={<Box textAlign="center">No Elastic IPs allocated.</Box>}
+      />
+
+      <AwsConfirmDeleteModal
+        visible={releaseModal !== null}
+        title="Release Elastic IPs"
+        resourceType="Elastic IP"
+        resourceNames={(releaseModal ?? []).map((e) => `${e.public_ip} (${e.allocation_id})`)}
+        confirmLabel="Release"
+        loading={busy}
+        onDismiss={() => setReleaseModal(null)}
+        onConfirm={() => {
+          const list = releaseModal ?? [];
+          void run("Released Elastic IP(s)", async () => {
+            for (const e of list) {
+              await awsQuery("ec2", "ReleaseAddress", { AllocationId: e.allocation_id }, activeRegion);
+            }
+            setReleaseModal(null);
+            setSelectedId(null);
+          });
+        }}
       />
 
       <Modal
@@ -674,44 +856,299 @@ export function VPCPage() {
   const transitGateways = tgwQ.data?.transit_gateways ?? [];
   const tgwAttachments = tgwQ.data?.attachments ?? [];
 
-  const vpcCol = useResourceCollection({
+  const vpcCols: AwsColumnDef<VPCItem>[] = [
+    {
+      id: "id",
+      header: "VPC ID",
+      alwaysVisible: true,
+      sortValue: (v) => v.id,
+      cell: (v) => (
+        <AwsCopyableValue value={v.id} copyLabel={`VPC ID ${v.id}`} onFollow={() => { vpcCol.setSelectedItems([v]); setSelectedId(v.id); }}>
+          <ResourceLabel type="vpc" name={<span className="aws-mono">{v.id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "name", header: "Name", sortValue: (v) => v.tags?.Name || "", cell: (v) => v.tags?.Name || "—" },
+    { id: "cidr", header: "IPv4 CIDR", sortValue: (v) => v.cidr_block, cell: (v) => <AwsCopyableValue value={v.cidr_block} copyLabel={`CIDR ${v.cidr_block}`} /> },
+    { id: "state", header: "State", sortValue: (v) => v.state, cell: (v) => <StatusIndicator type="success">{v.state}</StatusIndicator> },
+  ];
+  const subCols: AwsColumnDef<SubnetItem>[] = [
+    {
+      id: "id",
+      header: "Subnet ID",
+      alwaysVisible: true,
+      sortValue: (s) => s.id,
+      cell: (s) => (
+        <AwsCopyableValue value={s.id} copyLabel={`subnet ID ${s.id}`} onFollow={() => { subCol.setSelectedItems([s]); setSelectedId(s.id); }}>
+          <ResourceLabel type="subnet" name={<span className="aws-mono">{s.id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "vpc", header: "VPC ID", sortValue: (s) => s.vpc_id, cell: (s) => <AwsCopyableValue value={s.vpc_id} copyLabel="VPC ID" /> },
+    { id: "cidr", header: "IPv4 CIDR", sortValue: (s) => s.cidr_block, cell: (s) => <AwsCopyableValue value={s.cidr_block} copyLabel="CIDR" /> },
+    { id: "az", header: "AZ", sortValue: (s) => s.availability_zone, cell: (s) => s.availability_zone },
+    { id: "pub", header: "Auto public IP", sortValue: (s) => (s.map_public_ip_on_launch ? 1 : 0), cell: (s) => (s.map_public_ip_on_launch ? "Yes" : "No") },
+  ];
+  const rtbCols: AwsColumnDef<RouteTableItem>[] = [
+    {
+      id: "id",
+      header: "Route table ID",
+      alwaysVisible: true,
+      sortValue: (r) => r.id,
+      cell: (r) => (
+        <AwsCopyableValue value={r.id} copyLabel={`route table ID ${r.id}`} onFollow={() => { rtbCol.setSelectedItems([r]); setSelectedId(r.id); }}>
+          <ResourceLabel type="route-table" name={<span className="aws-mono">{r.id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "vpc", header: "VPC ID", sortValue: (r) => r.vpc_id, cell: (r) => <AwsCopyableValue value={r.vpc_id} copyLabel="VPC ID" /> },
+    { id: "main", header: "Main", sortValue: (r) => (r.is_main ? 1 : 0), cell: (r) => (r.is_main ? "Yes" : "No") },
+    { id: "routes", header: "Routes", sortValue: (r) => r.routes?.length || 0, cell: (r) => r.routes?.length || 0 },
+    { id: "subs", header: "Subnets", sortValue: (r) => r.subnet_ids?.length || 0, cell: (r) => r.subnet_ids?.length || 0 },
+  ];
+  const igwCols: AwsColumnDef<IGWItem>[] = [
+    {
+      id: "id",
+      header: "Internet gateway ID",
+      alwaysVisible: true,
+      sortValue: (g) => g.id,
+      cell: (g) => (
+        <AwsCopyableValue value={g.id} copyLabel={`IGW ID ${g.id}`}>
+          <ResourceLabel type="igw" name={<span className="aws-mono">{g.id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "state", header: "State", sortValue: (g) => (g.vpc_id ? "attached" : "detached"), cell: (g) => <StatusIndicator type={g.vpc_id ? "success" : "stopped"}>{g.vpc_id ? "Attached" : "Detached"}</StatusIndicator> },
+    { id: "vpc", header: "VPC ID", sortValue: (g) => g.vpc_id || "", cell: (g) => <AwsCopyableValue value={g.vpc_id} copyLabel="VPC ID" /> },
+  ];
+  const natCols: AwsColumnDef<NATItem>[] = [
+    {
+      id: "id",
+      header: "NAT gateway ID",
+      alwaysVisible: true,
+      sortValue: (n) => n.id,
+      cell: (n) => (
+        <AwsCopyableValue value={n.id} copyLabel={`NAT ID ${n.id}`}>
+          <ResourceLabel type="nat" name={<span className="aws-mono">{n.id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "vpc", header: "VPC ID", sortValue: (n) => n.vpc_id, cell: (n) => <AwsCopyableValue value={n.vpc_id} copyLabel="VPC ID" /> },
+    { id: "sub", header: "Subnet ID", sortValue: (n) => n.subnet_id, cell: (n) => <AwsCopyableValue value={n.subnet_id} copyLabel="Subnet ID" /> },
+    { id: "ip", header: "Private IP", sortValue: (n) => n.private_ip, cell: (n) => <AwsCopyableValue value={n.private_ip} copyLabel="Private IP" /> },
+    { id: "state", header: "State", sortValue: (n) => n.state, cell: (n) => <StatusIndicator type="success">{n.state}</StatusIndicator> },
+  ];
+  const peerCols: AwsColumnDef<PeeringItem>[] = [
+    {
+      id: "id",
+      header: "Peering ID",
+      alwaysVisible: true,
+      sortValue: (p) => p.id,
+      cell: (p) => (
+        <AwsCopyableValue value={p.id} copyLabel={`peering ID ${p.id}`}>
+          <ResourceLabel type="peering" name={<span className="aws-mono">{p.id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "req", header: "Requester VPC", sortValue: (p) => p.requester_vpc_id, cell: (p) => <AwsCopyableValue value={p.requester_vpc_id} copyLabel="Requester VPC" /> },
+    { id: "acc", header: "Accepter VPC", sortValue: (p) => p.accepter_vpc_id, cell: (p) => <AwsCopyableValue value={p.accepter_vpc_id} copyLabel="Accepter VPC" /> },
+    { id: "st", header: "Status", sortValue: (p) => p.status, cell: (p) => <StatusIndicator type={p.status === "active" ? "success" : "pending"}>{p.status}</StatusIndicator> },
+  ];
+  const vpceCols: AwsColumnDef<VPCEItem>[] = [
+    {
+      id: "id",
+      header: "Endpoint ID",
+      alwaysVisible: true,
+      sortValue: (v) => v.id,
+      cell: (v) => (
+        <AwsCopyableValue value={v.id} copyLabel={`endpoint ID ${v.id}`} onFollow={() => { vpceCol.setSelectedItems([v]); setSelectedId(v.id); }}>
+          <ResourceLabel type="vpce" name={<span className="aws-mono">{v.id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "svc", header: "Service name", sortValue: (v) => v.service_name, cell: (v) => <span className="aws-mono">{v.service_name}</span> },
+    { id: "type", header: "Type", sortValue: (v) => v.type, cell: (v) => v.type },
+    { id: "vpc", header: "VPC ID", sortValue: (v) => v.vpc_id, cell: (v) => <AwsCopyableValue value={v.vpc_id} copyLabel="VPC ID" /> },
+    { id: "ip", header: "ENI IP", sortValue: (v) => v.eni_ip || "", cell: (v) => <AwsCopyableValue value={v.eni_ip} copyLabel="ENI IP" /> },
+    { id: "state", header: "State", sortValue: (v) => v.state, cell: (v) => <StatusIndicator type="success">{v.state}</StatusIndicator> },
+  ];
+  const naclCols: AwsColumnDef<NACLItem>[] = [
+    {
+      id: "id",
+      header: "ACL ID",
+      alwaysVisible: true,
+      sortValue: (a) => a.id,
+      cell: (a) => (
+        <AwsCopyableValue value={a.id} copyLabel={`ACL ID ${a.id}`} onFollow={() => { naclCol.setSelectedItems([a]); setSelectedId(a.id); }}>
+          <ResourceLabel type="nacl" name={<span className="aws-mono">{a.id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "vpc", header: "VPC ID", sortValue: (a) => a.vpc_id, cell: (a) => <AwsCopyableValue value={a.vpc_id} copyLabel="VPC ID" /> },
+    { id: "def", header: "Default", sortValue: (a) => (a.is_default ? 1 : 0), cell: (a) => (a.is_default ? "Yes" : "No") },
+    { id: "entries", header: "Rules", sortValue: (a) => a.entries?.length || 0, cell: (a) => a.entries?.length || 0 },
+    { id: "subs", header: "Subnets", sortValue: (a) => a.subnet_ids?.length || 0, cell: (a) => a.subnet_ids?.length || 0 },
+  ];
+  const flCols: AwsColumnDef<FlowLogItem>[] = [
+    { id: "id", header: "Flow log ID", alwaysVisible: true, sortValue: (fl) => fl.id, cell: (fl) => <AwsCopyableValue value={fl.id} copyLabel={`flow log ID ${fl.id}`} /> },
+    { id: "res", header: "Resource ID", sortValue: (fl) => fl.resource_id, cell: (fl) => <AwsCopyableValue value={fl.resource_id} copyLabel="Resource ID" /> },
+    { id: "type", header: "Traffic type", sortValue: (fl) => fl.traffic_type, cell: (fl) => fl.traffic_type },
+    { id: "lg", header: "Destination", sortValue: (fl) => fl.log_group_name || fl.log_destination || "", cell: (fl) => <span className="aws-mono">{fl.log_group_name || fl.log_destination || "—"}</span> },
+    { id: "st", header: "Status", sortValue: (fl) => fl.status, cell: (fl) => <StatusIndicator type="success">{fl.status}</StatusIndicator> },
+  ];
+
+  const vpcCol = useAwsCollection<VPCItem>({
     items: vpcs,
-    filterText: (v) => `${v.id} ${v.tags?.Name || ""} ${v.cidr_block} ${v.state}`,
+    columnDefinitions: vpcCols,
+    trackBy: "id",
+    storageKey: "vpc.vpcs",
+    selectionType: "multi",
+    filteringProperties: VPC_FILTERS,
+    extractTags: (v) => v.tags,
+    freeTextFilter: (v) => `${v.id} ${v.tags?.Name || ""} ${v.cidr_block} ${v.state}`,
+    filteringPlaceholder: "Find VPCs",
+    resetKey: `${activeRegion}-${view}`,
+    loading: isLoading,
+    emptyTitle: "No VPCs",
+    emptySubtitle: "No VPCs yet.",
+    tableLabel: "Your VPCs",
   });
-  const subCol = useResourceCollection({
+  const subCol = useAwsCollection<SubnetItem>({
     items: subnets,
-    filterText: (s) => `${s.id} ${s.tags?.Name || ""} ${s.vpc_id} ${s.cidr_block} ${s.availability_zone}`,
+    columnDefinitions: subCols,
+    trackBy: "id",
+    storageKey: "vpc.subnets",
+    selectionType: "multi",
+    filteringProperties: SUBNET_FILTERS,
+    extractTags: (s) => s.tags,
+    freeTextFilter: (s) => `${s.id} ${s.tags?.Name || ""} ${s.vpc_id} ${s.cidr_block} ${s.availability_zone}`,
+    filteringPlaceholder: "Find subnets",
+    resetKey: `${activeRegion}-${view}`,
+    loading: isLoading,
+    emptyTitle: "No subnets",
+    emptySubtitle: "No subnets yet.",
+    tableLabel: "Subnets",
   });
-  const rtbCol = useResourceCollection({
+  const rtbCol = useAwsCollection<RouteTableItem>({
     items: rtbs,
-    filterText: (r) => `${r.id} ${r.tags?.Name || ""} ${r.vpc_id}`,
+    columnDefinitions: rtbCols,
+    trackBy: "id",
+    storageKey: "vpc.route-tables",
+    selectionType: "multi",
+    filteringProperties: RTB_FILTERS,
+    extractTags: (r) => r.tags,
+    freeTextFilter: (r) => `${r.id} ${r.tags?.Name || ""} ${r.vpc_id}`,
+    filteringPlaceholder: "Find route tables",
+    resetKey: `${activeRegion}-${view}`,
+    loading: isLoading,
+    emptyTitle: "No route tables",
+    emptySubtitle: "No route tables yet.",
+    tableLabel: "Route tables",
   });
-  const igwCol = useResourceCollection({
+  const igwCol = useAwsCollection<IGWItem>({
     items: igws,
-    filterText: (g) => `${g.id} ${g.vpc_id || ""}`,
+    columnDefinitions: igwCols,
+    trackBy: "id",
+    storageKey: "vpc.igws",
+    selectionType: "multi",
+    filteringProperties: IGW_FILTERS,
+    extractTags: (g) => g.tags,
+    freeTextFilter: (g) => `${g.id} ${g.vpc_id || ""}`,
+    filteringPlaceholder: "Find internet gateways",
+    resetKey: `${activeRegion}-${view}`,
+    loading: isLoading,
+    emptyTitle: "No internet gateways",
+    emptySubtitle: "No internet gateways yet.",
+    tableLabel: "Internet gateways",
   });
-  const natCol = useResourceCollection({
+  const natCol = useAwsCollection<NATItem>({
     items: nats,
-    filterText: (n) => `${n.id} ${n.vpc_id} ${n.subnet_id} ${n.private_ip} ${n.state}`,
+    columnDefinitions: natCols,
+    trackBy: "id",
+    storageKey: "vpc.nats",
+    selectionType: "multi",
+    filteringProperties: NAT_FILTERS,
+    extractTags: (n) => n.tags,
+    freeTextFilter: (n) => `${n.id} ${n.vpc_id} ${n.subnet_id} ${n.private_ip} ${n.state}`,
+    filteringPlaceholder: "Find NAT gateways",
+    resetKey: `${activeRegion}-${view}`,
+    loading: isLoading,
+    emptyTitle: "No NAT gateways",
+    emptySubtitle: "No NAT gateways yet.",
+    tableLabel: "NAT gateways",
   });
-  const peerCol = useResourceCollection({
+  const peerCol = useAwsCollection<PeeringItem>({
     items: peerings,
-    filterText: (p) => `${p.id} ${p.requester_vpc_id} ${p.accepter_vpc_id} ${p.status}`,
+    columnDefinitions: peerCols,
+    trackBy: "id",
+    storageKey: "vpc.peerings",
+    selectionType: "multi",
+    filteringProperties: PEERING_FILTERS,
+    extractTags: (p) => p.tags,
+    freeTextFilter: (p) => `${p.id} ${p.requester_vpc_id} ${p.accepter_vpc_id} ${p.status}`,
+    filteringPlaceholder: "Find peering connections",
+    resetKey: `${activeRegion}-${view}`,
+    loading: isLoading,
+    emptyTitle: "No peering connections",
+    emptySubtitle: "No peering connections yet.",
+    tableLabel: "Peering connections",
   });
-  const vpceCol = useResourceCollection({
+  const vpceCol = useAwsCollection<VPCEItem>({
     items: vpces,
-    filterText: (v) => `${v.id} ${v.service_name} ${v.type} ${v.vpc_id} ${v.eni_ip || ""} ${v.state}`,
+    columnDefinitions: vpceCols,
+    trackBy: "id",
+    storageKey: "vpc.endpoints",
+    selectionType: "multi",
+    filteringProperties: VPCE_FILTERS,
+    extractTags: (v) => v.tags,
+    freeTextFilter: (v) => `${v.id} ${v.service_name} ${v.type} ${v.vpc_id} ${v.eni_ip || ""} ${v.state}`,
+    filteringPlaceholder: "Find VPC endpoints",
+    resetKey: `${activeRegion}-${view}`,
+    loading: isLoading,
+    emptyTitle: "No VPC endpoints",
+    emptySubtitle: "No VPC endpoints yet.",
+    tableLabel: "VPC Endpoints",
   });
-  const naclCol = useResourceCollection({
+  const naclCol = useAwsCollection<NACLItem>({
     items: nacls,
-    filterText: (a) => `${a.id} ${a.vpc_id}`,
+    columnDefinitions: naclCols,
+    trackBy: "id",
+    storageKey: "vpc.nacls",
+    selectionType: "multi",
+    filteringProperties: NACL_FILTERS,
+    extractTags: (a) => a.tags,
+    freeTextFilter: (a) => `${a.id} ${a.vpc_id}`,
+    filteringPlaceholder: "Find network ACLs",
+    resetKey: `${activeRegion}-${view}`,
+    loading: isLoading,
+    emptyTitle: "No network ACLs",
+    emptySubtitle: "No network ACLs yet.",
+    tableLabel: "Network ACLs",
   });
-  const flCol = useResourceCollection({
+  const flCol = useAwsCollection<FlowLogItem>({
     items: flowLogs,
-    filterText: (fl) => `${fl.id} ${fl.resource_id} ${fl.traffic_type} ${fl.log_group_name || ""}`,
+    columnDefinitions: flCols,
+    trackBy: "id",
+    storageKey: "vpc.flow-logs",
+    selectionType: "multi",
+    filteringProperties: FL_FILTERS,
+    extractTags: (fl) => fl.tags,
+    freeTextFilter: (fl) => `${fl.id} ${fl.resource_id} ${fl.traffic_type} ${fl.log_group_name || ""}`,
+    filteringPlaceholder: "Find flow logs",
+    resetKey: `${activeRegion}-${view}`,
+    loading: isLoading,
+    emptyTitle: "No flow logs",
+    emptySubtitle: "No VPC Flow Logs configured.",
+    tableLabel: "Flow Logs",
   });
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    title: string;
+    resourceType: string;
+    names: string[];
+    onConfirm: () => Promise<void>;
+  } | null>(null);
   const lastDeepLinkRef = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -1243,10 +1680,17 @@ export function VPCPage() {
 
   return (
     <SpaceBetween size="l">
+      <VpcContentTypeMarker type={view === "dashboard" ? "default" : "table"} />
       <AccessDeniedAlert error={error} errors={data?.errors} />
       {view === "dashboard" && (
         <>
-          <Header variant="h1" actions={<Button iconName="refresh" onClick={() => refetch()}>Refresh</Button>}><span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>VPC Dashboard</span></span></Header>
+          <Header
+            variant="h1"
+            info={<AwsInfoLink service="vpc" view="dashboard" />}
+            actions={<Button iconName="refresh" onClick={() => refetch()}>Refresh</Button>}
+          >
+            <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>VPC Dashboard</span></span>
+          </Header>
           <Container header={<Header variant="h2">Resources by region ({activeRegion})</Header>}>
             <ColumnLayout columns={4} variant="text-grid">
               <div><Box variant="awsui-key-label">VPCs</Box><Link fontSize="heading-xl" onFollow={() => navigate("vpc", "vpcs")}>{vpcs.length}</Link></div>
@@ -1264,22 +1708,38 @@ export function VPCPage() {
 
       {view === "vpcs" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={vpcs.filter((v) => v.id === selectedId)}
-          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
-          filter={vpcCol.filterControl("Find VPCs")}
-          pagination={vpcCol.paginationControl()}
-          preferences={vpcCol.preferencesControl()}
+          {...vpcCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            vpcCol.setSelectedItems(detail.selectedItems);
+            setSelectedId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${vpcs.length})`}
+              variant="awsui-h1-sticky"
+              counter={vpcCol.headerCounter}
+              info={<AwsInfoLink service="vpc" view="vpcs" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => refetch()} />
-                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted VPC", () => awsQuery("ec2", "DeleteVpc", { VpcId: selectedId }))}>Delete</Button>
+                  <Button iconName="refresh" ariaLabel="Refresh VPCs" onClick={() => refetch()} />
+                  <ButtonDropdown
+                    disabled={vpcCol.selectedItems.length === 0}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        const list = [...vpcCol.selectedItems];
+                        setDeleteConfirm({
+                          title: "Delete VPCs",
+                          resourceType: "VPC",
+                          names: list.map((v) => v.id),
+                          onConfirm: async () => {
+                            for (const v of list) await awsQuery("ec2", "DeleteVpc", { VpcId: v.id });
+                          },
+                        });
+                      }
+                    }}
+                    items={[{ id: "delete", text: "Delete VPC" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button
                     variant="primary"
                     onClick={() => {
@@ -1299,336 +1759,409 @@ export function VPCPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Your VPCs</span></span>
+              Your VPCs
             </Header>
           }
-          items={vpcCol.pageItems}
-          columnDefinitions={[
-            { id: "id", header: "VPC ID", cell: (v) => <Link onFollow={() => setSelectedId(v.id)}><ResourceLabel type="vpc" name={<span className="aws-mono">{v.id}</span>} /></Link> },
-            { id: "name", header: "Name", cell: (v) => v.tags?.Name || "—" },
-            { id: "cidr", header: "IPv4 CIDR", cell: (v) => <span className="aws-mono">{v.cidr_block}</span> },
-            { id: "state", header: "State", cell: (v) => <StatusIndicator type="success">{v.state}</StatusIndicator> },
-          ]}
-          empty={<Box textAlign="center">No VPCs yet.</Box>}
         />
       )}
 
       {view === "subnets" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={subnets.filter((s) => s.id === selectedId)}
-          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
-          filter={subCol.filterControl("Find subnets")}
-          pagination={subCol.paginationControl()}
-          preferences={subCol.preferencesControl()}
+          {...subCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            subCol.setSelectedItems(detail.selectedItems);
+            setSelectedId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${subnets.length})`}
+              variant="awsui-h1-sticky"
+              counter={subCol.headerCounter}
+              info={<AwsInfoLink service="vpc" view="subnets" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted subnet", () => awsQuery("ec2", "DeleteSubnet", { SubnetId: selectedId }))}>Delete</Button>
+                  <Button iconName="refresh" ariaLabel="Refresh subnets" onClick={() => refetch()} />
+                  <ButtonDropdown
+                    disabled={subCol.selectedItems.length === 0}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        const list = [...subCol.selectedItems];
+                        setDeleteConfirm({
+                          title: "Delete subnets",
+                          resourceType: "subnet",
+                          names: list.map((s) => s.id),
+                          onConfirm: async () => {
+                            for (const s of list) await awsQuery("ec2", "DeleteSubnet", { SubnetId: s.id });
+                          },
+                        });
+                      }
+                    }}
+                    items={[{ id: "delete", text: "Delete subnet" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setSubCidr("10.0.1.0/24"); setSubAz(`${activeRegion}a`); setModal("subnet"); }}>Create subnet</Button>
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Subnets</span></span>
+              Subnets
             </Header>
           }
-          items={subCol.pageItems}
-          columnDefinitions={[
-            { id: "id", header: "Subnet ID", cell: (s) => <Link onFollow={() => setSelectedId(s.id)}><ResourceLabel type="subnet" name={<span className="aws-mono">{s.id}</span>} /></Link> },
-            { id: "vpc", header: "VPC ID", cell: (s) => <span className="aws-mono">{s.vpc_id}</span> },
-            { id: "cidr", header: "IPv4 CIDR", cell: (s) => <span className="aws-mono">{s.cidr_block}</span> },
-            { id: "az", header: "AZ", cell: (s) => s.availability_zone },
-            { id: "pub", header: "Auto public IP", cell: (s) => s.map_public_ip_on_launch ? "Yes" : "No" },
-          ]}
-          empty={<Box textAlign="center">No subnets yet.</Box>}
         />
       )}
 
       {view === "route-tables" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={rtbs.filter((r) => r.id === selectedId)}
-          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
-          filter={rtbCol.filterControl("Find route tables")}
-          pagination={rtbCol.paginationControl()}
-          preferences={rtbCol.preferencesControl()}
+          {...rtbCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            rtbCol.setSelectedItems(detail.selectedItems);
+            setSelectedId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${rtbs.length})`}
+              variant="awsui-h1-sticky"
+              counter={rtbCol.headerCounter}
+              info={<AwsInfoLink service="vpc" view="route-tables" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted route table", () => awsQuery("ec2", "DeleteRouteTable", { RouteTableId: selectedId }))}>Delete</Button>
+                  <Button iconName="refresh" ariaLabel="Refresh route tables" onClick={() => refetch()} />
+                  <ButtonDropdown
+                    disabled={rtbCol.selectedItems.length === 0}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        const list = [...rtbCol.selectedItems];
+                        setDeleteConfirm({
+                          title: "Delete route tables",
+                          resourceType: "route table",
+                          names: list.map((r) => r.id),
+                          onConfirm: async () => {
+                            for (const r of list) await awsQuery("ec2", "DeleteRouteTable", { RouteTableId: r.id });
+                          },
+                        });
+                      }
+                    }}
+                    items={[{ id: "delete", text: "Delete route table" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setModal("rtb"); }}>Create route table</Button>
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Route tables</span></span>
+              Route tables
             </Header>
           }
-          items={rtbCol.pageItems}
-          columnDefinitions={[
-            { id: "id", header: "Route table ID", cell: (r) => <Link onFollow={() => setSelectedId(r.id)}><ResourceLabel type="route-table" name={<span className="aws-mono">{r.id}</span>} /></Link> },
-            { id: "vpc", header: "VPC ID", cell: (r) => <span className="aws-mono">{r.vpc_id}</span> },
-            { id: "main", header: "Main", cell: (r) => r.is_main ? "Yes" : "No" },
-            { id: "routes", header: "Routes", cell: (r) => r.routes?.length || 0 },
-            { id: "subs", header: "Subnets", cell: (r) => r.subnet_ids?.length || 0 },
-          ]}
         />
       )}
 
       {view === "igws" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={igws.filter((g) => g.id === selectedId)}
-          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
-          filter={igwCol.filterControl("Find internet gateways")}
-          pagination={igwCol.paginationControl()}
-          preferences={igwCol.preferencesControl()}
+          {...igwCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            igwCol.setSelectedItems(detail.selectedItems);
+            setSelectedId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${igws.length})`}
+              variant="awsui-h1-sticky"
+              counter={igwCol.headerCounter}
+              info={<AwsInfoLink service="vpc" view="igws" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button
-                    disabled={!selectedId || Boolean(igws.find((g) => g.id === selectedId)?.vpc_id)}
-                    onClick={() => { setIgwAttachVpc(vpcs[0]?.id || ""); setModal("attach-igw"); }}
-                  >
-                    Attach to VPC
-                  </Button>
-                  <Button
-                    disabled={!selectedId || !igws.find((g) => g.id === selectedId)?.vpc_id}
-                    onClick={() => {
-                      const g = igws.find((x) => x.id === selectedId);
-                      if (g?.vpc_id) run("Detached IGW", () => awsQuery("ec2", "DetachInternetGateway", { InternetGatewayId: g.id, VpcId: g.vpc_id }));
+                  <Button iconName="refresh" ariaLabel="Refresh internet gateways" onClick={() => refetch()} />
+                  <ButtonDropdown
+                    disabled={igwCol.selectedItems.length === 0}
+                    onItemClick={({ detail }) => {
+                      const single = igwCol.selectedItems.length === 1 ? igwCol.selectedItems[0] : null;
+                      if (detail.id === "attach" && single && !single.vpc_id) {
+                        setSelectedId(single.id);
+                        setIgwAttachVpc(vpcs[0]?.id || "");
+                        setModal("attach-igw");
+                      }
+                      if (detail.id === "detach" && single?.vpc_id) {
+                        void run("Detached IGW", () => awsQuery("ec2", "DetachInternetGateway", { InternetGatewayId: single.id, VpcId: single.vpc_id }));
+                      }
+                      if (detail.id === "delete") {
+                        const list = [...igwCol.selectedItems];
+                        setDeleteConfirm({
+                          title: "Delete internet gateways",
+                          resourceType: "internet gateway",
+                          names: list.map((g) => g.id),
+                          onConfirm: async () => {
+                            for (const g of list) await awsQuery("ec2", "DeleteInternetGateway", { InternetGatewayId: g.id });
+                          },
+                        });
+                      }
                     }}
+                    items={[
+                      { id: "attach", text: "Attach to VPC", disabled: igwCol.selectedItems.length !== 1 || Boolean(igwCol.selectedItems[0]?.vpc_id) },
+                      { id: "detach", text: "Detach from VPC", disabled: igwCol.selectedItems.length !== 1 || !igwCol.selectedItems[0]?.vpc_id },
+                      { id: "delete", text: "Delete internet gateway" },
+                    ]}
                   >
-                    Detach
-                  </Button>
-                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted IGW", () => awsQuery("ec2", "DeleteInternetGateway", { InternetGatewayId: selectedId }))}>Delete</Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => run("Created Internet gateway", () => awsQuery("ec2", "CreateInternetGateway"))}>Create internet gateway</Button>
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Internet gateways</span></span>
+              Internet gateways
             </Header>
           }
-          items={igwCol.pageItems}
-          columnDefinitions={[
-            { id: "id", header: "Internet gateway ID", cell: (g) => <ResourceLabel type="igw" name={<span className="aws-mono">{g.id}</span>} /> },
-            { id: "state", header: "State", cell: (g) => <StatusIndicator type={g.vpc_id ? "success" : "stopped"}>{g.vpc_id ? "Attached" : "Detached"}</StatusIndicator> },
-            { id: "vpc", header: "VPC ID", cell: (g) => g.vpc_id || "—" },
-          ]}
-          empty={<Box textAlign="center">No internet gateways yet.</Box>}
         />
       )}
 
       {view === "nats" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={nats.filter((n) => n.id === selectedId)}
-          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
-          filter={natCol.filterControl("Find NAT gateways")}
-          pagination={natCol.paginationControl()}
-          preferences={natCol.preferencesControl()}
+          {...natCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            natCol.setSelectedItems(detail.selectedItems);
+            setSelectedId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${nats.length})`}
+              variant="awsui-h1-sticky"
+              counter={natCol.headerCounter}
+              info={<AwsInfoLink service="vpc" view="nats" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted NAT gateway", () => awsQuery("ec2", "DeleteNatGateway", { NatGatewayId: selectedId }))}>Delete</Button>
+                  <Button iconName="refresh" ariaLabel="Refresh NAT gateways" onClick={() => refetch()} />
+                  <ButtonDropdown
+                    disabled={natCol.selectedItems.length === 0}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        const list = [...natCol.selectedItems];
+                        setDeleteConfirm({
+                          title: "Delete NAT gateways",
+                          resourceType: "NAT gateway",
+                          names: list.map((n) => n.id),
+                          onConfirm: async () => {
+                            for (const n of list) await awsQuery("ec2", "DeleteNatGateway", { NatGatewayId: n.id });
+                          },
+                        });
+                      }
+                    }}
+                    items={[{ id: "delete", text: "Delete NAT gateway" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setNatVpc(""); setNatSubnet(subnets[0]?.id || ""); setModal("nat"); }}>Create NAT gateway</Button>
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>NAT gateways</span></span>
+              NAT gateways
             </Header>
           }
-          items={natCol.pageItems}
-          columnDefinitions={[
-            { id: "id", header: "NAT gateway ID", cell: (n) => <ResourceLabel type="nat" name={<span className="aws-mono">{n.id}</span>} /> },
-            { id: "vpc", header: "VPC ID", cell: (n) => n.vpc_id },
-            { id: "sub", header: "Subnet ID", cell: (n) => n.subnet_id },
-            { id: "ip", header: "Private IP", cell: (n) => n.private_ip },
-            { id: "state", header: "State", cell: (n) => <StatusIndicator type="success">{n.state}</StatusIndicator> },
-          ]}
-          empty={<Box textAlign="center">No NAT gateways yet.</Box>}
         />
       )}
 
       {view === "peerings" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={peerings.filter((p) => p.id === selectedId)}
-          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
-          filter={peerCol.filterControl("Find peering connections")}
-          pagination={peerCol.paginationControl()}
-          preferences={peerCol.preferencesControl()}
+          {...peerCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            peerCol.setSelectedItems(detail.selectedItems);
+            setSelectedId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${peerings.length})`}
+              variant="awsui-h1-sticky"
+              counter={peerCol.headerCounter}
+              info={<AwsInfoLink service="vpc" view="peerings" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button
-                    disabled={!selectedId || peerings.find((p) => p.id === selectedId)?.status === "active"}
-                    onClick={() => selectedId && run("Accepted peering connection", () => awsQuery("ec2", "AcceptVpcPeeringConnection", { VpcPeeringConnectionId: selectedId }))}
+                  <Button iconName="refresh" ariaLabel="Refresh peering connections" onClick={() => refetch()} />
+                  <ButtonDropdown
+                    disabled={peerCol.selectedItems.length === 0}
+                    onItemClick={({ detail }) => {
+                      const single = peerCol.selectedItems.length === 1 ? peerCol.selectedItems[0] : null;
+                      if (detail.id === "accept" && single && single.status !== "active") {
+                        void run("Accepted peering connection", () => awsQuery("ec2", "AcceptVpcPeeringConnection", { VpcPeeringConnectionId: single.id }));
+                      }
+                      if (detail.id === "delete") {
+                        const list = [...peerCol.selectedItems];
+                        setDeleteConfirm({
+                          title: "Delete peering connections",
+                          resourceType: "peering connection",
+                          names: list.map((p) => p.id),
+                          onConfirm: async () => {
+                            for (const p of list) await awsQuery("ec2", "DeleteVpcPeeringConnection", { VpcPeeringConnectionId: p.id });
+                          },
+                        });
+                      }
+                    }}
+                    items={[
+                      { id: "accept", text: "Accept request", disabled: peerCol.selectedItems.length !== 1 || peerCol.selectedItems[0]?.status === "active" },
+                      { id: "delete", text: "Delete peering connection" },
+                    ]}
                   >
-                    Accept request
-                  </Button>
-                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted peering", () => awsQuery("ec2", "DeleteVpcPeeringConnection", { VpcPeeringConnectionId: selectedId }))}>Delete</Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setPeerTargetVpc(vpcs[1]?.id || vpcs[0]?.id || ""); setModal("peering"); }}>Create peering connection</Button>
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Peering connections</span></span>
+              Peering connections
             </Header>
           }
-          items={peerCol.pageItems}
-          columnDefinitions={[
-            { id: "id", header: "Peering ID", cell: (p) => <ResourceLabel type="peering" name={<span className="aws-mono">{p.id}</span>} /> },
-            { id: "req", header: "Requester VPC", cell: (p) => p.requester_vpc_id },
-            { id: "acc", header: "Accepter VPC", cell: (p) => p.accepter_vpc_id },
-            { id: "st", header: "Status", cell: (p) => <StatusIndicator type={p.status === "active" ? "success" : "pending"}>{p.status}</StatusIndicator> },
-          ]}
-          empty={<Box textAlign="center">No peering connections yet.</Box>}
         />
       )}
 
       {view === "endpoints" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={vpces.filter((v) => v.id === selectedId)}
-          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
-          filter={vpceCol.filterControl("Find VPC endpoints")}
-          pagination={vpceCol.paginationControl()}
-          preferences={vpceCol.preferencesControl()}
+          {...vpceCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            vpceCol.setSelectedItems(detail.selectedItems);
+            setSelectedId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${vpces.length})`}
+              variant="awsui-h1-sticky"
+              counter={vpceCol.headerCounter}
+              info={<AwsInfoLink service="vpc" view="endpoints" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button
-                    disabled={!selectedId}
-                    onClick={() => selectedId && run("Deleted VPC endpoint", () => awsQuery("ec2", "DeleteVpcEndpoints", { "VpcEndpointId.1": selectedId }))}
+                  <Button iconName="refresh" ariaLabel="Refresh VPC endpoints" onClick={() => refetch()} />
+                  <ButtonDropdown
+                    disabled={vpceCol.selectedItems.length === 0}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        const list = [...vpceCol.selectedItems];
+                        setDeleteConfirm({
+                          title: "Delete VPC endpoints",
+                          resourceType: "VPC endpoint",
+                          names: list.map((v) => v.id),
+                          onConfirm: async () => {
+                            const params: Record<string, string> = {};
+                            list.forEach((v, i) => { params[`VpcEndpointId.${i + 1}`] = v.id; });
+                            await awsQuery("ec2", "DeleteVpcEndpoints", params);
+                          },
+                        });
+                      }
+                    }}
+                    items={[{ id: "delete", text: "Delete VPC endpoints" }]}
                   >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setVpceType("Gateway"); setVpceRtbIds([]); setVpceSubIds([]); setVpceSgIds([]); setVpceSvc(`com.amazonaws.${activeRegion}.s3`); setVpcePolicy(DEFAULT_VPCE_POLICY); setModal("vpce"); }}>
                     Create endpoint
                   </Button>
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="vpce" size="md" /><span>VPC Endpoints</span></span>
+              VPC Endpoints
             </Header>
           }
-          items={vpceCol.pageItems}
-          columnDefinitions={[
-            { id: "id", header: "Endpoint ID", cell: (v) => <Link onFollow={() => setSelectedId(v.id)}><ResourceLabel type="vpce" name={<span className="aws-mono">{v.id}</span>} /></Link> },
-            { id: "svc", header: "Service name", cell: (v) => <span className="aws-mono">{v.service_name}</span> },
-            { id: "type", header: "Type", cell: (v) => v.type },
-            { id: "vpc", header: "VPC ID", cell: (v) => v.vpc_id },
-            { id: "ip", header: "ENI IP", cell: (v) => v.eni_ip || "—" },
-            { id: "state", header: "State", cell: (v) => <StatusIndicator type="success">{v.state}</StatusIndicator> },
-          ]}
-          empty={<Box textAlign="center">No VPC endpoints yet.</Box>}
         />
       )}
 
       {view === "nacls" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={nacls.filter((n) => n.id === selectedId)}
-          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
-          filter={naclCol.filterControl("Find network ACLs")}
-          pagination={naclCol.paginationControl()}
-          preferences={naclCol.preferencesControl()}
+          {...naclCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            naclCol.setSelectedItems(detail.selectedItems);
+            setSelectedId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${nacls.length})`}
+              variant="awsui-h1-sticky"
+              counter={naclCol.headerCounter}
+              info={<AwsInfoLink service="vpc" view="nacls" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted NACL", () => awsQuery("ec2", "DeleteNetworkAcl", { NetworkAclId: selectedId }))}>Delete</Button>
+                  <Button iconName="refresh" ariaLabel="Refresh network ACLs" onClick={() => refetch()} />
+                  <ButtonDropdown
+                    disabled={naclCol.selectedItems.length === 0}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        const list = [...naclCol.selectedItems];
+                        setDeleteConfirm({
+                          title: "Delete network ACLs",
+                          resourceType: "network ACL",
+                          names: list.map((n) => n.id),
+                          onConfirm: async () => {
+                            for (const n of list) await awsQuery("ec2", "DeleteNetworkAcl", { NetworkAclId: n.id });
+                          },
+                        });
+                      }
+                    }}
+                    items={[{ id: "delete", text: "Delete network ACL" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setParentVpc(vpcs[0]?.id || ""); setModal("nacl"); }}>Create network ACL</Button>
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Network ACLs (stateless)</span></span>
+              Network ACLs
             </Header>
           }
-          items={naclCol.pageItems}
-          columnDefinitions={[
-            { id: "id", header: "ACL ID", cell: (a) => <Link onFollow={() => setSelectedId(a.id)}><ResourceLabel type="nacl" name={<span className="aws-mono">{a.id}</span>} /></Link> },
-            { id: "vpc", header: "VPC ID", cell: (a) => a.vpc_id },
-            { id: "def", header: "Default", cell: (a) => a.is_default ? "Yes" : "No" },
-            { id: "entries", header: "Rules", cell: (a) => a.entries?.length || 0 },
-            { id: "subs", header: "Subnets", cell: (a) => a.subnet_ids?.length || 0 },
-          ]}
         />
       )}
 
       {view === "flow-logs" && (
         <Table
-          loading={isLoading}
-          selectionType="single"
-          selectedItems={flowLogs.filter((fl) => fl.id === selectedId)}
-          onSelectionChange={({ detail }) => setSelectedId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
-          filter={flCol.filterControl("Find flow logs")}
-          pagination={flCol.paginationControl()}
-          preferences={flCol.preferencesControl()}
+          {...flCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            flCol.setSelectedItems(detail.selectedItems);
+            setSelectedId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${flowLogs.length})`}
+              variant="awsui-h1-sticky"
+              counter={flCol.headerCounter}
+              info={<AwsInfoLink service="vpc" view="flow-logs" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => refetch()} />
-                  <Button disabled={!selectedId} onClick={() => selectedId && run("Deleted flow log", () => awsQuery("ec2", "DeleteFlowLogs", { "FlowLogId.1": selectedId }, activeRegion))}>
-                    Delete
-                  </Button>
+                  <Button iconName="refresh" ariaLabel="Refresh flow logs" onClick={() => refetch()} />
+                  <ButtonDropdown
+                    disabled={flCol.selectedItems.length === 0}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        const list = [...flCol.selectedItems];
+                        setDeleteConfirm({
+                          title: "Delete flow logs",
+                          resourceType: "flow log",
+                          names: list.map((fl) => fl.id),
+                          onConfirm: async () => {
+                            const params: Record<string, string> = {};
+                            list.forEach((fl, i) => { params[`FlowLogId.${i + 1}`] = fl.id; });
+                            await awsQuery("ec2", "DeleteFlowLogs", params, activeRegion);
+                          },
+                        });
+                      }
+                    }}
+                    items={[{ id: "delete", text: "Delete flow logs" }]}
+                  >
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setFlResType("VPC"); setFlResId(vpcs[0]?.id || ""); setModal("flowlog"); }}>
                     Create flow log
                   </Button>
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>Flow Logs</span></span>
+              Flow Logs
             </Header>
           }
-          items={flCol.pageItems}
-          columnDefinitions={[
-            { id: "id", header: "Flow log ID", cell: (fl) => <span className="aws-mono">{fl.id}</span> },
-            { id: "res", header: "Resource ID", cell: (fl) => <span className="aws-mono">{fl.resource_id}</span> },
-            { id: "type", header: "Traffic type", cell: (fl) => fl.traffic_type },
-            { id: "lg", header: "Destination", cell: (fl) => <span className="aws-mono">{fl.log_group_name || fl.log_destination || "—"}</span> },
-            { id: "st", header: "Status", cell: (fl) => <StatusIndicator type="success">{fl.status}</StatusIndicator> },
-          ]}
-          empty={<Box textAlign="center">No VPC Flow Logs configured.</Box>}
         />
       )}
+
+      <AwsConfirmDeleteModal
+        visible={deleteConfirm !== null}
+        title={deleteConfirm?.title || "Delete resources"}
+        resourceType={deleteConfirm?.resourceType || "resource"}
+        resourceNames={deleteConfirm?.names || []}
+        loading={busy}
+        onDismiss={() => setDeleteConfirm(null)}
+        onConfirm={() => {
+          if (!deleteConfirm) return;
+          const target = deleteConfirm;
+          void run(target.title, async () => {
+            await target.onConfirm();
+            setDeleteConfirm(null);
+            setSelectedId(null);
+          });
+        }}
+      />
 
       {/* Generic Create Modals */}
       <Modal

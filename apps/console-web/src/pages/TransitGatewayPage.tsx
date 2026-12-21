@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -24,13 +25,43 @@ import {
   type TGWSummary,
 } from "../api";
 import { awsQuery } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+  type AwsPropertyFilterDef,
+} from "../components/aws";
+import { ResourceLabel } from "../components/ResourceTable";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { useVPCOverview } from "./VPCPage";
+
+const TGW_FILTERS: AwsPropertyFilterDef<TGWSummary>[] = [
+  { key: "id", propertyLabel: "Transit gateway ID", getValue: (t) => t.id },
+  { key: "description", propertyLabel: "Description", getValue: (t) => t.description },
+  { key: "state", propertyLabel: "State", operators: ["=", "!="], getValue: (t) => t.state },
+  { key: "asn", propertyLabel: "Amazon side ASN", operators: ["=", "!=", ">", "<"], getValue: (t) => t.amazonSideAsn ?? 64512 },
+];
+
+const ATT_FILTERS: AwsPropertyFilterDef<TGWAttachment>[] = [
+  { key: "id", propertyLabel: "Attachment ID", getValue: (a) => a.id },
+  { key: "tgw", propertyLabel: "Transit gateway ID", getValue: (a) => a.transitGatewayId },
+  { key: "vpc", propertyLabel: "VPC ID", getValue: (a) => a.vpcId },
+  { key: "state", propertyLabel: "State", operators: ["=", "!="], getValue: (a) => a.state },
+];
+
+const TGW_RTB_FILTERS: AwsPropertyFilterDef<TGWRouteTable>[] = [
+  { key: "id", propertyLabel: "Route table ID", getValue: (r) => r.id },
+  { key: "tgw", propertyLabel: "Transit gateway ID", getValue: (r) => r.transitGatewayId },
+  { key: "state", propertyLabel: "State", operators: ["=", "!="], getValue: (r) => r.state },
+  { key: "defa", propertyLabel: "Default association", operators: ["=", "!="], getValue: (r) => (r.defaultAssociation ? "yes" : "no") },
+  { key: "defp", propertyLabel: "Default propagation", operators: ["=", "!="], getValue: (r) => (r.defaultPropagation ? "yes" : "no") },
+];
 
 export function TransitGatewayPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
+  useLayoutContentType("table");
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view =
@@ -52,25 +83,125 @@ export function TransitGatewayPage() {
   const vpcs = vpcQ.data?.vpcs ?? [];
   const subnets = vpcQ.data?.subnets ?? [];
 
-  const tgwCol = useResourceCollection({
+  const tgwCols: AwsColumnDef<TGWSummary>[] = [
+    {
+      id: "id",
+      header: "Transit gateway ID",
+      alwaysVisible: true,
+      sortValue: (t) => t.id,
+      cell: (t) => (
+        <AwsCopyableValue value={t.id} copyLabel={`TGW ID ${t.id}`}>
+          <ResourceLabel type="tgw" name={<span className="aws-mono">{t.id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "state", header: "State", sortValue: (t) => t.state, cell: (t) => <StatusIndicator type={t.state === "available" ? "success" : "info"}>{t.state}</StatusIndicator> },
+    { id: "asn", header: "Amazon side ASN", sortValue: (t) => t.amazonSideAsn ?? 64512, cell: (t) => String(t.amazonSideAsn ?? 64512) },
+    { id: "rtb", header: "Default route table", sortValue: (t) => t.defaultRouteTableId || "", cell: (t) => <AwsCopyableValue value={t.defaultRouteTableId} copyLabel="Default route table" /> },
+    { id: "desc", header: "Description", sortValue: (t) => t.description || "", cell: (t) => t.description || "—" },
+  ];
+
+  const attCols: AwsColumnDef<TGWAttachment>[] = [
+    {
+      id: "id",
+      header: "Attachment ID",
+      alwaysVisible: true,
+      sortValue: (a) => a.id,
+      cell: (a) => (
+        <AwsCopyableValue value={a.id} copyLabel={`attachment ID ${a.id}`}>
+          <ResourceLabel type="tgw-attachment" name={<span className="aws-mono">{a.id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "tgw", header: "Transit gateway ID", sortValue: (a) => a.transitGatewayId, cell: (a) => <AwsCopyableValue value={a.transitGatewayId} copyLabel="TGW ID" /> },
+    { id: "vpc", header: "VPC ID", sortValue: (a) => a.vpcId, cell: (a) => <AwsCopyableValue value={a.vpcId} copyLabel="VPC ID"><ResourceLabel type="vpc" name={<span className="aws-mono">{a.vpcId}</span>} /></AwsCopyableValue> },
+    { id: "subs", header: "Subnets", sortValue: (a) => (a.subnetIds ?? []).join(","), cell: (a) => <span className="aws-mono">{(a.subnetIds ?? []).join(", ") || "—"}</span> },
+    { id: "state", header: "State", sortValue: (a) => a.state, cell: (a) => <StatusIndicator type={a.state === "available" ? "success" : "info"}>{a.state}</StatusIndicator> },
+  ];
+
+  const rtbCols: AwsColumnDef<TGWRouteTable>[] = [
+    {
+      id: "id",
+      header: "Route table ID",
+      alwaysVisible: true,
+      sortValue: (r) => r.id,
+      cell: (r) => (
+        <AwsCopyableValue
+          value={r.id}
+          copyLabel={`TGW route table ID ${r.id}`}
+          onFollow={() => {
+            rtbCol.setSelectedItems([r]);
+            setSelectedRtbId(r.id);
+            lastRtbRef.current = null;
+            setPanelOpenNonce((n) => n + 1);
+          }}
+        >
+          <ResourceLabel type="tgw-rtb" name={<span className="aws-mono">{r.id}</span>} />
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "tgw", header: "Transit gateway ID", sortValue: (r) => r.transitGatewayId, cell: (r) => <AwsCopyableValue value={r.transitGatewayId} copyLabel="TGW ID" /> },
+    { id: "defa", header: "Default association", sortValue: (r) => (r.defaultAssociation ? 1 : 0), cell: (r) => (r.defaultAssociation ? "Yes" : "No") },
+    { id: "defp", header: "Default propagation", sortValue: (r) => (r.defaultPropagation ? 1 : 0), cell: (r) => (r.defaultPropagation ? "Yes" : "No") },
+    { id: "cnt", header: "Routes", sortValue: (r) => r.routes?.length ?? 0, cell: (r) => String(r.routes?.length ?? 0) },
+    { id: "state", header: "State", sortValue: (r) => r.state, cell: (r) => <StatusIndicator type={r.state === "available" ? "success" : "info"}>{r.state}</StatusIndicator> },
+  ];
+
+  const tgwCol = useAwsCollection<TGWSummary>({
     items: tgws,
-    filterText: (t) => `${t.id} ${t.description || ""} ${t.state}`,
+    columnDefinitions: tgwCols,
+    trackBy: "id",
+    storageKey: "tgw.gateways",
+    selectionType: "multi",
+    filteringProperties: TGW_FILTERS,
+    freeTextFilter: (t) => `${t.id} ${t.description || ""} ${t.state}`,
+    filteringPlaceholder: "Find transit gateways",
     resetKey: `${activeRegion}-${view}`,
+    loading: q.isLoading,
+    emptyTitle: "No transit gateways",
+    emptySubtitle: `No transit gateways in ${activeRegion}.`,
+    tableLabel: "Transit gateways",
   });
-  const attCol = useResourceCollection({
+  const attCol = useAwsCollection<TGWAttachment>({
     items: attachments,
-    filterText: (a) => `${a.id} ${a.transitGatewayId} ${a.vpcId}`,
+    columnDefinitions: attCols,
+    trackBy: "id",
+    storageKey: "tgw.attachments",
+    selectionType: "multi",
+    filteringProperties: ATT_FILTERS,
+    freeTextFilter: (a) => `${a.id} ${a.transitGatewayId} ${a.vpcId}`,
+    filteringPlaceholder: "Find attachments",
     resetKey: `${activeRegion}-${view}`,
+    loading: q.isLoading,
+    emptyTitle: "No attachments",
+    emptySubtitle: "No VPC attachments yet.",
+    tableLabel: "Transit gateway attachments",
   });
-  const rtbCol = useResourceCollection({
+  const rtbCol = useAwsCollection<TGWRouteTable>({
     items: routeTables,
-    filterText: (r) => `${r.id} ${r.transitGatewayId}`,
+    columnDefinitions: rtbCols,
+    trackBy: "id",
+    storageKey: "tgw.route-tables",
+    selectionType: "multi",
+    filteringProperties: TGW_RTB_FILTERS,
+    freeTextFilter: (r) => `${r.id} ${r.transitGatewayId}`,
+    filteringPlaceholder: "Find route tables",
     resetKey: `${activeRegion}-${view}`,
+    loading: q.isLoading,
+    emptyTitle: "No route tables",
+    emptySubtitle: "No Transit Gateway route tables.",
+    tableLabel: "Transit gateway route tables",
   });
 
   const [selectedTgwId, setSelectedTgwId] = useState<string | null>(null);
   const [selectedAttId, setSelectedAttId] = useState<string | null>(null);
   const [selectedRtbId, setSelectedRtbId] = useState<string | null>(null);
+  const [deleteModal, setDeleteModal] = useState<{
+    title: string;
+    resourceType: string;
+    names: string[];
+    onConfirm: () => Promise<void>;
+  } | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
@@ -355,35 +486,40 @@ export function TransitGatewayPage() {
       <SpaceBetween size="l">
         {banners}
         <Table<TGWAttachment>
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={selectedAtt ? attachments.filter((a) => a.id === selectedAtt.id) : []}
-          onSelectionChange={({ detail }) => setSelectedAttId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
+          {...attCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            attCol.setSelectedItems(detail.selectedItems);
+            setSelectedAttId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${attCol.filteredItems.length}/${attachments.length})`}
+              variant="awsui-h1-sticky"
+              counter={attCol.headerCounter}
+              info={<AwsInfoLink service="transitgateway" view="attachments" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button
-                    disabled={!selectedAtt || busy}
-                    onClick={() =>
-                      selectedAtt &&
-                      run(`Deleted attachment ${selectedAtt.id}`, async () => {
-                        await awsQuery(
-                          "ec2",
-                          "DeleteTransitGatewayVpcAttachment",
-                          { TransitGatewayAttachmentId: selectedAtt.id },
-                          activeRegion,
-                        );
-                        setSelectedAttId(null);
-                      })
-                    }
+                  <Button iconName="refresh" ariaLabel="Refresh attachments" onClick={() => q.refetch()} />
+                  <ButtonDropdown
+                    disabled={attCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        const list = [...attCol.selectedItems];
+                        setDeleteModal({
+                          title: "Delete VPC attachments",
+                          resourceType: "attachment",
+                          names: list.map((a) => a.id),
+                          onConfirm: async () => {
+                            for (const a of list) {
+                              await awsQuery("ec2", "DeleteTransitGatewayVpcAttachment", { TransitGatewayAttachmentId: a.id }, activeRegion);
+                            }
+                          },
+                        });
+                      }
+                    }}
+                    items={[{ id: "delete", text: "Delete attachment" }]}
                   >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button
                     variant="primary"
                     onClick={() => {
@@ -398,28 +534,27 @@ export function TransitGatewayPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap">
-                <ServiceIcon id="transitgateway" size="md" />
-                <span>Transit gateway attachments</span>
-              </span>
+              Transit gateway attachments
             </Header>
           }
-          filter={attCol.filterControl("Find attachments")}
-          pagination={attCol.paginationControl()}
-          preferences={attCol.preferencesControl()}
-          items={attCol.pageItems}
-          columnDefinitions={[
-            { id: "id", header: "Attachment ID", cell: (a) => <ResourceLabel type="tgw-attachment" name={a.id} /> },
-            { id: "tgw", header: "Transit gateway ID", cell: (a) => <span className="aws-mono">{a.transitGatewayId}</span> },
-            { id: "vpc", header: "VPC ID", cell: (a) => <ResourceLabel type="vpc" name={a.vpcId} /> },
-            { id: "subs", header: "Subnets", cell: (a) => <span className="aws-mono">{(a.subnetIds ?? []).join(", ") || "—"}</span> },
-            {
-              id: "state",
-              header: "State",
-              cell: (a) => <StatusIndicator type={a.state === "available" ? "success" : "info"}>{a.state}</StatusIndicator>,
-            },
-          ]}
-          empty={<Box textAlign="center">No VPC attachments yet.</Box>}
+        />
+
+        <AwsConfirmDeleteModal
+          visible={deleteModal !== null}
+          title={deleteModal?.title || "Delete resources"}
+          resourceType={deleteModal?.resourceType || "resource"}
+          resourceNames={deleteModal?.names || []}
+          loading={busy}
+          onDismiss={() => setDeleteModal(null)}
+          onConfirm={() => {
+            if (!deleteModal) return;
+            const target = deleteModal;
+            void run(target.title, async () => {
+              await target.onConfirm();
+              setDeleteModal(null);
+              setSelectedAttId(null);
+            });
+          }}
         />
 
         <Modal
@@ -490,42 +625,45 @@ export function TransitGatewayPage() {
       <SpaceBetween size="l">
         {banners}
         <Table<TGWRouteTable>
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={selectedRtb ? routeTables.filter((r) => r.id === selectedRtb.id) : []}
+          {...rtbCol.tableProps}
           onSelectionChange={({ detail }) => {
-            const next = detail.selectedItems[0]?.id || null;
+            rtbCol.setSelectedItems(detail.selectedItems);
+            const next = detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null;
             setSelectedRtbId(next);
             if (next) {
               lastRtbRef.current = null;
               setPanelOpenNonce((n) => n + 1);
             }
           }}
-          trackBy="id"
           header={
             <Header
-              variant="h1"
-              counter={`(${rtbCol.filteredItems.length}/${routeTables.length})`}
+              variant="awsui-h1-sticky"
+              counter={rtbCol.headerCounter}
+              info={<AwsInfoLink service="transitgateway" view="route-tables" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button
-                    disabled={!selectedRtb || busy}
-                    onClick={() =>
-                      selectedRtb &&
-                      run(`Deleted route table ${selectedRtb.id}`, async () => {
-                        await awsQuery(
-                          "ec2",
-                          "DeleteTransitGatewayRouteTable",
-                          { TransitGatewayRouteTableId: selectedRtb.id },
-                          activeRegion,
-                        );
-                        setSelectedRtbId(null);
-                      })
-                    }
+                  <Button iconName="refresh" ariaLabel="Refresh route tables" onClick={() => q.refetch()} />
+                  <ButtonDropdown
+                    disabled={rtbCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        const list = [...rtbCol.selectedItems];
+                        setDeleteModal({
+                          title: "Delete route tables",
+                          resourceType: "route table",
+                          names: list.map((r) => r.id),
+                          onConfirm: async () => {
+                            for (const r of list) {
+                              await awsQuery("ec2", "DeleteTransitGatewayRouteTable", { TransitGatewayRouteTableId: r.id }, activeRegion);
+                            }
+                          },
+                        });
+                      }
+                    }}
+                    items={[{ id: "delete", text: "Delete route table" }]}
                   >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button
                     variant="primary"
                     onClick={() => {
@@ -538,46 +676,27 @@ export function TransitGatewayPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap">
-                <ServiceIcon id="transitgateway" size="md" />
-                <span>Transit gateway route tables</span>
-              </span>
+              Transit gateway route tables
             </Header>
           }
-          filter={rtbCol.filterControl("Find route tables")}
-          pagination={rtbCol.paginationControl()}
-          preferences={rtbCol.preferencesControl()}
-          items={rtbCol.pageItems}
-          columnDefinitions={[
-            {
-              id: "id",
-              header: "Route table ID",
-              cell: (r) => (
-                <ResourceLabel type="tgw-rtb">
-                  <Link
-                    onFollow={(ev) => {
-                      ev.preventDefault();
-                      setSelectedRtbId(r.id);
-                      lastRtbRef.current = null;
-                      setPanelOpenNonce((n) => n + 1);
-                    }}
-                  >
-                    {r.id}
-                  </Link>
-                </ResourceLabel>
-              ),
-            },
-            { id: "tgw", header: "Transit gateway ID", cell: (r) => <span className="aws-mono">{r.transitGatewayId}</span> },
-            { id: "defa", header: "Default association", cell: (r) => (r.defaultAssociation ? "Yes" : "No") },
-            { id: "defp", header: "Default propagation", cell: (r) => (r.defaultPropagation ? "Yes" : "No") },
-            { id: "cnt", header: "Routes", cell: (r) => String(r.routes?.length ?? 0) },
-            {
-              id: "state",
-              header: "State",
-              cell: (r) => <StatusIndicator type={r.state === "available" ? "success" : "info"}>{r.state}</StatusIndicator>,
-            },
-          ]}
-          empty={<Box textAlign="center">No Transit Gateway route tables.</Box>}
+        />
+
+        <AwsConfirmDeleteModal
+          visible={deleteModal !== null}
+          title={deleteModal?.title || "Delete resources"}
+          resourceType={deleteModal?.resourceType || "resource"}
+          resourceNames={deleteModal?.names || []}
+          loading={busy}
+          onDismiss={() => setDeleteModal(null)}
+          onConfirm={() => {
+            if (!deleteModal) return;
+            const target = deleteModal;
+            void run(target.title, async () => {
+              await target.onConfirm();
+              setDeleteModal(null);
+              setSelectedRtbId(null);
+            });
+          }}
         />
 
         <Modal
@@ -677,31 +796,41 @@ export function TransitGatewayPage() {
     <SpaceBetween size="l">
       {banners}
       <Table<TGWSummary>
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={selectedTgw ? tgws.filter((t) => t.id === selectedTgw.id) : []}
-        onSelectionChange={({ detail }) => setSelectedTgwId(detail.selectedItems[0]?.id || null)}
-        trackBy="id"
+        {...tgwCol.tableProps}
+        onSelectionChange={({ detail }) => {
+          tgwCol.setSelectedItems(detail.selectedItems);
+          setSelectedTgwId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+        }}
         header={
           <Header
-            variant="h1"
-            counter={`(${tgwCol.filteredItems.length}/${tgws.length})`}
+            variant="awsui-h1-sticky"
+            counter={tgwCol.headerCounter}
+            info={<AwsInfoLink service="transitgateway" view="gateways" />}
             description="Hub-and-spoke L3 routing connecting multiple VPCs with real route table propagation and blackholes."
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button
-                  disabled={!selectedTgw || busy}
-                  onClick={() =>
-                    selectedTgw &&
-                    run(`Deleted transit gateway ${selectedTgw.id}`, async () => {
-                      await awsQuery("ec2", "DeleteTransitGateway", { TransitGatewayId: selectedTgw.id }, activeRegion);
-                      setSelectedTgwId(null);
-                    })
-                  }
+                <Button iconName="refresh" ariaLabel="Refresh transit gateways" onClick={() => q.refetch()} />
+                <ButtonDropdown
+                  disabled={tgwCol.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") {
+                      const list = [...tgwCol.selectedItems];
+                      setDeleteModal({
+                        title: "Delete transit gateways",
+                        resourceType: "transit gateway",
+                        names: list.map((t) => t.id),
+                        onConfirm: async () => {
+                          for (const t of list) {
+                            await awsQuery("ec2", "DeleteTransitGateway", { TransitGatewayId: t.id }, activeRegion);
+                          }
+                        },
+                      });
+                    }
+                  }}
+                  items={[{ id: "delete", text: "Delete transit gateway" }]}
                 >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button
                   variant="primary"
                   onClick={() => {
@@ -715,28 +844,27 @@ export function TransitGatewayPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap">
-              <ServiceIcon id="transitgateway" size="md" />
-              <span>Transit gateways</span>
-            </span>
+            Transit gateways
           </Header>
         }
-        filter={tgwCol.filterControl("Find transit gateways")}
-        pagination={tgwCol.paginationControl()}
-        preferences={tgwCol.preferencesControl()}
-        items={tgwCol.pageItems}
-        columnDefinitions={[
-          { id: "id", header: "Transit gateway ID", cell: (t) => <ResourceLabel type="tgw" name={t.id} /> },
-          {
-            id: "state",
-            header: "State",
-            cell: (t) => <StatusIndicator type={t.state === "available" ? "success" : "info"}>{t.state}</StatusIndicator>,
-          },
-          { id: "asn", header: "Amazon side ASN", cell: (t) => String(t.amazonSideAsn ?? 64512) },
-          { id: "rtb", header: "Default route table", cell: (t) => <span className="aws-mono">{t.defaultRouteTableId || "—"}</span> },
-          { id: "desc", header: "Description", cell: (t) => t.description || "—" },
-        ]}
-        empty={<Box textAlign="center">No transit gateways in {activeRegion}.</Box>}
+      />
+
+      <AwsConfirmDeleteModal
+        visible={deleteModal !== null}
+        title={deleteModal?.title || "Delete resources"}
+        resourceType={deleteModal?.resourceType || "resource"}
+        resourceNames={deleteModal?.names || []}
+        loading={busy}
+        onDismiss={() => setDeleteModal(null)}
+        onConfirm={() => {
+          if (!deleteModal) return;
+          const target = deleteModal;
+          void run(target.title, async () => {
+            await target.onConfirm();
+            setDeleteModal(null);
+            setSelectedTgwId(null);
+          });
+        }}
       />
 
       <Modal
