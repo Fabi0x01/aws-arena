@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -22,8 +23,14 @@ import {
   fetchKinesisStreamDetail,
 } from "../api";
 import { awsJson, base64ToUtf8, utf8ToBase64 } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 function FirehoseView() {
@@ -43,12 +50,45 @@ function FirehoseView() {
   const streams = fhQ.data?.streams ?? [];
   const buckets = s3Q.data?.buckets ?? [];
   const roles = iamQ.data?.roles ?? [];
-  const col = useResourceCollection({
-    items: streams,
-    filterText: (s) => `${s.DeliveryStreamName || ""} ${s.DeliveryStreamStatus || ""} ${s.DeliveryStreamType || ""}`,
+  type FhRow = { DeliveryStreamName?: string; DeliveryStreamStatus?: string; DeliveryStreamType?: string; DeliveryStreamARN?: string };
+  const selectFhRef = useRef<((items: readonly FhRow[]) => void) | null>(null);
+  const [deleteFhModal, setDeleteFhModal] = useState<FhRow[] | null>(null);
+  const fhColumns = useMemo<AwsColumnDef<FhRow>[]>(
+    () => [
+      { id: "name", header: "Delivery stream name", alwaysVisible: true, sortValue: (s) => s.DeliveryStreamName || "", cell: (s) => <ResourceLabel type="stream"><Link onFollow={() => selectFhRef.current?.([s])}>{s.DeliveryStreamName}</Link></ResourceLabel> },
+      { id: "type", header: "Type", sortValue: (s) => s.DeliveryStreamType || "DirectPut", cell: (s) => s.DeliveryStreamType || "DirectPut" },
+      { id: "st", header: "Status", sortValue: (s) => s.DeliveryStreamStatus || "ACTIVE", cell: (s) => <StatusIndicator type="success">{s.DeliveryStreamStatus || "ACTIVE"}</StatusIndicator> },
+    ],
+    [],
+  );
+  const col = useAwsCollection<FhRow>({
+    items: streams as FhRow[],
+    columnDefinitions: fhColumns,
+    trackBy: (s) => s.DeliveryStreamName || "",
+    storageKey: "kinesis.firehose",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter delivery streams",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Delivery stream name", getValue: (s) => s.DeliveryStreamName },
+      { key: "type", propertyLabel: "Type", getValue: (s) => s.DeliveryStreamType || "DirectPut" },
+      { key: "status", propertyLabel: "Status", getValue: (s) => s.DeliveryStreamStatus || "ACTIVE" },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: fhQ.isLoading,
+    emptyTitle: "No delivery streams",
+    emptySubtitle: "No Firehose delivery streams yet.",
+    tableLabel: "Firehose delivery streams",
   });
+  selectFhRef.current = col.setSelectedItems;
 
-  const [selectedName, setSelectedName] = useState<string | null>(null);
+  const selectedName = col.selectedItems.length === 1 ? col.selectedItems[0].DeliveryStreamName ?? null : null;
+  const setSelectedName = (n: string | null) => {
+    if (!n) { col.setSelectedItems([]); return; }
+    const found = (streams as FhRow[]).find((s) => s.DeliveryStreamName === n);
+    col.setSelectedItems(found ? [found] : []);
+  };
   const [createOpen, setCreateOpen] = useState(false);
   const [dsName, setDsName] = useState("");
   const [bucketName, setBucketName] = useState("");
@@ -126,31 +166,26 @@ function FirehoseView() {
 
   return (
     <SpaceBetween size="l">
-      <Table
-        loading={fhQ.isLoading}
-        selectionType="single"
-        selectedItems={streams.filter((s) => s.DeliveryStreamName === selectedName)}
-        onSelectionChange={({ detail }) => setSelectedName(detail.selectedItems[0]?.DeliveryStreamName || null)}
-        trackBy="DeliveryStreamName"
+      <Table<FhRow>
+        {...col.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${col.filteredItems.length}/${streams.length})`}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="kinesis" view="firehose" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => fhQ.refetch()} />
-                <Button
-                  disabled={!selectedName}
-                  onClick={() =>
-                    selectedName &&
-                    run("Deleted delivery stream", async () => {
-                      await awsJson("firehose", "Firehose_20150804", "DeleteDeliveryStream", { DeliveryStreamName: selectedName }, "1.1", activeRegion);
-                      setSelectedName(null);
-                    })
-                  }
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteFhModal([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" }]}
                 >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button
                   variant="primary"
                   onClick={() => {
@@ -168,16 +203,26 @@ function FirehoseView() {
             <span className="aws-page-title-wrap"><ServiceIcon id="kinesis" size="md" /><span>Amazon Data Firehose</span></span>
           </Header>
         }
-        filter={col.filterControl("Filter delivery streams")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        items={col.pageItems}
-        columnDefinitions={[
-          { id: "name", header: "Delivery stream name", cell: (s) => <ResourceLabel type="stream"><Link onFollow={() => setSelectedName(s.DeliveryStreamName || null)}>{s.DeliveryStreamName}</Link></ResourceLabel> },
-          { id: "type", header: "Type", cell: (s) => s.DeliveryStreamType || "DirectPut" },
-          { id: "st", header: "Status", cell: (s) => <StatusIndicator type="success">{s.DeliveryStreamStatus || "ACTIVE"}</StatusIndicator> },
-        ]}
-        empty={<Box textAlign="center">No Firehose delivery streams yet.</Box>}
+      />
+      <AwsConfirmDeleteModal
+        visible={deleteFhModal !== null}
+        title={`Delete delivery stream${(deleteFhModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="delivery stream"
+        resourceNames={(deleteFhModal ?? []).map((s) => s.DeliveryStreamName || "")}
+        confirmWord={(deleteFhModal?.length ?? 0) === 1 ? deleteFhModal![0].DeliveryStreamName || "delete" : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteFhModal(null)}
+        onConfirm={async () => {
+          const items = deleteFhModal ?? [];
+          if (items.length === 0) return;
+          await run(`Deleted ${items.length} delivery stream(s)`, async () => {
+            for (const s of items) {
+              if (s.DeliveryStreamName) await awsJson("firehose", "Firehose_20150804", "DeleteDeliveryStream", { DeliveryStreamName: s.DeliveryStreamName }, "1.1", activeRegion);
+            }
+            col.setSelectedItems([]);
+            setDeleteFhModal(null);
+          });
+        }}
       />
 
       <Modal
@@ -242,6 +287,7 @@ function FirehoseView() {
 
 export function KinesisPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
+  useLayoutContentType("table");
   if (route.view === "firehose") return <FirehoseView />;
   return <DataStreamsView activeRegion={activeRegion} setSplitPanel={setSplitPanel} clearSplitPanel={clearSplitPanel} />;
 }
@@ -259,12 +305,34 @@ function DataStreamsView({
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const streams = q.data?.streams ?? [];
-  const col = useResourceCollection({
+  const selectDsRef = useRef<((items: readonly { name: string }[]) => void) | null>(null);
+  const [deleteDsModal, setDeleteDsModal] = useState<Array<{ name: string }> | null>(null);
+  const dsColumns = useMemo<AwsColumnDef<{ name: string }>[]>(
+    () => [{ id: "name", header: "Stream name", alwaysVisible: true, sortValue: (s) => s.name, cell: (s) => <ResourceLabel type="stream"><Link onFollow={() => selectDsRef.current?.([s])}>{s.name}</Link></ResourceLabel> }],
+    [],
+  );
+  const col = useAwsCollection<{ name: string }>({
     items: streams.map((name) => ({ name })),
-    filterText: (s) => s.name,
+    columnDefinitions: dsColumns,
+    trackBy: (s) => s.name,
+    storageKey: "kinesis.streams",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter streams",
+    filteringProperties: [{ key: "name", propertyLabel: "Stream name", getValue: (s) => s.name }],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No streams",
+    emptySubtitle: "No Kinesis streams yet.",
+    tableLabel: "Kinesis data streams",
   });
+  selectDsRef.current = col.setSelectedItems;
 
-  const [selectedName, setSelectedName] = useState<string | null>(null);
+  const selectedName = col.selectedItems.length === 1 ? col.selectedItems[0].name : null;
+  const setSelectedName = (n: string | null) => {
+    col.setSelectedItems(n ? [{ name: n }] : []);
+  };
   const [panelTab, setPanelTab] = useState("shards");
   const [createOpen, setCreateOpen] = useState(false);
   const [streamName, setStreamName] = useState("");
@@ -541,31 +609,27 @@ function DataStreamsView({
 
   return (
     <SpaceBetween size="l">
-      <Table
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={streams.filter((s) => s === selectedName).map((name) => ({ name }))}
-        onSelectionChange={({ detail }) => { setRecords([]); setSelectedName(detail.selectedItems[0]?.name || null); }}
-        trackBy="name"
+      <Table<{ name: string }>
+        {...col.tableProps}
+        stickyHeader={false}
+        onSelectionChange={({ detail }) => { setRecords([]); col.setSelectedItems(detail.selectedItems); }}
         header={
           <Header
             variant="h1"
-            counter={`(${col.filteredItems.length}/${streams.length})`}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="kinesis" view="streams" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button
-                  disabled={!selectedName}
-                  onClick={() =>
-                    selectedName &&
-                    run("Deleted stream", async () => {
-                      await awsJson("kinesis", "Kinesis_20131202", "DeleteStream", { StreamName: selectedName }, "1.1", activeRegion);
-                      setSelectedName(null);
-                    })
-                  }
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteDsModal([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" }]}
                 >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => { setStreamName(""); setCreateOpen(true); }}>Create data stream</Button>
               </SpaceBetween>
             }
@@ -573,12 +637,26 @@ function DataStreamsView({
             <span className="aws-page-title-wrap"><ServiceIcon id="kinesis" size="md" /><span>Data streams</span></span>
           </Header>
         }
-        filter={col.filterControl("Filter streams")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        items={col.pageItems}
-        columnDefinitions={[{ id: "name", header: "Stream name", cell: (s) => <ResourceLabel type="stream"><Link onFollow={() => setSelectedName(s.name)}>{s.name}</Link></ResourceLabel> }]}
-        empty={<Box textAlign="center">No Kinesis streams yet.</Box>}
+      />
+      <AwsConfirmDeleteModal
+        visible={deleteDsModal !== null}
+        title={`Delete data stream${(deleteDsModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="data stream"
+        resourceNames={(deleteDsModal ?? []).map((s) => s.name)}
+        confirmWord={(deleteDsModal?.length ?? 0) === 1 ? deleteDsModal![0].name : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteDsModal(null)}
+        onConfirm={async () => {
+          const items = deleteDsModal ?? [];
+          if (items.length === 0) return;
+          await run(`Deleted ${items.length} data stream(s)`, async () => {
+            for (const s of items) {
+              await awsJson("kinesis", "Kinesis_20131202", "DeleteStream", { StreamName: s.name }, "1.1", activeRegion);
+            }
+            col.setSelectedItems([]);
+            setDeleteDsModal(null);
+          });
+        }}
       />
 
       <Modal

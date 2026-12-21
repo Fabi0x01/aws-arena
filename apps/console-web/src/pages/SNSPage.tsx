@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -16,23 +17,57 @@ import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { fetchDataOverview, fetchSNSTopicDetail } from "../api";
 import { awsQuery } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function SNSPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
+  useLayoutContentType("table");
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const topics = q.data?.topics ?? [];
-  const col = useResourceCollection({
-    items: topics.map((arn) => ({ arn, name: arn.split(":").pop() || arn })),
-    filterText: (t) => `${t.name} ${t.arn}`,
+  type TopicRow = { arn: string; name: string };
+  const topicRows: TopicRow[] = useMemo(() => topics.map((arn) => ({ arn, name: arn.split(":").pop() || arn })), [topics]);
+  const selectTopicRef = useRef<((items: readonly TopicRow[]) => void) | null>(null);
+  const [deleteTopicsModal, setDeleteTopicsModal] = useState<TopicRow[] | null>(null);
+  const columns = useMemo<AwsColumnDef<TopicRow>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (t) => t.name, cell: (t) => <ResourceLabel type="topic"><Link onFollow={() => selectTopicRef.current?.([t])}>{t.name}</Link></ResourceLabel> },
+      { id: "arn", header: "ARN", sortValue: (t) => t.arn, cell: (t) => <AwsCopyableValue value={t.arn} copyLabel="Topic ARN" /> },
+    ],
+    [],
+  );
+  const col = useAwsCollection<TopicRow>({
+    items: topicRows,
+    columnDefinitions: columns,
+    trackBy: (t) => t.arn,
+    storageKey: "sns.topics",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter topics",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Topic name", getValue: (t) => t.name },
+      { key: "arn", propertyLabel: "ARN", getValue: (t) => t.arn },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No topics",
+    emptySubtitle: "No SNS topics yet.",
+    tableLabel: "SNS topics",
   });
+  selectTopicRef.current = col.setSelectedItems;
 
-  const [selectedArn, setSelectedArn] = useState<string | null>(null);
+  const selectedArn = col.selectedItems.length === 1 ? col.selectedItems[0].arn : null;
   const lastDeepLinkRef = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [topicName, setTopicName] = useState("");
@@ -52,9 +87,10 @@ export function SNSPage() {
   });
 
   useEffect(() => {
-    setSelectedArn(null);
+    col.setSelectedItems([]);
     setFilterSubArn("");
     clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion, clearSplitPanel]);
 
   useEffect(() => {
@@ -65,12 +101,13 @@ export function SNSPage() {
     }
     const key = `${activeRegion}:${rid}`;
     if (lastDeepLinkRef.current === key) return;
-    const match = topics.find((arn) => arn === rid || (arn.split(":").pop() || arn) === rid);
+    const match = topicRows.find((t) => t.arn === rid || t.name === rid);
     if (match) {
       lastDeepLinkRef.current = key;
-      setSelectedArn(match);
+      col.setSelectedItems([match]);
     }
-  }, [route.resourceId, activeRegion, topics]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route.resourceId, activeRegion, topicRows]);
 
   useEffect(() => {
     setFilterSubArn("");
@@ -240,20 +277,26 @@ export function SNSPage() {
 
   return (
     <SpaceBetween size="l">
-      <Table
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={topics.filter((a) => a === selectedArn).map((arn) => ({ arn, name: arn.split(":").pop() || arn }))}
-        onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
-        trackBy="arn"
+      <Table<TopicRow>
+        {...col.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${col.filteredItems.length}/${topics.length})`}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="sns" view="topics" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button disabled={!selectedArn} onClick={() => selectedArn && run("Deleted topic", async () => { await awsQuery("sns", "DeleteTopic", { TopicArn: selectedArn }, activeRegion); setSelectedArn(null); })}>Delete</Button>
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteTopicsModal([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" }]}
+                >
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => { setTopicName(""); setCreateOpen(true); }}>Create topic</Button>
               </SpaceBetween>
             }
@@ -261,15 +304,26 @@ export function SNSPage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="sns" size="md" /><span>Topics</span></span>
           </Header>
         }
-        filter={col.filterControl("Filter topics")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        items={col.pageItems}
-        columnDefinitions={[
-          { id: "name", header: "Name", cell: (t) => <ResourceLabel type="topic"><Link onFollow={() => setSelectedArn(t.arn)}>{t.name}</Link></ResourceLabel> },
-          { id: "arn", header: "ARN", cell: (t) => <span className="aws-mono">{t.arn}</span> },
-        ]}
-        empty={<Box textAlign="center">No SNS topics yet.</Box>}
+      />
+      <AwsConfirmDeleteModal
+        visible={deleteTopicsModal !== null}
+        title={`Delete topic${(deleteTopicsModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="topic"
+        resourceNames={(deleteTopicsModal ?? []).map((t) => t.name)}
+        confirmWord={(deleteTopicsModal?.length ?? 0) === 1 ? deleteTopicsModal![0].name : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteTopicsModal(null)}
+        onConfirm={async () => {
+          const items = deleteTopicsModal ?? [];
+          if (items.length === 0) return;
+          await run(`Deleted ${items.length} topic(s)`, async () => {
+            for (const t of items) {
+              await awsQuery("sns", "DeleteTopic", { TopicArn: t.arn }, activeRegion);
+            }
+            col.setSelectedItems([]);
+            setDeleteTopicsModal(null);
+          });
+        }}
       />
 
       <Modal

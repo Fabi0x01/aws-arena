@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
@@ -23,8 +23,14 @@ import {
   type GlueTable,
 } from "../api";
 import { awsJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 function parseColumns(raw: string): Array<{ Name: string; Type: string }> {
@@ -49,6 +55,7 @@ export function GluePage() {
   const qc = useQueryClient();
   const view =
     route.view === "tables" || route.view === "crawlers" || route.view === "jobs" ? route.view : "databases";
+  useLayoutContentType("table");
 
   const q = useQuery({
     queryKey: ["glue-overview", activeRegion],
@@ -64,26 +71,110 @@ export function GluePage() {
   const crawlers = q.data?.crawlers ?? [];
   const jobs = q.data?.jobs ?? [];
   const roles = iamQ.data?.roles ?? [];
+  const [busy, setBusy] = useState(false);
 
-  const dbCol = useResourceCollection({
+  const dbColumns = useMemo<AwsColumnDef<GlueDatabase>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (d) => d.Name, cell: (d) => <ResourceLabel type="glue-database" name={d.Name} /> },
+      { id: "desc", header: "Description", sortValue: (d) => d.Description || "", cell: (d) => d.Description || "—" },
+      { id: "loc", header: "Location", sortValue: (d) => d.LocationUri || "", cell: (d) => d.LocationUri || "—" },
+      { id: "actions", header: "Actions", cell: (d) => <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteDb(d)}>Delete</Button> },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy, activeRegion],
+  );
+  const tblColumns = useMemo<AwsColumnDef<GlueTable>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (t) => t.Name, cell: (t) => <Link href={`#glue/tables/${encodeURIComponent(t.DatabaseName + "." + t.Name)}`} onFollow={(e) => { e.preventDefault(); setSelectedTableKey(`${t.DatabaseName}.${t.Name}`); setPanelOpenNonce((n) => n + 1); }}><ResourceLabel type="glue-table" name={t.Name} /></Link> },
+      { id: "db", header: "Database", sortValue: (t) => t.DatabaseName, cell: (t) => t.DatabaseName },
+      { id: "cols", header: "Columns", sortValue: (t) => t.StorageDescriptor?.Columns?.length ?? 0, cell: (t) => t.StorageDescriptor?.Columns?.length ?? 0 },
+      { id: "loc", header: "Location", sortValue: (t) => t.StorageDescriptor?.Location || "", cell: (t) => t.StorageDescriptor?.Location || "—" },
+      { id: "actions", header: "Actions", cell: (t) => <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteTable(t)}>Delete</Button> },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy, activeRegion],
+  );
+  const crwColumns = useMemo<AwsColumnDef<GlueCrawler>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (c) => c.Name, cell: (c) => <ResourceLabel type="glue-crawler" name={c.Name} /> },
+      { id: "db", header: "Database", sortValue: (c) => c.DatabaseName || "", cell: (c) => c.DatabaseName || "—" },
+      { id: "state", header: "Status", sortValue: (c) => c.State || "READY", cell: (c) => <StatusIndicator type={c.State === "RUNNING" ? "in-progress" : "success"}>{c.State || "READY"}</StatusIndicator> },
+      { id: "role", header: "IAM role", sortValue: (c) => c.Role || "", cell: (c) => <AwsCopyableValue value={c.Role} copyLabel="IAM role ARN" /> },
+      { id: "actions", header: "Actions", cell: (c) => <SpaceBetween direction="horizontal" size="xs"><Button variant="inline-link" disabled={busy} onClick={() => handleStartCrawler(c)}>Run</Button><Button variant="inline-link" disabled={busy} onClick={() => handleDeleteCrawler(c)}>Delete</Button></SpaceBetween> },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy, activeRegion],
+  );
+  const jobColumns = useMemo<AwsColumnDef<GlueJob>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (j) => j.Name, cell: (j) => <ResourceLabel type="glue-job" name={j.Name} /> },
+      { id: "role", header: "IAM role", sortValue: (j) => j.Role || "", cell: (j) => <AwsCopyableValue value={j.Role} copyLabel="IAM role ARN" /> },
+      { id: "script", header: "Script location", sortValue: (j) => j.Command?.ScriptLocation || "", cell: (j) => j.Command?.ScriptLocation || "—" },
+      { id: "actions", header: "Actions", cell: (j) => <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteJob(j)}>Delete</Button> },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy, activeRegion],
+  );
+  const dbCol = useAwsCollection<GlueDatabase>({
     items: databases,
-    filterText: (d) => `${d.Name} ${d.Description ?? ""}`,
+    columnDefinitions: dbColumns,
+    trackBy: (d) => d.Name,
+    storageKey: "glue.databases",
+    filterMode: "property",
+    filteringPlaceholder: "Filter databases",
+    filteringProperties: [{ key: "name", propertyLabel: "Name", getValue: (d) => d.Name }, { key: "description", propertyLabel: "Description", getValue: (d) => d.Description }],
     resetKey: `${activeRegion}-${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No databases",
+    emptySubtitle: "No Glue databases found.",
+    tableLabel: "Glue databases",
   });
-  const tblCol = useResourceCollection({
+  const tblCol = useAwsCollection<GlueTable>({
     items: tables,
-    filterText: (t) => `${t.DatabaseName}.${t.Name} ${t.StorageDescriptor?.Location ?? ""}`,
+    columnDefinitions: tblColumns,
+    trackBy: (t) => `${t.DatabaseName}.${t.Name}`,
+    storageKey: "glue.tables",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter tables",
+    filteringProperties: [{ key: "name", propertyLabel: "Name", getValue: (t) => t.Name }, { key: "database", propertyLabel: "Database", getValue: (t) => t.DatabaseName }],
     resetKey: `${activeRegion}-${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No tables",
+    emptySubtitle: "No Glue tables found.",
+    tableLabel: "Glue tables",
   });
-  const crwCol = useResourceCollection({
+  const crwCol = useAwsCollection<GlueCrawler>({
     items: crawlers,
-    filterText: (c) => `${c.Name} ${c.DatabaseName ?? ""} ${c.State ?? ""}`,
+    columnDefinitions: crwColumns,
+    trackBy: (c) => c.Name,
+    storageKey: "glue.crawlers",
+    filterMode: "property",
+    filteringPlaceholder: "Filter crawlers",
+    filteringProperties: [{ key: "name", propertyLabel: "Name", getValue: (c) => c.Name }, { key: "database", propertyLabel: "Database", getValue: (c) => c.DatabaseName }, { key: "state", propertyLabel: "Status", getValue: (c) => c.State }],
     resetKey: `${activeRegion}-${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No crawlers",
+    emptySubtitle: "No Glue crawlers found.",
+    tableLabel: "Glue crawlers",
   });
-  const jobCol = useResourceCollection({
+  const jobCol = useAwsCollection<GlueJob>({
     items: jobs,
-    filterText: (j) => `${j.Name} ${j.Description ?? ""} ${j.Command?.ScriptLocation ?? ""}`,
+    columnDefinitions: jobColumns,
+    trackBy: (j) => j.Name,
+    storageKey: "glue.jobs",
+    filterMode: "property",
+    filteringPlaceholder: "Filter jobs",
+    filteringProperties: [{ key: "name", propertyLabel: "Name", getValue: (j) => j.Name }, { key: "description", propertyLabel: "Description", getValue: (j) => j.Description }],
     resetKey: `${activeRegion}-${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No jobs",
+    emptySubtitle: "No Glue ETL jobs found.",
+    tableLabel: "Glue ETL jobs",
   });
 
   const [selectedTableKey, setSelectedTableKey] = useState<string | null>(null);
@@ -113,7 +204,6 @@ export function GluePage() {
   const [jobRole, setJobRole] = useState("");
   const [jobScript, setJobScript] = useState("s3://");
 
-  const [busy, setBusy] = useState(false);
   const refresh = () => qc.invalidateQueries({ queryKey: ["glue-overview"] });
 
   const selectedTable: GlueTable | undefined =
@@ -309,6 +399,7 @@ export function GluePage() {
     <SpaceBetween size="l">
       <Header
         variant="h1"
+        info={<AwsInfoLink service="glue" view={view} />}
         description="Serverless Data Catalog, crawlers, and ETL jobs"
         actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
       >
@@ -333,56 +424,23 @@ export function GluePage() {
 
       {view === "databases" && (
         <Table
-          loading={q.isLoading}
-          items={dbCol.pageItems}
-          filter={dbCol.filterControl()} pagination={dbCol.paginationControl()} preferences={dbCol.preferencesControl()}
+          {...dbCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
-              counter={`(${databases.length})`}
-              actions={
-                <Button
-                  variant="primary"
-                  onClick={() => {
-                    setDbName("");
-                    setDbDesc("");
-                    setDbOpen(true);
-                  }}
-                >
-                  Add database
-                </Button>
-              }
+              counter={dbCol.headerCounter}
+              actions={<Button variant="primary" onClick={() => { setDbName(""); setDbDesc(""); setDbOpen(true); }}>Add database</Button>}
             >
               Databases
             </Header>
           }
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Name",
-              cell: (d) => <ResourceLabel type="glue-database" name={d.Name} />,
-            },
-            { id: "desc", header: "Description", cell: (d) => d.Description || "—" },
-            { id: "loc", header: "Location", cell: (d) => d.LocationUri || "—" },
-            {
-              id: "actions",
-              header: "Actions",
-              cell: (d) => (
-                <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteDb(d)}>
-                  Delete
-                </Button>
-              ),
-            },
-          ]}
-          empty={<Box color="text-body-secondary">No Glue databases found.</Box>}
         />
       )}
 
       {view === "tables" && (
         <Table
-          loading={q.isLoading}
-          items={tblCol.pageItems}
-          filter={tblCol.filterControl()} pagination={tblCol.paginationControl()} preferences={tblCol.preferencesControl()}
-          selectionType="single"
+          {...tblCol.tableProps}
+          stickyHeader={false}
           selectedItems={selectedTable ? [selectedTable] : []}
           onSelectionChange={({ detail }) => {
             const t = detail.selectedItems[0];
@@ -391,165 +449,42 @@ export function GluePage() {
           }}
           header={
             <Header
-              counter={`(${tables.length})`}
-              actions={
-                <Button
-                  variant="primary"
-                  onClick={() => {
-                    setTblDb(databases[0]?.Name ?? "");
-                    setTblName("");
-                    setTblLoc("s3://");
-                    setTblCols("id:string, ts:bigint, payload:string");
-                    setTblOpen(true);
-                  }}
-                >
-                  Add table
-                </Button>
-              }
+              counter={tblCol.headerCounter}
+              actions={<Button variant="primary" onClick={() => { setTblDb(databases[0]?.Name ?? ""); setTblName(""); setTblLoc("s3://"); setTblCols("id:string, ts:bigint, payload:string"); setTblOpen(true); }}>Add table</Button>}
             >
               Tables
             </Header>
           }
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Name",
-              cell: (t) => (
-                <Link
-                  href={`#glue/tables/${encodeURIComponent(t.DatabaseName + "." + t.Name)}`}
-                  onFollow={(e) => {
-                    e.preventDefault();
-                    setSelectedTableKey(`${t.DatabaseName}.${t.Name}`);
-                    setPanelOpenNonce((n) => n + 1);
-                  }}
-                >
-                  <ResourceLabel type="glue-table" name={t.Name} />
-                </Link>
-              ),
-            },
-            { id: "db", header: "Database", cell: (t) => t.DatabaseName },
-            { id: "cols", header: "Columns", cell: (t) => t.StorageDescriptor?.Columns?.length ?? 0 },
-            { id: "loc", header: "Location", cell: (t) => t.StorageDescriptor?.Location || "—" },
-            {
-              id: "actions",
-              header: "Actions",
-              cell: (t) => (
-                <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteTable(t)}>
-                  Delete
-                </Button>
-              ),
-            },
-          ]}
-          empty={<Box color="text-body-secondary">No Glue tables found.</Box>}
         />
       )}
 
       {view === "crawlers" && (
         <Table
-          loading={q.isLoading}
-          items={crwCol.pageItems}
-          filter={crwCol.filterControl()} pagination={crwCol.paginationControl()} preferences={crwCol.preferencesControl()}
+          {...crwCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
-              counter={`(${crawlers.length})`}
-              actions={
-                <Button
-                  variant="primary"
-                  onClick={() => {
-                    setCrwName("");
-                    setCrwRole(roles[0]?.arn ?? "");
-                    setCrwDb(databases[0]?.Name ?? "");
-                    setCrwPath("s3://");
-                    setCrwOpen(true);
-                  }}
-                >
-                  Create crawler
-                </Button>
-              }
+              counter={crwCol.headerCounter}
+              actions={<Button variant="primary" onClick={() => { setCrwName(""); setCrwRole(roles[0]?.arn ?? ""); setCrwDb(databases[0]?.Name ?? ""); setCrwPath("s3://"); setCrwOpen(true); }}>Create crawler</Button>}
             >
               Crawlers
             </Header>
           }
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Name",
-              cell: (c) => <ResourceLabel type="glue-crawler" name={c.Name} />,
-            },
-            { id: "db", header: "Database", cell: (c) => c.DatabaseName || "—" },
-            {
-              id: "state",
-              header: "Status",
-              cell: (c) => (
-                <StatusIndicator type={c.State === "RUNNING" ? "in-progress" : "success"}>
-                  {c.State || "READY"}
-                </StatusIndicator>
-              ),
-            },
-            { id: "role", header: "IAM role", cell: (c) => c.Role || "—" },
-            {
-              id: "actions",
-              header: "Actions",
-              cell: (c) => (
-                <SpaceBetween direction="horizontal" size="xs">
-                  <Button variant="inline-link" disabled={busy} onClick={() => handleStartCrawler(c)}>
-                    Run
-                  </Button>
-                  <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteCrawler(c)}>
-                    Delete
-                  </Button>
-                </SpaceBetween>
-              ),
-            },
-          ]}
-          empty={<Box color="text-body-secondary">No Glue crawlers found.</Box>}
         />
       )}
 
       {view === "jobs" && (
         <Table
-          loading={q.isLoading}
-          items={jobCol.pageItems}
-          filter={jobCol.filterControl()} pagination={jobCol.paginationControl()} preferences={jobCol.preferencesControl()}
+          {...jobCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
-              counter={`(${jobs.length})`}
-              actions={
-                <Button
-                  variant="primary"
-                  onClick={() => {
-                    setJobName("");
-                    setJobRole(roles[0]?.arn ?? "");
-                    setJobScript("s3://");
-                    setJobOpen(true);
-                  }}
-                >
-                  Create job
-                </Button>
-              }
+              counter={jobCol.headerCounter}
+              actions={<Button variant="primary" onClick={() => { setJobName(""); setJobRole(roles[0]?.arn ?? ""); setJobScript("s3://"); setJobOpen(true); }}>Create job</Button>}
             >
               ETL jobs
             </Header>
           }
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Name",
-              cell: (j) => <ResourceLabel type="glue-job" name={j.Name} />,
-            },
-            { id: "role", header: "IAM role", cell: (j) => j.Role || "—" },
-            { id: "script", header: "Script location", cell: (j) => j.Command?.ScriptLocation || "—" },
-            {
-              id: "actions",
-              header: "Actions",
-              cell: (j) => (
-                <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteJob(j)}>
-                  Delete
-                </Button>
-              ),
-            },
-          ]}
-          empty={<Box color="text-body-secondary">No Glue ETL jobs found.</Box>}
         />
       )}
 

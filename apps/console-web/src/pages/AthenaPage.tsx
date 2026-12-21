@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
@@ -27,8 +27,14 @@ import {
   type AthenaWorkGroup,
 } from "../api";
 import { awsJson, extractXmlAll } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 function stateType(state?: string): "success" | "error" | "in-progress" | "pending" {
@@ -46,6 +52,7 @@ export function AthenaPage() {
     route.view === "saved-queries" || route.view === "history" || route.view === "workgroups"
       ? route.view
       : "editor";
+  useLayoutContentType(view === "editor" ? "default" : "table");
 
   const q = useQuery({
     queryKey: ["athena-overview", activeRegion],
@@ -100,20 +107,114 @@ export function AthenaPage() {
     else if (buckets.length > 0 && !outputLoc) setOutputLoc(`s3://${buckets[0]}/athena-results/`);
   }, [workGroups, workGroup, buckets, outputLoc]);
 
-  const nqCol = useResourceCollection({
+  const nqColumns = useMemo<AwsColumnDef<AthenaNamedQuery>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (n) => n.Name, cell: (n) => <ResourceLabel type="athena-query" name={n.Name} /> },
+      { id: "db", header: "Database", sortValue: (n) => n.Database || "", cell: (n) => n.Database || "—" },
+      { id: "wg", header: "Workgroup", sortValue: (n) => n.WorkGroup || "primary", cell: (n) => n.WorkGroup || "primary" },
+      { id: "sql", header: "Query", cell: (n) => n.QueryString.slice(0, 80) },
+      {
+        id: "actions",
+        header: "Actions",
+        cell: (n) => (
+          <SpaceBetween direction="horizontal" size="xs">
+            <Button variant="inline-link" onClick={() => { setSql(n.QueryString); if (n.Database) setDatabase(n.Database); if (n.WorkGroup) setWorkGroup(n.WorkGroup); navigate("athena", "editor"); }}>Open in editor</Button>
+            <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteNamedQuery(n)}>Delete</Button>
+          </SpaceBetween>
+        ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy, activeRegion, navigate],
+  );
+  const exColumns = useMemo<AwsColumnDef<AthenaQueryExecution>[]>(
+    () => [
+      {
+        id: "id",
+        header: "Execution ID",
+        alwaysVisible: true,
+        sortValue: (e) => e.QueryExecutionId,
+        cell: (e) => (
+          <ResourceLabel type="athena-query">
+            <AwsCopyableValue value={e.QueryExecutionId} copyLabel="Execution ID" href={`#athena/history/${encodeURIComponent(e.QueryExecutionId)}`} onFollow={() => { setSelectedExecId(e.QueryExecutionId); setPanelOpenNonce((n) => n + 1); }}>
+              {e.QueryExecutionId.slice(0, 13)}
+            </AwsCopyableValue>
+          </ResourceLabel>
+        ),
+      },
+      { id: "state", header: "Status", sortValue: (e) => e.Status?.State || "UNKNOWN", cell: (e) => <StatusIndicator type={stateType(e.Status?.State)}>{e.Status?.State || "UNKNOWN"}</StatusIndicator> },
+      { id: "wg", header: "Workgroup", sortValue: (e) => e.WorkGroup || "primary", cell: (e) => e.WorkGroup || "primary" },
+      { id: "query", header: "Query", cell: (e) => (e.Query || "").slice(0, 80) },
+    ],
+    [],
+  );
+  const wgColumns = useMemo<AwsColumnDef<AthenaWorkGroup>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (w) => w.Name, cell: (w) => <ResourceLabel type="athena-workgroup" name={w.Name} /> },
+      { id: "state", header: "State", sortValue: (w) => w.State || "ENABLED", cell: (w) => <StatusIndicator type={w.State === "ENABLED" ? "success" : "stopped"}>{w.State || "ENABLED"}</StatusIndicator> },
+      { id: "engine", header: "Engine", sortValue: (w) => w.EngineVersion?.EffectiveEngineVersion || "AUTO", cell: (w) => w.EngineVersion?.EffectiveEngineVersion || "AUTO" },
+      { id: "out", header: "Output location", sortValue: (w) => w.Configuration?.ResultConfiguration?.OutputLocation || "", cell: (w) => w.Configuration?.ResultConfiguration?.OutputLocation || "—" },
+      {
+        id: "actions",
+        header: "Actions",
+        cell: (w) =>
+          w.Name === "primary" ? (
+            "—"
+          ) : (
+            <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteWG(w)}>
+              Delete
+            </Button>
+          ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy, activeRegion],
+  );
+  const nqCol = useAwsCollection<AthenaNamedQuery>({
     items: namedQueries,
-    filterText: (n) => `${n.Name} ${n.Database ?? ""} ${n.QueryString}`,
+    columnDefinitions: nqColumns,
+    trackBy: (n) => n.NamedQueryId || n.Name,
+    storageKey: "athena.saved-queries",
+    filterMode: "property",
+    filteringPlaceholder: "Filter saved queries",
+    filteringProperties: [{ key: "name", propertyLabel: "Name", getValue: (n) => n.Name }, { key: "database", propertyLabel: "Database", getValue: (n) => n.Database }],
     resetKey: `${activeRegion}-${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No saved queries",
+    emptySubtitle: "No saved queries.",
+    tableLabel: "Athena saved queries",
   });
-  const exCol = useResourceCollection({
+  const exCol = useAwsCollection<AthenaQueryExecution>({
     items: executions,
-    filterText: (e) => `${e.QueryExecutionId} ${e.Query ?? ""} ${e.Status?.State ?? ""}`,
+    columnDefinitions: exColumns,
+    trackBy: (e) => e.QueryExecutionId,
+    storageKey: "athena.history",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter query history",
+    filteringProperties: [{ key: "id", propertyLabel: "Execution ID", getValue: (e) => e.QueryExecutionId }, { key: "status", propertyLabel: "Status", getValue: (e) => e.Status?.State }, { key: "workgroup", propertyLabel: "Workgroup", getValue: (e) => e.WorkGroup }],
     resetKey: `${activeRegion}-${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No query executions",
+    emptySubtitle: "No query executions yet.",
+    tableLabel: "Athena query history",
   });
-  const wgCol = useResourceCollection({
+  const wgCol = useAwsCollection<AthenaWorkGroup>({
     items: workGroups,
-    filterText: (w) => `${w.Name} ${w.State ?? ""}`,
+    columnDefinitions: wgColumns,
+    trackBy: (w) => w.Name,
+    storageKey: "athena.workgroups",
+    filterMode: "property",
+    filteringPlaceholder: "Filter workgroups",
+    filteringProperties: [{ key: "name", propertyLabel: "Name", getValue: (w) => w.Name }, { key: "state", propertyLabel: "State", getValue: (w) => w.State || "ENABLED" }],
     resetKey: `${activeRegion}-${view}`,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No workgroups",
+    emptySubtitle: "No workgroups found.",
+    tableLabel: "Athena workgroups",
   });
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["athena-overview"] });
@@ -471,109 +572,36 @@ export function AthenaPage() {
 
       {view === "saved-queries" && (
         <Table
-          loading={q.isLoading}
-          items={nqCol.pageItems}
-          filter={nqCol.filterControl()} pagination={nqCol.paginationControl()} preferences={nqCol.preferencesControl()}
-          header={<Header counter={`(${namedQueries.length})`}>Saved queries</Header>}
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Name",
-              cell: (n) => <ResourceLabel type="athena-query" name={n.Name} />,
-            },
-            { id: "db", header: "Database", cell: (n) => n.Database || "—" },
-            { id: "wg", header: "Workgroup", cell: (n) => n.WorkGroup || "primary" },
-            { id: "sql", header: "Query", cell: (n) => n.QueryString.slice(0, 80) },
-            {
-              id: "actions",
-              header: "Actions",
-              cell: (n) => (
-                <SpaceBetween direction="horizontal" size="xs">
-                  <Button
-                    variant="inline-link"
-                    onClick={() => {
-                      setSql(n.QueryString);
-                      if (n.Database) setDatabase(n.Database);
-                      if (n.WorkGroup) setWorkGroup(n.WorkGroup);
-                      navigate("athena", "editor");
-                    }}
-                  >
-                    Open in editor
-                  </Button>
-                  <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteNamedQuery(n)}>
-                    Delete
-                  </Button>
-                </SpaceBetween>
-              ),
-            },
-          ]}
-          empty={<Box color="text-body-secondary">No saved queries.</Box>}
+          {...nqCol.tableProps}
+          stickyHeader={false}
+          header={<Header counter={nqCol.headerCounter} info={<AwsInfoLink service="athena" view="saved-queries" />}>Saved queries</Header>}
         />
       )}
 
       {view === "history" && (
         <Table
-          loading={q.isLoading}
-          items={exCol.pageItems}
-          filter={exCol.filterControl()} pagination={exCol.paginationControl()} preferences={exCol.preferencesControl()}
-          selectionType="single"
+          {...exCol.tableProps}
+          stickyHeader={false}
           selectedItems={selectedExec ? [selectedExec] : []}
           onSelectionChange={({ detail }) => {
             const e = detail.selectedItems[0];
             setSelectedExecId(e?.QueryExecutionId ?? null);
             if (e) setPanelOpenNonce((n) => n + 1);
           }}
-          header={<Header counter={`(${executions.length})`}>Recent queries</Header>}
-          columnDefinitions={[
-            {
-              id: "id",
-              header: "Execution ID",
-              cell: (e) => (
-                <Link
-                  href={`#athena/history/${encodeURIComponent(e.QueryExecutionId)}`}
-                  onFollow={(ev) => {
-                    ev.preventDefault();
-                    setSelectedExecId(e.QueryExecutionId);
-                    setPanelOpenNonce((n) => n + 1);
-                  }}
-                >
-                  <ResourceLabel type="athena-query" name={e.QueryExecutionId.slice(0, 13)} />
-                </Link>
-              ),
-            },
-            {
-              id: "state",
-              header: "Status",
-              cell: (e) => (
-                <StatusIndicator type={stateType(e.Status?.State)}>
-                  {e.Status?.State || "UNKNOWN"}
-                </StatusIndicator>
-              ),
-            },
-            { id: "wg", header: "Workgroup", cell: (e) => e.WorkGroup || "primary" },
-            { id: "query", header: "Query", cell: (e) => (e.Query || "").slice(0, 80) },
-          ]}
-          empty={<Box color="text-body-secondary">No query executions yet.</Box>}
+          header={<Header counter={exCol.headerCounter} info={<AwsInfoLink service="athena" view="history" />}>Recent queries</Header>}
         />
       )}
 
       {view === "workgroups" && (
         <Table
-          loading={q.isLoading}
-          items={wgCol.pageItems}
-          filter={wgCol.filterControl()} pagination={wgCol.paginationControl()} preferences={wgCol.preferencesControl()}
+          {...wgCol.tableProps}
+          stickyHeader={false}
           header={
             <Header
-              counter={`(${workGroups.length})`}
+              counter={wgCol.headerCounter}
+              info={<AwsInfoLink service="athena" view="workgroups" />}
               actions={
-                <Button
-                  variant="primary"
-                  onClick={() => {
-                    setWgName("");
-                    setWgOut(buckets[0] ? `s3://${buckets[0]}/athena-results/` : "");
-                    setWgOpen(true);
-                  }}
-                >
+                <Button variant="primary" onClick={() => { setWgName(""); setWgOut(buckets[0] ? `s3://${buckets[0]}/athena-results/` : ""); setWgOpen(true); }}>
                   Create workgroup
                 </Button>
               }
@@ -581,37 +609,6 @@ export function AthenaPage() {
               Workgroups
             </Header>
           }
-          columnDefinitions={[
-            {
-              id: "name",
-              header: "Name",
-              cell: (w) => <ResourceLabel type="athena-workgroup" name={w.Name} />,
-            },
-            {
-              id: "state",
-              header: "State",
-              cell: (w) => (
-                <StatusIndicator type={w.State === "ENABLED" ? "success" : "stopped"}>
-                  {w.State || "ENABLED"}
-                </StatusIndicator>
-              ),
-            },
-            { id: "engine", header: "Engine", cell: (w) => w.EngineVersion?.EffectiveEngineVersion || "AUTO" },
-            { id: "out", header: "Output location", cell: (w) => w.Configuration?.ResultConfiguration?.OutputLocation || "—" },
-            {
-              id: "actions",
-              header: "Actions",
-              cell: (w) =>
-                w.Name === "primary" ? (
-                  "—"
-                ) : (
-                  <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteWG(w)}>
-                    Delete
-                  </Button>
-                ),
-            },
-          ]}
-          empty={<Box color="text-body-secondary">No workgroups found.</Box>}
         />
       )}
 

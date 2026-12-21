@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -15,8 +16,15 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import { fetchOpenSearchOverview, type OpenSearchDomain } from "../api";
 import { awsRest } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 const ENGINES = [
@@ -35,6 +43,7 @@ export function OpenSearchPage() {
   const { activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
+  useLayoutContentType("table");
 
   const q = useQuery({
     queryKey: ["opensearch-overview", activeRegion],
@@ -42,16 +51,67 @@ export function OpenSearchPage() {
   });
   const domains = q.data?.domains ?? [];
 
-  const col = useResourceCollection({
-    items: domains,
-    filterText: (d) => `${d.DomainName} ${d.EngineVersion ?? ""} ${d.Endpoint ?? ""}`,
-    resetKey: activeRegion,
-  });
-
-  const [selectedName, setSelectedName] = useState<string | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
+  const selectDomainRef = useRef<((items: readonly OpenSearchDomain[]) => void) | null>(null);
+  const [deleteDomainsModal, setDeleteDomainsModal] = useState<OpenSearchDomain[] | null>(null);
+
+  const domColumns = useMemo<AwsColumnDef<OpenSearchDomain>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Domain name",
+        alwaysVisible: true,
+        sortValue: (d) => d.DomainName,
+        cell: (d) => (
+          <Link href={`#opensearch/domains/${encodeURIComponent(d.DomainName)}`} onFollow={(e) => { e.preventDefault(); selectDomainRef.current?.([d]); setPanelOpenNonce((n) => n + 1); }}>
+            <ResourceLabel type="opensearch-domain" name={d.DomainName} />
+          </Link>
+        ),
+      },
+      { id: "engine", header: "Engine", sortValue: (d) => d.EngineVersion || "", cell: (d) => d.EngineVersion || "—" },
+      {
+        id: "status",
+        header: "Status",
+        sortValue: (d) => (d.Deleted ? "Deleted" : d.Processing ? "Processing" : "Active"),
+        cell: (d) => d.Deleted ? <StatusIndicator type="error">Deleted</StatusIndicator> : d.Processing ? <StatusIndicator type="in-progress">Processing</StatusIndicator> : <StatusIndicator type="success">Active</StatusIndicator>,
+      },
+      { id: "nodes", header: "Cluster", cell: (d) => `${d.ClusterConfig?.InstanceType || "—"} × ${d.ClusterConfig?.InstanceCount ?? 0}` },
+      { id: "ebs", header: "EBS", sortValue: (d) => d.EBSOptions?.VolumeSize ?? 0, cell: (d) => (d.EBSOptions?.EBSEnabled ? `${d.EBSOptions.VolumeSize ?? 0} GiB` : "—") },
+      { id: "endpoint", header: "Endpoint", sortValue: (d) => d.Endpoint || "", cell: (d) => <AwsCopyableValue value={d.Endpoint} copyLabel="Endpoint" /> },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<OpenSearchDomain>({
+    items: domains,
+    columnDefinitions: domColumns,
+    trackBy: (d) => d.DomainName,
+    storageKey: "opensearch.domains",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter domains",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Domain name", getValue: (d) => d.DomainName },
+      { key: "engine", propertyLabel: "Engine", getValue: (d) => d.EngineVersion },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No domains",
+    emptySubtitle: "No OpenSearch domains found.",
+    tableLabel: "OpenSearch domains",
+  });
+  selectDomainRef.current = col.setSelectedItems;
+
+  const selectedDomain: OpenSearchDomain | undefined = col.selectedItems.length === 1 ? col.selectedItems[0] : undefined;
+  const selectedName = selectedDomain?.DomainName ?? null;
+  const setSelectedName = (n: string | null) => {
+    if (!n) { col.setSelectedItems([]); return; }
+    const found = domains.find((d) => d.DomainName === n);
+    col.setSelectedItems(found ? [found] : []);
+  };
 
   const [createOpen, setCreateOpen] = useState(false);
   const [domName, setDomName] = useState("");
@@ -65,9 +125,6 @@ export function OpenSearchPage() {
   const [busy, setBusy] = useState(false);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["opensearch-overview"] });
-  const selectedDomain: OpenSearchDomain | undefined = selectedName
-    ? domains.find((d) => d.DomainName === selectedName)
-    : undefined;
 
   useEffect(() => {
     if (!selectedDomain) {
@@ -232,91 +289,70 @@ export function OpenSearchPage() {
         </Alert>
       )}
 
-      <Table
-        loading={q.isLoading}
-        items={col.pageItems}
-        filter={col.filterControl()} pagination={col.paginationControl()} preferences={col.preferencesControl()}
-        selectionType="single"
-        selectedItems={selectedDomain ? [selectedDomain] : []}
+      <Table<OpenSearchDomain>
+        {...col.tableProps}
+        stickyHeader={false}
         onSelectionChange={({ detail }) => {
-          const d = detail.selectedItems[0];
-          setSelectedName(d?.DomainName ?? null);
-          if (d) setPanelOpenNonce((n) => n + 1);
+          col.setSelectedItems(detail.selectedItems);
+          if (detail.selectedItems.length === 1) setPanelOpenNonce((n) => n + 1);
         }}
         header={
           <Header
-            counter={`(${domains.length})`}
+            variant="h1"
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="opensearch" view="domains" />}
+            description="Managed OpenSearch clusters for search and log analytics"
             actions={
-              <Button
-                variant="primary"
-                onClick={() => {
-                  setDomName("");
-                  setEngine("OpenSearch_2.11");
-                  setInstType("t3.small.search");
-                  setInstCount("1");
-                  setEbsSize("10");
-                  setCreateOpen(true);
-                }}
-              >
-                Create domain
-              </Button>
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" onClick={() => refresh()} />
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteDomainsModal([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" }]}
+                >
+                  Actions
+                </ButtonDropdown>
+                <Button variant="primary" onClick={() => { setDomName(""); setEngine("OpenSearch_2.11"); setInstType("t3.small.search"); setInstCount("1"); setEbsSize("10"); setCreateOpen(true); }}>
+                  Create domain
+                </Button>
+              </SpaceBetween>
             }
           >
-            Domains
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+              <ServiceIcon id="opensearch" size="md" />
+              Domains
+            </span>
           </Header>
         }
-        columnDefinitions={[
-          {
-            id: "name",
-            header: "Domain name",
-            cell: (d) => (
-              <Link
-                href={`#opensearch/domains/${encodeURIComponent(d.DomainName)}`}
-                onFollow={(e) => {
-                  e.preventDefault();
-                  setSelectedName(d.DomainName);
-                  setPanelOpenNonce((n) => n + 1);
-                }}
-              >
-                <ResourceLabel type="opensearch-domain" name={d.DomainName} />
-              </Link>
-            ),
-          },
-          { id: "engine", header: "Engine", cell: (d) => d.EngineVersion || "—" },
-          {
-            id: "status",
-            header: "Status",
-            cell: (d) =>
-              d.Deleted ? (
-                <StatusIndicator type="error">Deleted</StatusIndicator>
-              ) : d.Processing ? (
-                <StatusIndicator type="in-progress">Processing</StatusIndicator>
-              ) : (
-                <StatusIndicator type="success">Active</StatusIndicator>
-              ),
-          },
-          {
-            id: "nodes",
-            header: "Cluster",
-            cell: (d) => `${d.ClusterConfig?.InstanceType || "—"} × ${d.ClusterConfig?.InstanceCount ?? 0}`,
-          },
-          {
-            id: "ebs",
-            header: "EBS",
-            cell: (d) => (d.EBSOptions?.EBSEnabled ? `${d.EBSOptions.VolumeSize ?? 0} GiB` : "—"),
-          },
-          { id: "endpoint", header: "Endpoint", cell: (d) => d.Endpoint || "—" },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (d) => (
-              <Button variant="inline-link" disabled={busy || Boolean(d.Deleted)} onClick={() => handleDelete(d)}>
-                Delete
-              </Button>
-            ),
-          },
-        ]}
-        empty={<Box color="text-body-secondary">No OpenSearch domains found.</Box>}
+      />
+      <AwsConfirmDeleteModal
+        visible={deleteDomainsModal !== null}
+        title={`Delete domain${(deleteDomainsModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="domain"
+        resourceNames={(deleteDomainsModal ?? []).map((d) => d.DomainName)}
+        confirmWord={(deleteDomainsModal?.length ?? 0) === 1 ? deleteDomainsModal![0].DomainName : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteDomainsModal(null)}
+        onConfirm={async () => {
+          const items = deleteDomainsModal ?? [];
+          if (items.length === 0) return;
+          setBusy(true);
+          try {
+            for (const d of items) {
+              await awsRest("es", "DeleteDomain", "DELETE", `/2021-01-01/opensearch/domain/${encodeURIComponent(d.DomainName)}`, { region: activeRegion });
+            }
+            notifySuccess(`Deleted ${items.length} domain(s)`);
+            col.setSelectedItems([]);
+            setDeleteDomainsModal(null);
+            await refresh();
+          } catch (e) {
+            notifyError("DeleteDomain failed", (e as Error).message);
+          } finally {
+            setBusy(false);
+          }
+        }}
       />
 
       <Modal

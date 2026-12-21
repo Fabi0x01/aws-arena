@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import FormField from "@cloudscape-design/components/form-field";
@@ -16,8 +17,15 @@ import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { fetchDataOverview, fetchSQSQueueDetail } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface SQSMsg {
@@ -30,15 +38,42 @@ export function SQSPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
+  useLayoutContentType("table");
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const queues = q.data?.queues ?? [];
-  const col = useResourceCollection({
-    items: queues.map((url) => ({ url, name: url.split("/").pop() || url })),
-    filterText: (item) => `${item.name} ${item.url}`,
+  type QueueRow = { url: string; name: string };
+  const queueRows: QueueRow[] = useMemo(() => queues.map((url) => ({ url, name: url.split("/").pop() || url })), [queues]);
+  const selectQueueRef = useRef<((items: readonly QueueRow[]) => void) | null>(null);
+  const [deleteQueuesModal, setDeleteQueuesModal] = useState<QueueRow[] | null>(null);
+  const columns = useMemo<AwsColumnDef<QueueRow>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (item) => item.name, cell: (item) => <ResourceLabel type="queue"><Link onFollow={() => selectQueueRef.current?.([item])}>{item.name}</Link></ResourceLabel> },
+      { id: "url", header: "Queue URL", sortValue: (item) => item.url, cell: (item) => <AwsCopyableValue value={item.url} copyLabel="Queue URL" /> },
+    ],
+    [],
+  );
+  const col = useAwsCollection<QueueRow>({
+    items: queueRows,
+    columnDefinitions: columns,
+    trackBy: (item) => item.url,
+    storageKey: "sqs.queues",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter queues",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Queue name", getValue: (item) => item.name },
+      { key: "url", propertyLabel: "URL", getValue: (item) => item.url },
+    ],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No queues",
+    emptySubtitle: "No SQS queues yet.",
+    tableLabel: "SQS queues",
   });
+  selectQueueRef.current = col.setSelectedItems;
 
-  const [selectedUrl, setSelectedUrl] = useState<string | null>(null);
+  const selectedUrl = col.selectedItems.length === 1 ? col.selectedItems[0].url : null;
   const lastDeepLinkRef = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [queueName, setQueueName] = useState("");
@@ -61,9 +96,10 @@ export function SQSPage() {
   });
 
   useEffect(() => {
-    setSelectedUrl(null);
+    col.setSelectedItems([]);
     setMessages([]);
     clearSplitPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion, clearSplitPanel]);
 
   useEffect(() => {
@@ -74,12 +110,13 @@ export function SQSPage() {
     }
     const key = `${activeRegion}:${rid}`;
     if (lastDeepLinkRef.current === key) return;
-    const match = queues.find((u) => u === rid || (u.split("/").pop() || u) === rid);
+    const match = queueRows.find((u) => u.url === rid || u.name === rid);
     if (match) {
       lastDeepLinkRef.current = key;
-      setSelectedUrl(match);
+      col.setSelectedItems([match]);
     }
-  }, [route.resourceId, activeRegion, queues]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route.resourceId, activeRegion, queueRows]);
 
   const [hydratedUrl, setHydratedUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -256,20 +293,26 @@ export function SQSPage() {
 
   return (
     <SpaceBetween size="l">
-      <Table
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={queues.filter((u) => u === selectedUrl).map((url) => ({ url, name: url.split("/").pop() || url }))}
-        onSelectionChange={({ detail }) => setSelectedUrl(detail.selectedItems[0]?.url || null)}
-        trackBy="url"
+      <Table<QueueRow>
+        {...col.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${col.filteredItems.length}/${queues.length})`}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="sqs" view="queues" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button disabled={!selectedUrl} onClick={() => selectedUrl && run("Deleted queue", async () => { await awsJson("sqs", "AmazonSQS", "DeleteQueue", { QueueUrl: selectedUrl }, "1.0", activeRegion); setSelectedUrl(null); })}>Delete</Button>
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteQueuesModal([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" }]}
+                >
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => { setQueueName(""); setIsFifo(false); setDlqArn(""); setCreateOpen(true); }}>Create queue</Button>
               </SpaceBetween>
             }
@@ -277,15 +320,26 @@ export function SQSPage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="sqs" size="md" /><span>Queues</span></span>
           </Header>
         }
-        filter={col.filterControl("Filter queues")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        items={col.pageItems}
-        columnDefinitions={[
-          { id: "name", header: "Name", cell: (item) => <ResourceLabel type="queue"><Link onFollow={() => setSelectedUrl(item.url)}>{item.name}</Link></ResourceLabel> },
-          { id: "url", header: "Queue URL", cell: (item) => <span className="aws-mono">{item.url}</span> },
-        ]}
-        empty={<Box textAlign="center">No SQS queues yet.</Box>}
+      />
+      <AwsConfirmDeleteModal
+        visible={deleteQueuesModal !== null}
+        title={`Delete queue${(deleteQueuesModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="queue"
+        resourceNames={(deleteQueuesModal ?? []).map((item) => item.name)}
+        confirmWord={(deleteQueuesModal?.length ?? 0) === 1 ? deleteQueuesModal![0].name : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteQueuesModal(null)}
+        onConfirm={async () => {
+          const items = deleteQueuesModal ?? [];
+          if (items.length === 0) return;
+          await run(`Deleted ${items.length} queue(s)`, async () => {
+            for (const item of items) {
+              await awsJson("sqs", "AmazonSQS", "DeleteQueue", { QueueUrl: item.url }, "1.0", activeRegion);
+            }
+            col.setSelectedItems([]);
+            setDeleteQueuesModal(null);
+          });
+        }}
       />
 
       <Modal

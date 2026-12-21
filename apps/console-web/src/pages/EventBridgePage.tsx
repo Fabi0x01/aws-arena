@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -16,8 +16,14 @@ import Table from "@cloudscape-design/components/table";
 import Textarea from "@cloudscape-design/components/textarea";
 import { fetchDataOverview, fetchEventRuleTargets, fetchSchedulerOverview } from "../api";
 import { awsJson, awsRest } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 import { EventBridgePipesPanel } from "../components/EventBridgePipesPanel";
 
@@ -26,6 +32,7 @@ export function EventBridgePage() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "rules" ? "rules" : route.view === "schedules" ? "schedules" : route.view === "pipes" ? "pipes" : "buses";
+  useLayoutContentType("table");
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const [activeBus, setActiveBus] = useState("default");
   const rulesQ = useQuery({
@@ -34,18 +41,78 @@ export function EventBridgePage() {
     enabled: view === "rules",
   });
   const rules = rulesQ.data?.Rules ?? [];
-  const rulesCol = useResourceCollection({
+  const selectRuleRef = useRef<((name: string | null) => void) | null>(null);
+  type RuleRow = { Name?: string; State?: string; EventPattern?: string; ScheduleExpression?: string };
+  type BusRow = { Name?: string; Arn?: string };
+  const ruleColumns = useMemo<AwsColumnDef<RuleRow>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (r) => r.Name || "", cell: (r) => <ResourceLabel type="rule"><Link onFollow={() => selectRuleRef.current?.(r.Name || null)}>{r.Name || "—"}</Link></ResourceLabel> },
+      { id: "st", header: "State", sortValue: (r) => r.State || "ENABLED", cell: (r) => r.State || "ENABLED" },
+      { id: "pat", header: "Pattern / Schedule", cell: (r) => <span className="aws-mono">{r.EventPattern || r.ScheduleExpression || "—"}</span> },
+      {
+        id: "del",
+        header: "Actions",
+        cell: (r) => r.Name ? (
+          <SpaceBetween direction="horizontal" size="xs">
+            <Button variant="inline-link" onClick={() => run(r.State === "DISABLED" ? "Enabled rule" : "Disabled rule", () => awsJson("events", "AWSEvents", r.State === "DISABLED" ? "EnableRule" : "DisableRule", { Name: r.Name, EventBusName: activeBus }, "1.1", activeRegion))}>
+              {r.State === "DISABLED" ? "Enable" : "Disable"}
+            </Button>
+            <Button variant="inline-link" onClick={() => run(`Deleted rule ${r.Name}`, async () => { await awsJson("events", "AWSEvents", "DeleteRule", { Name: r.Name, EventBusName: activeBus }, "1.1", activeRegion); if (selectedRule === r.Name) setSelectedRule(null); })}>
+              Delete
+            </Button>
+          </SpaceBetween>
+        ) : null,
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeBus, activeRegion],
+  );
+  const busColumns = useMemo<AwsColumnDef<BusRow>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (b) => b.Name || "default", cell: (b) => <ResourceLabel type="event-bus" name={b.Name || "default"} /> },
+      { id: "arn", header: "ARN", sortValue: (b) => b.Arn || "", cell: (b) => <AwsCopyableValue value={b.Arn} copyLabel="Event bus ARN" /> },
+      { id: "act", header: "Action", cell: (b) => b.Name && b.Name !== "default" ? <Button variant="inline-link" onClick={() => run(`Deleted bus ${b.Name}`, () => awsJson("events", "AWSEvents", "DeleteEventBus", { Name: b.Name }, "1.1", activeRegion))}>Delete</Button> : "—" },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeRegion],
+  );
+  const rulesCol = useAwsCollection<RuleRow>({
     items: rules,
-    filterText: (r) => `${r.Name || ""} ${r.State || ""} ${r.EventPattern || ""} ${r.ScheduleExpression || ""}`,
+    columnDefinitions: ruleColumns,
+    trackBy: (r) => r.Name || "",
+    storageKey: "eventbridge.rules",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter rules",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Rule name", getValue: (r) => r.Name },
+      { key: "state", propertyLabel: "State", getValue: (r) => r.State || "ENABLED" },
+    ],
     resetKey: `${activeRegion}:${activeBus}`,
+    stickyHeader: false,
+    loading: rulesQ.isLoading,
+    emptyTitle: "No rules",
+    emptySubtitle: `No EventBridge rules on bus ${activeBus}.`,
+    tableLabel: "EventBridge rules",
   });
-  const busesCol = useResourceCollection({
+  const busesCol = useAwsCollection<BusRow>({
     items: q.data?.buses ?? [],
-    filterText: (b) => `${b.Name || ""} ${b.Arn || ""}`,
+    columnDefinitions: busColumns,
+    trackBy: (b) => b.Name || "default",
+    storageKey: "eventbridge.buses",
+    filterMode: "property",
+    filteringPlaceholder: "Filter event buses",
+    filteringProperties: [{ key: "name", propertyLabel: "Bus name", getValue: (b) => b.Name }],
     resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No event buses",
+    emptySubtitle: "No event buses loaded.",
+    tableLabel: "Event buses",
   });
 
   const [selectedRule, setSelectedRule] = useState<string | null>(null);
+  selectRuleRef.current = setSelectedRule;
   const targetsQ = useQuery({
     queryKey: ["eventbridge-targets", activeRegion, activeBus, selectedRule],
     queryFn: () => fetchEventRuleTargets(selectedRule!, activeBus, activeRegion),
@@ -145,7 +212,7 @@ export function EventBridgePage() {
     const schedules = schedQ.data?.schedules ?? [];
     return (
       <SpaceBetween size="l">
-        <Header variant="h1" actions={<Button variant="primary" onClick={() => { setSchedName(""); setSchedGroup("default"); setSchedOpen(true); }}>Create schedule</Button>}>
+        <Header variant="h1" info={<AwsInfoLink service="eventbridge" view="schedules" />} actions={<Button variant="primary" onClick={() => { setSchedName(""); setSchedGroup("default"); setSchedOpen(true); }}>Create schedule</Button>}>
           <span className="aws-page-title-wrap"><ServiceIcon id="eventbridge" size="md" /><span>EventBridge Scheduler</span></span>
         </Header>
         <Container
@@ -209,15 +276,15 @@ export function EventBridgePage() {
     return (
       <SpaceBetween size="l">
         <Table
-          loading={rulesQ.isLoading}
-          selectionType="single"
+          {...rulesCol.tableProps}
+          stickyHeader={false}
           selectedItems={rules.filter((r) => r.Name === selectedRule)}
           onSelectionChange={({ detail }) => setSelectedRule(detail.selectedItems[0]?.Name || null)}
-          trackBy="Name"
           header={
             <Header
               variant="h1"
-              counter={`(${rulesCol.filteredItems.length}/${rules.length})`}
+              counter={rulesCol.headerCounter}
+              info={<AwsInfoLink service="eventbridge" view="rules" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Select selectedOption={{ value: activeBus, label: `Bus: ${activeBus}` }} onChange={({ detail }) => setActiveBus(detail.selectedOption.value || "default")} options={buses.map((b) => ({ value: b.Name || "default", label: b.Name || "default" }))} />
@@ -229,30 +296,6 @@ export function EventBridgePage() {
               <span className="aws-page-title-wrap"><ServiceIcon id="eventbridge" size="md" /><span>Rules</span></span>
             </Header>
           }
-          filter={rulesCol.filterControl("Filter rules")}
-          pagination={rulesCol.paginationControl()}
-          preferences={rulesCol.preferencesControl()}
-          items={rulesCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Name", cell: (r) => <ResourceLabel type="rule"><Link onFollow={() => setSelectedRule(r.Name || null)}>{r.Name || "—"}</Link></ResourceLabel> },
-            { id: "st", header: "State", cell: (r) => r.State || "ENABLED" },
-            { id: "pat", header: "Pattern / Schedule", cell: (r) => <span className="aws-mono">{r.EventPattern || r.ScheduleExpression || "—"}</span> },
-            {
-              id: "del",
-              header: "Actions",
-              cell: (r) => r.Name ? (
-                <SpaceBetween direction="horizontal" size="xs">
-                  <Button variant="inline-link" onClick={() => run(r.State === "DISABLED" ? "Enabled rule" : "Disabled rule", () => awsJson("events", "AWSEvents", r.State === "DISABLED" ? "EnableRule" : "DisableRule", { Name: r.Name, EventBusName: activeBus }, "1.1", activeRegion))}>
-                    {r.State === "DISABLED" ? "Enable" : "Disable"}
-                  </Button>
-                  <Button variant="inline-link" onClick={() => run(`Deleted rule ${r.Name}`, async () => { await awsJson("events", "AWSEvents", "DeleteRule", { Name: r.Name, EventBusName: activeBus }, "1.1", activeRegion); if (selectedRule === r.Name) setSelectedRule(null); })}>
-                    Delete
-                  </Button>
-                </SpaceBetween>
-              ) : null,
-            },
-          ]}
-          empty={<Box textAlign="center">No EventBridge rules on bus {activeBus}.</Box>}
         />
         <Modal
           visible={ruleOpen}
@@ -276,26 +319,18 @@ export function EventBridgePage() {
   return (
     <SpaceBetween size="l">
       <Table
-        loading={q.isLoading}
+        {...busesCol.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${busesCol.filteredItems.length}/${(q.data?.buses ?? []).length})`}
+            counter={busesCol.headerCounter}
+            info={<AwsInfoLink service="eventbridge" view="buses" />}
             actions={<Button variant="primary" onClick={() => { setNewBusName(""); setBusOpen(true); }}>Create event bus</Button>}
           >
             <span className="aws-page-title-wrap"><ServiceIcon id="eventbridge" size="md" /><span>Event buses</span></span>
           </Header>
         }
-        filter={busesCol.filterControl("Filter event buses")}
-        pagination={busesCol.paginationControl()}
-        preferences={busesCol.preferencesControl()}
-        items={busesCol.pageItems}
-        columnDefinitions={[
-          { id: "name", header: "Name", cell: (b) => <ResourceLabel type="event-bus" name={b.Name || "default"} /> },
-          { id: "arn", header: "ARN", cell: (b) => <span className="aws-mono">{b.Arn || "—"}</span> },
-          { id: "act", header: "Action", cell: (b) => b.Name && b.Name !== "default" ? <Button variant="inline-link" onClick={() => run(`Deleted bus ${b.Name}`, () => awsJson("events", "AWSEvents", "DeleteEventBus", { Name: b.Name }, "1.1", activeRegion))}>Delete</Button> : "—" },
-        ]}
-        empty={<Box textAlign="center">No event buses loaded.</Box>}
       />
       <Container header={<Header variant="h2">Send events (PutEvents)</Header>}>
         <SpaceBetween size="m">

@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -23,8 +24,15 @@ import {
 } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
 import { AslGraph } from "../components/AslGraph";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
+import { ResourceLabel } from "../components/ResourceTable";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+} from "../components/aws";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 const DEFAULT_ASL = prettyJson({
@@ -46,6 +54,7 @@ export function StepFunctionsPage() {
   const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
+  useLayoutContentType("table");
   const q = useQuery({ queryKey: ["data", activeRegion], queryFn: () => fetchDataOverview(activeRegion) });
   const iamQ = useQuery({
     queryKey: ["iam"],
@@ -53,12 +62,44 @@ export function StepFunctionsPage() {
   });
   const machines = q.data?.state_machines ?? [];
   const roles = iamQ.data?.roles ?? [];
-  const col = useResourceCollection({
-    items: machines,
-    filterText: (m) => `${m.name || ""} ${m.stateMachineArn || ""} ${m.status || ""}`,
+  type SmRow = { name?: string; stateMachineArn?: string; status?: string };
+  const selectSmRef = useRef<((items: readonly SmRow[]) => void) | null>(null);
+  const [deleteSmModal, setDeleteSmModal] = useState<SmRow[] | null>(null);
+  const smColumns = useMemo<AwsColumnDef<SmRow>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (m) => m.name || "", cell: (m) => <ResourceLabel type="state-machine"><Link onFollow={() => selectSmRef.current?.([m])}>{m.name}</Link></ResourceLabel> },
+      { id: "st", header: "Status", sortValue: (m) => m.status || "ACTIVE", cell: (m) => <StatusIndicator type="success">{m.status || "ACTIVE"}</StatusIndicator> },
+      { id: "arn", header: "ARN", sortValue: (m) => m.stateMachineArn || "", cell: (m) => <AwsCopyableValue value={m.stateMachineArn} copyLabel="State machine ARN" /> },
+    ],
+    [],
+  );
+  const col = useAwsCollection<SmRow>({
+    items: machines as SmRow[],
+    columnDefinitions: smColumns,
+    trackBy: (m) => m.stateMachineArn || m.name || "",
+    storageKey: "stepfunctions.machines",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter state machines",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (m) => m.name },
+      { key: "status", propertyLabel: "Status", getValue: (m) => m.status || "ACTIVE" },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No state machines",
+    emptySubtitle: "No state machines yet.",
+    tableLabel: "State machines",
   });
+  selectSmRef.current = col.setSelectedItems;
 
-  const [selectedArn, setSelectedArn] = useState<string | null>(null);
+  const selectedArn = col.selectedItems.length === 1 ? col.selectedItems[0].stateMachineArn ?? null : null;
+  const setSelectedArn = (arn: string | null) => {
+    if (!arn) { col.setSelectedItems([]); return; }
+    const found = (machines as SmRow[]).find((m) => m.stateMachineArn === arn);
+    col.setSelectedItems(found ? [found] : []);
+  };
   const [selectedExecArn, setSelectedExecArn] = useState<string | null>(null);
   const [panelTab, setPanelTab] = useState("graph");
   const [createOpen, setCreateOpen] = useState(false);
@@ -411,33 +452,26 @@ export function StepFunctionsPage() {
 
   return (
     <SpaceBetween size="l">
-      <Table
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={machines.filter((m) => m.stateMachineArn === selectedArn)}
-        onSelectionChange={({ detail }) => {
-          setSelectedArn(detail.selectedItems[0]?.stateMachineArn || null);
-        }}
-        trackBy="stateMachineArn"
+      <Table<SmRow>
+        {...col.tableProps}
+        stickyHeader={false}
         header={
           <Header
             variant="h1"
-            counter={`(${col.filteredItems.length}/${machines.length})`}
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="stepfunctions" view="statemachines" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button
-                  disabled={!selectedArn}
-                  onClick={() =>
-                    selectedArn &&
-                    run("Deleted state machine", async () => {
-                      await awsJson("states", "AWSStepFunctions", "DeleteStateMachine", { stateMachineArn: selectedArn }, "1.0", activeRegion);
-                      setSelectedArn(null);
-                    })
-                  }
+                <ButtonDropdown
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "delete") setDeleteSmModal([...col.selectedItems]);
+                  }}
+                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" }]}
                 >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button variant="primary" onClick={() => { setRoleArn(roles[0]?.arn || ""); setName(""); setDef(DEFAULT_ASL); setCreateOpen(true); }}>
                   Create state machine
                 </Button>
@@ -447,16 +481,26 @@ export function StepFunctionsPage() {
             <span className="aws-page-title-wrap"><ServiceIcon id="stepfunctions" size="md" /><span>State machines</span></span>
           </Header>
         }
-        filter={col.filterControl("Filter state machines")}
-        pagination={col.paginationControl()}
-        preferences={col.preferencesControl()}
-        items={col.pageItems}
-        columnDefinitions={[
-          { id: "name", header: "Name", cell: (m) => <ResourceLabel type="state-machine"><Link onFollow={() => setSelectedArn(m.stateMachineArn || null)}>{m.name}</Link></ResourceLabel> },
-          { id: "st", header: "Status", cell: (m) => <StatusIndicator type="success">{m.status || "ACTIVE"}</StatusIndicator> },
-          { id: "arn", header: "ARN", cell: (m) => <span className="aws-mono">{m.stateMachineArn}</span> },
-        ]}
-        empty={<Box textAlign="center">No state machines yet.</Box>}
+      />
+      <AwsConfirmDeleteModal
+        visible={deleteSmModal !== null}
+        title={`Delete state machine${(deleteSmModal?.length ?? 0) === 1 ? "" : "s"}`}
+        resourceType="state machine"
+        resourceNames={(deleteSmModal ?? []).map((m) => m.name || m.stateMachineArn || "")}
+        confirmWord={(deleteSmModal?.length ?? 0) === 1 ? deleteSmModal![0].name || "delete" : "delete"}
+        loading={busy}
+        onDismiss={() => setDeleteSmModal(null)}
+        onConfirm={async () => {
+          const items = deleteSmModal ?? [];
+          if (items.length === 0) return;
+          await run(`Deleted ${items.length} state machine(s)`, async () => {
+            for (const m of items) {
+              if (m.stateMachineArn) await awsJson("states", "AWSStepFunctions", "DeleteStateMachine", { stateMachineArn: m.stateMachineArn }, "1.0", activeRegion);
+            }
+            col.setSelectedItems([]);
+            setDeleteSmModal(null);
+          });
+        }}
       />
 
       <Modal
