@@ -6,7 +6,7 @@ import (
 )
 
 // CurrentSchemaVersion is the monotonic PRAGMA user_version targeted by this binary.
-const CurrentSchemaVersion = 4
+const CurrentSchemaVersion = 5
 
 var v1IndexStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_audit_events_session_acct_id ON audit_events(session_id, account_id, id DESC)`,
@@ -243,6 +243,13 @@ func runMigrations(sqldb *sql.DB) error {
 		if err := migrateV3ToV4(sqldb); err != nil {
 			return fmt.Errorf("migrate v3->v4: %w", err)
 		}
+		ver = 4
+	}
+
+	if ver < 5 {
+		if err := migrateV4ToV5(sqldb); err != nil {
+			return fmt.Errorf("migrate v4->v5: %w", err)
+		}
 	}
 
 	return nil
@@ -403,12 +410,63 @@ func migrateV2ToV3(sqldb *sql.DB) error {
 	return nil
 }
 
+var v5TablesSQL = `
+CREATE TABLE IF NOT EXISTS rds_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_rds_resources_sess_kind ON rds_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS elasticache_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_ec_resources_sess_kind ON elasticache_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS redshift_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_rs_resources_sess_kind ON redshift_resources(session_id, kind, account_id, region);
+`
+
 func migrateV3ToV4(sqldb *sql.DB) error {
 	if _, err := sqldb.Exec(v4TablesSQL); err != nil {
 		return fmt.Errorf("create v4 tables: %w", err)
 	}
 	if _, err := sqldb.Exec(`PRAGMA user_version = 4;`); err != nil {
 		return fmt.Errorf("set user_version=4: %w", err)
+	}
+	return nil
+}
+
+func migrateV4ToV5(sqldb *sql.DB) error {
+	if _, err := sqldb.Exec(v5TablesSQL); err != nil {
+		return fmt.Errorf("create v5 tables: %w", err)
+	}
+	if _, err := sqldb.Exec(`PRAGMA user_version = 5;`); err != nil {
+		return fmt.Errorf("set user_version=5: %w", err)
 	}
 	return nil
 }

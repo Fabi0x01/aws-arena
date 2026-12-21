@@ -72,6 +72,9 @@ var sessionScopedEphemeralTables = []string{
 	"cfn_stack_events",
 	"cfn_change_sets",
 	"eb_pipes",
+	"rds_resources",
+	"elasticache_resources",
+	"redshift_resources",
 }
 
 // Store wraps the local SQLite WAL database used by aws-arena-core with

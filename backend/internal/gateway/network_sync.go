@@ -27,8 +27,8 @@ type emuNetMap struct {
 
 func shouldSyncEC2Network(service string) bool {
 	switch service {
-	case "kafka", "route53resolver", "mq", "batch", "rds", "redshift", "dms",
-		"es", "opensearch", "efs", "elasticache", "glue", "firehose",
+	case "kafka", "route53resolver", "mq", "batch", "dms",
+		"es", "opensearch", "efs", "glue", "firehose",
 		"memorydb", "neptune", "docdb":
 		return true
 	default:

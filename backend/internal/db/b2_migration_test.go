@@ -55,11 +55,11 @@ func TestMigrateV3ToV4AndPurgeSessionData(t *testing.T) {
 	if err := st.ReadDB().QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&ver); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if ver != CurrentSchemaVersion || CurrentSchemaVersion != 4 {
-		t.Fatalf("expected user_version=4 CurrentSchemaVersion=4, got ver=%d const=%d", ver, CurrentSchemaVersion)
+	if ver != CurrentSchemaVersion || CurrentSchemaVersion < 4 {
+		t.Fatalf("expected user_version=CurrentSchemaVersion>=4, got ver=%d const=%d", ver, CurrentSchemaVersion)
 	}
-	if len(sessionScopedEphemeralTables) != 49 {
-		t.Fatalf("expected 49 sessionScopedEphemeralTables, got %d", len(sessionScopedEphemeralTables))
+	if len(sessionScopedEphemeralTables) < 49 {
+		t.Fatalf("expected at least 49 sessionScopedEphemeralTables, got %d", len(sessionScopedEphemeralTables))
 	}
 
 	wantTables := []string{

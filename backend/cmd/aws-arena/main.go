@@ -44,6 +44,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/edge"
 	"github.com/Fabi0x01/aws-arena/backend/internal/efsmt"
 	"github.com/Fabi0x01/aws-arena/backend/internal/eks"
+	"github.com/Fabi0x01/aws-arena/backend/internal/elasticache"
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
 	"github.com/Fabi0x01/aws-arena/backend/internal/events"
@@ -54,7 +55,9 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/pipes"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ram"
+	"github.com/Fabi0x01/aws-arena/backend/internal/rds"
 	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
+	"github.com/Fabi0x01/aws-arena/backend/internal/redshift"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/resgroups"
 	"github.com/Fabi0x01/aws-arena/backend/internal/route53"
@@ -249,6 +252,9 @@ func main() {
 	var sfnSvc *sfn.Service
 	var cfnSvc *cfn.Service
 	var pipesSvc *pipes.Service
+	var rdsSvc *rds.Service
+	var ecSvc *elasticache.Service
+	var rsSvc *redshift.Service
 	var ecrSvc *ecr.Service
 	var ecsSvc *ecs.Service
 	var eksSvc *eks.Service
@@ -272,6 +278,15 @@ func main() {
 		}
 		if sfnSvc != nil {
 			sfnSvc.StopSession(sid)
+		}
+		if rdsSvc != nil {
+			_ = rdsSvc.StopSession(ctx, sid)
+		}
+		if ecSvc != nil {
+			_ = ecSvc.StopSession(ctx, sid)
+		}
+		if rsSvc != nil {
+			_ = rsSvc.StopSession(ctx, sid)
 		}
 		if ctDelivery != nil {
 			_ = auditWriter.Flush(ctx)
@@ -397,6 +412,21 @@ func main() {
 		for k, vs := range eksSvc.ActiveSGMembers(sctx, sid, acctID) {
 			out[k] = append(out[k], vs...)
 		}
+		if rdsSvc != nil {
+			for k, vs := range rdsSvc.ActiveSGMembers(sctx, sid, acctID) {
+				out[k] = append(out[k], vs...)
+			}
+		}
+		if ecSvc != nil {
+			for k, vs := range ecSvc.ActiveSGMembers(sctx, sid, acctID) {
+				out[k] = append(out[k], vs...)
+			}
+		}
+		if rsSvc != nil {
+			for k, vs := range rsSvc.ActiveSGMembers(sctx, sid, acctID) {
+				out[k] = append(out[k], vs...)
+			}
+		}
 		return out
 	})
 	rec.SetPostReconcileHook(func(rctx context.Context, sid string) {
@@ -474,6 +504,21 @@ func main() {
 		out := make([]reconciler.Route53Record, 0, len(raw))
 		for _, rr := range raw {
 			out = append(out, reconciler.Route53Record{Name: rr.Name, Type: rr.Type, Values: rr.Values})
+		}
+		if rdsSvc != nil {
+			for _, rr := range rdsSvc.DNSRecordsForVPC(rctx, sid, acctID, vpcID) {
+				out = append(out, reconciler.Route53Record{Name: rr.Name, Type: rr.Type, Values: rr.Values})
+			}
+		}
+		if ecSvc != nil {
+			for _, rr := range ecSvc.DNSRecordsForVPC(rctx, sid, acctID, vpcID) {
+				out = append(out, reconciler.Route53Record{Name: rr.Name, Type: rr.Type, Values: rr.Values})
+			}
+		}
+		if rsSvc != nil {
+			for _, rr := range rsSvc.DNSRecordsForVPC(rctx, sid, acctID, vpcID) {
+				out = append(out, reconciler.Route53Record{Name: rr.Name, Type: rr.Type, Values: rr.Values})
+			}
 		}
 		return out
 	})
@@ -1322,6 +1367,23 @@ func main() {
 	gw.RegisterService("pipes", pipesSvc)
 	internalGW.RegisterService("pipes", pipesSvc)
 
+	rdsSvc = rds.NewService(store, docker, ec2Store, rec, filepath.Join(filepath.Dir(dbPath), "rds-snapshots"))
+	rdsSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })
+	gw.RegisterService("rds", rdsSvc)
+	internalGW.RegisterService("rds", rdsSvc)
+
+	ecSvc = elasticache.NewService(store, docker, ec2Store, rec)
+	ecSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })
+	gw.RegisterService("elasticache", ecSvc)
+	internalGW.RegisterService("elasticache", ecSvc)
+
+	rsSvc = redshift.NewService(store, docker, ec2Store, rec, gw, seedCaller)
+	rsSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })
+	gw.RegisterService("redshift", rsSvc)
+	gw.RegisterService("redshift-data", rsSvc)
+	internalGW.RegisterService("redshift", rsSvc)
+	internalGW.RegisterService("redshift-data", rsSvc)
+
 	billingEst := billing.NewEstimator(store)
 	billingEst.WithExtraItems(func(bctx context.Context, sid string) []billing.LineItem {
 		sess := sm.Active()
@@ -1333,10 +1395,6 @@ func main() {
 			return nil
 		}
 		var out []billing.LineItem
-		now := time.Now().UTC()
-		daysInMonth := float64(time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day())
-		hoursElapsed := float64(now.Day()) * 24.0
-		hoursMonth := daysInMonth * 24.0
 		for _, reg := range sess.Regions {
 			// Only query emulator-backed billing items when an emulator is already running (never cold-start).
 			if _, ok := emu.Get(sid, sess.AccountID, reg); !ok {
@@ -1361,40 +1419,6 @@ func main() {
 					return nil
 				}
 				return rr.Body.Bytes()
-			}
-			if raw := doCall("rds", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte("Action=DescribeDBInstances&Version=2014-10-31")); len(raw) > 0 {
-				var resp struct {
-					Instances []struct {
-						ID string `xml:"DBInstanceIdentifier"`
-					} `xml:"DescribeDBInstancesResult>DBInstances>DBInstance"`
-				}
-				if xml.Unmarshal(raw, &resp) == nil {
-					for _, dbInst := range resp.Instances {
-						out = append(out, billing.LineItem{
-							Service: "RDS", AccountID: sess.AccountID, Region: reg, ResourceID: dbInst.ID,
-							UsageQty: hoursElapsed, UsageUnit: "Hrs",
-							CurrentUSD: billing.RoundUSD(billing.RDSHourlyRate * hoursElapsed),
-							MonthlyUSD: billing.RoundUSD(billing.RDSHourlyRate * hoursMonth),
-						})
-					}
-				}
-			}
-			if raw := doCall("elasticache", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte("Action=DescribeCacheClusters&Version=2015-02-02")); len(raw) > 0 {
-				var resp struct {
-					Clusters []struct {
-						ID string `xml:"CacheClusterId"`
-					} `xml:"DescribeCacheClustersResult>CacheClusters>CacheCluster"`
-				}
-				if xml.Unmarshal(raw, &resp) == nil {
-					for _, cl := range resp.Clusters {
-						out = append(out, billing.LineItem{
-							Service: "ElastiCache", AccountID: sess.AccountID, Region: reg, ResourceID: cl.ID,
-							UsageQty: hoursElapsed, UsageUnit: "Hrs",
-							CurrentUSD: billing.RoundUSD(billing.ElastiCacheHourlyRate * hoursElapsed),
-							MonthlyUSD: billing.RoundUSD(billing.ElastiCacheHourlyRate * hoursMonth),
-						})
-					}
-				}
 			}
 			if raw := doCall("dynamodb", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "DynamoDB_20120810.ListTables"}, []byte(`{}`)); len(raw) > 0 {
 				var resp struct {
@@ -1542,6 +1566,15 @@ func main() {
 		if err := rec.PauseSession(pctx, sid); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		if rdsSvc != nil {
+			_ = rdsSvc.PauseSession(pctx, sid)
+		}
+		if ecSvc != nil {
+			_ = ecSvc.PauseSession(pctx, sid)
+		}
+		if rsSvc != nil {
+			_ = rsSvc.PauseSession(pctx, sid)
+		}
 		if err := emu.PauseSession(pctx, sid); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -1595,6 +1628,15 @@ func main() {
 			if err := ecsSvc.ResumeSession(rctx, sid); err != nil {
 				warnings = append(warnings, fmt.Sprintf("ecs resume warning: %v", err))
 			}
+		}
+		if rdsSvc != nil {
+			_ = rdsSvc.ResumeSession(rctx, sid)
+		}
+		if ecSvc != nil {
+			_ = ecSvc.ResumeSession(rctx, sid)
+		}
+		if rsSvc != nil {
+			_ = rsSvc.ResumeSession(rctx, sid)
 		}
 		if eksSvc != nil {
 			eksSvc.ClearStopped(sid)

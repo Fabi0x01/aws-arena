@@ -30,6 +30,9 @@ func BuiltInControls() []ControlDef {
 		{ID: "ECR.1", Title: "ECR private repositories should have image scanning enabled", Description: "Enable scanOnPush", Severity: "MEDIUM", Standard: "fsbp"},
 		{ID: "ECR.2", Title: "ECR private repositories should have immutable image tags", Description: "Set imageTagMutability=IMMUTABLE", Severity: "MEDIUM", Standard: "fsbp"},
 		{ID: "ELB.2", Title: "Internet-facing ALBs should redirect HTTP to HTTPS", Description: "Use HTTPS listeners", Severity: "MEDIUM", Standard: "fsbp"},
+		{ID: "RDS.2", Title: "RDS DB instances should prohibit public access", Description: "Set PubliclyAccessible=false", Severity: "CRITICAL", Standard: "fsbp"},
+		{ID: "RDS.3", Title: "RDS DB instances should have encryption at rest enabled", Description: "Set StorageEncrypted=true", Severity: "MEDIUM", Standard: "fsbp"},
+		{ID: "RDS.11", Title: "RDS instances should have automated backups enabled (>=7 days)", Description: "Set BackupRetentionPeriod>=7", Severity: "MEDIUM", Standard: "fsbp"},
 		{ID: "CIS.1.16", Title: "Ensure IAM policies with full admin privileges are reviewed", Description: "CIS 1.16 admin policy check", Severity: "HIGH", Standard: "cis"},
 		{ID: "CIS.3.1", Title: "Ensure CloudTrail multi-region trail is enabled", Description: "CIS 3.1 CloudTrail active trail", Severity: "HIGH", Standard: "cis"},
 	}
@@ -305,6 +308,29 @@ func evaluateLiveControls(ctx context.Context, d *db.Store, iamStore *iam.Store,
 				add(ctrlByID["ELB.2"], "AwsElbv2LoadBalancer", lb.id, !hasTLS[lb.arn], fmt.Sprintf("Internet-facing LB %s TLS listener=%t", lb.id, hasTLS[lb.arn]))
 			}
 		}
+	}
+
+	// RDS live security controls (RDS.2, RDS.3, RDS.11)
+	if rows, err := d.ReadDB().QueryContext(ctx,
+		`SELECT id, data_json FROM rds_resources WHERE session_id=? AND account_id=? AND region=? AND kind='instance'`,
+		sid, acct, reg); err == nil {
+		for rows.Next() {
+			var id, raw string
+			if rows.Scan(&id, &raw) != nil {
+				continue
+			}
+			var inst struct {
+				PubliclyAccessible    bool `json:"publicly_accessible"`
+				StorageEncrypted      bool `json:"storage_encrypted"`
+				BackupRetentionPeriod int  `json:"backup_retention_period"`
+			}
+			if json.Unmarshal([]byte(raw), &inst) == nil {
+				add(ctrlByID["RDS.2"], "AwsRdsDbInstance", id, inst.PubliclyAccessible, fmt.Sprintf("RDS %s publicly_accessible=%t", id, inst.PubliclyAccessible))
+				add(ctrlByID["RDS.3"], "AwsRdsDbInstance", id, !inst.StorageEncrypted, fmt.Sprintf("RDS %s storage_encrypted=%t", id, inst.StorageEncrypted))
+				add(ctrlByID["RDS.11"], "AwsRdsDbInstance", id, inst.BackupRetentionPeriod < 7, fmt.Sprintf("RDS %s backup_retention_period=%d", id, inst.BackupRetentionPeriod))
+			}
+		}
+		rows.Close()
 	}
 
 	if extraCheck != nil {

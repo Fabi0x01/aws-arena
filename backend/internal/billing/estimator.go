@@ -21,6 +21,7 @@ const (
 	EKSHourlyRate         = 0.10
 	RDSHourlyRate         = 0.06
 	ElastiCacheHourlyRate = 0.034
+	RedshiftHourlyRate    = 0.25
 	ECSTaskVCPUHourlyRate = 0.04048
 	ECSTaskMemGBHourRate  = 0.004445
 )
@@ -383,6 +384,91 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 					Service: "Lambda", AccountID: acct, Region: reg, ResourceID: name,
 					CurrentUSD: monthly * frac, MonthlyUSD: monthly,
 					UsageQty: 1, UsageUnit: "Requests",
+				})
+			}
+			rows.Close()
+		}
+
+		// RDS instances (Go-authoritative rds_resources)
+		if rows, err := e.db.ReadDB().QueryContext(ctx, `SELECT account_id, region, id, data_json FROM rds_resources WHERE session_id=? AND kind='instance'`, sid); err == nil {
+			for rows.Next() {
+				var acct, reg, id, raw string
+				if rows.Scan(&acct, &reg, &id, &raw) != nil {
+					continue
+				}
+				if (accountID != "" && acct != accountID) || (region != "" && reg != region) {
+					continue
+				}
+				var m struct {
+					Status string `json:"db_instance_status"`
+				}
+				_ = json.Unmarshal([]byte(raw), &m)
+				if m.Status == "stopped" {
+					continue
+				}
+				monthly := RoundUSD(RDSHourlyRate * 730)
+				items = append(items, LineItem{
+					Service: "RDS", AccountID: acct, Region: reg, ResourceID: id,
+					CurrentUSD: RoundUSD(monthly * frac), MonthlyUSD: monthly,
+					UsageQty: RoundUSD(730 * frac), UsageUnit: "Hrs",
+				})
+			}
+			rows.Close()
+		}
+
+		// ElastiCache clusters (Go-authoritative elasticache_resources)
+		if rows, err := e.db.ReadDB().QueryContext(ctx, `SELECT account_id, region, id, data_json FROM elasticache_resources WHERE session_id=? AND kind='cluster'`, sid); err == nil {
+			for rows.Next() {
+				var acct, reg, id, raw string
+				if rows.Scan(&acct, &reg, &id, &raw) != nil {
+					continue
+				}
+				if (accountID != "" && acct != accountID) || (region != "" && reg != region) {
+					continue
+				}
+				var m struct {
+					NumNodes int `json:"num_cache_nodes"`
+				}
+				_ = json.Unmarshal([]byte(raw), &m)
+				if m.NumNodes <= 0 {
+					m.NumNodes = 1
+				}
+				monthly := RoundUSD(ElastiCacheHourlyRate * 730 * float64(m.NumNodes))
+				items = append(items, LineItem{
+					Service: "ElastiCache", AccountID: acct, Region: reg, ResourceID: id,
+					CurrentUSD: RoundUSD(monthly * frac), MonthlyUSD: monthly,
+					UsageQty: RoundUSD(730 * float64(m.NumNodes) * frac), UsageUnit: "Hrs",
+				})
+			}
+			rows.Close()
+		}
+
+		// Redshift clusters (Go-authoritative redshift_resources)
+		if rows, err := e.db.ReadDB().QueryContext(ctx, `SELECT account_id, region, id, data_json FROM redshift_resources WHERE session_id=? AND kind='cluster'`, sid); err == nil {
+			for rows.Next() {
+				var acct, reg, id, raw string
+				if rows.Scan(&acct, &reg, &id, &raw) != nil {
+					continue
+				}
+				if (accountID != "" && acct != accountID) || (region != "" && reg != region) {
+					continue
+				}
+				var m struct {
+					Status        string `json:"cluster_status"`
+					NumberOfNodes int    `json:"number_of_nodes"`
+				}
+				_ = json.Unmarshal([]byte(raw), &m)
+				if m.Status == "paused" {
+					continue
+				}
+				if m.NumberOfNodes <= 0 {
+					m.NumberOfNodes = 1
+				}
+				monthly := RoundUSD(RedshiftHourlyRate * 730 * float64(m.NumberOfNodes))
+				items = append(items, LineItem{
+					Service: "Redshift", AccountID: acct, Region: reg, ResourceID: id,
+					CurrentUSD: RoundUSD(monthly * frac), MonthlyUSD: monthly,
+					UsageQty: RoundUSD(730 * float64(m.NumberOfNodes) * frac), UsageUnit: "Hrs",
 				})
 			}
 			rows.Close()

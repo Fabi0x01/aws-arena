@@ -792,41 +792,62 @@ services:
   - id: rds
     display_name: RDS
     protocol: query
-    tier: emulator-controlplane
+    tier: docker-dataplane
     operations:
-      - { name: CreateDBInstance, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeDBInstances, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteDBInstance, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ModifyDBInstance, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: RebootDBInstance, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateDBSnapshot, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeDBSnapshots, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteDBSnapshot, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateDBSubnetGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeDBSubnetGroups, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteDBSubnetGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateDBParameterGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeDBParameterGroups, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteDBParameterGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBInstance, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBInstances, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBInstance, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyDBInstance, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RebootDBInstance, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartDBInstance, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: StopDBInstance, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBInstanceReadReplica, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PromoteReadReplica, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBClusters, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyDBCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: FailoverDBCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBSnapshots, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RestoreDBInstanceFromDBSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBSubnetGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBSubnetGroups, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBSubnetGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBParameterGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBParameterGroups, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBParameterGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBProxy, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBProxies, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBProxy, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RegisterDBProxyTargets, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBProxyTargets, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: elasticache
     display_name: ElastiCache
     protocol: query
-    tier: emulator-controlplane
+    tier: docker-dataplane
     operations:
-      - { name: CreateCacheCluster, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeCacheClusters, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteCacheCluster, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: ModifyCacheCluster, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateReplicationGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeReplicationGroups, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteReplicationGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateSnapshot, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeSnapshots, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteSnapshot, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateCacheSubnetGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeCacheSubnetGroups, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteCacheSubnetGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateCacheCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCacheClusters, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCacheCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyCacheCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RebootCacheCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateReplicationGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeReplicationGroups, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyReplicationGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteReplicationGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: TestFailover, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeSnapshots, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateCacheSubnetGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCacheSubnetGroups, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCacheSubnetGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateCacheParameterGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeCacheParameterGroups, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCacheParameterGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: secretsmanager
     display_name: Secrets Manager
@@ -1424,14 +1445,35 @@ services:
   - id: redshift
     display_name: Amazon Redshift
     protocol: query
-    tier: emulator-controlplane
+    tier: docker-dataplane
     operations:
-      - { name: CreateCluster, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeClusters, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteCluster, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: CreateClusterSubnetGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DescribeClusterSubnetGroups, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteClusterSubnetGroup, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeClusters, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: RebootCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: PauseCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ResumeCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteCluster, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateClusterSubnetGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeClusterSubnetGroups, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteClusterSubnetGroup, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateClusterSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeClusterSnapshots, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteClusterSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+
+  - id: redshift-data
+    display_name: Amazon Redshift Data API
+    protocol: json-1.1
+    tier: docker-dataplane
+    operations:
+      - { name: ExecuteStatement, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeStatement, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetStatementResult, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListStatements, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: CancelStatement, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListDatabases, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListSchemas, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTables, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
 
   - id: appconfig
     display_name: AWS AppConfig
