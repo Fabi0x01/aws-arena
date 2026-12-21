@@ -124,6 +124,32 @@ export function EventBridgePage() {
     queryFn: () => fetchSchedulerOverview(activeRegion),
     enabled: view === "schedules",
   });
+  const archivesQ = useQuery({
+    queryKey: ["eventbridge-archives", activeRegion],
+    queryFn: () =>
+      awsJson<{ Archives?: Array<{ ArchiveName?: string; ArchiveArn?: string; EventSourceArn?: string; State?: string }> }>(
+        "events",
+        "AWSEvents",
+        "ListArchives",
+        {},
+        "1.1",
+        activeRegion,
+      ),
+    enabled: view === "buses",
+  });
+  const replaysQ = useQuery({
+    queryKey: ["eventbridge-replays", activeRegion],
+    queryFn: () =>
+      awsJson<{ Replays?: Array<{ ReplayName?: string; ReplayArn?: string; EventSourceArn?: string; State?: string }> }>(
+        "events",
+        "AWSEvents",
+        "ListReplays",
+        {},
+        "1.1",
+        activeRegion,
+      ),
+    enabled: view === "buses",
+  });
 
   // Forms
   const [busOpen, setBusOpen] = useState(false);
@@ -138,6 +164,15 @@ export function EventBridgePage() {
   const [rulePattern, setRulePattern] = useState('{"source":["arena.app"]}');
   const [targetId, setTargetId] = useState("t1");
   const [targetArn, setTargetArn] = useState("");
+
+  // TestEventPattern + Archives & Replays (T58)
+  const [testPattern, setTestPattern] = useState('{"source":["arena.app"],"detail-type":["OrderCreated"]}');
+  const [testEvent, setTestEvent] = useState('{"source":"arena.app","detail-type":"OrderCreated","detail":{"id":"123"}}');
+  const [testResult, setTestResult] = useState<boolean | null>(null);
+  const [archiveName, setArchiveName] = useState("");
+  const [archiveSourceArn, setArchiveSourceArn] = useState("");
+  const [replayName, setReplayName] = useState("");
+  const [replaySourceArn, setReplaySourceArn] = useState("");
 
   const [grpName, setGrpName] = useState("");
   const [schedOpen, setSchedOpen] = useState(false);
@@ -164,6 +199,8 @@ export function EventBridgePage() {
       notifySuccess(label);
       qc.invalidateQueries({ queryKey: ["eventbridge-rules"] });
       qc.invalidateQueries({ queryKey: ["eventbridge-targets"] });
+      qc.invalidateQueries({ queryKey: ["eventbridge-archives"] });
+      qc.invalidateQueries({ queryKey: ["eventbridge-replays"] });
       qc.invalidateQueries({ queryKey: ["scheduler-overview"] });
       qc.invalidateQueries({ queryKey: ["data"] });
     } catch (e) {
@@ -369,6 +406,46 @@ export function EventBridgePage() {
             </Header>
           }
         />
+        <Container header={<Header variant="h2">Test event pattern (TestEventPattern)</Header>}>
+          <SpaceBetween size="m">
+            <ColumnLayout columns={2}>
+              <FormField label="Event pattern JSON">
+                <Textarea rows={4} className="aws-code-editor" value={testPattern} onChange={({ detail }) => setTestPattern(detail.value)} />
+              </FormField>
+              <FormField label="Sample event JSON">
+                <Textarea rows={4} className="aws-code-editor" value={testEvent} onChange={({ detail }) => setTestEvent(detail.value)} />
+              </FormField>
+            </ColumnLayout>
+            <SpaceBetween direction="horizontal" size="m">
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={() =>
+                  run("Tested event pattern", async () => {
+                    JSON.parse(testPattern);
+                    JSON.parse(testEvent);
+                    const res = await awsJson<{ Result?: boolean }>(
+                      "events",
+                      "AWSEvents",
+                      "TestEventPattern",
+                      { EventPattern: testPattern, Event: testEvent },
+                      "1.1",
+                      activeRegion,
+                    );
+                    setTestResult(Boolean(res.Result));
+                  })
+                }
+              >
+                Test pattern
+              </Button>
+              {testResult !== null && (
+                <StatusIndicator type={testResult ? "success" : "stopped"}>
+                  {testResult ? "Sample event matched pattern" : "Sample event did not match pattern"}
+                </StatusIndicator>
+              )}
+            </SpaceBetween>
+          </SpaceBetween>
+        </Container>
       </SpaceBetween>
     );
   }
@@ -430,6 +507,110 @@ export function EventBridgePage() {
           <Button variant="primary" loading={busy} onClick={() => run("Published event to EventBridge", async () => { JSON.parse(evDetail); await awsJson("events", "AWSEvents", "PutEvents", { Entries: [{ EventBusName: evBus, Source: evSource, DetailType: evType, Detail: evDetail }] }, "1.1", activeRegion); })}>
             Send event
           </Button>
+        </SpaceBetween>
+      </Container>
+      <Container header={<Header variant="h2" counter={`(${archivesQ.data?.Archives?.length ?? 0})`}>Archives & Replay</Header>}>
+        <SpaceBetween size="m">
+          <ColumnLayout columns={3}>
+            <FormField label="Archive name">
+              <Input value={archiveName} onChange={({ detail }) => setArchiveName(detail.value)} placeholder="orders-archive" />
+            </FormField>
+            <FormField label="Event bus ARN">
+              <Input value={archiveSourceArn} onChange={({ detail }) => setArchiveSourceArn(detail.value)} placeholder={(q.data?.buses?.[0]?.Arn) || "arn:aws:events:..."} />
+            </FormField>
+            <Box padding={{ top: "l" }}>
+              <Button
+                disabled={!archiveName.trim() || busy}
+                onClick={() =>
+                  run(`Created archive ${archiveName.trim()}`, async () => {
+                    const srcArn = archiveSourceArn.trim() || q.data?.buses?.[0]?.Arn || `arn:aws:events:${activeRegion}:000000000000:event-bus/default`;
+                    await awsJson("events", "AWSEvents", "CreateArchive", { ArchiveName: archiveName.trim(), EventSourceArn: srcArn }, "1.1", activeRegion);
+                    setArchiveName("");
+                  })
+                }
+              >
+                Create archive
+              </Button>
+            </Box>
+          </ColumnLayout>
+          <Table
+            variant="embedded"
+            items={archivesQ.data?.Archives ?? []}
+            columnDefinitions={[
+              { id: "name", header: "Archive name", cell: (a) => a.ArchiveName || "—" },
+              { id: "state", header: "State", cell: (a) => <StatusIndicator type="success">{a.State || "ENABLED"}</StatusIndicator> },
+              { id: "src", header: "Event source ARN", cell: (a) => <span className="aws-mono">{a.EventSourceArn || "—"}</span> },
+              {
+                id: "act",
+                header: "Actions",
+                cell: (a) => (
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Button
+                      variant="inline-link"
+                      disabled={busy || !a.ArchiveArn}
+                      onClick={() => {
+                        setReplaySourceArn(a.ArchiveArn || "");
+                        setReplayName(`replay-${a.ArchiveName}-${Date.now().toString().slice(-4)}`);
+                      }}
+                    >
+                      Prepare replay
+                    </Button>
+                    <Button
+                      variant="inline-link"
+                      disabled={busy || !a.ArchiveName}
+                      onClick={() =>
+                        run(`Deleted archive ${a.ArchiveName}`, () =>
+                          awsJson("events", "AWSEvents", "DeleteArchive", { ArchiveName: a.ArchiveName }, "1.1", activeRegion),
+                        )
+                      }
+                    >
+                      Delete
+                    </Button>
+                  </SpaceBetween>
+                ),
+              },
+            ]}
+            empty={<Box textAlign="center">No archives yet.</Box>}
+          />
+          <ColumnLayout columns={3}>
+            <FormField label="Replay name">
+              <Input value={replayName} onChange={({ detail }) => setReplayName(detail.value)} placeholder="orders-replay" />
+            </FormField>
+            <FormField label="Archive ARN">
+              <Input value={replaySourceArn} onChange={({ detail }) => setReplaySourceArn(detail.value)} placeholder="arn:aws:events:...:archive/..." />
+            </FormField>
+            <Box padding={{ top: "l" }}>
+              <Button
+                disabled={!replayName.trim() || !replaySourceArn.trim() || busy}
+                onClick={() =>
+                  run(`Started replay ${replayName.trim()}`, async () => {
+                    await awsJson(
+                      "events",
+                      "AWSEvents",
+                      "StartReplay",
+                      { ReplayName: replayName.trim(), EventSourceArn: replaySourceArn.trim() },
+                      "1.1",
+                      activeRegion,
+                    );
+                    setReplayName("");
+                  })
+                }
+              >
+                Start replay
+              </Button>
+            </Box>
+          </ColumnLayout>
+          {(replaysQ.data?.Replays?.length ?? 0) > 0 && (
+            <Table
+              variant="embedded"
+              items={replaysQ.data?.Replays ?? []}
+              columnDefinitions={[
+                { id: "name", header: "Replay name", cell: (rep) => rep.ReplayName || "—" },
+                { id: "state", header: "State", cell: (rep) => <StatusIndicator type="success">{rep.State || "COMPLETED"}</StatusIndicator> },
+                { id: "src", header: "Archive ARN", cell: (rep) => <span className="aws-mono">{rep.EventSourceArn || "—"}</span> },
+              ]}
+            />
+          )}
         </SpaceBetween>
       </Container>
     </SpaceBetween>

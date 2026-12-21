@@ -203,3 +203,56 @@ func TestSSOEndToEndProvisionAssumeAndDeprovision(t *testing.T) {
 		t.Fatalf("expected 0 assignments remaining after DeleteGroup, got %+v", assigns)
 	}
 }
+
+func TestSSOPermissionsBoundaryAndProvisioningSync(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "sso-pb.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	iamStore := iam.NewStore(st)
+	eval := iam.NewEvaluator(iamStore)
+	orgsStore := orgs.NewStore(st)
+	ssoSvc := NewService(st, iamStore, eval, orgsStore)
+	sid, mgmt := "s-pb", "111111111111"
+	caller := &sts.CallerIdentity{SessionID: sid, AccountID: mgmt, PrincipalARN: "arn:aws:iam::" + mgmt + ":role/ArenaAdmin"}
+
+	li := callJSON(t, ssoSvc, "sso", "SWBExternalService", "ListInstances", caller, map[string]any{})
+	var liOut struct{ Instances []Instance }
+	_ = json.Unmarshal(li.Body.Bytes(), &liOut)
+	instARN := liOut.Instances[0].InstanceArn
+
+	psRec := callJSON(t, ssoSvc, "sso", "SWBExternalService", "CreatePermissionSet", caller, map[string]any{"InstanceArn": instARN, "Name": "BoundedDev"})
+	var psOut struct{ PermissionSet PermissionSet }
+	_ = json.Unmarshal(psRec.Body.Bytes(), &psOut)
+	psARN := psOut.PermissionSet.PermissionSetArn
+	boundaryARN := "arn:aws:iam::aws:policy/ReadOnlyAccess"
+
+	if r := callJSON(t, ssoSvc, "sso", "SWBExternalService", "PutPermissionsBoundaryToPermissionSet", caller, map[string]any{
+		"InstanceArn": instARN, "PermissionSetArn": psARN,
+		"PermissionsBoundary": map[string]string{"ManagedPolicyArn": boundaryARN},
+	}); r.Code != 200 {
+		t.Fatalf("PutPermissionsBoundary failed: %d %s", r.Code, r.Body.String())
+	}
+	got := callJSON(t, ssoSvc, "sso", "SWBExternalService", "GetPermissionsBoundaryForPermissionSet", caller, map[string]any{
+		"InstanceArn": instARN, "PermissionSetArn": psARN,
+	})
+	if got.Code != 200 || !strings.Contains(got.Body.String(), boundaryARN) {
+		t.Fatalf("GetPermissionsBoundary unexpected: %d %s", got.Code, got.Body.String())
+	}
+	if _, err := ssoSvc.provisionRole(ctx, sid, mgmt, mgmt, PermissionSet{
+		PermissionSetArn: psARN, Name: "BoundedDev", PermissionsBoundary: boundaryARN,
+	}); err != nil {
+		t.Fatalf("provisionRole: %v", err)
+	}
+	roleARN := "arn:aws:iam::" + mgmt + ":role/aws-reserved/sso.amazonaws.com/" + ssoRoleName("BoundedDev", psARN)
+	if p, _ := iamStore.GetPrincipal(ctx, sid, roleARN); p == nil || p.PermissionsBoundary != boundaryARN {
+		t.Fatalf("expected IAM role permissions boundary %s, got %+v", boundaryARN, p)
+	}
+	if r := callJSON(t, ssoSvc, "sso", "SWBExternalService", "DeletePermissionsBoundaryFromPermissionSet", caller, map[string]any{
+		"InstanceArn": instARN, "PermissionSetArn": psARN,
+	}); r.Code != 200 {
+		t.Fatalf("DeletePermissionsBoundary failed: %d %s", r.Code, r.Body.String())
+	}
+}

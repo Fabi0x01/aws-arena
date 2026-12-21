@@ -235,6 +235,13 @@ export function TransitGatewayPage() {
   // Attachment selection for Assoc / Propagate controls inside SplitPanel
   const [ctrlAttId, setCtrlAttId] = useState("");
 
+  // T48: Modify TGW & Peering attachment modals
+  const [modifyTgwOpen, setModifyTgwOpen] = useState(false);
+  const [modifyDesc, setModifyDesc] = useState("");
+  const [peerOpen, setPeerOpen] = useState(false);
+  const [peerTargetTgwId, setPeerTargetTgwId] = useState("");
+  const [peerAttId, setPeerAttId] = useState("");
+
   const [busy, setBusy] = useState(false);
 
   const selectedTgw = selectedTgwId ? tgws.find((t) => t.id === selectedTgwId) ?? null : null;
@@ -458,6 +465,15 @@ export function TransitGatewayPage() {
                       </Button>
                     </SpaceBetween>
                   </SpaceBetween>
+                ),
+              },
+              {
+                id: "tags",
+                label: "Tags",
+                content: (
+                  <Box color="text-body-secondary">
+                    Resource <span className="aws-mono">{selectedRtb.id}</span> (use EC2 CreateTags / DeleteTags to manage resource tags).
+                  </Box>
                 ),
               },
             ]}
@@ -875,6 +891,14 @@ export function TransitGatewayPage() {
                 <ButtonDropdown
                   disabled={tgwCol.selectedItems.length === 0 || busy}
                   onItemClick={({ detail }) => {
+                    if (detail.id === "modify" && selectedTgw) {
+                      setModifyDesc(selectedTgw.description || "");
+                      setModifyTgwOpen(true);
+                    }
+                    if (detail.id === "peer" && selectedTgw) {
+                      setPeerTargetTgwId(tgws.find((t) => t.id !== selectedTgw.id)?.id || "");
+                      setPeerOpen(true);
+                    }
                     if (detail.id === "delete") {
                       const list = [...tgwCol.selectedItems];
                       setDeleteModal({
@@ -889,7 +913,11 @@ export function TransitGatewayPage() {
                       });
                     }
                   }}
-                  items={[{ id: "delete", text: "Delete transit gateway" }]}
+                  items={[
+                    { id: "modify", text: "Modify transit gateway", disabled: tgwCol.selectedItems.length !== 1 },
+                    { id: "peer", text: "Create peering attachment", disabled: tgwCol.selectedItems.length !== 1 || tgws.length < 2 },
+                    { id: "delete", text: "Delete transit gateway" },
+                  ]}
                 >
                   Actions
                 </ButtonDropdown>
@@ -928,6 +956,102 @@ export function TransitGatewayPage() {
           });
         }}
       />
+
+      <Modal
+        visible={modifyTgwOpen}
+        onDismiss={() => setModifyTgwOpen(false)}
+        header={`Modify transit gateway ${selectedTgw?.id || ""}`}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setModifyTgwOpen(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={() =>
+                  selectedTgw &&
+                  run(`Modified ${selectedTgw.id}`, async () => {
+                    await awsQuery("ec2", "ModifyTransitGateway", { TransitGatewayId: selectedTgw.id, Description: modifyDesc }, activeRegion);
+                    setModifyTgwOpen(false);
+                  })
+                }
+              >
+                Save
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <FormField label="Description">
+          <Input value={modifyDesc} onChange={({ detail }) => setModifyDesc(detail.value)} />
+        </FormField>
+      </Modal>
+
+      <Modal
+        visible={peerOpen}
+        onDismiss={() => setPeerOpen(false)}
+        header={`Create peering attachment from ${selectedTgw?.id || ""}`}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setPeerOpen(false)}>Cancel</Button>
+              <Button
+                disabled={!peerAttId.trim() || busy}
+                onClick={() =>
+                  run(`Rejected peering ${peerAttId}`, () =>
+                    awsQuery("ec2", "RejectTransitGatewayPeeringAttachment", { TransitGatewayAttachmentId: peerAttId.trim() }, activeRegion),
+                  )
+                }
+              >
+                Reject
+              </Button>
+              <Button
+                disabled={!peerAttId.trim() || busy}
+                onClick={() =>
+                  run(`Accepted peering ${peerAttId}`, () =>
+                    awsQuery("ec2", "AcceptTransitGatewayPeeringAttachment", { TransitGatewayAttachmentId: peerAttId.trim() }, activeRegion),
+                  )
+                }
+              >
+                Accept
+              </Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={!selectedTgw || !peerTargetTgwId}
+                onClick={() =>
+                  selectedTgw &&
+                  run("Created TGW peering attachment", async () => {
+                    const xml = await awsQuery(
+                      "ec2",
+                      "CreateTransitGatewayPeeringAttachment",
+                      { TransitGatewayId: selectedTgw.id, PeerTransitGatewayId: peerTargetTgwId },
+                      activeRegion,
+                    );
+                    const m = xml.match(/<transitGatewayAttachmentId>([^<]+)<\/transitGatewayAttachmentId>/);
+                    if (m) setPeerAttId(m[1]);
+                  })
+                }
+              >
+                Create peering
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Peer transit gateway">
+            <Select
+              selectedOption={peerTargetTgwId ? { value: peerTargetTgwId, label: peerTargetTgwId } : null}
+              onChange={({ detail }) => setPeerTargetTgwId(detail.selectedOption.value || "")}
+              options={tgws.filter((t) => t.id !== selectedTgw?.id).map((t) => ({ value: t.id, label: `${t.id} (${t.description || "no description"})` }))}
+            />
+          </FormField>
+          <FormField label="Peering attachment ID (for Accept / Reject)">
+            <Input value={peerAttId} onChange={({ detail }) => setPeerAttId(detail.value)} placeholder="tgw-attach-..." />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
 
     </SpaceBetween>
   );

@@ -14,7 +14,36 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
-const assocKind = "waf_assoc"
+const (
+	assocKind      = "waf_assoc"
+	regexSetKind   = "waf_regex_set"
+	ruleGroupKind  = "waf_rule_group"
+)
+
+type RegexPatternSet struct {
+	ARN                         string   `json:"ARN"`
+	Name                        string   `json:"Name"`
+	ID                          string   `json:"Id"`
+	Scope                       string   `json:"Scope"`
+	Description                 string   `json:"Description,omitempty"`
+	RegularExpressionList       []struct {
+		RegexString string `json:"RegexString"`
+	} `json:"RegularExpressionList"`
+	AccountID string `json:"-"`
+	Region    string `json:"-"`
+}
+
+type RuleGroupRecord struct {
+	ARN         string `json:"ARN"`
+	Name        string `json:"Name"`
+	ID          string `json:"Id"`
+	Scope       string `json:"Scope"`
+	Description string `json:"Description,omitempty"`
+	Capacity    int    `json:"Capacity"`
+	Rules       []Rule `json:"Rules"`
+	AccountID   string `json:"-"`
+	Region      string `json:"-"`
+}
 
 type Association struct {
 	ResourceARN string `json:"resource_arn"`
@@ -40,6 +69,14 @@ type Service struct {
 
 	sampleMu sync.Mutex
 	samples  map[string][]SampledHTTPRequest
+
+	onEvaluate func(sid, acct, reg, webACLName, ruleName, action string)
+}
+
+func (s *Service) SetOnEvaluate(fn func(sid, acct, reg, webACLName, ruleName, action string)) {
+	s.cacheMu.Lock()
+	s.onEvaluate = fn
+	s.cacheMu.Unlock()
 }
 
 func NewService(ec2Store *ec2cp.Store) *Service {
@@ -234,6 +271,164 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			"PopulationSize":  len(list),
 			"TimeWindow":      map[string]float64{"StartTime": now - 3600, "EndTime": now},
 		})
+		return true
+
+	case "CreateRegexPatternSet":
+		var req RegexPatternSet
+		if err := json.Unmarshal(p.RawBody, &req); err != nil || req.Name == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"__type": "WAFInvalidParameterException", "message": "Name is required"})
+			return true
+		}
+		if req.Scope == "" {
+			req.Scope = "REGIONAL"
+		}
+		req.ID = "rps-" + strings.ReplaceAll(req.Name, " ", "-")
+		scopePath := "regional"
+		if strings.EqualFold(req.Scope, "CLOUDFRONT") {
+			scopePath = "global"
+		}
+		req.ARN = "arn:aws:wafv2:" + reg + ":" + acct + ":" + scopePath + "/regexpatternset/" + req.Name + "/" + req.ID
+		req.AccountID = acct
+		req.Region = reg
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, regexSetKind, req.ARN, req)
+		writeJSON(w, http.StatusOK, map[string]any{"Summary": map[string]string{"Name": req.Name, "Id": req.ID, "ARN": req.ARN, "Description": req.Description, "LockToken": "tok-1"}})
+		return true
+
+	case "GetRegexPatternSet":
+		var req struct {
+			Name  string `json:"Name"`
+			Scope string `json:"Scope"`
+			Id    string `json:"Id"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		all, _ := ec2cp.ListTypedByAccount[RegexPatternSet](ctx, s.ec2Store, sid, acct, regexSetKind)
+		for _, item := range all {
+			if item.ID == req.Id || (item.Name == req.Name && (req.Scope == "" || item.Scope == req.Scope)) {
+				writeJSON(w, http.StatusOK, map[string]any{"RegexPatternSet": item, "LockToken": "tok-1"})
+				return true
+			}
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"__type": "WAFNonexistentItemException", "message": "RegexPatternSet not found"})
+		return true
+
+	case "ListRegexPatternSets":
+		all, _ := ec2cp.ListTypedByAccount[RegexPatternSet](ctx, s.ec2Store, sid, acct, regexSetKind)
+		summaries := make([]map[string]string, 0, len(all))
+		for _, item := range all {
+			summaries = append(summaries, map[string]string{"Name": item.Name, "Id": item.ID, "ARN": item.ARN, "Description": item.Description, "LockToken": "tok-1"})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"RegexPatternSets": summaries})
+		return true
+
+	case "UpdateRegexPatternSet":
+		var req RegexPatternSet
+		_ = json.Unmarshal(p.RawBody, &req)
+		all, _ := ec2cp.ListTypedByAccount[RegexPatternSet](ctx, s.ec2Store, sid, acct, regexSetKind)
+		for _, item := range all {
+			if item.ID == req.ID || item.Name == req.Name {
+				item.Description = req.Description
+				item.RegularExpressionList = req.RegularExpressionList
+				_ = s.ec2Store.Put(ctx, sid, acct, reg, regexSetKind, item.ARN, item)
+				writeJSON(w, http.StatusOK, map[string]any{"NextLockToken": "tok-2"})
+				return true
+			}
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"__type": "WAFNonexistentItemException", "message": "RegexPatternSet not found"})
+		return true
+
+	case "DeleteRegexPatternSet":
+		var req struct {
+			Id   string `json:"Id"`
+			Name string `json:"Name"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		all, _ := ec2cp.ListTypedByAccount[RegexPatternSet](ctx, s.ec2Store, sid, acct, regexSetKind)
+		for _, item := range all {
+			if item.ID == req.Id || item.Name == req.Name {
+				_ = s.ec2Store.Delete(ctx, sid, regexSetKind, item.ARN)
+				break
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "CreateRuleGroup":
+		var req RuleGroupRecord
+		if err := json.Unmarshal(p.RawBody, &req); err != nil || req.Name == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"__type": "WAFInvalidParameterException", "message": "Name is required"})
+			return true
+		}
+		if req.Scope == "" {
+			req.Scope = "REGIONAL"
+		}
+		req.ID = "rg-" + strings.ReplaceAll(req.Name, " ", "-")
+		scopePath := "regional"
+		if strings.EqualFold(req.Scope, "CLOUDFRONT") {
+			scopePath = "global"
+		}
+		req.ARN = "arn:aws:wafv2:" + reg + ":" + acct + ":" + scopePath + "/rulegroup/" + req.Name + "/" + req.ID
+		req.AccountID = acct
+		req.Region = reg
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, ruleGroupKind, req.ARN, req)
+		writeJSON(w, http.StatusOK, map[string]any{"Summary": map[string]string{"Name": req.Name, "Id": req.ID, "ARN": req.ARN, "Description": req.Description, "LockToken": "tok-1"}})
+		return true
+
+	case "GetRuleGroup":
+		var req struct {
+			Name  string `json:"Name"`
+			Scope string `json:"Scope"`
+			Id    string `json:"Id"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		all, _ := ec2cp.ListTypedByAccount[RuleGroupRecord](ctx, s.ec2Store, sid, acct, ruleGroupKind)
+		for _, item := range all {
+			if item.ID == req.Id || (item.Name == req.Name && (req.Scope == "" || item.Scope == req.Scope)) {
+				writeJSON(w, http.StatusOK, map[string]any{"RuleGroup": item, "LockToken": "tok-1"})
+				return true
+			}
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"__type": "WAFNonexistentItemException", "message": "RuleGroup not found"})
+		return true
+
+	case "ListRuleGroups":
+		all, _ := ec2cp.ListTypedByAccount[RuleGroupRecord](ctx, s.ec2Store, sid, acct, ruleGroupKind)
+		summaries := make([]map[string]string, 0, len(all))
+		for _, item := range all {
+			summaries = append(summaries, map[string]string{"Name": item.Name, "Id": item.ID, "ARN": item.ARN, "Description": item.Description, "LockToken": "tok-1"})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"RuleGroups": summaries})
+		return true
+
+	case "UpdateRuleGroup":
+		var req RuleGroupRecord
+		_ = json.Unmarshal(p.RawBody, &req)
+		all, _ := ec2cp.ListTypedByAccount[RuleGroupRecord](ctx, s.ec2Store, sid, acct, ruleGroupKind)
+		for _, item := range all {
+			if item.ID == req.ID || item.Name == req.Name {
+				item.Description = req.Description
+				item.Rules = req.Rules
+				_ = s.ec2Store.Put(ctx, sid, acct, reg, ruleGroupKind, item.ARN, item)
+				writeJSON(w, http.StatusOK, map[string]any{"NextLockToken": "tok-2"})
+				return true
+			}
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"__type": "WAFNonexistentItemException", "message": "RuleGroup not found"})
+		return true
+
+	case "DeleteRuleGroup":
+		var req struct {
+			Id   string `json:"Id"`
+			Name string `json:"Name"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		all, _ := ec2cp.ListTypedByAccount[RuleGroupRecord](ctx, s.ec2Store, sid, acct, ruleGroupKind)
+		for _, item := range all {
+			if item.ID == req.Id || item.Name == req.Name {
+				_ = s.ec2Store.Delete(ctx, sid, ruleGroupKind, item.ARN)
+				break
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{})
 		return true
 	}
 	return false

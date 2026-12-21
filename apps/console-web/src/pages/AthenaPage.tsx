@@ -77,6 +77,12 @@ export function AthenaPage() {
   // Query Editor state
   const [workGroup, setWorkGroup] = useState("primary");
   const [database, setDatabase] = useState("");
+  const glueTablesQ = useQuery({
+    queryKey: ["glue-tables", activeRegion, database],
+    queryFn: () => awsJson<{ TableList?: Array<{ Name?: string }> }>("glue", "AWSGlue", "GetTables", { DatabaseName: database }, "1.1", activeRegion),
+    enabled: view === "editor" && !!database,
+  });
+  const glueTables = glueTablesQ.data?.TableList ?? [];
   const [outputLoc, setOutputLoc] = useState("");
   const outputDirtyRef = useRef(false);
   const [sql, setSql] = useState("SELECT 1 AS ok");
@@ -249,20 +255,37 @@ export function AthenaPage() {
           <Box variant="code">
             <pre style={{ margin: 0, whiteSpace: "pre-wrap" }}>{selectedExec.Query || ""}</pre>
           </Box>
-          <Button
-            onClick={async () => {
-              try {
-                const res = await fetchAthenaResults(selectedExec.QueryExecutionId, activeRegion);
-                setResultResp(res);
-                setSql(selectedExec.Query ?? "");
-                navigate("athena", "editor");
-              } catch (e) {
-                notifyError("Failed to load results", (e as Error).message);
-              }
-            }}
-          >
-            Load query &amp; results in editor
-          </Button>
+          <SpaceBetween direction="horizontal" size="xs">
+            <Button
+              onClick={async () => {
+                try {
+                  const res = await fetchAthenaResults(selectedExec.QueryExecutionId, activeRegion);
+                  setResultResp(res);
+                  setSql(selectedExec.Query ?? "");
+                  navigate("athena", "editor");
+                } catch (e) {
+                  notifyError("Failed to load results", (e as Error).message);
+                }
+              }}
+            >
+              Load query &amp; results in editor
+            </Button>
+            {(selectedExec.Status?.State === "RUNNING" || selectedExec.Status?.State === "QUEUED") && (
+              <Button
+                onClick={async () => {
+                  try {
+                    await awsJson("athena", "AmazonAthena", "StopQueryExecution", { QueryExecutionId: selectedExec.QueryExecutionId }, "1.1", activeRegion);
+                    notifySuccess("Cancelled query execution");
+                    void refresh();
+                  } catch (e) {
+                    notifyError("Cancel query failed", (e as Error).message);
+                  }
+                }}
+              >
+                Cancel query
+              </Button>
+            )}
+          </SpaceBetween>
         </SpaceBetween>
       ),
     });
@@ -391,7 +414,7 @@ export function AthenaPage() {
     <SpaceBetween size="l">
       <Header
         variant="h1"
-        description="Interactive SQL queries backed by Glue Catalog and S3"
+        description="Interactive SQL queries backed by Glue Catalog, DuckDB S3 Engine, and S3"
         actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
       >
         <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
@@ -484,6 +507,13 @@ export function AthenaPage() {
               <SpaceBetween direction="horizontal" size="xs">
                 <Button variant="inline-link" onClick={() => setSql("SELECT 1 AS ok")}>Snippet: SELECT 1</Button>
                 <Button variant="inline-link" onClick={() => setSql("SHOW DATABASES")}>Snippet: SHOW DATABASES</Button>
+                {glueTables.map((t) =>
+                  t.Name ? (
+                    <Button key={t.Name} variant="inline-link" onClick={() => setSql(`SELECT * FROM "${database}"."${t.Name}" LIMIT 10;`)}>
+                      Table: {t.Name}
+                    </Button>
+                  ) : null,
+                )}
               </SpaceBetween>
             </SpaceBetween>
           </Container>

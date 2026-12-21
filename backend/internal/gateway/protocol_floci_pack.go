@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 )
@@ -51,9 +52,59 @@ func classifyFlociPackREST(svc string, r *http.Request, p *ParsedRequest) bool {
 	}
 	p.Action = prefix + ":" + op
 	if len(p.ResourceARNs) == 0 {
+		if svc == "s3vectors" || svc == "s3tables" {
+			if arns := extractS3ExtARNs(svc, p.Region, path, p.RawBody); len(arns) > 0 {
+				p.ResourceARNs = arns
+			}
+		}
+	}
+	if len(p.ResourceARNs) == 0 {
 		p.ResourceARNs = []string{"*"}
 	}
 	return true
+}
+
+func extractS3ExtARNs(svc, reg, path string, body []byte) []string {
+	var out []string
+	if svc == "s3tables" {
+		for _, pfx := range []string{"/buckets/", "/namespaces/", "/tables/"} {
+			if strings.HasPrefix(path, pfx) {
+				rest := strings.TrimPrefix(path, pfx)
+				first := strings.SplitN(rest, "/", 2)[0]
+				if first != "" {
+					if strings.Contains(first, "%3A") || strings.Contains(first, "arn:") {
+						first = strings.ReplaceAll(strings.ReplaceAll(first, "%3A", ":"), "%2F", "/")
+						out = append(out, first)
+					} else {
+						out = append(out, "arn:aws:s3tables:"+reg+":*:bucket/"+first)
+					}
+					return out
+				}
+			}
+		}
+	}
+	if len(body) > 0 && body[0] == '{' {
+		var m map[string]any
+		if json.Unmarshal(body, &m) == nil {
+			if arn, _ := m["tableBucketARN"].(string); arn != "" {
+				out = append(out, arn)
+			}
+			if arn, _ := m["vectorBucketArn"].(string); arn != "" {
+				out = append(out, arn)
+			}
+			if bn, _ := m["vectorBucketName"].(string); bn != "" {
+				if idx, _ := m["indexName"].(string); idx != "" {
+					out = append(out, "arn:aws:s3vectors:"+reg+":*:bucket/"+bn+"/index/"+idx)
+				} else {
+					out = append(out, "arn:aws:s3vectors:"+reg+":*:bucket/"+bn)
+				}
+			}
+			if bn, _ := m["name"].(string); bn != "" && svc == "s3tables" {
+				out = append(out, "arn:aws:s3tables:"+reg+":*:bucket/"+bn)
+			}
+		}
+	}
+	return out
 }
 
 func classifyBedrockOp(m, path string) string {
@@ -68,6 +119,12 @@ func classifyBedrockOp(m, path string) string {
 		}
 		if m == http.MethodPost {
 			return "CreateGuardrail"
+		}
+	case strings.HasPrefix(path, "/guardrail/") && m == http.MethodPost:
+		rest := strings.TrimPrefix(path, "/guardrail/")
+		parts := strings.Split(rest, "/")
+		if len(parts) == 4 && parts[1] == "version" && parts[3] == "apply" {
+			return "ApplyGuardrail"
 		}
 	case strings.HasPrefix(path, "/guardrails/"):
 		rest := strings.TrimPrefix(path, "/guardrails/")
@@ -320,6 +377,34 @@ func classifyCodeArtifactOp(m, path string) string {
 			return "GetDomainPermissionsPolicy"
 		case http.MethodDelete:
 			return "DeleteDomainPermissionsPolicy"
+		}
+	case "/v1/repository/permissions/policy":
+		switch m {
+		case http.MethodPut:
+			return "PutRepositoryPermissionsPolicy"
+		case http.MethodGet:
+			return "GetRepositoryPermissionsPolicy"
+		case http.MethodDelete:
+			return "DeleteRepositoryPermissionsPolicy"
+		}
+	case "/v1/repository/external-connection":
+		switch m {
+		case http.MethodPost:
+			return "AssociateExternalConnection"
+		case http.MethodDelete:
+			return "DisassociateExternalConnection"
+		}
+	case "/v1/package/version/assets":
+		if m == http.MethodPost {
+			return "ListPackageVersionAssets"
+		}
+	case "/v1/package/version/asset":
+		if m == http.MethodGet {
+			return "GetPackageVersionAsset"
+		}
+	case "/v1/package/versions/status":
+		if m == http.MethodPost {
+			return "UpdatePackageVersionsStatus"
 		}
 	case "/v1/tags":
 		if m == http.MethodPost {

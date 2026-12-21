@@ -139,10 +139,12 @@ type RouteReq struct {
 	Headers  http.Header
 	SourceIP string
 	Cookies  []*http.Cookie
+	External bool
 }
 
 type RouteResult struct {
 	Matched          bool
+	InternalBlocked  bool
 	LoadBalancer     *LoadBalancer
 	Listener         *Listener
 	RouterName       string

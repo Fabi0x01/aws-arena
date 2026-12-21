@@ -140,6 +140,38 @@ func (s *Service) deleteRRBySubstr(sid, substr string) {
 	s.rrMu.Unlock()
 }
 
+// DNSRecordsForVPC returns private Route 53 A records mapping each load balancer in vpcID
+// to the VPC router IP so internal/private DNS resolves ALB/NLB names inside the VPC.
+func (s *Service) DNSRecordsForVPC(ctx context.Context, sid, acctID, vpcID string) []reconciler.Route53Record {
+	if s == nil || s.store == nil || s.ec2Store == nil || vpcID == "" {
+		return nil
+	}
+	subs, _ := ec2cp.ListTypedByAccount[ec2cp.Subnet](ctx, s.ec2Store, sid, acctID, "subnet")
+	routerIP := ""
+	for _, sub := range subs {
+		if sub.VpcID == vpcID && sub.RouterIP != "" {
+			routerIP = sub.RouterIP
+			break
+		}
+	}
+	if routerIP == "" {
+		return nil
+	}
+	lbs, _ := ListByAccount[LoadBalancer](ctx, s.store, sid, acctID, "lb")
+	var out []reconciler.Route53Record
+	for _, lb := range lbs {
+		if lb.VpcID == vpcID && lb.DNSName != "" {
+			out = append(out, reconciler.Route53Record{
+				Name:   lb.DNSName,
+				Type:   "A",
+				Values: []string{routerIP},
+			})
+		}
+	}
+	return out
+}
+
+// ClearSession removes cached health-check and round-robin state for sid.
 func (s *Service) ClearSession(sid string) {
 	if s.nlb != nil {
 		s.nlb.StopSession(sid)
@@ -432,6 +464,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		var lb LoadBalancer
 		if ok, _ := s.store.Get(ctx, sid, "lb", arn, &lb); !ok || !ownsAccount(lb.AccountID, acct) || !sameRegion(lb.Region, reg) {
 			writeELBError(w, http.StatusBadRequest, "LoadBalancerNotFound", "load balancer not found")
+			return true
+		}
+		if strings.EqualFold(lb.Attributes["deletion_protection.enabled"], "true") {
+			writeELBError(w, http.StatusBadRequest, "OperationNotPermitted", "Load balancer cannot be deleted because deletion protection is enabled")
 			return true
 		}
 		listeners, _ := ListByAccount[Listener](ctx, s.store, sid, acct, "listener")

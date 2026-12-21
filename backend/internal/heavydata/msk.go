@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -23,19 +25,23 @@ const (
 )
 
 type MSKCluster struct {
-	ClusterArn      string   `json:"clusterArn"`
-	ClusterName     string   `json:"clusterName"`
-	State           string   `json:"state"`
-	ClusterType     string   `json:"clusterType,omitempty"`
-	CreationTime    string   `json:"creationTime"`
-	BootstrapBroker string   `json:"_bootstrapBroker,omitempty"`
-	VpcID           string   `json:"_vpcId,omitempty"`
-	SubnetIDs       []string `json:"_subnetIds,omitempty"`
-	SecurityGroups  []string `json:"_securityGroups,omitempty"`
-	PrivateIP       string   `json:"_privateIp,omitempty"`
-	ContainerID     string   `json:"_containerId,omitempty"`
-	AccountID       string   `json:"_accountId,omitempty"`
-	Region          string   `json:"_region,omitempty"`
+	ClusterArn          string   `json:"clusterArn"`
+	ClusterName         string   `json:"clusterName"`
+	State               string   `json:"state"`
+	ClusterType         string   `json:"clusterType,omitempty"`
+	KafkaVersion        string   `json:"kafkaVersion,omitempty"`
+	CreationTime        string   `json:"creationTime"`
+	BootstrapBroker     string   `json:"_bootstrapBroker,omitempty"`
+	HostBootstrapBroker string   `json:"_hostBootstrapBroker,omitempty"`
+	HostPort            int      `json:"_hostPort,omitempty"`
+	VpcID               string   `json:"_vpcId,omitempty"`
+	SubnetID            string   `json:"_subnetId,omitempty"`
+	SubnetIDs           []string `json:"_subnetIds,omitempty"`
+	SecurityGroups      []string `json:"_securityGroups,omitempty"`
+	PrivateIP           string   `json:"_privateIp,omitempty"`
+	ContainerID         string   `json:"_containerId,omitempty"`
+	AccountID           string   `json:"_accountId,omitempty"`
+	Region              string   `json:"_region,omitempty"`
 }
 
 type MSKConfig struct {
@@ -50,6 +56,7 @@ type MSKService struct {
 	store    *Store
 	docker   dockerctl.Client
 	ec2Store *ec2cp.Store
+	rec      *reconciler.Reconciler
 	mu       sync.Mutex
 	onChange func(sid string)
 }
@@ -64,6 +71,12 @@ func (s *MSKService) SetOnChange(fn func(sid string)) {
 	s.mu.Unlock()
 }
 
+func (s *MSKService) SetReconciler(r *reconciler.Reconciler) {
+	s.mu.Lock()
+	s.rec = r
+	s.mu.Unlock()
+}
+
 func (s *MSKService) notify(sid string) {
 	s.mu.Lock()
 	fn := s.onChange
@@ -71,6 +84,30 @@ func (s *MSKService) notify(sid string) {
 	if fn != nil {
 		fn(sid)
 	}
+}
+
+func mskImage() string {
+	if env := strings.TrimSpace(os.Getenv("ARENA_MSK_IMAGE")); env != "" {
+		return env
+	}
+	return "redpandadata/redpanda:v24.2.10"
+}
+
+func (s *MSKService) resolveSubnet(ctx context.Context, sid, acct string, preferred []string) (ec2cp.Subnet, bool) {
+	if s.ec2Store == nil {
+		return ec2cp.Subnet{}, false
+	}
+	for _, subID := range preferred {
+		var sub ec2cp.Subnet
+		if ok, _ := s.ec2Store.Get(ctx, sid, "subnet", subID, &sub); ok {
+			return sub, true
+		}
+	}
+	subs, _ := ec2cp.ListTypedByAccount[ec2cp.Subnet](ctx, s.ec2Store, sid, acct, "subnet")
+	if len(subs) > 0 {
+		return subs[0], true
+	}
+	return ec2cp.Subnet{}, false
 }
 
 func (s *MSKService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
@@ -87,53 +124,148 @@ func (s *MSKService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gatewa
 
 	switch p.Operation {
 	case "CreateCluster", "CreateClusterV2":
-		var req struct {
-			ClusterName      string `json:"clusterName"`
-			Provisioned      struct {
-				BrokerNodeGroupInfo struct {
-					ClientSubnets  []string `json:"clientSubnets"`
-					SecurityGroups []string `json:"securityGroups"`
-				} `json:"brokerNodeGroupInfo"`
-			} `json:"provisioned"`
-			BrokerNodeGroupInfo struct {
-				ClientSubnets  []string `json:"clientSubnets"`
-				SecurityGroups []string `json:"securityGroups"`
-			} `json:"brokerNodeGroupInfo"`
-		}
-		_ = json.Unmarshal(p.RawBody, &req)
-		if strings.TrimSpace(req.ClusterName) == "" {
+		var rawMap map[string]any
+		_ = json.Unmarshal(p.RawBody, &rawMap)
+		clusterName := firstString(rawMap, "clusterName", "ClusterName")
+		if strings.TrimSpace(clusterName) == "" {
 			writeErr(w, http.StatusBadRequest, "BadRequestException", "clusterName is required")
 			return true
 		}
-		subnets := req.BrokerNodeGroupInfo.ClientSubnets
-		sgs := req.BrokerNodeGroupInfo.SecurityGroups
-		if len(subnets) == 0 {
-			subnets = req.Provisioned.BrokerNodeGroupInfo.ClientSubnets
-			sgs = req.Provisioned.BrokerNodeGroupInfo.SecurityGroups
+		clusterType := "PROVISIONED"
+		kafkaVer := firstString(rawMap, "kafkaVersion", "KafkaVersion")
+		var subnets, sgs []string
+		// Parse Provisioned.BrokerNodeGroupInfo (camelCase or PascalCase)
+		if bng := nestedMap(rawMap, "brokerNodeGroupInfo", "BrokerNodeGroupInfo"); bng != nil {
+			subnets = append(subnets, strSlice(bng, "clientSubnets", "ClientSubnets")...)
+			sgs = append(sgs, strSlice(bng, "securityGroups", "SecurityGroups")...)
 		}
-		arn := fmt.Sprintf("arn:aws:kafka:%s:%s:cluster/%s/%s", reg, acct, req.ClusterName, randHex(8))
-		ip := "127.0.0.1"
-		vpcID := ""
-		if len(subnets) > 0 && s.ec2Store != nil {
-			var sub ec2cp.Subnet
-			if ok, _ := s.ec2Store.Get(ctx, sid, "subnet", subnets[0], &sub); ok {
-				vpcID = sub.VpcID
+		if prov := nestedMap(rawMap, "provisioned", "Provisioned"); prov != nil {
+			if kafkaVer == "" {
+				kafkaVer = firstString(prov, "kafkaVersion", "KafkaVersion")
+			}
+			if bng := nestedMap(prov, "brokerNodeGroupInfo", "BrokerNodeGroupInfo"); bng != nil {
+				subnets = append(subnets, strSlice(bng, "clientSubnets", "ClientSubnets")...)
+				sgs = append(sgs, strSlice(bng, "securityGroups", "SecurityGroups")...)
 			}
 		}
-		broker := fmt.Sprintf("%s.%s.kafka.%s.amazonaws.com:9092", req.ClusterName, sid[:min(8, len(sid))], reg)
+		// Parse Serverless.VpcConfigs (camelCase or PascalCase)
+		if sl := nestedMap(rawMap, "serverless", "Serverless"); sl != nil {
+			clusterType = "SERVERLESS"
+			if vcfgs := mapSlice(sl, "vpcConfigs", "VpcConfigs"); len(vcfgs) > 0 {
+				subnets = append(subnets, strSlice(vcfgs[0], "subnetIds", "SubnetIds")...)
+				sgs = append(sgs, strSlice(vcfgs[0], "securityGroupIds", "SecurityGroupIds")...)
+			}
+		}
+		if kafkaVer == "" {
+			kafkaVer = "3.7.x"
+		}
+
+		suffix := randHex(8)
+		arn := fmt.Sprintf("arn:aws:kafka:%s:%s:cluster/%s/%s", reg, acct, clusterName, suffix)
+		brokerHost := fmt.Sprintf("%s.%s.kafka.%s.amazonaws.com", clusterName, sid[:min(8, len(sid))], reg)
+		broker := brokerHost + ":9092"
+
+		sub, hasSub := s.resolveSubnet(ctx, sid, acct, subnets)
+		vpcID, subID, privIP := "", "", "127.0.0.1"
+		if hasSub {
+			vpcID = sub.VpcID
+			subID = sub.ID
+			used := s.ec2Store.UsedSubnetIPs(ctx, sid, sub.ID)
+			if ip, err := ec2cp.AllocateNextIP(sub.CidrBlock, used); err == nil {
+				privIP = ip
+			}
+		}
+
+		hostPort := 0
+		hostBroker := ""
+		containerID := ""
+		if s.docker != nil {
+			img := mskImage()
+			if !isFakeHDDocker(s.docker) && !s.docker.ImageExists(ctx, img) {
+				pullCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+				err := s.docker.PullImage(pullCtx, img, "")
+				cancel()
+				if err != nil {
+					writeErr(w, http.StatusInternalServerError, "InternalServerErrorException", "pull MSK Redpanda image failed: "+err.Error())
+					return true
+				}
+			}
+			hostPort = allocFreePort()
+			if hostPort > 0 {
+				hostBroker = fmt.Sprintf("127.0.0.1:%d", hostPort)
+			}
+			advExt := hostBroker
+			if advExt == "" {
+				advExt = "127.0.0.1:19092"
+			}
+			spec := dockerctl.ContainerSpec{
+				Name:  fmt.Sprintf("aws-arena-msk-%s-%s", sid, suffix),
+				Image: img,
+				Cmd: []string{
+					"redpanda", "start",
+					"--smp", "1",
+					"--memory", "256M",
+					"--overprovisioned",
+					"--node-id", "0",
+					"--kafka-addr", "internal://0.0.0.0:9092,external://0.0.0.0:19092",
+					"--advertise-kafka-addr", fmt.Sprintf("internal://%s:9092,external://%s", brokerHost, advExt),
+				},
+				MemoryBytes: 512 << 20,
+				CPUs:        1.0,
+				Labels: map[string]string{
+					"aws-arena.session": sid,
+					"aws-arena.role":    "msk",
+					"aws-arena.msk-id":  suffix,
+					"aws-arena.account": acct,
+					"aws-arena.region":  reg,
+				},
+			}
+			if hostPort > 0 {
+				spec.PortBindings = map[string]string{
+					"19092/tcp": hostBroker,
+				}
+			}
+			if hasSub {
+				spec.Network = fmt.Sprintf("aws-arena-%s-%s", sid, sub.ID)
+				spec.IP = privIP
+				if sub.RouterIP != "" {
+					spec.DNS = []string{sub.RouterIP}
+				}
+			}
+			cid, err := s.docker.RunContainer(ctx, spec)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "InternalServerErrorException", "start MSK container failed: "+err.Error())
+				return true
+			}
+			containerID = cid
+			s.mu.Lock()
+			rec := s.rec
+			s.mu.Unlock()
+			if rec != nil && hasSub && sub.RouterIP != "" && len(sgs) > 0 {
+				if err := rec.ApplyECSTaskSecurityGroups(ctx, sid, acct, cid, sub.RouterIP, sgs, nil); err != nil {
+					log.Printf("msk %s: apply SG warning: %v", clusterName, err)
+				}
+			}
+		}
+
 		cl := MSKCluster{
-			ClusterArn:      arn,
-			ClusterName:     req.ClusterName,
-			State:           "ACTIVE",
-			ClusterType:     "PROVISIONED",
-			CreationTime:    time.Now().UTC().Format(time.RFC3339),
-			BootstrapBroker: broker,
-			VpcID:           vpcID,
-			SubnetIDs:       subnets,
-			SecurityGroups:  sgs,
-			PrivateIP:       ip,
-			AccountID:       acct,
-			Region:          reg,
+			ClusterArn:          arn,
+			ClusterName:         clusterName,
+			State:               "ACTIVE",
+			ClusterType:         clusterType,
+			KafkaVersion:        kafkaVer,
+			CreationTime:        time.Now().UTC().Format(time.RFC3339),
+			BootstrapBroker:     broker,
+			HostBootstrapBroker: hostBroker,
+			HostPort:            hostPort,
+			VpcID:               vpcID,
+			SubnetID:            subID,
+			SubnetIDs:           subnets,
+			SecurityGroups:      sgs,
+			PrivateIP:           privIP,
+			ContainerID:         containerID,
+			AccountID:           acct,
+			Region:              reg,
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, kindMSKCluster, arn, cl)
 		s.notify(sid)
@@ -160,13 +292,19 @@ func (s *MSKService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gatewa
 		arn = strings.TrimSuffix(arn, "/bootstrap-brokers")
 		var cl MSKCluster
 		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindMSKCluster, arn, &cl); !ok {
-			writeErr(w, http.StatusNotFound, "NotFoundException", "Cluster not found")
+			writeErr(w, http.StatusNotFound, "NotFoundException", "Cluster not found: "+arn)
 			return true
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"bootstrapBrokerString":    cl.BootstrapBroker,
-			"bootstrapBrokerStringTls": cl.BootstrapBroker,
-		})
+		out := map[string]any{
+			"bootstrapBrokerString":        cl.BootstrapBroker,
+			"bootstrapBrokerStringTls":     cl.BootstrapBroker,
+			"bootstrapBrokerStringSaslIam": cl.BootstrapBroker,
+		}
+		if cl.HostBootstrapBroker != "" {
+			out["bootstrapBrokerStringPublicSaslIam"] = cl.HostBootstrapBroker
+			out["bootstrapBrokerStringPublicTls"] = cl.HostBootstrapBroker
+		}
+		writeJSON(w, http.StatusOK, out)
 		return true
 
 	case "DeleteCluster":
@@ -221,7 +359,7 @@ func (s *MSKService) ActiveSGMembers(ctx context.Context, sid, acctID string) ma
 	list, _ := ListTyped[MSKCluster](ctx, s.store, sid, acctID, "", kindMSKCluster)
 	out := map[string][]string{}
 	for _, cl := range list {
-		if cl.PrivateIP == "" {
+		if cl.PrivateIP == "" || cl.PrivateIP == "127.0.0.1" {
 			continue
 		}
 		for _, sg := range cl.SecurityGroups {
@@ -243,9 +381,83 @@ func (s *MSKService) DNSRecordsForVPC(ctx context.Context, sid, acctID, vpcID st
 	return out
 }
 
-func (s *MSKService) PauseSession(ctx context.Context, sid string) error { return nil }
-func (s *MSKService) ResumeSession(ctx context.Context, sid string) error { return nil }
-func (s *MSKService) StopSession(ctx context.Context, sid string) error { return nil }
+func (s *MSKService) UsedSubnetIPs(ctx context.Context, sid, subnetID string) []string {
+	rows, err := s.store.db.ReadDB().QueryContext(ctx,
+		`SELECT data_json FROM dataplane_resources WHERE session_id=? AND kind=?`, sid, kindMSKCluster)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) == nil {
+			var cl MSKCluster
+			if json.Unmarshal([]byte(raw), &cl) == nil && cl.SubnetID == subnetID && cl.PrivateIP != "" && cl.PrivateIP != "127.0.0.1" {
+				out = append(out, cl.PrivateIP)
+			}
+		}
+	}
+	return out
+}
+
+func (s *MSKService) forEachSessionCluster(ctx context.Context, sid string, fn func(MSKCluster)) {
+	rows, err := s.store.db.ReadDB().QueryContext(ctx,
+		`SELECT data_json FROM dataplane_resources WHERE session_id=? AND kind=?`, sid, kindMSKCluster)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	var list []MSKCluster
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) == nil {
+			var cl MSKCluster
+			if json.Unmarshal([]byte(raw), &cl) == nil {
+				list = append(list, cl)
+			}
+		}
+	}
+	for _, cl := range list {
+		fn(cl)
+	}
+}
+
+func (s *MSKService) PauseSession(ctx context.Context, sid string) error {
+	if s.docker == nil {
+		return nil
+	}
+	s.forEachSessionCluster(ctx, sid, func(cl MSKCluster) {
+		if cl.ContainerID != "" {
+			_ = s.docker.PauseContainer(ctx, cl.ContainerID)
+		}
+	})
+	return nil
+}
+
+func (s *MSKService) ResumeSession(ctx context.Context, sid string) error {
+	if s.docker == nil {
+		return nil
+	}
+	s.forEachSessionCluster(ctx, sid, func(cl MSKCluster) {
+		if cl.ContainerID != "" {
+			_ = s.docker.UnpauseContainer(ctx, cl.ContainerID)
+		}
+	})
+	return nil
+}
+
+func (s *MSKService) StopSession(ctx context.Context, sid string) error {
+	if s.docker == nil {
+		return nil
+	}
+	s.forEachSessionCluster(ctx, sid, func(cl MSKCluster) {
+		if cl.ContainerID != "" {
+			_ = s.docker.StopRemoveContainer(ctx, cl.ContainerID)
+		}
+	})
+	return nil
+}
 
 func extractPathARN(escapedPath, marker string) string {
 	idx := strings.Index(escapedPath, marker)
@@ -257,4 +469,56 @@ func extractPathARN(escapedPath, marker string) string {
 		return unesc
 	}
 	return raw
+}
+
+func firstString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func nestedMap(m map[string]any, keys ...string) map[string]any {
+	for _, k := range keys {
+		if nm, ok := m[k].(map[string]any); ok {
+			return nm
+		}
+	}
+	return nil
+}
+
+func mapSlice(m map[string]any, keys ...string) []map[string]any {
+	for _, k := range keys {
+		arr, ok := m[k].([]any)
+		if !ok {
+			continue
+		}
+		out := make([]map[string]any, 0, len(arr))
+		for _, e := range arr {
+			if nm, ok := e.(map[string]any); ok {
+				out = append(out, nm)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func strSlice(m map[string]any, keys ...string) []string {
+	for _, k := range keys {
+		arr, ok := m[k].([]any)
+		if !ok {
+			continue
+		}
+		out := make([]string, 0, len(arr))
+		for _, e := range arr {
+			if s, ok := e.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
 }

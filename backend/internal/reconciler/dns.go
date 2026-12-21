@@ -154,6 +154,18 @@ func buildRoute53DNSScript(records []Route53Record) string {
 					lines = append(lines, fmt.Sprintf("ptr-record=%s,%s", host, target))
 				}
 			}
+		case "FORWARD":
+			for _, v := range rr.Values {
+				raw := strings.TrimSpace(v)
+				ipPart, portPart, hasPort := strings.Cut(raw, "#")
+				if addr, err := netip.ParseAddr(ipPart); err == nil && addr.Is4() {
+					if hasPort && portPart != "" {
+						lines = append(lines, fmt.Sprintf("server=/%s/%s#%s", host, addr.String(), sanitizeTXTValue(portPart)))
+					} else {
+						lines = append(lines, fmt.Sprintf("server=/%s/%s", host, addr.String()))
+					}
+				}
+			}
 		}
 	}
 

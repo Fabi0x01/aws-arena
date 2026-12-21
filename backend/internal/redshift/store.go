@@ -43,6 +43,7 @@ type Snapshot struct {
 	SnapshotIdentifier string `json:"snapshot_identifier"`
 	ClusterIdentifier  string `json:"cluster_identifier"`
 	Status             string `json:"status"`
+	DumpSQL            string `json:"dump_sql,omitempty"`
 	CreatedAt          string `json:"created_at"`
 }
 

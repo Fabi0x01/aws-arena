@@ -43,6 +43,8 @@ interface SESInboxMessage {
   bodyText?: string;
   bodyHtml?: string;
   raw?: string;
+  eventType?: string;
+  source?: string;
   sentAt: string;
 }
 
@@ -246,9 +248,45 @@ export function SESPage() {
 
   const selectedId = view === "identities" && idCol.selectedItems.length === 1 ? idCol.selectedItems[0] : undefined;
   const selectedCS = view === "configuration-sets" && csCol.selectedItems.length === 1 ? csCol.selectedItems[0] : undefined;
+  const selectedEmail = view === "inbox" && inboxCol.selectedItems.length === 1 ? inboxCol.selectedItems[0] : undefined;
 
   useEffect(() => {
-    if (selectedId) {
+    if (selectedEmail) {
+      setSplitPanel({
+        header: `Email: ${selectedEmail.subject || "(no subject)"}`,
+        open: true,
+        content: (
+          <SpaceBetween size="m">
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "From", value: selectedEmail.from || "—" },
+                { label: "To", value: (selectedEmail.to ?? []).join(", ") || "—" },
+                { label: "Source", value: selectedEmail.source || "ses" },
+                { label: "Event type", value: selectedEmail.eventType || "Send" },
+              ]}
+            />
+            {selectedEmail.bodyText && (
+              <Box>
+                <Box variant="awsui-key-label">Plain text body</Box>
+                <Box variant="code">{selectedEmail.bodyText}</Box>
+              </Box>
+            )}
+            {selectedEmail.bodyHtml && (
+              <Box>
+                <Box variant="awsui-key-label">HTML preview (sandboxed)</Box>
+                <iframe
+                  title="SES HTML email preview"
+                  sandbox=""
+                  srcDoc={selectedEmail.bodyHtml}
+                  style={{ width: "100%", height: "240px", border: "1px solid #d5dbdb", borderRadius: "4px", background: "#fff" }}
+                />
+              </Box>
+            )}
+          </SpaceBetween>
+        ),
+      });
+    } else if (selectedId) {
       setSplitPanel({
         header: `Identity: ${selectedId.IdentityName || "—"}`,
         open: true,
@@ -305,7 +343,7 @@ export function SESPage() {
       clearSplitPanel();
     }
     return () => clearSplitPanel();
-  }, [selectedId, selectedCS, activeRegion, busy, setSplitPanel, clearSplitPanel]);
+  }, [selectedEmail, selectedId, selectedCS, activeRegion, busy, setSplitPanel, clearSplitPanel]);
 
   const handleCreateIdentity = async () => {
     setBusy(true);
@@ -446,7 +484,7 @@ export function SESPage() {
               variant="awsui-h1-sticky"
               counter={inboxCol.headerCounter}
               info={<AwsInfoLink service="ses" view="inbox" ariaLabel="SES mock inbox info" />}
-              description="Local mock inbox capturing outbound emails sent through Amazon SES."
+              description="Local inbox capturing SES v2, SES v1 Query, raw MIME, and SMTP messages (127.0.0.1:1025)."
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button iconName="refresh" ariaLabel="Refresh" onClick={() => void inboxQ.refetch()} />

@@ -153,6 +153,59 @@ func (s *Service) handleEC2Extras(w http.ResponseWriter, r *http.Request, p *gat
 		writeEC2XML(w, http.StatusOK, `<ModifyInstanceAttributeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><return>true</return></ModifyInstanceAttributeResponse>`)
 		return true
 
+	case "DescribeInstanceAttribute":
+		id := f.Get("InstanceId")
+		attr := f.Get("Attribute")
+		var inst Instance
+		if ok, _ := s.store.Get(ctx, sid, "instance", id, &inst); !ok || !ownsAccount(inst.AccountID, acct) || (reg != "" && inst.Region != "" && inst.Region != reg) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidInstanceID.NotFound", "instance not found: "+id)
+			return true
+		}
+		var body string
+		switch attr {
+		case "disableApiTermination":
+			body = fmt.Sprintf(`<disableApiTermination><value>%t</value></disableApiTermination>`, inst.DisableApiTermination)
+		case "instanceType":
+			body = fmt.Sprintf(`<instanceType><value>%s</value></instanceType>`, xmlEsc(inst.InstanceType))
+		case "userData":
+			body = fmt.Sprintf(`<userData><value>%s</value></userData>`, xmlEsc(inst.UserData))
+		case "groupSet":
+			var items strings.Builder
+			for _, sgID := range inst.SecurityGroupIDs {
+				fmt.Fprintf(&items, `<item><groupId>%s</groupId></item>`, xmlEsc(sgID))
+			}
+			body = fmt.Sprintf(`<groupSet>%s</groupSet>`, items.String())
+		default:
+			writeEC2Error(w, http.StatusBadRequest, "InvalidParameterValue", "unsupported Attribute: "+attr)
+			return true
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeInstanceAttributeResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><instanceId>%s</instanceId>%s</DescribeInstanceAttributeResponse>`, xmlEsc(inst.ID), body))
+		return true
+
+	case "GetConsoleOutput":
+		id := f.Get("InstanceId")
+		var inst Instance
+		if ok, _ := s.store.Get(ctx, sid, "instance", id, &inst); !ok || !ownsAccount(inst.AccountID, acct) || (reg != "" && inst.Region != "" && inst.Region != reg) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidInstanceID.NotFound", "instance not found: "+id)
+			return true
+		}
+		s.mu.Lock()
+		consoleHook := s.consoleOutputHook
+		s.mu.Unlock()
+		var out string
+		if inst.State == "running" && consoleHook != nil {
+			if logs, err := consoleHook(ctx, sid, inst); err == nil && strings.TrimSpace(logs) != "" {
+				out = logs
+			}
+		}
+		if out == "" {
+			out = fmt.Sprintf("[%s] instance %s (%s) state=%s ami=%s privateIp=%s\n", time.Now().UTC().Format(time.RFC3339), inst.ID, inst.InstanceType, inst.State, inst.ImageID, inst.PrivateIP)
+		}
+		encoded := base64.StdEncoding.EncodeToString([]byte(out))
+		ts := time.Now().UTC().Format(time.RFC3339)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<GetConsoleOutputResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><instanceId>%s</instanceId><timestamp>%s</timestamp><output>%s</output></GetConsoleOutputResponse>`, xmlEsc(inst.ID), ts, xmlEsc(encoded)))
+		return true
+
 	case "AssociateIamInstanceProfile":
 		instID := f.Get("InstanceId")
 		profARN := f.Get("IamInstanceProfile.Arn")

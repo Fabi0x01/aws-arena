@@ -270,3 +270,38 @@ func TestSFNLambdaRetryCatchAndTaskToken(t *testing.T) {
 	}
 	t.Fatalf("callback execution did not reach SUCCEEDED")
 }
+
+func TestSFNResultSelector(t *testing.T) {
+	svc, caller := newTestSFN(t)
+	svc.SetLambdaInvokerSync(func(_ context.Context, _, _, _, _ string, _ []byte) ([]byte, error) {
+		return []byte(`{"orderId":"ord-99","total":42,"internal":"secret"}`), nil
+	})
+	def := `{
+		"StartAt": "FetchOrder",
+		"States": {
+			"FetchOrder": {
+				"Type": "Task",
+				"Resource": "arn:aws:lambda:us-east-1:111111111111:function:fetch",
+				"ResultSelector": {
+					"id.$": "$.orderId",
+					"summary.$": "States.Format('total={}', $.total)"
+				},
+				"ResultPath": "$.selected",
+				"End": true
+			}
+		}
+	}`
+	_, sm := callSFN(t, svc, caller, "CreateStateMachine", map[string]any{
+		"name": "result-selector", "definition": def, "roleArn": "arn:aws:iam::111111111111:role/r",
+	})
+	_, ex := callSFN(t, svc, caller, "StartSyncExecution", map[string]any{
+		"stateMachineArn": sm["stateMachineArn"], "input": `{"user":"alice"}`,
+	})
+	if ex["status"] != "SUCCEEDED" {
+		t.Fatalf("expected SUCCEEDED, got %v", ex)
+	}
+	out := ex["output"].(string)
+	if !strings.Contains(out, `"id":"ord-99"`) || !strings.Contains(out, `"summary":"total=42"`) || strings.Contains(out, "secret") {
+		t.Fatalf("unexpected ResultSelector output: %s", out)
+	}
+}

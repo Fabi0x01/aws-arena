@@ -77,6 +77,11 @@ export function ACMPage() {
   const selectCertRef = useRef<((items: readonly ACMCertificate[]) => void) | null>(null);
 
   const [reqOpen, setReqOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [impCert, setImpCert] = useState("");
+  const [impKey, setImpKey] = useState("");
+  const [impChain, setImpChain] = useState("");
+  const [privateCaArn, setPrivateCaArn] = useState("");
   const [deleteCertsModal, setDeleteCertsModal] = useState<ACMCertificate[] | null>(null);
   const [domainName, setDomainName] = useState("");
   const [sansText, setSansText] = useState("");
@@ -275,7 +280,9 @@ export function ACMPage() {
               "RequestCertificate",
               {
                 DomainName: domainName.trim(),
-                ValidationMethod: "DNS",
+                ...(privateCaArn.trim()
+                  ? { CertificateAuthorityArn: privateCaArn.trim() }
+                  : { ValidationMethod: "DNS" }),
                 ...(sans.length > 0 ? { SubjectAlternativeNames: sans } : {}),
               },
               "1.1",
@@ -311,6 +318,13 @@ export function ACMPage() {
                 value={sansText}
                 onChange={({ detail }) => setSansText(detail.value)}
                 placeholder="*.arena.example.com"
+              />
+            </FormField>
+            <FormField label="Private CA ARN (optional)" description="Issue immediately from ACM Private CA instead of public DNS validation.">
+              <Input
+                value={privateCaArn}
+                onChange={({ detail }) => setPrivateCaArn(detail.value)}
+                placeholder="arn:aws:acm-pca:us-east-1:111111111111:certificate-authority/..."
               />
             </FormField>
           </SpaceBetween>
@@ -368,11 +382,15 @@ export function ACMPage() {
                 >
                   Actions
                 </ButtonDropdown>
+                <Button onClick={() => { setImpCert(""); setImpKey(""); setImpChain(""); setImportOpen(true); }}>
+                  Import certificate
+                </Button>
                 <Button
                   variant="primary"
                   onClick={() => {
                     setDomainName("");
                     setSansText("");
+                    setPrivateCaArn("");
                     setReqOpen(true);
                   }}
                 >
@@ -409,6 +427,55 @@ export function ACMPage() {
           });
         }}
       />
+
+      <Modal
+        visible={importOpen}
+        onDismiss={() => setImportOpen(false)}
+        header="Import a certificate"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setImportOpen(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={!impCert.trim() || !impKey.trim()}
+                onClick={() =>
+                  void run("Imported certificate", async () => {
+                    await awsJson(
+                      "acm",
+                      "CertificateManager",
+                      "ImportCertificate",
+                      {
+                        Certificate: impCert.trim(),
+                        PrivateKey: impKey.trim(),
+                        ...(impChain.trim() ? { CertificateChain: impChain.trim() } : {}),
+                      },
+                      "1.1",
+                      activeRegion,
+                    );
+                    setImportOpen(false);
+                  })
+                }
+              >
+                Import
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Certificate body (PEM)">
+            <Textarea rows={4} value={impCert} onChange={({ detail }) => setImpCert(detail.value)} placeholder="-----BEGIN CERTIFICATE-----" />
+          </FormField>
+          <FormField label="Certificate private key (PEM)">
+            <Textarea rows={4} value={impKey} onChange={({ detail }) => setImpKey(detail.value)} placeholder="-----BEGIN PRIVATE KEY-----" />
+          </FormField>
+          <FormField label="Certificate chain (PEM, optional)">
+            <Textarea rows={3} value={impChain} onChange={({ detail }) => setImpChain(detail.value)} placeholder="-----BEGIN CERTIFICATE-----" />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
     </SpaceBetween>
   );
 }

@@ -183,6 +183,39 @@ type Addon struct {
 	Region                string            `json:"-"`
 }
 
+type FargateSelector struct {
+	Namespace string            `json:"namespace"`
+	Labels    map[string]string `json:"labels,omitempty"`
+}
+
+type FargateProfile struct {
+	FargateProfileName  string            `json:"fargateProfileName"`
+	FargateProfileArn   string            `json:"fargateProfileArn"`
+	ClusterName         string            `json:"clusterName"`
+	PodExecutionRoleArn string            `json:"podExecutionRoleArn"`
+	Subnets             []string          `json:"subnets,omitempty"`
+	Selectors           []FargateSelector `json:"selectors,omitempty"`
+	Status              string            `json:"status"`
+	CreatedAt           float64           `json:"createdAt"`
+	Tags                map[string]string `json:"tags,omitempty"`
+	AccountID           string            `json:"-"`
+	Region              string            `json:"-"`
+}
+
+type PodIdentityAssociation struct {
+	AssociationArn string            `json:"associationArn"`
+	AssociationId  string            `json:"associationId"`
+	ClusterName    string            `json:"clusterName"`
+	Namespace      string            `json:"namespace"`
+	ServiceAccount string            `json:"serviceAccount"`
+	RoleArn        string            `json:"roleArn"`
+	CreatedAt      float64           `json:"createdAt"`
+	ModifiedAt     float64           `json:"modifiedAt"`
+	Tags           map[string]string `json:"tags,omitempty"`
+	AccountID      string            `json:"-"`
+	Region         string            `json:"-"`
+}
+
 type WorkloadsSnapshot struct {
 	Nodes    []K8sNodeSummary    `json:"nodes"`
 	Pods     []K8sPodSummary     `json:"pods"`

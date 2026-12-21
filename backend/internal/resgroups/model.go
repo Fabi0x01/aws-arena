@@ -23,6 +23,8 @@ type Group struct {
 	Name          string            `json:"Name"`
 	Description   string            `json:"Description,omitempty"`
 	ResourceQuery *ResourceQuery    `json:"ResourceQuery,omitempty"`
+	ExplicitARNs  []string          `json:"ExplicitARNs,omitempty"`
+	Configuration []map[string]any  `json:"Configuration,omitempty"`
 	Tags          map[string]string `json:"Tags,omitempty"`
 }
 

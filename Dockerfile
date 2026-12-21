@@ -25,7 +25,7 @@ RUN CGO_ENABLED=0 go build -o /out/aws-arena ./cmd/aws-arena
 # Stage 4: minimal runtime image
 FROM alpine:3.21
 ARG TARGETARCH
-RUN apk add --no-cache ca-certificates docker-cli curl \
+RUN apk add --no-cache ca-certificates docker-cli curl git \
  && curl -fsSL "https://kind.sigs.k8s.io/dl/v0.31.0/kind-linux-${TARGETARCH}" -o /usr/local/bin/kind \
  && chmod +x /usr/local/bin/kind \
  && curl -fsSL "https://dl.k8s.io/release/v1.35.0/bin/linux/${TARGETARCH}/kubectl" -o /usr/local/bin/kubectl \

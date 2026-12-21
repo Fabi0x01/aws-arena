@@ -100,7 +100,7 @@ func (b *Bridge) evaluateAPIGWAuthorizer(ctx context.Context, sess *arena.Sessio
 		return true, 0, nil
 	}
 	switch atype {
-	case "JWT":
+	case "JWT", "COGNITO_USER_POOLS":
 		tok := strings.TrimSpace(r.Header.Get("Authorization"))
 		tok = strings.TrimPrefix(tok, "Bearer ")
 		tok = strings.TrimPrefix(tok, "bearer ")
@@ -126,6 +126,9 @@ func (b *Bridge) evaluateAPIGWAuthorizer(ctx context.Context, sess *arena.Sessio
 		}
 		if len(route.JWTAudience) > 0 {
 			audStr, _ := claims["aud"].(string)
+			if audStr == "" {
+				audStr, _ = claims["client_id"].(string)
+			}
 			matched := false
 			for _, want := range route.JWTAudience {
 				if audStr == want {

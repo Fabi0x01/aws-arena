@@ -748,6 +748,20 @@ export function RDSPage() {
                     >
                       Reboot instance
                     </Button>
+                    <Button
+                      loading={busy}
+                      onClick={() => {
+                        const repId = `${db.DBInstanceIdentifier}-rr-${Date.now().toString().slice(-4)}`;
+                        void run(`Created read replica ${repId}`, () =>
+                          awsQuery("rds", "CreateDBInstanceReadReplica", {
+                            DBInstanceIdentifier: repId,
+                            SourceDBInstanceIdentifier: db.DBInstanceIdentifier!,
+                          }, activeRegion),
+                        );
+                      }}
+                    >
+                      Create read replica
+                    </Button>
                   </SpaceBetween>
                 </SpaceBetween>
               ),

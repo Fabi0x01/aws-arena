@@ -16,22 +16,28 @@ import (
 const kindOSDomain = "opensearch_domain"
 
 type OSDomain struct {
-	DomainId   string `json:"DomainId"`
-	DomainName string `json:"DomainName"`
-	ARN        string `json:"ARN"`
-	Endpoint   string `json:"Endpoint"`
-	Created    bool   `json:"Created"`
-	Deleted    bool   `json:"Deleted"`
-	Processing bool   `json:"Processing"`
-	AccountID  string `json:"-"`
-	Region     string `json:"-"`
+	DomainId       string         `json:"DomainId"`
+	DomainName     string         `json:"DomainName"`
+	ARN            string         `json:"ARN"`
+	Endpoint       string         `json:"Endpoint"`
+	EngineVersion  string         `json:"EngineVersion,omitempty"`
+	ClusterConfig  map[string]any `json:"ClusterConfig,omitempty"`
+	EBSOptions     map[string]any `json:"EBSOptions,omitempty"`
+	VPCOptions     map[string]any `json:"VPCOptions,omitempty"`
+	AccessPolicies string         `json:"AccessPolicies,omitempty"`
+	Created        bool           `json:"Created"`
+	Deleted        bool           `json:"Deleted"`
+	Processing     bool           `json:"Processing"`
+	AccountID      string         `json:"-"`
+	Region         string         `json:"-"`
 }
 
-// OpenSearchService implements OpenSearch control plane plus a pure-Go HTTP index/search/bulk engine.
+// OpenSearchService implements OpenSearch control plane plus a session-isolated HTTP index/search/bulk engine.
 type OpenSearchService struct {
-	store *Store
-	mu    sync.RWMutex
-	docs  map[string]map[string]map[string]any // domain|index -> docID -> doc
+	store      *Store
+	mu         sync.RWMutex
+	activeSess func() string
+	docs       map[string]map[string]map[string]any // session|domain|index -> docID -> doc
 }
 
 func NewOpenSearchService(store *Store) *OpenSearchService {
@@ -39,6 +45,46 @@ func NewOpenSearchService(store *Store) *OpenSearchService {
 		store: store,
 		docs:  make(map[string]map[string]map[string]any),
 	}
+}
+
+func (s *OpenSearchService) SetActiveSessionFunc(fn func() string) {
+	s.mu.Lock()
+	s.activeSess = fn
+	s.mu.Unlock()
+}
+
+func (s *OpenSearchService) currentSession() string {
+	s.mu.RLock()
+	fn := s.activeSess
+	s.mu.RUnlock()
+	if fn != nil {
+		if sid := fn(); sid != "" {
+			return sid
+		}
+	}
+	return "default"
+}
+
+func (s *OpenSearchService) StopSession(sid string) {
+	prefix := sid + "|"
+	s.mu.Lock()
+	for k := range s.docs {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.docs, k)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *OpenSearchService) deleteDomainDocs(sid, domain string) {
+	prefix := sid + "|" + strings.ToLower(domain) + "|"
+	s.mu.Lock()
+	for k := range s.docs {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.docs, k)
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *OpenSearchService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
@@ -56,21 +102,34 @@ func (s *OpenSearchService) HandleAWS(w http.ResponseWriter, r *http.Request, p 
 	switch p.Operation {
 	case "CreateDomain", "CreateElasticsearchDomain":
 		var req struct {
-			DomainName string `json:"DomainName"`
+			DomainName     string         `json:"DomainName"`
+			EngineVersion  string         `json:"EngineVersion"`
+			ClusterConfig  map[string]any `json:"ClusterConfig"`
+			EBSOptions     map[string]any `json:"EBSOptions"`
+			VPCOptions     map[string]any `json:"VPCOptions"`
+			AccessPolicies string         `json:"AccessPolicies"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		if strings.TrimSpace(req.DomainName) == "" {
 			writeErr(w, http.StatusBadRequest, "ValidationException", "DomainName is required")
 			return true
 		}
+		if req.EngineVersion == "" {
+			req.EngineVersion = "OpenSearch_2.11"
+		}
 		dom := OSDomain{
-			DomainId:   acct + "/" + req.DomainName,
-			DomainName: req.DomainName,
-			ARN:        fmt.Sprintf("arn:aws:es:%s:%s:domain/%s", reg, acct, req.DomainName),
-			Endpoint:   fmt.Sprintf("%s.opensearch.ingress.localhost", strings.ToLower(req.DomainName)),
-			Created:    true,
-			AccountID:  acct,
-			Region:     reg,
+			DomainId:       acct + "/" + req.DomainName,
+			DomainName:     req.DomainName,
+			ARN:            fmt.Sprintf("arn:aws:es:%s:%s:domain/%s", reg, acct, req.DomainName),
+			Endpoint:       fmt.Sprintf("%s.opensearch.ingress.localhost", strings.ToLower(req.DomainName)),
+			EngineVersion:  req.EngineVersion,
+			ClusterConfig:  req.ClusterConfig,
+			EBSOptions:     req.EBSOptions,
+			VPCOptions:     req.VPCOptions,
+			AccessPolicies: req.AccessPolicies,
+			Created:        true,
+			AccountID:      acct,
+			Region:         reg,
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, kindOSDomain, req.DomainName, dom)
 		writeJSON(w, http.StatusOK, map[string]any{"DomainStatus": dom})
@@ -117,6 +176,22 @@ func (s *OpenSearchService) HandleAWS(w http.ResponseWriter, r *http.Request, p 
 			writeErr(w, http.StatusNotFound, "ResourceNotFoundException", "Domain not found")
 			return true
 		}
+		var req struct {
+			ClusterConfig  map[string]any `json:"ClusterConfig"`
+			EBSOptions     map[string]any `json:"EBSOptions"`
+			AccessPolicies string         `json:"AccessPolicies"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		if req.ClusterConfig != nil {
+			dom.ClusterConfig = req.ClusterConfig
+		}
+		if req.EBSOptions != nil {
+			dom.EBSOptions = req.EBSOptions
+		}
+		if req.AccessPolicies != "" {
+			dom.AccessPolicies = req.AccessPolicies
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, kindOSDomain, name, dom)
 		writeJSON(w, http.StatusOK, map[string]any{"DomainConfig": dom})
 		return true
 
@@ -126,6 +201,7 @@ func (s *OpenSearchService) HandleAWS(w http.ResponseWriter, r *http.Request, p 
 		_, _ = s.store.Get(ctx, sid, acct, reg, kindOSDomain, name, &dom)
 		dom.Deleted = true
 		_ = s.store.Delete(ctx, sid, acct, reg, kindOSDomain, name)
+		s.deleteDomainDocs(sid, name)
 		writeJSON(w, http.StatusOK, map[string]any{"DomainStatus": dom})
 		return true
 	}
@@ -141,18 +217,90 @@ func extractDomainName(p string) string {
 	return strings.Trim(p, "/")
 }
 
-// ServeOpenSearch handles lightweight pure-Go index/doc/search/bulk HTTP requests on *.opensearch.ingress.localhost.
+// ServeOpenSearch handles session-isolated HTTP index/doc/search/bulk/cat requests on *.opensearch.ingress.localhost.
 func (s *OpenSearchService) ServeOpenSearch(w http.ResponseWriter, r *http.Request) {
+	sid := s.currentSession()
 	host := strings.ToLower(strings.Split(r.Host, ":")[0])
 	domain := strings.TrimSuffix(host, ".opensearch.ingress.localhost")
+	domPrefix := sid + "|" + domain + "|"
 	path := strings.Trim(r.URL.Path, "/")
 	if path == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"name": domain, "cluster_name": domain, "version": map[string]string{"number": "2.11.0"}})
 		return
 	}
+	if path == "_cluster/health" {
+		s.mu.RLock()
+		idxCount := 0
+		for k := range s.docs {
+			if strings.HasPrefix(k, domPrefix) {
+				idxCount++
+			}
+		}
+		s.mu.RUnlock()
+		writeJSON(w, http.StatusOK, map[string]any{"cluster_name": domain, "status": "green", "number_of_nodes": 1, "active_primary_shards": idxCount})
+		return
+	}
+	if path == "_cat/indices" {
+		type idxRow struct {
+			Health string `json:"health"`
+			Status string `json:"status"`
+			Index  string `json:"index"`
+			Docs   int    `json:"docs.count"`
+		}
+		rows := make([]idxRow, 0)
+		s.mu.RLock()
+		for k, bucket := range s.docs {
+			if strings.HasPrefix(k, domPrefix) {
+				rows = append(rows, idxRow{Health: "green", Status: "open", Index: strings.TrimPrefix(k, domPrefix), Docs: len(bucket)})
+			}
+		}
+		s.mu.RUnlock()
+		if r.URL.Query().Get("format") == "json" || strings.Contains(r.Header.Get("Accept"), "application/json") {
+			writeJSON(w, http.StatusOK, rows)
+			return
+		}
+		var b strings.Builder
+		for _, row := range rows {
+			fmt.Fprintf(&b, "%s %s %s %d\n", row.Health, row.Status, row.Index, row.Docs)
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(b.String()))
+		return
+	}
+
 	parts := strings.Split(path, "/")
 	index := parts[0]
-	key := domain + "|" + index
+	key := domPrefix + index
+
+	// Create/Delete index directly
+	if len(parts) == 1 && parts[0] != "_search" {
+		switch r.Method {
+		case http.MethodPut:
+			s.mu.Lock()
+			if s.docs[key] == nil {
+				s.docs[key] = map[string]map[string]any{}
+			}
+			s.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"acknowledged": true, "index": index})
+			return
+		case http.MethodDelete:
+			s.mu.Lock()
+			delete(s.docs, key)
+			s.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"acknowledged": true})
+			return
+		}
+	}
+
+	// /{index}/_count
+	if len(parts) == 2 && parts[1] == "_count" {
+		s.mu.RLock()
+		cnt := len(s.docs[key])
+		s.mu.RUnlock()
+		writeJSON(w, http.StatusOK, map[string]any{"count": cnt})
+		return
+	}
 
 	// /{index}/_doc/{id} PUT/POST/GET/DELETE
 	if len(parts) >= 2 && parts[1] == "_doc" {
@@ -233,13 +381,20 @@ func (s *OpenSearchService) ServeOpenSearch(w http.ResponseWriter, r *http.Reque
 						Query string `json:"query"`
 					} `json:"query_string"`
 					Match map[string]any `json:"match"`
+					Term  map[string]any `json:"term"`
 				} `json:"query"`
 			}
 			if json.Unmarshal(raw, &q) == nil {
-				if q.Query.QueryString.Query != "" {
+				switch {
+				case q.Query.QueryString.Query != "":
 					needle = strings.ToLower(q.Query.QueryString.Query)
-				} else {
+				case len(q.Query.Match) > 0:
 					for _, v := range q.Query.Match {
+						needle = strings.ToLower(fmt.Sprint(v))
+						break
+					}
+				case len(q.Query.Term) > 0:
+					for _, v := range q.Query.Term {
 						needle = strings.ToLower(fmt.Sprint(v))
 						break
 					}
@@ -252,10 +407,10 @@ func (s *OpenSearchService) ServeOpenSearch(w http.ResponseWriter, r *http.Reque
 			if parts[0] != "_search" && k != key {
 				continue
 			}
-			if parts[0] == "_search" && !strings.HasPrefix(k, domain+"|") {
+			if parts[0] == "_search" && !strings.HasPrefix(k, domPrefix) {
 				continue
 			}
-			_, idxName, _ := strings.Cut(k, "|")
+			idxName := strings.TrimPrefix(k, domPrefix)
 			for id, doc := range bucket {
 				if needle != "" {
 					b, _ := json.Marshal(doc)

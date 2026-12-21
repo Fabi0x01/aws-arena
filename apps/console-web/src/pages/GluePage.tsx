@@ -112,7 +112,17 @@ export function GluePage() {
       { id: "name", header: "Name", alwaysVisible: true, sortValue: (j) => j.Name, cell: (j) => <ResourceLabel type="glue-job" name={j.Name} /> },
       { id: "role", header: "IAM role", sortValue: (j) => j.Role || "", cell: (j) => <AwsCopyableValue value={j.Role} copyLabel="IAM role ARN" /> },
       { id: "script", header: "Script location", sortValue: (j) => j.Command?.ScriptLocation || "", cell: (j) => j.Command?.ScriptLocation || "—" },
-      { id: "actions", header: "Actions", cell: (j) => <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteJob(j)}>Delete</Button> },
+      {
+        id: "actions",
+        header: "Actions",
+        cell: (j) => (
+          <SpaceBetween direction="horizontal" size="xs">
+            <Button variant="inline-link" disabled={busy} onClick={() => void handleRunJob(j)}>Run</Button>
+            <Button variant="inline-link" disabled={busy} onClick={() => void handleJobRuns(j)}>Runs</Button>
+            <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteJob(j)}>Delete</Button>
+          </SpaceBetween>
+        ),
+      },
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [busy, activeRegion],
@@ -381,6 +391,46 @@ export function GluePage() {
       notifyError("CreateJob failed", (e as Error).message);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleRunJob = async (j: GlueJob) => {
+    setBusy(true);
+    try {
+      const res = await awsJson<{ JobRunId?: string }>("glue", "AWSGlue", "StartJobRun", { JobName: j.Name }, "1.1", activeRegion);
+      notifySuccess(`Started job run ${res.JobRunId || j.Name}`);
+      await handleJobRuns(j);
+    } catch (e) {
+      notifyError("StartJobRun failed", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleJobRuns = async (j: GlueJob) => {
+    try {
+      const res = await awsJson<{ JobRuns?: Array<{ Id?: string; JobRunState?: string; ExecutionTime?: number; ErrorMessage?: string }> }>("glue", "AWSGlue", "GetJobRuns", { JobName: j.Name }, "1.1", activeRegion);
+      const runs = res.JobRuns ?? [];
+      setSplitPanel({
+        header: `Job runs: ${j.Name}`,
+        open: true,
+        content: runs.length === 0 ? (
+          <Box color="text-body-secondary">No runs recorded for this job yet.</Box>
+        ) : (
+          <Table
+            variant="embedded"
+            items={runs}
+            columnDefinitions={[
+              { id: "id", header: "Run ID", cell: (r) => <span className="aws-mono">{r.Id || "—"}</span> },
+              { id: "state", header: "State", cell: (r) => <StatusIndicator type={r.JobRunState === "SUCCEEDED" ? "success" : r.JobRunState === "FAILED" ? "error" : "in-progress"}>{r.JobRunState || "—"}</StatusIndicator> },
+              { id: "dur", header: "Duration (s)", cell: (r) => String(r.ExecutionTime ?? 0) },
+              { id: "err", header: "Message", cell: (r) => r.ErrorMessage || "—" },
+            ]}
+          />
+        ),
+      });
+    } catch (e) {
+      notifyError("GetJobRuns failed", (e as Error).message);
     }
   };
 

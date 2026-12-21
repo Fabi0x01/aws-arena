@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -71,27 +72,68 @@ func TestRDSDataAPI(t *testing.T) {
 	if r1.Code != http.StatusOK {
 		t.Fatalf("CREATE TABLE failed: %d %s", r1.Code, r1.Body.String())
 	}
-	r2 := callRDS(svc, "rds-data", "ExecuteStatement", `{"resourceArn":"`+resArn+`","sql":"INSERT INTO items VALUES (:id, :name)","parameters":[{"name":"id","value":{"longValue":42}},{"name":"name","value":{"stringValue":"widget"}}]}`)
+	r2 := callRDS(svc, "rds-data", "ExecuteStatement", `{"resourceArn":"`+resArn+`","sql":"INSERT INTO items VALUES (:id, :name)","transactionId":"`+txBody.TransactionId+`","parameters":[{"name":"id","value":{"longValue":42}},{"name":"name","value":{"stringValue":"widget"}}]}`)
 	if r2.Code != http.StatusOK {
 		t.Fatalf("INSERT failed: %d %s", r2.Code, r2.Body.String())
 	}
 
 	// BatchExecuteStatement
-	rb := callRDS(svc, "rds-data", "BatchExecuteStatement", `{"resourceArn":"`+resArn+`","sql":"INSERT INTO items VALUES (:id, :name)","parameterSets":[[{"name":"id","value":{"longValue":43}},{"name":"name","value":{"stringValue":"gadget"}}]]}`)
+	rb := callRDS(svc, "rds-data", "BatchExecuteStatement", `{"resourceArn":"`+resArn+`","sql":"INSERT INTO items VALUES (:id, :name)","transactionId":"`+txBody.TransactionId+`","parameterSets":[[{"name":"id","value":{"longValue":43}},{"name":"name","value":{"stringValue":"gadget"}}]]}`)
 	if rb.Code != http.StatusOK {
 		t.Fatalf("BatchExecuteStatement failed: %d %s", rb.Code, rb.Body.String())
 	}
 
-	// SELECT
-	rs := callRDS(svc, "rds-data", "ExecuteStatement", `{"resourceArn":"`+resArn+`","sql":"SELECT id, name FROM items ORDER BY id"}`)
+	// SELECT inside open transaction
+	rs := callRDS(svc, "rds-data", "ExecuteStatement", `{"resourceArn":"`+resArn+`","sql":"SELECT id, name FROM items ORDER BY id","transactionId":"`+txBody.TransactionId+`"}`)
 	if rs.Code != http.StatusOK || !strings.Contains(rs.Body.String(), "widget") || !strings.Contains(rs.Body.String(), "gadget") {
-		t.Fatalf("SELECT unexpected response: %d %s", rs.Code, rs.Body.String())
+		t.Fatalf("SELECT inside tx unexpected response: %d %s", rs.Code, rs.Body.String())
 	}
 
 	// Commit
 	rc := callRDS(svc, "rds-data", "CommitTransaction", `{"transactionId":"`+txBody.TransactionId+`"}`)
 	if rc.Code != http.StatusOK || !strings.Contains(rc.Body.String(), "Transaction Committed") {
 		t.Fatalf("CommitTransaction unexpected response: %d %s", rc.Code, rc.Body.String())
+	}
+
+	// SELECT after commit (without transactionId) sees both committed rows
+	rsAfter := callRDS(svc, "rds-data", "ExecuteStatement", `{"resourceArn":"`+resArn+`","sql":"SELECT id, name FROM items ORDER BY id"}`)
+	if rsAfter.Code != http.StatusOK || !strings.Contains(rsAfter.Body.String(), "widget") || !strings.Contains(rsAfter.Body.String(), "gadget") {
+		t.Fatalf("SELECT after commit unexpected response: %d %s", rsAfter.Code, rsAfter.Body.String())
+	}
+
+	// Real RollbackTransaction undoes uncommitted writes
+	tx2 := callRDS(svc, "rds-data", "BeginTransaction", `{"resourceArn":"`+resArn+`","database":"appdb"}`)
+	var tx2Body struct {
+		TransactionId string `json:"transactionId"`
+	}
+	_ = json.Unmarshal(tx2.Body.Bytes(), &tx2Body)
+	if r := callRDS(svc, "rds-data", "ExecuteStatement", `{"resourceArn":"`+resArn+`","sql":"INSERT INTO items VALUES (99, 'rolledback')","transactionId":"`+tx2Body.TransactionId+`"}`); r.Code != http.StatusOK {
+		t.Fatalf("tx2 insert failed: %d %s", r.Code, r.Body.String())
+	}
+	if r := callRDS(svc, "rds-data", "RollbackTransaction", `{"transactionId":"`+tx2Body.TransactionId+`"}`); r.Code != http.StatusOK {
+		t.Fatalf("RollbackTransaction failed: %d %s", r.Code, r.Body.String())
+	}
+	afterRb := callRDS(svc, "rds-data", "ExecuteStatement", `{"resourceArn":"`+resArn+`","sql":"SELECT name FROM items WHERE id = 99"}`)
+	if strings.Contains(afterRb.Body.String(), "rolledback") {
+		t.Fatalf("expected rolledback row to be absent after RollbackTransaction, got %s", afterRb.Body.String())
+	}
+}
+
+func TestRDSRestoreSnapshotPipesDump(t *testing.T) {
+	svc, fake := newTestRDSService(t)
+	var execCmds [][]string
+	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
+		execCmds = append(execCmds, cmd)
+		return "", "", 0, nil
+	}
+	dumpPath := filepath.Join(t.TempDir(), "snap.sql")
+	if err := os.WriteFile(dumpPath, []byte("CREATE TABLE t (id INT);"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inst := &DBInstance{DBInstanceIdentifier: "pg1", Engine: "postgres", MasterUsername: "pguser", DBName: "appdb", ContainerID: "c-1"}
+	svc.restoreSnapshotDump(context.Background(), inst, dumpPath)
+	if len(execCmds) != 1 || !strings.Contains(strings.Join(execCmds[0], " "), "base64 -d | psql") {
+		t.Fatalf("expected base64-piped psql restore command, got %v", execCmds)
 	}
 }
 
@@ -115,9 +157,21 @@ func TestDocumentDBLifecycle(t *testing.T) {
 	if instResp.Code != http.StatusOK || !strings.Contains(instResp.Body.String(), "doc-node-1") {
 		t.Fatalf("CreateDBInstance failed: %d %s", instResp.Code, instResp.Body.String())
 	}
+	inst2Resp := callRDS(svc, "docdb", "CreateDBInstance", "Action=CreateDBInstance&DBInstanceIdentifier=doc-node-2&DBClusterIdentifier=my-docdb&DBInstanceClass=db.r6g.large")
+	if inst2Resp.Code != http.StatusOK {
+		t.Fatalf("CreateDBInstance #2 failed: %d %s", inst2Resp.Code, inst2Resp.Body.String())
+	}
+	foResp := callRDS(svc, "docdb", "FailoverDBCluster", "Action=FailoverDBCluster&DBClusterIdentifier=my-docdb&TargetDBInstanceIdentifier=doc-node-2")
+	if foResp.Code != http.StatusOK || !strings.Contains(foResp.Body.String(), "<DBInstanceIdentifier>doc-node-2</DBInstanceIdentifier><IsClusterWriter>true</IsClusterWriter>") {
+		t.Fatalf("FailoverDBCluster failed: %d %s", foResp.Code, foResp.Body.String())
+	}
 	snapResp := callRDS(svc, "docdb", "CreateDBClusterSnapshot", "Action=CreateDBClusterSnapshot&DBClusterSnapshotIdentifier=snap-1&DBClusterIdentifier=my-docdb")
 	if snapResp.Code != http.StatusOK || !strings.Contains(snapResp.Body.String(), "snap-1") {
 		t.Fatalf("CreateDBClusterSnapshot failed: %d %s", snapResp.Code, snapResp.Body.String())
+	}
+	restResp := callRDS(svc, "docdb", "RestoreDBClusterFromSnapshot", "Action=RestoreDBClusterFromSnapshot&DBClusterIdentifier=my-docdb-restored&SnapshotIdentifier=snap-1")
+	if restResp.Code != http.StatusOK || !strings.Contains(restResp.Body.String(), "my-docdb-restored") {
+		t.Fatalf("RestoreDBClusterFromSnapshot failed: %d %s", restResp.Code, restResp.Body.String())
 	}
 	descResp := callRDS(svc, "docdb", "DescribeDBClusters", "Action=DescribeDBClusters")
 	if descResp.Code != http.StatusOK || !strings.Contains(descResp.Body.String(), "docdb.amazonaws.com") {

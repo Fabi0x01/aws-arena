@@ -6,6 +6,7 @@ import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
+import ExpandableSection from "@cloudscape-design/components/expandable-section";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -229,6 +230,36 @@ export function ECSPage({
     loading: false,
   });
   const [busy, setBusy] = useState(false);
+  const [cpExpanded, setCpExpanded] = useState(false);
+  const [cpName, setCpName] = useState("");
+
+  const cpQ = useQuery({
+    queryKey: ["ecs-capacity-providers", activeRegion],
+    queryFn: async () => {
+      const res = await awsJson<{ capacityProviders?: Array<{ name: string; status: string; capacityProviderArn: string }> }>(
+        "ecs", TARGET, "DescribeCapacityProviders", {}, "1.1", activeRegion,
+      );
+      return res.capacityProviders ?? [];
+    },
+    enabled: cpExpanded,
+  });
+
+  const handleForceNewDeployment = async (sv: ECSServiceDef) => {
+    setBusy(true);
+    try {
+      await awsJson("ecs", TARGET, "UpdateService", {
+        cluster: sv.clusterArn,
+        service: sv.serviceName,
+        forceNewDeployment: true,
+      }, "1.1", activeRegion);
+      notifySuccess(`Triggered new deployment for ${sv.serviceName}`);
+      await refresh();
+    } catch (e) {
+      notifyError("Force new deployment failed", String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const resetTdModal = () => {
     setTdFamily("");
@@ -928,6 +959,7 @@ export function ECSPage({
                               <Button disabled={s.desiredCount <= 0} onClick={() => handleUpdateService(s, Math.max(0, s.desiredCount - 1))}>
                                 -1
                               </Button>
+                              <Button onClick={() => handleForceNewDeployment(s)}>Force new deployment</Button>
                               <Button onClick={() => handleDeleteService(s)}>Delete</Button>
                             </SpaceBetween>
                           ),
@@ -1180,6 +1212,95 @@ export function ECSPage({
           }
         }}
       />
+
+      {activeCluster && (
+        <ExpandableSection
+          headerText={`Capacity providers (${cpQ.data?.length ?? 0})`}
+          variant="container"
+          expanded={cpExpanded}
+          onChange={({ detail }) => setCpExpanded(detail.expanded)}
+        >
+          <SpaceBetween size="m">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Input value={cpName} onChange={({ detail }) => setCpName(detail.value)} placeholder="custom-asg-cp" />
+              <Button
+                variant="primary"
+                disabled={!cpName.trim()}
+                onClick={async () => {
+                  try {
+                    await awsJson("ecs", TARGET, "CreateCapacityProvider", { name: cpName.trim() }, "1.1", activeRegion);
+                    setCpName("");
+                    notifySuccess("Created capacity provider");
+                    await cpQ.refetch();
+                  } catch (e) {
+                    notifyError("CreateCapacityProvider failed", String(e));
+                  }
+                }}
+              >
+                Create capacity provider
+              </Button>
+            </SpaceBetween>
+            <Table
+              variant="embedded"
+              loading={cpQ.isFetching}
+              items={cpQ.data ?? []}
+              trackBy="name"
+              columnDefinitions={[
+                { id: "name", header: "Name", cell: (c) => c.name },
+                { id: "status", header: "Status", cell: (c) => <StatusIndicator type={statusType(c.status)}>{c.status}</StatusIndicator> },
+                {
+                  id: "attached",
+                  header: "Cluster",
+                  cell: (c) => (
+                    <Button
+                      onClick={async () => {
+                        try {
+                          const existing = (activeCluster as ECSCluster & { capacityProviders?: string[] }).capacityProviders ?? [];
+                          const next = existing.includes(c.name) ? existing : [...existing, c.name];
+                          await awsJson("ecs", TARGET, "PutClusterCapacityProviders", {
+                            cluster: activeCluster.clusterName,
+                            capacityProviders: next,
+                            defaultCapacityProviderStrategy: next.map((n) => ({ capacityProvider: n, weight: 1 })),
+                          }, "1.1", activeRegion);
+                          notifySuccess(`Attached ${c.name} to ${activeCluster.clusterName}`);
+                          await refresh();
+                        } catch (e) {
+                          notifyError("PutClusterCapacityProviders failed", String(e));
+                        }
+                      }}
+                    >
+                      Attach to cluster
+                    </Button>
+                  ),
+                },
+                {
+                  id: "del",
+                  header: "Delete",
+                  cell: (c) =>
+                    c.name === "FARGATE" || c.name === "FARGATE_SPOT" ? (
+                      <Box color="text-body-secondary">Built-in</Box>
+                    ) : (
+                      <Button
+                        onClick={async () => {
+                          try {
+                            await awsJson("ecs", TARGET, "DeleteCapacityProvider", { capacityProvider: c.name }, "1.1", activeRegion);
+                            notifySuccess(`Deleted capacity provider ${c.name}`);
+                            await cpQ.refetch();
+                          } catch (e) {
+                            notifyError("DeleteCapacityProvider failed", String(e));
+                          }
+                        }}
+                      >
+                        Delete
+                      </Button>
+                    ),
+                },
+              ]}
+              empty={<Box textAlign="center">No capacity providers found.</Box>}
+            />
+          </SpaceBetween>
+        </ExpandableSection>
+      )}
     </SpaceBetween>
   );
 }

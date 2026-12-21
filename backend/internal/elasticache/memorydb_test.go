@@ -45,25 +45,33 @@ func TestMemoryDBLifecycle(t *testing.T) {
 		t.Fatalf("DescribeACLs missing open-access: %d %s", aclsResp.Code, aclsResp.Body.String())
 	}
 
-	uResp := callMDB(svc, "CreateUser", `{"UserName":"app-user","AccessString":"on ~* +@all"}`)
-	if uResp.Code != http.StatusOK || !strings.Contains(uResp.Body.String(), "app-user") {
-		t.Fatalf("CreateUser failed: %d %s", uResp.Code, uResp.Body.String())
+	uResp := callMDB(svc, "CreateUser", `{"UserName":"app-user","AccessString":"on ~* +@all","AuthenticationMode":{"Type":"password","Passwords":["s3cr3t"]}}`)
+	if uResp.Code != http.StatusOK || !strings.Contains(uResp.Body.String(), "app-user") || strings.Contains(uResp.Body.String(), "s3cr3t") {
+		t.Fatalf("CreateUser failed or leaked password: %d %s", uResp.Code, uResp.Body.String())
 	}
 	aResp := callMDB(svc, "CreateACL", `{"ACLName":"app-acl","UserNames":["app-user"]}`)
 	if aResp.Code != http.StatusOK || !strings.Contains(aResp.Body.String(), "app-acl") {
 		t.Fatalf("CreateACL failed: %d %s", aResp.Code, aResp.Body.String())
+	}
+	u2Resp := callMDB(svc, "CreateUser", `{"UserName":"ro-user","AccessString":"on ~* +@read"}`)
+	if u2Resp.Code != http.StatusOK {
+		t.Fatalf("CreateUser ro-user failed: %d %s", u2Resp.Code, u2Resp.Body.String())
 	}
 	sgResp := callMDB(svc, "CreateSubnetGroup", `{"SubnetGroupName":"mdb-sg","Description":"test"}`)
 	if sgResp.Code != http.StatusOK {
 		t.Fatalf("CreateSubnetGroup failed: %d %s", sgResp.Code, sgResp.Body.String())
 	}
 
-	clResp := callMDB(svc, "CreateCluster", `{"ClusterName":"my-mdb","NodeType":"db.t4g.small","ACLName":"app-acl"}`)
-	if clResp.Code != http.StatusOK || !strings.Contains(clResp.Body.String(), "memorydb.us-east-1.amazonaws.com") {
+	clResp := callMDB(svc, "CreateCluster", `{"ClusterName":"my-mdb","NodeType":"db.t4g.small","ACLName":"app-acl","NumShards":2}`)
+	if clResp.Code != http.StatusOK || !strings.Contains(clResp.Body.String(), "memorydb.us-east-1.amazonaws.com") || !strings.Contains(clResp.Body.String(), `"Shards"`) {
 		t.Fatalf("CreateCluster failed: %d %s", clResp.Code, clResp.Body.String())
 	}
-	if len(fake.Containers) != 1 {
-		t.Fatalf("expected 1 valkey container for MemoryDB, got %d", len(fake.Containers))
+	if len(fake.Containers) != 2 {
+		t.Fatalf("expected 2 valkey containers for 2-shard MemoryDB, got %d", len(fake.Containers))
+	}
+	uaResp := callMDB(svc, "UpdateACL", `{"ACLName":"app-acl","UserNamesToAdd":["ro-user"]}`)
+	if uaResp.Code != http.StatusOK || !strings.Contains(uaResp.Body.String(), "ro-user") {
+		t.Fatalf("UpdateACL failed: %d %s", uaResp.Code, uaResp.Body.String())
 	}
 
 	upResp := callMDB(svc, "UpdateCluster", `{"ClusterName":"my-mdb","Description":"updated"}`)

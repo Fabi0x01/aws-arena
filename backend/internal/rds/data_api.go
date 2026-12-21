@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	_ "modernc.org/sqlite"
 
@@ -23,6 +24,7 @@ type dataAPITx struct {
 	SessionID   string
 	ResourceArn string
 	Database    string
+	Tx          *sql.Tx
 }
 
 type dataAPIParam struct {
@@ -108,6 +110,8 @@ func isSelectLikeSQL(q string) bool {
 	return strings.Contains(u, " RETURNING ")
 }
 
+var dataAPIEmbedSeq atomic.Uint64
+
 func (s *Service) getDataAPIEmbedDB(sid, resourceArn string) (*sql.DB, error) {
 	key := sid + "|" + resourceArn
 	s.dataMu.Lock()
@@ -118,11 +122,12 @@ func (s *Service) getDataAPIEmbedDB(sid, resourceArn string) (*sql.DB, error) {
 	if dbh, ok := s.embedDBs[key]; ok {
 		return dbh, nil
 	}
-	dbh, err := sql.Open("sqlite", ":memory:")
+	dsn := fmt.Sprintf("file:rdsdata_%d?mode=memory&cache=shared&_busy_timeout=2000", dataAPIEmbedSeq.Add(1))
+	dbh, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	dbh.SetMaxOpenConns(1)
+	dbh.SetMaxOpenConns(4)
 	s.embedDBs[key] = dbh
 	return dbh, nil
 }
@@ -139,6 +144,9 @@ func (s *Service) closeDataAPIResourcesForSession(sid string) {
 	}
 	for id, tx := range s.txs {
 		if tx.SessionID == sid {
+			if tx.Tx != nil {
+				_ = tx.Tx.Rollback()
+			}
 			delete(s.txs, id)
 		}
 	}
@@ -179,7 +187,7 @@ func (s *Service) resolveDataAPITarget(ctx context.Context, sid, acct, reg, reso
 	return nil, false
 }
 
-func (s *Service) execDataAPISQL(ctx context.Context, sid, resourceArn, dbName string, inst *DBInstance, query string, params []dataAPIParam) (cols []string, rows [][]string, updated int64, err error) {
+func (s *Service) execDataAPISQL(ctx context.Context, sid, resourceArn, dbName string, inst *DBInstance, activeTx *sql.Tx, query string, params []dataAPIParam) (cols []string, rows [][]string, updated int64, err error) {
 	sqlText := substituteDataAPIParams(query, params)
 	if s.docker != nil && !isFakeDocker(s.docker) && inst != nil && inst.ContainerID != "" {
 		user := inst.MasterUsername
@@ -224,6 +232,22 @@ func (s *Service) execDataAPISQL(ctx context.Context, sid, resourceArn, dbName s
 		return nil, nil, 1, nil
 	}
 
+	if activeTx != nil {
+		if isSelectLikeSQL(sqlText) {
+			resRows, qErr := activeTx.QueryContext(ctx, sqlText)
+			if qErr != nil {
+				return nil, nil, 0, qErr
+			}
+			defer resRows.Close()
+			return scanSQLRows(resRows)
+		}
+		execRes, execErr := activeTx.ExecContext(ctx, sqlText)
+		if execErr != nil {
+			return nil, nil, 0, execErr
+		}
+		n, _ := execRes.RowsAffected()
+		return nil, nil, n, nil
+	}
 	dbh, err := s.getDataAPIEmbedDB(sid, resourceArn)
 	if err != nil {
 		return nil, nil, 0, err
@@ -234,32 +258,7 @@ func (s *Service) execDataAPISQL(ctx context.Context, sid, resourceArn, dbName s
 			return nil, nil, 0, qErr
 		}
 		defer resRows.Close()
-		cols, err = resRows.Columns()
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		for resRows.Next() {
-			vals := make([]any, len(cols))
-			ptrs := make([]any, len(cols))
-			for i := range vals {
-				ptrs[i] = &vals[i]
-			}
-			if scanErr := resRows.Scan(ptrs...); scanErr != nil {
-				return nil, nil, 0, scanErr
-			}
-			rowStr := make([]string, len(cols))
-			for i, v := range vals {
-				if v == nil {
-					rowStr[i] = ""
-				} else if b, ok := v.([]byte); ok {
-					rowStr[i] = string(b)
-				} else {
-					rowStr[i] = fmt.Sprint(v)
-				}
-			}
-			rows = append(rows, rowStr)
-		}
-		return cols, rows, 0, resRows.Err()
+		return scanSQLRows(resRows)
 	}
 	execRes, execErr := dbh.ExecContext(ctx, sqlText)
 	if execErr != nil {
@@ -267,6 +266,35 @@ func (s *Service) execDataAPISQL(ctx context.Context, sid, resourceArn, dbName s
 	}
 	n, _ := execRes.RowsAffected()
 	return nil, nil, n, nil
+}
+
+func scanSQLRows(resRows *sql.Rows) (cols []string, rows [][]string, updated int64, err error) {
+	cols, err = resRows.Columns()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	for resRows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if scanErr := resRows.Scan(ptrs...); scanErr != nil {
+			return nil, nil, 0, scanErr
+		}
+		rowStr := make([]string, len(cols))
+		for i, v := range vals {
+			if v == nil {
+				rowStr[i] = ""
+			} else if b, ok := v.([]byte); ok {
+				rowStr[i] = string(b)
+			} else {
+				rowStr[i] = fmt.Sprint(v)
+			}
+		}
+		rows = append(rows, rowStr)
+	}
+	return cols, rows, 0, resRows.Err()
 }
 
 func (s *Service) handleDataAPI(w http.ResponseWriter, r *http.Request, parsed *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
@@ -298,16 +326,18 @@ func (s *Service) handleDataAPI(w http.ResponseWriter, r *http.Request, parsed *
 			writeDataAPIErr(w, http.StatusNotFound, "NotFoundException", "Resource not found: "+req.ResourceArn)
 			return true
 		}
+		var activeTx *sql.Tx
 		if req.TransactionId != "" {
 			s.dataMu.Lock()
-			_, ok := s.txs[req.TransactionId]
+			txObj, ok := s.txs[req.TransactionId]
 			s.dataMu.Unlock()
 			if !ok {
 				writeDataAPIErr(w, http.StatusBadRequest, "BadRequestException", "Invalid transaction ID: "+req.TransactionId)
 				return true
 			}
+			activeTx = txObj.Tx
 		}
-		cols, rows, updated, err := s.execDataAPISQL(ctx, sid, req.ResourceArn, req.Database, inst, req.Sql, req.Parameters)
+		cols, rows, updated, err := s.execDataAPISQL(ctx, sid, req.ResourceArn, req.Database, inst, activeTx, req.Sql, req.Parameters)
 		if err != nil {
 			writeDataAPIErr(w, http.StatusBadRequest, "BadRequestException", err.Error())
 			return true
@@ -336,6 +366,7 @@ func (s *Service) handleDataAPI(w http.ResponseWriter, r *http.Request, parsed *
 			ResourceArn   string           `json:"resourceArn"`
 			Database      string           `json:"database"`
 			Sql           string           `json:"sql"`
+			TransactionId string           `json:"transactionId"`
 			ParameterSets [][]dataAPIParam `json:"parameterSets"`
 		}
 		if err := json.Unmarshal(parsed.RawBody, &req); err != nil {
@@ -347,9 +378,20 @@ func (s *Service) handleDataAPI(w http.ResponseWriter, r *http.Request, parsed *
 			writeDataAPIErr(w, http.StatusNotFound, "NotFoundException", "Resource not found: "+req.ResourceArn)
 			return true
 		}
+		var activeTx *sql.Tx
+		if req.TransactionId != "" {
+			s.dataMu.Lock()
+			txObj, ok := s.txs[req.TransactionId]
+			s.dataMu.Unlock()
+			if !ok {
+				writeDataAPIErr(w, http.StatusBadRequest, "BadRequestException", "Invalid transaction ID: "+req.TransactionId)
+				return true
+			}
+			activeTx = txObj.Tx
+		}
 		results := make([]map[string]any, 0, len(req.ParameterSets))
 		for _, ps := range req.ParameterSets {
-			if _, _, _, err := s.execDataAPISQL(ctx, sid, req.ResourceArn, req.Database, inst, req.Sql, ps); err != nil {
+			if _, _, _, err := s.execDataAPISQL(ctx, sid, req.ResourceArn, req.Database, inst, activeTx, req.Sql, ps); err != nil {
 				writeDataAPIErr(w, http.StatusBadRequest, "BadRequestException", err.Error())
 				return true
 			}
@@ -367,16 +409,25 @@ func (s *Service) handleDataAPI(w http.ResponseWriter, r *http.Request, parsed *
 			writeDataAPIErr(w, http.StatusBadRequest, "BadRequestException", err.Error())
 			return true
 		}
-		if _, found := s.resolveDataAPITarget(ctx, sid, acct, reg, req.ResourceArn); !found {
+		inst, found := s.resolveDataAPITarget(ctx, sid, acct, reg, req.ResourceArn)
+		if !found {
 			writeDataAPIErr(w, http.StatusNotFound, "NotFoundException", "Resource not found: "+req.ResourceArn)
 			return true
+		}
+		var realTx *sql.Tx
+		if s.docker == nil || isFakeDocker(s.docker) || inst == nil || inst.ContainerID == "" {
+			if dbh, err := s.getDataAPIEmbedDB(sid, req.ResourceArn); err == nil {
+				if t, bErr := dbh.BeginTx(ctx, nil); bErr == nil {
+					realTx = t
+				}
+			}
 		}
 		txID := randTxID()
 		s.dataMu.Lock()
 		if s.txs == nil {
 			s.txs = make(map[string]*dataAPITx)
 		}
-		s.txs[txID] = &dataAPITx{ID: txID, SessionID: sid, ResourceArn: req.ResourceArn, Database: req.Database}
+		s.txs[txID] = &dataAPITx{ID: txID, SessionID: sid, ResourceArn: req.ResourceArn, Database: req.Database, Tx: realTx}
 		s.dataMu.Unlock()
 		writeDataAPIJSON(w, http.StatusOK, map[string]any{"transactionId": txID})
 		return true
@@ -387,7 +438,7 @@ func (s *Service) handleDataAPI(w http.ResponseWriter, r *http.Request, parsed *
 		}
 		_ = json.Unmarshal(parsed.RawBody, &req)
 		s.dataMu.Lock()
-		_, ok := s.txs[req.TransactionId]
+		txObj, ok := s.txs[req.TransactionId]
 		if ok {
 			delete(s.txs, req.TransactionId)
 		}
@@ -395,6 +446,12 @@ func (s *Service) handleDataAPI(w http.ResponseWriter, r *http.Request, parsed *
 		if !ok {
 			writeDataAPIErr(w, http.StatusNotFound, "NotFoundException", "Transaction not found: "+req.TransactionId)
 			return true
+		}
+		if txObj.Tx != nil {
+			if err := txObj.Tx.Commit(); err != nil {
+				writeDataAPIErr(w, http.StatusBadRequest, "BadRequestException", err.Error())
+				return true
+			}
 		}
 		writeDataAPIJSON(w, http.StatusOK, map[string]any{"transactionStatus": "Transaction Committed"})
 		return true
@@ -405,7 +462,7 @@ func (s *Service) handleDataAPI(w http.ResponseWriter, r *http.Request, parsed *
 		}
 		_ = json.Unmarshal(parsed.RawBody, &req)
 		s.dataMu.Lock()
-		_, ok := s.txs[req.TransactionId]
+		txObj, ok := s.txs[req.TransactionId]
 		if ok {
 			delete(s.txs, req.TransactionId)
 		}
@@ -413,6 +470,9 @@ func (s *Service) handleDataAPI(w http.ResponseWriter, r *http.Request, parsed *
 		if !ok {
 			writeDataAPIErr(w, http.StatusNotFound, "NotFoundException", "Transaction not found: "+req.TransactionId)
 			return true
+		}
+		if txObj.Tx != nil {
+			_ = txObj.Tx.Rollback()
 		}
 		writeDataAPIJSON(w, http.StatusOK, map[string]any{"transactionStatus": "Rollback Complete"})
 		return true

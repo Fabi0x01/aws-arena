@@ -128,7 +128,7 @@ const FL_FILTERS: AwsPropertyFilterDef<FlowLogItem>[] = [
 export interface VPCItem { id: string; cidr_block: string; state: string; enable_dns_support?: boolean; enable_dns_hostnames?: boolean; tags?: Record<string, string> }
 export interface SubnetItem { id: string; vpc_id: string; cidr_block: string; availability_zone: string; map_public_ip_on_launch?: boolean; router_ip?: string; dns_ip?: string; tags?: Record<string, string> }
 export interface RouteItem { destination_cidr_block?: string; destination_prefix_list?: string; gateway_id?: string; nat_gateway_id?: string; vpc_peering_connection_id?: string; vpc_endpoint_id?: string; transit_gateway_id?: string }
-export interface RouteTableItem { id: string; vpc_id: string; routes?: RouteItem[]; subnet_ids?: string[]; is_main?: boolean; tags?: Record<string, string> }
+export interface RouteTableItem { id: string; vpc_id: string; routes?: RouteItem[]; subnet_ids?: string[]; propagating_vgw_ids?: string[]; is_main?: boolean; tags?: Record<string, string> }
 export interface IGWItem { id: string; vpc_id?: string; tags?: Record<string, string> }
 export interface NATItem { id: string; vpc_id: string; subnet_id: string; private_ip: string; state: string; tags?: Record<string, string> }
 export interface EIPItem { allocation_id: string; association_id?: string; public_ip: string; instance_id?: string; tags?: Record<string, string> }
@@ -835,6 +835,87 @@ export function ElasticIPsPanel() {
   );
 }
 
+function RoutePropagationTab({
+  routeTable,
+  activeRegion,
+  onChanged,
+}: {
+  routeTable: RouteTableItem;
+  activeRegion: string;
+  onChanged: () => void;
+}) {
+  const { notifySuccess, notifyError } = useFlash();
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const vgwsQ = useQuery({
+    queryKey: ["vpc-vgws", activeRegion],
+    queryFn: async () => {
+      const xml = await awsQuery("ec2", "DescribeVpnGateways", {}, activeRegion);
+      const doc = new DOMParser().parseFromString(xml, "application/xml");
+      const items: Array<{ id: string; state: string; vpcId: string }> = [];
+      const setEl = doc.getElementsByTagName("vpnGatewaySet")[0];
+      if (!setEl) return items;
+      for (const el of Array.from(setEl.getElementsByTagName("item"))) {
+        const id = el.getElementsByTagName("vpnGatewayId")[0]?.textContent?.trim() || "";
+        const state = el.getElementsByTagName("state")[0]?.textContent?.trim() || "";
+        const vpcId = el.getElementsByTagName("vpcId")[0]?.textContent?.trim() || "";
+        if (id) items.push({ id, state, vpcId });
+      }
+      return items;
+    },
+  });
+  const propagating = new Set(routeTable.propagating_vgw_ids ?? []);
+  const vgws = (vgwsQ.data ?? []).filter((g) => !g.vpcId || g.vpcId === routeTable.vpc_id);
+
+  const toggle = async (vgwId: string, enable: boolean) => {
+    setBusyId(vgwId);
+    try {
+      await awsQuery(
+        "ec2",
+        enable ? "EnableVgwRoutePropagation" : "DisableVgwRoutePropagation",
+        { RouteTableId: routeTable.id, GatewayId: vgwId },
+        activeRegion,
+      );
+      notifySuccess(`${enable ? "Enabled" : "Disabled"} route propagation for ${vgwId}`);
+      onChanged();
+    } catch (e) {
+      notifyError("Route propagation update failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  if (vgws.length === 0) {
+    return <Box color="text-body-secondary">No virtual private gateways available for this VPC.</Box>;
+  }
+  return (
+    <Table
+      variant="embedded"
+      items={vgws}
+      columnDefinitions={[
+        { id: "id", header: "Virtual private gateway", cell: (g) => <span className="aws-mono">{g.id}</span> },
+        { id: "state", header: "Attachment", cell: (g) => g.vpcId || "Detached" },
+        {
+          id: "prop",
+          header: "Propagate",
+          cell: (g) => (propagating.has(g.id) ? <StatusIndicator type="success">Yes</StatusIndicator> : <StatusIndicator type="stopped">No</StatusIndicator>),
+        },
+        {
+          id: "act",
+          header: "Action",
+          cell: (g) => (
+            <Button
+              loading={busyId === g.id}
+              onClick={() => void toggle(g.id, !propagating.has(g.id))}
+            >
+              {propagating.has(g.id) ? "Disable" : "Enable"}
+            </Button>
+          ),
+        },
+      ]}
+    />
+  );
+}
+
 export function VPCPage() {
   const { route, navigate, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
@@ -1353,6 +1434,11 @@ export function VPCPage() {
                     ))}
                   </SpaceBetween>
                 ),
+              },
+              {
+                id: "propagation",
+                label: `Route propagation (${rt.propagating_vgw_ids?.length || 0})`,
+                content: <RoutePropagationTab routeTable={rt} activeRegion={activeRegion} onChanged={() => void refetch()} />,
               },
             ]}
           />

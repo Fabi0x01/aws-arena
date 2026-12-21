@@ -132,6 +132,7 @@ export function IAMIdentityCenterPage() {
   const [createUserOpen, setCreateUserOpen] = useState(false);
   const [userName, setUserName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [pbArn, setPbArn] = useState("");
   const [deleteState, setDeleteState] = useState<
     | { kind: "assignments"; items: Assignment[] }
     | { kind: "users"; items: SSOUser[] }
@@ -514,16 +515,64 @@ export function IAMIdentityCenterPage() {
       setSplitPanel({
         header: `Permission set: ${p.Name || ""}`,
         content: (
-          <KeyValuePairs
-            columns={2}
-            items={[
-              { label: "Name", value: p.Name || "—" },
-              { label: "Session duration", value: p.SessionDuration || "—" },
-              { label: "Description", value: p.Description || "—" },
-              { label: "ARN", value: <AwsCopyableValue value={p.PermissionSetArn} copyLabel="Permission Set ARN" /> },
-              { label: "Managed policies", value: (p.ManagedPolicies ?? []).join(", ") || "—" },
-            ]}
-          />
+          <SpaceBetween size="m">
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "Name", value: p.Name || "—" },
+                { label: "Session duration", value: p.SessionDuration || "—" },
+                { label: "Description", value: p.Description || "—" },
+                { label: "ARN", value: <AwsCopyableValue value={p.PermissionSetArn} copyLabel="Permission Set ARN" /> },
+                { label: "Managed policies", value: (p.ManagedPolicies ?? []).join(", ") || "—" },
+                { label: "Permissions boundary", value: (p as { PermissionsBoundary?: string }).PermissionsBoundary || "—" },
+              ]}
+            />
+            <SpaceBetween direction="horizontal" size="xs">
+              <Input value={pbArn} onChange={({ detail }) => setPbArn(detail.value)} placeholder="arn:aws:iam::aws:policy/ReadOnlyAccess" />
+              <Button
+                disabled={!pbArn.trim() || !inst?.InstanceArn || busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await awsJson("sso", "SWBExternalService", "PutPermissionsBoundaryToPermissionSet", {
+                      InstanceArn: inst?.InstanceArn,
+                      PermissionSetArn: p.PermissionSetArn,
+                      PermissionsBoundary: { ManagedPolicyArn: pbArn.trim() },
+                    }, "1.1", activeRegion);
+                    notifySuccess("Updated permissions boundary");
+                    setPbArn("");
+                    await qc.invalidateQueries({ queryKey: ["sso"] });
+                  } catch (e) {
+                    notifyError("Boundary update failed", e instanceof Error ? e.message : String(e));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Set boundary
+              </Button>
+              <Button
+                disabled={!inst?.InstanceArn || busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await awsJson("sso", "SWBExternalService", "DeletePermissionsBoundaryFromPermissionSet", {
+                      InstanceArn: inst?.InstanceArn,
+                      PermissionSetArn: p.PermissionSetArn,
+                    }, "1.1", activeRegion);
+                    notifySuccess("Removed permissions boundary");
+                    await qc.invalidateQueries({ queryKey: ["sso"] });
+                  } catch (e) {
+                    notifyError("Remove boundary failed", e instanceof Error ? e.message : String(e));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Remove boundary
+              </Button>
+            </SpaceBetween>
+          </SpaceBetween>
         ),
       });
     } else {
@@ -537,6 +586,7 @@ export function IAMIdentityCenterPage() {
     groupsCol.selectedItems,
     psCol.selectedItems,
     busy,
+    pbArn,
     resolvedRoles,
   ]);
 

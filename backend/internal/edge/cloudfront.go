@@ -134,9 +134,30 @@ func parseCFDistributionConfig(acct, reg, xmlBody string) (*CFDistribution, bool
 		MinTTL               int64  `xml:"MinTTL"`
 		DefaultTTL           int64  `xml:"DefaultTTL"`
 		MaxTTL               *int64 `xml:"MaxTTL"`
-		AllowedMethods       struct {
+		Compress             bool   `xml:"Compress"`
+		TrustedSigners       *struct {
+			Enabled bool `xml:"Enabled"`
+		} `xml:"TrustedSigners"`
+		TrustedKeyGroups *struct {
+			Quantity int      `xml:"Quantity"`
+			Items    []string `xml:"Items>KeyGroup"`
+		} `xml:"TrustedKeyGroups"`
+		AllowedMethods struct {
 			Items []string `xml:"Items>Method"`
 		} `xml:"AllowedMethods"`
+	}
+	type xmlOriginGroup struct {
+		ID               string `xml:"Id"`
+		FailoverCriteria struct {
+			StatusCodes struct {
+				Items []int `xml:"Items>StatusCode"`
+			} `xml:"StatusCodes"`
+		} `xml:"FailoverCriteria"`
+		Members struct {
+			Items []struct {
+				OriginID string `xml:"OriginId"`
+			} `xml:"Items>OriginGroupMember"`
+		} `xml:"Members"`
 	}
 	type xmlCustomErr struct {
 		ErrorCode        int    `xml:"ErrorCode"`
@@ -149,6 +170,10 @@ func parseCFDistributionConfig(acct, reg, xmlBody string) (*CFDistribution, bool
 			Items  []xmlOrigin `xml:"Items>Origin"`
 			Direct []xmlOrigin `xml:"Origin"`
 		} `xml:"Origins"`
+		OriginGroups struct {
+			Items  []xmlOriginGroup `xml:"Items>OriginGroup"`
+			Direct []xmlOriginGroup `xml:"OriginGroup"`
+		} `xml:"OriginGroups"`
 		DefaultCacheBehavior xmlBehavior `xml:"DefaultCacheBehavior"`
 		CacheBehaviors       struct {
 			Items  []xmlBehavior `xml:"Items>CacheBehavior"`
@@ -243,12 +268,28 @@ func parseCFDistributionConfig(acct, reg, xmlBody string) (*CFDistribution, bool
 			MinTTL:               b.MinTTL,
 			DefaultTTL:           b.DefaultTTL,
 			AllowedMethods:       b.AllowedMethods.Items,
+			Compress:             b.Compress,
+			TrustedSigners:       (b.TrustedSigners != nil && b.TrustedSigners.Enabled) || (b.TrustedKeyGroups != nil && (b.TrustedKeyGroups.Quantity > 0 || len(b.TrustedKeyGroups.Items) > 0)),
 		}
 		if b.MaxTTL != nil {
 			bh.MaxTTL = *b.MaxTTL
 			bh.HasMaxTTL = true
 		}
 		return bh
+	}
+	rawGroups := cfg.OriginGroups.Items
+	if len(rawGroups) == 0 {
+		rawGroups = cfg.OriginGroups.Direct
+	}
+	for _, g := range rawGroups {
+		if len(g.Members.Items) >= 2 {
+			dist.OriginGroups = append(dist.OriginGroups, CFOriginGroup{
+				ID:                  strings.TrimSpace(g.ID),
+				PrimaryOriginID:     strings.TrimSpace(g.Members.Items[0].OriginID),
+				SecondaryOriginID:   strings.TrimSpace(g.Members.Items[1].OriginID),
+				FailoverStatusCodes: g.FailoverCriteria.StatusCodes.Items,
+			})
+		}
 	}
 	dist.DefaultCacheBehavior = toBehavior(cfg.DefaultCacheBehavior)
 	rawBehaviors := cfg.CacheBehaviors.Items
@@ -375,6 +416,15 @@ func selectCFBehaviorAndOrigin(dist *CFDistribution, reqPath string) (CFCacheBeh
 		}
 	}
 	if bh.TargetOriginID != "" {
+		for _, g := range dist.OriginGroups {
+			if g.ID == bh.TargetOriginID {
+				for _, o := range dist.Origins {
+					if o.ID == g.PrimaryOriginID {
+						return bh, o, true
+					}
+				}
+			}
+		}
 		for _, o := range dist.Origins {
 			if o.ID == bh.TargetOriginID {
 				return bh, o, true

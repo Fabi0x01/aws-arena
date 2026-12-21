@@ -343,6 +343,8 @@ function DataStreamsView({
   const [recData, setRecData] = useState('{"event":"click"}');
   const [batchData, setBatchData] = useState('[{"PartitionKey":"pk-1","Data":"hello"},{"PartitionKey":"pk-2","Data":"world"}]');
   const [records, setRecords] = useState<Array<{ SequenceNumber?: string; PartitionKey?: string; data: string }>>([]);
+  const [consumers, setConsumers] = useState<Array<{ ConsumerName: string; ConsumerARN: string; ConsumerStatus?: string }>>([]);
+  const [consumerName, setConsumerName] = useState("");
   const [tagKey, setTagKey] = useState("");
   const [tagVal, setTagVal] = useState("");
   const [busy, setBusy] = useState(false);
@@ -369,7 +371,34 @@ function DataStreamsView({
 
   useEffect(() => {
     setRecords([]);
+    setConsumers([]);
+    setConsumerName("");
   }, [selectedName]);
+
+  const loadConsumers = async (streamArn: string) => {
+    if (!streamArn) return;
+    try {
+      const res = await awsJson<{ Consumers?: Array<{ ConsumerName: string; ConsumerARN: string; ConsumerStatus?: string }> }>(
+        "kinesis",
+        "Kinesis_20131202",
+        "ListStreamConsumers",
+        { StreamARN: streamArn },
+        "1.1",
+        activeRegion,
+      );
+      setConsumers(res.Consumers ?? []);
+    } catch {
+      setConsumers([]);
+    }
+  };
+
+  useEffect(() => {
+    const arn = detailQ.data?.stream?.StreamARN;
+    if (selectedName && arn) {
+      void loadConsumers(arn);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedName, detailQ.data?.stream?.StreamARN, activeRegion]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -545,6 +574,79 @@ function DataStreamsView({
               ),
             },
             {
+              id: "consumers",
+              label: `Enhanced fan-out (${consumers.length})`,
+              content: (
+                <SpaceBetween size="m">
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <FormField label="Consumer name">
+                      <Input value={consumerName} onChange={({ detail }) => setConsumerName(detail.value)} placeholder="analytics-consumer" />
+                    </FormField>
+                    <Box padding={{ top: "l" }}>
+                      <Button
+                        variant="primary"
+                        disabled={!consumerName.trim() || !detailQ.data?.stream?.StreamARN || busy}
+                        onClick={() =>
+                          run(`Registered consumer ${consumerName.trim()}`, async () => {
+                            const arn = detailQ.data?.stream?.StreamARN || "";
+                            await awsJson(
+                              "kinesis",
+                              "Kinesis_20131202",
+                              "RegisterStreamConsumer",
+                              { StreamARN: arn, ConsumerName: consumerName.trim() },
+                              "1.1",
+                              activeRegion,
+                            );
+                            setConsumerName("");
+                            await loadConsumers(arn);
+                          })
+                        }
+                      >
+                        Register consumer
+                      </Button>
+                    </Box>
+                  </SpaceBetween>
+                  <Table
+                    variant="embedded"
+                    items={consumers}
+                    trackBy="ConsumerARN"
+                    columnDefinitions={[
+                      { id: "name", header: "Consumer name", cell: (c) => c.ConsumerName },
+                      { id: "st", header: "Status", cell: (c) => <StatusIndicator type="success">{c.ConsumerStatus || "ACTIVE"}</StatusIndicator> },
+                      { id: "arn", header: "Consumer ARN", cell: (c) => <span className="aws-mono">{c.ConsumerARN}</span> },
+                      {
+                        id: "act",
+                        header: "Action",
+                        cell: (c) => (
+                          <Button
+                            variant="inline-link"
+                            disabled={busy}
+                            onClick={() =>
+                              run(`Deregistered consumer ${c.ConsumerName}`, async () => {
+                                const arn = detailQ.data?.stream?.StreamARN || "";
+                                await awsJson(
+                                  "kinesis",
+                                  "Kinesis_20131202",
+                                  "DeregisterStreamConsumer",
+                                  { ConsumerARN: c.ConsumerARN },
+                                  "1.1",
+                                  activeRegion,
+                                );
+                                await loadConsumers(arn);
+                              })
+                            }
+                          >
+                            Deregister
+                          </Button>
+                        ),
+                      },
+                    ]}
+                    empty={<Box textAlign="center">No enhanced fan-out consumers registered.</Box>}
+                  />
+                </SpaceBetween>
+              ),
+            },
+            {
               id: "tags",
               label: `Tags (${tags.length})`,
               content: (
@@ -606,7 +708,7 @@ function DataStreamsView({
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedName, selectedExists, panelTab, streams, detailQ.data, detailQ.isLoading, targetShards, partKey, recData, batchData, records, tagKey, tagVal, busy, activeRegion]);
+  }, [selectedName, selectedExists, panelTab, streams, detailQ.data, detailQ.isLoading, targetShards, partKey, recData, batchData, records, consumers, consumerName, tagKey, tagVal, busy, activeRegion]);
 
   if (createOpen) {
     return (

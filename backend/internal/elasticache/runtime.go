@@ -83,8 +83,24 @@ func (s *Service) startClusterContainer(ctx context.Context, sid, acct, reg stri
 		return nil
 	}
 	var cmd []string
-	if !strings.EqualFold(cc.Engine, "memcached") && cc.AuthToken != "" {
-		cmd = []string{"valkey-server", "--requirepass", cc.AuthToken}
+	if !strings.EqualFold(cc.Engine, "memcached") {
+		var args []string
+		if cc.AuthToken != "" {
+			args = append(args, "--requirepass", cc.AuthToken)
+		}
+		if cc.ReplicaOfIP != "" {
+			rPort := cc.ReplicaOfPort
+			if rPort <= 0 {
+				rPort = 6379
+			}
+			args = append(args, "--replicaof", cc.ReplicaOfIP, fmt.Sprintf("%d", rPort))
+			if cc.AuthToken != "" {
+				args = append(args, "--masterauth", cc.AuthToken)
+			}
+		}
+		if len(args) > 0 {
+			cmd = append([]string{"valkey-server"}, args...)
+		}
 	}
 	img := engineImage(cc.Engine)
 	if !s.docker.ImageExists(ctx, img) {
@@ -288,8 +304,10 @@ func (s *Service) StopSession(ctx context.Context, sid string) error {
 	if mdbRaws, err := s.store.ListAllBySession(ctx, sid, kindMemoryDBCluster); err == nil {
 		for _, raw := range mdbRaws {
 			var cl MemoryDBCluster
-			if json.Unmarshal([]byte(raw), &cl) == nil && cl.ContainerID != "" {
-				_ = s.docker.StopRemoveContainer(ctx, cl.ContainerID)
+			if json.Unmarshal([]byte(raw), &cl) == nil {
+				for _, cid := range s.clusterContainerIDs(&cl) {
+					_ = s.docker.StopRemoveContainer(ctx, cid)
+				}
 			}
 		}
 	}

@@ -178,3 +178,49 @@ func TestVPCEServicePrivateDNSForECR(t *testing.T) {
 		t.Fatalf("unexpected s3 private DNS: %v", s3)
 	}
 }
+
+func TestVPCFlowLogsAndVPCETLSPort443(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "rec-fl.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	store := ec2cp.NewStore(d)
+	ctx := context.Background()
+	sid := "s-fl"
+
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "vpc", "vpc-fl", ec2cp.VPC{ID: "vpc-fl", AccountID: "111111111111", CidrBlock: "10.20.0.0/16", Region: "us-east-1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "subnet", "subnet-fl", ec2cp.Subnet{ID: "subnet-fl", VpcID: "vpc-fl", AccountID: "111111111111", CidrBlock: "10.20.1.0/24", RouterIP: "10.20.1.1", DNSIP: "10.20.1.2", Region: "us-east-1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "vpce", "vpce-s3m", ec2cp.VpcEndpoint{
+		ID: "vpce-s3m", VpcID: "vpc-fl", Region: "us-east-1", ServiceName: "com.amazonaws.us-east-1.ssm", Type: "Interface", SubnetIDs: []string{"subnet-fl"}, PrivateDNSEnabled: true, ENIIP: "10.20.1.30",
+	})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "flowlog", "fl-1", ec2cp.FlowLog{
+		ID: "fl-1", AccountID: "111111111111", Region: "us-east-1", ResourceID: "vpc-fl", ResourceType: "VPC", TrafficType: "ALL", LogGroupName: "/aws/vpc/fl", Status: "ACTIVE",
+	})
+
+	var execLog []string
+	var emitted []string
+	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
+	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
+		execLog = append(execLog, strings.Join(cmd, " "))
+		return "", "", 0, nil
+	}
+	r := New(fake, store, Config{RouterImage: "aws-arena/vpc-router:local", GatewayInternalAddr: "172.30.0.2:4568", AirGapped: true})
+	r.SetFlowLogSink(func(_ context.Context, _, _, _, logGroup, line string) {
+		emitted = append(emitted, logGroup+"|"+line)
+	})
+	if err := r.ReconcileNow(ctx, sid); err != nil {
+		t.Fatalf("ReconcileNow: %v", err)
+	}
+	joined := strings.Join(execLog, "\n")
+	if !strings.Contains(joined, `"bind_ip":"10.20.1.30","port":443,"vpce_id":"vpce-s3m","upstream":"https://172.30.0.2:4567"`) {
+		t.Errorf("expected Interface VPCE TLS port 443 route:\n%s", joined)
+	}
+	if !strings.Contains(joined, `arena_flowlogs`) || !strings.Contains(joined, `arena-fl:`) {
+		t.Errorf("expected nftables flowlog logging rule:\n%s", joined)
+	}
+	if len(emitted) != 1 || !strings.HasPrefix(emitted[0], "/aws/vpc/fl|2 111111111111 eni-vpc-fl ") {
+		t.Errorf("expected v2 flow log record emitted, got %v", emitted)
+	}
+}

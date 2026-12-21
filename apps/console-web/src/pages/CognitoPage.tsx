@@ -50,10 +50,20 @@ function decodeJwtClaims(token: string): string {
 }
 
 export function CognitoPage() {
-  const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   useLayoutContentType("table");
+  const isIdentityView = route.view === "identity-pools";
+
+  const idPoolsQ = useQuery({
+    queryKey: ["cognito-identity-pools", activeRegion],
+    queryFn: () => awsJson<{ IdentityPools?: Array<{ IdentityPoolId?: string; IdentityPoolName?: string }> }>("cognito-identity", "AWSCognitoIdentityService", "ListIdentityPools", { MaxResults: 50 }, "1.1", activeRegion),
+    enabled: isIdentityView,
+  });
+  const [idPoolName, setIdPoolName] = useState("");
+  const [idPoolAuthRole, setIdPoolAuthRole] = useState("");
+  const [idPoolCredsOut, setIdPoolCredsOut] = useState("");
 
   const q = useQuery({ queryKey: ["edge", activeRegion], queryFn: () => fetchEdgeOverview(activeRegion) });
   const pools = (q.data?.user_pools ?? []) as UserPoolRow[];
@@ -413,6 +423,88 @@ export function CognitoPage() {
     );
   }
 
+  if (isIdentityView) {
+    const idPools = idPoolsQ.data?.IdentityPools ?? [];
+    return (
+      <SpaceBetween size="l">
+        <Header
+          variant="h1"
+          counter={`(${idPools.length})`}
+          actions={
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => { window.location.hash = "#cognito/user-pools"; }}>User pools</Button>
+              <Button iconName="refresh" onClick={() => void idPoolsQ.refetch()} ariaLabel="Refresh" />
+            </SpaceBetween>
+          }
+        >
+          <span className="aws-page-title-wrap"><ServiceIcon id="cognito" size="md" /><span>Identity pools</span></span>
+        </Header>
+        <Container header={<Header variant="h2">Create identity pool</Header>}>
+          <ColumnLayout columns={3}>
+            <FormField label="Pool name"><Input value={idPoolName} onChange={({ detail }) => setIdPoolName(detail.value)} placeholder="app-identity-pool" /></FormField>
+            <FormField label="Authenticated IAM Role ARN (optional)"><Input value={idPoolAuthRole} onChange={({ detail }) => setIdPoolAuthRole(detail.value)} placeholder="arn:aws:iam::111111111111:role/AuthRole" /></FormField>
+            <FormField label="Action">
+              <Button
+                variant="primary"
+                disabled={!idPoolName.trim() || busy}
+                onClick={() => void run("Created identity pool", async () => {
+                  const p = await awsJson<{ IdentityPoolId?: string }>("cognito-identity", "AWSCognitoIdentityService", "CreateIdentityPool", { IdentityPoolName: idPoolName.trim(), AllowUnauthenticatedIdentities: true }, "1.1", activeRegion);
+                  if (p.IdentityPoolId && idPoolAuthRole.trim()) {
+                    await awsJson("cognito-identity", "AWSCognitoIdentityService", "SetIdentityPoolRoles", { IdentityPoolId: p.IdentityPoolId, Roles: { authenticated: idPoolAuthRole.trim(), unauthenticated: idPoolAuthRole.trim() } }, "1.1", activeRegion);
+                  }
+                  setIdPoolName("");
+                  await qc.invalidateQueries({ queryKey: ["cognito-identity-pools"] });
+                })}
+              >
+                Create identity pool
+              </Button>
+            </FormField>
+          </ColumnLayout>
+        </Container>
+        <Table
+          items={idPools}
+          columnDefinitions={[
+            { id: "name", header: "Name", cell: (p) => p.IdentityPoolName || "—" },
+            { id: "id", header: "Identity Pool ID", cell: (p) => <AwsCopyableValue value={p.IdentityPoolId} copyLabel="Pool ID" /> },
+            {
+              id: "act",
+              header: "Actions",
+              cell: (p) => (
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button
+                    variant="inline-link"
+                    onClick={() => void run("Issued STS credentials", async () => {
+                      const idRes = await awsJson<{ IdentityId?: string }>("cognito-identity", "AWSCognitoIdentityService", "GetId", { IdentityPoolId: p.IdentityPoolId }, "1.1", activeRegion);
+                      const credRes = await awsJson<Record<string, unknown>>("cognito-identity", "AWSCognitoIdentityService", "GetCredentialsForIdentity", { IdentityId: idRes.IdentityId }, "1.1", activeRegion);
+                      setIdPoolCredsOut(JSON.stringify(credRes, null, 2));
+                    })}
+                  >
+                    Get STS creds
+                  </Button>
+                  <Button
+                    variant="inline-link"
+                    onClick={() => void run("Deleted identity pool", async () => {
+                      await awsJson("cognito-identity", "AWSCognitoIdentityService", "DeleteIdentityPool", { IdentityPoolId: p.IdentityPoolId }, "1.1", activeRegion);
+                      await qc.invalidateQueries({ queryKey: ["cognito-identity-pools"] });
+                    })}
+                  >
+                    Delete
+                  </Button>
+                </SpaceBetween>
+              ),
+            },
+          ]}
+          empty={<Box color="text-body-secondary">No Cognito identity pools created yet.</Box>}
+        />
+        {idPoolCredsOut && (
+          <Container header={<Header variant="h2">Temporary AWS credentials (ASIA*)</Header>}>
+            <Textarea readOnly rows={8} value={idPoolCredsOut} />
+          </Container>
+        )}
+      </SpaceBetween>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table
@@ -425,6 +517,7 @@ export function CognitoPage() {
             info={<AwsInfoLink service="cognito" view="user-pools" />}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
+                <Button onClick={() => { window.location.hash = "#cognito/identity-pools"; }}>Identity pools</Button>
                 <Button iconName="refresh" ariaLabel="Refresh user pools" onClick={() => q.refetch()} />
                 <ButtonDropdown
                   disabled={col.selectedItems.length === 0 || busy}

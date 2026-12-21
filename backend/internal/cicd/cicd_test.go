@@ -1,15 +1,18 @@
 package cicd
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
@@ -95,7 +98,7 @@ func TestB5CICDAndBatchEndToEnd(t *testing.T) {
 		"pipelineName": "pipe-1",
 		"stageName":    "Approve",
 		"actionName":   "Manual",
-		"token":        "tok",
+		"token":        "",
 		"result":       map[string]string{"summary": "lgtm", "status": "Approved"},
 	})
 	exec2 := invoke(cp, "codepipeline", "GetPipelineExecution", map[string]any{"pipelineName": "pipe-1", "pipelineExecutionId": execID})
@@ -123,5 +126,126 @@ func TestB5CICDAndBatchEndToEnd(t *testing.T) {
 	desc := invoke(bt, "batch", "DescribeJobs", map[string]any{"jobs": []string{j2["jobId"].(string)}})
 	if desc["jobs"].([]any)[0].(map[string]any)["status"] != "SUCCEEDED" {
 		t.Fatalf("expected j2 SUCCEEDED, got %+v", desc)
+	}
+}
+
+func TestCodeCommitDeleteAndBareGitSync(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "cc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	st := NewStore(d)
+	cc := NewCodeCommitService(st, t.TempDir(), "http://127.0.0.1:4566")
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "222233334444"}
+	call := func(op string, body map[string]any) (int, map[string]any) {
+		raw, _ := json.Marshal(body)
+		rr := httptest.NewRecorder()
+		p := &gateway.ParsedRequest{Service: "codecommit", Operation: op, Region: "us-east-1", RawBody: raw}
+		if !cc.HandleAWS(rr, httptest.NewRequest(http.MethodPost, "/", nil), p, caller) {
+			t.Fatalf("%s not handled", op)
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rr.Body.Bytes(), &out)
+		return rr.Code, out
+	}
+
+	call("CreateRepository", map[string]any{"repositoryName": "sync-repo"})
+	call("PutFile", map[string]any{
+		"repositoryName": "sync-repo",
+		"branchName":     "main",
+		"filePath":       "app.txt",
+		"fileContent":    base64.StdEncoding.EncodeToString([]byte("v1")),
+	})
+	if gitBin, err := exec.LookPath("git"); err == nil {
+		repo, _ := cc.getRepo(context.Background(), "s1", "222233334444", "us-east-1", "sync-repo")
+		cmd := exec.Command(gitBin, "--git-dir="+repo.BarePath, "ls-tree", "-r", "--name-only", "main")
+		out, err := cmd.Output()
+		if err != nil || !strings.Contains(string(out), "app.txt") {
+			t.Fatalf("expected app.txt in bare git repo, err=%v out=%q", err, string(out))
+		}
+	}
+	if code, _ := call("DeleteFile", map[string]any{"repositoryName": "sync-repo", "branchName": "main", "filePath": "app.txt"}); code != 200 {
+		t.Fatalf("DeleteFile failed: %d", code)
+	}
+	if code, _ := call("GetFile", map[string]any{"repositoryName": "sync-repo", "commitSpecifier": "main", "filePath": "app.txt"}); code != 400 {
+		t.Fatalf("expected FileDoesNotExistException (400), got %d", code)
+	}
+}
+
+func TestCodeBuildWaitContainerExitCodes(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "cb.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	st := NewStore(d)
+	fake := dockerctl.NewFakeClient()
+	fake.WaitFn = func(_ context.Context, _ string) (int, error) { return 1, nil }
+	cb := NewCodeBuildService(st, fake)
+
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "222233334444"}
+	rawProj, _ := json.Marshal(map[string]any{
+		"name":        "fail-proj",
+		"environment": map[string]any{"image": "aws/codebuild/standard:7.0"},
+		"source":      map[string]any{"type": "NO_SOURCE", "buildspec": "version: 0.2\nphases:\n  build:\n    commands:\n      - exit 1\n"},
+	})
+	cb.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil), &gateway.ParsedRequest{Service: "codebuild", Operation: "CreateProject", Region: "us-east-1", RawBody: rawProj}, caller)
+
+	b, err := cb.StartBuildSyncOrAsync(context.Background(), "s1", "222233334444", "us-east-1", "fail-proj", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.BuildStatus != "FAILED" || !strings.Contains(b.LogOutput, "exited with code 1") {
+		t.Fatalf("expected FAILED with exit code 1 log, got status=%s log=%q", b.BuildStatus, b.LogOutput)
+	}
+}
+
+func TestCodePipelineApprovalTokenAndActionExecutions(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "cp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	st := NewStore(d)
+	cp := NewCodePipelineService(st, nil, nil)
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "222233334444"}
+	call := func(op string, body map[string]any) (int, map[string]any) {
+		raw, _ := json.Marshal(body)
+		rr := httptest.NewRecorder()
+		cp.HandleAWS(rr, httptest.NewRequest(http.MethodPost, "/", nil), &gateway.ParsedRequest{Service: "codepipeline", Operation: op, Region: "us-east-1", RawBody: raw}, caller)
+		var out map[string]any
+		_ = json.Unmarshal(rr.Body.Bytes(), &out)
+		return rr.Code, out
+	}
+
+	call("CreatePipeline", map[string]any{
+		"pipeline": map[string]any{
+			"name": "tok-pipe",
+			"stages": []map[string]any{
+				{"name": "Gate", "actions": []map[string]any{{"name": "Approve", "actionTypeId": map[string]string{"category": "Approval", "provider": "Manual"}}}},
+			},
+		},
+	})
+	call("StartPipelineExecution", map[string]any{"name": "tok-pipe"})
+	_, acts := call("ListActionExecutions", map[string]any{"pipelineName": "tok-pipe"})
+	tok := acts["actionExecutionDetails"].([]any)[0].(map[string]any)["token"].(string)
+	if tok == "" {
+		t.Fatal("expected approval token from ListActionExecutions")
+	}
+	if code, _ := call("PutApprovalResult", map[string]any{
+		"pipelineName": "tok-pipe", "stageName": "Gate", "actionName": "Approve", "token": "wrong-token",
+		"result": map[string]string{"status": "Approved"},
+	}); code != 400 {
+		t.Fatalf("expected 400 on wrong token, got %d", code)
+	}
+	if code, _ := call("PutApprovalResult", map[string]any{
+		"pipelineName": "tok-pipe", "stageName": "Gate", "actionName": "Approve", "token": tok,
+		"result": map[string]string{"status": "Approved", "summary": "ok"},
+	}); code != 200 {
+		t.Fatalf("expected 200 on valid token, got %d", code)
 	}
 }

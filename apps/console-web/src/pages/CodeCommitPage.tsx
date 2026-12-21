@@ -299,17 +299,29 @@ export function CodeCommitPage() {
               <Header
                 variant="h3"
                 actions={
-                  <Button
-                    onClick={() => {
-                      setCommitBranch(activeBranch || "main");
-                      setCommitPath(selectedFilePath);
-                      setCommitContent(fileQ.data?.text ?? "");
-                      setCommitMsg(`Update ${selectedFilePath}`);
-                      setFileOpen(true);
-                    }}
-                  >
-                    Edit file
-                  </Button>
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Button
+                      onClick={() => {
+                        setCommitBranch(activeBranch || "main");
+                        setCommitPath(selectedFilePath);
+                        setCommitContent(fileQ.data?.text ?? "");
+                        setCommitMsg(`Update ${selectedFilePath}`);
+                        setFileOpen(true);
+                      }}
+                    >
+                      Edit file
+                    </Button>
+                    <Button
+                      disabled={busy || !headCommitId}
+                      onClick={() => {
+                        const target = selectedFilePath;
+                        setSelectedFilePath(null);
+                        handleDeleteFile(target);
+                      }}
+                    >
+                      Delete file
+                    </Button>
+                  </SpaceBetween>
                 }
               >
                 {selectedFilePath}

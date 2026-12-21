@@ -1,6 +1,7 @@
 package cicd
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -355,7 +356,71 @@ func (s *CodeCommitService) HandleAWS(w http.ResponseWriter, r *http.Request, p 
 			repo.LastModifiedDate = float64(time.Now().UTC().Unix())
 			_ = s.store.Put(ctx, sid, acct, reg, kindCCRepo, req.RepositoryName, repo)
 		}
+		s.syncCommitToBareGit(repo, req.BranchName, req.CommitMessage, req.Name, req.Email, files)
 		writeJSON11(w, http.StatusOK, map[string]any{"commitId": cid, "blobId": cid[:12], "treeId": cm.TreeId})
+		return true
+
+	case "DeleteFile":
+		var req struct {
+			RepositoryName string `json:"repositoryName"`
+			BranchName     string `json:"branchName"`
+			FilePath       string `json:"filePath"`
+			ParentCommitId string `json:"parentCommitId"`
+			CommitMessage  string `json:"commitMessage"`
+			Name           string `json:"name"`
+			Email          string `json:"email"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil || req.RepositoryName == "" || req.FilePath == "" {
+			writeJSON11Err(w, http.StatusBadRequest, "InvalidArgumentException", "repositoryName and filePath required")
+			return true
+		}
+		repo, ok := s.getRepo(ctx, sid, acct, reg, req.RepositoryName)
+		if !ok {
+			writeJSON11Err(w, http.StatusBadRequest, "RepositoryDoesNotExistException", "Repository not found")
+			return true
+		}
+		if req.BranchName == "" {
+			req.BranchName = repo.DefaultBranch
+			if req.BranchName == "" {
+				req.BranchName = "main"
+			}
+		}
+		prev, ok := s.resolveCommit(ctx, sid, acct, reg, req.RepositoryName, firstNonEmpty(req.ParentCommitId, req.BranchName))
+		if !ok {
+			writeJSON11Err(w, http.StatusBadRequest, "CommitDoesNotExistException", "Parent commit not found")
+			return true
+		}
+		fp := strings.TrimPrefix(req.FilePath, "/")
+		if _, exists := prev.Files[fp]; !exists {
+			writeJSON11Err(w, http.StatusBadRequest, "FileDoesNotExistException", "File not found: "+fp)
+			return true
+		}
+		files := make(map[string]string, len(prev.Files))
+		for k, v := range prev.Files {
+			if k != fp {
+				files[k] = v
+			}
+		}
+		parents := []string{prev.CommitId}
+		msg := firstNonEmpty(req.CommitMessage, "Delete "+fp)
+		cid := computeCommitID(req.RepositoryName, prev.CommitId, msg, files)
+		now := time.Now().UTC().Format(time.RFC3339)
+		cm := CCCommit{
+			CommitId:  cid,
+			TreeId:    cid[:16],
+			Parents:   parents,
+			Message:   msg,
+			Author:    map[string]string{"name": req.Name, "email": req.Email, "date": now},
+			Committer: map[string]string{"name": req.Name, "email": req.Email, "date": now},
+			RepoName:  req.RepositoryName,
+			Files:     files,
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, kindCCCommit, req.RepositoryName+"|"+cid, cm)
+		_ = s.store.Put(ctx, sid, acct, reg, kindCCBranch, req.RepositoryName+"|"+req.BranchName, CCBranch{RepoName: req.RepositoryName, BranchName: req.BranchName, CommitId: cid})
+		repo.LastModifiedDate = float64(time.Now().UTC().Unix())
+		_ = s.store.Put(ctx, sid, acct, reg, kindCCRepo, req.RepositoryName, repo)
+		s.syncCommitToBareGit(repo, req.BranchName, msg, req.Name, req.Email, files)
+		writeJSON11(w, http.StatusOK, map[string]any{"commitId": cid, "blobId": cid[:12], "treeId": cm.TreeId, "filePath": fp})
 		return true
 
 	case "CreateCommit":
@@ -418,6 +483,7 @@ func (s *CodeCommitService) HandleAWS(w http.ResponseWriter, r *http.Request, p 
 			repo.DefaultBranch = req.BranchName
 			_ = s.store.Put(ctx, sid, acct, reg, kindCCRepo, req.RepositoryName, repo)
 		}
+		s.syncCommitToBareGit(repo, req.BranchName, req.CommitMessage, req.AuthorName, req.Email, files)
 		writeJSON11(w, http.StatusOK, map[string]any{"commitId": cid, "treeId": cm.TreeId})
 		return true
 
@@ -578,6 +644,9 @@ func (s *CodeCommitService) HandleAWS(w http.ResponseWriter, r *http.Request, p 
 func (s *CodeCommitService) getRepo(ctx context.Context, sid, acct, reg, name string) (CCRepository, bool) {
 	var repo CCRepository
 	ok, _ := s.store.Get(ctx, sid, acct, reg, kindCCRepo, name, &repo)
+	if ok && repo.BarePath == "" {
+		repo.BarePath = s.repoDiskPath(sid, acct, reg, name)
+	}
 	return repo, ok
 }
 
@@ -686,6 +755,9 @@ func (s *CodeCommitService) GitHTTPHandler() http.Handler {
 				},
 			}
 			h.ServeHTTP(w, r)
+			if strings.Contains(r.URL.Path, "git-receive-pack") {
+				s.syncBareGitToStore(r.Context(), sid, acct, reg, repo, repoPath)
+			}
 			return
 		}
 		// Pure-Go fallback for info/refs advertisement.
@@ -715,4 +787,163 @@ func (s *CodeCommitService) SnapshotFiles(ctx context.Context, sid, acct, reg, r
 		out[k] = raw
 	}
 	return out, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// syncCommitToBareGit writes the snapshot of files into the bare Git repository on disk so `git clone` sees API commits.
+func (s *CodeCommitService) syncCommitToBareGit(repo CCRepository, branch, msg, authorName, authorEmail string, files map[string]string) {
+	if repo.BarePath == "" {
+		return
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		return
+	}
+	if _, err := os.Stat(repo.BarePath); err != nil {
+		s.initBareRepo(repo.BarePath)
+	}
+	if authorName == "" {
+		authorName = "AWS Arena"
+	}
+	if authorEmail == "" {
+		authorEmail = "arena@local"
+	}
+	if msg == "" {
+		msg = "Update from CodeCommit API"
+	}
+	tmpIdx, err := os.CreateTemp("", "cc-idx-*")
+	if err != nil {
+		return
+	}
+	idxPath := tmpIdx.Name()
+	_ = tmpIdx.Close()
+	_ = os.Remove(idxPath)
+	defer os.Remove(idxPath)
+
+	baseEnv := append(os.Environ(),
+		"GIT_DIR="+repo.BarePath,
+		"GIT_INDEX_FILE="+idxPath,
+		"GIT_AUTHOR_NAME="+authorName,
+		"GIT_AUTHOR_EMAIL="+authorEmail,
+		"GIT_COMMITTER_NAME="+authorName,
+		"GIT_COMMITTER_EMAIL="+authorEmail,
+	)
+
+	paths := make([]string, 0, len(files))
+	for k := range files {
+		paths = append(paths, strings.TrimPrefix(k, "/"))
+	}
+	sort.Strings(paths)
+
+	for _, fp := range paths {
+		raw, err := base64.StdEncoding.DecodeString(files[fp])
+		if err != nil {
+			raw = []byte(files[fp])
+		}
+		ho := exec.Command(gitBin, "hash-object", "-w", "--stdin")
+		ho.Env = baseEnv
+		ho.Stdin = bytes.NewReader(raw)
+		out, err := ho.Output()
+		if err != nil {
+			continue
+		}
+		sha := strings.TrimSpace(string(out))
+		ui := exec.Command(gitBin, "update-index", "--add", "--cacheinfo", "100644,"+sha+","+fp)
+		ui.Env = baseEnv
+		_ = ui.Run()
+	}
+
+	wt := exec.Command(gitBin, "write-tree")
+	wt.Env = baseEnv
+	treeOut, err := wt.Output()
+	if err != nil {
+		return
+	}
+	treeSHA := strings.TrimSpace(string(treeOut))
+
+	args := []string{"commit-tree", treeSHA, "-m", msg}
+	rp := exec.Command(gitBin, "rev-parse", "--verify", "refs/heads/"+branch)
+	rp.Env = baseEnv
+	if parentOut, err := rp.Output(); err == nil {
+		if parentSHA := strings.TrimSpace(string(parentOut)); parentSHA != "" {
+			args = append(args, "-p", parentSHA)
+		}
+	}
+	ct := exec.Command(gitBin, args...)
+	ct.Env = baseEnv
+	commitOut, err := ct.Output()
+	if err != nil {
+		return
+	}
+	commitSHA := strings.TrimSpace(string(commitOut))
+
+	ur := exec.Command(gitBin, "update-ref", "refs/heads/"+branch, commitSHA)
+	ur.Env = baseEnv
+	_ = ur.Run()
+
+	sr := exec.Command(gitBin, "symbolic-ref", "HEAD", "refs/heads/"+branch)
+	sr.Env = baseEnv
+	_ = sr.Run()
+}
+
+// syncBareGitToStore reads pushed branch heads & tree blobs from the bare Git repo back into SQLite.
+func (s *CodeCommitService) syncBareGitToStore(ctx context.Context, sid, acct, reg, repoName, barePath string) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		return
+	}
+	baseEnv := append(os.Environ(), "GIT_DIR="+barePath)
+	refsCmd := exec.Command(gitBin, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads")
+	refsCmd.Env = baseEnv
+	out, err := refsCmd.Output()
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		brName, commitSHA := fields[0], fields[1]
+		lsCmd := exec.Command(gitBin, "ls-tree", "-r", "--name-only", commitSHA)
+		lsCmd.Env = baseEnv
+		filesOut, err := lsCmd.Output()
+		if err != nil {
+			continue
+		}
+		files := map[string]string{}
+		for _, fp := range strings.Split(strings.TrimSpace(string(filesOut)), "\n") {
+			if fp == "" {
+				continue
+			}
+			showCmd := exec.Command(gitBin, "show", commitSHA+":"+fp)
+			showCmd.Env = baseEnv
+			if raw, sErr := showCmd.Output(); sErr == nil {
+				files[fp] = base64.StdEncoding.EncodeToString(raw)
+			}
+		}
+		msgCmd := exec.Command(gitBin, "log", "-1", "--format=%s", commitSHA)
+		msgCmd.Env = baseEnv
+		msgOut, _ := msgCmd.Output()
+		now := time.Now().UTC().Format(time.RFC3339)
+		cm := CCCommit{
+			CommitId:  commitSHA,
+			TreeId:    commitSHA[:min(16, len(commitSHA))],
+			Message:   strings.TrimSpace(string(msgOut)),
+			Author:    map[string]string{"name": "git-push", "email": "", "date": now},
+			Committer: map[string]string{"name": "git-push", "email": "", "date": now},
+			RepoName:  repoName,
+			Files:     files,
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, kindCCCommit, repoName+"|"+commitSHA, cm)
+		_ = s.store.Put(ctx, sid, acct, reg, kindCCBranch, repoName+"|"+brName, CCBranch{RepoName: repoName, BranchName: brName, CommitId: commitSHA})
+	}
 }

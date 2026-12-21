@@ -1212,6 +1212,7 @@ export interface ASGInstance {
   instanceType?: string;
   lifecycleState?: string;
   healthStatus?: string;
+  protectedFromScaleIn?: boolean;
 }
 
 export interface ASGGroup {
@@ -1226,6 +1227,7 @@ export interface ASGGroup {
   launchTemplateName: string;
   launchTemplateVersion: string;
   targetGroupArns: string[];
+  suspendedProcesses?: string[];
   instances: ASGInstance[];
 }
 

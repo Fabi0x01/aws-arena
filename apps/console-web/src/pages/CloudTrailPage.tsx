@@ -18,6 +18,7 @@ import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
+import Textarea from "@cloudscape-design/components/textarea";
 import {
   apiGet,
   fetchCloudTrailDetail,
@@ -75,6 +76,18 @@ export function CloudTrailPage() {
   const [selRW, setSelRW] = useState("All");
   const [selMgmt, setSelMgmt] = useState(true);
   const [deleteTrailsModal, setDeleteTrailsModal] = useState<TrailEntry[] | null>(null);
+  // CloudTrail Lake state (T66)
+  const [edsName, setEdsName] = useState("");
+  const [lakeSQL, setLakeSQL] = useState("SELECT * FROM security-lake LIMIT 20");
+  const [lakeRows, setLakeRows] = useState<Array<Record<string, string>>>([]);
+  const edsQ = useQuery({
+    queryKey: ["cloudtrail-eds", activeRegion],
+    queryFn: () =>
+      awsJson<{ EventDataStores?: Array<{ EventDataStoreArn: string; Name: string; Status: string; RetentionPeriod: number }> }>(
+        "cloudtrail", "CloudTrail_20131101", "ListEventDataStores", {}, "1.1", activeRegion,
+      ),
+    enabled: view === "events",
+  });
 
   const [busy, setBusy] = useState(false);
 
@@ -546,6 +559,58 @@ export function CloudTrailPage() {
           </Header>
         }
       />
+      <Container header={<Header variant="h2" counter={`(${edsQ.data?.EventDataStores?.length ?? 0})`}>CloudTrail Lake</Header>}>
+        <SpaceBetween size="m">
+          <ColumnLayout columns={3}>
+            <Input ariaLabel="Event data store name" value={edsName} onChange={({ detail }) => setEdsName(detail.value)} placeholder="security-lake" />
+            <Button
+              disabled={busy || !edsName.trim()}
+              onClick={() =>
+                run(`Created event data store ${edsName.trim()}`, async () => {
+                  await awsJson("cloudtrail", "CloudTrail_20131101", "CreateEventDataStore", { Name: edsName.trim(), RetentionPeriod: 90 }, "1.1", activeRegion);
+                  setEdsName("");
+                  await edsQ.refetch();
+                })
+              }
+            >
+              Create event data store
+            </Button>
+            <Box variant="small">
+              Active stores: {(edsQ.data?.EventDataStores ?? []).map((e) => e.Name).join(", ") || "none"}
+            </Box>
+          </ColumnLayout>
+          <FormField label="SQL query statement">
+            <Textarea rows={2} className="aws-code-editor" value={lakeSQL} onChange={({ detail }) => setLakeSQL(detail.value)} />
+          </FormField>
+          <Button
+            variant="primary"
+            loading={busy}
+            disabled={!lakeSQL.trim()}
+            onClick={() =>
+              run("Executed CloudTrail Lake query", async () => {
+                const start = await awsJson<{ QueryId: string }>("cloudtrail", "CloudTrail_20131101", "StartQuery", { QueryStatement: lakeSQL }, "1.1", activeRegion);
+                const res = await awsJson<{ QueryResultRows?: Array<Array<Record<string, string>>> }>("cloudtrail", "CloudTrail_20131101", "GetQueryResults", { QueryId: start.QueryId }, "1.1", activeRegion);
+                const flat = (res.QueryResultRows ?? []).map((row) => Object.assign({}, ...row) as Record<string, string>);
+                setLakeRows(flat);
+              })
+            }
+          >
+            Run Lake query
+          </Button>
+          {lakeRows.length > 0 && (
+            <Table
+              variant="embedded"
+              items={lakeRows}
+              columnDefinitions={[
+                { id: "time", header: "Event time", cell: (r) => r.eventTime || "—" },
+                { id: "src", header: "Source", cell: (r) => r.eventSource || "—" },
+                { id: "name", header: "Event name", cell: (r) => r.eventName || "—" },
+                { id: "err", header: "Error code", cell: (r) => r.errorCode || "—" },
+              ]}
+            />
+          )}
+        </SpaceBetween>
+      </Container>
     </SpaceBetween>
   );
 }

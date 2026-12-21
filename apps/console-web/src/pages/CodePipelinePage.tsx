@@ -214,6 +214,26 @@ export function CodePipelinePage() {
                                 {(stg.actions ?? []).map((act) => {
                                   const aState = stState?.actionStates?.find((a) => a.actionName === act.name);
                                   const status = aState?.latestExecution?.status;
+                                  const token = (aState?.latestExecution as { token?: string } | undefined)?.token;
+                                  const isPendingApproval = act.actionTypeId?.category === "Approval" && status === "InProgress";
+                                  const submitApproval = async (decision: "Approved" | "Rejected") => {
+                                    setBusy(true);
+                                    try {
+                                      await awsJson("codepipeline", "CodePipeline_20150709", "PutApprovalResult", {
+                                        pipelineName: selected.summary.name,
+                                        stageName: stg.name,
+                                        actionName: act.name,
+                                        token: token || "",
+                                        result: { status: decision, summary: `${decision} from AWS Arena console` },
+                                      }, "1.1", activeRegion);
+                                      notifySuccess(`${decision} ${stg.name}/${act.name}`);
+                                      await refresh();
+                                    } catch (e) {
+                                      notifyError("Approval action failed", e instanceof Error ? e.message : String(e));
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  };
                                   return (
                                     <div key={act.name}>
                                       <Box fontWeight="bold">{act.name}</Box>
@@ -223,6 +243,14 @@ export function CodePipelinePage() {
                                       <StatusIndicator type={pipeStatusType(status)}>
                                         {status || "Pending"}
                                       </StatusIndicator>
+                                      {isPendingApproval && (
+                                        <Box margin={{ top: "xs" }}>
+                                          <SpaceBetween direction="horizontal" size="xs">
+                                            <Button variant="primary" disabled={busy} onClick={() => void submitApproval("Approved")}>Approve</Button>
+                                            <Button disabled={busy} onClick={() => void submitApproval("Rejected")}>Reject</Button>
+                                          </SpaceBetween>
+                                        </Box>
+                                      )}
                                     </div>
                                   );
                                 })}

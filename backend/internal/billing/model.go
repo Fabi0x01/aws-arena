@@ -65,3 +65,35 @@ type NotificationEntry struct {
 	Notification Notification `json:"Notification"`
 	Subscribers  []Subscriber `json:"Subscribers,omitempty"`
 }
+
+type CostFilter struct {
+	Dimensions *struct {
+		Key    string   `json:"Key"`
+		Values []string `json:"Values"`
+	} `json:"Dimensions,omitempty"`
+	Tags *struct {
+		Key    string   `json:"Key"`
+		Values []string `json:"Values"`
+	} `json:"Tags,omitempty"`
+	And []*CostFilter `json:"And,omitempty"`
+	Or  []*CostFilter `json:"Or,omitempty"`
+	Not *CostFilter   `json:"Not,omitempty"`
+}
+
+type AnomalyMonitor struct {
+	MonitorArn       string  `json:"MonitorArn"`
+	MonitorName      string  `json:"MonitorName"`
+	MonitorType      string  `json:"MonitorType"`
+	MonitorDimension string  `json:"MonitorDimension,omitempty"`
+	ThresholdUSD     float64 `json:"ThresholdUSD,omitempty"`
+	CreationDate     string  `json:"CreationDate"`
+}
+
+type AnomalySubscription struct {
+	SubscriptionArn  string   `json:"SubscriptionArn"`
+	SubscriptionName string   `json:"SubscriptionName"`
+	MonitorArnList   []string `json:"MonitorArnList"`
+	Threshold        float64  `json:"Threshold"`
+	Frequency        string   `json:"Frequency"`
+	Subscribers      []any    `json:"Subscribers,omitempty"`
+}

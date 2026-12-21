@@ -372,3 +372,62 @@ func TestResGroupsCrossAccountIsolationAndCanonicalCasing(t *testing.T) {
 		t.Fatalf("substring sibling ecs cluster app-2 MUST NOT be mutated, got %s", ecsSibOut)
 	}
 }
+
+func TestResourceGroupsCFNQueryAndExplicitMembers(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "rg_b10.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	sid, acct, reg := "s-rg-b10", "111111111111", "us-east-1"
+	now := "2026-12-10T00:00:00Z"
+	_, _ = st.WriteDB().ExecContext(ctx,
+		`INSERT INTO cfn_stacks (session_id, account_id, region, stack_id, stack_name, status, data_json, template_body, created_at, updated_at)
+		 VALUES (?, ?, ?, 'arn:aws:cloudformation:us-east-1:111111111111:stack/app/1', 'app', 'CREATE_COMPLETE', '{}', '{}', ?, ?)`,
+		sid, acct, reg, now, now)
+	_, _ = st.WriteDB().ExecContext(ctx,
+		`INSERT INTO cfn_stack_resources (session_id, stack_id, logical_id, physical_id, resource_type, status, data_json, updated_at)
+		 VALUES (?, 'arn:aws:cloudformation:us-east-1:111111111111:stack/app/1', 'MyBucket', 'app-bucket-123', 'AWS::S3::Bucket', 'CREATE_COMPLETE', '{}', ?)`,
+		sid, now)
+
+	svc := NewService(st, nil)
+	caller := &sts.CallerIdentity{SessionID: sid, AccountID: acct, IsRoot: true}
+	qJSON, _ := json.Marshal(map[string]any{"StackIdentifier": "app"})
+	if code, _ := callRG(t, svc, http.MethodPost, "/groups", map[string]any{
+		"Name":          "cfn-grp",
+		"ResourceQuery": map[string]string{"Type": "CLOUDFORMATION_STACK_1_0", "Query": string(qJSON)},
+	}, caller); code != 200 {
+		t.Fatalf("CreateGroup CFN failed: %d", code)
+	}
+	if code, _ := callRG(t, svc, http.MethodPost, "/group-resources", map[string]any{
+		"Group":        "cfn-grp",
+		"ResourceArns": []string{"arn:aws:s3:::extra-bucket"},
+	}, caller); code != 200 {
+		t.Fatalf("GroupResources failed: %d", code)
+	}
+	_, listed := callRG(t, svc, http.MethodPost, "/list-group-resources", map[string]any{"Group": "cfn-grp"}, caller)
+	resList := listed["Resources"].([]any)
+	if len(resList) != 2 {
+		t.Fatalf("expected 2 resources (CFN + explicit), got %+v", resList)
+	}
+	if code, _ := callRG(t, svc, http.MethodPost, "/ungroup-resources", map[string]any{
+		"Group":        "cfn-grp",
+		"ResourceArns": []string{"arn:aws:s3:::extra-bucket"},
+	}, caller); code != 200 {
+		t.Fatalf("UngroupResources failed: %d", code)
+	}
+	_, listed2 := callRG(t, svc, http.MethodPost, "/list-group-resources", map[string]any{"Group": "cfn-grp"}, caller)
+	if len(listed2["Resources"].([]any)) != 1 {
+		t.Fatalf("expected 1 resource after ungroup, got %+v", listed2)
+	}
+	if code, _ := callRG(t, svc, http.MethodPost, "/put-group-configuration", map[string]any{
+		"Group":         "cfn-grp",
+		"Configuration": []map[string]any{{"Type": "AWS::ResourceGroups::Generic"}},
+	}, caller); code != 200 {
+		t.Fatalf("put-group-configuration failed: %d", code)
+	}
+	if code, cfg := callRG(t, svc, http.MethodPost, "/get-group-configuration", map[string]any{"Group": "cfn-grp"}, caller); code != 200 || cfg["GroupConfiguration"] == nil {
+		t.Fatalf("get-group-configuration unexpected: %d %+v", code, cfg)
+	}
+}

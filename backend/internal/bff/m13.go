@@ -535,11 +535,15 @@ func (h *Handler) registerM13Routes() {
 					LTName   string `xml:"LaunchTemplate>LaunchTemplateName"`
 					LTVer    string `xml:"LaunchTemplate>Version"`
 					TGs      []string `xml:"TargetGroupARNs>member"`
+					SPs      []struct {
+						Name string `xml:"ProcessName"`
+					} `xml:"SuspendedProcesses>member"`
 					Insts    []struct {
-						ID     string `xml:"InstanceId"`
-						Type   string `xml:"InstanceType"`
-						State  string `xml:"LifecycleState"`
-						Health string `xml:"HealthStatus"`
+						ID        string `xml:"InstanceId"`
+						Type      string `xml:"InstanceType"`
+						State     string `xml:"LifecycleState"`
+						Health    string `xml:"HealthStatus"`
+						Protected bool   `xml:"ProtectedFromScaleIn"`
 					} `xml:"Instances>member"`
 				} `xml:"DescribeAutoScalingGroupsResult>AutoScalingGroups>member"`
 			}
@@ -548,21 +552,28 @@ func (h *Handler) registerM13Routes() {
 					insts := make([]map[string]any, 0, len(g.Insts))
 					for _, inst := range g.Insts {
 						insts = append(insts, map[string]any{
-							"instanceId":     inst.ID,
-							"instanceType":   inst.Type,
-							"lifecycleState": inst.State,
-							"healthStatus":   inst.Health,
+							"instanceId":           inst.ID,
+							"instanceType":         inst.Type,
+							"lifecycleState":       inst.State,
+							"healthStatus":         inst.Health,
+							"protectedFromScaleIn": inst.Protected,
 						})
 					}
 					tgs := g.TGs
 					if tgs == nil {
 						tgs = []string{}
 					}
+					sps := make([]string, 0, len(g.SPs))
+					for _, sp := range g.SPs {
+						if sp.Name != "" {
+							sps = append(sps, sp.Name)
+						}
+					}
 					groups = append(groups, map[string]any{
 						"name": g.Name, "arn": g.ARN, "minSize": g.Min, "maxSize": g.Max, "desiredCapacity": g.Desired,
 						"subnets": g.Subnets, "healthCheckType": g.HCType,
 						"launchTemplateId": g.LTID, "launchTemplateName": g.LTName, "launchTemplateVersion": g.LTVer,
-						"targetGroupArns": tgs, "instances": insts,
+						"targetGroupArns": tgs, "suspendedProcesses": sps, "instances": insts,
 					})
 				}
 			}

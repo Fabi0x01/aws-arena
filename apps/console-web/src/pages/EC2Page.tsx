@@ -304,6 +304,7 @@ export function EC2Page({
   const [modTypeVal, setModTypeVal] = useState("t3.small");
   const [modSgModal, setModSgModal] = useState<{ id: string; vpcId: string; sgs: string[] } | null>(null);
   const [modRoleModal, setModRoleModal] = useState<{ id: string; arn: string } | null>(null);
+  const [consoleLogModal, setConsoleLogModal] = useState<{ id: string; output: string; timestamp: string; loading: boolean } | null>(null);
   const [createAmiModal, setCreateAmiModal] = useState<{ id: string } | null>(null);
   const [amiName, setAmiName] = useState("");
   const [modVolModal, setModVolModal] = useState<{ id: string; size: number; type: string; iops: number } | null>(null);
@@ -1159,6 +1160,33 @@ export function EC2Page({
                         setAmiName(`${selectedInst.tags?.Name || selectedInst.id}-ami`);
                         setCreateAmiModal({ id: selectedInst.id });
                       }
+                      if (detail.id === "console-log") {
+                        const targetId = selectedInst.id;
+                        setConsoleLogModal({ id: targetId, output: "", timestamp: "", loading: true });
+                        void awsQuery("ec2", "GetConsoleOutput", { InstanceId: targetId }, activeRegion)
+                          .then((xml) => {
+                            const b64 = extractXmlFirst(xml, "output") || "";
+                            const ts = extractXmlFirst(xml, "timestamp") || "";
+                            let decoded = "";
+                            try {
+                              decoded = b64 ? atob(b64) : "(no output)";
+                            } catch {
+                              decoded = b64;
+                            }
+                            setConsoleLogModal({ id: targetId, output: decoded, timestamp: ts, loading: false });
+                          })
+                          .catch((e) => {
+                            setConsoleLogModal({ id: targetId, output: String(e), timestamp: "", loading: false });
+                          });
+                      }
+                      if (detail.id === "toggle-term-prot") {
+                        const targetId = selectedInst.id;
+                        void run("Updated termination protection", async () => {
+                          const attrXml = await awsQuery("ec2", "DescribeInstanceAttribute", { InstanceId: targetId, Attribute: "disableApiTermination" }, activeRegion);
+                          const isProtected = (extractXmlFirst(attrXml, "value") || "").toLowerCase() === "true";
+                          await awsQuery("ec2", "ModifyInstanceAttribute", { InstanceId: targetId, "DisableApiTermination.Value": String(!isProtected) }, activeRegion);
+                        });
+                      }
                     }}
                     items={[
                       {
@@ -1172,8 +1200,13 @@ export function EC2Page({
                         text: "Instance settings",
                         items: [
                           { id: "type", text: "Change instance type" },
+                          { id: "toggle-term-prot", text: "Toggle termination protection" },
                           { id: "tags", text: "Manage tags" },
                         ],
+                      },
+                      {
+                        text: "Monitor and troubleshoot",
+                        items: [{ id: "console-log", text: "Get system log" }],
                       },
                       {
                         text: "Image and templates",
@@ -1886,6 +1919,38 @@ export function EC2Page({
           <Box color="text-status-warning">
             Terminating an instance is irreversible. Any attached EBS volumes configured with delete on termination will also be removed.
           </Box>
+        </SpaceBetween>
+      </Modal>
+      <Modal
+        visible={consoleLogModal !== null}
+        onDismiss={() => setConsoleLogModal(null)}
+        header={`System log — ${consoleLogModal?.id ?? ""}`}
+        size="large"
+        footer={
+          <Box float="right">
+            <Button onClick={() => setConsoleLogModal(null)}>Close</Button>
+          </Box>
+        }
+      >
+        <SpaceBetween size="s">
+          {consoleLogModal?.timestamp && (
+            <Box variant="small" color="text-body-secondary">Captured at {consoleLogModal.timestamp}</Box>
+          )}
+          <pre
+            className="aws-mono"
+            style={{
+              maxHeight: 420,
+              overflow: "auto",
+              background: "#0f1b2a",
+              color: "#e9ebed",
+              padding: 12,
+              borderRadius: 6,
+              whiteSpace: "pre-wrap",
+              margin: 0,
+            }}
+          >
+            {consoleLogModal?.loading ? "Loading console output…" : consoleLogModal?.output || "(empty)"}
+          </pre>
         </SpaceBetween>
       </Modal>
     </SpaceBetween>

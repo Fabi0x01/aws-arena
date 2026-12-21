@@ -1037,7 +1037,11 @@ func (s *Service) handleVPCAndNet(w http.ResponseWriter, r *http.Request, p *gat
 			if owner == "" {
 				owner = acct
 			}
-			fmt.Fprintf(&items, `<item><routeTableId>%s</routeTableId><ownerId>%s</ownerId><vpcId>%s</vpcId><routeSet>%s</routeSet><associationSet>%s</associationSet>%s</item>`, rt.ID, xmlEsc(owner), rt.VpcID, routes.String(), assocs.String(), formatTagSet(rt.Tags))
+			var propXML strings.Builder
+			for _, vgwID := range rt.PropagatingVgwIDs {
+				fmt.Fprintf(&propXML, `<item><gatewayId>%s</gatewayId></item>`, xmlEsc(vgwID))
+			}
+			fmt.Fprintf(&items, `<item><routeTableId>%s</routeTableId><ownerId>%s</ownerId><vpcId>%s</vpcId><routeSet>%s</routeSet><associationSet>%s</associationSet><propagatingVgwSet>%s</propagatingVgwSet>%s</item>`, rt.ID, xmlEsc(owner), rt.VpcID, routes.String(), assocs.String(), propXML.String(), formatTagSet(rt.Tags))
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeRouteTablesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><routeTableSet>%s</routeTableSet>%s</DescribeRouteTablesResponse>`, items.String(), nextTokenXML(nextTok)))
 		return true

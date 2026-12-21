@@ -586,6 +586,15 @@ func (s *Service) RouteRequest(ctx context.Context, sid string, req RouteReq) Ro
 	if matched == nil {
 		return RouteResult{}
 	}
+	if req.External && strings.EqualFold(matched.Scheme, "internal") {
+		return RouteResult{
+			Matched:         true,
+			InternalBlocked: true,
+			LoadBalancer:    matched,
+			FixedStatus:     http.StatusForbidden,
+			FixedBody:       "internal load balancer is not accessible externally",
+		}
+	}
 
 	listeners, _ := ListByAccount[Listener](ctx, s.store, sid, matched.AccountID, "listener")
 	var lbListeners []Listener

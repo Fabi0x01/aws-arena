@@ -639,5 +639,5 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 		writeXML(w, http.StatusOK, `<DeleteOpenIDConnectProviderResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 	}
-	return false
+	return s.serveAccountExtras(w, r, sid, accountID, action)
 }

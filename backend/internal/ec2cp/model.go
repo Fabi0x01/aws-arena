@@ -74,14 +74,15 @@ type Route struct {
 }
 
 type RouteTable struct {
-	ID          string            `json:"id"`
-	VpcID       string            `json:"vpc_id"`
-	AccountID   string            `json:"account_id"`
-	Region      string            `json:"region"`
-	Routes      []Route           `json:"routes"`
-	SubnetIDs   []string          `json:"subnet_ids,omitempty"`
-	IsMain      bool              `json:"is_main"`
-	Tags        map[string]string `json:"tags,omitempty"`
+	ID                string            `json:"id"`
+	VpcID             string            `json:"vpc_id"`
+	AccountID         string            `json:"account_id"`
+	Region            string            `json:"region"`
+	Routes            []Route           `json:"routes"`
+	SubnetIDs         []string          `json:"subnet_ids,omitempty"`
+	PropagatingVgwIDs []string          `json:"propagating_vgw_ids,omitempty"`
+	IsMain            bool              `json:"is_main"`
+	Tags              map[string]string `json:"tags,omitempty"`
 }
 
 type VpcPeering struct {
@@ -314,6 +315,19 @@ type TransitGatewayVpcAttachment struct {
 	AssociationRouteTableID string            `json:"association_route_table_id,omitempty"`
 	Tags                    map[string]string `json:"tags,omitempty"`
 	CreatedAt               string            `json:"created_at"`
+}
+
+type TransitGatewayPeeringAttachment struct {
+	ID                     string            `json:"id"`
+	RequesterTGWID         string            `json:"requester_tgw_id"`
+	RequesterOwnerID       string            `json:"requester_owner_id"`
+	RequesterRegion        string            `json:"requester_region"`
+	AccepterTGWID          string            `json:"accepter_tgw_id"`
+	AccepterOwnerID        string            `json:"accepter_owner_id"`
+	AccepterRegion         string            `json:"accepter_region"`
+	State                  string            `json:"state"` // pendingAcceptance | available | rejected | deleted
+	Tags                   map[string]string `json:"tags,omitempty"`
+	CreatedAt              string            `json:"created_at"`
 }
 
 type TransitGatewayRoute struct {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -543,16 +544,139 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 				bySev[strings.ToUpper(f.Severity.Label)]++
 			}
 		}
+		insights := []map[string]any{
+			{
+				"InsightArn":        fmt.Sprintf("arn:aws:securityhub:%s:%s:insight/default/severity", reg, caller.AccountID),
+				"Name":              "Failed findings by severity",
+				"GroupByAttribute":  "SeverityLabel",
+				"ResultValuesCount": bySev,
+			},
+		}
+		if raws, err := s.store.List(ctx, caller.SessionID, caller.AccountID, reg, "insight"); err == nil {
+			for _, raw := range raws {
+				var ins map[string]any
+				if json.Unmarshal(raw, &ins) == nil {
+					insights = append(insights, ins)
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"Insights": insights})
+		return true
+
+	case r.Method == http.MethodPost && path == "/insights":
+		if _, ok := s.requireEnabled(w, ctx, caller.SessionID, caller.AccountID, reg); !ok {
+			return true
+		}
+		var req struct {
+			Name             string         `json:"Name"`
+			Filters          map[string]any `json:"Filters"`
+			GroupByAttribute string         `json:"GroupByAttribute"`
+		}
+		if err := json.Unmarshal(pr.RawBody, &req); err != nil || req.Name == "" || req.GroupByAttribute == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"Message": "Name and GroupByAttribute are required"})
+			return true
+		}
+		id := fmt.Sprintf("ins-%d", time.Now().UnixNano())
+		arn := fmt.Sprintf("arn:aws:securityhub:%s:%s:insight/%s/custom/%s", reg, caller.AccountID, caller.AccountID, id)
+		ins := map[string]any{
+			"InsightArn":       arn,
+			"Name":             req.Name,
+			"Filters":          req.Filters,
+			"GroupByAttribute": req.GroupByAttribute,
+		}
+		_ = s.store.Put(ctx, caller.SessionID, caller.AccountID, reg, "insight", arn, ins)
+		writeJSON(w, http.StatusOK, map[string]any{"InsightArn": arn})
+		return true
+
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/insights/results/"):
+		if _, ok := s.requireEnabled(w, ctx, caller.SessionID, caller.AccountID, reg); !ok {
+			return true
+		}
+		arn := strings.TrimPrefix(path, "/insights/results/")
+		var ins map[string]any
+		if ok, _ := s.store.Get(ctx, caller.SessionID, caller.AccountID, reg, "insight", arn, &ins); !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"Message": "Insight not found"})
+			return true
+		}
+		groupBy, _ := ins["GroupByAttribute"].(string)
+		counts := map[string]int{}
+		for _, f := range s.allFindings(ctx, caller.SessionID, caller.AccountID, reg) {
+			key := ""
+			switch groupBy {
+			case "SeverityLabel":
+				key = f.Severity.Label
+			case "ComplianceStatus":
+				key = f.Compliance.Status
+			case "WorkflowStatus":
+				key = f.Workflow.Status
+			case "GeneratorId":
+				key = f.GeneratorId
+			case "ResourceType":
+				if len(f.Resources) > 0 {
+					key = f.Resources[0].Type
+				}
+			default:
+				key = f.Region
+			}
+			if key == "" {
+				key = "UNKNOWN"
+			}
+			counts[key]++
+		}
+		vals := make([]map[string]any, 0, len(counts))
+		for k, c := range counts {
+			vals = append(vals, map[string]any{"GroupByAttributeValue": k, "Count": c})
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"Insights": []map[string]any{
-				{
-					"InsightArn":        fmt.Sprintf("arn:aws:securityhub:%s:%s:insight/default/severity", reg, caller.AccountID),
-					"Name":              "Failed findings by severity",
-					"GroupByAttribute":  "SeverityLabel",
-					"ResultValuesCount": bySev,
-				},
+			"InsightResults": map[string]any{
+				"InsightArn":       arn,
+				"GroupByAttribute": groupBy,
+				"ResultValues":     vals,
 			},
 		})
+		return true
+
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/insights/"):
+		arn := strings.TrimPrefix(path, "/insights/")
+		_ = s.store.Delete(ctx, caller.SessionID, caller.AccountID, reg, "insight", arn)
+		writeJSON(w, http.StatusOK, map[string]any{"InsightArn": arn})
+		return true
+
+	case r.Method == http.MethodPost && path == "/actionTargets":
+		if _, ok := s.requireEnabled(w, ctx, caller.SessionID, caller.AccountID, reg); !ok {
+			return true
+		}
+		var req struct {
+			Name        string `json:"Name"`
+			Description string `json:"Description"`
+			Id          string `json:"Id"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		if req.Id == "" {
+			req.Id = req.Name
+		}
+		arn := fmt.Sprintf("arn:aws:securityhub:%s:%s:action/custom/%s", reg, caller.AccountID, req.Id)
+		at := map[string]string{"ActionTargetArn": arn, "Name": req.Name, "Description": req.Description}
+		_ = s.store.Put(ctx, caller.SessionID, caller.AccountID, reg, "action_target", arn, at)
+		writeJSON(w, http.StatusOK, map[string]any{"ActionTargetArn": arn})
+		return true
+
+	case r.Method == http.MethodPost && path == "/actionTargets/get":
+		raws, _ := s.store.List(ctx, caller.SessionID, caller.AccountID, reg, "action_target")
+		list := make([]map[string]string, 0, len(raws))
+		for _, raw := range raws {
+			var at map[string]string
+			if json.Unmarshal(raw, &at) == nil {
+				list = append(list, at)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ActionTargets": list})
+		return true
+
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/actionTargets/"):
+		arn := strings.TrimPrefix(path, "/actionTargets/")
+		_ = s.store.Delete(ctx, caller.SessionID, caller.AccountID, reg, "action_target", arn)
+		writeJSON(w, http.StatusOK, map[string]any{"ActionTargetArn": arn})
 		return true
 	}
 

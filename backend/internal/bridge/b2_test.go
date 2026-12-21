@@ -211,6 +211,52 @@ func TestB2SecretsManagerFourStepRotation(t *testing.T) {
 	}
 }
 
+func TestB2SecretsManagerScheduledRotationAndCancel(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	mgr := NewManager(Config{
+		LambdaPolicyChecker: func(_ context.Context, _, _, _, _, svcPrincipal, _, _ string) bool {
+			return svcPrincipal == "secretsmanager.amazonaws.com"
+		},
+		LambdaInvokerSync: func(_ context.Context, _, _, _, _ string, _ []byte) ([]byte, error) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return []byte(`{"ok":true}`), nil
+		},
+	})
+	reqBody, _ := json.Marshal(map[string]any{
+		"SecretId":          "sched/db",
+		"RotationLambdaARN": "arn:aws:lambda:us-east-1:111111111111:function:rotator",
+		"RotationRules":     map[string]any{"AutomaticallyAfterDays": 1},
+	})
+	mgr.HandlePostResponse(gateway.PostResponseEvent{
+		SessionID: "s-sched", AccountID: "111111111111", Region: "us-east-1",
+		Service: "secretsmanager", Operation: "RotateSecret", Status: 200,
+		ReqBody: reqBody,
+	})
+	// Advance past 1 day and trigger scheduled rotation.
+	if n := mgr.TriggerDueRotations(context.Background(), time.Now().UTC().Add(25*time.Hour)); n != 1 {
+		t.Fatalf("expected 1 due rotation, got %d", n)
+	}
+	mu.Lock()
+	afterTrig := calls
+	mu.Unlock()
+	if afterTrig != 8 {
+		t.Fatalf("expected 8 invocations (initial 4 + scheduled 4), got %d", afterTrig)
+	}
+	// CancelRotateSecret removes the schedule.
+	cancelBody, _ := json.Marshal(map[string]string{"SecretId": "sched/db"})
+	mgr.HandlePostResponse(gateway.PostResponseEvent{
+		SessionID: "s-sched", AccountID: "111111111111", Region: "us-east-1",
+		Service: "secretsmanager", Operation: "CancelRotateSecret", Status: 200,
+		ReqBody: cancelBody,
+	})
+	if n := mgr.TriggerDueRotations(context.Background(), time.Now().UTC().Add(72*time.Hour)); n != 0 {
+		t.Fatalf("expected 0 due rotations after cancel, got %d", n)
+	}
+}
+
 func TestB2NativeEC2EventTriggersRule(t *testing.T) {
 	var mu sync.Mutex
 	var got []byte

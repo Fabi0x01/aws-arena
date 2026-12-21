@@ -190,7 +190,16 @@ func (s *Service) s3Put(ctx context.Context, sid, reg, bucket, key string, data 
 	return nil
 }
 
-func (s *Service) execSQL(ctx context.Context, sid, reg string, cl *Cluster, query string) (cols []string, rows [][]string, err error) {
+func isFakeDocker(d dockerctl.Client) bool {
+	if d == nil {
+		return true
+	}
+	type marker interface{ IsFakeClient() bool }
+	fc, ok := d.(marker)
+	return ok && fc.IsFakeClient()
+}
+
+func (s *Service) execSQL(ctx context.Context, sid, reg, dbName string, cl *Cluster, query string) (cols []string, rows [][]string, err error) {
 	if m := copyRe.FindStringSubmatch(query); m != nil {
 		tbl, bkt, key := m[1], m[2], m[3]
 		data, err := s.s3Get(ctx, sid, reg, bkt, key)
@@ -207,7 +216,7 @@ func (s *Service) execSQL(ctx context.Context, sid, reg string, cl *Cluster, que
 				quoted[i] = "'" + strings.ReplaceAll(v, "'", "''") + "'"
 			}
 			ins := fmt.Sprintf("INSERT INTO %s VALUES (%s)", tbl, strings.Join(quoted, ","))
-			if _, _, err := s.execRawSQL(ctx, sid, cl, ins); err != nil {
+			if _, _, err := s.execRawSQL(ctx, sid, dbName, cl, ins); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -216,7 +225,7 @@ func (s *Service) execSQL(ctx context.Context, sid, reg string, cl *Cluster, que
 
 	if m := unloadRe.FindStringSubmatch(query); m != nil {
 		innerSQL, bkt, prefix := m[1], m[2], m[3]
-		c, r, err := s.execRawSQL(ctx, sid, cl, innerSQL)
+		c, r, err := s.execRawSQL(ctx, sid, dbName, cl, innerSQL)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -237,23 +246,35 @@ func (s *Service) execSQL(ctx context.Context, sid, reg string, cl *Cluster, que
 		return c, r, nil
 	}
 
-	return s.execRawSQL(ctx, sid, cl, query)
+	return s.execRawSQL(ctx, sid, dbName, cl, query)
 }
 
-func (s *Service) execRawSQL(ctx context.Context, sid string, cl *Cluster, query string) ([]string, [][]string, error) {
-	if s.docker != nil && cl.ContainerID != "" {
-		stdout, stderr, code, err := s.docker.Exec(ctx, cl.ContainerID, []string{"psql", "-p", "5439", "-U", cl.MasterUsername, "-d", cl.DBName, "-t", "-A", "-F", "\t", "-c", query})
+func (s *Service) execRawSQL(ctx context.Context, sid, dbName string, cl *Cluster, query string) ([]string, [][]string, error) {
+	if s.docker != nil && !isFakeDocker(s.docker) && cl.ContainerID != "" {
+		targetDB := strings.TrimSpace(dbName)
+		if targetDB == "" {
+			targetDB = cl.DBName
+		}
+		stdout, stderr, code, err := s.docker.Exec(ctx, cl.ContainerID, []string{"psql", "-p", "5439", "-U", cl.MasterUsername, "-d", targetDB, "-A", "-F", "\t", "--pset", "footer=off", "-c", query})
 		if err != nil || code != 0 {
 			return nil, nil, fmt.Errorf("psql error (code=%d): %s %v", code, stderr, err)
 		}
+		var cols []string
 		var out [][]string
-		for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		lines := strings.Split(strings.TrimSpace(stdout), "\n")
+		upper := strings.ToUpper(strings.TrimSpace(query))
+		isSelect := strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "WITH") || strings.HasPrefix(upper, "SHOW") || strings.HasPrefix(upper, "EXPLAIN")
+		if isSelect && len(lines) > 0 && lines[0] != "" {
+			cols = strings.Split(lines[0], "\t")
+			lines = lines[1:]
+		}
+		for _, line := range lines {
 			if line == "" {
 				continue
 			}
 			out = append(out, strings.Split(line, "\t"))
 		}
-		return nil, out, nil
+		return cols, out, nil
 	}
 	dbh, err := s.getEmbeddedDB(sid + "|" + cl.ClusterIdentifier)
 	if err != nil {

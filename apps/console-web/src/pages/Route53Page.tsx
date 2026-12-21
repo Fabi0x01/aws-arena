@@ -223,6 +223,11 @@ export function Route53Page() {
   const [rrIsAlias, setRrIsAlias] = useState(false);
   const [rrAliasZoneId, setRrAliasZoneId] = useState("");
   const [rrAliasDNS, setRrAliasDNS] = useState("");
+  const [rrPolicy, setRrPolicy] = useState("simple");
+  const [rrSetId, setRrSetId] = useState("");
+  const [rrWeight, setRrWeight] = useState("100");
+  const [rrFailover, setRrFailover] = useState("PRIMARY");
+  const [rrHealthCheckId, setRrHealthCheckId] = useState("");
 
   // Associate VPC modal
   const [assocVpcOpen, setAssocVpcOpen] = useState(false);
@@ -323,14 +328,32 @@ export function Route53Page() {
 
   const buildRRSetChangeXml = (
     action: "UPSERT" | "DELETE",
-    rec: { name: string; type: string; ttl: number; values: string[]; aliasTarget?: { hostedZoneId: string; dnsName: string } },
+    rec: {
+      name: string;
+      type: string;
+      ttl: number;
+      values: string[];
+      aliasTarget?: { hostedZoneId: string; dnsName: string };
+      routingPolicy?: string;
+      setIdentifier?: string;
+      weight?: number;
+      failover?: string;
+      healthCheckId?: string;
+    },
   ) => {
     const inner = rec.aliasTarget
       ? `<AliasTarget><HostedZoneId>${escapeXml(rec.aliasTarget.hostedZoneId)}</HostedZoneId><DNSName>${escapeXml(rec.aliasTarget.dnsName)}</DNSName><EvaluateTargetHealth>false</EvaluateTargetHealth></AliasTarget>`
       : `<TTL>${rec.ttl}</TTL><ResourceRecords>${rec.values
           .map((v) => `<ResourceRecord><Value>${escapeXml(v)}</Value></ResourceRecord>`)
           .join("")}</ResourceRecords>`;
-    return `<ChangeResourceRecordSetsRequest xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><ChangeBatch><Changes><Change><Action>${action}</Action><ResourceRecordSet><Name>${escapeXml(rec.name)}</Name><Type>${escapeXml(rec.type)}</Type>${inner}</ResourceRecordSet></Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>`;
+    let policyXml = "";
+    if (rec.routingPolicy && rec.routingPolicy !== "simple") {
+      policyXml += `<SetIdentifier>${escapeXml(rec.setIdentifier || `${rec.routingPolicy}-1`)}</SetIdentifier>`;
+      if (rec.routingPolicy === "weighted") policyXml += `<Weight>${rec.weight ?? 100}</Weight>`;
+      if (rec.routingPolicy === "failover") policyXml += `<Failover>${escapeXml(rec.failover || "PRIMARY")}</Failover>`;
+      if (rec.healthCheckId) policyXml += `<HealthCheckId>${escapeXml(rec.healthCheckId)}</HealthCheckId>`;
+    }
+    return `<ChangeResourceRecordSetsRequest xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><ChangeBatch><Changes><Change><Action>${action}</Action><ResourceRecordSet><Name>${escapeXml(rec.name)}</Name><Type>${escapeXml(rec.type)}</Type>${policyXml}${inner}</ResourceRecordSet></Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>`;
   };
 
   useEffect(() => {
@@ -912,6 +935,11 @@ export function Route53Page() {
                         rrIsAlias && rrAliasDNS.trim()
                           ? { hostedZoneId: rrAliasZoneId.trim() || selectedZone.id, dnsName: rrAliasDNS.trim() }
                           : undefined,
+                      routingPolicy: rrPolicy,
+                      setIdentifier: rrSetId.trim() || undefined,
+                      weight: rrPolicy === "weighted" ? Number(rrWeight) || 0 : undefined,
+                      failover: rrPolicy === "failover" ? rrFailover : undefined,
+                      healthCheckId: rrHealthCheckId.trim() || undefined,
                     });
                     await awsRest(
                       "route53",
@@ -945,6 +973,49 @@ export function Route53Page() {
               options={RECORD_TYPES}
             />
           </FormField>
+          <FormField label="Routing policy">
+            <Select
+              selectedOption={{
+                value: rrPolicy,
+                label: rrPolicy.charAt(0).toUpperCase() + rrPolicy.slice(1),
+              }}
+              onChange={({ detail }) => setRrPolicy(detail.selectedOption.value || "simple")}
+              options={[
+                { value: "simple", label: "Simple" },
+                { value: "weighted", label: "Weighted" },
+                { value: "failover", label: "Failover" },
+                { value: "latency", label: "Latency" },
+                { value: "geolocation", label: "Geolocation" },
+              ]}
+            />
+          </FormField>
+          {rrPolicy !== "simple" && (
+            <SpaceBetween size="s">
+              <FormField label="Record ID (SetIdentifier)">
+                <Input value={rrSetId} onChange={({ detail }) => setRrSetId(detail.value)} placeholder={`${rrPolicy}-1`} />
+              </FormField>
+              {rrPolicy === "weighted" && (
+                <FormField label="Weight (0–255)">
+                  <Input type="number" value={rrWeight} onChange={({ detail }) => setRrWeight(detail.value)} />
+                </FormField>
+              )}
+              {rrPolicy === "failover" && (
+                <FormField label="Failover record type">
+                  <Select
+                    selectedOption={{ value: rrFailover, label: rrFailover }}
+                    onChange={({ detail }) => setRrFailover(detail.selectedOption.value || "PRIMARY")}
+                    options={[
+                      { value: "PRIMARY", label: "PRIMARY" },
+                      { value: "SECONDARY", label: "SECONDARY" },
+                    ]}
+                  />
+                </FormField>
+              )}
+              <FormField label="Health check ID (optional)">
+                <Input value={rrHealthCheckId} onChange={({ detail }) => setRrHealthCheckId(detail.value)} placeholder="hc-..." />
+              </FormField>
+            </SpaceBetween>
+          )}
           <Checkbox checked={rrIsAlias} onChange={({ detail }) => setRrIsAlias(detail.checked)}>
             Alias record
           </Checkbox>

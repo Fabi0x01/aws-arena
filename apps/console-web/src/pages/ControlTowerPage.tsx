@@ -5,6 +5,7 @@ import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Container from "@cloudscape-design/components/container";
+import ExpandableSection from "@cloudscape-design/components/expandable-section";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -48,7 +49,7 @@ interface CTFindingRow {
 
 export function ControlTowerPage() {
   const qc = useQueryClient();
-  const { route, navigate, setSplitPanel, clearSplitPanel } = useConsole();
+  const { route, navigate, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const q = useQuery({ queryKey: ["controltower"], queryFn: fetchCTOverview });
   const activeView = route.view || "dashboard";
   useLayoutContentType("default");
@@ -59,9 +60,23 @@ export function ControlTowerPage() {
   const [acctName, setAcctName] = useState("");
   const [acctEmail, setAcctEmail] = useState("");
   const [confirmDeleteLZ, setConfirmDeleteLZ] = useState(false);
+  const [baselinesExpanded, setBaselinesExpanded] = useState(false);
 
   const data = q.data;
   const lz = data?.landing_zone;
+  const baselinesQ = useQuery({
+    queryKey: ["ct-baselines", activeRegion],
+    queryFn: async () => {
+      const cat = await awsRest<{ baselines?: Array<{ arn: string; name: string; description: string }> }>(
+        "controltower", "ListBaselines", "POST", "/list-baselines", { body: {}, region: activeRegion, parseJson: true },
+      );
+      const en = await awsRest<{ enabledBaselines?: Array<{ arn: string; baselineIdentifier: string; target_ou_id: string; status: string }> }>(
+        "controltower", "ListEnabledBaselines", "POST", "/list-enabled-baselines", { body: {}, region: activeRegion, parseJson: true },
+      );
+      return { catalog: cat.baselines ?? [], enabled: en.enabledBaselines ?? [] };
+    },
+    enabled: Boolean(lz) && baselinesExpanded,
+  });
   const selectedOU = targetOU || lz?.sandbox_ou_id || "";
   const enabledControls = useMemo(() => data?.enabled_controls ?? [], [data?.enabled_controls]);
   const filteredCatalog = useMemo(
@@ -244,6 +259,9 @@ export function ControlTowerPage() {
   }
 
   const ouOptions = (data.ous || []).map((o) => ({ label: `${o.Name} (${o.Id})`, value: o.Id }));
+  const totalFindings = (data.findings || []).length;
+  const compliantFindings = (data.findings || []).filter((f) => f.status === "COMPLIANT").length;
+  const nonCompliantFindings = totalFindings - compliantFindings;
 
   return (
     <SpaceBetween size="l">
@@ -296,44 +314,128 @@ export function ControlTowerPage() {
       </Container>
 
       {(activeView === "dashboard" || activeView === "controls") && (
-        <Table<CTControlRow>
-          {...ctrlCol.tableProps}
-          stickyHeader={false}
-          wrapLines
-          header={
-            <Header
-              counter={ctrlCol.headerCounter}
-              actions={
-                <SpaceBetween direction="horizontal" size="xs">
-                  <Select
-                    selectedOption={{ value: behaviorFilter, label: behaviorFilter === "ALL" ? "All behaviors" : behaviorFilter }}
-                    onChange={({ detail }) => setBehaviorFilter(detail.selectedOption.value || "ALL")}
-                    options={[
-                      { value: "ALL", label: "All behaviors" },
-                      { value: "PREVENTIVE", label: "PREVENTIVE" },
-                      { value: "DETECTIVE", label: "DETECTIVE" },
-                    ]}
-                  />
-                  <Select
-                    options={ouOptions}
-                    selectedOption={ouOptions.find((o) => o.value === selectedOU) ?? null}
-                    onChange={({ detail }) => setTargetOU(detail.selectedOption.value || "")}
-                  />
-                </SpaceBetween>
-              }
-            >
-              Guardrails
-            </Header>
-          }
-        />
+        <>
+          <Table<CTControlRow>
+            {...ctrlCol.tableProps}
+            stickyHeader={false}
+            wrapLines
+            header={
+              <Header
+                counter={ctrlCol.headerCounter}
+                actions={
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Select
+                      selectedOption={{ value: behaviorFilter, label: behaviorFilter === "ALL" ? "All behaviors" : behaviorFilter }}
+                      onChange={({ detail }) => setBehaviorFilter(detail.selectedOption.value || "ALL")}
+                      options={[
+                        { value: "ALL", label: "All behaviors" },
+                        { value: "PREVENTIVE", label: "PREVENTIVE" },
+                        { value: "DETECTIVE", label: "DETECTIVE" },
+                      ]}
+                    />
+                    <Select
+                      options={ouOptions}
+                      selectedOption={ouOptions.find((o) => o.value === selectedOU) ?? null}
+                      onChange={({ detail }) => setTargetOU(detail.selectedOption.value || "")}
+                    />
+                  </SpaceBetween>
+                }
+              >
+                Guardrails
+              </Header>
+            }
+          />
+          <ExpandableSection
+            headerText={`Baselines (${baselinesQ.data?.catalog.length ?? 0})`}
+            variant="container"
+            expanded={baselinesExpanded}
+            onChange={({ detail }) => setBaselinesExpanded(detail.expanded)}
+          >
+            <Table
+              variant="embedded"
+              loading={baselinesQ.isFetching}
+              items={baselinesQ.data?.catalog ?? []}
+              trackBy="arn"
+              columnDefinitions={[
+                { id: "name", header: "Baseline", cell: (b) => b.name },
+                { id: "desc", header: "Description", cell: (b) => b.description },
+                {
+                  id: "status",
+                  header: "Status on OU",
+                  cell: (b) => {
+                    const hit = (baselinesQ.data?.enabled ?? []).find(
+                      (eb) => eb.baselineIdentifier === b.arn && eb.target_ou_id === selectedOU,
+                    );
+                    return hit ? <StatusIndicator type="success">Enabled</StatusIndicator> : <StatusIndicator type="stopped">Disabled</StatusIndicator>;
+                  },
+                },
+                {
+                  id: "act",
+                  header: "Action",
+                  cell: (b) => {
+                    const hit = (baselinesQ.data?.enabled ?? []).find(
+                      (eb) => eb.baselineIdentifier === b.arn && eb.target_ou_id === selectedOU,
+                    );
+                    return hit ? (
+                      <Button
+                        onClick={async () => {
+                          await run(() =>
+                            awsRest("controltower", "DisableBaseline", "POST", "/disable-baseline", {
+                              body: { enabledBaselineIdentifier: hit.arn },
+                              region: activeRegion,
+                              parseJson: true,
+                            }),
+                          );
+                          await baselinesQ.refetch();
+                        }}
+                      >
+                        Disable baseline
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="primary"
+                        disabled={!selectedOU}
+                        onClick={async () => {
+                          await run(() =>
+                            awsRest("controltower", "EnableBaseline", "POST", "/enable-baseline", {
+                              body: { baselineIdentifier: b.arn, baselineVersion: "4.0", targetIdentifier: selectedOU },
+                              region: activeRegion,
+                              parseJson: true,
+                            }),
+                          );
+                          await baselinesQ.refetch();
+                        }}
+                      >
+                        Enable baseline
+                      </Button>
+                    );
+                  },
+                },
+              ]}
+              empty={<Box textAlign="center">No baselines available.</Box>}
+            />
+          </ExpandableSection>
+        </>
       )}
 
       {(activeView === "dashboard" || activeView === "findings") && (
-        <Table<CTFindingRow>
-          {...findingCol.tableProps}
-          stickyHeader={false}
-          header={<Header counter={findingCol.headerCounter}>Compliance Findings</Header>}
-        />
+        <SpaceBetween size="m">
+          <Container header={<Header variant="h2">Compliance summary</Header>}>
+            <KeyValuePairs
+              columns={3}
+              items={[
+                { label: "Evaluated resources", value: String(totalFindings) },
+                { label: "Compliant", value: <StatusIndicator type="success">{compliantFindings}</StatusIndicator> },
+                { label: "Non-compliant", value: <StatusIndicator type={nonCompliantFindings > 0 ? "error" : "success"}>{nonCompliantFindings}</StatusIndicator> },
+              ]}
+            />
+          </Container>
+          <Table<CTFindingRow>
+            {...findingCol.tableProps}
+            stickyHeader={false}
+            header={<Header counter={findingCol.headerCounter}>Compliance Findings</Header>}
+          />
+        </SpaceBetween>
       )}
 
       <Modal

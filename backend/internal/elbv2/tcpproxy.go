@@ -49,8 +49,8 @@ func (m *TCPProxyManager) Attach(ctx context.Context, sid, acct, reg, kind, resI
 	}
 	m.mu.Unlock()
 
-	if kind != "rds" && kind != "elasticache" {
-		return nil, fmt.Errorf("invalid proxy kind: %s (must be rds or elasticache)", kind)
+	if kind != "rds" && kind != "elasticache" && kind != "mq" && kind != "msk" && kind != "docdb" && kind != "memorydb" {
+		return nil, fmt.Errorf("invalid proxy kind: %s (must be rds, elasticache, mq, msk, docdb, or memorydb)", kind)
 	}
 	if listenPort <= 0 || listenPort > 65535 {
 		return nil, fmt.Errorf("invalid listen port: %d", listenPort)

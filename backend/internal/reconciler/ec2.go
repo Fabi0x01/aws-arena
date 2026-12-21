@@ -172,6 +172,14 @@ func (r *Reconciler) RebootInstance(ctx context.Context, sessionID string, inst 
 	return r.docker.RestartContainer(ctx, ref)
 }
 
+func (r *Reconciler) GetInstanceConsoleOutput(ctx context.Context, sessionID string, inst ec2cp.Instance) (string, error) {
+	ref := inst.ContainerID
+	if ref == "" {
+		ref = instanceContainerName(sessionID, inst.ID)
+	}
+	return r.docker.ContainerLogs(ctx, ref, 200)
+}
+
 func (r *Reconciler) CreateImageFromInstance(ctx context.Context, sessionID string, inst ec2cp.Instance, amiID string) (string, error) {
 	ref := inst.ContainerID
 	if ref == "" {

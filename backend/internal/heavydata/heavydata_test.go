@@ -3,12 +3,15 @@ package heavydata
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/smtp"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -108,5 +111,143 @@ func TestB5HeavyDataEngines(t *testing.T) {
 	msgs, _ := inbox.ListMessages(t.Context(), "s1", "123456789012")
 	if len(msgs) != 1 || msgs[0].Subject != "Welcome" {
 		t.Fatalf("SES inbox failed: %+v", msgs)
+	}
+}
+
+func TestAppSyncMultiAccountHTTPAndCognitoAuth(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "as.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	st := NewStore(d)
+	as := NewAppSyncService(st)
+	as.SetActiveSessionFunc(func() string { return "s1" })
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "987654321098"} // non-default account
+
+	httpBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = json.NewEncoder(w).Encode(map[string]any{"echo": body["arguments"]})
+	}))
+	defer httpBackend.Close()
+
+	rrAPI := httptest.NewRecorder()
+	as.HandleAWS(rrAPI, httptest.NewRequest(http.MethodPost, "/v1/apis", nil), &gateway.ParsedRequest{Service: "appsync", Operation: "CreateGraphqlApi", Region: "us-west-2", RawBody: []byte(`{"name":"cognito-api","authenticationType":"AMAZON_COGNITO_USER_POOLS"}`)}, caller)
+	var apiResp struct {
+		GraphqlApi AppSyncAPI `json:"graphqlApi"`
+	}
+	_ = json.Unmarshal(rrAPI.Body.Bytes(), &apiResp)
+	apiID := apiResp.GraphqlApi.ApiId
+
+	dsBody, _ := json.Marshal(map[string]any{"name": "httpDS", "type": "HTTP", "httpConfig": map[string]string{"endpoint": httpBackend.URL}})
+	as.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/apis/"+apiID+"/datasources", nil), &gateway.ParsedRequest{Service: "appsync", Operation: "CreateDataSource", Region: "us-west-2", RawBody: dsBody}, caller)
+	as.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/apis/"+apiID+"/types/Query/resolvers", nil), &gateway.ParsedRequest{Service: "appsync", Operation: "CreateResolver", Region: "us-west-2", RawBody: []byte(`{"fieldName":"ping","dataSourceName":"httpDS"}`)}, caller)
+
+	// Missing JWT -> 401
+	unauth := httptest.NewRequest(http.MethodPost, "/graphql", bytes.NewBufferString(`{"query":"query { ping(msg: \"hi\") }"}`))
+	unauth.Host = apiID + ".appsync.ingress.localhost"
+	rrU := httptest.NewRecorder()
+	as.ServeGraphQL(rrU, unauth)
+	if rrU.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without JWT, got %d", rrU.Code)
+	}
+
+	// Valid JWT + inline argument + alias
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"}`))
+	pl, _ := json.Marshal(map[string]any{"sub": "u1", "exp": time.Now().Unix() + 60})
+	tok := hdr + "." + base64.RawURLEncoding.EncodeToString(pl) + ".sig"
+	okReq := httptest.NewRequest(http.MethodPost, "/graphql", bytes.NewBufferString(`{"query":"query { myAlias: ping(msg: \"hello\") }"}`))
+	okReq.Host = apiID + ".appsync.ingress.localhost"
+	okReq.Header.Set("Authorization", "Bearer "+tok)
+	rrOK := httptest.NewRecorder()
+	as.ServeGraphQL(rrOK, okReq)
+	if !strings.Contains(rrOK.Body.String(), `"hello"`) {
+		t.Fatalf("expected inline arg echoed from HTTP datasource for non-default account, got %d %s", rrOK.Code, rrOK.Body.String())
+	}
+}
+
+func TestOpenSearchSessionIsolationAndCatIndices(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "os.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	st := NewStore(d)
+	osSvc := NewOpenSearchService(st)
+	curSID := "sess-a"
+	osSvc.SetActiveSessionFunc(func() string { return curSID })
+
+	put := httptest.NewRequest(http.MethodPut, "/logs/_doc/1", bytes.NewBufferString(`{"msg":"secret-a"}`))
+	put.Host = "d1.opensearch.ingress.localhost"
+	osSvc.ServeOpenSearch(httptest.NewRecorder(), put)
+
+	// Session B must NOT see session A docs
+	curSID = "sess-b"
+	get := httptest.NewRequest(http.MethodGet, "/logs/_doc/1", nil)
+	get.Host = "d1.opensearch.ingress.localhost"
+	rrB := httptest.NewRecorder()
+	osSvc.ServeOpenSearch(rrB, get)
+	if rrB.Code != http.StatusNotFound {
+		t.Fatalf("expected cross-session isolation (404), got %d %s", rrB.Code, rrB.Body.String())
+	}
+
+	curSID = "sess-a"
+	cat := httptest.NewRequest(http.MethodGet, "/_cat/indices?format=json", nil)
+	cat.Host = "d1.opensearch.ingress.localhost"
+	rrCat := httptest.NewRecorder()
+	osSvc.ServeOpenSearch(rrCat, cat)
+	if !strings.Contains(rrCat.Body.String(), `"index":"logs"`) {
+		t.Fatalf("expected logs index in _cat/indices, got %s", rrCat.Body.String())
+	}
+	osSvc.StopSession("sess-a")
+	rrGone := httptest.NewRecorder()
+	osSvc.ServeOpenSearch(rrGone, get)
+	if rrGone.Code != http.StatusNotFound {
+		t.Fatalf("expected docs purged on StopSession, got %d", rrGone.Code)
+	}
+}
+
+func TestSESInboxV1MIMEAndSMTP(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "ses.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	st := NewStore(d)
+	inbox := NewSESInbox(st)
+	inbox.SetActiveSessionFunc(func() string { return "s1" })
+
+	// SES v1 Query with bounce simulator
+	inbox.CaptureFromRequest(t.Context(), "s1", "111111111111", "us-east-1", []byte("Action=SendEmail&Source=sender@test.local&Destination.ToAddresses.member.1=bounce@simulator.amazonses.com&Message.Subject.Data=BounceTest&Message.Body.Text.Data=Hello"))
+
+	// Embedded SMTP delivery
+	srv, err := inbox.StartSMTP("127.0.0.1:0", func() string { return "111111111111" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	if err := smtp.SendMail(srv.Addr(), nil, "a@arena.local", []string{"b@arena.local"}, []byte("From: a@arena.local\r\nTo: b@arena.local\r\nSubject: SMTP Hello\r\n\r\nBody here")); err != nil {
+		t.Fatalf("smtp.SendMail failed: %v", err)
+	}
+
+	msgs, _ := inbox.ListMessages(t.Context(), "s1", "111111111111")
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 captured messages (v1 + smtp), got %+v", msgs)
+	}
+	foundBounce, foundSMTP := false, false
+	for _, m := range msgs {
+		if m.Subject == "BounceTest" && m.EventType == "Bounce" {
+			foundBounce = true
+		}
+		if m.Subject == "SMTP Hello" && m.Source == "smtp" {
+			foundSMTP = true
+		}
+	}
+	if !foundBounce || !foundSMTP {
+		t.Fatalf("missing expected messages: bounce=%v smtp=%v msgs=%+v", foundBounce, foundSMTP, msgs)
 	}
 }

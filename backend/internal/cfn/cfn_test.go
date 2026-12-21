@@ -213,3 +213,54 @@ Resources:
 		t.Fatalf("expected First created then rolled back, got %s", joined)
 	}
 }
+
+func TestCFNTerminationProtectionDriftAndPolicy(t *testing.T) {
+	svc, caller, _ := newTestCFN(t)
+	tpl := `
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+`
+	if code, _ := callCFN(t, svc, caller, "CreateStack", url.Values{"StackName": {"prot"}, "TemplateBody": {tpl}}); code != 200 {
+		t.Fatalf("CreateStack: %d", code)
+	}
+	// Enable termination protection -> DeleteStack must fail.
+	if code, _ := callCFN(t, svc, caller, "UpdateTerminationProtection", url.Values{"StackName": {"prot"}, "EnableTerminationProtection": {"true"}}); code != 200 {
+		t.Fatalf("UpdateTerminationProtection true: %d", code)
+	}
+	if _, desc := callCFN(t, svc, caller, "DescribeStacks", url.Values{"StackName": {"prot"}}); !strings.Contains(desc, "<EnableTerminationProtection>true</EnableTerminationProtection>") {
+		t.Fatalf("expected EnableTerminationProtection=true in DescribeStacks, got %s", desc)
+	}
+	if code, body := callCFN(t, svc, caller, "DeleteStack", url.Values{"StackName": {"prot"}}); code != 400 || !strings.Contains(body, "TerminationProtection") {
+		t.Fatalf("expected DeleteStack blocked by TerminationProtection, got %d %s", code, body)
+	}
+
+	// Stack policy set/get.
+	pol := `{"Statement":[{"Effect":"Deny","Action":"Update:*","Principal":"*","Resource":"*"}]}`
+	if code, _ := callCFN(t, svc, caller, "SetStackPolicy", url.Values{"StackName": {"prot"}, "StackPolicyBody": {pol}}); code != 200 {
+		t.Fatalf("SetStackPolicy: %d", code)
+	}
+	if code, body := callCFN(t, svc, caller, "GetStackPolicy", url.Values{"StackName": {"prot"}}); code != 200 || !strings.Contains(body, "Update:*") {
+		t.Fatalf("GetStackPolicy unexpected: %d %s", code, body)
+	}
+
+	// Drift detection reports IN_SYNC.
+	code, driftXML := callCFN(t, svc, caller, "DetectStackDrift", url.Values{"StackName": {"prot"}})
+	if code != 200 || !strings.Contains(driftXML, "<StackDriftDetectionId>") {
+		t.Fatalf("DetectStackDrift: %d %s", code, driftXML)
+	}
+	_, startIdx, _ := strings.Cut(driftXML, "<StackDriftDetectionId>")
+	detID, _, _ := strings.Cut(startIdx, "</StackDriftDetectionId>")
+	if c2, statusXML := callCFN(t, svc, caller, "DescribeStackDriftDetectionStatus", url.Values{"StackDriftDetectionId": {detID}}); c2 != 200 || !strings.Contains(statusXML, "<StackDriftStatus>IN_SYNC</StackDriftStatus>") {
+		t.Fatalf("DescribeStackDriftDetectionStatus: %d %s", c2, statusXML)
+	}
+	if c3, resDrift := callCFN(t, svc, caller, "DescribeStackResourceDrifts", url.Values{"StackName": {"prot"}}); c3 != 200 || !strings.Contains(resDrift, "<StackResourceDriftStatus>IN_SYNC</StackResourceDriftStatus>") {
+		t.Fatalf("DescribeStackResourceDrifts: %d %s", c3, resDrift)
+	}
+
+	// Disable protection -> DeleteStack succeeds.
+	_, _ = callCFN(t, svc, caller, "UpdateTerminationProtection", url.Values{"StackName": {"prot"}, "EnableTerminationProtection": {"false"}})
+	if code, body := callCFN(t, svc, caller, "DeleteStack", url.Values{"StackName": {"prot"}}); code != 200 {
+		t.Fatalf("expected DeleteStack ok after disabling protection, got %d %s", code, body)
+	}
+}

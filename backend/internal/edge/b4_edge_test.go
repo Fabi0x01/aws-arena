@@ -52,6 +52,15 @@ func TestB4APIGWJWTAuthorizerKeyThrottleMockVTL(t *testing.T) {
 		t.Fatalf("expected expired JWT 401, got ok=%v st=%d", ok, st)
 	}
 
+	// COGNITO_USER_POOLS authorizer accepts client_id claim
+	cogRoute := route
+	cogRoute.AuthorizerType = "COGNITO_USER_POOLS"
+	reqCog := httptest.NewRequest(http.MethodGet, "/items", nil)
+	reqCog.Header.Set("Authorization", "Bearer "+makeJWT(map[string]any{"iss": "https://idp.test", "client_id": "api-1", "exp": now + 60}))
+	if ok, _, _ := br.evaluateAPIGWAuthorizer(context.Background(), sess, cfg, cogRoute, "prod", reqCog); !ok {
+		t.Fatalf("expected valid COGNITO_USER_POOLS JWT with client_id to pass")
+	}
+
 	// API Key & Throttle
 	if code, _ := br.checkAPIKeyAndThrottle("s1", cfg, route, httptest.NewRequest(http.MethodGet, "/items", nil)); code != 403 {
 		t.Fatalf("expected 403 without x-api-key, got %d", code)
@@ -142,9 +151,28 @@ func TestB4CloudFrontSignedHTTPSOnlyFailoverGzip(t *testing.T) {
 		t.Fatalf("expected expired signed URL rejected")
 	}
 	reqHTTP.Header.Set("Accept-Encoding", "gzip")
-	gz, ok := gzipIfRequested(bh, reqHTTP, []byte("hello cloudfront"))
-	if !ok || len(gz) == 0 {
-		t.Fatalf("expected gzipped output")
+	if gz, ok := gzipIfRequested(bh, reqHTTP, []byte("hello world")); !ok || len(gz) == 0 {
+		t.Fatalf("expected gzip compression")
+	}
+	// Parse OriginGroups, Compress, and TrustedSigners from CloudFront XML
+	cfXML := `<Distribution><Id>EDIST1</Id><DistributionConfig>
+		<Origins><Items>
+			<Origin><Id>primary</Id><DomainName>p.example.com</DomainName><CustomOriginConfig><HTTPPort>80</HTTPPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin>
+			<Origin><Id>secondary</Id><DomainName>s.example.com</DomainName><CustomOriginConfig><HTTPPort>80</HTTPPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin>
+		</Items></Origins>
+		<OriginGroups><Items><OriginGroup>
+			<Id>og-1</Id>
+			<FailoverCriteria><StatusCodes><Items><StatusCode>503</StatusCode></Items></StatusCodes></FailoverCriteria>
+			<Members><Items><OriginGroupMember><OriginId>primary</OriginId></OriginGroupMember><OriginGroupMember><OriginId>secondary</OriginId></OriginGroupMember></Items></Members>
+		</OriginGroup></Items></OriginGroups>
+		<DefaultCacheBehavior><TargetOriginId>og-1</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy><Compress>true</Compress><TrustedSigners><Enabled>true</Enabled></TrustedSigners></DefaultCacheBehavior>
+	</DistributionConfig></Distribution>`
+	dist, ok := parseCFDistributionConfig("111111111111", "us-east-1", cfXML)
+	if !ok || len(dist.OriginGroups) != 1 || !dist.DefaultCacheBehavior.Compress || !dist.DefaultCacheBehavior.TrustedSigners {
+		t.Fatalf("unexpected parsed CF distribution: ok=%v dist=%+v", ok, dist)
+	}
+	if !shouldFailoverStatus(dist.OriginGroups[0], 503) {
+		t.Fatalf("expected failover on 503")
 	}
 	_ = io.Discard
 	if !shouldFailoverStatus(CFOriginGroup{}, 503) || shouldFailoverStatus(CFOriginGroup{}, 200) {

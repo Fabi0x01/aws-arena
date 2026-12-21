@@ -8,6 +8,7 @@ import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
+import ExpandableSection from "@cloudscape-design/components/expandable-section";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -95,6 +96,34 @@ export function ECRPage() {
   const [tagKey, setTagKey] = useState("");
   const [tagVal, setTagVal] = useState("");
   const [busy, setBusy] = useState(false);
+  const [regSettingsOpen, setRegSettingsOpen] = useState(false);
+  const [ptcPrefix, setPtcPrefix] = useState("");
+  const [ptcUpstream, setPtcUpstream] = useState("public.ecr.aws");
+  const [scanTypeDraft, setScanTypeDraft] = useState<"BASIC" | "ENHANCED">("BASIC");
+
+  const regScanQ = useQuery({
+    queryKey: ["ecr-registry-scan", activeRegion],
+    queryFn: async () => {
+      const res = await awsJson<{ scanningConfiguration?: { scanType?: "BASIC" | "ENHANCED" } }>(
+        "ecr", TARGET, "GetRegistryScanningConfiguration", {}, "1.1", activeRegion,
+      );
+      const st = res.scanningConfiguration?.scanType === "ENHANCED" ? "ENHANCED" : "BASIC";
+      setScanTypeDraft(st);
+      return st;
+    },
+    enabled: regSettingsOpen,
+  });
+
+  const ptcQ = useQuery({
+    queryKey: ["ecr-ptc-rules", activeRegion],
+    queryFn: async () => {
+      const res = await awsJson<{ pullThroughCacheRules?: Array<{ ecrRepositoryPrefix: string; upstreamRegistryUrl: string; createdAt?: number }> }>(
+        "ecr", TARGET, "DescribePullThroughCacheRules", {}, "1.1", activeRegion,
+      );
+      return res.pullThroughCacheRules ?? [];
+    },
+    enabled: regSettingsOpen,
+  });
 
   const repos = data?.repositories ?? [];
   const selectRepoRef = useRef<((items: readonly ECRRepository[]) => void) | null>(null);
@@ -814,6 +843,100 @@ export function ECRPage() {
           ]}
         />
       </Modal>
+
+      <ExpandableSection
+        headerText="Registry settings (Scanning & Pull-through cache)"
+        variant="container"
+        expanded={regSettingsOpen}
+        onChange={({ detail }) => setRegSettingsOpen(detail.expanded)}
+      >
+        <SpaceBetween size="l">
+          <Container header={<Header variant="h3">Scanning configuration</Header>}>
+            <SpaceBetween direction="horizontal" size="m" alignItems="end">
+              <FormField label="Registry scan type">
+                <Select
+                  selectedOption={{ value: scanTypeDraft, label: scanTypeDraft === "ENHANCED" ? "Enhanced scanning" : "Basic scanning" }}
+                  onChange={({ detail }) => setScanTypeDraft(detail.selectedOption.value === "ENHANCED" ? "ENHANCED" : "BASIC")}
+                  options={[
+                    { value: "BASIC", label: "Basic scanning" },
+                    { value: "ENHANCED", label: "Enhanced scanning" },
+                  ]}
+                />
+              </FormField>
+              <Button
+                variant="primary"
+                loading={busy || regScanQ.isFetching}
+                onClick={() =>
+                  void run("Updated registry scanning configuration", async () => {
+                    await awsJson("ecr", TARGET, "PutRegistryScanningConfiguration", { scanType: scanTypeDraft, rules: [] }, "1.1", activeRegion);
+                    await regScanQ.refetch();
+                  })
+                }
+              >
+                Save scanning config
+              </Button>
+            </SpaceBetween>
+          </Container>
+
+          <Container header={<Header variant="h3" counter={`(${ptcQ.data?.length ?? 0})`}>Pull-through cache rules</Header>}>
+            <SpaceBetween size="m">
+              <ColumnLayout columns={3}>
+                <FormField label="Repository prefix">
+                  <Input value={ptcPrefix} onChange={({ detail }) => setPtcPrefix(detail.value)} placeholder="ecr-public" />
+                </FormField>
+                <FormField label="Upstream registry URL">
+                  <Input value={ptcUpstream} onChange={({ detail }) => setPtcUpstream(detail.value)} placeholder="public.ecr.aws" />
+                </FormField>
+                <Box margin={{ top: "l" }}>
+                  <Button
+                    disabled={!ptcPrefix.trim() || !ptcUpstream.trim()}
+                    loading={busy}
+                    onClick={() =>
+                      void run("Created pull-through cache rule", async () => {
+                        await awsJson("ecr", TARGET, "CreatePullThroughCacheRule", {
+                          ecrRepositoryPrefix: ptcPrefix.trim(),
+                          upstreamRegistryUrl: ptcUpstream.trim(),
+                        }, "1.1", activeRegion);
+                        setPtcPrefix("");
+                        await ptcQ.refetch();
+                      })
+                    }
+                  >
+                    Add rule
+                  </Button>
+                </Box>
+              </ColumnLayout>
+              <Table
+                variant="embedded"
+                loading={ptcQ.isFetching}
+                items={ptcQ.data ?? []}
+                trackBy="ecrRepositoryPrefix"
+                columnDefinitions={[
+                  { id: "prefix", header: "ECR prefix", cell: (r) => <span className="aws-mono">{r.ecrRepositoryPrefix}</span> },
+                  { id: "upstream", header: "Upstream registry", cell: (r) => <span className="aws-mono">{r.upstreamRegistryUrl}</span> },
+                  {
+                    id: "act",
+                    header: "Action",
+                    cell: (r) => (
+                      <Button
+                        onClick={() =>
+                          void run("Deleted pull-through cache rule", async () => {
+                            await awsJson("ecr", TARGET, "DeletePullThroughCacheRule", { ecrRepositoryPrefix: r.ecrRepositoryPrefix }, "1.1", activeRegion);
+                            await ptcQ.refetch();
+                          })
+                        }
+                      >
+                        Delete
+                      </Button>
+                    ),
+                  },
+                ]}
+                empty={<Box textAlign="center">No pull-through cache rules configured.</Box>}
+              />
+            </SpaceBetween>
+          </Container>
+        </SpaceBetween>
+      </ExpandableSection>
     </SpaceBetween>
   );
 }

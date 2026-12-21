@@ -28,6 +28,7 @@ type snsSubscription struct {
 	FilterPolicy       string `json:"filter_policy,omitempty"`
 	FilterPolicyScope  string `json:"filter_policy_scope,omitempty"`
 	RawMessageDelivery bool   `json:"raw_message_delivery,omitempty"`
+	RedrivePolicy      string `json:"redrive_policy,omitempty"`
 }
 
 type snsSubEntry struct {
@@ -167,6 +168,7 @@ func (m *Manager) handleSNSPostResponse(ev gateway.PostResponseEvent) {
 			FilterPolicy:       attrs["FilterPolicy"],
 			FilterPolicyScope:  attrs["FilterPolicyScope"],
 			RawMessageDelivery: rawDeliv,
+			RedrivePolicy:      attrs["RedrivePolicy"],
 		}
 		key := snsTopicCacheKey(sid, acct, reg, topicARN)
 		m.mu.Lock()
@@ -206,6 +208,8 @@ func (m *Manager) handleSNSPostResponse(ev gateway.PostResponseEvent) {
 					sub.FilterPolicyScope = attrVal
 				case "RawMessageDelivery":
 					sub.RawMessageDelivery = strings.EqualFold(attrVal, "true")
+				case "RedrivePolicy":
+					sub.RedrivePolicy = attrVal
 				}
 				key = k
 				gen = m.sessionGen[sid]
@@ -382,6 +386,7 @@ func (m *Manager) fanoutSNSPublish(sid, acct, reg, topicARN, msgID, subject, mes
 				})
 				if err := m.lambdaInvoker(ctx, sid, fnAcct, fnReg, fnName, payload, true); err != nil {
 					log.Printf("bridge sns: failed invoking Lambda %s: %v", sub.Endpoint, err)
+					m.sendSNSFailureToDLQ(ctx, sid, acct, reg, sub, payload)
 				} else {
 					m.notifyStateChange(sid, fnAcct, fnReg, "lambda", "Invoke")
 				}
@@ -401,6 +406,7 @@ func (m *Manager) fanoutSNSPublish(sid, acct, reg, topicARN, msgID, subject, mes
 				}
 				if err := m.deliverSNSHttp(ctx, sub.Endpoint, sub.TopicArn, sub.SubscriptionArn, msgID, bodyBytes); err != nil {
 					log.Printf("bridge sns: HTTP delivery to %s failed: %v", sub.Endpoint, err)
+					m.sendSNSFailureToDLQ(ctx, sid, acct, reg, sub, bodyBytes)
 				}
 
 			case "firehose":
@@ -517,6 +523,28 @@ func matchSNSFilterPolicy(policyJSON, scope, message string, attrs map[string]ma
 		obj[k] = val
 	}
 	return matchPatternObject(pat, obj)
+}
+
+func (m *Manager) sendSNSFailureToDLQ(ctx context.Context, sid, acct, reg string, sub snsSubscription, payload []byte) {
+	if strings.TrimSpace(sub.RedrivePolicy) == "" {
+		return
+	}
+	var rp struct {
+		DeadLetterTargetArn string `json:"deadLetterTargetArn"`
+	}
+	if json.Unmarshal([]byte(sub.RedrivePolicy), &rp) != nil || strings.TrimSpace(rp.DeadLetterTargetArn) == "" {
+		return
+	}
+	qName := sqsQueueNameFromARN(rp.DeadLetterTargetArn)
+	qURL := fmt.Sprintf("http://localhost:4566/%s/%s", acct, qName)
+	form := url.Values{
+		"Action":      {"SendMessage"},
+		"QueueUrl":    {qURL},
+		"MessageBody": {string(payload)},
+	}
+	_, _, _ = m.callGateway(ctx, sid, acct, reg, "sqs", http.MethodPost, "/", map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	}, []byte(form.Encode()))
 }
 
 func parseFirehoseARN(arn string) (reg, acct, name string, ok bool) {

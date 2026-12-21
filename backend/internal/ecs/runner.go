@@ -961,6 +961,33 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 			}
 		}
 	}
+	// Register instance in Cloud Map when serviceRegistries are configured.
+	s.mu.RLock()
+	cm := s.cloudMap
+	s.mu.RUnlock()
+	if cm != nil && task.ServiceName != "" && task.PrivateIP != "" {
+		svARN := fmt.Sprintf("arn:aws:ecs:%s:%s:service/%s/%s", reg, acct, cluster.ClusterName, task.ServiceName)
+		var sv ServiceDef
+		if ok, _ := s.store.Get(ctx, sid, "service", svARN, &sv); ok {
+			for _, sr := range sv.ServiceRegistries {
+				if sr.RegistryArn == "" {
+					continue
+				}
+				port := sr.Port
+				if port <= 0 {
+					port = sr.ContainerPort
+				}
+				if port <= 0 && len(td.ContainerDefinitions) > 0 && len(td.ContainerDefinitions[0].PortMappings) > 0 {
+					port = td.ContainerDefinitions[0].PortMappings[0].ContainerPort
+				}
+				attrs := map[string]string{"AWS_INSTANCE_IPV4": task.PrivateIP}
+				if port > 0 {
+					attrs["AWS_INSTANCE_PORT"] = fmt.Sprintf("%d", port)
+				}
+				_ = cm.RegisterInstanceInternal(ctx, sid, acct, reg, sr.RegistryArn, taskID, attrs)
+			}
+		}
+	}
 
 	// Start CloudWatch Logs shipping goroutine if configured.
 	if logGroup != "" && len(task.ContainerIDs) > 0 && s.getLogSink() != nil {
@@ -998,6 +1025,25 @@ func (s *Service) stopTaskInternalWithLBs(ctx context.Context, sid string, task 
 		for _, lb := range lbs {
 			if lb.TargetGroupArn != "" {
 				_ = s.elbv2.DeregisterIPTarget(ctx, sid, task.AccountID, task.Region, lb.TargetGroupArn, task.PrivateIP)
+			}
+		}
+	}
+	s.mu.RLock()
+	cm := s.cloudMap
+	s.mu.RUnlock()
+	if cm != nil && task.ServiceName != "" {
+		svcs, _ := ListTyped[ServiceDef](ctx, s.store, sid, task.AccountID, "service")
+		instID := task.TaskArn
+		if idx := strings.LastIndex(instID, "/"); idx >= 0 {
+			instID = instID[idx+1:]
+		}
+		for _, sv := range svcs {
+			if sv.ClusterArn == task.ClusterArn && sv.ServiceName == task.ServiceName {
+				for _, sr := range sv.ServiceRegistries {
+					if sr.RegistryArn != "" {
+						_ = cm.DeregisterInstanceInternal(ctx, sid, task.AccountID, task.Region, sr.RegistryArn, instID)
+					}
+				}
 			}
 		}
 	}

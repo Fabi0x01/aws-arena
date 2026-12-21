@@ -27,17 +27,27 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Fabi0x01/aws-arena/backend/internal/accessanalyzer"
+	"github.com/Fabi0x01/aws-arena/backend/internal/appconfig"
 	"github.com/Fabi0x01/aws-arena/backend/internal/arena"
 	"github.com/Fabi0x01/aws-arena/backend/internal/autoscaling"
+	"github.com/Fabi0x01/aws-arena/backend/internal/avp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/backup"
+	"github.com/Fabi0x01/aws-arena/backend/internal/bedrock"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bff"
 	"github.com/Fabi0x01/aws-arena/backend/internal/billing"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bridge"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cfn"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cicd"
+	"github.com/Fabi0x01/aws-arena/backend/internal/cloudhsmv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudmap"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
+	"github.com/Fabi0x01/aws-arena/backend/internal/cognito"
+	configsvc "github.com/Fabi0x01/aws-arena/backend/internal/config"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
+	"github.com/Fabi0x01/aws-arena/backend/internal/datasync"
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+	"github.com/Fabi0x01/aws-arena/backend/internal/dms"
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/doctor"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
@@ -47,15 +57,21 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/efsmt"
 	"github.com/Fabi0x01/aws-arena/backend/internal/eks"
 	"github.com/Fabi0x01/aws-arena/backend/internal/elasticache"
+	"github.com/Fabi0x01/aws-arena/backend/internal/elasticbeanstalk"
 	"github.com/Fabi0x01/aws-arena/backend/internal/elbv2"
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
 	"github.com/Fabi0x01/aws-arena/backend/internal/events"
 	"github.com/Fabi0x01/aws-arena/backend/internal/extraservices"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/globalaccelerator"
+	"github.com/Fabi0x01/aws-arena/backend/internal/glue"
 	"github.com/Fabi0x01/aws-arena/backend/internal/heavydata"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/imds"
+	"github.com/Fabi0x01/aws-arena/backend/internal/iot"
+	"github.com/Fabi0x01/aws-arena/backend/internal/lakeformation"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
+	"github.com/Fabi0x01/aws-arena/backend/internal/networkfirewall"
 	"github.com/Fabi0x01/aws-arena/backend/internal/observability"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
 	"github.com/Fabi0x01/aws-arena/backend/internal/pipes"
@@ -67,12 +83,14 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/resgroups"
 	"github.com/Fabi0x01/aws-arena/backend/internal/route53"
 	"github.com/Fabi0x01/aws-arena/backend/internal/securityhub"
+	"github.com/Fabi0x01/aws-arena/backend/internal/servicecatalog"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sfn"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sso"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 	"github.com/Fabi0x01/aws-arena/backend/internal/study"
 	"github.com/Fabi0x01/aws-arena/backend/internal/terminal"
+	"github.com/Fabi0x01/aws-arena/backend/internal/transfer"
 	"github.com/Fabi0x01/aws-arena/backend/internal/wafassoc"
 )
 
@@ -207,6 +225,7 @@ func main() {
 		GatewayInternalAddr: envOr("ARENA_INTERNAL_GW", "aws-arena-core:4568"),
 	})
 	ec2Svc.SetRebootHook(rec.RebootInstance)
+	ec2Svc.SetConsoleOutputHook(rec.GetInstanceConsoleOutput)
 	ec2Svc.SetCreateImageHook(rec.CreateImageFromInstance)
 	ec2Svc.SetRemoveImageHook(rec.RemoveImage)
 	ec2Svc.SetVolumeEnsureHook(rec.EnsureEBSVolume)
@@ -267,6 +286,10 @@ func main() {
 	var mqSvc *heavydata.MQService
 	var osSvc *heavydata.OpenSearchService
 	var appsyncSvc *heavydata.AppSyncService
+	var gaSvc *globalaccelerator.Service
+	var transferSvc *transfer.Service
+	var ebSvc *elasticbeanstalk.Service
+	var iotSvc *iot.Service
 	var sesInbox *heavydata.SESInbox
 	var gdSvc *observability.GuardDutyService
 	var ecrSvc *ecr.Service
@@ -471,6 +494,12 @@ func main() {
 		if rsSvc != nil {
 			out = append(out, rsSvc.UsedSubnetIPs(ictx, sid, subnetID)...)
 		}
+		if mskSvc != nil {
+			out = append(out, mskSvc.UsedSubnetIPs(ictx, sid, subnetID)...)
+		}
+		if mqSvc != nil {
+			out = append(out, mqSvc.UsedSubnetIPs(ictx, sid, subnetID)...)
+		}
 		return out
 	})
 	rec.SetPostReconcileHook(func(rctx context.Context, sid string) {
@@ -579,6 +608,14 @@ func main() {
 				out = append(out, reconciler.Route53Record{Name: rr.Name, Type: rr.Type, Values: rr.Values})
 			}
 		}
+		if elbv2Svc != nil {
+			out = append(out, elbv2Svc.DNSRecordsForVPC(rctx, sid, acctID, vpcID)...)
+		}
+		if route53Svc != nil {
+			for _, rr := range route53Svc.ForwardRecordsForVPC(rctx, sid, acctID, vpcID) {
+				out = append(out, reconciler.Route53Record{Name: rr.Name, Type: rr.Type, Values: rr.Values})
+			}
+		}
 		return out
 	})
 	asgSvc = autoscaling.NewService(ec2Store, elbv2Svc)
@@ -620,6 +657,7 @@ func main() {
 		"ecs":                  ecsSvc,
 		"eks":                  eksSvc,
 		"route53":              route53Svc,
+		"route53resolver":      route53Svc.ResolverHandler(),
 		"autoscaling":          asgSvc,
 		"wafv2":                wafAssocSvc,
 		"elasticfilesystem":    efsmtSvc,
@@ -914,19 +952,103 @@ func main() {
 				if stBody, stCode := doGet("/restapis/" + apiID + "/stages"); stCode == http.StatusOK {
 					var stList struct {
 						Item []struct {
-							StageName string `json:"stageName"`
+							StageName string            `json:"stageName"`
+							Variables map[string]string `json:"variables"`
 						} `json:"item"`
 					}
 					if json.Unmarshal(stBody, &stList) == nil {
 						for _, st := range stList.Item {
 							if st.StageName != "" {
 								cfg.Stages[st.StageName] = true
+								if len(st.Variables) > 0 {
+									if cfg.StageVariables == nil {
+										cfg.StageVariables = map[string]string{}
+									}
+									for k, v := range st.Variables {
+										cfg.StageVariables[k] = v
+									}
+								}
+							}
+						}
+					}
+				}
+				authMap := map[string]struct {
+					Type          string
+					AuthorizerURI string
+				}{}
+				if aBody, aCode := doGet("/restapis/" + apiID + "/authorizers"); aCode == http.StatusOK {
+					var aList struct {
+						Items []struct {
+							ID            string `json:"id"`
+							Type          string `json:"type"`
+							AuthorizerURI string `json:"authorizerUri"`
+						} `json:"items"`
+					}
+					if json.Unmarshal(aBody, &aList) == nil {
+						for _, a := range aList.Items {
+							authMap[a.ID] = struct {
+								Type          string
+								AuthorizerURI string
+							}{Type: a.Type, AuthorizerURI: a.AuthorizerURI}
+						}
+					}
+				}
+				if kBody, kCode := doGet("/apikeys?includeValues=true"); kCode == http.StatusOK {
+					var kList struct {
+						Items []struct {
+							Value   string `json:"value"`
+							Enabled bool   `json:"enabled"`
+						} `json:"items"`
+					}
+					if json.Unmarshal(kBody, &kList) == nil {
+						cfg.APIKeys = map[string]bool{}
+						for _, k := range kList.Items {
+							if k.Enabled && k.Value != "" {
+								cfg.APIKeys[k.Value] = true
+							}
+						}
+					}
+				}
+				if uBody, uCode := doGet("/usageplans"); uCode == http.StatusOK {
+					var uList struct {
+						Items []struct {
+							Throttle *struct {
+								RateLimit  float64 `json:"rateLimit"`
+								BurstLimit int     `json:"burstLimit"`
+							} `json:"throttle"`
+						} `json:"items"`
+					}
+					if json.Unmarshal(uBody, &uList) == nil {
+						for _, u := range uList.Items {
+							if u.Throttle != nil && u.Throttle.RateLimit > 0 {
+								cfg.RateLimit = u.Throttle.RateLimit
+								cfg.BurstLimit = u.Throttle.BurstLimit
+								break
 							}
 						}
 					}
 				}
 				for _, res := range resList.Items {
 					for meth := range res.ResourceMethods {
+						var authType, authURI string
+						var apiKeyReq bool
+						if mBody, mCode := doGet("/restapis/" + apiID + "/resources/" + res.ID + "/methods/" + meth); mCode == http.StatusOK {
+							var mm struct {
+								AuthorizationType string `json:"authorizationType"`
+								AuthorizerID      string `json:"authorizerId"`
+								APIKeyRequired    bool   `json:"apiKeyRequired"`
+							}
+							if json.Unmarshal(mBody, &mm) == nil {
+								authType = mm.AuthorizationType
+								apiKeyReq = mm.APIKeyRequired
+								if a, ok := authMap[mm.AuthorizerID]; ok {
+									if authType == "" || strings.EqualFold(authType, "CUSTOM") {
+										authType = a.Type
+									}
+									authURI = a.AuthorizerURI
+								}
+							}
+						}
 						intBody, intCode := doGet("/restapis/" + apiID + "/resources/" + res.ID + "/methods/" + meth + "/integration")
 						if intCode != http.StatusOK || len(intBody) == 0 {
 							continue
@@ -938,15 +1060,35 @@ func main() {
 						if json.Unmarshal(intBody, &ig) != nil || ig.Type == "" {
 							continue
 						}
+						edgeInteg := &edge.APIGWIntegration{
+							Type:                 strings.ToUpper(ig.Type),
+							URI:                  ig.URI,
+							PayloadFormatVersion: "1.0",
+							StatusCode:           http.StatusOK,
+						}
+						if edgeInteg.Type == "MOCK" {
+							if irBody, irCode := doGet("/restapis/" + apiID + "/resources/" + res.ID + "/methods/" + meth + "/integration/responses/200"); irCode == http.StatusOK {
+								var ir struct {
+									StatusCode        string            `json:"statusCode"`
+									ResponseTemplates map[string]string `json:"responseTemplates"`
+								}
+								if json.Unmarshal(irBody, &ir) == nil {
+									if tpl := ir.ResponseTemplates["application/json"]; tpl != "" {
+										edgeInteg.ResponseBody = tpl
+									}
+									if codeNum, err := strconv.Atoi(ir.StatusCode); err == nil && codeNum > 0 {
+										edgeInteg.StatusCode = codeNum
+									}
+								}
+							}
+						}
 						cfg.Routes = append(cfg.Routes, edge.APIGWRouteDef{
-							Method: strings.ToUpper(meth),
-							Path:   res.Path,
-							Integration: &edge.APIGWIntegration{
-								Type:                 strings.ToUpper(ig.Type),
-								URI:                  ig.URI,
-								PayloadFormatVersion: "1.0",
-								StatusCode:           http.StatusOK,
-							},
+							Method:         strings.ToUpper(meth),
+							Path:           res.Path,
+							Integration:    edgeInteg,
+							AuthorizerType: authType,
+							AuthorizerURI:  authURI,
+							APIKeyRequired: apiKeyReq,
 						})
 					}
 				}
@@ -966,6 +1108,7 @@ func main() {
 			Stages:    make(map[string]bool),
 		}
 		var apiMeta struct {
+			ProtocolType      string `json:"protocolType"`
 			CorsConfiguration *struct {
 				AllowOrigins     []string `json:"allowOrigins"`
 				AllowMethods     []string `json:"allowMethods"`
@@ -975,28 +1118,74 @@ func main() {
 				MaxAge           int      `json:"maxAge"`
 			} `json:"corsConfiguration"`
 		}
-		if json.Unmarshal(apiBody, &apiMeta) == nil && apiMeta.CorsConfiguration != nil {
-			c := apiMeta.CorsConfiguration
-			cfg.CORS = &edge.APIGWCORSConfig{
-				AllowOrigins:     c.AllowOrigins,
-				AllowMethods:     c.AllowMethods,
-				AllowHeaders:     c.AllowHeaders,
-				ExposeHeaders:    c.ExposeHeaders,
-				AllowCredentials: c.AllowCredentials,
-				MaxAge:           c.MaxAge,
+		if json.Unmarshal(apiBody, &apiMeta) == nil {
+			cfg.ProtocolType = apiMeta.ProtocolType
+			if apiMeta.CorsConfiguration != nil {
+				c := apiMeta.CorsConfiguration
+				cfg.CORS = &edge.APIGWCORSConfig{
+					AllowOrigins:     c.AllowOrigins,
+					AllowMethods:     c.AllowMethods,
+					AllowHeaders:     c.AllowHeaders,
+					ExposeHeaders:    c.ExposeHeaders,
+					AllowCredentials: c.AllowCredentials,
+					MaxAge:           c.MaxAge,
+				}
 			}
 		}
 		if stBody, stCode := doGet("/v2/apis/" + apiID + "/stages"); stCode == http.StatusOK {
 			var stList struct {
 				Items []struct {
-					StageName string `json:"stageName"`
+					StageName      string            `json:"stageName"`
+					StageVariables map[string]string `json:"stageVariables"`
 				} `json:"items"`
 			}
 			if json.Unmarshal(stBody, &stList) == nil {
 				for _, st := range stList.Items {
 					if st.StageName != "" {
 						cfg.Stages[st.StageName] = true
+						if len(st.StageVariables) > 0 {
+							if cfg.StageVariables == nil {
+								cfg.StageVariables = map[string]string{}
+							}
+							for k, v := range st.StageVariables {
+								cfg.StageVariables[k] = v
+							}
+						}
 					}
+				}
+			}
+		}
+		v2Auth := map[string]struct {
+			Type        string
+			URI         string
+			JWTIssuer   string
+			JWTAudience []string
+		}{}
+		if aBody, aCode := doGet("/v2/apis/" + apiID + "/authorizers"); aCode == http.StatusOK {
+			var aList struct {
+				Items []struct {
+					AuthorizerID     string `json:"authorizerId"`
+					AuthorizerType   string `json:"authorizerType"`
+					AuthorizerURI    string `json:"authorizerUri"`
+					JWTConfiguration *struct {
+						Issuer   string   `json:"issuer"`
+						Audience []string `json:"audience"`
+					} `json:"jwtConfiguration"`
+				} `json:"items"`
+			}
+			if json.Unmarshal(aBody, &aList) == nil {
+				for _, a := range aList.Items {
+					entry := struct {
+						Type        string
+						URI         string
+						JWTIssuer   string
+						JWTAudience []string
+					}{Type: a.AuthorizerType, URI: a.AuthorizerURI}
+					if a.JWTConfiguration != nil {
+						entry.JWTIssuer = a.JWTConfiguration.Issuer
+						entry.JWTAudience = a.JWTConfiguration.Audience
+					}
+					v2Auth[a.AuthorizerID] = entry
 				}
 			}
 		}
@@ -1028,8 +1217,10 @@ func main() {
 		if rtBody, rtCode := doGet("/v2/apis/" + apiID + "/routes"); rtCode == http.StatusOK {
 			var rtList struct {
 				Items []struct {
-					RouteKey string `json:"routeKey"`
-					Target   string `json:"target"`
+					RouteKey          string `json:"routeKey"`
+					Target            string `json:"target"`
+					AuthorizationType string `json:"authorizationType"`
+					AuthorizerID      string `json:"authorizerId"`
 				} `json:"items"`
 			}
 			if json.Unmarshal(rtBody, &rtList) == nil {
@@ -1047,11 +1238,21 @@ func main() {
 							path = strings.TrimSpace(p)
 						}
 					}
-					cfg.Routes = append(cfg.Routes, edge.APIGWRouteDef{
-						Method:      method,
-						Path:        path,
-						Integration: ig,
-					})
+					def := edge.APIGWRouteDef{
+						Method:         method,
+						Path:           path,
+						Integration:    ig,
+						AuthorizerType: rt.AuthorizationType,
+					}
+					if a, ok := v2Auth[rt.AuthorizerID]; ok {
+						if def.AuthorizerType == "" || strings.EqualFold(def.AuthorizerType, "CUSTOM") {
+							def.AuthorizerType = a.Type
+						}
+						def.AuthorizerURI = a.URI
+						def.JWTIssuer = a.JWTIssuer
+						def.JWTAudience = a.JWTAudience
+					}
+					cfg.Routes = append(cfg.Routes, def)
 				}
 			}
 		}
@@ -1299,6 +1500,11 @@ func main() {
 	gw.AddPostResponseHook(ctDelivery.HandlePostResponse)
 	gw.AddPostResponseHook(sseResourceHook)
 	gw.AddPostResponseHookFull(eventBridge.HandlePostResponse)
+	gw.RegisterService("sqs", eventBridge.SQSRedriveHandler())
+	gw.RegisterService("events", eventBridge.EventBridgeExtrasHandler())
+	gw.RegisterService("kinesis", eventBridge.KinesisConsumersHandler())
+	gw.RegisterService("monitoring", eventBridge.CloudWatchCompositeHandler())
+	gw.RegisterService("logs", eventBridge.LogsInsightsHandler())
 	internalGW.AddPostResponseHook(edgePostHook)
 	internalGW.AddPostResponseHook(ctDelivery.HandlePostResponse)
 	internalGW.AddPostResponseHook(sseResourceHook)
@@ -1357,6 +1563,52 @@ func main() {
 		shipCWLogs(lctx, sid, acct, reg, logGroup, "arena/"+time.Now().UTC().Format("2006-01-02"), message)
 	})
 	ecsSvc.SetLogSink(shipCWLogs)
+	wafAssocSvc.SetOnEvaluate(func(sid, acct, reg, webACLName, ruleName, action string) {
+		metricName := "AllowedRequests"
+		switch strings.ToUpper(action) {
+		case "BLOCK":
+			metricName = "BlockedRequests"
+		case "COUNT":
+			metricName = "CountedRequests"
+		}
+		if gw == nil {
+			return
+		}
+		caller := seedCaller(sid)
+		if caller == nil {
+			return
+		}
+		if reg == "" {
+			reg = "us-east-1"
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"Namespace": "AWS/WAFV2",
+			"MetricData": []map[string]any{{
+				"MetricName": metricName,
+				"Value":      1,
+				"Unit":       "Count",
+				"Dimensions": []map[string]string{
+					{"Name": "WebACL", "Value": webACLName},
+					{"Name": "Rule", "Value": ruleName},
+					{"Name": "Region", "Value": reg},
+				},
+			}},
+		})
+		go func() {
+			req, err := http.NewRequest(http.MethodPost, "/", bytes.NewReader(payload))
+			if err != nil {
+				return
+			}
+			req.Header.Set("X-Amz-Target", "GraniteServiceVersion20100801.PutMetricData")
+			req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+			gateway.SignRequestV4(req, payload, caller.AccessKeyID, caller.SecretAccessKey, reg, "monitoring", time.Now().UTC())
+			rr := httptest.NewRecorder()
+			gw.ServeHTTP(rr, req)
+		}()
+	})
+	rec.SetFlowLogSink(func(lctx context.Context, sid, acct, reg, logGroup, line string) {
+		shipCWLogs(lctx, sid, acct, reg, logGroup, "arena-flowlogs/"+time.Now().UTC().Format("2006-01-02"), line)
+	})
 	go func() {
 		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()
@@ -1456,14 +1708,96 @@ func main() {
 	cloudmapSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })
 	gw.RegisterService("servicediscovery", cloudmapSvc)
 	internalGW.RegisterService("servicediscovery", cloudmapSvc)
+	if ecsSvc != nil {
+		ecsSvc.SetCloudMap(cloudmapSvc)
+	}
 
 	cicdStore := cicd.NewStore(store)
 	ccSvc = cicd.NewCodeCommitService(cicdStore, filepath.Dir(dbPath), "http://127.0.0.1:4566")
 	ccSvc.SetActiveSessionFunc(activeSessionID)
 	cbSvc := cicd.NewCodeBuildService(cicdStore, docker)
 	cdSvc := cicd.NewCodeDeployService(cicdStore)
+	cdSvc.SetDocker(docker)
+	cdSvc.SetEC2Store(ec2Store)
+	cdSvc.SetLambdaInvoker(lambdaInvokeSyncFn)
+	cdSvc.SetLambdaAliasUpdater(func(lctx context.Context, sid, acct, reg, fnName, aliasName, targetVersion string, routingWeights map[string]float64) error {
+		caller := seedCaller(sid)
+		if caller == nil {
+			return fmt.Errorf("no seed caller for session %s", sid)
+		}
+		if acct != "" && acct != caller.AccountID {
+			var err error
+			caller, err = assumeAccountCaller(lctx, sid, acct)
+			if err != nil {
+				return err
+			}
+		}
+		payload := map[string]any{"FunctionVersion": targetVersion}
+		if len(routingWeights) > 0 {
+			payload["RoutingConfig"] = map[string]any{"AdditionalVersionWeights": routingWeights}
+		}
+		raw, _ := json.Marshal(payload)
+		path := fmt.Sprintf("/2015-03-31/functions/%s/aliases/%s", url.PathEscape(fnName), url.PathEscape(aliasName))
+		req, _ := http.NewRequestWithContext(lctx, http.MethodPut, path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		gateway.SignRequestV4(req, raw, caller.AccessKeyID, caller.SecretAccessKey, reg, "lambda", time.Now().UTC())
+		rr := httptest.NewRecorder()
+		gw.ServeHTTP(rr, req)
+		if rr.Code >= 300 {
+			return fmt.Errorf("UpdateAlias failed (%d): %s", rr.Code, strings.TrimSpace(rr.Body.String()))
+		}
+		return nil
+	})
+	cdSvc.SetECSUpdater(func(ectx context.Context, sid, acct, reg, cluster, service, taskDefinition string) error {
+		caller := seedCaller(sid)
+		if caller == nil {
+			return fmt.Errorf("no seed caller for session %s", sid)
+		}
+		if acct != "" && acct != caller.AccountID {
+			var err error
+			caller, err = assumeAccountCaller(ectx, sid, acct)
+			if err != nil {
+				return err
+			}
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"cluster":        cluster,
+			"service":        service,
+			"taskDefinition": taskDefinition,
+		})
+		req, _ := http.NewRequestWithContext(ectx, http.MethodPost, "/", bytes.NewReader(raw))
+		req.Header.Set("X-Amz-Target", "AmazonEC2ContainerServiceV20141113.UpdateService")
+		req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		gateway.SignRequestV4(req, raw, caller.AccessKeyID, caller.SecretAccessKey, reg, "ecs", time.Now().UTC())
+		rr := httptest.NewRecorder()
+		gw.ServeHTTP(rr, req)
+		if rr.Code >= 300 {
+			return fmt.Errorf("ECS UpdateService failed (%d): %s", rr.Code, strings.TrimSpace(rr.Body.String()))
+		}
+		return nil
+	})
 	cpSvc := cicd.NewCodePipelineService(cicdStore, cbSvc, cdSvc)
 	batchSvc := cicd.NewBatchService(cicdStore, docker)
+	batchSvc.SetEC2Store(ec2Store)
+	batchSvc.SetLogSink(shipCWLogs)
+	batchSvc.SetECRAuthFunc(func(sid, acct, reg string) string {
+		if ecrSvc == nil {
+			return ""
+		}
+		return ecrSvc.IssueInternalToken(sid, acct, reg, fmt.Sprintf("arn:aws:iam::%s:role/ArenaAdmin", acct))
+	})
+	batchSvc.SetRoleAssumer(func(actx context.Context, sid, acct, roleARN, sessionName string) (*sts.CallerIdentity, error) {
+		caller := seedCaller(sid)
+		if caller == nil {
+			return nil, fmt.Errorf("no seed caller")
+		}
+		return stsSvc.AssumeRoleInternal(actx, caller, roleARN, sessionName, "", "", 900)
+	})
+	cbSvc.SetLogSink(shipCWLogs)
+	cbSvc.SetCodeCommit(ccSvc)
+	cbSvc.SetGateway(gw, seedCaller)
+	cpSvc.SetCodeCommit(ccSvc)
+	cpSvc.SetGateway(gw, seedCaller)
 	for _, pair := range []struct {
 		name string
 		h    gateway.ServiceHandler
@@ -1478,16 +1812,88 @@ func main() {
 		internalGW.RegisterService(pair.name, pair.h)
 	}
 
+	bedrockSvc := bedrock.NewService(store)
+	bedrockSvc.SetLogSink(shipCWLogs)
+	gw.RegisterService("bedrock", bedrockSvc)
+	gw.RegisterService("bedrock-runtime", bedrockSvc)
+	internalGW.RegisterService("bedrock", bedrockSvc)
+	internalGW.RegisterService("bedrock-runtime", bedrockSvc)
+
+	backupSvc := backup.NewService(store, filepath.Join(filepath.Dir(dbPath), "backups"))
+	backupSvc.SetGateway(gw, seedCaller)
+	dmsSvc := dms.NewService(store)
+	dmsSvc.SetGateway(gw, seedCaller)
+	datasyncSvc := datasync.NewService(store)
+	datasyncSvc.SetGateway(gw, seedCaller)
+	datasyncSvc.SetLogSink(shipCWLogs)
+	transferSvc = transfer.NewService(store)
+	transferSvc.SetGateway(gw, seedCaller)
+	nfwSvc := networkfirewall.NewService(store)
+	nfwSvc.SetLogSink(shipCWLogs)
+	gaSvc = globalaccelerator.NewService(store)
+	gaSvc.SetActiveSessionFunc(activeSessionID)
+	ebSvc = elasticbeanstalk.NewService(store, docker)
+	ebSvc.SetActiveSessionFunc(activeSessionID)
+	scSvc := servicecatalog.NewService(store)
+	scSvc.SetGateway(gw, seedCaller)
+	cfgSvc := configsvc.NewService(store, ec2Store, iamStore)
+	cfgSvc.SetGateway(gw, seedCaller)
+	aaSvc := accessanalyzer.NewService(store, iamStore, orgsStore)
+	hsmSvc := cloudhsmv2.NewService(store, ec2Store)
+	lfSvc := lakeformation.NewService(store)
+	athenaLFCheck := func(lctx context.Context, sid, acct, reg, principalARN, dbName, tableName string) (bool, string) {
+		return lfSvc.EnforceAccess(lctx, sid, acct, reg, principalARN, dbName, tableName, "SELECT")
+	}
+	gw.SetAthenaAccessCheck(athenaLFCheck)
+	internalGW.SetAthenaAccessCheck(athenaLFCheck)
+	for _, pair := range []struct {
+		name string
+		h    gateway.ServiceHandler
+	}{
+		{"backup", backupSvc},
+		{"dms", dmsSvc},
+		{"datasync", datasyncSvc},
+		{"transfer", transferSvc},
+		{"network-firewall", nfwSvc},
+		{"globalaccelerator", gaSvc},
+		{"elasticbeanstalk", ebSvc},
+		{"servicecatalog", scSvc},
+		{"config", cfgSvc},
+		{"accessanalyzer", aaSvc},
+		{"cloudhsmv2", hsmSvc},
+		{"lakeformation", lfSvc},
+	} {
+		gw.RegisterService(pair.name, pair.h)
+		internalGW.RegisterService(pair.name, pair.h)
+	}
+
 	hdStore := heavydata.NewStore(store)
 	mskSvc = heavydata.NewMSKService(hdStore, docker, ec2Store)
+	mskSvc.SetReconciler(rec)
 	mskSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })
 	mqSvc = heavydata.NewMQService(hdStore, docker, ec2Store)
+	mqSvc.SetReconciler(rec)
 	mqSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })
 	osSvc = heavydata.NewOpenSearchService(hdStore)
+	osSvc.SetActiveSessionFunc(activeSessionID)
 	appsyncSvc = heavydata.NewAppSyncService(hdStore)
 	appsyncSvc.SetActiveSessionFunc(activeSessionID)
 	appsyncSvc.SetLambdaInvoker(lambdaInvokeSyncFn)
+	appsyncSvc.SetGateway(gw, seedCaller)
 	sesInbox = heavydata.NewSESInbox(hdStore)
+	sesInbox.SetActiveSessionFunc(activeSessionID)
+	smtpAddr := envOr("ARENA_SMTP_ADDR", ":1025")
+	if smtpSrv, err := sesInbox.StartSMTP(smtpAddr, func() string {
+		if sess := sm.Active(); sess != nil {
+			return sess.AccountID
+		}
+		return "111111111111"
+	}); err == nil {
+		log.Printf("SES SMTP listener listening on %s", smtpSrv.Addr())
+		defer func() { _ = smtpSrv.Close() }()
+	} else {
+		log.Printf("SES SMTP listener skipped on %s: %v", smtpAddr, err)
+	}
 	for _, pair := range []struct {
 		name string
 		h    gateway.ServiceHandler
@@ -1506,11 +1912,47 @@ func main() {
 	extraStore := extraservices.NewStore(store)
 	ssoOIDCSvc := extraservices.NewSSOOIDCService(extraStore)
 	extraSvc := extraservices.NewService(extraStore)
+	route53Svc.SetPrivateCAIssuer(extraSvc.IssueLeafForACM)
+	gw.RegisterService("acm", route53Svc.ACMHandler())
+	cogIDP := cognito.NewIdentityService(store)
+	cogIDP.SetRoleAssumer(func(actx context.Context, sid, acct, roleARN, sessionName string) (*sts.CallerIdentity, error) {
+		caller := seedCaller(sid)
+		if caller == nil {
+			return nil, fmt.Errorf("no seed caller")
+		}
+		return stsSvc.AssumeRoleInternal(actx, caller, roleARN, sessionName, "", "", 3600)
+	})
+	xraySvc := observability.NewXRayService(store)
+	lambdaSvc.SetTraceSink(xraySvc.RecordSegment)
+	glueSvc := glue.NewService(store, docker)
+	glueSvc.SetGateway(gw, seedCaller)
+	iotSvc = iot.NewService(store)
+	iotSvc.SetActiveSessionFunc(activeSessionID)
+	iotSvc.SetGateway(gw, seedCaller)
+	mqttAddr := envOr("ARENA_MQTT_ADDR", ":1883")
+	if bound, err := iotSvc.Broker().Start(mqttAddr); err != nil {
+		log.Printf("iot mqtt broker warning (%s): %v", mqttAddr, err)
+	} else {
+		iotSvc.SetEndpoint(bound.String())
+		log.Printf("iot mqtt broker listening on %s", bound.String())
+		defer iotSvc.Broker().Close()
+	}
+	appconfigSvc := appconfig.NewService(store)
+	avpSvc := avp.NewService(store)
 	for _, pair := range []struct {
 		name string
 		h    gateway.ServiceHandler
 	}{
 		{"guardduty", gdSvc},
+		{"xray", xraySvc},
+		{"cognito-identity", cogIDP},
+		{"glue", glueSvc},
+		{"iot", iotSvc},
+		{"iotdata", iotSvc},
+		{"iot-data", iotSvc},
+		{"appconfig", appconfigSvc},
+		{"appconfigdata", appconfigSvc},
+		{"verifiedpermissions", avpSvc},
 		{"sso-oidc", ssoOIDCSvc},
 		{"portal.sso", ssoOIDCSvc},
 		{"acm-pca", extraSvc},
@@ -1522,12 +1964,25 @@ func main() {
 		if sesInbox != nil && service == "ses" && (op == "SendEmail" || op == "SendRawEmail") && status >= 200 && status < 300 {
 			sesInbox.CaptureFromRequest(r.Context(), sessID, acctID, region, reqBody)
 		}
-		if gdSvc != nil && (service == "iam" || service == "sts") {
+		if gdSvc != nil && (service == "iam" || service == "sts" || service == "s3" || service == "kms" || service == "secretsmanager" || service == "cloudtrail") {
 			principal := ""
-			if c := seedCaller(sessID); c != nil {
-				principal = c.PrincipalARN
+			if ak, _, _, _, _, err := gateway.ParseSigV4(r); err == nil && ak != "" {
+				if c, ok := stsSvc.ResolveAccessKey(ak); ok && c != nil {
+					principal = c.PrincipalARN
+				}
+			}
+			if principal == "" {
+				if c := seedCaller(sessID); c != nil {
+					principal = c.PrincipalARN
+				}
 			}
 			gdSvc.AnalyzeAuditEvent(r.Context(), sessID, acctID, region, principal, service, op, status < 400)
+		}
+		if xraySvc != nil && (service == "apigateway" || service == "states" || service == "dynamodb") {
+			now := time.Now().UTC()
+			tid, _ := lambda.GenerateXRayTraceHeader(now)
+			seg := lambda.BuildXRaySegmentJSON(service+"."+op, tid, now, now, status >= 500)
+			xraySvc.RecordSegment(r.Context(), sessID, acctID, region, seg)
 		}
 	}
 	gw.AddPostResponseHook(b6Hook)
@@ -1727,6 +2182,12 @@ func main() {
 		if eksSvc != nil {
 			_ = eksSvc.PauseSession(pctx, sid)
 		}
+		if mqSvc != nil {
+			_ = mqSvc.PauseSession(pctx, sid)
+		}
+		if mskSvc != nil {
+			_ = mskSvc.PauseSession(pctx, sid)
+		}
 		if err := emu.PauseSession(pctx, sid); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -1798,6 +2259,12 @@ func main() {
 			eksSvc.ClearStopped(sid)
 			_ = eksSvc.ResumeSession(rctx, sid)
 		}
+		if mqSvc != nil {
+			_ = mqSvc.ResumeSession(rctx, sid)
+		}
+		if mskSvc != nil {
+			_ = mskSvc.ResumeSession(rctx, sid)
+		}
 		lambdaPool.ClearStopped(sid)
 		lambdaSvc.ClearStopped(sid)
 		if lambdaPoller != nil {
@@ -1844,6 +2311,24 @@ func main() {
 		r53Prober.Stop(sid)
 		if ecsSvc != nil {
 			_ = ecsSvc.StopSession(bctx, sid)
+		}
+		if mqSvc != nil {
+			_ = mqSvc.StopSession(bctx, sid)
+		}
+		if mskSvc != nil {
+			_ = mskSvc.StopSession(bctx, sid)
+		}
+		if transferSvc != nil {
+			_ = transferSvc.StopSession(bctx, sid)
+		}
+		if ebSvc != nil {
+			_ = ebSvc.StopSession(bctx, sid)
+		}
+		if iotSvc != nil {
+			iotSvc.StopSession(sid)
+		}
+		if osSvc != nil {
+			osSvc.StopSession(sid)
 		}
 		_ = tcpProxies.StopSession(bctx, sid)
 		if nlb := elbv2Svc.NLBListeners(); nlb != nil {
@@ -2045,6 +2530,14 @@ func main() {
 		if idx := strings.IndexByte(host, ':'); idx >= 0 {
 			host = host[:idx]
 		}
+		if !strings.HasSuffix(host, ".localhost") && host != "localhost" && route53Svc != nil {
+			if sess := sm.Active(); sess != nil {
+				if targetHost, ok := route53Svc.ResolveCustomDomainTarget(r.Context(), sess.ID, host); ok {
+					host = targetHost
+					r.Host = targetHost
+				}
+			}
+		}
 		switch {
 		case strings.HasSuffix(host, ".console.localhost"):
 			if strings.HasPrefix(r.URL.Path, "/api/console/") {
@@ -2068,6 +2561,10 @@ func main() {
 			if strings.HasPrefix(r.URL.Path, "/ws/terminal/ecs/") {
 				taskID := strings.TrimPrefix(r.URL.Path, "/ws/terminal/ecs/")
 				termHandler.ServeECSExec(w, r, taskID)
+				return
+			}
+			if r.URL.Path == "/ws/iot/mqtt" && iotSvc != nil {
+				iotSvc.Broker().ServeWS(w, r)
 				return
 			}
 			consoleSPA.ServeHTTP(w, r)
@@ -2098,6 +2595,7 @@ func main() {
 				Headers:  r.Header,
 				SourceIP: r.RemoteAddr,
 				Cookies:  r.Cookies(),
+				External: r.Header.Get("X-Arena-VPC-Internal") != "1",
 			})
 			if !res.Matched {
 				http.Error(w, "load balancer not found", http.StatusNotFound)
@@ -2202,6 +2700,10 @@ func main() {
 			appsyncSvc.ServeGraphQL(w, r)
 		case strings.HasSuffix(host, ".opensearch.ingress.localhost") && osSvc != nil:
 			osSvc.ServeOpenSearch(w, r)
+		case strings.HasSuffix(host, ".ga.ingress.localhost") && gaSvc != nil:
+			gaSvc.ServeGA(w, r)
+		case strings.HasSuffix(host, ".eb.ingress.localhost") && ebSvc != nil:
+			ebSvc.ServeEB(w, r)
 		case strings.HasSuffix(host, ".ingress.localhost"):
 			sess := sm.Active()
 			if sess == nil {
@@ -2290,6 +2792,8 @@ func main() {
 		"*.lambda-url.ingress.localhost",
 		"*.appsync.ingress.localhost",
 		"*.opensearch.ingress.localhost",
+		"*.ga.ingress.localhost",
+		"*.eb.ingress.localhost",
 	}
 	ingressTLSConfig := &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -2303,6 +2807,9 @@ func main() {
 			if sess := sm.Active(); sess != nil {
 				sessID = sess.ID
 				if route53Svc != nil {
+					if cert, ok := route53Svc.GetIssuedTLSCertificate(sess.ID, sni); ok {
+						return cert, nil
+					}
 					acmDomains = route53Svc.IssuedCertDomains(sess.ID)
 				}
 			}
@@ -2351,8 +2858,15 @@ func main() {
 		},
 	}
 
-	gwSrv := &http.Server{Addr: ":4566", Handler: gw, ReadHeaderTimeout: 10 * time.Second}
-	gwTLSSrv := &http.Server{Addr: tlsAddr, Handler: gw, ReadHeaderTimeout: 10 * time.Second}
+	gwHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/git/") && ccSvc != nil {
+			ccSvc.GitHTTPHandler().ServeHTTP(w, r)
+			return
+		}
+		gw.ServeHTTP(w, r)
+	})
+	gwSrv := &http.Server{Addr: ":4566", Handler: gwHandler, ReadHeaderTimeout: 10 * time.Second}
+	gwTLSSrv := &http.Server{Addr: tlsAddr, Handler: gwHandler, ReadHeaderTimeout: 10 * time.Second}
 	internalSrv := &http.Server{Addr: ":4568", Handler: internalMux, ReadHeaderTimeout: 10 * time.Second}
 	imdsHTTPSrv := &http.Server{Addr: ":4569", Handler: imdsSrv, ReadHeaderTimeout: 10 * time.Second}
 	ecrHTTPSrv := &http.Server{Addr: ":5000", Handler: ecrSvc.RegistryHandler(), ReadHeaderTimeout: 10 * time.Second}

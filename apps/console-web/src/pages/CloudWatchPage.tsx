@@ -117,6 +117,20 @@ export function CloudWatchPage() {
   });
   const [deleteLgsModal, setDeleteLgsModal] = useState<Array<{ logGroupName?: string }> | null>(null);
   const [deleteAlarmsModal, setDeleteAlarmsModal] = useState<CWAlarm[] | null>(null);
+  const [compOpen, setCompOpen] = useState(false);
+  const [compName, setCompName] = useState("");
+  const [compRule, setCompRule] = useState('ALARM("high-cpu") AND ALARM("high-mem")');
+  const [compAction, setCompAction] = useState("");
+  const compAlarmsQ = useQuery({
+    queryKey: ["cw-composite-alarms", activeRegion],
+    queryFn: () =>
+      awsCloudWatchJson<{ CompositeAlarms?: Array<{ AlarmName: string; AlarmRule: string; StateValue: string; StateReason?: string }> }>(
+        "DescribeAlarms",
+        { AlarmTypes: ["CompositeAlarm"] },
+        activeRegion,
+      ),
+    enabled: view === "alarms",
+  });
   const [deleteDashModal, setDeleteDashModal] = useState<CWDashboardEntry[] | null>(null);
   const alarmSelectRef = useRef<((items: readonly CWAlarm[]) => void) | null>(null);
   const dashSelectRef = useRef<((items: readonly CWDashboardEntry[]) => void) | null>(null);
@@ -744,6 +758,7 @@ export function CloudWatchPage() {
                   >
                     Actions
                   </ButtonDropdown>
+                  <Button onClick={() => { setCompName(""); setCompOpen(true); }}>Create composite alarm</Button>
                   <Button variant="primary" onClick={() => setAlarmOpen(true)}>Create alarm</Button>
                 </SpaceBetween>
               }
@@ -752,6 +767,84 @@ export function CloudWatchPage() {
             </Header>
           }
         />
+        {(compAlarmsQ.data?.CompositeAlarms?.length ?? 0) > 0 && (
+          <Container header={<Header variant="h2" counter={`(${compAlarmsQ.data?.CompositeAlarms?.length ?? 0})`}>Composite alarms</Header>}>
+            <Table
+              variant="embedded"
+              items={compAlarmsQ.data?.CompositeAlarms ?? []}
+              trackBy="AlarmName"
+              columnDefinitions={[
+                { id: "name", header: "Alarm name", cell: (c) => c.AlarmName },
+                { id: "st", header: "State", cell: (c) => <StatusIndicator type={alarmStatusType(c.StateValue)}>{c.StateValue}</StatusIndicator> },
+                { id: "rule", header: "Rule expression", cell: (c) => <span className="aws-mono">{c.AlarmRule}</span> },
+                {
+                  id: "rm",
+                  header: "Action",
+                  cell: (c) => (
+                    <Button
+                      variant="inline-link"
+                      disabled={busy}
+                      onClick={() =>
+                        run(`Deleted composite alarm ${c.AlarmName}`, async () => {
+                          await awsCloudWatchJson("DeleteAlarms", { AlarmNames: [c.AlarmName] }, activeRegion);
+                          await compAlarmsQ.refetch();
+                        })
+                      }
+                    >
+                      Delete
+                    </Button>
+                  ),
+                },
+              ]}
+            />
+          </Container>
+        )}
+        <Modal
+          visible={compOpen}
+          onDismiss={() => setCompOpen(false)}
+          header="Create composite alarm"
+          footer={
+            <Box float="right">
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button onClick={() => setCompOpen(false)}>Cancel</Button>
+                <Button
+                  variant="primary"
+                  loading={busy}
+                  disabled={!compName.trim() || !compRule.trim()}
+                  onClick={() =>
+                    void run(`Created composite alarm ${compName.trim()}`, async () => {
+                      await awsCloudWatchJson(
+                        "PutCompositeAlarm",
+                        {
+                          AlarmName: compName.trim(),
+                          AlarmRule: compRule.trim(),
+                          ...(compAction.trim() ? { AlarmActions: [compAction.trim()] } : {}),
+                        },
+                        activeRegion,
+                      );
+                      setCompOpen(false);
+                      await compAlarmsQ.refetch();
+                    })
+                  }
+                >
+                  Save composite alarm
+                </Button>
+              </SpaceBetween>
+            </Box>
+          }
+        >
+          <SpaceBetween size="m">
+            <FormField label="Composite alarm name">
+              <Input value={compName} onChange={({ detail }) => setCompName(detail.value)} placeholder="prod-health-composite" />
+            </FormField>
+            <FormField label="Alarm rule expression" description='Example: ALARM("cpu-high") AND ALARM("mem-high")'>
+              <Input value={compRule} onChange={({ detail }) => setCompRule(detail.value)} />
+            </FormField>
+            <FormField label="Alarm action ARN (optional)">
+              <Input value={compAction} onChange={({ detail }) => setCompAction(detail.value)} placeholder="arn:aws:sns:us-east-1:..." />
+            </FormField>
+          </SpaceBetween>
+        </Modal>
         <AwsConfirmDeleteModal
           visible={deleteAlarmsModal !== null}
           title={`Delete alarm${(deleteAlarmsModal?.length ?? 0) === 1 ? "" : "s"}`}

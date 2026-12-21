@@ -38,7 +38,19 @@ interface BackupJobRow {
   BackupJobId: string;
   BackupVaultName?: string;
   ResourceArn?: string;
+  ResourceType?: string;
+  BackupSizeInBytes?: number;
   State?: string;
+}
+
+interface RestoreJobRow {
+  RestoreJobId: string;
+  RecoveryPointArn?: string;
+  ResourceType?: string;
+  CreatedResourceArn?: string;
+  Status?: string;
+  StatusMessage?: string;
+  BackupSizeInBytes?: number;
 }
 
 function jobStatusType(s?: string): "success" | "error" | "in-progress" | "pending" {
@@ -58,6 +70,11 @@ export function BackupPage() {
   const q = useQuery({
     queryKey: ["backup-overview", activeRegion],
     queryFn: () => fetchBackupOverview(activeRegion),
+  });
+  const restoreQ = useQuery({
+    queryKey: ["backup-restore-jobs", activeRegion],
+    queryFn: () => awsRest<{ RestoreJobs?: RestoreJobRow[] }>("backup", "ListRestoreJobs", "GET", "/restore-jobs", { region: activeRegion, parseJson: true }),
+    enabled: view === "jobs",
   });
   const iamQ = useQuery({
     queryKey: ["iam-roles"],
@@ -236,6 +253,9 @@ export function BackupPage() {
   const [jobVault, setJobVault] = useState("");
   const [jobRes, setJobRes] = useState("");
   const [jobRole, setJobRole] = useState("");
+  const [restoreTarget, setRestoreTarget] = useState<{ rpArn: string; resourceType?: string } | null>(null);
+  const [restoreDest, setRestoreDest] = useState("");
+  const [restoreRole, setRestoreRole] = useState("");
   const [busy, setBusy] = useState(false);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["backup-overview"] });
@@ -271,13 +291,26 @@ export function BackupPage() {
                   id: "actions",
                   header: "Actions",
                   cell: (r) => (
-                    <Button
-                      variant="inline-link"
-                      disabled={busy}
-                      onClick={() => handleDeleteRP(selectedVault.BackupVaultName, r.RecoveryPointArn)}
-                    >
-                      Delete
-                    </Button>
+                    <SpaceBetween direction="horizontal" size="xs">
+                      <Button
+                        variant="inline-link"
+                        disabled={busy}
+                        onClick={() => {
+                          setRestoreTarget({ rpArn: r.RecoveryPointArn, resourceType: (r as { ResourceType?: string }).ResourceType });
+                          setRestoreDest("");
+                          setRestoreRole(roles[0]?.arn ?? "");
+                        }}
+                      >
+                        Restore
+                      </Button>
+                      <Button
+                        variant="inline-link"
+                        disabled={busy}
+                        onClick={() => handleDeleteRP(selectedVault.BackupVaultName, r.RecoveryPointArn)}
+                      >
+                        Delete
+                      </Button>
+                    </SpaceBetween>
                   ),
                 },
               ]}
@@ -675,39 +708,113 @@ export function BackupPage() {
       )}
 
       {view === "jobs" && (
-        <Table<BackupJobRow>
-          {...jCol.tableProps}
-          stickyHeader={false}
-          header={
-            <Header
-              variant="h1"
-              counter={jCol.headerCounter}
-              info={<AwsInfoLink service="backup" view="jobs" />}
-              actions={
-                <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => refresh()} />
-                  <Button
-                    variant="primary"
-                    onClick={() => {
-                      setJobVault(vaults[0]?.BackupVaultName ?? "");
-                      setJobRes("");
-                      setJobRole(roles[0]?.arn ?? "");
-                      setJobOpen(true);
-                    }}
-                  >
-                    Create on-demand backup
-                  </Button>
-                </SpaceBetween>
-              }
-            >
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-                <ServiceIcon id="backup" size="md" />
-                Backup jobs
-              </span>
-            </Header>
-          }
-        />
+        <SpaceBetween size="l">
+          <Table<BackupJobRow>
+            {...jCol.tableProps}
+            stickyHeader={false}
+            header={
+              <Header
+                variant="h1"
+                counter={jCol.headerCounter}
+                info={<AwsInfoLink service="backup" view="jobs" />}
+                actions={
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Button iconName="refresh" onClick={() => { void refresh(); void restoreQ.refetch(); }} />
+                    <Button
+                      variant="primary"
+                      onClick={() => {
+                        setJobVault(vaults[0]?.BackupVaultName ?? "");
+                        setJobRes("");
+                        setJobRole(roles[0]?.arn ?? "");
+                        setJobOpen(true);
+                      }}
+                    >
+                      Create on-demand backup
+                    </Button>
+                  </SpaceBetween>
+                }
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+                  <ServiceIcon id="backup" size="md" />
+                  Backup jobs
+                </span>
+              </Header>
+            }
+          />
+          <Table<RestoreJobRow>
+            items={restoreQ.data?.RestoreJobs ?? []}
+            loading={restoreQ.isLoading}
+            header={<Header variant="h2" counter={`(${restoreQ.data?.RestoreJobs?.length ?? 0})`}>Restore jobs</Header>}
+            columnDefinitions={[
+              { id: "id", header: "Restore job ID", cell: (r) => <AwsCopyableValue value={r.RestoreJobId} copyLabel="Restore job ID" /> },
+              { id: "type", header: "Resource type", cell: (r) => r.ResourceType || "—" },
+              { id: "status", header: "Status", cell: (r) => <StatusIndicator type={r.Status === "COMPLETED" ? "success" : r.Status === "FAILED" ? "error" : "in-progress"}>{r.Status || "COMPLETED"}</StatusIndicator> },
+              { id: "created", header: "Created resource", cell: (r) => <AwsCopyableValue value={r.CreatedResourceArn} copyLabel="ARN" /> },
+              { id: "size", header: "Size (bytes)", cell: (r) => r.BackupSizeInBytes ?? "—" },
+            ]}
+            empty={<Box color="text-body-secondary">No restore jobs yet. Restore any recovery point from a backup vault.</Box>}
+          />
+        </SpaceBetween>
       )}
+
+      <Modal
+        visible={restoreTarget !== null}
+        onDismiss={() => setRestoreTarget(null)}
+        header="Restore recovery point"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button variant="link" onClick={() => setRestoreTarget(null)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={async () => {
+                  if (!restoreTarget) return;
+                  setBusy(true);
+                  try {
+                    const meta: Record<string, string> = {};
+                    if (restoreDest.trim()) {
+                      if (restoreTarget.resourceType === "S3") meta.DestinationBucketName = restoreDest.trim();
+                      else if (restoreTarget.resourceType === "DynamoDB") meta.TargetTableName = restoreDest.trim();
+                      else if (restoreTarget.resourceType === "RDS") meta.DBInstanceIdentifier = restoreDest.trim();
+                    }
+                    await awsRest("backup", "StartRestoreJob", "PUT", "/restore-jobs", {
+                      region: activeRegion,
+                      body: { RecoveryPointArn: restoreTarget.rpArn, Metadata: meta, IamRoleArn: restoreRole || undefined, ResourceType: restoreTarget.resourceType },
+                      parseJson: true,
+                    });
+                    notifySuccess("Started restore job");
+                    setRestoreTarget(null);
+                    await qc.invalidateQueries({ queryKey: ["backup-restore-jobs"] });
+                  } catch (e) {
+                    notifyError("StartRestoreJob failed", (e as Error).message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Restore backup
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Recovery point ARN">
+            <AwsCopyableValue value={restoreTarget?.rpArn} copyLabel="ARN" />
+          </FormField>
+          <FormField label={restoreTarget?.resourceType === "S3" ? "Target bucket name (optional)" : restoreTarget?.resourceType === "DynamoDB" ? "Target table name (optional)" : "Target DB identifier (optional)"}>
+            <Input value={restoreDest} onChange={({ detail }) => setRestoreDest(detail.value)} placeholder="Leave blank to restore in-place / default name" />
+          </FormField>
+          <FormField label="IAM role">
+            <Select
+              selectedOption={restoreRole ? { value: restoreRole, label: restoreRole } : null}
+              onChange={({ detail }) => setRestoreRole(detail.selectedOption.value || "")}
+              options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
+            />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
 
       <Modal
         visible={selOpen}

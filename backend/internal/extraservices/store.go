@@ -95,6 +95,30 @@ func ListTyped[T any](ctx context.Context, s *Store, sid, acct, reg, kind string
 	return out, rows.Err()
 }
 
+// ListAllBySession lists all records of kind across all accounts and regions in sid.
+func ListAllBySession[T any](ctx context.Context, s *Store, sid, kind string) ([]T, error) {
+	rows, err := s.db.ReadDB().QueryContext(ctx, `
+		SELECT data_json FROM extra_services_resources
+		WHERE session_id=? AND kind=?
+		ORDER BY id`, sid, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]T, 0)
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var item T
+		if json.Unmarshal([]byte(raw), &item) == nil {
+			out = append(out, item)
+		}
+	}
+	return out, rows.Err()
+}
+
 func randHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)

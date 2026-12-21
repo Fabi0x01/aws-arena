@@ -280,6 +280,7 @@ func (h *Handler) registerM14Routes() {
 		out["work_groups"] = wgs
 		out["named_queries"] = named
 		out["query_executions"] = execs
+		out["engine"] = "duckdb"
 		writeJSON(w, http.StatusOK, out)
 	})
 

@@ -4,8 +4,8 @@ import Button from "@cloudscape-design/components/button";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
-import Input from "@cloudscape-design/components/input";
 import Modal from "@cloudscape-design/components/modal";
+import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
@@ -134,6 +134,7 @@ export function CodeArtifactPage() {
 
   const getToken = async () => {
     const d = repoCol.selectedItems[0]?.domainName || domCol.selectedItems[0]?.name || domains[0]?.name;
+    const repo = repoCol.selectedItems[0]?.name || repos[0]?.name || "<repo>";
     if (!d) return;
     try {
       const res = await awsRest<{ authorizationToken?: string }>(
@@ -141,8 +142,36 @@ export function CodeArtifactPage() {
         { region: activeRegion, body: {}, parseJson: true },
       );
       const tok = res.authorizationToken || "";
+      let npmEp = `http://127.0.0.1:4566/codeartifact/npm/${d}/${repo}/`;
+      let pypiEp = `http://127.0.0.1:4566/codeartifact/pypi/${d}/${repo}/`;
+      let mavenEp = `http://127.0.0.1:4566/codeartifact/maven/${d}/${repo}/`;
+      if (repo !== "<repo>") {
+        try {
+          const ep = await awsRest<{ repositoryEndpoint?: string }>(
+            "codeartifact", "GetRepositoryEndpoint", "POST",
+            `/v1/repository/endpoint?domain=${encodeURIComponent(d)}&repository=${encodeURIComponent(repo)}&format=npm`,
+            { region: activeRegion, body: {}, parseJson: true },
+          );
+          if (ep.repositoryEndpoint) npmEp = ep.repositoryEndpoint;
+        } catch {
+          // keep default endpoint hint
+        }
+      }
       setAuthTokenModal(
-        `# npm\nnpm config set registry http://127.0.0.1:4566/codeartifact/npm/${d}/${repoCol.selectedItems[0]?.name || "<repo>"}/\nnpm config set //127.0.0.1:4566/codeartifact/npm/${d}/${repoCol.selectedItems[0]?.name || "<repo>"}/:_authToken=${tok}\n\n# Token\n${tok}`,
+        [
+          `# npm`,
+          `npm config set registry ${npmEp}`,
+          `npm config set ${npmEp.replace(/^https?:/, "")}:_authToken=${tok}`,
+          ``,
+          `# pip / twine`,
+          `pip config set global.index-url ${pypiEp.replace("http://", `http://aws:${tok}@`)}simple/`,
+          ``,
+          `# Maven (settings.xml)`,
+          `# Server URL: ${mavenEp}  Username: aws  Password: ${tok}`,
+          ``,
+          `# Raw Authorization Token`,
+          tok,
+        ].join("\n"),
       );
     } catch (e) {
       notifyError("GetAuthorizationToken failed", errMsg(e));
@@ -154,10 +183,12 @@ export function CodeArtifactPage() {
       <AwsCreatePage
         title={`Create CodeArtifact ${view === "domains" ? "domain" : "repository"}`}
         description="Provision an artifact registry domain or repository backed by Floci."
-        breadcrumbs={[{ text: "CodeArtifact", href: "#codeartifact/domains" }, { text: view, href: `#codeartifact/${view}` }, { text: "Create", href: `#codeartifact/${view}` }]}
-        submitText="Create"
-        submitting={busy}
-        disableSubmit={!nameInput.trim()}
+        service="codeartifact"
+        view={view}
+        iconId="codeartifact"
+        submitLabel={view === "domains" ? "Create domain" : "Create repository"}
+        loading={busy}
+        submitDisabled={!nameInput.trim()}
         onCancel={() => setCreateOpen(false)}
         onSubmit={handleCreate}
       >
@@ -208,8 +239,22 @@ export function CodeArtifactPage() {
         <SpaceBetween size="m">
           <Container header={<Header variant="h2">Filter</Header>}>
             <SpaceBetween direction="horizontal" size="m">
-              <FormField label="Domain"><Input value={effDomain} onChange={({ detail }) => setPkgDomain(detail.value)} /></FormField>
-              <FormField label="Repository"><Input value={effRepo} onChange={({ detail }) => setPkgRepo(detail.value)} /></FormField>
+              <FormField label="Domain">
+                <Select
+                  selectedOption={effDomain ? { value: effDomain, label: effDomain } : null}
+                  onChange={({ detail }) => setPkgDomain(detail.selectedOption.value || "")}
+                  options={domains.map((d) => ({ value: d.name || "", label: d.name || "" }))}
+                  placeholder="Select domain"
+                />
+              </FormField>
+              <FormField label="Repository">
+                <Select
+                  selectedOption={effRepo ? { value: effRepo, label: effRepo } : null}
+                  onChange={({ detail }) => setPkgRepo(detail.selectedOption.value || "")}
+                  options={repos.filter((r) => !effDomain || r.domainName === effDomain).map((r) => ({ value: r.name || "", label: r.name || "" }))}
+                  placeholder="Select repository"
+                />
+              </FormField>
             </SpaceBetween>
           </Container>
           <Table {...pkgCol.tableProps} header={<Header variant="h2" counter={`(${pkgs.length})`}>Packages</Header>} loading={pkgsQ.isLoading} />

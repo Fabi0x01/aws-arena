@@ -82,6 +82,22 @@ func TestRedshiftClusterDataAPIAndCopyUnload(t *testing.T) {
 		t.Fatalf("unexpected UNLOAD S3 object: %q", string(s3Objects["out/users.psv"]))
 	}
 
+	// ListTables
+	ltCode, ltRes := callData("ListTables", map[string]string{"ClusterIdentifier": "dw1", "Database": "analytics"})
+	if ltCode != 200 || ltRes["Tables"] == nil {
+		t.Fatalf("ListTables failed: %d %v", ltCode, ltRes)
+	}
+
+	// Snapshot + RestoreFromClusterSnapshot
+	snCode, _ := callRS("CreateClusterSnapshot", url.Values{"SnapshotIdentifier": {"dw1-snap"}, "ClusterIdentifier": {"dw1"}})
+	if snCode != 200 {
+		t.Fatalf("CreateClusterSnapshot failed: %d", snCode)
+	}
+	rsCode, rsXML := callRS("RestoreFromClusterSnapshot", url.Values{"ClusterIdentifier": {"dw1-restored"}, "SnapshotIdentifier": {"dw1-snap"}})
+	if rsCode != 200 || !strings.Contains(rsXML, "dw1-restored") {
+		t.Fatalf("RestoreFromClusterSnapshot failed: %d %s", rsCode, rsXML)
+	}
+
 	// Pause / Resume
 	code, pXML := callRS("PauseCluster", url.Values{"ClusterIdentifier": {"dw1"}})
 	if code != 200 || !strings.Contains(pXML, "<ClusterStatus>paused</ClusterStatus>") {

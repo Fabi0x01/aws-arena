@@ -146,3 +146,27 @@ func TestCodeArtifactUnsignedPassthrough(t *testing.T) {
 		t.Fatalf("unexpected body: %s", rr.Body.String())
 	}
 }
+
+func TestExtractS3ExtAndDynamoDBARNs(t *testing.T) {
+	if got := extractS3ExtARNs("s3vectors", "us-east-1", "/CreateIndex", []byte(`{"vectorBucketName":"rag","indexName":"docs"}`)); len(got) != 1 || got[0] != "arn:aws:s3vectors:us-east-1:*:bucket/rag/index/docs" {
+		t.Fatalf("s3vectors ARN mismatch: %v", got)
+	}
+	if got := extractS3ExtARNs("s3tables", "us-east-1", "/tables/analytics-tb", nil); len(got) != 1 || got[0] != "arn:aws:s3tables:us-east-1:*:bucket/analytics-tb" {
+		t.Fatalf("s3tables ARN mismatch: %v", got)
+	}
+	pBatch := &ParsedRequest{Service: "dynamodb", Operation: "BatchGetItem", Region: "us-east-1"}
+	extractJSONPayloadARNs(pBatch, "dynamodb", "us-east-1", map[string]any{"RequestItems": map[string]any{"Orders": map[string]any{}, "Users": map[string]any{}}})
+	if len(pBatch.ResourceARNs) != 2 {
+		t.Fatalf("expected 2 DynamoDB BatchGetItem ARNs, got %v", pBatch.ResourceARNs)
+	}
+	pTx := &ParsedRequest{Service: "dynamodb", Operation: "TransactWriteItems", Region: "us-east-1"}
+	extractJSONPayloadARNs(pTx, "dynamodb", "us-east-1", map[string]any{"TransactItems": []any{map[string]any{"Put": map[string]any{"TableName": "Ledger"}}}})
+	if len(pTx.ResourceARNs) != 1 || pTx.ResourceARNs[0] != "arn:aws:dynamodb:us-east-1:*:table/Ledger" {
+		t.Fatalf("expected DynamoDB TransactWriteItems ARN, got %v", pTx.ResourceARNs)
+	}
+	pRest := &ParsedRequest{Service: "dynamodb", Operation: "RestoreTableFromBackup", Region: "us-east-1"}
+	extractJSONPayloadARNs(pRest, "dynamodb", "us-east-1", map[string]any{"TargetTableName": "OrdersRestored"})
+	if len(pRest.ResourceARNs) != 1 || pRest.ResourceARNs[0] != "arn:aws:dynamodb:us-east-1:*:table/OrdersRestored" {
+		t.Fatalf("expected DynamoDB RestoreTableFromBackup ARN, got %v", pRest.ResourceARNs)
+	}
+}

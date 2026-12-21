@@ -67,6 +67,15 @@ type ScalingActivity struct {
 	StartTime   string `json:"start_time"`
 }
 
+type ScheduledAction struct {
+	ScheduledActionName string `json:"scheduled_action_name"`
+	Recurrence          string `json:"recurrence,omitempty"`
+	StartTime           string `json:"start_time,omitempty"`
+	MinSize             int    `json:"min_size"`
+	MaxSize             int    `json:"max_size"`
+	DesiredCapacity     int    `json:"desired_capacity"`
+}
+
 type Group struct {
 	Name                   string            `json:"name"`
 	ARN                    string            `json:"arn"`
@@ -86,6 +95,9 @@ type Group struct {
 	HealthCheckGracePeriod int               `json:"health_check_grace_period"`
 	InstanceIDs            []string          `json:"instance_ids,omitempty"`
 	UnhealthyInstances     map[string]bool   `json:"unhealthy_instances,omitempty"`
+	ProtectedInstances     map[string]bool   `json:"protected_instances,omitempty"`
+	SuspendedProcesses     []string          `json:"suspended_processes,omitempty"`
+	ScheduledActions       []ScheduledAction `json:"scheduled_actions,omitempty"`
 	Policies               []ScalingPolicy   `json:"policies,omitempty"`
 	Activities             []ScalingActivity `json:"activities,omitempty"`
 	CreatedAt              string            `json:"created_at"`
@@ -408,7 +420,7 @@ func (s *Service) reconcileCapacity(ctx context.Context, sid string, g *Group, c
 	}
 	g.InstanceIDs = liveIDs
 
-	if len(live) < g.DesiredCapacity {
+	if len(live) < g.DesiredCapacity && !slices.Contains(g.SuspendedProcesses, "Launch") {
 		_, ver, err := s.resolveLT(ctx, sid, g.AccountID, g.Region, g.LaunchTemplateID, g.LaunchTemplateName, g.LaunchTemplateVersion)
 		if err != nil {
 			return err
@@ -493,21 +505,31 @@ func (s *Service) reconcileCapacity(ctx context.Context, sid string, g *Group, c
 			s.addActivity(g, cause, "Launching a new EC2 instance: "+inst.ID)
 		}
 		s.triggerReconcile(sid)
-	} else if len(live) > g.DesiredCapacity {
+	} else if len(live) > g.DesiredCapacity && !slices.Contains(g.SuspendedProcesses, "Terminate") {
 		drop := len(live) - g.DesiredCapacity
-		for i := 0; i < drop; i++ {
-			victim := live[len(live)-1-i]
-			victim.State = "terminated"
-			_ = s.ec2Store.Put(ctx, sid, g.AccountID, g.Region, "instance", victim.ID, victim)
-			if s.tgReg != nil {
-				for _, tgARN := range g.TargetGroupARNs {
-					_ = s.tgReg.DeregisterASGInstance(ctx, sid, g.AccountID, g.Region, tgARN, victim.ID, victim.PrivateIP)
+		keptIDs := make([]string, 0, len(live))
+		dropped := 0
+		for i := len(live) - 1; i >= 0; i-- {
+			victim := live[i]
+			if dropped < drop && !g.ProtectedInstances[victim.ID] {
+				victim.State = "terminated"
+				_ = s.ec2Store.Put(ctx, sid, g.AccountID, g.Region, "instance", victim.ID, victim)
+				if s.tgReg != nil {
+					for _, tgARN := range g.TargetGroupARNs {
+						_ = s.tgReg.DeregisterASGInstance(ctx, sid, g.AccountID, g.Region, tgARN, victim.ID, victim.PrivateIP)
+					}
 				}
+				s.addActivity(g, cause, "Terminating EC2 instance: "+victim.ID)
+				dropped++
+			} else {
+				keptIDs = append(keptIDs, victim.ID)
 			}
-			s.addActivity(g, cause, "Terminating EC2 instance: "+victim.ID)
 		}
-		g.InstanceIDs = g.InstanceIDs[:g.DesiredCapacity]
-		s.triggerReconcile(sid)
+		slices.Reverse(keptIDs)
+		g.InstanceIDs = keptIDs
+		if dropped > 0 {
+			s.triggerReconcile(sid)
+		}
 	}
 	return nil
 }
@@ -1029,16 +1051,20 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				if g.UnhealthyInstances[id] {
 					hs = "Unhealthy"
 				}
-				fmt.Fprintf(&instXML, `<member><InstanceId>%s</InstanceId><InstanceType>%s</InstanceType><AvailabilityZone>%s</AvailabilityZone><LifecycleState>InService</LifecycleState><HealthStatus>%s</HealthStatus><LaunchTemplate><LaunchTemplateId>%s</LaunchTemplateId><LaunchTemplateName>%s</LaunchTemplateName><Version>%s</Version></LaunchTemplate></member>`,
-					xmlEsc(inst.ID), xmlEsc(inst.InstanceType), xmlEsc(inst.AvailabilityZone), hs, xmlEsc(g.LaunchTemplateID), xmlEsc(g.LaunchTemplateName), xmlEsc(g.LaunchTemplateVersion))
+				fmt.Fprintf(&instXML, `<member><InstanceId>%s</InstanceId><InstanceType>%s</InstanceType><AvailabilityZone>%s</AvailabilityZone><LifecycleState>InService</LifecycleState><HealthStatus>%s</HealthStatus><ProtectedFromScaleIn>%t</ProtectedFromScaleIn><LaunchTemplate><LaunchTemplateId>%s</LaunchTemplateId><LaunchTemplateName>%s</LaunchTemplateName><Version>%s</Version></LaunchTemplate></member>`,
+					xmlEsc(inst.ID), xmlEsc(inst.InstanceType), xmlEsc(inst.AvailabilityZone), hs, g.ProtectedInstances[id], xmlEsc(g.LaunchTemplateID), xmlEsc(g.LaunchTemplateName), xmlEsc(g.LaunchTemplateVersion))
 			}
 			var tgXML strings.Builder
 			for _, tg := range g.TargetGroupARNs {
 				fmt.Fprintf(&tgXML, `<member>%s</member>`, xmlEsc(tg))
 			}
-			fmt.Fprintf(&items, `<member><AutoScalingGroupName>%s</AutoScalingGroupName><AutoScalingGroupARN>%s</AutoScalingGroupARN><LaunchTemplate><LaunchTemplateId>%s</LaunchTemplateId><LaunchTemplateName>%s</LaunchTemplateName><Version>%s</Version></LaunchTemplate><MinSize>%d</MinSize><MaxSize>%d</MaxSize><DesiredCapacity>%d</DesiredCapacity><DefaultCooldown>%d</DefaultCooldown><VPCZoneIdentifier>%s</VPCZoneIdentifier><HealthCheckType>%s</HealthCheckType><HealthCheckGracePeriod>%d</HealthCheckGracePeriod><CreatedTime>%s</CreatedTime><TargetGroupARNs>%s</TargetGroupARNs><Instances>%s</Instances></member>`,
+			var spXML strings.Builder
+			for _, pr := range g.SuspendedProcesses {
+				fmt.Fprintf(&spXML, `<member><ProcessName>%s</ProcessName></member>`, xmlEsc(pr))
+			}
+			fmt.Fprintf(&items, `<member><AutoScalingGroupName>%s</AutoScalingGroupName><AutoScalingGroupARN>%s</AutoScalingGroupARN><LaunchTemplate><LaunchTemplateId>%s</LaunchTemplateId><LaunchTemplateName>%s</LaunchTemplateName><Version>%s</Version></LaunchTemplate><MinSize>%d</MinSize><MaxSize>%d</MaxSize><DesiredCapacity>%d</DesiredCapacity><DefaultCooldown>%d</DefaultCooldown><VPCZoneIdentifier>%s</VPCZoneIdentifier><HealthCheckType>%s</HealthCheckType><HealthCheckGracePeriod>%d</HealthCheckGracePeriod><CreatedTime>%s</CreatedTime><TargetGroupARNs>%s</TargetGroupARNs><SuspendedProcesses>%s</SuspendedProcesses><Instances>%s</Instances></member>`,
 				xmlEsc(g.Name), xmlEsc(g.ARN), xmlEsc(g.LaunchTemplateID), xmlEsc(g.LaunchTemplateName), xmlEsc(g.LaunchTemplateVersion),
-				g.MinSize, g.MaxSize, g.DesiredCapacity, g.DefaultCooldown, xmlEsc(strings.Join(g.SubnetIDs, ",")), xmlEsc(g.HealthCheckType), g.HealthCheckGracePeriod, xmlEsc(g.CreatedAt), tgXML.String(), instXML.String())
+				g.MinSize, g.MaxSize, g.DesiredCapacity, g.DefaultCooldown, xmlEsc(strings.Join(g.SubnetIDs, ",")), xmlEsc(g.HealthCheckType), g.HealthCheckGracePeriod, xmlEsc(g.CreatedAt), tgXML.String(), spXML.String(), instXML.String())
 		}
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<DescribeAutoScalingGroupsResponse xmlns="%s"><DescribeAutoScalingGroupsResult><AutoScalingGroups>%s</AutoScalingGroups></DescribeAutoScalingGroupsResult></DescribeAutoScalingGroupsResponse>`, xmlNS, items.String()))
 		return true
@@ -1524,6 +1550,149 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
 		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<DetachLoadBalancerTargetGroupsResponse xmlns="%s"></DetachLoadBalancerTargetGroupsResponse>`, xmlNS))
 		return true
+
+	case "SuspendProcesses":
+		name := strings.TrimSpace(f.Get("AutoScalingGroupName"))
+		g, ok := s.loadOwnedGroup(ctx, sid, acct, reg, name)
+		if !ok {
+			writeASGError(w, http.StatusBadRequest, "ValidationError", "AutoScalingGroup name not found: "+name)
+			return true
+		}
+		procs := parseMembers(f, "ScalingProcesses.member.")
+		if len(procs) == 0 {
+			procs = []string{"Launch", "Terminate", "HealthCheck"}
+		}
+		for _, pr := range procs {
+			if !slices.Contains(g.SuspendedProcesses, pr) {
+				g.SuspendedProcesses = append(g.SuspendedProcesses, pr)
+			}
+		}
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
+		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<SuspendProcessesResponse xmlns="%s"></SuspendProcessesResponse>`, xmlNS))
+		return true
+
+	case "ResumeProcesses":
+		name := strings.TrimSpace(f.Get("AutoScalingGroupName"))
+		g, ok := s.loadOwnedGroup(ctx, sid, acct, reg, name)
+		if !ok {
+			writeASGError(w, http.StatusBadRequest, "ValidationError", "AutoScalingGroup name not found: "+name)
+			return true
+		}
+		procs := parseMembers(f, "ScalingProcesses.member.")
+		if len(procs) == 0 {
+			g.SuspendedProcesses = nil
+		} else {
+			kept := make([]string, 0, len(g.SuspendedProcesses))
+			for _, pr := range g.SuspendedProcesses {
+				if !slices.Contains(procs, pr) {
+					kept = append(kept, pr)
+				}
+			}
+			g.SuspendedProcesses = kept
+		}
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
+		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<ResumeProcessesResponse xmlns="%s"></ResumeProcessesResponse>`, xmlNS))
+		return true
+
+	case "SetInstanceProtection":
+		name := strings.TrimSpace(f.Get("AutoScalingGroupName"))
+		g, ok := s.loadOwnedGroup(ctx, sid, acct, reg, name)
+		if !ok {
+			writeASGError(w, http.StatusBadRequest, "ValidationError", "AutoScalingGroup name not found: "+name)
+			return true
+		}
+		if g.ProtectedInstances == nil {
+			g.ProtectedInstances = make(map[string]bool)
+		}
+		protected := strings.EqualFold(f.Get("ProtectedFromScaleIn"), "true")
+		for _, id := range parseMembers(f, "InstanceIds.member.") {
+			if protected {
+				g.ProtectedInstances[id] = true
+			} else {
+				delete(g.ProtectedInstances, id)
+			}
+		}
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
+		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<SetInstanceProtectionResponse xmlns="%s"></SetInstanceProtectionResponse>`, xmlNS))
+		return true
+
+	case "PutScheduledUpdateGroupAction":
+		name := strings.TrimSpace(f.Get("AutoScalingGroupName"))
+		g, ok := s.loadOwnedGroup(ctx, sid, acct, reg, name)
+		if !ok {
+			writeASGError(w, http.StatusBadRequest, "ValidationError", "AutoScalingGroup name not found: "+name)
+			return true
+		}
+		actName := strings.TrimSpace(f.Get("ScheduledActionName"))
+		if actName == "" {
+			writeASGError(w, http.StatusBadRequest, "ValidationError", "ScheduledActionName is required")
+			return true
+		}
+		sa := ScheduledAction{
+			ScheduledActionName: actName,
+			Recurrence:          f.Get("Recurrence"),
+			StartTime:           f.Get("StartTime"),
+			MinSize:             atoiDefault(f.Get("MinSize"), g.MinSize),
+			MaxSize:             atoiDefault(f.Get("MaxSize"), g.MaxSize),
+			DesiredCapacity:     atoiDefault(f.Get("DesiredCapacity"), g.DesiredCapacity),
+		}
+		replaced := false
+		for i := range g.ScheduledActions {
+			if g.ScheduledActions[i].ScheduledActionName == actName {
+				g.ScheduledActions[i] = sa
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			g.ScheduledActions = append(g.ScheduledActions, sa)
+		}
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
+		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<PutScheduledUpdateGroupActionResponse xmlns="%s"></PutScheduledUpdateGroupActionResponse>`, xmlNS))
+		return true
+
+	case "DescribeScheduledActions":
+		name := strings.TrimSpace(f.Get("AutoScalingGroupName"))
+		var items strings.Builder
+		if g, ok := s.loadOwnedGroup(ctx, sid, acct, reg, name); ok {
+			for _, sa := range g.ScheduledActions {
+				fmt.Fprintf(&items, `<member><AutoScalingGroupName>%s</AutoScalingGroupName><ScheduledActionName>%s</ScheduledActionName><Recurrence>%s</Recurrence><StartTime>%s</StartTime><MinSize>%d</MinSize><MaxSize>%d</MaxSize><DesiredCapacity>%d</DesiredCapacity></member>`,
+					xmlEsc(g.Name), xmlEsc(sa.ScheduledActionName), xmlEsc(sa.Recurrence), xmlEsc(sa.StartTime), sa.MinSize, sa.MaxSize, sa.DesiredCapacity)
+			}
+		}
+		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<DescribeScheduledActionsResponse xmlns="%s"><DescribeScheduledActionsResult><ScheduledUpdateGroupActions>%s</ScheduledUpdateGroupActions></DescribeScheduledActionsResult></DescribeScheduledActionsResponse>`, xmlNS, items.String()))
+		return true
+
+	case "DeleteScheduledAction":
+		name := strings.TrimSpace(f.Get("AutoScalingGroupName"))
+		g, ok := s.loadOwnedGroup(ctx, sid, acct, reg, name)
+		if !ok {
+			writeASGError(w, http.StatusBadRequest, "ValidationError", "AutoScalingGroup name not found: "+name)
+			return true
+		}
+		actName := strings.TrimSpace(f.Get("ScheduledActionName"))
+		kept := make([]ScheduledAction, 0, len(g.ScheduledActions))
+		for _, sa := range g.ScheduledActions {
+			if sa.ScheduledActionName != actName {
+				kept = append(kept, sa)
+			}
+		}
+		g.ScheduledActions = kept
+		_ = s.ec2Store.Put(ctx, sid, acct, reg, asgKind, asgKey(acct, reg, g.Name), *g)
+		writeASGXML(w, http.StatusOK, fmt.Sprintf(`<DeleteScheduledActionResponse xmlns="%s"></DeleteScheduledActionResponse>`, xmlNS))
+		return true
 	}
 	return false
+}
+
+func atoiDefault(s string, def int) int {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return def
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return def
+	}
+	return n
 }

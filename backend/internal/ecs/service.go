@@ -24,6 +24,11 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
+type CloudMapRegistrar interface {
+	RegisterInstanceInternal(ctx context.Context, sid, acct, reg, serviceRef, instanceID string, attrs map[string]string) error
+	DeregisterInstanceInternal(ctx context.Context, sid, acct, reg, serviceRef, instanceID string) error
+}
+
 type LogSinkFunc func(ctx context.Context, sid, acct, reg, logGroup, logStream, message string)
 type SCPLookupFunc func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
 
@@ -72,6 +77,7 @@ type Service struct {
 	airGapped     bool
 	logSink       LogSinkFunc
 	scpLookup     SCPLookupFunc
+	cloudMap      CloudMapRegistrar
 	onStateChange func(sessionID, accountID, region, op string)
 	reconciler    map[string]context.CancelFunc
 	nudgeCh       map[string]chan struct{}
@@ -112,6 +118,12 @@ func NewService(store *Store, docker dockerctl.Client, ec2Store *ec2cp.Store, re
 		taskMetaToken: make(map[string]string),
 		restartTimes:  make(map[string][]time.Time),
 	}
+}
+
+func (s *Service) SetCloudMap(cm CloudMapRegistrar) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cloudMap = cm
 }
 
 func (s *Service) SetGateway(gw *gateway.Gateway) {
@@ -1320,6 +1332,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			LaunchType           string               `json:"launchType"`
 			NetworkConfiguration NetworkConfiguration `json:"networkConfiguration"`
 			LoadBalancers        []LoadBalancerConfig `json:"loadBalancers"`
+			ServiceRegistries    []ServiceRegistry    `json:"serviceRegistries"`
 			EnableExecuteCommand bool                 `json:"enableExecuteCommand"`
 			Tags                 []Tag                `json:"tags"`
 		}
@@ -1360,6 +1373,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			Status:               "ACTIVE",
 			NetworkConfiguration: req.NetworkConfiguration,
 			LoadBalancers:        req.LoadBalancers,
+			ServiceRegistries:    req.ServiceRegistries,
 			EnableExecuteCommand: req.EnableExecuteCommand,
 			Tags:                 mergeTags(nil, req.Tags, nil),
 			CreatedAt:            float64(time.Now().UTC().Unix()),
@@ -1395,6 +1409,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			TaskDefinition       string                `json:"taskDefinition"`
 			NetworkConfiguration *NetworkConfiguration `json:"networkConfiguration"`
 			LoadBalancers        []LoadBalancerConfig  `json:"loadBalancers"`
+			ServiceRegistries    []ServiceRegistry     `json:"serviceRegistries"`
 			ForceNewDeployment   bool                  `json:"forceNewDeployment"`
 			EnableExecuteCommand *bool                 `json:"enableExecuteCommand"`
 		}
@@ -1447,6 +1462,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if req.LoadBalancers != nil {
 			sv.LoadBalancers = req.LoadBalancers
 			rolling = true
+		}
+		if req.ServiceRegistries != nil {
+			sv.ServiceRegistries = req.ServiceRegistries
 		}
 		if req.EnableExecuteCommand != nil {
 			sv.EnableExecuteCommand = *req.EnableExecuteCommand
@@ -1935,7 +1953,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		})
 		return true
 	}
-	return false
+	return s.handleCapacityProviders(w, r, p, caller)
 }
 
 func cloneServiceDef(sv ServiceDef) ServiceDef {
@@ -1947,6 +1965,7 @@ func cloneServiceDef(sv ServiceDef) ServiceDef {
 		cp.NetworkConfiguration.AwsvpcConfiguration = &ac
 	}
 	cp.LoadBalancers = append([]LoadBalancerConfig(nil), sv.LoadBalancers...)
+	cp.ServiceRegistries = append([]ServiceRegistry(nil), sv.ServiceRegistries...)
 	cp.Events = append([]ServiceEvent(nil), sv.Events...)
 	cp.Tags = append([]Tag(nil), sv.Tags...)
 	return cp

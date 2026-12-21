@@ -25,6 +25,8 @@ type CacheCluster struct {
 	CacheParameterGroup    string   `json:"cache_parameter_group,omitempty"`
 	AuthToken              string   `json:"auth_token,omitempty"`
 	ReplicationGroupId     string   `json:"replication_group_id,omitempty"`
+	ReplicaOfIP            string   `json:"replica_of_ip,omitempty"`
+	ReplicaOfPort          int      `json:"replica_of_port,omitempty"`
 	VpcId                  string   `json:"vpc_id,omitempty"`
 	SubnetId               string   `json:"subnet_id,omitempty"`
 	PrivateIP              string   `json:"private_ip,omitempty"`
@@ -55,8 +57,9 @@ type Snapshot struct {
 	ARN            string `json:"arn"`
 	CacheClusterId string `json:"cache_cluster_id"`
 	Engine         string `json:"engine"`
-	SnapshotStatus string `json:"snapshot_status"`
-	CreatedAt      string `json:"created_at"`
+	SnapshotStatus     string `json:"snapshot_status"`
+	SnapshotDataBase64 string `json:"snapshot_data_b64,omitempty"`
+	CreatedAt          string `json:"created_at"`
 }
 
 type CacheSubnetGroup struct {
@@ -70,8 +73,9 @@ type CacheSubnetGroup struct {
 type CacheParameterGroup struct {
 	CacheParameterGroupName   string `json:"cache_parameter_group_name"`
 	ARN                       string `json:"arn"`
-	CacheParameterGroupFamily string `json:"cache_parameter_group_family"`
-	Description               string `json:"description"`
+	CacheParameterGroupFamily string            `json:"cache_parameter_group_family"`
+	Description               string            `json:"description"`
+	Parameters                map[string]string `json:"parameters,omitempty"`
 }
 
 type Store struct {

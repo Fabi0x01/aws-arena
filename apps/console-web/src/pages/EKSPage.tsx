@@ -216,6 +216,40 @@ export function EKSPage() {
     logs: "",
     loading: false,
   });
+  // Fargate profiles & Pod Identity state (T62)
+  const [fpOpen, setFpOpen] = useState(false);
+  const [fpName, setFpName] = useState("");
+  const [fpRoleArn, setFpRoleArn] = useState("");
+  const [fpNamespace, setFpNamespace] = useState("default");
+  const [piNs, setPiNs] = useState("default");
+  const [piSa, setPiSa] = useState("app-sa");
+  const [piRoleArn, setPiRoleArn] = useState("");
+
+  const activeClusterNameForExtras = clusters.find((c) => c.name === route.resourceId)?.name ?? (clusters.length > 0 ? clusters[0].name : "");
+  const fargateQ = useQuery({
+    queryKey: ["eks-fargate", activeRegion, activeClusterNameForExtras],
+    queryFn: () =>
+      awsRest<{ fargateProfileNames?: string[] }>(
+        "eks",
+        "ListFargateProfiles",
+        "GET",
+        `/clusters/${encodeURIComponent(activeClusterNameForExtras)}/fargate-profiles`,
+        { region: activeRegion, parseJson: true },
+      ),
+    enabled: Boolean(activeClusterNameForExtras) && view === "clusters",
+  });
+  const podIdentityQ = useQuery({
+    queryKey: ["eks-pod-identity", activeRegion, activeClusterNameForExtras],
+    queryFn: () =>
+      awsRest<{ associations?: Array<{ associationId: string; namespace: string; serviceAccount: string; roleArn: string }> }>(
+        "eks",
+        "ListPodIdentityAssociations",
+        "GET",
+        `/clusters/${encodeURIComponent(activeClusterNameForExtras)}/pod-identity-associations`,
+        { region: activeRegion, parseJson: true },
+      ),
+    enabled: Boolean(activeClusterNameForExtras) && view === "clusters",
+  });
 
   const [busy, setBusy] = useState(false);
 
@@ -832,6 +866,202 @@ export function EKSPage() {
                     ]}
                     empty={<Box color="text-body-secondary">No access entries configured.</Box>}
                   />
+                ),
+              },
+              {
+                id: "fargate",
+                label: `Fargate profiles (${fargateQ.data?.fargateProfileNames?.length ?? 0})`,
+                content: (
+                  <SpaceBetween size="m">
+                    <Box>
+                      <Button
+                        variant="primary"
+                        onClick={() => {
+                          setFpName("");
+                          setFpRoleArn(activeCluster.roleArn || "");
+                          setFpNamespace("default");
+                          setFpOpen(true);
+                        }}
+                      >
+                        Add Fargate profile
+                      </Button>
+                    </Box>
+                    <Table
+                      variant="embedded"
+                      items={(fargateQ.data?.fargateProfileNames ?? []).map((name) => ({ name }))}
+                      trackBy="name"
+                      columnDefinitions={[
+                        { id: "name", header: "Profile name", cell: (fp) => fp.name },
+                        {
+                          id: "act",
+                          header: "Action",
+                          cell: (fp) => (
+                            <Button
+                              variant="inline-link"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  await awsRest(
+                                    "eks",
+                                    "DeleteFargateProfile",
+                                    "DELETE",
+                                    `/clusters/${encodeURIComponent(activeCluster.name)}/fargate-profiles/${encodeURIComponent(fp.name)}`,
+                                    { region: activeRegion },
+                                  );
+                                  notifySuccess(`Deleted Fargate profile ${fp.name}`);
+                                  await fargateQ.refetch();
+                                } catch (err) {
+                                  notifyError("DeleteFargateProfile failed", String(err));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              Delete
+                            </Button>
+                          ),
+                        },
+                      ]}
+                      empty={<Box color="text-body-secondary">No Fargate profiles configured.</Box>}
+                    />
+                    <Header variant="h3">Pod Identity associations ({podIdentityQ.data?.associations?.length ?? 0})</Header>
+                    <ColumnLayout columns={4}>
+                      <Input ariaLabel="Pod identity namespace" value={piNs} onChange={({ detail }) => setPiNs(detail.value)} placeholder="namespace" />
+                      <Input ariaLabel="Pod identity service account" value={piSa} onChange={({ detail }) => setPiSa(detail.value)} placeholder="service-account" />
+                      <Input ariaLabel="Pod identity role ARN" value={piRoleArn} onChange={({ detail }) => setPiRoleArn(detail.value)} placeholder={activeCluster.roleArn || "arn:aws:iam::..."} />
+                      <Button
+                        disabled={busy || !piNs.trim() || !piSa.trim() || !(piRoleArn.trim() || activeCluster.roleArn)}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            await awsRest(
+                              "eks",
+                              "CreatePodIdentityAssociation",
+                              "POST",
+                              `/clusters/${encodeURIComponent(activeCluster.name)}/pod-identity-associations`,
+                              {
+                                body: {
+                                  namespace: piNs.trim(),
+                                  serviceAccount: piSa.trim(),
+                                  roleArn: piRoleArn.trim() || activeCluster.roleArn,
+                                },
+                                region: activeRegion,
+                                parseJson: true,
+                              },
+                            );
+                            notifySuccess("Created Pod Identity association");
+                            await podIdentityQ.refetch();
+                          } catch (err) {
+                            notifyError("CreatePodIdentityAssociation failed", String(err));
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        Create association
+                      </Button>
+                    </ColumnLayout>
+                    <Table
+                      variant="embedded"
+                      items={podIdentityQ.data?.associations ?? []}
+                      trackBy="associationId"
+                      columnDefinitions={[
+                        { id: "ns", header: "Namespace", cell: (a) => a.namespace },
+                        { id: "sa", header: "Service account", cell: (a) => a.serviceAccount },
+                        { id: "role", header: "IAM role ARN", cell: (a) => <AwsCopyableValue value={a.roleArn} copyLabel="Role ARN" /> },
+                        {
+                          id: "rm",
+                          header: "Action",
+                          cell: (a) => (
+                            <Button
+                              variant="inline-link"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  await awsRest(
+                                    "eks",
+                                    "DeletePodIdentityAssociation",
+                                    "DELETE",
+                                    `/clusters/${encodeURIComponent(activeCluster.name)}/pod-identity-associations/${encodeURIComponent(a.associationId)}`,
+                                    { region: activeRegion },
+                                  );
+                                  notifySuccess("Deleted Pod Identity association");
+                                  await podIdentityQ.refetch();
+                                } catch (err) {
+                                  notifyError("DeletePodIdentityAssociation failed", String(err));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              Delete
+                            </Button>
+                          ),
+                        },
+                      ]}
+                      empty={<Box color="text-body-secondary">No Pod Identity associations configured.</Box>}
+                    />
+                    <Modal
+                      visible={fpOpen}
+                      onDismiss={() => setFpOpen(false)}
+                      header="Add Fargate profile"
+                      footer={
+                        <Box float="right">
+                          <SpaceBetween direction="horizontal" size="xs">
+                            <Button onClick={() => setFpOpen(false)}>Cancel</Button>
+                            <Button
+                              variant="primary"
+                              loading={busy}
+                              disabled={!fpName.trim() || !fpRoleArn.trim() || !fpNamespace.trim()}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  await awsRest(
+                                    "eks",
+                                    "CreateFargateProfile",
+                                    "POST",
+                                    `/clusters/${encodeURIComponent(activeCluster.name)}/fargate-profiles`,
+                                    {
+                                      body: {
+                                        fargateProfileName: fpName.trim(),
+                                        podExecutionRoleArn: fpRoleArn.trim(),
+                                        selectors: [{ namespace: fpNamespace.trim() }],
+                                      },
+                                      region: activeRegion,
+                                      parseJson: true,
+                                    },
+                                  );
+                                  setFpOpen(false);
+                                  notifySuccess(`Created Fargate profile ${fpName.trim()}`);
+                                  await fargateQ.refetch();
+                                } catch (err) {
+                                  notifyError("CreateFargateProfile failed", String(err));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              Create profile
+                            </Button>
+                          </SpaceBetween>
+                        </Box>
+                      }
+                    >
+                      <SpaceBetween size="m">
+                        <FormField label="Fargate profile name">
+                          <Input value={fpName} onChange={({ detail }) => setFpName(detail.value)} placeholder="fp-workloads" />
+                        </FormField>
+                        <FormField label="Pod execution role ARN">
+                          <Input value={fpRoleArn} onChange={({ detail }) => setFpRoleArn(detail.value)} />
+                        </FormField>
+                        <FormField label="Selector namespace">
+                          <Input value={fpNamespace} onChange={({ detail }) => setFpNamespace(detail.value)} placeholder="default" />
+                        </FormField>
+                      </SpaceBetween>
+                    </Modal>
+                  </SpaceBetween>
                 ),
               },
               {

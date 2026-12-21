@@ -1812,6 +1812,9 @@ func (h *Handler) routes() {
 		if !supported && (classified.Service == "ce" || classified.Service == "budgets" || classified.Service == "billing" || classified.Service == "freetier") {
 			supported = h.deps.Registry.IsSupported("billing", classified.Operation)
 		}
+		if !supported && (classified.Service == "bedrock" || classified.Service == "bedrock-runtime") {
+			supported = h.deps.Registry.IsSupported("bedrock", classified.Operation) || h.deps.Registry.IsSupported("bedrock-runtime", classified.Operation)
+		}
 		if !supported {
 			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "operation not verified in Capability Registry"})
 			return

@@ -75,18 +75,42 @@ export function BillingPage() {
             : "cost-explorer";
   useLayoutContentType(view === "budgets" ? "table" : "default");
   const [groupBy, setGroupBy] = useState("SERVICE");
+  const [svcFilter, setSvcFilter] = useState("");
+  const [regFilter, setRegFilter] = useState("");
+  const [monName, setMonName] = useState("");
+  const [notifThreshold, setNotifThreshold] = useState("80");
+  const [notifEmail, setNotifEmail] = useState("ops@arena.local");
+  const [editLimitVal, setEditLimitVal] = useState("");
+  const [budgetNotifs, setBudgetNotifs] = useState<Array<{ NotificationType: string; ComparisonOperator: string; Threshold: number }>>([]);
 
   const ceQ = useQuery({
-    queryKey: ["billing", "ce", groupBy],
+    queryKey: ["billing", "ce", groupBy, svcFilter, regFilter],
     queryFn: () => {
       const gb = groupBy.startsWith("TAG:")
         ? [{ Type: "TAG", Key: groupBy.slice(4) }]
         : [{ Type: "DIMENSION", Key: groupBy }];
+      const clauses: Array<Record<string, unknown>> = [];
+      if (svcFilter.trim()) clauses.push({ Dimensions: { Key: "SERVICE", Values: [svcFilter.trim()] } });
+      if (regFilter.trim()) clauses.push({ Dimensions: { Key: "REGION", Values: [regFilter.trim()] } });
+      const Filter = clauses.length === 1 ? clauses[0] : clauses.length > 1 ? { And: clauses } : undefined;
       return awsJson<{ ResultsByTime?: Array<{ Groups?: CostGroup[] }> }>(
         "ce", "AWSInsightsIndexService", "GetCostAndUsage",
-        { Granularity: "MONTHLY", Metrics: ["UnblendedCost", "BlendedCost"], GroupBy: gb },
+        { Granularity: "MONTHLY", Metrics: ["UnblendedCost", "BlendedCost"], GroupBy: gb, ...(Filter ? { Filter } : {}) },
         "1.1", "us-east-1",
       );
+    },
+    enabled: view === "cost-explorer",
+  });
+  const anomalyQ = useQuery({
+    queryKey: ["billing", "anomalies"],
+    queryFn: async () => {
+      const mons = await awsJson<{ AnomalyMonitors?: Array<{ MonitorArn: string; MonitorName: string; MonitorDimension?: string }> }>(
+        "ce", "AWSInsightsIndexService", "GetAnomalyMonitors", {}, "1.1", "us-east-1",
+      );
+      const anoms = await awsJson<{ Anomalies?: Array<{ AnomalyId: string; Impact?: { TotalImpact?: number; TotalActualSpend?: number }; RootCauses?: Array<{ Service?: string }> }> }>(
+        "ce", "AWSInsightsIndexService", "GetAnomalies", {}, "1.1", "us-east-1",
+      );
+      return { monitors: mons.AnomalyMonitors ?? [], anomalies: anoms.Anomalies ?? [] };
     },
     enabled: view === "cost-explorer",
   });
@@ -215,26 +239,128 @@ export function BillingPage() {
   const [limitAmt, setLimitAmt] = useState("100.00");
   const [busy, setBusy] = useState(false);
 
+  const loadBudgetNotifs = async (bName: string) => {
+    try {
+      const res = await awsJson<{ Notifications?: Array<{ NotificationType: string; ComparisonOperator: string; Threshold: number }> }>(
+        "budgets", "AWSBudgetServiceGateway", "DescribeNotificationsForBudget", { BudgetName: bName }, "1.1", "us-east-1",
+      );
+      setBudgetNotifs(res.Notifications ?? []);
+    } catch {
+      setBudgetNotifs([]);
+    }
+  };
+
   useEffect(() => {
     if (view !== "budgets" || budgetsCol.selectedItems.length !== 1) {
       clearSplitPanel();
       return;
     }
     const b = budgetsCol.selectedItems[0];
+    if (b.BudgetName) void loadBudgetNotifs(b.BudgetName);
     setSplitPanel({
       header: `Budget: ${b.BudgetName || ""}`,
       content: (
-        <KeyValuePairs
-          columns={3}
-          items={[
-            { label: "Budget name", value: b.BudgetName || "—" },
-            { label: "Monthly limit", value: `$${b.BudgetLimit?.Amount || "0.00"}` },
-            { label: "Actual spend", value: `$${b.CalculatedSpend?.ActualSpend?.Amount || "0.00"}` },
-          ]}
-        />
+        <SpaceBetween size="m">
+          <KeyValuePairs
+            columns={3}
+            items={[
+              { label: "Budget name", value: b.BudgetName || "—" },
+              { label: "Monthly limit", value: `$${b.BudgetLimit?.Amount || "0.00"}` },
+              { label: "Actual spend", value: `$${b.CalculatedSpend?.ActualSpend?.Amount || "0.00"}` },
+            ]}
+          />
+          <SpaceBetween direction="horizontal" size="xs">
+            <Input ariaLabel="New monthly limit" value={editLimitVal} onChange={({ detail }) => setEditLimitVal(detail.value)} placeholder={b.BudgetLimit?.Amount || "200.00"} />
+            <Button
+              disabled={busy || !b.BudgetName || !editLimitVal.trim()}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await awsJson("budgets", "AWSBudgetServiceGateway", "UpdateBudget", {
+                    NewBudget: {
+                      BudgetName: b.BudgetName,
+                      BudgetType: "COST",
+                      TimeUnit: "MONTHLY",
+                      BudgetLimit: { Amount: editLimitVal.trim(), Unit: "USD" },
+                    },
+                  }, "1.1", "us-east-1");
+                  setEditLimitVal("");
+                  notifySuccess("Updated budget limit");
+                  await qc.invalidateQueries({ queryKey: ["billing", "budgets"] });
+                } catch (e) {
+                  notifyError("Update budget failed", String(e));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Update limit
+            </Button>
+          </SpaceBetween>
+          <SpaceBetween direction="horizontal" size="xs">
+            <Input ariaLabel="Alert threshold percent" value={notifThreshold} onChange={({ detail }) => setNotifThreshold(detail.value)} placeholder="80" />
+            <Input ariaLabel="Alert email" value={notifEmail} onChange={({ detail }) => setNotifEmail(detail.value)} placeholder="ops@arena.local" />
+            <Button
+              disabled={busy || !b.BudgetName}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await awsJson("budgets", "AWSBudgetServiceGateway", "CreateNotification", {
+                    BudgetName: b.BudgetName,
+                    Notification: {
+                      NotificationType: "ACTUAL",
+                      ComparisonOperator: "GREATER_THAN",
+                      Threshold: Number(notifThreshold || 80),
+                      ThresholdType: "PERCENTAGE",
+                    },
+                    Subscribers: [{ SubscriptionType: "EMAIL", Address: notifEmail.trim() }],
+                  }, "1.1", "us-east-1");
+                  notifySuccess("Added budget notification");
+                  if (b.BudgetName) await loadBudgetNotifs(b.BudgetName);
+                } catch (e) {
+                  notifyError("Add notification failed", String(e));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Add alert
+            </Button>
+          </SpaceBetween>
+          {budgetNotifs.length > 0 && (
+            <Table
+              variant="embedded"
+              items={budgetNotifs}
+              columnDefinitions={[
+                { id: "type", header: "Type", cell: (n) => n.NotificationType },
+                { id: "cond", header: "Threshold", cell: (n) => `${n.ComparisonOperator} ${n.Threshold}%` },
+                {
+                  id: "rm",
+                  header: "Action",
+                  cell: (n) => (
+                    <Button
+                      variant="inline-link"
+                      onClick={async () => {
+                        if (!b.BudgetName) return;
+                        await awsJson("budgets", "AWSBudgetServiceGateway", "DeleteNotification", {
+                          BudgetName: b.BudgetName,
+                          Notification: n,
+                        }, "1.1", "us-east-1");
+                        await loadBudgetNotifs(b.BudgetName);
+                      }}
+                    >
+                      Remove
+                    </Button>
+                  ),
+                },
+              ]}
+            />
+          )}
+        </SpaceBetween>
       ),
     });
-  }, [view, budgetsCol.selectedItems, setSplitPanel, clearSplitPanel]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, budgetsCol.selectedItems, budgetNotifs, editLimitVal, notifThreshold, notifEmail, busy, setSplitPanel, clearSplitPanel]);
 
   const handleCreateBudget = async () => {
     setBusy(true);
@@ -327,8 +453,69 @@ export function BillingPage() {
           <Table<CostRow>
             {...costCol.tableProps}
             stickyHeader={false}
-            header={<Header variant="h2" counter={costCol.headerCounter}>Cost breakdown</Header>}
+            header={
+              <Header
+                variant="h2"
+                counter={costCol.headerCounter}
+                actions={
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Input ariaLabel="Filter by service" value={svcFilter} onChange={({ detail }) => setSvcFilter(detail.value)} placeholder="Service (e.g. EC2)" />
+                    <Input ariaLabel="Filter by region" value={regFilter} onChange={({ detail }) => setRegFilter(detail.value)} placeholder="Region (e.g. us-east-1)" />
+                  </SpaceBetween>
+                }
+              >
+                Cost breakdown
+              </Header>
+            }
           />
+          <Container
+            header={
+              <Header
+                variant="h2"
+                counter={`(${anomalyQ.data?.anomalies.length ?? 0})`}
+                actions={
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Input ariaLabel="Anomaly monitor name" value={monName} onChange={({ detail }) => setMonName(detail.value)} placeholder="svc-monitor" />
+                    <Button
+                      disabled={busy || !monName.trim()}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await awsJson("ce", "AWSInsightsIndexService", "CreateAnomalyMonitor", {
+                            AnomalyMonitor: { MonitorName: monName.trim(), MonitorType: "DIMENSIONAL", MonitorDimension: "SERVICE" },
+                          }, "1.1", "us-east-1");
+                          setMonName("");
+                          notifySuccess("Created anomaly monitor");
+                          await anomalyQ.refetch();
+                        } catch (e) {
+                          notifyError("Create monitor failed", String(e));
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      Create monitor
+                    </Button>
+                  </SpaceBetween>
+                }
+              >
+                Cost Anomaly Detection
+              </Header>
+            }
+          >
+            <Table
+              variant="embedded"
+              items={anomalyQ.data?.anomalies ?? []}
+              trackBy="AnomalyId"
+              columnDefinitions={[
+                { id: "id", header: "Anomaly ID", cell: (a) => a.AnomalyId },
+                { id: "svc", header: "Service", cell: (a) => a.RootCauses?.[0]?.Service || "—" },
+                { id: "spend", header: "Actual spend", cell: (a) => `$${(a.Impact?.TotalActualSpend ?? 0).toFixed(2)}` },
+                { id: "impact", header: "Impact", cell: (a) => `$${(a.Impact?.TotalImpact ?? 0).toFixed(2)}` },
+              ]}
+              empty={<Box color="text-body-secondary">No cost anomalies detected ({anomalyQ.data?.monitors.length ?? 0} monitor(s) active).</Box>}
+            />
+          </Container>
         </>
       )}
 

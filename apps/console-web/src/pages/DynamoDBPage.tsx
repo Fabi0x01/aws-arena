@@ -129,6 +129,7 @@ export function DynamoDBPage() {
   const [updateVals, setUpdateVals] = useState('{":v":{"S":"updated"}}');
   const [queryExpr, setQueryExpr] = useState("pk = :p");
   const [queryVals, setQueryVals] = useState('{":p":{"S":"item-1"}}');
+  const [queryIndex, setQueryIndex] = useState("");
 
   // TTL / Backups / Tags state
   const [ttlAttr, setTtlAttr] = useState("ttl");
@@ -285,6 +286,7 @@ export function DynamoDBPage() {
     const tableArn = tbl?.TableArn || "";
     const ttlStatus = detail?.ttl?.TimeToLiveStatus || "DISABLED";
     const pitrStatus = detail?.pitr?.PointInTimeRecoveryDescription?.PointInTimeRecoveryStatus || "DISABLED";
+    const streamEnabled = Boolean((tbl as { StreamSpecification?: { StreamEnabled?: boolean } } | undefined)?.StreamSpecification?.StreamEnabled);
 
     setSplitPanel({
       header: `Table: ${selectedTable}`,
@@ -304,8 +306,24 @@ export function DynamoDBPage() {
                       { label: "ARN", value: <AwsCopyableValue value={tableArn} copyLabel="Table ARN" /> },
                       { label: "TTL", value: ttlStatus },
                       { label: "PITR", value: pitrStatus },
+                      { label: "Streams", value: streamEnabled ? "ENABLED" : "DISABLED" },
                     ]}
                   />
+                  <Button
+                    loading={busy}
+                    onClick={() =>
+                      run(streamEnabled ? "Disabled DynamoDB Stream" : "Enabled DynamoDB Stream", () =>
+                        awsJson("dynamodb", "DynamoDB_20120810", "UpdateTable", {
+                          TableName: selectedTable,
+                          StreamSpecification: streamEnabled
+                            ? { StreamEnabled: false }
+                            : { StreamEnabled: true, StreamViewType: "NEW_AND_OLD_IMAGES" },
+                        }, "1.0", activeRegion),
+                      )
+                    }
+                  >
+                    {streamEnabled ? "Disable stream" : "Enable stream"}
+                  </Button>
                   <Table
                     variant="embedded"
                     items={gsis}
@@ -329,14 +347,25 @@ export function DynamoDBPage() {
                     <Button loading={busy} onClick={() => run("Queried table", async () => {
                       const vals = queryVals.trim() ? (JSON.parse(queryVals) as Record<string, unknown>) : {};
                       const payload: Record<string, unknown> = { TableName: selectedTable, KeyConditionExpression: queryExpr };
+                      if (queryIndex) payload.IndexName = queryIndex;
                       if (Object.keys(vals).length > 0) payload.ExpressionAttributeValues = vals;
                       const res = await awsJson<{ Items?: Array<Record<string, unknown>> }>("dynamodb", "DynamoDB_20120810", "Query", payload, "1.0", activeRegion);
                       setItems(res.Items ?? []);
                     })}>Query</Button>
                   </SpaceBetween>
-                  <ColumnLayout columns={2}>
+                  <ColumnLayout columns={3}>
                     <FormField label="KeyConditionExpression"><Input value={queryExpr} onChange={({ detail: d }) => setQueryExpr(d.value)} /></FormField>
                     <FormField label="ExpressionAttributeValues JSON"><Input value={queryVals} onChange={({ detail: d }) => setQueryVals(d.value)} /></FormField>
+                    <FormField label="Index (optional)">
+                      <Select
+                        selectedOption={{ label: queryIndex || "Table (primary)", value: queryIndex }}
+                        onChange={({ detail: d }) => setQueryIndex(d.selectedOption.value || "")}
+                        options={[
+                          { label: "Table (primary)", value: "" },
+                          ...gsis.map((g) => ({ label: g.IndexName || "", value: g.IndexName || "" })),
+                        ]}
+                      />
+                    </FormField>
                   </ColumnLayout>
                   <ColumnLayout columns={2}>
                     <FormField label="PutItem JSON"><Textarea rows={3} className="aws-code-editor" value={itemJson} onChange={({ detail: d }) => setItemJson(d.value)} /></FormField>
@@ -434,7 +463,7 @@ export function DynamoDBPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, selectedTable, tables, detailQ.data, items, itemJson, keyJson, updateExpr, updateNames, updateVals, queryExpr, queryVals, ttlAttr, backupName, tagKey, tagVal, busy, activeRegion]);
+  }, [view, selectedTable, tables, detailQ.data, items, itemJson, keyJson, updateExpr, updateNames, updateVals, queryExpr, queryVals, queryIndex, ttlAttr, backupName, tagKey, tagVal, busy, activeRegion]);
 
   if (view === "backups") {
     return (

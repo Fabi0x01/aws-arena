@@ -2,11 +2,13 @@ package rds
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -40,6 +42,7 @@ type DocDBCluster struct {
 	SubnetId            string   `json:"subnet_id,omitempty"`
 	VpcSecurityGroupIds []string `json:"vpc_security_group_ids,omitempty"`
 	StorageEncrypted    bool     `json:"storage_encrypted"`
+	TLSEnabled          bool     `json:"tls_enabled,omitempty"`
 	Members             []string `json:"members,omitempty"`
 	ContainerID         string   `json:"container_id,omitempty"`
 	PrivateIP           string   `json:"private_ip,omitempty"`
@@ -66,6 +69,7 @@ type DocDBSnapshot struct {
 	DBClusterIdentifier         string `json:"db_cluster_identifier"`
 	Engine                      string `json:"engine"`
 	Status                      string `json:"status"`
+	SnapshotPath                string `json:"snapshot_path,omitempty"`
 	SnapshotCreateTime          string `json:"snapshot_create_time"`
 }
 
@@ -118,8 +122,9 @@ func (s *Service) startDocDBClusterContainer(ctx context.Context, sid, acct, reg
 		pass = "arena-docdb-pass"
 	}
 	spec := dockerctl.ContainerSpec{
-		Name: fmt.Sprintf("aws-arena-docdb-%s-%s", sid, sanitizeID(cl.DBClusterIdentifier)),
+		Name:  fmt.Sprintf("aws-arena-docdb-%s-%s", sid, sanitizeID(cl.DBClusterIdentifier)),
 		Image: img,
+		Cmd:   []string{"mongod", "--replSet", "rs0", "--bind_ip_all"},
 		Env: []string{
 			"MONGO_INITDB_ROOT_USERNAME=" + user,
 			"MONGO_INITDB_ROOT_PASSWORD=" + pass,
@@ -144,6 +149,22 @@ func (s *Service) startDocDBClusterContainer(ctx context.Context, sid, acct, reg
 		return err
 	}
 	cl.ContainerID = cid
+	if !isFakeDocker(s.docker) {
+		go func(containerID, u, p string) {
+			initCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			for i := 0; i < 15; i++ {
+				_, _, code, err := s.docker.Exec(initCtx, containerID, []string{
+					"mongosh", "--quiet", "-u", u, "-p", p, "--authenticationDatabase", "admin",
+					"--eval", "try{rs.status()}catch(e){rs.initiate()}",
+				})
+				if err == nil && code == 0 {
+					return
+				}
+				time.Sleep(1 * time.Second)
+			}
+		}(cid, user, pass)
+	}
 	if s.rec != nil && hasSub && sub.RouterIP != "" && len(cl.VpcSecurityGroupIds) > 0 {
 		if err := s.rec.ApplyECSTaskSecurityGroups(ctx, sid, acct, cid, sub.RouterIP, cl.VpcSecurityGroupIds, nil); err != nil {
 			log.Printf("docdb %s: apply SG warning: %v", cl.DBClusterIdentifier, err)
@@ -194,6 +215,7 @@ func (s *Service) handleDocDB(w http.ResponseWriter, r *http.Request, parsed *ga
 			DBSubnetGroupName:   vals.Get("DBSubnetGroupName"),
 			VpcSecurityGroupIds: parseList(vals, "VpcSecurityGroupIds.member."),
 			StorageEncrypted:    boolVal(vals.Get("StorageEncrypted")),
+			TLSEnabled:          boolVal(vals.Get("TLSEnabled")),
 			CreatedAt:           time.Now().UTC().Format(time.RFC3339),
 			AccountID:           acct,
 			Region:              reg,
@@ -343,6 +365,19 @@ func (s *Service) handleDocDB(w http.ResponseWriter, r *http.Request, parsed *ga
 			return true
 		}
 		_ = s.store.Delete(ctx, sid, acct, reg, kindDocDBInstance, id)
+		if inst.DBClusterIdentifier != "" {
+			var cl DocDBCluster
+			if ok, _ := s.store.Get(ctx, sid, acct, reg, kindDocDBCluster, inst.DBClusterIdentifier, &cl); ok {
+				next := make([]string, 0, len(cl.Members))
+				for _, m := range cl.Members {
+					if m != id {
+						next = append(next, m)
+					}
+				}
+				cl.Members = next
+				_ = s.store.Put(ctx, sid, acct, reg, kindDocDBCluster, cl.DBClusterIdentifier, &cl)
+			}
+		}
 		s.notify(sid)
 		writeXML(w, http.StatusOK, "DeleteDBInstance", renderDocDBInstanceXML(&inst))
 		return true
@@ -400,16 +435,141 @@ func (s *Service) handleDocDB(w http.ResponseWriter, r *http.Request, parsed *ga
 			writeErr(w, http.StatusBadRequest, "InvalidParameterValue", "DBClusterSnapshotIdentifier and DBClusterIdentifier are required")
 			return true
 		}
+		var cl DocDBCluster
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindDocDBCluster, cid, &cl); !ok {
+			writeErr(w, http.StatusNotFound, "DBClusterNotFound", "DBCluster "+cid+" not found.")
+			return true
+		}
+		snapPath := filepath.Join(s.snapDir, "docdb", sid, sanitizeID(snapID)+".archive.gz")
+		_ = os.MkdirAll(filepath.Dir(snapPath), 0o755)
+		if s.docker != nil && cl.ContainerID != "" {
+			user := cl.MasterUsername
+			if user == "" {
+				user = "docdbadmin"
+			}
+			pass := cl.MasterUserPassword
+			if pass == "" {
+				pass = "arena-docdb-pass"
+			}
+			dumpOut, _, code, err := s.docker.Exec(ctx, cl.ContainerID, []string{
+				"mongodump", "--archive", "--gzip",
+				"-u", user, "-p", pass, "--authenticationDatabase", "admin",
+			})
+			if err == nil && code == 0 && len(dumpOut) > 0 {
+				_ = os.WriteFile(snapPath, []byte(dumpOut), 0o600)
+			} else if isFakeDocker(s.docker) {
+				_ = os.WriteFile(snapPath, []byte(dumpOut), 0o600)
+			}
+		}
 		sn := &DocDBSnapshot{
 			DBClusterSnapshotIdentifier: snapID,
 			DBClusterSnapshotArn:        fmt.Sprintf("arn:aws:rds:%s:%s:cluster-snapshot:%s", reg, acct, snapID),
 			DBClusterIdentifier:         cid,
 			Engine:                      "docdb",
 			Status:                      "available",
+			SnapshotPath:                snapPath,
 			SnapshotCreateTime:          time.Now().UTC().Format(time.RFC3339),
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, kindDocDBSnapshot, snapID, sn)
 		writeXML(w, http.StatusOK, "CreateDBClusterSnapshot", renderDocDBSnapshotXML(sn))
+		return true
+
+	case "RestoreDBClusterFromSnapshot":
+		id := strings.TrimSpace(vals.Get("DBClusterIdentifier"))
+		snapID := strings.TrimSpace(vals.Get("SnapshotIdentifier"))
+		if id == "" || snapID == "" {
+			writeErr(w, http.StatusBadRequest, "InvalidParameterValue", "DBClusterIdentifier and SnapshotIdentifier are required")
+			return true
+		}
+		var sn DocDBSnapshot
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindDocDBSnapshot, snapID, &sn); !ok {
+			writeErr(w, http.StatusNotFound, "DBClusterSnapshotNotFound", "Snapshot "+snapID+" not found.")
+			return true
+		}
+		var existing DocDBCluster
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindDocDBCluster, id, &existing); ok {
+			writeErr(w, http.StatusBadRequest, "DBClusterAlreadyExists", "DocumentDB cluster already exists: "+id)
+			return true
+		}
+		user := vals.Get("MasterUsername")
+		if user == "" {
+			user = "docdbadmin"
+		}
+		pass := vals.Get("MasterUserPassword")
+		if pass == "" {
+			pass = "arena-docdb-pass"
+		}
+		cl := &DocDBCluster{
+			DBClusterIdentifier: id,
+			DBClusterArn:        fmt.Sprintf("arn:aws:rds:%s:%s:cluster:%s", reg, acct, id),
+			Engine:              "docdb",
+			EngineVersion:       "5.0.0",
+			Status:              "available",
+			Endpoint:            fmt.Sprintf("%s.cluster-%s.%s.docdb.amazonaws.com", id, acct, reg),
+			ReaderEndpoint:      fmt.Sprintf("%s.cluster-ro-%s.%s.docdb.amazonaws.com", id, acct, reg),
+			Port:                intVal(vals.Get("Port"), 27017),
+			MasterUsername:      user,
+			MasterUserPassword:  pass,
+			DBSubnetGroupName:   vals.Get("DBSubnetGroupName"),
+			VpcSecurityGroupIds: parseList(vals, "VpcSecurityGroupIds.member."),
+			CreatedAt:           time.Now().UTC().Format(time.RFC3339),
+			AccountID:           acct,
+			Region:              reg,
+		}
+		if err := s.startDocDBClusterContainer(ctx, sid, acct, reg, cl); err != nil {
+			writeErr(w, http.StatusInternalServerError, "InternalFailure", "restore DocumentDB container: "+err.Error())
+			return true
+		}
+		if s.docker != nil && cl.ContainerID != "" && sn.SnapshotPath != "" {
+			if raw, err := os.ReadFile(sn.SnapshotPath); err == nil && len(raw) > 0 {
+				b64 := base64.StdEncoding.EncodeToString(raw)
+				_, _, _, _ = s.docker.Exec(ctx, cl.ContainerID, []string{
+					"sh", "-c",
+					fmt.Sprintf("printf '%%s' %q | base64 -d | mongorestore --archive --gzip -u %q -p %q --authenticationDatabase admin", b64, user, pass),
+				})
+			}
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, kindDocDBCluster, id, cl)
+		s.notify(sid)
+		writeXML(w, http.StatusOK, "RestoreDBClusterFromSnapshot", renderDocDBClusterXML(cl))
+		return true
+
+	case "FailoverDBCluster":
+		id := strings.TrimSpace(vals.Get("DBClusterIdentifier"))
+		target := strings.TrimSpace(vals.Get("TargetDBInstanceIdentifier"))
+		var cl DocDBCluster
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindDocDBCluster, id, &cl); !ok {
+			writeErr(w, http.StatusNotFound, "DBClusterNotFound", "DBCluster "+id+" not found.")
+			return true
+		}
+		if len(cl.Members) > 1 {
+			newIdx := 1
+			if target != "" {
+				found := -1
+				for i, m := range cl.Members {
+					if m == target {
+						found = i
+						break
+					}
+				}
+				if found < 0 {
+					writeErr(w, http.StatusBadRequest, "InvalidDBInstanceState", "Target instance "+target+" is not a member of cluster "+id)
+					return true
+				}
+				newIdx = found
+			}
+			promoted := cl.Members[newIdx]
+			rest := make([]string, 0, len(cl.Members)-1)
+			for i, m := range cl.Members {
+				if i != newIdx {
+					rest = append(rest, m)
+				}
+			}
+			cl.Members = append([]string{promoted}, rest...)
+			_ = s.store.Put(ctx, sid, acct, reg, kindDocDBCluster, id, &cl)
+			s.notify(sid)
+		}
+		writeXML(w, http.StatusOK, "FailoverDBCluster", renderDocDBClusterXML(&cl))
 		return true
 
 	case "DescribeDBClusterSnapshots":

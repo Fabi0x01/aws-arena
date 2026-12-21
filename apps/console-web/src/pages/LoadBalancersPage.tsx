@@ -188,6 +188,7 @@ export function LoadBalancersPage({
   // TG create modal
   const [tgOpen, setTgOpen] = useState(false);
   const [tgName, setTgName] = useState("");
+  const [tgType, setTgType] = useState("instance");
   const [tgProto, setTgProto] = useState("HTTP");
   const [tgPort, setTgPort] = useState("80");
   const [tgVpc, setTgVpc] = useState("");
@@ -202,6 +203,7 @@ export function LoadBalancersPage({
   const [lstModal, setLstModal] = useState<LoadBalancer | null>(null);
   const [lstPort, setLstPort] = useState("80");
   const [lstProto, setLstProto] = useState("HTTP");
+  const [lstCertArn, setLstCertArn] = useState("");
   const [lstTgArn, setLstTgArn] = useState("");
 
   // Create rule modal
@@ -367,6 +369,34 @@ export function LoadBalancersPage({
                 label: "Attributes",
                 content: (
                   <SpaceBetween size="m">
+                    {(() => {
+                      const dpEnabled = lbAttrs.some(([k, v]) => k === "deletion_protection.enabled" && v === "true");
+                      return (
+                        <SpaceBetween direction="horizontal" size="xs" alignItems="center">
+                          <StatusIndicator type={dpEnabled ? "success" : "stopped"}>
+                            Deletion protection: {dpEnabled ? "Enabled" : "Disabled"}
+                          </StatusIndicator>
+                          <Button
+                            onClick={() =>
+                              run(dpEnabled ? "Disabled deletion protection" : "Enabled deletion protection", () =>
+                                awsQuery(
+                                  "elasticloadbalancing",
+                                  "ModifyLoadBalancerAttributes",
+                                  {
+                                    LoadBalancerArn: lb.arn,
+                                    "Attributes.member.1.Key": "deletion_protection.enabled",
+                                    "Attributes.member.1.Value": dpEnabled ? "false" : "true",
+                                  },
+                                  activeRegion,
+                                ),
+                              )
+                            }
+                          >
+                            {dpEnabled ? "Disable deletion protection" : "Enable deletion protection"}
+                          </Button>
+                        </SpaceBetween>
+                      );
+                    })()}
                     <ColumnLayout columns={3}>
                       <FormField label="Key"><Input value={attrKey} onChange={({ detail }) => setAttrKey(detail.value)} /></FormField>
                       <FormField label="Value"><Input value={attrVal} onChange={({ detail }) => setAttrVal(detail.value)} /></FormField>
@@ -684,7 +714,12 @@ export function LoadBalancersPage({
         onCancel={() => setTgOpen(false)}
         onSubmit={() =>
           void run("Created target group", async () => {
-            await awsQuery("elasticloadbalancing", "CreateTargetGroup", { Name: tgName.trim(), Protocol: tgProto, Port: tgPort, VpcId: tgVpc, HealthCheckPath: tgHealthPath });
+            await awsQuery("elasticloadbalancing", "CreateTargetGroup", {
+              Name: tgName.trim(),
+              TargetType: tgType,
+              ...(tgType === "lambda" ? {} : { Protocol: tgProto, Port: tgPort, VpcId: tgVpc }),
+              HealthCheckPath: tgHealthPath,
+            });
             setTgOpen(false);
           })
         }
@@ -705,11 +740,26 @@ export function LoadBalancersPage({
         <Container header={<Header variant="h2">Basic configuration</Header>}>
           <SpaceBetween size="m">
             <FormField label="Target group name"><Input value={tgName} onChange={({ detail }) => setTgName(detail.value)} placeholder="app-tg" /></FormField>
-            <ColumnLayout columns={2}>
-              <FormField label="Protocol"><Select selectedOption={{ value: tgProto, label: tgProto }} onChange={({ detail }) => setTgProto(detail.selectedOption.value || "HTTP")} options={[{ value: "HTTP", label: "HTTP" }, { value: "TCP", label: "TCP" }]} /></FormField>
-              <FormField label="Port"><Input value={tgPort} onChange={({ detail }) => setTgPort(detail.value)} /></FormField>
-            </ColumnLayout>
-            <FormField label="VPC"><Select selectedOption={tgVpc ? { value: tgVpc, label: tgVpc } : null} onChange={({ detail }) => setTgVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
+            <FormField label="Target type">
+              <Select
+                selectedOption={{ value: tgType, label: tgType === "lambda" ? "Lambda function" : tgType === "ip" ? "IP addresses" : "Instances" }}
+                onChange={({ detail }) => setTgType(detail.selectedOption.value || "instance")}
+                options={[
+                  { value: "instance", label: "Instances" },
+                  { value: "ip", label: "IP addresses" },
+                  { value: "lambda", label: "Lambda function" },
+                ]}
+              />
+            </FormField>
+            {tgType !== "lambda" && (
+              <>
+                <ColumnLayout columns={2}>
+                  <FormField label="Protocol"><Select selectedOption={{ value: tgProto, label: tgProto }} onChange={({ detail }) => setTgProto(detail.selectedOption.value || "HTTP")} options={[{ value: "HTTP", label: "HTTP" }, { value: "HTTPS", label: "HTTPS" }, { value: "TCP", label: "TCP" }, { value: "TLS", label: "TLS" }]} /></FormField>
+                  <FormField label="Port"><Input value={tgPort} onChange={({ detail }) => setTgPort(detail.value)} /></FormField>
+                </ColumnLayout>
+                <FormField label="VPC"><Select selectedOption={tgVpc ? { value: tgVpc, label: tgVpc } : null} onChange={({ detail }) => setTgVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
+              </>
+            )}
           </SpaceBetween>
         </Container>
         <Container header={<Header variant="h2">Health checks</Header>}>
@@ -853,13 +903,18 @@ export function LoadBalancersPage({
         visible={lstModal !== null}
         onDismiss={() => setLstModal(null)}
         header={`Add listener to ${lstModal?.name}`}
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setLstModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => lstModal && run("Created listener", async () => { await awsQuery("elasticloadbalancing", "CreateListener", { LoadBalancerArn: lstModal.arn, Protocol: lstProto, Port: lstPort, "DefaultActions.member.1.Type": "forward", "DefaultActions.member.1.TargetGroupArn": lstTgArn }); setLstModal(null); })}>Create listener</Button></SpaceBetween></Box>}
+        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setLstModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => lstModal && run("Created listener", async () => { await awsQuery("elasticloadbalancing", "CreateListener", { LoadBalancerArn: lstModal.arn, Protocol: lstProto, Port: lstPort, "DefaultActions.member.1.Type": "forward", "DefaultActions.member.1.TargetGroupArn": lstTgArn, ...((lstProto === "HTTPS" || lstProto === "TLS") && lstCertArn.trim() ? { "Certificates.member.1.CertificateArn": lstCertArn.trim() } : {}) }); setLstCertArn(""); setLstModal(null); })}>Create listener</Button></SpaceBetween></Box>}
       >
         <SpaceBetween size="m">
           <ColumnLayout columns={2}>
-            <FormField label="Protocol"><Select selectedOption={{ value: lstProto, label: lstProto }} onChange={({ detail }) => setLstProto(detail.selectedOption.value || "HTTP")} options={[{ value: "HTTP", label: "HTTP" }, { value: "TCP", label: "TCP" }]} /></FormField>
+            <FormField label="Protocol"><Select selectedOption={{ value: lstProto, label: lstProto }} onChange={({ detail }) => { const v = detail.selectedOption.value || "HTTP"; setLstProto(v); if (v === "HTTPS" || v === "TLS") setLstPort("443"); }} options={[{ value: "HTTP", label: "HTTP" }, { value: "HTTPS", label: "HTTPS" }, { value: "TCP", label: "TCP" }, { value: "TLS", label: "TLS" }]} /></FormField>
             <FormField label="Port"><Input value={lstPort} onChange={({ detail }) => setLstPort(detail.value)} /></FormField>
           </ColumnLayout>
+          {(lstProto === "HTTPS" || lstProto === "TLS") && (
+            <FormField label="ACM certificate ARN" description="Optional certificate attached to this HTTPS/TLS listener.">
+              <Input value={lstCertArn} onChange={({ detail }) => setLstCertArn(detail.value)} placeholder="arn:aws:acm:us-east-1:111111111111:certificate/..." />
+            </FormField>
+          )}
           <FormField label="Forward to target group"><Select selectedOption={lstTgArn ? { value: lstTgArn, label: lstTgArn } : null} onChange={({ detail }) => setLstTgArn(detail.selectedOption.value || "")} options={tgs.map((t) => ({ value: t.arn, label: t.name }))} /></FormField>
         </SpaceBetween>
       </Modal>

@@ -50,6 +50,38 @@ func TestSecurityHubNotSubscribedReturnsInvalidAccessException(t *testing.T) {
 	}
 }
 
+func TestSecurityHubInsightsAndActionTargets(t *testing.T) {
+	st, err := db.Open(filepath.Join(t.TempDir(), "sh-ins.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := NewService(st, nil, nil)
+	caller := &sts.CallerIdentity{SessionID: "s-ins", AccountID: "111111111111", PrincipalARN: "arn:aws:iam::111111111111:role/ArenaAdmin", IsRoot: true}
+	callSH(t, svc, http.MethodPost, "/accounts", map[string]any{"EnableDefaultStandards": true}, caller)
+	callSH(t, svc, http.MethodPost, "/findings/import", map[string]any{
+		"Findings": []map[string]any{
+			{"Id": "f1", "ProductArn": "arn:aws:securityhub:us-east-1:111111111111:product/custom", "GeneratorId": "G1", "Title": "T1", "Severity": map[string]any{"Label": "HIGH"}, "Compliance": map[string]any{"Status": "FAILED"}},
+		},
+	}, caller)
+
+	code, insResp := callSH(t, svc, http.MethodPost, "/insights", map[string]any{"Name": "BySev", "GroupByAttribute": "SeverityLabel"}, caller)
+	if code != 200 || insResp["InsightArn"] == "" {
+		t.Fatalf("CreateInsight failed: %d %+v", code, insResp)
+	}
+	insARN := insResp["InsightArn"].(string)
+	rCode, rResp := callSH(t, svc, http.MethodGet, "/insights/results/"+insARN, nil, caller)
+	if rCode != 200 || rResp["InsightResults"] == nil {
+		t.Fatalf("GetInsightResults failed: %d %+v", rCode, rResp)
+	}
+	if atCode, atResp := callSH(t, svc, http.MethodPost, "/actionTargets", map[string]any{"Name": "Notify", "Id": "notify", "Description": "send"}, caller); atCode != 200 || atResp["ActionTargetArn"] == "" {
+		t.Fatalf("CreateActionTarget failed: %d %+v", atCode, atResp)
+	}
+	if dCode, dResp := callSH(t, svc, http.MethodPost, "/actionTargets/get", map[string]any{}, caller); dCode != 200 || len(dResp["ActionTargets"].([]any)) != 1 {
+		t.Fatalf("DescribeActionTargets failed: %d %+v", dCode, dResp)
+	}
+}
+
 func TestSecurityHubEnableEvaluateAndRemediateSG(t *testing.T) {
 	ctx := context.Background()
 	st, err := db.Open(filepath.Join(t.TempDir(), "sh1.db"))

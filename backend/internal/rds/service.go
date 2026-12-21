@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -241,8 +242,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		if c := vals.Get("DBInstanceClass"); c != "" {
 			inst.DBInstanceClass = c
 		}
+		sgChanged := false
 		if sgs := parseList(vals, "VpcSecurityGroupIds.member."); len(sgs) > 0 {
 			inst.VpcSecurityGroupIds = sgs
+			sgChanged = true
 		}
 		if v := vals.Get("PubliclyAccessible"); v != "" {
 			inst.PubliclyAccessible = boolVal(v)
@@ -263,6 +266,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 			inst.AllocatedStorage = intVal(v, inst.AllocatedStorage)
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "instance", id, &inst)
+		if sgChanged && s.rec != nil && inst.ContainerID != "" && inst.SubnetId != "" && s.ec2Store != nil {
+			var sub ec2cp.Subnet
+			if ok, _ := s.ec2Store.Get(ctx, sid, "subnet", inst.SubnetId, &sub); ok && sub.RouterIP != "" {
+				_ = s.rec.ApplyECSTaskSecurityGroups(ctx, sid, acct, inst.ContainerID, sub.RouterIP, inst.VpcSecurityGroupIds, nil)
+			}
+		}
 		s.notify(sid)
 		writeXML(w, http.StatusOK, "ModifyDBInstance", renderDBInstanceXML(&inst))
 		return true
@@ -358,6 +367,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		if err := s.startInstanceContainer(ctx, sid, acct, reg, &rep); err != nil {
 			writeErr(w, http.StatusInternalServerError, "InternalFailure", err.Error())
 			return true
+		}
+		if s.docker != nil && src.ContainerID != "" && rep.ContainerID != "" {
+			if dumpPath, dErr := s.captureSnapshotDump(ctx, &src, "replica-sync-"+id); dErr == nil && dumpPath != "" {
+				s.restoreSnapshotDump(ctx, &rep, dumpPath)
+				_ = os.Remove(dumpPath)
+			}
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "instance", id, &rep)
 		s.notify(sid)

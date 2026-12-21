@@ -34,6 +34,7 @@ type Reconciler struct {
 	ec2Binds       map[string][]string     // key: sessionID|instanceID -> sorted mounted binds
 	extraSGMembers  func(ctx context.Context, sessionID, accountID string) map[string][]string
 	route53Resolver func(ctx context.Context, sessionID, accountID, vpcID string) []Route53Record
+	onFlowLog       func(ctx context.Context, sessionID, accountID, region, logGroup, line string)
 	tgwRoutesByVPC       map[string]map[string]bool   // key: sessionID|vpcID -> set of pushed CIDRs
 	tgwPolicyRulesByVPC  map[string]map[string]bool   // key: sessionID|vpcID -> set of policy-routed subnet CIDRs
 	tgwPolicyTablesByVPC map[string]map[int]bool      // key: sessionID|vpcID -> set of active policy routing table IDs (100+)
@@ -101,6 +102,13 @@ func (r *Reconciler) SetRoute53Resolver(fn func(ctx context.Context, sessionID, 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.route53Resolver = fn
+}
+
+// SetFlowLogSink registers a callback invoked with formatted v2 VPC Flow Log records.
+func (r *Reconciler) SetFlowLogSink(fn func(ctx context.Context, sessionID, accountID, region, logGroup, line string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onFlowLog = fn
 }
 
 // SetPostReconcileHook registers a callback run after ReconcileNow finishes updating VPC/EC2/SG state.

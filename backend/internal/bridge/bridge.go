@@ -114,6 +114,7 @@ type Manager struct {
 	ebRules        map[string]*ebRule         // key: sid|acct|reg|bus|name
 	ebSchedules    map[string]*ebSchedule     // key: sid|acct|reg|group|name
 	snsSubs        map[string]*snsSubEntry    // key: sid|acct|reg|topicARN
+	cwComposites   map[string]*cwCompositeAlarm // key: sid|acct|reg|alarmName
 	metricsBuf     map[string][]metricPoint   // key: sid|acct|reg|namespace
 	dispatchLimits map[string]*dispatchWindow // key: sid|kind|...
 }

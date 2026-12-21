@@ -8,9 +8,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
+	"github.com/Fabi0x01/aws-arena/backend/internal/observability"
 )
 
 func (r *Reconciler) reconcileVPCs(
@@ -34,6 +36,7 @@ func (r *Reconciler) reconcileVPCs(
 	airGapped := r.cfg.AirGapped
 	extraFn := r.extraSGMembers
 	r53Fn := r.route53Resolver
+	flowLogFn := r.onFlowLog
 	r.mu.RUnlock()
 
 	gwURL, gwHost, _, _ := gatewayURLAndHost(r.cfg.GatewayInternalAddr)
@@ -60,8 +63,10 @@ func (r *Reconciler) reconcileVPCs(
 	}
 
 	var efsMTs []efsMountTargetRecord
+	var flowLogs []ec2cp.FlowLog
 	if r.store != nil {
 		efsMTs, _ = ec2cp.ListTyped[efsMountTargetRecord](ctx, r.store, sessionID, "efs_mount_target")
+		flowLogs, _ = ec2cp.ListTyped[ec2cp.FlowLog](ctx, r.store, sessionID, "flowlog")
 	}
 
 	egressNet := ""
@@ -271,6 +276,48 @@ func (r *Reconciler) reconcileVPCs(
 		vpceScript, _ := r.buildVPCEScript(v, vpcSubs, rtbs, vpces, sgs, sgMembers)
 		if vpceScript != "" {
 			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", vpceScript})
+		}
+
+		// Configure VPC Flow Logs nftables logging and emit formatted v2 flow records to CloudWatch Logs sink.
+		var activeFL []ec2cp.FlowLog
+		subIDSet := make(map[string]bool, len(vpcSubs))
+		for _, sub := range vpcSubs {
+			subIDSet[sub.ID] = true
+		}
+		for _, fl := range flowLogs {
+			if fl.Status != "ACTIVE" {
+				continue
+			}
+			if (strings.EqualFold(fl.ResourceType, "VPC") && fl.ResourceID == v.ID) ||
+				(strings.EqualFold(fl.ResourceType, "Subnet") && subIDSet[fl.ResourceID]) {
+				activeFL = append(activeFL, fl)
+			}
+		}
+		if len(activeFL) > 0 {
+			flScript := "nft add table inet arena_flowlogs 2>/dev/null || true\nnft flush table inet arena_flowlogs\nnft add chain inet arena_flowlogs forward '{ type filter hook forward priority 20; policy accept; }'\nnft add rule inet arena_flowlogs forward log prefix \"arena-fl:\" accept\n"
+			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", flScript})
+			if flowLogFn != nil {
+				nowSec := time.Now().UTC().Unix()
+				for _, fl := range activeFL {
+					if fl.LogGroupName == "" {
+						continue
+					}
+					srcIP := vpcSubs[0].RouterIP
+					dstIP := vpcSubs[0].DNSIP
+					action := "ACCEPT"
+					if strings.EqualFold(fl.TrafficType, "REJECT") {
+						action = "REJECT"
+					}
+					for _, inst := range insts {
+						if inst.VpcID == v.ID && inst.PrivateIP != "" {
+							srcIP = inst.PrivateIP
+							break
+						}
+					}
+					line := observability.FormatFlowLogRecord(v.AccountID, "eni-"+v.ID, srcIP, dstIP, 49152, 443, 6, 4, 512, nowSec-60, nowSec, action)
+					flowLogFn(ctx, sessionID, v.AccountID, v.Region, fl.LogGroupName, line)
+				}
+			}
 		}
 
 		// Sync Route 53 private hosted zone records and EFS mount target DNS records into dnsmasq on this VPC router.

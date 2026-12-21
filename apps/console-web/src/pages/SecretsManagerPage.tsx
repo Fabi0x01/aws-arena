@@ -127,6 +127,8 @@ export function SecretsManagerPage() {
   const [policyDraft, setPolicyDraft] = useState("");
   const [tagKey, setTagKey] = useState("");
   const [tagVal, setTagVal] = useState("");
+  const [rotLambdaArn, setRotLambdaArn] = useState("");
+  const [rotDays, setRotDays] = useState("30");
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTargets, setDeleteTargets] = useState<SecretSummaryRow[] | null>(null);
   const [forceDelete, setForceDelete] = useState(false);
@@ -331,6 +333,71 @@ export function SecretsManagerPage() {
                     </Button>
                     <Button loading={busy} onClick={() => run("Deleted resource policy", async () => { await awsJson("secretsmanager", "secretsmanager", "DeleteResourcePolicy", { SecretId: selectedName }, "1.1", activeRegion); setPolicyDraft(""); })}>
                       Delete policy
+                    </Button>
+                  </SpaceBetween>
+                </SpaceBetween>
+              ),
+            },
+            {
+              id: "rotation",
+              label: "Rotation",
+              content: (
+                <SpaceBetween size="m">
+                  <KeyValuePairs
+                    columns={2}
+                    items={[
+                      { label: "Rotation enabled", value: (desc as { RotationEnabled?: boolean } | undefined)?.RotationEnabled ? "Yes" : "No" },
+                      { label: "Rotation Lambda ARN", value: (desc as { RotationLambdaARN?: string } | undefined)?.RotationLambdaARN || "—" },
+                    ]}
+                  />
+                  <FormField label="Rotation Lambda ARN">
+                    <Input value={rotLambdaArn} onChange={({ detail }) => setRotLambdaArn(detail.value)} placeholder="arn:aws:lambda:us-east-1:111111111111:function:rotator" />
+                  </FormField>
+                  <FormField label="Rotate automatically every (days)">
+                    <Input type="number" value={rotDays} onChange={({ detail }) => setRotDays(detail.value)} />
+                  </FormField>
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Button
+                      variant="primary"
+                      loading={busy}
+                      onClick={() =>
+                        run("Configured secret rotation", () =>
+                          awsJson(
+                            "secretsmanager",
+                            "secretsmanager",
+                            "RotateSecret",
+                            {
+                              SecretId: selectedName,
+                              ...(rotLambdaArn.trim() ? { RotationLambdaARN: rotLambdaArn.trim() } : {}),
+                              RotationRules: { AutomaticallyAfterDays: Math.max(1, Number(rotDays) || 30) },
+                            },
+                            "1.1",
+                            activeRegion,
+                          ),
+                        )
+                      }
+                    >
+                      Save rotation config
+                    </Button>
+                    <Button
+                      loading={busy}
+                      onClick={() =>
+                        run("Triggered secret rotation", () =>
+                          awsJson("secretsmanager", "secretsmanager", "RotateSecret", { SecretId: selectedName }, "1.1", activeRegion),
+                        )
+                      }
+                    >
+                      Rotate secret immediately
+                    </Button>
+                    <Button
+                      loading={busy}
+                      onClick={() =>
+                        run("Cancelled secret rotation", () =>
+                          awsJson("secretsmanager", "secretsmanager", "CancelRotateSecret", { SecretId: selectedName }, "1.1", activeRegion),
+                        )
+                      }
+                    >
+                      Disable rotation
                     </Button>
                   </SpaceBetween>
                 </SpaceBetween>

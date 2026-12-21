@@ -1,12 +1,16 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import Checkbox from "@cloudscape-design/components/checkbox";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Modal from "@cloudscape-design/components/modal";
+import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
@@ -50,9 +54,24 @@ interface RetainedMsg {
   payloadSize?: number;
   qos?: number;
 }
+interface LiveMqttMsg {
+  topic: string;
+  payload: string;
+  qos?: number;
+  retained?: boolean;
+  timestamp: string;
+}
+
+const RULE_ACTION_TYPES = [
+  { label: "None (SQL evaluate only)", value: "none" },
+  { label: "Republish to MQTT topic", value: "republish" },
+  { label: "Invoke Lambda function (ARN)", value: "lambda" },
+  { label: "Send message to SQS queue (URL)", value: "sqs" },
+  { label: "Publish to SNS topic (ARN)", value: "sns" },
+];
 
 export function IoTCorePage() {
-  const { route, activeRegion } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view =
@@ -92,6 +111,11 @@ export function IoTCorePage() {
     queryFn: () => awsRest<{ retainedTopics?: RetainedMsg[] }>("iotdata", "ListRetainedMessages", "GET", "/retainedMessage", { parseJson: true, region: activeRegion }),
     enabled: view === "mqtt",
   });
+  const epQ = useQuery({
+    queryKey: ["iot", "endpoint", activeRegion],
+    queryFn: () => awsRest<{ endpointAddress?: string }>("iot", "DescribeEndpoint", "GET", "/endpoint", { parseJson: true, region: activeRegion }),
+    enabled: view === "mqtt",
+  });
 
   const things = useMemo(() => thingsQ.data?.things ?? [], [thingsQ.data?.things]);
   const certs = useMemo(() => certsQ.data?.certificates ?? [], [certsQ.data?.certificates]);
@@ -129,6 +153,8 @@ export function IoTCorePage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [nameInput, setNameInput] = useState("");
   const [sqlInput, setSqlInput] = useState("SELECT * FROM 'sensors/+'");
+  const [actionType, setActionType] = useState("none");
+  const [actionTarget, setActionTarget] = useState("");
   const [policyDoc, setPolicyDoc] = useState(JSON.stringify({ Version: "2012-10-17", Statement: [{ Effect: "Allow", Action: ["iot:Connect", "iot:Publish", "iot:Subscribe"], Resource: "*" }] }, null, 2));
   const [busy, setBusy] = useState(false);
 
@@ -139,11 +165,139 @@ export function IoTCorePage() {
   // Cert created modal
   const [createdCertPem, setCreatedCertPem] = useState<string | null>(null);
 
-  // MQTT publish
+  // Detail cache for SplitPanel
+  const [polDetailDoc, setPolDetailDoc] = useState<string>("");
+  const [ruleDetail, setRuleDetail] = useState<{ sql?: string; actions?: unknown[] } | null>(null);
+
+  // MQTT test client state
   const [topic, setTopic] = useState("sensors/temp-01");
   const [payload, setPayload] = useState('{"temperature":23.4,"unit":"C"}');
+  const [retainFlag, setRetainFlag] = useState(true);
+  const [subFilter, setSubFilter] = useState("sensors/#");
+  const [wsConnected, setWsConnected] = useState(false);
+  const [liveMsgs, setLiveMsgs] = useState<LiveMqttMsg[]>([]);
+  const wsRef = useRef<WebSocket | null>(null);
 
   const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+  const selThing = view === "things" ? thingCol.selectedItems[0] : undefined;
+  const selCert = view === "certificates" ? certCol.selectedItems[0] : undefined;
+  const selPol = view === "policies" ? polCol.selectedItems[0] : undefined;
+  const selRule = view === "rules" ? ruleCol.selectedItems[0] : undefined;
+
+  useEffect(() => {
+    if (!selPol?.policyName) { setPolDetailDoc(""); return; }
+    void awsRest<{ policyDocument?: string }>("iot", "GetPolicy", "GET", `/policies/${encodeURIComponent(selPol.policyName)}`, { parseJson: true, region: activeRegion })
+      .then((r) => setPolDetailDoc(r.policyDocument || ""))
+      .catch(() => setPolDetailDoc(""));
+  }, [selPol?.policyName, activeRegion]);
+
+  useEffect(() => {
+    if (!selRule?.ruleName) { setRuleDetail(null); return; }
+    void awsRest<{ rule?: { sql?: string; actions?: unknown[] } }>("iot", "GetTopicRule", "GET", `/rules/${encodeURIComponent(selRule.ruleName)}`, { parseJson: true, region: activeRegion })
+      .then((r) => setRuleDetail(r.rule || null))
+      .catch(() => setRuleDetail(null));
+  }, [selRule?.ruleName, activeRegion]);
+
+  useEffect(() => {
+    return () => {
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+    };
+  }, []);
+
+  const toggleCertStatus = async (cert: IoTCert) => {
+    if (!cert.certificateId) return;
+    const next = cert.status === "ACTIVE" ? "INACTIVE" : "ACTIVE";
+    setBusy(true);
+    try {
+      await awsRest("iot", "UpdateCertificate", "PUT", `/certificates/${encodeURIComponent(cert.certificateId)}?newStatus=${next}`, { region: activeRegion });
+      notifySuccess(`Certificate set to ${next}`);
+      await qc.invalidateQueries({ queryKey: ["iot", "certs"] });
+    } catch (e) {
+      notifyError("UpdateCertificate failed", errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (selThing) {
+      setSplitPanel({
+        header: `Thing: ${selThing.thingName || ""}`,
+        open: true,
+        content: (
+          <SpaceBetween size="m">
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "Thing name", value: selThing.thingName || "—" },
+                { label: "Type", value: selThing.thingTypeName || "Default" },
+                { label: "Version", value: String(selThing.version ?? 1) },
+                { label: "ARN", value: <AwsCopyableValue value={selThing.thingArn} copyLabel="ARN" /> },
+              ]}
+            />
+            <Button onClick={() => void openShadow()}>View / Edit Device Shadow</Button>
+          </SpaceBetween>
+        ),
+      });
+    } else if (selCert) {
+      setSplitPanel({
+        header: `Certificate: ${selCert.certificateId?.slice(0, 12) || ""}`,
+        open: true,
+        content: (
+          <SpaceBetween size="m">
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "Certificate ID", value: <AwsCopyableValue value={selCert.certificateId} copyLabel="ID" /> },
+                { label: "Status", value: <StatusIndicator type={selCert.status === "ACTIVE" ? "success" : "stopped"}>{selCert.status || "INACTIVE"}</StatusIndicator> },
+                { label: "ARN", value: <AwsCopyableValue value={selCert.certificateArn} copyLabel="ARN" /> },
+              ]}
+            />
+            <Button loading={busy} onClick={() => void toggleCertStatus(selCert)}>
+              {selCert.status === "ACTIVE" ? "Deactivate certificate" : "Activate certificate"}
+            </Button>
+          </SpaceBetween>
+        ),
+      });
+    } else if (selPol) {
+      setSplitPanel({
+        header: `Policy: ${selPol.policyName || ""}`,
+        open: true,
+        content: (
+          <SpaceBetween size="s">
+            <KeyValuePairs columns={2} items={[{ label: "Policy name", value: selPol.policyName || "—" }, { label: "ARN", value: <AwsCopyableValue value={selPol.policyArn} copyLabel="ARN" /> }]} />
+            <FormField label="Policy document (JSON)"><Textarea rows={8} readOnly value={polDetailDoc} /></FormField>
+          </SpaceBetween>
+        ),
+      });
+    } else if (selRule) {
+      setSplitPanel({
+        header: `Rule: ${selRule.ruleName || ""}`,
+        open: true,
+        content: (
+          <SpaceBetween size="s">
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "Rule name", value: selRule.ruleName || "—" },
+                { label: "Topic pattern", value: selRule.topicPattern || "—" },
+                { label: "State", value: <StatusIndicator type={selRule.ruleDisabled ? "stopped" : "success"}>{selRule.ruleDisabled ? "Disabled" : "Enabled"}</StatusIndicator> },
+              ]}
+            />
+            <FormField label="SQL statement"><Textarea rows={3} readOnly value={ruleDetail?.sql || ""} /></FormField>
+            <FormField label="Actions"><Textarea rows={4} readOnly value={JSON.stringify(ruleDetail?.actions ?? [], null, 2)} /></FormField>
+          </SpaceBetween>
+        ),
+      });
+    } else {
+      clearSplitPanel();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selThing, selCert, selPol, selRule, polDetailDoc, ruleDetail, busy]);
 
   const handleCreate = async () => {
     if (!nameInput.trim()) return;
@@ -157,12 +311,19 @@ export function IoTCorePage() {
         await awsRest("iot", "CreatePolicy", "POST", `/policies/${encodeURIComponent(n)}`, { region: activeRegion, body: { policyDocument: policyDoc }, parseJson: true });
         await qc.invalidateQueries({ queryKey: ["iot", "policies"] });
       } else if (view === "rules") {
-        await awsRest("iot", "CreateTopicRule", "POST", `/rules/${encodeURIComponent(n)}`, { region: activeRegion, body: { sql: sqlInput, actions: [] }, parseJson: true });
+        const actions: Array<Record<string, unknown>> = [];
+        const t = actionTarget.trim();
+        if (actionType === "republish" && t) actions.push({ republish: { topic: t, qos: 0 } });
+        else if (actionType === "lambda" && t) actions.push({ lambda: { functionArn: t } });
+        else if (actionType === "sqs" && t) actions.push({ sqs: { queueUrl: t } });
+        else if (actionType === "sns" && t) actions.push({ sns: { targetArn: t } });
+        await awsRest("iot", "CreateTopicRule", "POST", `/rules/${encodeURIComponent(n)}`, { region: activeRegion, body: { sql: sqlInput, actions }, parseJson: true });
         await qc.invalidateQueries({ queryKey: ["iot", "rules"] });
       }
       notifySuccess(`Created ${n}`);
       setCreateOpen(false);
       setNameInput("");
+      setActionTarget("");
     } catch (e) {
       notifyError("Create failed", errMsg(e));
     } finally {
@@ -237,16 +398,49 @@ export function IoTCorePage() {
     }
   };
 
+  const subscribeLive = () => {
+    if (!subFilter.trim()) return;
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ action: "subscribe", topic: subFilter.trim() }));
+      notifySuccess(`Subscribed to ${subFilter.trim()}`);
+      return;
+    }
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/iot/mqtt`);
+    ws.onopen = () => {
+      setWsConnected(true);
+      ws.send(JSON.stringify({ action: "subscribe", topic: subFilter.trim() }));
+      notifySuccess(`Connected & subscribed to ${subFilter.trim()}`);
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data)) as LiveMqttMsg;
+        setLiveMsgs((prev) => [msg, ...prev].slice(0, 50));
+      } catch {
+        // ignore malformed frame
+      }
+    };
+    ws.onclose = () => setWsConnected(false);
+    ws.onerror = () => notifyError("MQTT WebSocket error", "Could not connect to /ws/iot/mqtt");
+    wsRef.current = ws;
+  };
+
+  const disconnectLive = () => {
+    wsRef.current?.close();
+    wsRef.current = null;
+    setWsConnected(false);
+  };
+
   const publishMqtt = async () => {
     if (!topic.trim()) return;
     setBusy(true);
     try {
-      await awsRest("iotdata", "Publish", "POST", `/topics/${encodeURIComponent(topic.trim())}?retain=true`, {
+      await awsRest("iotdata", "Publish", "POST", `/topics/${encodeURIComponent(topic.trim())}${retainFlag ? "?retain=true" : ""}`, {
         region: activeRegion,
         body: payload,
         headers: { "Content-Type": "application/json" },
       });
-      notifySuccess(`Published retained message to ${topic.trim()}`);
+      notifySuccess(`Published ${retainFlag ? "retained " : ""}message to ${topic.trim()}`);
       await qc.invalidateQueries({ queryKey: ["iotdata", "retained"] });
     } catch (e) {
       notifyError("Publish failed", errMsg(e));
@@ -259,17 +453,15 @@ export function IoTCorePage() {
     return (
       <AwsCreatePage
         title={`Create IoT ${view === "things" ? "thing" : view === "policies" ? "policy" : "topic rule"}`}
-        description="Provision an AWS IoT Core resource in your local Floci environment."
-        breadcrumbs={[
-          { text: "AWS IoT Core", href: "#iot/things" },
-          { text: view, href: `#iot/${view}` },
-          { text: "Create", href: `#iot/${view}` },
-        ]}
-        submitText="Create"
-        submitting={busy}
-        disableSubmit={!nameInput.trim()}
+        description="Provision an AWS IoT Core resource backed by the embedded Go MQTT broker & SQL rules engine."
+        service="iot"
+        view={view}
+        iconId="iot"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!nameInput.trim()}
         onCancel={() => setCreateOpen(false)}
-        onSubmit={handleCreate}
+        onSubmit={() => void handleCreate()}
       >
         <Container header={<Header variant="h2">Resource details</Header>}>
           <SpaceBetween size="m">
@@ -282,9 +474,23 @@ export function IoTCorePage() {
               </FormField>
             )}
             {view === "rules" && (
-              <FormField label="Rule SQL statement">
-                <Input value={sqlInput} onChange={({ detail }) => setSqlInput(detail.value)} />
-              </FormField>
+              <SpaceBetween size="m">
+                <FormField label="Rule SQL statement" description="Supports SELECT fields FROM 'topic/+' WHERE temp > 25">
+                  <Input value={sqlInput} onChange={({ detail }) => setSqlInput(detail.value)} />
+                </FormField>
+                <FormField label="Action">
+                  <Select
+                    selectedOption={RULE_ACTION_TYPES.find((o) => o.value === actionType) ?? RULE_ACTION_TYPES[0]}
+                    onChange={({ detail }) => setActionType(detail.selectedOption.value || "none")}
+                    options={RULE_ACTION_TYPES}
+                  />
+                </FormField>
+                {actionType !== "none" && (
+                  <FormField label={actionType === "republish" ? "Target MQTT topic" : actionType === "sqs" ? "Queue URL" : "Target ARN"}>
+                    <Input value={actionTarget} onChange={({ detail }) => setActionTarget(detail.value)} />
+                  </FormField>
+                )}
+              </SpaceBetween>
             )}
           </SpaceBetween>
         </Container>
@@ -295,23 +501,50 @@ export function IoTCorePage() {
   if (view === "mqtt") {
     return (
       <SpaceBetween size="l">
-        <Header variant="h1" info={<AwsInfoLink service="iot" view={view} />}>
+        <Header variant="h1" info={<AwsInfoLink service="iot" view={view} />} description={`MQTT 3.1.1 TCP broker endpoint: ${epQ.data?.endpointAddress || "localhost:1883"}`}>
           <SpaceBetween direction="horizontal" size="xs" alignItems="center">
             <ServiceIcon id="iot" size="md" />
             <span>MQTT test client</span>
           </SpaceBetween>
         </Header>
         {retainedQ.error && <AccessDeniedAlert error={retainedQ.error} />}
-        <Container header={<Header variant="h2">Publish to a topic</Header>}>
-          <SpaceBetween size="m">
-            <FormField label="Topic name">
-              <Input value={topic} onChange={({ detail }) => setTopic(detail.value)} />
-            </FormField>
-            <FormField label="Message payload (JSON)">
-              <Textarea rows={4} value={payload} onChange={({ detail }) => setPayload(detail.value)} />
-            </FormField>
-            <Button variant="primary" loading={busy} onClick={publishMqtt}>Publish (retained)</Button>
-          </SpaceBetween>
+        <ColumnLayout columns={2}>
+          <Container header={<Header variant="h2" actions={<StatusIndicator type={wsConnected ? "success" : "stopped"}>{wsConnected ? "Connected" : "Disconnected"}</StatusIndicator>}>Subscribe to a topic</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="Topic filter" description="Supports MQTT wildcards + and #">
+                <Input value={subFilter} onChange={({ detail }) => setSubFilter(detail.value)} />
+              </FormField>
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button variant="primary" onClick={subscribeLive}>Subscribe</Button>
+                <Button disabled={!wsConnected} onClick={disconnectLive}>Disconnect</Button>
+                <Button disabled={liveMsgs.length === 0} onClick={() => setLiveMsgs([])}>Clear</Button>
+              </SpaceBetween>
+            </SpaceBetween>
+          </Container>
+          <Container header={<Header variant="h2">Publish to a topic</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="Topic name">
+                <Input value={topic} onChange={({ detail }) => setTopic(detail.value)} />
+              </FormField>
+              <FormField label="Message payload (JSON)">
+                <Textarea rows={4} value={payload} onChange={({ detail }) => setPayload(detail.value)} />
+              </FormField>
+              <Checkbox checked={retainFlag} onChange={({ detail }) => setRetainFlag(detail.checked)}>Retain message</Checkbox>
+              <Button variant="primary" loading={busy} onClick={() => void publishMqtt()}>Publish</Button>
+            </SpaceBetween>
+          </Container>
+        </ColumnLayout>
+        <Container header={<Header variant="h2" counter={`(${liveMsgs.length})`}>Live received messages</Header>}>
+          <Table
+            items={liveMsgs}
+            columnDefinitions={[
+              { id: "time", header: "Timestamp", cell: (r) => r.timestamp },
+              { id: "topic", header: "Topic", cell: (r) => r.topic },
+              { id: "payload", header: "Payload", cell: (r) => <Box variant="code">{r.payload}</Box> },
+              { id: "ret", header: "Retained", cell: (r) => (r.retained ? "Yes" : "No") },
+            ]}
+            empty={<Box textAlign="center" color="inherit">Subscribe to a topic filter to receive live MQTT messages.</Box>}
+          />
         </Container>
         <Container header={<Header variant="h2" counter={`(${retained.length})`}>Retained messages</Header>}>
           <Table
@@ -342,11 +575,11 @@ export function IoTCorePage() {
         actions={
           <SpaceBetween direction="horizontal" size="xs">
             {view === "things" && (
-              <Button disabled={thingCol.selectedItems.length === 0} onClick={openShadow}>Device Shadow</Button>
+              <Button disabled={thingCol.selectedItems.length === 0} onClick={() => void openShadow()}>Device Shadow</Button>
             )}
-            <Button disabled={!canDelete} onClick={handleDelete}>Delete</Button>
+            <Button disabled={!canDelete} onClick={() => void handleDelete()}>Delete</Button>
             {view === "certificates" ? (
-              <Button variant="primary" loading={busy} onClick={createCert}>Create certificate</Button>
+              <Button variant="primary" loading={busy} onClick={() => void createCert()}>Create certificate</Button>
             ) : (
               <Button variant="primary" onClick={() => setCreateOpen(true)}>Create</Button>
             )}
@@ -367,7 +600,7 @@ export function IoTCorePage() {
       {view === "policies" && <Table {...polCol.tableProps} header={<Header variant="h2" counter={`(${policies.length})`}>Policies</Header>} loading={polsQ.isLoading} />}
       {view === "rules" && <Table {...ruleCol.tableProps} header={<Header variant="h2" counter={`(${rules.length})`}>Topic rules</Header>} loading={rulesQ.isLoading} />}
 
-      <Modal visible={shadowOpen} onDismiss={() => setShadowOpen(false)} header={`Device Shadow: ${thingCol.selectedItems[0]?.thingName || ""}`} footer={<SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setShadowOpen(false)}>Cancel</Button><Button variant="primary" onClick={updateShadow}>Update shadow</Button></SpaceBetween>}>
+      <Modal visible={shadowOpen} onDismiss={() => setShadowOpen(false)} header={`Device Shadow: ${thingCol.selectedItems[0]?.thingName || ""}`} footer={<SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setShadowOpen(false)}>Cancel</Button><Button variant="primary" onClick={() => void updateShadow()}>Update shadow</Button></SpaceBetween>}>
         <Textarea rows={10} value={shadowJson} onChange={({ detail }) => setShadowJson(detail.value)} />
       </Modal>
       <Modal visible={createdCertPem !== null} onDismiss={() => setCreatedCertPem(null)} header="X.509 certificate created" footer={<Button variant="primary" onClick={() => setCreatedCertPem(null)}>Done</Button>}>

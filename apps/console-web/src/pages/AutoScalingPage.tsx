@@ -61,6 +61,35 @@ const ADJUSTMENT_TYPES = [
   { value: "PercentChangeInCapacity", label: "Percent change (PercentChangeInCapacity)" },
 ];
 
+const ASG_PROCESSES = ["Launch", "Terminate", "HealthCheck", "ReplaceUnhealthy", "ScheduledActions"];
+
+interface ScheduledActionRow {
+  name: string;
+  recurrence: string;
+  startTime: string;
+  minSize: number;
+  maxSize: number;
+  desiredCapacity: number;
+}
+
+function parseScheduledActionsXML(xml: string): ScheduledActionRow[] {
+  const members = xml.match(/<member>[\s\S]*?<\/member>/g) ?? [];
+  const tag = (m: string, name: string) => {
+    const r = m.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`));
+    return r?.[1] ? r[1].trim() : "";
+  };
+  return members
+    .map((m) => ({
+      name: tag(m, "ScheduledActionName"),
+      recurrence: tag(m, "Recurrence"),
+      startTime: tag(m, "StartTime"),
+      minSize: Number(tag(m, "MinSize") || 0),
+      maxSize: Number(tag(m, "MaxSize") || 0),
+      desiredCapacity: Number(tag(m, "DesiredCapacity") || 0),
+    }))
+    .filter((a) => a.name);
+}
+
 export function AutoScalingPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   useLayoutContentType("table");
@@ -191,6 +220,15 @@ export function AutoScalingPage() {
   const [polAdjType, setPolAdjType] = useState("ChangeInCapacity");
   const [polAdjVal, setPolAdjVal] = useState("1");
 
+  // Scheduled actions state
+  const [schedActions, setSchedActions] = useState<ScheduledActionRow[]>([]);
+  const [schedName, setSchedName] = useState("");
+  const [schedRecurrence, setSchedRecurrence] = useState("0 8 * * 1-5");
+  const [schedMin, setSchedMin] = useState("1");
+  const [schedMax, setSchedMax] = useState("3");
+  const [schedDesired, setSchedDesired] = useState("2");
+  const [procToSuspend, setProcToSuspend] = useState("Launch");
+
   // Create / New version Launch Template modal
   const [ltModalOpen, setLtModalOpen] = useState(false);
   const [ltMode, setLtMode] = useState<"create" | "version">("create");
@@ -204,6 +242,24 @@ export function AutoScalingPage() {
 
   const selectedGroup = selectedGroupName ? groups.find((g) => g.name === selectedGroupName) ?? null : null;
   const selectedLT = selectedLTId ? launchTemplates.find((l) => l.id === selectedLTId) ?? null : null;
+
+  const loadScheduledActions = async (groupName: string) => {
+    try {
+      const xml = await awsQuery("autoscaling", "DescribeScheduledActions", { AutoScalingGroupName: groupName }, activeRegion);
+      setSchedActions(parseScheduledActionsXML(xml));
+    } catch {
+      setSchedActions([]);
+    }
+  };
+
+  useEffect(() => {
+    if (view === "groups" && selectedGroupName) {
+      void loadScheduledActions(selectedGroupName);
+    } else {
+      setSchedActions([]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, selectedGroupName, activeRegion]);
 
   useEffect(() => {
     setSelectedGroupName(null);
@@ -283,6 +339,37 @@ export function AutoScalingPage() {
                         id: "health",
                         header: "Health",
                         cell: (i) => <StatusIndicator type="success">{i.healthStatus || "Healthy"}</StatusIndicator>,
+                      },
+                      {
+                        id: "prot",
+                        header: "Scale-in protection",
+                        cell: (i) => (
+                          <SpaceBetween direction="horizontal" size="xs">
+                            <span>{i.protectedFromScaleIn ? "Protected" : "Off"}</span>
+                            <Button
+                              variant="inline-link"
+                              disabled={busy}
+                              onClick={() =>
+                                run(
+                                  `${i.protectedFromScaleIn ? "Removed" : "Enabled"} scale-in protection for ${i.instanceId}`,
+                                  () =>
+                                    awsQuery(
+                                      "autoscaling",
+                                      "SetInstanceProtection",
+                                      {
+                                        AutoScalingGroupName: selectedGroup.name,
+                                        "InstanceIds.member.1": i.instanceId,
+                                        ProtectedFromScaleIn: i.protectedFromScaleIn ? "false" : "true",
+                                      },
+                                      activeRegion,
+                                    ),
+                                )
+                              }
+                            >
+                              {i.protectedFromScaleIn ? "Unprotect" : "Protect"}
+                            </Button>
+                          </SpaceBetween>
+                        ),
                       },
                     ]}
                     empty={<Box textAlign="center">No running instances.</Box>}
@@ -366,6 +453,153 @@ export function AutoScalingPage() {
                 ),
               },
               {
+                id: "scheduled",
+                label: `Scheduled actions (${schedActions.length})`,
+                content: (
+                  <SpaceBetween size="s">
+                    <SpaceBetween direction="horizontal" size="xs">
+                      <FormField label="Action name">
+                        <Input value={schedName} onChange={({ detail }) => setSchedName(detail.value)} placeholder="scale-morning" />
+                      </FormField>
+                      <FormField label="Recurrence (cron)">
+                        <Input value={schedRecurrence} onChange={({ detail }) => setSchedRecurrence(detail.value)} placeholder="0 8 * * 1-5" />
+                      </FormField>
+                      <FormField label="Min">
+                        <Input type="number" value={schedMin} onChange={({ detail }) => setSchedMin(detail.value)} />
+                      </FormField>
+                      <FormField label="Desired">
+                        <Input type="number" value={schedDesired} onChange={({ detail }) => setSchedDesired(detail.value)} />
+                      </FormField>
+                      <FormField label="Max">
+                        <Input type="number" value={schedMax} onChange={({ detail }) => setSchedMax(detail.value)} />
+                      </FormField>
+                      <Box padding={{ top: "l" }}>
+                        <Button
+                          variant="primary"
+                          disabled={busy || !schedName.trim()}
+                          onClick={() =>
+                            run(`Saved scheduled action ${schedName.trim()}`, async () => {
+                              await awsQuery(
+                                "autoscaling",
+                                "PutScheduledUpdateGroupAction",
+                                {
+                                  AutoScalingGroupName: selectedGroup.name,
+                                  ScheduledActionName: schedName.trim(),
+                                  Recurrence: schedRecurrence.trim(),
+                                  MinSize: Number(schedMin || 0),
+                                  MaxSize: Number(schedMax || 0),
+                                  DesiredCapacity: Number(schedDesired || 0),
+                                },
+                                activeRegion,
+                              );
+                              setSchedName("");
+                              await loadScheduledActions(selectedGroup.name);
+                            })
+                          }
+                        >
+                          Add action
+                        </Button>
+                      </Box>
+                    </SpaceBetween>
+                    <Table<ScheduledActionRow>
+                      variant="embedded"
+                      items={schedActions}
+                      trackBy="name"
+                      columnDefinitions={[
+                        { id: "name", header: "Name", cell: (a) => a.name },
+                        { id: "rec", header: "Recurrence", cell: (a) => <span className="aws-mono">{a.recurrence || a.startTime || "—"}</span> },
+                        { id: "cap", header: "Min / Desired / Max", cell: (a) => `${a.minSize} / ${a.desiredCapacity} / ${a.maxSize}` },
+                        {
+                          id: "rm",
+                          header: "Action",
+                          cell: (a) => (
+                            <Button
+                              variant="inline-link"
+                              disabled={busy}
+                              onClick={() =>
+                                run(`Deleted scheduled action ${a.name}`, async () => {
+                                  await awsQuery(
+                                    "autoscaling",
+                                    "DeleteScheduledAction",
+                                    { AutoScalingGroupName: selectedGroup.name, ScheduledActionName: a.name },
+                                    activeRegion,
+                                  );
+                                  await loadScheduledActions(selectedGroup.name);
+                                })
+                              }
+                            >
+                              Delete
+                            </Button>
+                          ),
+                        },
+                      ]}
+                      empty={<Box textAlign="center">No scheduled actions configured.</Box>}
+                    />
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "processes",
+                label: `Suspended processes (${selectedGroup.suspendedProcesses?.length ?? 0})`,
+                content: (
+                  <SpaceBetween size="s">
+                    <SpaceBetween direction="horizontal" size="xs">
+                      <Select
+                        selectedOption={{ value: procToSuspend, label: procToSuspend }}
+                        onChange={({ detail }) => setProcToSuspend(detail.selectedOption.value || "Launch")}
+                        options={ASG_PROCESSES.map((pr) => ({ value: pr, label: pr }))}
+                      />
+                      <Button
+                        disabled={busy}
+                        onClick={() =>
+                          run(`Suspended ${procToSuspend} on ${selectedGroup.name}`, () =>
+                            awsQuery(
+                              "autoscaling",
+                              "SuspendProcesses",
+                              { AutoScalingGroupName: selectedGroup.name, "ScalingProcesses.member.1": procToSuspend },
+                              activeRegion,
+                            ),
+                          )
+                        }
+                      >
+                        Suspend process
+                      </Button>
+                    </SpaceBetween>
+                    <Table<{ name: string }>
+                      variant="embedded"
+                      items={(selectedGroup.suspendedProcesses ?? []).map((name) => ({ name }))}
+                      trackBy="name"
+                      columnDefinitions={[
+                        { id: "name", header: "Process", cell: (pr) => <StatusIndicator type="warning">{pr.name}</StatusIndicator> },
+                        {
+                          id: "act",
+                          header: "Action",
+                          cell: (pr) => (
+                            <Button
+                              variant="inline-link"
+                              disabled={busy}
+                              onClick={() =>
+                                run(`Resumed ${pr.name} on ${selectedGroup.name}`, () =>
+                                  awsQuery(
+                                    "autoscaling",
+                                    "ResumeProcesses",
+                                    { AutoScalingGroupName: selectedGroup.name, "ScalingProcesses.member.1": pr.name },
+                                    activeRegion,
+                                  ),
+                                )
+                              }
+                            >
+                              Resume
+                            </Button>
+                          ),
+                        },
+                      ]}
+                      empty={<Box textAlign="center">No suspended processes.</Box>}
+                    />
+                  </SpaceBetween>
+                ),
+              },
+              {
                 id: "activity",
                 label: `Activity (${gActs.length})`,
                 content: (
@@ -392,7 +626,7 @@ export function AutoScalingPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, selectedGroup, policies, activities, activeRegion, busy, panelOpenNonce]);
+  }, [view, selectedGroup, policies, activities, schedActions, schedName, schedRecurrence, schedMin, schedDesired, schedMax, procToSuspend, activeRegion, busy, panelOpenNonce]);
 
   const errEntries = Object.entries(q.data?.errors ?? {});
   const banners = (

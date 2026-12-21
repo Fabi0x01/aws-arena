@@ -186,6 +186,72 @@ func (s *Service) handleM9Op(w http.ResponseWriter, r *http.Request, sid, acct, 
 		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<DescribeTargetGroupAttributesResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DescribeTargetGroupAttributesResult><Attributes>%s</Attributes></DescribeTargetGroupAttributesResult></DescribeTargetGroupAttributesResponse>`, formatAttrXML(tg.Attributes)))
 		return true
 
+	case "AddListenerCertificates":
+		arn := f.Get("ListenerArn")
+		s.tgMu.Lock()
+		defer s.tgMu.Unlock()
+		var ls Listener
+		if ok, _ := s.store.Get(ctx, sid, "listener", arn, &ls); !ok || !ownsAccount(ls.AccountID, acct) || (reg != "" && ls.Region != "" && ls.Region != reg) {
+			writeELBError(w, http.StatusBadRequest, "ListenerNotFound", "listener not found")
+			return true
+		}
+		added := parseListenerCerts(f)
+		var outXML strings.Builder
+		for _, nc := range added {
+			exists := false
+			for _, ex := range ls.Certificates {
+				if ex.CertificateARN == nc.CertificateARN {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				ls.Certificates = append(ls.Certificates, nc)
+			}
+			fmt.Fprintf(&outXML, `<member><CertificateArn>%s</CertificateArn><IsDefault>%t</IsDefault></member>`, xmlEsc(nc.CertificateARN), nc.IsDefault)
+		}
+		_ = s.store.Put(ctx, sid, acct, ls.Region, "listener", ls.ARN, ls)
+		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<AddListenerCertificatesResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><AddListenerCertificatesResult><Certificates>%s</Certificates></AddListenerCertificatesResult></AddListenerCertificatesResponse>`, outXML.String()))
+		return true
+
+	case "DescribeListenerCertificates":
+		arn := f.Get("ListenerArn")
+		var ls Listener
+		if ok, _ := s.store.Get(ctx, sid, "listener", arn, &ls); !ok || !ownsAccount(ls.AccountID, acct) || (reg != "" && ls.Region != "" && ls.Region != reg) {
+			writeELBError(w, http.StatusBadRequest, "ListenerNotFound", "listener not found")
+			return true
+		}
+		var outXML strings.Builder
+		for _, c := range ls.Certificates {
+			fmt.Fprintf(&outXML, `<member><CertificateArn>%s</CertificateArn><IsDefault>%t</IsDefault></member>`, xmlEsc(c.CertificateARN), c.IsDefault)
+		}
+		writeELBXML(w, http.StatusOK, fmt.Sprintf(`<DescribeListenerCertificatesResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DescribeListenerCertificatesResult><Certificates>%s</Certificates></DescribeListenerCertificatesResult></DescribeListenerCertificatesResponse>`, outXML.String()))
+		return true
+
+	case "RemoveListenerCertificates":
+		arn := f.Get("ListenerArn")
+		s.tgMu.Lock()
+		defer s.tgMu.Unlock()
+		var ls Listener
+		if ok, _ := s.store.Get(ctx, sid, "listener", arn, &ls); !ok || !ownsAccount(ls.AccountID, acct) || (reg != "" && ls.Region != "" && ls.Region != reg) {
+			writeELBError(w, http.StatusBadRequest, "ListenerNotFound", "listener not found")
+			return true
+		}
+		rem := map[string]bool{}
+		for _, c := range parseListenerCerts(f) {
+			rem[c.CertificateARN] = true
+		}
+		kept := make([]ListenerCertificate, 0, len(ls.Certificates))
+		for _, ex := range ls.Certificates {
+			if !rem[ex.CertificateARN] {
+				kept = append(kept, ex)
+			}
+		}
+		ls.Certificates = kept
+		_ = s.store.Put(ctx, sid, acct, ls.Region, "listener", ls.ARN, ls)
+		writeELBXML(w, http.StatusOK, `<RemoveListenerCertificatesResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><RemoveListenerCertificatesResult/></RemoveListenerCertificatesResponse>`)
+		return true
+
 	case "ModifyListener":
 		arn := f.Get("ListenerArn")
 		s.tgMu.Lock()

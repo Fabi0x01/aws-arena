@@ -214,6 +214,12 @@ export function APIGatewayPage() {
   const [authName, setAuthName] = useState("jwt-auth");
   const [authArn, setAuthArn] = useState("");
   const [testResult, setTestResult] = useState<string>("");
+  const [liveMethod, setLiveMethod] = useState("GET");
+  const [livePath, setLivePath] = useState("/prod/items");
+  const [liveApiKey, setLiveApiKey] = useState("");
+  const [liveAuthHdr, setLiveAuthHdr] = useState("");
+  const [liveBody, setLiveBody] = useState("");
+  const [liveResp, setLiveResp] = useState("");
 
   // HTTP v2 detail state
   const httpDetailQ = useQuery({
@@ -562,6 +568,47 @@ export function APIGatewayPage() {
                   </SpaceBetween>
                 ),
               },
+              {
+                id: "live-test",
+                label: "Test endpoint",
+                content: (
+                  <SpaceBetween size="s">
+                    <Box fontSize="body-s" color="text-body-secondary">
+                      Endpoint: <span className="aws-mono">http://{api.id}.apigw.ingress.localhost:8080</span>
+                    </Box>
+                    <ColumnLayout columns={2}>
+                      <FormField label="Method">
+                        <Select selectedOption={{ value: liveMethod, label: liveMethod }} onChange={({ detail: d }) => setLiveMethod(d.selectedOption.value || "GET")} options={["GET", "POST", "PUT", "DELETE"].map((v) => ({ value: v, label: v }))} />
+                      </FormField>
+                      <FormField label="Stage + path"><Input value={livePath} onChange={({ detail: d }) => setLivePath(d.value)} placeholder="/prod/items" /></FormField>
+                      <FormField label="x-api-key (optional)"><Input value={liveApiKey} onChange={({ detail: d }) => setLiveApiKey(d.value)} /></FormField>
+                      <FormField label="Authorization header (optional)"><Input value={liveAuthHdr} onChange={({ detail: d }) => setLiveAuthHdr(d.value)} placeholder="Bearer <jwt>" /></FormField>
+                    </ColumnLayout>
+                    {liveMethod !== "GET" && (
+                      <FormField label="JSON body"><Textarea rows={3} value={liveBody} onChange={({ detail: d }) => setLiveBody(d.value)} /></FormField>
+                    )}
+                    <Button
+                      variant="primary"
+                      onClick={async () => {
+                        const headers: Record<string, string> = {};
+                        if (liveApiKey.trim()) headers["x-api-key"] = liveApiKey.trim();
+                        if (liveAuthHdr.trim()) headers.Authorization = liveAuthHdr.trim();
+                        if (liveMethod !== "GET" && liveBody.trim()) headers["Content-Type"] = "application/json";
+                        const targetUrl = `http://${api.id}.apigw.ingress.localhost:8080${livePath.startsWith("/") ? livePath : `/${livePath}`}`;
+                        try {
+                          const resp = await fetch(targetUrl, { method: liveMethod, headers, body: liveMethod !== "GET" && liveBody.trim() ? liveBody : undefined });
+                          setLiveResp(`HTTP ${resp.status}\n${await resp.text()}`);
+                        } catch (e) {
+                          setLiveResp(`Request error (try curl ${targetUrl}): ${e instanceof Error ? e.message : String(e)}`);
+                        }
+                      }}
+                    >
+                      Send request
+                    </Button>
+                    {liveResp && <Textarea readOnly rows={5} value={liveResp} />}
+                  </SpaceBetween>
+                ),
+              },
             ]}
           />
         ),
@@ -742,13 +789,53 @@ export function APIGatewayPage() {
                   </SpaceBetween>
                 ),
               },
+              {
+                id: "live-test-http",
+                label: "Test endpoint",
+                content: (
+                  <SpaceBetween size="s">
+                    <Box fontSize="body-s" color="text-body-secondary">
+                      Endpoint: <span className="aws-mono">{api.apiEndpoint || `http://${api.apiId}.apigw.ingress.localhost:8080`}</span>
+                    </Box>
+                    <ColumnLayout columns={2}>
+                      <FormField label="Method">
+                        <Select selectedOption={{ value: liveMethod, label: liveMethod }} onChange={({ detail: d }) => setLiveMethod(d.selectedOption.value || "GET")} options={["GET", "POST", "PUT", "DELETE"].map((v) => ({ value: v, label: v }))} />
+                      </FormField>
+                      <FormField label="Path"><Input value={livePath} onChange={({ detail: d }) => setLivePath(d.value)} placeholder="/hello" /></FormField>
+                      <FormField label="Authorization header (optional)"><Input value={liveAuthHdr} onChange={({ detail: d }) => setLiveAuthHdr(d.value)} placeholder="Bearer <jwt>" /></FormField>
+                    </ColumnLayout>
+                    {liveMethod !== "GET" && (
+                      <FormField label="JSON body"><Textarea rows={3} value={liveBody} onChange={({ detail: d }) => setLiveBody(d.value)} /></FormField>
+                    )}
+                    <Button
+                      variant="primary"
+                      onClick={async () => {
+                        const headers: Record<string, string> = {};
+                        if (liveAuthHdr.trim()) headers.Authorization = liveAuthHdr.trim();
+                        if (liveMethod !== "GET" && liveBody.trim()) headers["Content-Type"] = "application/json";
+                        const base = (api.apiEndpoint || `http://${api.apiId}.apigw.ingress.localhost:8080`).replace(/\/$/, "");
+                        const targetUrl = `${base}${livePath.startsWith("/") ? livePath : `/${livePath}`}`;
+                        try {
+                          const resp = await fetch(targetUrl, { method: liveMethod, headers, body: liveMethod !== "GET" && liveBody.trim() ? liveBody : undefined });
+                          setLiveResp(`HTTP ${resp.status}\n${await resp.text()}`);
+                        } catch (e) {
+                          setLiveResp(`Request error (try curl ${targetUrl}): ${e instanceof Error ? e.message : String(e)}`);
+                        }
+                      }}
+                    >
+                      Send request
+                    </Button>
+                    {liveResp && <Textarea readOnly rows={5} value={liveResp} />}
+                  </SpaceBetween>
+                ),
+              },
             ]}
           />
         ),
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, view, q.data, restDetailQ.data, httpDetailQ.data, stageName, routeKey, routeTarget, resParentId, resPathPart, methodResId, methodVerb, intType, intUri, authName, authArn, testResult, v2IntType, v2IntUri, v2AuthName, v2AuthIssuer, v2AuthAud, activeRegion]);
+  }, [selectedId, view, q.data, restDetailQ.data, httpDetailQ.data, stageName, routeKey, routeTarget, resParentId, resPathPart, methodResId, methodVerb, intType, intUri, authName, authArn, testResult, v2IntType, v2IntUri, v2AuthName, v2AuthIssuer, v2AuthAud, liveMethod, livePath, liveApiKey, liveAuthHdr, liveBody, liveResp, activeRegion]);
 
   const confirmDeleteModal = (
     <AwsConfirmDeleteModal

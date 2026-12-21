@@ -194,6 +194,11 @@ func (s *Service) provisionRole(ctx context.Context, sid, mgmtAcct, targetAcct s
 			_ = s.iamStore.PutInlinePolicy(ctx, sid, roleARN, "AwsSSOInlinePolicy", doc)
 		}
 	}
+	if strings.TrimSpace(ps.PermissionsBoundary) != "" {
+		_ = s.iamStore.SetPermissionsBoundary(ctx, sid, roleARN, ps.PermissionsBoundary)
+	} else {
+		_ = s.iamStore.SetPermissionsBoundary(ctx, sid, roleARN, "")
+	}
 	if s.eval != nil {
 		s.eval.Invalidate(sid)
 	}
@@ -542,6 +547,59 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			}
 		}
 		writeSSOJSON(w, http.StatusOK, map[string]any{"AccountIds": accts})
+		return true
+
+	case "PutPermissionsBoundaryToPermissionSet":
+		instARN := str("InstanceArn")
+		ps, err := s.store.GetPermissionSet(ctx, sid, str("PermissionSetArn"))
+		if err != nil || ps == nil {
+			writeSSOErr(w, http.StatusNotFound, "ResourceNotFoundException", "permission set not found")
+			return true
+		}
+		var pb struct {
+			PermissionsBoundary struct {
+				ManagedPolicyArn string `json:"ManagedPolicyArn"`
+			} `json:"PermissionsBoundary"`
+		}
+		_ = json.Unmarshal(p.RawBody, &pb)
+		ps.PermissionsBoundary = pb.PermissionsBoundary.ManagedPolicyArn
+		_ = s.store.PutPermissionSet(ctx, sid, instARN, *ps)
+		writeSSOJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "GetPermissionsBoundaryForPermissionSet":
+		ps, err := s.store.GetPermissionSet(ctx, sid, str("PermissionSetArn"))
+		if err != nil || ps == nil {
+			writeSSOErr(w, http.StatusNotFound, "ResourceNotFoundException", "permission set not found")
+			return true
+		}
+		if ps.PermissionsBoundary == "" {
+			writeSSOErr(w, http.StatusNotFound, "ResourceNotFoundException", "permissions boundary not attached")
+			return true
+		}
+		writeSSOJSON(w, http.StatusOK, map[string]any{
+			"PermissionsBoundary": map[string]any{"ManagedPolicyArn": ps.PermissionsBoundary},
+		})
+		return true
+
+	case "DeletePermissionsBoundaryFromPermissionSet":
+		instARN := str("InstanceArn")
+		ps, err := s.store.GetPermissionSet(ctx, sid, str("PermissionSetArn"))
+		if err != nil || ps == nil {
+			writeSSOErr(w, http.StatusNotFound, "ResourceNotFoundException", "permission set not found")
+			return true
+		}
+		ps.PermissionsBoundary = ""
+		_ = s.store.PutPermissionSet(ctx, sid, instARN, *ps)
+		writeSSOJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "ListAccountAssignmentCreationStatus":
+		writeSSOJSON(w, http.StatusOK, map[string]any{"AccountAssignmentsCreationStatus": []any{}})
+		return true
+
+	case "ListAccountAssignmentDeletionStatus":
+		writeSSOJSON(w, http.StatusOK, map[string]any{"AccountAssignmentsDeletionStatus": []any{}})
 		return true
 
 	case "ProvisionPermissionSet":

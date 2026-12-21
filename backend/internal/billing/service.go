@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -18,6 +20,9 @@ type Service struct {
 	store         *Store
 	est           *Estimator
 	mgmtAccountFn func(ctx context.Context, sid string) string
+	mu            sync.Mutex
+	monitors      map[string]*AnomalyMonitor
+	anomalySubs   map[string]*AnomalySubscription
 }
 
 func (s *Service) SetManagementAccountFunc(fn func(ctx context.Context, sid string) string) {
@@ -37,7 +42,12 @@ func NewService(d *db.Store, est *Estimator) *Service {
 	if est == nil {
 		est = NewEstimator(d)
 	}
-	return &Service{store: NewStore(d), est: est}
+	return &Service{
+		store:       NewStore(d),
+		est:         est,
+		monitors:    make(map[string]*AnomalyMonitor),
+		anomalySubs: make(map[string]*AnomalySubscription),
+	}
 }
 
 func (s *Service) Store() *Store         { return s.store }
@@ -86,6 +96,7 @@ func (s *Service) handleCE(w http.ResponseWriter, pr *gateway.ParsedRequest, cal
 				Type string `json:"Type"`
 				Key  string `json:"Key"`
 			} `json:"GroupBy"`
+			Filter *CostFilter `json:"Filter"`
 		}
 		_ = json.Unmarshal(pr.RawBody, &req)
 		if req.TimePeriod.Start == "" {
@@ -98,6 +109,18 @@ func (s *Service) handleCE(w http.ResponseWriter, pr *gateway.ParsedRequest, cal
 		}
 
 		items, summary := s.estimateForCaller(ctx, caller)
+		if req.Filter != nil {
+			filtered := make([]LineItem, 0, len(items))
+			totalUSD := 0.0
+			for _, it := range items {
+				if matchCostFilter(it, req.Filter) {
+					filtered = append(filtered, it)
+					totalUSD += it.CurrentUSD
+				}
+			}
+			items = filtered
+			summary.CurrentMonthUSD = RoundUSD(totalUSD)
+		}
 		result := map[string]any{
 			"TimePeriod": map[string]string{"Start": req.TimePeriod.Start, "End": req.TimePeriod.End},
 			"Estimated":  true,
@@ -254,10 +277,195 @@ func (s *Service) handleCE(w http.ResponseWriter, pr *gateway.ParsedRequest, cal
 		})
 		return true
 
+	case "CreateAnomalyMonitor":
+		var req struct {
+			AnomalyMonitor struct {
+				MonitorName      string `json:"MonitorName"`
+				MonitorType      string `json:"MonitorType"`
+				MonitorDimension string `json:"MonitorDimension"`
+			} `json:"AnomalyMonitor"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		if strings.TrimSpace(req.AnomalyMonitor.MonitorName) == "" {
+			writeErr(w, http.StatusBadRequest, "ValidationException", "MonitorName is required")
+			return true
+		}
+		mt := req.AnomalyMonitor.MonitorType
+		if mt == "" {
+			mt = "DIMENSIONAL"
+		}
+		md := req.AnomalyMonitor.MonitorDimension
+		if md == "" {
+			md = "SERVICE"
+		}
+		arn := fmt.Sprintf("arn:aws:ce::%s:anomalymonitor/%s", caller.AccountID, strings.TrimSpace(req.AnomalyMonitor.MonitorName))
+		mon := &AnomalyMonitor{
+			MonitorArn:       arn,
+			MonitorName:      strings.TrimSpace(req.AnomalyMonitor.MonitorName),
+			MonitorType:      mt,
+			MonitorDimension: md,
+			CreationDate:     time.Now().UTC().Format(time.RFC3339),
+		}
+		s.mu.Lock()
+		if s.monitors == nil {
+			s.monitors = make(map[string]*AnomalyMonitor)
+		}
+		s.monitors[caller.SessionID+"|"+caller.AccountID+"|"+arn] = mon
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"MonitorArn": arn})
+		return true
+
+	case "GetAnomalyMonitors":
+		pfx := caller.SessionID + "|" + caller.AccountID + "|"
+		s.mu.Lock()
+		out := make([]AnomalyMonitor, 0)
+		for k, m := range s.monitors {
+			if strings.HasPrefix(k, pfx) {
+				out = append(out, *m)
+			}
+		}
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"AnomalyMonitors": out})
+		return true
+
+	case "DeleteAnomalyMonitor":
+		var req struct {
+			MonitorArn string `json:"MonitorArn"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		s.mu.Lock()
+		delete(s.monitors, caller.SessionID+"|"+caller.AccountID+"|"+req.MonitorArn)
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "CreateAnomalySubscription":
+		var req struct {
+			AnomalySubscription AnomalySubscription `json:"AnomalySubscription"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		sub := req.AnomalySubscription
+		if strings.TrimSpace(sub.SubscriptionName) == "" {
+			writeErr(w, http.StatusBadRequest, "ValidationException", "SubscriptionName is required")
+			return true
+		}
+		if sub.Frequency == "" {
+			sub.Frequency = "DAILY"
+		}
+		sub.SubscriptionArn = fmt.Sprintf("arn:aws:ce::%s:anomalysubscription/%s", caller.AccountID, strings.TrimSpace(sub.SubscriptionName))
+		s.mu.Lock()
+		if s.anomalySubs == nil {
+			s.anomalySubs = make(map[string]*AnomalySubscription)
+		}
+		s.anomalySubs[caller.SessionID+"|"+caller.AccountID+"|"+sub.SubscriptionArn] = &sub
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"SubscriptionArn": sub.SubscriptionArn})
+		return true
+
+	case "GetAnomalySubscriptions":
+		pfx := caller.SessionID + "|" + caller.AccountID + "|"
+		s.mu.Lock()
+		out := make([]AnomalySubscription, 0)
+		for k, sub := range s.anomalySubs {
+			if strings.HasPrefix(k, pfx) {
+				out = append(out, *sub)
+			}
+		}
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"AnomalySubscriptions": out})
+		return true
+
+	case "DeleteAnomalySubscription":
+		var req struct {
+			SubscriptionArn string `json:"SubscriptionArn"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		s.mu.Lock()
+		delete(s.anomalySubs, caller.SessionID+"|"+caller.AccountID+"|"+req.SubscriptionArn)
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "GetAnomalies":
+		var req struct {
+			MonitorArn string `json:"MonitorArn"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		items, _ := s.estimateForCaller(ctx, caller)
+		bySvc := map[string]float64{}
+		for _, it := range items {
+			bySvc[it.Service] += it.CurrentUSD
+		}
+		out := make([]map[string]any, 0)
+		for svc, spend := range bySvc {
+			if spend > 25.0 {
+				impact := RoundUSD(spend - 25.0)
+				out = append(out, map[string]any{
+					"AnomalyId":  "anom-" + strings.ToLower(svc),
+					"MonitorArn": req.MonitorArn,
+					"Impact": map[string]any{
+						"TotalImpact":      impact,
+						"MaxImpact":        impact,
+						"TotalActualSpend": RoundUSD(spend),
+					},
+					"RootCauses": []map[string]any{{
+						"Service": "Amazon " + svc,
+					}},
+				})
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"Anomalies": out})
+		return true
+
 	default:
 		writeErr(w, http.StatusBadRequest, "UnsupportedOperation", "unsupported Cost Explorer operation: "+pr.Operation)
 		return true
 	}
+}
+
+func matchCostFilter(it LineItem, f *CostFilter) bool {
+	if f == nil {
+		return true
+	}
+	if len(f.And) > 0 {
+		for _, sub := range f.And {
+			if !matchCostFilter(it, sub) {
+				return false
+			}
+		}
+		return true
+	}
+	if len(f.Or) > 0 {
+		for _, sub := range f.Or {
+			if matchCostFilter(it, sub) {
+				return true
+			}
+		}
+		return false
+	}
+	if f.Not != nil {
+		return !matchCostFilter(it, f.Not)
+	}
+	if f.Dimensions != nil {
+		switch strings.ToUpper(f.Dimensions.Key) {
+		case "SERVICE":
+			for _, v := range f.Dimensions.Values {
+				if strings.EqualFold(v, it.Service) || strings.EqualFold(v, "Amazon "+it.Service) {
+					return true
+				}
+			}
+			return false
+		case "REGION":
+			return slices.Contains(f.Dimensions.Values, it.Region)
+		case "LINKED_ACCOUNT":
+			return slices.Contains(f.Dimensions.Values, it.AccountID)
+		}
+	}
+	if f.Tags != nil {
+		val, ok := it.Tags[f.Tags.Key]
+		return ok && (len(f.Tags.Values) == 0 || slices.Contains(f.Tags.Values, val))
+	}
+	return true
 }
 
 func (s *Service) decorateBudgetSpend(ctx context.Context, sid, acct string, isRoot bool, b Budget) Budget {
@@ -466,6 +674,32 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 		}
 		_ = s.store.PutBudget(ctx, caller.SessionID, acct, *b, kept)
 		writeJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "DescribeSubscribersForNotification":
+		var req struct {
+			AccountId    string       `json:"AccountId"`
+			BudgetName   string       `json:"BudgetName"`
+			Notification Notification `json:"Notification"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
+		}
+		b, notifs, _ := s.store.GetBudget(ctx, caller.SessionID, acct, req.BudgetName)
+		if b == nil {
+			writeErr(w, http.StatusNotFound, "NotFoundException", "Budget not found: "+req.BudgetName)
+			return true
+		}
+		subs := make([]Subscriber, 0)
+		for _, n := range notifs {
+			if n.Notification.NotificationType == req.Notification.NotificationType &&
+				n.Notification.Threshold == req.Notification.Threshold {
+				subs = append(subs, n.Subscribers...)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"Subscribers": subs})
 		return true
 
 	default:

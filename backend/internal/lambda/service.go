@@ -20,6 +20,7 @@ import (
 )
 
 type LogSink func(ctx context.Context, sessionID, accountID, region, logGroup, message string)
+type TraceSink func(ctx context.Context, sessionID, accountID, region, segmentJSON string)
 
 type Service struct {
 	store           *Store
@@ -31,6 +32,7 @@ type Service struct {
 	stsSvc          *sts.Service
 	poller          *Poller
 	logSink         LogSink
+	traceSink       TraceSink
 	concMu          sync.Mutex
 	inFlight        map[string]int
 	asyncMu         sync.Mutex
@@ -71,7 +73,8 @@ func eventSourceBelongsToAccount(arn, acct string) bool {
 
 func (s *Service) Store() *Store        { return s.store }
 func (s *Service) Pool() *Pool          { return s.pool }
-func (s *Service) SetLogSink(fn LogSink) { s.logSink = fn }
+func (s *Service) SetLogSink(fn LogSink)     { s.logSink = fn }
+func (s *Service) SetTraceSink(fn TraceSink) { s.traceSink = fn }
 func (s *Service) SetPoller(p *Poller)   { s.poller = p }
 
 func parseEFSFileSystemARN(rawARN, acct, reg string) (string, error) {
@@ -399,7 +402,14 @@ func (s *Service) InvokeQualified(ctx context.Context, sid, acct, reg, name, qua
 		return &InvokeResult{StatusCode: http.StatusAccepted}, nil
 	}
 	defer release()
+	invokeStart := time.Now().UTC()
 	res, err := s.pool.Invoke(ctx, sid, *fn, zipBytes, payload)
+	invokeEnd := time.Now().UTC()
+	if s.traceSink != nil {
+		traceID, _ := GenerateXRayTraceHeader(invokeStart)
+		segJSON := BuildXRaySegmentJSON(name, traceID, invokeStart, invokeEnd, err != nil || (res != nil && res.FunctionError != ""))
+		s.traceSink(ctx, sid, acct, reg, segJSON)
+	}
 	if err != nil {
 		return nil, err
 	}

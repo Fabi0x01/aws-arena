@@ -263,3 +263,75 @@ func TestELBv2IPTargetGroupHealthAndRouting(t *testing.T) {
 		t.Fatalf("expected 400 DuplicateLoadBalancerName across accounts, got %d: %s", rrB.Code, rrB.Body.String())
 	}
 }
+
+func TestELBv2DeletionProtectionInternalSchemeDNSAndCerts(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "elb-t46.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	ec2Store := ec2cp.NewStore(d)
+	rec := reconciler.New(fake, ec2Store, reconciler.Config{RouterImage: "aws-arena/vpc-router:local"})
+	svc := NewService(NewStore(d), ec2Store, rec, fake)
+	ctx := context.Background()
+	sid := "s-elb-t46"
+	acct := "111111111111"
+	c := &sts.CallerIdentity{SessionID: sid, AccountID: acct}
+
+	_ = ec2Store.Put(ctx, sid, acct, "us-east-1", "vpc", "vpc-1", ec2cp.VPC{ID: "vpc-1", AccountID: acct, Region: "us-east-1", CidrBlock: "10.0.0.0/16"})
+	_ = ec2Store.Put(ctx, sid, acct, "us-east-1", "subnet", "sub-1", ec2cp.Subnet{ID: "sub-1", VpcID: "vpc-1", AccountID: acct, Region: "us-east-1", CidrBlock: "10.0.1.0/24", RouterIP: "10.0.1.1"})
+	call := func(vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		svc.HandleAWS(rr, req, &gateway.ParsedRequest{Service: "elasticloadbalancing", Operation: vals.Get("Action"), Region: "us-east-1", Protocol: "query"}, c)
+		return rr
+	}
+
+	lbRec := call(url.Values{"Action": {"CreateLoadBalancer"}, "Name": {"priv-alb"}, "Scheme": {"internal"}, "Subnets.member.1": {"sub-1"}})
+	lbARN := extractTag(lbRec.Body.String(), "LoadBalancerArn")
+	if lbARN == "" {
+		t.Fatalf("CreateLoadBalancer failed: %d %s", lbRec.Code, lbRec.Body.String())
+	}
+
+	// Internal LB blocks External requests with 403, allows internal.
+	extRes := svc.RouteRequest(ctx, sid, RouteReq{Host: "priv-alb.alb.ingress.localhost", Port: 80, Protocol: "HTTP", External: true})
+	if !extRes.Matched || !extRes.InternalBlocked || extRes.FixedStatus != http.StatusForbidden {
+		t.Fatalf("expected InternalBlocked 403 for external request, got %+v", extRes)
+	}
+	intRes := svc.RouteRequest(ctx, sid, RouteReq{Host: "priv-alb.alb.ingress.localhost", Port: 80, Protocol: "HTTP", External: false})
+	if intRes.InternalBlocked {
+		t.Fatalf("expected internal request NOT blocked")
+	}
+
+	// DNSRecordsForVPC maps LB DNSName to router IP.
+	dnsRecs := svc.DNSRecordsForVPC(ctx, sid, acct, "vpc-1")
+	if len(dnsRecs) != 1 || dnsRecs[0].Name != "priv-alb.alb.ingress.localhost" || dnsRecs[0].Values[0] != "10.0.1.1" {
+		t.Fatalf("unexpected DNSRecordsForVPC: %+v", dnsRecs)
+	}
+
+	// Listener certs CRUD.
+	lsRec := call(url.Values{"Action": {"CreateListener"}, "LoadBalancerArn": {lbARN}, "Protocol": {"HTTPS"}, "Port": {"443"}, "Certificates.member.1.CertificateArn": {"arn:aws:acm:us-east-1:111111111111:certificate/c1"}})
+	lsARN := extractTag(lsRec.Body.String(), "ListenerArn")
+	call(url.Values{"Action": {"AddListenerCertificates"}, "ListenerArn": {lsARN}, "Certificates.member.1.CertificateArn": {"arn:aws:acm:us-east-1:111111111111:certificate/c2"}})
+	desc := call(url.Values{"Action": {"DescribeListenerCertificates"}, "ListenerArn": {lsARN}}).Body.String()
+	if !strings.Contains(desc, "certificate/c1") || !strings.Contains(desc, "certificate/c2") {
+		t.Fatalf("expected both listener certs, got %s", desc)
+	}
+	call(url.Values{"Action": {"RemoveListenerCertificates"}, "ListenerArn": {lsARN}, "Certificates.member.1.CertificateArn": {"arn:aws:acm:us-east-1:111111111111:certificate/c2"}})
+	descAfter := call(url.Values{"Action": {"DescribeListenerCertificates"}, "ListenerArn": {lsARN}}).Body.String()
+	if strings.Contains(descAfter, "certificate/c2") {
+		t.Fatalf("expected c2 removed, got %s", descAfter)
+	}
+
+	// Deletion protection blocks DeleteLoadBalancer until disabled.
+	call(url.Values{"Action": {"ModifyLoadBalancerAttributes"}, "LoadBalancerArn": {lbARN}, "Attributes.member.1.Key": {"deletion_protection.enabled"}, "Attributes.member.1.Value": {"true"}})
+	if del := call(url.Values{"Action": {"DeleteLoadBalancer"}, "LoadBalancerArn": {lbARN}}); del.Code != http.StatusBadRequest || !strings.Contains(del.Body.String(), "OperationNotPermitted") {
+		t.Fatalf("expected deletion protection block, got %d %s", del.Code, del.Body.String())
+	}
+	call(url.Values{"Action": {"ModifyLoadBalancerAttributes"}, "LoadBalancerArn": {lbARN}, "Attributes.member.1.Key": {"deletion_protection.enabled"}, "Attributes.member.1.Value": {"false"}})
+	if del := call(url.Values{"Action": {"DeleteLoadBalancer"}, "LoadBalancerArn": {lbARN}}); del.Code != http.StatusOK {
+		t.Fatalf("expected delete ok after disabling protection, got %d %s", del.Code, del.Body.String())
+	}
+}

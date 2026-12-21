@@ -77,7 +77,7 @@ export function SecurityHubPage() {
   const [busy, setBusy] = useState(false);
   const selectFindingRef = useRef<((items: readonly FindingRow[]) => void) | null>(null);
 
-  const handleUpdateWorkflowMany = async (rows: FindingRow[], status: "SUPPRESSED" | "RESOLVED" | "NEW") => {
+  const handleUpdateWorkflowMany = async (rows: FindingRow[], status: "SUPPRESSED" | "RESOLVED" | "NEW" | "NOTIFIED") => {
     if (rows.length === 0) return;
     setBusy(true);
     try {
@@ -314,11 +314,12 @@ export function SecurityHubPage() {
                   <ButtonDropdown
                     disabled={findingsCol.selectedItems.length === 0 || busy}
                     onItemClick={({ detail }) => {
-                      if (detail.id === "SUPPRESSED" || detail.id === "RESOLVED" || detail.id === "NEW") {
+                      if (detail.id === "SUPPRESSED" || detail.id === "RESOLVED" || detail.id === "NEW" || detail.id === "NOTIFIED") {
                         void handleUpdateWorkflowMany(findingsCol.selectedItems, detail.id);
                       }
                     }}
                     items={[
+                      { id: "NOTIFIED", text: "Mark as notified" },
                       { id: "SUPPRESSED", text: "Mark as suppressed" },
                       { id: "RESOLVED", text: "Mark as resolved" },
                       { id: "NEW", text: "Reset to new" },

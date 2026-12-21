@@ -62,11 +62,12 @@ type CMService struct {
 }
 
 type Instance struct {
-	Id         string            `json:"Id"`
-	ServiceId  string            `json:"ServiceId"`
-	Attributes map[string]string `json:"Attributes"`
-	AccountID  string            `json:"-"`
-	Region     string            `json:"-"`
+	Id           string            `json:"Id"`
+	ServiceId    string            `json:"ServiceId"`
+	Attributes   map[string]string `json:"Attributes"`
+	HealthStatus string            `json:"HealthStatus,omitempty"`
+	AccountID    string            `json:"-"`
+	Region       string            `json:"-"`
 }
 
 type Operation struct {
@@ -389,11 +390,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		var existing Instance
 		existed, _ := s.store.Get(ctx, sid, acct, reg, kindInstance, instKey, &existing)
 		inst := Instance{
-			Id:         req.InstanceId,
-			ServiceId:  req.ServiceId,
-			Attributes: req.Attributes,
-			AccountID:  acct,
-			Region:     reg,
+			Id:           req.InstanceId,
+			ServiceId:    req.ServiceId,
+			Attributes:   req.Attributes,
+			HealthStatus: "HEALTHY",
+			AccountID:    acct,
+			Region:       reg,
 		}
 		if inst.Attributes == nil {
 			inst.Attributes = map[string]string{}
@@ -406,6 +408,58 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		opID := s.recordOp(ctx, sid, acct, reg, "REGISTER_INSTANCE", "INSTANCE", req.InstanceId)
 		s.notifyChange(sid)
 		writeCMJSON(w, http.StatusOK, map[string]any{"OperationId": opID})
+		return true
+
+	case "UpdateInstanceCustomHealthStatus":
+		var req struct {
+			ServiceId  string `json:"ServiceId"`
+			InstanceId string `json:"InstanceId"`
+			Status     string `json:"Status"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		st := strings.ToUpper(strings.TrimSpace(req.Status))
+		if st != "HEALTHY" && st != "UNHEALTHY" {
+			writeCMError(w, http.StatusBadRequest, "InvalidInput", "Status must be HEALTHY or UNHEALTHY")
+			return true
+		}
+		instKey := req.ServiceId + "|" + req.InstanceId
+		var inst Instance
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindInstance, instKey, &inst); !ok {
+			writeCMError(w, http.StatusBadRequest, "InstanceNotFound", "Instance not found: "+req.InstanceId)
+			return true
+		}
+		inst.HealthStatus = st
+		_ = s.store.Put(ctx, sid, acct, reg, kindInstance, instKey, inst)
+		s.notifyChange(sid)
+		writeCMJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "GetInstancesHealthStatus":
+		var req struct {
+			ServiceId string   `json:"ServiceId"`
+			Instances []string `json:"Instances"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		all, _ := ListTyped[Instance](ctx, s.store, sid, acct, reg, kindInstance)
+		want := map[string]bool{}
+		for _, id := range req.Instances {
+			want[id] = true
+		}
+		statusMap := map[string]string{}
+		for _, inst := range all {
+			if req.ServiceId != "" && inst.ServiceId != req.ServiceId {
+				continue
+			}
+			if len(want) > 0 && !want[inst.Id] {
+				continue
+			}
+			hs := inst.HealthStatus
+			if hs == "" {
+				hs = "HEALTHY"
+			}
+			statusMap[inst.Id] = hs
+		}
+		writeCMJSON(w, http.StatusOK, map[string]any{"Status": statusMap})
 		return true
 
 	case "DeregisterInstance":
@@ -465,9 +519,14 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			NamespaceName   string            `json:"NamespaceName"`
 			ServiceName     string            `json:"ServiceName"`
 			QueryParameters map[string]string `json:"QueryParameters"`
+			HealthStatus    string            `json:"HealthStatus"`
 			MaxResults      int               `json:"MaxResults"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
+		filterHealth := strings.ToUpper(strings.TrimSpace(req.HealthStatus))
+		if filterHealth == "" {
+			filterHealth = "HEALTHY"
+		}
 		namespaces, _ := ListTyped[Namespace](ctx, s.store, sid, acct, reg, kindNamespace)
 		var nsID string
 		for _, ns := range namespaces {
@@ -493,7 +552,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		all, _ := ListTyped[Instance](ctx, s.store, sid, acct, reg, kindInstance)
-		out := make([]map[string]any, 0)
+		matchedAll := make([]map[string]any, 0)
+		filtered := make([]map[string]any, 0)
 		for _, inst := range all {
 			if inst.ServiceId != svID {
 				continue
@@ -508,18 +568,29 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			if !match {
 				continue
 			}
-			out = append(out, map[string]any{
+			hs := inst.HealthStatus
+			if hs == "" {
+				hs = "HEALTHY"
+			}
+			entry := map[string]any{
 				"InstanceId":    inst.Id,
 				"NamespaceName": req.NamespaceName,
 				"ServiceName":   req.ServiceName,
-				"HealthStatus":  "HEALTHY",
+				"HealthStatus":  hs,
 				"Attributes":    inst.Attributes,
-			})
-			if req.MaxResults > 0 && len(out) >= req.MaxResults {
-				break
+			}
+			matchedAll = append(matchedAll, entry)
+			if filterHealth == "ALL" || hs == filterHealth || (filterHealth == "HEALTHY_OR_ELSE_ALL" && hs == "HEALTHY") {
+				filtered = append(filtered, entry)
 			}
 		}
-		writeCMJSON(w, http.StatusOK, map[string]any{"Instances": out})
+		if filterHealth == "HEALTHY_OR_ELSE_ALL" && len(filtered) == 0 {
+			filtered = matchedAll
+		}
+		if req.MaxResults > 0 && len(filtered) > req.MaxResults {
+			filtered = filtered[:req.MaxResults]
+		}
+		writeCMJSON(w, http.StatusOK, map[string]any{"Instances": filtered})
 		return true
 
 	case "GetOperation":
@@ -620,7 +691,72 @@ func (s *Service) handleTags(w http.ResponseWriter, ctx context.Context, sid, ac
 	return true
 }
 
-// DNSRecordsForVPC emits Route 53 A and SRV records for private DNS namespaces attached to vpcID.
+// resolveServiceID accepts either a Cloud Map service ID (srv-...) or ARN.
+func (s *Service) resolveServiceID(ctx context.Context, sid, acct, reg, ref string) (CMService, bool) {
+	id := strings.TrimSpace(ref)
+	if idx := strings.LastIndex(id, ":service/"); idx >= 0 {
+		id = id[idx+len(":service/"):]
+	}
+	var sv CMService
+	if ok, _ := s.store.Get(ctx, sid, acct, reg, kindService, id, &sv); ok {
+		return sv, true
+	}
+	return CMService{}, false
+}
+
+// RegisterInstanceInternal registers a service instance programmatically (e.g. from ECS ServiceRegistries).
+func (s *Service) RegisterInstanceInternal(ctx context.Context, sid, acct, reg, serviceRef, instanceID string, attrs map[string]string) error {
+	sv, ok := s.resolveServiceID(ctx, sid, acct, reg, serviceRef)
+	if !ok {
+		return fmt.Errorf("cloudmap service not found: %s", serviceRef)
+	}
+	instKey := sv.Id + "|" + instanceID
+	var existing Instance
+	existed, _ := s.store.Get(ctx, sid, acct, reg, kindInstance, instKey, &existing)
+	if attrs == nil {
+		attrs = map[string]string{}
+	}
+	inst := Instance{
+		Id:           instanceID,
+		ServiceId:    sv.Id,
+		Attributes:   attrs,
+		HealthStatus: "HEALTHY",
+		AccountID:    acct,
+		Region:       reg,
+	}
+	if err := s.store.Put(ctx, sid, acct, reg, kindInstance, instKey, inst); err != nil {
+		return err
+	}
+	if !existed {
+		sv.InstanceCount++
+		_ = s.store.Put(ctx, sid, acct, reg, kindService, sv.Id, sv)
+	}
+	s.notifyChange(sid)
+	return nil
+}
+
+// DeregisterInstanceInternal removes a service instance programmatically (e.g. when an ECS task stops).
+func (s *Service) DeregisterInstanceInternal(ctx context.Context, sid, acct, reg, serviceRef, instanceID string) error {
+	sv, ok := s.resolveServiceID(ctx, sid, acct, reg, serviceRef)
+	if !ok {
+		return nil
+	}
+	instKey := sv.Id + "|" + instanceID
+	var existing Instance
+	if found, _ := s.store.Get(ctx, sid, acct, reg, kindInstance, instKey, &existing); !found {
+		return nil
+	}
+	_ = s.store.Delete(ctx, sid, acct, reg, kindInstance, instKey)
+	if sv.InstanceCount > 0 {
+		sv.InstanceCount--
+		_ = s.store.Put(ctx, sid, acct, reg, kindService, sv.Id, sv)
+	}
+	s.notifyChange(sid)
+	return nil
+}
+
+// DNSRecordsForVPC emits Route 53 A and SRV records (plus per-instance A records for SRV targets)
+// for healthy instances in private DNS namespaces attached to vpcID.
 func (s *Service) DNSRecordsForVPC(ctx context.Context, sid, acctID, vpcID string) []reconciler.Route53Record {
 	if s.store == nil || vpcID == "" {
 		return nil
@@ -646,12 +782,19 @@ func (s *Service) DNSRecordsForVPC(ctx context.Context, sid, acctID, vpcID strin
 				if inst.ServiceId != sv.Id {
 					continue
 				}
+				if strings.EqualFold(inst.HealthStatus, "UNHEALTHY") {
+					continue
+				}
 				ip := inst.Attributes["AWS_INSTANCE_IPV4"]
 				if ip != "" {
 					ips = append(ips, ip)
 				}
 				if port := inst.Attributes["AWS_INSTANCE_PORT"]; port != "" {
-					srvs = append(srvs, fmt.Sprintf("1 1 %s %s.%s", port, inst.Id, fqdn))
+					instFQDN := inst.Id + "." + fqdn
+					srvs = append(srvs, fmt.Sprintf("1 1 %s %s", port, instFQDN))
+					if ip != "" {
+						out = append(out, reconciler.Route53Record{Name: instFQDN, Type: "A", Values: []string{ip}})
+					}
 				}
 			}
 			if len(ips) > 0 {

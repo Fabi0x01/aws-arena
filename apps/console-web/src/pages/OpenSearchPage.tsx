@@ -16,6 +16,7 @@ import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
+import Textarea from "@cloudscape-design/components/textarea";
 import { fetchOpenSearchOverview, type OpenSearchDomain } from "../api";
 import { awsRest } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
@@ -125,6 +126,10 @@ export function OpenSearchPage() {
 
   const [editOpen, setEditOpen] = useState(false);
   const [editCount, setEditCount] = useState("1");
+  const [explorerIndex, setExplorerIndex] = useState("logs");
+  const [explorerQuery, setExplorerQuery] = useState("arena");
+  const [explorerDoc, setExplorerDoc] = useState('{"message":"hello opensearch"}');
+  const [explorerOut, setExplorerOut] = useState("");
   const [busy, setBusy] = useState(false);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["opensearch-overview"] });
@@ -182,11 +187,59 @@ export function OpenSearchPage() {
               Delete domain
             </Button>
           </SpaceBetween>
+          <Container header={<Header variant="h3">Query Explorer</Header>}>
+            <SpaceBetween size="s">
+              <ColumnLayout columns={2}>
+                <FormField label="Index"><Input value={explorerIndex} onChange={({ detail }) => setExplorerIndex(detail.value)} /></FormField>
+                <FormField label="Search query (q)"><Input value={explorerQuery} onChange={({ detail }) => setExplorerQuery(detail.value)} /></FormField>
+              </ColumnLayout>
+              <FormField label="Document JSON (for Index doc)">
+                <Input value={explorerDoc} onChange={({ detail }) => setExplorerDoc(detail.value)} />
+              </FormField>
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button
+                  onClick={async () => {
+                    const url = `http://${selectedDomain.Endpoint || `${selectedDomain.DomainName.toLowerCase()}.opensearch.ingress.localhost`}:8080/${encodeURIComponent(explorerIndex || "logs")}/_doc/1`;
+                    try {
+                      const r = await fetch(url, { method: "PUT", headers: { "Content-Type": "application/json" }, body: explorerDoc });
+                      setExplorerOut(`PUT HTTP ${r.status}\n${await r.text()}`);
+                    } catch (e) { setExplorerOut(`Error: ${String(e)}`); }
+                  }}
+                >
+                  Index doc
+                </Button>
+                <Button
+                  variant="primary"
+                  onClick={async () => {
+                    const url = `http://${selectedDomain.Endpoint || `${selectedDomain.DomainName.toLowerCase()}.opensearch.ingress.localhost`}:8080/${encodeURIComponent(explorerIndex || "logs")}/_search?q=${encodeURIComponent(explorerQuery)}`;
+                    try {
+                      const r = await fetch(url);
+                      setExplorerOut(`GET HTTP ${r.status}\n${await r.text()}`);
+                    } catch (e) { setExplorerOut(`Error: ${String(e)}`); }
+                  }}
+                >
+                  Search
+                </Button>
+                <Button
+                  onClick={async () => {
+                    const url = `http://${selectedDomain.Endpoint || `${selectedDomain.DomainName.toLowerCase()}.opensearch.ingress.localhost`}:8080/_cat/indices?format=json`;
+                    try {
+                      const r = await fetch(url);
+                      setExplorerOut(`_cat/indices HTTP ${r.status}\n${await r.text()}`);
+                    } catch (e) { setExplorerOut(`Error: ${String(e)}`); }
+                  }}
+                >
+                  List indices
+                </Button>
+              </SpaceBetween>
+              {explorerOut && <Textarea readOnly rows={5} value={explorerOut} />}
+            </SpaceBetween>
+          </Container>
         </SpaceBetween>
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedName, domains, panelOpenNonce, busy, activeRegion]);
+  }, [selectedName, domains, panelOpenNonce, busy, activeRegion, explorerIndex, explorerQuery, explorerDoc, explorerOut]);
 
   const handleCreate = async () => {
     setBusy(true);

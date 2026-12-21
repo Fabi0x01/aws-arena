@@ -69,6 +69,8 @@ func (s *Store) Get(ctx context.Context, sid, kind, id string, out any) (bool, e
 		v.AccountID, v.Region = acct, reg
 	case *ServiceDef:
 		v.AccountID, v.Region = acct, reg
+	case *CapacityProvider:
+		v.AccountID, v.Region = acct, reg
 	}
 	return true, nil
 }
@@ -158,6 +160,8 @@ func ListTyped[T any](ctx context.Context, s *Store, sid, acct, kind string) ([]
 			case *TaskDefinition:
 				v.AccountID, v.Region = a, r
 			case *ServiceDef:
+				v.AccountID, v.Region = a, r
+			case *CapacityProvider:
 				v.AccountID, v.Region = a, r
 			}
 			out = append(out, item)

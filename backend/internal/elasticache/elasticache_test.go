@@ -29,7 +29,13 @@ func TestElastiCacheClusterRepGroupAndFailover(t *testing.T) {
 		ID: "sub-1", VpcID: "vpc-1", AccountID: "111111111111", Region: "us-east-1",
 		CidrBlock: "10.0.1.0/24", RouterIP: "10.0.1.1",
 	})
-	svc := NewService(st, dockerctl.NewFakeClient(), ec2Store, nil)
+	fake := dockerctl.NewFakeClient()
+	var execCmds [][]string
+	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
+		execCmds = append(execCmds, cmd)
+		return "", "", 0, nil
+	}
+	svc := NewService(st, fake, ec2Store, nil)
 	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "111111111111"}
 
 	call := func(op string, params url.Values) (int, string) {
@@ -62,6 +68,15 @@ func TestElastiCacheClusterRepGroupAndFailover(t *testing.T) {
 	if code != 200 || !strings.Contains(rgXML, "rg1.111111111111.us-east-1.cache.amazonaws.com") {
 		t.Fatalf("CreateReplicationGroup failed: %d %s", code, rgXML)
 	}
+	var sawReplicaOf bool
+	for _, ctr := range fake.Containers {
+		if strings.Contains(strings.Join(ctr.Cmd, " "), "--replicaof") {
+			sawReplicaOf = true
+		}
+	}
+	if !sawReplicaOf {
+		t.Fatalf("expected secondary member to start with --replicaof")
+	}
 
 	code, descXML := call("DescribeReplicationGroups", url.Values{})
 	if code != 200 || !strings.Contains(descXML, "<ReplicationGroupsList>") || !strings.Contains(descXML, "<PrimaryEndpoint>") {
@@ -71,6 +86,35 @@ func TestElastiCacheClusterRepGroupAndFailover(t *testing.T) {
 	code, foXML := call("TestFailover", url.Values{"ReplicationGroupId": {"rg1"}})
 	if code != 200 || !strings.Contains(foXML, "<ClusterId>rg1-002</ClusterId><ClusterId>rg1-001</ClusterId>") {
 		t.Fatalf("expected failover to swap members, got %s", foXML)
+	}
+	var sawNoOne bool
+	for _, cmd := range execCmds {
+		if strings.Contains(strings.Join(cmd, " "), "REPLICAOF NO ONE") {
+			sawNoOne = true
+		}
+	}
+	if !sawNoOne {
+		t.Fatalf("expected TestFailover to run REPLICAOF NO ONE, got %v", execCmds)
+	}
+
+	call("CreateCacheParameterGroup", url.Values{"CacheParameterGroupName": {"pg-custom"}, "CacheParameterGroupFamily": {"valkey7"}, "Description": {"custom"}})
+	call("CreateCacheCluster", url.Values{"CacheClusterId": {"vk-pg"}, "Engine": {"valkey"}, "CacheParameterGroupName": {"pg-custom"}, "CacheSubnetGroupName": {"ec-subs"}})
+	mpCode, _ := call("ModifyCacheParameterGroup", url.Values{
+		"CacheParameterGroupName":                   {"pg-custom"},
+		"ParameterNameValues.member.1.ParameterName":  {"maxmemory-policy"},
+		"ParameterNameValues.member.1.ParameterValue": {"allkeys-lru"},
+	})
+	if mpCode != 200 {
+		t.Fatalf("ModifyCacheParameterGroup failed: %d", mpCode)
+	}
+	var sawConfigSet bool
+	for _, cmd := range execCmds {
+		if strings.Contains(strings.Join(cmd, " "), "CONFIG SET maxmemory-policy allkeys-lru") {
+			sawConfigSet = true
+		}
+	}
+	if !sawConfigSet {
+		t.Fatalf("expected ModifyCacheParameterGroup to run CONFIG SET, got %v", execCmds)
 	}
 
 	if len(svc.ActiveSGMembers(ctx, "s1", "111111111111")["sg-ec"]) != 1 {

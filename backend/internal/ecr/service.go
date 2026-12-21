@@ -978,7 +978,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		writeECRJSON(w, http.StatusOK, map[string]any{"tags": tags})
 		return true
 	}
-	return false
+	return s.handleRegistryExtras(w, r, p, caller)
 }
 
 func (s *Service) resolveImageDigest(ctx context.Context, sid, acct, reg, repoName string, id ImageIdentifier) (string, bool) {

@@ -20,12 +20,57 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
-const mtKind = "efs_mount_target"
+const (
+	mtKind = "efs_mount_target"
+	apKind = "efs_access_point"
+)
 
 var (
 	validFSIDRe = regexp.MustCompile(`^fs-[0-9a-f]+$`)
 	validMTIDRe = regexp.MustCompile(`^fsmt-[0-9a-f]+$`)
+	validAPIDRe = regexp.MustCompile(`^fsap-[0-9a-f]+$`)
 )
+
+// AccessPoint mirrors the AWS EFS AccessPointDescription wire shape.
+type AccessPoint struct {
+	AccessPointId  string            `json:"AccessPointId"`
+	AccessPointArn string            `json:"AccessPointArn"`
+	FileSystemId   string            `json:"FileSystemId"`
+	OwnerId        string            `json:"OwnerId"`
+	Name           string            `json:"Name,omitempty"`
+	LifeCycleState string            `json:"LifeCycleState"`
+	PosixUser      *PosixUser        `json:"PosixUser,omitempty"`
+	RootDirectory  *RootDirectory    `json:"RootDirectory,omitempty"`
+	Tags           []EFSTag          `json:"Tags,omitempty"`
+	Region         string            `json:"-"`
+}
+
+type PosixUser struct {
+	Uid           int   `json:"Uid"`
+	Gid           int   `json:"Gid"`
+	SecondaryGids []int `json:"SecondaryGids,omitempty"`
+}
+
+type CreationInfo struct {
+	OwnerUid    int    `json:"OwnerUid"`
+	OwnerGid    int    `json:"OwnerGid"`
+	Permissions string `json:"Permissions"`
+}
+
+type RootDirectory struct {
+	Path         string        `json:"Path,omitempty"`
+	CreationInfo *CreationInfo `json:"CreationInfo,omitempty"`
+}
+
+type EFSTag struct {
+	Key   string `json:"Key"`
+	Value string `json:"Value"`
+}
+
+type storedAccessPoint struct {
+	AccessPoint
+	Region string `json:"_region"`
+}
 
 // MountTarget mirrors the AWS EFS MountTargetDescription wire shape.
 type MountTarget struct {
@@ -209,6 +254,27 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	switch p.Operation {
 	case "CreateMountTarget":
 		s.handleCreateMountTarget(w, r, p, sid, acct, reg)
+		return true
+	case "CreateAccessPoint":
+		s.handleCreateAccessPoint(w, r, p, sid, acct, reg)
+		return true
+	case "DescribeAccessPoints":
+		s.handleDescribeAccessPoints(w, r, sid, acct, reg)
+		return true
+	case "DeleteAccessPoint":
+		apID, ok := extractEscapedID(rawPath, "/access-points/")
+		if !ok || !validAPIDRe.MatchString(apID) {
+			writeEFSError(w, http.StatusBadRequest, "BadRequest", "invalid access point ID")
+			return true
+		}
+		var existing storedAccessPoint
+		found, _ := s.ec2Store.Get(ctx, sid, apKind, mtKey(acct, reg, apID), &existing)
+		if !found || existing.OwnerId != acct || existing.Region != reg {
+			writeEFSError(w, http.StatusNotFound, "AccessPointNotFound", "The access point '"+apID+"' does not exist")
+			return true
+		}
+		_ = s.ec2Store.Delete(ctx, sid, apKind, mtKey(acct, reg, apID))
+		w.WriteHeader(http.StatusNoContent)
 		return true
 	case "DescribeMountTargets":
 		s.handleDescribeMountTargets(w, r, sid, acct, reg)
@@ -521,6 +587,97 @@ func (s *Service) handleDescribeMountTargets(w http.ResponseWriter, r *http.Requ
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].MountTargetId < out[j].MountTargetId })
 	writeJSON(w, http.StatusOK, map[string]any{"MountTargets": out})
+}
+
+func (s *Service) handleCreateAccessPoint(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, sid, acct, reg string) {
+	ctx := r.Context()
+	var req struct {
+		FileSystemId  string         `json:"FileSystemId"`
+		PosixUser     *PosixUser     `json:"PosixUser"`
+		RootDirectory *RootDirectory `json:"RootDirectory"`
+		Tags          []EFSTag       `json:"Tags"`
+	}
+	if err := json.Unmarshal(p.RawBody, &req); err != nil || !validFSIDRe.MatchString(strings.TrimSpace(req.FileSystemId)) {
+		writeEFSError(w, http.StatusBadRequest, "BadRequest", "valid FileSystemId is required")
+		return
+	}
+	apID := newID("fsap")
+	name := ""
+	for _, t := range req.Tags {
+		if t.Key == "Name" {
+			name = t.Value
+			break
+		}
+	}
+	rd := req.RootDirectory
+	if rd == nil {
+		rd = &RootDirectory{Path: "/"}
+	} else if rd.Path == "" {
+		rd.Path = "/"
+	}
+	rec := storedAccessPoint{
+		AccessPoint: AccessPoint{
+			AccessPointId:  apID,
+			AccessPointArn: fmt.Sprintf("arn:aws:elasticfilesystem:%s:%s:access-point/%s", reg, acct, apID),
+			FileSystemId:   req.FileSystemId,
+			OwnerId:        acct,
+			Name:           name,
+			LifeCycleState: "available",
+			PosixUser:      req.PosixUser,
+			RootDirectory:  rd,
+			Tags:           req.Tags,
+		},
+		Region: reg,
+	}
+	if err := s.ec2Store.Put(ctx, sid, acct, reg, apKind, mtKey(acct, reg, apID), rec); err != nil {
+		writeEFSError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return
+	}
+	_ = s.EnsureFileSystemVolume(ctx, sid, req.FileSystemId)
+	writeJSON(w, http.StatusOK, rec.AccessPoint)
+}
+
+func (s *Service) handleDescribeAccessPoints(w http.ResponseWriter, r *http.Request, sid, acct, reg string) {
+	q := r.URL.Query()
+	fsID := strings.TrimSpace(q.Get("FileSystemId"))
+	apID := strings.TrimSpace(q.Get("AccessPointId"))
+	all, err := ec2cp.ListTypedByAccount[storedAccessPoint](r.Context(), s.ec2Store, sid, acct, apKind)
+	if err != nil {
+		writeEFSError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+		return
+	}
+	out := make([]AccessPoint, 0)
+	for _, ap := range all {
+		if ap.OwnerId != acct || ap.Region != reg {
+			continue
+		}
+		if apID != "" && ap.AccessPointId != apID {
+			continue
+		}
+		if fsID != "" && ap.FileSystemId != fsID {
+			continue
+		}
+		out = append(out, ap.AccessPoint)
+	}
+	if apID != "" && len(out) == 0 {
+		writeEFSError(w, http.StatusNotFound, "AccessPointNotFound", "The access point '"+apID+"' does not exist")
+		return
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].AccessPointId < out[j].AccessPointId })
+	writeJSON(w, http.StatusOK, map[string]any{"AccessPoints": out})
+}
+
+// ResolveAccessPoint returns an EFS Access Point by ID for ECS/Lambda mount resolution.
+func (s *Service) ResolveAccessPoint(ctx context.Context, sid, acct, reg, apID string) (AccessPoint, bool) {
+	if s == nil || s.ec2Store == nil || apID == "" {
+		return AccessPoint{}, false
+	}
+	var rec storedAccessPoint
+	ok, err := s.ec2Store.Get(ctx, sid, apKind, mtKey(acct, reg, apID), &rec)
+	if err != nil || !ok || rec.OwnerId != acct || rec.Region != reg {
+		return AccessPoint{}, false
+	}
+	return rec.AccessPoint, true
 }
 
 // MountTargetCounts returns mount target counts per FileSystemId for (sid, accountID, region).

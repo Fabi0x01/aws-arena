@@ -135,3 +135,30 @@ func FindControl(identifier string) (ControlDefinition, bool) {
 	}
 	return ControlDefinition{}, false
 }
+
+func BuiltInBaselines(region string) []BaselineDefinition {
+	if region == "" {
+		region = "us-east-1"
+	}
+	return []BaselineDefinition{
+		{
+			Arn:         "arn:aws:controltower:" + region + "::baseline/AWSControlTowerBaseline",
+			Name:        "AWSControlTowerBaseline",
+			Description: "Configures AWS Control Tower governance, Config recorder, and CloudTrail guardrails on target OUs.",
+		},
+		{
+			Arn:         "arn:aws:controltower:" + region + "::baseline/IdentityCenterBaseline",
+			Name:        "IdentityCenterBaseline",
+			Description: "Enables IAM Identity Center integration and standard permission sets across accounts in target OUs.",
+		},
+	}
+}
+
+func FindBaseline(region, identifier string) (BaselineDefinition, bool) {
+	for _, b := range BuiltInBaselines(region) {
+		if b.Arn == identifier || b.Name == identifier {
+			return b, true
+		}
+	}
+	return BaselineDefinition{}, false
+}

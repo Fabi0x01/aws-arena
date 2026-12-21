@@ -113,6 +113,8 @@ type Service struct {
 	certExpected    map[string][]validationCNAME // key: sessionID|accountID|certARN
 	certDomains     map[string][]string          // key: sessionID|accountID|certARN
 	certIssued      map[string]bool              // key: sessionID|accountID|certARN
+	certPEMs        map[string]acmCertPEM        // key: sessionID|accountID|certARN
+	privateCAIssuer PrivateCAIssuer
 }
 
 func (s *Service) ClearSession(sessionID string) {
@@ -131,6 +133,11 @@ func (s *Service) ClearSession(sessionID string) {
 	for k := range s.certIssued {
 		if strings.HasPrefix(k, prefix) {
 			delete(s.certIssued, k)
+		}
+	}
+	for k := range s.certPEMs {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.certPEMs, k)
 		}
 	}
 	prober := s.prober
@@ -438,6 +445,19 @@ func (s *Service) resolveAlias(sessionID string, rr RecordSet, lookup map[rrKey]
 	return VPCPrivateRecord{Name: rr.Name, Type: "CNAME", Values: []string{trimmedTarget}}, true
 }
 
+func (s *Service) vpcRouterIP(ctx context.Context, sessionID, accountID, vpcID string) string {
+	if s.ec2Store == nil || vpcID == "" {
+		return ""
+	}
+	subs, _ := ec2cp.ListTypedByAccount[ec2cp.Subnet](ctx, s.ec2Store, sessionID, accountID, "subnet")
+	for _, sub := range subs {
+		if sub.VpcID == vpcID && sub.RouterIP != "" {
+			return sub.RouterIP
+		}
+	}
+	return ""
+}
+
 func (s *Service) RecordsForVPC(ctx context.Context, sessionID, accountID, vpcID string) []VPCPrivateRecord {
 	if s.ec2Store == nil || vpcID == "" {
 		return nil
@@ -495,6 +515,13 @@ func (s *Service) RecordsForVPC(ctx context.Context, sessionID, accountID, vpcID
 		picked := s.pickEffectiveRecords(sessionID, rrs, effective)
 		for _, rr := range picked {
 			if rr.AliasTarget != nil && rr.AliasTarget.DNSName != "" {
+				dn := strings.TrimSuffix(normalizeDomain(rr.AliasTarget.DNSName), ".")
+				if k.typ == "A" && (strings.HasSuffix(dn, ".alb.ingress.localhost") || strings.HasSuffix(dn, ".nlb.ingress.localhost")) {
+					if rip := s.vpcRouterIP(ctx, sessionID, accountID, vpcID); rip != "" {
+						out = append(out, VPCPrivateRecord{Name: rr.Name, Type: "A", Values: []string{rip}})
+						continue
+					}
+				}
 				visited := map[rrKey]bool{k: true}
 				if res, ok := s.resolveAlias(sessionID, rr, effective, visited, 0); ok {
 					out = append(out, res)

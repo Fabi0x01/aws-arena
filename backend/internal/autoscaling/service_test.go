@@ -198,3 +198,147 @@ func TestAutoScalingLifecycleAndGuards(t *testing.T) {
 		t.Fatalf("expected >=3 deregistrations & >=3 reconciles, got dereg=%d rec=%d", tgr.deregistered, reconciles)
 	}
 }
+
+func TestAutoScalingScheduledActionsSuspendAndProtection(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "asg_t61.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	store := ec2cp.NewStore(st)
+	svc := NewService(store, &fakeTGReg{})
+	sid := "s-asg-t61"
+	c := &sts.CallerIdentity{SessionID: sid, AccountID: "111111111111"}
+	_ = store.Put(ctx, sid, c.AccountID, "us-east-1", "subnet", "sub-1", ec2cp.Subnet{
+		ID: "sub-1", VpcID: "vpc-1", AccountID: c.AccountID, Region: "us-east-1", CidrBlock: "10.0.1.0/24", AvailabilityZone: "us-east-1a",
+	})
+	_ = store.Put(ctx, sid, c.AccountID, "us-east-1", "launch_template", "lt-1", ec2cp.LaunchTemplate{
+		ID: "lt-1", Name: "web-lt", AccountID: c.AccountID, Region: "us-east-1", DefaultVersionNumber: 1, LatestVersionNumber: 1,
+		Versions: []ec2cp.LaunchTemplateVersion{{VersionNumber: 1, ImageID: "ami-arena-al2023", InstanceType: "t3.micro"}},
+	})
+
+	call := func(op string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		if !svc.HandleAWS(rec, req, &gateway.ParsedRequest{Service: "autoscaling", Operation: op, Region: "us-east-1"}, c) {
+			t.Fatalf("HandleAWS false for %s", op)
+		}
+		return rec
+	}
+	countRunning := func() []ec2cp.Instance {
+		all, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](ctx, store, sid, c.AccountID, "instance")
+		var out []ec2cp.Instance
+		for _, inst := range all {
+			if inst.State == "running" {
+				out = append(out, inst)
+			}
+		}
+		return out
+	}
+
+	if r := call("CreateAutoScalingGroup", url.Values{
+		"AutoScalingGroupName":            {"t61-asg"},
+		"LaunchTemplate.LaunchTemplateId": {"lt-1"},
+		"VPCZoneIdentifier":               {"sub-1"},
+		"MinSize":                         {"0"},
+		"MaxSize":                         {"5"},
+		"DesiredCapacity":                 {"2"},
+	}); r.Code != http.StatusOK {
+		t.Fatalf("CreateAutoScalingGroup: %d %s", r.Code, r.Body.String())
+	}
+	if got := len(countRunning()); got != 2 {
+		t.Fatalf("expected 2 initial running instances, got %d", got)
+	}
+
+	// Scheduled actions CRUD.
+	if r := call("PutScheduledUpdateGroupAction", url.Values{
+		"AutoScalingGroupName": {"t61-asg"},
+		"ScheduledActionName":  {"scale-morning"},
+		"Recurrence":           {"0 8 * * 1-5"},
+		"MinSize":              {"2"},
+		"MaxSize":              {"5"},
+		"DesiredCapacity":      {"4"},
+	}); r.Code != http.StatusOK {
+		t.Fatalf("PutScheduledUpdateGroupAction: %d %s", r.Code, r.Body.String())
+	}
+	desc := call("DescribeScheduledActions", url.Values{"AutoScalingGroupName": {"t61-asg"}})
+	if desc.Code != http.StatusOK || !strings.Contains(desc.Body.String(), "scale-morning") || !strings.Contains(desc.Body.String(), "<DesiredCapacity>4</DesiredCapacity>") {
+		t.Fatalf("DescribeScheduledActions unexpected: %d %s", desc.Code, desc.Body.String())
+	}
+	if r := call("DeleteScheduledAction", url.Values{"AutoScalingGroupName": {"t61-asg"}, "ScheduledActionName": {"scale-morning"}}); r.Code != http.StatusOK {
+		t.Fatalf("DeleteScheduledAction: %d %s", r.Code, r.Body.String())
+	}
+	if desc2 := call("DescribeScheduledActions", url.Values{"AutoScalingGroupName": {"t61-asg"}}); strings.Contains(desc2.Body.String(), "scale-morning") {
+		t.Fatalf("expected scale-morning deleted: %s", desc2.Body.String())
+	}
+
+	// Suspend Launch blocks scale-out.
+	if r := call("SuspendProcesses", url.Values{"AutoScalingGroupName": {"t61-asg"}, "ScalingProcesses.member.1": {"Launch"}}); r.Code != http.StatusOK {
+		t.Fatalf("SuspendProcesses Launch: %d %s", r.Code, r.Body.String())
+	}
+	if d := call("DescribeAutoScalingGroups", url.Values{"AutoScalingGroupNames.member.1": {"t61-asg"}}); !strings.Contains(d.Body.String(), "<ProcessName>Launch</ProcessName>") {
+		t.Fatalf("expected Launch in SuspendedProcesses XML: %s", d.Body.String())
+	}
+	if r := call("SetDesiredCapacity", url.Values{"AutoScalingGroupName": {"t61-asg"}, "DesiredCapacity": {"4"}}); r.Code != http.StatusOK {
+		t.Fatalf("SetDesiredCapacity 4: %d %s", r.Code, r.Body.String())
+	}
+	if got := len(countRunning()); got != 2 {
+		t.Fatalf("expected Launch suspension to hold running at 2, got %d", got)
+	}
+	// Resume Launch launches the pending 2 instances.
+	if r := call("ResumeProcesses", url.Values{"AutoScalingGroupName": {"t61-asg"}, "ScalingProcesses.member.1": {"Launch"}}); r.Code != http.StatusOK {
+		t.Fatalf("ResumeProcesses Launch: %d %s", r.Code, r.Body.String())
+	}
+	if r := call("SetDesiredCapacity", url.Values{"AutoScalingGroupName": {"t61-asg"}, "DesiredCapacity": {"4"}}); r.Code != http.StatusOK {
+		t.Fatalf("SetDesiredCapacity 4 after resume: %d %s", r.Code, r.Body.String())
+	}
+	running := countRunning()
+	if len(running) != 4 {
+		t.Fatalf("expected 4 running after resuming Launch, got %d", len(running))
+	}
+
+	// Protect two instances from scale-in.
+	p1, p2 := running[0].ID, running[1].ID
+	if r := call("SetInstanceProtection", url.Values{
+		"AutoScalingGroupName":   {"t61-asg"},
+		"InstanceIds.member.1":   {p1},
+		"InstanceIds.member.2":   {p2},
+		"ProtectedFromScaleIn":   {"true"},
+	}); r.Code != http.StatusOK {
+		t.Fatalf("SetInstanceProtection: %d %s", r.Code, r.Body.String())
+	}
+	if d := call("DescribeAutoScalingGroups", url.Values{"AutoScalingGroupNames.member.1": {"t61-asg"}}); !strings.Contains(d.Body.String(), "<ProtectedFromScaleIn>true</ProtectedFromScaleIn>") {
+		t.Fatalf("expected ProtectedFromScaleIn=true in XML: %s", d.Body.String())
+	}
+
+	// Scale in to 0: protected p1 and p2 must survive.
+	if r := call("SetDesiredCapacity", url.Values{"AutoScalingGroupName": {"t61-asg"}, "DesiredCapacity": {"0"}}); r.Code != http.StatusOK {
+		t.Fatalf("SetDesiredCapacity 0: %d %s", r.Code, r.Body.String())
+	}
+	after := countRunning()
+	if len(after) != 2 {
+		t.Fatalf("expected 2 protected instances to survive scale-in, got %d", len(after))
+	}
+	survivors := map[string]bool{}
+	for _, inst := range after {
+		survivors[inst.ID] = true
+	}
+	if !survivors[p1] || !survivors[p2] {
+		t.Fatalf("expected protected instances %s,%s to survive, got %v", p1, p2, survivors)
+	}
+
+	// Suspend Terminate prevents remaining unprotected scale-in after removing protection.
+	_ = call("SetInstanceProtection", url.Values{"AutoScalingGroupName": {"t61-asg"}, "InstanceIds.member.1": {p1}, "ProtectedFromScaleIn": {"false"}})
+	_ = call("SuspendProcesses", url.Values{"AutoScalingGroupName": {"t61-asg"}, "ScalingProcesses.member.1": {"Terminate"}})
+	_ = call("SetDesiredCapacity", url.Values{"AutoScalingGroupName": {"t61-asg"}, "DesiredCapacity": {"0"}})
+	if got := len(countRunning()); got != 2 {
+		t.Fatalf("expected Terminate suspension to hold running at 2, got %d", got)
+	}
+	_ = call("ResumeProcesses", url.Values{"AutoScalingGroupName": {"t61-asg"}, "ScalingProcesses.member.1": {"Terminate"}})
+	_ = call("SetDesiredCapacity", url.Values{"AutoScalingGroupName": {"t61-asg"}, "DesiredCapacity": {"0"}})
+	if got := len(countRunning()); got != 1 {
+		t.Fatalf("expected 1 remaining protected instance (%s) after resuming Terminate, got %d", p2, got)
+	}
+}

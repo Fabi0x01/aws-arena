@@ -11,6 +11,7 @@ import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
+import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import { awsJson, awsRest } from "../awsClient";
@@ -132,9 +133,36 @@ export function ResourceGroupsPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteGroupsModal, setDeleteGroupsModal] = useState<GroupRow[] | null>(null);
   const [gName, setGName] = useState("");
+  const [queryType, setQueryType] = useState<"TAG_FILTERS_1_0" | "CLOUDFORMATION_STACK_1_0">("TAG_FILTERS_1_0");
+  const [stackIdent, setStackIdent] = useState("");
   const [tagKey, setTagKey] = useState("env");
   const [tagVal, setTagVal] = useState("prod");
+  const [memberArn, setMemberArn] = useState("");
+  const [groupMembers, setGroupMembers] = useState<Array<{ ResourceArn: string; ResourceType: string }>>([]);
+  const [editTagKey, setEditTagKey] = useState("");
+  const [editTagVal, setEditTagVal] = useState("");
   const [busy, setBusy] = useState(false);
+
+  const loadGroupMembers = async (name: string) => {
+    try {
+      const res = await awsRest<{ ResourceIdentifiers?: Array<{ ResourceArn: string; ResourceType: string }> }>(
+        "resource-groups", "ListGroupResources", "POST", "/list-group-resources",
+        { body: { Group: name }, region: activeRegion, parseJson: true },
+      );
+      setGroupMembers(res.ResourceIdentifiers ?? []);
+    } catch {
+      setGroupMembers([]);
+    }
+  };
+
+  useEffect(() => {
+    if (view === "groups" && groupsCol.selectedItems.length === 1) {
+      void loadGroupMembers(groupsCol.selectedItems[0].Name);
+    } else {
+      setGroupMembers([]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, groupsCol.selectedItems, activeRegion]);
 
   useEffect(() => {
     if (view === "groups") {
@@ -143,14 +171,78 @@ export function ResourceGroupsPage() {
       setSplitPanel({
         header: `Resource group: ${g.Name}`,
         content: (
-          <KeyValuePairs
-            columns={2}
-            items={[
-              { label: "Name", value: g.Name },
-              { label: "ARN", value: <AwsCopyableValue value={g.GroupArn} copyLabel="Group ARN" /> },
-              { label: "Description", value: g.Description || "—" },
-            ]}
-          />
+          <SpaceBetween size="m">
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "Name", value: g.Name },
+                { label: "ARN", value: <AwsCopyableValue value={g.GroupArn} copyLabel="Group ARN" /> },
+                { label: "Description", value: g.Description || "—" },
+              ]}
+            />
+            <SpaceBetween direction="horizontal" size="xs">
+              <Input ariaLabel="Explicit member ARN" value={memberArn} onChange={({ detail }) => setMemberArn(detail.value)} placeholder="arn:aws:s3:::my-bucket" />
+              <Button
+                disabled={busy || !memberArn.trim()}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await awsRest("resource-groups", "GroupResources", "POST", "/group-resources", {
+                      body: { Group: g.Name, ResourceArns: [memberArn.trim()] },
+                      region: activeRegion,
+                      parseJson: true,
+                    });
+                    setMemberArn("");
+                    notifySuccess("Added resource to group");
+                    await loadGroupMembers(g.Name);
+                  } catch (e) {
+                    notifyError("Add resource failed", String(e));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Add ARN
+              </Button>
+            </SpaceBetween>
+            <Table
+              variant="embedded"
+              items={groupMembers}
+              trackBy="ResourceArn"
+              columnDefinitions={[
+                { id: "arn", header: "Resource ARN", cell: (m) => <AwsCopyableValue value={m.ResourceArn} copyLabel="Resource ARN" /> },
+                { id: "type", header: "Type", cell: (m) => m.ResourceType },
+                {
+                  id: "rm",
+                  header: "Action",
+                  cell: (m) => (
+                    <Button
+                      variant="inline-link"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await awsRest("resource-groups", "UngroupResources", "POST", "/ungroup-resources", {
+                            body: { Group: g.Name, ResourceArns: [m.ResourceArn] },
+                            region: activeRegion,
+                            parseJson: true,
+                          });
+                          await loadGroupMembers(g.Name);
+                        } catch (e) {
+                          notifyError("Remove failed", String(e));
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      Remove
+                    </Button>
+                  ),
+                },
+              ]}
+              empty={<Box color="text-body-secondary">No resources in group.</Box>}
+            />
+          </SpaceBetween>
         ),
       });
     } else {
@@ -162,23 +254,77 @@ export function ResourceGroupsPage() {
           <SpaceBetween size="s">
             <KeyValuePairs columns={1} items={[{ label: "Resource ARN", value: <AwsCopyableValue value={r.ResourceARN} copyLabel="Resource ARN" /> }]} />
             <SpaceBetween direction="horizontal" size="xs">
-              {(r.Tags ?? []).map((t) => <Badge key={`${t.Key}=${t.Value}`} color="blue">{t.Key}={t.Value}</Badge>)}
+              {(r.Tags ?? []).map((t) => (
+                <SpaceBetween key={`${t.Key}=${t.Value}`} direction="horizontal" size="xxs">
+                  <Badge color="blue">{t.Key}={t.Value}</Badge>
+                  <Button
+                    variant="inline-link"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        await awsJson("tagging", "ResourceGroupsTaggingAPI_20170126", "UntagResources", {
+                          ResourceARNList: [r.ResourceARN],
+                          TagKeys: [t.Key],
+                        }, "1.1", activeRegion);
+                        notifySuccess(`Removed tag ${t.Key}`);
+                        await tagsQ.refetch();
+                      } catch (e) {
+                        notifyError("Untag failed", String(e));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    ×
+                  </Button>
+                </SpaceBetween>
+              ))}
+            </SpaceBetween>
+            <SpaceBetween direction="horizontal" size="xs">
+              <Input ariaLabel="Tag key" value={editTagKey} onChange={({ detail }) => setEditTagKey(detail.value)} placeholder="Key" />
+              <Input ariaLabel="Tag value" value={editTagVal} onChange={({ detail }) => setEditTagVal(detail.value)} placeholder="Value" />
+              <Button
+                disabled={busy || !editTagKey.trim()}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await awsJson("tagging", "ResourceGroupsTaggingAPI_20170126", "TagResources", {
+                      ResourceARNList: [r.ResourceARN],
+                      Tags: { [editTagKey.trim()]: editTagVal },
+                    }, "1.1", activeRegion);
+                    setEditTagKey("");
+                    setEditTagVal("");
+                    notifySuccess("Saved tag");
+                    await tagsQ.refetch();
+                  } catch (e) {
+                    notifyError("Tag failed", String(e));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Add tag
+              </Button>
             </SpaceBetween>
           </SpaceBetween>
         ),
       });
     }
-  }, [view, groupsCol.selectedItems, tagsCol.selectedItems, setSplitPanel, clearSplitPanel]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, groupsCol.selectedItems, tagsCol.selectedItems, groupMembers, memberArn, editTagKey, editTagVal, busy, setSplitPanel, clearSplitPanel]);
 
   const handleCreateGroup = async () => {
     setBusy(true);
     try {
-      const qStr = JSON.stringify({
-        ResourceTypeFilters: ["AWS::AllSupported"],
-        TagFilters: [{ Key: tagKey.trim(), Values: [tagVal.trim()] }],
-      });
+      const qStr = queryType === "CLOUDFORMATION_STACK_1_0"
+        ? JSON.stringify({ StackIdentifier: stackIdent.trim(), ResourceTypeFilters: ["AWS::AllSupported"] })
+        : JSON.stringify({
+            ResourceTypeFilters: ["AWS::AllSupported"],
+            TagFilters: [{ Key: tagKey.trim(), Values: [tagVal.trim()] }],
+          });
       await awsRest("resource-groups", "CreateGroup", "POST", "/groups", {
-        body: { Name: gName.trim(), ResourceQuery: { Type: "TAG_FILTERS_1_0", Query: qStr } },
+        body: { Name: gName.trim(), ResourceQuery: { Type: queryType, Query: qStr } },
         region: activeRegion,
         parseJson: true,
       });
@@ -214,12 +360,32 @@ export function ResourceGroupsPage() {
             <FormField label="Group name">
               <Input value={gName} onChange={({ detail }) => setGName(detail.value)} placeholder="prod-workloads" />
             </FormField>
-            <FormField label="Tag key">
-              <Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} />
+            <FormField label="Query type">
+              <Select
+                selectedOption={{ value: queryType, label: queryType === "CLOUDFORMATION_STACK_1_0" ? "CloudFormation stack based" : "Tag based" }}
+                onChange={({ detail }) =>
+                  setQueryType(detail.selectedOption.value === "CLOUDFORMATION_STACK_1_0" ? "CLOUDFORMATION_STACK_1_0" : "TAG_FILTERS_1_0")
+                }
+                options={[
+                  { value: "TAG_FILTERS_1_0", label: "Tag based" },
+                  { value: "CLOUDFORMATION_STACK_1_0", label: "CloudFormation stack based" },
+                ]}
+              />
             </FormField>
-            <FormField label="Tag value">
-              <Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} />
-            </FormField>
+            {queryType === "CLOUDFORMATION_STACK_1_0" ? (
+              <FormField label="CloudFormation stack name or ARN">
+                <Input value={stackIdent} onChange={({ detail }) => setStackIdent(detail.value)} placeholder="my-app-stack" />
+              </FormField>
+            ) : (
+              <>
+                <FormField label="Tag key">
+                  <Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} />
+                </FormField>
+                <FormField label="Tag value">
+                  <Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} />
+                </FormField>
+              </>
+            )}
           </SpaceBetween>
         </Container>
       </AwsCreatePage>

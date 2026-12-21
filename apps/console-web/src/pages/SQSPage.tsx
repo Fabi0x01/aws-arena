@@ -38,6 +38,15 @@ interface SQSMsg {
   ReceiptHandle?: string;
 }
 
+interface SQSMoveTask {
+  TaskHandle?: string;
+  SourceArn?: string;
+  DestinationArn?: string;
+  Status?: string;
+  ApproximateNumberOfMessagesMoved?: number;
+  StartedTimestamp?: number;
+}
+
 export function SQSPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
@@ -91,6 +100,9 @@ export function SQSPage() {
   const [policyDraft, setPolicyDraft] = useState("");
   const [tagKey, setTagKey] = useState("");
   const [tagVal, setTagVal] = useState("");
+  const [redriveModalOpen, setRedriveModalOpen] = useState(false);
+  const [redriveDestArn, setRedriveDestArn] = useState("");
+  const [moveTasks, setMoveTasks] = useState<SQSMoveTask[]>([]);
   const [busy, setBusy] = useState(false);
 
   const detailQ = useQuery({
@@ -126,8 +138,28 @@ export function SQSPage() {
   useEffect(() => {
     setMessages([]);
     setPolicyDraft("");
+    setMoveTasks([]);
+    setRedriveDestArn("");
     setHydratedUrl(null);
   }, [selectedUrl]);
+
+  const loadMoveTasks = async (queueArn: string) => {
+    if (!queueArn) return;
+    try {
+      const res = await awsJson<{ Results?: SQSMoveTask[] }>("sqs", "AmazonSQS", "ListMessageMoveTasks", { SourceArn: queueArn }, "1.0", activeRegion);
+      setMoveTasks(res.Results ?? []);
+    } catch {
+      setMoveTasks([]);
+    }
+  };
+
+  useEffect(() => {
+    const qArn = detailQ.data?.attributes?.QueueArn;
+    if (selectedUrl && qArn) {
+      void loadMoveTasks(qArn);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedUrl, detailQ.data?.attributes?.QueueArn, activeRegion]);
 
   useEffect(() => {
     if (!selectedUrl || !detailQ.data || hydratedUrl === selectedUrl) return;
@@ -166,16 +198,68 @@ export function SQSPage() {
               id: "details",
               label: "Details & DLQ",
               content: (
-                <KeyValuePairs
-                  columns={2}
-                  items={[
-                    { label: "Queue ARN", value: <span className="aws-mono">{attrs.QueueArn || "—"}</span> },
-                    { label: "URL", value: <span className="aws-mono">{selectedUrl}</span> },
-                    { label: "Visible / In-flight", value: `${attrs.ApproximateNumberOfMessages ?? "0"} / ${attrs.ApproximateNumberOfMessagesNotVisible ?? "0"}` },
-                    { label: "FIFO", value: attrs.FifoQueue === "true" ? "Yes" : "No" },
-                    { label: "RedrivePolicy (DLQ)", value: <span className="aws-mono">{attrs.RedrivePolicy || "None"}</span> },
-                  ]}
-                />
+                <SpaceBetween size="m">
+                  <KeyValuePairs
+                    columns={2}
+                    items={[
+                      { label: "Queue ARN", value: <span className="aws-mono">{attrs.QueueArn || "—"}</span> },
+                      { label: "URL", value: <span className="aws-mono">{selectedUrl}</span> },
+                      { label: "Visible / In-flight", value: `${attrs.ApproximateNumberOfMessages ?? "0"} / ${attrs.ApproximateNumberOfMessagesNotVisible ?? "0"}` },
+                      { label: "FIFO", value: attrs.FifoQueue === "true" ? "Yes" : "No" },
+                      { label: "RedrivePolicy (DLQ)", value: <span className="aws-mono">{attrs.RedrivePolicy || "None"}</span> },
+                    ]}
+                  />
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Button
+                      disabled={!attrs.QueueArn || busy}
+                      onClick={() => {
+                        setRedriveDestArn("");
+                        setRedriveModalOpen(true);
+                      }}
+                    >
+                      Start DLQ redrive
+                    </Button>
+                    <Button
+                      iconName="refresh"
+                      disabled={!attrs.QueueArn || busy}
+                      onClick={() => attrs.QueueArn && void loadMoveTasks(attrs.QueueArn)}
+                    >
+                      Refresh tasks
+                    </Button>
+                  </SpaceBetween>
+                  {moveTasks.length > 0 && (
+                    <Table<SQSMoveTask>
+                      variant="embedded"
+                      items={moveTasks}
+                      trackBy={(t) => t.TaskHandle || ""}
+                      columnDefinitions={[
+                        { id: "h", header: "Task handle", cell: (t) => <span className="aws-mono">{t.TaskHandle}</span> },
+                        { id: "st", header: "Status", cell: (t) => t.Status || "—" },
+                        { id: "mv", header: "Moved", cell: (t) => String(t.ApproximateNumberOfMessagesMoved ?? 0) },
+                        { id: "dst", header: "Destination ARN", cell: (t) => <span className="aws-mono">{t.DestinationArn || "Source queue"}</span> },
+                        {
+                          id: "act",
+                          header: "Action",
+                          cell: (t) =>
+                            t.Status === "RUNNING" && t.TaskHandle ? (
+                              <Button
+                                variant="inline-link"
+                                disabled={busy}
+                                onClick={() =>
+                                  run("Cancelled redrive task", async () => {
+                                    await awsJson("sqs", "AmazonSQS", "CancelMessageMoveTask", { TaskHandle: t.TaskHandle }, "1.0", activeRegion);
+                                    if (attrs.QueueArn) await loadMoveTasks(attrs.QueueArn);
+                                  })
+                                }
+                              >
+                                Cancel
+                              </Button>
+                            ) : null,
+                        },
+                      ]}
+                    />
+                  )}
+                </SpaceBetween>
               ),
             },
             {
@@ -293,7 +377,7 @@ export function SQSPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedUrl, queues, detailQ.data, msgBody, messages, visTimeout, policyDraft, tagKey, tagVal, busy, activeRegion]);
+  }, [selectedUrl, queues, detailQ.data, msgBody, messages, visTimeout, policyDraft, tagKey, tagVal, moveTasks, busy, activeRegion]);
 
   if (createOpen) {
     const resolvedName = isFifo && queueName.trim() && !queueName.trim().endsWith(".fifo")
@@ -425,6 +509,52 @@ export function SQSPage() {
         }}
       />
 
+      <Modal
+        visible={redriveModalOpen}
+        onDismiss={() => setRedriveModalOpen(false)}
+        header="Start DLQ redrive"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setRedriveModalOpen(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={!detailQ.data?.attributes?.QueueArn}
+                onClick={() =>
+                  void run("Started DLQ redrive task", async () => {
+                    const srcArn = detailQ.data?.attributes?.QueueArn || "";
+                    await awsJson(
+                      "sqs",
+                      "AmazonSQS",
+                      "StartMessageMoveTask",
+                      {
+                        SourceArn: srcArn,
+                        ...(redriveDestArn.trim() ? { DestinationArn: redriveDestArn.trim() } : {}),
+                      },
+                      "1.0",
+                      activeRegion,
+                    );
+                    setRedriveModalOpen(false);
+                    await loadMoveTasks(srcArn);
+                  })
+                }
+              >
+                Start redrive
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Source queue ARN">
+            <Box variant="code">{detailQ.data?.attributes?.QueueArn || "—"}</Box>
+          </FormField>
+          <FormField label="Destination queue ARN (optional)" description="Leave empty to redrive to the source queue configured in RedriveAllowPolicy.">
+            <Input value={redriveDestArn} onChange={({ detail }) => setRedriveDestArn(detail.value)} placeholder="arn:aws:sqs:us-east-1:111111111111:target-queue" />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
     </SpaceBetween>
   );
 }

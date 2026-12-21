@@ -83,6 +83,8 @@ export function KMSPage() {
   const [ciphertext, setCiphertext] = useState("");
   const [decrypted, setDecrypted] = useState("");
   const [dataKeyOut, setDataKeyOut] = useState<{ plain: string; cipher: string } | null>(null);
+  const [sigOut, setSigOut] = useState("");
+  const [verifyResult, setVerifyResult] = useState<boolean | null>(null);
   const [newAlias, setNewAlias] = useState("");
   const [grantee, setGrantee] = useState("arn:aws:iam::111111111111:role/ArenaAdmin");
   const [tagKey, setTagKey] = useState("");
@@ -193,6 +195,8 @@ export function KMSPage() {
     setDecrypted("");
     setDataKeyOut(null);
     setNewAlias("");
+    setSigOut("");
+    setVerifyResult(null);
     setTagKey("");
     setTagVal("");
     setGrantee("");
@@ -401,7 +405,57 @@ export function KMSPage() {
                     <Button variant="primary" loading={busy} onClick={handleEncrypt}>Encrypt</Button>
                     <Button loading={busy} disabled={!ciphertext} onClick={handleDecrypt}>Decrypt</Button>
                     <Button loading={busy} onClick={handleGenerateDataKey}>GenerateDataKey (AES_256)</Button>
+                    <Button
+                      loading={busy}
+                      onClick={() =>
+                        runKMS("Signed message", async () => {
+                          const msgB64 = btoa(unescape(encodeURIComponent(plaintext)));
+                          const res = await awsJson<{ Signature?: string }>(
+                            "kms",
+                            "TrentService",
+                            "Sign",
+                            { KeyId: selectedKeyId, Message: msgB64, MessageType: "RAW", SigningAlgorithm: "RSASSA_PKCS1_V1_5_SHA_256" },
+                            "1.1",
+                            activeRegion,
+                          );
+                          setSigOut(res.Signature || "");
+                          setVerifyResult(null);
+                        })
+                      }
+                    >
+                      Sign
+                    </Button>
+                    <Button
+                      loading={busy}
+                      disabled={!sigOut}
+                      onClick={() =>
+                        runKMS("Verified signature", async () => {
+                          const msgB64 = btoa(unescape(encodeURIComponent(plaintext)));
+                          const res = await awsJson<{ SignatureValid?: boolean }>(
+                            "kms",
+                            "TrentService",
+                            "Verify",
+                            { KeyId: selectedKeyId, Message: msgB64, MessageType: "RAW", SigningAlgorithm: "RSASSA_PKCS1_V1_5_SHA_256", Signature: sigOut },
+                            "1.1",
+                            activeRegion,
+                          );
+                          setVerifyResult(Boolean(res.SignatureValid));
+                        })
+                      }
+                    >
+                      Verify
+                    </Button>
                   </SpaceBetween>
+                  {sigOut && (
+                    <FormField label="Signature (base64)">
+                      <Textarea rows={2} className="aws-code-editor" value={sigOut} onChange={({ detail }) => setSigOut(detail.value)} />
+                    </FormField>
+                  )}
+                  {verifyResult !== null && (
+                    <StatusIndicator type={verifyResult ? "success" : "error"}>
+                      {verifyResult ? "Signature valid" : "Signature invalid"}
+                    </StatusIndicator>
+                  )}
                   {ciphertext && (
                     <FormField label="CiphertextBlob (base64)">
                       <SpaceBetween size="xs">

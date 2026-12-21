@@ -2,6 +2,7 @@ package rds
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -307,10 +308,17 @@ func (s *Service) restoreSnapshotDump(ctx context.Context, inst *DBInstance, dum
 		dbName = "appdb"
 	}
 	e := strings.ToLower(inst.Engine)
+	b64 := base64.StdEncoding.EncodeToString(data)
 	if strings.Contains(e, "mysql") || strings.Contains(e, "mariadb") {
-		_, _, _, _ = s.docker.Exec(ctx, inst.ContainerID, []string{"sh", "-c", fmt.Sprintf("mysql -u %s -p%s %s", user, inst.MasterUserPassword, dbName)})
+		_, _, _, _ = s.docker.Exec(ctx, inst.ContainerID, []string{
+			"sh", "-c",
+			fmt.Sprintf("printf '%%s' %q | base64 -d | mysql -u %q -p%q %q", b64, user, inst.MasterUserPassword, dbName),
+		})
 	} else {
-		_, _, _, _ = s.docker.Exec(ctx, inst.ContainerID, []string{"sh", "-c", fmt.Sprintf("psql -U %s -d %s", user, dbName)})
+		_, _, _, _ = s.docker.Exec(ctx, inst.ContainerID, []string{
+			"sh", "-c",
+			fmt.Sprintf("printf '%%s' %q | base64 -d | psql -U %q -d %q", b64, user, dbName),
+		})
 	}
 }
 

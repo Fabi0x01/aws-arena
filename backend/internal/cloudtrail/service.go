@@ -45,14 +45,40 @@ type EventResource struct {
 
 // Service implements Go-authoritative CloudTrail LookupEvents backed by SQLite audit_events.
 // All other CloudTrail control-plane operations return false so the Gateway proxies them to Floci.
+type eventDataStore struct {
+	EventDataStoreArn string `json:"EventDataStoreArn"`
+	Name              string `json:"Name"`
+	Status            string `json:"Status"`
+	RetentionPeriod   int    `json:"RetentionPeriod"`
+	MultiRegion       bool   `json:"MultiRegionEnabled"`
+	CreatedTimestamp  int64  `json:"CreatedTimestamp"`
+	SessionID         string `json:"-"`
+	AccountID         string `json:"-"`
+}
+
+type lakeQuery struct {
+	QueryId         string                `json:"QueryId"`
+	QueryStatus     string                `json:"QueryStatus"`
+	QueryString     string                `json:"QueryString"`
+	QueryResultRows [][]map[string]string `json:"QueryResultRows"`
+	SessionID       string                `json:"-"`
+	AccountID       string                `json:"-"`
+}
+
 type Service struct {
 	db             *db.Store
 	mu             sync.RWMutex
 	beforeReadHook func(context.Context) error
+	eds            map[string]*eventDataStore
+	lakeQueries    map[string]*lakeQuery
 }
 
 func NewService(database *db.Store) *Service {
-	return &Service{db: database}
+	return &Service{
+		db:          database,
+		eds:         make(map[string]*eventDataStore),
+		lakeQueries: make(map[string]*lakeQuery),
+	}
 }
 
 // SetBeforeReadHook registers a callback (e.g., AuditWriter.Flush) invoked before reading audit_events.
@@ -413,7 +439,13 @@ func (s *Service) CountAuditEvents(ctx context.Context, sid, acct string) int {
 }
 
 func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
-	if p.Operation != "LookupEvents" {
+	switch p.Operation {
+	case "LookupEvents":
+		// handled below
+	case "CreateEventDataStore", "GetEventDataStore", "ListEventDataStores", "DeleteEventDataStore",
+		"StartQuery", "DescribeQuery", "GetQueryResults":
+		return s.handleLake(w, r, p, caller)
+	default:
 		return false
 	}
 	var req struct {
@@ -545,4 +577,220 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(resp)
 	return true
+}
+
+func (s *Service) handleLake(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+	writeJSON := func(code int, v any) {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	sid, acct, reg := caller.SessionID, caller.AccountID, p.Region
+	if reg == "" {
+		reg = "us-east-1"
+	}
+	switch p.Operation {
+	case "CreateEventDataStore":
+		var req struct {
+			Name            string `json:"Name"`
+			RetentionPeriod int    `json:"RetentionPeriod"`
+			MultiRegion     *bool  `json:"MultiRegionEnabled"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		if strings.TrimSpace(req.Name) == "" {
+			writeJSON(http.StatusBadRequest, map[string]string{"__type": "InvalidParameterException", "message": "Name is required"})
+			return true
+		}
+		ret := req.RetentionPeriod
+		if ret <= 0 {
+			ret = 90
+		}
+		mr := true
+		if req.MultiRegion != nil {
+			mr = *req.MultiRegion
+		}
+		now := time.Now().UTC().Unix()
+		arn := fmt.Sprintf("arn:aws:cloudtrail:%s:%s:eventdatastore/%s-%d", reg, acct, strings.TrimSpace(req.Name), now)
+		eds := &eventDataStore{
+			EventDataStoreArn: arn,
+			Name:              strings.TrimSpace(req.Name),
+			Status:            "ENABLED",
+			RetentionPeriod:   ret,
+			MultiRegion:       mr,
+			CreatedTimestamp:  now,
+			SessionID:         sid,
+			AccountID:         acct,
+		}
+		s.mu.Lock()
+		if s.eds == nil {
+			s.eds = make(map[string]*eventDataStore)
+		}
+		s.eds[sid+"|"+arn] = eds
+		s.mu.Unlock()
+		writeJSON(http.StatusOK, eds)
+		return true
+
+	case "GetEventDataStore":
+		var req struct {
+			EventDataStore string `json:"EventDataStore"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		s.mu.RLock()
+		var found *eventDataStore
+		for _, e := range s.eds {
+			if e.SessionID == sid && e.AccountID == acct && (e.EventDataStoreArn == req.EventDataStore || e.Name == req.EventDataStore) {
+				cp := *e
+				found = &cp
+				break
+			}
+		}
+		s.mu.RUnlock()
+		if found == nil {
+			writeJSON(http.StatusBadRequest, map[string]string{"__type": "EventDataStoreNotFoundException", "message": "Event data store not found"})
+			return true
+		}
+		writeJSON(http.StatusOK, found)
+		return true
+
+	case "ListEventDataStores":
+		s.mu.RLock()
+		out := make([]eventDataStore, 0)
+		for _, e := range s.eds {
+			if e.SessionID == sid && e.AccountID == acct {
+				out = append(out, *e)
+			}
+		}
+		s.mu.RUnlock()
+		writeJSON(http.StatusOK, map[string]any{"EventDataStores": out})
+		return true
+
+	case "DeleteEventDataStore":
+		var req struct {
+			EventDataStore string `json:"EventDataStore"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		s.mu.Lock()
+		for k, e := range s.eds {
+			if e.SessionID == sid && e.AccountID == acct && (e.EventDataStoreArn == req.EventDataStore || e.Name == req.EventDataStore) {
+				delete(s.eds, k)
+			}
+		}
+		s.mu.Unlock()
+		writeJSON(http.StatusOK, map[string]any{})
+		return true
+
+	case "StartQuery":
+		var req struct {
+			QueryStatement string `json:"QueryStatement"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		sqlLower := strings.ToLower(req.QueryStatement)
+		filter := AuditQueryFilter{Limit: 50}
+		if idx := strings.Index(sqlLower, "limit "); idx >= 0 {
+			rest := strings.TrimSpace(sqlLower[idx+6:])
+			if fields := strings.Fields(rest); len(fields) > 0 {
+				if n, err := strconv.Atoi(strings.TrimSuffix(fields[0], ";")); err == nil && n > 0 && n <= 200 {
+					filter.Limit = n
+				}
+			}
+		}
+		extractQuoted := func(marker string) string {
+			idx := strings.Index(sqlLower, marker)
+			if idx < 0 {
+				return ""
+			}
+			rest := strings.TrimSpace(req.QueryStatement[idx+len(marker):])
+			if strings.HasPrefix(rest, "'") || strings.HasPrefix(rest, "\"") {
+				q := rest[0]
+				if end := strings.IndexByte(rest[1:], q); end >= 0 {
+					return rest[1 : 1+end]
+				}
+			}
+			return ""
+		}
+		if v := extractQuoted("service ="); v != "" {
+			filter.Service = v
+		}
+		if v := extractQuoted("eventsource ="); v != "" {
+			filter.Service = strings.TrimSuffix(v, ".amazonaws.com")
+		}
+		if v := extractQuoted("eventname ="); v != "" {
+			filter.Action = v
+		}
+		wantErrors := strings.Contains(sqlLower, "errorcode !=") || strings.Contains(sqlLower, "errorcode is not null") || strings.Contains(sqlLower, "allowed = false")
+		if wantErrors {
+			filter.Status = "denied"
+		}
+		events, _ := s.QueryAuditEventsFiltered(r.Context(), sid, acct, filter)
+		rows := make([][]map[string]string, 0, len(events))
+		for _, ev := range events {
+			_, evName, ok := strings.Cut(ev.Action, ":")
+			if !ok {
+				evName = ev.Action
+			}
+			rows = append(rows, []map[string]string{
+				{"eventTime": ev.Timestamp},
+				{"eventSource": ev.Service + ".amazonaws.com"},
+				{"eventName": evName},
+				{"awsRegion": ev.Region},
+				{"userIdentity": ev.PrincipalARN},
+				{"errorCode": ev.ErrorCode},
+			})
+		}
+		qid := fmt.Sprintf("lake-%d", time.Now().UTC().UnixNano())
+		q := &lakeQuery{
+			QueryId:         qid,
+			QueryStatus:     "FINISHED",
+			QueryString:     req.QueryStatement,
+			QueryResultRows: rows,
+			SessionID:       sid,
+			AccountID:       acct,
+		}
+		s.mu.Lock()
+		if s.lakeQueries == nil {
+			s.lakeQueries = make(map[string]*lakeQuery)
+		}
+		s.lakeQueries[qid] = q
+		s.mu.Unlock()
+		writeJSON(http.StatusOK, map[string]any{"QueryId": qid})
+		return true
+
+	case "DescribeQuery":
+		var req struct {
+			QueryId string `json:"QueryId"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		s.mu.RLock()
+		q, ok := s.lakeQueries[req.QueryId]
+		s.mu.RUnlock()
+		if !ok || q.SessionID != sid || q.AccountID != acct {
+			writeJSON(http.StatusBadRequest, map[string]string{"__type": "QueryIdNotFoundException", "message": "Query not found"})
+			return true
+		}
+		writeJSON(http.StatusOK, map[string]any{
+			"QueryId":     q.QueryId,
+			"QueryString": q.QueryString,
+			"QueryStatus": q.QueryStatus,
+		})
+		return true
+
+	case "GetQueryResults":
+		var req struct {
+			QueryId string `json:"QueryId"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		s.mu.RLock()
+		q, ok := s.lakeQueries[req.QueryId]
+		s.mu.RUnlock()
+		if !ok || q.SessionID != sid || q.AccountID != acct {
+			writeJSON(http.StatusBadRequest, map[string]string{"__type": "QueryIdNotFoundException", "message": "Query not found"})
+			return true
+		}
+		writeJSON(http.StatusOK, map[string]any{
+			"QueryStatus":     q.QueryStatus,
+			"QueryResultRows": q.QueryResultRows,
+		})
+		return true
+	}
+	return false
 }

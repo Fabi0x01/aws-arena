@@ -43,6 +43,8 @@ const MANAGED_RULES = [
   { label: "IAM_USER_MFA_ENABLED", value: "IAM_USER_MFA_ENABLED" },
   { label: "ENCRYPTED_VOLUMES", value: "ENCRYPTED_VOLUMES" },
   { label: "ROOT_ACCOUNT_MFA_ENABLED", value: "ROOT_ACCOUNT_MFA_ENABLED" },
+  { label: "RESTRICTED_SSH", value: "RESTRICTED_SSH" },
+  { label: "RDS_STORAGE_ENCRYPTED", value: "RDS_STORAGE_ENCRYPTED" },
 ];
 
 function complianceType(t?: string): "success" | "error" | "warning" | "info" {
@@ -53,7 +55,7 @@ function complianceType(t?: string): "success" | "error" | "warning" | "info" {
 }
 
 export function ConfigPage() {
-  const { route, activeRegion, clearSplitPanel } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "rules" || route.view === "settings" ? route.view : "dashboard";
@@ -133,6 +135,62 @@ export function ConfigPage() {
     clearSplitPanel();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion, view, clearSplitPanel]);
+
+  const selectedRule = view === "rules" && rulesCol.selectedItems.length === 1 ? rulesCol.selectedItems[0] : undefined;
+  const detailsQ = useQuery({
+    queryKey: ["config-rule-details", activeRegion, selectedRule?.ConfigRuleName],
+    queryFn: () =>
+      awsJson<{ EvaluationResults?: Array<{ EvaluationResultIdentifier?: { EvaluationResultQualifier?: { ResourceType?: string; ResourceId?: string } }; ComplianceType?: string; Annotation?: string }> }>(
+        "config",
+        TARGET,
+        "GetComplianceDetailsByConfigRule",
+        { ConfigRuleName: selectedRule!.ConfigRuleName },
+        "1.1",
+        activeRegion,
+      ),
+    enabled: Boolean(selectedRule?.ConfigRuleName),
+  });
+
+  useEffect(() => {
+    if (!selectedRule?.ConfigRuleName) {
+      clearSplitPanel();
+      return;
+    }
+    const items = detailsQ.data?.EvaluationResults ?? [];
+    setSplitPanel(
+      `Rule evaluation: ${selectedRule.ConfigRuleName}`,
+      <SpaceBetween size="m">
+        <KeyValuePairs
+          columns={3}
+          items={[
+            { label: "Managed identifier", value: <span className="aws-mono">{selectedRule.Source?.SourceIdentifier || "—"}</span> },
+            { label: "State", value: selectedRule.ConfigRuleState || "ACTIVE" },
+            {
+              label: "Overall compliance",
+              value: <StatusIndicator type={complianceType(compMap.get(selectedRule.ConfigRuleName))}>{compMap.get(selectedRule.ConfigRuleName) || "INSUFFICIENT_DATA"}</StatusIndicator>,
+            },
+          ]}
+        />
+        <Box variant="h3">Resource evaluations ({items.length})</Box>
+        {items.length === 0 ? (
+          <Box color="text-body-secondary">No evaluated resources in this region yet.</Box>
+        ) : (
+          <SpaceBetween size="xs">
+            {items.map((it, idx) => {
+              const qf = it.EvaluationResultIdentifier?.EvaluationResultQualifier;
+              return (
+                <Box key={idx}>
+                  <StatusIndicator type={complianceType(it.ComplianceType)}>{it.ComplianceType || "—"}</StatusIndicator>{" "}
+                  <strong>{qf?.ResourceType}</strong> / <span className="aws-mono">{qf?.ResourceId}</span>
+                  {it.Annotation ? <Box variant="small" color="text-body-secondary">{it.Annotation}</Box> : null}
+                </Box>
+              );
+            })}
+          </SpaceBetween>
+        )}
+      </SpaceBetween>,
+    );
+  }, [selectedRule, detailsQ.data, compMap, setSplitPanel, clearSplitPanel]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -262,18 +320,32 @@ export function ConfigPage() {
               <FormField label="Channel name"><Input value={chanName} onChange={({ detail }) => setChanName(detail.value)} /></FormField>
               <FormField label="S3 bucket name"><Input value={chanBucket} onChange={({ detail }) => setChanBucket(detail.value)} placeholder="config-audit-bucket" /></FormField>
             </ColumnLayout>
-            <Button
-              variant="primary"
-              loading={busy}
-              disabled={!chanName.trim() || !chanBucket.trim()}
-              onClick={() =>
-                run("Saved delivery channel", () =>
-                  awsJson("config", TARGET, "PutDeliveryChannel", { DeliveryChannel: { name: chanName.trim(), s3BucketName: chanBucket.trim() } }, "1.1", activeRegion),
-                )
-              }
-            >
-              Save delivery channel
-            </Button>
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={!chanName.trim() || !chanBucket.trim()}
+                onClick={() =>
+                  run("Saved delivery channel", () =>
+                    awsJson("config", TARGET, "PutDeliveryChannel", { DeliveryChannel: { name: chanName.trim(), s3BucketName: chanBucket.trim() } }, "1.1", activeRegion),
+                  )
+                }
+              >
+                Save delivery channel
+              </Button>
+              {channels.length > 0 && (
+                <Button
+                  disabled={busy}
+                  onClick={() =>
+                    run("Delivered configuration snapshot to S3", () =>
+                      awsJson("config", TARGET, "DeliverConfigSnapshot", { deliveryChannelName: channels[0].name || "default" }, "1.1", activeRegion),
+                    )
+                  }
+                >
+                  Deliver snapshot
+                </Button>
+              )}
+            </SpaceBetween>
           </SpaceBetween>
         </Container>
       </SpaceBetween>
@@ -340,6 +412,17 @@ export function ConfigPage() {
                   >
                     Actions
                   </ButtonDropdown>
+                  <Button
+                    disabled={busy || rules.length === 0}
+                    onClick={() =>
+                      run("Re-evaluated Config rules", async () => {
+                        await awsJson("config", TARGET, "StartConfigRulesEvaluation", { ConfigRuleNames: rulesCol.selectedItems.map((r) => r.ConfigRuleName).filter(Boolean) }, "1.1", activeRegion);
+                        await qc.invalidateQueries({ queryKey: ["config-rule-details"] });
+                      })
+                    }
+                  >
+                    Re-evaluate
+                  </Button>
                   <Button variant="primary" onClick={() => setRuleOpen(true)}>Add rule</Button>
                 </SpaceBetween>
               }

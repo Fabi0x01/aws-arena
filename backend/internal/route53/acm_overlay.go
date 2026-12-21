@@ -2,22 +2,51 @@ package route53
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
+
+// PrivateCAIssuer signs a leaf certificate from a Private CA for ACM RequestCertificate.
+type PrivateCAIssuer func(ctx context.Context, sid, acct, reg, caARN, domain string, sans []string) (certPEM, chainPEM, privPEM, serialHex string, err error)
+
+type acmCertPEM struct {
+	CertPEM       string
+	ChainPEM      string
+	PrivateKeyPEM string
+	CAARN         string
+	SerialHex     string
+}
 
 const acmOverlayKind = "acm_cert_overlay"
 
 type acmOverlayRecord struct {
-	AccountID string            `json:"account_id"`
-	CertARN   string            `json:"cert_arn"`
-	Expected  []validationCNAME `json:"expected,omitempty"`
-	Domains   []string          `json:"domains,omitempty"`
-	Issued    bool              `json:"issued,omitempty"`
+	AccountID     string            `json:"account_id"`
+	CertARN       string            `json:"cert_arn"`
+	Expected      []validationCNAME `json:"expected,omitempty"`
+	Domains       []string          `json:"domains,omitempty"`
+	Issued        bool              `json:"issued,omitempty"`
+	CertPEM       string            `json:"cert_pem,omitempty"`
+	ChainPEM      string            `json:"chain_pem,omitempty"`
+	PrivateKeyPEM string            `json:"private_key_pem,omitempty"`
+	CAARN         string            `json:"ca_arn,omitempty"`
+	SerialHex     string            `json:"serial_hex,omitempty"`
+}
+
+func (s *Service) SetPrivateCAIssuer(fn PrivateCAIssuer) {
+	s.mu.Lock()
+	s.privateCAIssuer = fn
+	s.mu.Unlock()
 }
 
 func acmOverlayID(accountID, certARN string) string {
@@ -30,12 +59,18 @@ func (s *Service) persistCertOverlay(sid, accountID, certARN string) {
 	}
 	key := sid + "|" + accountID + "|" + certARN
 	s.mu.RLock()
+	pem := s.certPEMs[key]
 	rec := acmOverlayRecord{
-		AccountID: accountID,
-		CertARN:   certARN,
-		Expected:  append([]validationCNAME(nil), s.certExpected[key]...),
-		Domains:   append([]string(nil), s.certDomains[key]...),
-		Issued:    s.certIssued[key],
+		AccountID:     accountID,
+		CertARN:       certARN,
+		Expected:      append([]validationCNAME(nil), s.certExpected[key]...),
+		Domains:       append([]string(nil), s.certDomains[key]...),
+		Issued:        s.certIssued[key],
+		CertPEM:       pem.CertPEM,
+		ChainPEM:      pem.ChainPEM,
+		PrivateKeyPEM: pem.PrivateKeyPEM,
+		CAARN:         pem.CAARN,
+		SerialHex:     pem.SerialHex,
 	}
 	s.mu.RUnlock()
 	_ = s.ec2Store.Put(context.Background(), sid, accountID, globalReg, acmOverlayKind, acmOverlayID(accountID, certARN), rec)
@@ -64,6 +99,18 @@ func (s *Service) LoadSession(ctx context.Context, sid string) error {
 		}
 		if rec.Issued {
 			s.certIssued[key] = true
+		}
+		if rec.CertPEM != "" {
+			if s.certPEMs == nil {
+				s.certPEMs = make(map[string]acmCertPEM)
+			}
+			s.certPEMs[key] = acmCertPEM{
+				CertPEM:       rec.CertPEM,
+				ChainPEM:      rec.ChainPEM,
+				PrivateKeyPEM: rec.PrivateKeyPEM,
+				CAARN:         rec.CAARN,
+				SerialHex:     rec.SerialHex,
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -304,17 +351,18 @@ func TransformACMResponse(ctx context.Context, s *Service, p *gateway.ParsedRequ
 		if json.Unmarshal(body, &doc) != nil || doc == nil {
 			return body
 		}
-		listRaw, ok := doc["CertificateSummaryList"].([]any)
-		if !ok || len(listRaw) == 0 {
-			return body
-		}
+		listRaw, _ := doc["CertificateSummaryList"].([]any)
 		changed := false
+		seenARNs := map[string]bool{}
 		for _, item := range listRaw {
 			cs, ok := item.(map[string]any)
 			if !ok || cs == nil {
 				continue
 			}
 			certARN, _ := cs["CertificateArn"].(string)
+			if certARN != "" {
+				seenARNs[certARN] = true
+			}
 			status, _ := cs["Status"].(string)
 			if status == "PENDING_VALIDATION" || status == "FAILED" {
 				if s.isCertValidated(ctx, sid, accountID, certARN) {
@@ -332,9 +380,38 @@ func TransformACMResponse(ctx context.Context, s *Service, p *gateway.ParsedRequ
 				}
 			}
 		}
+		prefix := sid + "|" + accountID + "|"
+		s.mu.RLock()
+		for k, pem := range s.certPEMs {
+			if !strings.HasPrefix(k, prefix) || pem.CertPEM == "" {
+				continue
+			}
+			certARN := strings.TrimPrefix(k, prefix)
+			if seenARNs[certARN] {
+				continue
+			}
+			domains := s.certDomains[k]
+			dn := ""
+			if len(domains) > 0 {
+				dn = domains[0]
+			}
+			typ := "IMPORTED"
+			if pem.CAARN != "" {
+				typ = "PRIVATE"
+			}
+			listRaw = append(listRaw, map[string]any{
+				"CertificateArn": certARN,
+				"DomainName":     dn,
+				"Status":         "ISSUED",
+				"Type":           typ,
+			})
+			changed = true
+		}
+		s.mu.RUnlock()
 		if !changed {
 			return body
 		}
+		doc["CertificateSummaryList"] = listRaw
 		out, err := json.Marshal(doc)
 		if err != nil {
 			return body
@@ -342,4 +419,228 @@ func TransformACMResponse(ctx context.Context, s *Service, p *gateway.ParsedRequ
 		return out
 	}
 	return body
+}
+
+func (s *Service) recordCertPEM(sid, accountID, certARN string, domains []string, pem acmCertPEM) {
+	if certARN == "" {
+		return
+	}
+	key := sid + "|" + accountID + "|" + certARN
+	s.mu.Lock()
+	if s.certPEMs == nil {
+		s.certPEMs = make(map[string]acmCertPEM)
+	}
+	s.certPEMs[key] = pem
+	s.certIssued[key] = true
+	if len(domains) > 0 {
+		s.certDomains[key] = domains
+	}
+	s.mu.Unlock()
+	s.persistCertOverlay(sid, accountID, certARN)
+}
+
+type acmHandler struct{ s *Service }
+
+// ACMHandler returns a partial Go handler for Private CA RequestCertificate, ImportCertificate,
+// and serving locally stored cert metadata/PEMs while falling through to the emulator for standard ops.
+func (s *Service) ACMHandler() gateway.ServiceHandler {
+	return &acmHandler{s: s}
+}
+
+func writeACMJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (h *acmHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
+	if h.s == nil || caller == nil {
+		return false
+	}
+	ctx := r.Context()
+	sid, acct, reg := caller.SessionID, caller.AccountID, p.Region
+	if reg == "" {
+		reg = "us-east-1"
+	}
+	switch p.Operation {
+	case "RequestCertificate":
+		var req struct {
+			DomainName              string   `json:"DomainName"`
+			SubjectAlternativeNames []string `json:"SubjectAlternativeNames"`
+			CertificateAuthorityArn string   `json:"CertificateAuthorityArn"`
+		}
+		if json.Unmarshal(p.RawBody, &req) != nil || strings.TrimSpace(req.CertificateAuthorityArn) == "" {
+			return false
+		}
+		h.s.mu.RLock()
+		issuer := h.s.privateCAIssuer
+		h.s.mu.RUnlock()
+		if issuer == nil {
+			writeACMJSON(w, http.StatusBadRequest, map[string]string{"__type": "InvalidParameterException", "message": "Private CA issuer not configured"})
+			return true
+		}
+		certPEM, chainPEM, privPEM, serialHex, err := issuer(ctx, sid, acct, reg, req.CertificateAuthorityArn, req.DomainName, req.SubjectAlternativeNames)
+		if err != nil {
+			writeACMJSON(w, http.StatusBadRequest, map[string]string{"__type": "ValidationException", "message": err.Error()})
+			return true
+		}
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		certARN := fmt.Sprintf("arn:aws:acm:%s:%s:certificate/%s", reg, acct, hex.EncodeToString(b[:]))
+		domains := append([]string{req.DomainName}, req.SubjectAlternativeNames...)
+		h.s.recordCertPEM(sid, acct, certARN, domains, acmCertPEM{
+			CertPEM: certPEM, ChainPEM: chainPEM, PrivateKeyPEM: privPEM, CAARN: req.CertificateAuthorityArn, SerialHex: serialHex,
+		})
+		writeACMJSON(w, http.StatusOK, map[string]any{"CertificateArn": certARN})
+		return true
+
+	case "ImportCertificate":
+		var req struct {
+			CertificateArn   string `json:"CertificateArn"`
+			Certificate      string `json:"Certificate"`
+			PrivateKey       string `json:"PrivateKey"`
+			CertificateChain string `json:"CertificateChain"`
+		}
+		if json.Unmarshal(p.RawBody, &req) != nil || strings.TrimSpace(req.Certificate) == "" {
+			return false
+		}
+		certARN := strings.TrimSpace(req.CertificateArn)
+		if certARN == "" {
+			var b [8]byte
+			_, _ = rand.Read(b[:])
+			certARN = fmt.Sprintf("arn:aws:acm:%s:%s:certificate/%s", reg, acct, hex.EncodeToString(b[:]))
+		}
+		var domains []string
+		if parsed, err := tls.X509KeyPair([]byte(req.Certificate), []byte(req.PrivateKey)); err == nil && len(parsed.Certificate) > 0 {
+			if leaf, perr := x509.ParseCertificate(parsed.Certificate[0]); perr == nil {
+				if leaf.Subject.CommonName != "" {
+					domains = append(domains, leaf.Subject.CommonName)
+				}
+				domains = append(domains, leaf.DNSNames...)
+			}
+		}
+		h.s.recordCertPEM(sid, acct, certARN, domains, acmCertPEM{
+			CertPEM: req.Certificate, ChainPEM: req.CertificateChain, PrivateKeyPEM: req.PrivateKey,
+		})
+		writeACMJSON(w, http.StatusOK, map[string]any{"CertificateArn": certARN})
+		return true
+
+	case "GetCertificate":
+		var req struct {
+			CertificateArn string `json:"CertificateArn"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		key := sid + "|" + acct + "|" + req.CertificateArn
+		h.s.mu.RLock()
+		pem, ok := h.s.certPEMs[key]
+		h.s.mu.RUnlock()
+		if !ok || pem.CertPEM == "" {
+			return false
+		}
+		writeACMJSON(w, http.StatusOK, map[string]any{"Certificate": pem.CertPEM, "CertificateChain": pem.ChainPEM})
+		return true
+
+	case "DescribeCertificate":
+		var req struct {
+			CertificateArn string `json:"CertificateArn"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		key := sid + "|" + acct + "|" + req.CertificateArn
+		h.s.mu.RLock()
+		pem, ok := h.s.certPEMs[key]
+		domains := append([]string(nil), h.s.certDomains[key]...)
+		h.s.mu.RUnlock()
+		if !ok || pem.CertPEM == "" {
+			return false
+		}
+		dn := ""
+		if len(domains) > 0 {
+			dn = domains[0]
+		}
+		typ := "IMPORTED"
+		if pem.CAARN != "" {
+			typ = "PRIVATE"
+		}
+		writeACMJSON(w, http.StatusOK, map[string]any{
+			"Certificate": map[string]any{
+				"CertificateArn":          req.CertificateArn,
+				"DomainName":              dn,
+				"SubjectAlternativeNames": domains,
+				"Status":                  "ISSUED",
+				"Type":                    typ,
+				"CertificateAuthorityArn": pem.CAARN,
+				"Serial":                  pem.SerialHex,
+				"IssuedAt":                time.Now().UTC().Format(time.RFC3339),
+			},
+		})
+		return true
+	}
+	return false
+}
+
+// GetIssuedTLSCertificate returns a parsed tls.Certificate from an imported or Private-CA ACM cert matching sni.
+func (s *Service) GetIssuedTLSCertificate(sid, sni string) (*tls.Certificate, bool) {
+	if s == nil || sid == "" || sni == "" {
+		return nil, false
+	}
+	target := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sni), "."))
+	prefix := sid + "|"
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for k, pem := range s.certPEMs {
+		if !strings.HasPrefix(k, prefix) || pem.CertPEM == "" || pem.PrivateKeyPEM == "" {
+			continue
+		}
+		for _, d := range s.certDomains[k] {
+			pat := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
+			if pat == target || (strings.HasPrefix(pat, "*.") && strings.HasSuffix(target, pat[1:])) {
+				full := pem.CertPEM
+				if pem.ChainPEM != "" {
+					full += "\n" + pem.ChainPEM
+				}
+				if cert, err := tls.X509KeyPair([]byte(full), []byte(pem.PrivateKeyPEM)); err == nil {
+					return &cert, true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+// ResolveCustomDomainTarget looks up a Route 53 record matching host that targets an
+// ALB, NLB, CloudFront, or API Gateway ingress hostname.
+func (s *Service) ResolveCustomDomainTarget(ctx context.Context, sid, host string) (string, bool) {
+	if s == nil || s.ec2Store == nil || sid == "" || host == "" {
+		return "", false
+	}
+	clean := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if clean == "" || strings.HasSuffix(clean, ".localhost") || clean == "localhost" {
+		return "", false
+	}
+	zones, err := ec2cp.ListTyped[HostedZone](ctx, s.ec2Store, sid, zoneKind)
+	if err != nil {
+		return "", false
+	}
+	for _, z := range zones {
+		for _, rr := range z.Records {
+			rn := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rr.Name), "."))
+			if rn != clean {
+				continue
+			}
+			var cand string
+			if rr.AliasTarget != nil && rr.AliasTarget.DNSName != "" {
+				cand = rr.AliasTarget.DNSName
+			} else if strings.EqualFold(rr.Type, "CNAME") && len(rr.Values) > 0 {
+				cand = rr.Values[0]
+			}
+			cand = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cand), "."))
+			if strings.HasSuffix(cand, ".alb.ingress.localhost") ||
+				strings.HasSuffix(cand, ".nlb.ingress.localhost") ||
+				strings.HasSuffix(cand, ".cf.ingress.localhost") ||
+				strings.HasSuffix(cand, ".apigw.ingress.localhost") {
+				return cand, true
+			}
+		}
+	}
+	return "", false
 }

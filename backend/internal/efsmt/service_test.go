@@ -200,3 +200,34 @@ func TestEFSMountTargetRemediationCases(t *testing.T) {
 		t.Fatalf("expected 400 for reserved router IP, got %d", rResv.Code)
 	}
 }
+
+func TestEFSAccessPointsCRUDAndResolve(t *testing.T) {
+	svc, _ := setupEFSMT(t)
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "111111111111"}
+
+	cr := callEFS(svc, caller, "CreateAccessPoint", http.MethodPost, "/2015-02-01/access-points",
+		`{"FileSystemId":"fs-abc123","PosixUser":{"Uid":1000,"Gid":1000},"RootDirectory":{"Path":"/app"},"Tags":[{"Key":"Name","Value":"app-ap"}]}`)
+	if cr.Code != http.StatusOK {
+		t.Fatalf("CreateAccessPoint failed: %d %s", cr.Code, cr.Body.String())
+	}
+	var ap AccessPoint
+	_ = json.Unmarshal(cr.Body.Bytes(), &ap)
+	if !strings.HasPrefix(ap.AccessPointId, "fsap-") || ap.RootDirectory == nil || ap.RootDirectory.Path != "/app" {
+		t.Fatalf("unexpected AP: %+v", ap)
+	}
+	dr := callEFS(svc, caller, "DescribeAccessPoints", http.MethodGet, "/2015-02-01/access-points?FileSystemId=fs-abc123", "")
+	if dr.Code != http.StatusOK || !strings.Contains(dr.Body.String(), ap.AccessPointId) {
+		t.Fatalf("DescribeAccessPoints failed: %d %s", dr.Code, dr.Body.String())
+	}
+	resolved, ok := svc.ResolveAccessPoint(context.Background(), "s1", "111111111111", "us-east-1", ap.AccessPointId)
+	if !ok || resolved.Name != "app-ap" {
+		t.Fatalf("ResolveAccessPoint failed: ok=%v ap=%+v", ok, resolved)
+	}
+	del := callEFS(svc, caller, "DeleteAccessPoint", http.MethodDelete, "/2015-02-01/access-points/"+ap.AccessPointId, "")
+	if del.Code != http.StatusNoContent {
+		t.Fatalf("DeleteAccessPoint failed: %d", del.Code)
+	}
+	if _, ok := svc.ResolveAccessPoint(context.Background(), "s1", "111111111111", "us-east-1", ap.AccessPointId); ok {
+		t.Fatalf("expected AP deleted")
+	}
+}

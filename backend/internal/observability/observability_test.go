@@ -53,4 +53,56 @@ func TestB6ObservabilityAndComplianceEngines(t *testing.T) {
 	if len(h) != 64 || !strings.Contains(string(digest), h) {
 		t.Fatalf("bad cloudtrail digest: %s", digest)
 	}
+
+	// GuardDuty multi-service detection, UpdateDetector, Archive/Unarchive + service.archived schema
+	rrUpd := httptest.NewRecorder()
+	gd.HandleAWS(rrUpd, httptest.NewRequest(http.MethodPost, "/detector/"+detResp.DetectorId, nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "UpdateDetector", Region: "us-east-1", RawBody: []byte(`{"enable":true,"findingPublishingFrequency":"FIFTEEN_MINUTES"}`)}, caller)
+	gd.AnalyzeAuditEvent(ctx, "s1", "123456789012", "us-east-1", caller.PrincipalARN, "cloudtrail", "StopLogging", true)
+	rrLF2 := httptest.NewRecorder()
+	gd.HandleAWS(rrLF2, httptest.NewRequest(http.MethodPost, "/detector/"+detResp.DetectorId+"/findings", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "ListFindings", Region: "us-east-1", RawBody: []byte(`{}`)}, caller)
+	var lf2 struct{ FindingIds []string `json:"findingIds"` }
+	_ = json.Unmarshal(rrLF2.Body.Bytes(), &lf2)
+	if len(lf2.FindingIds) < 2 {
+		t.Fatalf("expected >=2 findings incl CloudTrailLoggingDisabled, got %+v", lf2)
+	}
+	archBody, _ := json.Marshal(map[string]any{"findingIds": []string{lf2.FindingIds[0]}})
+	gd.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/detector/"+detResp.DetectorId+"/findings/archive", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "ArchiveFindings", Region: "us-east-1", RawBody: archBody}, caller)
+	rrGF := httptest.NewRecorder()
+	gd.HandleAWS(rrGF, httptest.NewRequest(http.MethodPost, "/detector/"+detResp.DetectorId+"/findings/get", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "GetFindings", Region: "us-east-1", RawBody: archBody}, caller)
+	if !strings.Contains(rrGF.Body.String(), `"archived":true`) {
+		t.Fatalf("expected service.archived=true, got %s", rrGF.Body.String())
+	}
+	gd.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/detector/"+detResp.DetectorId+"/findings/unarchive", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "UnarchiveFindings", Region: "us-east-1", RawBody: archBody}, caller)
+	rrGF2 := httptest.NewRecorder()
+	gd.HandleAWS(rrGF2, httptest.NewRequest(http.MethodPost, "/detector/"+detResp.DetectorId+"/findings/get", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "GetFindings", Region: "us-east-1", RawBody: archBody}, caller)
+	if !strings.Contains(rrGF2.Body.String(), `"archived":false`) {
+		t.Fatalf("expected service.archived=false after unarchive, got %s", rrGF2.Body.String())
+	}
+}
+
+func TestXRayTraceIngestionAndServiceGraph(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "xray.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	xs := NewXRayService(d)
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "123456789012"}
+
+	parent := `{"id":"1111111111111111","trace_id":"1-67000000-aaaaaaaaaaaaaaaaaaaaaaaa","name":"api-gw","origin":"AWS::ApiGateway::Stage","start_time":100.0,"end_time":100.5}`
+	child := `{"id":"2222222222222222","parent_id":"1111111111111111","trace_id":"1-67000000-aaaaaaaaaaaaaaaaaaaaaaaa","name":"orders-fn","origin":"AWS::Lambda::Function","start_time":100.1,"end_time":100.4}`
+	body, _ := json.Marshal(map[string]any{"TraceSegmentDocuments": []string{parent, child}})
+	xs.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/TraceSegments", nil), &gateway.ParsedRequest{Service: "xray", Operation: "PutTraceSegments", Region: "us-east-1", RawBody: body}, caller)
+
+	rrSum := httptest.NewRecorder()
+	xs.HandleAWS(rrSum, httptest.NewRequest(http.MethodPost, "/TraceSummaries", nil), &gateway.ParsedRequest{Service: "xray", Operation: "GetTraceSummaries", Region: "us-east-1", RawBody: []byte(`{}`)}, caller)
+	if !strings.Contains(rrSum.Body.String(), "1-67000000-aaaaaaaaaaaaaaaaaaaaaaaa") {
+		t.Fatalf("expected trace summary, got %s", rrSum.Body.String())
+	}
+
+	rrSG := httptest.NewRecorder()
+	xs.HandleAWS(rrSG, httptest.NewRequest(http.MethodPost, "/ServiceGraph", nil), &gateway.ParsedRequest{Service: "xray", Operation: "GetServiceGraph", Region: "us-east-1", RawBody: []byte(`{}`)}, caller)
+	if !strings.Contains(rrSG.Body.String(), "orders-fn") || !strings.Contains(rrSG.Body.String(), "api-gw") {
+		t.Fatalf("expected service graph nodes, got %s", rrSG.Body.String())
+	}
 }

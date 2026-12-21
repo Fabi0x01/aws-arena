@@ -669,6 +669,180 @@ func (s *Service) handleTransitGateway(w http.ResponseWriter, r *http.Request, p
 		}
 		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<SearchTransitGatewayRoutesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><routeSet>%s</routeSet><additionalRoutesAvailable>false</additionalRoutesAvailable></SearchTransitGatewayRoutesResponse>`, items.String()))
 		return true
+
+	case "ModifyTransitGateway":
+		id := f.Get("TransitGatewayId")
+		var tgw TransitGateway
+		if ok, _ := s.store.Get(ctx, sid, "tgw", id, &tgw); !ok || !ownsAccount(tgw.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayID.NotFound", "transit gateway not found: "+id)
+			return true
+		}
+		if d := f.Get("Description"); d != "" {
+			tgw.Description = d
+		}
+		if v := f.Get("Options.AutoAcceptSharedAttachments"); v != "" {
+			tgw.AutoAcceptSharedAttachments = v
+		}
+		if v := f.Get("Options.DefaultRouteTableAssociation"); v != "" {
+			tgw.DefaultRouteTableAssociation = v
+		}
+		if v := f.Get("Options.DefaultRouteTablePropagation"); v != "" {
+			tgw.DefaultRouteTablePropagation = v
+		}
+		_ = s.store.Put(ctx, sid, acct, tgw.Region, "tgw", tgw.ID, tgw)
+		s.emit(sid, "tgw", tgw.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<ModifyTransitGatewayResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGateway>%s</transitGateway></ModifyTransitGatewayResponse>`,
+			strings.TrimSuffix(strings.TrimPrefix(formatTGWXML(tgw), "<item>"), "</item>")))
+		return true
+
+	case "ModifyTransitGatewayVpcAttachment":
+		id := f.Get("TransitGatewayAttachmentId")
+		var att TransitGatewayVpcAttachment
+		if ok, _ := s.store.Get(ctx, sid, "tgw_attach", id, &att); !ok || !ownsAccount(att.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayAttachmentID.NotFound", "attachment not found: "+id)
+			return true
+		}
+		addSubs := parseListParams(f, "AddSubnetIds")
+		remSubs := parseListParams(f, "RemoveSubnetIds")
+		for _, subID := range addSubs {
+			if !slices.Contains(att.SubnetIDs, subID) {
+				att.SubnetIDs = append(att.SubnetIDs, subID)
+			}
+		}
+		if len(remSubs) > 0 {
+			kept := make([]string, 0, len(att.SubnetIDs))
+			for _, subID := range att.SubnetIDs {
+				if !slices.Contains(remSubs, subID) {
+					kept = append(kept, subID)
+				}
+			}
+			att.SubnetIDs = kept
+		}
+		_ = s.store.Put(ctx, sid, acct, att.Region, "tgw_attach", att.ID, att)
+		s.emit(sid, "tgw_attach", att.ID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<ModifyTransitGatewayVpcAttachmentResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayVpcAttachment>%s</transitGatewayVpcAttachment></ModifyTransitGatewayVpcAttachmentResponse>`,
+			strings.TrimSuffix(strings.TrimPrefix(formatTGWAttachmentXML(att), "<item>"), "</item>")))
+		return true
+
+	case "CreateTransitGatewayPeeringAttachment":
+		reqTGW := f.Get("TransitGatewayId")
+		peerTGW := f.Get("PeerTransitGatewayId")
+		peerAcct := f.Get("PeerAccountId")
+		if peerAcct == "" {
+			peerAcct = acct
+		}
+		peerReg := f.Get("PeerRegion")
+		if peerReg == "" {
+			peerReg = reg
+		}
+		var t1, t2 TransitGateway
+		if ok, _ := s.store.Get(ctx, sid, "tgw", reqTGW, &t1); !ok || !ownsAccount(t1.AccountID, acct) {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayID.NotFound", "requester transit gateway not found: "+reqTGW)
+			return true
+		}
+		if ok, _ := s.store.Get(ctx, sid, "tgw", peerTGW, &t2); !ok {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayID.NotFound", "peer transit gateway not found: "+peerTGW)
+			return true
+		}
+		pa := TransitGatewayPeeringAttachment{
+			ID:               newID("tgw-attach"),
+			RequesterTGWID:   reqTGW,
+			RequesterOwnerID: acct,
+			RequesterRegion:  reg,
+			AccepterTGWID:    peerTGW,
+			AccepterOwnerID:  peerAcct,
+			AccepterRegion:   peerReg,
+			State:            "pendingAcceptance",
+			Tags:             parseTagSpecs(f),
+			CreatedAt:        now,
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "tgw_peer", pa.ID, pa)
+		s.emit(sid, "tgw", reqTGW)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<CreateTransitGatewayPeeringAttachmentResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayPeeringAttachment>%s</transitGatewayPeeringAttachment></CreateTransitGatewayPeeringAttachmentResponse>`, formatTGWPeerInnerXML(pa)))
+		return true
+
+	case "AcceptTransitGatewayPeeringAttachment":
+		id := f.Get("TransitGatewayAttachmentId")
+		var pa TransitGatewayPeeringAttachment
+		if ok, _ := s.store.Get(ctx, sid, "tgw_peer", id, &pa); !ok {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayAttachmentID.NotFound", "peering attachment not found: "+id)
+			return true
+		}
+		pa.State = "available"
+		_ = s.store.Put(ctx, sid, pa.RequesterOwnerID, pa.RequesterRegion, "tgw_peer", pa.ID, pa)
+		s.emit(sid, "tgw", pa.RequesterTGWID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<AcceptTransitGatewayPeeringAttachmentResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayPeeringAttachment>%s</transitGatewayPeeringAttachment></AcceptTransitGatewayPeeringAttachmentResponse>`, formatTGWPeerInnerXML(pa)))
+		return true
+
+	case "RejectTransitGatewayPeeringAttachment":
+		id := f.Get("TransitGatewayAttachmentId")
+		var pa TransitGatewayPeeringAttachment
+		if ok, _ := s.store.Get(ctx, sid, "tgw_peer", id, &pa); !ok {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayAttachmentID.NotFound", "peering attachment not found: "+id)
+			return true
+		}
+		pa.State = "rejected"
+		_ = s.store.Put(ctx, sid, pa.RequesterOwnerID, pa.RequesterRegion, "tgw_peer", pa.ID, pa)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<RejectTransitGatewayPeeringAttachmentResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayPeeringAttachment>%s</transitGatewayPeeringAttachment></RejectTransitGatewayPeeringAttachmentResponse>`, formatTGWPeerInnerXML(pa)))
+		return true
+
+	case "DescribeTransitGatewayPeeringAttachments":
+		peers, _ := ListTyped[TransitGatewayPeeringAttachment](ctx, s.store, sid, "tgw_peer")
+		var items strings.Builder
+		for _, pa := range peers {
+			if pa.RequesterOwnerID != acct && pa.AccepterOwnerID != acct {
+				continue
+			}
+			fmt.Fprintf(&items, `<item>%s</item>`, formatTGWPeerInnerXML(pa))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeTransitGatewayPeeringAttachmentsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayPeeringAttachments>%s</transitGatewayPeeringAttachments></DescribeTransitGatewayPeeringAttachmentsResponse>`, items.String()))
+		return true
+
+	case "DeleteTransitGatewayPeeringAttachment":
+		id := f.Get("TransitGatewayAttachmentId")
+		var pa TransitGatewayPeeringAttachment
+		if ok, _ := s.store.Get(ctx, sid, "tgw_peer", id, &pa); !ok {
+			writeEC2Error(w, http.StatusBadRequest, "InvalidTransitGatewayAttachmentID.NotFound", "peering attachment not found: "+id)
+			return true
+		}
+		_ = s.store.Delete(ctx, sid, "tgw_peer", id)
+		pa.State = "deleted"
+		s.emit(sid, "tgw", pa.RequesterTGWID)
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DeleteTransitGatewayPeeringAttachmentResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayPeeringAttachment>%s</transitGatewayPeeringAttachment></DeleteTransitGatewayPeeringAttachmentResponse>`, formatTGWPeerInnerXML(pa)))
+		return true
+
+	case "DescribeTransitGatewayAttachments":
+		var items strings.Builder
+		vpcAtts, _ := ListTypedByAccount[TransitGatewayVpcAttachment](ctx, s.store, sid, acct, "tgw_attach")
+		for _, a := range vpcAtts {
+			if reg != "" && a.Region != "" && a.Region != reg {
+				continue
+			}
+			fmt.Fprintf(&items, `<item><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><transitGatewayId>%s</transitGatewayId><transitGatewayOwnerId>%s</transitGatewayOwnerId><resourceOwnerId>%s</resourceOwnerId><resourceType>vpc</resourceType><resourceId>%s</resourceId><state>%s</state><creationTime>%s</creationTime>%s</item>`,
+				xmlEsc(a.ID), xmlEsc(a.TransitGatewayID), xmlEsc(a.AccountID), xmlEsc(a.AccountID), xmlEsc(a.VpcID), xmlEsc(a.State), xmlEsc(a.CreatedAt), formatTagSet(a.Tags))
+		}
+		vpnAtts, _ := ListTypedByAccount[TransitGatewayVpcAttachment](ctx, s.store, sid, acct, "tgw_vpn_attach")
+		for _, a := range vpnAtts {
+			fmt.Fprintf(&items, `<item><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><transitGatewayId>%s</transitGatewayId><transitGatewayOwnerId>%s</transitGatewayOwnerId><resourceOwnerId>%s</resourceOwnerId><resourceType>vpn</resourceType><resourceId>%s</resourceId><state>%s</state></item>`,
+				xmlEsc(a.ID), xmlEsc(a.TransitGatewayID), xmlEsc(a.AccountID), xmlEsc(a.AccountID), xmlEsc(a.VpcID), xmlEsc(a.State))
+		}
+		peers, _ := ListTyped[TransitGatewayPeeringAttachment](ctx, s.store, sid, "tgw_peer")
+		for _, pa := range peers {
+			if pa.RequesterOwnerID != acct && pa.AccepterOwnerID != acct {
+				continue
+			}
+			fmt.Fprintf(&items, `<item><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><transitGatewayId>%s</transitGatewayId><transitGatewayOwnerId>%s</transitGatewayOwnerId><resourceOwnerId>%s</resourceOwnerId><resourceType>peering</resourceType><resourceId>%s</resourceId><state>%s</state><creationTime>%s</creationTime>%s</item>`,
+				xmlEsc(pa.ID), xmlEsc(pa.RequesterTGWID), xmlEsc(pa.RequesterOwnerID), xmlEsc(pa.AccepterOwnerID), xmlEsc(pa.AccepterTGWID), xmlEsc(pa.State), xmlEsc(pa.CreatedAt), formatTagSet(pa.Tags))
+		}
+		writeEC2XML(w, http.StatusOK, fmt.Sprintf(`<DescribeTransitGatewayAttachmentsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><transitGatewayAttachments>%s</transitGatewayAttachments></DescribeTransitGatewayAttachmentsResponse>`, items.String()))
+		return true
 	}
 	return false
+}
+
+func formatTGWPeerInnerXML(pa TransitGatewayPeeringAttachment) string {
+	return fmt.Sprintf(`<transitGatewayAttachmentId>%s</transitGatewayAttachmentId><requesterTgwInfo><transitGatewayId>%s</transitGatewayId><ownerId>%s</ownerId><region>%s</region></requesterTgwInfo><accepterTgwInfo><transitGatewayId>%s</transitGatewayId><ownerId>%s</ownerId><region>%s</region></accepterTgwInfo><state>%s</state><creationTime>%s</creationTime>%s`,
+		xmlEsc(pa.ID), xmlEsc(pa.RequesterTGWID), xmlEsc(pa.RequesterOwnerID), xmlEsc(pa.RequesterRegion),
+		xmlEsc(pa.AccepterTGWID), xmlEsc(pa.AccepterOwnerID), xmlEsc(pa.AccepterRegion),
+		xmlEsc(pa.State), xmlEsc(pa.CreatedAt), formatTagSet(pa.Tags))
 }

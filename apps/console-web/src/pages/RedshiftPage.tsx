@@ -15,7 +15,8 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
-import { awsQuery, extractXmlBlocks } from "../awsClient";
+import Textarea from "@cloudscape-design/components/textarea";
+import { awsJson, awsQuery, extractXmlBlocks } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
@@ -113,6 +114,8 @@ export function RedshiftPage() {
   const [dbName, setDbName] = useState("dev");
   const [user, setUser] = useState("awsuser");
   const [pass, setPass] = useState("ArenaRedshift1!");
+  const [querySql, setQuerySql] = useState("SELECT 1 AS ok");
+  const [queryOut, setQueryOut] = useState<string>("");
   const [busy, setBusy] = useState(false);
 
   const col = useAwsCollection<RedshiftClusterRow>({
@@ -139,6 +142,44 @@ export function RedshiftPage() {
   });
   selectRef.current = col.setSelectedItems;
 
+  const runRedshiftQuery = async (c: RedshiftClusterRow) => {
+    if (!c.ClusterIdentifier || !querySql.trim()) return;
+    setBusy(true);
+    try {
+      const exec = await awsJson<{ Id?: string }>("redshift-data", "RedshiftData", "ExecuteStatement", {
+        ClusterIdentifier: c.ClusterIdentifier,
+        Database: c.DBName || "dev",
+        Sql: querySql,
+      }, "1.1", activeRegion);
+      if (exec.Id) {
+        const res = await awsJson<Record<string, unknown>>("redshift-data", "RedshiftData", "GetStatementResult", { Id: exec.Id }, "1.1", activeRegion);
+        setQueryOut(JSON.stringify(res, null, 2));
+      }
+      notifySuccess("Executed Redshift SQL");
+    } catch (e) {
+      notifyError("Query failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const createSnapshot = async (c: RedshiftClusterRow) => {
+    if (!c.ClusterIdentifier) return;
+    setBusy(true);
+    try {
+      const snapId = `${c.ClusterIdentifier}-snap-${Date.now().toString().slice(-6)}`;
+      await awsQuery("redshift", "CreateClusterSnapshot", {
+        ClusterIdentifier: c.ClusterIdentifier,
+        SnapshotIdentifier: snapId,
+      }, activeRegion);
+      notifySuccess(`Created snapshot ${snapId}`);
+    } catch (e) {
+      notifyError("Snapshot failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   useEffect(() => {
     if (col.selectedItems.length !== 1) {
       clearSplitPanel();
@@ -157,17 +198,20 @@ export function RedshiftPage() {
               id: "properties",
               label: "Properties",
               content: (
-                <KeyValuePairs
-                  columns={2}
-                  items={[
-                    { label: "Cluster identifier", value: <AwsCopyableValue value={c.ClusterIdentifier} copyLabel="Cluster identifier" /> },
-                    { label: "Status", value: <StatusIndicator type={c.ClusterStatus === "available" || !c.ClusterStatus ? "success" : "in-progress"}>{c.ClusterStatus || "available"}</StatusIndicator> },
-                    { label: "Node type", value: c.NodeType || "—" },
-                    { label: "Database name", value: c.DBName || "—" },
-                    { label: "Master username", value: c.MasterUsername || "—" },
-                    { label: "Endpoint", value: <AwsCopyableValue value={endpoint || undefined} copyLabel="Endpoint" /> },
-                  ]}
-                />
+                <SpaceBetween size="s">
+                  <KeyValuePairs
+                    columns={2}
+                    items={[
+                      { label: "Cluster identifier", value: <AwsCopyableValue value={c.ClusterIdentifier} copyLabel="Cluster identifier" /> },
+                      { label: "Status", value: <StatusIndicator type={c.ClusterStatus === "available" || !c.ClusterStatus ? "success" : "in-progress"}>{c.ClusterStatus || "available"}</StatusIndicator> },
+                      { label: "Node type", value: c.NodeType || "—" },
+                      { label: "Database name", value: c.DBName || "—" },
+                      { label: "Master username", value: c.MasterUsername || "—" },
+                      { label: "Endpoint", value: <AwsCopyableValue value={endpoint || undefined} copyLabel="Endpoint" /> },
+                    ]}
+                  />
+                  <Button loading={busy} onClick={() => void createSnapshot(c)}>Create snapshot</Button>
+                </SpaceBetween>
               ),
             },
             {
@@ -181,12 +225,25 @@ export function RedshiftPage() {
                 </SpaceBetween>
               ),
             },
+            {
+              id: "query-editor",
+              label: "Query editor",
+              content: (
+                <SpaceBetween size="s">
+                  <FormField label="SQL statement">
+                    <Textarea rows={3} value={querySql} onChange={({ detail }) => setQuerySql(detail.value)} />
+                  </FormField>
+                  <Button variant="primary" loading={busy} onClick={() => void runRedshiftQuery(c)}>Run query</Button>
+                  {queryOut && <Box variant="code">{queryOut}</Box>}
+                </SpaceBetween>
+              ),
+            },
           ]}
         />
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [col.selectedItems]);
+  }, [col.selectedItems, querySql, queryOut, busy]);
 
   const handleCreate = async () => {
     setBusy(true);

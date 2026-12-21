@@ -124,7 +124,11 @@ func (r *Reconciler) buildVPCEScript(
 	routesByKey := map[string]vpceRouteJSON{}
 	routeIsInterface := map[string]bool{}
 	vpceIDsByKey := map[string][]string{}
-	gwURL, _, _, upstreamOK := gatewayURLAndHost(r.cfg.GatewayInternalAddr)
+	gwURL, gwHost, _, upstreamOK := gatewayURLAndHost(r.cfg.GatewayInternalAddr)
+	gwTLSURL := ""
+	if gwHost != "" {
+		gwTLSURL = "https://" + gwHost + ":4567"
+	}
 	validRegion := vpc.Region != "" && safeRegionRe.MatchString(vpc.Region)
 
 	sgByID := make(map[string]ec2cp.SecurityGroup, len(sgs))
@@ -146,6 +150,10 @@ func (r *Reconciler) buildVPCEScript(
 		if !upstreamOK || bindIP == "" {
 			return
 		}
+		upstream := gwURL
+		if port == 443 && gwTLSURL != "" {
+			upstream = gwTLSURL
+		}
 		key := fmt.Sprintf("%s:%d", bindIP, port)
 		if !slices.Contains(vpceIDsByKey[key], vpceID) {
 			vpceIDsByKey[key] = append(vpceIDsByKey[key], vpceID)
@@ -155,7 +163,7 @@ func (r *Reconciler) buildVPCEScript(
 				BindIP:   bindIP,
 				Port:     port,
 				VPCEID:   vpceID,
-				Upstream: gwURL,
+				Upstream: upstream,
 			}
 			routeIsInterface[key] = isInterface
 		}
@@ -233,6 +241,7 @@ func (r *Reconciler) buildVPCEScript(
 			eniIP := addr.String()
 			loIPs[eniIP] = true
 			addRoute(eniIP, 4568, vpce.ID, true)
+			addRoute(eniIP, 443, vpce.ID, true)
 			var subIPs []string
 			if len(vpce.SubnetIDs) == 0 {
 				for _, sub := range vpcSubs {

@@ -31,6 +31,7 @@ type Service struct {
 	mu        sync.Mutex
 
 	rebootHook          func(ctx context.Context, sessionID string, inst Instance) error
+	consoleOutputHook   func(ctx context.Context, sessionID string, inst Instance) (string, error)
 	createImageHook     func(ctx context.Context, sessionID string, inst Instance, amiID string) (string, error)
 	removeImageHook     func(ctx context.Context, dockerImage string) error
 	volumeEnsureHook    func(ctx context.Context, sessionID, volID string) error
@@ -79,6 +80,12 @@ func (s *Service) SetRebootHook(fn func(ctx context.Context, sessionID string, i
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rebootHook = fn
+}
+
+func (s *Service) SetConsoleOutputHook(fn func(ctx context.Context, sessionID string, inst Instance) (string, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.consoleOutputHook = fn
 }
 
 func (s *Service) SetCreateImageHook(fn func(ctx context.Context, sessionID string, inst Instance, amiID string) (string, error)) {

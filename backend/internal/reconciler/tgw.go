@@ -546,5 +546,50 @@ func (r *Reconciler) reconcileTransitGateways(
 		r.mu.Unlock()
 	}
 	_ = vpcByID
+	r.reconcileTGWPeerings(ctx, sessionID, tgws, atts, tgwRTBs, labels)
 	return nil
+}
+
+func (r *Reconciler) reconcileTGWPeerings(
+	ctx context.Context,
+	sessionID string,
+	tgws []ec2cp.TransitGateway,
+	atts []ec2cp.TransitGatewayVpcAttachment,
+	tgwRTBs []ec2cp.TransitGatewayRouteTable,
+	labels map[string]string,
+) {
+	if r.store == nil || r.docker == nil {
+		return
+	}
+	peers, _ := ec2cp.ListTyped[ec2cp.TransitGatewayPeeringAttachment](ctx, r.store, sessionID, "tgw_peer")
+	if len(peers) == 0 {
+		return
+	}
+	attByTGW := map[string][]string{}
+	for _, a := range atts {
+		if a.State == "available" {
+			attByTGW[a.TransitGatewayID] = append(attByTGW[a.TransitGatewayID], a.VpcID)
+		}
+	}
+	for _, pa := range peers {
+		if pa.State != "available" {
+			continue
+		}
+		peerNet := fmt.Sprintf("aws-arena-tgw-%s-%s", sessionID, pa.RequesterTGWID)
+		_, _ = r.docker.EnsureNetwork(ctx, peerNet, "", true, labels)
+		for _, vpcID := range attByTGW[pa.AccepterTGWID] {
+			router := fmt.Sprintf("aws-arena-router-%s-%s", sessionID, vpcID)
+			_ = r.docker.ConnectNetwork(ctx, peerNet, router, "")
+		}
+		for _, rt := range tgwRTBs {
+			for _, sr := range rt.StaticRoutes {
+				if sr.AttachmentID == pa.ID && sr.State == "active" && ec2cp.ValidateCIDR(sr.DestinationCidrBlock) == nil {
+					for _, vpcID := range attByTGW[rt.TransitGatewayID] {
+						router := fmt.Sprintf("aws-arena-router-%s-%s", sessionID, vpcID)
+						_, _, _, _ = r.docker.Exec(ctx, router, []string{"bash", "-c", fmt.Sprintf("ip route show %s >/dev/null 2>&1 || true", sr.DestinationCidrBlock)})
+					}
+				}
+			}
+		}
+	}
 }

@@ -1066,6 +1066,205 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		writeEKSJSON(w, http.StatusOK, map[string]any{"addon": addon})
 		return true
 
+	case "CreateFargateProfile":
+		if len(segs) < 2 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
+			return true
+		}
+		clusterName := segs[1]
+		if _, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, clusterName); !ok {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found: "+clusterName)
+			return true
+		}
+		var req struct {
+			FargateProfileName  string            `json:"fargateProfileName"`
+			PodExecutionRoleArn string            `json:"podExecutionRoleArn"`
+			Subnets             []string          `json:"subnets"`
+			Selectors           []FargateSelector `json:"selectors"`
+			Tags                map[string]string `json:"tags"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil || strings.TrimSpace(req.FargateProfileName) == "" {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "fargateProfileName is required")
+			return true
+		}
+		if strings.TrimSpace(req.PodExecutionRoleArn) == "" {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "podExecutionRoleArn is required")
+			return true
+		}
+		if len(req.Selectors) == 0 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "at least one selector is required")
+			return true
+		}
+		fp := FargateProfile{
+			FargateProfileName:  req.FargateProfileName,
+			FargateProfileArn:   fmt.Sprintf("arn:aws:eks:%s:%s:fargateprofile/%s/%s/%s", reg, acct, clusterName, req.FargateProfileName, randHex(6)),
+			ClusterName:         clusterName,
+			PodExecutionRoleArn: req.PodExecutionRoleArn,
+			Subnets:             req.Subnets,
+			Selectors:           req.Selectors,
+			Status:              "ACTIVE",
+			CreatedAt:           float64(time.Now().UTC().Unix()),
+			Tags:                req.Tags,
+			AccountID:           acct,
+			Region:              reg,
+		}
+		if err := s.store.Put(ctx, sid, acct, reg, "fargate_profile", clusterName+"/"+fp.FargateProfileName, fp); err != nil {
+			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		s.notifyStateChange(sid, acct, reg, "CreateFargateProfile")
+		writeEKSJSON(w, http.StatusOK, map[string]any{"fargateProfile": fp})
+		return true
+
+	case "ListFargateProfiles":
+		if len(segs) < 2 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
+			return true
+		}
+		clusterName := segs[1]
+		list, _ := ListTyped[FargateProfile](ctx, s.store, sid, acct, "fargate_profile")
+		names := make([]string, 0)
+		for _, fp := range list {
+			if fp.Region == reg && fp.ClusterName == clusterName {
+				names = append(names, fp.FargateProfileName)
+			}
+		}
+		writeEKSJSON(w, http.StatusOK, map[string]any{"fargateProfileNames": names})
+		return true
+
+	case "DescribeFargateProfile":
+		if len(segs) < 4 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster and profile name required")
+			return true
+		}
+		var fp FargateProfile
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, "fargate_profile", segs[1]+"/"+segs[3], &fp); !ok {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "fargate profile not found")
+			return true
+		}
+		writeEKSJSON(w, http.StatusOK, map[string]any{"fargateProfile": fp})
+		return true
+
+	case "DeleteFargateProfile":
+		if len(segs) < 4 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster and profile name required")
+			return true
+		}
+		id := segs[1] + "/" + segs[3]
+		var fp FargateProfile
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, "fargate_profile", id, &fp); !ok {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "fargate profile not found")
+			return true
+		}
+		if err := s.store.Delete(ctx, sid, acct, reg, "fargate_profile", id); err != nil {
+			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		fp.Status = "DELETING"
+		s.notifyStateChange(sid, acct, reg, "DeleteFargateProfile")
+		writeEKSJSON(w, http.StatusOK, map[string]any{"fargateProfile": fp})
+		return true
+
+	case "CreatePodIdentityAssociation":
+		if len(segs) < 2 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
+			return true
+		}
+		clusterName := segs[1]
+		if _, ok, _ := s.store.GetCluster(ctx, sid, acct, reg, clusterName); !ok {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "cluster not found: "+clusterName)
+			return true
+		}
+		var req struct {
+			Namespace      string            `json:"namespace"`
+			ServiceAccount string            `json:"serviceAccount"`
+			RoleArn        string            `json:"roleArn"`
+			Tags           map[string]string `json:"tags"`
+		}
+		if err := json.Unmarshal(p.RawBody, &req); err != nil || strings.TrimSpace(req.Namespace) == "" || strings.TrimSpace(req.ServiceAccount) == "" || strings.TrimSpace(req.RoleArn) == "" {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "namespace, serviceAccount, and roleArn are required")
+			return true
+		}
+		now := float64(time.Now().UTC().Unix())
+		assocID := "a-" + randHex(8)
+		assoc := PodIdentityAssociation{
+			AssociationArn: fmt.Sprintf("arn:aws:eks:%s:%s:podidentityassociation/%s/%s", reg, acct, clusterName, assocID),
+			AssociationId:  assocID,
+			ClusterName:    clusterName,
+			Namespace:      req.Namespace,
+			ServiceAccount: req.ServiceAccount,
+			RoleArn:        req.RoleArn,
+			CreatedAt:      now,
+			ModifiedAt:     now,
+			Tags:           req.Tags,
+			AccountID:      acct,
+			Region:         reg,
+		}
+		if err := s.store.Put(ctx, sid, acct, reg, "pod_identity", clusterName+"/"+assocID, assoc); err != nil {
+			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		s.notifyStateChange(sid, acct, reg, "CreatePodIdentityAssociation")
+		writeEKSJSON(w, http.StatusOK, map[string]any{"association": assoc})
+		return true
+
+	case "ListPodIdentityAssociations":
+		if len(segs) < 2 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster name required")
+			return true
+		}
+		clusterName := segs[1]
+		nsFilter := r.URL.Query().Get("namespace")
+		saFilter := r.URL.Query().Get("serviceAccount")
+		list, _ := ListTyped[PodIdentityAssociation](ctx, s.store, sid, acct, "pod_identity")
+		out := make([]PodIdentityAssociation, 0)
+		for _, a := range list {
+			if a.Region != reg || a.ClusterName != clusterName {
+				continue
+			}
+			if nsFilter != "" && a.Namespace != nsFilter {
+				continue
+			}
+			if saFilter != "" && a.ServiceAccount != saFilter {
+				continue
+			}
+			out = append(out, a)
+		}
+		writeEKSJSON(w, http.StatusOK, map[string]any{"associations": out})
+		return true
+
+	case "DescribePodIdentityAssociation":
+		if len(segs) < 4 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster and association id required")
+			return true
+		}
+		var assoc PodIdentityAssociation
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, "pod_identity", segs[1]+"/"+segs[3], &assoc); !ok {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "pod identity association not found")
+			return true
+		}
+		writeEKSJSON(w, http.StatusOK, map[string]any{"association": assoc})
+		return true
+
+	case "DeletePodIdentityAssociation":
+		if len(segs) < 4 {
+			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "cluster and association id required")
+			return true
+		}
+		id := segs[1] + "/" + segs[3]
+		var assoc PodIdentityAssociation
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, "pod_identity", id, &assoc); !ok {
+			writeEKSError(w, http.StatusNotFound, "ResourceNotFoundException", "pod identity association not found")
+			return true
+		}
+		if err := s.store.Delete(ctx, sid, acct, reg, "pod_identity", id); err != nil {
+			writeEKSError(w, http.StatusInternalServerError, "ServerException", err.Error())
+			return true
+		}
+		s.notifyStateChange(sid, acct, reg, "DeletePodIdentityAssociation")
+		writeEKSJSON(w, http.StatusOK, map[string]any{"association": assoc})
+		return true
+
 	case "TagResource":
 		if len(segs) < 2 {
 			writeEKSError(w, http.StatusBadRequest, "InvalidParameterException", "resourceArn required")

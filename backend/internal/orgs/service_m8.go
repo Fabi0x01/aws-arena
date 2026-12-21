@@ -369,7 +369,7 @@ func (s *Service) serveM8Op(w http.ResponseWriter, ctx context.Context, sid, acc
 		writeOrgsJSON(w, http.StatusOK, map[string]any{})
 		return true
 	}
-	return false
+	return s.handleServiceAccess(w, ctx, sid, acct, op, str)
 }
 
 func writeOrgsErr(w http.ResponseWriter, err error) {

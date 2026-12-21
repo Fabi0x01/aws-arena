@@ -77,6 +77,7 @@ export function SNSPage() {
   const [subEndpoint, setSubEndpoint] = useState("");
   const [filterSubArn, setFilterSubArn] = useState("");
   const [filterPolicy, setFilterPolicy] = useState('{"type":["order"]}');
+  const [filterPolicyScope, setFilterPolicyScope] = useState<"MessageAttributes" | "MessageBody">("MessageAttributes");
   const [pubMsg, setPubMsg] = useState("hello from SNS");
   const [tagKey, setTagKey] = useState("");
   const [tagVal, setTagVal] = useState("");
@@ -192,6 +193,7 @@ export function SNSPage() {
                                 const subArn = s.SubscriptionArn || "";
                                 setFilterSubArn(subArn);
                                 setFilterPolicy('{"type":["order"]}');
+                                setFilterPolicyScope("MessageAttributes");
                                 if (!subArn || subArn === "PendingConfirmation") return;
                                 try {
                                   const xml = await awsQuery("sns", "GetSubscriptionAttributes", { SubscriptionArn: subArn }, activeRegion);
@@ -199,6 +201,10 @@ export function SNSPage() {
                                   if (match?.[1]) {
                                     const unesc = match[1].replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
                                     setFilterPolicy(unesc);
+                                  }
+                                  const scopeMatch = xml.match(/<key>FilterPolicyScope<\/key>\s*<value>([\s\S]*?)<\/value>/);
+                                  if (scopeMatch?.[1] === "MessageBody") {
+                                    setFilterPolicyScope("MessageBody");
                                   }
                                 } catch {
                                   // keep default template if attribute not set
@@ -220,10 +226,30 @@ export function SNSPage() {
                   />
                   {filterSubArn && (
                     <SpaceBetween size="xs">
+                      <FormField label="FilterPolicyScope">
+                        <Select
+                          selectedOption={{ value: filterPolicyScope, label: filterPolicyScope }}
+                          onChange={({ detail: d }) =>
+                            setFilterPolicyScope(d.selectedOption.value === "MessageBody" ? "MessageBody" : "MessageAttributes")
+                          }
+                          options={[
+                            { value: "MessageAttributes", label: "MessageAttributes" },
+                            { value: "MessageBody", label: "MessageBody" },
+                          ]}
+                        />
+                      </FormField>
                       <FormField label={`FilterPolicy JSON for ${filterSubArn.split(":").pop()}`}>
                         <Textarea rows={3} className="aws-code-editor" value={filterPolicy} onChange={({ detail: d }) => setFilterPolicy(d.value)} />
                       </FormField>
-                      <Button onClick={() => run("Updated filter policy", async () => { JSON.parse(filterPolicy); await awsQuery("sns", "SetSubscriptionAttributes", { SubscriptionArn: filterSubArn, AttributeName: "FilterPolicy", AttributeValue: filterPolicy }, activeRegion); })}>
+                      <Button
+                        onClick={() =>
+                          run("Updated filter policy", async () => {
+                            JSON.parse(filterPolicy);
+                            await awsQuery("sns", "SetSubscriptionAttributes", { SubscriptionArn: filterSubArn, AttributeName: "FilterPolicyScope", AttributeValue: filterPolicyScope }, activeRegion);
+                            await awsQuery("sns", "SetSubscriptionAttributes", { SubscriptionArn: filterSubArn, AttributeName: "FilterPolicy", AttributeValue: filterPolicy }, activeRegion);
+                          })
+                        }
+                      >
                         Save FilterPolicy
                       </Button>
                     </SpaceBetween>
@@ -275,7 +301,7 @@ export function SNSPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedArn, topics, detailQ.data, subProto, subEndpoint, filterSubArn, filterPolicy, pubMsg, tagKey, tagVal, busy, activeRegion]);
+  }, [selectedArn, topics, detailQ.data, subProto, subEndpoint, filterSubArn, filterPolicy, filterPolicyScope, pubMsg, tagKey, tagVal, busy, activeRegion]);
 
   if (createOpen) {
     return (

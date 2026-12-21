@@ -9,14 +9,15 @@ type Instance struct {
 }
 
 type PermissionSet struct {
-	PermissionSetArn string   `json:"PermissionSetArn"`
-	Name             string   `json:"Name"`
-	Description      string   `json:"Description,omitempty"`
-	SessionDuration  string   `json:"SessionDuration,omitempty"`
-	RelayState       string   `json:"RelayState,omitempty"`
-	ManagedPolicies  []string `json:"ManagedPolicies,omitempty"`
-	InlinePolicy     string   `json:"InlinePolicy,omitempty"`
-	CreatedDate      string   `json:"CreatedDate"`
+	PermissionSetArn    string   `json:"PermissionSetArn"`
+	Name                string   `json:"Name"`
+	Description         string   `json:"Description,omitempty"`
+	SessionDuration     string   `json:"SessionDuration,omitempty"`
+	RelayState          string   `json:"RelayState,omitempty"`
+	ManagedPolicies     []string `json:"ManagedPolicies,omitempty"`
+	InlinePolicy        string   `json:"InlinePolicy,omitempty"`
+	PermissionsBoundary string   `json:"PermissionsBoundary,omitempty"`
+	CreatedDate         string   `json:"CreatedDate"`
 }
 
 type AccountAssignment struct {

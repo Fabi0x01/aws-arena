@@ -147,6 +147,15 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 			writeErr(w, http.StatusInternalServerError, "InternalFailure", err.Error())
 			return true
 		}
+		if snapName := strings.TrimSpace(vals.Get("SnapshotName")); snapName != "" && s.docker != nil && cc.ContainerID != "" && !strings.EqualFold(cc.Engine, "memcached") {
+			var sn Snapshot
+			if ok, _ := s.store.Get(ctx, sid, acct, reg, "snapshot", snapName, &sn); ok && strings.TrimSpace(sn.SnapshotDataBase64) != "" {
+				_, _, _, _ = s.docker.Exec(ctx, cc.ContainerID, []string{
+					"sh", "-c",
+					fmt.Sprintf("printf '%%s' %q | base64 -d > /data/dump.rdb", strings.TrimSpace(sn.SnapshotDataBase64)),
+				})
+			}
+		}
 		_ = s.store.Put(ctx, sid, acct, reg, "cluster", id, cc)
 		s.notify(sid)
 		writeXML(w, http.StatusOK, "CreateCacheCluster", renderClusterXML(cc))
@@ -191,10 +200,18 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		if n := vals.Get("NumCacheNodes"); n != "" {
 			cc.NumCacheNodes = intVal(n, cc.NumCacheNodes)
 		}
+		sgChanged := false
 		if sgs := parseList(vals, "SecurityGroupIds.member."); len(sgs) > 0 {
 			cc.SecurityGroupIds = sgs
+			sgChanged = true
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "cluster", id, &cc)
+		if sgChanged && s.rec != nil && cc.ContainerID != "" && cc.SubnetId != "" && s.ec2Store != nil {
+			var sub ec2cp.Subnet
+			if ok, _ := s.ec2Store.Get(ctx, sid, "subnet", cc.SubnetId, &sub); ok && sub.RouterIP != "" {
+				_ = s.rec.ApplyECSTaskSecurityGroups(ctx, sid, acct, cc.ContainerID, sub.RouterIP, cc.SecurityGroupIds, nil)
+			}
+		}
 		s.notify(sid)
 		writeXML(w, http.StatusOK, "ModifyCacheCluster", renderClusterXML(&cc))
 		return true
@@ -242,6 +259,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		port := intVal(vals.Get("Port"), defaultPort(engine))
 		var members []string
 		vpcID := ""
+		primaryIP := ""
 		for i := 1; i <= numClusters; i++ {
 			mid := fmt.Sprintf("%s-%03d", id, i)
 			cc := &CacheCluster{
@@ -262,10 +280,17 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 				AccountID:            acct,
 				Region:               reg,
 			}
+			if i >= 2 && primaryIP != "" {
+				cc.ReplicaOfIP = primaryIP
+				cc.ReplicaOfPort = port
+			}
 			if cc.CacheNodeType == "" {
 				cc.CacheNodeType = "cache.t3.micro"
 			}
 			_ = s.startClusterContainer(ctx, sid, acct, reg, cc)
+			if i == 1 && cc.PrivateIP != "" {
+				primaryIP = cc.PrivateIP
+			}
 			if vpcID == "" {
 				vpcID = cc.VpcId
 			}
@@ -344,6 +369,31 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		}
 		if len(rg.MemberClusters) >= 2 {
 			rg.MemberClusters[0], rg.MemberClusters[1] = rg.MemberClusters[1], rg.MemberClusters[0]
+			var newPrimary, oldPrimary CacheCluster
+			okNew, _ := s.store.Get(ctx, sid, acct, reg, "cluster", rg.MemberClusters[0], &newPrimary)
+			okOld, _ := s.store.Get(ctx, sid, acct, reg, "cluster", rg.MemberClusters[1], &oldPrimary)
+			if s.docker != nil && !strings.EqualFold(rg.Engine, "memcached") {
+				cli := "valkey-cli"
+				if strings.EqualFold(rg.Engine, "redis") {
+					cli = "redis-cli"
+				}
+				if okNew && newPrimary.ContainerID != "" {
+					_, _, _, _ = s.docker.Exec(ctx, newPrimary.ContainerID, []string{cli, "REPLICAOF", "NO", "ONE"})
+					newPrimary.ReplicaOfIP = ""
+					newPrimary.ReplicaOfPort = 0
+					_ = s.store.Put(ctx, sid, acct, reg, "cluster", newPrimary.CacheClusterId, &newPrimary)
+				}
+				if okOld && oldPrimary.ContainerID != "" && newPrimary.PrivateIP != "" {
+					rp := rg.Port
+					if rp <= 0 {
+						rp = 6379
+					}
+					_, _, _, _ = s.docker.Exec(ctx, oldPrimary.ContainerID, []string{cli, "REPLICAOF", newPrimary.PrivateIP, fmt.Sprintf("%d", rp)})
+					oldPrimary.ReplicaOfIP = newPrimary.PrivateIP
+					oldPrimary.ReplicaOfPort = rp
+					_ = s.store.Put(ctx, sid, acct, reg, "cluster", oldPrimary.CacheClusterId, &oldPrimary)
+				}
+			}
 			_ = s.store.Put(ctx, sid, acct, reg, "replication_group", id, &rg)
 			s.notify(sid)
 		}
@@ -375,6 +425,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		name := strings.TrimSpace(vals.Get("SnapshotName"))
 		ccID := strings.TrimSpace(vals.Get("CacheClusterId"))
 		engine := "valkey"
+		snapB64 := ""
 		var cc CacheCluster
 		if ok, _ := s.store.Get(ctx, sid, acct, reg, "cluster", ccID, &cc); ok {
 			engine = cc.Engine
@@ -383,16 +434,20 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 				if strings.EqualFold(engine, "redis") {
 					cli = "redis-cli"
 				}
-				_, _, _, _ = s.docker.Exec(ctx, cc.ContainerID, []string{cli, "BGSAVE"})
+				_, _, _, _ = s.docker.Exec(ctx, cc.ContainerID, []string{cli, "SAVE"})
+				if out, _, code, err := s.docker.Exec(ctx, cc.ContainerID, []string{"sh", "-c", "base64 /data/dump.rdb 2>/dev/null || true"}); err == nil && code == 0 {
+					snapB64 = strings.TrimSpace(out)
+				}
 			}
 		}
 		sn := &Snapshot{
-			SnapshotName:   name,
-			ARN:            fmt.Sprintf("arn:aws:elasticache:%s:%s:snapshot:%s", reg, acct, name),
-			CacheClusterId: ccID,
-			Engine:         engine,
-			SnapshotStatus: "available",
-			CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+			SnapshotName:       name,
+			ARN:                fmt.Sprintf("arn:aws:elasticache:%s:%s:snapshot:%s", reg, acct, name),
+			CacheClusterId:     ccID,
+			Engine:             engine,
+			SnapshotStatus:     "available",
+			SnapshotDataBase64: snapB64,
+			CreatedAt:          time.Now().UTC().Format(time.RFC3339),
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "snapshot", name, sn)
 		writeXML(w, http.StatusOK, "CreateSnapshot", fmt.Sprintf(`<Snapshot><SnapshotName>%s</SnapshotName><ARN>%s</ARN><CacheClusterId>%s</CacheClusterId><Engine>%s</Engine><SnapshotStatus>%s</SnapshotStatus></Snapshot>`, xmlEsc(sn.SnapshotName), xmlEsc(sn.ARN), xmlEsc(sn.CacheClusterId), xmlEsc(sn.Engine), xmlEsc(sn.SnapshotStatus)))
@@ -481,6 +536,46 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		}
 		b.WriteString("</CacheParameterGroups>")
 		writeXML(w, http.StatusOK, "DescribeCacheParameterGroups", b.String())
+		return true
+
+	case "ModifyCacheParameterGroup":
+		name := strings.TrimSpace(vals.Get("CacheParameterGroupName"))
+		var pg CacheParameterGroup
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, "param_group", name, &pg); !ok {
+			writeErr(w, http.StatusNotFound, "CacheParameterGroupNotFound", "CacheParameterGroup "+name+" not found.")
+			return true
+		}
+		if pg.Parameters == nil {
+			pg.Parameters = map[string]string{}
+		}
+		updated := map[string]string{}
+		for i := 1; i <= 100; i++ {
+			pk := strings.TrimSpace(vals.Get(fmt.Sprintf("ParameterNameValues.member.%d.ParameterName", i)))
+			if pk == "" {
+				continue
+			}
+			pv := vals.Get(fmt.Sprintf("ParameterNameValues.member.%d.ParameterValue", i))
+			pg.Parameters[pk] = pv
+			updated[pk] = pv
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "param_group", name, &pg)
+		if s.docker != nil && len(updated) > 0 {
+			if raws, err := s.store.ListRaw(ctx, sid, acct, reg, "cluster"); err == nil {
+				for _, raw := range raws {
+					var cc CacheCluster
+					if json.Unmarshal([]byte(raw), &cc) == nil && cc.CacheParameterGroup == name && cc.ContainerID != "" && !strings.EqualFold(cc.Engine, "memcached") {
+						cli := "valkey-cli"
+						if strings.EqualFold(cc.Engine, "redis") {
+							cli = "redis-cli"
+						}
+						for pk, pv := range updated {
+							_, _, _, _ = s.docker.Exec(ctx, cc.ContainerID, []string{cli, "CONFIG", "SET", pk, pv})
+						}
+					}
+				}
+			}
+		}
+		writeXML(w, http.StatusOK, "ModifyCacheParameterGroup", fmt.Sprintf(`<CacheParameterGroupName>%s</CacheParameterGroupName>`, xmlEsc(pg.CacheParameterGroupName)))
 		return true
 
 	case "DeleteCacheParameterGroup":

@@ -231,6 +231,35 @@ export function CodeBuildPage() {
     view === "projects" && selectedProjName ? projects.find((p) => p.name === selectedProjName) : undefined;
   const selectedBuild: CodeBuildBuild | undefined =
     view === "builds" && selectedBuildId ? builds.find((b) => b.id === selectedBuildId) : undefined;
+  const logGroup = selectedBuild?.logs?.groupName;
+  const logStream = selectedBuild?.logs?.streamName;
+  const logsQ = useQuery({
+    queryKey: ["codebuild-logs", activeRegion, logGroup, logStream],
+    queryFn: () =>
+      awsJson<{ events?: Array<{ timestamp?: number; message?: string }> }>(
+        "logs",
+        "Logs_20140328",
+        "GetLogEvents",
+        { logGroupName: logGroup, logStreamName: logStream, startFromHead: true, limit: 200 },
+        "1.1",
+        activeRegion,
+      ),
+    enabled: Boolean(selectedBuild && logGroup && logStream),
+    refetchInterval: selectedBuild?.buildStatus === "IN_PROGRESS" ? 3000 : false,
+  });
+
+  const handleStopBuild = async (id: string) => {
+    setBusy(true);
+    try {
+      await awsJson("codebuild", "CodeBuild_20161006", "StopBuild", { id }, "1.1", activeRegion);
+      notifySuccess(`Stopped build ${id}`);
+      await refresh();
+    } catch (e) {
+      notifyError("Stop build failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (selectedProject) {
@@ -286,6 +315,11 @@ export function CodeBuildPage() {
                 { label: "Current phase", value: selectedBuild.currentPhase || "—" },
               ]}
             />
+            {selectedBuild.buildStatus === "IN_PROGRESS" && (
+              <Button disabled={busy} onClick={() => void handleStopBuild(selectedBuild.id)}>
+                Stop build
+              </Button>
+            )}
             <Table
               variant="embedded"
               header={<Header counter={`(${phases.length})`}>Build phases</Header>}
@@ -305,6 +339,17 @@ export function CodeBuildPage() {
               ]}
               empty={<Box color="text-body-secondary">No phases reported yet.</Box>}
             />
+            <Container header={<Header variant="h3" actions={<Button iconName="refresh" onClick={() => void logsQ.refetch()} ariaLabel="Refresh logs" />}>Build logs</Header>}>
+              {(logsQ.data?.events ?? []).length > 0 ? (
+                <Box variant="code">
+                  <pre style={{ margin: 0, maxHeight: 260, overflow: "auto", whiteSpace: "pre-wrap" }}>
+                    {(logsQ.data?.events ?? []).map((ev) => ev.message || "").join("\n")}
+                  </pre>
+                </Box>
+              ) : (
+                <Box color="text-body-secondary">{logsQ.isLoading ? "Loading logs..." : "No CloudWatch log events recorded for this build yet."}</Box>
+              )}
+            </Container>
           </SpaceBetween>
         ),
       });
@@ -312,7 +357,7 @@ export function CodeBuildPage() {
       clearSplitPanel();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedProjName, selectedBuildId, projects, builds, panelOpenNonce, busy, activeRegion, view]);
+  }, [selectedProjName, selectedBuildId, projects, builds, panelOpenNonce, busy, activeRegion, view, logsQ.data, logsQ.isLoading]);
 
   const handleCreate = async () => {
     setBusy(true);

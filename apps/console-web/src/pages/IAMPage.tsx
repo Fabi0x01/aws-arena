@@ -121,6 +121,72 @@ export function IAMPage() {
   const [busy, setBusy] = useState(false);
 
   // Bulk delete modal state
+  const [credReportModal, setCredReportModal] = useState<{ open: boolean; csv: string; generatedAt: string; loading: boolean }>({
+    open: false,
+    csv: "",
+    generatedAt: "",
+    loading: false,
+  });
+  const [pwPolicyModal, setPwPolicyModal] = useState<{
+    open: boolean;
+    exists: boolean;
+    minLen: string;
+    requireSymbols: boolean;
+    requireNumbers: boolean;
+    requireUpper: boolean;
+    requireLower: boolean;
+    maxAge: string;
+  }>({
+    open: false,
+    exists: false,
+    minLen: "14",
+    requireSymbols: true,
+    requireNumbers: true,
+    requireUpper: true,
+    requireLower: true,
+    maxAge: "90",
+  });
+
+  const openCredentialReport = async () => {
+    setCredReportModal({ open: true, csv: "", generatedAt: "", loading: true });
+    try {
+      await awsQuery("iam", "GenerateCredentialReport", {});
+      const xml = await awsQuery("iam", "GetCredentialReport", {});
+      const b64 = extractXmlFirst(xml, "Content") || "";
+      const ts = extractXmlFirst(xml, "GeneratedTime") || "";
+      setCredReportModal({ open: true, csv: b64 ? atob(b64) : "", generatedAt: ts, loading: false });
+    } catch (e) {
+      setCredReportModal({ open: true, csv: String(e), generatedAt: "", loading: false });
+    }
+  };
+
+  const openPasswordPolicy = async () => {
+    try {
+      const xml = await awsQuery("iam", "GetAccountPasswordPolicy", {});
+      setPwPolicyModal({
+        open: true,
+        exists: true,
+        minLen: extractXmlFirst(xml, "MinimumPasswordLength") || "8",
+        requireSymbols: (extractXmlFirst(xml, "RequireSymbols") || "").toLowerCase() === "true",
+        requireNumbers: (extractXmlFirst(xml, "RequireNumbers") || "").toLowerCase() === "true",
+        requireUpper: (extractXmlFirst(xml, "RequireUppercaseCharacters") || "").toLowerCase() === "true",
+        requireLower: (extractXmlFirst(xml, "RequireLowercaseCharacters") || "").toLowerCase() === "true",
+        maxAge: extractXmlFirst(xml, "MaxPasswordAge") || "",
+      });
+    } catch {
+      setPwPolicyModal({
+        open: true,
+        exists: false,
+        minLen: "14",
+        requireSymbols: true,
+        requireNumbers: true,
+        requireUpper: true,
+        requireLower: true,
+        maxAge: "90",
+      });
+    }
+  };
+
   const [deleteModal, setDeleteModal] = useState<{
     kind: "user" | "group" | "role" | "policy" | "profile";
     items: Array<{ arn: string; name: string }>;
@@ -1167,7 +1233,13 @@ export function IAMPage() {
           <Header
             variant="h1"
             info={<AwsInfoLink service="iam" view="dashboard" />}
-            actions={<Button iconName="refresh" ariaLabel="Refresh dashboard" onClick={() => refetch()}>Refresh</Button>}
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button onClick={() => void openCredentialReport()}>Credential report</Button>
+                <Button onClick={() => void openPasswordPolicy()}>Password policy</Button>
+                <Button iconName="refresh" ariaLabel="Refresh dashboard" onClick={() => refetch()}>Refresh</Button>
+              </SpaceBetween>
+            }
           >
             <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>IAM Dashboard</span></span>
           </Header>
@@ -1782,6 +1854,92 @@ export function IAMPage() {
           });
         }}
       />
+
+      <Modal
+        visible={credReportModal.open}
+        onDismiss={() => setCredReportModal((m) => ({ ...m, open: false }))}
+        header="IAM Credential Report (CSV)"
+        size="large"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <CopyToClipboard textToCopy={credReportModal.csv} copyButtonText="Copy CSV" copySuccessText="Copied" copyErrorText="Failed" />
+              <Button onClick={() => setCredReportModal((m) => ({ ...m, open: false }))}>Close</Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="s">
+          {credReportModal.generatedAt && <Box variant="small" color="text-body-secondary">Generated at {credReportModal.generatedAt}</Box>}
+          <pre className="aws-mono" style={{ maxHeight: 380, overflow: "auto", background: "#f4f6f8", padding: 12, borderRadius: 6, margin: 0 }}>
+            {credReportModal.loading ? "Generating credential report…" : credReportModal.csv}
+          </pre>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={pwPolicyModal.open}
+        onDismiss={() => setPwPolicyModal((m) => ({ ...m, open: false }))}
+        header="Account password policy"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              {pwPolicyModal.exists && (
+                <Button
+                  onClick={() =>
+                    void runAction("Deleted account password policy", async () => {
+                      await awsQuery("iam", "DeleteAccountPasswordPolicy", {});
+                      setPwPolicyModal((m) => ({ ...m, open: false, exists: false }));
+                    })
+                  }
+                >
+                  Delete policy
+                </Button>
+              )}
+              <Button onClick={() => setPwPolicyModal((m) => ({ ...m, open: false }))}>Cancel</Button>
+              <Button
+                variant="primary"
+                onClick={() =>
+                  void runAction("Saved account password policy", async () => {
+                    await awsQuery("iam", "UpdateAccountPasswordPolicy", {
+                      MinimumPasswordLength: pwPolicyModal.minLen || "8",
+                      RequireSymbols: String(pwPolicyModal.requireSymbols),
+                      RequireNumbers: String(pwPolicyModal.requireNumbers),
+                      RequireUppercaseCharacters: String(pwPolicyModal.requireUpper),
+                      RequireLowercaseCharacters: String(pwPolicyModal.requireLower),
+                      ...(pwPolicyModal.maxAge.trim() ? { MaxPasswordAge: pwPolicyModal.maxAge.trim() } : {}),
+                    });
+                    setPwPolicyModal((m) => ({ ...m, open: false, exists: true }));
+                  })
+                }
+              >
+                Save changes
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Minimum password length (6–128)">
+            <Input value={pwPolicyModal.minLen} onChange={({ detail }) => setPwPolicyModal((m) => ({ ...m, minLen: detail.value }))} />
+          </FormField>
+          <Checkbox checked={pwPolicyModal.requireUpper} onChange={({ detail }) => setPwPolicyModal((m) => ({ ...m, requireUpper: detail.checked }))}>
+            Require at least one uppercase letter
+          </Checkbox>
+          <Checkbox checked={pwPolicyModal.requireLower} onChange={({ detail }) => setPwPolicyModal((m) => ({ ...m, requireLower: detail.checked }))}>
+            Require at least one lowercase letter
+          </Checkbox>
+          <Checkbox checked={pwPolicyModal.requireNumbers} onChange={({ detail }) => setPwPolicyModal((m) => ({ ...m, requireNumbers: detail.checked }))}>
+            Require at least one number
+          </Checkbox>
+          <Checkbox checked={pwPolicyModal.requireSymbols} onChange={({ detail }) => setPwPolicyModal((m) => ({ ...m, requireSymbols: detail.checked }))}>
+            Require at least one symbol
+          </Checkbox>
+          <FormField label="Password expiration period (days, optional)">
+            <Input value={pwPolicyModal.maxAge} onChange={({ detail }) => setPwPolicyModal((m) => ({ ...m, maxAge: detail.value }))} placeholder="90" />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
     </SpaceBetween>
   );
 }

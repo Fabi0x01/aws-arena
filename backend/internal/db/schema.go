@@ -264,6 +264,16 @@ CREATE TABLE IF NOT EXISTS ssm_commands (
     PRIMARY KEY (session_id, command_id)
 );
 
+CREATE TABLE IF NOT EXISTS ssm_documents (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, name)
+);
+
 CREATE TABLE IF NOT EXISTS lambda_versions (
     session_id TEXT NOT NULL,
     account_id TEXT NOT NULL,

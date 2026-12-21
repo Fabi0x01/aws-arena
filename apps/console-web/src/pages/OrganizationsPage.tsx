@@ -5,6 +5,7 @@ import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Container from "@cloudscape-design/components/container";
+import ExpandableSection from "@cloudscape-design/components/expandable-section";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -43,6 +44,20 @@ export function OrganizationsPage() {
   const activeView = route.view === "policies" ? "policies" : route.view === "hierarchy" ? "hierarchy" : route.view === "delegated" ? "delegated" : "accounts";
   useLayoutContentType("default");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [trustedExpanded, setTrustedExpanded] = useState(false);
+  const [servicePrincipalDraft, setServicePrincipalDraft] = useState("cloudtrail.amazonaws.com");
+
+  const trustedQ = useQuery({
+    queryKey: ["orgs-service-access"],
+    queryFn: async () => {
+      const res = await awsJson<{ EnabledServicePrincipals?: Array<{ ServicePrincipal: string; DateEnabled?: number }> }>(
+        "organizations", "AWSOrganizationsV20161128", "ListAWSServiceAccessForOrganization", {},
+      );
+      return res.EnabledServicePrincipals ?? [];
+    },
+    enabled: trustedExpanded,
+  });
   const lastDeepLinkRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -113,18 +128,34 @@ export function OrganizationsPage() {
     }
     const acct = (q.data.accounts ?? []).find((a) => a.id === selectedId);
     if (acct) {
+      const isMgmt = acct.id === q.data.organization?.MasterAccountId;
       setSplitPanel({
         header: `Account: ${acct.name} (${acct.id})`,
         content: (
-          <KeyValuePairs
-            columns={2}
-            items={[
-              { label: "Account ID", value: <span className="aws-mono">{acct.id}</span> },
-              { label: "Email", value: acct.email },
-              { label: "Parent", value: <span className="aws-mono">{acct.parent_id}</span> },
-              { label: "Status", value: acct.status },
-            ]}
-          />
+          <SpaceBetween size="m">
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "Account ID", value: <span className="aws-mono">{acct.id}</span> },
+                { label: "Email", value: acct.email },
+                { label: "Parent", value: <span className="aws-mono">{acct.parent_id}</span> },
+                { label: "Status", value: acct.status },
+              ]}
+            />
+            {!isMgmt && acct.status !== "SUSPENDED" && (
+              <Button
+                onClick={() =>
+                  setConfirmAction({
+                    title: `Close account ${acct.name}?`,
+                    message: `This will mark member account ${acct.id} as SUSPENDED.`,
+                    fn: () => awsJson("organizations", "AWSOrganizationsV20161128", "CloseAccount", { AccountId: acct.id }),
+                  })
+                }
+              >
+                Close account
+              </Button>
+            )}
+          </SpaceBetween>
         ),
       });
       return;
@@ -134,18 +165,41 @@ export function OrganizationsPage() {
       setSplitPanel({
         header: `OU: ${ou.name} (${ou.id})`,
         content: (
-          <KeyValuePairs
-            columns={2}
-            items={[
-              { label: "OU ID", value: <span className="aws-mono">{ou.id}</span> },
-              { label: "Name", value: ou.name },
-              { label: "Parent", value: <span className="aws-mono">{ou.parent_id}</span> },
-            ]}
-          />
+          <SpaceBetween size="m">
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "OU ID", value: <span className="aws-mono">{ou.id}</span> },
+                { label: "Name", value: ou.name },
+                { label: "Parent", value: <span className="aws-mono">{ou.parent_id}</span> },
+              ]}
+            />
+            <SpaceBetween direction="horizontal" size="xs">
+              <Input
+                value={renameDraft}
+                onChange={({ detail }) => setRenameDraft(detail.value)}
+                placeholder="New OU name"
+              />
+              <Button
+                disabled={!renameDraft.trim()}
+                onClick={async () => {
+                  const ok = await run(() =>
+                    awsJson("organizations", "AWSOrganizationsV20161128", "UpdateOrganizationalUnit", {
+                      OrganizationalUnitId: ou.id,
+                      Name: renameDraft.trim(),
+                    }),
+                  );
+                  if (ok) setRenameDraft("");
+                }}
+              >
+                Rename OU
+              </Button>
+            </SpaceBetween>
+          </SpaceBetween>
         ),
       });
     }
-  }, [selectedId, activeView, q.data, setSplitPanel, clearSplitPanel]);
+  }, [selectedId, activeView, q.data, setSplitPanel, clearSplitPanel, renameDraft]);
   const masterAcctId = q.data?.organization?.MasterAccountId;
   const acctColumns = useMemo<AwsColumnDef<{ id: string; name: string; email: string; parent_id: string; status: string }>[]>(
     () => [
@@ -797,6 +851,76 @@ export function OrganizationsPage() {
           <Box>{confirmAction?.message}</Box>
         </SpaceBetween>
       </Modal>
+
+      <ExpandableSection
+        headerText={`Trusted access for AWS services (${trustedQ.data?.length ?? 0})`}
+        variant="container"
+        expanded={trustedExpanded}
+        onChange={({ detail }) => setTrustedExpanded(detail.expanded)}
+      >
+        <SpaceBetween size="m">
+          <SpaceBetween direction="horizontal" size="xs">
+            <Input
+              value={servicePrincipalDraft}
+              onChange={({ detail }) => setServicePrincipalDraft(detail.value)}
+              placeholder="cloudtrail.amazonaws.com"
+            />
+            <Button
+              variant="primary"
+              disabled={!servicePrincipalDraft.trim()}
+              onClick={async () => {
+                if (
+                  await run(() =>
+                    awsJson("organizations", "AWSOrganizationsV20161128", "EnableAWSServiceAccess", {
+                      ServicePrincipal: servicePrincipalDraft.trim(),
+                    }),
+                  )
+                ) {
+                  await trustedQ.refetch();
+                }
+              }}
+            >
+              Enable trusted access
+            </Button>
+          </SpaceBetween>
+          <Table
+            variant="embedded"
+            loading={trustedQ.isFetching}
+            items={trustedQ.data ?? []}
+            trackBy="ServicePrincipal"
+            columnDefinitions={[
+              { id: "sp", header: "Service principal", cell: (s) => <span className="aws-mono">{s.ServicePrincipal}</span> },
+              {
+                id: "dt",
+                header: "Enabled at",
+                cell: (s) => (s.DateEnabled ? new Date(s.DateEnabled * 1000).toLocaleString() : "—"),
+              },
+              {
+                id: "act",
+                header: "Action",
+                cell: (s) => (
+                  <Button
+                    onClick={async () => {
+                      if (
+                        await run(() =>
+                          awsJson("organizations", "AWSOrganizationsV20161128", "DisableAWSServiceAccess", {
+                            ServicePrincipal: s.ServicePrincipal,
+                          }),
+                        )
+                      ) {
+                        await trustedQ.refetch();
+                      }
+                    }}
+                  >
+                    Disable
+                  </Button>
+                ),
+              },
+            ]}
+            empty={<Box textAlign="center">No trusted service principals enabled.</Box>}
+          />
+        </SpaceBetween>
+      </ExpandableSection>
     </SpaceBetween>
   );
 }

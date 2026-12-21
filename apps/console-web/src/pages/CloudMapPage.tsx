@@ -13,6 +13,7 @@ import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
+import Tabs from "@cloudscape-design/components/tabs";
 import { awsJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import {
@@ -28,29 +29,145 @@ import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleCo
 import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
-interface CMNamespace {
-  Id?: string;
-  Arn?: string;
-  Name?: string;
-  Type?: string;
-  Vpc?: string;
-  ServiceCount?: number;
-}
-
-interface CMService {
-  Id?: string;
-  Arn?: string;
-  Name?: string;
-  NamespaceId?: string;
-  Type?: string;
-  InstanceCount?: number;
-}
+interface CMNamespace { Id?: string; Arn?: string; Name?: string; Type?: string; Vpc?: string; ServiceCount?: number; }
+interface CMService { Id?: string; Arn?: string; Name?: string; NamespaceId?: string; Type?: string; InstanceCount?: number; }
+interface CMInstance { Id?: string; Attributes?: Record<string, string>; HealthStatus?: string; }
 
 const NS_TYPES = [
   { label: "Private DNS (VPC)", value: "DNS_PRIVATE" },
   { label: "Public DNS", value: "DNS_PUBLIC" },
   { label: "HTTP", value: "HTTP" },
 ];
+const HEALTH_FILTERS = [
+  { label: "HEALTHY", value: "HEALTHY" },
+  { label: "UNHEALTHY", value: "UNHEALTHY" },
+  { label: "ALL", value: "ALL" },
+  { label: "HEALTHY_OR_ELSE_ALL", value: "HEALTHY_OR_ELSE_ALL" },
+];
+
+function ServiceDetailsPanel({
+  svc,
+  nsName,
+  activeRegion,
+  onRegisterClick,
+}: {
+  svc: CMService;
+  nsName: string;
+  activeRegion: string;
+  onRegisterClick: () => void;
+}) {
+  const { notifySuccess, notifyError } = useFlash();
+  const qc = useQueryClient();
+  const [healthFilter, setHealthFilter] = useState("HEALTHY");
+  const [discovered, setDiscovered] = useState<Array<{ InstanceId?: string; HealthStatus?: string; Attributes?: Record<string, string> }> | null>(null);
+
+  const instQ = useQuery({
+    queryKey: ["cloudmap", "instances", activeRegion, svc.Id],
+    queryFn: () => awsJson<{ Instances?: CMInstance[] }>("servicediscovery", "Route53AutoNaming_v20170314", "ListInstances", { ServiceId: svc.Id }, "1.1", activeRegion),
+    enabled: !!svc.Id,
+  });
+  const instances = instQ.data?.Instances ?? [];
+  const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+  const setHealth = async (instId: string, status: "HEALTHY" | "UNHEALTHY") => {
+    try {
+      await awsJson("servicediscovery", "Route53AutoNaming_v20170314", "UpdateInstanceCustomHealthStatus", { ServiceId: svc.Id, InstanceId: instId, Status: status }, "1.1", activeRegion);
+      notifySuccess(`Marked ${instId} as ${status}`);
+      await qc.invalidateQueries({ queryKey: ["cloudmap", "instances", activeRegion, svc.Id] });
+    } catch (e) { notifyError("Health update failed", errMsg(e)); }
+  };
+
+  const deregister = async (instId: string) => {
+    try {
+      await awsJson("servicediscovery", "Route53AutoNaming_v20170314", "DeregisterInstance", { ServiceId: svc.Id, InstanceId: instId }, "1.1", activeRegion);
+      notifySuccess(`Deregistered ${instId}`);
+      await qc.invalidateQueries({ queryKey: ["cloudmap"] });
+    } catch (e) { notifyError("Deregister failed", errMsg(e)); }
+  };
+
+  const runDiscover = async () => {
+    try {
+      const res = await awsJson<{ Instances?: Array<{ InstanceId?: string; HealthStatus?: string; Attributes?: Record<string, string> }> }>(
+        "servicediscovery", "Route53AutoNaming_v20170314", "DiscoverInstances",
+        { NamespaceName: nsName, ServiceName: svc.Name, HealthStatus: healthFilter },
+        "1.1", activeRegion,
+      );
+      setDiscovered(res.Instances ?? []);
+    } catch (e) { notifyError("DiscoverInstances failed", errMsg(e)); }
+  };
+
+  return (
+    <Tabs
+      tabs={[
+        {
+          id: "details",
+          label: "Details",
+          content: (
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "Service ID", value: <AwsCopyableValue value={svc.Id} copyLabel="Service ID" /> },
+                { label: "Namespace ID", value: svc.NamespaceId || "—" },
+                { label: "Instances", value: String(svc.InstanceCount ?? instances.length) },
+                { label: "ARN", value: <AwsCopyableValue value={svc.Arn} copyLabel="ARN" /> },
+              ]}
+            />
+          ),
+        },
+        {
+          id: "instances",
+          label: `Instances (${instances.length})`,
+          content: (
+            <SpaceBetween size="s">
+              <Button onClick={onRegisterClick}>Register instance</Button>
+              <Table
+                variant="embedded"
+                items={instances}
+                columnDefinitions={[
+                  { id: "id", header: "Instance ID", cell: (i) => i.Id || "—" },
+                  { id: "ip", header: "IPv4:Port", cell: (i) => `${i.Attributes?.AWS_INSTANCE_IPV4 || "—"}:${i.Attributes?.AWS_INSTANCE_PORT || "—"}` },
+                  { id: "health", header: "Health", cell: (i) => <StatusIndicator type={i.HealthStatus === "UNHEALTHY" ? "error" : "success"}>{i.HealthStatus || "HEALTHY"}</StatusIndicator> },
+                  {
+                    id: "act",
+                    header: "Actions",
+                    cell: (i) => i.Id ? (
+                      <SpaceBetween direction="horizontal" size="xs">
+                        <Button variant="inline-link" onClick={() => void setHealth(i.Id!, i.HealthStatus === "UNHEALTHY" ? "HEALTHY" : "UNHEALTHY")}>
+                          Mark {i.HealthStatus === "UNHEALTHY" ? "Healthy" : "Unhealthy"}
+                        </Button>
+                        <Button variant="inline-link" onClick={() => void deregister(i.Id!)}>Deregister</Button>
+                      </SpaceBetween>
+                    ) : null,
+                  },
+                ]}
+                empty={<Box>No registered instances</Box>}
+              />
+            </SpaceBetween>
+          ),
+        },
+        {
+          id: "discover",
+          label: "Discover",
+          content: (
+            <SpaceBetween size="s">
+              <SpaceBetween direction="horizontal" size="xs">
+                <Select
+                  selectedOption={HEALTH_FILTERS.find((o) => o.value === healthFilter) ?? HEALTH_FILTERS[0]}
+                  onChange={({ detail }) => setHealthFilter(detail.selectedOption.value || "HEALTHY")}
+                  options={HEALTH_FILTERS}
+                />
+                <Button variant="primary" disabled={!nsName} onClick={() => void runDiscover()}>DiscoverInstances</Button>
+              </SpaceBetween>
+              {discovered !== null && (
+                <Box variant="code">{JSON.stringify(discovered, null, 2)}</Box>
+              )}
+            </SpaceBetween>
+          ),
+        },
+      ]}
+    />
+  );
+}
 
 export function CloudMapPage() {
   useLayoutContentType("table");
@@ -95,13 +212,7 @@ export function CloudMapPage() {
 
   const nsColumns = useMemo<AwsColumnDef<CMNamespace>[]>(
     () => [
-      {
-        id: "name",
-        header: "Name",
-        alwaysVisible: true,
-        sortValue: (n) => n.Name || "",
-        cell: (n) => <Link onFollow={() => selectNsRef.current?.([n])}>{n.Name || n.Id || "—"}</Link>,
-      },
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (n) => n.Name || "", cell: (n) => <Link onFollow={() => selectNsRef.current?.([n])}>{n.Name || n.Id || "—"}</Link> },
       { id: "id", header: "Namespace ID", sortValue: (n) => n.Id || "", cell: (n) => <AwsCopyableValue value={n.Id} copyLabel="Namespace ID" /> },
       { id: "type", header: "Type", sortValue: (n) => n.Type || "", cell: (n) => n.Type || "—" },
       { id: "vpc", header: "VPC", sortValue: (n) => n.Vpc || "", cell: (n) => n.Vpc || "—" },
@@ -112,13 +223,7 @@ export function CloudMapPage() {
 
   const svcColumns = useMemo<AwsColumnDef<CMService>[]>(
     () => [
-      {
-        id: "name",
-        header: "Service name",
-        alwaysVisible: true,
-        sortValue: (s) => s.Name || "",
-        cell: (s) => <Link onFollow={() => selectSvcRef.current?.([s])}>{s.Name || s.Id || "—"}</Link>,
-      },
+      { id: "name", header: "Service name", alwaysVisible: true, sortValue: (s) => s.Name || "", cell: (s) => <Link onFollow={() => selectSvcRef.current?.([s])}>{s.Name || s.Id || "—"}</Link> },
       { id: "id", header: "Service ID", sortValue: (s) => s.Id || "", cell: (s) => <AwsCopyableValue value={s.Id} copyLabel="Service ID" /> },
       { id: "ns", header: "Namespace ID", sortValue: (s) => s.NamespaceId || "", cell: (s) => s.NamespaceId || "—" },
       { id: "instances", header: "Instances", sortValue: (s) => s.InstanceCount ?? 0, cell: (s) => String(s.InstanceCount ?? 0) },
@@ -195,25 +300,16 @@ export function CloudMapPage() {
       return;
     }
     if (view === "services" && selSvc) {
+      const nsName = namespaces.find((n) => n.Id === selSvc.NamespaceId)?.Name || "";
       setSplitPanel({
         header: selSvc.Name || selSvc.Id || "Service",
-        content: (
-          <KeyValuePairs
-            columns={2}
-            items={[
-              { label: "Service ID", value: <AwsCopyableValue value={selSvc.Id} copyLabel="Service ID" /> },
-              { label: "Namespace ID", value: selSvc.NamespaceId || "—" },
-              { label: "Instances", value: String(selSvc.InstanceCount ?? 0) },
-              { label: "ARN", value: <AwsCopyableValue value={selSvc.Arn} copyLabel="ARN" /> },
-            ]}
-          />
-        ),
+        content: <ServiceDetailsPanel svc={selSvc} nsName={nsName} activeRegion={activeRegion} onRegisterClick={() => setRegOpen(true)} />,
       });
       return;
     }
     clearSplitPanel();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, selNs, selSvc]);
+  }, [view, selNs, selSvc, namespaces, activeRegion]);
 
   const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -323,12 +419,7 @@ export function CloudMapPage() {
             </FormField>
             {nsType === "DNS_PRIVATE" && (
               <FormField label="VPC">
-                <AwsVpcSelect
-                  vpcs={vpcs}
-                  value={nsVpc}
-                  onChange={setNsVpc}
-                  loading={vpcQ.isLoading}
-                />
+                <AwsVpcSelect vpcs={vpcs} value={nsVpc} onChange={setNsVpc} loading={vpcQ.isLoading} />
               </FormField>
             )}
           </SpaceBetween>
@@ -350,12 +441,7 @@ export function CloudMapPage() {
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button onClick={() => void nsQ.refetch()} iconName="refresh" ariaLabel="Refresh" />
-                  <Button
-                    disabled={!selNs?.Id}
-                    onClick={() => selNs?.Id && setDeleteTarget({ kind: "ns", id: selNs.Id, name: selNs.Name || selNs.Id })}
-                  >
-                    Delete
-                  </Button>
+                  <Button disabled={!selNs?.Id} onClick={() => selNs?.Id && setDeleteTarget({ kind: "ns", id: selNs.Id, name: selNs.Name || selNs.Id })}>Delete</Button>
                   <Button variant="primary" onClick={() => setCreateNsOpen(true)}>Create namespace</Button>
                 </SpaceBetween>
               }
@@ -378,12 +464,7 @@ export function CloudMapPage() {
                 <SpaceBetween direction="horizontal" size="xs">
                   <Button onClick={() => void svcQ.refetch()} iconName="refresh" ariaLabel="Refresh" />
                   <Button disabled={!selSvc?.Id} onClick={() => setRegOpen(true)}>Register instance</Button>
-                  <Button
-                    disabled={!selSvc?.Id}
-                    onClick={() => selSvc?.Id && setDeleteTarget({ kind: "svc", id: selSvc.Id, name: selSvc.Name || selSvc.Id })}
-                  >
-                    Delete
-                  </Button>
+                  <Button disabled={!selSvc?.Id} onClick={() => selSvc?.Id && setDeleteTarget({ kind: "svc", id: selSvc.Id, name: selSvc.Name || selSvc.Id })}>Delete</Button>
                   <Button variant="primary" onClick={() => { setSvcNsId(namespaces[0]?.Id || ""); setCreateSvcOpen(true); }}>Create service</Button>
                 </SpaceBetween>
               }

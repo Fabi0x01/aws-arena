@@ -153,3 +153,46 @@ func TestLaunchTemplatesAndTransitGateway(t *testing.T) {
 		t.Fatalf("DeleteTransitGateway after detach: %d %s", del.Code, del.Body.String())
 	}
 }
+
+func TestTransitGatewayPeeringVPNAndModify(t *testing.T) {
+	st, err := db.Open(filepath.Join(t.TempDir(), "tgw-peer.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	store := NewStore(st)
+	svc := NewService(store, nil, nil, nil)
+	c1 := &sts.CallerIdentity{SessionID: "s-peer", AccountID: "111111111111"}
+	call := func(op string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		svc.HandleAWS(rec, req, &gateway.ParsedRequest{Service: "ec2", Operation: op, Region: "us-east-1"}, c1)
+		return rec
+	}
+
+	tgw1 := extractTag(call("CreateTransitGateway", url.Values{"Description": {"hub-1"}}).Body.String(), "transitGatewayId")
+	tgw2 := extractTag(call("CreateTransitGateway", url.Values{"Description": {"hub-2"}}).Body.String(), "transitGatewayId")
+	mod := call("ModifyTransitGateway", url.Values{"TransitGatewayId": {tgw1}, "Description": {"hub-1-updated"}})
+	if mod.Code != 200 || !strings.Contains(mod.Body.String(), "hub-1-updated") {
+		t.Fatalf("ModifyTransitGateway failed: %d %s", mod.Code, mod.Body.String())
+	}
+	peerRec := call("CreateTransitGatewayPeeringAttachment", url.Values{"TransitGatewayId": {tgw1}, "PeerTransitGatewayId": {tgw2}})
+	peerID := extractTag(peerRec.Body.String(), "transitGatewayAttachmentId")
+	if peerRec.Code != 200 || !strings.Contains(peerRec.Body.String(), "pendingAcceptance") {
+		t.Fatalf("CreateTransitGatewayPeeringAttachment failed: %d %s", peerRec.Code, peerRec.Body.String())
+	}
+	acc := call("AcceptTransitGatewayPeeringAttachment", url.Values{"TransitGatewayAttachmentId": {peerID}})
+	if acc.Code != 200 || !strings.Contains(acc.Body.String(), "<state>available</state>") {
+		t.Fatalf("AcceptTransitGatewayPeeringAttachment failed: %d %s", acc.Code, acc.Body.String())
+	}
+	// VPN connection targeting TGW auto-creates a VPN attachment.
+	_ = call("CreateVpnConnection", url.Values{"Type": {"ipsec.1"}, "TransitGatewayId": {tgw1}, "CustomerGatewayId": {"cgw-1"}})
+	allAtts := call("DescribeTransitGatewayAttachments", url.Values{}).Body.String()
+	if !strings.Contains(allAtts, "<resourceType>peering</resourceType>") || !strings.Contains(allAtts, "<resourceType>vpn</resourceType>") {
+		t.Fatalf("expected peering and vpn attachments in DescribeTransitGatewayAttachments: %s", allAtts)
+	}
+	if del := call("DeleteTransitGatewayPeeringAttachment", url.Values{"TransitGatewayAttachmentId": {peerID}}); del.Code != 200 {
+		t.Fatalf("DeleteTransitGatewayPeeringAttachment failed: %d %s", del.Code, del.Body.String())
+	}
+}

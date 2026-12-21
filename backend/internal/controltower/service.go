@@ -276,7 +276,8 @@ func (s *Service) EnableControl(ctx context.Context, sessionID, callerAcct, cont
 		}
 		return nil, "", err
 	}
-	return &ec, "op-" + randID(6), nil
+	opID := s.recordOperation(ctx, sessionID, "ENABLE_CONTROL", "SUCCEEDED", "")
+	return &ec, opID, nil
 }
 
 func (s *Service) DisableControl(ctx context.Context, sessionID, callerAcct, controlID, targetIdentifier string) (string, error) {
@@ -304,7 +305,120 @@ func (s *Service) DisableControl(ctx context.Context, sessionID, callerAcct, con
 	_, err = s.db.DB().ExecContext(ctx,
 		`DELETE FROM ct_state WHERE session_id=? AND kind='enabled_control' AND id=?`, sessionID, stateID,
 	)
-	return "op-" + randID(6), err
+	opID := s.recordOperation(ctx, sessionID, "DISABLE_CONTROL", "SUCCEEDED", "")
+	return opID, err
+}
+
+func (s *Service) recordOperation(ctx context.Context, sessionID, opType, status, msg string) string {
+	opID := "op-" + randID(6)
+	now := time.Now().UTC().Format(time.RFC3339)
+	op := ControlOperation{
+		OperationIdentifier: opID,
+		OperationType:       opType,
+		Status:              status,
+		StartTime:           now,
+		EndTime:             now,
+		StatusMessage:       msg,
+	}
+	_ = s.putState(ctx, sessionID, "control_operation", opID, op)
+	return opID
+}
+
+func (s *Service) GetControlOperation(ctx context.Context, sessionID, opID string) (*ControlOperation, error) {
+	var raw string
+	err := s.db.ReadDB().QueryRowContext(ctx,
+		`SELECT data_json FROM ct_state WHERE session_id=? AND kind='control_operation' AND id=?`,
+		sessionID, opID,
+	).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var op ControlOperation
+	if err := json.Unmarshal([]byte(raw), &op); err != nil {
+		return nil, err
+	}
+	return &op, nil
+}
+
+func (s *Service) ListEnabledBaselines(ctx context.Context, sessionID string) ([]EnabledBaseline, error) {
+	rows, err := s.db.ReadDB().QueryContext(ctx,
+		`SELECT data_json FROM ct_state WHERE session_id=? AND kind='enabled_baseline' ORDER BY id`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]EnabledBaseline, 0)
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var eb EnabledBaseline
+		if json.Unmarshal([]byte(raw), &eb) == nil {
+			out = append(out, eb)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) EnableBaseline(ctx context.Context, sessionID, callerAcct, reg, baselineID, version, targetIdentifier string) (*EnabledBaseline, string, error) {
+	if err := s.requireMgmt(ctx, sessionID, callerAcct); err != nil {
+		return nil, "", err
+	}
+	if baselineID == "" || targetIdentifier == "" {
+		return nil, "", errors.New("ValidationException: baselineIdentifier and targetIdentifier are required")
+	}
+	if reg == "" {
+		reg = "us-east-1"
+	}
+	def, ok := FindBaseline(reg, baselineID)
+	if !ok {
+		return nil, "", fmt.Errorf("ResourceNotFoundException: baseline not found: %s", baselineID)
+	}
+	if version == "" {
+		version = "4.0"
+	}
+	ouID := parseTargetOUID(targetIdentifier)
+	stateID := def.Name + "@" + ouID
+	eb := EnabledBaseline{
+		Arn:                fmt.Sprintf("arn:aws:controltower:%s:%s:enabledbaseline/%s", reg, callerAcct, stateID),
+		BaselineIdentifier: def.Arn,
+		BaselineVersion:    version,
+		TargetIdentifier:   targetIdentifier,
+		TargetOUID:         ouID,
+		Status:             "SUCCEEDED",
+		EnabledAt:          time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := s.putState(ctx, sessionID, "enabled_baseline", stateID, eb); err != nil {
+		return nil, "", err
+	}
+	opID := s.recordOperation(ctx, sessionID, "ENABLE_BASELINE", "SUCCEEDED", "")
+	return &eb, opID, nil
+}
+
+func (s *Service) DisableBaseline(ctx context.Context, sessionID, callerAcct, enabledBaselineARN string) (string, error) {
+	if err := s.requireMgmt(ctx, sessionID, callerAcct); err != nil {
+		return "", err
+	}
+	list, err := s.ListEnabledBaselines(ctx, sessionID)
+	if err != nil {
+		return "", err
+	}
+	found := false
+	for _, eb := range list {
+		if eb.Arn == enabledBaselineARN || eb.BaselineIdentifier == enabledBaselineARN {
+			stateID := controlStateID(eb.BaselineIdentifier, eb.TargetOUID)
+			_, _ = s.db.DB().ExecContext(ctx, `DELETE FROM ct_state WHERE session_id=? AND kind='enabled_baseline' AND id=?`, sessionID, stateID)
+			found = true
+		}
+	}
+	if !found {
+		return "", errors.New("ResourceNotFoundException: enabled baseline not found")
+	}
+	return s.recordOperation(ctx, sessionID, "DISABLE_BASELINE", "SUCCEEDED", ""), nil
 }
 
 func (s *Service) ListEnabledControls(ctx context.Context, sessionID string) ([]EnabledControl, error) {
@@ -570,6 +684,67 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": "op-" + randID(6)})
+		return true
+
+	case "ListBaselines":
+		reg := p.Region
+		if reg == "" {
+			reg = "us-east-1"
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"baselines": BuiltInBaselines(reg)})
+		return true
+
+	case "EnableBaseline":
+		eb, opID, err := s.EnableBaseline(ctx, sid, acct, p.Region, str("baselineIdentifier"), str("baselineVersion"), str("targetIdentifier"))
+		if err != nil {
+			if errors.Is(err, orgs.ErrMgmtAccountOnly) {
+				writeErr(http.StatusForbidden, "AccessDeniedException", err.Error())
+			} else {
+				writeErr(http.StatusBadRequest, "ValidationException", err.Error())
+			}
+			return true
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"arn": eb.Arn, "operationIdentifier": opID})
+		return true
+
+	case "DisableBaseline":
+		opID, err := s.DisableBaseline(ctx, sid, acct, str("enabledBaselineIdentifier"))
+		if err != nil {
+			if errors.Is(err, orgs.ErrMgmtAccountOnly) {
+				writeErr(http.StatusForbidden, "AccessDeniedException", err.Error())
+			} else {
+				writeErr(http.StatusNotFound, "ResourceNotFoundException", err.Error())
+			}
+			return true
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": opID})
+		return true
+
+	case "ListEnabledBaselines":
+		list, _ := s.ListEnabledBaselines(ctx, sid)
+		writeCTJSON(w, http.StatusOK, map[string]any{"enabledBaselines": list})
+		return true
+
+	case "GetEnabledBaseline":
+		id := str("enabledBaselineIdentifier")
+		list, _ := s.ListEnabledBaselines(ctx, sid)
+		for _, eb := range list {
+			if eb.Arn == id {
+				writeCTJSON(w, http.StatusOK, map[string]any{"enabledBaselineDetails": eb})
+				return true
+			}
+		}
+		writeErr(http.StatusNotFound, "ResourceNotFoundException", "enabled baseline not found")
+		return true
+
+	case "GetControlOperation":
+		opID := str("operationIdentifier")
+		op, err := s.GetControlOperation(ctx, sid, opID)
+		if err != nil || op == nil {
+			writeErr(http.StatusNotFound, "ResourceNotFoundException", "control operation not found")
+			return true
+		}
+		writeCTJSON(w, http.StatusOK, map[string]any{"controlOperation": op})
 		return true
 
 	case "UpdateEnabledControl":

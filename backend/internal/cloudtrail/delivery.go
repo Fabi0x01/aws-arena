@@ -21,6 +21,7 @@ import (
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/observability"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
@@ -57,6 +58,7 @@ type trailInfo struct {
 	S3KeyPrefix                string
 	IsMultiRegionTrail         bool
 	IncludeGlobalServiceEvents bool
+	LogFileValidationEnabled   bool
 }
 
 type deliverySessionState struct {
@@ -100,6 +102,7 @@ type DeliveryManager struct {
 	extraFlush     map[string]*fallbackFlushState // per-session flush lock for sessions without StartSession
 	knownExtra     map[string]map[string]struct{} // sid -> set of acct|region (for sessions flushed without StartSession)
 	watermarks     map[string]int64               // sid|trailKey -> last delivered audit_events.id
+	lastDigestHash map[string]string              // sid|trailKey -> previous digest SHA-256 hex
 	bucketRegions  map[string]string              // sid|ownerAcct|bucket -> resolved S3 region
 }
 
@@ -130,6 +133,7 @@ func NewDeliveryManager(cfg DeliveryConfig) *DeliveryManager {
 		extraFlush:          make(map[string]*fallbackFlushState),
 		knownExtra:          make(map[string]map[string]struct{}),
 		watermarks:          make(map[string]int64),
+		lastDigestHash:      make(map[string]string),
 		bucketRegions:       make(map[string]string),
 	}
 }
@@ -404,6 +408,11 @@ func (m *DeliveryManager) StopSession(sid string) {
 	for k := range m.watermarks {
 		if strings.HasPrefix(k, sidPrefix) {
 			delete(m.watermarks, k)
+		}
+	}
+	for k := range m.lastDigestHash {
+		if strings.HasPrefix(k, sidPrefix) {
+			delete(m.lastDigestHash, k)
 		}
 	}
 	for k := range m.wmKeyGen {
@@ -706,6 +715,7 @@ func (m *DeliveryManager) discoverTrails(ctx context.Context, sid string, pairs 
 				S3KeyPrefix                string `json:"S3KeyPrefix"`
 				IsMultiRegionTrail         bool   `json:"IsMultiRegionTrail"`
 				IncludeGlobalServiceEvents bool   `json:"IncludeGlobalServiceEvents"`
+				LogFileValidationEnabled   bool   `json:"LogFileValidationEnabled"`
 			} `json:"trailList"`
 		}
 		if err := json.Unmarshal(body, &resp); err != nil {
@@ -759,6 +769,7 @@ func (m *DeliveryManager) discoverTrails(ctx context.Context, sid string, pairs 
 				S3KeyPrefix:                t.S3KeyPrefix,
 				IsMultiRegionTrail:         t.IsMultiRegionTrail,
 				IncludeGlobalServiceEvents: t.IncludeGlobalServiceEvents,
+				LogFileValidationEnabled:   t.LogFileValidationEnabled,
 			})
 		}
 	}
@@ -968,6 +979,32 @@ func (m *DeliveryManager) deliverRegionBatch(ctx context.Context, sid string, tr
 	}
 	if code >= 400 {
 		return fmt.Errorf("s3 PutObject s3://%s/%s returned HTTP %d: %s", tr.S3BucketName, key, code, strings.TrimSpace(string(respBody)))
+	}
+	if tr.LogFileValidationEnabled {
+		tk := sid + "|" + trailKey(tr.AccountID, tr.HomeRegion, tr.TrailARN, tr.Name)
+		m.mu.Lock()
+		prevHash := m.lastDigestHash[tk]
+		m.mu.Unlock()
+		digestJSON, newHash := observability.BuildCloudTrailDigest(tr.AccountID, evReg, tr.S3BucketName, key, gzBytes, prevHash)
+		var dBuf bytes.Buffer
+		dz := gzip.NewWriter(&dBuf)
+		_, _ = dz.Write(digestJSON)
+		_ = dz.Close()
+		normPrefix, _ := normalizeKeyPrefix(tr.S3KeyPrefix)
+		ts := latestTS.UTC()
+		dKey := fmt.Sprintf("%sAWSLogs/%s/CloudTrail-Digest/%s/%04d/%02d/%02d/%s_CloudTrail-Digest_%s_%s_%s.json.gz",
+			normPrefix, tr.AccountID, evReg, ts.Year(), ts.Month(), ts.Day(), tr.AccountID, evReg, tr.Name, ts.Format("20060102T1504Z"))
+		dPath := "/" + url.PathEscape(tr.S3BucketName) + "/" + escapeS3Key(dKey)
+		dc, _, derr := m.callGateway(putCtx, sid, writeAcct, bucketReg, "s3", http.MethodPut, dPath, map[string]string{
+			"Content-Type":     "application/gzip",
+			"Content-Encoding": "gzip",
+			"x-amz-acl":        "bucket-owner-full-control",
+		}, dBuf.Bytes())
+		if derr == nil && dc < 400 {
+			m.mu.Lock()
+			m.lastDigestHash[tk] = newHash
+			m.mu.Unlock()
+		}
 	}
 	return nil
 }

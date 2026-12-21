@@ -41,6 +41,126 @@ const SCOPE_OPTIONS = [
   { value: "CLOUDFRONT", label: "CloudFront distributions (Global)" },
 ];
 
+const RULE_PRESETS: Array<{ id: string; label: string; rule: Record<string, unknown> }> = [
+  {
+    id: "common",
+    label: "AWSManagedRulesCommonRuleSet",
+    rule: {
+      Name: "AWS-AWSManagedRulesCommonRuleSet",
+      Priority: 10,
+      OverrideAction: { None: {} },
+      Statement: { ManagedRuleGroupStatement: { VendorName: "AWS", Name: "AWSManagedRulesCommonRuleSet" } },
+      VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: "CommonRuleSet" },
+    },
+  },
+  {
+    id: "sqli-managed",
+    label: "AWSManagedRulesSQLiRuleSet",
+    rule: {
+      Name: "AWS-AWSManagedRulesSQLiRuleSet",
+      Priority: 20,
+      OverrideAction: { None: {} },
+      Statement: { ManagedRuleGroupStatement: { VendorName: "AWS", Name: "AWSManagedRulesSQLiRuleSet" } },
+      VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: "SQLiRuleSet" },
+    },
+  },
+  {
+    id: "rate-limit",
+    label: "Rate-based limit (100 req/5m)",
+    rule: {
+      Name: "RateLimit100",
+      Priority: 30,
+      Action: { Block: {} },
+      Statement: { RateBasedStatement: { Limit: 100, AggregateKeyType: "IP" } },
+      VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: "RateLimit100" },
+    },
+  },
+  {
+    id: "block-admin",
+    label: "Block /admin URI",
+    rule: {
+      Name: "BlockAdminPath",
+      Priority: 40,
+      Action: { Block: {} },
+      Statement: {
+        ByteMatchStatement: {
+          SearchString: btoa("/admin"),
+          FieldToMatch: { UriPath: {} },
+          TextTransformations: [{ Priority: 0, Type: "LOWERCASE" }],
+          PositionalConstraint: "STARTS_WITH",
+        },
+      },
+      VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: "BlockAdminPath" },
+    },
+  },
+  {
+    id: "sqli-body",
+    label: "SQLi Match Body",
+    rule: {
+      Name: "BlockSQLiBody",
+      Priority: 50,
+      Action: { Block: {} },
+      Statement: {
+        SqliMatchStatement: {
+          FieldToMatch: { Body: {} },
+          TextTransformations: [{ Priority: 0, Type: "URL_DECODE" }],
+        },
+      },
+      VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: "BlockSQLiBody" },
+    },
+  },
+];
+
+function SampledRequestsPanel({ webAclArn, wafRegion }: { webAclArn: string; wafRegion: string }) {
+  const [items, setItems] = useState<Array<{ Action?: string; RuleNameWithinRuleGroup?: string; Request?: { ClientIP?: string; Method?: string; URI?: string } }>>([]);
+  const [loading, setLoading] = useState(false);
+  const load = async () => {
+    if (!webAclArn) return;
+    setLoading(true);
+    try {
+      const res = await awsJson<{ SampledRequests?: typeof items }>(
+        "wafv2",
+        "AWSWAF_20190729",
+        "GetSampledRequests",
+        { WebAclArn: webAclArn, MaxItems: 25 },
+        "1.1",
+        wafRegion,
+      );
+      setItems(res.SampledRequests ?? []);
+    } catch {
+      setItems([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+  return (
+    <SpaceBetween size="xs">
+      <Header
+        variant="h3"
+        actions={
+          <Button iconName="refresh" loading={loading} onClick={() => void load()}>
+            Load sampled requests
+          </Button>
+        }
+      >
+        Sampled requests ({items.length})
+      </Header>
+      <Table
+        variant="embedded"
+        items={items}
+        columnDefinitions={[
+          { id: "act", header: "Action", cell: (r) => <StatusIndicator type={r.Action === "BLOCK" ? "error" : "success"}>{r.Action || "—"}</StatusIndicator> },
+          { id: "rule", header: "Rule", cell: (r) => r.RuleNameWithinRuleGroup || "—" },
+          { id: "ip", header: "Client IP", cell: (r) => <span className="aws-mono">{r.Request?.ClientIP || "—"}</span> },
+          { id: "m", header: "Method", cell: (r) => r.Request?.Method || "—" },
+          { id: "uri", header: "URI", cell: (r) => <span className="aws-mono">{r.Request?.URI || "—"}</span> },
+        ]}
+        empty={<Box textAlign="center">No sampled requests loaded yet.</Box>}
+      />
+    </SpaceBetween>
+  );
+}
+
 export function WAFv2Page() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
@@ -162,6 +282,7 @@ export function WAFv2Page() {
   const [aclName, setAclName] = useState("");
   const [aclDesc, setAclDesc] = useState("");
   const [aclDefault, setAclDefault] = useState<"ALLOW" | "BLOCK">("ALLOW");
+  const [aclRulePresets, setAclRulePresets] = useState<string[]>([]);
 
   // Associate resource modal
   const [assocOpen, setAssocOpen] = useState(false);
@@ -280,6 +401,7 @@ export function WAFv2Page() {
             ]}
             empty={<Box textAlign="center">No resources associated with this Web ACL.</Box>}
           />
+          <SampledRequestsPanel webAclArn={selectedAcl.summary.ARN || ""} wafRegion={wafRegion} />
         </SpaceBetween>
       ),
     });
@@ -522,7 +644,9 @@ export function WAFv2Page() {
                 Scope: scope,
                 Description: aclDesc.trim() || undefined,
                 DefaultAction: aclDefault === "BLOCK" ? { Block: {} } : { Allow: {} },
-                Rules: [],
+                Rules: aclRulePresets
+                  .map((id) => RULE_PRESETS.find((p) => p.id === id)?.rule)
+                  .filter(Boolean),
                 VisibilityConfig: {
                   SampledRequestsEnabled: true,
                   CloudWatchMetricsEnabled: true,
@@ -568,6 +692,43 @@ export function WAFv2Page() {
               { value: "BLOCK", label: "Block", description: "Block requests that do not match any rule." },
             ]}
           />
+        </Container>
+        <Container header={<Header variant="h2" description="Add AWS Managed Rules or custom rule presets.">Visual rule builder (optional)</Header>}>
+          <SpaceBetween size="s">
+            <SpaceBetween direction="horizontal" size="xs">
+              {RULE_PRESETS.map((p) => {
+                const added = aclRulePresets.includes(p.id);
+                return (
+                  <Button
+                    key={p.id}
+                    variant={added ? "normal" : "normal"}
+                    disabled={added}
+                    onClick={() => setAclRulePresets((prev) => (prev.includes(p.id) ? prev : [...prev, p.id]))}
+                  >
+                    + {p.label}
+                  </Button>
+                );
+              })}
+            </SpaceBetween>
+            {aclRulePresets.length > 0 && (
+              <Table
+                variant="embedded"
+                items={aclRulePresets.map((id) => RULE_PRESETS.find((p) => p.id === id)!).filter(Boolean)}
+                columnDefinitions={[
+                  { id: "n", header: "Rule", cell: (r) => r.label },
+                  {
+                    id: "rm",
+                    header: "Action",
+                    cell: (r) => (
+                      <Button variant="inline-link" onClick={() => setAclRulePresets((prev) => prev.filter((x) => x !== r.id))}>
+                        Remove
+                      </Button>
+                    ),
+                  },
+                ]}
+              />
+            )}
+          </SpaceBetween>
         </Container>
       </AwsCreatePage>
     );

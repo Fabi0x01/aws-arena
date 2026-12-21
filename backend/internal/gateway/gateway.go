@@ -110,13 +110,15 @@ type Gateway struct {
 	tunnelTokenFn    func(sessionID string) string
 	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
 	accountValidator func(ctx context.Context, sessionID, accountID string) bool
+	athenaAccessCheck func(ctx context.Context, sid, acct, reg, principalARN, dbName, tableName string) (bool, string)
 	postResponseHook      PostResponseHook
 	postResponseHooks     []PostResponseHook
 	postResponseHooksFull []PostResponseHookFull
 	responseTransform     func(ctx context.Context, p *ParsedRequest, sid, accountID string, statusCode int, body []byte) []byte
 
-	mu       sync.RWMutex
-	handlers map[string]ServiceHandler
+	mu         sync.RWMutex
+	handlers   map[string]ServiceHandler
+	kmsAliases map[string]string
 
 	clientMu sync.RWMutex
 	clients  map[string]*http.Client
@@ -311,6 +313,13 @@ func (g *Gateway) SetAccountValidator(fn func(ctx context.Context, sessionID, ac
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.accountValidator = fn
+}
+
+// SetAthenaAccessCheck registers a Lake Formation access evaluator invoked on athena:StartQueryExecution.
+func (g *Gateway) SetAthenaAccessCheck(fn func(ctx context.Context, sid, acct, reg, principalARN, dbName, tableName string) (bool, string)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.athenaAccessCheck = fn
 }
 
 // SetPostResponseHook replaces the legacy single post-response hook slot.
@@ -527,12 +536,33 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for i, resARN := range parsed.ResourceARNs {
-		if parsed.Service == "kms" && resARN != "*" && !strings.HasPrefix(resARN, "arn:") {
-			parsed.ResourceARNs[i] = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", parsed.Region, caller.AccountID, resARN)
+		if parsed.Service == "kms" && resARN != "*" {
+			if !strings.HasPrefix(resARN, "arn:") {
+				if strings.HasPrefix(resARN, "alias/") {
+					if target := g.resolveKMSAlias(sess.ID, caller.AccountID, parsed.Region, resARN); target != "" {
+						parsed.ResourceARNs[i] = target
+					} else {
+						parsed.ResourceARNs[i] = fmt.Sprintf("arn:aws:kms:%s:%s:%s", parsed.Region, caller.AccountID, resARN)
+					}
+				} else {
+					parsed.ResourceARNs[i] = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", parsed.Region, caller.AccountID, resARN)
+				}
+			} else if strings.Contains(resARN, ":alias/") {
+				if target := g.resolveKMSAlias(sess.ID, caller.AccountID, parsed.Region, resARN); target != "" {
+					parsed.ResourceARNs[i] = target
+				}
+			}
 		} else if parsed.Service == "lambda" && resARN != "*" && !strings.HasPrefix(resARN, "arn:") {
 			parsed.ResourceARNs[i] = fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", parsed.Region, caller.AccountID, resARN)
 		} else if strings.Contains(resARN, ":*:") {
 			parsed.ResourceARNs[i] = strings.Replace(resARN, ":*:", ":"+caller.AccountID+":", 1)
+		}
+	}
+	if parsed.Service == "secretsmanager" {
+		for _, resARN := range parsed.ResourceARNs {
+			if base := normalizeSecretsManagerARN(resARN); base != "" && base != resARN {
+				parsed.ResourceARNs = append(parsed.ResourceARNs, base)
+			}
 		}
 	}
 
@@ -718,10 +748,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sw := &statusWriter{
 		ResponseWriter: w,
 		code:           http.StatusOK,
-		capture:        hasFullHooks && shouldCaptureResponseBody(parsed.Service, parsed.Operation),
+		capture:        (hasFullHooks && shouldCaptureResponseBody(parsed.Service, parsed.Operation)) || (parsed.Service == "kms" && isKMSOverlayOp(parsed.Operation)),
 	}
 	defer func() {
 		allowed := sw.code < 400
+		if allowed && parsed.Service == "kms" && isKMSOverlayOp(parsed.Operation) {
+			g.applyKMSPostResponse(r.Context(), sess.ID, caller.AccountID, parsed, sw.buf.Bytes())
+		}
 		errCode := ""
 		if !allowed {
 			errCode = fmt.Sprintf("HTTP_%d", sw.code)
@@ -822,6 +855,27 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.mu.RUnlock()
 	if extraH != nil && extraH.HandleAWS(sw, r, parsed, caller) {
 		return
+	}
+
+	// Optional Lake Formation access check for athena:StartQueryExecution.
+	if parsed.Service == "athena" && parsed.Operation == "StartQueryExecution" && len(body) > 0 {
+		g.mu.RLock()
+		lfCheck := g.athenaAccessCheck
+		g.mu.RUnlock()
+		if lfCheck != nil {
+			var qReq struct {
+				QueryString           string `json:"QueryString"`
+				QueryExecutionContext struct {
+					Database string `json:"Database"`
+				} `json:"QueryExecutionContext"`
+			}
+			if json.Unmarshal(body, &qReq) == nil && strings.TrimSpace(qReq.QueryExecutionContext.Database) != "" {
+				if allowed, reason := lfCheck(r.Context(), sess.ID, caller.AccountID, parsed.Region, caller.PrincipalARN, qReq.QueryExecutionContext.Database, ""); !allowed {
+					writeProtocolError(sw, parsed.Protocol, http.StatusForbidden, "AccessDeniedException", "Insufficient Lake Formation permission(s): "+reason)
+					return
+				}
+			}
+		}
 	}
 
 	// Proxy remaining services (S3 data plane, KMS crypto, etc.) to managed Floci emulator.
@@ -1021,8 +1075,12 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 				var doc iam.PolicyDoc
 				if json.Unmarshal([]byte(body.ResourcePolicy), &doc) == nil {
 					ctx := r.Context()
+					baseARN := normalizeSecretsManagerARN(secARN)
 					return false, func() {
 						_ = g.iamStore.SetResourcePolicy(ctx, sid, secARN, doc)
+						if baseARN != "" && baseARN != secARN {
+							_ = g.iamStore.SetResourcePolicy(ctx, sid, baseARN, doc)
+						}
 						g.eval.Invalidate(sid)
 					}
 				}
@@ -1043,8 +1101,12 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 					secARN = fmt.Sprintf("arn:aws:secretsmanager:%s:%s:secret:%s", p.Region, accountID, body.SecretId)
 				}
 				ctx := r.Context()
+				baseARN := normalizeSecretsManagerARN(secARN)
 				return false, func() {
 					_ = g.iamStore.DeleteResourcePolicy(ctx, sid, secARN)
+					if baseARN != "" && baseARN != secARN {
+						_ = g.iamStore.DeleteResourcePolicy(ctx, sid, baseARN)
+					}
 					g.eval.Invalidate(sid)
 				}
 			}

@@ -179,6 +179,43 @@ func (s *Service) evalGroupQuery(ctx context.Context, sid, acct string, rq *Reso
 	if rq == nil || rq.Query == "" {
 		return []TaggedResource{}
 	}
+	if strings.EqualFold(rq.Type, "CLOUDFORMATION_STACK_1_0") {
+		var parsed struct {
+			StackIdentifier     string   `json:"StackIdentifier"`
+			ResourceTypeFilters []string `json:"ResourceTypeFilters"`
+		}
+		if json.Unmarshal([]byte(rq.Query), &parsed) != nil || strings.TrimSpace(parsed.StackIdentifier) == "" {
+			return []TaggedResource{}
+		}
+		var stackID string
+		_ = s.store.db.ReadDB().QueryRowContext(ctx,
+			`SELECT stack_id FROM cfn_stacks WHERE session_id=? AND account_id=? AND (stack_id=? OR stack_name=?) AND status != 'DELETE_COMPLETE' LIMIT 1`,
+			sid, acct, parsed.StackIdentifier, parsed.StackIdentifier,
+		).Scan(&stackID)
+		if stackID == "" {
+			return []TaggedResource{}
+		}
+		rows, err := s.store.db.ReadDB().QueryContext(ctx,
+			`SELECT physical_id, resource_type FROM cfn_stack_resources WHERE session_id=? AND stack_id=? AND status != 'DELETE_COMPLETE'`,
+			sid, stackID,
+		)
+		if err != nil {
+			return []TaggedResource{}
+		}
+		defer rows.Close()
+		out := make([]TaggedResource, 0)
+		for rows.Next() {
+			var physID, resType string
+			if rows.Scan(&physID, &resType) == nil && physID != "" {
+				out = append(out, TaggedResource{
+					ARN:          physID,
+					ResourceType: resType,
+					AccountID:    acct,
+				})
+			}
+		}
+		return out
+	}
 	var parsed struct {
 		ResourceTypeFilters []string    `json:"ResourceTypeFilters"`
 		TagFilters          []TagFilter `json:"TagFilters"`
@@ -359,14 +396,118 @@ func (s *Service) handleResourceGroups(w http.ResponseWriter, r *http.Request, p
 			return true
 		}
 		matched := s.evalGroupQuery(ctx, caller.SessionID, caller.AccountID, g.ResourceQuery)
-		resources := make([]map[string]any, 0, len(matched))
-		ids := make([]map[string]any, 0, len(matched))
+		seen := map[string]bool{}
+		resources := make([]map[string]any, 0, len(matched)+len(g.ExplicitARNs))
+		ids := make([]map[string]any, 0, len(matched)+len(g.ExplicitARNs))
 		for _, m := range matched {
-			id := map[string]any{"ResourceArn": m.ARN, "ResourceType": "AWS::" + strings.ReplaceAll(strings.ToUpper(m.ResourceType), ":", "::")}
+			if seen[m.ARN] {
+				continue
+			}
+			seen[m.ARN] = true
+			rt := m.ResourceType
+			if !strings.HasPrefix(rt, "AWS::") {
+				rt = "AWS::" + strings.ReplaceAll(strings.ToUpper(rt), ":", "::")
+			}
+			id := map[string]any{"ResourceArn": m.ARN, "ResourceType": rt}
+			ids = append(ids, id)
+			resources = append(resources, map[string]any{"Identifier": id})
+		}
+		for _, arn := range g.ExplicitARNs {
+			if seen[arn] {
+				continue
+			}
+			seen[arn] = true
+			id := map[string]any{"ResourceArn": arn, "ResourceType": "AWS::Resource"}
 			ids = append(ids, id)
 			resources = append(resources, map[string]any{"Identifier": id})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"Resources": resources, "ResourceIdentifiers": ids}, ct)
+		return true
+
+	case r.Method == http.MethodPost && path == "/group-resources":
+		var req struct {
+			Group        string   `json:"Group"`
+			ResourceArns []string `json:"ResourceArns"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, req.Group)
+		if g == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"Message": "Group not found: " + req.Group}, ct)
+			return true
+		}
+		seen := map[string]bool{}
+		for _, existing := range g.ExplicitARNs {
+			seen[existing] = true
+		}
+		succeeded := make([]string, 0, len(req.ResourceArns))
+		for _, arn := range req.ResourceArns {
+			arn = strings.TrimSpace(arn)
+			if arn == "" {
+				continue
+			}
+			if !seen[arn] {
+				seen[arn] = true
+				g.ExplicitARNs = append(g.ExplicitARNs, arn)
+			}
+			succeeded = append(succeeded, arn)
+		}
+		_ = s.store.PutGroup(ctx, caller.SessionID, caller.AccountID, pr.Region, *g)
+		writeJSON(w, http.StatusOK, map[string]any{"Succeeded": succeeded, "Failed": []any{}}, ct)
+		return true
+
+	case r.Method == http.MethodPost && path == "/ungroup-resources":
+		var req struct {
+			Group        string   `json:"Group"`
+			ResourceArns []string `json:"ResourceArns"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, req.Group)
+		if g == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"Message": "Group not found: " + req.Group}, ct)
+			return true
+		}
+		drop := map[string]bool{}
+		for _, arn := range req.ResourceArns {
+			drop[strings.TrimSpace(arn)] = true
+		}
+		kept := make([]string, 0, len(g.ExplicitARNs))
+		for _, existing := range g.ExplicitARNs {
+			if !drop[existing] {
+				kept = append(kept, existing)
+			}
+		}
+		g.ExplicitARNs = kept
+		_ = s.store.PutGroup(ctx, caller.SessionID, caller.AccountID, pr.Region, *g)
+		writeJSON(w, http.StatusOK, map[string]any{"Succeeded": req.ResourceArns, "Failed": []any{}}, ct)
+		return true
+
+	case r.Method == http.MethodPost && path == "/put-group-configuration":
+		var req struct {
+			Group         string           `json:"Group"`
+			Configuration []map[string]any `json:"Configuration"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, req.Group)
+		if g == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"Message": "Group not found: " + req.Group}, ct)
+			return true
+		}
+		g.Configuration = req.Configuration
+		_ = s.store.PutGroup(ctx, caller.SessionID, caller.AccountID, pr.Region, *g)
+		writeJSON(w, http.StatusOK, map[string]any{}, ct)
+		return true
+
+	case r.Method == http.MethodPost && path == "/get-group-configuration":
+		var req struct {
+			Group string `json:"Group"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		g, _ := s.store.GetGroup(ctx, caller.SessionID, caller.AccountID, req.Group)
+		if g == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"Message": "Group not found: " + req.Group}, ct)
+			return true
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"GroupConfiguration": map[string]any{"Configuration": g.Configuration}}, ct)
 		return true
 
 	case r.Method == http.MethodPost && path == "/resources/search":

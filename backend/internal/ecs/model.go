@@ -1,16 +1,34 @@
 package ecs
 
+type CapacityProviderStrategyItem struct {
+	CapacityProvider string `json:"capacityProvider"`
+	Weight           int    `json:"weight,omitempty"`
+	Base             int    `json:"base,omitempty"`
+}
+
+type CapacityProvider struct {
+	CapacityProviderArn string `json:"capacityProviderArn"`
+	Name                string `json:"name"`
+	Status              string `json:"status"`
+	UpdateStatus        string `json:"updateStatus,omitempty"`
+	Tags                []Tag  `json:"tags,omitempty"`
+	AccountID           string `json:"-"`
+	Region              string `json:"-"`
+}
+
 type Cluster struct {
-	ClusterArn                        string `json:"clusterArn"`
-	ClusterName                       string `json:"clusterName"`
-	Status                            string `json:"status"`
-	RegisteredContainerInstancesCount int    `json:"registeredContainerInstancesCount"`
-	RunningTasksCount                 int    `json:"runningTasksCount"`
-	PendingTasksCount                 int    `json:"pendingTasksCount"`
-	ActiveServicesCount               int    `json:"activeServicesCount"`
-	Tags                              []Tag  `json:"tags,omitempty"`
-	AccountID                         string `json:"-"`
-	Region                            string `json:"-"`
+	ClusterArn                        string                         `json:"clusterArn"`
+	ClusterName                       string                         `json:"clusterName"`
+	Status                            string                         `json:"status"`
+	RegisteredContainerInstancesCount int                            `json:"registeredContainerInstancesCount"`
+	RunningTasksCount                 int                            `json:"runningTasksCount"`
+	PendingTasksCount                 int                            `json:"pendingTasksCount"`
+	ActiveServicesCount               int                            `json:"activeServicesCount"`
+	CapacityProviders                 []string                       `json:"capacityProviders,omitempty"`
+	DefaultCapacityProviderStrategy   []CapacityProviderStrategyItem `json:"defaultCapacityProviderStrategy,omitempty"`
+	Tags                              []Tag                          `json:"tags,omitempty"`
+	AccountID                         string                         `json:"-"`
+	Region                            string                         `json:"-"`
 }
 
 type Tag struct {
@@ -119,6 +137,13 @@ type LoadBalancerConfig struct {
 	ContainerPort  int    `json:"containerPort,omitempty"`
 }
 
+type ServiceRegistry struct {
+	RegistryArn   string `json:"registryArn,omitempty"`
+	Port          int    `json:"port,omitempty"`
+	ContainerName string `json:"containerName,omitempty"`
+	ContainerPort int    `json:"containerPort,omitempty"`
+}
+
 type ServiceDef struct {
 	ServiceArn           string               `json:"serviceArn"`
 	ServiceName          string               `json:"serviceName"`
@@ -131,6 +156,7 @@ type ServiceDef struct {
 	Status               string               `json:"status"`
 	NetworkConfiguration NetworkConfiguration `json:"networkConfiguration"`
 	LoadBalancers        []LoadBalancerConfig `json:"loadBalancers,omitempty"`
+	ServiceRegistries    []ServiceRegistry    `json:"serviceRegistries,omitempty"`
 	EnableExecuteCommand bool                 `json:"enableExecuteCommand,omitempty"`
 	Events               []ServiceEvent       `json:"events,omitempty"`
 	Tags                 []Tag                `json:"tags,omitempty"`

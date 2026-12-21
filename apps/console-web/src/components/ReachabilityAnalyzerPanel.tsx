@@ -4,6 +4,7 @@ import Alert from "@cloudscape-design/components/alert";
 import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -48,18 +49,56 @@ function parseNIPXml(xml: string): Array<Record<string, string>> {
   return out;
 }
 
-function parseNIAXml(xml: string): Array<Record<string, string>> {
+type PathHop = {
+  sequenceNumber: number;
+  componentId: string;
+  vpcId: string;
+  subnetId: string;
+  summary: string;
+};
+
+type NIAItem = Record<string, string> & {
+  forwardHops?: PathHop[];
+  returnHops?: PathHop[];
+};
+
+function parsePathHops(el: Element | undefined): PathHop[] {
+  if (!el) return [];
+  const hops: PathHop[] = [];
+  for (let i = 0; i < el.children.length; i++) {
+    const item = el.children[i];
+    if (item.localName !== "item") continue;
+    const compEl = item.getElementsByTagName("component")[0];
+    const vpcEl = item.getElementsByTagName("vpc")[0];
+    const subEl = item.getElementsByTagName("subnet")[0];
+    const detEl = item.getElementsByTagName("additionalDetails")[0];
+    hops.push({
+      sequenceNumber: Number(directChildText(item, "sequenceNumber") || i + 1),
+      componentId: compEl ? directChildText(compEl, "id") : "",
+      vpcId: vpcEl ? directChildText(vpcEl, "id") : "",
+      subnetId: subEl ? directChildText(subEl, "id") : "",
+      summary: detEl ? directChildText(detEl, "additionalDetailType") : "",
+    });
+  }
+  return hops.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
+}
+
+function parseNIAXml(xml: string): NIAItem[] {
   const doc = new DOMParser().parseFromString(xml, "application/xml");
   const setEl = doc.getElementsByTagName("networkInsightsAnalysisSet")[0];
   if (!setEl) return [];
-  const out: Array<Record<string, string>> = [];
+  const out: NIAItem[] = [];
   for (let i = 0; i < setEl.children.length; i++) {
     const item = setEl.children[i];
     if (item.localName !== "item") continue;
     let explanationCode = "";
     let componentId = "";
+    let forwardEl: Element | undefined;
+    let returnEl: Element | undefined;
     for (let j = 0; j < item.children.length; j++) {
       const child = item.children[j];
+      if (child.localName === "forwardPathComponentSet") forwardEl = child;
+      if (child.localName === "returnPathComponentSet") returnEl = child;
       if (child.localName === "explanationSet") {
         const expItem = child.getElementsByTagName("item")[0];
         if (expItem) {
@@ -67,7 +106,6 @@ function parseNIAXml(xml: string): Array<Record<string, string>> {
           const compEl = expItem.getElementsByTagName("component")[0];
           if (compEl) componentId = directChildText(compEl, "id");
         }
-        break;
       }
     }
     out.push({
@@ -77,6 +115,8 @@ function parseNIAXml(xml: string): Array<Record<string, string>> {
       networkPathFound: directChildText(item, "networkPathFound"),
       explanationCode: explanationCode || directChildText(item, "explanationCode"),
       componentId,
+      forwardHops: parsePathHops(forwardEl),
+      returnHops: parsePathHops(returnEl),
     });
   }
   return out;
@@ -251,7 +291,7 @@ export function ReachabilityAnalyzerPanel() {
     tableLabel: "Reachability Analyzer paths",
   });
 
-  const analysesCol = useAwsCollection<Record<string, string>>({
+  const analysesCol = useAwsCollection<NIAItem>({
     items: analysesQ.data ?? [],
     columnDefinitions: analysisColumns,
     trackBy: (a) => a.networkInsightsAnalysisId || "",
@@ -301,6 +341,51 @@ export function ReachabilityAnalyzerPanel() {
         {...analysesCol.tableProps}
         header={<Header variant="h2" counter={analysesCol.headerCounter}>Analyses</Header>}
       />
+
+      {analysesCol.selectedItems[0] && (
+        <Container
+          header={
+            <Header
+              variant="h2"
+              description={`Analysis ${analysesCol.selectedItems[0].networkInsightsAnalysisId} · Path ${analysesCol.selectedItems[0].networkInsightsPathId}`}
+            >
+              Hop-by-hop path visualization
+            </Header>
+          }
+        >
+          <SpaceBetween size="m">
+            {([
+              ["Forward path", analysesCol.selectedItems[0].forwardHops ?? []],
+              ["Return path", analysesCol.selectedItems[0].returnHops ?? []],
+            ] as const).map(([label, hops]) => (
+              <SpaceBetween key={label} size="xs">
+                <Box variant="awsui-key-label">{label}</Box>
+                {hops.length === 0 ? (
+                  <Box color="text-body-secondary">No hops recorded for this direction.</Box>
+                ) : (
+                  <SpaceBetween direction="horizontal" size="xs">
+                    {hops.map((hop, idx) => (
+                      <SpaceBetween key={`${label}-${hop.sequenceNumber}-${idx}`} direction="horizontal" size="xs" alignItems="center">
+                        <Box padding={{ horizontal: "s", vertical: "xs" }} variant="div">
+                          <div style={{ border: "1px solid #d5dbdb", borderRadius: 6, padding: "6px 10px", background: "#fff" }}>
+                            <SpaceBetween size="xxxs">
+                              <StatusIndicator type={analysesCol.selectedItems[0]?.componentId === hop.componentId ? "error" : "success"}>
+                                <strong>{hop.componentId || `Hop ${hop.sequenceNumber}`}</strong>
+                              </StatusIndicator>
+                              <Box fontSize="body-s" color="text-body-secondary">{hop.summary || hop.subnetId || hop.vpcId || "—"}</Box>
+                            </SpaceBetween>
+                          </div>
+                        </Box>
+                        {idx < hops.length - 1 && <Box color="text-body-secondary">→</Box>}
+                      </SpaceBetween>
+                    ))}
+                  </SpaceBetween>
+                )}
+              </SpaceBetween>
+            ))}
+          </SpaceBetween>
+        </Container>
+      )}
 
       <Alert type="info">
         Stateless return-path NACL checks validate ephemeral ports (1024–65535) automatically.

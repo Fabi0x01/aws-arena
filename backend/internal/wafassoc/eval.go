@@ -86,7 +86,24 @@ type TextTransformation struct {
 	Type     string `json:"Type"`
 }
 
+type ForwardedIPConfig struct {
+	HeaderName       string `json:"HeaderName"`
+	Position         string `json:"Position"`         // FIRST | LAST
+	FallbackBehavior string `json:"FallbackBehavior"` // MATCH | NO_MATCH
+}
+
 type IPSetReferenceStatement struct {
+	ARN                    string             `json:"ARN"`
+	IPSetForwardedIPConfig *ForwardedIPConfig `json:"IPSetForwardedIPConfig,omitempty"`
+}
+
+type RegexPatternSetReferenceStatement struct {
+	ARN                 string               `json:"ARN"`
+	FieldToMatch        FieldToMatch         `json:"FieldToMatch"`
+	TextTransformations []TextTransformation `json:"TextTransformations"`
+}
+
+type RuleGroupReferenceStatement struct {
 	ARN string `json:"ARN"`
 }
 
@@ -121,9 +138,10 @@ type XssMatchStatement struct {
 }
 
 type RateBasedStatement struct {
-	Limit               int64      `json:"Limit"`
-	EvaluationWindowSec int64      `json:"EvaluationWindowSec"`
-	ScopeDownStatement  *Statement `json:"ScopeDownStatement"`
+	Limit               int64              `json:"Limit"`
+	EvaluationWindowSec int64              `json:"EvaluationWindowSec"`
+	ScopeDownStatement  *Statement         `json:"ScopeDownStatement"`
+	ForwardedIPConfig   *ForwardedIPConfig `json:"ForwardedIPConfig,omitempty"`
 }
 
 type AndStatement struct {
@@ -146,9 +164,11 @@ type Statement struct {
 	SqliMatchStatement        *SqliMatchStatement        `json:"SqliMatchStatement"`
 	XssMatchStatement         *XssMatchStatement         `json:"XssMatchStatement"`
 	RateBasedStatement        *RateBasedStatement        `json:"RateBasedStatement"`
-	ManagedRuleGroupStatement *ManagedRuleGroupStatement `json:"ManagedRuleGroupStatement"`
-	GeoMatchStatement         *GeoMatchStatement         `json:"GeoMatchStatement"`
-	AndStatement              *AndStatement              `json:"AndStatement"`
+	ManagedRuleGroupStatement         *ManagedRuleGroupStatement         `json:"ManagedRuleGroupStatement"`
+	GeoMatchStatement                 *GeoMatchStatement                 `json:"GeoMatchStatement"`
+	RegexPatternSetReferenceStatement *RegexPatternSetReferenceStatement `json:"RegexPatternSetReferenceStatement"`
+	RuleGroupReferenceStatement       *RuleGroupReferenceStatement       `json:"RuleGroupReferenceStatement"`
+	AndStatement                      *AndStatement                      `json:"AndStatement"`
 	OrStatement               *OrStatement               `json:"OrStatement"`
 	NotStatement              *NotStatement              `json:"NotStatement"`
 }
@@ -533,34 +553,65 @@ func (s *Service) EvaluateRequestForAccount(ctx context.Context, sessionID, acco
 		if rule.Action != nil {
 			if rule.Action.Allow != nil {
 				s.recordSample(sessionID, assoc.WebACLARN, rule.Name, "ALLOW", clientIP, r)
+				s.emitEvalMetric(sessionID, assoc.AccountID, assoc.Region, acl.Name, rule.Name, "ALLOW")
 				return false, 0, nil, ""
 			}
 			if rule.Action.Block != nil {
 				s.recordSample(sessionID, assoc.WebACLARN, rule.Name, "BLOCK", clientIP, r)
+				s.emitEvalMetric(sessionID, assoc.AccountID, assoc.Region, acl.Name, rule.Name, "BLOCK")
 				st, hdrs, rb := buildBlockResponse(rule.Action.Block.CustomResponse, acl.CustomResponseBodies)
 				return true, st, hdrs, rb
 			}
 			s.recordSample(sessionID, assoc.WebACLARN, rule.Name, "COUNT", clientIP, r)
+			s.emitEvalMetric(sessionID, assoc.AccountID, assoc.Region, acl.Name, rule.Name, "COUNT")
 			// Count action falls through to next rule.
 			continue
 		}
 		if rule.Statement.ManagedRuleGroupStatement != nil {
 			if rule.OverrideAction != nil && rule.OverrideAction.Count != nil {
 				s.recordSample(sessionID, assoc.WebACLARN, rule.Name, "COUNT", clientIP, r)
+				s.emitEvalMetric(sessionID, assoc.AccountID, assoc.Region, acl.Name, rule.Name, "COUNT")
 				continue
 			}
 			s.recordSample(sessionID, assoc.WebACLARN, rule.Name, "BLOCK", clientIP, r)
+			s.emitEvalMetric(sessionID, assoc.AccountID, assoc.Region, acl.Name, rule.Name, "BLOCK")
 			st, hdrs, rb := buildBlockResponse(nil, acl.CustomResponseBodies)
 			return true, st, hdrs, rb
 		}
 	}
 	if acl.DefaultAction.Block != nil {
 		s.recordSample(sessionID, assoc.WebACLARN, "Default_Action", "BLOCK", clientIP, r)
+		s.emitEvalMetric(sessionID, assoc.AccountID, assoc.Region, acl.Name, "Default_Action", "BLOCK")
 		st, hdrs, rb := buildBlockResponse(acl.DefaultAction.Block.CustomResponse, acl.CustomResponseBodies)
 		return true, st, hdrs, rb
 	}
 	s.recordSample(sessionID, assoc.WebACLARN, "Default_Action", "ALLOW", clientIP, r)
+	s.emitEvalMetric(sessionID, assoc.AccountID, assoc.Region, acl.Name, "Default_Action", "ALLOW")
 	return false, 0, nil, ""
+}
+
+func (s *Service) emitEvalMetric(sid, acct, reg, webACLName, ruleName, action string) {
+	s.cacheMu.RLock()
+	fn := s.onEvaluate
+	s.cacheMu.RUnlock()
+	if fn != nil {
+		fn(sid, acct, reg, webACLName, ruleName, action)
+	}
+}
+
+func resolveClientIP(r *http.Request, fallback string, cfg *ForwardedIPConfig) string {
+	if cfg == nil || strings.TrimSpace(cfg.HeaderName) == "" || r == nil {
+		return fallback
+	}
+	raw := strings.TrimSpace(r.Header.Get(cfg.HeaderName))
+	if raw == "" {
+		return fallback
+	}
+	parts := strings.Split(raw, ",")
+	if strings.EqualFold(cfg.Position, "LAST") {
+		return strings.TrimSpace(parts[len(parts)-1])
+	}
+	return strings.TrimSpace(parts[0])
 }
 
 func isForbiddenWAFResponseHeader(k string) bool {
@@ -622,7 +673,12 @@ func (s *Service) evalStatement(rateScope, ruleName string, st *Statement, r *ht
 	}
 	switch {
 	case st.IPSetReferenceStatement != nil:
-		return evalIPSet(st.IPSetReferenceStatement.ARN, clientIP, ipSets), nil
+		ip := resolveClientIP(r, clientIP, st.IPSetReferenceStatement.IPSetForwardedIPConfig)
+		return evalIPSet(st.IPSetReferenceStatement.ARN, ip, ipSets), nil
+	case st.RegexPatternSetReferenceStatement != nil:
+		return s.evalRegexPatternSet(rateScope, st.RegexPatternSetReferenceStatement, r, body)
+	case st.RuleGroupReferenceStatement != nil:
+		return s.evalRuleGroupRef(rateScope, st.RuleGroupReferenceStatement, r, body, clientIP, ipSets)
 	case st.ByteMatchStatement != nil:
 		return s.evalByteMatch(st.ByteMatchStatement, r, body)
 	case st.RegexMatchStatement != nil:
@@ -645,7 +701,8 @@ func (s *Service) evalStatement(rateScope, ruleName string, st *Statement, r *ht
 				return false, err
 			}
 		}
-		return s.evalRateLimit(rateScope, ruleName, clientIP, rb.Limit, rb.EvaluationWindowSec), nil
+		ip := resolveClientIP(r, clientIP, rb.ForwardedIPConfig)
+		return s.evalRateLimit(rateScope, ruleName, ip, rb.Limit, rb.EvaluationWindowSec), nil
 	case st.AndStatement != nil:
 		if len(st.AndStatement.Statements) == 0 {
 			return false, nil
@@ -737,11 +794,72 @@ func extractField(ftm FieldToMatch, r *http.Request, body []byte) string {
 		return ""
 	case ftm.Body != nil:
 		return string(body)
+	case ftm.JsonBody != nil:
+		return string(body)
+	case ftm.Cookies != nil:
+		return r.Header.Get("Cookie")
+	case ftm.Headers != nil:
+		var b strings.Builder
+		for k, vs := range r.Header {
+			for _, v := range vs {
+				b.WriteString(strings.ToLower(k))
+				b.WriteString(": ")
+				b.WriteString(v)
+				b.WriteByte('\n')
+			}
+		}
+		return b.String()
 	case ftm.Method != nil:
 		return r.Method
 	default:
 		return ""
 	}
+}
+
+func (s *Service) evalRegexPatternSet(rateScope string, stmt *RegexPatternSetReferenceStatement, r *http.Request, body []byte) (bool, error) {
+	if s.ec2Store == nil || stmt == nil || stmt.ARN == "" {
+		return false, nil
+	}
+	sid, _, _ := strings.Cut(rateScope, "|")
+	var set RegexPatternSet
+	if ok, _ := s.ec2Store.Get(context.Background(), sid, regexSetKind, stmt.ARN, &set); !ok {
+		return false, nil
+	}
+	val := applyTextTransforms(extractField(stmt.FieldToMatch, r, body), stmt.TextTransformations)
+	for _, pat := range set.RegularExpressionList {
+		if pat.RegexString == "" {
+			continue
+		}
+		re, err := s.compileRegex(pat.RegexString)
+		if err != nil {
+			continue
+		}
+		if re.MatchString(val) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Service) evalRuleGroupRef(rateScope string, stmt *RuleGroupReferenceStatement, r *http.Request, body []byte, clientIP string, ipSets map[string]*IPSetData) (bool, error) {
+	if s.ec2Store == nil || stmt == nil || stmt.ARN == "" {
+		return false, nil
+	}
+	sid, _, _ := strings.Cut(rateScope, "|")
+	var rg RuleGroupRecord
+	if ok, _ := s.ec2Store.Get(context.Background(), sid, ruleGroupKind, stmt.ARN, &rg); !ok {
+		return false, nil
+	}
+	for i := range rg.Rules {
+		matched, err := s.evalStatement(rateScope, rg.Rules[i].Name, &rg.Rules[i].Statement, r, body, clientIP, ipSets)
+		if err != nil {
+			continue
+		}
+		if matched {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func applyTextTransforms(val string, transforms []TextTransformation) string {

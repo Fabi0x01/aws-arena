@@ -348,3 +348,73 @@ func TestBillingSnakeCaseEstimatorAndCrossAccountBudgetIsolation(t *testing.T) {
 		t.Fatalf("expected 404 NotFoundException on missing UpdateBudget, got %d %+v", code, resp)
 	}
 }
+
+func TestBillingCEFiltersAnomaliesAndSubscribers(t *testing.T) {
+	st, err := db.Open(filepath.Join(t.TempDir(), "bill_b10.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sid, acct := "s-bill-b10", "111111111111"
+	seedBillingFixture(t, st, sid, acct, "us-east-1")
+	svc := NewService(st, NewEstimator(st))
+	caller := &sts.CallerIdentity{SessionID: sid, AccountID: acct, IsRoot: true}
+
+	// Filter strictly by SERVICE=EC2.
+	code, resp := invokeJSON(t, svc, "ce", "AWSInsightsIndexService.GetCostAndUsage", map[string]any{
+		"TimePeriod":  map[string]string{"Start": "2026-12-01", "End": "2026-12-31"},
+		"Granularity": "MONTHLY",
+		"Metrics":     []string{"UnblendedCost"},
+		"GroupBy":     []map[string]string{{"Type": "DIMENSION", "Key": "SERVICE"}},
+		"Filter": map[string]any{
+			"Dimensions": map[string]any{"Key": "SERVICE", "Values": []string{"EC2"}},
+		},
+	}, caller, "us-east-1")
+	if code != 200 {
+		t.Fatalf("GetCostAndUsage filtered: %d %+v", code, resp)
+	}
+	groups := resp["ResultsByTime"].([]any)[0].(map[string]any)["Groups"].([]any)
+	if len(groups) != 1 || groups[0].(map[string]any)["Keys"].([]any)[0].(string) != "Amazon EC2" {
+		t.Fatalf("expected only Amazon EC2 after filter, got %+v", groups)
+	}
+
+	// Anomaly monitor + subscription + GetAnomalies.
+	code, mon := invokeJSON(t, svc, "ce", "AWSInsightsIndexService.CreateAnomalyMonitor", map[string]any{
+		"AnomalyMonitor": map[string]any{"MonitorName": "svc-mon", "MonitorType": "DIMENSIONAL", "MonitorDimension": "SERVICE"},
+	}, caller, "us-east-1")
+	if code != 200 || mon["MonitorArn"] == nil {
+		t.Fatalf("CreateAnomalyMonitor: %d %+v", code, mon)
+	}
+	monARN := mon["MonitorArn"].(string)
+	if code, mons := invokeJSON(t, svc, "ce", "AWSInsightsIndexService.GetAnomalyMonitors", map[string]any{}, caller, "us-east-1"); code != 200 || len(mons["AnomalyMonitors"].([]any)) != 1 {
+		t.Fatalf("GetAnomalyMonitors: %d %+v", code, mons)
+	}
+	if code, anoms := invokeJSON(t, svc, "ce", "AWSInsightsIndexService.GetAnomalies", map[string]any{"MonitorArn": monARN}, caller, "us-east-1"); code != 200 || len(anoms["Anomalies"].([]any)) == 0 {
+		t.Fatalf("expected real anomalies for seeded spend > $25, got %d %+v", code, anoms)
+	}
+	if code, _ := invokeJSON(t, svc, "ce", "AWSInsightsIndexService.DeleteAnomalyMonitor", map[string]any{"MonitorArn": monARN}, caller, "us-east-1"); code != 200 {
+		t.Fatalf("DeleteAnomalyMonitor: %d", code)
+	}
+
+	// Budget notification + DescribeSubscribersForNotification.
+	_, _ = invokeJSON(t, svc, "budgets", "AWSBudgetServiceGateway.CreateBudget", map[string]any{
+		"AccountId": acct,
+		"Budget":    map[string]any{"BudgetName": "SubBud", "BudgetType": "COST", "TimeUnit": "MONTHLY", "BudgetLimit": map[string]string{"Amount": "100.00", "Unit": "USD"}},
+	}, caller, "us-east-1")
+	notif := map[string]any{"NotificationType": "ACTUAL", "ComparisonOperator": "GREATER_THAN", "Threshold": 80.0, "ThresholdType": "PERCENTAGE"}
+	_, _ = invokeJSON(t, svc, "budgets", "AWSBudgetServiceGateway.CreateNotification", map[string]any{
+		"AccountId":    acct,
+		"BudgetName":   "SubBud",
+		"Notification": notif,
+		"Subscribers":  []map[string]string{{"SubscriptionType": "EMAIL", "Address": "ops@arena.local"}},
+	}, caller, "us-east-1")
+	code, subResp := invokeJSON(t, svc, "budgets", "AWSBudgetServiceGateway.DescribeSubscribersForNotification", map[string]any{
+		"AccountId":    acct,
+		"BudgetName":   "SubBud",
+		"Notification": notif,
+	}, caller, "us-east-1")
+	if code != 200 || len(subResp["Subscribers"].([]any)) != 1 {
+		t.Fatalf("DescribeSubscribersForNotification unexpected: %d %+v", code, subResp)
+	}
+}

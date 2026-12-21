@@ -60,7 +60,7 @@ func TestCloudMapEndToEndAndDNS(t *testing.T) {
 	}
 
 	recs := svc.DNSRecordsForVPC(ctx, "s1", "123456789012", "vpc-1")
-	var hasA, hasSRV bool
+	var hasA, hasSRV, hasInstA bool
 	for _, r := range recs {
 		if r.Name == "api.local.internal" && r.Type == "A" && len(r.Values) == 1 && r.Values[0] == "10.0.1.25" {
 			hasA = true
@@ -68,9 +68,30 @@ func TestCloudMapEndToEndAndDNS(t *testing.T) {
 		if r.Name == "api.local.internal" && r.Type == "SRV" && len(r.Values) == 1 {
 			hasSRV = true
 		}
+		if r.Name == "i-1.api.local.internal" && r.Type == "A" && len(r.Values) == 1 && r.Values[0] == "10.0.1.25" {
+			hasInstA = true
+		}
 	}
-	if !hasA || !hasSRV {
-		t.Fatalf("expected A and SRV records, got %+v", recs)
+	if !hasA || !hasSRV || !hasInstA {
+		t.Fatalf("expected A, SRV, and per-instance A records, got %+v", recs)
+	}
+
+	// Mark instance UNHEALTHY -> excluded from HEALTHY discovery and DNS
+	call("UpdateInstanceCustomHealthStatus", map[string]any{"ServiceId": svID, "InstanceId": "i-1", "Status": "UNHEALTHY"})
+	hs := call("GetInstancesHealthStatus", map[string]any{"ServiceId": svID})
+	if hs["Status"].(map[string]any)["i-1"] != "UNHEALTHY" {
+		t.Fatalf("expected UNHEALTHY status, got %+v", hs)
+	}
+	discHealthy := call("DiscoverInstances", map[string]any{"NamespaceName": "local.internal", "ServiceName": "api", "HealthStatus": "HEALTHY"})
+	if len(discHealthy["Instances"].([]any)) != 0 {
+		t.Fatalf("expected 0 healthy instances, got %+v", discHealthy)
+	}
+	discUnhealthy := call("DiscoverInstances", map[string]any{"NamespaceName": "local.internal", "ServiceName": "api", "HealthStatus": "UNHEALTHY"})
+	if len(discUnhealthy["Instances"].([]any)) != 1 {
+		t.Fatalf("expected 1 unhealthy instance, got %+v", discUnhealthy)
+	}
+	if len(svc.DNSRecordsForVPC(ctx, "s1", "123456789012", "vpc-1")) != 0 {
+		t.Fatalf("expected unhealthy instance excluded from DNS")
 	}
 
 	call("DeregisterInstance", map[string]any{"ServiceId": svID, "InstanceId": "i-1"})

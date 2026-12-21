@@ -56,3 +56,35 @@ func TestB4ManagedRuleGroupsGeoAndSampledRequests(t *testing.T) {
 	}
 	_ = bytes.NewReader(nil)
 }
+
+func TestT52WAFFieldsForwardedIPAndMetrics(t *testing.T) {
+	svc := NewService(nil)
+	req := httptest.NewRequest(http.MethodPost, "/api", nil)
+	req.Header.Set("Cookie", "session=evil_tok")
+	req.Header.Set("X-Custom-Header", "probe")
+	req.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+
+	if got := extractField(FieldToMatch{JsonBody: &EmptyStruct{}}, req, []byte(`{"q":"hello"}`)); got != `{"q":"hello"}` {
+		t.Fatalf("unexpected JsonBody: %q", got)
+	}
+	if got := extractField(FieldToMatch{Cookies: &EmptyStruct{}}, req, nil); !strings.Contains(got, "evil_tok") {
+		t.Fatalf("unexpected Cookies: %q", got)
+	}
+	if got := extractField(FieldToMatch{Headers: &EmptyStruct{}}, req, nil); !strings.Contains(got, "x-custom-header: probe") {
+		t.Fatalf("unexpected Headers: %q", got)
+	}
+	if ip := resolveClientIP(req, "127.0.0.1", &ForwardedIPConfig{HeaderName: "X-Forwarded-For", Position: "FIRST"}); ip != "203.0.113.9" {
+		t.Fatalf("expected FIRST XFF 203.0.113.9, got %s", ip)
+	}
+	if ip := resolveClientIP(req, "127.0.0.1", &ForwardedIPConfig{HeaderName: "X-Forwarded-For", Position: "LAST"}); ip != "10.0.0.1" {
+		t.Fatalf("expected LAST XFF 10.0.0.1, got %s", ip)
+	}
+	gotMetric := ""
+	svc.SetOnEvaluate(func(_, _, _, acl, rule, act string) {
+		gotMetric = acl + "|" + rule + "|" + act
+	})
+	svc.emitEvalMetric("s1", "111111111111", "us-east-1", "edge-acl", "r1", "BLOCK")
+	if gotMetric != "edge-acl|r1|BLOCK" {
+		t.Fatalf("expected metric callback edge-acl|r1|BLOCK, got %q", gotMetric)
+	}
+}

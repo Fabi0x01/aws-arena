@@ -87,6 +87,9 @@ export function RAMPage() {
   const [name, setName] = useState("");
   const [resourceArn, setResourceArn] = useState("");
   const [principal, setPrincipal] = useState("");
+  const [editShare, setEditShare] = useState<ShareRow | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editAllowExt, setEditAllowExt] = useState("true");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -95,15 +98,22 @@ export function RAMPage() {
     setSplitPanel({
       header: `Resource share: ${s.name}`,
       content: (
-        <KeyValuePairs
-          columns={2}
-          items={[
-            { label: "Share name", value: s.name },
-            { label: "Status", value: <StatusIndicator type="success">{s.status}</StatusIndicator> },
-            { label: "Owner account", value: <AwsCopyableValue value={s.owningAccountId} copyLabel="Owner account ID" /> },
-            { label: "Share ARN", value: <AwsCopyableValue value={s.resourceShareArn} copyLabel="Share ARN" /> },
-          ]}
-        />
+        <SpaceBetween size="m">
+          <KeyValuePairs
+            columns={2}
+            items={[
+              { label: "Share name", value: s.name },
+              { label: "Status", value: <StatusIndicator type="success">{s.status}</StatusIndicator> },
+              { label: "Owner account", value: <AwsCopyableValue value={s.owningAccountId} copyLabel="Owner account ID" /> },
+              { label: "Share ARN", value: <AwsCopyableValue value={s.resourceShareArn} copyLabel="Share ARN" /> },
+            ]}
+          />
+          <SpaceBetween direction="horizontal" size="xs">
+            <Button onClick={() => { setEditShare(s); setEditName(s.name); setEditAllowExt("true"); }}>
+              Edit resource share
+            </Button>
+          </SpaceBetween>
+        </SpaceBetween>
       ),
     });
   }, [col.selectedItems, setSplitPanel, clearSplitPanel]);
@@ -230,6 +240,56 @@ export function RAMPage() {
           }
         }}
       />
+
+      <Modal
+        visible={editShare !== null}
+        onDismiss={() => setEditShare(null)}
+        header={`Edit resource share ${editShare?.name || ""}`}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setEditShare(null)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={async () => {
+                  if (!editShare) return;
+                  setBusy(true);
+                  try {
+                    await awsRest("ram", "UpdateResourceShare", "POST", "/updateresourceshare", {
+                      body: {
+                        resourceShareArn: editShare.resourceShareArn,
+                        name: editName.trim() || editShare.name,
+                        allowExternalPrincipals: editAllowExt === "true",
+                      },
+                      region: activeRegion,
+                      parseJson: true,
+                    });
+                    notifySuccess(`Updated ${editName.trim() || editShare.name}`);
+                    setEditShare(null);
+                    qc.invalidateQueries({ queryKey: ["ram"] });
+                  } catch (e) {
+                    notifyError("Update share failed", e instanceof Error ? e.message : String(e));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Save
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Share name">
+            <Input value={editName} onChange={({ detail }) => setEditName(detail.value)} />
+          </FormField>
+          <FormField label="Allow external principals">
+            <Input value={editAllowExt} onChange={({ detail }) => setEditAllowExt(detail.value)} placeholder="true or false" />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
     </SpaceBetween>
   );
 }

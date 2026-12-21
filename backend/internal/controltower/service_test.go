@@ -194,3 +194,50 @@ func TestControlTowerLandingZonePreventiveAndDetectiveGuardrails(t *testing.T) {
 		t.Fatalf("expected us-east-1 denied under EU Landing Zone, got %+v", dec)
 	}
 }
+
+func TestControlTowerBaselinesAndOperations(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "ct_b10.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer d.Close()
+
+	iamStore := iam.NewStore(d)
+	eval := iam.NewEvaluator(iamStore)
+	orgsSvc := orgs.NewService(orgs.NewStore(d), eval)
+	ct := NewService(d, orgsSvc, ec2cp.NewStore(d))
+
+	ctx := context.Background()
+	sid, mgmt := "s-ct-b10", "111111111111"
+	lz, _, err := ct.CreateLandingZone(ctx, sid, mgmt, []string{"us-east-1"})
+	if err != nil {
+		t.Fatalf("CreateLandingZone: %v", err)
+	}
+
+	baselines := BuiltInBaselines("us-east-1")
+	if len(baselines) < 2 {
+		t.Fatalf("expected >=2 built-in baselines, got %d", len(baselines))
+	}
+	eb, opID, err := ct.EnableBaseline(ctx, sid, mgmt, "us-east-1", baselines[0].Arn, "4.0", lz.SandboxOU)
+	if err != nil || eb.Status != "SUCCEEDED" {
+		t.Fatalf("EnableBaseline: %+v err=%v", eb, err)
+	}
+	op, err := ct.GetControlOperation(ctx, sid, opID)
+	if err != nil || op == nil || op.OperationType != "ENABLE_BASELINE" || op.Status != "SUCCEEDED" {
+		t.Fatalf("GetControlOperation: %+v err=%v", op, err)
+	}
+	list, _ := ct.ListEnabledBaselines(ctx, sid)
+	if len(list) != 1 {
+		t.Fatalf("expected 1 enabled baseline, got %d", len(list))
+	}
+	disOpID, err := ct.DisableBaseline(ctx, sid, mgmt, eb.Arn)
+	if err != nil {
+		t.Fatalf("DisableBaseline: %v", err)
+	}
+	if op2, _ := ct.GetControlOperation(ctx, sid, disOpID); op2 == nil || op2.OperationType != "DISABLE_BASELINE" {
+		t.Fatalf("unexpected disable op: %+v", op2)
+	}
+	if after, _ := ct.ListEnabledBaselines(ctx, sid); len(after) != 0 {
+		t.Fatalf("expected 0 enabled baselines after disable, got %d", len(after))
+	}
+}

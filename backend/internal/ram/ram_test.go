@@ -164,4 +164,32 @@ func TestRAMShareAccountOUAndOrgResolution(t *testing.T) {
 	if code != http.StatusForbidden {
 		t.Fatalf("expected 403 when memberA associates mgmt resource, got %d %+v", code, errResp)
 	}
+
+	// 7. T54: UpdateResourceShare, ListPrincipals, ListResources, GetResourcePolicies & external principal guard.
+	newName := "sub-share-renamed"
+	allowFalse := false
+	code, upd := callRAM(t, svc, http.MethodPost, "/updateresourceshare", map[string]any{
+		"resourceShareArn":        shareARN,
+		"name":                    newName,
+		"allowExternalPrincipals": allowFalse,
+	}, caller)
+	if code != 200 || upd["resourceShare"].(map[string]any)["name"] != newName {
+		t.Fatalf("UpdateResourceShare failed: %d %+v", code, upd)
+	}
+	code, extErr := callRAM(t, svc, http.MethodPost, "/associateresourceshare", map[string]any{
+		"resourceShareArn": shareARN,
+		"principals":       []string{"999999999999"},
+	}, caller)
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting external principal when allowExternalPrincipals=false, got %d %+v", code, extErr)
+	}
+	if lpCode, lp := callRAM(t, svc, http.MethodPost, "/listprincipals", map[string]any{}, caller); lpCode != 200 || len(lp["principals"].([]any)) == 0 {
+		t.Fatalf("ListPrincipals failed: %d %+v", lpCode, lp)
+	}
+	if lrCode, lr := callRAM(t, svc, http.MethodPost, "/listresources", map[string]any{}, caller); lrCode != 200 || len(lr["resources"].([]any)) == 0 {
+		t.Fatalf("ListResources failed: %d %+v", lrCode, lr)
+	}
+	if gpCode, gp := callRAM(t, svc, http.MethodPost, "/getresourcepolicies", map[string]any{"resourceArns": []string{subARN}}, caller); gpCode != 200 || len(gp["policies"].([]any)) != 1 {
+		t.Fatalf("GetResourcePolicies failed: %d %+v", gpCode, gp)
+	}
 }

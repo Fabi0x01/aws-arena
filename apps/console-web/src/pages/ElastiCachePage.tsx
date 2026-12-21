@@ -166,9 +166,18 @@ function ReplicationGroupsView() {
                 <ButtonDropdown
                   disabled={col.selectedItems.length === 0 || busy}
                   onItemClick={({ detail }) => {
+                    if (detail.id === "failover" && col.selectedItems.length === 1 && col.selectedItems[0].ReplicationGroupId) {
+                      const rgid = col.selectedItems[0].ReplicationGroupId;
+                      void run(`Triggered failover on ${rgid}`, () =>
+                        awsQuery("elasticache", "TestFailover", { ReplicationGroupId: rgid }, activeRegion),
+                      );
+                    }
                     if (detail.id === "delete") setDeleteTargets([...col.selectedItems]);
                   }}
-                  items={[{ id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" }]}
+                  items={[
+                    { id: "failover", text: "Test failover", disabled: col.selectedItems.length !== 1 },
+                    { id: "delete", text: col.selectedItems.length > 1 ? `Delete (${col.selectedItems.length})` : "Delete" },
+                  ]}
                 >
                   Actions
                 </ButtonDropdown>

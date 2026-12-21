@@ -133,6 +133,10 @@ func ListTyped[T any](ctx context.Context, s *Store, sid, acct, kind string) ([]
 				v.AccountID, v.Region = a, r
 			case *Addon:
 				v.AccountID, v.Region = a, r
+			case *FargateProfile:
+				v.AccountID, v.Region = a, r
+			case *PodIdentityAssociation:
+				v.AccountID, v.Region = a, r
 			}
 			out = append(out, item)
 		}
@@ -170,6 +174,10 @@ func (s *Store) Get(ctx context.Context, sid, acct, reg, kind, id string, out an
 	case *AssociatedAccessPolicy:
 		v.AccountID, v.Region = a, r
 	case *Addon:
+		v.AccountID, v.Region = a, r
+	case *FargateProfile:
+		v.AccountID, v.Region = a, r
+	case *PodIdentityAssociation:
 		v.AccountID, v.Region = a, r
 	}
 	return true, nil

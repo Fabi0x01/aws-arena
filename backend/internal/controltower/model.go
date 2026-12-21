@@ -41,3 +41,28 @@ type ComplianceFinding struct {
 	Status            string `json:"status"` // COMPLIANT | NON_COMPLIANT
 	Message           string `json:"message"`
 }
+
+type BaselineDefinition struct {
+	Arn         string `json:"arn"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type EnabledBaseline struct {
+	Arn                string `json:"arn"`
+	BaselineIdentifier string `json:"baselineIdentifier"`
+	BaselineVersion    string `json:"baselineVersion"`
+	TargetIdentifier   string `json:"targetIdentifier"`
+	TargetOUID         string `json:"target_ou_id"`
+	Status             string `json:"status"` // SUCCEEDED
+	EnabledAt          string `json:"enabled_at"`
+}
+
+type ControlOperation struct {
+	OperationIdentifier string `json:"operationIdentifier"`
+	OperationType       string `json:"operationType"`
+	Status              string `json:"status"` // SUCCEEDED | FAILED
+	StartTime           string `json:"startTime"`
+	EndTime             string `json:"endTime"`
+	StatusMessage       string `json:"statusMessage,omitempty"`
+}

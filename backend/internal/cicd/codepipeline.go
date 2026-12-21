@@ -1,11 +1,15 @@
 package cicd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
@@ -63,10 +67,27 @@ type CodePipelineService struct {
 	store      *Store
 	codeBuild  *CodeBuildService
 	codeDeploy *CodeDeployService
+	mu         sync.RWMutex
+	codeCommit *CodeCommitService
+	gw         http.Handler
+	seedCaller CallerFunc
 }
 
 func NewCodePipelineService(store *Store, cb *CodeBuildService, cd *CodeDeployService) *CodePipelineService {
 	return &CodePipelineService{store: store, codeBuild: cb, codeDeploy: cd}
+}
+
+func (s *CodePipelineService) SetCodeCommit(cc *CodeCommitService) {
+	s.mu.Lock()
+	s.codeCommit = cc
+	s.mu.Unlock()
+}
+
+func (s *CodePipelineService) SetGateway(gw http.Handler, seedCaller CallerFunc) {
+	s.mu.Lock()
+	s.gw = gw
+	s.seedCaller = seedCaller
+	s.mu.Unlock()
 }
 
 func (s *CodePipelineService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
@@ -220,6 +241,35 @@ func (s *CodePipelineService) HandleAWS(w http.ResponseWriter, r *http.Request, 
 		writeJSON11(w, http.StatusOK, map[string]any{"pipelineExecutionSummaries": out})
 		return true
 
+	case "ListActionExecutions":
+		var req struct {
+			PipelineName string `json:"pipelineName"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		execs, _ := ListTyped[CPExecution](ctx, s.store, sid, acct, reg, kindCPExec)
+		details := make([]map[string]any, 0)
+		for _, e := range execs {
+			if req.PipelineName != "" && e.PipelineName != req.PipelineName {
+				continue
+			}
+			for _, st := range e.StageStates {
+				for _, a := range st.ActionStates {
+					details = append(details, map[string]any{
+						"pipelineExecutionId": e.PipelineExecutionId,
+						"stageName":           st.StageName,
+						"actionName":          a.ActionName,
+						"status":              a.LatestExecution["status"],
+						"summary":             a.LatestExecution["summary"],
+						"token":               a.LatestExecution["token"],
+						"externalExecutionId": a.LatestExecution["externalExecutionId"],
+						"lastUpdateTime":      e.LastUpdateTime,
+					})
+				}
+			}
+		}
+		writeJSON11(w, http.StatusOK, map[string]any{"actionExecutionDetails": details})
+		return true
+
 	case "PutApprovalResult":
 		var req struct {
 			PipelineName string `json:"pipelineName"`
@@ -245,6 +295,10 @@ func (s *CodePipelineService) HandleAWS(w http.ResponseWriter, r *http.Request, 
 				}
 				for ai := range st.ActionStates {
 					if st.ActionStates[ai].ActionName == req.ActionName {
+						if expected, _ := st.ActionStates[ai].LatestExecution["token"].(string); expected != "" && req.Token != "" && req.Token != expected {
+							writeJSON11Err(w, http.StatusBadRequest, "InvalidApprovalTokenException", "Approval token mismatch")
+							return true
+						}
 						newSt := "Succeeded"
 						if strings.EqualFold(req.Result.Status, "Rejected") {
 							newSt = "Failed"
@@ -355,6 +409,82 @@ func (s *CodePipelineService) advanceExecution(ctx context.Context, sid, acct, r
 					continue
 				}
 				aState.LatestExecution = map[string]any{"status": "Succeeded"}
+			case category == "Source" && provider == "CodeCommit":
+				s.mu.RLock()
+				cc := s.codeCommit
+				s.mu.RUnlock()
+				repoName, _ := aDef.Configuration["RepositoryName"].(string)
+				if cc != nil && repoName != "" {
+					if _, ok := cc.getRepo(ctx, sid, acct, reg, repoName); !ok {
+						aState.LatestExecution = map[string]any{"status": "Failed", "summary": "CodeCommit repository not found: " + repoName}
+						stageStatus = "Failed"
+						break
+					}
+				}
+				aState.LatestExecution = map[string]any{"status": "Succeeded", "summary": "Source checked: " + repoName}
+			case category == "Source" && provider == "S3":
+				s.mu.RLock()
+				gw, sc := s.gw, s.seedCaller
+				s.mu.RUnlock()
+				bucket, _ := aDef.Configuration["S3Bucket"].(string)
+				key, _ := aDef.Configuration["S3ObjectKey"].(string)
+				if gw != nil && sc != nil && bucket != "" && key != "" {
+					if caller := sc(sid); caller != nil {
+						req := httptest.NewRequest(http.MethodHead, "/"+url.PathEscape(bucket)+"/"+strings.TrimPrefix(key, "/"), nil)
+						req = req.WithContext(ctx)
+						gateway.SignRequestV4(req, nil, caller.AccessKeyID, caller.SecretAccessKey, reg, "s3", time.Now().UTC())
+						rr := httptest.NewRecorder()
+						gw.ServeHTTP(rr, req)
+						if rr.Code >= 400 {
+							aState.LatestExecution = map[string]any{"status": "Failed", "summary": fmt.Sprintf("S3 source %s/%s not found (%d)", bucket, key, rr.Code)}
+							stageStatus = "Failed"
+							break
+						}
+					}
+				}
+				aState.LatestExecution = map[string]any{"status": "Succeeded", "summary": "S3 source verified"}
+			case category == "Deploy" && provider == "S3":
+				s.mu.RLock()
+				gw, sc := s.gw, s.seedCaller
+				s.mu.RUnlock()
+				bucket, _ := aDef.Configuration["BucketName"].(string)
+				if gw != nil && sc != nil && bucket != "" {
+					if caller := sc(sid); caller != nil {
+						marker := []byte(fmt.Sprintf(`{"pipeline":%q,"executionId":%q,"deployedAt":%q}`, pl.Name, exec.PipelineExecutionId, time.Now().UTC().Format(time.RFC3339)))
+						req := httptest.NewRequest(http.MethodPut, "/"+url.PathEscape(bucket)+"/_codepipeline/"+exec.PipelineExecutionId+".json", bytes.NewReader(marker))
+						req = req.WithContext(ctx)
+						gateway.SignRequestV4(req, marker, caller.AccessKeyID, caller.SecretAccessKey, reg, "s3", time.Now().UTC())
+						rr := httptest.NewRecorder()
+						gw.ServeHTTP(rr, req)
+						if rr.Code >= 400 {
+							aState.LatestExecution = map[string]any{"status": "Failed", "summary": fmt.Sprintf("S3 deploy failed (%d)", rr.Code)}
+							stageStatus = "Failed"
+							break
+						}
+					}
+				}
+				aState.LatestExecution = map[string]any{"status": "Succeeded", "summary": "Deployed to S3 bucket " + bucket}
+			case category == "Invoke" && provider == "Lambda" || (category == "Deploy" && provider == "Lambda"):
+				s.mu.RLock()
+				gw, sc := s.gw, s.seedCaller
+				s.mu.RUnlock()
+				fnName, _ := aDef.Configuration["FunctionName"].(string)
+				if gw != nil && sc != nil && fnName != "" {
+					if caller := sc(sid); caller != nil {
+						payload, _ := json.Marshal(map[string]any{"CodePipeline.job": map[string]any{"id": exec.PipelineExecutionId, "pipelineName": pl.Name}})
+						req := httptest.NewRequest(http.MethodPost, "/2015-03-31/functions/"+url.PathEscape(fnName)+"/invocations", bytes.NewReader(payload))
+						req = req.WithContext(ctx)
+						gateway.SignRequestV4(req, payload, caller.AccessKeyID, caller.SecretAccessKey, reg, "lambda", time.Now().UTC())
+						rr := httptest.NewRecorder()
+						gw.ServeHTTP(rr, req)
+						if rr.Code >= 400 {
+							aState.LatestExecution = map[string]any{"status": "Failed", "summary": fmt.Sprintf("Lambda invoke failed (%d)", rr.Code)}
+							stageStatus = "Failed"
+							break
+						}
+					}
+				}
+				aState.LatestExecution = map[string]any{"status": "Succeeded", "summary": "Invoked Lambda " + fnName}
 			default:
 				aState.LatestExecution = map[string]any{"status": "Succeeded"}
 			}

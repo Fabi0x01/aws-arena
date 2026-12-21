@@ -697,6 +697,20 @@ func (b *Bridge) ServeCloudFront(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status, originHdrs, body, err := b.fetchCFOrigin(r.Context(), sess, dist, originDef, r, rawBody, cachePath)
+	// OriginGroup failover: if target is an origin group and primary failed or matched failover codes, try secondary.
+	if hasDist && len(dist.OriginGroups) > 0 {
+		for _, g := range dist.OriginGroups {
+			if g.ID == behavior.TargetOriginID && g.SecondaryOriginID != "" && (err != nil || shouldFailoverStatus(g, status)) {
+				for _, o := range dist.Origins {
+					if o.ID == g.SecondaryOriginID {
+						status, originHdrs, body, err = b.fetchCFOrigin(r.Context(), sess, dist, o, r, rawBody, cachePath)
+						break
+					}
+				}
+				break
+			}
+		}
+	}
 	if err != nil {
 		http.Error(w, "cloudfront origin error: "+err.Error(), http.StatusBadGateway)
 		return
@@ -748,9 +762,15 @@ func (b *Bridge) ServeCloudFront(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", ct)
 	}
 	w.Header().Set("X-Cache", "Miss from cloudfront")
+	outBody, compressed := gzipIfRequested(behavior, r, body)
+	if compressed {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Del("Content-Length")
+	}
 	w.WriteHeader(status)
 	if r.Method != http.MethodHead {
-		_, _ = w.Write(body)
+		_, _ = w.Write(outBody)
 	}
 }
 

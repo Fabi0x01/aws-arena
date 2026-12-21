@@ -11,6 +11,7 @@ import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
+import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
@@ -115,6 +116,10 @@ export function CloudFrontPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [originDomain, setOriginDomain] = useState("");
   const [comment, setComment] = useState("Arena CloudFront distribution");
+  const [defaultRootObject, setDefaultRootObject] = useState("index.html");
+  const [viewerPolicy, setViewerPolicy] = useState("allow-all");
+  const [cfCompress, setCfCompress] = useState(true);
+  const [cfOacId, setCfOacId] = useState("");
   const [invPath, setInvPath] = useState("/*");
   const [editComment, setEditComment] = useState("");
   const [editEnabled, setEditEnabled] = useState(true);
@@ -140,7 +145,7 @@ export function CloudFrontPage() {
         SigningProtocol: b.SigningProtocol || "sigv4",
       }));
     },
-    enabled: view === "oac",
+    enabled: view === "oac" || createOpen,
   });
   const [oacOpen, setOacOpen] = useState(false);
   const [oacName, setOacName] = useState("");
@@ -446,7 +451,8 @@ export function CloudFrontPage() {
         onCancel={() => setCreateOpen(false)}
         onSubmit={() =>
           void run("Created CloudFront distribution", async () => {
-            const xml = `<?xml version="1.0" encoding="UTF-8"?><DistributionConfig xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><CallerReference>cf-${Date.now()}</CallerReference><Comment>${escapeXml(comment)}</Comment><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>origin1</Id><DomainName>${escapeXml(originDomain.trim())}</DomainName><CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>origin1</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy><ForwardedValues><QueryString>false</QueryString><Cookies><Forward>none</Forward></Cookies></ForwardedValues><MinTTL>0</MinTTL></DefaultCacheBehavior></DistributionConfig>`;
+            const oacXml = cfOacId ? `<OriginAccessControlId>${escapeXml(cfOacId)}</OriginAccessControlId>` : "";
+            const xml = `<?xml version="1.0" encoding="UTF-8"?><DistributionConfig xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><CallerReference>cf-${Date.now()}</CallerReference><Comment>${escapeXml(comment)}</Comment><DefaultRootObject>${escapeXml(defaultRootObject.trim())}</DefaultRootObject><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>origin1</Id><DomainName>${escapeXml(originDomain.trim())}</DomainName>${oacXml}<CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>origin1</TargetOriginId><ViewerProtocolPolicy>${escapeXml(viewerPolicy)}</ViewerProtocolPolicy><Compress>${cfCompress ? "true" : "false"}</Compress><ForwardedValues><QueryString>false</QueryString><Cookies><Forward>none</Forward></Cookies></ForwardedValues><MinTTL>0</MinTTL></DefaultCacheBehavior></DistributionConfig>`;
             await awsRest("cloudfront", "CreateDistribution", "POST", "/2020-05-31/distribution", {
               body: xml,
               headers: { "Content-Type": "application/xml" },
@@ -472,6 +478,30 @@ export function CloudFrontPage() {
             <FormField label="Origin domain" description="S3 bucket endpoint or ALB DNS name">
               <Input value={originDomain} onChange={({ detail }) => setOriginDomain(detail.value)} placeholder="my-bucket.s3.us-east-1.amazonaws.com" />
             </FormField>
+            <FormField label="Origin Access Control (OAC) - optional">
+              <Select
+                selectedOption={cfOacId ? { value: cfOacId, label: (oacQ.data ?? []).find((o) => o.Id === cfOacId)?.Name || cfOacId } : { value: "", label: "None" }}
+                onChange={({ detail }) => setCfOacId(detail.selectedOption.value || "")}
+                options={[{ value: "", label: "None" }, ...(oacQ.data ?? []).map((o) => ({ value: o.Id, label: `${o.Name} (${o.Id})` }))]}
+              />
+            </FormField>
+            <FormField label="Default root object - optional">
+              <Input value={defaultRootObject} onChange={({ detail }) => setDefaultRootObject(detail.value)} placeholder="index.html" />
+            </FormField>
+            <FormField label="Viewer protocol policy">
+              <Select
+                selectedOption={{ value: viewerPolicy, label: viewerPolicy }}
+                onChange={({ detail }) => setViewerPolicy(detail.selectedOption.value || "allow-all")}
+                options={[
+                  { value: "allow-all", label: "HTTP and HTTPS (allow-all)" },
+                  { value: "redirect-to-https", label: "Redirect HTTP to HTTPS" },
+                  { value: "https-only", label: "HTTPS only" },
+                ]}
+              />
+            </FormField>
+            <Checkbox checked={cfCompress} onChange={({ detail }) => setCfCompress(detail.checked)}>
+              Compress objects automatically (gzip)
+            </Checkbox>
             <FormField label="Comment - optional">
               <Input value={comment} onChange={({ detail }) => setComment(detail.value)} />
             </FormField>

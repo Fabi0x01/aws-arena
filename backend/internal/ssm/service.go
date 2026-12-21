@@ -128,10 +128,115 @@ func writeSSMJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-// HandleAWS intercepts ONLY Run Command operations; Parameter Store falls through (returns false) to Floci.
+type Document struct {
+	Name            string            `json:"Name"`
+	Content         string            `json:"Content"`
+	DocumentType    string            `json:"DocumentType"`
+	DocumentFormat  string            `json:"DocumentFormat"`
+	DocumentVersion string            `json:"DocumentVersion"`
+	Owner           string            `json:"Owner"`
+	Status          string            `json:"Status"`
+	CreatedDate     float64           `json:"CreatedDate"`
+	Tags            map[string]string `json:"Tags,omitempty"`
+}
+
+func builtInDocuments() []Document {
+	now := float64(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).Unix())
+	return []Document{
+		{Name: "AWS-RunShellScript", DocumentType: "Command", DocumentFormat: "JSON", DocumentVersion: "1", Owner: "Amazon", Status: "Active", CreatedDate: now},
+		{Name: "AWS-RunPowerShellScript", DocumentType: "Command", DocumentFormat: "JSON", DocumentVersion: "1", Owner: "Amazon", Status: "Active", CreatedDate: now},
+		{Name: "AWS-ConfigureAWSPackage", DocumentType: "Command", DocumentFormat: "JSON", DocumentVersion: "1", Owner: "Amazon", Status: "Active", CreatedDate: now},
+	}
+}
+
+func (s *Service) saveDocument(ctx context.Context, sid, acct, reg string, doc Document) error {
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.DB().ExecContext(ctx,
+		`INSERT INTO ssm_documents (session_id, account_id, region, name, data_json, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(session_id, account_id, region, name) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at`,
+		sid, acct, reg, doc.Name, string(raw), time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (s *Service) getDocument(ctx context.Context, sid, acct, reg, name string) (*Document, error) {
+	for _, b := range builtInDocuments() {
+		if b.Name == name {
+			cp := b
+			return &cp, nil
+		}
+	}
+	var raw string
+	err := s.db.ReadDB().QueryRowContext(ctx,
+		`SELECT data_json FROM ssm_documents WHERE session_id=? AND account_id=? AND region=? AND name=?`,
+		sid, acct, reg, name,
+	).Scan(&raw)
+	if err != nil {
+		return nil, err
+	}
+	var d Document
+	if err := json.Unmarshal([]byte(raw), &d); err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+func (s *Service) listDocuments(ctx context.Context, sid, acct, reg string) []Document {
+	out := builtInDocuments()
+	rows, err := s.db.ReadDB().QueryContext(ctx,
+		`SELECT data_json FROM ssm_documents WHERE session_id=? AND account_id=? AND region=? ORDER BY name`,
+		sid, acct, reg,
+	)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) == nil {
+			var d Document
+			if json.Unmarshal([]byte(raw), &d) == nil {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+func extractRunShellCommandsFromDoc(content string) []string {
+	var parsed struct {
+		MainSteps []struct {
+			Action string `json:"action"`
+			Inputs struct {
+				RunCommand []string `json:"runCommand"`
+			} `json:"inputs"`
+		} `json:"mainSteps"`
+	}
+	if json.Unmarshal([]byte(content), &parsed) == nil {
+		var out []string
+		for _, st := range parsed.MainSteps {
+			if strings.EqualFold(st.Action, "aws:runShellScript") {
+				out = append(out, st.Inputs.RunCommand...)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
+}
+
+// HandleAWS intercepts Run Command, Documents, and Fleet Inventory operations;
+// Parameter Store falls through (returns false) to Floci.
 func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
 	switch p.Operation {
-	case "SendCommand", "GetCommandInvocation", "ListCommands", "ListCommandInvocations":
+	case "SendCommand", "GetCommandInvocation", "ListCommands", "ListCommandInvocations",
+		"CreateDocument", "GetDocument", "DescribeDocument", "ListDocuments", "UpdateDocument", "DeleteDocument",
+		"DescribeInstanceInformation":
 	default:
 		return false
 	}
@@ -154,9 +259,14 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		if docName == "" {
 			docName = "AWS-RunShellScript"
 		}
+		var docCmds []string
 		if docName != "AWS-RunShellScript" {
-			writeSSMJSON(w, http.StatusBadRequest, map[string]string{"__type": "InvalidDocument", "message": "only AWS-RunShellScript is supported locally"})
-			return true
+			doc, err := s.getDocument(ctx, sid, acct, reg, docName)
+			if err != nil || doc == nil {
+				writeSSMJSON(w, http.StatusBadRequest, map[string]string{"__type": "InvalidDocument", "message": "document not found: " + docName})
+				return true
+			}
+			docCmds = extractRunShellCommandsFromDoc(doc.Content)
 		}
 		var instIDs []string
 		seenInst := map[string]bool{}
@@ -172,7 +282,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeSSMJSON(w, http.StatusBadRequest, map[string]string{"__type": "InvalidInstanceId", "message": "InstanceIds is required"})
 			return true
 		}
-		var cmds []string
+		cmds := append([]string(nil), docCmds...)
 		if params, ok := body["Parameters"].(map[string]any); ok {
 			if arr, ok := params["commands"].([]any); ok {
 				for _, it := range arr {
@@ -183,7 +293,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			}
 		}
 		if len(cmds) == 0 {
-			writeSSMJSON(w, http.StatusBadRequest, map[string]string{"__type": "InvalidParameters", "message": "Parameters.commands is required"})
+			writeSSMJSON(w, http.StatusBadRequest, map[string]string{"__type": "InvalidParameters", "message": "Parameters.commands or document runCommand is required"})
 			return true
 		}
 
@@ -318,6 +428,133 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			invs = []CommandInvocation{}
 		}
 		writeSSMJSON(w, http.StatusOK, map[string]any{"CommandInvocations": invs})
+		return true
+
+	case "CreateDocument":
+		name := strings.TrimSpace(str("Name"))
+		content := str("Content")
+		if name == "" || content == "" {
+			writeSSMJSON(w, http.StatusBadRequest, map[string]string{"__type": "InvalidDocumentContent", "message": "Name and Content are required"})
+			return true
+		}
+		docType := str("DocumentType")
+		if docType == "" {
+			docType = "Command"
+		}
+		docFmt := str("DocumentFormat")
+		if docFmt == "" {
+			docFmt = "JSON"
+		}
+		doc := Document{
+			Name:            name,
+			Content:         content,
+			DocumentType:    docType,
+			DocumentFormat:  docFmt,
+			DocumentVersion: "1",
+			Owner:           acct,
+			Status:          "Active",
+			CreatedDate:     float64(time.Now().UTC().Unix()),
+		}
+		if err := s.saveDocument(ctx, sid, acct, reg, doc); err != nil {
+			writeSSMJSON(w, http.StatusInternalServerError, map[string]string{"__type": "InternalServerError", "message": err.Error()})
+			return true
+		}
+		writeSSMJSON(w, http.StatusOK, map[string]any{"DocumentDescription": doc})
+		return true
+
+	case "GetDocument":
+		name := strings.TrimSpace(str("Name"))
+		doc, err := s.getDocument(ctx, sid, acct, reg, name)
+		if err != nil || doc == nil {
+			writeSSMJSON(w, http.StatusBadRequest, map[string]string{"__type": "InvalidDocument", "message": "document not found: " + name})
+			return true
+		}
+		writeSSMJSON(w, http.StatusOK, map[string]any{
+			"Name":            doc.Name,
+			"DocumentVersion": doc.DocumentVersion,
+			"Content":         doc.Content,
+			"DocumentType":    doc.DocumentType,
+			"DocumentFormat":  doc.DocumentFormat,
+			"Status":          doc.Status,
+		})
+		return true
+
+	case "DescribeDocument":
+		name := strings.TrimSpace(str("Name"))
+		doc, err := s.getDocument(ctx, sid, acct, reg, name)
+		if err != nil || doc == nil {
+			writeSSMJSON(w, http.StatusBadRequest, map[string]string{"__type": "InvalidDocument", "message": "document not found: " + name})
+			return true
+		}
+		writeSSMJSON(w, http.StatusOK, map[string]any{"Document": doc})
+		return true
+
+	case "ListDocuments":
+		docs := s.listDocuments(ctx, sid, acct, reg)
+		ids := make([]map[string]any, 0, len(docs))
+		for _, d := range docs {
+			ids = append(ids, map[string]any{
+				"Name":            d.Name,
+				"Owner":           d.Owner,
+				"DocumentType":    d.DocumentType,
+				"DocumentFormat":  d.DocumentFormat,
+				"DocumentVersion": d.DocumentVersion,
+			})
+		}
+		writeSSMJSON(w, http.StatusOK, map[string]any{"DocumentIdentifiers": ids})
+		return true
+
+	case "UpdateDocument":
+		name := strings.TrimSpace(str("Name"))
+		doc, err := s.getDocument(ctx, sid, acct, reg, name)
+		if err != nil || doc == nil || doc.Owner == "Amazon" {
+			writeSSMJSON(w, http.StatusBadRequest, map[string]string{"__type": "InvalidDocument", "message": "custom document not found: " + name})
+			return true
+		}
+		if c := str("Content"); c != "" {
+			doc.Content = c
+		}
+		ver := 1
+		_, _ = fmt.Sscanf(doc.DocumentVersion, "%d", &ver)
+		doc.DocumentVersion = fmt.Sprintf("%d", ver+1)
+		_ = s.saveDocument(ctx, sid, acct, reg, *doc)
+		writeSSMJSON(w, http.StatusOK, map[string]any{"DocumentDescription": doc})
+		return true
+
+	case "DeleteDocument":
+		name := strings.TrimSpace(str("Name"))
+		_, _ = s.db.DB().ExecContext(ctx,
+			`DELETE FROM ssm_documents WHERE session_id=? AND account_id=? AND region=? AND name=?`,
+			sid, acct, reg, name,
+		)
+		writeSSMJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "DescribeInstanceInformation":
+		insts, _ := ec2cp.ListTypedByAccount[ec2cp.Instance](ctx, s.ec2Store, sid, acct, "instance")
+		out := make([]map[string]any, 0, len(insts))
+		for _, inst := range insts {
+			if (reg != "" && inst.Region != reg) || inst.State == "terminated" {
+				continue
+			}
+			ping := "ConnectionLost"
+			if inst.State == "running" {
+				if s.readiness == nil {
+					ping = "Online"
+				} else if st, _ := s.readiness(ctx, sid, acct, inst.ID); st == http.StatusOK {
+					ping = "Online"
+				}
+			}
+			out = append(out, map[string]any{
+				"InstanceId":   inst.ID,
+				"PingStatus":   ping,
+				"PlatformType": "Linux",
+				"IPAddress":    inst.PrivateIP,
+				"ComputerName": inst.ID,
+				"ResourceType": "EC2Instance",
+			})
+		}
+		writeSSMJSON(w, http.StatusOK, map[string]any{"InstanceInformationList": out})
 		return true
 	}
 	return false

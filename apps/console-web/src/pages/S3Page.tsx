@@ -5,6 +5,7 @@ import BreadcrumbGroup from "@cloudscape-design/components/breadcrumb-group";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import Form from "@cloudscape-design/components/form";
@@ -183,6 +184,9 @@ export function S3Page() {
   const [corsDraft, setCorsDraft] = useState(DEFAULT_CORS_XML);
   const [sseAlgo, setSseAlgo] = useState("AES256");
   const [bTagKey, setBTagKey] = useState("");
+  const [notifArn, setNotifArn] = useState("");
+  const [notifEvent, setNotifEvent] = useState("s3:ObjectCreated:*");
+  const [notifPrefix, setNotifPrefix] = useState("");
   const [bTagVal, setBTagVal] = useState("");
   const [oTagKey, setOTagKey] = useState("");
   const [oTagVal, setOTagVal] = useState("");
@@ -935,6 +939,56 @@ export function S3Page() {
                         ]}
                         empty={<Box>No tags.</Box>}
                       />
+                    </SpaceBetween>
+                  </Container>
+                  <Container header={<Header variant="h2">Event notifications</Header>}>
+                    <SpaceBetween size="s">
+                      <ColumnLayout columns={3}>
+                        <FormField label="Destination ARN (Lambda / SQS / SNS)">
+                          <Input value={notifArn} onChange={({ detail }) => setNotifArn(detail.value)} placeholder="arn:aws:sqs:us-east-1:111111111111:events" />
+                        </FormField>
+                        <FormField label="Event type">
+                          <Select
+                            selectedOption={{ label: notifEvent, value: notifEvent }}
+                            onChange={({ detail }) => setNotifEvent(detail.selectedOption.value || "s3:ObjectCreated:*")}
+                            options={[
+                              { label: "s3:ObjectCreated:*", value: "s3:ObjectCreated:*" },
+                              { label: "s3:ObjectCreated:Put", value: "s3:ObjectCreated:Put" },
+                              { label: "s3:ObjectRemoved:*", value: "s3:ObjectRemoved:*" },
+                            ]}
+                          />
+                        </FormField>
+                        <FormField label="Prefix filter (optional)">
+                          <Input value={notifPrefix} onChange={({ detail }) => setNotifPrefix(detail.value)} placeholder="uploads/" />
+                        </FormField>
+                      </ColumnLayout>
+                      <Button
+                        disabled={!notifArn.trim()}
+                        loading={busy}
+                        onClick={() =>
+                          runS3("Saved bucket event notification", async () => {
+                            const arn = notifArn.trim();
+                            const filterXml = notifPrefix.trim()
+                              ? `<Filter><S3Key><FilterRule><Name>prefix</Name><Value>${escXml(notifPrefix.trim())}</Value></FilterRule></S3Key></Filter>`
+                              : "";
+                            let inner = "";
+                            if (arn.includes(":lambda:")) {
+                              inner = `<CloudFunctionConfiguration><Id>arena-notif</Id><CloudFunction>${escXml(arn)}</CloudFunction><Event>${escXml(notifEvent)}</Event>${filterXml}</CloudFunctionConfiguration>`;
+                            } else if (arn.includes(":sns:")) {
+                              inner = `<TopicConfiguration><Id>arena-notif</Id><Topic>${escXml(arn)}</Topic><Event>${escXml(notifEvent)}</Event>${filterXml}</TopicConfiguration>`;
+                            } else {
+                              inner = `<QueueConfiguration><Id>arena-notif</Id><Queue>${escXml(arn)}</Queue><Event>${escXml(notifEvent)}</Event>${filterXml}</QueueConfiguration>`;
+                            }
+                            const body = `<NotificationConfiguration>${inner}</NotificationConfiguration>`;
+                            await awsRest("s3", "PutBucketNotificationConfiguration", "PUT", `/${encodeURIComponent(activeBucket)}?notification`, {
+                              body,
+                              headers: { "Content-Type": "application/xml" },
+                            });
+                          })
+                        }
+                      >
+                        Save notification
+                      </Button>
                     </SpaceBetween>
                   </Container>
                 </SpaceBetween>

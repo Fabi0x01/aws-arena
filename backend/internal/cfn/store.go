@@ -32,20 +32,35 @@ type StackTag struct {
 	Value string `json:"Value"`
 }
 
+type ResourceDrift struct {
+	StackId                  string `json:"StackId"`
+	LogicalResourceId        string `json:"LogicalResourceId"`
+	PhysicalResourceId       string `json:"PhysicalResourceId"`
+	ResourceType             string `json:"ResourceType"`
+	ExpectedProperties       string `json:"ExpectedProperties"`
+	ActualProperties         string `json:"ActualProperties"`
+	StackResourceDriftStatus string `json:"StackResourceDriftStatus"` // IN_SYNC | MODIFIED | DELETED
+}
+
 type Stack struct {
-	StackId           string        `json:"StackId"`
-	StackName         string        `json:"StackName"`
-	StackStatus       string        `json:"StackStatus"`
-	StackStatusReason string        `json:"StackStatusReason,omitempty"`
-	Description       string        `json:"Description,omitempty"`
-	CreationTime      string        `json:"CreationTime"`
-	LastUpdatedTime   string        `json:"LastUpdatedTime,omitempty"`
-	RoleARN           string        `json:"RoleARN,omitempty"`
-	Capabilities      []string      `json:"Capabilities,omitempty"`
-	Parameters        []StackParam  `json:"Parameters,omitempty"`
-	Outputs           []StackOutput `json:"Outputs,omitempty"`
-	Tags              []StackTag    `json:"Tags,omitempty"`
-	TemplateBody      string        `json:"-"`
+	StackId                     string          `json:"StackId"`
+	StackName                   string          `json:"StackName"`
+	StackStatus                 string          `json:"StackStatus"`
+	StackStatusReason           string          `json:"StackStatusReason,omitempty"`
+	Description                 string          `json:"Description,omitempty"`
+	CreationTime                string          `json:"CreationTime"`
+	LastUpdatedTime             string          `json:"LastUpdatedTime,omitempty"`
+	RoleARN                     string          `json:"RoleARN,omitempty"`
+	Capabilities                []string        `json:"Capabilities,omitempty"`
+	Parameters                  []StackParam    `json:"Parameters,omitempty"`
+	Outputs                     []StackOutput   `json:"Outputs,omitempty"`
+	Tags                        []StackTag      `json:"Tags,omitempty"`
+	EnableTerminationProtection bool            `json:"EnableTerminationProtection,omitempty"`
+	StackPolicyBody             string          `json:"StackPolicyBody,omitempty"`
+	DriftStatus                 string          `json:"DriftStatus,omitempty"`
+	DriftDetectionID            string          `json:"DriftDetectionID,omitempty"`
+	Drifts                      []ResourceDrift `json:"Drifts,omitempty"`
+	TemplateBody                string          `json:"-"`
 
 	SessionID string `json:"-"`
 	AccountID string `json:"-"`

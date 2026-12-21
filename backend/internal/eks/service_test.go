@@ -365,3 +365,72 @@ func TestEKSRemediationSecurityChecks(t *testing.T) {
 		t.Fatalf("kubeconfig must not leak static client cert/key:\n%s", kc)
 	}
 }
+
+func TestEKSFargateProfilesAndPodIdentity(t *testing.T) {
+	svc, _, _, admin, _ := setupEKS(t)
+	acct := admin.AccountID
+	roleARN := "arn:aws:iam::" + acct + ":role/ArenaAdmin"
+
+	if r := callEKS(svc, admin, http.MethodPost, "/clusters", map[string]any{
+		"name":    "fp-eks",
+		"roleArn": roleARN,
+		"resourcesVpcConfig": map[string]any{
+			"subnetIds":        []string{"sub-1"},
+			"securityGroupIds": []string{"sg-1"},
+		},
+	}); r.Code != http.StatusOK {
+		t.Fatalf("CreateCluster: %d %s", r.Code, r.Body.String())
+	}
+
+	// Fargate Profile CRUD.
+	fpCreate := callEKS(svc, admin, http.MethodPost, "/clusters/fp-eks/fargate-profiles", map[string]any{
+		"fargateProfileName":  "fp-batch",
+		"podExecutionRoleArn": roleARN,
+		"subnets":             []string{"sub-1"},
+		"selectors":           []map[string]any{{"namespace": "batch"}},
+	})
+	if fpCreate.Code != http.StatusOK || !strings.Contains(fpCreate.Body.String(), `"status":"ACTIVE"`) {
+		t.Fatalf("CreateFargateProfile: %d %s", fpCreate.Code, fpCreate.Body.String())
+	}
+	if r := callEKS(svc, admin, http.MethodGet, "/clusters/fp-eks/fargate-profiles", nil); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "fp-batch") {
+		t.Fatalf("ListFargateProfiles: %d %s", r.Code, r.Body.String())
+	}
+	if r := callEKS(svc, admin, http.MethodGet, "/clusters/fp-eks/fargate-profiles/fp-batch", nil); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "batch") {
+		t.Fatalf("DescribeFargateProfile: %d %s", r.Code, r.Body.String())
+	}
+	if r := callEKS(svc, admin, http.MethodDelete, "/clusters/fp-eks/fargate-profiles/fp-batch", nil); r.Code != http.StatusOK {
+		t.Fatalf("DeleteFargateProfile: %d %s", r.Code, r.Body.String())
+	}
+	if r := callEKS(svc, admin, http.MethodGet, "/clusters/fp-eks/fargate-profiles", nil); strings.Contains(r.Body.String(), "fp-batch") {
+		t.Fatalf("expected fp-batch deleted: %s", r.Body.String())
+	}
+
+	// Pod Identity Association CRUD.
+	piCreate := callEKS(svc, admin, http.MethodPost, "/clusters/fp-eks/pod-identity-associations", map[string]any{
+		"namespace":      "payments",
+		"serviceAccount": "pay-sa",
+		"roleArn":        roleARN,
+	})
+	if piCreate.Code != http.StatusOK {
+		t.Fatalf("CreatePodIdentityAssociation: %d %s", piCreate.Code, piCreate.Body.String())
+	}
+	var piResp struct {
+		Association PodIdentityAssociation `json:"association"`
+	}
+	_ = json.Unmarshal(piCreate.Body.Bytes(), &piResp)
+	if piResp.Association.AssociationId == "" {
+		t.Fatalf("missing associationId: %s", piCreate.Body.String())
+	}
+	if r := callEKS(svc, admin, http.MethodGet, "/clusters/fp-eks/pod-identity-associations", nil); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "pay-sa") {
+		t.Fatalf("ListPodIdentityAssociations: %d %s", r.Code, r.Body.String())
+	}
+	if r := callEKS(svc, admin, http.MethodGet, "/clusters/fp-eks/pod-identity-associations/"+piResp.Association.AssociationId, nil); r.Code != http.StatusOK {
+		t.Fatalf("DescribePodIdentityAssociation: %d %s", r.Code, r.Body.String())
+	}
+	if r := callEKS(svc, admin, http.MethodDelete, "/clusters/fp-eks/pod-identity-associations/"+piResp.Association.AssociationId, nil); r.Code != http.StatusOK {
+		t.Fatalf("DeletePodIdentityAssociation: %d %s", r.Code, r.Body.String())
+	}
+	if r := callEKS(svc, admin, http.MethodGet, "/clusters/fp-eks/pod-identity-associations", nil); strings.Contains(r.Body.String(), "pay-sa") {
+		t.Fatalf("expected pod identity association deleted: %s", r.Body.String())
+	}
+}

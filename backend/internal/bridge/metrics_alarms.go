@@ -511,6 +511,7 @@ func (m *Manager) EvaluateAlarmsNow(ctx context.Context, sid string) {
 				m.executeAlarmAction(ctx, sid, acct, reg, alarm, nextState, reason, actARN, now)
 			}
 		}
+		m.evaluateCompositeAlarms(ctx, sid, acct, reg, desc.MetricAlarms, now)
 	}
 }
 

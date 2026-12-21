@@ -265,6 +265,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 			_ = s.store.PutAssociation(ctx, caller.SessionID, arn, "RESOURCE", resARN, resourceTypeFromARN(resARN))
 		}
 		for _, p := range req.Principals {
+			if !allowExt && s.isExternalPrincipal(ctx, caller.SessionID, caller.AccountID, p) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": "InvalidParameterException: external principal " + p + " is not allowed when allowExternalPrincipals is false"})
+				return true
+			}
+		}
+		for _, p := range req.Principals {
 			_ = s.store.PutAssociation(ctx, caller.SessionID, arn, "PRINCIPAL", p, "")
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"resourceShare": rs})
@@ -380,6 +386,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 				return true
 			}
 		}
+		for _, p := range req.Principals {
+			if !rs.AllowExternalPrincipals && s.isExternalPrincipal(ctx, caller.SessionID, caller.AccountID, p) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": "InvalidParameterException: external principal " + p + " is not allowed when allowExternalPrincipals is false"})
+				return true
+			}
+		}
 		assocs := make([]Association, 0)
 		for _, resARN := range req.ResourceArns {
 			_ = s.store.PutAssociation(ctx, caller.SessionID, req.ResourceShareArn, "RESOURCE", resARN, resourceTypeFromARN(resARN))
@@ -407,6 +419,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 		for _, resARN := range req.ResourceArns {
 			if owner := resourceOwnerFromARN(resARN); owner != "" && owner != caller.AccountID {
 				writeJSON(w, http.StatusForbidden, map[string]string{"message": "OperationNotPermittedException: caller does not own resource " + resARN})
+				return true
+			}
+		}
+		for _, p := range req.Principals {
+			if !rs.AllowExternalPrincipals && s.isExternalPrincipal(ctx, caller.SessionID, caller.AccountID, p) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": "InvalidParameterException: external principal " + p + " is not allowed when allowExternalPrincipals is false"})
 				return true
 			}
 		}
@@ -514,8 +532,53 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 	case r.Method == http.MethodPost && path == "/getresourceshareinvitations":
 		writeJSON(w, http.StatusOK, map[string]any{"resourceShareInvitations": []any{}})
 		return true
+
+	case r.Method == http.MethodPost && path == "/getresourcepolicies":
+		var req struct {
+			ResourceArns []string `json:"resourceArns"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		pols := make([]string, 0)
+		for _, arn := range req.ResourceArns {
+			if owner := resourceOwnerFromARN(arn); owner == "" || owner == caller.AccountID {
+				doc, _ := json.Marshal(map[string]any{
+					"Version": "2012-10-17",
+					"Statement": []map[string]any{{
+						"Effect":   "Allow",
+						"Action":   "*",
+						"Resource": arn,
+					}},
+				})
+				pols = append(pols, string(doc))
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"policies": pols})
+		return true
 	}
 
 	writeJSON(w, http.StatusBadRequest, map[string]string{"message": "unsupported RAM route: " + r.Method + " " + path})
+	return true
+}
+
+func (s *Service) isExternalPrincipal(ctx context.Context, sid, callerAcct, principal string) bool {
+	p := strings.TrimSpace(principal)
+	if p == "" || p == callerAcct || strings.HasSuffix(p, ":account/"+callerAcct) {
+		return false
+	}
+	if strings.Contains(p, ":organization/") || strings.Contains(p, ":ou/") || strings.Contains(p, ":root/") {
+		return false
+	}
+	if s.orgsStore == nil {
+		return true
+	}
+	accts, err := s.orgsStore.ListAllAccounts(ctx, sid)
+	if err != nil || len(accts) == 0 {
+		return true
+	}
+	for _, a := range accts {
+		if a.ID == p || strings.HasSuffix(p, ":account/"+a.ID) {
+			return false
+		}
+	}
 	return true
 }

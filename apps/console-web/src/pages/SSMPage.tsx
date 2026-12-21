@@ -96,6 +96,18 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
   const [pTagVal, setPTagVal] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteParamsModal, setDeleteParamsModal] = useState<ParamRow[] | null>(null);
+  const [selectedDoc, setSelectedDoc] = useState("AWS-RunShellScript");
+  const [docModalOpen, setDocModalOpen] = useState(false);
+  const [newDocName, setNewDocName] = useState("");
+  const [newDocScript, setNewDocScript] = useState("echo hello-from-custom-doc");
+  const docsQ = useQuery({
+    queryKey: ["ssm-docs", activeRegion],
+    queryFn: () =>
+      awsJson<{ DocumentIdentifiers?: Array<{ Name: string; Owner?: string }> }>(
+        "ssm", "AmazonSSM", "ListDocuments", {}, "1.1", activeRegion,
+      ),
+    enabled: view === "run-command",
+  });
   const [pName, setPName] = useState("/app/param");
   const [pType, setPType] = useState("String");
   const [pVal, setPVal] = useState("");
@@ -384,12 +396,31 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
       <SpaceBetween size="l">
         <Container
           header={
-            <Header variant="h1" info={<AwsInfoLink service="ssm" view="run-command" />} actions={<Button iconName="refresh" onClick={() => cmdsQ.refetch()} />}>
+            <Header
+              variant="h1"
+              info={<AwsInfoLink service="ssm" view="run-command" />}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button onClick={() => setDocModalOpen(true)}>Create document</Button>
+                  <Button iconName="refresh" onClick={() => { void cmdsQ.refetch(); void docsQ.refetch(); }} />
+                </SpaceBetween>
+              }
+            >
               <span className="aws-page-title-wrap"><ServiceIcon id="ssm" size="md" /><span>Run Command (AWS-RunShellScript)</span></span>
             </Header>
           }
         >
           <SpaceBetween size="m">
+            <FormField label="Command document">
+              <Select
+                selectedOption={{ value: selectedDoc, label: selectedDoc }}
+                onChange={({ detail }) => setSelectedDoc(detail.selectedOption.value || "AWS-RunShellScript")}
+                options={(docsQ.data?.DocumentIdentifiers ?? [{ Name: "AWS-RunShellScript" }]).map((d) => ({
+                  value: d.Name,
+                  label: d.Owner && d.Owner !== "Amazon" ? `${d.Name} (custom)` : d.Name,
+                }))}
+              />
+            </FormField>
             <FormField label="Target instances">
               <Multiselect
                 selectedOptions={targetInsts.map((id) => ({ value: id, label: id }))}
@@ -411,7 +442,7 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
               onClick={() =>
                 run("Executed Run Command", () =>
                   awsJson("ssm", "AmazonSSM", "SendCommand", {
-                    DocumentName: "AWS-RunShellScript",
+                    DocumentName: selectedDoc,
                     InstanceIds: targetInsts,
                     Comment: cmdComment,
                     Parameters: { commands: scriptText.split("\n").filter((l) => l.trim().length > 0) },
@@ -434,6 +465,53 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
           stickyHeader={false}
           header={<Header variant="h2" counter={cmdCol.headerCounter}>Command history</Header>}
         />
+        <Modal
+          visible={docModalOpen}
+          onDismiss={() => setDocModalOpen(false)}
+          header="Create SSM command document"
+          footer={
+            <Box float="right">
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button onClick={() => setDocModalOpen(false)}>Cancel</Button>
+                <Button
+                  variant="primary"
+                  loading={busy}
+                  disabled={!newDocName.trim() || !newDocScript.trim()}
+                  onClick={() =>
+                    void run(`Created document ${newDocName.trim()}`, async () => {
+                      const content = JSON.stringify({
+                        schemaVersion: "2.2",
+                        mainSteps: [
+                          {
+                            action: "aws:runShellScript",
+                            name: "runScript",
+                            inputs: { runCommand: newDocScript.split("\n").filter((l) => l.trim()) },
+                          },
+                        ],
+                      });
+                      await awsJson("ssm", "AmazonSSM", "CreateDocument", { Name: newDocName.trim(), Content: content, DocumentType: "Command", DocumentFormat: "JSON" }, "1.1", activeRegion);
+                      setSelectedDoc(newDocName.trim());
+                      setNewDocName("");
+                      setDocModalOpen(false);
+                      await docsQ.refetch();
+                    })
+                  }
+                >
+                  Create
+                </Button>
+              </SpaceBetween>
+            </Box>
+          }
+        >
+          <SpaceBetween size="m">
+            <FormField label="Document name">
+              <Input value={newDocName} onChange={({ detail }) => setNewDocName(detail.value)} placeholder="AppHealthCheck" />
+            </FormField>
+            <FormField label="Shell script steps (one per line)">
+              <Textarea rows={4} className="aws-code-editor" value={newDocScript} onChange={({ detail }) => setNewDocScript(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Modal>
       </SpaceBetween>
     );
   }

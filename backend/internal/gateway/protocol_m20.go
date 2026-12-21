@@ -103,6 +103,9 @@ func classifyAppSyncOp(m, path string) string {
 		if len(parts) == 2 && parts[1] == "schemacreation" && m == http.MethodGet {
 			return "GetSchemaCreationStatus"
 		}
+		if len(parts) == 2 && parts[1] == "schema" && m == http.MethodGet {
+			return "GetIntrospectionSchema"
+		}
 		if len(parts) == 2 && parts[1] == "datasources" {
 			if m == http.MethodGet {
 				return "ListDataSources"
@@ -111,12 +114,32 @@ func classifyAppSyncOp(m, path string) string {
 				return "CreateDataSource"
 			}
 		}
+		if len(parts) == 3 && parts[1] == "datasources" {
+			switch m {
+			case http.MethodGet:
+				return "GetDataSource"
+			case http.MethodPost:
+				return "UpdateDataSource"
+			case http.MethodDelete:
+				return "DeleteDataSource"
+			}
+		}
 		if len(parts) == 4 && parts[1] == "types" && parts[3] == "resolvers" {
 			if m == http.MethodGet {
 				return "ListResolvers"
 			}
 			if m == http.MethodPost {
 				return "CreateResolver"
+			}
+		}
+		if len(parts) == 5 && parts[1] == "types" && parts[3] == "resolvers" {
+			switch m {
+			case http.MethodGet:
+				return "GetResolver"
+			case http.MethodPost:
+				return "UpdateResolver"
+			case http.MethodDelete:
+				return "DeleteResolver"
 			}
 		}
 	}
@@ -244,6 +267,9 @@ func classifyKafkaOp(m, path string) string {
 				return "DeleteCluster"
 			}
 		}
+		if len(parts) == 2 && parts[1] == "bootstrap-brokers" && m == http.MethodGet {
+			return "GetBootstrapBrokers"
+		}
 	case path == "/v1/configurations" && m == http.MethodGet:
 		return "ListConfigurations"
 	case path == "/v1/configurations" && m == http.MethodPost:
@@ -365,10 +391,12 @@ func classifyAppConfigOp(m, path string) string {
 			}
 		}
 		if len(parts) == 3 && parts[1] == "environments" {
-			if m == http.MethodGet {
+			switch m {
+			case http.MethodGet:
 				return "GetEnvironment"
-			}
-			if m == http.MethodDelete {
+			case http.MethodPatch:
+				return "UpdateEnvironment"
+			case http.MethodDelete:
 				return "DeleteEnvironment"
 			}
 		}
@@ -380,12 +408,30 @@ func classifyAppConfigOp(m, path string) string {
 				return "StartDeployment"
 			}
 		}
+		if len(parts) == 5 && parts[1] == "environments" && parts[3] == "deployments" {
+			if m == http.MethodGet {
+				return "GetDeployment"
+			}
+			if m == http.MethodDelete {
+				return "StopDeployment"
+			}
+		}
 		if len(parts) == 2 && parts[1] == "configurationprofiles" {
 			if m == http.MethodGet {
 				return "ListConfigurationProfiles"
 			}
 			if m == http.MethodPost {
 				return "CreateConfigurationProfile"
+			}
+		}
+		if len(parts) == 3 && parts[1] == "configurationprofiles" {
+			switch m {
+			case http.MethodGet:
+				return "GetConfigurationProfile"
+			case http.MethodPatch:
+				return "UpdateConfigurationProfile"
+			case http.MethodDelete:
+				return "DeleteConfigurationProfile"
 			}
 		}
 		if len(parts) == 4 && parts[1] == "configurationprofiles" && parts[3] == "hostedconfigurationversions" {
@@ -396,6 +442,14 @@ func classifyAppConfigOp(m, path string) string {
 				return "CreateHostedConfigurationVersion"
 			}
 		}
+		if len(parts) == 5 && parts[1] == "configurationprofiles" && parts[3] == "hostedconfigurationversions" {
+			if m == http.MethodGet {
+				return "GetHostedConfigurationVersion"
+			}
+			if m == http.MethodDelete {
+				return "DeleteHostedConfigurationVersion"
+			}
+		}
 	case path == "/deploymentstrategies" && m == http.MethodGet:
 		return "ListDeploymentStrategies"
 	case path == "/deploymentstrategies" && m == http.MethodPost:
@@ -404,6 +458,8 @@ func classifyAppConfigOp(m, path string) string {
 		switch m {
 		case http.MethodGet:
 			return "GetDeploymentStrategy"
+		case http.MethodPatch:
+			return "UpdateDeploymentStrategy"
 		case http.MethodDelete:
 			return "DeleteDeploymentStrategy"
 		}
@@ -560,21 +616,52 @@ func classifyBackupOp(m, path string) string {
 		if len(parts) == 2 && parts[1] == "recovery-points" && m == http.MethodGet {
 			return "ListRecoveryPointsByBackupVault"
 		}
+		if len(parts) == 3 && parts[1] == "recovery-points" {
+			switch m {
+			case http.MethodGet:
+				return "DescribeRecoveryPoint"
+			case http.MethodDelete:
+				return "DeleteRecoveryPoint"
+			}
+		}
 	case path == "/backup/plans" && m == http.MethodPut:
 		return "CreateBackupPlan"
 	case path == "/backup/plans" && m == http.MethodGet:
 		return "ListBackupPlans"
 	case strings.HasPrefix(path, "/backup/plans/"):
-		switch m {
-		case http.MethodGet:
-			return "GetBackupPlan"
-		case http.MethodDelete:
-			return "DeleteBackupPlan"
+		rest := strings.TrimPrefix(path, "/backup/plans/")
+		parts := strings.Split(rest, "/")
+		if len(parts) == 1 {
+			switch m {
+			case http.MethodGet:
+				return "GetBackupPlan"
+			case http.MethodDelete:
+				return "DeleteBackupPlan"
+			}
+		}
+		if len(parts) == 2 && parts[1] == "selections" {
+			switch m {
+			case http.MethodPut:
+				return "CreateBackupSelection"
+			case http.MethodGet:
+				return "ListBackupSelections"
+			}
+		}
+		if len(parts) == 3 && parts[1] == "selections" && m == http.MethodDelete {
+			return "DeleteBackupSelection"
 		}
 	case path == "/backup-jobs" && m == http.MethodPut:
 		return "StartBackupJob"
 	case path == "/backup-jobs" && m == http.MethodGet:
 		return "ListBackupJobs"
+	case strings.HasPrefix(path, "/backup-jobs/") && m == http.MethodGet:
+		return "DescribeBackupJob"
+	case path == "/restore-jobs" && m == http.MethodPut:
+		return "StartRestoreJob"
+	case path == "/restore-jobs" && m == http.MethodGet:
+		return "ListRestoreJobs"
+	case strings.HasPrefix(path, "/restore-jobs/") && m == http.MethodGet:
+		return "DescribeRestoreJob"
 	}
 	return ""
 }
@@ -624,10 +711,23 @@ func classifyAccessAnalyzerOp(m, path string) string {
 		return "CreateAnalyzer"
 	case path == "/analyzer" && m == http.MethodGet:
 		return "ListAnalyzers"
+	case strings.HasPrefix(path, "/analyzer/"):
+		switch m {
+		case http.MethodGet:
+			return "GetAnalyzer"
+		case http.MethodDelete:
+			return "DeleteAnalyzer"
+		}
 	case path == "/policy/validation" && m == http.MethodPost:
 		return "ValidatePolicy"
 	case path == "/finding" && m == http.MethodPost:
 		return "ListFindings"
+	case path == "/finding" && m == http.MethodPut:
+		return "UpdateFindings"
+	case strings.HasPrefix(path, "/finding/") && m == http.MethodGet:
+		return "GetFinding"
+	case path == "/resource/scan" && m == http.MethodPost:
+		return "StartResourceScan"
 	}
 	return ""
 }

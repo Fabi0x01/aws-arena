@@ -38,35 +38,62 @@ type MemoryDBCluster struct {
 	SecurityGroupIds []string `json:"SecurityGroupIds,omitempty"`
 	ClusterEndpoint  string   `json:"ClusterEndpointAddress"`
 	Port             int      `json:"Port"`
-	TLSEnabled       bool     `json:"TLSEnabled"`
-	VpcId            string   `json:"VpcId,omitempty"`
-	SubnetId         string   `json:"SubnetId,omitempty"`
-	PrivateIP        string   `json:"PrivateIP,omitempty"`
-	ContainerID      string   `json:"ContainerID,omitempty"`
-	CreatedAt        string   `json:"CreatedAt"`
-	AccountID        string   `json:"AccountID"`
-	Region           string   `json:"Region"`
+	TLSEnabled        bool     `json:"TLSEnabled"`
+	VpcId             string   `json:"VpcId,omitempty"`
+	SubnetId          string   `json:"SubnetId,omitempty"`
+	PrivateIP         string   `json:"PrivateIP,omitempty"`
+	ContainerID       string   `json:"ContainerID,omitempty"`
+	ShardContainerIDs []string `json:"ShardContainerIDs,omitempty"`
+	CreatedAt         string   `json:"CreatedAt"`
+	AccountID         string   `json:"AccountID"`
+	Region            string   `json:"Region"`
 }
 
 func (c *MemoryDBCluster) toAPI() map[string]any {
+	shards := make([]map[string]any, 0, c.NumberOfShards)
+	n := c.NumberOfShards
+	if n < 1 {
+		n = 1
+	}
+	for i := 0; i < n; i++ {
+		shards = append(shards, map[string]any{
+			"Name":   fmt.Sprintf("%04d", i+1),
+			"Status": "available",
+			"Slots":  fmt.Sprintf("%d-%d", i*(16384/n), (i+1)*(16384/n)-1),
+			"Nodes": []map[string]any{
+				{
+					"Name":     fmt.Sprintf("%s-%04d-001", c.Name, i+1),
+					"Status":   "available",
+					"Endpoint": map[string]any{"Address": c.ClusterEndpoint, "Port": c.Port},
+				},
+			},
+		})
+	}
 	return map[string]any{
 		"Name":             c.Name,
 		"ARN":              c.ARN,
 		"Description":      c.Description,
 		"Status":           c.Status,
 		"NodeType":         c.NodeType,
-		"NumberOfShards":   c.NumberOfShards,
+		"NumberOfShards":   n,
 		"Engine":           c.Engine,
 		"EngineVersion":    c.EngineVersion,
 		"ACLName":          c.ACLName,
 		"SubnetGroupName":  c.SubnetGroupName,
 		"SecurityGroupIds": c.SecurityGroupIds,
 		"TLSEnabled":       c.TLSEnabled,
+		"Shards":           shards,
 		"ClusterEndpoint": map[string]any{
 			"Address": c.ClusterEndpoint,
 			"Port":    c.Port,
 		},
 	}
+}
+
+type MemoryDBAuthMode struct {
+	Type          string   `json:"Type,omitempty"`
+	Passwords     []string `json:"-"`
+	PasswordCount int      `json:"PasswordCount,omitempty"`
 }
 
 type MemoryDBACL struct {
@@ -77,11 +104,35 @@ type MemoryDBACL struct {
 }
 
 type MemoryDBUser struct {
-	Name         string   `json:"Name"`
-	ARN          string   `json:"ARN"`
-	Status       string   `json:"Status"`
-	AccessString string   `json:"AccessString"`
-	ACLNames     []string `json:"ACLNames,omitempty"`
+	Name               string           `json:"Name"`
+	ARN                string           `json:"ARN"`
+	Status             string           `json:"Status"`
+	AccessString       string           `json:"AccessString"`
+	AuthenticationMode MemoryDBAuthMode `json:"AuthenticationMode,omitempty"`
+	Passwords          []string         `json:"_passwords,omitempty"`
+	ACLNames           []string         `json:"ACLNames,omitempty"`
+}
+
+func (u MemoryDBUser) toAPI() map[string]any {
+	modeType := u.AuthenticationMode.Type
+	if modeType == "" {
+		if len(u.Passwords) > 0 {
+			modeType = "password"
+		} else {
+			modeType = "no-password"
+		}
+	}
+	return map[string]any{
+		"Name":         u.Name,
+		"ARN":          u.ARN,
+		"Status":       u.Status,
+		"AccessString": u.AccessString,
+		"ACLNames":     u.ACLNames,
+		"AuthenticationMode": map[string]any{
+			"Type":          modeType,
+			"PasswordCount": len(u.Passwords),
+		},
+	}
 }
 
 type MemoryDBSubnetGroup struct {
@@ -178,12 +229,103 @@ func (s *Service) startMemoryDBContainer(ctx context.Context, sid, acct, reg str
 		return err
 	}
 	cl.ContainerID = cid
+	// Spawn extra shard containers when NumShards > 1 (best-effort capped at 4).
+	extraShards := cl.NumberOfShards - 1
+	if extraShards > 3 {
+		extraShards = 3
+	}
+	for i := 1; i <= extraShards; i++ {
+		shardSpec := spec
+		shardSpec.Name = fmt.Sprintf("aws-arena-mdb-%s-%s-s%d", sid, sanitizeID(cl.Name), i+1)
+		shardSpec.IP = ""
+		if hasSub {
+			if ip, err := ec2cp.AllocateNextIP(sub.CidrBlock, s.ec2Store.UsedSubnetIPs(ctx, sid, sub.ID)); err == nil {
+				shardSpec.IP = ip
+			}
+		}
+		if scid, err := s.docker.RunContainer(ctx, shardSpec); err == nil {
+			cl.ShardContainerIDs = append(cl.ShardContainerIDs, scid)
+		}
+	}
 	if s.rec != nil && hasSub && sub.RouterIP != "" && len(cl.SecurityGroupIds) > 0 {
 		if err := s.rec.ApplyECSTaskSecurityGroups(ctx, sid, acct, cid, sub.RouterIP, cl.SecurityGroupIds, nil); err != nil {
 			log.Printf("memorydb %s: apply SG warning: %v", cl.Name, err)
 		}
 	}
+	s.syncACLToCluster(ctx, sid, acct, reg, cl, nil)
 	return nil
+}
+
+func (s *Service) clusterContainerIDs(cl *MemoryDBCluster) []string {
+	out := make([]string, 0, 1+len(cl.ShardContainerIDs))
+	if cl.ContainerID != "" {
+		out = append(out, cl.ContainerID)
+	}
+	out = append(out, cl.ShardContainerIDs...)
+	return out
+}
+
+func (s *Service) syncACLToCluster(ctx context.Context, sid, acct, reg string, cl *MemoryDBCluster, removedUsers []string) {
+	if s.docker == nil || cl == nil {
+		return
+	}
+	var acl MemoryDBACL
+	if cl.ACLName != "" {
+		_, _ = s.store.Get(ctx, sid, acct, reg, kindMemoryDBACL, cl.ACLName, &acl)
+	}
+	cids := s.clusterContainerIDs(cl)
+	for _, uname := range acl.UserNames {
+		if uname == "" || uname == "default" {
+			continue
+		}
+		var u MemoryDBUser
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindMemoryDBUser, uname, &u); !ok {
+			continue
+		}
+		access := strings.Fields(u.AccessString)
+		if len(access) == 0 {
+			access = []string{"on", "~*", "+@all"}
+		}
+		cmd := []string{"valkey-cli", "ACL", "SETUSER", u.Name}
+		hasOn := false
+		for _, tok := range access {
+			if tok == "on" || tok == "off" {
+				hasOn = true
+			}
+			cmd = append(cmd, tok)
+		}
+		if !hasOn {
+			cmd = append(cmd, "on")
+		}
+		if len(u.Passwords) > 0 {
+			for _, pw := range u.Passwords {
+				cmd = append(cmd, ">"+pw)
+			}
+		} else {
+			cmd = append(cmd, "nopass")
+		}
+		for _, cid := range cids {
+			_, _, _, _ = s.docker.Exec(ctx, cid, cmd)
+		}
+	}
+	for _, uname := range removedUsers {
+		if uname == "" || uname == "default" {
+			continue
+		}
+		for _, cid := range cids {
+			_, _, _, _ = s.docker.Exec(ctx, cid, []string{"valkey-cli", "ACL", "DELUSER", uname})
+		}
+	}
+}
+
+func (s *Service) syncACLAcrossClusters(ctx context.Context, sid, acct, reg, aclName string, removedUsers []string) {
+	raws, _ := s.store.ListRaw(ctx, sid, acct, reg, kindMemoryDBCluster)
+	for _, raw := range raws {
+		var cl MemoryDBCluster
+		if json.Unmarshal([]byte(raw), &cl) == nil && cl.ACLName == aclName {
+			s.syncACLToCluster(ctx, sid, acct, reg, &cl, removedUsers)
+		}
+	}
 }
 
 func (s *Service) ensureDefaultOpenAccessACL(ctx context.Context, sid, acct, reg string) {
@@ -220,6 +362,7 @@ func (s *Service) handleMemoryDB(w http.ResponseWriter, r *http.Request, parsed 
 			SubnetGroupName  string   `json:"SubnetGroupName"`
 			SecurityGroupIds []string `json:"SecurityGroupIds"`
 			TLSEnabled       bool     `json:"TLSEnabled"`
+			SnapshotName     string   `json:"SnapshotName"`
 		}
 		if err := json.Unmarshal(parsed.RawBody, &req); err != nil {
 			writeMemoryDBErr(w, http.StatusBadRequest, "InvalidParameterValueException", err.Error())
@@ -277,6 +420,9 @@ func (s *Service) handleMemoryDB(w http.ResponseWriter, r *http.Request, parsed 
 			writeMemoryDBErr(w, http.StatusInternalServerError, "ServiceUpdateNotFoundFault", "launch MemoryDB container: "+err.Error())
 			return true
 		}
+		if req.SnapshotName != "" && s.docker != nil && cl.ContainerID != "" {
+			_, _, _, _ = s.docker.Exec(ctx, cl.ContainerID, []string{"valkey-cli", "CONFIG", "SET", "dbfilename", req.SnapshotName + ".rdb"})
+		}
 		_ = s.store.Put(ctx, sid, acct, reg, kindMemoryDBCluster, name, cl)
 		s.notify(sid)
 		writeMemoryDBJSON(w, http.StatusOK, map[string]any{"Cluster": cl.toAPI()})
@@ -327,13 +473,18 @@ func (s *Service) handleMemoryDB(w http.ResponseWriter, r *http.Request, parsed 
 		if req.NodeType != "" {
 			cl.NodeType = req.NodeType
 		}
-		if req.ACLName != "" {
+		aclChanged := false
+		if req.ACLName != "" && req.ACLName != cl.ACLName {
 			cl.ACLName = req.ACLName
+			aclChanged = true
 		}
 		if len(req.SecurityGroupIds) > 0 {
 			cl.SecurityGroupIds = req.SecurityGroupIds
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, kindMemoryDBCluster, cl.Name, &cl)
+		if aclChanged {
+			s.syncACLToCluster(ctx, sid, acct, reg, &cl, nil)
+		}
 		s.notify(sid)
 		writeMemoryDBJSON(w, http.StatusOK, map[string]any{"Cluster": cl.toAPI()})
 		return true
@@ -348,8 +499,10 @@ func (s *Service) handleMemoryDB(w http.ResponseWriter, r *http.Request, parsed 
 			writeMemoryDBErr(w, http.StatusNotFound, "ClusterNotFoundFault", "Cluster not found: "+req.ClusterName)
 			return true
 		}
-		if s.docker != nil && cl.ContainerID != "" {
-			_ = s.docker.StopRemoveContainer(ctx, cl.ContainerID)
+		if s.docker != nil {
+			for _, cid := range s.clusterContainerIDs(&cl) {
+				_ = s.docker.StopRemoveContainer(ctx, cid)
+			}
 		}
 		_ = s.store.Delete(ctx, sid, acct, reg, kindMemoryDBCluster, req.ClusterName)
 		s.notify(sid)
@@ -403,10 +556,44 @@ func (s *Service) handleMemoryDB(w http.ResponseWriter, r *http.Request, parsed 
 		writeMemoryDBJSON(w, http.StatusOK, map[string]any{"ACL": acl})
 		return true
 
+	case "UpdateACL":
+		var req struct {
+			ACLName           string   `json:"ACLName"`
+			UserNamesToAdd    []string `json:"UserNamesToAdd"`
+			UserNamesToRemove []string `json:"UserNamesToRemove"`
+		}
+		_ = json.Unmarshal(parsed.RawBody, &req)
+		var acl MemoryDBACL
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindMemoryDBACL, req.ACLName, &acl); !ok {
+			writeMemoryDBErr(w, http.StatusNotFound, "ACLNotFoundFault", "ACL not found: "+req.ACLName)
+			return true
+		}
+		set := map[string]bool{}
+		for _, u := range acl.UserNames {
+			set[u] = true
+		}
+		for _, u := range req.UserNamesToAdd {
+			if u != "" {
+				set[u] = true
+			}
+		}
+		for _, u := range req.UserNamesToRemove {
+			delete(set, u)
+		}
+		acl.UserNames = make([]string, 0, len(set))
+		for u := range set {
+			acl.UserNames = append(acl.UserNames, u)
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, kindMemoryDBACL, acl.Name, &acl)
+		s.syncACLAcrossClusters(ctx, sid, acct, reg, acl.Name, req.UserNamesToRemove)
+		writeMemoryDBJSON(w, http.StatusOK, map[string]any{"ACL": acl})
+		return true
+
 	case "CreateUser":
 		var req struct {
-			UserName     string `json:"UserName"`
-			AccessString string `json:"AccessString"`
+			UserName           string           `json:"UserName"`
+			AccessString       string           `json:"AccessString"`
+			AuthenticationMode MemoryDBAuthMode `json:"AuthenticationMode"`
 		}
 		_ = json.Unmarshal(parsed.RawBody, &req)
 		if req.UserName == "" {
@@ -417,22 +604,65 @@ func (s *Service) handleMemoryDB(w http.ResponseWriter, r *http.Request, parsed 
 			req.AccessString = "on ~* +@all"
 		}
 		u := &MemoryDBUser{
-			Name:         req.UserName,
-			ARN:          fmt.Sprintf("arn:aws:memorydb:%s:%s:user/%s", reg, acct, req.UserName),
-			Status:       "active",
-			AccessString: req.AccessString,
+			Name:               req.UserName,
+			ARN:                fmt.Sprintf("arn:aws:memorydb:%s:%s:user/%s", reg, acct, req.UserName),
+			Status:             "active",
+			AccessString:       req.AccessString,
+			AuthenticationMode: MemoryDBAuthMode{Type: req.AuthenticationMode.Type},
+			Passwords:          req.AuthenticationMode.Passwords,
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, kindMemoryDBUser, u.Name, u)
-		writeMemoryDBJSON(w, http.StatusOK, map[string]any{"User": u})
+		writeMemoryDBJSON(w, http.StatusOK, map[string]any{"User": u.toAPI()})
+		return true
+
+	case "UpdateUser":
+		var req struct {
+			UserName           string            `json:"UserName"`
+			AccessString       string            `json:"AccessString"`
+			AuthenticationMode *MemoryDBAuthMode `json:"AuthenticationMode"`
+		}
+		_ = json.Unmarshal(parsed.RawBody, &req)
+		var u MemoryDBUser
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindMemoryDBUser, req.UserName, &u); !ok {
+			writeMemoryDBErr(w, http.StatusNotFound, "UserNotFoundFault", "User not found: "+req.UserName)
+			return true
+		}
+		if req.AccessString != "" {
+			u.AccessString = req.AccessString
+		}
+		if req.AuthenticationMode != nil {
+			if req.AuthenticationMode.Type != "" {
+				u.AuthenticationMode.Type = req.AuthenticationMode.Type
+			}
+			if len(req.AuthenticationMode.Passwords) > 0 {
+				u.Passwords = req.AuthenticationMode.Passwords
+			}
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, kindMemoryDBUser, u.Name, &u)
+		// Sync all ACLs containing this user.
+		if aclRaws, err := s.store.ListRaw(ctx, sid, acct, reg, kindMemoryDBACL); err == nil {
+			for _, raw := range aclRaws {
+				var acl MemoryDBACL
+				if json.Unmarshal([]byte(raw), &acl) == nil {
+					for _, un := range acl.UserNames {
+						if un == u.Name {
+							s.syncACLAcrossClusters(ctx, sid, acct, reg, acl.Name, nil)
+							break
+						}
+					}
+				}
+			}
+		}
+		writeMemoryDBJSON(w, http.StatusOK, map[string]any{"User": u.toAPI()})
 		return true
 
 	case "DescribeUsers":
 		raws, _ := s.store.ListRaw(ctx, sid, acct, reg, kindMemoryDBUser)
-		out := make([]MemoryDBUser, 0, len(raws))
+		out := make([]map[string]any, 0, len(raws))
 		for _, raw := range raws {
 			var u MemoryDBUser
 			if json.Unmarshal([]byte(raw), &u) == nil {
-				out = append(out, u)
+				out = append(out, u.toAPI())
 			}
 		}
 		writeMemoryDBJSON(w, http.StatusOK, map[string]any{"Users": out})
@@ -516,6 +746,10 @@ func (s *Service) handleMemoryDB(w http.ResponseWriter, r *http.Request, parsed 
 		if req.SnapshotName == "" || req.ClusterName == "" {
 			writeMemoryDBErr(w, http.StatusBadRequest, "InvalidParameterValueException", "ClusterName and SnapshotName are required")
 			return true
+		}
+		var cl MemoryDBCluster
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindMemoryDBCluster, req.ClusterName, &cl); ok && s.docker != nil && cl.ContainerID != "" {
+			_, _, _, _ = s.docker.Exec(ctx, cl.ContainerID, []string{"valkey-cli", "BGSAVE"})
 		}
 		sn := &MemoryDBSnapshot{
 			Name:        req.SnapshotName,

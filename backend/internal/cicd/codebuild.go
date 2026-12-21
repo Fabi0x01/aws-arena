@@ -1,10 +1,13 @@
 package cicd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -75,12 +78,17 @@ type CBBuild struct {
 
 type LogSinkFunc func(ctx context.Context, sid, acct, reg, group, stream, msg string)
 
+type CallerFunc func(sid string) *sts.CallerIdentity
+
 type CodeBuildService struct {
-	store   *Store
-	docker  dockerctl.Client
-	mu      sync.RWMutex
-	logSink LogSinkFunc
-	cancels map[string]context.CancelFunc
+	store      *Store
+	docker     dockerctl.Client
+	mu         sync.RWMutex
+	logSink    LogSinkFunc
+	codeCommit *CodeCommitService
+	gw         http.Handler
+	seedCaller CallerFunc
+	cancels    map[string]context.CancelFunc
 }
 
 func NewCodeBuildService(store *Store, docker dockerctl.Client) *CodeBuildService {
@@ -95,6 +103,43 @@ func (s *CodeBuildService) SetLogSink(fn LogSinkFunc) {
 	s.mu.Lock()
 	s.logSink = fn
 	s.mu.Unlock()
+}
+
+func (s *CodeBuildService) SetCodeCommit(cc *CodeCommitService) {
+	s.mu.Lock()
+	s.codeCommit = cc
+	s.mu.Unlock()
+}
+
+func (s *CodeBuildService) SetGateway(gw http.Handler, seedCaller CallerFunc) {
+	s.mu.Lock()
+	s.gw = gw
+	s.seedCaller = seedCaller
+	s.mu.Unlock()
+}
+
+func resolveBuildImage(env map[string]any) string {
+	raw, _ := env["image"].(string)
+	raw = strings.TrimSpace(raw)
+	if raw != "" && !strings.HasPrefix(raw, "aws/codebuild/") {
+		return raw
+	}
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.Contains(lower, "golang") || strings.Contains(lower, "go"):
+		return "golang:1.22-alpine"
+	case strings.Contains(lower, "node"):
+		return "node:20-alpine"
+	case strings.Contains(lower, "python"):
+		return "python:3.12-alpine"
+	default:
+		return "alpine:3.19"
+	}
+}
+
+func (s *CodeBuildService) isFakeDocker() bool {
+	_, ok := s.docker.(*dockerctl.FakeClient)
+	return ok
 }
 
 func (s *CodeBuildService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
@@ -346,6 +391,27 @@ func (s *CodeBuildService) StartBuildSyncOrAsync(ctx context.Context, sid, acct,
 			} else {
 				workDir, _ := os.MkdirTemp("", "arena-cb-*")
 				defer os.RemoveAll(workDir)
+				s.mu.RLock()
+				cc := s.codeCommit
+				gw := s.gw
+				sc := s.seedCaller
+				s.mu.RUnlock()
+				if cc != nil && proj.Source != nil {
+					if st, _ := proj.Source["type"].(string); strings.EqualFold(st, "CODECOMMIT") {
+						if loc, _ := proj.Source["location"].(string); loc != "" {
+							repoName := loc[strings.LastIndex(loc, "/")+1:]
+							repoName = strings.TrimSuffix(repoName, ".git")
+							if files, fErr := cc.SnapshotFiles(runCtx, sid, acct, reg, repoName, ""); fErr == nil {
+								for fp, raw := range files {
+									full := filepath.Join(workDir, filepath.FromSlash(strings.TrimPrefix(fp, "/")))
+									_ = os.MkdirAll(filepath.Dir(full), 0o755)
+									_ = os.WriteFile(full, raw, 0o600)
+								}
+								logBuf.WriteString(fmt.Sprintf("Materialized %d file(s) from CodeCommit repo %s\n", len(files), repoName))
+							}
+						}
+					}
+				}
 				phaseOrder := []string{"install", "pre_build", "build", "post_build"}
 				for _, ph := range phaseOrder {
 					pDef, exists := bs.Phases[ph]
@@ -354,40 +420,51 @@ func (s *CodeBuildService) StartBuildSyncOrAsync(ctx context.Context, sid, acct,
 					}
 					phStatus := "SUCCEEDED"
 					script := strings.Join(pDef.Commands, "\n")
-					if s.docker != nil && proj.Environment != nil {
-						if img, ok := proj.Environment["image"].(string); ok && img != "" && !strings.HasPrefix(img, "aws/codebuild/") {
-							var pErr error
-							if !s.docker.ImageExists(runCtx, img) {
-								pullCtx, cancel := context.WithTimeout(context.WithoutCancel(runCtx), 5*time.Minute)
-								pErr = s.docker.PullImage(pullCtx, img, "")
-								cancel()
-							}
-							if pErr != nil {
-								phStatus = "FAILED"
-								logBuf.WriteString("docker pull error: " + pErr.Error() + "\n")
-							} else {
-								cid, rErr := s.docker.RunContainer(runCtx, dockerctl.ContainerSpec{
-									Name:  "aws-arena-cb-" + randID(6),
-									Image: img,
-									Cmd:   []string{"sh", "-c", script},
-									Binds: []string{workDir + ":/src"},
-									Labels: map[string]string{
-										"aws-arena.session": sid,
-										"aws-arena.role":    "codebuild",
-									},
-								})
-								if rErr != nil {
-									phStatus = "FAILED"
-									logBuf.WriteString("docker run error: " + rErr.Error() + "\n")
-								} else {
-									time.Sleep(300 * time.Millisecond)
-									out, _ := s.docker.ContainerLogs(runCtx, cid, 200)
-									logBuf.WriteString(out + "\n")
-									_ = s.docker.StopRemoveContainer(context.Background(), cid)
-								}
-							}
+					if s.docker != nil {
+						img := resolveBuildImage(proj.Environment)
+						var pErr error
+						if !s.isFakeDocker() && !s.docker.ImageExists(runCtx, img) {
+							pullCtx, pullCancel := context.WithTimeout(context.WithoutCancel(runCtx), 5*time.Minute)
+							pErr = s.docker.PullImage(pullCtx, img, "")
+							pullCancel()
+						}
+						if pErr != nil {
+							phStatus = "FAILED"
+							logBuf.WriteString("docker pull error: " + pErr.Error() + "\n")
 						} else {
-							phStatus, logBuf = runLocalPhase(runCtx, workDir, bs.Env.Variables, script, logBuf)
+							envList := make([]string, 0, len(bs.Env.Variables))
+							for k, v := range bs.Env.Variables {
+								envList = append(envList, k+"="+v)
+							}
+							cid, rErr := s.docker.RunContainer(runCtx, dockerctl.ContainerSpec{
+								Name:  "aws-arena-cb-" + randID(6),
+								Image: img,
+								Cmd:   []string{"sh", "-c", script},
+								Env:   envList,
+								Binds: []string{workDir + ":/src"},
+								Labels: map[string]string{
+									"aws-arena.session": sid,
+									"aws-arena.role":    "codebuild",
+								},
+							})
+							if rErr != nil {
+								phStatus = "FAILED"
+								logBuf.WriteString("docker run error: " + rErr.Error() + "\n")
+							} else {
+								exitCode, wErr := s.docker.WaitContainer(runCtx, cid)
+								out, _ := s.docker.ContainerLogs(runCtx, cid, 200)
+								if out != "" {
+									logBuf.WriteString(out + "\n")
+								}
+								if wErr != nil {
+									phStatus = "FAILED"
+									logBuf.WriteString("container wait error: " + wErr.Error() + "\n")
+								} else if exitCode != 0 {
+									phStatus = "FAILED"
+									logBuf.WriteString(fmt.Sprintf("phase %s exited with code %d\n", ph, exitCode))
+								}
+								_ = s.docker.StopRemoveContainer(context.Background(), cid)
+							}
 						}
 					} else {
 						phStatus, logBuf = runLocalPhase(runCtx, workDir, bs.Env.Variables, script, logBuf)
@@ -396,6 +473,32 @@ func (s *CodeBuildService) StartBuildSyncOrAsync(ctx context.Context, sid, acct,
 					if phStatus != "SUCCEEDED" {
 						status = "FAILED"
 						break
+					}
+				}
+				if status == "SUCCEEDED" && gw != nil && sc != nil && proj.Artifacts != nil {
+					if at, _ := proj.Artifacts["type"].(string); strings.EqualFold(at, "S3") {
+						if bucket, _ := proj.Artifacts["location"].(string); bucket != "" {
+							prefix, _ := proj.Artifacts["path"].(string)
+							caller := sc(sid)
+							for _, pat := range bs.Artifacts.Files {
+								if pat == "" || caller == nil {
+									continue
+								}
+								matches, _ := filepath.Glob(filepath.Join(workDir, pat))
+								for _, m := range matches {
+									raw, err := os.ReadFile(m)
+									if err != nil {
+										continue
+									}
+									rel, _ := filepath.Rel(workDir, m)
+									key := strings.TrimPrefix(strings.Trim(prefix, "/")+"/"+filepath.ToSlash(rel), "/")
+									req := httptest.NewRequest(http.MethodPut, "/"+url.PathEscape(bucket)+"/"+key, bytes.NewReader(raw))
+									req = req.WithContext(runCtx)
+									gateway.SignRequestV4(req, raw, caller.AccessKeyID, caller.SecretAccessKey, reg, "s3", time.Now().UTC())
+									gw.ServeHTTP(httptest.NewRecorder(), req)
+								}
+							}
+						}
 					}
 				}
 			}

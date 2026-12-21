@@ -3,6 +3,7 @@ package redshift
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -312,14 +313,80 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		return true
 
 	case "CreateClusterSnapshot":
+		snapID := strings.TrimSpace(vals.Get("SnapshotIdentifier"))
+		cid := strings.TrimSpace(vals.Get("ClusterIdentifier"))
+		dumpSQL := ""
+		var cl Cluster
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, "cluster", cid, &cl); ok && s.docker != nil && cl.ContainerID != "" && !isFakeDocker(s.docker) {
+			if out, _, code, err := s.docker.Exec(ctx, cl.ContainerID, []string{"pg_dump", "-p", "5439", "-U", cl.MasterUsername, cl.DBName}); err == nil && code == 0 {
+				dumpSQL = out
+			}
+		}
 		sn := &Snapshot{
-			SnapshotIdentifier: vals.Get("SnapshotIdentifier"),
-			ClusterIdentifier:  vals.Get("ClusterIdentifier"),
+			SnapshotIdentifier: snapID,
+			ClusterIdentifier:  cid,
 			Status:             "available",
+			DumpSQL:            dumpSQL,
 			CreatedAt:          time.Now().UTC().Format(time.RFC3339),
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, "snapshot", sn.SnapshotIdentifier, sn)
 		writeXML(w, http.StatusOK, "CreateClusterSnapshot", fmt.Sprintf(`<Snapshot><SnapshotIdentifier>%s</SnapshotIdentifier><ClusterIdentifier>%s</ClusterIdentifier><Status>%s</Status></Snapshot>`, xmlEsc(sn.SnapshotIdentifier), xmlEsc(sn.ClusterIdentifier), xmlEsc(sn.Status)))
+		return true
+
+	case "RestoreFromClusterSnapshot":
+		id := strings.TrimSpace(vals.Get("ClusterIdentifier"))
+		snapID := strings.TrimSpace(vals.Get("SnapshotIdentifier"))
+		if id == "" || snapID == "" {
+			writeErr(w, http.StatusBadRequest, "InvalidParameterValue", "ClusterIdentifier and SnapshotIdentifier are required")
+			return true
+		}
+		var sn Snapshot
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, "snapshot", snapID, &sn); !ok {
+			writeErr(w, http.StatusNotFound, "ClusterSnapshotNotFound", "Snapshot "+snapID+" not found.")
+			return true
+		}
+		dbName := vals.Get("DBName")
+		if dbName == "" {
+			dbName = "dev"
+		}
+		user := vals.Get("MasterUsername")
+		if user == "" {
+			user = "awsuser"
+		}
+		cl := &Cluster{
+			ClusterIdentifier:  id,
+			ARN:                fmt.Sprintf("arn:aws:redshift:%s:%s:cluster:%s", reg, acct, id),
+			DBName:             dbName,
+			MasterUsername:     user,
+			MasterUserPassword: vals.Get("MasterUserPassword"),
+			NodeType:           "dc2.large",
+			NumberOfNodes:      1,
+			ClusterStatus:      "available",
+			EndpointAddress:    fmt.Sprintf("%s.%s.%s.redshift.amazonaws.com", id, acct, reg),
+			Port:               5439,
+			ClusterSubnetGroup: vals.Get("ClusterSubnetGroupName"),
+			CreatedAt:          time.Now().UTC().Format(time.RFC3339),
+			AccountID:          acct,
+			Region:             reg,
+		}
+		if err := s.startClusterContainer(ctx, sid, acct, reg, cl); err != nil {
+			writeErr(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+			return true
+		}
+		if sn.DumpSQL != "" {
+			if s.docker != nil && !isFakeDocker(s.docker) && cl.ContainerID != "" {
+				b64 := base64.StdEncoding.EncodeToString([]byte(sn.DumpSQL))
+				_, _, _, _ = s.docker.Exec(ctx, cl.ContainerID, []string{
+					"sh", "-c",
+					fmt.Sprintf("printf '%%s' %q | base64 -d | psql -p 5439 -U %q -d %q", b64, cl.MasterUsername, cl.DBName),
+				})
+			} else {
+				_, _, _ = s.execRawSQL(ctx, sid, cl.DBName, cl, sn.DumpSQL)
+			}
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, "cluster", id, cl)
+		s.notify(sid)
+		writeXML(w, http.StatusOK, "RestoreFromClusterSnapshot", renderClusterXML(cl))
 		return true
 
 	case "DescribeClusterSnapshots":
@@ -367,7 +434,7 @@ func (s *Service) handleDataAPI(w http.ResponseWriter, r *http.Request, parsed *
 			writeJSON(w, http.StatusBadRequest, map[string]string{"__type": "ResourceNotFoundException", "message": "Cluster not found"})
 			return true
 		}
-		cols, rows, err := s.execSQL(ctx, sid, reg, &cl, req.Sql)
+		cols, rows, err := s.execSQL(ctx, sid, reg, req.Database, &cl, req.Sql)
 		stmtID := fmt.Sprintf("stmt-%d", time.Now().UnixNano())
 		rec := &StatementRecord{
 			Id:                stmtID,
@@ -486,12 +553,17 @@ func (s *Service) handleDataAPI(w http.ResponseWriter, r *http.Request, parsed *
 	case "ListTables":
 		var req struct {
 			ClusterIdentifier string `json:"ClusterIdentifier"`
+			Database          string `json:"Database"`
 		}
 		_ = json.Unmarshal(parsed.RawBody, &req)
 		var cl Cluster
 		tables := []map[string]string{}
 		if ok, _ := s.store.Get(ctx, sid, acct, reg, "cluster", req.ClusterIdentifier, &cl); ok {
-			_, rows, err := s.execRawSQL(ctx, sid, &cl, "SELECT name FROM sqlite_master WHERE type='table'")
+			qStr := "SELECT name FROM sqlite_master WHERE type='table'"
+			if s.docker != nil && !isFakeDocker(s.docker) && cl.ContainerID != "" {
+				qStr = "SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name"
+			}
+			_, rows, err := s.execRawSQL(ctx, sid, req.Database, &cl, qStr)
 			if err == nil {
 				for _, r := range rows {
 					if len(r) > 0 {

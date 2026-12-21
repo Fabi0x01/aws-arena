@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -6,6 +6,8 @@ import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
+import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
@@ -23,13 +25,13 @@ import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleCo
 import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface PolicyStore { policyStoreId?: string; arn?: string; description?: string; createdDate?: string; }
-interface AVPPolicy { policyId?: string; policyType?: string; createdDate?: string; }
+interface AVPPolicy { policyId?: string; policyType?: string; createdDate?: string; definition?: { static?: { statement?: string; description?: string } }; }
 interface AuthzResult { decision?: string; determiningPolicies?: Array<{ policyId?: string }>; errors?: Array<{ errorDescription?: string }>; }
 
 const SAMPLE_CEDAR = `permit(\n  principal == User::"alice",\n  action == Action::"view",\n  resource == Document::"doc1"\n);`;
 
 export function VerifiedPermissionsPage() {
-  const { route, activeRegion } = useConsole();
+  const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "policies" ? "policies" : route.view === "tester" ? "tester" : "policy-stores";
@@ -67,12 +69,16 @@ export function VerifiedPermissionsPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [desc, setDesc] = useState("");
   const [cedar, setCedar] = useState(SAMPLE_CEDAR);
+  const [schemaText, setSchemaText] = useState('{"MyApp":{"entityTypes":{"User":{},"Document":{}},"actions":{"view":{}}}}');
+  const [editPolText, setEditPolText] = useState("");
   const [busy, setBusy] = useState(false);
 
   // Tester state
   const [principal, setPrincipal] = useState("User::alice");
   const [action, setAction] = useState("Action::view");
   const [resource, setResource] = useState("Document::doc1");
+  const [contextJson, setContextJson] = useState("{}");
+  const [entitiesJson, setEntitiesJson] = useState('{"entityList":[]}');
   const [authzResult, setAuthzResult] = useState<AuthzResult | null>(null);
 
   const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -80,6 +86,91 @@ export function VerifiedPermissionsPage() {
     const idx = ref.indexOf("::");
     return idx > 0 ? { entityType: ref.slice(0, idx), entityId: ref.slice(idx + 2).replace(/"/g, "") } : { entityType: "Entity", entityId: ref };
   };
+
+  const selStore = view === "policy-stores" ? storeCol.selectedItems[0] : undefined;
+  const selPol = view === "policies" ? polCol.selectedItems[0] : undefined;
+
+  useEffect(() => {
+    if (!selStore?.policyStoreId) return;
+    void awsJson<{ schema?: string }>("verifiedpermissions", "VerifiedPermissions", "GetSchema", { policyStoreId: selStore.policyStoreId }, "1.0", activeRegion)
+      .then((r) => { if (r.schema) setSchemaText(r.schema); })
+      .catch(() => {});
+  }, [selStore?.policyStoreId, activeRegion]);
+
+  useEffect(() => {
+    if (!selPol?.policyId || !effStoreId) return;
+    setEditPolText(selPol.definition?.static?.statement || "");
+    void awsJson<AVPPolicy>("verifiedpermissions", "VerifiedPermissions", "GetPolicy", { policyStoreId: effStoreId, policyId: selPol.policyId }, "1.0", activeRegion)
+      .then((r) => setEditPolText(r.definition?.static?.statement || ""))
+      .catch(() => {});
+  }, [selPol?.policyId, effStoreId, activeRegion]);
+
+  const saveSchema = async () => {
+    if (!selStore?.policyStoreId) return;
+    setBusy(true);
+    try {
+      await awsJson("verifiedpermissions", "VerifiedPermissions", "PutSchema", {
+        policyStoreId: selStore.policyStoreId,
+        definition: { cedarJson: schemaText },
+      }, "1.0", activeRegion);
+      notifySuccess("Saved Cedar schema");
+    } catch (e) { notifyError("PutSchema failed", errMsg(e)); } finally { setBusy(false); }
+  };
+
+  const updatePolicy = async () => {
+    if (!selPol?.policyId || !effStoreId) return;
+    setBusy(true);
+    try {
+      await awsJson("verifiedpermissions", "VerifiedPermissions", "UpdatePolicy", {
+        policyStoreId: effStoreId,
+        policyId: selPol.policyId,
+        definition: { static: { statement: editPolText } },
+      }, "1.0", activeRegion);
+      notifySuccess("Updated Cedar policy");
+      await qc.invalidateQueries({ queryKey: ["avp", "policies"] });
+    } catch (e) { notifyError("UpdatePolicy failed", errMsg(e)); } finally { setBusy(false); }
+  };
+
+  useEffect(() => {
+    if (selStore) {
+      setSplitPanel({
+        header: `Policy store: ${selStore.policyStoreId || ""}`,
+        open: true,
+        content: (
+          <SpaceBetween size="m">
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "Policy store ID", value: <AwsCopyableValue value={selStore.policyStoreId} copyLabel="ID" /> },
+                { label: "Description", value: selStore.description || "—" },
+                { label: "ARN", value: <AwsCopyableValue value={selStore.arn} copyLabel="ARN" /> },
+              ]}
+            />
+            <FormField label="Cedar schema (JSON)">
+              <Textarea rows={6} value={schemaText} onChange={({ detail }) => setSchemaText(detail.value)} />
+            </FormField>
+            <Button variant="primary" loading={busy} onClick={() => void saveSchema()}>Save schema</Button>
+          </SpaceBetween>
+        ),
+      });
+    } else if (selPol) {
+      setSplitPanel({
+        header: `Policy: ${selPol.policyId || ""}`,
+        open: true,
+        content: (
+          <SpaceBetween size="m">
+            <FormField label="Cedar policy statement">
+              <Textarea rows={7} value={editPolText} onChange={({ detail }) => setEditPolText(detail.value)} />
+            </FormField>
+            <Button variant="primary" loading={busy} onClick={() => void updatePolicy()}>Update policy</Button>
+          </SpaceBetween>
+        ),
+      });
+    } else {
+      clearSplitPanel();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selStore, selPol, schemaText, editPolText, busy]);
 
   const handleCreate = async () => {
     setBusy(true);
@@ -133,6 +224,14 @@ export function VerifiedPermissionsPage() {
       const pRef = parseRef(principal);
       const aRef = parseRef(action);
       const rRef = parseRef(resource);
+      let ctxObj: Record<string, unknown> | undefined;
+      let entObj: Record<string, unknown> | undefined;
+      if (contextJson.trim() && contextJson.trim() !== "{}") {
+        ctxObj = JSON.parse(contextJson) as Record<string, unknown>;
+      }
+      if (entitiesJson.trim()) {
+        entObj = JSON.parse(entitiesJson) as Record<string, unknown>;
+      }
       const res = await awsJson<AuthzResult>(
         "verifiedpermissions", "VerifiedPermissions", "IsAuthorized",
         {
@@ -140,6 +239,8 @@ export function VerifiedPermissionsPage() {
           principal: pRef,
           action: { actionType: aRef.entityType, actionId: aRef.entityId },
           resource: rRef,
+          ...(ctxObj ? { context: ctxObj } : {}),
+          ...(entObj ? { entities: entObj } : {}),
         },
         "1.0", activeRegion,
       );
@@ -151,16 +252,20 @@ export function VerifiedPermissionsPage() {
     }
   };
 
+  const storeOpts = stores.map((s) => ({ label: `${s.policyStoreId}${s.description ? ` — ${s.description}` : ""}`, value: s.policyStoreId || "" }));
+
   if (createOpen) {
     return (
       <AwsCreatePage
         title={view === "policy-stores" ? "Create policy store" : "Create Cedar policy"}
-        description="Evaluated locally by Floci's official Cedar Java engine."
-        breadcrumbs={[{ text: "Verified Permissions", href: "#verifiedpermissions/policy-stores" }, { text: view, href: `#verifiedpermissions/${view}` }, { text: "Create", href: `#verifiedpermissions/${view}` }]}
-        submitText="Create"
-        submitting={busy}
+        description="Evaluated locally by the native Go Cedar authorization engine."
+        service="verifiedpermissions"
+        view={view}
+        iconId="verifiedpermissions"
+        submitLabel="Create"
+        loading={busy}
         onCancel={() => setCreateOpen(false)}
-        onSubmit={handleCreate}
+        onSubmit={() => void handleCreate()}
       >
         <Container header={<Header variant="h2">Definition</Header>}>
           <SpaceBetween size="m">
@@ -187,11 +292,15 @@ export function VerifiedPermissionsPage() {
         </Header>
         <Container header={<Header variant="h2">IsAuthorized request</Header>}>
           <SpaceBetween size="m">
-            <FormField label="Policy store ID"><Input value={effStoreId} onChange={({ detail }) => setSelectedStoreId(detail.value)} /></FormField>
+            <FormField label="Policy store">
+              <Select selectedOption={storeOpts.find((o) => o.value === effStoreId) ?? null} onChange={({ detail }) => setSelectedStoreId(detail.selectedOption.value || "")} options={storeOpts} placeholder="Select policy store" />
+            </FormField>
             <FormField label="Principal (Type::id)"><Input value={principal} onChange={({ detail }) => setPrincipal(detail.value)} /></FormField>
             <FormField label="Action (Type::id)"><Input value={action} onChange={({ detail }) => setAction(detail.value)} /></FormField>
             <FormField label="Resource (Type::id)"><Input value={resource} onChange={({ detail }) => setResource(detail.value)} /></FormField>
-            <Button variant="primary" loading={busy} disabled={!effStoreId} onClick={runIsAuthorized}>Evaluate IsAuthorized</Button>
+            <FormField label="Context (JSON) - optional"><Textarea rows={3} value={contextJson} onChange={({ detail }) => setContextJson(detail.value)} /></FormField>
+            <FormField label="Entities (JSON) - optional"><Textarea rows={4} value={entitiesJson} onChange={({ detail }) => setEntitiesJson(detail.value)} /></FormField>
+            <Button variant="primary" loading={busy} disabled={!effStoreId} onClick={() => void runIsAuthorized()}>Evaluate IsAuthorized</Button>
           </SpaceBetween>
         </Container>
         {authzResult && (
@@ -200,9 +309,7 @@ export function VerifiedPermissionsPage() {
               <StatusIndicator type={authzResult.decision === "ALLOW" ? "success" : "error"}>
                 {authzResult.decision || "DENY"}
               </StatusIndicator>
-              <Box variant="code">
-                {JSON.stringify(authzResult, null, 2)}
-              </Box>
+              <Box variant="code">{JSON.stringify(authzResult, null, 2)}</Box>
             </SpaceBetween>
           </Container>
         )}
@@ -217,7 +324,7 @@ export function VerifiedPermissionsPage() {
         info={<AwsInfoLink service="verifiedpermissions" view={view} />}
         actions={
           <SpaceBetween direction="horizontal" size="xs">
-            <Button disabled={(view === "policy-stores" ? storeCol : polCol).selectedItems.length === 0} onClick={handleDelete}>Delete</Button>
+            <Button disabled={(view === "policy-stores" ? storeCol : polCol).selectedItems.length === 0} onClick={() => void handleDelete()}>Delete</Button>
             <Button variant="primary" disabled={view === "policies" && !effStoreId} onClick={() => setCreateOpen(true)}>Create</Button>
           </SpaceBetween>
         }
@@ -232,7 +339,11 @@ export function VerifiedPermissionsPage() {
       {view === "policy-stores" && <Table {...storeCol.tableProps} header={<Header variant="h2" counter={`(${stores.length})`}>Policy stores</Header>} loading={storesQ.isLoading} />}
       {view === "policies" && (
         <SpaceBetween size="m">
-          <Container><FormField label="Active policy store ID"><Input value={effStoreId} onChange={({ detail }) => setSelectedStoreId(detail.value)} /></FormField></Container>
+          <Container>
+            <FormField label="Active policy store">
+              <Select selectedOption={storeOpts.find((o) => o.value === effStoreId) ?? null} onChange={({ detail }) => setSelectedStoreId(detail.selectedOption.value || "")} options={storeOpts} placeholder="Select policy store" />
+            </FormField>
+          </Container>
           <Table {...polCol.tableProps} header={<Header variant="h2" counter={`(${policies.length})`}>Policies</Header>} loading={policiesQ.isLoading} />
         </SpaceBetween>
       )}

@@ -223,6 +223,18 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 			p.Operation = "ProvisionAccount"
 		case "/list-compliance-findings":
 			p.Operation = "ListComplianceFindings"
+		case "/list-baselines":
+			p.Operation = "ListBaselines"
+		case "/enable-baseline":
+			p.Operation = "EnableBaseline"
+		case "/disable-baseline":
+			p.Operation = "DisableBaseline"
+		case "/list-enabled-baselines":
+			p.Operation = "ListEnabledBaselines"
+		case "/get-enabled-baseline":
+			p.Operation = "GetEnabledBaseline"
+		case "/get-control-operation":
+			p.Operation = "GetControlOperation"
 		default:
 			p.Operation = r.Method
 		}
@@ -998,6 +1010,34 @@ func classifyEKS(r *http.Request, p *ParsedRequest) {
 	case len(segs) == 5 && segs[0] == "clusters" && segs[2] == "addons" && segs[4] == "update" && m == http.MethodPost:
 		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:addon/" + segs[1] + "/" + segs[3] + "/*"}
 		p.Operation = "UpdateAddon"
+	case len(segs) == 3 && segs[0] == "clusters" && segs[2] == "fargate-profiles":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:cluster/" + segs[1]}
+		if m == http.MethodPost {
+			p.Operation = "CreateFargateProfile"
+		} else {
+			p.Operation = "ListFargateProfiles"
+		}
+	case len(segs) == 4 && segs[0] == "clusters" && segs[2] == "fargate-profiles":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:fargateprofile/" + segs[1] + "/" + segs[3] + "/*"}
+		if m == http.MethodDelete {
+			p.Operation = "DeleteFargateProfile"
+		} else {
+			p.Operation = "DescribeFargateProfile"
+		}
+	case len(segs) == 3 && segs[0] == "clusters" && segs[2] == "pod-identity-associations":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:cluster/" + segs[1]}
+		if m == http.MethodPost {
+			p.Operation = "CreatePodIdentityAssociation"
+		} else {
+			p.Operation = "ListPodIdentityAssociations"
+		}
+	case len(segs) == 4 && segs[0] == "clusters" && segs[2] == "pod-identity-associations":
+		p.ResourceARNs = []string{"arn:aws:eks:" + p.Region + ":*:podidentityassociation/" + segs[1] + "/" + segs[3]}
+		if m == http.MethodDelete {
+			p.Operation = "DeletePodIdentityAssociation"
+		} else {
+			p.Operation = "DescribePodIdentityAssociation"
+		}
 	case len(segs) == 2 && segs[0] == "tags":
 		if segs[1] != "" {
 			p.ResourceARNs = []string{segs[1]}
@@ -1266,8 +1306,37 @@ func extractJSONPayloadARNs(p *ParsedRequest, svc, region string, payload map[st
 		}
 	}
 	if svc == "dynamodb" {
-		if tn, ok := payload["TableName"].(string); ok && tn != "" {
-			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:dynamodb:"+region+":*:table/"+tn)
+		for _, key := range []string{"TableName", "SourceTableName", "TargetTableName"} {
+			if tn, ok := payload[key].(string); ok && tn != "" {
+				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:dynamodb:"+region+":*:table/"+tn)
+			}
+		}
+		for _, key := range []string{"TableArn", "ResourceArn"} {
+			if arn, ok := payload[key].(string); ok && arn != "" {
+				p.ResourceARNs = append(p.ResourceARNs, arn)
+			}
+		}
+		if reqItems, ok := payload["RequestItems"].(map[string]any); ok {
+			for tn := range reqItems {
+				if tn != "" {
+					p.ResourceARNs = append(p.ResourceARNs, "arn:aws:dynamodb:"+region+":*:table/"+tn)
+				}
+			}
+		}
+		if txItems, ok := payload["TransactItems"].([]any); ok {
+			for _, raw := range txItems {
+				item, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				for _, opKey := range []string{"Put", "Update", "Delete", "Get", "ConditionCheck"} {
+					if sub, ok := item[opKey].(map[string]any); ok {
+						if tn, ok := sub["TableName"].(string); ok && tn != "" {
+							p.ResourceARNs = append(p.ResourceARNs, "arn:aws:dynamodb:"+region+":*:table/"+tn)
+						}
+					}
+				}
+			}
 		}
 	}
 	if sn, ok := payload["StreamName"].(string); ok && sn != "" {

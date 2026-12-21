@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -290,6 +291,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		st, err := s.store.GetStack(ctx, sid, acct, reg, name)
 		if errors.Is(err, ErrStackNotFound) {
 			writeCFNXML(w, http.StatusOK, "DeleteStack", "")
+			return true
+		}
+		if st.EnableTerminationProtection {
+			writeCFNErr(w, http.StatusBadRequest, "ValidationError", fmt.Sprintf("Stack [%s] cannot be deleted while TerminationProtection is enabled", st.StackName))
 			return true
 		}
 		effCaller := s.resolveCallerForStack(ctx, caller, st.RoleARN)
@@ -633,6 +638,119 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		}
 		writeCFNXML(w, http.StatusOK, "DeleteChangeSet", "")
 		return true
+
+	case "UpdateTerminationProtection":
+		name := strings.TrimSpace(vals.Get("StackName"))
+		st, err := s.store.GetStack(ctx, sid, acct, reg, name)
+		if err != nil {
+			writeCFNErr(w, http.StatusBadRequest, "ValidationError", "Stack with id "+name+" does not exist")
+			return true
+		}
+		st.EnableTerminationProtection = strings.EqualFold(vals.Get("EnableTerminationProtection"), "true")
+		st.LastUpdatedTime = time.Now().UTC().Format(time.RFC3339)
+		_ = s.store.PutStack(ctx, st)
+		writeCFNXML(w, http.StatusOK, "UpdateTerminationProtection", fmt.Sprintf(`<StackId>%s</StackId>`, xmlEsc(st.StackId)))
+		return true
+
+	case "SetStackPolicy":
+		name := strings.TrimSpace(vals.Get("StackName"))
+		st, err := s.store.GetStack(ctx, sid, acct, reg, name)
+		if err != nil {
+			writeCFNErr(w, http.StatusBadRequest, "ValidationError", "Stack with id "+name+" does not exist")
+			return true
+		}
+		st.StackPolicyBody = vals.Get("StackPolicyBody")
+		_ = s.store.PutStack(ctx, st)
+		writeCFNXML(w, http.StatusOK, "SetStackPolicy", "")
+		return true
+
+	case "GetStackPolicy":
+		name := strings.TrimSpace(vals.Get("StackName"))
+		st, err := s.store.GetStack(ctx, sid, acct, reg, name)
+		if err != nil {
+			writeCFNErr(w, http.StatusBadRequest, "ValidationError", "Stack with id "+name+" does not exist")
+			return true
+		}
+		writeCFNXML(w, http.StatusOK, "GetStackPolicy", fmt.Sprintf(`<StackPolicyBody>%s</StackPolicyBody>`, xmlEsc(st.StackPolicyBody)))
+		return true
+
+	case "DetectStackDrift":
+		name := strings.TrimSpace(vals.Get("StackName"))
+		st, err := s.store.GetStack(ctx, sid, acct, reg, name)
+		if err != nil {
+			writeCFNErr(w, http.StatusBadRequest, "ValidationError", "Stack with id "+name+" does not exist")
+			return true
+		}
+		resources, _ := s.store.ListResources(ctx, sid, st.StackId)
+		drifts := make([]ResourceDrift, 0, len(resources))
+		overall := "IN_SYNC"
+		for _, rItem := range resources {
+			expRaw, _ := json.Marshal(rItem.Props)
+			status := "IN_SYNC"
+			actualRaw := string(expRaw)
+			if rItem.ResourceStatus == "DELETE_COMPLETE" || rItem.PhysicalResourceId == "" {
+				status = "DELETED"
+				actualRaw = "{}"
+				overall = "DRIFTED"
+			}
+			drifts = append(drifts, ResourceDrift{
+				StackId:                  st.StackId,
+				LogicalResourceId:        rItem.LogicalResourceId,
+				PhysicalResourceId:       rItem.PhysicalResourceId,
+				ResourceType:             rItem.ResourceType,
+				ExpectedProperties:       string(expRaw),
+				ActualProperties:         actualRaw,
+				StackResourceDriftStatus: status,
+			})
+		}
+		detID := uuidLike()
+		st.DriftDetectionID = detID
+		st.DriftStatus = overall
+		st.Drifts = drifts
+		_ = s.store.PutStack(ctx, st)
+		writeCFNXML(w, http.StatusOK, "DetectStackDrift", fmt.Sprintf(`<StackDriftDetectionId>%s</StackDriftDetectionId>`, xmlEsc(detID)))
+		return true
+
+	case "DescribeStackDriftDetectionStatus":
+		detID := strings.TrimSpace(vals.Get("StackDriftDetectionId"))
+		stacks, _ := s.store.ListStacks(ctx, sid, acct, reg, false)
+		for _, st := range stacks {
+			if st.DriftDetectionID == detID {
+				drifted := 0
+				for _, d := range st.Drifts {
+					if d.StackResourceDriftStatus != "IN_SYNC" {
+						drifted++
+					}
+				}
+				status := st.DriftStatus
+				if status == "" {
+					status = "IN_SYNC"
+				}
+				writeCFNXML(w, http.StatusOK, "DescribeStackDriftDetectionStatus", fmt.Sprintf(
+					`<StackId>%s</StackId><StackDriftDetectionId>%s</StackDriftDetectionId><StackDriftStatus>%s</StackDriftStatus><DetectionStatus>DETECTION_COMPLETE</DetectionStatus><DriftedStackResourceCount>%d</DriftedStackResourceCount>`,
+					xmlEsc(st.StackId), xmlEsc(detID), xmlEsc(status), drifted))
+				return true
+			}
+		}
+		writeCFNErr(w, http.StatusBadRequest, "ValidationError", "Drift detection id not found: "+detID)
+		return true
+
+	case "DescribeStackResourceDrifts":
+		name := strings.TrimSpace(vals.Get("StackName"))
+		st, err := s.store.GetStack(ctx, sid, acct, reg, name)
+		if err != nil {
+			writeCFNErr(w, http.StatusBadRequest, "ValidationError", "Stack with id "+name+" does not exist")
+			return true
+		}
+		var b strings.Builder
+		b.WriteString("<StackResourceDrifts>")
+		for _, d := range st.Drifts {
+			fmt.Fprintf(&b, `<member><StackId>%s</StackId><LogicalResourceId>%s</LogicalResourceId><PhysicalResourceId>%s</PhysicalResourceId><ResourceType>%s</ResourceType><ExpectedProperties>%s</ExpectedProperties><ActualProperties>%s</ActualProperties><StackResourceDriftStatus>%s</StackResourceDriftStatus></member>`,
+				xmlEsc(d.StackId), xmlEsc(d.LogicalResourceId), xmlEsc(d.PhysicalResourceId), xmlEsc(d.ResourceType), xmlEsc(d.ExpectedProperties), xmlEsc(d.ActualProperties), xmlEsc(d.StackResourceDriftStatus))
+		}
+		b.WriteString("</StackResourceDrifts>")
+		writeCFNXML(w, http.StatusOK, "DescribeStackResourceDrifts", b.String())
+		return true
 	}
 	return false
 }
@@ -827,8 +945,8 @@ func (s *Service) executeCreateOrUpdate(ctx context.Context, caller *sts.CallerI
 
 func writeStackMemberXML(b *strings.Builder, st *Stack) {
 	b.WriteString("<member>")
-	fmt.Fprintf(b, `<StackId>%s</StackId><StackName>%s</StackName><StackStatus>%s</StackStatus><StackStatusReason>%s</StackStatusReason><Description>%s</Description><CreationTime>%s</CreationTime><LastUpdatedTime>%s</LastUpdatedTime><RoleARN>%s</RoleARN>`,
-		xmlEsc(st.StackId), xmlEsc(st.StackName), xmlEsc(st.StackStatus), xmlEsc(st.StackStatusReason), xmlEsc(st.Description), xmlEsc(st.CreationTime), xmlEsc(st.LastUpdatedTime), xmlEsc(st.RoleARN))
+	fmt.Fprintf(b, `<StackId>%s</StackId><StackName>%s</StackName><StackStatus>%s</StackStatus><StackStatusReason>%s</StackStatusReason><Description>%s</Description><CreationTime>%s</CreationTime><LastUpdatedTime>%s</LastUpdatedTime><RoleARN>%s</RoleARN><EnableTerminationProtection>%t</EnableTerminationProtection>`,
+		xmlEsc(st.StackId), xmlEsc(st.StackName), xmlEsc(st.StackStatus), xmlEsc(st.StackStatusReason), xmlEsc(st.Description), xmlEsc(st.CreationTime), xmlEsc(st.LastUpdatedTime), xmlEsc(st.RoleARN), st.EnableTerminationProtection)
 	b.WriteString("<Capabilities>")
 	for _, c := range st.Capabilities {
 		fmt.Fprintf(b, `<member>%s</member>`, xmlEsc(c))

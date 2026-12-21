@@ -193,6 +193,8 @@ export function CloudFormationPage() {
   // Create Stack modal
   const [createOpen, setCreateOpen] = useState(false);
   const [stackName, setStackName] = useState("");
+  const [drifts, setDrifts] = useState<Array<{ logicalId: string; physicalId: string; type: string; status: string }>>([]);
+  const [termProtMap, setTermProtMap] = useState<Record<string, boolean>>({});
   const [templateBody, setTemplateBody] = useState(STARTER_TEMPLATE);
   const [paramsText, setParamsText] = useState("");
   const [roleArn, setRoleArn] = useState("");
@@ -254,6 +256,52 @@ export function CloudFormationPage() {
             </Button>
             <Button disabled={busy || stackObj.StackStatus === "DELETE_COMPLETE"} onClick={() => setDeleteStacksModal([stackObj])}>
               Delete stack
+            </Button>
+            <Button
+              disabled={busy || stackObj.StackStatus === "DELETE_COMPLETE"}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await awsQuery("cloudformation", "DetectStackDrift", { StackName: stackObj.StackName }, activeRegion);
+                  const xml = await awsQuery("cloudformation", "DescribeStackResourceDrifts", { StackName: stackObj.StackName }, activeRegion);
+                  const members = xml.match(/<member>[\s\S]*?<\/member>/g) ?? [];
+                  const tag = (m: string, name: string) => m.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`))?.[1]?.trim() ?? "";
+                  setDrifts(members.map((m) => ({
+                    logicalId: tag(m, "LogicalResourceId"),
+                    physicalId: tag(m, "PhysicalResourceId"),
+                    type: tag(m, "ResourceType"),
+                    status: tag(m, "StackResourceDriftStatus"),
+                  })).filter((d) => d.logicalId));
+                  notifySuccess(`Drift detection complete for ${stackObj.StackName}`);
+                } catch (e) {
+                  notifyError("Detect drift failed", String(e));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Detect drift
+            </Button>
+            <Button
+              disabled={busy || stackObj.StackStatus === "DELETE_COMPLETE"}
+              onClick={async () => {
+                const next = !termProtMap[stackObj.StackName];
+                setBusy(true);
+                try {
+                  await awsQuery("cloudformation", "UpdateTerminationProtection", {
+                    StackName: stackObj.StackName,
+                    EnableTerminationProtection: next ? "true" : "false",
+                  }, activeRegion);
+                  setTermProtMap((prev) => ({ ...prev, [stackObj.StackName]: next }));
+                  notifySuccess(`${next ? "Enabled" : "Disabled"} termination protection for ${stackObj.StackName}`);
+                } catch (e) {
+                  notifyError("Update termination protection failed", String(e));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              {termProtMap[stackObj.StackName] ? "Disable termination protection" : "Enable termination protection"}
             </Button>
           </SpaceBetween>
           <Tabs
@@ -351,6 +399,32 @@ export function CloudFormationPage() {
                       },
                     ]}
                     empty={<Box color="text-body-secondary">No resources in stack.</Box>}
+                  />
+                ),
+              },
+              {
+                id: "drift",
+                label: `Drift (${drifts.length})`,
+                content: (
+                  <Table
+                    variant="embedded"
+                    items={drifts}
+                    trackBy="logicalId"
+                    columnDefinitions={[
+                      { id: "lid", header: "Logical ID", cell: (d) => d.logicalId },
+                      { id: "pid", header: "Physical ID", cell: (d) => d.physicalId || "—" },
+                      { id: "type", header: "Type", cell: (d) => d.type },
+                      {
+                        id: "st",
+                        header: "Drift status",
+                        cell: (d) => (
+                          <StatusIndicator type={d.status === "IN_SYNC" ? "success" : "warning"}>
+                            {d.status}
+                          </StatusIndicator>
+                        ),
+                      },
+                    ]}
+                    empty={<Box color="text-body-secondary">Run Detect drift to check resource state.</Box>}
                   />
                 ),
               },
