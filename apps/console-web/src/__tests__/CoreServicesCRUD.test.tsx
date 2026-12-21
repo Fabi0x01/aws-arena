@@ -96,11 +96,11 @@ describe("Core M1/M2 Service Consoles", () => {
     expect((await screen.findAllByText("default")).length).toBeGreaterThan(0);
   });
 
-  it("renders EC2 Launch Instance Wizard", async () => {
+  it("renders EC2 Launch Instance single-page view", async () => {
     wrap(<EC2Page onConnect={() => {}} />, "#ec2/launch");
-    const matches = await screen.findAllByText(/Name, AMI & instance type/i);
-    expect(matches.length).toBeGreaterThan(0);
-    expect(screen.getByRole("button", { name: /Next/i })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /Launch an instance/i })).toBeInTheDocument();
+    expect(screen.getByTestId("ec2-launch-summary")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Launch instance/i })).toBeInTheDocument();
   });
 
   it("renders S3 Buckets and opens Bucket Detail Objects/Permissions tabs", async () => {

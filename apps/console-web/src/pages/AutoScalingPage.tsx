@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -26,10 +27,30 @@ import {
   type LaunchTemplateSummary,
 } from "../api";
 import { awsQuery, utf8ToBase64 } from "../awsClient";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+  type AwsPropertyFilterDef,
+} from "../components/aws";
+import { ResourceLabel } from "../components/ResourceTable";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { useVPCOverview } from "./VPCPage";
+
+const ASG_FILTERS: AwsPropertyFilterDef<ASGGroup>[] = [
+  { key: "name", propertyLabel: "Name", getValue: (g) => g.name },
+  { key: "launch_template", propertyLabel: "Launch template", getValue: (g) => g.launchTemplateName || g.launchTemplateId },
+  { key: "health_check", propertyLabel: "Health check", operators: ["=", "!="], getValue: (g) => g.healthCheckType || "EC2" },
+  { key: "desired", propertyLabel: "Desired capacity", operators: ["=", "!=", ">", "<"], getValue: (g) => g.desiredCapacity },
+];
+
+const LT_FILTERS: AwsPropertyFilterDef<LaunchTemplateSummary>[] = [
+  { key: "name", propertyLabel: "Name", getValue: (l) => l.name },
+  { key: "id", propertyLabel: "Launch template ID", getValue: (l) => l.id },
+  { key: "latest_version", propertyLabel: "Latest version", operators: ["=", "!=", ">", "<"], getValue: (l) => l.latestVersion },
+];
 
 const ADJUSTMENT_TYPES = [
   { value: "ChangeInCapacity", label: "Add/remove capacity units (ChangeInCapacity)" },
@@ -39,6 +60,7 @@ const ADJUSTMENT_TYPES = [
 
 export function AutoScalingPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
+  useLayoutContentType("table");
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "launch-templates" ? "launch-templates" : "groups";
@@ -61,19 +83,83 @@ export function AutoScalingPage() {
   const sgs = vpcQ.data?.security_groups ?? [];
   const targetGroups = elbQ.data?.target_groups ?? [];
 
-  const grpCol = useResourceCollection({
+  const grpCols: AwsColumnDef<ASGGroup>[] = [
+    {
+      id: "name",
+      header: "Name",
+      alwaysVisible: true,
+      sortValue: (g) => g.name,
+      cell: (g) => (
+        <ResourceLabel type="asg">
+          <Link
+            onFollow={(ev) => {
+              ev.preventDefault();
+              grpCol.setSelectedItems([g]);
+              setSelectedGroupName(g.name);
+              lastGroupRef.current = null;
+              setPanelOpenNonce((n) => n + 1);
+            }}
+          >
+            {g.name}
+          </Link>
+        </ResourceLabel>
+      ),
+    },
+    {
+      id: "inst",
+      header: "Instances / Desired",
+      sortValue: (g) => g.desiredCapacity,
+      cell: (g) => `${g.instances?.length ?? 0} / ${g.desiredCapacity}`,
+    },
+    { id: "minmax", header: "Min / Max", sortValue: (g) => g.maxSize, cell: (g) => `${g.minSize} / ${g.maxSize}` },
+    { id: "lt", header: "Launch template", sortValue: (g) => g.launchTemplateName || g.launchTemplateId, cell: (g) => g.launchTemplateName || g.launchTemplateId },
+    { id: "subs", header: "Subnets", sortValue: (g) => g.subnets || "", cell: (g) => <span className="aws-mono">{g.subnets || "—"}</span> },
+    { id: "hc", header: "Health check", sortValue: (g) => g.healthCheckType || "EC2", cell: (g) => g.healthCheckType || "EC2" },
+  ];
+
+  const ltCols: AwsColumnDef<LaunchTemplateSummary>[] = [
+    { id: "name", header: "Name", alwaysVisible: true, sortValue: (l) => l.name, cell: (l) => <ResourceLabel type="launch-template" name={l.name} /> },
+    { id: "id", header: "Launch template ID", sortValue: (l) => l.id, cell: (l) => <AwsCopyableValue value={l.id} copyLabel={`Launch template ID ${l.id}`} /> },
+    { id: "def", header: "Default version", sortValue: (l) => l.defaultVersion, cell: (l) => String(l.defaultVersion) },
+    { id: "last", header: "Latest version", sortValue: (l) => l.latestVersion, cell: (l) => String(l.latestVersion) },
+    { id: "created", header: "Date created", sortValue: (l) => l.createdAt || "", cell: (l) => l.createdAt || "—" },
+  ];
+
+  const grpCol = useAwsCollection<ASGGroup>({
     items: groups,
-    filterText: (g) => `${g.name} ${g.launchTemplateName} ${g.subnets}`,
+    columnDefinitions: grpCols,
+    trackBy: "name",
+    storageKey: "autoscaling.groups",
+    selectionType: "multi",
+    filteringProperties: ASG_FILTERS,
+    freeTextFilter: (g) => `${g.name} ${g.launchTemplateName} ${g.subnets}`,
+    filteringPlaceholder: "Find Auto Scaling groups",
     resetKey: `${activeRegion}-${view}`,
+    loading: q.isLoading,
+    emptyTitle: "No Auto Scaling groups",
+    emptySubtitle: `No Auto Scaling groups in ${activeRegion}.`,
+    tableLabel: "Auto Scaling groups",
   });
-  const ltCol = useResourceCollection({
+  const ltCol = useAwsCollection<LaunchTemplateSummary>({
     items: launchTemplates,
-    filterText: (l) => `${l.name} ${l.id}`,
+    columnDefinitions: ltCols,
+    trackBy: "id",
+    storageKey: "autoscaling.launch-templates",
+    selectionType: "multi",
+    filteringProperties: LT_FILTERS,
+    freeTextFilter: (l) => `${l.name} ${l.id}`,
+    filteringPlaceholder: "Find launch templates",
     resetKey: `${activeRegion}-${view}`,
+    loading: q.isLoading,
+    emptyTitle: "No launch templates",
+    emptySubtitle: `No launch templates in ${activeRegion}.`,
+    tableLabel: "Launch templates",
   });
 
   const [selectedGroupName, setSelectedGroupName] = useState<string | null>(null);
   const [selectedLTId, setSelectedLTId] = useState<string | null>(null);
+  const [deleteAsgsModal, setDeleteAsgsModal] = useState<ASGGroup[] | null>(null);
+  const [deleteLtsModal, setDeleteLtsModal] = useState<LaunchTemplateSummary[] | null>(null);
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
   splitOpenRef.current = splitPanelOpen;
@@ -326,45 +412,42 @@ export function AutoScalingPage() {
       <SpaceBetween size="l">
         {banners}
         <Table<LaunchTemplateSummary>
-          loading={q.isLoading}
-          selectionType="single"
-          selectedItems={selectedLT ? launchTemplates.filter((l) => l.id === selectedLT.id) : []}
-          onSelectionChange={({ detail }) => setSelectedLTId(detail.selectedItems[0]?.id || null)}
-          trackBy="id"
+          {...ltCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            ltCol.setSelectedItems(detail.selectedItems);
+            setSelectedLTId(detail.selectedItems.length === 1 ? detail.selectedItems[0].id : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${ltCol.filteredItems.length}/${launchTemplates.length})`}
+              variant="awsui-h1-sticky"
+              counter={ltCol.headerCounter}
+              info={<AwsInfoLink service="autoscaling" view="launch-templates" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => q.refetch()} />
-                  <Button
-                    disabled={!selectedLT || busy}
-                    onClick={() => {
-                      if (!selectedLT) return;
-                      setLtMode("version");
-                      setLtName(selectedLT.name);
-                      setLtImage("ami-arena-al2023");
-                      setLtType("t3.micro");
-                      setLtSgIds([]);
-                      setLtUserData("");
-                      setLtModalOpen(true);
+                  <Button iconName="refresh" ariaLabel="Refresh launch templates" onClick={() => q.refetch()} />
+                  <ButtonDropdown
+                    disabled={ltCol.selectedItems.length === 0 || busy}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "new-version" && selectedLT) {
+                        setLtMode("version");
+                        setLtName(selectedLT.name);
+                        setLtImage("ami-arena-al2023");
+                        setLtType("t3.micro");
+                        setLtSgIds([]);
+                        setLtUserData("");
+                        setLtModalOpen(true);
+                      }
+                      if (detail.id === "delete") {
+                        setDeleteLtsModal([...ltCol.selectedItems]);
+                      }
                     }}
+                    items={[
+                      { id: "new-version", text: "Create new version", disabled: !selectedLT },
+                      { id: "delete", text: "Delete template" },
+                    ]}
                   >
-                    Create new version
-                  </Button>
-                  <Button
-                    disabled={!selectedLT || busy}
-                    onClick={() =>
-                      selectedLT &&
-                      run(`Deleted launch template ${selectedLT.name}`, async () => {
-                        await awsQuery("ec2", "DeleteLaunchTemplate", { LaunchTemplateId: selectedLT.id }, activeRegion);
-                        setSelectedLTId(null);
-                      })
-                    }
-                  >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button
                     variant="primary"
                     onClick={() => {
@@ -382,24 +465,28 @@ export function AutoScalingPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap">
-                <ServiceIcon id="autoscaling" size="md" />
-                <span>Launch templates</span>
-              </span>
+              Launch templates
             </Header>
           }
-          filter={ltCol.filterControl("Find launch templates")}
-          pagination={ltCol.paginationControl()}
-          preferences={ltCol.preferencesControl()}
-          items={ltCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Name", cell: (l) => <ResourceLabel type="launch-template" name={l.name} /> },
-            { id: "id", header: "Launch template ID", cell: (l) => <span className="aws-mono">{l.id}</span> },
-            { id: "def", header: "Default version", cell: (l) => String(l.defaultVersion) },
-            { id: "last", header: "Latest version", cell: (l) => String(l.latestVersion) },
-            { id: "created", header: "Date created", cell: (l) => l.createdAt || "—" },
-          ]}
-          empty={<Box textAlign="center">No launch templates in {activeRegion}.</Box>}
+        />
+
+        <AwsConfirmDeleteModal
+          visible={deleteLtsModal !== null}
+          title="Delete launch templates"
+          resourceType="launch template"
+          resourceNames={(deleteLtsModal ?? []).map((l) => `${l.name} (${l.id})`)}
+          loading={busy}
+          onDismiss={() => setDeleteLtsModal(null)}
+          onConfirm={() => {
+            const list = deleteLtsModal ?? [];
+            void run("Deleted launch template(s)", async () => {
+              for (const l of list) {
+                await awsQuery("ec2", "DeleteLaunchTemplate", { LaunchTemplateId: l.id }, activeRegion);
+              }
+              setDeleteLtsModal(null);
+              setSelectedLTId(null);
+            });
+          }}
         />
 
         <Modal
@@ -490,55 +577,45 @@ export function AutoScalingPage() {
     <SpaceBetween size="l">
       {banners}
       <Table<ASGGroup>
-        loading={q.isLoading}
-        selectionType="single"
-        selectedItems={selectedGroup ? groups.filter((g) => g.name === selectedGroup.name) : []}
+        {...grpCol.tableProps}
         onSelectionChange={({ detail }) => {
-          const next = detail.selectedItems[0]?.name || null;
+          grpCol.setSelectedItems(detail.selectedItems);
+          const next = detail.selectedItems.length === 1 ? detail.selectedItems[0].name : null;
           setSelectedGroupName(next);
           if (next) {
             lastGroupRef.current = null;
             setPanelOpenNonce((n) => n + 1);
           }
         }}
-        trackBy="name"
         header={
           <Header
-            variant="h1"
-            counter={`(${grpCol.filteredItems.length}/${groups.length})`}
+            variant="awsui-h1-sticky"
+            counter={grpCol.headerCounter}
+            info={<AwsInfoLink service="autoscaling" view="groups" />}
             description="Launches and terminates real Docker EC2 instances across VPC subnets."
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="refresh" onClick={() => q.refetch()} />
-                <Button
-                  disabled={!selectedGroup || busy}
-                  onClick={() => {
-                    if (!selectedGroup) return;
-                    setCapMin(String(selectedGroup.minSize));
-                    setCapMax(String(selectedGroup.maxSize));
-                    setCapDesired(String(selectedGroup.desiredCapacity));
-                    setCapModalOpen(true);
+                <Button iconName="refresh" ariaLabel="Refresh Auto Scaling groups" onClick={() => q.refetch()} />
+                <ButtonDropdown
+                  disabled={grpCol.selectedItems.length === 0 || busy}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "capacity" && selectedGroup) {
+                      setCapMin(String(selectedGroup.minSize));
+                      setCapMax(String(selectedGroup.maxSize));
+                      setCapDesired(String(selectedGroup.desiredCapacity));
+                      setCapModalOpen(true);
+                    }
+                    if (detail.id === "delete") {
+                      setDeleteAsgsModal([...grpCol.selectedItems]);
+                    }
                   }}
+                  items={[
+                    { id: "capacity", text: "Edit capacity", disabled: !selectedGroup },
+                    { id: "delete", text: "Delete" },
+                  ]}
                 >
-                  Edit capacity
-                </Button>
-                <Button
-                  disabled={!selectedGroup || busy}
-                  onClick={() =>
-                    selectedGroup &&
-                    run(`Deleted Auto Scaling group ${selectedGroup.name}`, async () => {
-                      await awsQuery(
-                        "autoscaling",
-                        "DeleteAutoScalingGroup",
-                        { AutoScalingGroupName: selectedGroup.name, ForceDelete: "true" },
-                        activeRegion,
-                      );
-                      setSelectedGroupName(null);
-                    })
-                  }
-                >
-                  Delete
-                </Button>
+                  Actions
+                </ButtonDropdown>
                 <Button
                   variant="primary"
                   onClick={() => {
@@ -558,46 +635,33 @@ export function AutoScalingPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap">
-              <ServiceIcon id="autoscaling" size="md" />
-              <span>Auto Scaling groups</span>
-            </span>
+            Auto Scaling groups
           </Header>
         }
-        filter={grpCol.filterControl("Find Auto Scaling groups")}
-        pagination={grpCol.paginationControl()}
-        preferences={grpCol.preferencesControl()}
-        items={grpCol.pageItems}
-        columnDefinitions={[
-          {
-            id: "name",
-            header: "Name",
-            cell: (g) => (
-              <ResourceLabel type="asg">
-                <Link
-                  onFollow={(ev) => {
-                    ev.preventDefault();
-                    setSelectedGroupName(g.name);
-                    lastGroupRef.current = null;
-                    setPanelOpenNonce((n) => n + 1);
-                  }}
-                >
-                  {g.name}
-                </Link>
-              </ResourceLabel>
-            ),
-          },
-          {
-            id: "inst",
-            header: "Instances / Desired",
-            cell: (g) => `${g.instances?.length ?? 0} / ${g.desiredCapacity}`,
-          },
-          { id: "minmax", header: "Min / Max", cell: (g) => `${g.minSize} / ${g.maxSize}` },
-          { id: "lt", header: "Launch template", cell: (g) => g.launchTemplateName || g.launchTemplateId },
-          { id: "subs", header: "Subnets", cell: (g) => <span className="aws-mono">{g.subnets || "—"}</span> },
-          { id: "hc", header: "Health check", cell: (g) => g.healthCheckType || "EC2" },
-        ]}
-        empty={<Box textAlign="center">No Auto Scaling groups in {activeRegion}.</Box>}
+      />
+
+      <AwsConfirmDeleteModal
+        visible={deleteAsgsModal !== null}
+        title="Delete Auto Scaling groups"
+        resourceType="Auto Scaling group"
+        resourceNames={(deleteAsgsModal ?? []).map((g) => g.name)}
+        loading={busy}
+        onDismiss={() => setDeleteAsgsModal(null)}
+        onConfirm={() => {
+          const list = deleteAsgsModal ?? [];
+          void run("Deleted Auto Scaling group(s)", async () => {
+            for (const g of list) {
+              await awsQuery(
+                "autoscaling",
+                "DeleteAutoScalingGroup",
+                { AutoScalingGroupName: g.name, ForceDelete: "true" },
+                activeRegion,
+              );
+            }
+            setDeleteAsgsModal(null);
+            setSelectedGroupName(null);
+          });
+        }}
       />
 
       <Modal

@@ -225,7 +225,7 @@ describe("M16 Lambda multi-file editor, templates, and EC2 Launch Wizard parity"
     });
   });
 
-  it("EC2 Launch Wizard renders AMI Tiles, expanded instance types, MinCount/MaxCount, and Storage step", async () => {
+  it("EC2 Launch Instance single-page view renders AMI Tiles, expanded instance types, sticky Summary MinCount/MaxCount, and Storage fields", async () => {
     wrap(<EC2Page onConnect={() => {}} />, "#ec2/launch");
 
     // AMI Tiles render radio inputs for each AMI
@@ -236,8 +236,9 @@ describe("M16 Lambda multi-file editor, templates, and EC2 Launch Wizard parity"
     // Launch template selector loads from DescribeLaunchTemplates
     expect(await screen.findByRole("button", { name: /Launch template/i })).toBeInTheDocument();
 
-    // MinCount / MaxCount fields
+    // MinCount / MaxCount fields in sticky Summary card
     expect(screen.getByLabelText(/Number of instances/i)).toBeInTheDocument();
+    expect(screen.getByTestId("ec2-launch-summary")).toBeInTheDocument();
 
     // Expanded instance types (6+ incl. t3.nano - m6i.large and t4g.micro)
     const instTypeBtn = screen.getByRole("button", { name: /^Instance type/i });
@@ -251,12 +252,8 @@ describe("M16 Lambda multi-file editor, templates, and EC2 Launch Wizard parity"
     fireEvent.mouseUp(m6Opt);
     fireEvent.click(m6Opt);
 
-    // Navigate to Storage step (Step 1 -> Network -> Storage)
-    fireEvent.click(screen.getByRole("button", { name: /^Next$/i }));
-    await screen.findByText(/VPC/);
-    fireEvent.click(screen.getByRole("button", { name: /^Next$/i }));
-
-    expect(await screen.findByLabelText(/Root volume size/i)).toBeInTheDocument();
+    // Storage fields are directly visible on the single-page Launch an instance view
+    expect(screen.getByLabelText(/Root volume size/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Encrypt root volume/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^Volume type/i })).toBeInTheDocument();
   });
@@ -278,8 +275,8 @@ describe("M16 Lambda multi-file editor, templates, and EC2 Launch Wizard parity"
     expect(shuttingWrap.className).toMatch(/in-progress/i);
 
     // Select running instance and click Terminate -> Modal opens, TerminateInstances NOT called yet
-    fireEvent.click(screen.getByText("i-run").closest("tr")!.querySelector("input[type='radio']")!);
-    fireEvent.click(screen.getByRole("button", { name: /Instance state/i }));
+    fireEvent.click(screen.getByText("i-run").closest("tr")!.querySelector("input[type='checkbox']")!);
+    fireEvent.click(screen.getAllByRole("button", { name: /Instance state/i })[0]);
     fireEvent.click(await screen.findByRole("menuitem", { name: /Terminate instance/i }));
 
     const dialog = await screen.findByRole("dialog", { name: /Terminate instance\?/i });

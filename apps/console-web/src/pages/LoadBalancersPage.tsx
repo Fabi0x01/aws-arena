@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
@@ -25,10 +26,32 @@ import {
 import { awsQuery } from "../awsClient";
 import type { CapabilityManifest } from "../capabilities";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
-import { ResourceLabel, useResourceCollection } from "../components/ResourceTable";
-import { useConsole, useFlash } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
+import {
+  AwsConfirmDeleteModal,
+  AwsCopyableValue,
+  AwsInfoLink,
+  useAwsCollection,
+  type AwsColumnDef,
+  type AwsPropertyFilterDef,
+} from "../components/aws";
+import { ResourceLabel } from "../components/ResourceTable";
+import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { useVPCOverview } from "./VPCPage";
+
+const LB_FILTERS: AwsPropertyFilterDef<LoadBalancer>[] = [
+  { key: "name", propertyLabel: "Name", getValue: (lb) => lb.name },
+  { key: "dns_name", propertyLabel: "DNS name", getValue: (lb) => lb.dns_name },
+  { key: "type", propertyLabel: "Type", operators: ["=", "!="], getValue: (lb) => lb.type },
+  { key: "scheme", propertyLabel: "Scheme", operators: ["=", "!="], getValue: (lb) => lb.scheme },
+  { key: "state", propertyLabel: "State", operators: ["=", "!="], getValue: (lb) => lb.state },
+];
+
+const TG_FILTERS: AwsPropertyFilterDef<TargetGroup>[] = [
+  { key: "name", propertyLabel: "Name", getValue: (tg) => tg.name },
+  { key: "protocol", propertyLabel: "Protocol", operators: ["=", "!="], getValue: (tg) => tg.protocol },
+  { key: "port", propertyLabel: "Port", operators: ["=", "!=", ">", "<"], getValue: (tg) => tg.port },
+  { key: "vpc_id", propertyLabel: "VPC ID", getValue: (tg) => tg.vpc_id },
+];
 
 export function LoadBalancersPage({
   manifest: _manifest,
@@ -38,6 +61,7 @@ export function LoadBalancersPage({
   embeddedView?: "load-balancers" | "target-groups";
 }) {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
+  useLayoutContentType("table");
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = embeddedView || (route.view === "target-groups" ? "target-groups" : "load-balancers");
@@ -51,13 +75,91 @@ export function LoadBalancersPage({
 
   const lbs = elbQ.data?.load_balancers ?? [];
   const tgs = elbQ.data?.target_groups ?? [];
-  const lbCol = useResourceCollection({
+  const lbCols: AwsColumnDef<LoadBalancer>[] = [
+    {
+      id: "name",
+      header: "Name",
+      alwaysVisible: true,
+      sortValue: (lb) => lb.name,
+      cell: (lb) => (
+        <ResourceLabel type="alb">
+          <Link onFollow={() => { lbCol.setSelectedItems([lb]); setSelectedArn(lb.arn); }}>{lb.name}</Link>
+        </ResourceLabel>
+      ),
+    },
+    {
+      id: "dns",
+      header: "DNS name",
+      sortValue: (lb) => lb.dns_name,
+      cell: (lb) => (
+        <AwsCopyableValue value={lb.dns_name} copyLabel={`DNS name ${lb.dns_name}`}>
+          <a href={`http://${lb.dns_name}:8080`} target="_blank" rel="noreferrer">
+            {lb.dns_name}
+          </a>
+        </AwsCopyableValue>
+      ),
+    },
+    { id: "type", header: "Type", sortValue: (lb) => lb.type, cell: (lb) => lb.type },
+    { id: "scheme", header: "Scheme", sortValue: (lb) => lb.scheme, cell: (lb) => lb.scheme },
+    { id: "state", header: "State", sortValue: (lb) => lb.state, cell: (lb) => <StatusIndicator type="success">{lb.state}</StatusIndicator> },
+    { id: "arn", header: "ARN", defaultVisible: false, sortValue: (lb) => lb.arn, cell: (lb) => <AwsCopyableValue value={lb.arn} copyLabel="Load balancer ARN" /> },
+  ];
+  const tgCols: AwsColumnDef<TargetGroup>[] = [
+    {
+      id: "name",
+      header: "Name",
+      alwaysVisible: true,
+      sortValue: (t) => t.name,
+      cell: (t) => (
+        <ResourceLabel type="target-group">
+          <Link onFollow={() => { tgCol.setSelectedItems([t]); setSelectedArn(t.arn); }}>{t.name}</Link>
+        </ResourceLabel>
+      ),
+    },
+    { id: "proto", header: "Protocol", sortValue: (t) => t.protocol, cell: (t) => t.protocol },
+    { id: "port", header: "Port", sortValue: (t) => t.port, cell: (t) => t.port },
+    { id: "vpc", header: "VPC ID", sortValue: (t) => t.vpc_id, cell: (t) => <AwsCopyableValue value={t.vpc_id} copyLabel={`VPC ID ${t.vpc_id}`} /> },
+    {
+      id: "health",
+      header: "Healthy / Total",
+      sortValue: (t) => (t.health || []).filter((h) => h.state === "healthy").length,
+      cell: (t) => {
+        const list = t.health || [];
+        const ok = list.filter((h) => h.state === "healthy").length;
+        return `${ok} / ${list.length}`;
+      },
+    },
+    { id: "arn", header: "ARN", defaultVisible: false, sortValue: (t) => t.arn, cell: (t) => <AwsCopyableValue value={t.arn} copyLabel="Target group ARN" /> },
+  ];
+  const lbCol = useAwsCollection<LoadBalancer>({
     items: lbs,
-    filterText: (lb) => `${lb.name} ${lb.dns_name} ${lb.type} ${lb.scheme} ${lb.state}`,
+    columnDefinitions: lbCols,
+    trackBy: "arn",
+    storageKey: "elbv2.load-balancers",
+    selectionType: "multi",
+    filteringProperties: LB_FILTERS,
+    freeTextFilter: (lb) => `${lb.name} ${lb.dns_name} ${lb.type} ${lb.scheme} ${lb.state}`,
+    filteringPlaceholder: "Filter load balancers",
+    resetKey: `${activeRegion}-${view}`,
+    loading: elbQ.isLoading,
+    emptyTitle: "No load balancers",
+    emptySubtitle: "No load balancers yet.",
+    tableLabel: "Load Balancers",
   });
-  const tgCol = useResourceCollection({
+  const tgCol = useAwsCollection<TargetGroup>({
     items: tgs,
-    filterText: (tg) => `${tg.name} ${tg.protocol} ${tg.port} ${tg.vpc_id}`,
+    columnDefinitions: tgCols,
+    trackBy: "arn",
+    storageKey: "elbv2.target-groups",
+    selectionType: "multi",
+    filteringProperties: TG_FILTERS,
+    freeTextFilter: (tg) => `${tg.name} ${tg.protocol} ${tg.port} ${tg.vpc_id}`,
+    filteringPlaceholder: "Filter target groups",
+    resetKey: `${activeRegion}-${view}`,
+    loading: elbQ.isLoading,
+    emptyTitle: "No target groups",
+    emptySubtitle: "No target groups yet.",
+    tableLabel: "Target Groups",
   });
   const listeners = elbQ.data?.listeners ?? [];
   const rules = elbQ.data?.rules ?? [];
@@ -67,6 +169,8 @@ export function LoadBalancersPage({
   const instances = instQ.data?.instances ?? [];
 
   const [selectedArn, setSelectedArn] = useState<string | null>(null);
+  const [deleteLbsModal, setDeleteLbsModal] = useState<LoadBalancer[] | null>(null);
+  const [deleteTgsModal, setDeleteTgsModal] = useState<TargetGroup[] | null>(null);
   const [busy, setBusy] = useState(false);
 
   // LB create modal
@@ -476,97 +580,114 @@ export function LoadBalancersPage({
       <AccessDeniedAlert error={elbQ.error} errors={elbQ.data?.errors} />
       {view === "load-balancers" ? (
         <Table
-          loading={elbQ.isLoading}
-          selectionType="single"
-          selectedItems={lbs.filter((l) => l.arn === selectedArn)}
-          onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
-          trackBy="arn"
+          {...lbCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            lbCol.setSelectedItems(detail.selectedItems);
+            setSelectedArn(detail.selectedItems.length === 1 ? detail.selectedItems[0].arn : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${lbCol.filteredItems.length}/${lbs.length})`}
+              variant="awsui-h1-sticky"
+              counter={lbCol.headerCounter}
+              info={<AwsInfoLink service="elbv2" view="load-balancers" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => elbQ.refetch()} />
-                  <Button
-                    disabled={!selectedArn}
-                    onClick={() => selectedArn && run("Deleted load balancer", () => awsQuery("elasticloadbalancing", "DeleteLoadBalancer", { LoadBalancerArn: selectedArn }, activeRegion))}
+                  <Button iconName="refresh" ariaLabel="Refresh load balancers" onClick={() => elbQ.refetch()} />
+                  <ButtonDropdown
+                    disabled={lbCol.selectedItems.length === 0}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        setDeleteLbsModal([...lbCol.selectedItems]);
+                      }
+                    }}
+                    items={[{ id: "delete", text: "Delete load balancer" }]}
                   >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setLbName(""); setLbSubnets([]); setLbSgs([]); setLbOpen(true); }}>
                     Create load balancer
                   </Button>
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="elbv2" size="md" /><span>Load Balancers</span></span>
+              Load Balancers
             </Header>
           }
-          filter={lbCol.filterControl("Filter load balancers")}
-          pagination={lbCol.paginationControl()}
-          preferences={lbCol.preferencesControl()}
-          items={lbCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Name", cell: (lb) => <ResourceLabel type="alb"><Link onFollow={() => setSelectedArn(lb.arn)}>{lb.name}</Link></ResourceLabel> },
-            { id: "dns", header: "DNS name", cell: (lb) => <a href={`http://${lb.dns_name}:8080`} target="_blank" rel="noreferrer">{lb.dns_name}</a> },
-            { id: "type", header: "Type", cell: (lb) => lb.type },
-            { id: "scheme", header: "Scheme", cell: (lb) => lb.scheme },
-            { id: "state", header: "State", cell: (lb) => <StatusIndicator type="success">{lb.state}</StatusIndicator> },
-          ]}
-          empty={<Box textAlign="center">No load balancers yet.</Box>}
         />
       ) : (
         <Table
-          loading={elbQ.isLoading}
-          selectionType="single"
-          selectedItems={tgs.filter((t) => t.arn === selectedArn)}
-          onSelectionChange={({ detail }) => setSelectedArn(detail.selectedItems[0]?.arn || null)}
-          trackBy="arn"
+          {...tgCol.tableProps}
+          onSelectionChange={({ detail }) => {
+            tgCol.setSelectedItems(detail.selectedItems);
+            setSelectedArn(detail.selectedItems.length === 1 ? detail.selectedItems[0].arn : null);
+          }}
           header={
             <Header
-              variant="h1"
-              counter={`(${tgCol.filteredItems.length}/${tgs.length})`}
+              variant="awsui-h1-sticky"
+              counter={tgCol.headerCounter}
+              info={<AwsInfoLink service="elbv2" view="target-groups" />}
               actions={
                 <SpaceBetween direction="horizontal" size="xs">
-                  <Button iconName="refresh" onClick={() => elbQ.refetch()} />
-                  <Button
-                    disabled={!selectedArn}
-                    onClick={() => selectedArn && run("Deleted target group", () => awsQuery("elasticloadbalancing", "DeleteTargetGroup", { TargetGroupArn: selectedArn }, activeRegion))}
+                  <Button iconName="refresh" ariaLabel="Refresh target groups" onClick={() => elbQ.refetch()} />
+                  <ButtonDropdown
+                    disabled={tgCol.selectedItems.length === 0}
+                    onItemClick={({ detail }) => {
+                      if (detail.id === "delete") {
+                        setDeleteTgsModal([...tgCol.selectedItems]);
+                      }
+                    }}
+                    items={[{ id: "delete", text: "Delete target group" }]}
                   >
-                    Delete
-                  </Button>
+                    Actions
+                  </ButtonDropdown>
                   <Button variant="primary" onClick={() => { setTgVpc(vpcs[0]?.id || ""); setTgName(""); setTgOpen(true); }}>
                     Create target group
                   </Button>
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="elbv2" size="md" /><span>Target Groups</span></span>
+              Target Groups
             </Header>
           }
-          filter={tgCol.filterControl("Filter target groups")}
-          pagination={tgCol.paginationControl()}
-          preferences={tgCol.preferencesControl()}
-          items={tgCol.pageItems}
-          columnDefinitions={[
-            { id: "name", header: "Name", cell: (t) => <ResourceLabel type="target-group"><Link onFollow={() => setSelectedArn(t.arn)}>{t.name}</Link></ResourceLabel> },
-            { id: "proto", header: "Protocol", cell: (t) => t.protocol },
-            { id: "port", header: "Port", cell: (t) => t.port },
-            { id: "vpc", header: "VPC ID", cell: (t) => <span className="aws-mono">{t.vpc_id}</span> },
-            {
-              id: "health",
-              header: "Healthy / Total",
-              cell: (t) => {
-                const list = t.health || [];
-                const ok = list.filter((h) => h.state === "healthy").length;
-                return `${ok} / ${list.length}`;
-              },
-            },
-          ]}
-          empty={<Box textAlign="center">No target groups yet.</Box>}
         />
       )}
+
+      <AwsConfirmDeleteModal
+        visible={deleteLbsModal !== null}
+        title="Delete load balancers"
+        resourceType="load balancer"
+        resourceNames={(deleteLbsModal ?? []).map((lb) => lb.name)}
+        loading={busy}
+        onDismiss={() => setDeleteLbsModal(null)}
+        onConfirm={() => {
+          const list = deleteLbsModal ?? [];
+          void run("Deleted load balancer(s)", async () => {
+            for (const lb of list) {
+              await awsQuery("elasticloadbalancing", "DeleteLoadBalancer", { LoadBalancerArn: lb.arn }, activeRegion);
+            }
+            setDeleteLbsModal(null);
+            setSelectedArn(null);
+          });
+        }}
+      />
+      <AwsConfirmDeleteModal
+        visible={deleteTgsModal !== null}
+        title="Delete target groups"
+        resourceType="target group"
+        resourceNames={(deleteTgsModal ?? []).map((t) => t.name)}
+        loading={busy}
+        onDismiss={() => setDeleteTgsModal(null)}
+        onConfirm={() => {
+          const list = deleteTgsModal ?? [];
+          void run("Deleted target group(s)", async () => {
+            for (const t of list) {
+              await awsQuery("elasticloadbalancing", "DeleteTargetGroup", { TargetGroupArn: t.arn }, activeRegion);
+            }
+            setDeleteTgsModal(null);
+            setSelectedArn(null);
+          });
+        }}
+      />
 
       {/* Create LB Modal */}
       <Modal
