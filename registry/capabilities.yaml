@@ -1196,7 +1196,7 @@ services:
   - id: es
     display_name: Amazon OpenSearch Service
     protocol: rest-json
-    tier: emulator-controlplane
+    tier: go-authoritative
     operations:
       - { name: CreateDomain, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListDomainNames, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
@@ -1208,7 +1208,7 @@ services:
   - id: codecommit
     display_name: AWS CodeCommit
     protocol: json-1.1
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
       - { name: CreateRepository, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListRepositories, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
@@ -1227,7 +1227,7 @@ services:
   - id: codebuild
     display_name: AWS CodeBuild
     protocol: json-1.1
-    tier: emulator-controlplane
+    tier: go-authoritative
     operations:
       - { name: CreateProject, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
       - { name: UpdateProject, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
@@ -1242,7 +1242,7 @@ services:
   - id: codepipeline
     display_name: AWS CodePipeline
     protocol: json-1.1
-    tier: emulator-controlplane
+    tier: go-authoritative
     operations:
       - { name: CreatePipeline, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
       - { name: UpdatePipeline, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert, iam_simulate_call] }
@@ -1316,7 +1316,7 @@ services:
   - id: appsync
     display_name: AWS AppSync
     protocol: rest-json
-    tier: emulator-controlplane
+    tier: go-authoritative
     operations:
       - { name: ListGraphqlApis, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
       - { name: CreateGraphqlApi, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
@@ -1365,7 +1365,7 @@ services:
   - id: kafka
     display_name: Amazon MSK
     protocol: rest-json
-    tier: emulator-controlplane
+    tier: go-authoritative
     operations:
       - { name: ListClustersV2, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
       - { name: CreateClusterV2, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
@@ -1382,7 +1382,7 @@ services:
   - id: mq
     display_name: Amazon MQ
     protocol: rest-json
-    tier: emulator-controlplane
+    tier: go-authoritative
     operations:
       - { name: ListBrokers, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
       - { name: CreateBroker, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
@@ -1412,7 +1412,7 @@ services:
   - id: codedeploy
     display_name: AWS CodeDeploy
     protocol: json-1.1
-    tier: emulator-controlplane
+    tier: go-authoritative
     operations:
       - { name: ListApplications, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
       - { name: CreateApplication, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
@@ -1428,7 +1428,7 @@ services:
   - id: batch
     display_name: AWS Batch
     protocol: rest-json
-    tier: emulator-controlplane
+    tier: go-authoritative
     operations:
       - { name: CreateComputeEnvironment, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }
       - { name: DescribeComputeEnvironments, tier: emulator-controlplane, verified: true, check_types: [aws_resource_assert] }

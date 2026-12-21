@@ -33,6 +33,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/billing"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bridge"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cfn"
+	"github.com/Fabi0x01/aws-arena/backend/internal/cicd"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudmap"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
@@ -50,6 +51,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/emulator"
 	"github.com/Fabi0x01/aws-arena/backend/internal/events"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/heavydata"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/imds"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
@@ -257,6 +259,12 @@ func main() {
 	var ecSvc *elasticache.Service
 	var rsSvc *redshift.Service
 	var cloudmapSvc *cloudmap.Service
+	var ccSvc *cicd.CodeCommitService
+	var mskSvc *heavydata.MSKService
+	var mqSvc *heavydata.MQService
+	var osSvc *heavydata.OpenSearchService
+	var appsyncSvc *heavydata.AppSyncService
+	var sesInbox *heavydata.SESInbox
 	var ecrSvc *ecr.Service
 	var ecsSvc *ecs.Service
 	var eksSvc *eks.Service
@@ -434,6 +442,16 @@ func main() {
 				out[k] = append(out[k], vs...)
 			}
 		}
+		if mskSvc != nil {
+			for k, vs := range mskSvc.ActiveSGMembers(sctx, sid, acctID) {
+				out[k] = append(out[k], vs...)
+			}
+		}
+		if mqSvc != nil {
+			for k, vs := range mqSvc.ActiveSGMembers(sctx, sid, acctID) {
+				out[k] = append(out[k], vs...)
+			}
+		}
 		return out
 	})
 	rec.SetPostReconcileHook(func(rctx context.Context, sid string) {
@@ -529,6 +547,16 @@ func main() {
 		}
 		if cloudmapSvc != nil {
 			for _, rr := range cloudmapSvc.DNSRecordsForVPC(rctx, sid, acctID, vpcID) {
+				out = append(out, reconciler.Route53Record{Name: rr.Name, Type: rr.Type, Values: rr.Values})
+			}
+		}
+		if mskSvc != nil {
+			for _, rr := range mskSvc.DNSRecordsForVPC(rctx, sid, acctID, vpcID) {
+				out = append(out, reconciler.Route53Record{Name: rr.Name, Type: rr.Type, Values: rr.Values})
+			}
+		}
+		if mqSvc != nil {
+			for _, rr := range mqSvc.DNSRecordsForVPC(rctx, sid, acctID, vpcID) {
 				out = append(out, reconciler.Route53Record{Name: rr.Name, Type: rr.Type, Values: rr.Values})
 			}
 		}
@@ -1404,6 +1432,51 @@ func main() {
 	gw.RegisterService("servicediscovery", cloudmapSvc)
 	internalGW.RegisterService("servicediscovery", cloudmapSvc)
 
+	cicdStore := cicd.NewStore(store)
+	ccSvc = cicd.NewCodeCommitService(cicdStore, filepath.Dir(dbPath), "http://127.0.0.1:4566")
+	ccSvc.SetActiveSessionFunc(activeSessionID)
+	cbSvc := cicd.NewCodeBuildService(cicdStore, docker)
+	cdSvc := cicd.NewCodeDeployService(cicdStore)
+	cpSvc := cicd.NewCodePipelineService(cicdStore, cbSvc, cdSvc)
+	batchSvc := cicd.NewBatchService(cicdStore, docker)
+	for _, pair := range []struct {
+		name string
+		h    gateway.ServiceHandler
+	}{
+		{"codecommit", ccSvc},
+		{"codebuild", cbSvc},
+		{"codedeploy", cdSvc},
+		{"codepipeline", cpSvc},
+		{"batch", batchSvc},
+	} {
+		gw.RegisterService(pair.name, pair.h)
+		internalGW.RegisterService(pair.name, pair.h)
+	}
+
+	hdStore := heavydata.NewStore(store)
+	mskSvc = heavydata.NewMSKService(hdStore, docker, ec2Store)
+	mskSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })
+	mqSvc = heavydata.NewMQService(hdStore, docker, ec2Store)
+	mqSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })
+	osSvc = heavydata.NewOpenSearchService(hdStore)
+	appsyncSvc = heavydata.NewAppSyncService(hdStore)
+	appsyncSvc.SetActiveSessionFunc(activeSessionID)
+	appsyncSvc.SetLambdaInvoker(lambdaInvokeSyncFn)
+	sesInbox = heavydata.NewSESInbox(hdStore)
+	for _, pair := range []struct {
+		name string
+		h    gateway.ServiceHandler
+	}{
+		{"kafka", mskSvc},
+		{"mq", mqSvc},
+		{"es", osSvc},
+		{"opensearch", osSvc},
+		{"appsync", appsyncSvc},
+	} {
+		gw.RegisterService(pair.name, pair.h)
+		internalGW.RegisterService(pair.name, pair.h)
+	}
+
 	billingEst := billing.NewEstimator(store)
 	billingEst.WithExtraItems(func(bctx context.Context, sid string) []billing.LineItem {
 		sess := sm.Active()
@@ -2064,6 +2137,10 @@ func main() {
 			edgeBridge.ServeAPIGW(w, r)
 		case strings.HasSuffix(host, ".cf.ingress.localhost"):
 			edgeBridge.ServeCloudFront(w, r)
+		case strings.HasSuffix(host, ".appsync.ingress.localhost") && appsyncSvc != nil:
+			appsyncSvc.ServeGraphQL(w, r)
+		case strings.HasSuffix(host, ".opensearch.ingress.localhost") && osSvc != nil:
+			osSvc.ServeOpenSearch(w, r)
 		case strings.HasSuffix(host, ".ingress.localhost"):
 			sess := sm.Active()
 			if sess == nil {
@@ -2095,6 +2172,19 @@ func main() {
 		default:
 			if strings.HasPrefix(r.URL.Path, "/eks-oidc/") && eksSvc != nil {
 				eksSvc.OIDCHandler().ServeHTTP(w, r)
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/git/") && ccSvc != nil {
+				ccSvc.GitHTTPHandler().ServeHTTP(w, r)
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/api/arena/sessions/") && strings.HasSuffix(r.URL.Path, "/ses-inbox") && sesInbox != nil {
+				sid := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/arena/sessions/"), "/ses-inbox")
+				acct := ""
+				if sess := sm.Active(); sess != nil && sess.ID == sid {
+					acct = sess.AccountID
+				}
+				sesInbox.ServeHTTP(w, r, sid, acct)
 				return
 			}
 			if r.Method == http.MethodGet && r.URL.Path == "/api/arena/ca.pem" {
@@ -2132,6 +2222,8 @@ func main() {
 		"*.cf.ingress.localhost",
 		"*.apigw.ingress.localhost",
 		"*.lambda-url.ingress.localhost",
+		"*.appsync.ingress.localhost",
+		"*.opensearch.ingress.localhost",
 	}
 	ingressTLSConfig := &tls.Config{
 		MinVersion: tls.VersionTLS12,

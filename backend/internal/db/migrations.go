@@ -6,7 +6,7 @@ import (
 )
 
 // CurrentSchemaVersion is the monotonic PRAGMA user_version targeted by this binary.
-const CurrentSchemaVersion = 6
+const CurrentSchemaVersion = 7
 
 var v1IndexStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_audit_events_session_acct_id ON audit_events(session_id, account_id, id DESC)`,
@@ -257,6 +257,13 @@ func runMigrations(sqldb *sql.DB) error {
 		if err := migrateV5ToV6(sqldb); err != nil {
 			return fmt.Errorf("migrate v5->v6: %w", err)
 		}
+		ver = 6
+	}
+
+	if ver < 7 {
+		if err := migrateV6ToV7(sqldb); err != nil {
+			return fmt.Errorf("migrate v6->v7: %w", err)
+		}
 	}
 
 	return nil
@@ -498,6 +505,42 @@ func migrateV5ToV6(sqldb *sql.DB) error {
 	}
 	if _, err := sqldb.Exec(`PRAGMA user_version = 6;`); err != nil {
 		return fmt.Errorf("set user_version=6: %w", err)
+	}
+	return nil
+}
+
+var v7TablesSQL = `
+CREATE TABLE IF NOT EXISTS cicd_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_cicd_sess_kind ON cicd_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS dataplane_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_dataplane_sess_kind ON dataplane_resources(session_id, kind, account_id, region);
+`
+
+func migrateV6ToV7(sqldb *sql.DB) error {
+	if _, err := sqldb.Exec(v7TablesSQL); err != nil {
+		return fmt.Errorf("create v7 tables: %w", err)
+	}
+	if _, err := sqldb.Exec(`PRAGMA user_version = 7;`); err != nil {
+		return fmt.Errorf("set user_version=7: %w", err)
 	}
 	return nil
 }

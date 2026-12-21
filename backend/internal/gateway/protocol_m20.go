@@ -19,6 +19,8 @@ func classifyM20REST(svc string, r *http.Request, p *ParsedRequest) bool {
 	switch svc {
 	case "appsync":
 		op = classifyAppSyncOp(m, path)
+	case "es", "opensearch":
+		op = classifyOpenSearchOp(m, path)
 	case "pipes":
 		op = classifyPipesOp(m, path)
 	case "ses":
@@ -96,6 +98,34 @@ func classifyAppSyncOp(m, path string) string {
 			if m == http.MethodPost {
 				return "CreateDataSource"
 			}
+		}
+		if len(parts) == 4 && parts[1] == "types" && parts[3] == "resolvers" {
+			if m == http.MethodGet {
+				return "ListResolvers"
+			}
+			if m == http.MethodPost {
+				return "CreateResolver"
+			}
+		}
+	}
+	return ""
+}
+
+func classifyOpenSearchOp(m, path string) string {
+	switch {
+	case (path == "/2021-01-01/opensearch/domain" || path == "/2015-01-01/es/domain") && m == http.MethodPost:
+		return "CreateDomain"
+	case (path == "/2021-01-01/domain" || path == "/2015-01-01/domain") && m == http.MethodGet:
+		return "ListDomainNames"
+	case strings.HasPrefix(path, "/2021-01-01/opensearch/domain/") || strings.HasPrefix(path, "/2015-01-01/es/domain/"):
+		if strings.HasSuffix(path, "/config") && m == http.MethodPost {
+			return "UpdateDomainConfig"
+		}
+		switch m {
+		case http.MethodGet:
+			return "DescribeDomain"
+		case http.MethodDelete:
+			return "DeleteDomain"
 		}
 	}
 	return ""

@@ -681,4 +681,28 @@ CREATE TABLE IF NOT EXISTS cloudmap_resources (
     PRIMARY KEY (session_id, account_id, region, kind, id)
 );
 CREATE INDEX IF NOT EXISTS idx_cloudmap_sess_kind ON cloudmap_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS cicd_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_cicd_sess_kind ON cicd_resources(session_id, kind, account_id, region);
+
+CREATE TABLE IF NOT EXISTS dataplane_resources (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_dataplane_sess_kind ON dataplane_resources(session_id, kind, account_id, region);
 `
