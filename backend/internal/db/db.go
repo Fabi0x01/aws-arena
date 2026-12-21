@@ -64,6 +64,14 @@ var sessionScopedEphemeralTables = []string{
 	"ram_resource_shares",
 	"ram_associations",
 	"sechub_state",
+	"sfn_state_machines",
+	"sfn_executions",
+	"sfn_execution_history",
+	"cfn_stacks",
+	"cfn_stack_resources",
+	"cfn_stack_events",
+	"cfn_change_sets",
+	"eb_pipes",
 }
 
 // Store wraps the local SQLite WAL database used by aws-arena-core with

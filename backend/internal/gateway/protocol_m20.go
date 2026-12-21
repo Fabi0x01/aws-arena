@@ -105,6 +105,15 @@ func classifyPipesOp(m, path string) string {
 	switch {
 	case path == "/v1/pipes" && m == http.MethodGet:
 		return "ListPipes"
+	case strings.HasPrefix(path, "/tags/"):
+		switch m {
+		case http.MethodGet:
+			return "ListTagsForResource"
+		case http.MethodPost:
+			return "TagResource"
+		case http.MethodDelete:
+			return "UntagResource"
+		}
 	case strings.HasPrefix(path, "/v1/pipes/"):
 		rest := strings.TrimPrefix(path, "/v1/pipes/")
 		parts := strings.Split(rest, "/")

@@ -6,7 +6,7 @@ import (
 )
 
 // CurrentSchemaVersion is the monotonic PRAGMA user_version targeted by this binary.
-const CurrentSchemaVersion = 3
+const CurrentSchemaVersion = 4
 
 var v1IndexStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_audit_events_session_acct_id ON audit_events(session_id, account_id, id DESC)`,
@@ -236,6 +236,13 @@ func runMigrations(sqldb *sql.DB) error {
 		if err := migrateV2ToV3(sqldb); err != nil {
 			return fmt.Errorf("migrate v2->v3: %w", err)
 		}
+		ver = 3
+	}
+
+	if ver < 4 {
+		if err := migrateV3ToV4(sqldb); err != nil {
+			return fmt.Errorf("migrate v3->v4: %w", err)
+		}
 	}
 
 	return nil
@@ -280,6 +287,109 @@ func migrateV1ToV2(sqldb *sql.DB) error {
 	return nil
 }
 
+var v4TablesSQL = `
+CREATE TABLE IF NOT EXISTS sfn_state_machines (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    arn TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, arn)
+);
+CREATE INDEX IF NOT EXISTS idx_sfn_sm_acct_reg ON sfn_state_machines(session_id, account_id, region);
+
+CREATE TABLE IF NOT EXISTS sfn_executions (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    execution_arn TEXT NOT NULL,
+    state_machine_arn TEXT NOT NULL,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    stop_date TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (session_id, execution_arn)
+);
+CREATE INDEX IF NOT EXISTS idx_sfn_exec_sm ON sfn_executions(session_id, state_machine_arn, start_date DESC);
+
+CREATE TABLE IF NOT EXISTS sfn_execution_history (
+    session_id TEXT NOT NULL,
+    execution_arn TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    PRIMARY KEY (session_id, execution_arn, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS cfn_stacks (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    stack_id TEXT NOT NULL,
+    stack_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    template_body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, stack_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cfn_stacks_name ON cfn_stacks(session_id, account_id, region, stack_name);
+
+CREATE TABLE IF NOT EXISTS cfn_stack_resources (
+    session_id TEXT NOT NULL,
+    stack_id TEXT NOT NULL,
+    logical_id TEXT NOT NULL,
+    physical_id TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    status TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, stack_id, logical_id)
+);
+
+CREATE TABLE IF NOT EXISTS cfn_stack_events (
+    session_id TEXT NOT NULL,
+    stack_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    data_json TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    PRIMARY KEY (session_id, stack_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cfn_events_stack_seq ON cfn_stack_events(session_id, stack_id, seq DESC);
+
+CREATE TABLE IF NOT EXISTS cfn_change_sets (
+    session_id TEXT NOT NULL,
+    stack_id TEXT NOT NULL,
+    change_set_id TEXT NOT NULL,
+    change_set_name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    template_body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, change_set_id)
+);
+
+CREATE TABLE IF NOT EXISTS eb_pipes (
+    session_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    name TEXT NOT NULL,
+    arn TEXT NOT NULL,
+    state TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, account_id, region, name)
+);
+`
+
 func migrateV2ToV3(sqldb *sql.DB) error {
 	if err := addColumnIfMissing(sqldb, "sessions", "bootstrap_org", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
@@ -289,6 +399,16 @@ func migrateV2ToV3(sqldb *sql.DB) error {
 	}
 	if _, err := sqldb.Exec(`PRAGMA user_version = 3;`); err != nil {
 		return fmt.Errorf("set user_version=3: %w", err)
+	}
+	return nil
+}
+
+func migrateV3ToV4(sqldb *sql.DB) error {
+	if _, err := sqldb.Exec(v4TablesSQL); err != nil {
+		return fmt.Errorf("create v4 tables: %w", err)
+	}
+	if _, err := sqldb.Exec(`PRAGMA user_version = 4;`); err != nil {
+		return fmt.Errorf("set user_version=4: %w", err)
 	}
 	return nil
 }

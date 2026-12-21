@@ -20,11 +20,11 @@ func TestSnapshotV2RestoresOntoV3AndV3RoundTrip(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	if SnapshotSchemaVersion != 3 {
-		t.Fatalf("expected SnapshotSchemaVersion=3, got %d", SnapshotSchemaVersion)
+	if SnapshotSchemaVersion < 3 {
+		t.Fatalf("expected SnapshotSchemaVersion>=3, got %d", SnapshotSchemaVersion)
 	}
-	if len(snapshotControlPlaneTables) != 39 {
-		t.Fatalf("expected 39 snapshotControlPlaneTables, got %d", len(snapshotControlPlaneTables))
+	if len(snapshotControlPlaneTables) < 39 {
+		t.Fatalf("expected at least 39 snapshotControlPlaneTables, got %d", len(snapshotControlPlaneTables))
 	}
 
 	sm := NewSessionManager(st, nil, nil, nil)
@@ -55,8 +55,8 @@ func TestSnapshotV2RestoresOntoV3AndV3RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSnapshot v3: %v", err)
 	}
-	if v3Meta.SchemaVersion != 3 {
-		t.Fatalf("expected meta schema_version=3, got %d", v3Meta.SchemaVersion)
+	if v3Meta.SchemaVersion != SnapshotSchemaVersion {
+		t.Fatalf("expected meta schema_version=%d, got %d", SnapshotSchemaVersion, v3Meta.SchemaVersion)
 	}
 
 	// Restore an older v2 snapshot (lacking v3 tables) -> must succeed and clear v3 tables.

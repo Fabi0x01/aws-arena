@@ -25,14 +25,39 @@ type s3LambdaNotifConfig struct {
 	FilterRules       []s3FilterRule
 }
 
+type s3QueueNotifConfig struct {
+	ID          string
+	QueueArn    string
+	Events      []string
+	FilterRules []s3FilterRule
+}
+
+type s3TopicNotifConfig struct {
+	ID          string
+	TopicArn    string
+	Events      []string
+	FilterRules []s3FilterRule
+}
+
 type s3NotifEntry struct {
-	loaded  bool
-	configs []s3LambdaNotifConfig
+	loaded             bool
+	configs            []s3LambdaNotifConfig
+	queueConfigs       []s3QueueNotifConfig
+	topicConfigs       []s3TopicNotifConfig
+	eventBridgeEnabled bool
 }
 
 func parseS3NotificationXML(body []byte) ([]s3LambdaNotifConfig, error) {
+	entry, err := parseS3NotificationEntryXML(body)
+	if err != nil {
+		return nil, err
+	}
+	return entry.configs, nil
+}
+
+func parseS3NotificationEntryXML(body []byte) (*s3NotifEntry, error) {
 	if len(strings.TrimSpace(string(body))) == 0 {
-		return nil, nil
+		return &s3NotifEntry{loaded: true}, nil
 	}
 	var raw struct {
 		CloudFunctionConfigurations []struct {
@@ -45,23 +70,89 @@ func parseS3NotificationXML(body []byte) ([]s3LambdaNotifConfig, error) {
 				} `xml:"S3Key"`
 			} `xml:"Filter"`
 		} `xml:"CloudFunctionConfiguration"`
+		QueueConfigurations []struct {
+			ID     string   `xml:"Id"`
+			Queue  string   `xml:"Queue"`
+			Events []string `xml:"Event"`
+			Filter struct {
+				S3Key struct {
+					FilterRules []s3FilterRule `xml:"FilterRule"`
+				} `xml:"S3Key"`
+			} `xml:"Filter"`
+		} `xml:"QueueConfiguration"`
+		TopicConfigurations []struct {
+			ID     string   `xml:"Id"`
+			Topic  string   `xml:"Topic"`
+			Events []string `xml:"Event"`
+			Filter struct {
+				S3Key struct {
+					FilterRules []s3FilterRule `xml:"FilterRule"`
+				} `xml:"S3Key"`
+			} `xml:"Filter"`
+		} `xml:"TopicConfiguration"`
+		EventBridgeConfiguration *struct{} `xml:"EventBridgeConfiguration"`
 	}
 	if err := xml.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
-	out := make([]s3LambdaNotifConfig, 0, len(raw.CloudFunctionConfigurations))
+	out := &s3NotifEntry{
+		loaded:             true,
+		configs:            make([]s3LambdaNotifConfig, 0, len(raw.CloudFunctionConfigurations)),
+		queueConfigs:       make([]s3QueueNotifConfig, 0, len(raw.QueueConfigurations)),
+		topicConfigs:       make([]s3TopicNotifConfig, 0, len(raw.TopicConfigurations)),
+		eventBridgeEnabled: raw.EventBridgeConfiguration != nil,
+	}
 	for _, c := range raw.CloudFunctionConfigurations {
 		if strings.TrimSpace(c.CloudFunction) == "" {
 			continue
 		}
-		out = append(out, s3LambdaNotifConfig{
+		out.configs = append(out.configs, s3LambdaNotifConfig{
 			ID:                c.ID,
 			LambdaFunctionArn: strings.TrimSpace(c.CloudFunction),
 			Events:            c.Events,
 			FilterRules:       c.Filter.S3Key.FilterRules,
 		})
 	}
+	for _, c := range raw.QueueConfigurations {
+		if strings.TrimSpace(c.Queue) == "" {
+			continue
+		}
+		out.queueConfigs = append(out.queueConfigs, s3QueueNotifConfig{
+			ID:          c.ID,
+			QueueArn:    strings.TrimSpace(c.Queue),
+			Events:      c.Events,
+			FilterRules: c.Filter.S3Key.FilterRules,
+		})
+	}
+	for _, c := range raw.TopicConfigurations {
+		if strings.TrimSpace(c.Topic) == "" {
+			continue
+		}
+		out.topicConfigs = append(out.topicConfigs, s3TopicNotifConfig{
+			ID:          c.ID,
+			TopicArn:    strings.TrimSpace(c.Topic),
+			Events:      c.Events,
+			FilterRules: c.Filter.S3Key.FilterRules,
+		})
+	}
 	return out, nil
+}
+
+func (e *s3NotifEntry) isEmpty() bool {
+	return e == nil || (len(e.configs) == 0 && len(e.queueConfigs) == 0 && len(e.topicConfigs) == 0 && !e.eventBridgeEnabled)
+}
+
+func (e *s3NotifEntry) clone() *s3NotifEntry {
+	if e == nil {
+		return nil
+	}
+	return &s3NotifEntry{
+		loaded:             e.loaded,
+		configs:            append([]s3LambdaNotifConfig(nil), e.configs...),
+		queueConfigs:       append([]s3QueueNotifConfig(nil), e.queueConfigs...),
+		topicConfigs:       append([]s3TopicNotifConfig(nil), e.topicConfigs...),
+		eventBridgeEnabled: e.eventBridgeEnabled,
+	}
 }
 
 func s3NotifCacheKey(sid, acct, reg, bucket string) string {
@@ -161,13 +252,26 @@ func (m *Manager) setS3NotifCache(sid, acct, reg, bucket string, configs []s3Lam
 	m.mu.Unlock()
 }
 
-func (m *Manager) getS3NotifConfigs(ctx context.Context, sid, acct, reg, bucket string) []s3LambdaNotifConfig {
+func (m *Manager) setS3NotifEntryCache(sid, acct, reg, bucket string, entry *s3NotifEntry) {
+	k := s3NotifCacheKey(sid, acct, reg, bucket)
+	if entry == nil {
+		entry = &s3NotifEntry{loaded: true}
+	} else {
+		entry = entry.clone()
+		entry.loaded = true
+	}
+	m.mu.Lock()
+	m.s3Notifs[k] = entry
+	m.mu.Unlock()
+}
+
+func (m *Manager) getS3NotifEntry(ctx context.Context, sid, acct, reg, bucket string) *s3NotifEntry {
 	k := s3NotifCacheKey(sid, acct, reg, bucket)
 	m.mu.Lock()
 	if entry, ok := m.s3Notifs[k]; ok && entry.loaded {
-		cfgs := append([]s3LambdaNotifConfig(nil), entry.configs...)
+		cp := entry.clone()
 		m.mu.Unlock()
-		return cfgs
+		return cp
 	}
 	m.mu.Unlock()
 
@@ -176,16 +280,16 @@ func (m *Manager) getS3NotifConfigs(ctx context.Context, sid, acct, reg, bucket 
 	}
 	code, body, err := m.callGateway(ctx, sid, acct, reg, "s3", http.MethodGet, "/"+url.PathEscape(bucket)+"?notification", nil, nil)
 	if err != nil || code >= 400 {
-		m.setS3NotifCache(sid, acct, reg, bucket, nil)
+		m.setS3NotifEntryCache(sid, acct, reg, bucket, &s3NotifEntry{loaded: true})
 		return nil
 	}
-	cfgs, err := parseS3NotificationXML(body)
+	entry, err := parseS3NotificationEntryXML(body)
 	if err != nil {
-		m.setS3NotifCache(sid, acct, reg, bucket, nil)
+		m.setS3NotifEntryCache(sid, acct, reg, bucket, &s3NotifEntry{loaded: true})
 		return nil
 	}
-	m.setS3NotifCache(sid, acct, reg, bucket, cfgs)
-	return cfgs
+	m.setS3NotifEntryCache(sid, acct, reg, bucket, entry)
+	return entry
 }
 
 func (m *Manager) handleS3PostResponse(ev gateway.PostResponseEvent) {
@@ -199,7 +303,7 @@ func (m *Manager) handleS3PostResponse(ev gateway.PostResponseEvent) {
 
 	switch ev.Operation {
 	case "PutBucketNotificationConfiguration":
-		cfgs, err := parseS3NotificationXML(ev.ReqBody)
+		entry, err := parseS3NotificationEntryXML(ev.ReqBody)
 		if err != nil {
 			log.Printf("bridge s3: failed parsing notification XML for bucket %s: %v", bucket, err)
 			m.mu.Lock()
@@ -207,7 +311,7 @@ func (m *Manager) handleS3PostResponse(ev gateway.PostResponseEvent) {
 			m.mu.Unlock()
 			return
 		}
-		m.setS3NotifCache(ev.SessionID, ev.AccountID, ev.Region, bucket, cfgs)
+		m.setS3NotifEntryCache(ev.SessionID, ev.AccountID, ev.Region, bucket, entry)
 		return
 
 	case "DeleteBucket":
@@ -269,27 +373,52 @@ func (m *Manager) handleS3PostResponse(ev gateway.PostResponseEvent) {
 	// Snapshot if already cached to avoid spawning goroutines for unconfigured buckets.
 	m.mu.Lock()
 	entry, cached := m.s3Notifs[s3NotifCacheKey(sid, acct, reg, bucket)]
-	var cachedCfgs []s3LambdaNotifConfig
+	var cachedEntry *s3NotifEntry
 	if cached && entry.loaded {
-		cachedCfgs = append([]s3LambdaNotifConfig(nil), entry.configs...)
+		cachedEntry = entry.clone()
 	}
 	m.mu.Unlock()
-	if cached && entry.loaded && len(cachedCfgs) == 0 {
+	if cached && cachedEntry.isEmpty() {
 		return
 	}
 
 	m.spawnAsync(sid, func(ctx context.Context) {
-		cfgs := cachedCfgs
-		if !cached || !entry.loaded {
-			cfgs = m.getS3NotifConfigs(ctx, sid, acct, reg, bucket)
+		notif := cachedEntry
+		if !cached || notif == nil {
+			notif = m.getS3NotifEntry(ctx, sid, acct, reg, bucket)
 		}
-		if len(cfgs) == 0 {
+		if notif.isEmpty() {
 			return
 		}
 		bucketARN := "arn:aws:s3:::" + bucket
 		nowStr := m.now().Format(time.RFC3339Nano)
+		buildRecord := func(cfgID string, item s3EventItem) []byte {
+			payload, _ := json.Marshal(map[string]any{
+				"Records": []map[string]any{{
+					"eventVersion": "2.1",
+					"eventSource":  "aws:s3",
+					"awsRegion":    reg,
+					"eventTime":    nowStr,
+					"eventName":    strings.TrimPrefix(item.eventName, "s3:"),
+					"s3": map[string]any{
+						"s3SchemaVersion": "1.0",
+						"configurationId": cfgID,
+						"bucket": map[string]any{
+							"name": bucket,
+							"arn":  bucketARN,
+						},
+						"object": map[string]any{
+							"key":  url.QueryEscape(item.key),
+							"size": item.size,
+							"eTag": item.etag,
+						},
+					},
+				}},
+			})
+			return payload
+		}
 		for _, item := range items {
-			for _, cfg := range cfgs {
+			for _, cfg := range notif.configs {
 				matched := false
 				for _, pat := range cfg.Events {
 					if matchS3EventPattern(pat, item.eventName) {
@@ -318,33 +447,68 @@ func (m *Manager) handleS3PostResponse(ev gateway.PostResponseEvent) {
 					log.Printf("bridge s3: rate limit exceeded for %s/%s (%s); dropping notification", bucket, item.key, cfg.LambdaFunctionArn)
 					continue
 				}
-				payload, _ := json.Marshal(map[string]any{
-					"Records": []map[string]any{{
-						"eventVersion": "2.1",
-						"eventSource":  "aws:s3",
-						"awsRegion":    reg,
-						"eventTime":    nowStr,
-						"eventName":    strings.TrimPrefix(item.eventName, "s3:"),
-						"s3": map[string]any{
-							"s3SchemaVersion": "1.0",
-							"configurationId": cfg.ID,
-							"bucket": map[string]any{
-								"name": bucket,
-								"arn":  bucketARN,
-							},
-							"object": map[string]any{
-								"key":  url.QueryEscape(item.key),
-								"size": item.size,
-								"eTag": item.etag,
-							},
-						},
-					}},
-				})
+				payload := buildRecord(cfg.ID, item)
 				if err := m.lambdaInvoker(ctx, sid, fnAcct, fnReg, fnName, payload, true); err != nil {
 					log.Printf("bridge s3: failed invoking Lambda %s for %s/%s: %v", cfg.LambdaFunctionArn, bucket, item.key, err)
 				} else {
 					m.notifyStateChange(sid, fnAcct, fnReg, "lambda", "Invoke")
 				}
+			}
+			for _, cfg := range notif.queueConfigs {
+				matched := false
+				for _, pat := range cfg.Events {
+					if matchS3EventPattern(pat, item.eventName) {
+						matched = true
+						break
+					}
+				}
+				if !matched || !matchS3FilterRules(cfg.FilterRules, item.key) {
+					continue
+				}
+				if err := m.sendSQSByARN(ctx, sid, cfg.QueueArn, string(buildRecord(cfg.ID, item)), ""); err != nil {
+					log.Printf("bridge s3: SQS notification to %s failed: %v", cfg.QueueArn, err)
+				}
+			}
+			for _, cfg := range notif.topicConfigs {
+				matched := false
+				for _, pat := range cfg.Events {
+					if matchS3EventPattern(pat, item.eventName) {
+						matched = true
+						break
+					}
+				}
+				if !matched || !matchS3FilterRules(cfg.FilterRules, item.key) {
+					continue
+				}
+				if err := m.publishSNSByARN(ctx, sid, cfg.TopicArn, string(buildRecord(cfg.ID, item))); err != nil {
+					log.Printf("bridge s3: SNS notification to %s failed: %v", cfg.TopicArn, err)
+				}
+			}
+			if notif.eventBridgeEnabled {
+				detailType := "Object Created"
+				if strings.HasPrefix(item.eventName, "s3:ObjectRemoved:") {
+					detailType = "Object Deleted"
+				}
+				m.dispatchEventBridgeEvent(sid, acct, reg, "default", map[string]any{
+					"version":     "0",
+					"id":          newEventID(),
+					"detail-type": detailType,
+					"source":      "aws.s3",
+					"account":     acct,
+					"time":        nowStr,
+					"region":      reg,
+					"resources":   []string{bucketARN},
+					"detail": map[string]any{
+						"version": "0",
+						"bucket":  map[string]any{"name": bucket},
+						"object": map[string]any{
+							"key":  item.key,
+							"size": item.size,
+							"etag": item.etag,
+						},
+						"reason": strings.TrimPrefix(item.eventName, "s3:"),
+					},
+				})
 			}
 		}
 	})

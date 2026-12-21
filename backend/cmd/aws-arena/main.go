@@ -32,6 +32,7 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/bff"
 	"github.com/Fabi0x01/aws-arena/backend/internal/billing"
 	"github.com/Fabi0x01/aws-arena/backend/internal/bridge"
+	"github.com/Fabi0x01/aws-arena/backend/internal/cfn"
 	"github.com/Fabi0x01/aws-arena/backend/internal/cloudtrail"
 	"github.com/Fabi0x01/aws-arena/backend/internal/controltower"
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -51,12 +52,14 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/imds"
 	"github.com/Fabi0x01/aws-arena/backend/internal/lambda"
 	"github.com/Fabi0x01/aws-arena/backend/internal/orgs"
+	"github.com/Fabi0x01/aws-arena/backend/internal/pipes"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ram"
 	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
 	"github.com/Fabi0x01/aws-arena/backend/internal/registry"
 	"github.com/Fabi0x01/aws-arena/backend/internal/resgroups"
 	"github.com/Fabi0x01/aws-arena/backend/internal/route53"
 	"github.com/Fabi0x01/aws-arena/backend/internal/securityhub"
+	"github.com/Fabi0x01/aws-arena/backend/internal/sfn"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ssm"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sso"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
@@ -243,6 +246,9 @@ func main() {
 	var eventBridge *bridge.Manager
 	var ctDelivery *cloudtrail.DeliveryManager
 	var lambdaPoller *lambda.Poller
+	var sfnSvc *sfn.Service
+	var cfnSvc *cfn.Service
+	var pipesSvc *pipes.Service
 	var ecrSvc *ecr.Service
 	var ecsSvc *ecs.Service
 	var eksSvc *eks.Service
@@ -260,6 +266,12 @@ func main() {
 		defaultCallersMu.Unlock()
 		if eventBridge != nil {
 			eventBridge.StopSession(sid)
+		}
+		if pipesSvc != nil {
+			pipesSvc.StopSession(sid)
+		}
+		if sfnSvc != nil {
+			sfnSvc.StopSession(sid)
 		}
 		if ctDelivery != nil {
 			_ = auditWriter.Flush(ctx)
@@ -1122,6 +1134,16 @@ func main() {
 			_, err := lambdaSvc.Invoke(lctx, sid, acct, reg, fnName, payload, invType, "None")
 			return err
 		},
+		LambdaInvokerSync: func(lctx context.Context, sid, acct, reg, fnName string, payload []byte) ([]byte, error) {
+			res, err := lambdaSvc.Invoke(lctx, sid, acct, reg, fnName, payload, "RequestResponse", "None")
+			if err != nil {
+				return nil, err
+			}
+			if res.FunctionError != "" {
+				return res.Payload, fmt.Errorf("lambda error (%s): %s", res.FunctionError, string(res.Payload))
+			}
+			return res.Payload, nil
+		},
 		ECSRunner: func(rctx context.Context, sid, acct, reg string, req ecs.RunTaskRequest) error {
 			_, err := ecsSvc.RunTaskFromBridge(rctx, sid, acct, reg, req)
 			return err
@@ -1275,6 +1297,30 @@ func main() {
 	gw.RegisterService("identitystore", ssoSvc)
 	internalGW.RegisterService("sso", ssoSvc)
 	internalGW.RegisterService("identitystore", ssoSvc)
+
+	lambdaInvokeSyncFn := func(lctx context.Context, sid, acct, reg, fnName string, payload []byte) ([]byte, error) {
+		res, err := lambdaSvc.Invoke(lctx, sid, acct, reg, fnName, payload, "RequestResponse", "None")
+		if err != nil {
+			return nil, err
+		}
+		if res.FunctionError != "" {
+			return res.Payload, fmt.Errorf("lambda error (%s): %s", res.FunctionError, string(res.Payload))
+		}
+		return res.Payload, nil
+	}
+	sfnSvc = sfn.NewService(store, gw, stsSvc, seedCaller, assumeAccountCaller)
+	sfnSvc.SetLambdaInvokerSync(lambdaInvokeSyncFn)
+	gw.RegisterService("states", sfnSvc)
+	internalGW.RegisterService("states", sfnSvc)
+
+	cfnSvc = cfn.NewService(store, gw, stsSvc, seedCaller, assumeAccountCaller)
+	gw.RegisterService("cloudformation", cfnSvc)
+	internalGW.RegisterService("cloudformation", cfnSvc)
+
+	pipesSvc = pipes.NewService(store, gw, stsSvc, seedCaller, assumeAccountCaller)
+	pipesSvc.SetLambdaInvokerSync(lambdaInvokeSyncFn)
+	gw.RegisterService("pipes", pipesSvc)
+	internalGW.RegisterService("pipes", pipesSvc)
 
 	billingEst := billing.NewEstimator(store)
 	billingEst.WithExtraItems(func(bctx context.Context, sid string) []billing.LineItem {
@@ -1460,6 +1506,12 @@ func main() {
 		if eventBridge != nil {
 			eventBridge.PauseSession(sid)
 		}
+		if pipesSvc != nil {
+			pipesSvc.PauseSession(sid)
+		}
+		if sfnSvc != nil {
+			sfnSvc.PauseSession(sid)
+		}
 		if ctDelivery != nil {
 			ctDelivery.PauseSession(sid)
 		}
@@ -1559,6 +1611,9 @@ func main() {
 		if eventBridge != nil {
 			eventBridge.StartSession(sid)
 		}
+		if pipesSvc != nil {
+			pipesSvc.StartSession(sid)
+		}
 		if ctDelivery != nil {
 			ctDelivery.StartSession(sid)
 		}
@@ -1568,6 +1623,12 @@ func main() {
 	sm.SetOnBeforeRestore(func(bctx context.Context, sid string) error {
 		if eventBridge != nil {
 			eventBridge.PauseSession(sid)
+		}
+		if pipesSvc != nil {
+			pipesSvc.PauseSession(sid)
+		}
+		if sfnSvc != nil {
+			sfnSvc.PauseSession(sid)
 		}
 		if ctDelivery != nil {
 			_ = auditWriter.Flush(bctx)
@@ -1669,6 +1730,9 @@ func main() {
 		if eventBridge != nil {
 			eventBridge.StartSession(sid)
 		}
+		if pipesSvc != nil {
+			pipesSvc.StartSession(sid)
+		}
 		if ctDelivery != nil {
 			ctDelivery.StartSession(sid)
 		}
@@ -1694,6 +1758,9 @@ func main() {
 			}
 			if eventBridge != nil {
 				eventBridge.StartSession(sess.ID)
+			}
+			if pipesSvc != nil {
+				pipesSvc.StartSession(sess.ID)
 			}
 			if ctDelivery != nil {
 				ctDelivery.StartSession(sess.ID)
