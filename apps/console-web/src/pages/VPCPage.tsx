@@ -27,6 +27,7 @@ import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -476,6 +477,41 @@ export function SecurityGroupsPanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId, data]);
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create security group"
+        iconId="vpc"
+        service="vpc"
+        view="security-groups"
+        description="Define a virtual firewall for your instances and VPC resources."
+        submitLabel="Create security group"
+        loading={busy}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          void run("Created security group", async () => {
+            await awsQuery("ec2", "CreateSecurityGroup", { VpcId: sgVpc, GroupName: sgName.trim(), GroupDescription: sgDesc.trim() });
+            setCreateOpen(false);
+          })
+        }
+      >
+        <Container header={<Header variant="h2">Basic details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Security group name"><Input value={sgName} onChange={({ detail }) => setSgName(detail.value)} placeholder="web-sg" /></FormField>
+            <FormField label="Description"><Input value={sgDesc} onChange={({ detail }) => setSgDesc(detail.value)} /></FormField>
+            <FormField label="VPC">
+              <Select
+                selectedOption={sgVpc ? { value: sgVpc, label: sgVpc } : null}
+                onChange={({ detail }) => setSgVpc(detail.selectedOption.value || "")}
+                options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))}
+              />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table
@@ -532,43 +568,6 @@ export function SecurityGroupsPanel() {
           });
         }}
       />
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create security group"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() =>
-                  run("Created security group", async () => {
-                    await awsQuery("ec2", "CreateSecurityGroup", { VpcId: sgVpc, GroupName: sgName.trim(), GroupDescription: sgDesc.trim() });
-                    setCreateOpen(false);
-                  })
-                }
-              >
-                Create security group
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Security group name"><Input value={sgName} onChange={({ detail }) => setSgName(detail.value)} placeholder="web-sg" /></FormField>
-          <FormField label="Description"><Input value={sgDesc} onChange={({ detail }) => setSgDesc(detail.value)} /></FormField>
-          <FormField label="VPC">
-            <Select
-              selectedOption={sgVpc ? { value: sgVpc, label: sgVpc } : null}
-              onChange={({ detail }) => setSgVpc(detail.selectedOption.value || "")}
-              options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))}
-            />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
 
       <Modal
         visible={ruleModal !== null}
@@ -1678,6 +1677,361 @@ export function VPCPage() {
   if (view === "eips") return <ElasticIPsPanel />;
   if (view === "reachability-analyzer") return <ReachabilityAnalyzerPanel />;
 
+  if (modal === "vpc") {
+    const preview = vpcMode === "vpc-and-more" ? buildVpcAndMorePlan({
+      cidr: vpcCidr,
+      namePrefix: vpcNameTag,
+      region: activeRegion,
+      azCount: Number(vpcAzCount),
+      pubCount: Number(vpcPubCount),
+      privCount: Number(vpcPrivCount),
+      natMode: vpcNatMode,
+      vpceMode: vpcVpceMode,
+    }) : null;
+    return (
+      <AwsCreatePage
+        title="Create VPC"
+        iconId="vpc"
+        service="vpc"
+        view="vpcs"
+        description="Provision an isolated virtual network or generate subnets, route tables, IGW, NAT, and endpoints automatically."
+        submitLabel="Create VPC"
+        loading={busy}
+        onCancel={() => setModal(null)}
+        onSubmit={() =>
+          void run(vpcMode === "vpc-and-more" ? "Created VPC and resources" : "Created VPC", async () => {
+            const createVpcXml = await awsQuery("ec2", "CreateVpc", { CidrBlock: vpcCidr.trim() }, activeRegion);
+            const vpcId = extractXmlFirst(createVpcXml, "vpcId");
+            if (vpcId && vpcNameTag.trim()) {
+              await awsQuery("ec2", "CreateTags", { "ResourceId.1": vpcId, "Tag.1.Key": "Name", "Tag.1.Value": vpcNameTag.trim() }, activeRegion);
+            }
+            if (vpcMode === "vpc-and-more" && vpcId) {
+              const plan = buildVpcAndMorePlan({
+                cidr: vpcCidr,
+                namePrefix: vpcNameTag,
+                region: activeRegion,
+                azCount: Number(vpcAzCount),
+                pubCount: Number(vpcPubCount),
+                privCount: Number(vpcPrivCount),
+                natMode: vpcNatMode,
+                vpceMode: vpcVpceMode,
+              });
+              const createdPubSubIds: string[] = [];
+              for (const s of plan.publicSubnets) {
+                const sXml = await awsQuery("ec2", "CreateSubnet", { VpcId: vpcId, CidrBlock: s.cidr_block, AvailabilityZone: s.availability_zone }, activeRegion);
+                const sid = extractXmlFirst(sXml, "subnetId");
+                if (sid) {
+                  createdPubSubIds.push(sid);
+                  if (s.tags?.Name) {
+                    await awsQuery("ec2", "CreateTags", { "ResourceId.1": sid, "Tag.1.Key": "Name", "Tag.1.Value": s.tags.Name }, activeRegion);
+                  }
+                  await awsQuery("ec2", "ModifySubnetAttribute", { SubnetId: sid, "MapPublicIpOnLaunch.Value": true }, activeRegion);
+                }
+              }
+              const createdPrivSubIds: string[] = [];
+              for (const s of plan.privateSubnets) {
+                const sXml = await awsQuery("ec2", "CreateSubnet", { VpcId: vpcId, CidrBlock: s.cidr_block, AvailabilityZone: s.availability_zone }, activeRegion);
+                const sid = extractXmlFirst(sXml, "subnetId");
+                if (sid) {
+                  createdPrivSubIds.push(sid);
+                  if (s.tags?.Name) {
+                    await awsQuery("ec2", "CreateTags", { "ResourceId.1": sid, "Tag.1.Key": "Name", "Tag.1.Value": s.tags.Name }, activeRegion);
+                  }
+                }
+              }
+              let igwId = "";
+              if (createdPubSubIds.length > 0) {
+                const igwXml = await awsQuery("ec2", "CreateInternetGateway", {}, activeRegion);
+                igwId = extractXmlFirst(igwXml, "internetGatewayId") || "";
+                if (igwId) {
+                  await awsQuery("ec2", "AttachInternetGateway", { InternetGatewayId: igwId, VpcId: vpcId }, activeRegion);
+                }
+              }
+              const createdRtbIds: string[] = [];
+              if (createdPubSubIds.length > 0) {
+                const rtbXml = await awsQuery("ec2", "CreateRouteTable", { VpcId: vpcId }, activeRegion);
+                const pubRtbId = extractXmlFirst(rtbXml, "routeTableId") || "";
+                if (pubRtbId) {
+                  createdRtbIds.push(pubRtbId);
+                  if (igwId) {
+                    await awsQuery("ec2", "CreateRoute", { RouteTableId: pubRtbId, DestinationCidrBlock: "0.0.0.0/0", GatewayId: igwId }, activeRegion);
+                  }
+                  for (const sid of createdPubSubIds) {
+                    await awsQuery("ec2", "AssociateRouteTable", { RouteTableId: pubRtbId, SubnetId: sid }, activeRegion);
+                  }
+                }
+              }
+              let natId = "";
+              if (vpcNatMode === "1-az" && createdPubSubIds.length > 0) {
+                const natXml = await awsQuery("ec2", "CreateNatGateway", { SubnetId: createdPubSubIds[0] }, activeRegion);
+                natId = extractXmlFirst(natXml, "natGatewayId") || "";
+              }
+              if (createdPrivSubIds.length > 0) {
+                const rtbXml = await awsQuery("ec2", "CreateRouteTable", { VpcId: vpcId }, activeRegion);
+                const privRtbId = extractXmlFirst(rtbXml, "routeTableId") || "";
+                if (privRtbId) {
+                  createdRtbIds.push(privRtbId);
+                  if (natId) {
+                    await awsQuery("ec2", "CreateRoute", { RouteTableId: privRtbId, DestinationCidrBlock: "0.0.0.0/0", NatGatewayId: natId }, activeRegion);
+                  }
+                  for (const sid of createdPrivSubIds) {
+                    await awsQuery("ec2", "AssociateRouteTable", { RouteTableId: privRtbId, SubnetId: sid }, activeRegion);
+                  }
+                }
+              }
+              if (vpcVpceMode === "s3-gateway" && createdRtbIds.length > 0) {
+                const params: Record<string, string> = { VpcId: vpcId, ServiceName: `com.amazonaws.${activeRegion}.s3`, VpcEndpointType: "Gateway" };
+                createdRtbIds.forEach((id, i) => { params[`RouteTableId.${i + 1}`] = id; });
+                await awsQuery("ec2", "CreateVpcEndpoint", params, activeRegion);
+              }
+            }
+            setModal(null);
+          })
+        }
+      >
+        <Container header={<Header variant="h2">VPC settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Resources to create">
+              <Tiles
+                value={vpcMode}
+                onChange={({ detail }) => setVpcMode(detail.value as "vpc-only" | "vpc-and-more")}
+                columns={2}
+                items={[
+                  { value: "vpc-only", label: "VPC only", description: "Create a bare VPC with an IPv4 CIDR block." },
+                  { value: "vpc-and-more", label: "VPC and more", description: "Provision VPC, subnets, route tables, IGW, and optional NAT / S3 endpoint." },
+                ]}
+              />
+            </FormField>
+            <ColumnLayout columns={vpcMode === "vpc-and-more" ? 2 : 1}>
+              <FormField label={vpcMode === "vpc-and-more" ? "Name tag auto-generation prefix" : "Name tag (optional)"}>
+                <Input value={vpcNameTag} onChange={({ detail }) => setVpcNameTag(detail.value)} placeholder="prod-vpc" />
+              </FormField>
+              <FormField label="IPv4 CIDR block">
+                <Input value={vpcCidr} onChange={({ detail }) => setVpcCidr(detail.value)} />
+              </FormField>
+            </ColumnLayout>
+            {preview && (
+              <SpaceBetween size="m">
+                <ColumnLayout columns={3}>
+                  <FormField label="Number of Availability Zones">
+                    <Select selectedOption={{ value: vpcAzCount, label: vpcAzCount }} onChange={({ detail }) => setVpcAzCount(detail.selectedOption.value || "2")} options={["1", "2", "3"].map((v) => ({ value: v, label: v }))} />
+                  </FormField>
+                  <FormField label="Public subnets">
+                    <Select selectedOption={{ value: vpcPubCount, label: vpcPubCount }} onChange={({ detail }) => setVpcPubCount(detail.selectedOption.value || "2")} options={["0", "1", "2", "3"].map((v) => ({ value: v, label: v }))} />
+                  </FormField>
+                  <FormField label="Private subnets">
+                    <Select selectedOption={{ value: vpcPrivCount, label: vpcPrivCount }} onChange={({ detail }) => setVpcPrivCount(detail.selectedOption.value || "2")} options={["0", "1", "2", "3"].map((v) => ({ value: v, label: v }))} />
+                  </FormField>
+                </ColumnLayout>
+                <ColumnLayout columns={2}>
+                  <FormField label="NAT gateways">
+                    <Select selectedOption={{ value: vpcNatMode, label: vpcNatMode === "1-az" ? "In 1 AZ" : "None" }} onChange={({ detail }) => setVpcNatMode((detail.selectedOption.value as "none" | "1-az") || "none")} options={[{ value: "none", label: "None" }, { value: "1-az", label: "In 1 AZ" }]} />
+                  </FormField>
+                  <FormField label="VPC endpoints">
+                    <Select selectedOption={{ value: vpcVpceMode, label: vpcVpceMode === "s3-gateway" ? "S3 Gateway" : "None" }} onChange={({ detail }) => setVpcVpceMode((detail.selectedOption.value as "none" | "s3-gateway") || "none")} options={[{ value: "none", label: "None" }, { value: "s3-gateway", label: "S3 Gateway" }]} />
+                  </FormField>
+                </ColumnLayout>
+              </SpaceBetween>
+            )}
+          </SpaceBetween>
+        </Container>
+        {preview && (
+          <Container header={<Header variant="h2">Preview</Header>}>
+            <VpcResourceMap
+              vpc={preview.vpc}
+              subnets={preview.subnets}
+              routeTables={preview.routeTables}
+              igws={preview.igws}
+              nats={preview.nats}
+              vpces={preview.vpces}
+              peerings={[]}
+            />
+          </Container>
+        )}
+      </AwsCreatePage>
+    );
+  }
+
+  if (modal === "subnet") {
+    return (
+      <AwsCreatePage
+        title="Create subnet"
+        iconId="vpc"
+        service="vpc"
+        view="subnets"
+        description="Partition a VPC IPv4 CIDR block into an Availability Zone subnet."
+        submitLabel="Create subnet"
+        loading={busy}
+        onCancel={() => setModal(null)}
+        onSubmit={() => void run("Created subnet", async () => { await awsQuery("ec2", "CreateSubnet", { VpcId: parentVpc, CidrBlock: subCidr, AvailabilityZone: subAz }); setModal(null); })}
+      >
+        <Container header={<Header variant="h2">Subnet settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="VPC"><Select selectedOption={parentVpc ? { value: parentVpc, label: parentVpc } : null} onChange={({ detail }) => setParentVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))} /></FormField>
+            <FormField label="IPv4 CIDR block"><Input value={subCidr} onChange={({ detail }) => setSubCidr(detail.value)} /></FormField>
+            <FormField label="Availability Zone"><Input value={subAz} onChange={({ detail }) => setSubAz(detail.value)} /></FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
+  if (modal === "nat") {
+    return (
+      <AwsCreatePage
+        title="Create NAT gateway"
+        iconId="vpc"
+        service="vpc"
+        view="nats"
+        description="Enable instances in a private subnet to connect to services outside your VPC."
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!natSubnet}
+        onCancel={() => setModal(null)}
+        onSubmit={() => void run("Created NAT gateway", async () => { await awsQuery("ec2", "CreateNatGateway", { SubnetId: natSubnet }); setModal(null); })}
+      >
+        <Container header={<Header variant="h2">NAT gateway settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="VPC filter (optional)">
+              <Select
+                selectedOption={natVpc ? { value: natVpc, label: natVpc } : { value: "", label: "All VPCs" }}
+                onChange={({ detail }) => {
+                  const nextVpc = detail.selectedOption.value || "";
+                  setNatVpc(nextVpc);
+                  const firstSub = subnets.find((s) => !nextVpc || s.vpc_id === nextVpc);
+                  setNatSubnet(firstSub?.id || "");
+                }}
+                options={[{ value: "", label: "All VPCs" }, ...vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))]}
+              />
+            </FormField>
+            <FormField label="Subnet"><Select selectedOption={natSubnet ? { value: natSubnet, label: natSubnet } : null} onChange={({ detail }) => setNatSubnet(detail.selectedOption.value || "")} options={subnets.filter((s) => !natVpc || s.vpc_id === natVpc).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} /></FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
+  if (modal === "peering") {
+    return (
+      <AwsCreatePage
+        title="Create VPC peering connection"
+        iconId="vpc"
+        service="vpc"
+        view="peerings"
+        description="Route traffic privately between two VPCs using IPv4 addresses."
+        submitLabel="Create"
+        loading={busy}
+        onCancel={() => setModal(null)}
+        onSubmit={() => void run("Created peering request", async () => { await awsQuery("ec2", "CreateVpcPeeringConnection", { VpcId: parentVpc, PeerVpcId: peerTargetVpc }); setModal(null); })}
+      >
+        <Container header={<Header variant="h2">Peering connection settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Requester VPC"><Select selectedOption={parentVpc ? { value: parentVpc, label: parentVpc } : null} onChange={({ detail }) => setParentVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
+            <FormField label="Accepter VPC"><Select selectedOption={peerTargetVpc ? { value: peerTargetVpc, label: peerTargetVpc } : null} onChange={({ detail }) => setPeerTargetVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
+  if (modal === "vpce") {
+    return (
+      <AwsCreatePage
+        title="Create VPC Endpoint"
+        iconId="vpc"
+        service="vpc"
+        view="endpoints"
+        description="Connect your VPC privately to supported AWS services without an internet gateway."
+        submitLabel="Create endpoint"
+        loading={busy}
+        onCancel={() => setModal(null)}
+        onSubmit={() =>
+          void run("Created VPC endpoint", async () => {
+            JSON.parse(vpcePolicy);
+            const params: Record<string, string | boolean> = { VpcId: parentVpc, ServiceName: vpceSvc, VpcEndpointType: vpceType, PrivateDnsEnabled: vpcePrivDns, PolicyDocument: vpcePolicy };
+            if (vpceType === "Gateway") {
+              vpceRtbIds.forEach((id, i) => { params[`RouteTableId.${i + 1}`] = id; });
+            } else {
+              vpceSubIds.forEach((id, i) => { params[`SubnetId.${i + 1}`] = id; });
+              vpceSgIds.forEach((id, i) => { params[`SecurityGroupId.${i + 1}`] = id; });
+            }
+            await awsQuery("ec2", "CreateVpcEndpoint", params);
+            setModal(null);
+          })
+        }
+      >
+        <Container header={<Header variant="h2">Endpoint settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="VPC"><Select selectedOption={parentVpc ? { value: parentVpc, label: parentVpc } : null} onChange={({ detail }) => setParentVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
+            <FormField label="Service name"><Input value={vpceSvc} onChange={({ detail }) => setVpceSvc(detail.value)} placeholder={`com.amazonaws.${activeRegion}.s3`} /></FormField>
+            <FormField label="Endpoint type">
+              <Tiles
+                value={vpceType}
+                onChange={({ detail }) => setVpceType(detail.value || "Gateway")}
+                columns={2}
+                items={[
+                  { value: "Gateway", label: "Gateway (S3)", description: "Adds a route table entry." },
+                  { value: "Interface", label: "Interface (PrivateLink)", description: "Creates ENIs inside selected subnets." },
+                ]}
+              />
+            </FormField>
+            {vpceType === "Gateway" ? (
+              <FormField label="Route tables">
+                <Multiselect selectedOptions={vpceRtbIds.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setVpceRtbIds(detail.selectedOptions.map((o) => o.value || ""))} options={rtbs.filter((r) => r.vpc_id === parentVpc).map((r) => ({ value: r.id, label: r.id }))} />
+              </FormField>
+            ) : (
+              <>
+                <FormField label="Subnets">
+                  <Multiselect selectedOptions={vpceSubIds.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setVpceSubIds(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.filter((s) => s.vpc_id === parentVpc).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
+                </FormField>
+                <FormField label="Security groups">
+                  <Multiselect selectedOptions={vpceSgIds.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setVpceSgIds(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.filter((g) => g.vpc_id === parentVpc).map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
+                </FormField>
+                <Checkbox checked={vpcePrivDns} onChange={({ detail }) => setVpcePrivDns(detail.checked)}>Enable private DNS name</Checkbox>
+              </>
+            )}
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Policy</Header>}>
+          <FormField label="Endpoint policy JSON"><Textarea rows={8} className="aws-code-editor" value={vpcePolicy} onChange={({ detail }) => setVpcePolicy(detail.value)} /></FormField>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
+  if (modal === "flowlog") {
+    return (
+      <AwsCreatePage
+        title="Create Flow Log"
+        iconId="vpc"
+        service="vpc"
+        view="flow-logs"
+        description="Capture IP traffic information going to and from network interfaces."
+        submitLabel="Create flow log"
+        loading={busy}
+        onCancel={() => setModal(null)}
+        onSubmit={() => void run("Created flow log", async () => { await awsQuery("ec2", "CreateFlowLogs", { ResourceType: flResType, "ResourceId.1": flResId, TrafficType: flTraffic, LogDestinationType: "cloud-watch-logs", LogGroupName: flLogGroup }, activeRegion); setModal(null); })}
+      >
+        <Container header={<Header variant="h2">Flow log settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Resource type">
+              <Select selectedOption={{ value: flResType, label: flResType }} onChange={({ detail }) => setFlResType(detail.selectedOption.value || "VPC")} options={[{ value: "VPC", label: "VPC" }, { value: "Subnet", label: "Subnet" }]} />
+            </FormField>
+            <FormField label="Resource ID">
+              <Input value={flResId} onChange={({ detail }) => setFlResId(detail.value)} placeholder="vpc-..." />
+            </FormField>
+            <FormField label="Traffic filter">
+              <Select selectedOption={{ value: flTraffic, label: flTraffic }} onChange={({ detail }) => setFlTraffic(detail.selectedOption.value || "ALL")} options={[{ value: "ALL", label: "All" }, { value: "ACCEPT", label: "Accept" }, { value: "REJECT", label: "Reject" }]} />
+            </FormField>
+            <FormField label="CloudWatch log group">
+              <Input value={flLogGroup} onChange={({ detail }) => setFlLogGroup(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <VpcContentTypeMarker type={view === "dashboard" ? "default" : "table"} />
@@ -2163,238 +2517,7 @@ export function VPCPage() {
         }}
       />
 
-      {/* Generic Create Modals */}
-      <Modal
-        visible={modal === "vpc"}
-        onDismiss={() => setModal(null)}
-        size={vpcMode === "vpc-and-more" ? "max" : "medium"}
-        header="Create VPC"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setModal(null)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() =>
-                  run(vpcMode === "vpc-and-more" ? "Created VPC and resources" : "Created VPC", async () => {
-                    const createVpcXml = await awsQuery("ec2", "CreateVpc", { CidrBlock: vpcCidr.trim() }, activeRegion);
-                    const vpcId = extractXmlFirst(createVpcXml, "vpcId");
-                    if (vpcId && vpcNameTag.trim()) {
-                      await awsQuery("ec2", "CreateTags", { "ResourceId.1": vpcId, "Tag.1.Key": "Name", "Tag.1.Value": vpcNameTag.trim() }, activeRegion);
-                    }
-                    if (vpcMode === "vpc-and-more" && vpcId) {
-                      const plan = buildVpcAndMorePlan({
-                        cidr: vpcCidr,
-                        namePrefix: vpcNameTag,
-                        region: activeRegion,
-                        azCount: Number(vpcAzCount),
-                        pubCount: Number(vpcPubCount),
-                        privCount: Number(vpcPrivCount),
-                        natMode: vpcNatMode,
-                        vpceMode: vpcVpceMode,
-                      });
-                      const createdPubSubIds: string[] = [];
-                      for (const s of plan.publicSubnets) {
-                        const sXml = await awsQuery(
-                          "ec2",
-                          "CreateSubnet",
-                          { VpcId: vpcId, CidrBlock: s.cidr_block, AvailabilityZone: s.availability_zone },
-                          activeRegion,
-                        );
-                        const sid = extractXmlFirst(sXml, "subnetId");
-                        if (sid) {
-                          createdPubSubIds.push(sid);
-                          if (s.tags?.Name) {
-                            await awsQuery("ec2", "CreateTags", { "ResourceId.1": sid, "Tag.1.Key": "Name", "Tag.1.Value": s.tags.Name }, activeRegion);
-                          }
-                          await awsQuery("ec2", "ModifySubnetAttribute", { SubnetId: sid, "MapPublicIpOnLaunch.Value": true }, activeRegion);
-                        }
-                      }
-                      const createdPrivSubIds: string[] = [];
-                      for (const s of plan.privateSubnets) {
-                        const sXml = await awsQuery(
-                          "ec2",
-                          "CreateSubnet",
-                          { VpcId: vpcId, CidrBlock: s.cidr_block, AvailabilityZone: s.availability_zone },
-                          activeRegion,
-                        );
-                        const sid = extractXmlFirst(sXml, "subnetId");
-                        if (sid) {
-                          createdPrivSubIds.push(sid);
-                          if (s.tags?.Name) {
-                            await awsQuery("ec2", "CreateTags", { "ResourceId.1": sid, "Tag.1.Key": "Name", "Tag.1.Value": s.tags.Name }, activeRegion);
-                          }
-                        }
-                      }
-                      let igwId = "";
-                      if (createdPubSubIds.length > 0) {
-                        const igwXml = await awsQuery("ec2", "CreateInternetGateway", {}, activeRegion);
-                        igwId = extractXmlFirst(igwXml, "internetGatewayId") || "";
-                        if (igwId) {
-                          await awsQuery("ec2", "AttachInternetGateway", { InternetGatewayId: igwId, VpcId: vpcId }, activeRegion);
-                        }
-                      }
-                      const createdRtbIds: string[] = [];
-                      if (createdPubSubIds.length > 0) {
-                        const rtbXml = await awsQuery("ec2", "CreateRouteTable", { VpcId: vpcId }, activeRegion);
-                        const pubRtbId = extractXmlFirst(rtbXml, "routeTableId") || "";
-                        if (pubRtbId) {
-                          createdRtbIds.push(pubRtbId);
-                          if (igwId) {
-                            await awsQuery("ec2", "CreateRoute", { RouteTableId: pubRtbId, DestinationCidrBlock: "0.0.0.0/0", GatewayId: igwId }, activeRegion);
-                          }
-                          for (const sid of createdPubSubIds) {
-                            await awsQuery("ec2", "AssociateRouteTable", { RouteTableId: pubRtbId, SubnetId: sid }, activeRegion);
-                          }
-                        }
-                      }
-                      let natId = "";
-                      if (vpcNatMode === "1-az" && createdPubSubIds.length > 0) {
-                        const natXml = await awsQuery("ec2", "CreateNatGateway", { SubnetId: createdPubSubIds[0] }, activeRegion);
-                        natId = extractXmlFirst(natXml, "natGatewayId") || "";
-                      }
-                      if (createdPrivSubIds.length > 0) {
-                        const rtbXml = await awsQuery("ec2", "CreateRouteTable", { VpcId: vpcId }, activeRegion);
-                        const privRtbId = extractXmlFirst(rtbXml, "routeTableId") || "";
-                        if (privRtbId) {
-                          createdRtbIds.push(privRtbId);
-                          if (natId) {
-                            await awsQuery("ec2", "CreateRoute", { RouteTableId: privRtbId, DestinationCidrBlock: "0.0.0.0/0", NatGatewayId: natId }, activeRegion);
-                          }
-                          for (const sid of createdPrivSubIds) {
-                            await awsQuery("ec2", "AssociateRouteTable", { RouteTableId: privRtbId, SubnetId: sid }, activeRegion);
-                          }
-                        }
-                      }
-                      if (vpcVpceMode === "s3-gateway" && createdRtbIds.length > 0) {
-                        const params: Record<string, string> = {
-                          VpcId: vpcId,
-                          ServiceName: `com.amazonaws.${activeRegion}.s3`,
-                          VpcEndpointType: "Gateway",
-                        };
-                        createdRtbIds.forEach((id, i) => {
-                          params[`RouteTableId.${i + 1}`] = id;
-                        });
-                        await awsQuery("ec2", "CreateVpcEndpoint", params, activeRegion);
-                      }
-                    }
-                    setModal(null);
-                  })
-                }
-              >
-                Create VPC
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Resources to create">
-            <Tiles
-              value={vpcMode}
-              onChange={({ detail }) => setVpcMode(detail.value as "vpc-only" | "vpc-and-more")}
-              columns={2}
-              items={[
-                { value: "vpc-only", label: "VPC only", description: "Create a bare VPC with an IPv4 CIDR block." },
-                { value: "vpc-and-more", label: "VPC and more", description: "Provision VPC, subnets, route tables, IGW, and optional NAT / S3 endpoint." },
-              ]}
-            />
-          </FormField>
-          <ColumnLayout columns={vpcMode === "vpc-and-more" ? 2 : 1}>
-            <FormField label={vpcMode === "vpc-and-more" ? "Name tag auto-generation prefix" : "Name tag (optional)"}>
-              <Input value={vpcNameTag} onChange={({ detail }) => setVpcNameTag(detail.value)} placeholder="prod-vpc" />
-            </FormField>
-            <FormField label="IPv4 CIDR block">
-              <Input value={vpcCidr} onChange={({ detail }) => setVpcCidr(detail.value)} />
-            </FormField>
-          </ColumnLayout>
-          {vpcMode === "vpc-and-more" && (() => {
-            const preview = buildVpcAndMorePlan({
-              cidr: vpcCidr,
-              namePrefix: vpcNameTag,
-              region: activeRegion,
-              azCount: Number(vpcAzCount),
-              pubCount: Number(vpcPubCount),
-              privCount: Number(vpcPrivCount),
-              natMode: vpcNatMode,
-              vpceMode: vpcVpceMode,
-            });
-            return (
-              <SpaceBetween size="m">
-                <ColumnLayout columns={3}>
-                  <FormField label="Number of Availability Zones">
-                    <Select
-                      selectedOption={{ value: vpcAzCount, label: vpcAzCount }}
-                      onChange={({ detail }) => setVpcAzCount(detail.selectedOption.value || "2")}
-                      options={["1", "2", "3"].map((v) => ({ value: v, label: v }))}
-                    />
-                  </FormField>
-                  <FormField label="Public subnets">
-                    <Select
-                      selectedOption={{ value: vpcPubCount, label: vpcPubCount }}
-                      onChange={({ detail }) => setVpcPubCount(detail.selectedOption.value || "2")}
-                      options={["0", "1", "2", "3"].map((v) => ({ value: v, label: v }))}
-                    />
-                  </FormField>
-                  <FormField label="Private subnets">
-                    <Select
-                      selectedOption={{ value: vpcPrivCount, label: vpcPrivCount }}
-                      onChange={({ detail }) => setVpcPrivCount(detail.selectedOption.value || "2")}
-                      options={["0", "1", "2", "3"].map((v) => ({ value: v, label: v }))}
-                    />
-                  </FormField>
-                </ColumnLayout>
-                <ColumnLayout columns={2}>
-                  <FormField label="NAT gateways">
-                    <Select
-                      selectedOption={{ value: vpcNatMode, label: vpcNatMode === "1-az" ? "In 1 AZ" : "None" }}
-                      onChange={({ detail }) => setVpcNatMode((detail.selectedOption.value as "none" | "1-az") || "none")}
-                      options={[
-                        { value: "none", label: "None" },
-                        { value: "1-az", label: "In 1 AZ" },
-                      ]}
-                    />
-                  </FormField>
-                  <FormField label="VPC endpoints">
-                    <Select
-                      selectedOption={{ value: vpcVpceMode, label: vpcVpceMode === "s3-gateway" ? "S3 Gateway" : "None" }}
-                      onChange={({ detail }) => setVpcVpceMode((detail.selectedOption.value as "none" | "s3-gateway") || "none")}
-                      options={[
-                        { value: "none", label: "None" },
-                        { value: "s3-gateway", label: "S3 Gateway" },
-                      ]}
-                    />
-                  </FormField>
-                </ColumnLayout>
-                <VpcResourceMap
-                  vpc={preview.vpc}
-                  subnets={preview.subnets}
-                  routeTables={preview.routeTables}
-                  igws={preview.igws}
-                  nats={preview.nats}
-                  vpces={preview.vpces}
-                  peerings={[]}
-                />
-              </SpaceBetween>
-            );
-          })()}
-        </SpaceBetween>
-      </Modal>
-
-      <Modal
-        visible={modal === "subnet"}
-        onDismiss={() => setModal(null)}
-        header="Create subnet"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created subnet", async () => { await awsQuery("ec2", "CreateSubnet", { VpcId: parentVpc, CidrBlock: subCidr, AvailabilityZone: subAz }); setModal(null); })}>Create subnet</Button></SpaceBetween></Box>}
-      >
-        <SpaceBetween size="m">
-          <FormField label="VPC"><Select selectedOption={parentVpc ? { value: parentVpc, label: parentVpc } : null} onChange={({ detail }) => setParentVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))} /></FormField>
-          <FormField label="IPv4 CIDR block"><Input value={subCidr} onChange={({ detail }) => setSubCidr(detail.value)} /></FormField>
-          <FormField label="Availability Zone"><Input value={subAz} onChange={({ detail }) => setSubAz(detail.value)} /></FormField>
-        </SpaceBetween>
-      </Modal>
-
+      {/* Remaining Modals */}
       <Modal
         visible={modal === "rtb" || modal === "nacl"}
         onDismiss={() => setModal(null)}
@@ -2411,72 +2534,6 @@ export function VPCPage() {
         footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Attached IGW", async () => { await awsQuery("ec2", "AttachInternetGateway", { InternetGatewayId: selectedId || "", VpcId: igwAttachVpc }); setModal(null); })}>Attach</Button></SpaceBetween></Box>}
       >
         <FormField label="VPC"><Select selectedOption={igwAttachVpc ? { value: igwAttachVpc, label: igwAttachVpc } : null} onChange={({ detail }) => setIgwAttachVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))} /></FormField>
-      </Modal>
-
-      <Modal
-        visible={modal === "nat"}
-        onDismiss={() => setModal(null)}
-        header="Create NAT gateway"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!natSubnet} onClick={() => run("Created NAT gateway", async () => { await awsQuery("ec2", "CreateNatGateway", { SubnetId: natSubnet }); setModal(null); })}>Create</Button></SpaceBetween></Box>}
-      >
-        <SpaceBetween size="m">
-          <FormField label="VPC filter (optional)">
-            <Select
-              selectedOption={natVpc ? { value: natVpc, label: natVpc } : { value: "", label: "All VPCs" }}
-              onChange={({ detail }) => {
-                const nextVpc = detail.selectedOption.value || "";
-                setNatVpc(nextVpc);
-                const firstSub = subnets.find((s) => !nextVpc || s.vpc_id === nextVpc);
-                setNatSubnet(firstSub?.id || "");
-              }}
-              options={[{ value: "", label: "All VPCs" }, ...vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))]}
-            />
-          </FormField>
-          <FormField label="Subnet"><Select selectedOption={natSubnet ? { value: natSubnet, label: natSubnet } : null} onChange={({ detail }) => setNatSubnet(detail.selectedOption.value || "")} options={subnets.filter((s) => !natVpc || s.vpc_id === natVpc).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} /></FormField>
-        </SpaceBetween>
-      </Modal>
-
-      <Modal
-        visible={modal === "peering"}
-        onDismiss={() => setModal(null)}
-        header="Create VPC peering connection"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created peering request", async () => { await awsQuery("ec2", "CreateVpcPeeringConnection", { VpcId: parentVpc, PeerVpcId: peerTargetVpc }); setModal(null); })}>Create</Button></SpaceBetween></Box>}
-      >
-        <SpaceBetween size="m">
-          <FormField label="Requester VPC"><Select selectedOption={parentVpc ? { value: parentVpc, label: parentVpc } : null} onChange={({ detail }) => setParentVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
-          <FormField label="Accepter VPC"><Select selectedOption={peerTargetVpc ? { value: peerTargetVpc, label: peerTargetVpc } : null} onChange={({ detail }) => setPeerTargetVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
-        </SpaceBetween>
-      </Modal>
-
-      <Modal
-        visible={modal === "vpce"}
-        onDismiss={() => setModal(null)}
-        header="Create VPC Endpoint"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created VPC endpoint", async () => { JSON.parse(vpcePolicy); const params: Record<string, string | boolean> = { VpcId: parentVpc, ServiceName: vpceSvc, VpcEndpointType: vpceType, PrivateDnsEnabled: vpcePrivDns, PolicyDocument: vpcePolicy }; if (vpceType === "Gateway") { vpceRtbIds.forEach((id, i) => { params[`RouteTableId.${i + 1}`] = id; }); } else { vpceSubIds.forEach((id, i) => { params[`SubnetId.${i + 1}`] = id; }); vpceSgIds.forEach((id, i) => { params[`SecurityGroupId.${i + 1}`] = id; }); } await awsQuery("ec2", "CreateVpcEndpoint", params); setModal(null); })}>Create endpoint</Button></SpaceBetween></Box>}
-      >
-        <SpaceBetween size="m">
-          <FormField label="VPC"><Select selectedOption={parentVpc ? { value: parentVpc, label: parentVpc } : null} onChange={({ detail }) => setParentVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
-          <FormField label="Service name"><Input value={vpceSvc} onChange={({ detail }) => setVpceSvc(detail.value)} placeholder={`com.amazonaws.${activeRegion}.s3`} /></FormField>
-          <FormField label="Endpoint type">
-            <Select selectedOption={{ value: vpceType, label: vpceType }} onChange={({ detail }) => setVpceType(detail.selectedOption.value || "Gateway")} options={[{ value: "Gateway", label: "Gateway (S3)" }, { value: "Interface", label: "Interface (KMS, STS, SSM, Secrets, Logs)" }]} />
-          </FormField>
-          {vpceType === "Gateway" ? (
-            <FormField label="Route tables">
-              <Multiselect selectedOptions={vpceRtbIds.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setVpceRtbIds(detail.selectedOptions.map((o) => o.value || ""))} options={rtbs.filter((r) => r.vpc_id === parentVpc).map((r) => ({ value: r.id, label: r.id }))} />
-            </FormField>
-          ) : (
-            <>
-              <FormField label="Subnets">
-                <Multiselect selectedOptions={vpceSubIds.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setVpceSubIds(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.filter((s) => s.vpc_id === parentVpc).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
-              </FormField>
-              <FormField label="Security groups">
-                <Multiselect selectedOptions={vpceSgIds.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setVpceSgIds(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.filter((g) => g.vpc_id === parentVpc).map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
-              </FormField>
-              <Checkbox checked={vpcePrivDns} onChange={({ detail }) => setVpcePrivDns(detail.checked)}>Enable private DNS name</Checkbox>
-            </>
-          )}
-          <FormField label="Endpoint policy JSON"><Textarea rows={6} className="aws-code-editor" value={vpcePolicy} onChange={({ detail }) => setVpcePolicy(detail.value)} /></FormField>
-        </SpaceBetween>
       </Modal>
 
       <Modal
@@ -2532,28 +2589,6 @@ export function VPCPage() {
             <FormField label="To port"><Input value={naclTo} onChange={({ detail }) => setNaclTo(detail.value)} /></FormField>
           </ColumnLayout>
           <FormField label="CIDR block"><Input value={naclCidr} onChange={({ detail }) => setNaclCidr(detail.value)} /></FormField>
-        </SpaceBetween>
-      </Modal>
-
-      <Modal
-        visible={modal === "flowlog"}
-        onDismiss={() => setModal(null)}
-        header="Create Flow Log"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setModal(null)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created flow log", async () => { await awsQuery("ec2", "CreateFlowLogs", { ResourceType: flResType, "ResourceId.1": flResId, TrafficType: flTraffic, LogDestinationType: "cloud-watch-logs", LogGroupName: flLogGroup }, activeRegion); setModal(null); })}>Create flow log</Button></SpaceBetween></Box>}
-      >
-        <SpaceBetween size="m">
-          <FormField label="Resource type">
-            <Select selectedOption={{ value: flResType, label: flResType }} onChange={({ detail }) => setFlResType(detail.selectedOption.value || "VPC")} options={[{ value: "VPC", label: "VPC" }, { value: "Subnet", label: "Subnet" }]} />
-          </FormField>
-          <FormField label="Resource ID">
-            <Input value={flResId} onChange={({ detail }) => setFlResId(detail.value)} placeholder="vpc-..." />
-          </FormField>
-          <FormField label="Traffic filter">
-            <Select selectedOption={{ value: flTraffic, label: flTraffic }} onChange={({ detail }) => setFlTraffic(detail.selectedOption.value || "ALL")} options={[{ value: "ALL", label: "All" }, { value: "ACCEPT", label: "Accept" }, { value: "REJECT", label: "Reject" }]} />
-          </FormField>
-          <FormField label="CloudWatch log group">
-            <Input value={flLogGroup} onChange={({ detail }) => setFlLogGroup(detail.value)} />
-          </FormField>
         </SpaceBetween>
       </Modal>
 

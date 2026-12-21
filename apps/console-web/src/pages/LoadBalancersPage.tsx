@@ -17,6 +17,7 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
+import Tiles from "@cloudscape-design/components/tiles";
 import {
   apiGet,
   fetchELBv2Overview,
@@ -29,6 +30,7 @@ import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -575,6 +577,128 @@ export function LoadBalancersPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedArn, view, elbQ.data, instQ.data, activeRegion, attrKey, attrVal, netSubs, netSgs, hcPath, hcInterval, hcTimeout, hcHealthy, hcUnhealthy, hcMatcher, tgAttrKey, tgAttrVal, tagKey, tagVal]);
 
+  if (lbOpen) {
+    return (
+      <AwsCreatePage
+        title="Create load balancer"
+        iconId="elbv2"
+        service="elbv2"
+        view="load-balancers"
+        description="Distribute incoming application or network traffic across multiple targets."
+        submitLabel="Create load balancer"
+        loading={busy}
+        submitDisabled={!lbName.trim()}
+        onCancel={() => setLbOpen(false)}
+        onSubmit={() =>
+          void run("Created load balancer", async () => {
+            const params: Record<string, string> = { Name: lbName.trim(), Type: lbType, Scheme: lbScheme };
+            lbSubnets.forEach((s, i) => { params[`Subnets.member.${i + 1}`] = s; });
+            lbSgs.forEach((g, i) => { params[`SecurityGroups.member.${i + 1}`] = g; });
+            await awsQuery("elasticloadbalancing", "CreateLoadBalancer", params);
+            setLbOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              columns={1}
+              items={[
+                { label: "Name", value: lbName.trim() || "—" },
+                { label: "Type", value: lbType === "application" ? "Application (ALB)" : "Network (NLB)" },
+                { label: "Scheme", value: lbScheme },
+                { label: "Subnets", value: `${lbSubnets.length} selected` },
+                { label: "Security groups", value: `${lbSgs.length} selected` },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Load balancer type</Header>}>
+          <Tiles
+            value={lbType}
+            onChange={({ detail }) => setLbType(detail.value || "application")}
+            columns={2}
+            items={[
+              { value: "application", label: "Application Load Balancer", description: "HTTP/HTTPS routing with listeners, rules, and path matching." },
+              { value: "network", label: "Network Load Balancer", description: "High-performance TCP/UDP load balancing." },
+            ]}
+          />
+        </Container>
+        <Container header={<Header variant="h2">Basic configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Load balancer name"><Input value={lbName} onChange={({ detail }) => setLbName(detail.value)} placeholder="app-alb" /></FormField>
+            <FormField label="Scheme">
+              <Select
+                selectedOption={{ value: lbScheme, label: lbScheme }}
+                onChange={({ detail }) => setLbScheme(detail.selectedOption.value || "internet-facing")}
+                options={[{ value: "internet-facing", label: "Internet-facing" }, { value: "internal", label: "Internal" }]}
+              />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Network mapping & security</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Subnets">
+              <Multiselect selectedOptions={lbSubnets.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setLbSubnets(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
+            </FormField>
+            <FormField label="Security groups">
+              <Multiselect selectedOptions={lbSgs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setLbSgs(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
+  if (tgOpen) {
+    return (
+      <AwsCreatePage
+        title="Create target group"
+        iconId="elbv2"
+        service="elbv2"
+        view="target-groups"
+        description="Route requests to registered targets and monitor health checks."
+        submitLabel="Create target group"
+        loading={busy}
+        submitDisabled={!tgName.trim()}
+        onCancel={() => setTgOpen(false)}
+        onSubmit={() =>
+          void run("Created target group", async () => {
+            await awsQuery("elasticloadbalancing", "CreateTargetGroup", { Name: tgName.trim(), Protocol: tgProto, Port: tgPort, VpcId: tgVpc, HealthCheckPath: tgHealthPath });
+            setTgOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              columns={1}
+              items={[
+                { label: "Name", value: tgName.trim() || "—" },
+                { label: "Protocol : Port", value: `${tgProto}:${tgPort}` },
+                { label: "VPC", value: tgVpc || "—" },
+                { label: "Health check", value: tgHealthPath || "/" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Basic configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Target group name"><Input value={tgName} onChange={({ detail }) => setTgName(detail.value)} placeholder="app-tg" /></FormField>
+            <ColumnLayout columns={2}>
+              <FormField label="Protocol"><Select selectedOption={{ value: tgProto, label: tgProto }} onChange={({ detail }) => setTgProto(detail.selectedOption.value || "HTTP")} options={[{ value: "HTTP", label: "HTTP" }, { value: "TCP", label: "TCP" }]} /></FormField>
+              <FormField label="Port"><Input value={tgPort} onChange={({ detail }) => setTgPort(detail.value)} /></FormField>
+            </ColumnLayout>
+            <FormField label="VPC"><Select selectedOption={tgVpc ? { value: tgVpc, label: tgVpc } : null} onChange={({ detail }) => setTgVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Health checks</Header>}>
+          <FormField label="Health check path"><Input value={tgHealthPath} onChange={({ detail }) => setTgHealthPath(detail.value)} /></FormField>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <AccessDeniedAlert error={elbQ.error} errors={elbQ.data?.errors} />
@@ -688,46 +812,6 @@ export function LoadBalancersPage({
           });
         }}
       />
-
-      {/* Create LB Modal */}
-      <Modal
-        visible={lbOpen}
-        onDismiss={() => setLbOpen(false)}
-        header="Create load balancer"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setLbOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created load balancer", async () => { const params: Record<string, string> = { Name: lbName.trim(), Type: lbType, Scheme: lbScheme }; lbSubnets.forEach((s, i) => { params[`Subnets.member.${i + 1}`] = s; }); lbSgs.forEach((g, i) => { params[`SecurityGroups.member.${i + 1}`] = g; }); await awsQuery("elasticloadbalancing", "CreateLoadBalancer", params); setLbOpen(false); })}>Create</Button></SpaceBetween></Box>}
-      >
-        <SpaceBetween size="m">
-          <FormField label="Name"><Input value={lbName} onChange={({ detail }) => setLbName(detail.value)} placeholder="app-alb" /></FormField>
-          <ColumnLayout columns={2}>
-            <FormField label="Type"><Select selectedOption={{ value: lbType, label: lbType }} onChange={({ detail }) => setLbType(detail.selectedOption.value || "application")} options={[{ value: "application", label: "Application (ALB)" }, { value: "network", label: "Network (NLB)" }]} /></FormField>
-            <FormField label="Scheme"><Select selectedOption={{ value: lbScheme, label: lbScheme }} onChange={({ detail }) => setLbScheme(detail.selectedOption.value || "internet-facing")} options={[{ value: "internet-facing", label: "internet-facing" }, { value: "internal", label: "internal" }]} /></FormField>
-          </ColumnLayout>
-          <FormField label="Subnets">
-            <Multiselect selectedOptions={lbSubnets.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setLbSubnets(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
-          </FormField>
-          <FormField label="Security groups">
-            <Multiselect selectedOptions={lbSgs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setLbSgs(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
-
-      {/* Create TG Modal */}
-      <Modal
-        visible={tgOpen}
-        onDismiss={() => setTgOpen(false)}
-        header="Create target group"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setTgOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created target group", async () => { await awsQuery("elasticloadbalancing", "CreateTargetGroup", { Name: tgName.trim(), Protocol: tgProto, Port: tgPort, VpcId: tgVpc, HealthCheckPath: tgHealthPath }); setTgOpen(false); })}>Create</Button></SpaceBetween></Box>}
-      >
-        <SpaceBetween size="m">
-          <FormField label="Name"><Input value={tgName} onChange={({ detail }) => setTgName(detail.value)} placeholder="app-tg" /></FormField>
-          <ColumnLayout columns={2}>
-            <FormField label="Protocol"><Select selectedOption={{ value: tgProto, label: tgProto }} onChange={({ detail }) => setTgProto(detail.selectedOption.value || "HTTP")} options={[{ value: "HTTP", label: "HTTP" }, { value: "TCP", label: "TCP" }]} /></FormField>
-            <FormField label="Port"><Input value={tgPort} onChange={({ detail }) => setTgPort(detail.value)} /></FormField>
-          </ColumnLayout>
-          <FormField label="VPC"><Select selectedOption={tgVpc ? { value: tgVpc, label: tgVpc } : null} onChange={({ detail }) => setTgVpc(detail.selectedOption.value || "")} options={vpcs.map((v) => ({ value: v.id, label: v.id }))} /></FormField>
-          <FormField label="Health check path"><Input value={tgHealthPath} onChange={({ detail }) => setTgHealthPath(detail.value)} /></FormField>
-        </SpaceBetween>
-      </Modal>
 
       {/* Register Targets Modal */}
       <Modal

@@ -20,6 +20,7 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
+import Tiles from "@cloudscape-design/components/tiles";
 import Toggle from "@cloudscape-design/components/toggle";
 import { fetchECROverview, type ECRImage, type ECRRepository } from "../api";
 import { awsJson } from "../awsClient";
@@ -28,6 +29,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -369,6 +371,98 @@ export function ECRPage() {
     fontSize: 12,
   };
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create repository"
+        iconId="ecr"
+        service="ecr"
+        view="repositories"
+        description="Store, share, and deploy container software privately within your account."
+        submitLabel="Create repository"
+        loading={busy}
+        submitDisabled={!repoName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          run(`Created repository ${repoName.trim()}`, async () => {
+            await awsJson(
+              "ecr",
+              TARGET,
+              "CreateRepository",
+              {
+                repositoryName: repoName.trim(),
+                imageTagMutability: mutability,
+                imageScanningConfiguration: { scanOnPush: scanOnPushCreate },
+              },
+              "1.1",
+              activeRegion,
+            );
+            setCreateOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              columns={1}
+              items={[
+                { label: "Repository name", value: repoName.trim() || "—" },
+                { label: "Visibility", value: "Private" },
+                { label: "Tag immutability", value: mutability },
+                { label: "Scan on push", value: scanOnPushCreate ? "Enabled" : "Disabled" },
+                { label: "Encryption", value: "AES-256" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">General settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Visibility settings">
+              <Tiles
+                value="private"
+                onChange={() => {}}
+                columns={2}
+                items={[
+                  { value: "private", label: "Private", description: "Access managed by IAM and repository policies." },
+                  { value: "public", label: "Public (read-only info)", description: "Simulated privately in AWS Arena." },
+                ]}
+              />
+            </FormField>
+            <FormField label="Repository name" description="Example: demo/web">
+              <Input value={repoName} onChange={({ detail }) => setRepoName(detail.value)} placeholder="demo/web" />
+            </FormField>
+            <FormField label="Tag immutability">
+              <Select
+                selectedOption={{ label: mutability, value: mutability }}
+                onChange={({ detail }) => setMutability(detail.selectedOption.value || "MUTABLE")}
+                options={[
+                  { label: "MUTABLE", value: "MUTABLE" },
+                  { label: "IMMUTABLE", value: "IMMUTABLE" },
+                ]}
+              />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Image scan settings</Header>}>
+          <Toggle checked={scanOnPushCreate} onChange={({ detail }) => setScanOnPushCreate(detail.checked)}>
+            Scan on push
+          </Toggle>
+        </Container>
+        <Container header={<Header variant="h2">Encryption settings</Header>}>
+          <Tiles
+            value="aes256"
+            onChange={() => {}}
+            columns={2}
+            items={[
+              { value: "aes256", label: "AES-256", description: "Server-side encryption managed by Amazon ECR." },
+              { value: "kms", label: "AWS KMS", description: "Customer managed key encryption." },
+            ]}
+          />
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <AccessDeniedAlert error={error} errors={data?.errors} />
@@ -646,62 +740,6 @@ export function ECRPage() {
           />
         </Container>
       )}
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create repository"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                disabled={!repoName.trim()}
-                onClick={() =>
-                  run(`Created repository ${repoName.trim()}`, async () => {
-                    await awsJson(
-                      "ecr",
-                      TARGET,
-                      "CreateRepository",
-                      {
-                        repositoryName: repoName.trim(),
-                        imageTagMutability: mutability,
-                        imageScanningConfiguration: { scanOnPush: scanOnPushCreate },
-                      },
-                      "1.1",
-                      activeRegion,
-                    );
-                    setCreateOpen(false);
-                  })
-                }
-              >
-                Create repository
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Repository name" description="Example: demo/web">
-            <Input value={repoName} onChange={({ detail }) => setRepoName(detail.value)} />
-          </FormField>
-          <FormField label="Tag immutability">
-            <Select
-              selectedOption={{ label: mutability, value: mutability }}
-              onChange={({ detail }) => setMutability(detail.selectedOption.value || "MUTABLE")}
-              options={[
-                { label: "MUTABLE", value: "MUTABLE" },
-                { label: "IMMUTABLE", value: "IMMUTABLE" },
-              ]}
-            />
-          </FormField>
-          <Checkbox checked={scanOnPushCreate} onChange={({ detail }) => setScanOnPushCreate(detail.checked)}>
-            Scan on push
-          </Checkbox>
-        </SpaceBetween>
-      </Modal>
 
       <AwsConfirmDeleteModal
         visible={deleteTargets !== null}

@@ -4,6 +4,7 @@ import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -30,6 +31,7 @@ import { awsQuery, utf8ToBase64 } from "../awsClient";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -408,6 +410,97 @@ export function AutoScalingPage() {
   );
 
   if (view === "launch-templates") {
+    if (ltModalOpen) {
+      return (
+        <AwsCreatePage
+          title={ltMode === "version" ? `Create version for ${ltName}` : "Create launch template"}
+          iconId="ec2"
+          service="autoscaling"
+          view="launch-templates"
+          description="Define reusable EC2 launch configuration for Auto Scaling groups."
+          submitLabel="Save"
+          loading={busy}
+          submitDisabled={ltMode === "create" && !ltName.trim()}
+          onCancel={() => setLtModalOpen(false)}
+          onSubmit={() =>
+            void run(ltMode === "version" ? `Created new version for ${ltName}` : `Created launch template ${ltName.trim()}`, async () => {
+              const params: Record<string, string> = {
+                "LaunchTemplateData.ImageId": ltImage.trim(),
+                "LaunchTemplateData.InstanceType": ltType,
+              };
+              if (ltMode === "version" && selectedLT) {
+                params.LaunchTemplateId = selectedLT.id;
+              } else {
+                params.LaunchTemplateName = ltName.trim();
+              }
+              ltSgIds.forEach((sgId, idx) => {
+                params[`LaunchTemplateData.SecurityGroupId.${idx + 1}`] = sgId;
+              });
+              if (ltUserData.trim()) {
+                params["LaunchTemplateData.UserData"] = utf8ToBase64(ltUserData);
+              }
+              await awsQuery(
+                "ec2",
+                ltMode === "version" ? "CreateLaunchTemplateVersion" : "CreateLaunchTemplate",
+                params,
+                activeRegion,
+              );
+              setLtModalOpen(false);
+            })
+          }
+          summary={
+            <Container header={<Header variant="h2">Summary</Header>}>
+              <KeyValuePairs
+                columns={1}
+                items={[
+                  { label: "Name", value: ltName || "—" },
+                  { label: "AMI", value: ltImage },
+                  { label: "Instance type", value: ltType },
+                  { label: "Security groups", value: `${ltSgIds.length} selected` },
+                ]}
+              />
+            </Container>
+          }
+        >
+          <Container header={<Header variant="h2">Launch template contents</Header>}>
+            <SpaceBetween size="m">
+              {ltMode === "create" && (
+                <FormField label="Launch template name">
+                  <Input value={ltName} onChange={({ detail }) => setLtName(detail.value)} placeholder="web-lt" />
+                </FormField>
+              )}
+              <FormField label="AMI ID">
+                <Select
+                  selectedOption={{ value: ltImage, label: ltImage }}
+                  onChange={({ detail }) => setLtImage(detail.selectedOption.value || "ami-arena-al2023")}
+                  options={[
+                    { value: "ami-arena-al2023", label: "Amazon Linux 2023 (ami-arena-al2023)" },
+                    { value: "ami-arena-ubuntu", label: "Ubuntu 24.04 (ami-arena-ubuntu)" },
+                  ]}
+                />
+              </FormField>
+              <FormField label="Instance type">
+                <Select
+                  selectedOption={{ value: ltType, label: ltType }}
+                  onChange={({ detail }) => setLtType(detail.selectedOption.value || "t3.micro")}
+                  options={["t3.nano", "t3.micro", "t3.small"].map((t) => ({ value: t, label: t }))}
+                />
+              </FormField>
+              <FormField label="Security groups">
+                <Multiselect
+                  selectedOptions={ltSgIds.map((id) => ({ value: id, label: id }))}
+                  onChange={({ detail }) => setLtSgIds(detail.selectedOptions.map((o) => o.value || ""))}
+                  options={sgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))}
+                />
+              </FormField>
+              <FormField label="User data (optional)">
+                <Textarea rows={6} value={ltUserData} onChange={({ detail }) => setLtUserData(detail.value)} placeholder="#!/bin/bash" />
+              </FormField>
+            </SpaceBetween>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
     return (
       <SpaceBetween size="l">
         {banners}
@@ -489,87 +582,122 @@ export function AutoScalingPage() {
           }}
         />
 
-        <Modal
-          visible={ltModalOpen}
-          onDismiss={() => setLtModalOpen(false)}
-          header={ltMode === "version" ? `Create version for ${ltName}` : "Create launch template"}
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button onClick={() => setLtModalOpen(false)}>Cancel</Button>
-                <Button
-                  variant="primary"
-                  loading={busy}
-                  disabled={ltMode === "create" && !ltName.trim()}
-                  onClick={() =>
-                    run(ltMode === "version" ? `Created new version for ${ltName}` : `Created launch template ${ltName.trim()}`, async () => {
-                      const params: Record<string, string> = {
-                        "LaunchTemplateData.ImageId": ltImage.trim(),
-                        "LaunchTemplateData.InstanceType": ltType,
-                      };
-                      if (ltMode === "version" && selectedLT) {
-                        params.LaunchTemplateId = selectedLT.id;
-                      } else {
-                        params.LaunchTemplateName = ltName.trim();
-                      }
-                      ltSgIds.forEach((sgId, idx) => {
-                        params[`LaunchTemplateData.SecurityGroupId.${idx + 1}`] = sgId;
-                      });
-                      if (ltUserData.trim()) {
-                        params["LaunchTemplateData.UserData"] = utf8ToBase64(ltUserData);
-                      }
-                      await awsQuery(
-                        "ec2",
-                        ltMode === "version" ? "CreateLaunchTemplateVersion" : "CreateLaunchTemplate",
-                        params,
-                        activeRegion,
-                      );
-                      setLtModalOpen(false);
-                    })
-                  }
-                >
-                  Save
-                </Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
+      </SpaceBetween>
+    );
+  }
+
+  if (createAsgOpen) {
+    return (
+      <AwsCreatePage
+        title="Create Auto Scaling group"
+        iconId="autoscaling"
+        service="autoscaling"
+        view="groups"
+        description="Automatically adjust compute capacity to maintain steady, predictable performance."
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!asgName.trim() || !asgLtId || asgSubIds.length === 0}
+        onCancel={() => setCreateAsgOpen(false)}
+        onSubmit={() =>
+          void run(`Created Auto Scaling group ${asgName.trim()}`, async () => {
+            const params: Record<string, string | number> = {
+              AutoScalingGroupName: asgName.trim(),
+              "LaunchTemplate.LaunchTemplateId": asgLtId,
+              "LaunchTemplate.Version": "$Latest",
+              VPCZoneIdentifier: asgSubIds.join(","),
+              MinSize: Number(asgMin),
+              MaxSize: Number(asgMax),
+              DesiredCapacity: Number(asgDesired),
+              HealthCheckType: asgHCType,
+            };
+            if (asgTgArn) {
+              params["TargetGroupARNs.member.1"] = asgTgArn;
+            }
+            await awsQuery("autoscaling", "CreateAutoScalingGroup", params, activeRegion);
+            setCreateAsgOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              columns={1}
+              items={[
+                { label: "Name", value: asgName.trim() || "—" },
+                { label: "Launch template", value: launchTemplates.find((l) => l.id === asgLtId)?.name || asgLtId || "—" },
+                { label: "Capacity (Min / Desired / Max)", value: `${asgMin} / ${asgDesired} / ${asgMax}` },
+                { label: "Subnets", value: `${asgSubIds.length} selected` },
+                { label: "Health check", value: asgHCType },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Choose launch template</Header>}>
           <SpaceBetween size="m">
-            {ltMode === "create" && (
-              <FormField label="Launch template name">
-                <Input value={ltName} onChange={({ detail }) => setLtName(detail.value)} placeholder="web-lt" />
+            <FormField label="Auto Scaling group name">
+              <Input value={asgName} onChange={({ detail }) => setAsgName(detail.value)} placeholder="web-asg" />
+            </FormField>
+            <FormField label="Launch template">
+              <Select
+                selectedOption={
+                  asgLtId
+                    ? { value: asgLtId, label: launchTemplates.find((l) => l.id === asgLtId)?.name || asgLtId }
+                    : null
+                }
+                onChange={({ detail }) => setAsgLtId(detail.selectedOption.value || "")}
+                options={launchTemplates.map((l) => ({ value: l.id, label: `${l.name} (${l.id})` }))}
+                placeholder="Select a launch template"
+              />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Network & load balancing</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Subnets">
+              <Multiselect
+                selectedOptions={asgSubIds.map((id) => ({ value: id, label: id }))}
+                onChange={({ detail }) => setAsgSubIds(detail.selectedOptions.map((o) => o.value || ""))}
+                options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
+              />
+            </FormField>
+            {targetGroups.length > 0 && (
+              <FormField label="Target group (optional)">
+                <Select
+                  selectedOption={
+                    asgTgArn
+                      ? { value: asgTgArn, label: targetGroups.find((t) => t.arn === asgTgArn)?.name || asgTgArn }
+                      : null
+                  }
+                  onChange={({ detail }) => setAsgTgArn(detail.selectedOption.value || "")}
+                  options={[
+                    { value: "", label: "(none)" },
+                    ...targetGroups.map((t) => ({ value: t.arn, label: `${t.name} (${t.protocol}:${t.port})` })),
+                  ]}
+                />
               </FormField>
             )}
-            <FormField label="AMI ID">
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Group size & health checks</Header>}>
+          <SpaceBetween size="m">
+            <SpaceBetween direction="horizontal" size="m">
+              <FormField label="Min"><Input type="number" value={asgMin} onChange={({ detail }) => setAsgMin(detail.value)} /></FormField>
+              <FormField label="Desired"><Input type="number" value={asgDesired} onChange={({ detail }) => setAsgDesired(detail.value)} /></FormField>
+              <FormField label="Max (<= 20)"><Input type="number" value={asgMax} onChange={({ detail }) => setAsgMax(detail.value)} /></FormField>
+            </SpaceBetween>
+            <FormField label="Health check type">
               <Select
-                selectedOption={{ value: ltImage, label: ltImage }}
-                onChange={({ detail }) => setLtImage(detail.selectedOption.value || "ami-arena-al2023")}
+                selectedOption={{ value: asgHCType, label: asgHCType }}
+                onChange={({ detail }) => setAsgHCType(detail.selectedOption.value || "EC2")}
                 options={[
-                  { value: "ami-arena-al2023", label: "Amazon Linux 2023 (ami-arena-al2023)" },
-                  { value: "ami-arena-ubuntu", label: "Ubuntu 24.04 (ami-arena-ubuntu)" },
+                  { value: "EC2", label: "EC2" },
+                  { value: "ELB", label: "ELB" },
                 ]}
               />
             </FormField>
-            <FormField label="Instance type">
-              <Select
-                selectedOption={{ value: ltType, label: ltType }}
-                onChange={({ detail }) => setLtType(detail.selectedOption.value || "t3.micro")}
-                options={["t3.nano", "t3.micro", "t3.small"].map((t) => ({ value: t, label: t }))}
-              />
-            </FormField>
-            <FormField label="Security groups">
-              <Multiselect
-                selectedOptions={ltSgIds.map((id) => ({ value: id, label: id }))}
-                onChange={({ detail }) => setLtSgIds(detail.selectedOptions.map((o) => o.value || ""))}
-                options={sgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))}
-              />
-            </FormField>
-            <FormField label="User data (optional)">
-              <Textarea rows={4} value={ltUserData} onChange={({ detail }) => setLtUserData(detail.value)} placeholder="#!/bin/bash" />
-            </FormField>
           </SpaceBetween>
-        </Modal>
-      </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
     );
   }
 

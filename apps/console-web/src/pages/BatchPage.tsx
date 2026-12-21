@@ -3,20 +3,22 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
-import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
+import Tiles from "@cloudscape-design/components/tiles";
 import { awsRest } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -398,6 +400,57 @@ export function BatchPage() {
 
   const activeErr = view === "compute-environments" ? ceQ.error : view === "queues" ? jqQ.error : view === "definitions" ? jdQ.error : jobsQ.error;
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create compute environment"
+        iconId="batch"
+        service="batch"
+        view="compute-environments"
+        description="Define compute resources used to run AWS Batch jobs."
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!ceName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreateCE()}
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              columns={1}
+              items={[
+                { label: "Name", value: ceName.trim() || "—" },
+                { label: "Provisioning", value: "UNMANAGED" },
+                { label: "Service role", value: serviceRole || "Default" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Compute environment configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Provisioning model">
+              <Tiles
+                value="unmanaged"
+                onChange={() => {}}
+                columns={2}
+                items={[
+                  { value: "unmanaged", label: "Unmanaged", description: "Default AWS Arena Batch environment." },
+                  { value: "managed", label: "Managed (Fargate / EC2)", description: "Simulated locally via AWS Batch emulator." },
+                ]}
+              />
+            </FormField>
+            <FormField label="Compute environment name">
+              <Input value={ceName} onChange={({ detail }) => setCEName(detail.value)} placeholder="batch-ce-1" />
+            </FormField>
+            <FormField label="Service role ARN">
+              <Input value={serviceRole} onChange={({ detail }) => setServiceRole(detail.value)} placeholder="arn:aws:iam::111111111111:role/AWSBatchServiceRole" />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {activeErr && <AccessDeniedAlert error={activeErr} />}
@@ -531,31 +584,6 @@ export function BatchPage() {
             </Header>
           }
         />
-      )}
-
-      {createOpen && (
-        <Modal
-          visible
-          onDismiss={() => setCreateOpen(false)}
-          header="Create compute environment"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!ceName.trim()} onClick={() => void handleCreateCE()}>Create</Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Compute environment name">
-              <Input value={ceName} onChange={({ detail }) => setCEName(detail.value)} placeholder="batch-ce-1" />
-            </FormField>
-            <FormField label="Service role ARN">
-              <Input value={serviceRole} onChange={({ detail }) => setServiceRole(detail.value)} placeholder="arn:aws:iam::111111111111:role/AWSBatchServiceRole" />
-            </FormField>
-          </SpaceBetween>
-        </Modal>
       )}
 
       <AwsConfirmDeleteModal

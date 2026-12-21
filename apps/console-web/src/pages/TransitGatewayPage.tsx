@@ -5,6 +5,7 @@ import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -28,6 +29,7 @@ import { awsQuery } from "../awsClient";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -482,6 +484,75 @@ export function TransitGatewayPage() {
 
   if (view === "attachments") {
     const filteredSubnets = subnets.filter((s) => !attVpcId || s.vpc_id === attVpcId);
+    if (createAttOpen) {
+      return (
+        <AwsCreatePage
+          title="Create transit gateway attachment"
+          iconId="transitgateway"
+          service="transitgateway"
+          view="attachments"
+          description="Attach a VPC to a transit gateway for hub-and-spoke routing."
+          submitLabel="Create attachment"
+          loading={busy}
+          submitDisabled={!attTgwId || !attVpcId || attSubIds.length === 0}
+          onCancel={() => setCreateAttOpen(false)}
+          onSubmit={() =>
+            void run("Created VPC attachment", async () => {
+              const params: Record<string, string> = {
+                TransitGatewayId: attTgwId,
+                VpcId: attVpcId,
+              };
+              attSubIds.forEach((id, i) => {
+                params[`SubnetIds.${i + 1}`] = id;
+              });
+              await awsQuery("ec2", "CreateTransitGatewayVpcAttachment", params, activeRegion);
+              setCreateAttOpen(false);
+            })
+          }
+          summary={
+            <Container header={<Header variant="h2">Summary</Header>}>
+              <KeyValuePairs
+                columns={1}
+                items={[
+                  { label: "Transit gateway", value: attTgwId || "—" },
+                  { label: "VPC", value: attVpcId || "—" },
+                  { label: "Subnets", value: `${attSubIds.length} selected` },
+                ]}
+              />
+            </Container>
+          }
+        >
+          <Container header={<Header variant="h2">Attachment configuration</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="Transit gateway">
+                <Select
+                  selectedOption={attTgwId ? { value: attTgwId, label: attTgwId } : null}
+                  onChange={({ detail }) => setAttTgwId(detail.selectedOption.value || "")}
+                  options={tgws.map((t) => ({ value: t.id, label: t.description ? `${t.id} (${t.description})` : t.id }))}
+                />
+              </FormField>
+              <FormField label="VPC">
+                <Select
+                  selectedOption={attVpcId ? { value: attVpcId, label: attVpcId } : null}
+                  onChange={({ detail }) => {
+                    setAttVpcId(detail.selectedOption.value || "");
+                    setAttSubIds([]);
+                  }}
+                  options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))}
+                />
+              </FormField>
+              <FormField label="Subnets">
+                <Multiselect
+                  selectedOptions={attSubIds.map((id) => ({ value: id, label: id }))}
+                  onChange={({ detail }) => setAttSubIds(detail.selectedOptions.map((o) => o.value || ""))}
+                  options={filteredSubnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
+                />
+              </FormField>
+            </SpaceBetween>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
     return (
       <SpaceBetween size="l">
         {banners}
@@ -557,70 +628,42 @@ export function TransitGatewayPage() {
           }}
         />
 
-        <Modal
-          visible={createAttOpen}
-          onDismiss={() => setCreateAttOpen(false)}
-          header="Create VPC attachment"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button onClick={() => setCreateAttOpen(false)}>Cancel</Button>
-                <Button
-                  variant="primary"
-                  loading={busy}
-                  disabled={!attTgwId || !attVpcId || attSubIds.length === 0}
-                  onClick={() =>
-                    run("Created VPC attachment", async () => {
-                      const params: Record<string, string> = {
-                        TransitGatewayId: attTgwId,
-                        VpcId: attVpcId,
-                      };
-                      attSubIds.forEach((id, i) => {
-                        params[`SubnetIds.${i + 1}`] = id;
-                      });
-                      await awsQuery("ec2", "CreateTransitGatewayVpcAttachment", params, activeRegion);
-                      setCreateAttOpen(false);
-                    })
-                  }
-                >
-                  Create attachment
-                </Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Transit gateway">
-              <Select
-                selectedOption={attTgwId ? { value: attTgwId, label: attTgwId } : null}
-                onChange={({ detail }) => setAttTgwId(detail.selectedOption.value || "")}
-                options={tgws.map((t) => ({ value: t.id, label: t.description ? `${t.id} (${t.description})` : t.id }))}
-              />
-            </FormField>
-            <FormField label="VPC">
-              <Select
-                selectedOption={attVpcId ? { value: attVpcId, label: attVpcId } : null}
-                onChange={({ detail }) => {
-                  setAttVpcId(detail.selectedOption.value || "");
-                  setAttSubIds([]);
-                }}
-                options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))}
-              />
-            </FormField>
-            <FormField label="Subnets">
-              <Multiselect
-                selectedOptions={attSubIds.map((id) => ({ value: id, label: id }))}
-                onChange={({ detail }) => setAttSubIds(detail.selectedOptions.map((o) => o.value || ""))}
-                options={filteredSubnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
-              />
-            </FormField>
-          </SpaceBetween>
-        </Modal>
       </SpaceBetween>
     );
   }
 
   if (view === "route-tables") {
+    if (createRtbOpen) {
+      return (
+        <AwsCreatePage
+          title="Create transit gateway route table"
+          iconId="transitgateway"
+          service="transitgateway"
+          view="route-tables"
+          description="Create a route table to control routing between transit gateway attachments."
+          submitLabel="Create"
+          loading={busy}
+          submitDisabled={!rtbTgwId}
+          onCancel={() => setCreateRtbOpen(false)}
+          onSubmit={() =>
+            void run("Created TGW route table", async () => {
+              await awsQuery("ec2", "CreateTransitGatewayRouteTable", { TransitGatewayId: rtbTgwId }, activeRegion);
+              setCreateRtbOpen(false);
+            })
+          }
+        >
+          <Container header={<Header variant="h2">Route table configuration</Header>}>
+            <FormField label="Transit gateway">
+              <Select
+                selectedOption={rtbTgwId ? { value: rtbTgwId, label: rtbTgwId } : null}
+                onChange={({ detail }) => setRtbTgwId(detail.selectedOption.value || "")}
+                options={tgws.map((t) => ({ value: t.id, label: t.id }))}
+              />
+            </FormField>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
     return (
       <SpaceBetween size="l">
         {banners}
@@ -700,40 +743,6 @@ export function TransitGatewayPage() {
         />
 
         <Modal
-          visible={createRtbOpen}
-          onDismiss={() => setCreateRtbOpen(false)}
-          header="Create Transit Gateway route table"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button onClick={() => setCreateRtbOpen(false)}>Cancel</Button>
-                <Button
-                  variant="primary"
-                  loading={busy}
-                  disabled={!rtbTgwId}
-                  onClick={() =>
-                    run("Created TGW route table", async () => {
-                      await awsQuery("ec2", "CreateTransitGatewayRouteTable", { TransitGatewayId: rtbTgwId }, activeRegion);
-                      setCreateRtbOpen(false);
-                    })
-                  }
-                >
-                  Create
-                </Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <FormField label="Transit gateway">
-            <Select
-              selectedOption={rtbTgwId ? { value: rtbTgwId, label: rtbTgwId } : null}
-              onChange={({ detail }) => setRtbTgwId(detail.selectedOption.value || "")}
-              options={tgws.map((t) => ({ value: t.id, label: t.id }))}
-            />
-          </FormField>
-        </Modal>
-
-        <Modal
           visible={routeModalOpen}
           onDismiss={() => setRouteModalOpen(false)}
           header={`Create static route in ${selectedRtb?.id || ""}`}
@@ -789,6 +798,57 @@ export function TransitGatewayPage() {
           </SpaceBetween>
         </Modal>
       </SpaceBetween>
+    );
+  }
+
+  if (createTgwOpen) {
+    return (
+      <AwsCreatePage
+        title="Create transit gateway"
+        iconId="transitgateway"
+        service="transitgateway"
+        view="gateways"
+        description="A transit gateway acts as a regional network hub to interconnect your VPCs."
+        submitLabel="Create transit gateway"
+        loading={busy}
+        onCancel={() => setCreateTgwOpen(false)}
+        onSubmit={() =>
+          void run("Created transit gateway", async () => {
+            await awsQuery(
+              "ec2",
+              "CreateTransitGateway",
+              {
+                Description: tgwDesc.trim() || undefined,
+                "Options.AmazonSideAsn": Number(tgwAsn) || 64512,
+              },
+              activeRegion,
+            );
+            setCreateTgwOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              columns={1}
+              items={[
+                { label: "Description", value: tgwDesc.trim() || "—" },
+                { label: "Amazon side ASN", value: tgwAsn || "64512" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Transit gateway configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Description">
+              <Input value={tgwDesc} onChange={({ detail }) => setTgwDesc(detail.value)} placeholder="core-hub" />
+            </FormField>
+            <FormField label="Amazon side ASN">
+              <Input type="number" value={tgwAsn} onChange={({ detail }) => setTgwAsn(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
     );
   }
 
@@ -867,47 +927,6 @@ export function TransitGatewayPage() {
         }}
       />
 
-      <Modal
-        visible={createTgwOpen}
-        onDismiss={() => setCreateTgwOpen(false)}
-        header="Create transit gateway"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateTgwOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() =>
-                  run("Created transit gateway", async () => {
-                    await awsQuery(
-                      "ec2",
-                      "CreateTransitGateway",
-                      {
-                        Description: tgwDesc.trim() || undefined,
-                        "Options.AmazonSideAsn": Number(tgwAsn) || 64512,
-                      },
-                      activeRegion,
-                    );
-                    setCreateTgwOpen(false);
-                  })
-                }
-              >
-                Create transit gateway
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Description">
-            <Input value={tgwDesc} onChange={({ detail }) => setTgwDesc(detail.value)} placeholder="core-hub" />
-          </FormField>
-          <FormField label="Amazon side ASN">
-            <Input type="number" value={tgwAsn} onChange={({ detail }) => setTgwAsn(detail.value)} />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
     </SpaceBetween>
   );
 }

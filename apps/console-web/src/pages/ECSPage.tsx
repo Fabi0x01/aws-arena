@@ -9,6 +9,7 @@ import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import Select from "@cloudscape-design/components/select";
@@ -16,6 +17,7 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
+import Tiles from "@cloudscape-design/components/tiles";
 import {
   fetchECSOverview,
   fetchECSTaskLogs,
@@ -35,6 +37,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -503,6 +506,113 @@ export function ECSPage({
 
   if (view === "task-definitions") {
     const activeSelectedTds = tdCol.selectedItems.filter((td) => td.status === "ACTIVE");
+    if (regTdOpen) {
+      return (
+        <AwsCreatePage
+          title="Task definition builder"
+          iconId="ecs"
+          service="ecs"
+          view="task-definitions"
+          description="Define container images, CPU/memory, environment variables, secrets, and IAM roles."
+          submitLabel="Register"
+          loading={busy}
+          submitDisabled={!tdFamily.trim() || !tdImage.trim()}
+          onCancel={() => { resetTdModal(); setRegTdOpen(false); }}
+          onSubmit={handleRegisterTaskDef}
+          summary={
+            <Container header={<Header variant="h2">Summary</Header>}>
+              <KeyValuePairs
+                columns={1}
+                items={[
+                  { label: "Family", value: tdFamily.trim() || "—" },
+                  { label: "Compute", value: `${tdCpu} CPU · ${tdMemory} MiB` },
+                  { label: "Container", value: tdContainerName || "—" },
+                  { label: "Image", value: tdImage || "—" },
+                  { label: "Port", value: tdPort || "—" },
+                  { label: "Env vars / Secrets", value: `${tdEnvRows.length} / ${tdSecretRows.length}` },
+                ]}
+              />
+            </Container>
+          }
+        >
+          <Container header={<Header variant="h2">Task definition configuration</Header>}>
+            <ColumnLayout columns={3}>
+              <FormField label="Family">
+                <Input value={tdFamily} onChange={({ detail }) => setTdFamily(detail.value)} placeholder="web-app" />
+              </FormField>
+              <FormField label="CPU units">
+                <Select
+                  selectedOption={{ value: tdCpu, label: tdCpu }}
+                  onChange={({ detail }) => setTdCpu(detail.selectedOption.value || "256")}
+                  options={["256", "512", "1024", "2048"].map((v) => ({ value: v, label: v }))}
+                />
+              </FormField>
+              <FormField label="Memory (MiB)">
+                <Select
+                  selectedOption={{ value: tdMemory, label: tdMemory }}
+                  onChange={({ detail }) => setTdMemory(detail.selectedOption.value || "512")}
+                  options={["512", "1024", "2048", "4096"].map((v) => ({ value: v, label: v }))}
+                />
+              </FormField>
+            </ColumnLayout>
+          </Container>
+          <Container header={<Header variant="h2">Container - 1</Header>}>
+            <SpaceBetween size="m">
+              <ColumnLayout columns={3}>
+                <FormField label="Container name">
+                  <Input value={tdContainerName} onChange={({ detail }) => setTdContainerName(detail.value)} />
+                </FormField>
+                <FormField label="Image URI">
+                  <Input value={tdImage} onChange={({ detail }) => setTdImage(detail.value)} />
+                </FormField>
+                <FormField label="Container port">
+                  <Input value={tdPort} onChange={({ detail }) => setTdPort(detail.value)} />
+                </FormField>
+              </ColumnLayout>
+              <FormField label="Environment variables">
+                <SpaceBetween size="xs">
+                  {tdEnvRows.map((row, idx) => (
+                    <ColumnLayout key={idx} columns={3}>
+                      <Input ariaLabel={`Environment variable name ${idx + 1}`} value={row.name} placeholder="KEY" onChange={({ detail }) => setTdEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, name: detail.value } : r)))} />
+                      <Input ariaLabel={`Environment variable value ${idx + 1}`} value={row.value} placeholder="value" onChange={({ detail }) => setTdEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, value: detail.value } : r)))} />
+                      <Button onClick={() => setTdEnvRows((prev) => prev.filter((_, i) => i !== idx))}>Remove</Button>
+                    </ColumnLayout>
+                  ))}
+                  <Button onClick={() => setTdEnvRows((prev) => [...prev, { name: "", value: "" }])}>Add env var</Button>
+                </SpaceBetween>
+              </FormField>
+              <FormField label="Secrets (Secrets Manager / SSM ARN)">
+                <SpaceBetween size="xs">
+                  {tdSecretRows.map((row, idx) => (
+                    <ColumnLayout key={idx} columns={3}>
+                      <Input ariaLabel={`Secret name ${idx + 1}`} value={row.name} placeholder="DB_PASS" onChange={({ detail }) => setTdSecretRows((prev) => prev.map((r, i) => (i === idx ? { ...r, name: detail.value } : r)))} />
+                      <Input ariaLabel={`Secret valueFrom ${idx + 1}`} value={row.valueFrom} placeholder="arn:aws:secretsmanager:..." onChange={({ detail }) => setTdSecretRows((prev) => prev.map((r, i) => (i === idx ? { ...r, valueFrom: detail.value } : r)))} />
+                      <Button onClick={() => setTdSecretRows((prev) => prev.filter((_, i) => i !== idx))}>Remove</Button>
+                    </ColumnLayout>
+                  ))}
+                  <Button onClick={() => setTdSecretRows((prev) => [...prev, { name: "", valueFrom: "" }])}>Add secret</Button>
+                </SpaceBetween>
+              </FormField>
+            </SpaceBetween>
+          </Container>
+          <Container header={<Header variant="h2">Roles & logging</Header>}>
+            <SpaceBetween size="m">
+              <ColumnLayout columns={2}>
+                <FormField label="Execution role ARN (optional)">
+                  <Input value={tdExecRole} onChange={({ detail }) => setTdExecRole(detail.value)} />
+                </FormField>
+                <FormField label="Task role ARN (optional)">
+                  <Input value={tdTaskRole} onChange={({ detail }) => setTdTaskRole(detail.value)} />
+                </FormField>
+              </ColumnLayout>
+              <FormField label="CloudWatch Logs group (optional)">
+                <Input value={tdLogGroup} onChange={({ detail }) => setTdLogGroup(detail.value)} placeholder="/ecs/web-app" />
+              </FormField>
+            </SpaceBetween>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
     return (
       <SpaceBetween size="l">
         <Table<ECSTaskDef>
@@ -542,91 +652,6 @@ export function ECSPage({
           }
         />
 
-        <Modal
-          visible={regTdOpen}
-          onDismiss={() => { resetTdModal(); setRegTdOpen(false); }}
-          header="Task definition builder"
-          size="large"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button onClick={() => { resetTdModal(); setRegTdOpen(false); }}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!tdFamily.trim() || !tdImage.trim()} onClick={handleRegisterTaskDef}>
-                  Register
-                </Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <ColumnLayout columns={3}>
-              <FormField label="Family">
-                <Input value={tdFamily} onChange={({ detail }) => setTdFamily(detail.value)} placeholder="web-app" />
-              </FormField>
-              <FormField label="CPU units">
-                <Select
-                  selectedOption={{ value: tdCpu, label: tdCpu }}
-                  onChange={({ detail }) => setTdCpu(detail.selectedOption.value || "256")}
-                  options={["256", "512", "1024", "2048"].map((v) => ({ value: v, label: v }))}
-                />
-              </FormField>
-              <FormField label="Memory (MiB)">
-                <Select
-                  selectedOption={{ value: tdMemory, label: tdMemory }}
-                  onChange={({ detail }) => setTdMemory(detail.selectedOption.value || "512")}
-                  options={["512", "1024", "2048", "4096"].map((v) => ({ value: v, label: v }))}
-                />
-              </FormField>
-            </ColumnLayout>
-            <ColumnLayout columns={3}>
-              <FormField label="Container name">
-                <Input value={tdContainerName} onChange={({ detail }) => setTdContainerName(detail.value)} />
-              </FormField>
-              <FormField label="Image URI">
-                <Input value={tdImage} onChange={({ detail }) => setTdImage(detail.value)} />
-              </FormField>
-              <FormField label="Container port">
-                <Input value={tdPort} onChange={({ detail }) => setTdPort(detail.value)} />
-              </FormField>
-            </ColumnLayout>
-            <FormField label="Environment variables">
-              <SpaceBetween size="xs">
-                {tdEnvRows.map((row, idx) => (
-                  <ColumnLayout key={idx} columns={3}>
-                    <Input ariaLabel={`Environment variable name ${idx + 1}`} value={row.name} placeholder="KEY" onChange={({ detail }) => setTdEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, name: detail.value } : r)))} />
-                    <Input ariaLabel={`Environment variable value ${idx + 1}`} value={row.value} placeholder="value" onChange={({ detail }) => setTdEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, value: detail.value } : r)))} />
-                    <Button onClick={() => setTdEnvRows((prev) => prev.filter((_, i) => i !== idx))}>Remove</Button>
-                  </ColumnLayout>
-                ))}
-                <Button onClick={() => setTdEnvRows((prev) => [...prev, { name: "", value: "" }])}>Add env var</Button>
-              </SpaceBetween>
-            </FormField>
-            <FormField label="Secrets (Secrets Manager / SSM ARN)">
-              <SpaceBetween size="xs">
-                {tdSecretRows.map((row, idx) => (
-                  <ColumnLayout key={idx} columns={3}>
-                    <Input ariaLabel={`Secret name ${idx + 1}`} value={row.name} placeholder="DB_PASS" onChange={({ detail }) => setTdSecretRows((prev) => prev.map((r, i) => (i === idx ? { ...r, name: detail.value } : r)))} />
-                    <Input ariaLabel={`Secret valueFrom ${idx + 1}`} value={row.valueFrom} placeholder="arn:aws:secretsmanager:..." onChange={({ detail }) => setTdSecretRows((prev) => prev.map((r, i) => (i === idx ? { ...r, valueFrom: detail.value } : r)))} />
-                    <Button onClick={() => setTdSecretRows((prev) => prev.filter((_, i) => i !== idx))}>Remove</Button>
-                  </ColumnLayout>
-                ))}
-                <Button onClick={() => setTdSecretRows((prev) => [...prev, { name: "", valueFrom: "" }])}>Add secret</Button>
-              </SpaceBetween>
-            </FormField>
-            <ColumnLayout columns={2}>
-              <FormField label="Execution role ARN (optional)">
-                <Input value={tdExecRole} onChange={({ detail }) => setTdExecRole(detail.value)} />
-              </FormField>
-              <FormField label="Task role ARN (optional)">
-                <Input value={tdTaskRole} onChange={({ detail }) => setTdTaskRole(detail.value)} />
-              </FormField>
-            </ColumnLayout>
-            <FormField label="CloudWatch Logs group (optional)">
-              <Input value={tdLogGroup} onChange={({ detail }) => setTdLogGroup(detail.value)} placeholder="/ecs/web-app" />
-            </FormField>
-          </SpaceBetween>
-        </Modal>
-
         <AwsConfirmDeleteModal
           visible={deregisterTdsModal !== null}
           title={`Deregister task definition${(deregisterTdsModal?.length ?? 0) === 1 ? "" : "s"}`}
@@ -656,6 +681,133 @@ export function ECSPage({
           }}
         />
       </SpaceBetween>
+    );
+  }
+
+  if (createClusterOpen) {
+    return (
+      <AwsCreatePage
+        title="Create cluster"
+        iconId="ecs"
+        service="ecs"
+        view="clusters"
+        description="A cluster groups tasks or services and provides compute infrastructure."
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!clusterName.trim()}
+        onCancel={() => setCreateClusterOpen(false)}
+        onSubmit={handleCreateCluster}
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              columns={1}
+              items={[
+                { label: "Cluster name", value: clusterName.trim() || "—" },
+                { label: "Infrastructure", value: "AWS Fargate (serverless)" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Cluster configuration</Header>}>
+          <FormField label="Cluster name">
+            <Input value={clusterName} onChange={({ detail }) => setClusterName(detail.value)} placeholder="web-cluster" />
+          </FormField>
+        </Container>
+        <Container header={<Header variant="h2">Infrastructure</Header>}>
+          <Tiles
+            value="fargate"
+            onChange={() => {}}
+            columns={2}
+            items={[
+              { value: "fargate", label: "AWS Fargate (serverless)", description: "Default serverless container infrastructure for AWS Arena." },
+              { value: "ec2", label: "Amazon EC2 instances", description: "Self-managed container instances (simulated locally as Fargate)." },
+            ]}
+          />
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
+  if (createSvcOpen) {
+    return (
+      <AwsCreatePage
+        title="Create service"
+        iconId="ecs"
+        service="ecs"
+        view="clusters"
+        description="Run and maintain a desired count of tasks from a task definition."
+        submitLabel="Create service"
+        loading={busy}
+        submitDisabled={!svcName.trim() || activeTaskDefs.length === 0}
+        onCancel={() => { resetSvcModal(); setCreateSvcOpen(false); }}
+        onSubmit={handleCreateService}
+        summary={
+          <Container header={<Header variant="h2">Summary</Header>}>
+            <KeyValuePairs
+              columns={1}
+              items={[
+                { label: "Service name", value: svcName.trim() || "—" },
+                { label: "Task definition", value: tdOption(svcTd || activeTaskDefs[0]?.taskDefinitionArn || "")?.label || "—" },
+                { label: "Desired tasks", value: svcDesired || "1" },
+                { label: "ECS Exec", value: svcExecEnabled ? "Enabled" : "Disabled" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Environment</Header>}>
+          <Tiles
+            value="fargate"
+            onChange={() => {}}
+            columns={2}
+            items={[
+              { value: "fargate", label: "FARGATE", description: "Launch type serverless tasks." },
+              { value: "ec2", label: "EC2", description: "Managed cluster instances." },
+            ]}
+          />
+        </Container>
+        <Container header={<Header variant="h2">Deployment configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Service name">
+              <Input value={svcName} onChange={({ detail }) => setSvcName(detail.value)} placeholder="web-svc" />
+            </FormField>
+            <ColumnLayout columns={2}>
+              <FormField label="Task definition">
+                <Select
+                  selectedOption={tdOption(svcTd || activeTaskDefs[0]?.taskDefinitionArn || "")}
+                  onChange={({ detail }) => setSvcTd(detail.selectedOption.value || "")}
+                  options={activeTaskDefs.map((td) => ({ label: `${td.family}:${td.revision}`, value: td.taskDefinitionArn }))}
+                />
+              </FormField>
+              <FormField label="Desired count">
+                <Input value={svcDesired} onChange={({ detail }) => setSvcDesired(detail.value)} />
+              </FormField>
+            </ColumnLayout>
+            <Checkbox checked={svcExecEnabled} onChange={({ detail }) => setSvcExecEnabled(detail.checked)}>
+              Enable execute command (ECS Exec browser shell)
+            </Checkbox>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Networking & load balancing</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Subnet IDs (comma-separated)">
+              <Input value={svcSubnets} onChange={({ detail }) => setSvcSubnets(detail.value)} placeholder="subnet-..." />
+            </FormField>
+            <FormField label="Security Group IDs (comma-separated)">
+              <Input value={svcSGs} onChange={({ detail }) => setSvcSGs(detail.value)} placeholder="sg-..." />
+            </FormField>
+            <ColumnLayout columns={2}>
+              <FormField label="ELBv2 IP Target Group ARN (optional)">
+                <Input value={svcTgArn} onChange={({ detail }) => setSvcTgArn(detail.value)} />
+              </FormField>
+              <FormField label="Container port">
+                <Input value={svcPort} onChange={({ detail }) => setSvcPort(detail.value)} />
+              </FormField>
+            </ColumnLayout>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
     );
   }
 
@@ -879,74 +1031,6 @@ export function ECSPage({
           />
         </Container>
       )}
-
-      <Modal
-        visible={createClusterOpen}
-        onDismiss={() => setCreateClusterOpen(false)}
-        header="Create cluster"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateClusterOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} onClick={handleCreateCluster}>
-                Create
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <FormField label="Cluster name">
-          <Input value={clusterName} onChange={({ detail }) => setClusterName(detail.value)} placeholder="web-cluster" />
-        </FormField>
-      </Modal>
-
-      <Modal
-        visible={createSvcOpen}
-        onDismiss={() => { resetSvcModal(); setCreateSvcOpen(false); }}
-        header="Create service"
-        size="large"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => { resetSvcModal(); setCreateSvcOpen(false); }}>Cancel</Button>
-              <Button variant="primary" loading={busy} disabled={!svcName.trim() || activeTaskDefs.length === 0} onClick={handleCreateService}>
-                Create service
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Service name">
-            <Input value={svcName} onChange={({ detail }) => setSvcName(detail.value)} placeholder="web-svc" />
-          </FormField>
-          <FormField label="Task definition">
-            <Select
-              selectedOption={tdOption(svcTd || activeTaskDefs[0]?.taskDefinitionArn || "")}
-              onChange={({ detail }) => setSvcTd(detail.selectedOption.value || "")}
-              options={activeTaskDefs.map((td) => ({ label: `${td.family}:${td.revision}`, value: td.taskDefinitionArn }))}
-            />
-          </FormField>
-          <FormField label="Desired count">
-            <Input value={svcDesired} onChange={({ detail }) => setSvcDesired(detail.value)} />
-          </FormField>
-          <Checkbox checked={svcExecEnabled} onChange={({ detail }) => setSvcExecEnabled(detail.checked)}>
-            Enable execute command (ECS Exec browser shell)
-          </Checkbox>
-          <FormField label="Subnet IDs (comma-separated)">
-            <Input value={svcSubnets} onChange={({ detail }) => setSvcSubnets(detail.value)} placeholder="subnet-..." />
-          </FormField>
-          <FormField label="Security Group IDs (comma-separated)">
-            <Input value={svcSGs} onChange={({ detail }) => setSvcSGs(detail.value)} placeholder="sg-..." />
-          </FormField>
-          <FormField label="ELBv2 IP Target Group ARN (optional)">
-            <Input value={svcTgArn} onChange={({ detail }) => setSvcTgArn(detail.value)} />
-          </FormField>
-          <FormField label="Container port">
-            <Input value={svcPort} onChange={({ detail }) => setSvcPort(detail.value)} />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
 
       <Modal
         visible={runTaskOpen}
