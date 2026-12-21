@@ -22,6 +22,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -280,6 +281,42 @@ export function ConfigPage() {
   }
 
   if (view === "rules") {
+    if (ruleOpen) {
+      return (
+        <AwsCreatePage
+          title="Add AWS managed rule"
+          description="Evaluate your AWS resources against an AWS Config managed compliance rule."
+          service="config"
+          view="rules"
+          iconId="config"
+          submitLabel="Add rule"
+          loading={busy}
+          submitDisabled={!ruleName.trim()}
+          onCancel={() => setRuleOpen(false)}
+          onSubmit={() =>
+            void run(`Added rule ${ruleName.trim()}`, async () => {
+              await awsJson("config", TARGET, "PutConfigRule", { ConfigRule: { ConfigRuleName: ruleName.trim(), Source: { Owner: "AWS", SourceIdentifier: ruleIdent } } }, "1.1", activeRegion);
+              setRuleOpen(false);
+            })
+          }
+        >
+          <Container header={<Header variant="h2">Rule details</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="Rule name">
+                <Input value={ruleName} onChange={({ detail }) => setRuleName(detail.value)} />
+              </FormField>
+              <FormField label="Managed rule identifier">
+                <Select
+                  selectedOption={MANAGED_RULES.find((m) => m.value === ruleIdent) ?? MANAGED_RULES[0]}
+                  onChange={({ detail }) => setRuleIdent(detail.selectedOption.value || MANAGED_RULES[0].value)}
+                  options={MANAGED_RULES}
+                />
+              </FormField>
+            </SpaceBetween>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
     return (
       <SpaceBetween size="l">
         {errorBanner}
@@ -311,23 +348,6 @@ export function ConfigPage() {
             </Header>
           }
         />
-        <Modal
-          visible={ruleOpen}
-          onDismiss={() => setRuleOpen(false)}
-          header="Add AWS managed rule"
-          footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setRuleOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!ruleName.trim()} onClick={() => run(`Added rule ${ruleName.trim()}`, async () => { await awsJson("config", TARGET, "PutConfigRule", { ConfigRule: { ConfigRuleName: ruleName.trim(), Source: { Owner: "AWS", SourceIdentifier: ruleIdent } } }, "1.1", activeRegion); setRuleOpen(false); })}>Add rule</Button></SpaceBetween></Box>}
-        >
-          <SpaceBetween size="m">
-            <FormField label="Rule name"><Input value={ruleName} onChange={({ detail }) => setRuleName(detail.value)} /></FormField>
-            <FormField label="Managed rule identifier">
-              <Select
-                selectedOption={MANAGED_RULES.find((m) => m.value === ruleIdent) ?? MANAGED_RULES[0]}
-                onChange={({ detail }) => setRuleIdent(detail.selectedOption.value || MANAGED_RULES[0].value)}
-                options={MANAGED_RULES}
-              />
-            </FormField>
-          </SpaceBetween>
-        </Modal>
         <AwsConfirmDeleteModal
           visible={deleteRulesModal !== null}
           title={`Delete rule${(deleteRulesModal?.length ?? 0) === 1 ? "" : "s"}`}

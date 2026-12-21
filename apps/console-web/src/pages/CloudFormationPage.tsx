@@ -5,6 +5,7 @@ import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -17,6 +18,7 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
+import Wizard from "@cloudscape-design/components/wizard";
 import {
   apiGet,
   fetchCFNOverview,
@@ -62,6 +64,7 @@ export function CloudFormationPage() {
   useLayoutContentType("table");
 
   const [includeDeleted, setIncludeDeleted] = useState(false);
+  const [createStep, setCreateStep] = useState(0);
   const q = useQuery({
     queryKey: ["cfn-overview", activeRegion, includeDeleted],
     queryFn: () => fetchCFNOverview(includeDeleted, activeRegion),
@@ -558,6 +561,107 @@ export function CloudFormationPage() {
   const errors = Object.entries(q.data?.errors ?? {});
   const deletableSelected = col.selectedItems.filter((s) => s.StackStatus !== "DELETE_COMPLETE");
 
+  if (createOpen) {
+    return (
+      <Wizard
+        activeStepIndex={createStep}
+        onNavigate={({ detail }) => setCreateStep(detail.requestedStepIndex)}
+        onCancel={() => { setCreateOpen(false); setCreateStep(0); }}
+        onSubmit={() => { setCreateStep(0); void handleCreateStack(); }}
+        isLoadingNextStep={busy}
+        submitButtonText="Create stack"
+        i18nStrings={{
+          stepNumberLabel: (n) => `Step ${n}`,
+          collapsedStepsLabel: (n, total) => `Step ${n} of ${total}`,
+          cancelButton: "Cancel",
+          previousButton: "Previous",
+          nextButton: "Next",
+          submitButton: "Create stack",
+          optional: "optional",
+        }}
+        steps={[
+          {
+            title: "Specify template",
+            description: "Provide a CloudFormation YAML or JSON template.",
+            content: (
+              <Container
+                header={
+                  <Header
+                    variant="h2"
+                    actions={<Button onClick={handleValidate} loading={busy}>Validate template</Button>}
+                  >
+                    Template source
+                  </Header>
+                }
+              >
+                <SpaceBetween size="m">
+                  {validateMsg && (
+                    <Alert type={validateMsg.startsWith("Invalid") ? "error" : "success"}>{validateMsg}</Alert>
+                  )}
+                  <FormField label="Template body (YAML or JSON)">
+                    <Textarea value={templateBody} onChange={({ detail }) => setTemplateBody(detail.value)} rows={14} className="aws-code-editor" />
+                  </FormField>
+                </SpaceBetween>
+              </Container>
+            ),
+          },
+          {
+            title: "Specify stack details",
+            description: "Enter a stack name and template parameters.",
+            content: (
+              <Container header={<Header variant="h2">Stack details</Header>}>
+                <SpaceBetween size="m">
+                  <FormField label="Stack name">
+                    <Input value={stackName} onChange={({ detail }) => setStackName(detail.value)} placeholder="demo-stack" />
+                  </FormField>
+                  <FormField label="Parameters (optional, one Key=Value per line)">
+                    <Textarea value={paramsText} onChange={({ detail }) => setParamsText(detail.value)} rows={5} placeholder="Env=dev" />
+                  </FormField>
+                </SpaceBetween>
+              </Container>
+            ),
+          },
+          {
+            title: "Configure stack options",
+            isOptional: true,
+            description: "Choose an IAM service role for CloudFormation operations.",
+            content: (
+              <Container header={<Header variant="h2">Permissions</Header>}>
+                <FormField label="IAM service role (optional)">
+                  <Select
+                    selectedOption={roleArn ? { value: roleArn, label: roleArn } : { value: "", label: "(none)" }}
+                    onChange={({ detail }) => setRoleArn(detail.selectedOption.value || "")}
+                    options={[
+                      { value: "", label: "(none)" },
+                      ...roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` })),
+                    ]}
+                  />
+                </FormField>
+              </Container>
+            ),
+          },
+          {
+            title: "Review and submit",
+            description: "Review your stack configuration before creating.",
+            content: (
+              <Container header={<Header variant="h2">Stack review</Header>}>
+                <KeyValuePairs
+                  columns={2}
+                  items={[
+                    { label: "Stack name", value: stackName.trim() || "—" },
+                    { label: "IAM service role", value: roleArn || "(none)" },
+                    { label: "Template size", value: `${templateBody.length} bytes` },
+                    { label: "Parameters", value: paramsText.trim() ? `${paramsText.trim().split(/\r?\n/).length} defined` : "None" },
+                  ]}
+                />
+              </Container>
+            ),
+          },
+        ]}
+      />
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {errors.length > 0 && (
@@ -624,49 +728,6 @@ export function CloudFormationPage() {
           </Header>
         }
       />
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create stack"
-        size="large"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button onClick={handleValidate} loading={busy}>Validate template</Button>
-              <Button variant="primary" loading={busy} disabled={!stackName.trim() || !templateBody.trim()} onClick={handleCreateStack}>
-                Create stack
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          {validateMsg && (
-            <Alert type={validateMsg.startsWith("Invalid") ? "error" : "success"}>{validateMsg}</Alert>
-          )}
-          <FormField label="Stack name">
-            <Input value={stackName} onChange={({ detail }) => setStackName(detail.value)} placeholder="demo-stack" />
-          </FormField>
-          <FormField label="Template body (YAML or JSON)">
-            <Textarea value={templateBody} onChange={({ detail }) => setTemplateBody(detail.value)} rows={10} />
-          </FormField>
-          <FormField label="Parameters (optional, one Key=Value per line)">
-            <Textarea value={paramsText} onChange={({ detail }) => setParamsText(detail.value)} rows={3} placeholder="Env=dev" />
-          </FormField>
-          <FormField label="IAM service role (optional)">
-            <Select
-              selectedOption={roleArn ? { value: roleArn, label: roleArn } : { value: "", label: "(none)" }}
-              onChange={({ detail }) => setRoleArn(detail.selectedOption.value || "")}
-              options={[
-                { value: "", label: "(none)" },
-                ...roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` })),
-              ]}
-            />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
 
       <Modal
         visible={csOpen}

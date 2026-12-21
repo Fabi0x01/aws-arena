@@ -18,6 +18,7 @@ import { awsJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import {
   AwsConfirmDeleteModal,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -249,6 +250,34 @@ export function BillingPage() {
 
   const activeErr = view === "cost-explorer" ? ceQ.error : view === "budgets" ? budgetsQ.error : ftQ.error;
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create cost budget"
+        description="Track your monthly AWS Arena spend against a defined budget threshold."
+        service="billing"
+        view="budgets"
+        iconId="billing"
+        submitLabel="Create budget"
+        loading={busy}
+        submitDisabled={!budgetName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreateBudget()}
+      >
+        <Container header={<Header variant="h2">Budget details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Budget name">
+              <Input value={budgetName} onChange={({ detail }) => setBudgetName(detail.value)} placeholder="MonthlyCap" />
+            </FormField>
+            <FormField label="Monthly limit (USD)">
+              <Input value={limitAmt} onChange={({ detail }) => setLimitAmt(detail.value)} placeholder="100.00" />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {activeErr && <AccessDeniedAlert error={activeErr} />}
@@ -347,27 +376,6 @@ export function BillingPage() {
             </Header>
           }
         />
-      )}
-
-      {createOpen && (
-        <Modal
-          visible
-          onDismiss={() => setCreateOpen(false)}
-          header="Create cost budget"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!budgetName.trim()} onClick={() => void handleCreateBudget()}>Create budget</Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Budget name"><Input value={budgetName} onChange={({ detail }) => setBudgetName(detail.value)} placeholder="MonthlyCap" /></FormField>
-            <FormField label="Monthly limit (USD)"><Input value={limitAmt} onChange={({ detail }) => setLimitAmt(detail.value)} placeholder="100.00" /></FormField>
-          </SpaceBetween>
-        </Modal>
       )}
 
       <AwsConfirmDeleteModal

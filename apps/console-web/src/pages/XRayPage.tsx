@@ -28,6 +28,7 @@ import { XRayServiceMap } from "../components/XRayServiceMap";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -281,6 +282,38 @@ export function XRayPage() {
 
   if (view === "groups") {
     const deletableGroups = groupCol.selectedItems.filter((g) => g.GroupName !== "Default");
+    if (grpOpen) {
+      return (
+        <AwsCreatePage
+          title="Create X-Ray group"
+          description="Use filter expressions to group traces and generate focused service maps."
+          service="xray"
+          view="groups"
+          iconId="xray"
+          submitLabel="Create"
+          loading={busy}
+          submitDisabled={!grpName.trim()}
+          onCancel={() => setGrpOpen(false)}
+          onSubmit={() =>
+            void run(`Created group ${grpName.trim()}`, async () => {
+              await awsRest("xray", "CreateGroup", "POST", "/CreateGroup", { body: { GroupName: grpName.trim(), FilterExpression: grpFilter.trim() }, region: activeRegion });
+              setGrpOpen(false);
+            })
+          }
+        >
+          <Container header={<Header variant="h2">Group details</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="Group name">
+                <Input value={grpName} onChange={({ detail }) => setGrpName(detail.value)} />
+              </FormField>
+              <FormField label="Filter expression">
+                <Input value={grpFilter} onChange={({ detail }) => setGrpFilter(detail.value)} />
+              </FormField>
+            </SpaceBetween>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
     return (
       <SpaceBetween size="l">
         {errorBanner}
@@ -312,17 +345,6 @@ export function XRayPage() {
             </Header>
           }
         />
-        <Modal
-          visible={grpOpen}
-          onDismiss={() => setGrpOpen(false)}
-          header="Create X-Ray group"
-          footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setGrpOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!grpName.trim()} onClick={() => run(`Created group ${grpName.trim()}`, async () => { await awsRest("xray", "CreateGroup", "POST", "/CreateGroup", { body: { GroupName: grpName.trim(), FilterExpression: grpFilter.trim() }, region: activeRegion }); setGrpOpen(false); })}>Create</Button></SpaceBetween></Box>}
-        >
-          <SpaceBetween size="m">
-            <FormField label="Group name"><Input value={grpName} onChange={({ detail }) => setGrpName(detail.value)} /></FormField>
-            <FormField label="Filter expression"><Input value={grpFilter} onChange={({ detail }) => setGrpFilter(detail.value)} /></FormField>
-          </SpaceBetween>
-        </Modal>
         <AwsConfirmDeleteModal
           visible={deleteGroupsModal !== null}
           title={`Delete group${(deleteGroupsModal?.length ?? 0) === 1 ? "" : "s"}`}

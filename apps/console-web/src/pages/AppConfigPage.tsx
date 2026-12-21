@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -16,6 +17,7 @@ import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -113,6 +115,34 @@ export function AppConfigPage() {
     }
   };
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create application"
+        description="Organize runtime configurations and feature flags in AWS AppConfig."
+        service="appconfig"
+        view="applications"
+        iconId="appconfig"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!name.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreate()}
+      >
+        <Container header={<Header variant="h2">Application details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Name">
+              <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="feature-flags" />
+            </FormField>
+            <FormField label="Description - optional">
+              <Input value={desc} onChange={({ detail }) => setDesc(detail.value)} placeholder="Application runtime flags" />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {q.isError && <AccessDeniedAlert error={q.error} />}
@@ -149,31 +179,6 @@ export function AppConfigPage() {
           </Header>
         }
       />
-
-      {createOpen && (
-        <Modal
-          visible
-          onDismiss={() => setCreateOpen(false)}
-          header="Create AppConfig application"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!name.trim()} onClick={() => void handleCreate()}>Create</Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Name">
-              <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="feature-flags" />
-            </FormField>
-            <FormField label="Description">
-              <Input value={desc} onChange={({ detail }) => setDesc(detail.value)} placeholder="Application runtime flags" />
-            </FormField>
-          </SpaceBetween>
-        </Modal>
-      )}
 
       <AwsConfirmDeleteModal
         visible={deleteModal !== null}

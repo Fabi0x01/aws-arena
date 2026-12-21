@@ -4,6 +4,8 @@ import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -26,6 +28,7 @@ import { useAwsCollection, type AwsColumnDef } from "../components/AwsCollection
 import { ResourceLabel } from "../components/ResourceTable";
 import { AwsConfirmDeleteModal } from "../components/aws/AwsConfirmDeleteModal";
 import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
+import { AwsCreatePage } from "../components/aws/AwsCreatePage";
 import { AwsInfoLink } from "../components/aws/AwsInfoLink";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -374,6 +377,81 @@ export function CodeBuildPage() {
 
   const errors = Object.entries(q.data?.errors ?? {});
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create build project"
+        description="Configure source, build environment, and service role for AWS CodeBuild."
+        service="codebuild"
+        view="projects"
+        iconId="codebuild"
+        submitLabel="Create build project"
+        loading={busy}
+        submitDisabled={!projName.trim() || !roleArn}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreate()}
+      >
+        <Container header={<Header variant="h2">Project configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Project name">
+              <Input value={projName} onChange={({ detail }) => setProjName(detail.value)} placeholder="app-build" />
+            </FormField>
+            <FormField label="Service role">
+              <Select
+                selectedOption={roleArn ? { value: roleArn, label: roleArn } : null}
+                onChange={({ detail }) => setRoleArn(detail.selectedOption.value || "")}
+                options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
+                placeholder="Select IAM role"
+              />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Source &amp; buildspec</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Source provider">
+              <Select
+                selectedOption={{ value: sourceType, label: sourceType }}
+                onChange={({ detail }) => setSourceType(detail.selectedOption.value || "NO_SOURCE")}
+                options={[
+                  { value: "NO_SOURCE", label: "NO_SOURCE (inline buildspec)" },
+                  { value: "CODECOMMIT", label: "CODECOMMIT" },
+                  { value: "S3", label: "S3" },
+                ]}
+              />
+            </FormField>
+            {sourceType === "NO_SOURCE" ? (
+              <FormField label="Buildspec YAML">
+                <Textarea value={buildspec} onChange={({ detail }) => setBuildspec(detail.value)} rows={8} className="aws-code-editor" />
+              </FormField>
+            ) : (
+              <FormField label="Source location">
+                <Input value={sourceLoc} onChange={({ detail }) => setSourceLoc(detail.value)} placeholder="https://git-codecommit.us-east-1.amazonaws.com/v1/repos/app-repo" />
+              </FormField>
+            )}
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Environment</Header>}>
+          <ColumnLayout columns={2}>
+            <FormField label="Environment image">
+              <Input value={image} onChange={({ detail }) => setImage(detail.value)} />
+            </FormField>
+            <FormField label="Compute type">
+              <Select
+                selectedOption={{ value: compute, label: compute }}
+                onChange={({ detail }) => setCompute(detail.selectedOption.value || "BUILD_GENERAL1_SMALL")}
+                options={[
+                  { value: "BUILD_GENERAL1_SMALL", label: "BUILD_GENERAL1_SMALL" },
+                  { value: "BUILD_GENERAL1_MEDIUM", label: "BUILD_GENERAL1_MEDIUM" },
+                  { value: "BUILD_GENERAL1_LARGE", label: "BUILD_GENERAL1_LARGE" },
+                ]}
+              />
+            </FormField>
+          </ColumnLayout>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {q.data?.truncated && <Alert type="warning">Results were truncated (max 25 projects/builds).</Alert>}
@@ -490,69 +568,6 @@ export function CodeBuildPage() {
         />
       )}
 
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create build project"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} disabled={!projName.trim() || !roleArn} onClick={handleCreate}>
-                Create build project
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Project name">
-            <Input value={projName} onChange={({ detail }) => setProjName(detail.value)} placeholder="app-build" />
-          </FormField>
-          <FormField label="Service role">
-            <Select
-              selectedOption={roleArn ? { value: roleArn, label: roleArn } : null}
-              onChange={({ detail }) => setRoleArn(detail.selectedOption.value || "")}
-              options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
-              placeholder="Select IAM role"
-            />
-          </FormField>
-          <FormField label="Source provider">
-            <Select
-              selectedOption={{ value: sourceType, label: sourceType }}
-              onChange={({ detail }) => setSourceType(detail.selectedOption.value || "NO_SOURCE")}
-              options={[
-                { value: "NO_SOURCE", label: "NO_SOURCE (inline buildspec)" },
-                { value: "CODECOMMIT", label: "CODECOMMIT" },
-                { value: "S3", label: "S3" },
-              ]}
-            />
-          </FormField>
-          {sourceType === "NO_SOURCE" ? (
-            <FormField label="Buildspec YAML">
-              <Textarea value={buildspec} onChange={({ detail }) => setBuildspec(detail.value)} rows={6} />
-            </FormField>
-          ) : (
-            <FormField label="Source location">
-              <Input value={sourceLoc} onChange={({ detail }) => setSourceLoc(detail.value)} placeholder="https://git-codecommit.us-east-1.amazonaws.com/v1/repos/app-repo" />
-            </FormField>
-          )}
-          <FormField label="Environment image">
-            <Input value={image} onChange={({ detail }) => setImage(detail.value)} />
-          </FormField>
-          <FormField label="Compute type">
-            <Select
-              selectedOption={{ value: compute, label: compute }}
-              onChange={({ detail }) => setCompute(detail.selectedOption.value || "BUILD_GENERAL1_SMALL")}
-              options={[
-                { value: "BUILD_GENERAL1_SMALL", label: "BUILD_GENERAL1_SMALL" },
-                { value: "BUILD_GENERAL1_MEDIUM", label: "BUILD_GENERAL1_MEDIUM" },
-                { value: "BUILD_GENERAL1_LARGE", label: "BUILD_GENERAL1_LARGE" },
-              ]}
-            />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
     </SpaceBetween>
   );
 }

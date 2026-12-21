@@ -4,6 +4,7 @@ import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -25,6 +26,7 @@ import { useAwsCollection, type AwsColumnDef } from "../components/AwsCollection
 import { ResourceLabel } from "../components/ResourceTable";
 import { AwsConfirmDeleteModal } from "../components/aws/AwsConfirmDeleteModal";
 import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
+import { AwsCreatePage } from "../components/aws/AwsCreatePage";
 import { AwsInfoLink } from "../components/aws/AwsInfoLink";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -458,6 +460,34 @@ export function CodeCommitPage() {
 
   const errors = Object.entries(q.data?.errors ?? {});
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create repository"
+        description="Create a private Git repository hosted in AWS CodeCommit."
+        service="codecommit"
+        view="repositories"
+        iconId="codecommit"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!repoName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreateRepo()}
+      >
+        <Container header={<Header variant="h2">Repository settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Repository name">
+              <Input value={repoName} onChange={({ detail }) => setRepoName(detail.value)} placeholder="app-repo" />
+            </FormField>
+            <FormField label="Description - optional">
+              <Input value={repoDesc} onChange={({ detail }) => setRepoDesc(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {q.data?.truncated && <Alert type="warning">Results were truncated (max 25 repositories).</Alert>}
@@ -539,31 +569,6 @@ export function CodeCommitPage() {
           onConfirm={() => void handleDeleteRepos(deleteModal)}
         />
       )}
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create repository"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} disabled={!repoName.trim()} onClick={handleCreateRepo}>
-                Create
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Repository name">
-            <Input value={repoName} onChange={({ detail }) => setRepoName(detail.value)} placeholder="app-repo" />
-          </FormField>
-          <FormField label="Description">
-            <Input value={repoDesc} onChange={({ detail }) => setRepoDesc(detail.value)} />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
 
       <Modal
         visible={branchOpen}

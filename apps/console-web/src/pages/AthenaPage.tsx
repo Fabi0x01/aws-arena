@@ -30,6 +30,7 @@ import { awsJson, extractXmlAll } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -592,7 +593,7 @@ export function AthenaPage() {
         />
       )}
 
-      {view === "workgroups" && (
+      {view === "workgroups" && !wgOpen && (
         <Table
           {...wgCol.tableProps}
           stickyHeader={false}
@@ -610,6 +611,32 @@ export function AthenaPage() {
             </Header>
           }
         />
+      )}
+
+      {view === "workgroups" && wgOpen && (
+        <AwsCreatePage
+          title="Create workgroup"
+          description="Use workgroups to isolate queries and manage S3 result locations."
+          service="athena"
+          view="workgroups"
+          iconId="athena"
+          submitLabel="Create workgroup"
+          loading={busy}
+          submitDisabled={!wgName.trim()}
+          onCancel={() => setWgOpen(false)}
+          onSubmit={() => void handleCreateWG()}
+        >
+          <Container header={<Header variant="h2">Workgroup details</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="Workgroup name">
+                <Input value={wgName} onChange={({ detail }) => setWgName(detail.value)} placeholder="analytics-wg" />
+              </FormField>
+              <FormField label="Query result S3 location">
+                <Input value={wgOut} onChange={({ detail }) => setWgOut(detail.value)} placeholder="s3://my-bucket/athena-results/" />
+              </FormField>
+            </SpaceBetween>
+          </Container>
+        </AwsCreatePage>
       )}
 
       <Modal
@@ -633,31 +660,6 @@ export function AthenaPage() {
           </FormField>
           <FormField label="Description">
             <Input value={saveDesc} onChange={({ detail }) => setSaveDesc(detail.value)} />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
-
-      <Modal
-        visible={wgOpen}
-        onDismiss={() => setWgOpen(false)}
-        header="Create workgroup"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setWgOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} disabled={!wgName.trim()} onClick={handleCreateWG}>
-                Create workgroup
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Workgroup name">
-            <Input value={wgName} onChange={({ detail }) => setWgName(detail.value)} placeholder="analytics-wg" />
-          </FormField>
-          <FormField label="Query result S3 location">
-            <Input value={wgOut} onChange={({ detail }) => setWgOut(detail.value)} placeholder="s3://my-bucket/athena-results/" />
           </FormField>
         </SpaceBetween>
       </Modal>

@@ -4,6 +4,8 @@ import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -20,6 +22,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -265,6 +268,68 @@ export function OpenSearchPage() {
 
   const errors = Object.entries(q.data?.errors ?? {});
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create domain"
+        description="Deploy a managed OpenSearch domain for search and log analytics."
+        service="opensearch"
+        view="domains"
+        iconId="opensearch"
+        submitLabel="Create domain"
+        loading={busy}
+        submitDisabled={!domName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreate()}
+        summary={
+          <Container header={<Header variant="h2">Domain summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Domain name", value: domName.trim() || "—" },
+                { label: "Engine", value: engine },
+                { label: "Instance type", value: instType },
+                { label: "Instance count", value: instCount },
+                { label: "EBS volume", value: `${ebsSize} GiB` },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Domain configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Domain name">
+              <Input value={domName} onChange={({ detail }) => setDomName(detail.value)} placeholder="logs-search" />
+            </FormField>
+            <FormField label="Engine version">
+              <Select
+                selectedOption={ENGINES.find((e) => e.value === engine) || ENGINES[0]}
+                onChange={({ detail }) => setEngine(detail.selectedOption.value || "OpenSearch_2.11")}
+                options={ENGINES}
+              />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Cluster &amp; storage</Header>}>
+          <ColumnLayout columns={3}>
+            <FormField label="Instance type">
+              <Select
+                selectedOption={INSTANCE_TYPES.find((e) => e.value === instType) || INSTANCE_TYPES[0]}
+                onChange={({ detail }) => setInstType(detail.selectedOption.value || "t3.small.search")}
+                options={INSTANCE_TYPES}
+              />
+            </FormField>
+            <FormField label="Instance count">
+              <Input type="number" value={instCount} onChange={({ detail }) => setInstCount(detail.value)} />
+            </FormField>
+            <FormField label="EBS volume size (GiB)">
+              <Input type="number" value={ebsSize} onChange={({ detail }) => setEbsSize(detail.value)} />
+            </FormField>
+          </ColumnLayout>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Header
@@ -354,48 +419,6 @@ export function OpenSearchPage() {
           }
         }}
       />
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create OpenSearch domain"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} disabled={!domName.trim()} onClick={handleCreate}>
-                Create domain
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Domain name">
-            <Input value={domName} onChange={({ detail }) => setDomName(detail.value)} placeholder="logs-search" />
-          </FormField>
-          <FormField label="Engine version">
-            <Select
-              selectedOption={ENGINES.find((e) => e.value === engine) || ENGINES[0]}
-              onChange={({ detail }) => setEngine(detail.selectedOption.value || "OpenSearch_2.11")}
-              options={ENGINES}
-            />
-          </FormField>
-          <FormField label="Instance type">
-            <Select
-              selectedOption={INSTANCE_TYPES.find((e) => e.value === instType) || INSTANCE_TYPES[0]}
-              onChange={({ detail }) => setInstType(detail.selectedOption.value || "t3.small.search")}
-              options={INSTANCE_TYPES}
-            />
-          </FormField>
-          <FormField label="Instance count">
-            <Input type="number" value={instCount} onChange={({ detail }) => setInstCount(detail.value)} />
-          </FormField>
-          <FormField label="EBS volume size (GiB)">
-            <Input type="number" value={ebsSize} onChange={({ detail }) => setEbsSize(detail.value)} />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
 
       <Modal
         visible={editOpen}

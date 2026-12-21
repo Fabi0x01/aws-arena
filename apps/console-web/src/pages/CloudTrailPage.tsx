@@ -6,6 +6,7 @@ import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -28,6 +29,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -365,6 +367,54 @@ export function CloudTrailPage() {
   }, [selectedTrail, view, trailDetailQ.data, trailDetailQ.isLoading, trailDetailQ.isError, trailDetailQ.error, selRW, selMgmt, busy, activeRegion, panelOpenNonce]);
 
   if (view === "trails") {
+    if (trailOpen) {
+      return (
+        <AwsCreatePage
+          title="Create trail"
+          description="Record AWS API activity and deliver log files to an Amazon S3 bucket."
+          service="cloudtrail"
+          view="trails"
+          iconId="cloudtrail"
+          submitLabel="Create"
+          loading={busy}
+          submitDisabled={!trailName.trim() || !s3Bucket.trim()}
+          onCancel={() => setTrailOpen(false)}
+          onSubmit={() =>
+            void run("Created trail", async () => {
+              await awsJson(
+                "cloudtrail",
+                "CloudTrail_20131101",
+                "CreateTrail",
+                { Name: trailName.trim(), S3BucketName: s3Bucket.trim(), IsMultiRegionTrail: multiRegion, EnableLogFileValidation: logValidation },
+                "1.1",
+                activeRegion,
+              );
+              setTrailOpen(false);
+            })
+          }
+        >
+          <Alert type="info">
+            The target S3 bucket must have a bucket policy granting <code>cloudtrail.amazonaws.com</code> <code>s3:GetBucketAcl</code> and <code>s3:PutObject</code>.
+          </Alert>
+          <Container header={<Header variant="h2">Trail attributes</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="Trail name">
+                <Input value={trailName} onChange={({ detail }) => setTrailName(detail.value)} />
+              </FormField>
+              <FormField label="S3 bucket name">
+                <Input value={s3Bucket} onChange={({ detail }) => setS3Bucket(detail.value)} placeholder="audit-logs-bucket" />
+              </FormField>
+              <Checkbox checked={multiRegion} onChange={({ detail }) => setMultiRegion(detail.checked)}>
+                Multi-region trail
+              </Checkbox>
+              <Checkbox checked={logValidation} onChange={({ detail }) => setLogValidation(detail.checked)}>
+                Enable log file validation
+              </Checkbox>
+            </SpaceBetween>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
     return (
       <SpaceBetween size="l">
         {trailsQ.isError && <Alert type="error">{String(trailsQ.error)}</Alert>}
@@ -418,20 +468,6 @@ export function CloudTrailPage() {
             </Header>
           }
         />
-        <Modal
-          visible={trailOpen}
-          onDismiss={() => setTrailOpen(false)}
-          header="Create trail"
-          footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setTrailOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!trailName.trim() || !s3Bucket.trim()} onClick={() => run("Created trail", async () => { await awsJson("cloudtrail", "CloudTrail_20131101", "CreateTrail", { Name: trailName.trim(), S3BucketName: s3Bucket.trim(), IsMultiRegionTrail: multiRegion, EnableLogFileValidation: logValidation }, "1.1", activeRegion); setTrailOpen(false); })}>Create</Button></SpaceBetween></Box>}
-        >
-          <SpaceBetween size="m">
-            <Alert type="info">The target S3 bucket must have a bucket policy granting <code>cloudtrail.amazonaws.com</code> <code>s3:GetBucketAcl</code> and <code>s3:PutObject</code>.</Alert>
-            <FormField label="Trail name"><Input value={trailName} onChange={({ detail }) => setTrailName(detail.value)} /></FormField>
-            <FormField label="S3 bucket name"><Input value={s3Bucket} onChange={({ detail }) => setS3Bucket(detail.value)} placeholder="audit-logs-bucket" /></FormField>
-            <Checkbox checked={multiRegion} onChange={({ detail }) => setMultiRegion(detail.checked)}>Multi-region trail</Checkbox>
-            <Checkbox checked={logValidation} onChange={({ detail }) => setLogValidation(detail.checked)}>Enable log file validation</Checkbox>
-          </SpaceBetween>
-        </Modal>
         <Modal
           visible={editTrailOpen}
           onDismiss={() => setEditTrailOpen(false)}

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -11,11 +12,13 @@ import Modal from "@cloudscape-design/components/modal";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
+import Tiles from "@cloudscape-design/components/tiles";
 import { awsJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { useAwsCollection, type AwsColumnDef } from "../components/AwsCollection";
 import { AwsConfirmDeleteModal } from "../components/aws/AwsConfirmDeleteModal";
 import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
+import { AwsCreatePage } from "../components/aws/AwsCreatePage";
 import { AwsInfoLink } from "../components/aws/AwsInfoLink";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -228,6 +231,43 @@ export function CodeDeployPage() {
 
   const activeErr = view === "applications" ? appsQ.error : depsQ.error;
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create application"
+        description="Configure an AWS CodeDeploy application and target compute platform."
+        service="codedeploy"
+        view="applications"
+        iconId="codedeploy"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!appName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreate()}
+      >
+        <Container header={<Header variant="h2">Application configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Application name">
+              <Input value={appName} onChange={({ detail }) => setAppName(detail.value)} placeholder="web-app" />
+            </FormField>
+            <FormField label="Compute platform">
+              <Tiles
+                value={platform}
+                onChange={({ detail }) => setPlatform(detail.value || "Server")}
+                columns={3}
+                items={[
+                  { value: "Server", label: "EC2 / On-premises", description: "Deploy to server instances." },
+                  { value: "Lambda", label: "AWS Lambda", description: "Blue/green or canary Lambda aliases." },
+                  { value: "ECS", label: "Amazon ECS", description: "Blue/green ECS service deployments." },
+                ]}
+              />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {activeErr && <AccessDeniedAlert error={activeErr} />}
@@ -289,36 +329,6 @@ export function CodeDeployPage() {
             </Header>
           }
         />
-      )}
-
-      {createOpen && (
-        <Modal
-          visible
-          onDismiss={() => setCreateOpen(false)}
-          header="Create CodeDeploy application"
-          closeAriaLabel="Close modal"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!appName.trim()} onClick={() => void handleCreate()}>Create</Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Application name">
-              <Input value={appName} onChange={({ detail }) => setAppName(detail.value)} placeholder="web-app" />
-            </FormField>
-            <FormField label="Compute platform">
-              <Select
-                selectedOption={COMPUTE_PLATFORMS.find((p) => p.value === platform) ?? COMPUTE_PLATFORMS[0]}
-                onChange={({ detail }) => setPlatform(detail.selectedOption.value || "Server")}
-                options={COMPUTE_PLATFORMS}
-              />
-            </FormField>
-          </SpaceBetween>
-        </Modal>
       )}
 
       {deleteModal !== null && (

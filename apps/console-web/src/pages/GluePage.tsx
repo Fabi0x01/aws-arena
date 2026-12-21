@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -26,6 +27,7 @@ import { awsJson } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -395,6 +397,150 @@ export function GluePage() {
     }
   };
 
+  if (dbOpen) {
+    return (
+      <AwsCreatePage
+        title="Create database"
+        description="Create a logical database in the AWS Glue Data Catalog."
+        service="glue"
+        view="databases"
+        iconId="glue"
+        submitLabel="Create database"
+        loading={busy}
+        submitDisabled={!dbName.trim()}
+        onCancel={() => setDbOpen(false)}
+        onSubmit={() => void handleCreateDb()}
+      >
+        <Container header={<Header variant="h2">Database details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Database name">
+              <Input value={dbName} onChange={({ detail }) => setDbName(detail.value)} placeholder="analytics_db" />
+            </FormField>
+            <FormField label="Description">
+              <Input value={dbDesc} onChange={({ detail }) => setDbDesc(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+  if (tblOpen) {
+    return (
+      <AwsCreatePage
+        title="Create table"
+        description="Define table metadata, schema columns, and S3 storage location."
+        service="glue"
+        view="tables"
+        iconId="glue"
+        submitLabel="Create table"
+        loading={busy}
+        submitDisabled={!tblDb.trim() || !tblName.trim()}
+        onCancel={() => setTblOpen(false)}
+        onSubmit={() => void handleCreateTable()}
+      >
+        <Container header={<Header variant="h2">Table properties</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Database">
+              <Select
+                selectedOption={tblDb ? { value: tblDb, label: tblDb } : null}
+                onChange={({ detail }) => setTblDb(detail.selectedOption.value || "")}
+                options={databases.map((d) => ({ value: d.Name, label: d.Name }))}
+                placeholder="Select database"
+              />
+            </FormField>
+            <FormField label="Table name">
+              <Input value={tblName} onChange={({ detail }) => setTblName(detail.value)} placeholder="events" />
+            </FormField>
+            <FormField label="S3 location">
+              <Input value={tblLoc} onChange={({ detail }) => setTblLoc(detail.value)} placeholder="s3://my-bucket/events/" />
+            </FormField>
+            <FormField label="Columns (name:type comma-separated or JSON array)">
+              <Textarea value={tblCols} onChange={({ detail }) => setTblCols(detail.value)} rows={4} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+  if (crwOpen) {
+    return (
+      <AwsCreatePage
+        title="Create crawler"
+        description="Configure a Glue crawler to infer schemas and populate the Data Catalog."
+        service="glue"
+        view="crawlers"
+        iconId="glue"
+        submitLabel="Create crawler"
+        loading={busy}
+        submitDisabled={!crwName.trim() || !crwRole || !crwDb || !crwPath.trim()}
+        onCancel={() => setCrwOpen(false)}
+        onSubmit={() => void handleCreateCrawler()}
+      >
+        <Container header={<Header variant="h2">Crawler configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Crawler name">
+              <Input value={crwName} onChange={({ detail }) => setCrwName(detail.value)} placeholder="events-crawler" />
+            </FormField>
+            <FormField label="IAM role">
+              <Select
+                selectedOption={crwRole ? { value: crwRole, label: crwRole } : null}
+                onChange={({ detail }) => setCrwRole(detail.selectedOption.value || "")}
+                options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
+                placeholder="Select IAM role"
+              />
+            </FormField>
+            <FormField label="Target database">
+              <Select
+                selectedOption={crwDb ? { value: crwDb, label: crwDb } : null}
+                onChange={({ detail }) => setCrwDb(detail.selectedOption.value || "")}
+                options={databases.map((d) => ({ value: d.Name, label: d.Name }))}
+                placeholder="Select database"
+              />
+            </FormField>
+            <FormField label="S3 target path">
+              <Input value={crwPath} onChange={({ detail }) => setCrwPath(detail.value)} placeholder="s3://my-bucket/events/" />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+  if (jobOpen) {
+    return (
+      <AwsCreatePage
+        title="Create ETL job"
+        description="Configure an AWS Glue Spark or Python ETL job."
+        service="glue"
+        view="jobs"
+        iconId="glue"
+        submitLabel="Create job"
+        loading={busy}
+        submitDisabled={!jobName.trim() || !jobRole || !jobScript.trim()}
+        onCancel={() => setJobOpen(false)}
+        onSubmit={() => void handleCreateJob()}
+      >
+        <Container header={<Header variant="h2">Job details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Job name">
+              <Input value={jobName} onChange={({ detail }) => setJobName(detail.value)} placeholder="etl-job" />
+            </FormField>
+            <FormField label="IAM role">
+              <Select
+                selectedOption={jobRole ? { value: jobRole, label: jobRole } : null}
+                onChange={({ detail }) => setJobRole(detail.selectedOption.value || "")}
+                options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
+                placeholder="Select IAM role"
+              />
+            </FormField>
+            <FormField label="Script location (S3)">
+              <Input value={jobScript} onChange={({ detail }) => setJobScript(detail.value)} placeholder="s3://my-bucket/job.py" />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Header
@@ -488,159 +634,6 @@ export function GluePage() {
         />
       )}
 
-      {/* Create Database Modal */}
-      <Modal
-        visible={dbOpen}
-        onDismiss={() => setDbOpen(false)}
-        header="Create database"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setDbOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} disabled={!dbName.trim()} onClick={handleCreateDb}>
-                Create database
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Database name">
-            <Input value={dbName} onChange={({ detail }) => setDbName(detail.value)} placeholder="analytics_db" />
-          </FormField>
-          <FormField label="Description">
-            <Input value={dbDesc} onChange={({ detail }) => setDbDesc(detail.value)} />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
-
-      {/* Create Table Modal */}
-      <Modal
-        visible={tblOpen}
-        onDismiss={() => setTblOpen(false)}
-        header="Create table"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setTblOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                disabled={!tblDb.trim() || !tblName.trim()}
-                onClick={handleCreateTable}
-              >
-                Create table
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Database">
-            <Select
-              selectedOption={tblDb ? { value: tblDb, label: tblDb } : null}
-              onChange={({ detail }) => setTblDb(detail.selectedOption.value || "")}
-              options={databases.map((d) => ({ value: d.Name, label: d.Name }))}
-              placeholder="Select database"
-            />
-          </FormField>
-          <FormField label="Table name">
-            <Input value={tblName} onChange={({ detail }) => setTblName(detail.value)} placeholder="events" />
-          </FormField>
-          <FormField label="S3 location">
-            <Input value={tblLoc} onChange={({ detail }) => setTblLoc(detail.value)} placeholder="s3://my-bucket/events/" />
-          </FormField>
-          <FormField label="Columns (name:type comma-separated or JSON array)">
-            <Textarea value={tblCols} onChange={({ detail }) => setTblCols(detail.value)} rows={3} />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
-
-      {/* Create Crawler Modal */}
-      <Modal
-        visible={crwOpen}
-        onDismiss={() => setCrwOpen(false)}
-        header="Create crawler"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setCrwOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                disabled={!crwName.trim() || !crwRole || !crwDb || !crwPath.trim()}
-                onClick={handleCreateCrawler}
-              >
-                Create crawler
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Crawler name">
-            <Input value={crwName} onChange={({ detail }) => setCrwName(detail.value)} placeholder="events-crawler" />
-          </FormField>
-          <FormField label="IAM role">
-            <Select
-              selectedOption={crwRole ? { value: crwRole, label: crwRole } : null}
-              onChange={({ detail }) => setCrwRole(detail.selectedOption.value || "")}
-              options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
-              placeholder="Select IAM role"
-            />
-          </FormField>
-          <FormField label="Target database">
-            <Select
-              selectedOption={crwDb ? { value: crwDb, label: crwDb } : null}
-              onChange={({ detail }) => setCrwDb(detail.selectedOption.value || "")}
-              options={databases.map((d) => ({ value: d.Name, label: d.Name }))}
-              placeholder="Select database"
-            />
-          </FormField>
-          <FormField label="S3 target path">
-            <Input value={crwPath} onChange={({ detail }) => setCrwPath(detail.value)} placeholder="s3://my-bucket/events/" />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
-
-      {/* Create Job Modal */}
-      <Modal
-        visible={jobOpen}
-        onDismiss={() => setJobOpen(false)}
-        header="Create ETL job"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setJobOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                disabled={!jobName.trim() || !jobRole || !jobScript.trim()}
-                onClick={handleCreateJob}
-              >
-                Create job
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Job name">
-            <Input value={jobName} onChange={({ detail }) => setJobName(detail.value)} placeholder="etl-job" />
-          </FormField>
-          <FormField label="IAM role">
-            <Select
-              selectedOption={jobRole ? { value: jobRole, label: jobRole } : null}
-              onChange={({ detail }) => setJobRole(detail.selectedOption.value || "")}
-              options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
-              placeholder="Select IAM role"
-            />
-          </FormField>
-          <FormField label="Script location (S3)">
-            <Input value={jobScript} onChange={({ detail }) => setJobScript(detail.value)} placeholder="s3://my-bucket/job.py" />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
     </SpaceBetween>
   );
 }

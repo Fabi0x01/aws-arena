@@ -16,6 +16,7 @@ import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
+import Tiles from "@cloudscape-design/components/tiles";
 import { apiGet, fetchOpsOverview } from "../api";
 import {
   colorBackgroundCellShaded,
@@ -27,6 +28,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -437,6 +439,50 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
   }
 
   if (view === "parameter-store") {
+    if (createOpen) {
+      return (
+        <AwsCreatePage
+          title="Create parameter"
+          description="Store hierarchical configuration data and encrypted secrets in Parameter Store."
+          service="ssm"
+          view="parameter-store"
+          iconId="ssm"
+          submitLabel="Create parameter"
+          loading={busy}
+          submitDisabled={!pName.trim()}
+          onCancel={() => setCreateOpen(false)}
+          onSubmit={() =>
+            void run("Saved parameter", async () => {
+              await awsJson("ssm", "AmazonSSM", "PutParameter", { Name: pName.trim(), Type: pType, Value: pVal, Overwrite: true }, "1.1", activeRegion);
+              setCreateOpen(false);
+            })
+          }
+        >
+          <Container header={<Header variant="h2">Parameter details</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="Name" description="e.g. /app/prod/db-url">
+                <Input value={pName} onChange={({ detail }) => setPName(detail.value)} />
+              </FormField>
+              <FormField label="Type">
+                <Tiles
+                  value={pType}
+                  onChange={({ detail }) => setPType(detail.value || "String")}
+                  columns={3}
+                  items={[
+                    { value: "String", label: "String", description: "Plain text value." },
+                    { value: "StringList", label: "StringList", description: "Comma-separated values." },
+                    { value: "SecureString", label: "SecureString", description: "Encrypted with AWS KMS." },
+                  ]}
+                />
+              </FormField>
+              <FormField label="Value">
+                <Textarea rows={4} value={pVal} onChange={({ detail }) => setPVal(detail.value)} />
+              </FormField>
+            </SpaceBetween>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
     return (
       <SpaceBetween size="l">
         <Table<ParamRow>
@@ -474,18 +520,6 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
             </Header>
           }
         />
-        <Modal
-          visible={createOpen}
-          onDismiss={() => setCreateOpen(false)}
-          header="Create parameter"
-          footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setCreateOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Saved parameter", async () => { await awsJson("ssm", "AmazonSSM", "PutParameter", { Name: pName.trim(), Type: pType, Value: pVal, Overwrite: true }, "1.1", activeRegion); setCreateOpen(false); })}>Create parameter</Button></SpaceBetween></Box>}
-        >
-          <SpaceBetween size="m">
-            <FormField label="Name"><Input value={pName} onChange={({ detail }) => setPName(detail.value)} /></FormField>
-            <FormField label="Type"><Select selectedOption={{ value: pType, label: pType }} onChange={({ detail }) => setPType(detail.selectedOption.value || "String")} options={[{ value: "String", label: "String" }, { value: "SecureString", label: "SecureString" }, { value: "StringList", label: "StringList" }]} /></FormField>
-            <FormField label="Value"><Textarea rows={3} value={pVal} onChange={({ detail }) => setPVal(detail.value)} /></FormField>
-          </SpaceBetween>
-        </Modal>
         <AwsConfirmDeleteModal
           visible={deleteParamsModal !== null}
           title={`Delete parameter${(deleteParamsModal?.length ?? 0) === 1 ? "" : "s"}`}

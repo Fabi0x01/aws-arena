@@ -4,6 +4,7 @@ import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -26,6 +27,7 @@ import { awsJson, base64ToUtf8, utf8ToBase64 } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -164,6 +166,61 @@ function FirehoseView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedName, fhQ.data, payload, busy, activeRegion]);
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create Firehose delivery stream"
+        description="Deliver streaming data directly into an Amazon S3 bucket."
+        service="kinesis"
+        view="firehose"
+        iconId="kinesis"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!dsName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          void run("Created Firehose stream", async () => {
+            await awsJson(
+              "firehose",
+              "Firehose_20150804",
+              "CreateDeliveryStream",
+              {
+                DeliveryStreamName: dsName.trim(),
+                DeliveryStreamType: "DirectPut",
+                S3DestinationConfiguration: { BucketARN: `arn:aws:s3:::${bucketName}`, RoleARN: roleArn },
+              },
+              "1.1",
+              activeRegion,
+            );
+            setCreateOpen(false);
+          })
+        }
+      >
+        <Container header={<Header variant="h2">Delivery stream settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Delivery stream name">
+              <Input value={dsName} onChange={({ detail }) => setDsName(detail.value)} placeholder="logs-to-s3" />
+            </FormField>
+            <FormField label="Destination S3 bucket">
+              <Select
+                selectedOption={bucketName ? { value: bucketName, label: bucketName } : null}
+                onChange={({ detail }) => setBucketName(detail.selectedOption.value || "")}
+                options={buckets.map((b) => ({ value: b.name, label: b.name }))}
+              />
+            </FormField>
+            <FormField label="Delivery IAM role">
+              <Select
+                selectedOption={roleArn ? { value: roleArn, label: roleArn } : null}
+                onChange={({ detail }) => setRoleArn(detail.selectedOption.value || "")}
+                options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
+              />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table<FhRow>
@@ -225,62 +282,6 @@ function FirehoseView() {
         }}
       />
 
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create Firehose delivery stream"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() =>
-                  run("Created Firehose stream", async () => {
-                    await awsJson(
-                      "firehose",
-                      "Firehose_20150804",
-                      "CreateDeliveryStream",
-                      {
-                        DeliveryStreamName: dsName.trim(),
-                        DeliveryStreamType: "DirectPut",
-                        S3DestinationConfiguration: {
-                          BucketARN: `arn:aws:s3:::${bucketName}`,
-                          RoleARN: roleArn,
-                        },
-                      },
-                      "1.1",
-                      activeRegion,
-                    );
-                    setCreateOpen(false);
-                  })
-                }
-              >
-                Create
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Delivery stream name"><Input value={dsName} onChange={({ detail }) => setDsName(detail.value)} placeholder="logs-to-s3" /></FormField>
-          <FormField label="Destination S3 bucket">
-            <Select
-              selectedOption={bucketName ? { value: bucketName, label: bucketName } : null}
-              onChange={({ detail }) => setBucketName(detail.selectedOption.value || "")}
-              options={buckets.map((b) => ({ value: b.name, label: b.name }))}
-            />
-          </FormField>
-          <FormField label="Delivery IAM role">
-            <Select
-              selectedOption={roleArn ? { value: roleArn, label: roleArn } : null}
-              onChange={({ detail }) => setRoleArn(detail.selectedOption.value || "")}
-              options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
-            />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
     </SpaceBetween>
   );
 }
@@ -607,6 +608,39 @@ function DataStreamsView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedName, selectedExists, panelTab, streams, detailQ.data, detailQ.isLoading, targetShards, partKey, recData, batchData, records, tagKey, tagVal, busy, activeRegion]);
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create data stream"
+        description="Provision an Amazon Kinesis data stream for real-time ingestion."
+        service="kinesis"
+        view="streams"
+        iconId="kinesis"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!streamName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          void run("Created Kinesis stream", async () => {
+            await awsJson("kinesis", "Kinesis_20131202", "CreateStream", { StreamName: streamName.trim(), ShardCount: Number(shardCount || 1) }, "1.1", activeRegion);
+            setCreateOpen(false);
+          })
+        }
+      >
+        <Container header={<Header variant="h2">Data stream configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Stream name">
+              <Input value={streamName} onChange={({ detail }) => setStreamName(detail.value)} placeholder="events-stream" />
+            </FormField>
+            <FormField label="Shard count">
+              <Input value={shardCount} onChange={({ detail }) => setShardCount(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table<{ name: string }>
@@ -659,17 +693,6 @@ function DataStreamsView({
         }}
       />
 
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create data stream"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setCreateOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created Kinesis stream", async () => { await awsJson("kinesis", "Kinesis_20131202", "CreateStream", { StreamName: streamName.trim(), ShardCount: Number(shardCount || 1) }, "1.1", activeRegion); setCreateOpen(false); })}>Create</Button></SpaceBetween></Box>}
-      >
-        <SpaceBetween size="m">
-          <FormField label="Stream name"><Input value={streamName} onChange={({ detail }) => setStreamName(detail.value)} placeholder="events-stream" /></FormField>
-          <FormField label="Shard count"><Input value={shardCount} onChange={({ detail }) => setShardCount(detail.value)} /></FormField>
-        </SpaceBetween>
-      </Modal>
     </SpaceBetween>
   );
 }

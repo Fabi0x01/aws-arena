@@ -35,6 +35,7 @@ import { MetricLineChart } from "../components/MetricLineChart";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -638,6 +639,82 @@ export function CloudWatchPage() {
   }
 
   if (view === "alarms") {
+    if (alarmOpen) {
+      return (
+        <AwsCreatePage
+          title="Create metric alarm"
+          description="Monitor a CloudWatch metric and alert when it breaches a threshold."
+          service="cloudwatch"
+          view="alarms"
+          iconId="cloudwatch"
+          submitLabel="Create alarm"
+          loading={busy}
+          submitDisabled={!aName.trim() || !aNs.trim() || !aMetric.trim()}
+          onCancel={() => setAlarmOpen(false)}
+          onSubmit={() => {
+            const thr = Number(aThresh.trim());
+            if (aThresh.trim() === "" || !Number.isFinite(thr)) {
+              notifyError("Invalid threshold", "Threshold must be a finite number.");
+              return;
+            }
+            void run(`Created alarm ${aName.trim()}`, async () => {
+              await awsCloudWatchJson(
+                "PutMetricAlarm",
+                {
+                  AlarmName: aName.trim(),
+                  Namespace: aNs.trim(),
+                  MetricName: aMetric.trim(),
+                  Statistic: aStat,
+                  Period: 60,
+                  EvaluationPeriods: 1,
+                  Threshold: thr,
+                  ComparisonOperator: aComp,
+                },
+                activeRegion,
+              );
+              setAlarmOpen(false);
+            });
+          }}
+        >
+          <Container header={<Header variant="h2">Specify metric</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="Alarm name">
+                <Input value={aName} onChange={({ detail }) => setAName(detail.value)} />
+              </FormField>
+              <ColumnLayout columns={2}>
+                <FormField label="Namespace">
+                  <Input value={aNs} onChange={({ detail }) => setANs(detail.value)} />
+                </FormField>
+                <FormField label="Metric name">
+                  <Input value={aMetric} onChange={({ detail }) => setAMetric(detail.value)} />
+                </FormField>
+              </ColumnLayout>
+            </SpaceBetween>
+          </Container>
+          <Container header={<Header variant="h2">Conditions</Header>}>
+            <ColumnLayout columns={3}>
+              <FormField label="Statistic">
+                <Select
+                  selectedOption={{ label: aStat, value: aStat }}
+                  onChange={({ detail }) => setAStat(detail.selectedOption.value || "Average")}
+                  options={["Average", "Maximum", "Minimum", "Sum", "SampleCount"].map((s) => ({ label: s, value: s }))}
+                />
+              </FormField>
+              <FormField label="Comparison">
+                <Select
+                  selectedOption={{ label: aComp, value: aComp }}
+                  onChange={({ detail }) => setAComp(detail.selectedOption.value || "GreaterThanThreshold")}
+                  options={["GreaterThanThreshold", "GreaterThanOrEqualToThreshold", "LessThanThreshold", "LessThanOrEqualToThreshold"].map((s) => ({ label: s, value: s }))}
+                />
+              </FormField>
+              <FormField label="Threshold">
+                <Input value={aThresh} onChange={({ detail }) => setAThresh(detail.value)} />
+              </FormField>
+            </ColumnLayout>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
     return (
       <SpaceBetween size="l">
         <Table<CWAlarm>
@@ -694,79 +771,43 @@ export function CloudWatchPage() {
           }}
         />
         {errorBanner}
-        <Modal
-          visible={alarmOpen}
-          onDismiss={() => setAlarmOpen(false)}
-          header="Create metric alarm"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button onClick={() => setAlarmOpen(false)}>Cancel</Button>
-                <Button
-                  variant="primary"
-                  loading={busy}
-                  disabled={!aName.trim() || !aNs.trim() || !aMetric.trim()}
-                  onClick={() => {
-                    const thr = Number(aThresh.trim());
-                    if (aThresh.trim() === "" || !Number.isFinite(thr)) {
-                      notifyError("Invalid threshold", "Threshold must be a finite number.");
-                      return;
-                    }
-                    void run(`Created alarm ${aName.trim()}`, async () => {
-                      await awsCloudWatchJson(
-                        "PutMetricAlarm",
-                        {
-                          AlarmName: aName.trim(),
-                          Namespace: aNs.trim(),
-                          MetricName: aMetric.trim(),
-                          Statistic: aStat,
-                          Period: 60,
-                          EvaluationPeriods: 1,
-                          Threshold: thr,
-                          ComparisonOperator: aComp,
-                        },
-                        activeRegion,
-                      );
-                      setAlarmOpen(false);
-                    });
-                  }}
-                >
-                  Create alarm
-                </Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Alarm name"><Input value={aName} onChange={({ detail }) => setAName(detail.value)} /></FormField>
-            <ColumnLayout columns={2}>
-              <FormField label="Namespace"><Input value={aNs} onChange={({ detail }) => setANs(detail.value)} /></FormField>
-              <FormField label="Metric name"><Input value={aMetric} onChange={({ detail }) => setAMetric(detail.value)} /></FormField>
-            </ColumnLayout>
-            <ColumnLayout columns={3}>
-              <FormField label="Statistic">
-                <Select
-                  selectedOption={{ label: aStat, value: aStat }}
-                  onChange={({ detail }) => setAStat(detail.selectedOption.value || "Average")}
-                  options={["Average", "Maximum", "Minimum", "Sum", "SampleCount"].map((s) => ({ label: s, value: s }))}
-                />
-              </FormField>
-              <FormField label="Comparison">
-                <Select
-                  selectedOption={{ label: aComp, value: aComp }}
-                  onChange={({ detail }) => setAComp(detail.selectedOption.value || "GreaterThanThreshold")}
-                  options={["GreaterThanThreshold", "GreaterThanOrEqualToThreshold", "LessThanThreshold", "LessThanOrEqualToThreshold"].map((s) => ({ label: s, value: s }))}
-                />
-              </FormField>
-              <FormField label="Threshold"><Input value={aThresh} onChange={({ detail }) => setAThresh(detail.value)} /></FormField>
-            </ColumnLayout>
-          </SpaceBetween>
-        </Modal>
       </SpaceBetween>
     );
   }
 
   if (view === "dashboards") {
+    if (dashOpen) {
+      return (
+        <AwsCreatePage
+          title="Create dashboard"
+          description="Create a customizable CloudWatch dashboard defined by JSON widgets."
+          service="cloudwatch"
+          view="dashboards"
+          iconId="cloudwatch"
+          submitLabel="Save dashboard"
+          loading={busy}
+          submitDisabled={!dashName.trim()}
+          onCancel={() => setDashOpen(false)}
+          onSubmit={() =>
+            void run(`Saved dashboard ${dashName.trim()}`, async () => {
+              await awsCloudWatchJson("PutDashboard", { DashboardName: dashName.trim(), DashboardBody: dashBody }, activeRegion);
+              setDashOpen(false);
+            })
+          }
+        >
+          <Container header={<Header variant="h2">Dashboard details</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="Dashboard name">
+                <Input value={dashName} onChange={({ detail }) => setDashName(detail.value)} />
+              </FormField>
+              <FormField label="Dashboard body (JSON)">
+                <Textarea rows={14} className="aws-code-editor" value={dashBody} onChange={({ detail }) => setDashBody(detail.value)} />
+              </FormField>
+            </SpaceBetween>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
     return (
       <SpaceBetween size="l">
         <Table<CWDashboardEntry>
@@ -854,37 +895,6 @@ export function CloudWatchPage() {
             )}
           </Container>
         )}
-        <Modal
-          visible={dashOpen}
-          onDismiss={() => setDashOpen(false)}
-          header="Create dashboard"
-          size="large"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button onClick={() => setDashOpen(false)}>Cancel</Button>
-                <Button
-                  variant="primary"
-                  loading={busy}
-                  disabled={!dashName.trim()}
-                  onClick={() =>
-                    run(`Saved dashboard ${dashName.trim()}`, async () => {
-                      await awsCloudWatchJson("PutDashboard", { DashboardName: dashName.trim(), DashboardBody: dashBody }, activeRegion);
-                      setDashOpen(false);
-                    })
-                  }
-                >
-                  Save dashboard
-                </Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Dashboard name"><Input value={dashName} onChange={({ detail }) => setDashName(detail.value)} /></FormField>
-            <FormField label="Dashboard body (JSON)"><Textarea rows={10} value={dashBody} onChange={({ detail }) => setDashBody(detail.value)} /></FormField>
-          </SpaceBetween>
-        </Modal>
       </SpaceBetween>
     );
   }

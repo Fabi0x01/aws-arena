@@ -4,6 +4,7 @@ import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -17,6 +18,7 @@ import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -193,6 +195,37 @@ export function ResourceGroupsPage() {
 
   const activeErr = view === "groups" ? groupsQ.error : tagsQ.error;
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create tag-based resource group"
+        description="Group AWS resources across services by tag key and value."
+        service="resource-groups"
+        view="groups"
+        iconId="resource-groups"
+        submitLabel="Create group"
+        loading={busy}
+        submitDisabled={!gName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreateGroup()}
+      >
+        <Container header={<Header variant="h2">Grouping criteria &amp; details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Group name">
+              <Input value={gName} onChange={({ detail }) => setGName(detail.value)} placeholder="prod-workloads" />
+            </FormField>
+            <FormField label="Tag key">
+              <Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} />
+            </FormField>
+            <FormField label="Tag value">
+              <Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {activeErr && <AccessDeniedAlert error={activeErr} />}
@@ -249,28 +282,6 @@ export function ResourceGroupsPage() {
             </Header>
           }
         />
-      )}
-
-      {createOpen && (
-        <Modal
-          visible
-          onDismiss={() => setCreateOpen(false)}
-          header="Create tag-based resource group"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!gName.trim()} onClick={() => void handleCreateGroup()}>Create group</Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Group name"><Input value={gName} onChange={({ detail }) => setGName(detail.value)} placeholder="prod-workloads" /></FormField>
-            <FormField label="Tag key"><Input value={tagKey} onChange={({ detail }) => setTagKey(detail.value)} /></FormField>
-            <FormField label="Tag value"><Input value={tagVal} onChange={({ detail }) => setTagVal(detail.value)} /></FormField>
-          </SpaceBetween>
-        </Modal>
       )}
 
       <AwsConfirmDeleteModal

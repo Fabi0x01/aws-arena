@@ -16,6 +16,7 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
+import Wizard from "@cloudscape-design/components/wizard";
 import {
   apiGet,
   fetchCodeBuildOverview,
@@ -79,6 +80,7 @@ export function CodePipelinePage() {
   const [sourceKey, setSourceKey] = useState("app.zip");
   const [buildProj, setBuildProj] = useState("");
   const [busy, setBusy] = useState(false);
+  const [createStep, setCreateStep] = useState(0);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["codepipeline-overview"] });
 
@@ -371,6 +373,107 @@ export function CodePipelinePage() {
 
   const errors = Object.entries(q.data?.errors ?? {});
 
+  if (createOpen) {
+    return (
+      <Wizard
+        activeStepIndex={createStep}
+        onNavigate={({ detail }) => setCreateStep(detail.requestedStepIndex)}
+        onCancel={() => { setCreateOpen(false); setCreateStep(0); }}
+        onSubmit={() => { setCreateStep(0); void handleCreate(); }}
+        isLoadingNextStep={busy}
+        submitButtonText="Create pipeline"
+        i18nStrings={{
+          stepNumberLabel: (n) => `Step ${n}`,
+          collapsedStepsLabel: (n, total) => `Step ${n} of ${total}`,
+          cancelButton: "Cancel",
+          previousButton: "Previous",
+          nextButton: "Next",
+          submitButton: "Create pipeline",
+          optional: "optional",
+        }}
+        steps={[
+          {
+            title: "Choose pipeline settings",
+            description: "Configure pipeline name, IAM service role, and artifact store.",
+            content: (
+              <Container header={<Header variant="h2">Pipeline settings</Header>}>
+                <SpaceBetween size="m">
+                  <FormField label="Pipeline name">
+                    <Input value={pipeName} onChange={({ detail }) => setPipeName(detail.value)} placeholder="app-pipe" />
+                  </FormField>
+                  <FormField label="Service role">
+                    <Select
+                      selectedOption={roleArn ? { value: roleArn, label: roleArn } : null}
+                      onChange={({ detail }) => setRoleArn(detail.selectedOption.value || "")}
+                      options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
+                      placeholder="Select IAM role"
+                    />
+                  </FormField>
+                  <FormField label="Artifact store S3 bucket">
+                    <Select
+                      selectedOption={artifactBucket ? { value: artifactBucket, label: artifactBucket } : null}
+                      onChange={({ detail }) => setArtifactBucket(detail.selectedOption.value || "")}
+                      options={buckets.map((b) => ({ value: b, label: b }))}
+                      placeholder="Select S3 bucket"
+                    />
+                  </FormField>
+                </SpaceBetween>
+              </Container>
+            ),
+          },
+          {
+            title: "Add source stage",
+            description: "Select the S3 object key that triggers this pipeline.",
+            content: (
+              <Container header={<Header variant="h2">Source stage</Header>}>
+                <FormField label="Source S3 object key">
+                  <Input value={sourceKey} onChange={({ detail }) => setSourceKey(detail.value)} />
+                </FormField>
+              </Container>
+            ),
+          },
+          {
+            title: "Add build stage",
+            isOptional: true,
+            description: "Optionally connect an AWS CodeBuild project.",
+            content: (
+              <Container header={<Header variant="h2">Build stage</Header>}>
+                <FormField label="Build stage CodeBuild project (optional)">
+                  <Select
+                    selectedOption={buildProj ? { value: buildProj, label: buildProj } : { value: "", label: "(none)" }}
+                    onChange={({ detail }) => setBuildProj(detail.selectedOption.value || "")}
+                    options={[
+                      { value: "", label: "(none)" },
+                      ...buildProjects.map((bp) => ({ value: bp.name, label: bp.name })),
+                    ]}
+                  />
+                </FormField>
+              </Container>
+            ),
+          },
+          {
+            title: "Review and create",
+            description: "Verify your pipeline stages before creating.",
+            content: (
+              <Container header={<Header variant="h2">Pipeline review</Header>}>
+                <KeyValuePairs
+                  columns={2}
+                  items={[
+                    { label: "Pipeline name", value: pipeName.trim() || "—" },
+                    { label: "Service role", value: roleArn || "—" },
+                    { label: "Artifact bucket", value: artifactBucket || "—" },
+                    { label: "Source key", value: sourceKey || "app.zip" },
+                    { label: "Build project", value: buildProj || "(none)" },
+                  ]}
+                />
+              </Container>
+            ),
+          },
+        ]}
+      />
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {q.data?.truncated && <Alert type="warning">Results were truncated (max 15 pipelines).</Alert>}
@@ -457,61 +560,6 @@ export function CodePipelinePage() {
         />
       )}
 
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create pipeline"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                disabled={!pipeName.trim() || !roleArn || !artifactBucket}
-                onClick={handleCreate}
-              >
-                Create pipeline
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Pipeline name">
-            <Input value={pipeName} onChange={({ detail }) => setPipeName(detail.value)} placeholder="app-pipe" />
-          </FormField>
-          <FormField label="Service role">
-            <Select
-              selectedOption={roleArn ? { value: roleArn, label: roleArn } : null}
-              onChange={({ detail }) => setRoleArn(detail.selectedOption.value || "")}
-              options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
-              placeholder="Select IAM role"
-            />
-          </FormField>
-          <FormField label="Artifact store S3 bucket">
-            <Select
-              selectedOption={artifactBucket ? { value: artifactBucket, label: artifactBucket } : null}
-              onChange={({ detail }) => setArtifactBucket(detail.selectedOption.value || "")}
-              options={buckets.map((b) => ({ value: b, label: b }))}
-              placeholder="Select S3 bucket"
-            />
-          </FormField>
-          <FormField label="Source S3 object key">
-            <Input value={sourceKey} onChange={({ detail }) => setSourceKey(detail.value)} />
-          </FormField>
-          <FormField label="Build stage CodeBuild project (optional)">
-            <Select
-              selectedOption={buildProj ? { value: buildProj, label: buildProj } : { value: "", label: "(none)" }}
-              onChange={({ detail }) => setBuildProj(detail.selectedOption.value || "")}
-              options={[
-                { value: "", label: "(none)" },
-                ...buildProjects.map((bp) => ({ value: bp.name, label: bp.name })),
-              ]}
-            />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
     </SpaceBetween>
   );
 }
