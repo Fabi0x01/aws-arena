@@ -20,11 +20,13 @@ import {
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
+  AwsVpcSelect,
   useAwsCollection,
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+import { useVPCOverview } from "./VPCPage";
 
 interface CMNamespace {
   Id?: string;
@@ -56,6 +58,8 @@ export function CloudMapPage() {
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "services" ? "services" : "namespaces";
+  const vpcQ = useVPCOverview();
+  const vpcs = vpcQ.data?.vpcs ?? [];
 
   const nsQ = useQuery({
     queryKey: ["cloudmap", "namespaces", activeRegion],
@@ -318,7 +322,14 @@ export function CloudMapPage() {
               />
             </FormField>
             {nsType === "DNS_PRIVATE" && (
-              <FormField label="VPC ID"><Input value={nsVpc} onChange={(e) => setNsVpc(e.detail.value)} placeholder="vpc-12345678" /></FormField>
+              <FormField label="VPC">
+                <AwsVpcSelect
+                  vpcs={vpcs}
+                  value={nsVpc}
+                  onChange={setNsVpc}
+                  loading={vpcQ.isLoading}
+                />
+              </FormField>
             )}
           </SpaceBetween>
         </Container>

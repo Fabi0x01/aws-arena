@@ -16,11 +16,15 @@ import { AccessDeniedAlert } from "./AccessDeniedAlert";
 import {
   AwsCopyableValue,
   AwsInfoLink,
+  AwsSecurityGroupSelect,
+  AwsSubnetMultiselect,
+  AwsVpcSelect,
   useAwsCollection,
   type AwsColumnDef,
 } from "./aws";
 import { useConsole, useFlash } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+import { useVPCOverview } from "../pages/VPCPage";
 
 interface ResolverEndpoint {
   Id?: string;
@@ -124,10 +128,14 @@ export function Route53ResolverPanel() {
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState("");
   const [dir, setDir] = useState("INBOUND");
+  const [selectedVpcId, setSelectedVpcId] = useState("");
   const [sgId, setSgId] = useState("");
-  const [sub1, setSub1] = useState("");
-  const [sub2, setSub2] = useState("");
+  const [selectedSubnets, setSelectedSubnets] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const vpcQ = useVPCOverview();
+  const vpcs = vpcQ.data?.vpcs ?? [];
+  const subnets = vpcQ.data?.subnets ?? [];
+  const securityGroups = vpcQ.data?.security_groups ?? [];
 
   const handleCreateEndpoint = async () => {
     setBusy(true);
@@ -136,12 +144,15 @@ export function Route53ResolverPanel() {
         CreatorRequestId: `req-${Date.now()}`,
         Name: name.trim(),
         Direction: dir,
-        SecurityGroupIds: [sgId.trim()],
-        IpAddresses: [{ SubnetId: sub1.trim() }, { SubnetId: sub2.trim() }],
+        SecurityGroupIds: [sgId],
+        IpAddresses: selectedSubnets.map((id) => ({ SubnetId: id })),
       }, "1.1", activeRegion);
       notifySuccess(`Created Resolver endpoint ${name.trim()}`);
       setCreateOpen(false);
       setName("");
+      setSelectedVpcId("");
+      setSgId("");
+      setSelectedSubnets([]);
       qc.invalidateQueries({ queryKey: ["route53-resolver"] });
     } catch (e) {
       notifyError("Create Resolver endpoint failed", e instanceof Error ? e.message : String(e));
@@ -196,7 +207,7 @@ export function Route53ResolverPanel() {
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
                 <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!name.trim() || !sgId.trim() || !sub1.trim() || !sub2.trim()} onClick={() => void handleCreateEndpoint()}>Create</Button>
+                <Button variant="primary" loading={busy} disabled={!name.trim() || !sgId || selectedSubnets.length < 2} onClick={() => void handleCreateEndpoint()}>Create</Button>
               </SpaceBetween>
             </Box>
           }
@@ -210,9 +221,38 @@ export function Route53ResolverPanel() {
                 options={DIR_OPTS}
               />
             </FormField>
-            <FormField label="Security group ID"><Input value={sgId} onChange={({ detail }) => setSgId(detail.value)} placeholder="sg-12345" /></FormField>
-            <FormField label="Subnet 1 ID"><Input value={sub1} onChange={({ detail }) => setSub1(detail.value)} placeholder="subnet-111" /></FormField>
-            <FormField label="Subnet 2 ID (required)"><Input value={sub2} onChange={({ detail }) => setSub2(detail.value)} placeholder="subnet-222" /></FormField>
+            <FormField label="VPC">
+              <AwsVpcSelect
+                vpcs={vpcs}
+                value={selectedVpcId}
+                onChange={(nextVpc) => {
+                  setSelectedVpcId(nextVpc);
+                  setSgId("");
+                  setSelectedSubnets([]);
+                }}
+                loading={vpcQ.isLoading}
+                allowAll
+              />
+            </FormField>
+            <FormField label="Security group">
+              <AwsSecurityGroupSelect
+                securityGroups={securityGroups}
+                value={sgId}
+                onChange={setSgId}
+                vpcId={selectedVpcId || undefined}
+                loading={vpcQ.isLoading}
+              />
+            </FormField>
+            <FormField label="Subnets (select at least 2)">
+              <AwsSubnetMultiselect
+                subnets={subnets}
+                values={selectedSubnets}
+                onChange={setSelectedSubnets}
+                vpcId={selectedVpcId || undefined}
+                loading={vpcQ.isLoading}
+                placeholder="Select at least 2 subnets"
+              />
+            </FormField>
           </SpaceBetween>
         </Modal>
       )}

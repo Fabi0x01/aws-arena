@@ -29,6 +29,10 @@ import {
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
+  AwsSecurityGroupMultiselect,
+  AwsSubnetMultiselect,
+  AwsSubnetSelect,
+  AwsVpcSelect,
   useAwsCollection,
   type AwsColumnDef,
   type AwsPropertyFilterDef,
@@ -1984,10 +1988,20 @@ export function VPCPage() {
             ) : (
               <>
                 <FormField label="Subnets">
-                  <Multiselect selectedOptions={vpceSubIds.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setVpceSubIds(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.filter((s) => s.vpc_id === parentVpc).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
+                  <AwsSubnetMultiselect
+                    subnets={subnets}
+                    values={vpceSubIds}
+                    onChange={setVpceSubIds}
+                    vpcId={parentVpc || undefined}
+                  />
                 </FormField>
                 <FormField label="Security groups">
-                  <Multiselect selectedOptions={vpceSgIds.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setVpceSgIds(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.filter((g) => g.vpc_id === parentVpc).map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
+                  <AwsSecurityGroupMultiselect
+                    securityGroups={sgs}
+                    values={vpceSgIds}
+                    onChange={setVpceSgIds}
+                    vpcId={parentVpc || undefined}
+                  />
                 </FormField>
                 <Checkbox checked={vpcePrivDns} onChange={({ detail }) => setVpcePrivDns(detail.checked)}>Enable private DNS name</Checkbox>
               </>
@@ -2017,10 +2031,29 @@ export function VPCPage() {
         <Container header={<Header variant="h2">Flow log settings</Header>}>
           <SpaceBetween size="m">
             <FormField label="Resource type">
-              <Select selectedOption={{ value: flResType, label: flResType }} onChange={({ detail }) => setFlResType(detail.selectedOption.value || "VPC")} options={[{ value: "VPC", label: "VPC" }, { value: "Subnet", label: "Subnet" }]} />
+              <Select
+                selectedOption={{ value: flResType, label: flResType }}
+                onChange={({ detail }) => {
+                  setFlResType(detail.selectedOption.value || "VPC");
+                  setFlResId("");
+                }}
+                options={[{ value: "VPC", label: "VPC" }, { value: "Subnet", label: "Subnet" }]}
+              />
             </FormField>
-            <FormField label="Resource ID">
-              <Input value={flResId} onChange={({ detail }) => setFlResId(detail.value)} placeholder="vpc-..." />
+            <FormField label={flResType === "Subnet" ? "Subnet" : "VPC"}>
+              {flResType === "Subnet" ? (
+                <AwsSubnetSelect
+                  subnets={subnets}
+                  value={flResId}
+                  onChange={setFlResId}
+                />
+              ) : (
+                <AwsVpcSelect
+                  vpcs={vpcs}
+                  value={flResId}
+                  onChange={setFlResId}
+                />
+              )}
             </FormField>
             <FormField label="Traffic filter">
               <Select selectedOption={{ value: flTraffic, label: flTraffic }} onChange={({ detail }) => setFlTraffic(detail.selectedOption.value || "ALL")} options={[{ value: "ALL", label: "All" }, { value: "ACCEPT", label: "Accept" }, { value: "REJECT", label: "Reject" }]} />

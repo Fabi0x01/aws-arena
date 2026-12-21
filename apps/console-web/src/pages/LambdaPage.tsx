@@ -53,6 +53,8 @@ import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
   AwsInfoLink,
+  AwsSecurityGroupMultiselect,
+  AwsSubnetMultiselect,
   useAwsCollection,
   type AwsColumnDef,
 } from "../components/aws";
@@ -1429,10 +1431,18 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                         <Container header={<Header variant="h2">VPC</Header>}>
                           <SpaceBetween size="m">
                             <FormField label="Subnets">
-                              <Multiselect selectedOptions={cfgSubs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setCfgSubs(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
+                              <AwsSubnetMultiselect
+                                subnets={subnets}
+                                values={cfgSubs}
+                                onChange={setCfgSubs}
+                              />
                             </FormField>
                             <FormField label="Security groups">
-                              <Multiselect selectedOptions={cfgSgs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setCfgSgs(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
+                              <AwsSecurityGroupMultiselect
+                                securityGroups={sgs}
+                                values={cfgSgs}
+                                onChange={setCfgSgs}
+                              />
                             </FormField>
                             <Button
                               variant="primary"

@@ -32,6 +32,8 @@ import {
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
+  AwsSubnetMultiselect,
+  AwsSubnetSelect,
   useAwsCollection,
   type AwsColumnDef,
 } from "../components/aws";
@@ -165,7 +167,13 @@ export function TCPProxySection({ kind }: { kind: "rds" | "elasticache" }) {
       >
         <SpaceBetween size="m">
           <FormField label="Resource ID"><Input value={resId} onChange={({ detail }) => setResId(detail.value)} placeholder="app-db" /></FormField>
-          <FormField label="Subnet"><Select selectedOption={subnetId ? { value: subnetId, label: subnetId } : null} onChange={({ detail }) => setSubnetId(detail.selectedOption.value || "")} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} /></FormField>
+          <FormField label="Subnet">
+            <AwsSubnetSelect
+              subnets={subnets}
+              value={subnetId}
+              onChange={setSubnetId}
+            />
+          </FormField>
           <FormField label="Listen port"><Input value={listenPort} onChange={({ detail }) => setListenPort(detail.value)} /></FormField>
           <FormField label="Upstream addr (host:port)"><Input value={upstream} onChange={({ detail }) => setUpstream(detail.value)} /></FormField>
           <FormField label="Optional 127.0.0.1 host port (0 = VPC only)"><Input value={hostPort} onChange={({ detail }) => setHostPort(detail.value)} /></FormField>
@@ -538,10 +546,10 @@ function RDSGroupsView() {
           <FormField label="Name"><Input value={sgName} onChange={({ detail }) => setSgName(detail.value)} placeholder="app-db-subnets" /></FormField>
           <FormField label="Description"><Input value={sgDesc} onChange={({ detail }) => setSgDesc(detail.value)} /></FormField>
           <FormField label="Subnets (select at least 2 across AZs)">
-            <Multiselect
-              selectedOptions={subnets.filter((s) => sgSubnetIds.includes(s.id)).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
-              onChange={({ detail }) => setSgSubnetIds(detail.selectedOptions.map((o) => o.value || "").filter(Boolean))}
-              options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
+            <AwsSubnetMultiselect
+              subnets={subnets}
+              values={sgSubnetIds}
+              onChange={setSgSubnetIds}
               placeholder="Choose at least 2 subnets"
             />
           </FormField>

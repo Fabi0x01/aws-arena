@@ -17,7 +17,12 @@ import Toggle from "@cloudscape-design/components/toggle";
 import Wizard from "@cloudscape-design/components/wizard";
 import { apiGet } from "../../api";
 import { awsRest } from "../../awsClient";
-import { AwsCopyableValue } from "../../components/aws";
+import {
+  AwsCopyableValue,
+  AwsSecurityGroupMultiselect,
+  AwsSubnetMultiselect,
+  AwsVpcSelect,
+} from "../../components/aws";
 import { useConsole, useLayoutContentType } from "../../context/ConsoleContext";
 import { useVPCOverview } from "../VPCPage";
 
@@ -69,7 +74,6 @@ export function EksCreateClusterWizard({ onCancel, onCreated }: EksCreateCluster
   // Step 2
   const [selectedVpcId, setSelectedVpcId] = useState("");
   const [selectedSubnets, setSelectedSubnets] = useState<string[]>([]);
-  const [manualSubnets, setManualSubnets] = useState("");
   const [selectedSgs, setSelectedSgs] = useState<string[]>([]);
   const [ipFamily, setIpFamily] = useState("ipv4");
   const [endpointMode, setEndpointMode] = useState("public");
@@ -94,10 +98,7 @@ export function EksCreateClusterWizard({ onCancel, onCreated }: EksCreateCluster
     [allSgs, selectedVpcId],
   );
 
-  const resolvedSubnetIds = useMemo(() => {
-    if (selectedSubnets.length > 0) return selectedSubnets;
-    return manualSubnets.split(",").map((s) => s.trim()).filter(Boolean);
-  }, [selectedSubnets, manualSubnets]);
+  const resolvedSubnetIds = selectedSubnets;
 
   const toggleAddon = (id: string, checked: boolean) => {
     setEnabledAddons((prev) => (checked ? Array.from(new Set([...prev, id])) : prev.filter((x) => x !== id)));
@@ -272,48 +273,35 @@ export function EksCreateClusterWizard({ onCancel, onCreated }: EksCreateCluster
             <SpaceBetween size="l">
               <Container header={<Header variant="h2">Networking</Header>}>
                 <SpaceBetween size="m">
-                  {vpcs.length > 0 && (
-                    <FormField label="VPC">
-                      <Select
-                        selectedOption={selectedVpcId ? { value: selectedVpcId, label: selectedVpcId } : { value: "", label: "All VPCs" }}
-                        onChange={({ detail }) => {
-                          setSelectedVpcId(detail.selectedOption.value || "");
-                          setSelectedSubnets([]);
-                        }}
-                        options={[
-                          { value: "", label: "All VPCs" },
-                          ...vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` })),
-                        ]}
-                      />
-                    </FormField>
-                  )}
-                  {filteredSubnets.length > 0 ? (
-                    <FormField label="Subnets">
-                      <Multiselect
-                        selectedOptions={selectedSubnets.map((id) => ({ value: id, label: id }))}
-                        onChange={({ detail }) => setSelectedSubnets(detail.selectedOptions.map((o) => o.value || ""))}
-                        options={filteredSubnets.map((s) => ({
-                          value: s.id,
-                          label: `${s.id} (${s.cidr_block} · ${s.availability_zone})`,
-                        }))}
-                        placeholder="Select subnets"
-                      />
-                    </FormField>
-                  ) : (
-                    <FormField label="Subnet IDs (comma-separated, optional)">
-                      <Input value={manualSubnets} onChange={({ detail }) => setManualSubnets(detail.value)} placeholder="subnet-abc, subnet-def" />
-                    </FormField>
-                  )}
-                  {filteredSgs.length > 0 && (
-                    <FormField label="Security groups">
-                      <Multiselect
-                        selectedOptions={selectedSgs.map((id) => ({ value: id, label: id }))}
-                        onChange={({ detail }) => setSelectedSgs(detail.selectedOptions.map((o) => o.value || ""))}
-                        options={filteredSgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))}
-                        placeholder="Select security groups"
-                      />
-                    </FormField>
-                  )}
+                  <FormField label="VPC">
+                    <AwsVpcSelect
+                      vpcs={vpcs}
+                      value={selectedVpcId}
+                      onChange={(nextVpc) => {
+                        setSelectedVpcId(nextVpc);
+                        setSelectedSubnets([]);
+                        setSelectedSgs([]);
+                      }}
+                      loading={vpcQ.isLoading}
+                      allowAll
+                    />
+                  </FormField>
+                  <FormField label="Subnets">
+                    <AwsSubnetMultiselect
+                      subnets={filteredSubnets}
+                      values={selectedSubnets}
+                      onChange={setSelectedSubnets}
+                      loading={vpcQ.isLoading}
+                    />
+                  </FormField>
+                  <FormField label="Security groups">
+                    <AwsSecurityGroupMultiselect
+                      securityGroups={filteredSgs}
+                      values={selectedSgs}
+                      onChange={setSelectedSgs}
+                      loading={vpcQ.isLoading}
+                    />
+                  </FormField>
                   <FormField label="Cluster IP address family">
                     <RadioGroup
                       value={ipFamily}

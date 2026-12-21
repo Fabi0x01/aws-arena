@@ -39,12 +39,16 @@ import {
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
+  AwsSecurityGroupMultiselect,
+  AwsSubnetMultiselect,
+  AwsVpcSelect,
   useAwsCollection,
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useLayoutContentType } from "../context/ConsoleContext";
 import { useConsoleEvents } from "../hooks/useConsoleEvents";
 import { ServiceIcon } from "../icons/ServiceIcons";
+import { useVPCOverview } from "./VPCPage";
 
 const TARGET = "AmazonEC2ContainerServiceV20141113";
 
@@ -71,6 +75,10 @@ export function ECSPage({
     queryFn: () => fetchECSOverview(activeRegion),
     refetchInterval: sseStatus === "connected" ? false : 8000,
   });
+  const vpcQ = useVPCOverview();
+  const vpcs = vpcQ.data?.vpcs ?? [];
+  const subnets = vpcQ.data?.subnets ?? [];
+  const securityGroups = vpcQ.data?.security_groups ?? [];
 
   const [familyFilter, setFamilyFilter] = useState("ALL");
   const allTaskDefs = data?.task_definitions ?? [];
@@ -198,16 +206,18 @@ export function ECSPage({
   const [svcName, setSvcName] = useState("");
   const [svcTd, setSvcTd] = useState("");
   const [svcDesired, setSvcDesired] = useState("1");
-  const [svcSubnets, setSvcSubnets] = useState("");
-  const [svcSGs, setSvcSGs] = useState("");
+  const [svcVpcId, setSvcVpcId] = useState("");
+  const [svcSubnets, setSvcSubnets] = useState<string[]>([]);
+  const [svcSGs, setSvcSGs] = useState<string[]>([]);
   const [svcTgArn, setSvcTgArn] = useState("");
   const [svcPort, setSvcPort] = useState("80");
   const [svcExecEnabled, setSvcExecEnabled] = useState(false);
 
   const [runTaskOpen, setRunTaskOpen] = useState(false);
   const [taskTd, setTaskTd] = useState("");
-  const [taskSubnets, setTaskSubnets] = useState("");
-  const [taskSGs, setTaskSGs] = useState("");
+  const [taskVpcId, setTaskVpcId] = useState("");
+  const [taskSubnets, setTaskSubnets] = useState<string[]>([]);
+  const [taskSGs, setTaskSGs] = useState<string[]>([]);
   const [taskExecEnabled, setTaskExecEnabled] = useState(false);
   const [tagKey, setTagKey] = useState("");
   const [tagVal, setTagVal] = useState("");
@@ -238,8 +248,9 @@ export function ECSPage({
     setSvcName("");
     setSvcTd("");
     setSvcDesired("1");
-    setSvcSubnets("");
-    setSvcSGs("");
+    setSvcVpcId("");
+    setSvcSubnets([]);
+    setSvcSGs([]);
     setSvcTgArn("");
     setSvcPort("80");
     setSvcExecEnabled(false);
@@ -247,8 +258,9 @@ export function ECSPage({
 
   const resetRunTaskModal = () => {
     setTaskTd("");
-    setTaskSubnets("");
-    setTaskSGs("");
+    setTaskVpcId("");
+    setTaskSubnets([]);
+    setTaskSGs([]);
     setTaskExecEnabled(false);
   };
 
@@ -364,11 +376,11 @@ export function ECSPage({
     }
     setBusy(true);
     try {
-      const netCfg = svcSubnets.trim()
+      const netCfg = svcSubnets.length > 0
         ? {
             awsvpcConfiguration: {
-              subnets: svcSubnets.split(",").map((s) => s.trim()).filter(Boolean),
-              securityGroups: svcSGs.split(",").map((s) => s.trim()).filter(Boolean),
+              subnets: svcSubnets,
+              securityGroups: svcSGs,
             },
           }
         : undefined;
@@ -446,11 +458,11 @@ export function ECSPage({
     if (!activeCluster) return;
     setBusy(true);
     try {
-      const netCfg = taskSubnets.trim()
+      const netCfg = taskSubnets.length > 0
         ? {
             awsvpcConfiguration: {
-              subnets: taskSubnets.split(",").map((s) => s.trim()).filter(Boolean),
-              securityGroups: taskSGs.split(",").map((s) => s.trim()).filter(Boolean),
+              subnets: taskSubnets,
+              securityGroups: taskSGs,
             },
           }
         : undefined;
@@ -791,11 +803,36 @@ export function ECSPage({
         </Container>
         <Container header={<Header variant="h2">Networking & load balancing</Header>}>
           <SpaceBetween size="m">
-            <FormField label="Subnet IDs (comma-separated)">
-              <Input value={svcSubnets} onChange={({ detail }) => setSvcSubnets(detail.value)} placeholder="subnet-..." />
+            <FormField label="VPC">
+              <AwsVpcSelect
+                vpcs={vpcs}
+                value={svcVpcId}
+                onChange={(nextVpc) => {
+                  setSvcVpcId(nextVpc);
+                  setSvcSubnets([]);
+                  setSvcSGs([]);
+                }}
+                loading={vpcQ.isLoading}
+                allowAll
+              />
             </FormField>
-            <FormField label="Security Group IDs (comma-separated)">
-              <Input value={svcSGs} onChange={({ detail }) => setSvcSGs(detail.value)} placeholder="sg-..." />
+            <FormField label="Subnets">
+              <AwsSubnetMultiselect
+                subnets={subnets}
+                values={svcSubnets}
+                onChange={setSvcSubnets}
+                vpcId={svcVpcId || undefined}
+                loading={vpcQ.isLoading}
+              />
+            </FormField>
+            <FormField label="Security groups">
+              <AwsSecurityGroupMultiselect
+                securityGroups={securityGroups}
+                values={svcSGs}
+                onChange={setSvcSGs}
+                vpcId={svcVpcId || undefined}
+                loading={vpcQ.isLoading}
+              />
             </FormField>
             <ColumnLayout columns={2}>
               <FormField label="ELBv2 IP Target Group ARN (optional)">
@@ -1058,11 +1095,36 @@ export function ECSPage({
           <Checkbox checked={taskExecEnabled} onChange={({ detail }) => setTaskExecEnabled(detail.checked)}>
             Enable execute command (ECS Exec browser shell)
           </Checkbox>
-          <FormField label="Subnet IDs (comma-separated)">
-            <Input value={taskSubnets} onChange={({ detail }) => setTaskSubnets(detail.value)} placeholder="subnet-..." />
+          <FormField label="VPC">
+            <AwsVpcSelect
+              vpcs={vpcs}
+              value={taskVpcId}
+              onChange={(nextVpc) => {
+                setTaskVpcId(nextVpc);
+                setTaskSubnets([]);
+                setTaskSGs([]);
+              }}
+              loading={vpcQ.isLoading}
+              allowAll
+            />
           </FormField>
-          <FormField label="Security Group IDs (comma-separated)">
-            <Input value={taskSGs} onChange={({ detail }) => setTaskSGs(detail.value)} placeholder="sg-..." />
+          <FormField label="Subnets">
+            <AwsSubnetMultiselect
+              subnets={subnets}
+              values={taskSubnets}
+              onChange={setTaskSubnets}
+              vpcId={taskVpcId || undefined}
+              loading={vpcQ.isLoading}
+            />
+          </FormField>
+          <FormField label="Security groups">
+            <AwsSecurityGroupMultiselect
+              securityGroups={securityGroups}
+              values={taskSGs}
+              onChange={setTaskSGs}
+              vpcId={taskVpcId || undefined}
+              loading={vpcQ.isLoading}
+            />
           </FormField>
         </SpaceBetween>
       </Modal>

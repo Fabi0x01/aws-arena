@@ -19,6 +19,18 @@ export {
   type AwsInfoLinkProps,
 } from "./AwsInfoLink";
 export {
+  AwsSecurityGroupMultiselect,
+  AwsSecurityGroupSelect,
+  AwsSubnetMultiselect,
+  AwsSubnetSelect,
+  AwsVpcSelect,
+  type AwsSecurityGroupMultiselectProps,
+  type AwsSecurityGroupSelectProps,
+  type AwsSubnetMultiselectProps,
+  type AwsSubnetSelectProps,
+  type AwsVpcSelectProps,
+} from "./AwsNetworkSelectors";
+export {
   AwsTagsEditor,
   AwsTagsTable,
   type AwsTagItem,

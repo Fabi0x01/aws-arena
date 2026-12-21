@@ -20,11 +20,14 @@ import {
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
+  AwsSubnetMultiselect,
+  AwsVpcSelect,
   useAwsCollection,
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+import { useVPCOverview } from "./VPCPage";
 
 interface MSKCluster {
   ClusterArn?: string;
@@ -47,9 +50,13 @@ export function MSKPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteModal, setDeleteModal] = useState<MSKCluster[] | null>(null);
   const [name, setName] = useState("");
-  const [subnetIds, setSubnetIds] = useState("");
+  const [selectedVpcId, setSelectedVpcId] = useState("");
+  const [selectedSubnets, setSelectedSubnets] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const selectRef = useRef<((items: readonly MSKCluster[]) => void) | null>(null);
+  const vpcQ = useVPCOverview();
+  const vpcs = vpcQ.data?.vpcs ?? [];
+  const subnets = vpcQ.data?.subnets ?? [];
 
   const handleDelete = async (arn: string) => {
     setBusy(true);
@@ -140,7 +147,7 @@ export function MSKPage() {
         body: {
           ClusterName: name.trim(),
           Serverless: {
-            VpcConfigs: [{ SubnetIds: subnetIds.split(",").map((s) => s.trim()).filter(Boolean) }],
+            VpcConfigs: [{ SubnetIds: selectedSubnets }],
             ClientAuthentication: { Sasl: { Iam: { Enabled: true } } },
           },
         },
@@ -150,6 +157,8 @@ export function MSKPage() {
       notifySuccess(`Created MSK serverless cluster ${name.trim()}`);
       setCreateOpen(false);
       setName("");
+      setSelectedVpcId("");
+      setSelectedSubnets([]);
       qc.invalidateQueries({ queryKey: ["msk"] });
     } catch (e) {
       notifyError("Create MSK cluster failed", e instanceof Error ? e.message : String(e));
@@ -177,6 +186,8 @@ export function MSKPage() {
               items={[
                 { label: "Cluster name", value: name.trim() || "—" },
                 { label: "Cluster type", value: "Serverless" },
+                { label: "VPC", value: selectedVpcId || "All VPCs" },
+                { label: "Subnets", value: selectedSubnets.length > 0 ? selectedSubnets.join(", ") : "None selected" },
                 { label: "Authentication", value: "IAM SASL (Enabled)" },
                 { label: "Region", value: activeRegion },
               ]}
@@ -189,8 +200,26 @@ export function MSKPage() {
             <FormField label="Cluster name">
               <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="events-msk" />
             </FormField>
-            <FormField label="Subnet IDs (comma-separated)">
-              <Input value={subnetIds} onChange={({ detail }) => setSubnetIds(detail.value)} placeholder="subnet-123,subnet-456" />
+            <FormField label="VPC">
+              <AwsVpcSelect
+                vpcs={vpcs}
+                value={selectedVpcId}
+                onChange={(nextVpc) => {
+                  setSelectedVpcId(nextVpc);
+                  setSelectedSubnets([]);
+                }}
+                loading={vpcQ.isLoading}
+                allowAll
+              />
+            </FormField>
+            <FormField label="Subnets" description="Select one or more subnets for your Serverless cluster VPC configuration.">
+              <AwsSubnetMultiselect
+                subnets={subnets}
+                values={selectedSubnets}
+                onChange={setSelectedSubnets}
+                vpcId={selectedVpcId || undefined}
+                loading={vpcQ.isLoading}
+              />
             </FormField>
           </SpaceBetween>
         </Container>
@@ -223,7 +252,7 @@ export function MSKPage() {
                 >
                   Actions
                 </ButtonDropdown>
-                <Button variant="primary" onClick={() => setCreateOpen(true)}>Create cluster</Button>
+                <Button variant="primary" onClick={() => { setSelectedVpcId(""); setSelectedSubnets([]); setCreateOpen(true); }}>Create cluster</Button>
               </SpaceBetween>
             }
           >

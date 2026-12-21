@@ -16,11 +16,13 @@ import {
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
+  AwsVpcSelect,
   useAwsCollection,
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
+import { useVPCOverview } from "./VPCPage";
 
 interface Firewall {
   FirewallName?: string;
@@ -48,6 +50,8 @@ export function NetworkFirewallPage() {
       ),
   });
   const firewalls = useMemo(() => q.data?.Firewalls ?? [], [q.data?.Firewalls]);
+  const vpcQ = useVPCOverview();
+  const vpcs = vpcQ.data?.vpcs ?? [];
 
   const columns = useMemo<AwsColumnDef<Firewall>[]>(
     () => [
@@ -152,7 +156,14 @@ export function NetworkFirewallPage() {
         <Container header={<Header variant="h2">Firewall configuration</Header>}>
           <SpaceBetween size="m">
             <FormField label="Firewall name"><Input value={fwName} onChange={(e) => setFwName(e.detail.value)} placeholder="prod-egress-fw" /></FormField>
-            <FormField label="VPC ID"><Input value={vpcId} onChange={(e) => setVpcId(e.detail.value)} placeholder="vpc-12345678" /></FormField>
+            <FormField label="VPC">
+              <AwsVpcSelect
+                vpcs={vpcs}
+                value={vpcId}
+                onChange={setVpcId}
+                loading={vpcQ.isLoading}
+              />
+            </FormField>
             <FormField label="Firewall policy name (optional)"><Input value={policyName} onChange={(e) => setPolicyName(e.detail.value)} placeholder="default-policy" /></FormField>
           </SpaceBetween>
         </Container>

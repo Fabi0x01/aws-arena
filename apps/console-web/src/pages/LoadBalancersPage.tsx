@@ -32,6 +32,8 @@ import {
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
+  AwsSecurityGroupMultiselect,
+  AwsSubnetMultiselect,
   useAwsCollection,
   type AwsColumnDef,
   type AwsPropertyFilterDef,
@@ -392,13 +394,23 @@ export function LoadBalancersPage({
                 content: (
                   <SpaceBetween size="m">
                     <FormField label="Subnets (same VPC)">
-                      <Multiselect selectedOptions={netSubs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setNetSubs(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.filter((s) => !lb.vpc_id || s.vpc_id === lb.vpc_id).map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
+                      <AwsSubnetMultiselect
+                        subnets={subnets}
+                        values={netSubs}
+                        onChange={setNetSubs}
+                        vpcId={lb.vpc_id || undefined}
+                      />
                     </FormField>
                     <Button disabled={netSubs.length === 0} onClick={() => run("Updated subnets", () => { const p: Record<string, string> = { LoadBalancerArn: lb.arn }; netSubs.forEach((s, i) => { p[`Subnets.member.${i + 1}`] = s; }); return awsQuery("elasticloadbalancing", "SetSubnets", p, activeRegion); })}>
                       Apply subnets
                     </Button>
                     <FormField label="Security groups (same VPC)">
-                      <Multiselect selectedOptions={netSgs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setNetSgs(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.filter((g) => !lb.vpc_id || g.vpc_id === lb.vpc_id).map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
+                      <AwsSecurityGroupMultiselect
+                        securityGroups={sgs}
+                        values={netSgs}
+                        onChange={setNetSgs}
+                        vpcId={lb.vpc_id || undefined}
+                      />
                     </FormField>
                     <Button disabled={netSgs.length === 0} onClick={() => run("Updated security groups", () => { const p: Record<string, string> = { LoadBalancerArn: lb.arn }; netSgs.forEach((g, i) => { p[`SecurityGroups.member.${i + 1}`] = g; }); return awsQuery("elasticloadbalancing", "SetSecurityGroups", p, activeRegion); })}>
                       Apply security groups
@@ -639,10 +651,18 @@ export function LoadBalancersPage({
         <Container header={<Header variant="h2">Network mapping & security</Header>}>
           <SpaceBetween size="m">
             <FormField label="Subnets">
-              <Multiselect selectedOptions={lbSubnets.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setLbSubnets(detail.selectedOptions.map((o) => o.value || ""))} options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))} />
+              <AwsSubnetMultiselect
+                subnets={subnets}
+                values={lbSubnets}
+                onChange={setLbSubnets}
+              />
             </FormField>
             <FormField label="Security groups">
-              <Multiselect selectedOptions={lbSgs.map((id) => ({ value: id, label: id }))} onChange={({ detail }) => setLbSgs(detail.selectedOptions.map((o) => o.value || ""))} options={sgs.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` }))} />
+              <AwsSecurityGroupMultiselect
+                securityGroups={sgs}
+                values={lbSgs}
+                onChange={setLbSgs}
+              />
             </FormField>
           </SpaceBetween>
         </Container>

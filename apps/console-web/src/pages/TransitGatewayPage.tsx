@@ -31,6 +31,8 @@ import {
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
+  AwsSubnetMultiselect,
+  AwsVpcSelect,
   useAwsCollection,
   type AwsColumnDef,
   type AwsPropertyFilterDef,
@@ -532,20 +534,20 @@ export function TransitGatewayPage() {
                 />
               </FormField>
               <FormField label="VPC">
-                <Select
-                  selectedOption={attVpcId ? { value: attVpcId, label: attVpcId } : null}
-                  onChange={({ detail }) => {
-                    setAttVpcId(detail.selectedOption.value || "");
+                <AwsVpcSelect
+                  vpcs={vpcs}
+                  value={attVpcId}
+                  onChange={(nextVpc) => {
+                    setAttVpcId(nextVpc);
                     setAttSubIds([]);
                   }}
-                  options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))}
                 />
               </FormField>
               <FormField label="Subnets">
-                <Multiselect
-                  selectedOptions={attSubIds.map((id) => ({ value: id, label: id }))}
-                  onChange={({ detail }) => setAttSubIds(detail.selectedOptions.map((o) => o.value || ""))}
-                  options={filteredSubnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
+                <AwsSubnetMultiselect
+                  subnets={filteredSubnets}
+                  values={attSubIds}
+                  onChange={setAttSubIds}
                 />
               </FormField>
             </SpaceBetween>

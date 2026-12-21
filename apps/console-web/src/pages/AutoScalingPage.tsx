@@ -33,6 +33,7 @@ import {
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
+  AwsSubnetMultiselect,
   useAwsCollection,
   type AwsColumnDef,
   type AwsPropertyFilterDef,
@@ -654,10 +655,10 @@ export function AutoScalingPage() {
         <Container header={<Header variant="h2">Network & load balancing</Header>}>
           <SpaceBetween size="m">
             <FormField label="Subnets">
-              <Multiselect
-                selectedOptions={asgSubIds.map((id) => ({ value: id, label: id }))}
-                onChange={({ detail }) => setAsgSubIds(detail.selectedOptions.map((o) => o.value || ""))}
-                options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
+              <AwsSubnetMultiselect
+                subnets={subnets}
+                values={asgSubIds}
+                onChange={setAsgSubIds}
               />
             </FormField>
             {targetGroups.length > 0 && (
@@ -847,10 +848,10 @@ export function AutoScalingPage() {
             />
           </FormField>
           <FormField label="Subnets">
-            <Multiselect
-              selectedOptions={asgSubIds.map((id) => ({ value: id, label: id }))}
-              onChange={({ detail }) => setAsgSubIds(detail.selectedOptions.map((o) => o.value || ""))}
-              options={subnets.map((s) => ({ value: s.id, label: `${s.id} (${s.cidr_block})` }))}
+            <AwsSubnetMultiselect
+              subnets={subnets}
+              values={asgSubIds}
+              onChange={setAsgSubIds}
             />
           </FormField>
           <SpaceBetween direction="horizontal" size="m">
