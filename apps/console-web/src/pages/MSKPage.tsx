@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -17,6 +18,7 @@ import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -156,6 +158,46 @@ export function MSKPage() {
     }
   };
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create MSK Serverless cluster"
+        description="Provision an Amazon MSK Serverless cluster with IAM SASL authentication enabled."
+        service="msk"
+        view="clusters"
+        iconId="msk"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!name.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreate()}
+        summary={
+          <Container header={<Header variant="h2">Cluster summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Cluster name", value: name.trim() || "—" },
+                { label: "Cluster type", value: "Serverless" },
+                { label: "Authentication", value: "IAM SASL (Enabled)" },
+                { label: "Region", value: activeRegion },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Cluster settings</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Cluster name">
+              <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="events-msk" />
+            </FormField>
+            <FormField label="Subnet IDs (comma-separated)">
+              <Input value={subnetIds} onChange={({ detail }) => setSubnetIds(detail.value)} placeholder="subnet-123,subnet-456" />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {q.isError && <AccessDeniedAlert error={q.error} />}
@@ -192,31 +234,6 @@ export function MSKPage() {
           </Header>
         }
       />
-
-      {createOpen && (
-        <Modal
-          visible
-          onDismiss={() => setCreateOpen(false)}
-          header="Create MSK Serverless cluster"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!name.trim()} onClick={() => void handleCreate()}>Create</Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Cluster name">
-              <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="events-msk" />
-            </FormField>
-            <FormField label="Subnet IDs (comma-separated)">
-              <Input value={subnetIds} onChange={({ detail }) => setSubnetIds(detail.value)} placeholder="subnet-123,subnet-456" />
-            </FormField>
-          </SpaceBetween>
-        </Modal>
-      )}
 
       {deleteModal !== null && (
       <AwsConfirmDeleteModal

@@ -26,6 +26,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -897,6 +898,59 @@ export function APIGatewayPage() {
     );
   }
 
+  if (createOpen) {
+    const isRest = view === "rest";
+    return (
+      <AwsCreatePage
+        title={isRest ? "Create REST API" : "Create HTTP API"}
+        description={
+          isRest
+            ? "Build a full-featured REST API (v1) with stages, authorizers, and usage plans."
+            : "Build a low-latency, cost-effective HTTP API (v2)."
+        }
+        service="apigateway"
+        view={view}
+        iconId="apigateway"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!name.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          void run("Created API", async () => {
+            if (isRest) {
+              await awsRest("apigateway", "CreateRestApi", "POST", "/restapis", { region: activeRegion, body: { name: name.trim(), description: desc } });
+            } else {
+              await awsRest("apigateway", "CreateApi", "POST", "/v2/apis", { region: activeRegion, body: { name: name.trim(), protocolType: "HTTP" } });
+            }
+            setCreateOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">API summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Protocol", value: isRest ? "REST (v1)" : "HTTP (v2)" },
+                { label: "API name", value: name.trim() || "—" },
+                { label: "Region", value: activeRegion },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">API details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="API name">
+              <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="orders-api" />
+            </FormField>
+            <FormField label="Description - optional">
+              <Input value={desc} onChange={({ detail }) => setDesc(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {view === "rest" ? (
@@ -958,40 +1012,6 @@ export function APIGatewayPage() {
           }
         />
       )}
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header={view === "rest" ? "Create REST API" : "Create HTTP API"}
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() =>
-                  run("Created API", async () => {
-                    if (view === "rest") {
-                      await awsRest("apigateway", "CreateRestApi", "POST", "/restapis", { region: activeRegion, body: { name: name.trim(), description: desc } });
-                    } else {
-                      await awsRest("apigateway", "CreateApi", "POST", "/v2/apis", { region: activeRegion, body: { name: name.trim(), protocolType: "HTTP" } });
-                    }
-                    setCreateOpen(false);
-                  })
-                }
-              >
-                Create
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="API name"><Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="orders-api" /></FormField>
-          <FormField label="Description"><Input value={desc} onChange={({ detail }) => setDesc(detail.value)} /></FormField>
-        </SpaceBetween>
-      </Modal>
 
       {confirmDeleteModal}
     </SpaceBetween>

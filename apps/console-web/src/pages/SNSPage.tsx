@@ -4,6 +4,7 @@ import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -21,6 +22,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -275,6 +277,45 @@ export function SNSPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedArn, topics, detailQ.data, subProto, subEndpoint, filterSubArn, filterPolicy, pubMsg, tagKey, tagVal, busy, activeRegion]);
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create topic"
+        description="Create an Amazon SNS pub/sub topic to fan out notifications and messages."
+        service="sns"
+        view="topics"
+        iconId="sns"
+        submitLabel="Create topic"
+        loading={busy}
+        submitDisabled={!topicName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          void run("Created topic", async () => {
+            await awsQuery("sns", "CreateTopic", { Name: topicName.trim() }, activeRegion);
+            setCreateOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Topic summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Name", value: topicName.trim() || "—" },
+                { label: "Type", value: "Standard" },
+                { label: "Region", value: activeRegion },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Details</Header>}>
+          <FormField label="Topic name" description="Up to 256 alphanumeric characters, hyphens, and underscores.">
+            <Input value={topicName} onChange={({ detail }) => setTopicName(detail.value)} placeholder="orders-topic" />
+          </FormField>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table<TopicRow>
@@ -326,21 +367,6 @@ export function SNSPage() {
         }}
       />
 
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create SNS topic"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button variant="primary" loading={busy} onClick={() => run("Created topic", async () => { await awsQuery("sns", "CreateTopic", { Name: topicName.trim() }, activeRegion); setCreateOpen(false); })}>Create topic</Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <FormField label="Topic name"><Input value={topicName} onChange={({ detail }) => setTopicName(detail.value)} placeholder="orders-topic" /></FormField>
-      </Modal>
     </SpaceBetween>
   );
 }

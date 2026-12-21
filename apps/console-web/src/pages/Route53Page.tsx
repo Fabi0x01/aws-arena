@@ -5,6 +5,8 @@ import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
@@ -19,6 +21,7 @@ import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import TextFilter from "@cloudscape-design/components/text-filter";
+import Tiles from "@cloudscape-design/components/tiles";
 import {
   fetchRoute53Overview,
   fetchRoute53Records,
@@ -31,6 +34,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -576,6 +580,98 @@ export function Route53Page() {
   }
 
   if (view === "health-checks") {
+    if (hcModalOpen) {
+      return (
+        <AwsCreatePage
+          title="Create health check"
+          description="Monitor the health and performance of your web servers and endpoints."
+          service="route53"
+          view="health-checks"
+          iconId="route53"
+          submitLabel="Create health check"
+          loading={busy}
+          onCancel={() => setHcModalOpen(false)}
+          onSubmit={() =>
+            void run("Created health check", async () => {
+              const targetXml =
+                hcTargetKind === "ip"
+                  ? `<IPAddress>${escapeXml(hcIP.trim())}</IPAddress>`
+                  : `<FullyQualifiedDomainName>${escapeXml(hcFQDN.trim())}</FullyQualifiedDomainName>`;
+              const pathXml =
+                hcType !== "TCP" && hcPath.trim()
+                  ? `<ResourcePath>${escapeXml(hcPath.trim())}</ResourcePath>`
+                  : "";
+              const xmlBody = `<CreateHealthCheckRequest xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><CallerReference>${callerRef("hc")}</CallerReference><HealthCheckConfig>${targetXml}<Port>${Number(hcPort) || 80}</Port><Type>${escapeXml(hcType)}</Type>${pathXml}<RequestInterval>${Number(hcInterval) || 30}</RequestInterval><FailureThreshold>${Number(hcThreshold) || 3}</FailureThreshold></HealthCheckConfig></CreateHealthCheckRequest>`;
+              await awsRest("route53", "CreateHealthCheck", "POST", "/2013-04-01/healthcheck", {
+                region: "us-east-1",
+                headers: { "Content-Type": "application/xml" },
+                body: xmlBody,
+              });
+              setHcModalOpen(false);
+            })
+          }
+        >
+          <Container header={<Header variant="h2">Endpoint configuration</Header>}>
+            <SpaceBetween size="m">
+              <ColumnLayout columns={2}>
+                <FormField label="Protocol">
+                  <Select
+                    selectedOption={HC_TYPES.find((o) => o.value === hcType) ?? HC_TYPES[0]}
+                    onChange={({ detail }) => {
+                      const t = detail.selectedOption.value || "HTTP";
+                      setHcType(t);
+                      if (t === "HTTPS") setHcPort("443");
+                      else if (t === "HTTP") setHcPort("80");
+                    }}
+                    options={HC_TYPES}
+                  />
+                </FormField>
+                <FormField label="Specify endpoint by">
+                  <Select
+                    selectedOption={{ value: hcTargetKind, label: hcTargetKind === "ip" ? "IP address" : "Domain name" }}
+                    onChange={({ detail }) => setHcTargetKind(detail.selectedOption.value === "ip" ? "ip" : "fqdn")}
+                    options={[
+                      { value: "fqdn", label: "Domain name" },
+                      { value: "ip", label: "IP address" },
+                    ]}
+                  />
+                </FormField>
+              </ColumnLayout>
+              {hcTargetKind === "ip" ? (
+                <FormField label="IP address">
+                  <Input value={hcIP} onChange={({ detail }) => setHcIP(detail.value)} placeholder="10.70.1.55" />
+                </FormField>
+              ) : (
+                <FormField label="Domain name">
+                  <Input value={hcFQDN} onChange={({ detail }) => setHcFQDN(detail.value)} placeholder="api.arena.example.com" />
+                </FormField>
+              )}
+              <ColumnLayout columns={2}>
+                <FormField label="Port">
+                  <Input type="number" value={hcPort} onChange={({ detail }) => setHcPort(detail.value)} />
+                </FormField>
+                {hcType !== "TCP" && (
+                  <FormField label="Path">
+                    <Input value={hcPath} onChange={({ detail }) => setHcPath(detail.value)} placeholder="/health" />
+                  </FormField>
+                )}
+              </ColumnLayout>
+            </SpaceBetween>
+          </Container>
+          <Container header={<Header variant="h2">Advanced configuration</Header>}>
+            <ColumnLayout columns={2}>
+              <FormField label="Request interval (seconds)">
+                <Input type="number" value={hcInterval} onChange={({ detail }) => setHcInterval(detail.value)} />
+              </FormField>
+              <FormField label="Failure threshold">
+                <Input type="number" value={hcThreshold} onChange={({ detail }) => setHcThreshold(detail.value)} />
+              </FormField>
+            </ColumnLayout>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
+
     return (
       <SpaceBetween size="l">
         {errorBanner}
@@ -625,100 +721,6 @@ export function Route53Page() {
             </Header>
           }
         />
-        <Modal
-          visible={hcModalOpen}
-          onDismiss={() => setHcModalOpen(false)}
-          header="Create health check"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button onClick={() => setHcModalOpen(false)}>Cancel</Button>
-                <Button
-                  variant="primary"
-                  loading={busy}
-                  onClick={() =>
-                    run("Created health check", async () => {
-                      const targetXml =
-                        hcTargetKind === "ip"
-                          ? `<IPAddress>${escapeXml(hcIP.trim())}</IPAddress>`
-                          : `<FullyQualifiedDomainName>${escapeXml(hcFQDN.trim())}</FullyQualifiedDomainName>`;
-                      const pathXml =
-                        hcType !== "TCP" && hcPath.trim()
-                          ? `<ResourcePath>${escapeXml(hcPath.trim())}</ResourcePath>`
-                          : "";
-                      const xmlBody = `<CreateHealthCheckRequest xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><CallerReference>${callerRef("hc")}</CallerReference><HealthCheckConfig>${targetXml}<Port>${Number(hcPort) || 80}</Port><Type>${escapeXml(hcType)}</Type>${pathXml}<RequestInterval>${Number(hcInterval) || 30}</RequestInterval><FailureThreshold>${Number(hcThreshold) || 3}</FailureThreshold></HealthCheckConfig></CreateHealthCheckRequest>`;
-                      await awsRest("route53", "CreateHealthCheck", "POST", "/2013-04-01/healthcheck", {
-                        region: "us-east-1",
-                        headers: { "Content-Type": "application/xml" },
-                        body: xmlBody,
-                      });
-                      setHcModalOpen(false);
-                    })
-                  }
-                >
-                  Create health check
-                </Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Protocol">
-              <Select
-                selectedOption={HC_TYPES.find((o) => o.value === hcType) ?? HC_TYPES[0]}
-                onChange={({ detail }) => {
-                  const t = detail.selectedOption.value || "HTTP";
-                  setHcType(t);
-                  if (t === "HTTPS") setHcPort("443");
-                  else if (t === "HTTP") setHcPort("80");
-                }}
-                options={HC_TYPES}
-              />
-            </FormField>
-            <FormField label="Specify endpoint by">
-              <Select
-                selectedOption={{
-                  value: hcTargetKind,
-                  label: hcTargetKind === "ip" ? "IP address" : "Domain name",
-                }}
-                onChange={({ detail }) =>
-                  setHcTargetKind(detail.selectedOption.value === "ip" ? "ip" : "fqdn")
-                }
-                options={[
-                  { value: "fqdn", label: "Domain name" },
-                  { value: "ip", label: "IP address" },
-                ]}
-              />
-            </FormField>
-            {hcTargetKind === "ip" ? (
-              <FormField label="IP address">
-                <Input value={hcIP} onChange={({ detail }) => setHcIP(detail.value)} placeholder="10.70.1.55" />
-              </FormField>
-            ) : (
-              <FormField label="Domain name">
-                <Input
-                  value={hcFQDN}
-                  onChange={({ detail }) => setHcFQDN(detail.value)}
-                  placeholder="api.arena.example.com"
-                />
-              </FormField>
-            )}
-            <FormField label="Port">
-              <Input type="number" value={hcPort} onChange={({ detail }) => setHcPort(detail.value)} />
-            </FormField>
-            {hcType !== "TCP" && (
-              <FormField label="Path">
-                <Input value={hcPath} onChange={({ detail }) => setHcPath(detail.value)} placeholder="/health" />
-              </FormField>
-            )}
-            <FormField label="Request interval (seconds)">
-              <Input type="number" value={hcInterval} onChange={({ detail }) => setHcInterval(detail.value)} />
-            </FormField>
-            <FormField label="Failure threshold">
-              <Input type="number" value={hcThreshold} onChange={({ detail }) => setHcThreshold(detail.value)} />
-            </FormField>
-          </SpaceBetween>
-        </Modal>
         <AwsConfirmDeleteModal
           visible={deleteHCModal !== null}
           title={`Delete health check${(deleteHCModal?.length ?? 0) === 1 ? "" : "s"}`}
@@ -746,6 +748,85 @@ export function Route53Page() {
           }}
         />
       </SpaceBetween>
+    );
+  }
+
+  if (createZoneOpen) {
+    return (
+      <AwsCreatePage
+        title="Create hosted zone"
+        description="A hosted zone holds DNS records for a domain or subdomain."
+        service="route53"
+        view="hosted-zones"
+        iconId="route53"
+        submitLabel="Create hosted zone"
+        loading={busy}
+        submitDisabled={!zoneName.trim() || (zonePrivate && !zoneVpcId)}
+        onCancel={() => setCreateZoneOpen(false)}
+        onSubmit={() =>
+          void run(`Created hosted zone ${zoneName.trim()}`, async () => {
+            const vpcXml = zonePrivate
+              ? `<VPC><VPCRegion>${escapeXml(activeRegion)}</VPCRegion><VPCId>${escapeXml(zoneVpcId)}</VPCId></VPC>`
+              : "";
+            const body = `<CreateHostedZoneRequest xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><Name>${escapeXml(zoneName.trim())}</Name>${vpcXml}<CallerReference>${callerRef("hz")}</CallerReference><HostedZoneConfig><Comment>${escapeXml(zoneComment.trim())}</Comment><PrivateZone>${zonePrivate ? "true" : "false"}</PrivateZone></HostedZoneConfig></CreateHostedZoneRequest>`;
+            await awsRest("route53", "CreateHostedZone", "POST", "/2013-04-01/hostedzone", {
+              region: "us-east-1",
+              headers: { "Content-Type": "application/xml" },
+              body,
+            });
+            setCreateZoneOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Hosted zone summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Domain name", value: zoneName.trim() || "—" },
+                { label: "Type", value: zonePrivate ? "Private hosted zone" : "Public hosted zone" },
+                { label: "VPC", value: zonePrivate ? (zoneVpcId || "Not selected") : "N/A" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Hosted zone configuration</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Domain name" description="Example: arena.internal or arena.example.com">
+              <Input value={zoneName} onChange={({ detail }) => setZoneName(detail.value)} placeholder="arena.internal" />
+            </FormField>
+            <FormField label="Description - optional">
+              <Input value={zoneComment} onChange={({ detail }) => setZoneComment(detail.value)} placeholder="Optional comment" />
+            </FormField>
+            <FormField label="Type">
+              <Tiles
+                value={zonePrivate ? "private" : "public"}
+                onChange={({ detail }) => setZonePrivate(detail.value === "private")}
+                columns={2}
+                items={[
+                  { value: "public", label: "Public hosted zone", description: "Determines how traffic is routed on the internet." },
+                  { value: "private", label: "Private hosted zone", description: "Resolves inside associated VPCs via dnsmasq." },
+                ]}
+              />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        {zonePrivate && (
+          <Container header={<Header variant="h2">VPCs to associate with the hosted zone</Header>}>
+            <FormField label={`VPC (${activeRegion})`}>
+              <Select
+                selectedOption={
+                  zoneVpcId
+                    ? { value: zoneVpcId, label: vpcs.find((v) => v.id === zoneVpcId)?.cidr_block ? `${zoneVpcId} (${vpcs.find((v) => v.id === zoneVpcId)!.cidr_block})` : zoneVpcId }
+                    : null
+                }
+                onChange={({ detail }) => setZoneVpcId(detail.selectedOption.value || "")}
+                options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))}
+                placeholder="Select a VPC"
+              />
+            </FormField>
+          </Container>
+        )}
+      </AwsCreatePage>
     );
   }
 
@@ -802,68 +883,6 @@ export function Route53Page() {
           </Header>
         }
       />
-
-      <Modal
-        visible={createZoneOpen}
-        onDismiss={() => setCreateZoneOpen(false)}
-        header="Create hosted zone"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateZoneOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                disabled={!zoneName.trim() || (zonePrivate && !zoneVpcId)}
-                onClick={() =>
-                  run(`Created hosted zone ${zoneName.trim()}`, async () => {
-                    const vpcXml = zonePrivate
-                      ? `<VPC><VPCRegion>${escapeXml(activeRegion)}</VPCRegion><VPCId>${escapeXml(zoneVpcId)}</VPCId></VPC>`
-                      : "";
-                    const body = `<CreateHostedZoneRequest xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><Name>${escapeXml(zoneName.trim())}</Name>${vpcXml}<CallerReference>${callerRef("hz")}</CallerReference><HostedZoneConfig><Comment>${escapeXml(zoneComment.trim())}</Comment><PrivateZone>${zonePrivate ? "true" : "false"}</PrivateZone></HostedZoneConfig></CreateHostedZoneRequest>`;
-                    await awsRest("route53", "CreateHostedZone", "POST", "/2013-04-01/hostedzone", {
-                      region: "us-east-1",
-                      headers: { "Content-Type": "application/xml" },
-                      body,
-                    });
-                    setCreateZoneOpen(false);
-                  })
-                }
-              >
-                Create hosted zone
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Domain name" description="Example: arena.internal or arena.example.com">
-            <Input value={zoneName} onChange={({ detail }) => setZoneName(detail.value)} placeholder="arena.internal" />
-          </FormField>
-          <FormField label="Description">
-            <Input value={zoneComment} onChange={({ detail }) => setZoneComment(detail.value)} placeholder="Optional comment" />
-          </FormField>
-          <FormField label="Type">
-            <Checkbox checked={zonePrivate} onChange={({ detail }) => setZonePrivate(detail.checked)}>
-              Private hosted zone (resolves inside associated VPCs via dnsmasq)
-            </Checkbox>
-          </FormField>
-          {zonePrivate && (
-            <FormField label={`VPC (${activeRegion})`}>
-              <Select
-                selectedOption={
-                  zoneVpcId
-                    ? { value: zoneVpcId, label: vpcs.find((v) => v.id === zoneVpcId)?.cidr_block ? `${zoneVpcId} (${vpcs.find((v) => v.id === zoneVpcId)!.cidr_block})` : zoneVpcId }
-                    : null
-                }
-                onChange={({ detail }) => setZoneVpcId(detail.selectedOption.value || "")}
-                options={vpcs.map((v) => ({ value: v.id, label: `${v.id} (${v.cidr_block})` }))}
-                placeholder="Select a VPC"
-              />
-            </FormField>
-          )}
-        </SpaceBetween>
-      </Modal>
 
       <Modal
         visible={recordModalOpen}

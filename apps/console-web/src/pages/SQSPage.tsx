@@ -5,6 +5,8 @@ import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
+import ExpandableSection from "@cloudscape-design/components/expandable-section";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -15,12 +17,14 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
+import Tiles from "@cloudscape-design/components/tiles";
 import { fetchDataOverview, fetchSQSQueueDetail } from "../api";
 import { awsJson, prettyJson } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -291,6 +295,85 @@ export function SQSPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedUrl, queues, detailQ.data, msgBody, messages, visTimeout, policyDraft, tagKey, tagVal, busy, activeRegion]);
 
+  if (createOpen) {
+    const resolvedName = isFifo && queueName.trim() && !queueName.trim().endsWith(".fifo")
+      ? `${queueName.trim()}.fifo`
+      : queueName.trim();
+    return (
+      <AwsCreatePage
+        title="Create queue"
+        description="Configure a Standard or FIFO Amazon SQS message queue."
+        service="sqs"
+        view="queues"
+        iconId="sqs"
+        submitLabel="Create queue"
+        loading={busy}
+        submitDisabled={!queueName.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          void run("Created queue", async () => {
+            const name = isFifo && !queueName.trim().endsWith(".fifo") ? `${queueName.trim()}.fifo` : queueName.trim();
+            const attributes: Record<string, string> = {};
+            if (isFifo) {
+              attributes.FifoQueue = "true";
+              attributes.ContentBasedDeduplication = "true";
+            }
+            if (dlqArn.trim()) {
+              const mrc = Number.parseInt(maxReceive || "3", 10);
+              if (!Number.isFinite(mrc) || mrc < 1) throw new Error("Max receive count must be an integer >= 1");
+              attributes.RedrivePolicy = JSON.stringify({ deadLetterTargetArn: dlqArn.trim(), maxReceiveCount: mrc });
+            }
+            await awsJson("sqs", "AmazonSQS", "CreateQueue", { QueueName: name, ...(Object.keys(attributes).length > 0 ? { Attributes: attributes } : {}) }, "1.0", activeRegion);
+            setCreateOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Queue summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Queue type", value: isFifo ? "FIFO" : "Standard" },
+                { label: "Name", value: resolvedName || "—" },
+                { label: "Dead-letter queue", value: dlqArn.trim() ? "Configured" : "None" },
+                { label: "Region", value: activeRegion },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Type">
+              <Tiles
+                value={isFifo ? "fifo" : "standard"}
+                onChange={({ detail }) => setIsFifo(detail.value === "fifo")}
+                columns={2}
+                items={[
+                  { value: "standard", label: "Standard", description: "At-least-once delivery, best-effort ordering." },
+                  { value: "fifo", label: "FIFO", description: "First-in-first-out delivery with content-based deduplication." },
+                ]}
+              />
+            </FormField>
+            <FormField label="Queue name" description={isFifo ? "A .fifo suffix is appended automatically if omitted." : undefined}>
+              <Input value={queueName} onChange={({ detail }) => setQueueName(detail.value)} placeholder="jobs-queue" />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Dead-letter queue</Header>}>
+          <ExpandableSection headerText="Redrive policy (optional)" defaultExpanded={Boolean(dlqArn)}>
+            <ColumnLayout columns={2}>
+              <FormField label="DLQ ARN (optional)">
+                <Input value={dlqArn} onChange={({ detail }) => setDlqArn(detail.value)} placeholder="arn:aws:sqs:..." />
+              </FormField>
+              <FormField label="Max receives">
+                <Input value={maxReceive} onChange={({ detail }) => setMaxReceive(detail.value)} />
+              </FormField>
+            </ColumnLayout>
+          </ExpandableSection>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table<QueueRow>
@@ -342,50 +425,6 @@ export function SQSPage() {
         }}
       />
 
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create SQS queue"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() =>
-                  run("Created queue", async () => {
-                    const name = isFifo && !queueName.trim().endsWith(".fifo") ? `${queueName.trim()}.fifo` : queueName.trim();
-                    const attributes: Record<string, string> = {};
-                    if (isFifo) {
-                      attributes.FifoQueue = "true";
-                      attributes.ContentBasedDeduplication = "true";
-                    }
-                    if (dlqArn.trim()) {
-                      const mrc = Number.parseInt(maxReceive || "3", 10);
-                      if (!Number.isFinite(mrc) || mrc < 1) throw new Error("Max receive count must be an integer >= 1");
-                      attributes.RedrivePolicy = JSON.stringify({ deadLetterTargetArn: dlqArn.trim(), maxReceiveCount: mrc });
-                    }
-                    await awsJson("sqs", "AmazonSQS", "CreateQueue", { QueueName: name, ...(Object.keys(attributes).length > 0 ? { Attributes: attributes } : {}) }, "1.0", activeRegion);
-                    setCreateOpen(false);
-                  })
-                }
-              >
-                Create queue
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Queue name"><Input value={queueName} onChange={({ detail }) => setQueueName(detail.value)} placeholder="jobs-queue" /></FormField>
-          <Checkbox checked={isFifo} onChange={({ detail }) => setIsFifo(detail.checked)}>FIFO queue (.fifo with content-based deduplication)</Checkbox>
-          <ColumnLayout columns={2}>
-            <FormField label="DLQ ARN (optional)"><Input value={dlqArn} onChange={({ detail }) => setDlqArn(detail.value)} placeholder="arn:aws:sqs:..." /></FormField>
-            <FormField label="Max receives"><Input value={maxReceive} onChange={({ detail }) => setMaxReceive(detail.value)} /></FormField>
-          </ColumnLayout>
-        </SpaceBetween>
-      </Modal>
     </SpaceBetween>
   );
 }

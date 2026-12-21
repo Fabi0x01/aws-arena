@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -13,12 +15,14 @@ import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
+import Tiles from "@cloudscape-design/components/tiles";
 import { awsRest } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -149,6 +153,50 @@ export function MQPage() {
     }
   };
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create broker"
+        description="Provision a managed Apache ActiveMQ or RabbitMQ message broker."
+        service="mq"
+        view="brokers"
+        iconId="mq"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!name.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreate()}
+      >
+        <Container header={<Header variant="h2">Broker engine</Header>}>
+          <Tiles
+            value={engine}
+            onChange={({ detail }) => setEngine(detail.value || "RABBITMQ")}
+            columns={2}
+            items={[
+              { value: "RABBITMQ", label: "RabbitMQ", description: "Open source AMQP message broker." },
+              { value: "ACTIVEMQ", label: "Apache ActiveMQ", description: "Open source JMS, AMQP, MQTT, STOMP broker." },
+            ]}
+          />
+        </Container>
+        <Container header={<Header variant="h2">Settings &amp; credentials</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Broker name">
+              <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="orders-broker" />
+            </FormField>
+            <ColumnLayout columns={2}>
+              <FormField label="Admin username">
+                <Input value={username} onChange={({ detail }) => setUsername(detail.value)} />
+              </FormField>
+              <FormField label="Admin password">
+                <Input type="password" value={password} onChange={({ detail }) => setPassword(detail.value)} />
+              </FormField>
+            </ColumnLayout>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {q.isError && <AccessDeniedAlert error={q.error} />}
@@ -185,41 +233,6 @@ export function MQPage() {
           </Header>
         }
       />
-
-      {createOpen && (
-        <Modal
-          visible
-          onDismiss={() => setCreateOpen(false)}
-          header="Create MQ broker"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!name.trim()} onClick={() => void handleCreate()}>Create</Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="Broker name">
-              <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="orders-broker" />
-            </FormField>
-            <FormField label="Engine">
-              <Select
-                selectedOption={ENGINE_OPTIONS.find((o) => o.value === engine) ?? ENGINE_OPTIONS[1]}
-                onChange={({ detail }) => setEngine(detail.selectedOption.value || "RABBITMQ")}
-                options={ENGINE_OPTIONS}
-              />
-            </FormField>
-            <FormField label="Admin username">
-              <Input value={username} onChange={({ detail }) => setUsername(detail.value)} />
-            </FormField>
-            <FormField label="Admin password">
-              <Input type="password" value={password} onChange={({ detail }) => setPassword(detail.value)} />
-            </FormField>
-          </SpaceBetween>
-        </Modal>
-      )}
 
       <AwsConfirmDeleteModal
         visible={deleteModal !== null}

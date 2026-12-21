@@ -4,6 +4,7 @@ import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -18,6 +19,7 @@ import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { useAwsCollection, type AwsColumnDef } from "../components/AwsCollection";
 import { AwsConfirmDeleteModal } from "../components/aws/AwsConfirmDeleteModal";
 import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
+import { AwsCreatePage } from "../components/aws/AwsCreatePage";
 import { AwsInfoLink } from "../components/aws/AwsInfoLink";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 import { ServiceIcon } from "../icons/ServiceIcons";
@@ -316,6 +318,52 @@ export function SESPage() {
 
   const activeErr = view === "identities" ? idQ.error : csQ.error;
 
+  if (createIdOpen) {
+    return (
+      <AwsCreatePage
+        title="Create identity"
+        description="Verify an email address or domain identity to send emails through Amazon SES."
+        service="ses"
+        view="identities"
+        iconId="ses"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!emailIdentity.trim()}
+        onCancel={() => setCreateIdOpen(false)}
+        onSubmit={() => void handleCreateIdentity()}
+      >
+        <Container header={<Header variant="h2">Identity details</Header>}>
+          <FormField label="Email address or domain">
+            <Input value={emailIdentity} onChange={({ detail }) => setEmailIdentity(detail.value)} placeholder="noreply@example.com" />
+          </FormField>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
+  if (createCSOpen) {
+    return (
+      <AwsCreatePage
+        title="Create configuration set"
+        description="Group rules for email sending, event publishing, and reputation tracking."
+        service="ses"
+        view="configuration-sets"
+        iconId="ses"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!csName.trim()}
+        onCancel={() => setCreateCSOpen(false)}
+        onSubmit={() => void handleCreateCS()}
+      >
+        <Container header={<Header variant="h2">Configuration set details</Header>}>
+          <FormField label="Configuration set name">
+            <Input value={csName} onChange={({ detail }) => setCSName(detail.value)} placeholder="transactional-events" />
+          </FormField>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Alert type="info">
@@ -386,48 +434,6 @@ export function SESPage() {
             </Header>
           }
         />
-      )}
-
-      {createIdOpen && (
-        <Modal
-          visible
-          onDismiss={() => setCreateIdOpen(false)}
-          header="Create email identity"
-          closeAriaLabel="Close modal"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateIdOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!emailIdentity.trim()} onClick={() => void handleCreateIdentity()}>Create</Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <FormField label="Email address or domain">
-            <Input value={emailIdentity} onChange={({ detail }) => setEmailIdentity(detail.value)} placeholder="noreply@example.com" />
-          </FormField>
-        </Modal>
-      )}
-
-      {createCSOpen && (
-        <Modal
-          visible
-          onDismiss={() => setCreateCSOpen(false)}
-          header="Create configuration set"
-          closeAriaLabel="Close modal"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateCSOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!csName.trim()} onClick={() => void handleCreateCS()}>Create</Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <FormField label="Configuration set name">
-            <Input value={csName} onChange={({ detail }) => setCSName(detail.value)} placeholder="transactional-events" />
-          </FormField>
-        </Modal>
       )}
 
       {sendOpen && (

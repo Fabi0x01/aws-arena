@@ -4,6 +4,7 @@ import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -20,6 +21,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -430,6 +432,65 @@ export function CloudFrontPage() {
     );
   }
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create distribution"
+        description="Deliver content with low latency using an Amazon CloudFront web distribution."
+        service="cloudfront"
+        view="distributions"
+        iconId="cloudfront"
+        submitLabel="Create distribution"
+        loading={busy}
+        submitDisabled={!originDomain.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          void run("Created CloudFront distribution", async () => {
+            const xml = `<?xml version="1.0" encoding="UTF-8"?><DistributionConfig xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><CallerReference>cf-${Date.now()}</CallerReference><Comment>${escapeXml(comment)}</Comment><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>origin1</Id><DomainName>${escapeXml(originDomain.trim())}</DomainName><CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>origin1</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy><ForwardedValues><QueryString>false</QueryString><Cookies><Forward>none</Forward></Cookies></ForwardedValues><MinTTL>0</MinTTL></DefaultCacheBehavior></DistributionConfig>`;
+            await awsRest("cloudfront", "CreateDistribution", "POST", "/2020-05-31/distribution", {
+              body: xml,
+              headers: { "Content-Type": "application/xml" },
+            });
+            setCreateOpen(false);
+          })
+        }
+        summary={
+          <Container header={<Header variant="h2">Distribution summary</Header>}>
+            <KeyValuePairs
+              items={[
+                { label: "Origin domain", value: originDomain.trim() || "—" },
+                { label: "Viewer protocol", value: "allow-all" },
+                { label: "Origin protocol", value: "http-only" },
+                { label: "Default cache TTL", value: "0s (min)" },
+              ]}
+            />
+          </Container>
+        }
+      >
+        <Container header={<Header variant="h2">Origin</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Origin domain" description="S3 bucket endpoint or ALB DNS name">
+              <Input value={originDomain} onChange={({ detail }) => setOriginDomain(detail.value)} placeholder="my-bucket.s3.us-east-1.amazonaws.com" />
+            </FormField>
+            <FormField label="Comment - optional">
+              <Input value={comment} onChange={({ detail }) => setComment(detail.value)} />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+        <Container header={<Header variant="h2">Default cache behavior</Header>}>
+          <KeyValuePairs
+            columns={3}
+            items={[
+              { label: "Target origin", value: "origin1" },
+              { label: "Viewer protocol policy", value: "HTTP and HTTPS (allow-all)" },
+              { label: "Query strings & cookies", value: "None forwarded" },
+            ]}
+          />
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table
@@ -470,42 +531,6 @@ export function CloudFrontPage() {
           </Header>
         }
       />
-
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create distribution"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() =>
-                  run("Created CloudFront distribution", async () => {
-                    const xml = `<?xml version="1.0" encoding="UTF-8"?><DistributionConfig xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><CallerReference>cf-${Date.now()}</CallerReference><Comment>${escapeXml(comment)}</Comment><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>origin1</Id><DomainName>${escapeXml(originDomain.trim())}</DomainName><CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>origin1</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy><ForwardedValues><QueryString>false</QueryString><Cookies><Forward>none</Forward></Cookies></ForwardedValues><MinTTL>0</MinTTL></DefaultCacheBehavior></DistributionConfig>`;
-                    await awsRest("cloudfront", "CreateDistribution", "POST", "/2020-05-31/distribution", {
-                      body: xml,
-                      headers: { "Content-Type": "application/xml" },
-                    });
-                    setCreateOpen(false);
-                  })
-                }
-              >
-                Create distribution
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Origin domain" description="S3 bucket endpoint or ALB DNS name">
-            <Input value={originDomain} onChange={({ detail }) => setOriginDomain(detail.value)} placeholder="my-bucket.s3.us-east-1.amazonaws.com" />
-          </FormField>
-          <FormField label="Comment"><Input value={comment} onChange={({ detail }) => setComment(detail.value)} /></FormField>
-        </SpaceBetween>
-      </Modal>
 
       <AwsConfirmDeleteModal
         visible={deleteDistModal !== null}

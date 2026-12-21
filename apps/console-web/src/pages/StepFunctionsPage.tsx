@@ -4,6 +4,7 @@ import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -28,6 +29,7 @@ import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -450,6 +452,62 @@ export function StepFunctionsPage() {
     failedStates,
   ]);
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create state machine"
+        description="Design your workflow using Amazon States Language (ASL) with a live graph preview."
+        service="stepfunctions"
+        view="statemachines"
+        iconId="stepfunctions"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!name.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() =>
+          void run("Created state machine", async () => {
+            JSON.parse(def);
+            await awsJson(
+              "states",
+              "AWSStepFunctions",
+              "CreateStateMachine",
+              { name: name.trim(), definition: def, roleArn },
+              "1.0",
+              activeRegion,
+            );
+            setCreateOpen(false);
+          })
+        }
+      >
+        <Container header={<Header variant="h2">State machine details</Header>}>
+          <ColumnLayout columns={2}>
+            <FormField label="Name">
+              <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="order-workflow" />
+            </FormField>
+            <FormField label="Role ARN">
+              <Select
+                selectedOption={roleArn ? { value: roleArn, label: roleArn } : null}
+                onChange={({ detail }) => setRoleArn(detail.selectedOption.value || "")}
+                options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
+              />
+            </FormField>
+          </ColumnLayout>
+        </Container>
+        <Container header={<Header variant="h2">Workflow studio &amp; definition</Header>}>
+          <ColumnLayout columns={2}>
+            <FormField label="ASL definition JSON">
+              <Textarea rows={16} className="aws-code-editor" value={def} onChange={({ detail }) => setDef(detail.value)} />
+            </FormField>
+            <div>
+              <Box variant="awsui-key-label" margin={{ bottom: "xs" }}>Live workflow graph</Box>
+              <AslGraph definition={def} />
+            </div>
+          </ColumnLayout>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       <Table<SmRow>
@@ -503,52 +561,6 @@ export function StepFunctionsPage() {
         }}
       />
 
-      <Modal
-        visible={createOpen}
-        onDismiss={() => setCreateOpen(false)}
-        header="Create state machine"
-        size="large"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() =>
-                  run("Created state machine", async () => {
-                    JSON.parse(def);
-                    await awsJson(
-                      "states",
-                      "AWSStepFunctions",
-                      "CreateStateMachine",
-                      { name: name.trim(), definition: def, roleArn },
-                      "1.0",
-                      activeRegion,
-                    );
-                    setCreateOpen(false);
-                  })
-                }
-              >
-                Create
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField label="Name"><Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="order-workflow" /></FormField>
-          <FormField label="Role ARN">
-            <Select
-              selectedOption={roleArn ? { value: roleArn, label: roleArn } : null}
-              onChange={({ detail }) => setRoleArn(detail.selectedOption.value || "")}
-              options={roles.map((r) => ({ value: r.arn, label: `${r.name} (${r.arn})` }))}
-            />
-          </FormField>
-          <AslGraph definition={def} />
-          <FormField label="ASL definition JSON"><Textarea rows={8} className="aws-code-editor" value={def} onChange={({ detail }) => setDef(detail.value)} /></FormField>
-        </SpaceBetween>
-      </Modal>
     </SpaceBetween>
   );
 }

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
+import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
@@ -12,12 +13,14 @@ import Modal from "@cloudscape-design/components/modal";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
+import Tiles from "@cloudscape-design/components/tiles";
 import { awsRest } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -178,6 +181,43 @@ export function AppSyncPage() {
     }
   };
 
+  if (createOpen) {
+    return (
+      <AwsCreatePage
+        title="Create GraphQL API"
+        description="Build a managed GraphQL API powered by AWS AppSync."
+        service="appsync"
+        view="apis"
+        iconId="appsync"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!name.trim()}
+        onCancel={() => setCreateOpen(false)}
+        onSubmit={() => void handleCreate()}
+      >
+        <Container header={<Header variant="h2">API details</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="API name">
+              <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="my-graphql-api" />
+            </FormField>
+            <FormField label="Default authentication mode">
+              <Tiles
+                value={authType}
+                onChange={({ detail }) => setAuthType(detail.value || "API_KEY")}
+                columns={3}
+                items={[
+                  { value: "API_KEY", label: "API Key", description: "Simple key-based auth for public APIs." },
+                  { value: "AWS_IAM", label: "AWS IAM", description: "SigV4 authentication with IAM policies." },
+                  { value: "AMAZON_COGNITO_USER_POOLS", label: "Cognito User Pools", description: "OAuth/JWT tokens from Cognito." },
+                ]}
+              />
+            </FormField>
+          </SpaceBetween>
+        </Container>
+      </AwsCreatePage>
+    );
+  }
+
   return (
     <SpaceBetween size="l">
       {q.isError && <AccessDeniedAlert error={q.error} />}
@@ -214,35 +254,6 @@ export function AppSyncPage() {
           </Header>
         }
       />
-
-      {createOpen && (
-        <Modal
-          visible
-          onDismiss={() => setCreateOpen(false)}
-          header="Create GraphQL API"
-          footer={
-            <Box float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setCreateOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={busy} disabled={!name.trim()} onClick={() => void handleCreate()}>Create</Button>
-              </SpaceBetween>
-            </Box>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField label="API name">
-              <Input value={name} onChange={({ detail }) => setName(detail.value)} placeholder="my-graphql-api" />
-            </FormField>
-            <FormField label="Default authentication mode">
-              <Select
-                selectedOption={AUTH_OPTIONS.find((o) => o.value === authType) ?? AUTH_OPTIONS[0]}
-                onChange={({ detail }) => setAuthType(detail.selectedOption.value || "API_KEY")}
-                options={AUTH_OPTIONS}
-              />
-            </FormField>
-          </SpaceBetween>
-        </Modal>
-      )}
 
       <AwsConfirmDeleteModal
         visible={deleteTargets !== null}

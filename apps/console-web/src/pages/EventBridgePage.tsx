@@ -19,6 +19,7 @@ import { awsJson, awsRest } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsCopyableValue,
+  AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
   type AwsColumnDef,
@@ -210,6 +211,59 @@ export function EventBridgePage() {
   if (view === "schedules") {
     const groups = schedQ.data?.groups ?? [];
     const schedules = schedQ.data?.schedules ?? [];
+    if (schedOpen) {
+      return (
+        <AwsCreatePage
+          title="Create schedule"
+          description="Schedule recurring or one-time invocations with EventBridge Scheduler."
+          service="eventbridge"
+          view="schedules"
+          iconId="eventbridge"
+          submitLabel="Create"
+          loading={busy}
+          submitDisabled={!schedName.trim() || !schedTargetArn.trim() || !schedRoleArn.trim()}
+          onCancel={() => setSchedOpen(false)}
+          onSubmit={() =>
+            void run("Created schedule", async () => {
+              const payload: Record<string, unknown> = { ScheduleExpression: schedExpr.trim(), FlexibleTimeWindow: { Mode: "OFF" }, Target: { Arn: schedTargetArn.trim(), RoleArn: schedRoleArn.trim() } };
+              if (schedGroup && schedGroup !== "default") payload.GroupName = schedGroup;
+              await awsRest("scheduler", "CreateSchedule", "POST", `/schedules/${encodeURIComponent(schedName.trim())}`, { region: activeRegion, body: payload });
+              setSchedOpen(false);
+            })
+          }
+        >
+          <Container header={<Header variant="h2">Schedule detail</Header>}>
+            <SpaceBetween size="m">
+              <ColumnLayout columns={2}>
+                <FormField label="Schedule name">
+                  <Input value={schedName} onChange={({ detail }) => setSchedName(detail.value)} placeholder="nightly-job" />
+                </FormField>
+                <FormField label="Schedule group">
+                  <Select
+                    selectedOption={{ value: schedGroup, label: schedGroup }}
+                    onChange={({ detail }) => setSchedGroup(detail.selectedOption.value || "default")}
+                    options={(groups.length > 0 ? groups : [{ Name: "default" }]).map((g) => ({ value: g.Name || "default", label: g.Name || "default" }))}
+                  />
+                </FormField>
+              </ColumnLayout>
+              <FormField label="Schedule expression">
+                <Input value={schedExpr} onChange={({ detail }) => setSchedExpr(detail.value)} placeholder="rate(5 minutes)" />
+              </FormField>
+            </SpaceBetween>
+          </Container>
+          <Container header={<Header variant="h2">Target &amp; permissions</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="Target ARN">
+                <Input value={schedTargetArn} onChange={({ detail }) => setSchedTargetArn(detail.value)} placeholder="arn:aws:sqs:..." />
+              </FormField>
+              <FormField label="Execution Role ARN">
+                <Input value={schedRoleArn} onChange={({ detail }) => setSchedRoleArn(detail.value)} placeholder="arn:aws:iam::..." />
+              </FormField>
+            </SpaceBetween>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
     return (
       <SpaceBetween size="l">
         <Header variant="h1" info={<AwsInfoLink service="eventbridge" view="schedules" />} actions={<Button variant="primary" onClick={() => { setSchedName(""); setSchedGroup("default"); setSchedOpen(true); }}>Create schedule</Button>}>
@@ -247,32 +301,50 @@ export function EventBridgePage() {
             empty={<Box textAlign="center">No schedules yet.</Box>}
           />
         </Container>
-        <Modal
-          visible={schedOpen}
-          onDismiss={() => setSchedOpen(false)}
-          header="Create schedule"
-          footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setSchedOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} disabled={!schedName.trim() || !schedTargetArn.trim() || !schedRoleArn.trim()} onClick={() => run("Created schedule", async () => { const payload: Record<string, unknown> = { ScheduleExpression: schedExpr.trim(), FlexibleTimeWindow: { Mode: "OFF" }, Target: { Arn: schedTargetArn.trim(), RoleArn: schedRoleArn.trim() } }; if (schedGroup && schedGroup !== "default") payload.GroupName = schedGroup; await awsRest("scheduler", "CreateSchedule", "POST", `/schedules/${encodeURIComponent(schedName.trim())}`, { region: activeRegion, body: payload }); setSchedOpen(false); })}>Create</Button></SpaceBetween></Box>}
-        >
-          <SpaceBetween size="m">
-            <FormField label="Schedule name"><Input value={schedName} onChange={({ detail }) => setSchedName(detail.value)} placeholder="nightly-job" /></FormField>
-            <FormField label="Schedule group">
-              <Select
-                selectedOption={{ value: schedGroup, label: schedGroup }}
-                onChange={({ detail }) => setSchedGroup(detail.selectedOption.value || "default")}
-                options={(groups.length > 0 ? groups : [{ Name: "default" }]).map((g) => ({ value: g.Name || "default", label: g.Name || "default" }))}
-              />
-            </FormField>
-            <FormField label="Schedule expression"><Input value={schedExpr} onChange={({ detail }) => setSchedExpr(detail.value)} placeholder="rate(5 minutes)" /></FormField>
-            <FormField label="Target ARN"><Input value={schedTargetArn} onChange={({ detail }) => setSchedTargetArn(detail.value)} placeholder="arn:aws:sqs:..." /></FormField>
-            <FormField label="Execution Role ARN"><Input value={schedRoleArn} onChange={({ detail }) => setSchedRoleArn(detail.value)} placeholder="arn:aws:iam::..." /></FormField>
-          </SpaceBetween>
-        </Modal>
       </SpaceBetween>
     );
   }
 
   if (view === "rules") {
     const buses = q.data?.buses ?? [{ Name: "default" }];
+    if (ruleOpen) {
+      return (
+        <AwsCreatePage
+          title="Create rule"
+          description={`Route matching events on bus "${activeBus}" to targets.`}
+          service="eventbridge"
+          view="rules"
+          iconId="eventbridge"
+          submitLabel="Create rule"
+          loading={busy}
+          submitDisabled={!ruleName.trim()}
+          onCancel={() => setRuleOpen(false)}
+          onSubmit={() =>
+            void run("Created rule", async () => {
+              JSON.parse(rulePattern);
+              await awsJson("events", "AWSEvents", "PutRule", { Name: ruleName.trim(), EventBusName: activeBus, EventPattern: rulePattern, State: "ENABLED" }, "1.1", activeRegion);
+              setRuleOpen(false);
+            })
+          }
+        >
+          <Container header={<Header variant="h2">Define rule detail</Header>}>
+            <SpaceBetween size="m">
+              <FormField label="Rule name">
+                <Input value={ruleName} onChange={({ detail }) => setRuleName(detail.value)} placeholder="order-events" />
+              </FormField>
+              <FormField label="Event bus">
+                <Box>{activeBus}</Box>
+              </FormField>
+            </SpaceBetween>
+          </Container>
+          <Container header={<Header variant="h2">Build event pattern</Header>}>
+            <FormField label="Event pattern JSON">
+              <Textarea rows={8} className="aws-code-editor" value={rulePattern} onChange={({ detail }) => setRulePattern(detail.value)} />
+            </FormField>
+          </Container>
+        </AwsCreatePage>
+      );
+    }
     return (
       <SpaceBetween size="l">
         <Table
@@ -297,23 +369,40 @@ export function EventBridgePage() {
             </Header>
           }
         />
-        <Modal
-          visible={ruleOpen}
-          onDismiss={() => setRuleOpen(false)}
-          header="Create EventBridge rule"
-          footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setRuleOpen(false)}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => run("Created rule", async () => { JSON.parse(rulePattern); await awsJson("events", "AWSEvents", "PutRule", { Name: ruleName.trim(), EventBusName: activeBus, EventPattern: rulePattern, State: "ENABLED" }, "1.1", activeRegion); setRuleOpen(false); })}>Create rule</Button></SpaceBetween></Box>}
-        >
-          <SpaceBetween size="m">
-            <FormField label="Rule name"><Input value={ruleName} onChange={({ detail }) => setRuleName(detail.value)} placeholder="order-events" /></FormField>
-            <FormField label="Event pattern JSON"><Textarea rows={5} className="aws-code-editor" value={rulePattern} onChange={({ detail }) => setRulePattern(detail.value)} /></FormField>
-          </SpaceBetween>
-        </Modal>
       </SpaceBetween>
     );
   }
 
   if (view === "pipes") {
     return <EventBridgePipesPanel />;
+  }
+
+  if (busOpen) {
+    return (
+      <AwsCreatePage
+        title="Create event bus"
+        description="Create a custom event bus to receive application events."
+        service="eventbridge"
+        view="buses"
+        iconId="eventbridge"
+        submitLabel="Create"
+        loading={busy}
+        submitDisabled={!newBusName.trim()}
+        onCancel={() => setBusOpen(false)}
+        onSubmit={() =>
+          void run("Created event bus", async () => {
+            await awsJson("events", "AWSEvents", "CreateEventBus", { Name: newBusName.trim() }, "1.1", activeRegion);
+            setBusOpen(false);
+          })
+        }
+      >
+        <Container header={<Header variant="h2">Event bus details</Header>}>
+          <FormField label="Bus name">
+            <Input value={newBusName} onChange={({ detail }) => setNewBusName(detail.value)} placeholder="orders-bus" />
+          </FormField>
+        </Container>
+      </AwsCreatePage>
+    );
   }
 
   return (
@@ -343,14 +432,6 @@ export function EventBridgePage() {
           </Button>
         </SpaceBetween>
       </Container>
-      <Modal
-        visible={busOpen}
-        onDismiss={() => setBusOpen(false)}
-        header="Create custom event bus"
-        footer={<Box float="right"><SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setBusOpen(false)}>Cancel</Button><Button variant="primary" disabled={!newBusName.trim()} onClick={() => run("Created event bus", async () => { await awsJson("events", "AWSEvents", "CreateEventBus", { Name: newBusName.trim() }, "1.1", activeRegion); setBusOpen(false); })}>Create</Button></SpaceBetween></Box>}
-      >
-        <FormField label="Bus name"><Input value={newBusName} onChange={({ detail }) => setNewBusName(detail.value)} placeholder="orders-bus" /></FormField>
-      </Modal>
     </SpaceBetween>
   );
 }
