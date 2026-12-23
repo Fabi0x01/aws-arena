@@ -2,15 +2,17 @@ package billing
 
 // LineItem represents a single priced AWS resource in the active session.
 type LineItem struct {
-	Service    string            `json:"service"`
-	AccountID  string            `json:"account_id"`
-	Region     string            `json:"region"`
-	ResourceID string            `json:"resource_id"`
-	CurrentUSD float64           `json:"current_usd"`
-	MonthlyUSD float64           `json:"monthly_usd"`
-	UsageQty   float64           `json:"usage_qty"`
-	UsageUnit  string            `json:"usage_unit"`
-	Tags       map[string]string `json:"tags,omitempty"`
+	Service      string            `json:"service"`
+	AccountID    string            `json:"account_id"`
+	Region       string            `json:"region"`
+	ResourceID   string            `json:"resource_id"`
+	InstanceType string            `json:"instance_type,omitempty"`
+	UsageType    string            `json:"usage_type,omitempty"`
+	CurrentUSD   float64           `json:"current_usd"`
+	MonthlyUSD   float64           `json:"monthly_usd"`
+	UsageQty     float64           `json:"usage_qty"`
+	UsageUnit    string            `json:"usage_unit"`
+	Tags         map[string]string `json:"tags,omitempty"`
 }
 
 // ServiceCost summarizes estimated cost for one AWS service.

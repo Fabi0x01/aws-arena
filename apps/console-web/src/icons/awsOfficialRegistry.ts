@@ -81,6 +81,11 @@ import svc_elasticbeanstalk from "./aws-official/svc-elasticbeanstalk.svg?raw";
 import svc_cloudhsmv2 from "./aws-official/svc-cloudhsmv2.svg?raw";
 import svc_docdb from "./aws-official/svc-docdb.svg?raw";
 import svc_memorydb from "./aws-official/svc-memorydb.svg?raw";
+import svc_application_autoscaling from "./aws-official/svc-application-autoscaling.svg?raw";
+import svc_neptune from "./aws-official/svc-neptune.svg?raw";
+import svc_swf from "./aws-official/svc-swf.svg?raw";
+import svc_kinesisanalyticsv2 from "./aws-official/svc-kinesisanalyticsv2.svg?raw";
+import svc_account from "./aws-official/svc-account.svg?raw";
 import svc_xray from "./aws-official/svc-xray.svg?raw";
 import res_access_point from "./aws-official/res-access-point.svg?raw";
 import res_account from "./aws-official/res-account.svg?raw";
@@ -253,6 +258,11 @@ export const AWS_OFFICIAL_SERVICE_SVGS: Record<string, string> = {
   "cloudhsmv2": svc_cloudhsmv2,
   "docdb": svc_docdb,
   "memorydb": svc_memorydb,
+  "application-autoscaling": svc_application_autoscaling,
+  "neptune": svc_neptune,
+  "swf": svc_swf,
+  "kinesisanalyticsv2": svc_kinesisanalyticsv2,
+  "account": svc_account,
 };
 
 export const AWS_OFFICIAL_RESOURCE_SVGS: Record<string, string> = {

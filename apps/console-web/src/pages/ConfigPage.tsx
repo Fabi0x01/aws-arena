@@ -11,7 +11,6 @@ import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
-import Modal from "@cloudscape-design/components/modal";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
@@ -35,6 +34,29 @@ interface ConfigRuleRow {
   Source?: { Owner?: string; SourceIdentifier?: string };
 }
 
+interface RemediationConfigRow {
+  ConfigRuleName?: string;
+  TargetType?: string;
+  TargetId?: string;
+  Automatic?: boolean;
+}
+
+interface RemediationStatusRow {
+  ConfigRuleName?: string;
+  ResourceKey?: { resourceType?: string; resourceId?: string };
+  State?: string;
+  InvocationTime?: number;
+}
+
+interface HistoryItem {
+  resourceType?: string;
+  resourceId?: string;
+  configurationItemCaptureTime?: number;
+  configurationItemStatus?: string;
+  complianceType?: string;
+  annotation?: string;
+}
+
 const TARGET = "StarlingDoveService";
 const MANAGED_RULES = [
   { label: "S3_BUCKET_PUBLIC_READ_PROHIBITED", value: "S3_BUCKET_PUBLIC_READ_PROHIBITED" },
@@ -44,6 +66,15 @@ const MANAGED_RULES = [
   { label: "ROOT_ACCOUNT_MFA_ENABLED", value: "ROOT_ACCOUNT_MFA_ENABLED" },
   { label: "RESTRICTED_SSH", value: "RESTRICTED_SSH" },
   { label: "RDS_STORAGE_ENCRYPTED", value: "RDS_STORAGE_ENCRYPTED" },
+];
+
+const RESOURCE_TYPES = [
+  { label: "All resource types", value: "" },
+  { label: "AWS::EC2::Volume", value: "AWS::EC2::Volume" },
+  { label: "AWS::EC2::SecurityGroup", value: "AWS::EC2::SecurityGroup" },
+  { label: "AWS::S3::Bucket", value: "AWS::S3::Bucket" },
+  { label: "AWS::IAM::User", value: "AWS::IAM::User" },
+  { label: "AWS::RDS::DBInstance", value: "AWS::RDS::DBInstance" },
 ];
 
 function complianceType(t?: string): "success" | "error" | "warning" | "info" {
@@ -57,12 +88,34 @@ export function ConfigPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const view = route.view === "rules" || route.view === "settings" ? route.view : "dashboard";
-  useLayoutContentType(view === "rules" ? "table" : "default");
+  const view =
+    route.view === "rules" || route.view === "settings" || route.view === "timeline"
+      ? route.view
+      : "dashboard";
+  useLayoutContentType(view === "rules" || view === "timeline" ? "table" : "default");
 
   const q = useQuery({
     queryKey: ["config-overview", activeRegion],
     queryFn: () => fetchConfigOverview(activeRegion),
+  });
+
+  const [histType, setHistType] = useState("");
+  const [histResId, setHistResId] = useState("");
+  const historyQ = useQuery({
+    queryKey: ["config-history", activeRegion, histType, histResId],
+    queryFn: () =>
+      awsJson<{ configurationItems?: HistoryItem[] }>(
+        "config",
+        TARGET,
+        "GetResourceConfigHistory",
+        {
+          ...(histType ? { resourceType: histType } : {}),
+          ...(histResId.trim() ? { resourceId: histResId.trim() } : {}),
+        },
+        "1.1",
+        activeRegion,
+      ),
+    enabled: view === "timeline",
   });
 
   const compMap = useMemo(() => {
@@ -93,6 +146,22 @@ export function ConfigPage() {
     [compMap],
   );
 
+  const histColumns = useMemo<AwsColumnDef<HistoryItem>[]>(
+    () => [
+      { id: "type", header: "Resource type", alwaysVisible: true, sortValue: (h) => h.resourceType || "", cell: (h) => h.resourceType || "—" },
+      { id: "id", header: "Resource ID", sortValue: (h) => h.resourceId || "", cell: (h) => <span className="aws-mono">{h.resourceId || "—"}</span> },
+      { id: "status", header: "Status", cell: (h) => h.configurationItemStatus || "OK" },
+      {
+        id: "time",
+        header: "Captured at",
+        sortValue: (h) => h.configurationItemCaptureTime || 0,
+        cell: (h) => (h.configurationItemCaptureTime ? new Date(h.configurationItemCaptureTime * 1000).toISOString() : "—"),
+      },
+      { id: "note", header: "Annotation", cell: (h) => h.annotation || "—" },
+    ],
+    [],
+  );
+
   const rulesCol = useAwsCollection<ConfigRuleRow>({
     items: (q.data?.rules ?? []) as ConfigRuleRow[],
     columnDefinitions: ruleColumns,
@@ -116,10 +185,30 @@ export function ConfigPage() {
     tableLabel: "AWS Config rules",
   });
 
+  const histCol = useAwsCollection<HistoryItem>({
+    items: historyQ.data?.configurationItems ?? [],
+    columnDefinitions: histColumns,
+    trackBy: (h) => `${h.resourceType}|${h.resourceId}|${h.configurationItemCaptureTime}`,
+    storageKey: "config.timeline",
+    filterMode: "property",
+    filteringPlaceholder: "Filter timeline events",
+    filteringProperties: [
+      { key: "type", propertyLabel: "Resource type", getValue: (h) => h.resourceType },
+      { key: "id", propertyLabel: "Resource ID", getValue: (h) => h.resourceId },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: historyQ.isLoading,
+    emptyTitle: "No configuration history",
+    emptySubtitle: "Evaluate rules to capture resource configuration timeline snapshots.",
+    tableLabel: "Resource configuration timeline",
+  });
+
   const [deleteRulesModal, setDeleteRulesModal] = useState<ConfigRuleRow[] | null>(null);
   const [ruleOpen, setRuleOpen] = useState(false);
   const [ruleName, setRuleName] = useState("s3-public-read-prohibited");
   const [ruleIdent, setRuleIdent] = useState(MANAGED_RULES[0].value);
+  const [remTargetId, setRemTargetId] = useState("AWS-DisablePublicAccessForSecurityGroup");
 
   const [recName, setRecName] = useState("default");
   const [recRole, setRecRole] = useState("");
@@ -150,14 +239,45 @@ export function ConfigPage() {
     enabled: Boolean(selectedRule?.ConfigRuleName),
   });
 
+  const remQ = useQuery({
+    queryKey: ["config-remediation", activeRegion, selectedRule?.ConfigRuleName],
+    queryFn: () =>
+      awsJson<{ RemediationConfigurations?: RemediationConfigRow[] }>(
+        "config",
+        TARGET,
+        "DescribeRemediationConfigurations",
+        { ConfigRuleNames: [selectedRule!.ConfigRuleName] },
+        "1.1",
+        activeRegion,
+      ),
+    enabled: Boolean(selectedRule?.ConfigRuleName),
+  });
+
+  const remStatusQ = useQuery({
+    queryKey: ["config-remediation-status", activeRegion, selectedRule?.ConfigRuleName],
+    queryFn: () =>
+      awsJson<{ RemediationExecutionStatuses?: RemediationStatusRow[] }>(
+        "config",
+        TARGET,
+        "DescribeRemediationExecutionStatus",
+        { ConfigRuleName: selectedRule!.ConfigRuleName },
+        "1.1",
+        activeRegion,
+      ),
+    enabled: Boolean(selectedRule?.ConfigRuleName),
+  });
+
   useEffect(() => {
     if (!selectedRule?.ConfigRuleName) {
       clearSplitPanel();
       return;
     }
+    const rName = selectedRule.ConfigRuleName;
     const items = detailsQ.data?.EvaluationResults ?? [];
+    const remCfg = remQ.data?.RemediationConfigurations?.[0];
+    const remStatuses = remStatusQ.data?.RemediationExecutionStatuses ?? [];
     setSplitPanel({
-      header: `Rule evaluation: ${selectedRule.ConfigRuleName}`,
+      header: `Rule evaluation: ${rName}`,
       content: (
         <SpaceBetween size="m">
           <KeyValuePairs
@@ -167,7 +287,7 @@ export function ConfigPage() {
               { label: "State", value: selectedRule.ConfigRuleState || "ACTIVE" },
               {
                 label: "Overall compliance",
-                value: <StatusIndicator type={complianceType(compMap.get(selectedRule.ConfigRuleName))}>{compMap.get(selectedRule.ConfigRuleName) || "INSUFFICIENT_DATA"}</StatusIndicator>,
+                value: <StatusIndicator type={complianceType(compMap.get(rName))}>{compMap.get(rName) || "INSUFFICIENT_DATA"}</StatusIndicator>,
               },
             ]}
           />
@@ -188,10 +308,96 @@ export function ConfigPage() {
               })}
             </SpaceBetween>
           )}
+          <Box variant="h3">Remediation action</Box>
+          {remCfg ? (
+            <SpaceBetween size="xs">
+              <KeyValuePairs
+                columns={2}
+                items={[
+                  { label: "Target type", value: remCfg.TargetType || "SSM_DOCUMENT" },
+                  { label: "Target ID", value: <span className="aws-mono">{remCfg.TargetId || "—"}</span> },
+                ]}
+              />
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button
+                  disabled={busy || items.length === 0}
+                  onClick={() =>
+                    void run(`Started remediation for ${rName}`, async () => {
+                      const keys = items
+                        .map((it) => it.EvaluationResultIdentifier?.EvaluationResultQualifier)
+                        .filter((qf): qf is { ResourceType: string; ResourceId: string } => Boolean(qf?.ResourceType && qf?.ResourceId))
+                        .map((qf) => ({ resourceType: qf.ResourceType, resourceId: qf.ResourceId }));
+                      await awsJson("config", TARGET, "StartRemediationExecution", { ConfigRuleName: rName, ResourceKeys: keys }, "1.1", activeRegion);
+                      await qc.invalidateQueries({ queryKey: ["config-remediation-status"] });
+                    })
+                  }
+                >
+                  Execute remediation
+                </Button>
+                <Button
+                  disabled={busy}
+                  onClick={() =>
+                    void run(`Removed remediation for ${rName}`, async () => {
+                      await awsJson("config", TARGET, "DeleteRemediationConfiguration", { ConfigRuleName: rName }, "1.1", activeRegion);
+                      await qc.invalidateQueries({ queryKey: ["config-remediation"] });
+                    })
+                  }
+                >
+                  Remove remediation
+                </Button>
+              </SpaceBetween>
+              {remStatuses.length > 0 && (
+                <SpaceBetween size="xs">
+                  {remStatuses.map((st, idx) => (
+                    <Box key={idx}>
+                      <StatusIndicator type={st.State === "SUCCEEDED" ? "success" : "info"}>{st.State || "—"}</StatusIndicator>{" "}
+                      {st.ResourceKey?.resourceType} / <span className="aws-mono">{st.ResourceKey?.resourceId}</span>
+                    </Box>
+                  ))}
+                </SpaceBetween>
+              )}
+            </SpaceBetween>
+          ) : (
+            <SpaceBetween direction="horizontal" size="xs">
+              <Input
+                value={remTargetId}
+                onChange={({ detail }) => setRemTargetId(detail.value)}
+                placeholder="SSM document name"
+              />
+              <Button
+                disabled={busy || !remTargetId.trim()}
+                onClick={() =>
+                  void run(`Configured remediation for ${rName}`, async () => {
+                    await awsJson(
+                      "config",
+                      TARGET,
+                      "PutRemediationConfigurations",
+                      {
+                        RemediationConfigurations: [
+                          {
+                            ConfigRuleName: rName,
+                            TargetType: "SSM_DOCUMENT",
+                            TargetId: remTargetId.trim(),
+                            Automatic: false,
+                          },
+                        ],
+                      },
+                      "1.1",
+                      activeRegion,
+                    );
+                    await qc.invalidateQueries({ queryKey: ["config-remediation"] });
+                  })
+                }
+              >
+                Attach remediation
+              </Button>
+            </SpaceBetween>
+          )}
         </SpaceBetween>
       ),
     });
-  }, [selectedRule, detailsQ.data, compMap, setSplitPanel, clearSplitPanel]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedRule, detailsQ.data, remQ.data, remStatusQ.data, remTargetId, busy, compMap, setSplitPanel, clearSplitPanel]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -227,6 +433,40 @@ export function ConfigPage() {
   const activeRec = recorders[0];
   const activeStatus = statuses.find((s) => s.name === activeRec?.name) ?? statuses[0];
   const summary = q.data?.compliance_summary;
+
+  if (view === "timeline") {
+    return (
+      <SpaceBetween size="l">
+        <Header
+          variant="h1"
+          info={<AwsInfoLink service="config" view="timeline" />}
+          description="Inspect configuration item capture history recorded across evaluations."
+          actions={<Button iconName="refresh" onClick={() => void historyQ.refetch()} />}
+        >
+          Resource timeline
+        </Header>
+        <Container>
+          <ColumnLayout columns={2}>
+            <FormField label="Resource type">
+              <Select
+                selectedOption={RESOURCE_TYPES.find((o) => o.value === histType) ?? RESOURCE_TYPES[0]}
+                onChange={({ detail }) => setHistType(detail.selectedOption.value || "")}
+                options={RESOURCE_TYPES}
+              />
+            </FormField>
+            <FormField label="Resource ID">
+              <Input value={histResId} onChange={({ detail }) => setHistResId(detail.value)} placeholder="sg-0123456789" />
+            </FormField>
+          </ColumnLayout>
+        </Container>
+        <Table<HistoryItem>
+          {...histCol.tableProps}
+          stickyHeader={false}
+          header={<Header variant="h2" counter={histCol.headerCounter}>Configuration history</Header>}
+        />
+      </SpaceBetween>
+    );
+  }
 
   if (view === "settings") {
     return (

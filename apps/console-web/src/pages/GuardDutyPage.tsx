@@ -7,6 +7,7 @@ import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
+import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
@@ -14,6 +15,7 @@ import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
+import Toggle from "@cloudscape-design/components/toggle";
 import { fetchGuardDutyOverview, type GuardDutyDetector, type GuardDutyFinding } from "../api";
 import { awsRest, prettyJson } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
@@ -26,12 +28,34 @@ import {
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
 
+interface GDFeature {
+  name: string;
+  status: string;
+}
+
+interface GDFilterRow {
+  name: string;
+  action?: string;
+  description?: string;
+  rank?: number;
+}
+
+interface GDIPSetRow {
+  ipSetId: string;
+  name?: string;
+  format?: string;
+  location?: string;
+  status?: string;
+}
+
 const SAMPLE_TYPES = [
   { label: "UnauthorizedAccess:EC2/SSHBruteForce", value: "UnauthorizedAccess:EC2/SSHBruteForce" },
   { label: "Recon:EC2/PortProbeUnprotectedPort", value: "Recon:EC2/PortProbeUnprotectedPort" },
   { label: "UnauthorizedAccess:IAMUser/InstanceCredentialExfiltration.OutsideAWS", value: "UnauthorizedAccess:IAMUser/InstanceCredentialExfiltration.OutsideAWS" },
   { label: "Impact:S3/AnomalousBehavior.Delete", value: "Impact:S3/AnomalousBehavior.Delete" },
 ];
+
+const IPSET_FORMATS = ["TXT", "STIX", "OTX_CSV", "ALIEN_VAULT", "PROOF_POINT", "FIRE_EYE"].map((v) => ({ label: v, value: v }));
 
 function severityBadge(sev?: number) {
   const n = sev ?? 0;
@@ -44,7 +68,14 @@ export function GuardDutyPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
-  const view = route.view === "detectors" ? "detectors" : "findings";
+  const view =
+    route.view === "detectors"
+      ? "detectors"
+      : route.view === "filters"
+        ? "filters"
+        : route.view === "ip-sets"
+          ? "ip-sets"
+          : "findings";
   useLayoutContentType("table");
 
   const q = useQuery({
@@ -53,6 +84,59 @@ export function GuardDutyPage() {
   });
   const detectors = q.data?.detectors ?? [];
   const findings = q.data?.findings ?? [];
+  const activeDetectorId = detectors[0]?.detectorId || "";
+
+  const filtersQ = useQuery({
+    queryKey: ["guardduty-filters", activeRegion, activeDetectorId],
+    queryFn: async () => {
+      const list = await awsRest<{ filterNames?: string[] }>(
+        "guardduty",
+        "ListFilters",
+        "GET",
+        `/detector/${encodeURIComponent(activeDetectorId)}/filter`,
+        { region: activeRegion, parseJson: true },
+      );
+      const rows: GDFilterRow[] = [];
+      for (const name of list.filterNames ?? []) {
+        const f = await awsRest<GDFilterRow>(
+          "guardduty",
+          "GetFilter",
+          "GET",
+          `/detector/${encodeURIComponent(activeDetectorId)}/filter/${encodeURIComponent(name)}`,
+          { region: activeRegion, parseJson: true },
+        );
+        rows.push({ ...f, name: f.name || name });
+      }
+      return rows;
+    },
+    enabled: Boolean(activeDetectorId) && view === "filters",
+  });
+
+  const ipSetsQ = useQuery({
+    queryKey: ["guardduty-ipsets", activeRegion, activeDetectorId],
+    queryFn: async () => {
+      const list = await awsRest<{ ipSetIds?: string[] }>(
+        "guardduty",
+        "ListIPSets",
+        "GET",
+        `/detector/${encodeURIComponent(activeDetectorId)}/ipset`,
+        { region: activeRegion, parseJson: true },
+      );
+      const rows: GDIPSetRow[] = [];
+      for (const id of list.ipSetIds ?? []) {
+        const ip = await awsRest<GDIPSetRow>(
+          "guardduty",
+          "GetIPSet",
+          "GET",
+          `/detector/${encodeURIComponent(activeDetectorId)}/ipset/${encodeURIComponent(id)}`,
+          { region: activeRegion, parseJson: true },
+        );
+        rows.push({ ...ip, ipSetId: ip.ipSetId || id });
+      }
+      return rows;
+    },
+    enabled: Boolean(activeDetectorId) && view === "ip-sets",
+  });
 
   const [panelOpenNonce, setPanelOpenNonce] = useState(0);
   const splitOpenRef = useRef(splitPanelOpen);
@@ -65,6 +149,20 @@ export function GuardDutyPage() {
   const [editDet, setEditDet] = useState<GuardDutyDetector | null>(null);
   const [freq, setFreq] = useState("FIFTEEN_MINUTES");
   const [deleteDetsModal, setDeleteDetsModal] = useState<GuardDutyDetector[] | null>(null);
+
+  const [filterModalOpen, setFilterModalOpen] = useState(false);
+  const [filterName, setFilterName] = useState("");
+  const [filterAction, setFilterAction] = useState("ARCHIVE");
+  const [filterDesc, setFilterDesc] = useState("");
+  const [deleteFilterRow, setDeleteFilterRow] = useState<GDFilterRow | null>(null);
+
+  const [ipSetModalOpen, setIpSetModalOpen] = useState(false);
+  const [ipSetName, setIpSetName] = useState("");
+  const [ipSetFormat, setIpSetFormat] = useState("TXT");
+  const [ipSetLocation, setIpSetLocation] = useState("");
+  const [ipSetActivate, setIpSetActivate] = useState(true);
+  const [deleteIPSetRow, setDeleteIPSetRow] = useState<GDIPSetRow | null>(null);
+
   const [busy, setBusy] = useState(false);
 
   const detColumns = useMemo<AwsColumnDef<GuardDutyDetector>[]>(
@@ -104,6 +202,51 @@ export function GuardDutyPage() {
       { id: "upd", header: "Updated", sortValue: (f) => f.updatedAt || "", cell: (f) => f.updatedAt || "—" },
     ],
     [],
+  );
+
+  const filterColumns = useMemo<AwsColumnDef<GDFilterRow>[]>(
+    () => [
+      { id: "name", header: "Filter name", alwaysVisible: true, sortValue: (f) => f.name, cell: (f) => f.name },
+      { id: "action", header: "Action", sortValue: (f) => f.action || "ARCHIVE", cell: (f) => f.action || "ARCHIVE" },
+      { id: "desc", header: "Description", cell: (f) => f.description || "—" },
+      { id: "actions", header: "Actions", cell: (f) => <Button disabled={busy} onClick={() => setDeleteFilterRow(f)}>Delete</Button> },
+    ],
+    [busy],
+  );
+
+  const ipSetColumns = useMemo<AwsColumnDef<GDIPSetRow>[]>(
+    () => [
+      { id: "name", header: "Name", alwaysVisible: true, sortValue: (r) => r.name || r.ipSetId, cell: (r) => r.name || r.ipSetId },
+      { id: "id", header: "IPSet ID", cell: (r) => <AwsCopyableValue value={r.ipSetId} copyLabel="IPSet ID" /> },
+      { id: "format", header: "Format", cell: (r) => r.format || "TXT" },
+      { id: "loc", header: "Location", cell: (r) => r.location || "—" },
+      { id: "status", header: "Status", cell: (r) => <StatusIndicator type={r.status === "ACTIVE" ? "success" : "stopped"}>{r.status || "INACTIVE"}</StatusIndicator> },
+      {
+        id: "actions",
+        header: "Actions",
+        cell: (r) => (
+          <SpaceBetween direction="horizontal" size="xs">
+            <Button
+              disabled={busy}
+              onClick={() =>
+                run(`Updated IP set ${r.name || r.ipSetId}`, async () => {
+                  await awsRest("guardduty", "UpdateIPSet", "POST", `/detector/${encodeURIComponent(activeDetectorId)}/ipset/${encodeURIComponent(r.ipSetId)}`, {
+                    body: { activate: r.status !== "ACTIVE" },
+                    region: activeRegion,
+                  });
+                  await qc.invalidateQueries({ queryKey: ["guardduty-ipsets"] });
+                })
+              }
+            >
+              {r.status === "ACTIVE" ? "Deactivate" : "Activate"}
+            </Button>
+            <Button disabled={busy} onClick={() => setDeleteIPSetRow(r)}>Delete</Button>
+          </SpaceBetween>
+        ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy, activeDetectorId, activeRegion],
   );
 
   const detCol = useAwsCollection<GuardDutyDetector>({
@@ -150,8 +293,60 @@ export function GuardDutyPage() {
   });
   selectFindingRef.current = findCol.setSelectedItems;
 
+  const filterCol = useAwsCollection<GDFilterRow>({
+    items: filtersQ.data ?? [],
+    columnDefinitions: filterColumns,
+    trackBy: (f) => f.name,
+    storageKey: "guardduty.filters",
+    filterMode: "property",
+    filteringPlaceholder: "Filter suppression rules",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (f) => f.name },
+      { key: "action", propertyLabel: "Action", getValue: (f) => f.action },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: filtersQ.isLoading,
+    emptyTitle: "No filters",
+    emptySubtitle: "Create a filter rule to archive or highlight matching findings.",
+    tableLabel: "GuardDuty filters",
+  });
+
+  const ipSetCol = useAwsCollection<GDIPSetRow>({
+    items: ipSetsQ.data ?? [],
+    columnDefinitions: ipSetColumns,
+    trackBy: (r) => r.ipSetId,
+    storageKey: "guardduty.ipsets",
+    filterMode: "property",
+    filteringPlaceholder: "Filter trusted IP lists",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (r) => r.name },
+      { key: "status", propertyLabel: "Status", getValue: (r) => r.status },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: ipSetsQ.isLoading,
+    emptyTitle: "No trusted IP lists",
+    emptySubtitle: "Upload a trusted IP list to suppress alerts from known corporate IP addresses.",
+    tableLabel: "GuardDuty trusted IP sets",
+  });
+
   const selectedFinding = findCol.selectedItems.length === 1 ? findCol.selectedItems[0] : null;
   const selectedDet = detCol.selectedItems.length === 1 ? detCol.selectedItems[0] : null;
+  const targetDetId = selectedDet?.detectorId || activeDetectorId;
+
+  const detDetailQ = useQuery({
+    queryKey: ["guardduty-detector", activeRegion, targetDetId],
+    queryFn: () =>
+      awsRest<{ detectorId: string; status: string; features?: GDFeature[] }>(
+        "guardduty",
+        "GetDetector",
+        "GET",
+        `/detector/${encodeURIComponent(targetDetId)}`,
+        { region: activeRegion, parseJson: true },
+      ),
+    enabled: Boolean(targetDetId) && view === "detectors",
+  });
 
   useEffect(() => {
     findCol.setSelectedItems([]);
@@ -177,8 +372,51 @@ export function GuardDutyPage() {
   };
 
   useEffect(() => {
+    if (view === "detectors" && selectedDet) {
+      const features = detDetailQ.data?.features ?? [];
+      setSplitPanel({
+        open: true,
+        header: `Detector protection plans: ${selectedDet.detectorId}`,
+        content: (
+          <SpaceBetween size="m">
+            <KeyValuePairs
+              columns={2}
+              items={[
+                { label: "Detector ID", value: <AwsCopyableValue value={selectedDet.detectorId} copyLabel="Detector ID" /> },
+                { label: "Status", value: selectedDet.status || "ENABLED" },
+              ]}
+            />
+            {features.length === 0 ? (
+              <Box color="text-body-secondary">Loading protection plans…</Box>
+            ) : (
+              <SpaceBetween size="xs">
+                {features.map((ft) => (
+                  <Toggle
+                    key={ft.name}
+                    checked={ft.status === "ENABLED"}
+                    disabled={busy}
+                    onChange={({ detail }) =>
+                      void run(`${ft.name} set to ${detail.checked ? "ENABLED" : "DISABLED"}`, async () => {
+                        await awsRest("guardduty", "UpdateDetector", "POST", `/detector/${encodeURIComponent(selectedDet.detectorId)}`, {
+                          body: { features: [{ name: ft.name, status: detail.checked ? "ENABLED" : "DISABLED" }] },
+                          region: activeRegion,
+                        });
+                        await qc.invalidateQueries({ queryKey: ["guardduty-detector"] });
+                      })
+                    }
+                  >
+                    {ft.name}
+                  </Toggle>
+                ))}
+              </SpaceBetween>
+            )}
+          </SpaceBetween>
+        ),
+      });
+      return;
+    }
     if (view !== "findings" || !selectedFinding) {
-      if (view === "findings") {
+      if (view === "findings" || view === "detectors") {
         lastFindingRef.current = null;
         clearSplitPanel();
       }
@@ -207,7 +445,7 @@ export function GuardDutyPage() {
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, selectedFinding, panelOpenNonce]);
+  }, [view, selectedFinding, selectedDet, detDetailQ.data, busy, panelOpenNonce]);
 
   const errEntries = Object.entries(q.data?.errors ?? {});
   const errorBanner = (
@@ -225,6 +463,197 @@ export function GuardDutyPage() {
       )}
     </>
   );
+
+  if (view === "filters") {
+    return (
+      <SpaceBetween size="l">
+        {errorBanner}
+        <Table<GDFilterRow>
+          {...filterCol.tableProps}
+          stickyHeader={false}
+          header={
+            <Header
+              variant="h1"
+              counter={filterCol.headerCounter}
+              info={<AwsInfoLink service="guardduty" view="filters" />}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" onClick={() => void filtersQ.refetch()} />
+                  <Button variant="primary" disabled={!activeDetectorId || busy} onClick={() => setFilterModalOpen(true)}>
+                    Create filter
+                  </Button>
+                </SpaceBetween>
+              }
+            >
+              Filter rules
+            </Header>
+          }
+        />
+        <Modal
+          visible={filterModalOpen}
+          onDismiss={() => setFilterModalOpen(false)}
+          header="Create GuardDuty filter"
+          footer={
+            <Box float="right">
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button variant="link" onClick={() => setFilterModalOpen(false)}>Cancel</Button>
+                <Button
+                  variant="primary"
+                  loading={busy}
+                  disabled={!filterName.trim() || !activeDetectorId}
+                  onClick={() =>
+                    void run(`Created filter ${filterName.trim()}`, async () => {
+                      await awsRest("guardduty", "CreateFilter", "POST", `/detector/${encodeURIComponent(activeDetectorId)}/filter`, {
+                        body: { name: filterName.trim(), action: filterAction, description: filterDesc.trim(), findingCriteria: { criterion: {} } },
+                        region: activeRegion,
+                      });
+                      setFilterModalOpen(false);
+                      setFilterName("");
+                      setFilterDesc("");
+                      await qc.invalidateQueries({ queryKey: ["guardduty-filters"] });
+                    })
+                  }
+                >
+                  Create
+                </Button>
+              </SpaceBetween>
+            </Box>
+          }
+        >
+          <SpaceBetween size="m">
+            <FormField label="Filter name">
+              <Input value={filterName} onChange={({ detail }) => setFilterName(detail.value)} placeholder="archive-low-severity" />
+            </FormField>
+            <FormField label="Action">
+              <Select
+                selectedOption={{ label: filterAction, value: filterAction }}
+                onChange={({ detail }) => setFilterAction(detail.selectedOption.value || "ARCHIVE")}
+                options={[{ label: "ARCHIVE", value: "ARCHIVE" }, { label: "NOOP", value: "NOOP" }]}
+              />
+            </FormField>
+            <FormField label="Description">
+              <Input value={filterDesc} onChange={({ detail }) => setFilterDesc(detail.value)} placeholder="Optional description" />
+            </FormField>
+          </SpaceBetween>
+        </Modal>
+        <AwsConfirmDeleteModal
+          visible={deleteFilterRow !== null}
+          title="Delete filter"
+          resourceType="filter"
+          resourceNames={deleteFilterRow ? [deleteFilterRow.name] : []}
+          loading={busy}
+          onDismiss={() => setDeleteFilterRow(null)}
+          onConfirm={() =>
+            deleteFilterRow &&
+            void run(`Deleted filter ${deleteFilterRow.name}`, async () => {
+              await awsRest("guardduty", "DeleteFilter", "DELETE", `/detector/${encodeURIComponent(activeDetectorId)}/filter/${encodeURIComponent(deleteFilterRow.name)}`, {
+                region: activeRegion,
+              });
+              setDeleteFilterRow(null);
+              await qc.invalidateQueries({ queryKey: ["guardduty-filters"] });
+            })
+          }
+        />
+      </SpaceBetween>
+    );
+  }
+
+  if (view === "ip-sets") {
+    return (
+      <SpaceBetween size="l">
+        {errorBanner}
+        <Table<GDIPSetRow>
+          {...ipSetCol.tableProps}
+          stickyHeader={false}
+          header={
+            <Header
+              variant="h1"
+              counter={ipSetCol.headerCounter}
+              info={<AwsInfoLink service="guardduty" view="ip-sets" />}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" onClick={() => void ipSetsQ.refetch()} />
+                  <Button variant="primary" disabled={!activeDetectorId || busy} onClick={() => setIpSetModalOpen(true)}>
+                    Add trusted IP list
+                  </Button>
+                </SpaceBetween>
+              }
+            >
+              Trusted IP lists
+            </Header>
+          }
+        />
+        <Modal
+          visible={ipSetModalOpen}
+          onDismiss={() => setIpSetModalOpen(false)}
+          header="Add trusted IP list"
+          footer={
+            <Box float="right">
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button variant="link" onClick={() => setIpSetModalOpen(false)}>Cancel</Button>
+                <Button
+                  variant="primary"
+                  loading={busy}
+                  disabled={!ipSetName.trim() || !ipSetLocation.trim() || !activeDetectorId}
+                  onClick={() =>
+                    void run(`Created IP set ${ipSetName.trim()}`, async () => {
+                      await awsRest("guardduty", "CreateIPSet", "POST", `/detector/${encodeURIComponent(activeDetectorId)}/ipset`, {
+                        body: { name: ipSetName.trim(), format: ipSetFormat, location: ipSetLocation.trim(), activate: ipSetActivate },
+                        region: activeRegion,
+                      });
+                      setIpSetModalOpen(false);
+                      setIpSetName("");
+                      setIpSetLocation("");
+                      await qc.invalidateQueries({ queryKey: ["guardduty-ipsets"] });
+                    })
+                  }
+                >
+                  Add list
+                </Button>
+              </SpaceBetween>
+            </Box>
+          }
+        >
+          <SpaceBetween size="m">
+            <FormField label="List name">
+              <Input value={ipSetName} onChange={({ detail }) => setIpSetName(detail.value)} placeholder="corporate-egress-ips" />
+            </FormField>
+            <FormField label="Format">
+              <Select
+                selectedOption={IPSET_FORMATS.find((o) => o.value === ipSetFormat) ?? IPSET_FORMATS[0]}
+                onChange={({ detail }) => setIpSetFormat(detail.selectedOption.value || "TXT")}
+                options={IPSET_FORMATS}
+              />
+            </FormField>
+            <FormField label="Location (S3 URI)">
+              <Input value={ipSetLocation} onChange={({ detail }) => setIpSetLocation(detail.value)} placeholder="s3://my-bucket/trusted-ips.txt" />
+            </FormField>
+            <Toggle checked={ipSetActivate} onChange={({ detail }) => setIpSetActivate(detail.checked)}>
+              Activate immediately
+            </Toggle>
+          </SpaceBetween>
+        </Modal>
+        <AwsConfirmDeleteModal
+          visible={deleteIPSetRow !== null}
+          title="Delete trusted IP list"
+          resourceType="IP set"
+          resourceNames={deleteIPSetRow ? [deleteIPSetRow.name || deleteIPSetRow.ipSetId] : []}
+          loading={busy}
+          onDismiss={() => setDeleteIPSetRow(null)}
+          onConfirm={() =>
+            deleteIPSetRow &&
+            void run(`Deleted IP set ${deleteIPSetRow.name || deleteIPSetRow.ipSetId}`, async () => {
+              await awsRest("guardduty", "DeleteIPSet", "DELETE", `/detector/${encodeURIComponent(activeDetectorId)}/ipset/${encodeURIComponent(deleteIPSetRow.ipSetId)}`, {
+                region: activeRegion,
+              });
+              setDeleteIPSetRow(null);
+              await qc.invalidateQueries({ queryKey: ["guardduty-ipsets"] });
+            })
+          }
+        />
+      </SpaceBetween>
+    );
+  }
 
   if (view === "detectors") {
     return (
@@ -314,7 +743,6 @@ export function GuardDutyPage() {
     );
   }
 
-  const activeDetectorId = detectors[0]?.detectorId || "";
   const bulkArchive = async (archive: boolean) => {
     const grouped = new Map<string, string[]>();
     for (const f of findCol.selectedItems) {

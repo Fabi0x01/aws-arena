@@ -192,4 +192,57 @@ func TestRAMShareAccountOUAndOrgResolution(t *testing.T) {
 	if gpCode, gp := callRAM(t, svc, http.MethodPost, "/getresourcepolicies", map[string]any{"resourceArns": []string{subARN}}, caller); gpCode != 200 || len(gp["policies"].([]any)) != 1 {
 		t.Fatalf("GetResourcePolicies failed: %d %+v", gpCode, gp)
 	}
+
+	// 8. External invitation workflow: PENDING -> Accept -> ASSOCIATED; Reject -> FAILED.
+	extAcct := "999999999999"
+	extCaller := &sts.CallerIdentity{SessionID: sid, AccountID: extAcct, PrincipalARN: "arn:aws:iam::" + extAcct + ":root", IsRoot: true}
+	extResARN := "arn:aws:ec2:us-east-1:" + mgmt + ":prefix-list/pl-shared"
+	code, extShare := callRAM(t, svc, http.MethodPost, "/createresourceshare", map[string]any{
+		"name":                    "ext-pl-share",
+		"resourceArns":            []string{extResARN},
+		"principals":              []string{extAcct},
+		"allowExternalPrincipals": true,
+	}, caller)
+	if code != 200 {
+		t.Fatalf("CreateResourceShare external failed: %d %+v", code, extShare)
+	}
+	if res.IsSharedWith(ctx, sid, extResARN, extAcct) {
+		t.Fatalf("external share must NOT be active before invitation acceptance")
+	}
+	code, invs := callRAM(t, svc, http.MethodPost, "/getresourceshareinvitations", map[string]any{}, extCaller)
+	invList := invs["resourceShareInvitations"].([]any)
+	if code != 200 || len(invList) != 1 {
+		t.Fatalf("expected 1 pending invitation for %s, got %d %+v", extAcct, code, invs)
+	}
+	invARN := invList[0].(map[string]any)["resourceShareInvitationArn"].(string)
+	if invList[0].(map[string]any)["status"] != "PENDING" {
+		t.Fatalf("expected PENDING status, got %+v", invList[0])
+	}
+	code, acc := callRAM(t, svc, http.MethodPost, "/acceptresourceshareinvitation", map[string]any{"resourceShareInvitationArn": invARN}, extCaller)
+	if code != 200 || acc["resourceShareInvitation"].(map[string]any)["status"] != "ACCEPTED" {
+		t.Fatalf("AcceptResourceShareInvitation failed: %d %+v", code, acc)
+	}
+	if !res.IsSharedWith(ctx, sid, extResARN, extAcct) {
+		t.Fatalf("expected external share active after accepting invitation")
+	}
+
+	// Reject workflow on second external account
+	rejAcct := "888888888888"
+	rejCaller := &sts.CallerIdentity{SessionID: sid, AccountID: rejAcct, PrincipalARN: "arn:aws:iam::" + rejAcct + ":root", IsRoot: true}
+	rejResARN := "arn:aws:route53resolver:us-east-1:" + mgmt + ":resolver-rule/rslvr-rr-1"
+	_, _ = callRAM(t, svc, http.MethodPost, "/createresourceshare", map[string]any{
+		"name":                    "ext-rej-share",
+		"resourceArns":            []string{rejResARN},
+		"principals":              []string{rejAcct},
+		"allowExternalPrincipals": true,
+	}, caller)
+	_, rejInvs := callRAM(t, svc, http.MethodPost, "/getresourceshareinvitations", map[string]any{}, rejCaller)
+	rejInvARN := rejInvs["resourceShareInvitations"].([]any)[0].(map[string]any)["resourceShareInvitationArn"].(string)
+	code, rej := callRAM(t, svc, http.MethodPost, "/rejectresourceshareinvitation", map[string]any{"resourceShareInvitationArn": rejInvARN}, rejCaller)
+	if code != 200 || rej["resourceShareInvitation"].(map[string]any)["status"] != "REJECTED" {
+		t.Fatalf("RejectResourceShareInvitation failed: %d %+v", code, rej)
+	}
+	if res.IsSharedWith(ctx, sid, rejResARN, rejAcct) {
+		t.Fatalf("rejected external share must NOT be active")
+	}
 }

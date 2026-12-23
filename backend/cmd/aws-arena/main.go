@@ -301,6 +301,8 @@ func main() {
 	var iotSvc *iot.Service
 	var sesInbox *heavydata.SESInbox
 	var ecrSvc *ecr.Service
+	var backupSvc *backup.Service
+	var hsmSvc *cloudhsmv2.Service
 	var ecsSvc *ecs.Service
 	var eksSvc *eks.Service
 	var asgSvc *autoscaling.Service
@@ -353,6 +355,12 @@ func main() {
 		}
 		if ecrSvc != nil {
 			_ = ecrSvc.StopSession(ctx, sid)
+		}
+		if backupSvc != nil {
+			backupSvc.StopSession(sid)
+		}
+		if hsmSvc != nil {
+			hsmSvc.StopSession(ctx, sid)
 		}
 		if batchSvc != nil {
 			_ = batchSvc.StopSession(ctx, sid)
@@ -451,6 +459,7 @@ func main() {
 	}
 	ecrStore := ecr.NewStore(store)
 	ecrSvc = ecr.NewService(ecrStore, iamStore, eval, filepath.Dir(dbPath), envOr("ARENA_ECR_ENDPOINT", "127.0.0.1:5000"), activeSessionID)
+	ecrSvc.SetDocker(docker)
 	ecsStore := ecs.NewStore(store)
 	ecsSvc = ecs.NewService(ecsStore, docker, ec2Store, rec, stsSvc, iamStore, eval, ecrSvc, elbv2Svc)
 	ecsSvc.SetActiveSessionFunc(activeSessionID)
@@ -720,6 +729,8 @@ func main() {
 	gw.SetAuditWriter(auditWriter)
 	gw.SetSCPLookup(scpLookup)
 	gw.SetOrgIDLookup(orgIDLookup)
+	gw.SetOrgPathLookup(orgsStore.ResolveOrgPath)
+	gw.SetRCPLookup(orgsStore.ResolveRCPChain)
 	gw.SetVPCEVpcLookup(vpceVpcLookup)
 	gw.SetAccountValidator(acctValidator)
 	gw.SetResponseTransform(respTransform)
@@ -727,6 +738,8 @@ func main() {
 	internalGW.SetAuditWriter(auditWriter)
 	internalGW.SetSCPLookup(scpLookup)
 	internalGW.SetOrgIDLookup(orgIDLookup)
+	internalGW.SetOrgPathLookup(orgsStore.ResolveOrgPath)
+	internalGW.SetRCPLookup(orgsStore.ResolveRCPChain)
 	internalGW.SetVPCEVpcLookup(vpceVpcLookup)
 	internalGW.SetAccountValidator(acctValidator)
 	internalGW.SetResponseTransform(respTransform)
@@ -1855,8 +1868,9 @@ func main() {
 	internalGW.RegisterService("bedrock", bedrockSvc)
 	internalGW.RegisterService("bedrock-runtime", bedrockSvc)
 
-	backupSvc := backup.NewService(store, filepath.Join(filepath.Dir(dbPath), "backups"))
+	backupSvc = backup.NewService(store, filepath.Join(filepath.Dir(dbPath), "backups"))
 	backupSvc.SetGateway(gw, seedCaller)
+	backupSvc.StartScheduler(ctx)
 	dmsSvc := dms.NewService(store)
 	dmsSvc.SetGateway(gw, seedCaller)
 	datasyncSvc := datasync.NewService(store)
@@ -1892,7 +1906,8 @@ func main() {
 	cfgSvc.SetGateway(gw, seedCaller)
 	cfgSvc.SetAccountAssumer(assumeAccountCaller)
 	aaSvc := accessanalyzer.NewService(store, iamStore, orgsStore)
-	hsmSvc := cloudhsmv2.NewService(store, ec2Store)
+	hsmSvc = cloudhsmv2.NewService(store, ec2Store)
+	hsmSvc.SetDocker(docker)
 	lfSvc := lakeformation.NewService(store)
 	athenaLFCheck := func(lctx context.Context, sid, acct, reg, principalARN, dbName, tableName string) (bool, string) {
 		return lfSvc.EnforceAccess(lctx, sid, acct, reg, principalARN, dbName, tableName, "SELECT")
@@ -2085,6 +2100,12 @@ func main() {
 		{"sso-oidc", ssoOIDCSvc},
 		{"portal.sso", ssoOIDCSvc},
 		{"acm-pca", extraSvc},
+		{"application-autoscaling", extraSvc},
+		{"neptune", extraSvc},
+		{"swf", extraSvc},
+		{"kinesisanalytics", extraSvc},
+		{"kinesisanalyticsv2", extraSvc},
+		{"account", extraSvc},
 	} {
 		gw.RegisterService(pair.name, pair.h)
 		internalGW.RegisterService(pair.name, pair.h)
@@ -2174,6 +2195,11 @@ func main() {
 		return out
 	})
 	billingSvc := billing.NewService(store, billingEst)
+	billingSvc.SetGateway(gw, seedCaller)
+	billingSvc.SetAlertDispatcher(func(actx context.Context, sid, acct, reg, subType, addr, subject, body string) {
+		log.Printf("budgets alert (%s/%s/%s) %s -> %s: %s", sid, acct, reg, subType, addr, subject)
+		shipCWLogs(actx, sid, acct, reg, "/aws/budgets/alerts", subType, subject+" | "+body)
+	})
 	billingSvc.SetManagementAccountFunc(func(mctx context.Context, sid string) string {
 		if org, err := orgsStore.GetOrganization(mctx, sid); err == nil && org != nil && org.MasterAccountID != "" {
 			return org.MasterAccountID
@@ -2183,12 +2209,13 @@ func main() {
 		}
 		return ""
 	})
-	for _, bSvc := range []string{"ce", "budgets", "billing", "freetier"} {
+	for _, bSvc := range []string{"ce", "budgets", "billing", "freetier", "pricing", "cur"} {
 		gw.RegisterService(bSvc, billingSvc)
 		internalGW.RegisterService(bSvc, billingSvc)
 	}
 
 	resgroupsSvc := resgroups.NewService(store, eval)
+	resgroupsSvc.SetGateway(gw, seedCaller)
 	gw.RegisterService("tagging", resgroupsSvc)
 	gw.RegisterService("resource-groups", resgroupsSvc)
 	internalGW.RegisterService("tagging", resgroupsSvc)
@@ -2196,6 +2223,8 @@ func main() {
 
 	ramSvc := ram.NewService(store, orgsStore)
 	ec2Svc.SetRAMShareResolver(ramSvc.Resolver())
+	route53Svc.SetRAMShareResolver(ramSvc.Resolver())
+	nfwSvc.SetRAMShareResolver(ramSvc.Resolver())
 	gw.RegisterService("ram", ramSvc)
 	internalGW.RegisterService("ram", ramSvc)
 

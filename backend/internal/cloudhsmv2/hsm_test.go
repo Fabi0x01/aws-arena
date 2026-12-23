@@ -96,9 +96,38 @@ func TestCloudHSMLifecycleAndCSRInit(t *testing.T) {
 		t.Fatalf("expected 400 on invalid PEM, got %d", code)
 	}
 
-	cert := selfSignedPEM(t, cid)
-	if code, initRes := call("InitializeCluster", map[string]any{"ClusterId": cid, "SignedCert": cert, "TrustAnchor": cert}); code != 200 || initRes["State"] != "ACTIVE" {
-		t.Fatalf("expected ACTIVE after init, got %d %+v", code, initRes)
+	// Mismatched/untrusted cert vs trust anchor rejected
+	certA := selfSignedPEM(t, cid)
+	certB := selfSignedPEM(t, "other-untrusted-ca")
+	if code, _ = call("InitializeCluster", map[string]any{"ClusterId": cid, "SignedCert": certA, "TrustAnchor": certB}); code != 400 {
+		t.Fatalf("expected 400 on mismatched cert/trust anchor, got %d", code)
+	}
+
+	// Real CA-signed leaf chain succeeds
+	caKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(10),
+		Subject:               pkix.Name{CommonName: "Arena HSM Root CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
+	leafKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(11),
+		Subject:      pkix.Name{CommonName: cid},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+	}
+	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	leafPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}))
+	if code, initRes := call("InitializeCluster", map[string]any{"ClusterId": cid, "SignedCert": leafPEM, "TrustAnchor": caPEM}); code != 200 || initRes["State"] != "ACTIVE" {
+		t.Fatalf("expected ACTIVE after CA-signed chain init, got %d %+v", code, initRes)
 	}
 
 	_, bkps := call("DescribeBackups", map[string]any{})

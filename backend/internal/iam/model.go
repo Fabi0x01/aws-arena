@@ -124,6 +124,7 @@ type EvalRequest struct {
 	SessionPolicy       *PolicyDoc
 	SCPs                []PolicyDoc
 	SCPLevels           [][]PolicyDoc
+	RCPLevels           [][]PolicyDoc
 }
 
 type EvalDecision struct {

@@ -102,6 +102,16 @@ const VIEW_LABELS: Record<string, string> = {
   "replication-groups": "Replication groups",
   policies: "Firewall policies",
   "rule-groups": "Network Firewall rule groups",
+  targets: "Scalable targets",
+  schedules: "Scheduled actions",
+  activities: "Scaling activities",
+  workflows: "Workflow types",
+  executions: "Executions",
+  applications: "Applications",
+  contact: "Account settings",
+  regions: "AWS Regions",
+  filters: "Filter rules",
+  timeline: "Resource timeline",
 };
 
 const SERVICE_VIEW_LABELS: Record<string, string> = {

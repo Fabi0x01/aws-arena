@@ -532,6 +532,10 @@ func classifyRAMOp(m, path string) string {
 		return "EnableSharingWithAwsOrganization"
 	case path == "/getresourceshareinvitations" && m == http.MethodPost:
 		return "GetResourceShareInvitations"
+	case path == "/acceptresourceshareinvitation" && m == http.MethodPost:
+		return "AcceptResourceShareInvitation"
+	case path == "/rejectresourceshareinvitation" && m == http.MethodPost:
+		return "RejectResourceShareInvitation"
 	case path == "/getresourcepolicies" && m == http.MethodPost:
 		return "GetResourcePolicies"
 	}

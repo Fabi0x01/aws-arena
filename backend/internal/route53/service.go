@@ -115,6 +115,19 @@ type Service struct {
 	certIssued      map[string]bool              // key: sessionID|accountID|certARN
 	certPEMs        map[string]acmCertPEM        // key: sessionID|accountID|certARN
 	privateCAIssuer PrivateCAIssuer
+	ram             ec2cp.RAMShareResolver
+}
+
+func (s *Service) SetRAMShareResolver(r ec2cp.RAMShareResolver) {
+	s.mu.Lock()
+	s.ram = r
+	s.mu.Unlock()
+}
+
+func (s *Service) ramResolver() ec2cp.RAMShareResolver {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ram
 }
 
 func (s *Service) ClearSession(sessionID string) {

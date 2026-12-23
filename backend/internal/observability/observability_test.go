@@ -80,6 +80,107 @@ func TestB6ObservabilityAndComplianceEngines(t *testing.T) {
 	}
 }
 
+func TestGuardDutyFeaturesFiltersAndIPSets(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "gd_b11.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	gd := NewGuardDutyService(d)
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "123456789012", PrincipalARN: "arn:aws:iam::123456789012:root"}
+
+	rrDet := httptest.NewRecorder()
+	gd.HandleAWS(rrDet, httptest.NewRequest(http.MethodPost, "/detector", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "CreateDetector", Region: "us-east-1", RawBody: []byte(`{"enable":true}`)}, caller)
+	var detResp struct {
+		DetectorId string `json:"detectorId"`
+	}
+	_ = json.Unmarshal(rrDet.Body.Bytes(), &detResp)
+	detID := detResp.DetectorId
+
+	// GetDetector returns default features, UpdateDetector toggles EBS_MALWARE_PROTECTION
+	rrGet := httptest.NewRecorder()
+	gd.HandleAWS(rrGet, httptest.NewRequest(http.MethodGet, "/detector/"+detID, nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "GetDetector", Region: "us-east-1"}, caller)
+	if !strings.Contains(rrGet.Body.String(), `"EBS_MALWARE_PROTECTION"`) || !strings.Contains(rrGet.Body.String(), `"S3_DATA_EVENTS"`) {
+		t.Fatalf("expected default protection plan features, got %s", rrGet.Body.String())
+	}
+	gd.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/detector/"+detID, nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "UpdateDetector", Region: "us-east-1", RawBody: []byte(`{"features":[{"name":"EBS_MALWARE_PROTECTION","status":"ENABLED"}]}`)}, caller)
+	rrGet2 := httptest.NewRecorder()
+	gd.HandleAWS(rrGet2, httptest.NewRequest(http.MethodGet, "/detector/"+detID, nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "GetDetector", Region: "us-east-1"}, caller)
+	var detObj GDDetector
+	_ = json.Unmarshal(rrGet2.Body.Bytes(), &detObj)
+	foundEnabled := false
+	for _, f := range detObj.Features {
+		if f.Name == "EBS_MALWARE_PROTECTION" && f.Status == "ENABLED" {
+			foundEnabled = true
+		}
+	}
+	if !foundEnabled {
+		t.Fatalf("expected EBS_MALWARE_PROTECTION ENABLED, got %+v", detObj.Features)
+	}
+
+	// Filters CRUD
+	rrCF := httptest.NewRecorder()
+	gd.HandleAWS(rrCF, httptest.NewRequest(http.MethodPost, "/detector/"+detID+"/filter", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "CreateFilter", Region: "us-east-1", RawBody: []byte(`{"name":"suppress-ssh","action":"ARCHIVE","description":"ignore ssh","findingCriteria":{"criterion":{"type":{"Eq":["Recon:EC2/PortProbeUnprotectedPort"]}}}}`)}, caller)
+	if rrCF.Code != http.StatusOK || !strings.Contains(rrCF.Body.String(), "suppress-ssh") {
+		t.Fatalf("CreateFilter failed: %d %s", rrCF.Code, rrCF.Body.String())
+	}
+	rrLF := httptest.NewRecorder()
+	gd.HandleAWS(rrLF, httptest.NewRequest(http.MethodGet, "/detector/"+detID+"/filter", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "ListFilters", Region: "us-east-1"}, caller)
+	if !strings.Contains(rrLF.Body.String(), "suppress-ssh") {
+		t.Fatalf("ListFilters missing suppress-ssh: %s", rrLF.Body.String())
+	}
+	rrGF := httptest.NewRecorder()
+	gd.HandleAWS(rrGF, httptest.NewRequest(http.MethodGet, "/detector/"+detID+"/filter/suppress-ssh", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "GetFilter", Region: "us-east-1"}, caller)
+	if rrGF.Code != http.StatusOK || !strings.Contains(rrGF.Body.String(), "ARCHIVE") {
+		t.Fatalf("GetFilter failed: %d %s", rrGF.Code, rrGF.Body.String())
+	}
+	gd.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/detector/"+detID+"/filter/suppress-ssh", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "UpdateFilter", Region: "us-east-1", RawBody: []byte(`{"action":"NOOP","description":"updated"}`)}, caller)
+	rrGF2 := httptest.NewRecorder()
+	gd.HandleAWS(rrGF2, httptest.NewRequest(http.MethodGet, "/detector/"+detID+"/filter/suppress-ssh", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "GetFilter", Region: "us-east-1"}, caller)
+	if !strings.Contains(rrGF2.Body.String(), "NOOP") || !strings.Contains(rrGF2.Body.String(), "updated") {
+		t.Fatalf("UpdateFilter did not persist: %s", rrGF2.Body.String())
+	}
+	gd.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodDelete, "/detector/"+detID+"/filter/suppress-ssh", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "DeleteFilter", Region: "us-east-1"}, caller)
+	rrGF3 := httptest.NewRecorder()
+	gd.HandleAWS(rrGF3, httptest.NewRequest(http.MethodGet, "/detector/"+detID+"/filter/suppress-ssh", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "GetFilter", Region: "us-east-1"}, caller)
+	if rrGF3.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after DeleteFilter, got %d %s", rrGF3.Code, rrGF3.Body.String())
+	}
+
+	// IP Sets CRUD
+	rrCI := httptest.NewRecorder()
+	gd.HandleAWS(rrCI, httptest.NewRequest(http.MethodPost, "/detector/"+detID+"/ipset", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "CreateIPSet", Region: "us-east-1", RawBody: []byte(`{"name":"corp-ips","format":"TXT","location":"s3://bucket/ips.txt","activate":true}`)}, caller)
+	var ipResp struct {
+		IPSetId string `json:"ipSetId"`
+	}
+	_ = json.Unmarshal(rrCI.Body.Bytes(), &ipResp)
+	if ipResp.IPSetId == "" {
+		t.Fatalf("CreateIPSet missing ipSetId: %s", rrCI.Body.String())
+	}
+	rrLI := httptest.NewRecorder()
+	gd.HandleAWS(rrLI, httptest.NewRequest(http.MethodGet, "/detector/"+detID+"/ipset", nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "ListIPSets", Region: "us-east-1"}, caller)
+	if !strings.Contains(rrLI.Body.String(), ipResp.IPSetId) {
+		t.Fatalf("ListIPSets missing %s: %s", ipResp.IPSetId, rrLI.Body.String())
+	}
+	rrGI := httptest.NewRecorder()
+	gd.HandleAWS(rrGI, httptest.NewRequest(http.MethodGet, "/detector/"+detID+"/ipset/"+ipResp.IPSetId, nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "GetIPSet", Region: "us-east-1"}, caller)
+	if !strings.Contains(rrGI.Body.String(), `"ACTIVE"`) {
+		t.Fatalf("expected ACTIVE IPSet, got %s", rrGI.Body.String())
+	}
+	gd.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/detector/"+detID+"/ipset/"+ipResp.IPSetId, nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "UpdateIPSet", Region: "us-east-1", RawBody: []byte(`{"activate":false}`)}, caller)
+	rrGI2 := httptest.NewRecorder()
+	gd.HandleAWS(rrGI2, httptest.NewRequest(http.MethodGet, "/detector/"+detID+"/ipset/"+ipResp.IPSetId, nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "GetIPSet", Region: "us-east-1"}, caller)
+	if !strings.Contains(rrGI2.Body.String(), `"INACTIVE"`) {
+		t.Fatalf("expected INACTIVE IPSet after update, got %s", rrGI2.Body.String())
+	}
+	gd.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodDelete, "/detector/"+detID+"/ipset/"+ipResp.IPSetId, nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "DeleteIPSet", Region: "us-east-1"}, caller)
+	rrGI3 := httptest.NewRecorder()
+	gd.HandleAWS(rrGI3, httptest.NewRequest(http.MethodGet, "/detector/"+detID+"/ipset/"+ipResp.IPSetId, nil), &gateway.ParsedRequest{Service: "guardduty", Operation: "GetIPSet", Region: "us-east-1"}, caller)
+	if rrGI3.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after DeleteIPSet, got %d %s", rrGI3.Code, rrGI3.Body.String())
+	}
+}
+
 func TestXRayTraceIngestionAndServiceGraph(t *testing.T) {
 	d, err := db.Open(filepath.Join(t.TempDir(), "xray.db"))
 	if err != nil {

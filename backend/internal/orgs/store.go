@@ -17,9 +17,12 @@ import (
 )
 
 const (
-	FullAWSAccessPolicyID   = "p-FullAWSAccess"
-	FullAWSAccessPolicyName = "FullAWSAccess"
-	FullAWSAccessContent    = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`
+	FullAWSAccessPolicyID    = "p-FullAWSAccess"
+	FullAWSAccessPolicyName  = "FullAWSAccess"
+	FullAWSAccessContent     = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`
+	RCPFullAWSAccessPolicyID = "p-FullRCPAccess"
+	RCPFullAWSAccessName     = "RCPFullAWSAccess"
+	RCPFullAWSAccessContent  = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"*","Resource":"*"}]}`
 )
 
 type Store struct {
@@ -446,6 +449,141 @@ func (s *Store) ResolveSCPChain(ctx context.Context, sessionID, accountID string
 		for _, pid := range pids {
 			pol, err := s.GetPolicy(ctx, sessionID, pid)
 			if err != nil || pol == nil || pol.PolicySummary.Type != "SERVICE_CONTROL_POLICY" {
+				continue
+			}
+			var doc iam.PolicyDoc
+			if json.Unmarshal([]byte(pol.Content), &doc) == nil {
+				docs = append(docs, doc)
+			}
+		}
+		levels = append(levels, docs)
+	}
+	return org.MasterAccountID, levels, nil
+}
+
+// ListAllOUs returns every OU in the session.
+func (s *Store) ListAllOUs(ctx context.Context, sessionID string) ([]OrganizationalUnit, error) {
+	rows, err := s.db.ReadDB().QueryContext(ctx,
+		`SELECT data_json, parent_id FROM org_entities WHERE session_id=? AND kind='ou' ORDER BY id`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]OrganizationalUnit, 0)
+	for rows.Next() {
+		var raw, pid string
+		if err := rows.Scan(&raw, &pid); err != nil {
+			return nil, err
+		}
+		var ou OrganizationalUnit
+		if json.Unmarshal([]byte(raw), &ou) == nil {
+			ou.ParentID = pid
+			out = append(out, ou)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ResolveOrgPath returns the canonical AWS Organizations path for accountID ending with '/',
+// e.g. "o-abcde/r-1234/ou-1234-5678/". Returns "" if no organization or account is found.
+func (s *Store) ResolveOrgPath(ctx context.Context, sessionID, accountID string) string {
+	org, err := s.GetOrganization(ctx, sessionID)
+	if err != nil || org == nil {
+		return ""
+	}
+	acct, err := s.GetAccount(ctx, sessionID, accountID)
+	if err != nil || acct == nil {
+		return ""
+	}
+	var chain []string
+	cur := acct.ParentID
+	seen := map[string]bool{acct.ID: true}
+	for cur != "" && !seen[cur] {
+		seen[cur] = true
+		chain = append(chain, cur)
+		if strings.HasPrefix(cur, "r-") {
+			break
+		}
+		ou, err := s.GetOU(ctx, sessionID, cur)
+		if err != nil || ou == nil {
+			break
+		}
+		cur = ou.ParentID
+	}
+	if len(chain) == 0 {
+		if root, _ := s.GetRoot(ctx, sessionID); root != nil {
+			chain = []string{root.ID}
+		} else {
+			return org.ID + "/"
+		}
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	return org.ID + "/" + strings.Join(chain, "/") + "/"
+}
+
+// ResolveRCPChain mirrors ResolveSCPChain for RESOURCE_CONTROL_POLICY documents.
+// Returns (mgmtAccountID, nil, nil) for the management account or when RCP is not enabled on Root.
+func (s *Store) ResolveRCPChain(ctx context.Context, sessionID, accountID string) (string, [][]iam.PolicyDoc, error) {
+	org, err := s.GetOrganization(ctx, sessionID)
+	if err != nil || org == nil {
+		return "", nil, err
+	}
+	if accountID == "" || accountID == org.MasterAccountID {
+		return org.MasterAccountID, nil, nil
+	}
+	root, _ := s.GetRoot(ctx, sessionID)
+	rcpEnabled := false
+	if root != nil {
+		for _, pt := range root.PolicyTypes {
+			if pt.Type == "RESOURCE_CONTROL_POLICY" && pt.Status == "ENABLED" {
+				rcpEnabled = true
+				break
+			}
+		}
+	}
+	if !rcpEnabled {
+		return org.MasterAccountID, nil, nil
+	}
+	acct, err := s.GetAccount(ctx, sessionID, accountID)
+	if err != nil {
+		return org.MasterAccountID, nil, err
+	}
+	if acct == nil {
+		return org.MasterAccountID, nil, nil
+	}
+
+	chain := []string{acct.ID}
+	cur := acct.ParentID
+	seen := map[string]bool{acct.ID: true}
+	for cur != "" && !seen[cur] {
+		seen[cur] = true
+		chain = append(chain, cur)
+		if strings.HasPrefix(cur, "r-") {
+			break
+		}
+		ou, err := s.GetOU(ctx, sessionID, cur)
+		if err != nil || ou == nil {
+			break
+		}
+		cur = ou.ParentID
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+
+	var levels [][]iam.PolicyDoc
+	for _, targetID := range chain {
+		pids, err := s.ListPolicyIDsForTarget(ctx, sessionID, targetID)
+		if err != nil {
+			return org.MasterAccountID, nil, err
+		}
+		sort.Strings(pids)
+		var docs []iam.PolicyDoc
+		for _, pid := range pids {
+			pol, err := s.GetPolicy(ctx, sessionID, pid)
+			if err != nil || pol == nil || pol.PolicySummary.Type != "RESOURCE_CONTROL_POLICY" {
 				continue
 			}
 			var doc iam.PolicyDoc

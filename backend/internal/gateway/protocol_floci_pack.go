@@ -35,6 +35,8 @@ func classifyFlociPackREST(svc string, r *http.Request, p *ParsedRequest) bool {
 		op = classifyS3TablesOp(m, path)
 	case "rds-data":
 		op = classifyRDSDataOp(m, path)
+	case "account":
+		op = classifyAccountOp(m, path)
 	default:
 		return false
 	}
@@ -62,6 +64,38 @@ func classifyFlociPackREST(svc string, r *http.Request, p *ParsedRequest) bool {
 		p.ResourceARNs = []string{"*"}
 	}
 	return true
+}
+
+func classifyAccountOp(m, path string) string {
+	if m != http.MethodPost {
+		return ""
+	}
+	switch path {
+	case "/getContactInformation":
+		return "GetContactInformation"
+	case "/putContactInformation":
+		return "PutContactInformation"
+	case "/getAlternateContact":
+		return "GetAlternateContact"
+	case "/putAlternateContact":
+		return "PutAlternateContact"
+	case "/deleteAlternateContact":
+		return "DeleteAlternateContact"
+	case "/listRegions":
+		return "ListRegions"
+	case "/enableRegion":
+		return "EnableRegion"
+	case "/disableRegion":
+		return "DisableRegion"
+	case "/getRegionOptStatus":
+		return "GetRegionOptStatus"
+	case "/getAccountInformation":
+		return "GetAccountInformation"
+	case "/putAccountName":
+		return "PutAccountName"
+	default:
+		return ""
+	}
 }
 
 func extractS3ExtARNs(svc, reg, path string, body []byte) []string {

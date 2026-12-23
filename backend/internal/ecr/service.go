@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
@@ -39,10 +40,24 @@ type authTokenEntry struct {
 
 type SCPLookupFunc func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
 
+type fakeClientMarker interface {
+	IsFakeClient() bool
+}
+
+func isFakeDocker(d dockerctl.Client) bool {
+	if d == nil {
+		return false
+	}
+	fc, ok := d.(fakeClientMarker)
+	return ok && fc.IsFakeClient()
+}
+
 type Service struct {
 	store          *Store
 	iamStore       *iam.Store
 	eval           *iam.Evaluator
+	docker         dockerctl.Client
+	httpClient     *http.Client
 	dataDir        string
 	endpoint       string // e.g. "127.0.0.1:5000"
 	activeSession  func() string
@@ -53,6 +68,28 @@ type Service struct {
 	uploadOwners   map[string]string // uuid -> sid|repoAcct|repoName
 	tagMu          sync.Mutex
 	registryServer *registryHandler
+}
+
+func (s *Service) SetDocker(d dockerctl.Client) {
+	s.tokensMu.Lock()
+	defer s.tokensMu.Unlock()
+	s.docker = d
+}
+
+func (s *Service) SetHTTPClient(c *http.Client) {
+	s.tokensMu.Lock()
+	defer s.tokensMu.Unlock()
+	s.httpClient = c
+}
+
+func (s *Service) getHTTPClient() *http.Client {
+	s.tokensMu.RLock()
+	c := s.httpClient
+	s.tokensMu.RUnlock()
+	if c != nil {
+		return c
+	}
+	return &http.Client{Timeout: 30 * time.Second}
 }
 
 func NewService(store *Store, iamStore *iam.Store, eval *iam.Evaluator, dataDir, endpoint string, activeSession func() string) *Service {
@@ -995,6 +1032,46 @@ func (s *Service) resolveImageDigest(ctx context.Context, sid, acct, reg, repoNa
 	return "", false
 }
 
+// parseTrivyReportJSON parses Trivy JSON output (Results[].Vulnerabilities[]) into ECR scan findings.
+func parseTrivyReportJSON(raw []byte) ([]ImageScanFinding, map[string]int) {
+	var rep struct {
+		Results []struct {
+			Vulnerabilities []struct {
+				VulnerabilityID string `json:"VulnerabilityID"`
+				Severity        string `json:"Severity"`
+				Description     string `json:"Description"`
+				Title           string `json:"Title"`
+				PrimaryURL      string `json:"PrimaryURL"`
+			} `json:"Vulnerabilities"`
+		} `json:"Results"`
+	}
+	findings := []ImageScanFinding{}
+	counts := map[string]int{}
+	if json.Unmarshal(raw, &rep) != nil {
+		return findings, counts
+	}
+	for _, res := range rep.Results {
+		for _, v := range res.Vulnerabilities {
+			sev := strings.ToUpper(strings.TrimSpace(v.Severity))
+			if sev == "" {
+				sev = "UNDEFINED"
+			}
+			desc := v.Description
+			if desc == "" {
+				desc = v.Title
+			}
+			findings = append(findings, ImageScanFinding{
+				Name:        v.VulnerabilityID,
+				Severity:    sev,
+				Description: desc,
+				Uri:         v.PrimaryURL,
+			})
+			counts[sev]++
+		}
+	}
+	return findings, counts
+}
+
 func (s *Service) runImageScan(ctx context.Context, sid, acct, reg, repoName, digest, tag string) (ImageScanStatus, error) {
 	now := float64(time.Now().UTC().Unix())
 	status := ImageScanStatus{Status: "COMPLETE", Description: "The scan was completed successfully."}
@@ -1004,14 +1081,42 @@ func (s *Service) runImageScan(ctx context.Context, sid, acct, reg, repoName, di
 		Findings:                     []ImageScanFinding{},
 		FindingSeverityCounts:        map[string]int{},
 	}
-	tagLower := strings.ToLower(tag)
-	if strings.Contains(tagLower, "vuln") || strings.Contains(tagLower, "legacy") {
-		findings.Findings = []ImageScanFinding{
-			{Name: "CVE-2024-0001", Severity: "MEDIUM", Description: "Outdated base library detected in local arena scan.", Uri: "https://nvd.nist.gov/vuln/detail/CVE-2024-0001"},
-			{Name: "CVE-2024-0002", Severity: "LOW", Description: "Informational package hardening notice.", Uri: "https://nvd.nist.gov/vuln/detail/CVE-2024-0002"},
+	s.tokensMu.RLock()
+	dk := s.docker
+	s.tokensMu.RUnlock()
+	trivyImg := strings.TrimSpace(os.Getenv("ARENA_TRIVY_IMAGE"))
+	if trivyImg == "" {
+		trivyImg = "aquasec/trivy:latest"
+	}
+	usedTrivy := false
+	if dk != nil && !isFakeDocker(dk) && dk.ImageExists(ctx, trivyImg) {
+		if cid, runErr := dk.RunContainer(ctx, dockerctl.ContainerSpec{
+			Name:   fmt.Sprintf("aws-arena-trivy-%d", time.Now().UnixNano()),
+			Image:  trivyImg,
+			Cmd:    []string{"image", "--format", "json", "--quiet", fmt.Sprintf("%s/%s/%s@%s", s.endpoint, acct, repoName, digest)},
+			Labels: map[string]string{"aws-arena.session": sid, "aws-arena.role": "ecr-trivy"},
+		}); runErr == nil && cid != "" {
+			_, _ = dk.WaitContainer(ctx, cid)
+			if out, lErr := dk.ContainerLogs(ctx, cid, 5000); lErr == nil && strings.Contains(out, "{") {
+				idx := strings.Index(out, "{")
+				fs, cs := parseTrivyReportJSON([]byte(out[idx:]))
+				findings.Findings = fs
+				findings.FindingSeverityCounts = cs
+				usedTrivy = true
+			}
+			_ = dk.StopRemoveContainer(ctx, cid)
 		}
-		findings.FindingSeverityCounts["MEDIUM"] = 1
-		findings.FindingSeverityCounts["LOW"] = 1
+	}
+	if !usedTrivy {
+		tagLower := strings.ToLower(tag)
+		if strings.Contains(tagLower, "vuln") || strings.Contains(tagLower, "legacy") {
+			findings.Findings = []ImageScanFinding{
+				{Name: "CVE-2024-0001", Severity: "MEDIUM", Description: "Outdated base library detected in local arena scan.", Uri: "https://nvd.nist.gov/vuln/detail/CVE-2024-0001"},
+				{Name: "CVE-2024-0002", Severity: "LOW", Description: "Informational package hardening notice.", Uri: "https://nvd.nist.gov/vuln/detail/CVE-2024-0002"},
+			}
+			findings.FindingSeverityCounts["MEDIUM"] = 1
+			findings.FindingSeverityCounts["LOW"] = 1
+		}
 	}
 	if err := s.store.UpdateImageScan(ctx, sid, acct, reg, repoName, digest, status, findings); err != nil {
 		return status, err

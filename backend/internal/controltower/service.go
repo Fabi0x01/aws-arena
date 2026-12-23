@@ -29,11 +29,12 @@ var (
 )
 
 type Service struct {
-	db       *db.Store
-	orgs     *orgs.Service
-	ec2Store *ec2cp.Store
-	iamStore *iam.Store
-	onWarm   func(ctx context.Context, sessionID, accountID, region string)
+	db             *db.Store
+	orgs           *orgs.Service
+	ec2Store       *ec2cp.Store
+	iamStore       *iam.Store
+	onWarm         func(ctx context.Context, sessionID, accountID, region string)
+	onBaselineHook func(ctx context.Context, sessionID, acct, baselineName, ouID string)
 }
 
 func NewService(d *db.Store, orgsSvc *orgs.Service, ec2Store *ec2cp.Store) *Service {
@@ -46,6 +47,10 @@ func (s *Service) SetIAMStore(st *iam.Store) {
 
 func (s *Service) SetAccountWarmHook(fn func(ctx context.Context, sessionID, accountID, region string)) {
 	s.onWarm = fn
+}
+
+func (s *Service) SetBaselineHook(fn func(ctx context.Context, sessionID, acct, baselineName, ouID string)) {
+	s.onBaselineHook = fn
 }
 
 func randID(n int) string {
@@ -383,12 +388,37 @@ func (s *Service) EnableBaseline(ctx context.Context, sessionID, callerAcct, reg
 	}
 	ouID := parseTargetOUID(targetIdentifier)
 	stateID := def.Name + "@" + ouID
+	policyID := ""
+	var enabledCtrls []string
+	switch def.Name {
+	case "AWSControlTowerBaseline":
+		scpDoc := `{"Version":"2012-10-17","Statement":[{"Sid":"CTBaselineGovernance","Effect":"Deny","Action":["cloudtrail:StopLogging","cloudtrail:DeleteTrail","config:StopConfigurationRecorder","config:DeleteDeliveryChannel"],"Resource":"*"}]}`
+		polName := "CT-Baseline-Governance-" + ouID
+		if pol, pErr := s.orgs.CreatePolicy(ctx, sessionID, callerAcct, polName, "Control Tower baseline protection for CloudTrail and Config", "SERVICE_CONTROL_POLICY", scpDoc); pErr == nil && pol != nil {
+			if aErr := s.orgs.AttachPolicy(ctx, sessionID, callerAcct, pol.PolicySummary.ID, ouID); aErr == nil {
+				policyID = pol.PolicySummary.ID
+			} else {
+				_ = s.orgs.DeletePolicy(ctx, sessionID, callerAcct, pol.PolicySummary.ID)
+			}
+		}
+		for _, ctrlID := range []string{ControlDetectPublicSGSSH, ControlDetectUnencryptEBS} {
+			if _, _, cErr := s.EnableControl(ctx, sessionID, callerAcct, ctrlID, targetIdentifier); cErr == nil {
+				enabledCtrls = append(enabledCtrls, ctrlID)
+			}
+		}
+	case "IdentityCenterBaseline":
+		if s.onBaselineHook != nil {
+			s.onBaselineHook(ctx, sessionID, callerAcct, def.Name, ouID)
+		}
+	}
 	eb := EnabledBaseline{
 		Arn:                fmt.Sprintf("arn:aws:controltower:%s:%s:enabledbaseline/%s", reg, callerAcct, stateID),
 		BaselineIdentifier: def.Arn,
 		BaselineVersion:    version,
 		TargetIdentifier:   targetIdentifier,
 		TargetOUID:         ouID,
+		PolicyID:           policyID,
+		EnabledControls:    enabledCtrls,
 		Status:             "SUCCEEDED",
 		EnabledAt:          time.Now().UTC().Format(time.RFC3339),
 	}
@@ -410,6 +440,17 @@ func (s *Service) DisableBaseline(ctx context.Context, sessionID, callerAcct, en
 	found := false
 	for _, eb := range list {
 		if eb.Arn == enabledBaselineARN || eb.BaselineIdentifier == enabledBaselineARN {
+			if eb.PolicyID != "" {
+				if err := s.orgs.DetachPolicy(ctx, sessionID, callerAcct, eb.PolicyID, eb.TargetOUID); err != nil && !errors.Is(err, orgs.ErrEntityNotFound) {
+					return "", err
+				}
+				if err := s.orgs.DeletePolicy(ctx, sessionID, callerAcct, eb.PolicyID); err != nil && !errors.Is(err, orgs.ErrEntityNotFound) {
+					return "", err
+				}
+			}
+			for _, ctrlID := range eb.EnabledControls {
+				_, _ = s.DisableControl(ctx, sessionID, callerAcct, ctrlID, eb.TargetIdentifier)
+			}
 			stateID := controlStateID(eb.BaselineIdentifier, eb.TargetOUID)
 			_, _ = s.db.DB().ExecContext(ctx, `DELETE FROM ct_state WHERE session_id=? AND kind='enabled_baseline' AND id=?`, sessionID, stateID)
 			found = true
@@ -731,6 +772,46 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		for _, eb := range list {
 			if eb.Arn == id {
 				writeCTJSON(w, http.StatusOK, map[string]any{"enabledBaselineDetails": eb})
+				return true
+			}
+		}
+		writeErr(http.StatusNotFound, "ResourceNotFoundException", "enabled baseline not found")
+		return true
+
+	case "UpdateEnabledBaseline":
+		if err := s.requireMgmt(ctx, sid, acct); err != nil {
+			writeErr(http.StatusForbidden, "AccessDeniedException", err.Error())
+			return true
+		}
+		id := str("enabledBaselineIdentifier")
+		ver := str("baselineVersion")
+		list, _ := s.ListEnabledBaselines(ctx, sid)
+		for _, eb := range list {
+			if eb.Arn == id {
+				if ver != "" {
+					eb.BaselineVersion = ver
+				}
+				stateID := controlStateID(eb.BaselineIdentifier, eb.TargetOUID)
+				_ = s.putState(ctx, sid, "enabled_baseline", stateID, eb)
+				opID := s.recordOperation(ctx, sid, "UPDATE_ENABLED_BASELINE", "SUCCEEDED", "")
+				writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": opID})
+				return true
+			}
+		}
+		writeErr(http.StatusNotFound, "ResourceNotFoundException", "enabled baseline not found")
+		return true
+
+	case "ResetEnabledBaseline":
+		if err := s.requireMgmt(ctx, sid, acct); err != nil {
+			writeErr(http.StatusForbidden, "AccessDeniedException", err.Error())
+			return true
+		}
+		id := str("enabledBaselineIdentifier")
+		list, _ := s.ListEnabledBaselines(ctx, sid)
+		for _, eb := range list {
+			if eb.Arn == id {
+				opID := s.recordOperation(ctx, sid, "RESET_ENABLED_BASELINE", "SUCCEEDED", "")
+				writeCTJSON(w, http.StatusOK, map[string]any{"operationIdentifier": opID})
 				return true
 			}
 		}

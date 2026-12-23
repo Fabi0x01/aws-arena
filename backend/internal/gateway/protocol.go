@@ -235,6 +235,10 @@ func ClassifyRequest(r *http.Request, body []byte) (*ParsedRequest, error) {
 			p.Operation = "ListEnabledBaselines"
 		case "/get-enabled-baseline":
 			p.Operation = "GetEnabledBaseline"
+		case "/update-enabled-baseline":
+			p.Operation = "UpdateEnabledBaseline"
+		case "/reset-enabled-baseline":
+			p.Operation = "ResetEnabledBaseline"
 		case "/get-control-operation":
 			p.Operation = "GetControlOperation"
 		default:
@@ -1167,6 +1171,40 @@ func classifyGuardDuty(r *http.Request, p *ParsedRequest) {
 	case len(segs) == 3 && segs[0] == "detector" && segs[2] == "findings" && m == http.MethodPost:
 		p.ResourceARNs = []string{"arn:aws:guardduty:" + p.Region + ":*:detector/" + segs[1]}
 		p.Operation = "ListFindings"
+	case len(segs) == 3 && segs[0] == "detector" && segs[2] == "filter":
+		p.ResourceARNs = []string{"arn:aws:guardduty:" + p.Region + ":*:detector/" + segs[1]}
+		if m == http.MethodPost {
+			p.Operation = "CreateFilter"
+		} else if m == http.MethodGet {
+			p.Operation = "ListFilters"
+		}
+	case len(segs) == 4 && segs[0] == "detector" && segs[2] == "filter":
+		p.ResourceARNs = []string{"arn:aws:guardduty:" + p.Region + ":*:detector/" + segs[1]}
+		switch m {
+		case http.MethodGet:
+			p.Operation = "GetFilter"
+		case http.MethodPost:
+			p.Operation = "UpdateFilter"
+		case http.MethodDelete:
+			p.Operation = "DeleteFilter"
+		}
+	case len(segs) == 3 && segs[0] == "detector" && segs[2] == "ipset":
+		p.ResourceARNs = []string{"arn:aws:guardduty:" + p.Region + ":*:detector/" + segs[1]}
+		if m == http.MethodPost {
+			p.Operation = "CreateIPSet"
+		} else if m == http.MethodGet {
+			p.Operation = "ListIPSets"
+		}
+	case len(segs) == 4 && segs[0] == "detector" && segs[2] == "ipset":
+		p.ResourceARNs = []string{"arn:aws:guardduty:" + p.Region + ":*:detector/" + segs[1]}
+		switch m {
+		case http.MethodGet:
+			p.Operation = "GetIPSet"
+		case http.MethodPost:
+			p.Operation = "UpdateIPSet"
+		case http.MethodDelete:
+			p.Operation = "DeleteIPSet"
+		}
 	case len(segs) == 4 && segs[0] == "detector" && segs[2] == "findings" && m == http.MethodPost:
 		p.ResourceARNs = []string{"arn:aws:guardduty:" + p.Region + ":*:detector/" + segs[1]}
 		switch segs[3] {

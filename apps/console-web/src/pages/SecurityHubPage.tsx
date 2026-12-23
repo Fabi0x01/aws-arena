@@ -5,15 +5,21 @@ import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Container from "@cloudscape-design/components/container";
+import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
+import Input from "@cloudscape-design/components/input";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
+import Modal from "@cloudscape-design/components/modal";
+import ProgressBar from "@cloudscape-design/components/progress-bar";
+import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
 import { awsRest, prettyJson } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
 import {
+  AwsConfirmDeleteModal,
   AwsCopyableValue,
   AwsInfoLink,
   useAwsCollection,
@@ -39,6 +45,37 @@ interface ControlRow {
   SeverityRating: string;
 }
 
+interface StandardDef {
+  StandardsArn: string;
+  Name: string;
+}
+
+interface StandardSub {
+  StandardsSubscriptionArn: string;
+  StandardsArn: string;
+  StandardsStatus: string;
+}
+
+interface InsightRow {
+  InsightArn: string;
+  Name: string;
+  GroupByAttribute: string;
+  ResultValuesCount?: Record<string, number>;
+}
+
+interface InsightResultVal {
+  GroupByAttributeValue: string;
+  Count: number;
+}
+
+const GROUP_BY_OPTIONS = [
+  { label: "SeverityLabel", value: "SeverityLabel" },
+  { label: "ComplianceStatus", value: "ComplianceStatus" },
+  { label: "WorkflowStatus", value: "WorkflowStatus" },
+  { label: "GeneratorId", value: "GeneratorId" },
+  { label: "ResourceType", value: "ResourceType" },
+];
+
 export function SecurityHubPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
@@ -56,7 +93,17 @@ export function SecurityHubPage() {
   const findingsQ = useQuery({
     queryKey: ["securityhub", "findings", activeRegion],
     queryFn: () => awsRest<{ Findings?: FindingRow[] }>("securityhub", "GetFindings", "POST", "/findings", { body: {}, region: activeRegion, parseJson: true }),
-    enabled: enabled && (view === "findings" || view === "insights"),
+    enabled,
+  });
+  const standardsQ = useQuery({
+    queryKey: ["securityhub", "standards-catalog", activeRegion],
+    queryFn: () => awsRest<{ Standards?: StandardDef[] }>("securityhub", "DescribeStandards", "GET", "/standards", { region: activeRegion, parseJson: true }),
+    enabled: enabled && view === "standards",
+  });
+  const subsQ = useQuery({
+    queryKey: ["securityhub", "standards-subs", activeRegion],
+    queryFn: () => awsRest<{ StandardsSubscriptions?: StandardSub[] }>("securityhub", "GetEnabledStandards", "GET", "/standards/subscriptions", { region: activeRegion, parseJson: true }),
+    enabled: enabled && view === "standards",
   });
   const controlsQ = useQuery({
     queryKey: ["securityhub", "controls", activeRegion],
@@ -72,8 +119,19 @@ export function SecurityHubPage() {
     },
     enabled: enabled && view === "standards",
   });
+  const insightsQ = useQuery({
+    queryKey: ["securityhub", "insights", activeRegion],
+    queryFn: () => awsRest<{ Insights?: InsightRow[] }>("securityhub", "GetInsights", "POST", "/insights/get", { body: {}, region: activeRegion, parseJson: true }),
+    enabled: enabled && view === "insights",
+  });
 
   const [busy, setBusy] = useState(false);
+  const [createInsightOpen, setCreateInsightOpen] = useState(false);
+  const [insightName, setInsightName] = useState("");
+  const [insightGroupBy, setInsightGroupBy] = useState("SeverityLabel");
+  const [deleteInsight, setDeleteInsight] = useState<InsightRow | null>(null);
+  const [activeInsightArn, setActiveInsightArn] = useState<string>("");
+  const [insightResults, setInsightResults] = useState<InsightResultVal[] | null>(null);
   const selectFindingRef = useRef<((items: readonly FindingRow[]) => void) | null>(null);
 
   const handleUpdateWorkflowMany = async (rows: FindingRow[], status: "SUPPRESSED" | "RESOLVED" | "NEW" | "NOTIFIED") => {
@@ -110,6 +168,98 @@ export function SecurityHubPage() {
       qc.invalidateQueries({ queryKey: ["securityhub"] });
     } catch (e) {
       notifyError("Update control failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleStandard = async (std: StandardDef, sub?: StandardSub) => {
+    setBusy(true);
+    try {
+      if (sub) {
+        await awsRest("securityhub", "BatchDisableStandards", "POST", "/standards/deregister", {
+          body: { StandardsSubscriptionArns: [sub.StandardsSubscriptionArn] },
+          region: activeRegion,
+          parseJson: true,
+        });
+        notifySuccess(`Disabled ${std.Name}`);
+      } else {
+        await awsRest("securityhub", "BatchEnableStandards", "POST", "/standards/register", {
+          body: { StandardsSubscriptionRequests: [{ StandardsArn: std.StandardsArn }] },
+          region: activeRegion,
+          parseJson: true,
+        });
+        notifySuccess(`Enabled ${std.Name}`);
+      }
+      await qc.invalidateQueries({ queryKey: ["securityhub"] });
+    } catch (e) {
+      notifyError("Update standard failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateInsight = async () => {
+    if (!insightName.trim()) return;
+    setBusy(true);
+    try {
+      await awsRest("securityhub", "CreateInsight", "POST", "/insights", {
+        body: { Name: insightName.trim(), GroupByAttribute: insightGroupBy, Filters: {} },
+        region: activeRegion,
+        parseJson: true,
+      });
+      notifySuccess(`Created insight ${insightName.trim()}`);
+      setCreateInsightOpen(false);
+      setInsightName("");
+      await qc.invalidateQueries({ queryKey: ["securityhub", "insights"] });
+    } catch (e) {
+      notifyError("CreateInsight failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLoadInsightResults = async (ins: InsightRow) => {
+    setActiveInsightArn(ins.InsightArn);
+    if (ins.ResultValuesCount) {
+      setInsightResults(Object.entries(ins.ResultValuesCount).map(([k, v]) => ({ GroupByAttributeValue: k, Count: v })));
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await awsRest<{ InsightResults?: { ResultValues?: InsightResultVal[] } }>(
+        "securityhub",
+        "GetInsightResults",
+        "GET",
+        `/insights/results/${ins.InsightArn}`,
+        { region: activeRegion, parseJson: true },
+      );
+      setInsightResults(res.InsightResults?.ResultValues ?? []);
+    } catch (e) {
+      notifyError("GetInsightResults failed", e instanceof Error ? e.message : String(e));
+      setInsightResults([]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteInsight = async () => {
+    if (!deleteInsight) return;
+    setBusy(true);
+    try {
+      await awsRest("securityhub", "DeleteInsight", "DELETE", `/insights/${deleteInsight.InsightArn}`, {
+        region: activeRegion,
+        parseJson: true,
+      });
+      notifySuccess(`Deleted insight ${deleteInsight.Name}`);
+      if (activeInsightArn === deleteInsight.InsightArn) {
+        setActiveInsightArn("");
+        setInsightResults(null);
+      }
+      setDeleteInsight(null);
+      await qc.invalidateQueries({ queryKey: ["securityhub", "insights"] });
+    } catch (e) {
+      notifyError("DeleteInsight failed", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -176,6 +326,38 @@ export function SecurityHubPage() {
     [busy, activeRegion],
   );
 
+  const insightColumns = useMemo<AwsColumnDef<InsightRow>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Insight name",
+        alwaysVisible: true,
+        sortValue: (i) => i.Name,
+        cell: (i) => <Link onFollow={() => void handleLoadInsightResults(i)}>{i.Name}</Link>,
+      },
+      { id: "group", header: "Group by", sortValue: (i) => i.GroupByAttribute, cell: (i) => i.GroupByAttribute },
+      {
+        id: "arn",
+        header: "ARN",
+        cell: (i) => <AwsCopyableValue value={i.InsightArn} copyLabel="Insight ARN" />,
+      },
+      {
+        id: "actions",
+        header: "Actions",
+        cell: (i) => (
+          <SpaceBetween direction="horizontal" size="xs">
+            <Button disabled={busy} onClick={() => void handleLoadInsightResults(i)}>View results</Button>
+            {!i.InsightArn.includes("/default/") && (
+              <Button disabled={busy} onClick={() => setDeleteInsight(i)}>Delete</Button>
+            )}
+          </SpaceBetween>
+        ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy, activeRegion],
+  );
+
   const findingsCol = useAwsCollection<FindingRow>({
     items: findingsQ.data?.Findings ?? [],
     columnDefinitions: findingColumns,
@@ -221,6 +403,25 @@ export function SecurityHubPage() {
     tableLabel: "Security Hub controls",
   });
 
+  const insightsCol = useAwsCollection<InsightRow>({
+    items: insightsQ.data?.Insights ?? [],
+    columnDefinitions: insightColumns,
+    trackBy: (i) => i.InsightArn,
+    storageKey: "securityhub.insights",
+    filterMode: "property",
+    filteringPlaceholder: "Filter insights",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Name", getValue: (i) => i.Name },
+      { key: "groupBy", propertyLabel: "Group by", getValue: (i) => i.GroupByAttribute },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: insightsQ.isLoading,
+    emptyTitle: "No insights",
+    emptySubtitle: "Create a custom insight to group security findings.",
+    tableLabel: "Security Hub insights",
+  });
+
   useEffect(() => {
     if (view !== "findings" || findingsCol.selectedItems.length !== 1) {
       clearSplitPanel();
@@ -263,12 +464,22 @@ export function SecurityHubPage() {
     }
   };
 
+  const allFindings = findingsQ.data?.Findings ?? [];
+  const activeFindings = allFindings.filter((f) => f.Workflow?.Status !== "SUPPRESSED" && f.Workflow?.Status !== "RESOLVED");
+  const passedCount = activeFindings.filter((f) => f.Compliance?.Status !== "FAILED").length;
+  const securityScore = activeFindings.length > 0 ? Math.round((passedCount * 100) / activeFindings.length) : 100;
+
   const bySev: Record<string, number> = {};
-  for (const f of findingsQ.data?.Findings ?? []) {
+  for (const f of allFindings) {
     if (f.Compliance?.Status === "FAILED") {
       const s = f.Severity?.Label || "MEDIUM";
       bySev[s] = (bySev[s] || 0) + 1;
     }
+  }
+
+  const subByStd = new Map<string, StandardSub>();
+  for (const sub of subsQ.data?.StandardsSubscriptions ?? []) {
+    subByStd.set(sub.StandardsArn, sub);
   }
 
   return (
@@ -292,7 +503,9 @@ export function SecurityHubPage() {
         </>
       )}
 
-      {(findingsQ.error || controlsQ.error) && <AccessDeniedAlert error={findingsQ.error || controlsQ.error} />}
+      {(findingsQ.error || controlsQ.error || standardsQ.error || insightsQ.error) && (
+        <AccessDeniedAlert error={findingsQ.error || controlsQ.error || standardsQ.error || insightsQ.error} />
+      )}
 
       {enabled && view === "findings" && (
         <Table<FindingRow>
@@ -333,32 +546,65 @@ export function SecurityHubPage() {
       )}
 
       {enabled && view === "standards" && (
-        <Table<ControlRow>
-          {...controlsCol.tableProps}
-          stickyHeader={false}
-          header={
-            <Header
-              variant="h1"
-              counter={controlsCol.headerCounter}
-              info={<AwsInfoLink service="securityhub" view="standards" />}
-              description="Automated FSBP v1.0.0 and CIS v1.4.0 security posture checks."
-              actions={<Button iconName="refresh" onClick={() => qc.invalidateQueries({ queryKey: ["securityhub"] })}>Refresh</Button>}
-            >
-              AWS Security Hub
-            </Header>
-          }
-        />
+        <SpaceBetween size="l">
+          <Header
+            variant="h1"
+            info={<AwsInfoLink service="securityhub" view="standards" />}
+            description="Security standards subscriptions and control posture score."
+            actions={<Button iconName="refresh" onClick={() => qc.invalidateQueries({ queryKey: ["securityhub"] })}>Refresh</Button>}
+          >
+            Security standards
+          </Header>
+          <Container header={<Header variant="h2">Security score</Header>}>
+            <ProgressBar
+              value={securityScore}
+              label="Overall compliance score"
+              additionalInfo={`${passedCount} of ${activeFindings.length} active checks passed`}
+              description="Calculated from enabled standards and active findings."
+            />
+          </Container>
+          <Container header={<Header variant="h2">Standards subscriptions</Header>}>
+            <SpaceBetween size="s">
+              {(standardsQ.data?.Standards ?? []).map((std) => {
+                const sub = subByStd.get(std.StandardsArn);
+                return (
+                  <Box key={std.StandardsArn}>
+                    <SpaceBetween direction="horizontal" size="m">
+                      <Box fontWeight="bold">{std.Name}</Box>
+                      <StatusIndicator type={sub ? "success" : "stopped"}>
+                        {sub ? sub.StandardsStatus : "DISABLED"}
+                      </StatusIndicator>
+                      <Button disabled={busy} onClick={() => void handleToggleStandard(std, sub)}>
+                        {sub ? "Disable standard" : "Enable standard"}
+                      </Button>
+                    </SpaceBetween>
+                  </Box>
+                );
+              })}
+            </SpaceBetween>
+          </Container>
+          <Table<ControlRow>
+            {...controlsCol.tableProps}
+            stickyHeader={false}
+            header={<Header variant="h2" counter={controlsCol.headerCounter}>Standards controls</Header>}
+          />
+        </SpaceBetween>
       )}
 
       {enabled && view === "insights" && (
-        <>
+        <SpaceBetween size="l">
           <Header
             variant="h1"
             info={<AwsInfoLink service="securityhub" view="insights" />}
-            description="Automated FSBP v1.0.0 and CIS v1.4.0 security posture checks."
-            actions={<Button iconName="refresh" onClick={() => qc.invalidateQueries({ queryKey: ["securityhub"] })}>Refresh</Button>}
+            description="Group and analyze findings using built-in and custom insights."
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" onClick={() => qc.invalidateQueries({ queryKey: ["securityhub"] })}>Refresh</Button>
+                <Button variant="primary" onClick={() => setCreateInsightOpen(true)}>Create insight</Button>
+              </SpaceBetween>
+            }
           >
-            AWS Security Hub
+            Security Hub insights
           </Header>
           <Container header={<Header variant="h2">Failed findings by severity</Header>}>
             <SpaceBetween direction="horizontal" size="l">
@@ -370,7 +616,61 @@ export function SecurityHubPage() {
               ))}
             </SpaceBetween>
           </Container>
-        </>
+          <Table<InsightRow>
+            {...insightsCol.tableProps}
+            stickyHeader={false}
+            header={<Header variant="h2" counter={insightsCol.headerCounter}>Saved insights</Header>}
+          />
+          {insightResults && (
+            <Container header={<Header variant="h2">Insight results</Header>}>
+              {insightResults.length === 0 ? (
+                <Box color="text-body-secondary">No matching findings for this insight.</Box>
+              ) : (
+                <KeyValuePairs
+                  columns={3}
+                  items={insightResults.map((rv) => ({ label: rv.GroupByAttributeValue, value: String(rv.Count) }))}
+                />
+              )}
+            </Container>
+          )}
+          <Modal
+            visible={createInsightOpen}
+            onDismiss={() => setCreateInsightOpen(false)}
+            header="Create custom insight"
+            footer={
+              <Box float="right">
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button variant="link" onClick={() => setCreateInsightOpen(false)}>Cancel</Button>
+                  <Button variant="primary" loading={busy} disabled={!insightName.trim()} onClick={() => void handleCreateInsight()}>
+                    Create insight
+                  </Button>
+                </SpaceBetween>
+              </Box>
+            }
+          >
+            <SpaceBetween size="m">
+              <FormField label="Insight name">
+                <Input value={insightName} onChange={({ detail }) => setInsightName(detail.value)} placeholder="Findings by compliance status" />
+              </FormField>
+              <FormField label="Group by attribute">
+                <Select
+                  selectedOption={GROUP_BY_OPTIONS.find((o) => o.value === insightGroupBy) ?? GROUP_BY_OPTIONS[0]}
+                  onChange={({ detail }) => setInsightGroupBy(detail.selectedOption.value || "SeverityLabel")}
+                  options={GROUP_BY_OPTIONS}
+                />
+              </FormField>
+            </SpaceBetween>
+          </Modal>
+          <AwsConfirmDeleteModal
+            visible={deleteInsight !== null}
+            title="Delete insight"
+            resourceType="insight"
+            resourceNames={deleteInsight ? [deleteInsight.Name] : []}
+            loading={busy}
+            onDismiss={() => setDeleteInsight(null)}
+            onConfirm={() => void handleDeleteInsight()}
+          />
+        </SpaceBetween>
       )}
     </SpaceBetween>
   );

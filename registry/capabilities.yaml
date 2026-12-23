@@ -2163,19 +2163,21 @@ services:
   - id: cur
     display_name: AWS Cost and Usage Reports
     protocol: json-1.1
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: DescribeReportDefinitions, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: PutReportDefinition, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: DeleteReportDefinition, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeReportDefinitions, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutReportDefinition, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyReportDefinition, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteReportDefinition, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: pricing
     display_name: AWS Pricing
     protocol: json-1.1
-    tier: emulator-native-dataplane
+    tier: go-authoritative
     operations:
-      - { name: DescribeServices, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
-      - { name: GetProducts, tier: emulator-native-dataplane, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeServices, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetAttributeValues, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetProducts, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
 
   - id: rds-data
     display_name: Amazon RDS Data API
@@ -2236,3 +2238,114 @@ services:
       - { name: DeleteSnapshot, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: ListTags, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
       - { name: TagResource, tier: docker-dataplane, verified: true, check_types: [aws_resource_assert] }
+
+  - id: application-autoscaling
+    display_name: AWS Application Auto Scaling
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: RegisterScalableTarget, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeregisterScalableTarget, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeScalableTargets, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutScalingPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteScalingPolicy, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeScalingPolicies, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutScheduledAction, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteScheduledAction, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeScheduledActions, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeScalingActivities, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: neptune
+    display_name: Amazon Neptune
+    protocol: query
+    tier: go-authoritative
+    operations:
+      - { name: CreateDBCluster, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBClusters, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ModifyDBCluster, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBCluster, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: FailoverDBCluster, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBInstance, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBInstances, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBInstance, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBClusterSnapshot, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBClusterSnapshots, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBClusterSnapshot, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: RestoreDBClusterFromSnapshot, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateDBSubnetGroup, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDBSubnetGroups, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteDBSubnetGroup, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: AddTagsToResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: RemoveTagsFromResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: swf
+    display_name: Amazon Simple Workflow Service
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: RegisterDomain, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeprecateDomain, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UndeprecateDomain, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeDomain, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListDomains, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: RegisterWorkflowType, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeprecateWorkflowType, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeWorkflowType, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListWorkflowTypes, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: RegisterActivityType, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeprecateActivityType, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeActivityType, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListActivityTypes, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartWorkflowExecution, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeWorkflowExecution, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListOpenWorkflowExecutions, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListClosedWorkflowExecutions, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: TerminateWorkflowExecution, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: SignalWorkflowExecution, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetWorkflowExecutionHistory, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PollForDecisionTask, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: RespondDecisionTaskCompleted, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PollForActivityTask, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: RespondActivityTaskCompleted, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: RespondActivityTaskFailed, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: kinesisanalyticsv2
+    display_name: Amazon Managed Service for Apache Flink
+    protocol: json-1.1
+    tier: go-authoritative
+    operations:
+      - { name: CreateApplication, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeApplication, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UpdateApplication, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteApplication, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListApplications, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StartApplication, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: StopApplication, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: CreateApplicationSnapshot, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DescribeApplicationSnapshot, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListApplicationSnapshots, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteApplicationSnapshot, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: TagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: UntagResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListTagsForResource, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+
+  - id: account
+    display_name: AWS Account Management
+    protocol: rest-json
+    tier: go-authoritative
+    operations:
+      - { name: GetContactInformation, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutContactInformation, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetAlternateContact, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutAlternateContact, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DeleteAlternateContact, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: ListRegions, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: EnableRegion, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: DisableRegion, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetRegionOptStatus, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: GetAccountInformation, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }
+      - { name: PutAccountName, tier: go-authoritative, verified: true, check_types: [aws_resource_assert] }

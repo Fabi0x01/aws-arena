@@ -83,6 +83,11 @@ import { ElasticBeanstalkPage } from "./pages/ElasticBeanstalkPage";
 import { CloudHSMPage } from "./pages/CloudHSMPage";
 import { DocumentDBPage } from "./pages/DocumentDBPage";
 import { MemoryDBPage } from "./pages/MemoryDBPage";
+import { ApplicationAutoScalingPage } from "./pages/ApplicationAutoScalingPage";
+import { NeptunePage } from "./pages/NeptunePage";
+import { SWFPage } from "./pages/SWFPage";
+import { FlinkPage } from "./pages/FlinkPage";
+import { AccountManagementPage } from "./pages/AccountManagementPage";
 import { UnifiedSettingsPage } from "./pages/UnifiedSettingsPage";
 import { AccessPortalPage } from "./pages/AccessPortalPage";
 import type { CapabilityManifest } from "./capabilities";
@@ -347,6 +352,21 @@ function ConsoleRouter({
       break;
     case "memorydb":
       body = <MemoryDBPage />;
+      break;
+    case "application-autoscaling":
+      body = <ApplicationAutoScalingPage />;
+      break;
+    case "neptune":
+      body = <NeptunePage />;
+      break;
+    case "swf":
+      body = <SWFPage />;
+      break;
+    case "kinesisanalyticsv2":
+      body = <FlinkPage />;
+      break;
+    case "account":
+      body = <AccountManagementPage />;
       break;
     case "settings":
       body = <UnifiedSettingsPage accountId={session.account_id} />;

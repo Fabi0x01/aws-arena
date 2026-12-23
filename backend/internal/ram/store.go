@@ -90,14 +90,75 @@ func (s *Store) DeleteShare(ctx context.Context, sid, shareARN string) error {
 }
 
 func (s *Store) PutAssociation(ctx context.Context, sid, shareARN, assocType, entity, resourceType string) error {
+	return s.PutAssociationWithStatus(ctx, sid, shareARN, assocType, entity, resourceType, "ASSOCIATED")
+}
+
+func (s *Store) PutAssociationWithStatus(ctx context.Context, sid, shareARN, assocType, entity, resourceType, status string) error {
+	if status == "" {
+		status = "ASSOCIATED"
+	}
 	_, err := s.db.WriteDB().ExecContext(ctx,
 		`INSERT INTO ram_associations (session_id, share_arn, association_type, associated_entity, resource_type, status, created_at)
-		 VALUES (?, ?, ?, ?, ?, 'ASSOCIATED', ?)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(session_id, share_arn, association_type, associated_entity)
-		 DO UPDATE SET status='ASSOCIATED', resource_type=excluded.resource_type`,
-		sid, shareARN, assocType, entity, resourceType, nowStr(),
+		 DO UPDATE SET status=excluded.status, resource_type=excluded.resource_type`,
+		sid, shareARN, assocType, entity, resourceType, status, nowStr(),
 	)
 	return err
+}
+
+func (s *Store) PutInvitation(ctx context.Context, sid, senderAcct, reg string, inv ResourceShareInvitation) error {
+	raw, err := json.Marshal(inv)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.WriteDB().ExecContext(ctx,
+		`INSERT INTO extra_services_resources (session_id, account_id, region, kind, id, data_json, updated_at)
+		 VALUES (?, ?, ?, 'ram_invitation', ?, ?, ?)
+		 ON CONFLICT(session_id, account_id, region, kind, id) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at`,
+		sid, senderAcct, reg, inv.ResourceShareInvitationArn, string(raw), nowStr(),
+	)
+	return err
+}
+
+func (s *Store) GetInvitation(ctx context.Context, sid, invARN string) (*ResourceShareInvitation, string, string, error) {
+	var acct, reg, raw string
+	err := s.db.ReadDB().QueryRowContext(ctx,
+		`SELECT account_id, region, data_json FROM extra_services_resources WHERE session_id=? AND kind='ram_invitation' AND id=? LIMIT 1`,
+		sid, invARN,
+	).Scan(&acct, &reg, &raw)
+	if err == sql.ErrNoRows {
+		return nil, "", "", nil
+	}
+	if err != nil {
+		return nil, "", "", err
+	}
+	var inv ResourceShareInvitation
+	if err := json.Unmarshal([]byte(raw), &inv); err != nil {
+		return nil, "", "", err
+	}
+	return &inv, acct, reg, nil
+}
+
+func (s *Store) ListInvitations(ctx context.Context, sid string) ([]ResourceShareInvitation, error) {
+	rows, err := s.db.ReadDB().QueryContext(ctx,
+		`SELECT data_json FROM extra_services_resources WHERE session_id=? AND kind='ram_invitation' ORDER BY id`, sid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ResourceShareInvitation, 0)
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			continue
+		}
+		var inv ResourceShareInvitation
+		if json.Unmarshal([]byte(raw), &inv) == nil {
+			out = append(out, inv)
+		}
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) DeleteAssociation(ctx context.Context, sid, shareARN, assocType, entity string) error {

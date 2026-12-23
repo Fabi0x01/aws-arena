@@ -107,8 +107,10 @@ type Gateway struct {
 	vpceLookup       func(vpceID string) *iam.PolicyDoc
 	vpceVpcLookup    func(ctx context.Context, sessionID, vpceID string) string
 	orgIDLookup      func(ctx context.Context, sessionID string) string
+	orgPathLookup    func(ctx context.Context, sessionID, accountID string) string
 	tunnelTokenFn    func(sessionID string) string
 	scpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
+	rcpLookup        func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)
 	accountValidator func(ctx context.Context, sessionID, accountID string) bool
 	athenaAccessCheck func(ctx context.Context, sid, acct, reg, principalARN, dbName, tableName string) (bool, string)
 	postResponseHook      PostResponseHook
@@ -295,6 +297,18 @@ func (g *Gateway) SetOrgIDLookup(fn func(ctx context.Context, sessionID string) 
 	g.orgIDLookup = fn
 }
 
+func (g *Gateway) SetOrgPathLookup(fn func(ctx context.Context, sessionID, accountID string) string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.orgPathLookup = fn
+}
+
+func (g *Gateway) SetRCPLookup(fn func(ctx context.Context, sessionID, accountID string) (mgmtAcct string, levels [][]iam.PolicyDoc, err error)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.rcpLookup = fn
+}
+
 // SetTunnelTokenFunc registers a per-session tunnel token lookup used to authenticate
 // X-Arena-Source-Vpce and X-Arena-Real-Source-IP headers on the internal VPC-facing listener.
 func (g *Gateway) SetTunnelTokenFunc(fn func(sessionID string) string) {
@@ -470,6 +484,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProtocolError(w, parsed.Protocol, http.StatusForbidden, "InvalidClientTokenId", "The security token included in the request is invalid.")
 		return
 	}
+	g.mu.RLock()
+	orgPathFn := g.orgPathLookup
+	g.mu.RUnlock()
+	if orgPathFn != nil {
+		if orgPath := orgPathFn(r.Context(), sess.ID, caller.AccountID); orgPath != "" {
+			parsed.Context["aws:PrincipalOrgPaths"] = orgPath
+		}
+	}
 
 	// Verify incoming SigV4 signature & temporary ASIA session token on raw wire request.
 	if err := VerifySigV4(r, body, caller); err != nil {
@@ -617,6 +639,27 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if parsed.Service == "sts" && parsed.Operation == "AssumeRole" {
 				evalAcct = caller.AccountID
 			}
+			var rcpLevels [][]iam.PolicyDoc
+			g.mu.RLock()
+			rcpFn := g.rcpLookup
+			g.mu.RUnlock()
+			if rcpFn != nil {
+				rcpMgmt, rl, rcpErr := rcpFn(r.Context(), sess.ID, evalAcct)
+				if rcpErr != nil {
+					g.emitAudit(r.Context(), AuditEvent{
+						SessionID: sess.ID, AccountID: caller.AccountID, Region: parsed.Region,
+						Service: parsed.Service, Action: parsed.Action, PrincipalARN: caller.PrincipalARN,
+						SourceIP: sourceIP, SourceVpce: sourceVpce, ResourceARNs: []string{resARN}, Allowed: false, ErrorCode: "InternalError",
+						DenyReason: "failed resolving organization RCP chain", MatchedSource: "rcp",
+					})
+					writeProtocolError(w, parsed.Protocol, http.StatusInternalServerError, "InternalError", "failed resolving organization RCP chain")
+					return
+				}
+				if mgmtAcct == "" {
+					mgmtAcct = rcpMgmt
+				}
+				rcpLevels = rl
+			}
 			dec := g.eval.Evaluate(r.Context(), sess.ID, iam.EvalRequest{
 				AccountID:           evalAcct,
 				ManagementAccountID: mgmtAcct,
@@ -629,6 +672,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				ViaVPCE:             sourceVpce != "",
 				SessionPolicy:       caller.SessionPolicy,
 				SCPLevels:           scpLevels,
+				RCPLevels:           rcpLevels,
 			})
 			if !dec.Allowed {
 				errCode := "AccessDenied"
@@ -1683,7 +1727,7 @@ func (g *Gateway) proxyCodeArtifactPassthrough(w http.ResponseWriter, r *http.Re
 func isGlobalService(service string) bool {
 	switch service {
 	case "iam", "sts", "organizations", "cloudfront", "route53", "controltower",
-		"ce", "budgets", "billing", "freetier",
+		"ce", "budgets", "billing", "freetier", "account",
 		"globalaccelerator", "cur", "pricing", "bcm-data-exports", "bcm-pricing-calculator":
 		return true
 	default:

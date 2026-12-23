@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,12 +18,15 @@ import (
 )
 
 type Service struct {
-	store         *Store
-	est           *Estimator
-	mgmtAccountFn func(ctx context.Context, sid string) string
-	mu            sync.Mutex
-	monitors      map[string]*AnomalyMonitor
-	anomalySubs   map[string]*AnomalySubscription
+	store           *Store
+	est             *Estimator
+	mgmtAccountFn   func(ctx context.Context, sid string) string
+	mu              sync.Mutex
+	gw              http.Handler
+	seedCaller      func(sid string) *sts.CallerIdentity
+	alertDispatcher func(ctx context.Context, sid, acct, reg, subType, addr, subject, body string)
+	monitors        map[string]*AnomalyMonitor
+	anomalySubs     map[string]*AnomalySubscription
 }
 
 func (s *Service) SetManagementAccountFunc(fn func(ctx context.Context, sid string) string) {
@@ -76,6 +80,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, _ *http.Request, pr *gateway.
 		return s.handleBilling(w, pr, caller)
 	case "freetier":
 		return s.handleFreeTier(w, pr, caller)
+	case "pricing":
+		return s.handlePricing(w, pr, caller)
+	case "cur":
+		return s.handleCUR(w, pr, caller)
 	default:
 		return false
 	}
@@ -121,27 +129,29 @@ func (s *Service) handleCE(w http.ResponseWriter, pr *gateway.ParsedRequest, cal
 			items = filtered
 			summary.CurrentMonthUSD = RoundUSD(totalUSD)
 		}
-		result := map[string]any{
-			"TimePeriod": map[string]string{"Start": req.TimePeriod.Start, "End": req.TimePeriod.End},
-			"Estimated":  true,
-		}
-		if len(req.GroupBy) == 0 {
-			total := map[string]any{}
-			for _, m := range req.Metrics {
-				amt := summary.CurrentMonthUSD
-				unit := "USD"
-				if m == "UsageQuantity" {
-					amt = 0
-					for _, it := range items {
-						amt += it.UsageQty
-					}
-					unit = "Hrs"
-				}
-				total[m] = map[string]string{"Amount": fmt.Sprintf("%.2f", amt), "Unit": unit}
+		buildBucket := func(startStr, endStr string, scale float64) map[string]any {
+			res := map[string]any{
+				"TimePeriod": map[string]string{"Start": startStr, "End": endStr},
+				"Estimated":  true,
 			}
-			result["Total"] = total
-			result["Groups"] = []any{}
-		} else {
+			if len(req.GroupBy) == 0 {
+				total := map[string]any{}
+				for _, m := range req.Metrics {
+					amt := summary.CurrentMonthUSD * scale
+					unit := "USD"
+					if m == "UsageQuantity" {
+						amt = 0
+						for _, it := range items {
+							amt += it.UsageQty * scale
+						}
+						unit = "Hrs"
+					}
+					total[m] = map[string]string{"Amount": fmt.Sprintf("%.2f", amt), "Unit": unit}
+				}
+				res["Total"] = total
+				res["Groups"] = []any{}
+				return res
+			}
 			grouped := map[string]float64{}
 			usageGrouped := map[string]float64{}
 			for _, it := range items {
@@ -166,8 +176,8 @@ func (s *Service) handleCE(w http.ResponseWriter, pr *gateway.ParsedRequest, cal
 					}
 				}
 				gk := strings.Join(keys, "\x00")
-				grouped[gk] += it.CurrentUSD
-				usageGrouped[gk] += it.UsageQty
+				grouped[gk] += it.CurrentUSD * scale
+				usageGrouped[gk] += it.UsageQty * scale
 			}
 			groupKeys := make([]string, 0, len(grouped))
 			for k := range grouped {
@@ -194,12 +204,57 @@ func (s *Service) handleCE(w http.ResponseWriter, pr *gateway.ParsedRequest, cal
 					"Metrics": metrics,
 				})
 			}
-			result["Total"] = map[string]any{}
-			result["Groups"] = groups
+			res["Total"] = map[string]any{}
+			res["Groups"] = groups
+			return res
+		}
+
+		resultsByTime := make([]any, 0)
+		startT, errS := time.Parse("2006-01-02", req.TimePeriod.Start)
+		endT, errE := time.Parse("2006-01-02", req.TimePeriod.End)
+		if errS == nil && errE == nil && endT.After(startT) {
+			if strings.EqualFold(req.Granularity, "DAILY") {
+				days := int(endT.Sub(startT).Hours() / 24)
+				if days > 1 {
+					if days > 31 {
+						days = 31
+					}
+					scale := 1.0 / float64(days)
+					for i := 0; i < days; i++ {
+						d0 := startT.AddDate(0, 0, i)
+						d1 := d0.AddDate(0, 0, 1)
+						resultsByTime = append(resultsByTime, buildBucket(d0.Format("2006-01-02"), d1.Format("2006-01-02"), scale))
+					}
+				}
+			} else if strings.EqualFold(req.Granularity, "MONTHLY") {
+				mStart := time.Date(startT.Year(), startT.Month(), 1, 0, 0, 0, 0, time.UTC)
+				months := make([][2]string, 0)
+				for cur := mStart; cur.Before(endT) && len(months) < 12; cur = cur.AddDate(0, 1, 0) {
+					next := cur.AddDate(0, 1, 0)
+					s0 := cur
+					if s0.Before(startT) {
+						s0 = startT
+					}
+					e0 := next
+					if e0.After(endT) {
+						e0 = endT
+					}
+					months = append(months, [2]string{s0.Format("2006-01-02"), e0.Format("2006-01-02")})
+				}
+				if len(months) > 1 {
+					scale := 1.0 / float64(len(months))
+					for _, mp := range months {
+						resultsByTime = append(resultsByTime, buildBucket(mp[0], mp[1], scale))
+					}
+				}
+			}
+		}
+		if len(resultsByTime) == 0 {
+			resultsByTime = append(resultsByTime, buildBucket(req.TimePeriod.Start, req.TimePeriod.End, 1.0))
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"GroupDefinitions": req.GroupBy,
-			"ResultsByTime":    []any{result},
+			"ResultsByTime":    resultsByTime,
 		})
 		return true
 
@@ -468,18 +523,143 @@ func matchCostFilter(it LineItem, f *CostFilter) bool {
 	return true
 }
 
-func (s *Service) decorateBudgetSpend(ctx context.Context, sid, acct string, isRoot bool, b Budget) Budget {
-	var summary CostSummary
-	if isRoot {
-		_, summary = s.est.EstimateSession(ctx, sid)
-	} else {
-		_, summary = s.est.EstimateFiltered(ctx, sid, acct, "")
+func matchBudgetCostFilters(it LineItem, filters map[string][]any) bool {
+	if len(filters) == 0 {
+		return true
 	}
+	for k, vals := range filters {
+		if len(vals) == 0 {
+			continue
+		}
+		want := make([]string, 0, len(vals))
+		for _, v := range vals {
+			if s, ok := v.(string); ok && s != "" {
+				want = append(want, s)
+			}
+		}
+		if len(want) == 0 {
+			continue
+		}
+		switch strings.ToLower(k) {
+		case "service":
+			ok := false
+			for _, w := range want {
+				if strings.EqualFold(w, it.Service) || strings.EqualFold(w, "Amazon "+it.Service) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return false
+			}
+		case "region":
+			if !slices.Contains(want, it.Region) {
+				return false
+			}
+		case "linkedaccount":
+			if !slices.Contains(want, it.AccountID) {
+				return false
+			}
+		case "tagkeyvalue":
+			ok := false
+			for _, w := range want {
+				parts := strings.SplitN(w, "$", 2)
+				key := strings.TrimPrefix(parts[0], "user:")
+				if len(parts) == 2 {
+					if val, exists := it.Tags[key]; exists && val == parts[1] {
+						ok = true
+						break
+					}
+				} else if _, exists := it.Tags[key]; exists {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *Service) decorateBudgetSpend(ctx context.Context, sid, acct string, isRoot bool, b Budget) Budget {
+	var items []LineItem
+	if isRoot {
+		items, _ = s.est.EstimateSession(ctx, sid)
+	} else {
+		items, _ = s.est.EstimateFiltered(ctx, sid, acct, "")
+	}
+	if len(b.CostFilters) > 0 {
+		filtered := make([]LineItem, 0, len(items))
+		for _, it := range items {
+			if matchBudgetCostFilters(it, b.CostFilters) {
+				filtered = append(filtered, it)
+			}
+		}
+		items = filtered
+	}
+	summary := summarizeItems(items)
 	b.CalculatedSpend = &CalculatedSpend{
 		ActualSpend:     BudgetAmount{Amount: fmt.Sprintf("%.2f", summary.CurrentMonthUSD), Unit: "USD"},
 		ForecastedSpend: BudgetAmount{Amount: fmt.Sprintf("%.2f", summary.ForecastedUSD), Unit: "USD"},
 	}
 	return b
+}
+
+// EvaluateBudgetAlerts checks budget notifications against CalculatedSpend and dispatches
+// alerts to subscribers via the configured alertDispatcher when thresholds are breached.
+func (s *Service) EvaluateBudgetAlerts(ctx context.Context, sid, acct, reg string, b Budget, notifs []NotificationEntry) {
+	if len(notifs) == 0 || b.CalculatedSpend == nil {
+		return
+	}
+	s.mu.Lock()
+	disp := s.alertDispatcher
+	s.mu.Unlock()
+	if disp == nil {
+		return
+	}
+	limitUSD := 0.0
+	if b.BudgetLimit != nil {
+		limitUSD, _ = strconv.ParseFloat(strings.TrimSpace(b.BudgetLimit.Amount), 64)
+	}
+	actualUSD, _ := strconv.ParseFloat(b.CalculatedSpend.ActualSpend.Amount, 64)
+	forecastUSD, _ := strconv.ParseFloat(b.CalculatedSpend.ForecastedSpend.Amount, 64)
+
+	for _, entry := range notifs {
+		n := entry.Notification
+		spend := actualUSD
+		if strings.EqualFold(n.NotificationType, "FORECASTED") {
+			spend = forecastUSD
+		}
+		metric := spend
+		if strings.EqualFold(n.ThresholdType, "PERCENTAGE") {
+			if limitUSD <= 0 {
+				continue
+			}
+			metric = (spend / limitUSD) * 100.0
+		}
+		breached := false
+		switch strings.ToUpper(n.ComparisonOperator) {
+		case "GREATER_THAN":
+			breached = metric > n.Threshold
+		case "LESS_THAN":
+			breached = metric < n.Threshold
+		case "EQUAL_TO":
+			breached = metric == n.Threshold
+		default:
+			breached = metric >= n.Threshold
+		}
+		if !breached {
+			continue
+		}
+		subj := fmt.Sprintf("AWS Budgets Alert: %s (%s)", b.BudgetName, n.NotificationType)
+		body := fmt.Sprintf("Budget %s %s spend is $%.2f (limit $%.2f, threshold %.2f %s %s).",
+			b.BudgetName, n.NotificationType, spend, limitUSD, n.Threshold, n.ThresholdType, n.ComparisonOperator)
+		for _, sub := range entry.Subscribers {
+			disp(ctx, sid, acct, reg, sub.SubscriptionType, sub.Address, subj, body)
+		}
+	}
 }
 
 func resolveBudgetAccount(w http.ResponseWriter, reqAcct string, caller *sts.CallerIdentity) (string, bool) {
@@ -522,6 +702,10 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 			writeErr(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
 			return true
 		}
+		if len(req.NotificationsWithSubscribers) > 0 {
+			decorated := s.decorateBudgetSpend(ctx, caller.SessionID, acct, caller.IsRoot, req.Budget)
+			s.EvaluateBudgetAlerts(ctx, caller.SessionID, acct, pr.Region, decorated, req.NotificationsWithSubscribers)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{})
 		return true
 
@@ -535,7 +719,7 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 		if !ok {
 			return true
 		}
-		b, _, err := s.store.GetBudget(ctx, caller.SessionID, acct, req.BudgetName)
+		b, notifs, err := s.store.GetBudget(ctx, caller.SessionID, acct, req.BudgetName)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
 			return true
@@ -544,7 +728,9 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 			writeErr(w, http.StatusNotFound, "NotFoundException", "Budget not found: "+req.BudgetName)
 			return true
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"Budget": s.decorateBudgetSpend(ctx, caller.SessionID, acct, caller.IsRoot, *b)})
+		decorated := s.decorateBudgetSpend(ctx, caller.SessionID, acct, caller.IsRoot, *b)
+		s.EvaluateBudgetAlerts(ctx, caller.SessionID, acct, pr.Region, decorated, notifs)
+		writeJSON(w, http.StatusOK, map[string]any{"Budget": decorated})
 		return true
 
 	case "DescribeBudgets":
@@ -627,6 +813,8 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 		}
 		notifs = append(notifs, NotificationEntry{Notification: req.Notification, Subscribers: req.Subscribers})
 		_ = s.store.PutBudget(ctx, caller.SessionID, acct, *b, notifs)
+		decorated := s.decorateBudgetSpend(ctx, caller.SessionID, acct, caller.IsRoot, *b)
+		s.EvaluateBudgetAlerts(ctx, caller.SessionID, acct, pr.Region, decorated, []NotificationEntry{{Notification: req.Notification, Subscribers: req.Subscribers}})
 		writeJSON(w, http.StatusOK, map[string]any{})
 		return true
 
@@ -702,6 +890,151 @@ func (s *Service) handleBudgets(w http.ResponseWriter, pr *gateway.ParsedRequest
 		writeJSON(w, http.StatusOK, map[string]any{"Subscribers": subs})
 		return true
 
+	case "CreateBudgetAction":
+		var req struct {
+			AccountId        string         `json:"AccountId"`
+			BudgetName       string         `json:"BudgetName"`
+			NotificationType string         `json:"NotificationType"`
+			ActionType       string         `json:"ActionType"`
+			ActionThreshold  map[string]any `json:"ActionThreshold"`
+			Definition       map[string]any `json:"Definition"`
+			ExecutionRoleArn string         `json:"ExecutionRoleArn"`
+			ApprovalModel    string         `json:"ApprovalModel"`
+			Subscribers      []Subscriber   `json:"Subscribers"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
+		}
+		if req.BudgetName == "" {
+			writeErr(w, http.StatusBadRequest, "InvalidParameterException", "BudgetName is required")
+			return true
+		}
+		actionID := fmt.Sprintf("act-%d", time.Now().UnixNano())
+		act := BudgetAction{
+			ActionId:         actionID,
+			BudgetName:       req.BudgetName,
+			NotificationType: req.NotificationType,
+			ActionType:       req.ActionType,
+			ActionThreshold:  req.ActionThreshold,
+			Definition:       req.Definition,
+			ExecutionRoleArn: req.ExecutionRoleArn,
+			ApprovalModel:    req.ApprovalModel,
+			Subscribers:      req.Subscribers,
+			Status:           "STANDBY",
+		}
+		if err := s.putExtra(ctx, caller.SessionID, acct, "us-east-1", kindBudgetAction, actionID, act); err != nil {
+			writeErr(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
+			return true
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"AccountId":  acct,
+			"BudgetName": req.BudgetName,
+			"ActionId":   actionID,
+		})
+		return true
+
+	case "DescribeBudgetActionsForBudget":
+		var req struct {
+			AccountId  string `json:"AccountId"`
+			BudgetName string `json:"BudgetName"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
+		}
+		all := listExtras[BudgetAction](ctx, s, caller.SessionID, acct, "us-east-1", kindBudgetAction)
+		out := make([]BudgetAction, 0)
+		for _, act := range all {
+			if req.BudgetName == "" || act.BudgetName == req.BudgetName {
+				out = append(out, act)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"Actions": out})
+		return true
+
+	case "DescribeBudgetAction":
+		var req struct {
+			AccountId  string `json:"AccountId"`
+			BudgetName string `json:"BudgetName"`
+			ActionId   string `json:"ActionId"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
+		}
+		var act BudgetAction
+		if found, _ := s.getExtra(ctx, caller.SessionID, acct, "us-east-1", kindBudgetAction, req.ActionId, &act); !found {
+			writeErr(w, http.StatusNotFound, "NotFoundException", "Budget action not found: "+req.ActionId)
+			return true
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"AccountId":  acct,
+			"BudgetName": act.BudgetName,
+			"Action":     act,
+		})
+		return true
+
+	case "DeleteBudgetAction":
+		var req struct {
+			AccountId  string `json:"AccountId"`
+			BudgetName string `json:"BudgetName"`
+			ActionId   string `json:"ActionId"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
+		}
+		var act BudgetAction
+		if found, _ := s.getExtra(ctx, caller.SessionID, acct, "us-east-1", kindBudgetAction, req.ActionId, &act); !found {
+			writeErr(w, http.StatusNotFound, "NotFoundException", "Budget action not found: "+req.ActionId)
+			return true
+		}
+		_ = s.deleteExtra(ctx, caller.SessionID, acct, "us-east-1", kindBudgetAction, req.ActionId)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"AccountId":  acct,
+			"BudgetName": act.BudgetName,
+			"Action":     act,
+		})
+		return true
+
+	case "ExecuteBudgetAction":
+		var req struct {
+			AccountId     string `json:"AccountId"`
+			BudgetName    string `json:"BudgetName"`
+			ActionId      string `json:"ActionId"`
+			ExecutionType string `json:"ExecutionType"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		acct, ok := resolveBudgetAccount(w, req.AccountId, caller)
+		if !ok {
+			return true
+		}
+		var act BudgetAction
+		if found, _ := s.getExtra(ctx, caller.SessionID, acct, "us-east-1", kindBudgetAction, req.ActionId, &act); !found {
+			writeErr(w, http.StatusNotFound, "NotFoundException", "Budget action not found: "+req.ActionId)
+			return true
+		}
+		if strings.EqualFold(req.ExecutionType, "RESET_BUDGET_ACTION") {
+			act.Status = "STANDBY"
+			act.LastExecutionResult = "RESET"
+		} else {
+			act.Status = "EXECUTION_SUCCESS"
+			act.LastExecutionResult = "SUCCEEDED"
+		}
+		_ = s.putExtra(ctx, caller.SessionID, acct, "us-east-1", kindBudgetAction, req.ActionId, act)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"AccountId":     acct,
+			"BudgetName":    act.BudgetName,
+			"ActionId":      act.ActionId,
+			"ExecutionType": req.ExecutionType,
+		})
+		return true
+
 	default:
 		writeErr(w, http.StatusBadRequest, "UnsupportedOperation", "unsupported Budgets operation: "+pr.Operation)
 		return true
@@ -736,7 +1069,7 @@ func (s *Service) handleFreeTier(w http.ResponseWriter, pr *gateway.ParsedReques
 		ec2Hrs := 0.0
 		ebsGB := 0.0
 		for _, it := range items {
-			if it.Service == "EC2" && it.UsageUnit == "Hrs" {
+			if it.Service == "EC2" && it.UsageUnit == "Hrs" && (it.InstanceType == "" || IsFreeTierEligibleInstanceType(it.InstanceType)) {
 				ec2Hrs += it.UsageQty
 			}
 			if it.Service == "EC2" && it.UsageUnit == "GB-Mo" {

@@ -230,12 +230,21 @@ func TestControlTowerBaselinesAndOperations(t *testing.T) {
 	if len(list) != 1 {
 		t.Fatalf("expected 1 enabled baseline, got %d", len(list))
 	}
+	if eb.PolicyID == "" {
+		t.Fatalf("expected AWSControlTowerBaseline to create & attach governance SCP, got %+v", eb)
+	}
+	if len(eb.EnabledControls) < 2 {
+		t.Fatalf("expected AWSControlTowerBaseline to enable detective controls, got %+v", eb.EnabledControls)
+	}
 	disOpID, err := ct.DisableBaseline(ctx, sid, mgmt, eb.Arn)
 	if err != nil {
 		t.Fatalf("DisableBaseline: %v", err)
 	}
 	if op2, _ := ct.GetControlOperation(ctx, sid, disOpID); op2 == nil || op2.OperationType != "DISABLE_BASELINE" {
 		t.Fatalf("unexpected disable op: %+v", op2)
+	}
+	if pol, _ := orgsSvc.Store().GetPolicy(ctx, sid, eb.PolicyID); pol != nil {
+		t.Fatalf("expected baseline SCP %s deleted on DisableBaseline", eb.PolicyID)
 	}
 	if after, _ := ct.ListEnabledBaselines(ctx, sid); len(after) != 0 {
 		t.Fatalf("expected 0 enabled baselines after disable, got %d", len(after))

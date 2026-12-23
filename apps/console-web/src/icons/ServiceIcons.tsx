@@ -100,6 +100,11 @@ const SERVICE_COLORS: Record<string, string> = {
   cloudhsmv2: "#DD344C",
   docdb: "#3B48CC",
   memorydb: "#3B48CC",
+  "application-autoscaling": "#ED7100",
+  neptune: "#3B48CC",
+  swf: "#E7157B",
+  kinesisanalyticsv2: "#8C4FFF",
+  account: "#DD344C",
 };
 
 function renderGlyph(id: string): ReactNode {

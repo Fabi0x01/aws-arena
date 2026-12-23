@@ -49,13 +49,15 @@ type BaselineDefinition struct {
 }
 
 type EnabledBaseline struct {
-	Arn                string `json:"arn"`
-	BaselineIdentifier string `json:"baselineIdentifier"`
-	BaselineVersion    string `json:"baselineVersion"`
-	TargetIdentifier   string `json:"targetIdentifier"`
-	TargetOUID         string `json:"target_ou_id"`
-	Status             string `json:"status"` // SUCCEEDED
-	EnabledAt          string `json:"enabled_at"`
+	Arn                string   `json:"arn"`
+	BaselineIdentifier string   `json:"baselineIdentifier"`
+	BaselineVersion    string   `json:"baselineVersion"`
+	TargetIdentifier   string   `json:"targetIdentifier"`
+	TargetOUID         string   `json:"target_ou_id"`
+	PolicyID           string   `json:"policy_id,omitempty"`
+	EnabledControls    []string `json:"enabled_controls,omitempty"`
+	Status             string   `json:"status"` // SUCCEEDED
+	EnabledAt          string   `json:"enabled_at"`
 }
 
 type ControlOperation struct {

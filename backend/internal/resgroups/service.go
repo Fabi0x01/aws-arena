@@ -30,6 +30,12 @@ func NewService(d *db.Store, eval *iam.Evaluator) *Service {
 func (s *Service) Store() *Store           { return s.store }
 func (s *Service) Aggregator() *Aggregator { return s.agg }
 
+func (s *Service) SetGateway(gw http.Handler, seedCaller func(sid string) *sts.CallerIdentity) {
+	if s.agg != nil {
+		s.agg.SetGateway(gw, seedCaller)
+	}
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any, ct string) {
 	w.Header().Set("Content-Type", ct)
 	w.WriteHeader(code)

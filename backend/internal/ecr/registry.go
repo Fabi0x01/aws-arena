@@ -151,6 +151,18 @@ func (h *registryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !exists {
+		if op == "manifest" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			if raw, mt, digest, ok := h.svc.tryPullThroughCache(ctx, entry.SessionID, repoAcct, resRegion, repoName, ref); ok {
+				w.Header().Set("Content-Type", mt)
+				w.Header().Set("Docker-Content-Digest", digest)
+				w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+				w.WriteHeader(http.StatusOK)
+				if r.Method == http.MethodGet {
+					_, _ = w.Write(raw)
+				}
+				return
+			}
+		}
 		writeOCIError(w, http.StatusNotFound, "NAME_UNKNOWN", "repository name not known to registry: "+repoPath)
 		return
 	}
@@ -537,6 +549,16 @@ func (h *registryHandler) handleManifest(w http.ResponseWriter, r *http.Request,
 			digest, _, found, _ = h.svc.store.LookupImageDigestByTag(ctx, sid, repo.AccountID, repo.Region, repo.RepositoryName, ref)
 		}
 		if !found {
+			if raw, mt, d, ok := h.svc.tryPullThroughCache(ctx, sid, repo.AccountID, repo.Region, repo.RepositoryName, ref); ok {
+				w.Header().Set("Content-Type", mt)
+				w.Header().Set("Docker-Content-Digest", d)
+				w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+				w.WriteHeader(http.StatusOK)
+				if r.Method == http.MethodGet {
+					_, _ = w.Write(raw)
+				}
+				return
+			}
 			writeOCIError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown: "+ref)
 			return
 		}

@@ -194,3 +194,34 @@ func (s *Service) GCUnreferencedBlobs(ctx context.Context, sid, acct string) (in
 	}
 	return deleted, nil
 }
+
+// ApplyLifecyclePolicies evaluates and executes lifecycle expiration rules across all
+// repositories in (sid, acct, reg), deleting expired image digests and then garbage-collecting
+// unreferenced manifests and blobs from disk.
+func (s *Service) ApplyLifecyclePolicies(ctx context.Context, sid, acct, reg string) (expiredCount int, gcFiles int, err error) {
+	repos, err := s.store.ListRepos(ctx, sid, acct, reg)
+	if err != nil {
+		return 0, 0, err
+	}
+	now := time.Now().UTC()
+	for _, repo := range repos {
+		if strings.TrimSpace(repo.LifecyclePolicyText) == "" {
+			continue
+		}
+		imgs, lErr := s.store.ListImagesGrouped(ctx, sid, acct, repo.Region, repo.RepositoryName)
+		if lErr != nil {
+			continue
+		}
+		expired, eErr := EvaluateLifecyclePolicy(repo.LifecyclePolicyText, imgs, now)
+		if eErr != nil {
+			continue
+		}
+		for _, item := range expired {
+			if ok, _ := s.store.DeleteImageDigest(ctx, sid, acct, repo.Region, repo.RepositoryName, item.ImageDigest); ok {
+				expiredCount++
+			}
+		}
+	}
+	gcFiles, err = s.GCUnreferencedBlobs(ctx, sid, acct)
+	return expiredCount, gcFiles, err
+}

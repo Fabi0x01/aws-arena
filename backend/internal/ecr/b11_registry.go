@@ -2,10 +2,16 @@ package ecr
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -247,4 +253,126 @@ func (s *Service) handleRegistryExtras(w http.ResponseWriter, r *http.Request, p
 		return true
 	}
 	return false
+}
+
+// tryPullThroughCache attempts to satisfy a missing manifest pull from a matching
+// PullThroughCacheRule upstream OCI v2 registry, caching manifest + blobs locally.
+func (s *Service) tryPullThroughCache(ctx context.Context, sid, acct, reg, repoName, ref string) (manifestBytes []byte, mediaType string, digest string, ok bool) {
+	raws, err := s.store.listExtras(ctx, sid, acct, reg, "ecr_ptc_rule")
+	if err != nil || len(raws) == 0 {
+		return nil, "", "", false
+	}
+	var matched *PullThroughCacheRule
+	for _, raw := range raws {
+		var rule PullThroughCacheRule
+		if json.Unmarshal([]byte(raw), &rule) == nil {
+			pfx := strings.TrimSuffix(rule.EcrRepositoryPrefix, "/") + "/"
+			if strings.HasPrefix(repoName, pfx) {
+				cp := rule
+				matched = &cp
+				break
+			}
+		}
+	}
+	if matched == nil {
+		return nil, "", "", false
+	}
+	upstreamRepo := strings.TrimPrefix(repoName, strings.TrimSuffix(matched.EcrRepositoryPrefix, "/")+"/")
+	upstreamBase := strings.TrimRight(strings.TrimSpace(matched.UpstreamRegistryUrl), "/")
+	if !strings.HasPrefix(upstreamBase, "http://") && !strings.HasPrefix(upstreamBase, "https://") {
+		upstreamBase = "https://" + upstreamBase
+	}
+	client := s.getHTTPClient()
+	mURL := fmt.Sprintf("%s/v2/%s/manifests/%s", upstreamBase, upstreamRepo, ref)
+	mReq, err := http.NewRequestWithContext(ctx, http.MethodGet, mURL, nil)
+	if err != nil {
+		return nil, "", "", false
+	}
+	mReq.Header.Set("Accept", "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json")
+	resp, err := client.Do(mReq)
+	if err != nil {
+		return nil, "", "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", "", false
+	}
+	manifestBytes, err = io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
+	if err != nil || len(manifestBytes) > maxManifestBytes {
+		return nil, "", "", false
+	}
+	sum := sha256.Sum256(manifestBytes)
+	digest = "sha256:" + hex.EncodeToString(sum[:])
+	mediaType = sanitizeManifestMediaType(resp.Header.Get("Content-Type"))
+
+	// Cache referenced config & layer blobs.
+	var parsed struct {
+		Config struct {
+			Digest string `json:"digest"`
+		} `json:"config"`
+		Layers []struct {
+			Digest string `json:"digest"`
+		} `json:"layers"`
+	}
+	if json.Unmarshal(manifestBytes, &parsed) == nil {
+		var digests []string
+		if parsed.Config.Digest != "" {
+			digests = append(digests, parsed.Config.Digest)
+		}
+		for _, l := range parsed.Layers {
+			if l.Digest != "" {
+				digests = append(digests, l.Digest)
+			}
+		}
+		for _, bd := range digests {
+			if !digestRe.MatchString(bd) {
+				continue
+			}
+			dst := s.blobPath(sid, acct, bd)
+			if _, statErr := os.Stat(dst); statErr == nil {
+				continue
+			}
+			bReq, bErr := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/v2/%s/blobs/%s", upstreamBase, upstreamRepo, bd), nil)
+			if bErr != nil {
+				continue
+			}
+			bResp, bDoErr := client.Do(bReq)
+			if bDoErr != nil {
+				continue
+			}
+			if bResp.StatusCode == http.StatusOK {
+				if data, rErr := io.ReadAll(io.LimitReader(bResp.Body, maxBlobBytes+1)); rErr == nil && len(data) <= maxBlobBytes {
+					if err := os.MkdirAll(filepath.Dir(dst), 0o755); err == nil {
+						_ = os.WriteFile(dst, data, 0o644)
+					}
+				}
+			}
+			_ = bResp.Body.Close()
+		}
+	}
+
+	// Auto-create local cached repo if it does not exist yet.
+	if _, exists, _ := s.store.GetRepo(ctx, sid, acct, reg, repoName); !exists {
+		repo := Repository{
+			RepositoryArn:      repoARN(reg, acct, repoName),
+			RegistryId:         acct,
+			RepositoryName:     repoName,
+			RepositoryUri:      fmt.Sprintf("%s/%s/%s", s.endpoint, acct, repoName),
+			CreatedAt:          float64(time.Now().UTC().Unix()),
+			ImageTagMutability: "MUTABLE",
+			AccountID:          acct,
+			Region:             reg,
+		}
+		_ = s.store.PutRepo(ctx, sid, repo)
+	}
+	if err := s.writeManifestFile(sid, acct, digest, mediaType, manifestBytes); err != nil {
+		return nil, "", "", false
+	}
+	tag := ""
+	if !strings.HasPrefix(ref, "sha256:") {
+		tag = ref
+	}
+	sz := s.manifestTotalSize(sid, manifestBytes)
+	_ = s.store.PutImage(ctx, sid, acct, reg, repoName, digest, tag, mediaType, sz, float64(time.Now().UTC().Unix()))
+	return manifestBytes, mediaType, digest, true
 }

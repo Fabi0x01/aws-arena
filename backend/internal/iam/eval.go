@@ -122,6 +122,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 		scpAcct = req.AccountID
 	}
 	scpsApply := len(levels) > 0 && scpAcct != mgmtAcct
+	rcpsApply := len(req.RCPLevels) > 0 && req.AccountID != "" && req.AccountID != mgmtAcct
 
 	// Step 1: Explicit Deny across all applicable policies.
 	// Identity, SCP, boundary, and session policies omit Principal; resource/VPCE policies scope Deny by Principal.
@@ -151,6 +152,15 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 	if vpceDoc != nil && matchesEffect(*vpceDoc, "Deny", req, vars, true) {
 		return EvalDecision{Allowed: false, MatchedSource: "explicit_deny", Reason: "explicit deny in VPC endpoint policy"}
 	}
+	if rcpsApply {
+		for _, lvl := range req.RCPLevels {
+			for _, doc := range lvl {
+				if matchesEffect(doc, "Deny", req, vars, true) {
+					return EvalDecision{Allowed: false, MatchedSource: "explicit_deny", Reason: "explicit deny in organization RCP"}
+				}
+			}
+		}
+	}
 
 	// Step 2: Organizations SCPs (member accounts only; management account bypasses SCP).
 	// Every hierarchy level (Root -> OU -> Account) must contain an Allow (empty level fails closed).
@@ -158,6 +168,15 @@ func (e *Evaluator) Evaluate(ctx context.Context, sessionID string, req EvalRequ
 		for _, lvl := range levels {
 			if !anyAllow(lvl, req, vars, false) {
 				return EvalDecision{Allowed: false, MatchedSource: "scp_deny", Reason: "denied by organization SCP"}
+			}
+		}
+	}
+
+	// Step 2b: Organizations RCPs (resource account member only; management account bypasses RCP).
+	if rcpsApply {
+		for _, lvl := range req.RCPLevels {
+			if !anyAllow(lvl, req, vars, true) {
+				return EvalDecision{Allowed: false, MatchedSource: "rcp_deny", Reason: "denied by organization RCP"}
 			}
 		}
 	}

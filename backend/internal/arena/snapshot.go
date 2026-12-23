@@ -20,7 +20,7 @@ import (
 
 const (
 	// SnapshotSchemaVersion is the current snapshot bundle format version.
-	SnapshotSchemaVersion = 8
+	SnapshotSchemaVersion = 9
 	// SnapshotScope honestly documents what is captured in control-plane snapshots.
 	SnapshotScope = "control-plane-sqlite"
 	// maxSnapshotUncompressedBytes bounds snapshot decompression against gzip bombs.
@@ -143,9 +143,10 @@ type snapshotBundle struct {
 	Scope         string                       `json:"scope"`
 	Excluded      []string                     `json:"excluded"`
 	CreatedAt     string                       `json:"created_at"`
-	TunnelToken   string                       `json:"tunnel_token,omitempty"`
-	DefaultAKID   string                       `json:"default_access_key_id,omitempty"`
-	Tables        map[string]snapshotTableData `json:"tables"`
+	TunnelToken    string                       `json:"tunnel_token,omitempty"`
+	DefaultAKID    string                       `json:"default_access_key_id,omitempty"`
+	FlociDataTarGZ string                       `json:"floci_data_tar_gz,omitempty"`
+	Tables         map[string]snapshotTableData `json:"tables"`
 }
 
 type tableColInfo struct {
@@ -298,6 +299,24 @@ func (sm *SessionManager) CreateSnapshot(ctx context.Context, sid, name, descrip
 		return nil, fmt.Errorf("commit snapshot read tx: %w", err)
 	}
 
+	metaScope := SnapshotScope
+	metaExcluded := append([]string(nil), snapshotExcluded...)
+	if sm.emu != nil {
+		if tarGZ, tErr := sm.emu.ExportDataTarball(ctx, sid); tErr == nil && len(tarGZ) > 0 {
+			bundle.FlociDataTarGZ = base64.StdEncoding.EncodeToString(tarGZ)
+			bundle.Scope = "unified-sqlite-and-floci"
+			filteredEx := make([]string, 0, len(snapshotExcluded))
+			for _, ex := range snapshotExcluded {
+				if !strings.HasPrefix(ex, "Floci emulator state") {
+					filteredEx = append(filteredEx, ex)
+				}
+			}
+			bundle.Excluded = filteredEx
+			metaScope = bundle.Scope
+			metaExcluded = filteredEx
+		}
+	}
+
 	rawJSON, err := json.Marshal(bundle)
 	if err != nil {
 		return nil, fmt.Errorf("marshal snapshot bundle: %w", err)
@@ -331,8 +350,8 @@ func (sm *SessionManager) CreateSnapshot(ctx context.Context, sid, name, descrip
 		Description:    description,
 		CreatedAt:      createdAt,
 		SchemaVersion:  SnapshotSchemaVersion,
-		Scope:          SnapshotScope,
-		Excluded:       append([]string(nil), snapshotExcluded...),
+		Scope:          metaScope,
+		Excluded:       metaExcluded,
 		ResourceCounts: counts,
 		SizeBytes:      len(payloadGZ),
 	}, nil
@@ -703,6 +722,16 @@ func (sm *SessionManager) RestoreSnapshot(ctx context.Context, sid, snapID strin
 		if aErr != nil {
 			markPausedForRecovery()
 			return nil, fmt.Errorf("restore committed to SQLite, but failed to restart runtime (session marked paused for recovery): %w", aErr)
+		}
+	}
+	if bundle.FlociDataTarGZ != "" && sm.emu != nil {
+		tarGZ, decErr := base64.StdEncoding.DecodeString(bundle.FlociDataTarGZ)
+		if decErr != nil {
+			warnings = append(warnings, fmt.Sprintf("could not decode Floci data tarball: %v", decErr))
+		} else if impErr := sm.emu.ImportDataTarball(ctx, sid, tarGZ); impErr != nil {
+			warnings = append(warnings, fmt.Sprintf("could not restore Floci /app/data tarball: %v", impErr))
+		} else {
+			meta.Scope = "unified-sqlite-and-floci"
 		}
 	}
 

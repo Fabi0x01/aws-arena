@@ -158,6 +158,10 @@ func (s *Service) CreateOrganizationalUnit(ctx context.Context, sessionID, calle
 	}
 	// Attach AWS-managed FullAWSAccess to new OU by default, matching AWS Organizations behavior.
 	_ = s.store.AttachPolicy(ctx, sessionID, FullAWSAccessPolicyID, ouID)
+	if s.isPolicyTypeEnabled(ctx, sessionID, "RESOURCE_CONTROL_POLICY") {
+		s.ensureRCPFullAccess(ctx, sessionID, org)
+		_ = s.store.AttachPolicy(ctx, sessionID, RCPFullAWSAccessPolicyID, ouID)
+	}
 	s.invalidate(sessionID)
 	return &ou, nil
 }
@@ -208,6 +212,10 @@ func (s *Service) CreateAccount(ctx context.Context, sessionID, callerAcct, acco
 		return nil, nil, err
 	}
 	_ = s.store.AttachPolicy(ctx, sessionID, FullAWSAccessPolicyID, newID)
+	if s.isPolicyTypeEnabled(ctx, sessionID, "RESOURCE_CONTROL_POLICY") {
+		s.ensureRCPFullAccess(ctx, sessionID, org)
+		_ = s.store.AttachPolicy(ctx, sessionID, RCPFullAWSAccessPolicyID, newID)
+	}
 
 	if s.onCreated != nil {
 		if err := s.onCreated(ctx, sessionID, org.MasterAccountID, newID, roleName); err != nil {
@@ -270,10 +278,11 @@ func (s *Service) CreatePolicy(ctx context.Context, sessionID, callerAcct, name,
 		return nil, ErrInvalidPolicyDoc
 	}
 	polID := "p-" + randHex(4)
+	typeSlug := strings.ToLower(policyType)
 	pol := Policy{
 		PolicySummary: PolicySummary{
 			ID:          polID,
-			Arn:         fmt.Sprintf("arn:aws:organizations::%s:policy/%s/service_control_policy/%s", org.MasterAccountID, org.ID, polID),
+			Arn:         fmt.Sprintf("arn:aws:organizations::%s:policy/%s/%s/%s", org.MasterAccountID, org.ID, typeSlug, polID),
 			Name:        name,
 			Description: description,
 			Type:        policyType,
@@ -570,6 +579,24 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 				writeOrgsJSON(w, http.StatusInternalServerError, map[string]string{"__type": "ServiceException", "message": err.Error()})
 				return true
 			}
+			if pt == "RESOURCE_CONTROL_POLICY" {
+				if org, _ := s.store.GetOrganization(ctx, sid); org != nil {
+					s.ensureRCPFullAccess(ctx, sid, org)
+					_ = s.store.AttachPolicy(ctx, sid, RCPFullAWSAccessPolicyID, root.ID)
+					if ous, err := s.store.ListAllOUs(ctx, sid); err == nil {
+						for _, ou := range ous {
+							_ = s.store.AttachPolicy(ctx, sid, RCPFullAWSAccessPolicyID, ou.ID)
+						}
+					}
+					if accts, err := s.store.ListAllAccounts(ctx, sid); err == nil {
+						for _, a := range accts {
+							if a.ID != org.MasterAccountID {
+								_ = s.store.AttachPolicy(ctx, sid, RCPFullAWSAccessPolicyID, a.ID)
+							}
+						}
+					}
+				}
+			}
 			s.invalidate(sid)
 		}
 		writeOrgsJSON(w, http.StatusOK, map[string]any{"Root": root})
@@ -690,6 +717,37 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		return true
 	}
 	return s.serveM8Op(w, ctx, sid, acct, p.Operation, body, str)
+}
+
+func (s *Service) isPolicyTypeEnabled(ctx context.Context, sessionID, policyType string) bool {
+	root, _ := s.store.GetRoot(ctx, sessionID)
+	if root == nil {
+		return false
+	}
+	for _, pt := range root.PolicyTypes {
+		if pt.Type == policyType && pt.Status == "ENABLED" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) ensureRCPFullAccess(ctx context.Context, sessionID string, org *Organization) {
+	if existing, _ := s.store.GetPolicy(ctx, sessionID, RCPFullAWSAccessPolicyID); existing != nil {
+		return
+	}
+	pol := Policy{
+		PolicySummary: PolicySummary{
+			ID:          RCPFullAWSAccessPolicyID,
+			Arn:         fmt.Sprintf("arn:aws:organizations::%s:policy/%s/resource_control_policy/%s", org.MasterAccountID, org.ID, RCPFullAWSAccessPolicyID),
+			Name:        RCPFullAWSAccessName,
+			Description: "Allows access to every resource operation",
+			Type:        "RESOURCE_CONTROL_POLICY",
+			AwsManaged:  true,
+		},
+		Content: RCPFullAWSAccessContent,
+	}
+	_ = s.store.PutPolicy(ctx, sessionID, pol)
 }
 
 func writeOrgsJSON(w http.ResponseWriter, status int, payload any) {

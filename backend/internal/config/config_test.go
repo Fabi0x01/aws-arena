@@ -80,4 +80,42 @@ func TestConfigEvaluatesLiveResourcesAndDeliversSnapshot(t *testing.T) {
 	if len(res) != 1 || res[0].(map[string]any)["ComplianceType"] != "NON_COMPLIANT" {
 		t.Fatalf("expected sg-open NON_COMPLIANT detail, got %+v", det)
 	}
+
+	// Remediation CRUD + Execution + Status
+	call("PutRemediationConfigurations", map[string]any{
+		"RemediationConfigurations": []map[string]any{
+			{
+				"ConfigRuleName": "ssh-rule",
+				"TargetType":     "SSM_DOCUMENT",
+				"TargetId":       "AWS-DisablePublicAccessForSecurityGroup",
+				"Automatic":      false,
+			},
+		},
+	})
+	remDesc := call("DescribeRemediationConfigurations", map[string]any{"ConfigRuleNames": []string{"ssh-rule"}})
+	rems := remDesc["RemediationConfigurations"].([]any)
+	if len(rems) != 1 || rems[0].(map[string]any)["TargetId"] != "AWS-DisablePublicAccessForSecurityGroup" {
+		t.Fatalf("expected remediation config for ssh-rule, got %+v", remDesc)
+	}
+	call("StartRemediationExecution", map[string]any{
+		"ConfigRuleName": "ssh-rule",
+		"ResourceKeys":   []map[string]string{{"resourceType": "AWS::EC2::SecurityGroup", "resourceId": "sg-open"}},
+	})
+	remStatus := call("DescribeRemediationExecutionStatus", map[string]any{"ConfigRuleName": "ssh-rule"})
+	statuses := remStatus["RemediationExecutionStatuses"].([]any)
+	if len(statuses) != 1 || statuses[0].(map[string]any)["State"] != "SUCCEEDED" {
+		t.Fatalf("expected SUCCEEDED remediation status, got %+v", remStatus)
+	}
+	call("DeleteRemediationConfiguration", map[string]any{"ConfigRuleName": "ssh-rule"})
+	remAfter := call("DescribeRemediationConfigurations", map[string]any{"ConfigRuleNames": []string{"ssh-rule"}})
+	if len(remAfter["RemediationConfigurations"].([]any)) != 0 {
+		t.Fatalf("expected remediation deleted, got %+v", remAfter)
+	}
+
+	// GetResourceConfigHistory populated by evaluateRule
+	hist := call("GetResourceConfigHistory", map[string]any{"resourceType": "AWS::EC2::SecurityGroup", "resourceId": "sg-open"})
+	items := hist["configurationItems"].([]any)
+	if len(items) == 0 {
+		t.Fatalf("expected configuration history item for sg-open, got %+v", hist)
+	}
 }

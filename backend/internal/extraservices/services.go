@@ -37,8 +37,19 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	if caller == nil || s.store == nil {
 		return false
 	}
-	if p.Service == "acm-pca" {
+	switch p.Service {
+	case "acm-pca":
 		return s.handleACMPCA(w, r, p, caller)
+	case "application-autoscaling":
+		return s.handleAppAutoScaling(w, r, p, caller)
+	case "neptune":
+		return s.handleNeptune(w, r, p, caller)
+	case "swf":
+		return s.handleSWF(w, r, p, caller)
+	case "kinesisanalytics", "kinesisanalyticsv2":
+		return s.handleFlink(w, r, p, caller)
+	case "account":
+		return s.handleAccount(w, r, p, caller)
 	}
 	return false
 }

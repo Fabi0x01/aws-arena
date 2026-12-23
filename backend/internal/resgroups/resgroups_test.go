@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
@@ -429,5 +430,85 @@ func TestResourceGroupsCFNQueryAndExplicitMembers(t *testing.T) {
 	}
 	if code, cfg := callRG(t, svc, http.MethodPost, "/get-group-configuration", map[string]any{"Group": "cfn-grp"}, caller); code != 200 || cfg["GroupConfiguration"] == nil {
 		t.Fatalf("get-group-configuration unexpected: %d %+v", code, cfg)
+	}
+}
+
+func TestBidirectionalFlociTagSync(t *testing.T) {
+	st, err := db.Open(filepath.Join(t.TempDir(), "rg-floci.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sid, acct := "s-rg-sync", "111111111111"
+	caller := &sts.CallerIdentity{SessionID: sid, AccountID: acct, AccessKeyID: "AKIA1234567890123456", SecretAccessKey: "secret", IsRoot: true}
+	var calls []string
+	mockGW := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := r.Header.Get("X-Amz-Target")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/" && target == "":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<ListAllMyBucketsResult><Buckets><Bucket><Name>app-data</Name></Bucket></Buckets></ListAllMyBucketsResult>`))
+		case r.Method == http.MethodGet && r.URL.RawQuery == "tagging":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<Tagging><TagSet><Tag><Key>team</Key><Value>core</Value></Tag></TagSet></Tagging>`))
+		case r.Method == http.MethodPut && r.URL.RawQuery == "tagging":
+			calls = append(calls, "s3:PutBucketTagging")
+			w.WriteHeader(http.StatusNoContent)
+		case target == "DynamoDB_20120810.ListTables":
+			_, _ = w.Write([]byte(`{"TableNames":["orders"]}`))
+		case target == "DynamoDB_20120810.ListTagsOfResource":
+			_, _ = w.Write([]byte(`{"Tags":[{"Key":"env","Value":"prod"}]}`))
+		case target == "DynamoDB_20120810.TagResource":
+			calls = append(calls, "dynamodb:TagResource")
+			_, _ = w.Write([]byte(`{}`))
+		case target == "AmazonSQS.ListQueues":
+			_, _ = w.Write([]byte(`{"QueueUrls":["http://localhost:4566/111111111111/jobs"]}`))
+		case target == "AmazonSQS.ListQueueTags":
+			_, _ = w.Write([]byte(`{"Tags":{"tier":"async"}}`))
+		case target == "AmazonSQS.UntagQueue":
+			calls = append(calls, "sqs:UntagQueue")
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+
+	svc := NewService(st, nil)
+	svc.SetGateway(mockGW, func(string) *sts.CallerIdentity { return caller })
+
+	// Discover S3, DynamoDB, SQS tags via GetResources.
+	code, resp := callRG(t, svc, http.MethodPost, "/", map[string]any{}, caller)
+	_ = code
+	// Explicitly call tagging service handler.
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
+	req.Header.Set("X-Amz-Target", "ResourceGroupsTaggingAPI_20170126.GetResources")
+	rec := httptest.NewRecorder()
+	svc.HandleAWS(rec, req, &gateway.ParsedRequest{Service: "tagging", Operation: "GetResources", Region: "us-east-1", RawBody: []byte(`{}`)}, caller)
+	if rec.Code != 200 {
+		t.Fatalf("GetResources failed: %d %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"arn:aws:s3:::app-data", "arn:aws:dynamodb:us-east-1:111111111111:table/orders", "arn:aws:sqs:us-east-1:111111111111:jobs"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GetResources missing %s in %s", want, body)
+		}
+	}
+	_ = resp
+
+	// Write-through TagResources (S3 + DynamoDB) and UntagResources (SQS).
+	tagBody := `{"ResourceARNList":["arn:aws:s3:::app-data","arn:aws:dynamodb:us-east-1:111111111111:table/orders"],"Tags":{"owner":"platform"}}`
+	recT := httptest.NewRecorder()
+	svc.HandleAWS(recT, httptest.NewRequest(http.MethodPost, "/", nil), &gateway.ParsedRequest{Service: "tagging", Operation: "TagResources", Region: "us-east-1", RawBody: []byte(tagBody)}, caller)
+	untagBody := `{"ResourceARNList":["arn:aws:sqs:us-east-1:111111111111:jobs"],"TagKeys":["tier"]}`
+	recU := httptest.NewRecorder()
+	svc.HandleAWS(recU, httptest.NewRequest(http.MethodPost, "/", nil), &gateway.ParsedRequest{Service: "tagging", Operation: "UntagResources", Region: "us-east-1", RawBody: []byte(untagBody)}, caller)
+
+	joined := strings.Join(calls, ",")
+	for _, want := range []string{"s3:PutBucketTagging", "dynamodb:TagResource", "sqs:UntagQueue"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected write-through call %s, got [%s]", want, joined)
+		}
 	}
 }

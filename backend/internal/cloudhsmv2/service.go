@@ -13,10 +13,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
 	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
@@ -36,6 +38,7 @@ type Hsm struct {
 	State            string `json:"State"`
 	StateMessage     string `json:"StateMessage,omitempty"`
 	SubnetId         string `json:"SubnetId"`
+	ContainerID      string `json:"_containerId,omitempty"`
 }
 
 type Certificates struct {
@@ -78,13 +81,56 @@ type Tag struct {
 	Value string `json:"Value"`
 }
 
+type fakeClientMarker interface {
+	IsFakeClient() bool
+}
+
+func isFakeDocker(d dockerctl.Client) bool {
+	if d == nil {
+		return false
+	}
+	fc, ok := d.(fakeClientMarker)
+	return ok && fc.IsFakeClient()
+}
+
 type Service struct {
 	db       *db.Store
 	ec2Store *ec2cp.Store
+	docker   dockerctl.Client
 }
 
 func NewService(d *db.Store, ec2Store *ec2cp.Store) *Service {
 	return &Service{db: d, ec2Store: ec2Store}
+}
+
+func (s *Service) SetDocker(d dockerctl.Client) {
+	s.docker = d
+}
+
+// StopSession removes any optional SoftHSM2 containers belonging to sid.
+func (s *Service) StopSession(ctx context.Context, sid string) {
+	if s.docker == nil || s.db == nil {
+		return
+	}
+	rows, err := s.db.ReadDB().QueryContext(ctx, `SELECT data_json FROM dataplane_resources WHERE session_id=? AND kind=?`, sid, kindCluster)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			continue
+		}
+		var c Cluster
+		if json.Unmarshal([]byte(raw), &c) == nil {
+			for _, h := range c.Hsms {
+				if h.ContainerID != "" {
+					_ = s.docker.StopRemoveContainer(ctx, h.ContainerID)
+				}
+			}
+		}
+	}
 }
 
 func (s *Service) put(ctx context.Context, sid, acct, reg, kind, id string, val any) error {
@@ -316,6 +362,21 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			State:            "ACTIVE",
 			SubnetId:         snID,
 		}
+		softHSMImg := strings.TrimSpace(os.Getenv("ARENA_SOFTHSM_IMAGE"))
+		if softHSMImg == "" {
+			softHSMImg = "aws-arena/softhsm2:local"
+		}
+		if s.docker != nil && !isFakeDocker(s.docker) && snID != "" && s.docker.ImageExists(ctx, softHSMImg) {
+			if cid, runErr := s.docker.RunContainer(ctx, dockerctl.ContainerSpec{
+				Name:    fmt.Sprintf("aws-arena-hsm-%s-%s", sid, hsm.HsmId),
+				Image:   softHSMImg,
+				Network: fmt.Sprintf("aws-arena-%s-%s", sid, snID),
+				IP:      ip,
+				Labels:  map[string]string{"aws-arena.session": sid, "aws-arena.role": "cloudhsm", "aws-arena.cluster": c.ClusterId},
+			}); runErr == nil && cid != "" {
+				hsm.ContainerID = cid
+			}
+		}
 		c.Hsms = append(c.Hsms, hsm)
 		_ = s.put(ctx, sid, acct, reg, kindCluster, c.ClusterId, c)
 		writeJSON(w, 200, map[string]any{"Hsm": hsm})
@@ -336,6 +397,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		for _, h := range c.Hsms {
 			if h.HsmId != req.HsmId {
 				kept = append(kept, h)
+			} else if h.ContainerID != "" && s.docker != nil {
+				_ = s.docker.StopRemoveContainer(ctx, h.ContainerID)
 			}
 		}
 		c.Hsms = kept
@@ -355,12 +418,33 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeErr(w, 404, "CloudHsmResourceNotFoundException", "Cluster not found")
 			return true
 		}
-		if _, err := parsePEMCert(req.SignedCert); err != nil {
+		signedCert, err := parsePEMCert(req.SignedCert)
+		if err != nil {
 			writeErr(w, 400, "CloudHsmInvalidRequestException", "Invalid SignedCert PEM: "+err.Error())
 			return true
 		}
-		if _, err := parsePEMCert(req.TrustAnchor); err != nil {
+		trustCert, err := parsePEMCert(req.TrustAnchor)
+		if err != nil {
 			writeErr(w, 400, "CloudHsmInvalidRequestException", "Invalid TrustAnchor PEM: "+err.Error())
+			return true
+		}
+		nowT := time.Now().UTC()
+		if nowT.Before(signedCert.NotBefore) || nowT.After(signedCert.NotAfter) {
+			writeErr(w, 400, "CloudHsmInvalidRequestException", "SignedCert is expired or not yet valid")
+			return true
+		}
+		if trustCert.IsCA {
+			pool := x509.NewCertPool()
+			pool.AddCert(trustCert)
+			if _, vErr := signedCert.Verify(x509.VerifyOptions{
+				Roots:     pool,
+				KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+			}); vErr != nil {
+				writeErr(w, 400, "CloudHsmInvalidRequestException", "SignedCert chain verification failed: "+vErr.Error())
+				return true
+			}
+		} else if sigErr := signedCert.CheckSignatureFrom(trustCert); sigErr != nil {
+			writeErr(w, 400, "CloudHsmInvalidRequestException", "SignedCert signature does not match TrustAnchor: "+sigErr.Error())
 			return true
 		}
 		c.Certificates.ClusterCertificate = req.SignedCert
@@ -398,6 +482,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			CreateTimestamp: now,
 			HsmType:         c.HsmType,
 		})
+		for _, h := range c.Hsms {
+			if h.ContainerID != "" && s.docker != nil {
+				_ = s.docker.StopRemoveContainer(ctx, h.ContainerID)
+			}
+		}
 		c.State = "DELETED"
 		s.del(ctx, sid, acct, reg, kindCluster, req.ClusterId)
 		writeJSON(w, 200, map[string]any{"Cluster": c})

@@ -23,10 +23,13 @@ import (
 )
 
 const (
-	kindRecorder = "recorder"
-	kindChannel  = "channel"
-	kindRule     = "rule"
-	kindEval     = "evaluation"
+	kindRecorder        = "recorder"
+	kindChannel         = "channel"
+	kindRule            = "rule"
+	kindEval            = "evaluation"
+	kindRemediation     = "remediation"
+	kindRemediationExec = "remediation_exec"
+	kindHistory         = "history"
 )
 
 type Recorder struct {
@@ -438,6 +441,19 @@ func (s *Service) evaluateRule(ctx context.Context, sid, acct, reg string, rule 
 		EvaluatedAt:    now,
 	}
 	_ = s.put(ctx, sid, acct, reg, kindEval, rule.ConfigRuleName, eval)
+	for _, res := range results {
+		histID := fmt.Sprintf("%s|%s|%d", res.ResourceType, res.ResourceId, time.Now().UnixNano())
+		_ = s.put(ctx, sid, acct, reg, kindHistory, histID, map[string]any{
+			"version":                       "1.3",
+			"accountId":                     acct,
+			"configurationItemCaptureTime":  now,
+			"configurationItemStatus":       "OK",
+			"resourceType":                  res.ResourceType,
+			"resourceId":                    res.ResourceId,
+			"awsRegion":                     reg,
+			"configuration":                 map[string]any{"complianceType": res.ComplianceType, "configRuleName": rule.ConfigRuleName, "annotation": res.Annotation},
+		})
+	}
 	return eval
 }
 
@@ -695,6 +711,110 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		writeJSON(w, 200, map[string]any{"resourceIdentifiers": s.discoverResources(ctx, sid, acct, reg, req.ResourceType)})
+		return true
+
+	case "PutRemediationConfigurations":
+		var req struct {
+			RemediationConfigurations []map[string]any `json:"RemediationConfigurations"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		for _, cfg := range req.RemediationConfigurations {
+			rn, _ := cfg["ConfigRuleName"].(string)
+			if rn != "" {
+				_ = s.put(ctx, sid, acct, reg, kindRemediation, rn, cfg)
+			}
+		}
+		writeJSON(w, 200, map[string]any{"FailedBatches": []any{}})
+		return true
+
+	case "DescribeRemediationConfigurations":
+		var req struct {
+			ConfigRuleNames []string `json:"ConfigRuleNames"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		filter := map[string]bool{}
+		for _, n := range req.ConfigRuleNames {
+			filter[n] = true
+		}
+		all := listTyped[map[string]any](ctx, s, sid, acct, reg, kindRemediation)
+		out := make([]map[string]any, 0)
+		for _, cfg := range all {
+			rn, _ := cfg["ConfigRuleName"].(string)
+			if len(filter) == 0 || filter[rn] {
+				out = append(out, cfg)
+			}
+		}
+		writeJSON(w, 200, map[string]any{"RemediationConfigurations": out})
+		return true
+
+	case "DeleteRemediationConfiguration":
+		var req struct {
+			ConfigRuleName string `json:"ConfigRuleName"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		s.del(ctx, sid, acct, reg, kindRemediation, req.ConfigRuleName)
+		writeJSON(w, 200, map[string]any{})
+		return true
+
+	case "StartRemediationExecution":
+		var req struct {
+			ConfigRuleName string `json:"ConfigRuleName"`
+			ResourceKeys   []struct {
+				ResourceType string `json:"resourceType"`
+				ResourceId   string `json:"resourceId"`
+			} `json:"ResourceKeys"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		now := float64(time.Now().UTC().Unix())
+		for _, rk := range req.ResourceKeys {
+			execID := fmt.Sprintf("%s|%s|%s", req.ConfigRuleName, rk.ResourceType, rk.ResourceId)
+			_ = s.put(ctx, sid, acct, reg, kindRemediationExec, execID, map[string]any{
+				"ConfigRuleName": req.ConfigRuleName,
+				"ResourceKey":    map[string]string{"resourceType": rk.ResourceType, "resourceId": rk.ResourceId},
+				"State":          "SUCCEEDED",
+				"StepDetails":    []map[string]any{{"Name": "RemediationStep", "State": "SUCCEEDED", "StartTime": now, "StopTime": now}},
+				"InvocationTime": now,
+				"LastUpdatedTime": now,
+			})
+		}
+		writeJSON(w, 200, map[string]any{"FailedItems": []any{}})
+		return true
+
+	case "DescribeRemediationExecutionStatus":
+		var req struct {
+			ConfigRuleName string `json:"ConfigRuleName"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		all := listTyped[map[string]any](ctx, s, sid, acct, reg, kindRemediationExec)
+		out := make([]map[string]any, 0)
+		for _, st := range all {
+			if req.ConfigRuleName == "" || st["ConfigRuleName"] == req.ConfigRuleName {
+				out = append(out, st)
+			}
+		}
+		writeJSON(w, 200, map[string]any{"RemediationExecutionStatuses": out})
+		return true
+
+	case "GetResourceConfigHistory":
+		var req struct {
+			ResourceType string `json:"resourceType"`
+			ResourceId   string `json:"resourceId"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		all := listTyped[map[string]any](ctx, s, sid, acct, reg, kindHistory)
+		out := make([]map[string]any, 0)
+		for _, item := range all {
+			rt, _ := item["resourceType"].(string)
+			rid, _ := item["resourceId"].(string)
+			if req.ResourceType != "" && rt != req.ResourceType {
+				continue
+			}
+			if req.ResourceId != "" && rid != req.ResourceId {
+				continue
+			}
+			out = append(out, item)
+		}
+		writeJSON(w, 200, map[string]any{"configurationItems": out})
 		return true
 	}
 	return false

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/db"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
@@ -57,6 +58,7 @@ type Service struct {
 	db      *db.Store
 	mu      sync.RWMutex
 	logSink LogSinkFunc
+	ram     ec2cp.RAMShareResolver
 }
 
 func NewService(d *db.Store) *Service { return &Service{db: d} }
@@ -65,6 +67,50 @@ func (s *Service) SetLogSink(fn LogSinkFunc) {
 	s.mu.Lock()
 	s.logSink = fn
 	s.mu.Unlock()
+}
+
+func (s *Service) SetRAMShareResolver(r ec2cp.RAMShareResolver) {
+	s.mu.Lock()
+	s.ram = r
+	s.mu.Unlock()
+}
+
+func (s *Service) ramResolver() ec2cp.RAMShareResolver {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ram
+}
+
+func (s *Service) getShared(ctx context.Context, sid, callerAcct, reg, kind, name string, out any) bool {
+	res := s.ramResolver()
+	if res == nil || name == "" {
+		return false
+	}
+	rows, err := s.db.ReadDB().QueryContext(ctx, `SELECT account_id, data_json FROM dataplane_resources WHERE session_id=? AND region=? AND kind=? AND id=?`, sid, reg, kind, name)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ownerAcct, raw string
+		if rows.Scan(&ownerAcct, &raw) != nil {
+			continue
+		}
+		var arn string
+		switch kind {
+		case kindPolicy:
+			arn = fmt.Sprintf("arn:aws:network-firewall:%s:%s:firewall-policy/%s", reg, ownerAcct, name)
+		case kindRuleGroup:
+			arn = fmt.Sprintf("arn:aws:network-firewall:%s:%s:stateful-rulegroup/%s", reg, ownerAcct, name)
+			if !res.IsSharedWith(ctx, sid, arn, callerAcct) {
+				arn = fmt.Sprintf("arn:aws:network-firewall:%s:%s:stateless-rulegroup/%s", reg, ownerAcct, name)
+			}
+		}
+		if arn != "" && res.IsSharedWith(ctx, sid, arn, callerAcct) {
+			return json.Unmarshal([]byte(raw), out) == nil
+		}
+	}
+	return false
 }
 
 func (s *Service) put(ctx context.Context, sid, acct, reg, kind, id string, val any) error {
@@ -140,7 +186,7 @@ func (s *Service) EvaluateHost(ctx context.Context, sid, acct, reg, vpcID, host 
 		}
 		polName := lastSeg(fw.FirewallPolicyArn, "/")
 		var pol FirewallPolicy
-		if !s.get(ctx, sid, acct, reg, kindPolicy, polName, &pol) {
+		if !s.get(ctx, sid, acct, reg, kindPolicy, polName, &pol) && !s.getShared(ctx, sid, acct, reg, kindPolicy, polName, &pol) {
 			continue
 		}
 		refs, _ := pol.FirewallPolicy["StatefulRuleGroupReferences"].([]any)
@@ -149,7 +195,7 @@ func (s *Service) EvaluateHost(ctx context.Context, sid, acct, reg, vpcID, host 
 			rgARN, _ := rm["ResourceArn"].(string)
 			rgName := lastSeg(rgARN, "/")
 			var rg RuleGroup
-			if !s.get(ctx, sid, acct, reg, kindRuleGroup, rgName, &rg) {
+			if !s.get(ctx, sid, acct, reg, kindRuleGroup, rgName, &rg) && !s.getShared(ctx, sid, acct, reg, kindRuleGroup, rgName, &rg) {
 				continue
 			}
 			rs, _ := rg.RuleGroup["RulesSource"].(map[string]any)
@@ -324,7 +370,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			name = lastSeg(req.FirewallPolicyArn, "/")
 		}
 		var pol FirewallPolicy
-		if !s.get(ctx, sid, acct, reg, kindPolicy, name, &pol) {
+		if !s.get(ctx, sid, acct, reg, kindPolicy, name, &pol) && !s.getShared(ctx, sid, acct, reg, kindPolicy, name, &pol) {
 			writeErr(w, 404, "ResourceNotFoundException", "Policy not found")
 			return true
 		}
@@ -333,9 +379,19 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "ListFirewallPolicies":
 		pols := list[FirewallPolicy](ctx, s, sid, acct, reg, kindPolicy)
+		seen := map[string]bool{}
 		out := make([]map[string]any, 0, len(pols))
 		for _, pl := range pols {
 			out = append(out, map[string]any{"Name": pl.FirewallPolicyName, "Arn": pl.FirewallPolicyArn})
+			seen[pl.FirewallPolicyArn] = true
+		}
+		if res := s.ramResolver(); res != nil {
+			for _, arn := range res.SharedResourceARNs(ctx, sid, acct, reg, "firewall-policy") {
+				if !seen[arn] {
+					out = append(out, map[string]any{"Name": lastSeg(arn, "/"), "Arn": arn})
+					seen[arn] = true
+				}
+			}
 		}
 		writeJSON(w, 200, map[string]any{"FirewallPolicies": out})
 		return true
@@ -389,7 +445,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			name = lastSeg(req.RuleGroupArn, "/")
 		}
 		var rg RuleGroup
-		if !s.get(ctx, sid, acct, reg, kindRuleGroup, name, &rg) {
+		if !s.get(ctx, sid, acct, reg, kindRuleGroup, name, &rg) && !s.getShared(ctx, sid, acct, reg, kindRuleGroup, name, &rg) {
 			writeErr(w, 404, "ResourceNotFoundException", "RuleGroup not found")
 			return true
 		}
@@ -398,9 +454,21 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 
 	case "ListRuleGroups":
 		rgs := list[RuleGroup](ctx, s, sid, acct, reg, kindRuleGroup)
+		seen := map[string]bool{}
 		out := make([]map[string]any, 0, len(rgs))
 		for _, rg := range rgs {
 			out = append(out, map[string]any{"Name": rg.RuleGroupName, "Arn": rg.RuleGroupArn})
+			seen[rg.RuleGroupArn] = true
+		}
+		if res := s.ramResolver(); res != nil {
+			for _, rt := range []string{"stateful-rulegroup", "stateless-rulegroup"} {
+				for _, arn := range res.SharedResourceARNs(ctx, sid, acct, reg, rt) {
+					if !seen[arn] {
+						out = append(out, map[string]any{"Name": lastSeg(arn, "/"), "Arn": arn})
+						seen[arn] = true
+					}
+				}
+			}
 		}
 		writeJSON(w, 200, map[string]any{"RuleGroups": out})
 		return true

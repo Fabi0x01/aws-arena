@@ -26,45 +26,18 @@ const (
 	ECSTaskMemGBHourRate  = 0.004445
 )
 
-var ec2HourlyRates = map[string]float64{
-	"t2.nano":   0.0058,
-	"t2.micro":  0.0116,
-	"t2.small":  0.0230,
-	"t2.medium": 0.0464,
-	"t2.large":  0.0928,
-	"t3.nano":   0.0052,
-	"t3.micro":  0.0104,
-	"t3.small":  0.0208,
-	"t3.medium": 0.0416,
-	"t3.large":  0.0832,
-	"t3.xlarge": 0.1664,
-	"m5.large":  0.0960,
-	"m5.xlarge": 0.1920,
-	"c5.large":  0.0850,
-	"c5.xlarge": 0.1700,
-	"r5.large":  0.1260,
-}
-
 func EC2HourlyRate(instanceType string) float64 {
-	if r, ok := ec2HourlyRates[strings.ToLower(strings.TrimSpace(instanceType))]; ok {
+	if r, ok := catalogEC2Rates[strings.ToLower(strings.TrimSpace(instanceType))]; ok {
 		return r
 	}
 	return 0.0300
 }
 
 func EBSMonthlyRatePerGB(volumeType string) float64 {
-	switch strings.ToLower(strings.TrimSpace(volumeType)) {
-	case "gp2":
-		return 0.10
-	case "io1", "io2":
-		return 0.125
-	case "st1":
-		return 0.045
-	case "sc1":
-		return 0.015
-	default:
-		return 0.08
+	if r, ok := catalogEBSRates[strings.ToLower(strings.TrimSpace(volumeType))]; ok {
+		return r
 	}
+	return 0.08
 }
 
 func RoundUSD(v float64) float64 {
@@ -182,6 +155,7 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 					rate := EC2HourlyRate(it)
 					items = append(items, LineItem{
 						Service: "EC2", AccountID: acct, Region: reg, ResourceID: id,
+						InstanceType: it, UsageType: reg + "-BoxUsage:" + it,
 						CurrentUSD: rate * hoursElapsed, MonthlyUSD: rate * hoursInMonth,
 						UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: tags,
 					})
@@ -195,9 +169,13 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 						continue
 					}
 					vType := firstString(m, "volume_type", "VolumeType")
+					if vType == "" {
+						vType = "gp3"
+					}
 					monthly := sizeGB * EBSMonthlyRatePerGB(vType)
 					items = append(items, LineItem{
 						Service: "EC2", AccountID: acct, Region: reg, ResourceID: id,
+						UsageType: reg + "-EBS:VolumeUsage." + vType,
 						CurrentUSD: monthly * frac, MonthlyUSD: monthly,
 						UsageQty: sizeGB, UsageUnit: "GB-Mo", Tags: tags,
 					})
@@ -208,12 +186,14 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 					}
 					items = append(items, LineItem{
 						Service: "VPC", AccountID: acct, Region: reg, ResourceID: id,
+						UsageType: reg + "-NatGateway-Hours",
 						CurrentUSD: NATGatewayHourlyRate * hoursElapsed, MonthlyUSD: NATGatewayHourlyRate * hoursInMonth,
 						UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: tags,
 					})
 				case "eip":
 					items = append(items, LineItem{
 						Service: "VPC", AccountID: acct, Region: reg, ResourceID: id,
+						UsageType: reg + "-PublicIPv4:InUseAddress",
 						CurrentUSD: EIPHourlyRate * hoursElapsed, MonthlyUSD: EIPHourlyRate * hoursInMonth,
 						UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: tags,
 					})
@@ -224,6 +204,7 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 					}
 					items = append(items, LineItem{
 						Service: "VPC", AccountID: acct, Region: reg, ResourceID: id,
+						UsageType: reg + "-TransitGateway-Hours",
 						CurrentUSD: TGWHourlyRate * hoursElapsed, MonthlyUSD: TGWHourlyRate * hoursInMonth,
 						UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: tags,
 					})
@@ -238,6 +219,7 @@ func (e *Estimator) EstimateFiltered(ctx context.Context, sid, accountID, region
 					}
 					items = append(items, LineItem{
 						Service: "VPC", AccountID: acct, Region: reg, ResourceID: id,
+						UsageType: reg + "-VpcEndpoint-Hours",
 						CurrentUSD: VPCEHourlyRate * hoursElapsed, MonthlyUSD: VPCEHourlyRate * hoursInMonth,
 						UsageQty: hoursElapsed, UsageUnit: "Hrs", Tags: tags,
 					})

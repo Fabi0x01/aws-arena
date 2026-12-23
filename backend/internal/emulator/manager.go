@@ -1,6 +1,9 @@
 package emulator
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -552,6 +556,81 @@ func (m *Manager) PauseSession(ctx context.Context, sessionID string) error {
 		}
 	}
 	return firstErr
+}
+
+const maxFlociTarballBytes = 32 << 20 // 32 MiB
+
+// ExportDataTarball copies /app/data from the session's Floci container as a gzipped tarball.
+func (m *Manager) ExportDataTarball(ctx context.Context, sessionID string) ([]byte, error) {
+	m.mu.RLock()
+	rt := m.containers[sessionID]
+	m.mu.RUnlock()
+	if rt == nil || rt.containerID == "" || m.docker == nil {
+		return nil, nil
+	}
+	rawTar, err := m.docker.CopyFromContainer(ctx, rt.containerID, "/app/data")
+	if err != nil {
+		return nil, err
+	}
+	if len(rawTar) == 0 {
+		return nil, nil
+	}
+	if len(rawTar) > maxFlociTarballBytes {
+		return nil, fmt.Errorf("floci data tarball exceeds max size (%d bytes)", maxFlociTarballBytes)
+	}
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(rawTar); err != nil {
+		_ = gw.Close()
+		return nil, err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// ImportDataTarball validates a gzipped tarball against path traversal / symlink escapes
+// and extracts it into /app inside the session's Floci container.
+func (m *Manager) ImportDataTarball(ctx context.Context, sessionID string, tarGZ []byte) error {
+	m.mu.RLock()
+	rt := m.containers[sessionID]
+	m.mu.RUnlock()
+	if rt == nil || rt.containerID == "" || m.docker == nil {
+		return fmt.Errorf("no running floci container for session %s", sessionID)
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(tarGZ))
+	if err != nil {
+		return fmt.Errorf("invalid floci tarball gzip: %w", err)
+	}
+	rawTar, err := io.ReadAll(io.LimitReader(gr, maxFlociTarballBytes+1))
+	_ = gr.Close()
+	if err != nil {
+		return fmt.Errorf("read floci tarball gzip: %w", err)
+	}
+	if len(rawTar) > maxFlociTarballBytes {
+		return fmt.Errorf("floci tarball exceeds max uncompressed size of %d bytes", maxFlociTarballBytes)
+	}
+
+	// Strictly validate every tar entry against path traversal and escaping links.
+	tr := tar.NewReader(bytes.NewReader(rawTar))
+	for {
+		hdr, rErr := tr.Next()
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return fmt.Errorf("invalid floci tar header: %w", rErr)
+		}
+		clean := path.Clean(hdr.Name)
+		if strings.HasPrefix(hdr.Name, "/") || clean == ".." || strings.HasPrefix(clean, "../") {
+			return fmt.Errorf("unsafe tar entry path: %q", hdr.Name)
+		}
+		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+			return fmt.Errorf("disallowed link entry in floci tarball: %q", hdr.Name)
+		}
+	}
+	return m.docker.CopyToContainer(ctx, rt.containerID, "/app", rawTar)
 }
 
 // ResumeOrReattachSession clears the stopped guard for sessionID and reattaches to existing

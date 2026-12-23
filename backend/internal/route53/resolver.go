@@ -253,10 +253,29 @@ func (h *resolverHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p *g
 
 	case "ListResolverRules":
 		list, _ := ec2cp.ListTypedByAccount[ResolverRule](ctx, h.s.ec2Store, sid, acct, resRuleKind)
+		seen := map[string]bool{}
 		out := make([]ResolverRule, 0, len(list))
 		for _, rr := range list {
 			if rr.Region == "" || rr.Region == reg {
 				out = append(out, rr)
+				seen[rr.Id] = true
+			}
+		}
+		if res := h.s.ramResolver(); res != nil {
+			for _, sharedARN := range res.SharedResourceARNs(ctx, sid, acct, reg, "resolver-rule") {
+				idx := strings.LastIndex(sharedARN, "/")
+				if idx < 0 || idx+1 >= len(sharedARN) {
+					continue
+				}
+				rid := sharedARN[idx+1:]
+				if seen[rid] {
+					continue
+				}
+				var rr ResolverRule
+				if ok, _ := h.s.ec2Store.Get(ctx, sid, resRuleKind, rid, &rr); ok {
+					out = append(out, rr)
+					seen[rid] = true
+				}
 			}
 		}
 		sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
@@ -269,9 +288,16 @@ func (h *resolverHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p *g
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var rr ResolverRule
-		if ok, _ := h.s.ec2Store.Get(ctx, sid, resRuleKind, req.ResolverRuleId, &rr); !ok || (rr.AccountID != "" && rr.AccountID != acct) {
+		if ok, _ := h.s.ec2Store.Get(ctx, sid, resRuleKind, req.ResolverRuleId, &rr); !ok {
 			writeResErr(w, http.StatusBadRequest, "ResourceNotFoundException", "Resolver rule not found: "+req.ResolverRuleId)
 			return true
+		}
+		if rr.AccountID != "" && rr.AccountID != acct {
+			res := h.s.ramResolver()
+			if res == nil || !res.IsSharedWith(ctx, sid, rr.Arn, acct) {
+				writeResErr(w, http.StatusBadRequest, "ResourceNotFoundException", "Resolver rule not found: "+req.ResolverRuleId)
+				return true
+			}
 		}
 		writeResJSON(w, http.StatusOK, map[string]any{"ResolverRule": rr})
 		return true

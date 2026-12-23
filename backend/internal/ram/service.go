@@ -271,7 +271,22 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 			}
 		}
 		for _, p := range req.Principals {
-			_ = s.store.PutAssociation(ctx, caller.SessionID, arn, "PRINCIPAL", p, "")
+			if s.isExternalPrincipal(ctx, caller.SessionID, caller.AccountID, p) {
+				_ = s.store.PutAssociationWithStatus(ctx, caller.SessionID, arn, "PRINCIPAL", p, "", "ASSOCIATING")
+				invARN := fmt.Sprintf("arn:aws:ram:%s:%s:resource-share-invitation/%s", reg, caller.AccountID, newShareID())
+				inv := ResourceShareInvitation{
+					ResourceShareInvitationArn: invARN,
+					ResourceShareName:          rs.Name,
+					ResourceShareArn:           arn,
+					SenderAccountId:            caller.AccountID,
+					ReceiverAccountId:          p,
+					InvitationTimestamp:        now,
+					Status:                     "PENDING",
+				}
+				_ = s.store.PutInvitation(ctx, caller.SessionID, caller.AccountID, reg, inv)
+			} else {
+				_ = s.store.PutAssociation(ctx, caller.SessionID, arn, "PRINCIPAL", p, "")
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"resourceShare": rs})
 		return true
@@ -398,8 +413,24 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 			assocs = append(assocs, Association{ResourceShareArn: req.ResourceShareArn, AssociatedEntity: resARN, AssociationType: "RESOURCE", Status: "ASSOCIATED"})
 		}
 		for _, p := range req.Principals {
-			_ = s.store.PutAssociation(ctx, caller.SessionID, req.ResourceShareArn, "PRINCIPAL", p, "")
-			assocs = append(assocs, Association{ResourceShareArn: req.ResourceShareArn, AssociatedEntity: p, AssociationType: "PRINCIPAL", Status: "ASSOCIATED"})
+			if s.isExternalPrincipal(ctx, caller.SessionID, caller.AccountID, p) {
+				_ = s.store.PutAssociationWithStatus(ctx, caller.SessionID, req.ResourceShareArn, "PRINCIPAL", p, "", "ASSOCIATING")
+				invARN := fmt.Sprintf("arn:aws:ram:%s:%s:resource-share-invitation/%s", reg, caller.AccountID, newShareID())
+				inv := ResourceShareInvitation{
+					ResourceShareInvitationArn: invARN,
+					ResourceShareName:          rs.Name,
+					ResourceShareArn:           req.ResourceShareArn,
+					SenderAccountId:            caller.AccountID,
+					ReceiverAccountId:          p,
+					InvitationTimestamp:        float64(time.Now().UTC().Unix()),
+					Status:                     "PENDING",
+				}
+				_ = s.store.PutInvitation(ctx, caller.SessionID, caller.AccountID, reg, inv)
+				assocs = append(assocs, Association{ResourceShareArn: req.ResourceShareArn, AssociatedEntity: p, AssociationType: "PRINCIPAL", Status: "ASSOCIATING"})
+			} else {
+				_ = s.store.PutAssociation(ctx, caller.SessionID, req.ResourceShareArn, "PRINCIPAL", p, "")
+				assocs = append(assocs, Association{ResourceShareArn: req.ResourceShareArn, AssociatedEntity: p, AssociationType: "PRINCIPAL", Status: "ASSOCIATED"})
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"resourceShareAssociations": assocs})
 		return true
@@ -530,7 +561,84 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, pr *gateway.
 		return true
 
 	case r.Method == http.MethodPost && path == "/getresourceshareinvitations":
-		writeJSON(w, http.StatusOK, map[string]any{"resourceShareInvitations": []any{}})
+		var req struct {
+			ResourceShareInvitationArns []string `json:"resourceShareInvitationArns"`
+			ResourceShareArns           []string `json:"resourceShareArns"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		all, _ := s.store.ListInvitations(ctx, caller.SessionID)
+		out := make([]ResourceShareInvitation, 0)
+		for _, inv := range all {
+			if inv.SenderAccountId != caller.AccountID && inv.ReceiverAccountId != caller.AccountID {
+				continue
+			}
+			if len(req.ResourceShareInvitationArns) > 0 {
+				matched := false
+				for _, want := range req.ResourceShareInvitationArns {
+					if inv.ResourceShareInvitationArn == want {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+			if len(req.ResourceShareArns) > 0 {
+				matched := false
+				for _, want := range req.ResourceShareArns {
+					if inv.ResourceShareArn == want {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+			out = append(out, inv)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"resourceShareInvitations": out})
+		return true
+
+	case r.Method == http.MethodPost && path == "/acceptresourceshareinvitation":
+		var req struct {
+			ResourceShareInvitationArn string `json:"resourceShareInvitationArn"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		inv, senderAcct, invReg, _ := s.store.GetInvitation(ctx, caller.SessionID, req.ResourceShareInvitationArn)
+		if inv == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "UnknownResourceException: invitation not found"})
+			return true
+		}
+		if inv.ReceiverAccountId != caller.AccountID {
+			writeJSON(w, http.StatusForbidden, map[string]string{"message": "OperationNotPermittedException: only receiver account can accept invitation"})
+			return true
+		}
+		inv.Status = "ACCEPTED"
+		_ = s.store.PutInvitation(ctx, caller.SessionID, senderAcct, invReg, *inv)
+		_ = s.store.PutAssociationWithStatus(ctx, caller.SessionID, inv.ResourceShareArn, "PRINCIPAL", inv.ReceiverAccountId, "", "ASSOCIATED")
+		writeJSON(w, http.StatusOK, map[string]any{"resourceShareInvitation": inv})
+		return true
+
+	case r.Method == http.MethodPost && path == "/rejectresourceshareinvitation":
+		var req struct {
+			ResourceShareInvitationArn string `json:"resourceShareInvitationArn"`
+		}
+		_ = json.Unmarshal(pr.RawBody, &req)
+		inv, senderAcct, invReg, _ := s.store.GetInvitation(ctx, caller.SessionID, req.ResourceShareInvitationArn)
+		if inv == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "UnknownResourceException: invitation not found"})
+			return true
+		}
+		if inv.ReceiverAccountId != caller.AccountID {
+			writeJSON(w, http.StatusForbidden, map[string]string{"message": "OperationNotPermittedException: only receiver account can reject invitation"})
+			return true
+		}
+		inv.Status = "REJECTED"
+		_ = s.store.PutInvitation(ctx, caller.SessionID, senderAcct, invReg, *inv)
+		_ = s.store.PutAssociationWithStatus(ctx, caller.SessionID, inv.ResourceShareArn, "PRINCIPAL", inv.ReceiverAccountId, "", "FAILED")
+		writeJSON(w, http.StatusOK, map[string]any{"resourceShareInvitation": inv})
 		return true
 
 	case r.Method == http.MethodPost && path == "/getresourcepolicies":

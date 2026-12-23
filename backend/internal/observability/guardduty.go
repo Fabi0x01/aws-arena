@@ -16,15 +16,33 @@ import (
 const (
 	kindGDDetector = "detector"
 	kindGDFinding  = "finding"
+	kindGDFilter   = "filter"
+	kindGDIPSet    = "ipset"
 )
 
+type GDFeature struct {
+	Name   string `json:"name"`
+	Status string `json:"status"` // ENABLED | DISABLED
+}
+
+func defaultGDFeatures() []GDFeature {
+	return []GDFeature{
+		{Name: "S3_DATA_EVENTS", Status: "ENABLED"},
+		{Name: "EKS_AUDIT_LOGS", Status: "ENABLED"},
+		{Name: "EBS_MALWARE_PROTECTION", Status: "DISABLED"},
+		{Name: "RDS_LOGIN_EVENTS", Status: "DISABLED"},
+		{Name: "LAMBDA_NETWORK_LOGS", Status: "DISABLED"},
+	}
+}
+
 type GDDetector struct {
-	DetectorId                 string `json:"detectorId"`
-	Status                     string `json:"status"`
-	FindingPublishingFrequency string `json:"findingPublishingFrequency,omitempty"`
-	CreatedAt                  string `json:"createdAt"`
-	AccountID                  string `json:"_accountId,omitempty"`
-	Region                     string `json:"_region,omitempty"`
+	DetectorId                 string      `json:"detectorId"`
+	Status                     string      `json:"status"`
+	FindingPublishingFrequency string      `json:"findingPublishingFrequency,omitempty"`
+	Features                   []GDFeature `json:"features,omitempty"`
+	CreatedAt                  string      `json:"createdAt"`
+	AccountID                  string      `json:"_accountId,omitempty"`
+	Region                     string      `json:"_region,omitempty"`
 }
 
 type GDFindingService struct {
@@ -141,7 +159,7 @@ func (s *GuardDutyService) HandleAWS(w http.ResponseWriter, r *http.Request, p *
 	switch p.Operation {
 	case "CreateDetector":
 		id := randHex(16)
-		det := GDDetector{DetectorId: id, Status: "ENABLED", CreatedAt: time.Now().UTC().Format(time.RFC3339), AccountID: acct, Region: reg}
+		det := GDDetector{DetectorId: id, Status: "ENABLED", Features: defaultGDFeatures(), CreatedAt: time.Now().UTC().Format(time.RFC3339), AccountID: acct, Region: reg}
 		_ = s.store.Put(ctx, sid, acct, reg, kindGDDetector, id, det)
 		writeRESTJSON(w, http.StatusOK, map[string]any{"detectorId": id})
 		return true
@@ -161,13 +179,17 @@ func (s *GuardDutyService) HandleAWS(w http.ResponseWriter, r *http.Request, p *
 			writeRESTJSONErr(w, http.StatusNotFound, "BadRequestException", "Detector not found")
 			return true
 		}
+		if len(det.Features) == 0 {
+			det.Features = defaultGDFeatures()
+		}
 		writeRESTJSON(w, http.StatusOK, det)
 		return true
 
 	case "UpdateDetector":
 		var req struct {
-			Enable                     *bool  `json:"enable"`
-			FindingPublishingFrequency string `json:"findingPublishingFrequency"`
+			Enable                     *bool       `json:"enable"`
+			FindingPublishingFrequency string      `json:"findingPublishingFrequency"`
+			Features                   []GDFeature `json:"features"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
 		var det GDDetector
@@ -184,6 +206,27 @@ func (s *GuardDutyService) HandleAWS(w http.ResponseWriter, r *http.Request, p *
 		}
 		if req.FindingPublishingFrequency != "" {
 			det.FindingPublishingFrequency = req.FindingPublishingFrequency
+		}
+		if len(req.Features) > 0 {
+			if len(det.Features) == 0 {
+				det.Features = defaultGDFeatures()
+			}
+			byName := map[string]int{}
+			for i, f := range det.Features {
+				byName[strings.ToUpper(f.Name)] = i
+			}
+			for _, nf := range req.Features {
+				key := strings.ToUpper(strings.TrimSpace(nf.Name))
+				st := strings.ToUpper(strings.TrimSpace(nf.Status))
+				if st == "" {
+					st = "ENABLED"
+				}
+				if idx, ok := byName[key]; ok {
+					det.Features[idx].Status = st
+				} else {
+					det.Features = append(det.Features, GDFeature{Name: key, Status: st})
+				}
+			}
 		}
 		_ = s.store.Put(ctx, sid, acct, reg, kindGDDetector, detID, det)
 		writeRESTJSON(w, http.StatusOK, map[string]any{})
@@ -264,6 +307,154 @@ func (s *GuardDutyService) HandleAWS(w http.ResponseWriter, r *http.Request, p *
 				_ = s.store.Put(ctx, sid, acct, reg, kindGDFinding, id, f)
 			}
 		}
+		writeRESTJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "CreateFilter":
+		var req map[string]any
+		_ = json.Unmarshal(p.RawBody, &req)
+		name, _ := req["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			writeRESTJSONErr(w, http.StatusBadRequest, "BadRequestException", "name is required")
+			return true
+		}
+		req["detectorId"] = detID
+		if req["action"] == nil || req["action"] == "" {
+			req["action"] = "ARCHIVE"
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, kindGDFilter, detID+"|"+name, req)
+		writeRESTJSON(w, http.StatusOK, map[string]any{"name": name})
+		return true
+
+	case "ListFilters":
+		all, _ := ListTyped[map[string]any](ctx, s.store, sid, acct, reg, kindGDFilter)
+		names := make([]string, 0)
+		for _, f := range all {
+			if f["detectorId"] == detID {
+				if n, _ := f["name"].(string); n != "" {
+					names = append(names, n)
+				}
+			}
+		}
+		writeRESTJSON(w, http.StatusOK, map[string]any{"filterNames": names})
+		return true
+
+	case "GetFilter":
+		name := ""
+		if len(parts) >= 4 {
+			name = parts[3]
+		}
+		var f map[string]any
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindGDFilter, detID+"|"+name, &f); !ok {
+			writeRESTJSONErr(w, http.StatusNotFound, "BadRequestException", "Filter not found: "+name)
+			return true
+		}
+		writeRESTJSON(w, http.StatusOK, f)
+		return true
+
+	case "UpdateFilter":
+		name := ""
+		if len(parts) >= 4 {
+			name = parts[3]
+		}
+		var f map[string]any
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindGDFilter, detID+"|"+name, &f); !ok {
+			writeRESTJSONErr(w, http.StatusNotFound, "BadRequestException", "Filter not found: "+name)
+			return true
+		}
+		var req map[string]any
+		_ = json.Unmarshal(p.RawBody, &req)
+		for k, v := range req {
+			f[k] = v
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, kindGDFilter, detID+"|"+name, f)
+		writeRESTJSON(w, http.StatusOK, map[string]any{"name": name})
+		return true
+
+	case "DeleteFilter":
+		name := ""
+		if len(parts) >= 4 {
+			name = parts[3]
+		}
+		_ = s.store.Delete(ctx, sid, acct, reg, kindGDFilter, detID+"|"+name)
+		writeRESTJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "CreateIPSet":
+		var req map[string]any
+		_ = json.Unmarshal(p.RawBody, &req)
+		id := randHex(16)
+		req["ipSetId"] = id
+		req["detectorId"] = detID
+		if req["status"] == nil {
+			if act, _ := req["activate"].(bool); act {
+				req["status"] = "ACTIVE"
+			} else {
+				req["status"] = "INACTIVE"
+			}
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, kindGDIPSet, detID+"|"+id, req)
+		writeRESTJSON(w, http.StatusOK, map[string]any{"ipSetId": id})
+		return true
+
+	case "ListIPSets":
+		all, _ := ListTyped[map[string]any](ctx, s.store, sid, acct, reg, kindGDIPSet)
+		ids := make([]string, 0)
+		for _, ip := range all {
+			if ip["detectorId"] == detID {
+				if id, _ := ip["ipSetId"].(string); id != "" {
+					ids = append(ids, id)
+				}
+			}
+		}
+		writeRESTJSON(w, http.StatusOK, map[string]any{"ipSetIds": ids})
+		return true
+
+	case "GetIPSet":
+		id := ""
+		if len(parts) >= 4 {
+			id = parts[3]
+		}
+		var ip map[string]any
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindGDIPSet, detID+"|"+id, &ip); !ok {
+			writeRESTJSONErr(w, http.StatusNotFound, "BadRequestException", "IPSet not found: "+id)
+			return true
+		}
+		writeRESTJSON(w, http.StatusOK, ip)
+		return true
+
+	case "UpdateIPSet":
+		id := ""
+		if len(parts) >= 4 {
+			id = parts[3]
+		}
+		var ip map[string]any
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindGDIPSet, detID+"|"+id, &ip); !ok {
+			writeRESTJSONErr(w, http.StatusNotFound, "BadRequestException", "IPSet not found: "+id)
+			return true
+		}
+		var req map[string]any
+		_ = json.Unmarshal(p.RawBody, &req)
+		for k, v := range req {
+			ip[k] = v
+		}
+		if act, ok := req["activate"].(bool); ok {
+			if act {
+				ip["status"] = "ACTIVE"
+			} else {
+				ip["status"] = "INACTIVE"
+			}
+		}
+		_ = s.store.Put(ctx, sid, acct, reg, kindGDIPSet, detID+"|"+id, ip)
+		writeRESTJSON(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "DeleteIPSet":
+		id := ""
+		if len(parts) >= 4 {
+			id = parts[3]
+		}
+		_ = s.store.Delete(ctx, sid, acct, reg, kindGDIPSet, detID+"|"+id)
 		writeRESTJSON(w, http.StatusOK, map[string]any{})
 		return true
 	}

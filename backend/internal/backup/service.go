@@ -109,15 +109,38 @@ type Service struct {
 	db         *db.Store
 	backupDir  string
 	mu         sync.RWMutex
+	efsRoot    string
 	gw         http.Handler
 	seedCaller CallerFunc
+	fired      map[string]bool
+	stopped    map[string]bool
 }
 
 func NewService(d *db.Store, backupDir string) *Service {
 	if backupDir == "" {
 		backupDir = filepath.Join(os.TempDir(), "aws-arena-backups")
 	}
-	return &Service{db: d, backupDir: backupDir}
+	return &Service{db: d, backupDir: backupDir, fired: map[string]bool{}, stopped: map[string]bool{}}
+}
+
+func (s *Service) SetEFSRoot(dir string) {
+	s.mu.Lock()
+	s.efsRoot = dir
+	s.mu.Unlock()
+}
+
+func (s *Service) StopSession(sid string) {
+	s.mu.Lock()
+	if s.stopped == nil {
+		s.stopped = map[string]bool{}
+	}
+	s.stopped[sid] = true
+	for k := range s.fired {
+		if strings.HasPrefix(k, sid+"|") {
+			delete(s.fired, k)
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Service) SetGateway(gw http.Handler, seedCaller CallerFunc) {
@@ -626,6 +649,56 @@ func (s *Service) captureResourceBackup(ctx context.Context, sid, acct, reg, rpI
 		_ = os.WriteFile(artPath, meta, 0o600)
 		return int64(len(meta)), artPath, snapID, ""
 
+	case "EBS":
+		volID := resourceARN[strings.LastIndex(resourceARN, "/")+1:]
+		form := url.Values{"Action": {"CreateSnapshot"}, "Version": {"2016-11-15"}, "VolumeId": {volID}, "Description": {"AWS Backup " + rpID}}
+		code, body, err := s.callGW(ctx, sid, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(form.Encode()))
+		snapID := "snap-" + rpID
+		if err == nil {
+			if code >= 400 {
+				return 0, "", "", fmt.Sprintf("EC2 CreateSnapshot failed (%d): %s", code, string(body))
+			}
+			var sr struct {
+				SnapshotId string `xml:"snapshotId"`
+			}
+			if xml.Unmarshal(body, &sr) == nil && sr.SnapshotId != "" {
+				snapID = sr.SnapshotId
+			}
+		}
+		meta, _ := json.Marshal(map[string]string{"volumeId": volID, "snapshotId": snapID, "arn": resourceARN})
+		_ = os.WriteFile(artPath, meta, 0o600)
+		return int64(len(meta)), artPath, snapID, ""
+
+	case "EFS":
+		fsID := resourceARN[strings.LastIndex(resourceARN, "/")+1:]
+		files := map[string]string{}
+		s.mu.RLock()
+		efsRoot := s.efsRoot
+		s.mu.RUnlock()
+		if efsRoot != "" {
+			srcDir := filepath.Join(efsRoot, sid, fsID)
+			if info, statErr := os.Stat(srcDir); statErr == nil && info.IsDir() {
+				_ = filepath.WalkDir(srcDir, func(p string, d os.DirEntry, wErr error) error {
+					if wErr != nil || d.IsDir() {
+						return nil
+					}
+					rel, rErr := filepath.Rel(srcDir, p)
+					if rErr != nil {
+						return nil
+					}
+					if b, readErr := os.ReadFile(p); readErr == nil {
+						files[filepath.ToSlash(rel)] = base64.StdEncoding.EncodeToString(b)
+					}
+					return nil
+				})
+			}
+		}
+		// Best-effort query of EFS control plane when gateway is wired.
+		_, _, _ = s.callGW(ctx, sid, reg, "elasticfilesystem", http.MethodGet, "/2015-02-01/file-systems", nil, nil)
+		art, _ := json.Marshal(map[string]any{"fileSystemId": fsID, "arn": resourceARN, "files": files})
+		_ = os.WriteFile(artPath, art, 0o600)
+		return int64(len(art)), artPath, fsID, ""
+
 	default:
 		meta, _ := json.Marshal(map[string]any{"resourceArn": resourceARN, "resourceType": rType, "accountId": acct, "capturedAt": time.Now().UTC().Format(time.RFC3339)})
 		_ = os.WriteFile(artPath, meta, 0o600)
@@ -698,6 +771,60 @@ func (s *Service) executeRestore(ctx context.Context, sid, acct, reg string, rp 
 			return "", fmt.Sprintf("RDS restore failed (%d): %s", code, string(resp))
 		}
 		return fmt.Sprintf("arn:aws:rds:%s:%s:db:%s", reg, acct, targetDB), ""
+
+	case "EBS":
+		az := strings.TrimSpace(metadata["AvailabilityZone"])
+		if az == "" {
+			az = reg + "a"
+		}
+		form := url.Values{"Action": {"CreateVolume"}, "Version": {"2016-11-15"}, "SnapshotId": {rp.ExternalRef}, "AvailabilityZone": {az}}
+		code, resp, gErr := s.callGW(ctx, sid, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(form.Encode()))
+		volID := "vol-restored-" + rpIDFromARN(rp.RecoveryPointArn)
+		if gErr == nil {
+			if code >= 400 {
+				return "", fmt.Sprintf("EBS restore failed (%d): %s", code, string(resp))
+			}
+			var vr struct {
+				VolumeId string `xml:"volumeId"`
+			}
+			if xml.Unmarshal(resp, &vr) == nil && vr.VolumeId != "" {
+				volID = vr.VolumeId
+			}
+		}
+		return fmt.Sprintf("arn:aws:ec2:%s:%s:volume/%s", reg, acct, volID), ""
+
+	case "EFS":
+		var art struct {
+			FileSystemID string            `json:"fileSystemId"`
+			Files        map[string]string `json:"files"`
+		}
+		_ = json.Unmarshal(raw, &art)
+		targetFS := strings.TrimSpace(metadata["file-system-id"])
+		if targetFS == "" {
+			targetFS = art.FileSystemID
+		}
+		if targetFS == "" {
+			targetFS = "fs-restored-" + rpIDFromARN(rp.RecoveryPointArn)
+		}
+		s.mu.RLock()
+		efsRoot := s.efsRoot
+		s.mu.RUnlock()
+		if efsRoot != "" && len(art.Files) > 0 {
+			dstDir := filepath.Join(efsRoot, sid, targetFS)
+			for rel, b64 := range art.Files {
+				cleanRel := filepath.Clean(filepath.FromSlash(rel))
+				if strings.HasPrefix(cleanRel, "..") || filepath.IsAbs(cleanRel) {
+					continue
+				}
+				full := filepath.Join(dstDir, cleanRel)
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err == nil {
+					if data, decErr := base64.StdEncoding.DecodeString(b64); decErr == nil {
+						_ = os.WriteFile(full, data, 0o644)
+					}
+				}
+			}
+		}
+		return fmt.Sprintf("arn:aws:elasticfilesystem:%s:%s:file-system/%s", reg, acct, targetFS), ""
 
 	default:
 		return rp.ResourceArn, ""

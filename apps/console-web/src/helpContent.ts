@@ -1068,6 +1068,36 @@ const SERVICE_HELP: Record<string, HelpPanelSpec> = {
     sections: [{ heading: "CLI equivalent", body: "aws network-firewall list-firewalls" }],
     links: [{ label: "AWS Network Firewall Developer Guide", href: "https://docs.aws.amazon.com/network-firewall/latest/developerguide/what-is-aws-network-firewall.html" }],
   },
+  "application-autoscaling": {
+    title: "AWS Application Auto Scaling",
+    summary: "Configure scalable targets, target tracking or step scaling policies, and scheduled actions across ECS, DynamoDB, RDS, and Lambda.",
+    sections: [{ heading: "CLI equivalent", body: "aws application-autoscaling describe-scalable-targets --service-namespace ecs" }],
+    links: [{ label: "Application Auto Scaling User Guide", href: "https://docs.aws.amazon.com/autoscaling/application/userguide/what-is-application-autoscaling.html" }],
+  },
+  neptune: {
+    title: "Amazon Neptune",
+    summary: "Create and manage graph database clusters, writer and reader instances, cluster snapshots, and DB subnet groups.",
+    sections: [{ heading: "CLI equivalent", body: "aws neptune describe-db-clusters" }],
+    links: [{ label: "Amazon Neptune User Guide", href: "https://docs.aws.amazon.com/neptune/latest/userguide/intro.html" }],
+  },
+  swf: {
+    title: "Amazon Simple Workflow Service",
+    summary: "Register workflow domains and types, start executions, and inspect decision and activity event histories.",
+    sections: [{ heading: "CLI equivalent", body: "aws swf list-domains --registration-status REGISTERED" }],
+    links: [{ label: "Amazon SWF Developer Guide", href: "https://docs.aws.amazon.com/amazonswf/latest/developerguide/swf-welcome.html" }],
+  },
+  kinesisanalyticsv2: {
+    title: "Amazon Managed Service for Apache Flink",
+    summary: "Build, run, monitor, and snapshot Apache Flink streaming analytics applications.",
+    sections: [{ heading: "CLI equivalent", body: "aws kinesisanalyticsv2 list-applications" }],
+    links: [{ label: "Managed Service for Apache Flink Guide", href: "https://docs.aws.amazon.com/managed-flink/latest/java/what-is.html" }],
+  },
+  account: {
+    title: "AWS Account Management",
+    summary: "Manage your AWS account name, primary and alternate contacts, and opt-in AWS Region status.",
+    sections: [{ heading: "CLI equivalent", body: "aws account list-regions" }],
+    links: [{ label: "AWS Account Management Reference", href: "https://docs.aws.amazon.com/accounts/latest/reference/welcome-account-management.html" }],
+  },
 };
 
 function humanize(value: string): string {
