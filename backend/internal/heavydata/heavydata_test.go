@@ -220,9 +220,16 @@ func TestSESInboxV1MIMEAndSMTP(t *testing.T) {
 	st := NewStore(d)
 	inbox := NewSESInbox(st)
 	inbox.SetActiveSessionFunc(func() string { return "s1" })
+	var gotEventType string
+	inbox.SetEventPublisher(func(_ context.Context, _, _, _, eventType string, _ SESMessage) {
+		gotEventType = eventType
+	})
 
 	// SES v1 Query with bounce simulator
 	inbox.CaptureFromRequest(t.Context(), "s1", "111111111111", "us-east-1", []byte("Action=SendEmail&Source=sender@test.local&Destination.ToAddresses.member.1=bounce@simulator.amazonses.com&Message.Subject.Data=BounceTest&Message.Body.Text.Data=Hello"))
+	if gotEventType != "Bounce" {
+		t.Fatalf("expected Bounce event publisher callback, got %q", gotEventType)
+	}
 
 	// Embedded SMTP delivery
 	srv, err := inbox.StartSMTP("127.0.0.1:0", func() string { return "111111111111" })

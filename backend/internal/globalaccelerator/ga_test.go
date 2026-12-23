@@ -1,6 +1,7 @@
 package globalaccelerator
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -57,5 +58,28 @@ func TestGlobalAcceleratorWeightedProxy(t *testing.T) {
 	svc.ServeGA(rr, req)
 	if rr.Code != 200 || !strings.Contains(rr.Body.String(), "backend-ok") {
 		t.Fatalf("GA proxy failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// ARN endpoint resolution via SetEndpointResolver
+	svc.SetEndpointResolver(func(_ context.Context, _, _, endpointID string) (string, bool) {
+		if strings.Contains(endpointID, ":loadbalancer/app/my-alb/") {
+			return up.URL, true
+		}
+		return "", false
+	})
+	acc2 := call("CreateAccelerator", "us-west-2", map[string]any{"Name": "alb-ga", "Enabled": true})["Accelerator"].(map[string]any)
+	lis2 := call("CreateListener", "us-west-2", map[string]any{"AcceleratorArn": acc2["AcceleratorArn"], "Protocol": "TCP", "PortRanges": []map[string]int{{"FromPort": 80, "ToPort": 80}}})["Listener"].(map[string]any)
+	call("CreateEndpointGroup", "us-west-2", map[string]any{
+		"ListenerArn":            lis2["ListenerArn"],
+		"EndpointGroupRegion":    "us-east-1",
+		"TrafficDialPercentage":  100,
+		"EndpointConfigurations": []map[string]any{{"EndpointId": "arn:aws:elasticloadbalancing:us-east-1:111111111111:loadbalancer/app/my-alb/abc", "Weight": 1}},
+	})
+	req2 := httptest.NewRequest(http.MethodGet, "/alb", nil)
+	req2.Host = acc2["DnsName"].(string)
+	rr2 := httptest.NewRecorder()
+	svc.ServeGA(rr2, req2)
+	if rr2.Code != 200 || !strings.Contains(rr2.Body.String(), "backend-ok") {
+		t.Fatalf("GA ALB ARN resolution failed: %d %s", rr2.Code, rr2.Body.String())
 	}
 }

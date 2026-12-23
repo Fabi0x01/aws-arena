@@ -3,6 +3,7 @@ package iot
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -114,11 +115,13 @@ type Broker struct {
 	clients  map[*mqttClient]struct{}
 	wsSubs   map[*wsSubscriber]struct{}
 	retained map[string]map[string]RetainedMessage // sessionID -> topic -> msg
+	shadows  map[string]map[string]map[string]any // sessionID -> thingName -> shadowDoc
 	closed   bool
 	wg       sync.WaitGroup
 
 	defaultSessionFn func() string
 	onPublish        func(sid, topic string, payload []byte, qos byte, retain bool)
+	authHook         func(clientID, action, topic string) bool
 }
 
 func NewBroker() *Broker {
@@ -126,7 +129,26 @@ func NewBroker() *Broker {
 		clients:  make(map[*mqttClient]struct{}),
 		wsSubs:   make(map[*wsSubscriber]struct{}),
 		retained: make(map[string]map[string]RetainedMessage),
+		shadows:  make(map[string]map[string]map[string]any),
 	}
+}
+
+// SetAuthHook registers an optional authorization callback evaluated on CONNECT, PUBLISH, and SUBSCRIBE.
+func (b *Broker) SetAuthHook(fn func(clientID, action, topic string) bool) {
+	b.mu.Lock()
+	b.authHook = fn
+	b.mu.Unlock()
+}
+
+// StartTLS opens a TLS (mTLS :8883) listener for MQTT 3.1.1 clients.
+func (b *Broker) StartTLS(addr string, tlsCfg *tls.Config) (net.Addr, error) {
+	ln, err := tls.Listen("tcp", addr, tlsCfg)
+	if err != nil {
+		return nil, err
+	}
+	b.wg.Add(1)
+	go b.acceptLoop(ln)
+	return ln.Addr(), nil
 }
 
 func (b *Broker) SetDefaultSessionFunc(fn func() string) {
@@ -298,6 +320,10 @@ func (b *Broker) publishInternal(sid, topic string, payload []byte, qos byte, re
 	}
 	b.mu.Unlock()
 
+	if triggerRules && strings.HasPrefix(topic, "$aws/things/") {
+		b.handleShadowMQTT(sid, topic, payload)
+	}
+
 	for _, t := range mqttTargets {
 		_ = sendPublishPacket(t.c, topic, payload, t.qos, false, 1)
 	}
@@ -451,6 +477,14 @@ func (b *Broker) handleConn(conn net.Conn) {
 		_ = writeRawPacket(conn, pktCONNACK<<4, []byte{0x00, 0x02})
 		return
 	}
+	b.mu.RLock()
+	ah := b.authHook
+	b.mu.RUnlock()
+	if ah != nil && !ah(clientID, "iot:Connect", "") {
+		// Return CONNACK: not authorized (5)
+		_ = writeRawPacket(conn, pktCONNACK<<4, []byte{0x00, 0x05})
+		return
+	}
 
 	c := &mqttClient{
 		id:   clientID,
@@ -501,6 +535,12 @@ func (b *Broker) handleConn(conn net.Conn) {
 				ack := make([]byte, 2)
 				binary.BigEndian.PutUint16(ack, pktID)
 				_ = c.writePacket(pktPUBACK<<4, ack)
+			}
+			b.mu.RLock()
+			ah := b.authHook
+			b.mu.RUnlock()
+			if ah != nil && !ah(c.id, "iot:Publish", topic) {
+				continue
 			}
 			b.Publish(c.sid, topic, payload, qos, retain)
 
@@ -754,4 +794,90 @@ func TopicMatches(filter, topic string) bool {
 		}
 	}
 	return len(fParts) == len(tParts)
+}
+
+func (b *Broker) handleShadowMQTT(sid, topic string, payload []byte) {
+	// Format: $aws/things/<thing>/shadow/(update|get|delete)
+	parts := strings.Split(topic, "/")
+	if len(parts) != 5 || parts[0] != "$aws" || parts[1] != "things" || parts[3] != "shadow" {
+		return
+	}
+	thing := parts[2]
+	op := parts[4]
+	if op != "update" && op != "get" && op != "delete" {
+		return
+	}
+	base := fmt.Sprintf("$aws/things/%s/shadow/%s", thing, op)
+
+	b.mu.Lock()
+	if b.shadows == nil {
+		b.shadows = make(map[string]map[string]map[string]any)
+	}
+	if b.shadows[sid] == nil {
+		b.shadows[sid] = make(map[string]map[string]any)
+	}
+	switch op {
+	case "get":
+		doc := b.shadows[sid][thing]
+		if doc == nil {
+			doc = map[string]any{"state": map[string]any{}}
+		}
+		out, _ := json.Marshal(doc)
+		b.mu.Unlock()
+		b.publishInternal(sid, base+"/accepted", out, 0, false, false)
+	case "delete":
+		delete(b.shadows[sid], thing)
+		b.mu.Unlock()
+		b.publishInternal(sid, base+"/accepted", []byte(`{"timestamp":0}`), 0, false, false)
+	case "update":
+		var req map[string]any
+		if json.Unmarshal(payload, &req) != nil {
+			b.mu.Unlock()
+			b.publishInternal(sid, base+"/rejected", []byte(`{"code":400,"message":"Invalid JSON"}`), 0, false, false)
+			return
+		}
+		doc := b.shadows[sid][thing]
+		if doc == nil {
+			doc = map[string]any{"state": map[string]any{"reported": map[string]any{}, "desired": map[string]any{}}, "version": 0}
+		}
+		stateMap, _ := doc["state"].(map[string]any)
+		if stateMap == nil {
+			stateMap = map[string]any{}
+		}
+		if reqState, ok := req["state"].(map[string]any); ok {
+			for _, sec := range []string{"reported", "desired"} {
+				if inSec, ok := reqState[sec].(map[string]any); ok {
+					curSec, _ := stateMap[sec].(map[string]any)
+					if curSec == nil {
+						curSec = map[string]any{}
+					}
+					for k, v := range inSec {
+						curSec[k] = v
+					}
+					stateMap[sec] = curSec
+				}
+			}
+		}
+		ver, _ := doc["version"].(int)
+		doc["state"] = stateMap
+		doc["version"] = ver + 1
+		doc["timestamp"] = time.Now().UTC().Unix()
+		b.shadows[sid][thing] = doc
+		// Compute delta where desired != reported
+		delta := map[string]any{}
+		repMap, _ := stateMap["reported"].(map[string]any)
+		desMap, _ := stateMap["desired"].(map[string]any)
+		for k, dv := range desMap {
+			if rv, exists := repMap[k]; !exists || fmt.Sprint(rv) != fmt.Sprint(dv) {
+				delta[k] = dv
+			}
+		}
+		accepted, _ := json.Marshal(doc)
+		deltaBytes, _ := json.Marshal(map[string]any{"version": doc["version"], "state": delta})
+		b.mu.Unlock()
+		b.publishInternal(sid, base+"/accepted", accepted, 0, false, false)
+		if len(delta) > 0 {
+			b.publishInternal(sid, base+"/delta", deltaBytes, 0, false, false)
+		}
+	}
 }

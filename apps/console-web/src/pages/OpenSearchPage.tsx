@@ -16,9 +16,10 @@ import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
-import Textarea from "@cloudscape-design/components/textarea";
+import Tabs from "@cloudscape-design/components/tabs";
 import { fetchOpenSearchOverview, type OpenSearchDomain } from "../api";
 import { awsRest } from "../awsClient";
+import { CodeEditorPanel } from "../components/CodeEditorPanel";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
@@ -29,7 +30,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 const ENGINES = [
   { value: "OpenSearch_2.11", label: "OpenSearch 2.11" },
@@ -126,120 +126,186 @@ export function OpenSearchPage() {
 
   const [editOpen, setEditOpen] = useState(false);
   const [editCount, setEditCount] = useState("1");
-  const [explorerIndex, setExplorerIndex] = useState("logs");
-  const [explorerQuery, setExplorerQuery] = useState("arena");
-  const [explorerDoc, setExplorerDoc] = useState('{"message":"hello opensearch"}');
+  const [devMethod, setDevMethod] = useState("GET");
+  const [devPath, setDevPath] = useState("/logs/_search?q=arena");
+  const [devBody, setDevBody] = useState('{\n  "query": { "match_all": {} }\n}');
   const [explorerOut, setExplorerOut] = useState("");
+  const [indicesRows, setIndicesRows] = useState<Array<{ index?: string; health?: string; status?: string; "docs.count"?: string; "store.size"?: string }>>([]);
+  const [indicesErr, setIndicesErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["opensearch-overview"] });
+
+  const loadIndices = async (dom: OpenSearchDomain) => {
+    const host = dom.Endpoint || `${dom.DomainName.toLowerCase()}.opensearch.ingress.localhost`;
+    setIndicesErr(null);
+    try {
+      const r = await fetch(`http://${host}:8080/_cat/indices?format=json`);
+      const text = await r.text();
+      if (!r.ok) {
+        setIndicesErr(`HTTP ${r.status}: ${text}`);
+        setIndicesRows([]);
+        return;
+      }
+      const parsed = JSON.parse(text);
+      setIndicesRows(Array.isArray(parsed) ? parsed : []);
+    } catch (e) {
+      setIndicesErr(String(e));
+      setIndicesRows([]);
+    }
+  };
 
   useEffect(() => {
     if (!selectedDomain) {
       clearSplitPanel();
       return;
     }
+    const host = selectedDomain.Endpoint || `${selectedDomain.DomainName.toLowerCase()}.opensearch.ingress.localhost`;
     setSplitPanel({
       header: selectedDomain.DomainName,
       open: splitOpenRef.current || panelOpenNonce > 0,
       content: (
-        <SpaceBetween size="m">
-          <KeyValuePairs
-            columns={2}
-            items={[
-              { label: "ARN", value: selectedDomain.ARN || "—" },
-              { label: "Engine version", value: selectedDomain.EngineVersion || "—" },
-              { label: "Endpoint", value: <AwsCopyableValue value={selectedDomain.Endpoint || selectedDomain.Endpoints?.vpc || "Pending"} copyLabel="Endpoint" /> },
-              { label: "Search example", value: <AwsCopyableValue value={`curl http://${selectedDomain.Endpoint || `${selectedDomain.DomainName.toLowerCase()}.opensearch.ingress.localhost`}/_search`} copyLabel="OpenSearch curl" /> },
-              {
-                label: "Cluster config",
-                value: `${selectedDomain.ClusterConfig?.InstanceType || "—"} × ${selectedDomain.ClusterConfig?.InstanceCount ?? 0}`,
-              },
-              {
-                label: "EBS storage",
-                value: selectedDomain.EBSOptions?.EBSEnabled
-                  ? `${selectedDomain.EBSOptions.VolumeType || "gp3"} (${selectedDomain.EBSOptions.VolumeSize ?? 0} GiB)`
-                  : "Disabled",
-              },
-              {
-                label: "Status",
-                value: selectedDomain.Deleted ? (
-                  <StatusIndicator type="error">Deleted</StatusIndicator>
-                ) : selectedDomain.Processing ? (
-                  <StatusIndicator type="in-progress">Processing</StatusIndicator>
-                ) : (
-                  <StatusIndicator type="success">Active</StatusIndicator>
-                ),
-              },
-            ]}
-          />
-          <SpaceBetween direction="horizontal" size="xs">
-            <Button
-              disabled={Boolean(selectedDomain.Deleted)}
-              onClick={() => {
-                setEditCount(String(selectedDomain.ClusterConfig?.InstanceCount ?? 1));
-                setEditOpen(true);
-              }}
-            >
-              Edit cluster config
-            </Button>
-            <Button disabled={busy || Boolean(selectedDomain.Deleted)} onClick={() => setDeleteDomainsModal([selectedDomain])}>
-              Delete domain
-            </Button>
-          </SpaceBetween>
-          <Container header={<Header variant="h3">Query Explorer</Header>}>
-            <SpaceBetween size="s">
-              <ColumnLayout columns={2}>
-                <FormField label="Index"><Input value={explorerIndex} onChange={({ detail }) => setExplorerIndex(detail.value)} /></FormField>
-                <FormField label="Search query (q)"><Input value={explorerQuery} onChange={({ detail }) => setExplorerQuery(detail.value)} /></FormField>
-              </ColumnLayout>
-              <FormField label="Document JSON (for Index doc)">
-                <Input value={explorerDoc} onChange={({ detail }) => setExplorerDoc(detail.value)} />
-              </FormField>
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button
-                  onClick={async () => {
-                    const url = `http://${selectedDomain.Endpoint || `${selectedDomain.DomainName.toLowerCase()}.opensearch.ingress.localhost`}:8080/${encodeURIComponent(explorerIndex || "logs")}/_doc/1`;
-                    try {
-                      const r = await fetch(url, { method: "PUT", headers: { "Content-Type": "application/json" }, body: explorerDoc });
-                      setExplorerOut(`PUT HTTP ${r.status}\n${await r.text()}`);
-                    } catch (e) { setExplorerOut(`Error: ${String(e)}`); }
-                  }}
-                >
-                  Index doc
-                </Button>
-                <Button
-                  variant="primary"
-                  onClick={async () => {
-                    const url = `http://${selectedDomain.Endpoint || `${selectedDomain.DomainName.toLowerCase()}.opensearch.ingress.localhost`}:8080/${encodeURIComponent(explorerIndex || "logs")}/_search?q=${encodeURIComponent(explorerQuery)}`;
-                    try {
-                      const r = await fetch(url);
-                      setExplorerOut(`GET HTTP ${r.status}\n${await r.text()}`);
-                    } catch (e) { setExplorerOut(`Error: ${String(e)}`); }
-                  }}
-                >
-                  Search
-                </Button>
-                <Button
-                  onClick={async () => {
-                    const url = `http://${selectedDomain.Endpoint || `${selectedDomain.DomainName.toLowerCase()}.opensearch.ingress.localhost`}:8080/_cat/indices?format=json`;
-                    try {
-                      const r = await fetch(url);
-                      setExplorerOut(`_cat/indices HTTP ${r.status}\n${await r.text()}`);
-                    } catch (e) { setExplorerOut(`Error: ${String(e)}`); }
-                  }}
-                >
-                  List indices
-                </Button>
-              </SpaceBetween>
-              {explorerOut && <Textarea readOnly rows={5} value={explorerOut} />}
-            </SpaceBetween>
-          </Container>
-        </SpaceBetween>
+        <Tabs
+          tabs={[
+            {
+              id: "details",
+              label: "Details",
+              content: (
+                <SpaceBetween size="m">
+                  <KeyValuePairs
+                    columns={2}
+                    items={[
+                      { label: "ARN", value: selectedDomain.ARN || "—" },
+                      { label: "Engine version", value: selectedDomain.EngineVersion || "—" },
+                      { label: "Endpoint", value: <AwsCopyableValue value={selectedDomain.Endpoint || selectedDomain.Endpoints?.vpc || "Pending"} copyLabel="Endpoint" /> },
+                      { label: "Search example", value: <AwsCopyableValue value={`curl http://${host}/_search`} copyLabel="OpenSearch curl" /> },
+                      {
+                        label: "Cluster config",
+                        value: `${selectedDomain.ClusterConfig?.InstanceType || "—"} × ${selectedDomain.ClusterConfig?.InstanceCount ?? 0}`,
+                      },
+                      {
+                        label: "EBS storage",
+                        value: selectedDomain.EBSOptions?.EBSEnabled
+                          ? `${selectedDomain.EBSOptions.VolumeType || "gp3"} (${selectedDomain.EBSOptions.VolumeSize ?? 0} GiB)`
+                          : "Disabled",
+                      },
+                      {
+                        label: "Status",
+                        value: selectedDomain.Deleted ? (
+                          <StatusIndicator type="error">Deleted</StatusIndicator>
+                        ) : selectedDomain.Processing ? (
+                          <StatusIndicator type="in-progress">Processing</StatusIndicator>
+                        ) : (
+                          <StatusIndicator type="success">Active</StatusIndicator>
+                        ),
+                      },
+                    ]}
+                  />
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Button
+                      disabled={Boolean(selectedDomain.Deleted)}
+                      onClick={() => {
+                        setEditCount(String(selectedDomain.ClusterConfig?.InstanceCount ?? 1));
+                        setEditOpen(true);
+                      }}
+                    >
+                      Edit cluster config
+                    </Button>
+                    <Button disabled={busy || Boolean(selectedDomain.Deleted)} onClick={() => setDeleteDomainsModal([selectedDomain])}>
+                      Delete domain
+                    </Button>
+                  </SpaceBetween>
+                </SpaceBetween>
+              ),
+            },
+            {
+              id: "indices",
+              label: `Indices (${indicesRows.length})`,
+              content: (
+                <SpaceBetween size="s">
+                  <Box float="right">
+                    <Button iconName="refresh" onClick={() => void loadIndices(selectedDomain)}>Refresh indices</Button>
+                  </Box>
+                  {indicesErr && <Alert type="warning">{indicesErr}</Alert>}
+                  <Table
+                    variant="embedded"
+                    items={indicesRows}
+                    columnDefinitions={[
+                      { id: "index", header: "Index", cell: (r) => r.index || "—" },
+                      { id: "health", header: "Health", cell: (r) => <StatusIndicator type={r.health === "green" ? "success" : r.health === "red" ? "error" : "warning"}>{r.health || "unknown"}</StatusIndicator> },
+                      { id: "status", header: "Status", cell: (r) => r.status || "open" },
+                      { id: "docs", header: "Docs count", cell: (r) => r["docs.count"] ?? "0" },
+                      { id: "size", header: "Store size", cell: (r) => r["store.size"] ?? "—" },
+                    ]}
+                    empty={<Box color="text-body-secondary">Click &quot;Refresh indices&quot; to inspect domain indices.</Box>}
+                  />
+                </SpaceBetween>
+              ),
+            },
+            {
+              id: "devtools",
+              label: "Dev Tools",
+              content: (
+                <SpaceBetween size="s">
+                  <ColumnLayout columns={2}>
+                    <FormField label="HTTP method">
+                      <Select
+                        selectedOption={{ value: devMethod, label: devMethod }}
+                        onChange={({ detail }) => setDevMethod(detail.selectedOption.value || "GET")}
+                        options={[
+                          { value: "GET", label: "GET" },
+                          { value: "POST", label: "POST" },
+                          { value: "PUT", label: "PUT" },
+                          { value: "DELETE", label: "DELETE" },
+                        ]}
+                      />
+                    </FormField>
+                    <FormField label="Request path">
+                      <Input value={devPath} onChange={({ detail }) => setDevPath(detail.value)} placeholder="/logs/_search" />
+                    </FormField>
+                  </ColumnLayout>
+                  {(devMethod === "POST" || devMethod === "PUT") && (
+                    <FormField label="Request body (JSON)">
+                      <CodeEditorPanel value={devBody} language="json" onChange={setDevBody} rows={6} ariaLabel="OpenSearch request JSON" />
+                    </FormField>
+                  )}
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Button
+                      variant="primary"
+                      onClick={async () => {
+                        const cleanPath = devPath.startsWith("/") ? devPath : `/${devPath}`;
+                        const url = `http://${host}:8080${cleanPath}`;
+                        try {
+                          const r = await fetch(url, {
+                            method: devMethod,
+                            headers: devMethod === "POST" || devMethod === "PUT" ? { "Content-Type": "application/json" } : undefined,
+                            body: devMethod === "POST" || devMethod === "PUT" ? devBody : undefined,
+                          });
+                          const raw = await r.text();
+                          let formatted = raw;
+                          try { formatted = JSON.stringify(JSON.parse(raw), null, 2); } catch { /* leave raw */ }
+                          setExplorerOut(formatted || `HTTP ${r.status}`);
+                        } catch (e) { setExplorerOut(`Error: ${String(e)}`); }
+                      }}
+                    >
+                      Execute
+                    </Button>
+                    <Button onClick={() => void loadIndices(selectedDomain)}>List indices</Button>
+                  </SpaceBetween>
+                  {explorerOut && (
+                    <FormField label="Response">
+                      <CodeEditorPanel readOnly language="json" value={explorerOut} rows={8} ariaLabel="OpenSearch response JSON" />
+                    </FormField>
+                  )}
+                </SpaceBetween>
+              ),
+            },
+          ]}
+        />
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedName, domains, panelOpenNonce, busy, activeRegion, explorerIndex, explorerQuery, explorerDoc, explorerOut]);
+  }, [selectedName, domains, panelOpenNonce, busy, activeRegion, devMethod, devPath, devBody, explorerOut, indicesRows, indicesErr]);
 
   const handleCreate = async () => {
     setBusy(true);

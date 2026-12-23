@@ -396,6 +396,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		s.get(ctx, sid, acct, reg, kindEndpoint, lastSeg(task.TargetEndpointArn, ":"), &dst)
 		var stats []TableStat
 		var copied int64
+		selectedTables := parseTableMappings(task.TableMappings)
 		if src.EngineName == "s3" && dst.EngineName == "s3" {
 			srcB, _ := src.S3Settings["BucketName"].(string)
 			dstB, _ := dst.S3Settings["BucketName"].(string)
@@ -406,18 +407,32 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 						Contents []struct{ Key string `xml:"Key"` } `xml:"Contents"`
 					}
 					_ = xml.Unmarshal(body, &lr)
+					perTable := map[string]int64{}
 					for _, obj := range lr.Contents {
+						if !matchesTableSelection(selectedTables, obj.Key) {
+							continue
+						}
 						gc, gb, gErr := s.callGW(ctx, sid, reg, "s3", http.MethodGet, "/"+url.PathEscape(srcB)+"/"+escapeKey(obj.Key), nil)
 						if gErr == nil && gc < 300 {
 							pc, _, pErr := s.callGW(ctx, sid, reg, "s3", http.MethodPut, "/"+url.PathEscape(dstB)+"/"+escapeKey(obj.Key), gb)
 							if pErr == nil && pc < 300 {
-								copied++
+								rows := countObjectRows(gb)
+								copied += rows
+								perTable[obj.Key] += rows
 							}
 						}
 					}
-					stats = append(stats, TableStat{
-						SchemaName: srcB, TableName: "*", Inserts: copied, FullLoadRows: copied, TableState: "Table completed", LastUpdateTime: float64(time.Now().UTC().Unix()),
-					})
+					if len(selectedTables) > 0 {
+						for key, rCount := range perTable {
+							stats = append(stats, TableStat{
+								SchemaName: srcB, TableName: key, Inserts: rCount, FullLoadRows: rCount, TableState: "Table completed", LastUpdateTime: float64(time.Now().UTC().Unix()),
+							})
+						}
+					} else {
+						stats = append(stats, TableStat{
+							SchemaName: srcB, TableName: "*", Inserts: copied, FullLoadRows: copied, TableState: "Table completed", LastUpdateTime: float64(time.Now().UTC().Unix()),
+						})
+					}
 				}
 			}
 		}
@@ -433,6 +448,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		task.ReplicationTaskStats = map[string]any{
 			"FullLoadProgressPercent": 100,
 			"TablesLoaded":            len(stats),
+			"TablesErrored":           0,
 			"ElapsedTimeMillis":       max(1, time.Since(start).Milliseconds()),
 		}
 		_ = s.put(ctx, sid, acct, reg, kindTask, id, task)
@@ -501,6 +517,69 @@ func randID(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func parseTableMappings(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var doc struct {
+		Rules []struct {
+			RuleType      string `json:"rule-type"`
+			RuleAction    string `json:"rule-action"`
+			ObjectLocator struct {
+				TableName string `json:"table-name"`
+			} `json:"object-locator"`
+		} `json:"rules"`
+	}
+	if json.Unmarshal([]byte(raw), &doc) != nil {
+		return nil
+	}
+	var tables []string
+	for _, r := range doc.Rules {
+		if strings.EqualFold(r.RuleType, "selection") && strings.EqualFold(r.RuleAction, "include") {
+			t := strings.TrimSpace(r.ObjectLocator.TableName)
+			if t != "" && t != "%" {
+				tables = append(tables, strings.ToLower(t))
+			}
+		}
+	}
+	return tables
+}
+
+func matchesTableSelection(selected []string, key string) bool {
+	if len(selected) == 0 {
+		return true
+	}
+	kl := strings.ToLower(key)
+	for _, pat := range selected {
+		p := strings.Trim(pat, "%")
+		if p == "" || strings.Contains(kl, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func countObjectRows(data []byte) int64 {
+	s := strings.TrimSpace(string(data))
+	if s == "" {
+		return 0
+	}
+	lines := strings.Split(s, "\n")
+	nonEmpty := 0
+	for _, ln := range lines {
+		if strings.TrimSpace(ln) != "" {
+			nonEmpty++
+		}
+	}
+	if nonEmpty > 1 && strings.Contains(lines[0], ",") {
+		return int64(nonEmpty - 1)
+	}
+	if nonEmpty == 0 {
+		return 0
+	}
+	return int64(nonEmpty)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -634,6 +635,29 @@ func (s *Service) handleCreateAccessPoint(w http.ResponseWriter, r *http.Request
 		return
 	}
 	_ = s.EnsureFileSystemVolume(ctx, sid, req.FileSystemId)
+	if s.docker != nil && rd.Path != "" {
+		// Provision AccessPoint root directory inside backing volume when running against real Docker.
+		if _, isFake := s.docker.(*dockerctl.FakeClient); !isFake {
+			cleanPath := path.Clean("/" + rd.Path)
+			uid, gid, perms := 0, 0, "0755"
+			if rd.CreationInfo != nil {
+				uid = rd.CreationInfo.OwnerUid
+				gid = rd.CreationInfo.OwnerGid
+				if rd.CreationInfo.Permissions != "" {
+					perms = rd.CreationInfo.Permissions
+				}
+			}
+			initCmd := fmt.Sprintf("mkdir -p %q && chown %d:%d %q && chmod %s %q", "/efs"+cleanPath, uid, gid, "/efs"+cleanPath, perms, "/efs"+cleanPath)
+			if cid, runErr := s.docker.RunContainer(ctx, dockerctl.ContainerSpec{
+				Name:  fmt.Sprintf("aws-arena-efsap-%s-%s", sid, apID),
+				Image: "alpine:3.20",
+				Cmd:   []string{"sh", "-c", initCmd},
+				Binds: []string{EFSVolumeName(sid, req.FileSystemId) + ":/efs"},
+			}); runErr == nil && cid != "" {
+				_ = s.docker.StopRemoveContainer(ctx, cid)
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, rec.AccessPoint)
 }
 

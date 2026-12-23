@@ -19,6 +19,7 @@ import Textarea from "@cloudscape-design/components/textarea";
 import Toggle from "@cloudscape-design/components/toggle";
 import { awsRest } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
+import { CodeEditorPanel } from "../components/CodeEditorPanel";
 import {
   AwsConfirmDeleteModal,
   AwsCopyableValue,
@@ -154,6 +155,9 @@ export function BedrockPage() {
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
   const [playErr, setPlayErr] = useState<string | null>(null);
   const [logGroupInput, setLogGroupInput] = useState("/aws/bedrock/invocations");
+  const [streamMode, setStreamMode] = useState(false);
+  const [embedInput, setEmbedInput] = useState("");
+  const [embedResult, setEmbedResult] = useState("");
 
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Guardrail | null>(null);
@@ -501,14 +505,26 @@ export function BedrockPage() {
         const [id, ver] = selectedGuardrail.split("@");
         payload.guardrailConfig = { guardrailIdentifier: id, guardrailVersion: ver || "DRAFT" };
       }
-      const res = await awsRest<ConverseResponse>(
-        "bedrock-runtime", "Converse", "POST", `/model/${encodeURIComponent(selectedModel.trim())}/converse`,
-        { region: activeRegion, body: payload, parseJson: true },
-      );
-      const text = (res.output?.message?.content ?? []).map((c) => c.text || "").join("\n") || JSON.stringify(res, null, 2);
-      const intervened = res.stopReason === "guardrail_intervened";
-      const meta = `in: ${res.usage?.inputTokens ?? 0} · out: ${res.usage?.outputTokens ?? 0} · total: ${res.usage?.totalTokens ?? 0} tokens · ${res.metrics?.latencyMs ?? 0} ms · stop: ${res.stopReason ?? "end_turn"}${res._backend ? ` · ${res._backend}` : ""}`;
-      setChatHistory([...nextHistory, { role: "assistant", text, meta, intervened }]);
+      if (streamMode) {
+        const sRes = await awsRest<{ stream?: Array<{ contentBlockDelta?: { delta?: { text?: string } }; messageStop?: { stopReason?: string }; metadata?: { usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number }; metrics?: { latencyMs?: number } } }> }>(
+          "bedrock-runtime", "ConverseStream", "POST", `/model/${encodeURIComponent(selectedModel.trim())}/converse-stream`,
+          { region: activeRegion, body: payload, parseJson: true },
+        );
+        const chunks = (sRes.stream ?? []).map((ev) => ev.contentBlockDelta?.delta?.text || "").join("");
+        const stop = (sRes.stream ?? []).find((ev) => ev.messageStop)?.messageStop?.stopReason ?? "end_turn";
+        const metaEv = (sRes.stream ?? []).find((ev) => ev.metadata)?.metadata;
+        const meta = `stream · in: ${metaEv?.usage?.inputTokens ?? 0} · out: ${metaEv?.usage?.outputTokens ?? 0} · total: ${metaEv?.usage?.totalTokens ?? 0} tokens · ${metaEv?.metrics?.latencyMs ?? 0} ms · stop: ${stop}`;
+        setChatHistory([...nextHistory, { role: "assistant", text: chunks || JSON.stringify(sRes, null, 2), meta, intervened: stop === "guardrail_intervened" }]);
+      } else {
+        const res = await awsRest<ConverseResponse>(
+          "bedrock-runtime", "Converse", "POST", `/model/${encodeURIComponent(selectedModel.trim())}/converse`,
+          { region: activeRegion, body: payload, parseJson: true },
+        );
+        const text = (res.output?.message?.content ?? []).map((c) => c.text || "").join("\n") || JSON.stringify(res, null, 2);
+        const intervened = res.stopReason === "guardrail_intervened";
+        const meta = `in: ${res.usage?.inputTokens ?? 0} · out: ${res.usage?.outputTokens ?? 0} · total: ${res.usage?.totalTokens ?? 0} tokens · ${res.metrics?.latencyMs ?? 0} ms · stop: ${res.stopReason ?? "end_turn"}${res._backend ? ` · ${res._backend}` : ""}`;
+        setChatHistory([...nextHistory, { role: "assistant", text, meta, intervened }]);
+      }
     } catch (e) {
       setPlayErr(errMsg(e));
     } finally {
@@ -680,6 +696,9 @@ export function BedrockPage() {
               <FormField label="System prompt">
                 <Textarea rows={2} value={systemPrompt} onChange={({ detail }) => setSystemPrompt(detail.value)} />
               </FormField>
+              <Toggle checked={streamMode} onChange={({ detail }) => setStreamMode(detail.checked)}>
+                Stream response (ConverseStream)
+              </Toggle>
             </SpaceBetween>
           </Container>
 
@@ -720,6 +739,35 @@ export function BedrockPage() {
             </SpaceBetween>
           </Container>
         </ColumnLayout>
+        <Container header={<Header variant="h2">Embeddings (InvokeModel)</Header>}>
+          <SpaceBetween size="m">
+            <FormField label="Input text" description="Generates embeddings using amazon.titan-embed-text-v2:0">
+              <Input value={embedInput} onChange={({ detail }) => setEmbedInput(detail.value)} placeholder="Enter text to embed..." />
+            </FormField>
+            <Button
+              loading={busy}
+              disabled={!embedInput.trim()}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const res = await awsRest<{ embedding?: number[]; inputTextTokenCount?: number }>(
+                    "bedrock-runtime", "InvokeModel", "POST", "/model/amazon.titan-embed-text-v2%3A0/invoke",
+                    { region: activeRegion, body: { inputText: embedInput.trim() }, parseJson: true },
+                  );
+                  setEmbedResult(JSON.stringify(res, null, 2));
+                  notifySuccess(`Generated ${res.embedding?.length ?? 0}-dim embedding`);
+                } catch (e) {
+                  notifyError("Embedding failed", errMsg(e));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Generate embedding
+            </Button>
+            {embedResult && <CodeEditorPanel readOnly language="json" value={embedResult} rows={8} ariaLabel="Embedding output JSON" />}
+          </SpaceBetween>
+        </Container>
       </SpaceBetween>
     );
   }

@@ -768,17 +768,60 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 			return true
 		}
 		instIDs := parseList(vals, "DBInstanceIdentifiers.member.")
+		clusterIDs := parseList(vals, "DBClusterIdentifiers.member.")
+		targetType := "RDS_INSTANCE"
+		targetID := ""
 		if len(instIDs) > 0 {
 			pr.TargetDBInstanceID = instIDs[0]
+			targetID = instIDs[0]
 			var inst DBInstance
 			if ok, _ := s.store.Get(ctx, sid, acct, reg, "instance", instIDs[0], &inst); ok {
 				pr.TargetAddr = inst.PrivateIP
 				pr.TargetPort = inst.EndpointPort
 			}
+		} else if len(clusterIDs) > 0 {
+			pr.TargetDBClusterID = clusterIDs[0]
+			targetID = clusterIDs[0]
+			targetType = "TRACKED_CLUSTER"
+			var cl DBCluster
+			if ok, _ := s.store.Get(ctx, sid, acct, reg, "cluster", clusterIDs[0], &cl); ok {
+				pr.TargetAddr = cl.Endpoint
+				pr.TargetPort = cl.Port
+				if len(cl.Members) > 0 {
+					var writer DBInstance
+					if okW, _ := s.store.Get(ctx, sid, acct, reg, "instance", cl.Members[0], &writer); okW && writer.PrivateIP != "" {
+						pr.TargetAddr = writer.PrivateIP
+						pr.TargetPort = writer.EndpointPort
+					}
+				}
+			}
+		}
+		// Allocate VPC private IP and optionally launch pgbouncer container for real Docker Postgres proxies.
+		if targetID != "" && s.ec2Store != nil && len(pr.VpcSubnetIds) > 0 && pr.PrivateIP == "" {
+			var sub ec2cp.Subnet
+			if okSub, _ := s.ec2Store.Get(ctx, sid, "subnet", pr.VpcSubnetIds[0], &sub); okSub {
+				if ip, err := ec2cp.AllocateNextIP(sub.CidrBlock, s.ec2Store.UsedSubnetIPs(ctx, sid, sub.ID)); err == nil {
+					pr.PrivateIP = ip
+				}
+				if s.docker != nil && !isFakeDocker(s.docker) && strings.EqualFold(pr.EngineFamily, "POSTGRESQL") && pr.TargetAddr != "" && pr.ContainerID == "" && s.docker.ImageExists(ctx, "edoburu/pgbouncer:latest") {
+					if cid, runErr := s.docker.RunContainer(ctx, dockerctl.ContainerSpec{
+						Name:    fmt.Sprintf("aws-arena-rdsproxy-%s-%s", sid, sanitizeID(pr.DBProxyName)),
+						Image:   "edoburu/pgbouncer:latest",
+						Network: fmt.Sprintf("aws-arena-%s-%s", sid, sub.ID),
+						IP:      pr.PrivateIP,
+						Env:     []string{fmt.Sprintf("DB_HOST=%s", pr.TargetAddr), fmt.Sprintf("DB_PORT=%d", pr.TargetPort), "POOL_MODE=transaction", "MAX_CLIENT_CONN=100"},
+						Labels:  map[string]string{"aws-arena.session": sid, "aws-arena.role": "rds-proxy", "aws-arena.proxy": pr.DBProxyName},
+					}); runErr == nil && cid != "" {
+						pr.ContainerID = cid
+					}
+				}
+			}
+		}
+		if targetID != "" {
 			_ = s.store.Put(ctx, sid, acct, reg, "proxy", name, &pr)
 			s.notify(sid)
 		}
-		writeXML(w, http.StatusOK, "RegisterDBProxyTargets", fmt.Sprintf(`<DBProxyTargets><member><RdsResourceId>%s</RdsResourceId><Endpoint>%s</Endpoint><Port>%d</Port><Type>RDS_INSTANCE</Type></member></DBProxyTargets>`, xmlEsc(pr.TargetDBInstanceID), xmlEsc(pr.Endpoint), pr.TargetPort))
+		writeXML(w, http.StatusOK, "RegisterDBProxyTargets", fmt.Sprintf(`<DBProxyTargets><member><RdsResourceId>%s</RdsResourceId><Endpoint>%s</Endpoint><Port>%d</Port><Type>%s</Type></member></DBProxyTargets>`, xmlEsc(targetID), xmlEsc(pr.Endpoint), pr.TargetPort, targetType))
 		return true
 
 	case "DescribeDBProxyTargets":
@@ -788,6 +831,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		inner := "<DBProxyTargets/>"
 		if pr.TargetDBInstanceID != "" {
 			inner = fmt.Sprintf(`<DBProxyTargets><member><RdsResourceId>%s</RdsResourceId><Endpoint>%s</Endpoint><Port>%d</Port><Type>RDS_INSTANCE</Type></member></DBProxyTargets>`, xmlEsc(pr.TargetDBInstanceID), xmlEsc(pr.Endpoint), pr.TargetPort)
+		} else if pr.TargetDBClusterID != "" {
+			inner = fmt.Sprintf(`<DBProxyTargets><member><RdsResourceId>%s</RdsResourceId><Endpoint>%s</Endpoint><Port>%d</Port><Type>TRACKED_CLUSTER</Type></member></DBProxyTargets>`, xmlEsc(pr.TargetDBClusterID), xmlEsc(pr.Endpoint), pr.TargetPort)
 		}
 		writeXML(w, http.StatusOK, "DescribeDBProxyTargets", inner)
 		return true
@@ -796,6 +841,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		name := strings.TrimSpace(vals.Get("DBProxyName"))
 		var pr DBProxy
 		_, _ = s.store.Get(ctx, sid, acct, reg, "proxy", name, &pr)
+		if pr.ContainerID != "" && s.docker != nil {
+			_ = s.docker.StopRemoveContainer(ctx, pr.ContainerID)
+		}
 		_ = s.store.Delete(ctx, sid, acct, reg, "proxy", name)
 		s.notify(sid)
 		writeXML(w, http.StatusOK, "DeleteDBProxy", renderDBProxyXML(&pr))

@@ -72,4 +72,19 @@ func TestDMSTestConnectionAndS3Migration(t *testing.T) {
 	if len(stats) == 0 || stats[0].(map[string]any)["FullLoadRows"].(float64) != 1 {
 		t.Fatalf("expected 1 row in table stats, got %+v", stats)
 	}
+
+	// With TableMappings selection matching only orders.csv (excluding users.csv)
+	mappings := `{"rules":[{"rule-type":"selection","rule-id":"1","rule-name":"sel","rule-action":"include","object-locator":{"schema-name":"src","table-name":"orders"}}]}`
+	t2 := call("CreateReplicationTask", map[string]any{
+		"ReplicationTaskIdentifier": "t2",
+		"ReplicationInstanceArn":    rep["ReplicationInstanceArn"],
+		"SourceEndpointArn":         src["EndpointArn"],
+		"TargetEndpointArn":         dst["EndpointArn"],
+		"TableMappings":             mappings,
+	})["ReplicationTask"].(map[string]any)
+	call("StartReplicationTask", map[string]any{"ReplicationTaskArn": t2["ReplicationTaskArn"]})
+	s2 := call("DescribeTableStatistics", map[string]any{"ReplicationTaskArn": t2["ReplicationTaskArn"]})["TableStatistics"].([]any)
+	if len(s2) != 1 || s2[0].(map[string]any)["TableName"] != "migrated_data" {
+		t.Fatalf("expected non-matching selection to yield 0 copied rows, got %+v", s2)
+	}
 }

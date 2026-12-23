@@ -10,10 +10,13 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -76,9 +79,31 @@ type Service struct {
 	gw         http.Handler
 	seedCaller CallerFunc
 	logSink    LogSinkFunc
+	fsRoot     string
 }
 
 func NewService(d *db.Store) *Service { return &Service{db: d} }
+
+// SetFSRoot sets the local root directory used to back EFS<->S3 and EFS<->EFS transfers.
+func (s *Service) SetFSRoot(dir string) {
+	s.mu.Lock()
+	s.fsRoot = dir
+	s.mu.Unlock()
+}
+
+func (s *Service) efsLocationDir(sid string, loc Location) string {
+	s.mu.RLock()
+	root := s.fsRoot
+	s.mu.RUnlock()
+	if root == "" {
+		root = filepath.Join(os.TempDir(), "aws-arena-datasync-efs")
+	}
+	cleanSub := filepath.Clean(strings.TrimPrefix(loc.Subdirectory, "/"))
+	if cleanSub == "." || cleanSub == string(filepath.Separator) {
+		cleanSub = ""
+	}
+	return filepath.Join(root, sid, loc.FileSystemID, cleanSub)
+}
 
 func (s *Service) SetGateway(gw http.Handler, sc CallerFunc) {
 	s.mu.Lock()
@@ -297,7 +322,9 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			Status:           "SUCCESS",
 			StartTime:        float64(time.Now().UTC().Unix()),
 		}
+		case_handled := false
 		if src.Type == "S3" && dst.Type == "S3" && src.Bucket != "" && dst.Bucket != "" {
+			case_handled = true
 			q := "list-type=2"
 			if src.Subdirectory != "" {
 				q += "&prefix=" + url.QueryEscape(src.Subdirectory+"/")
@@ -331,6 +358,91 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 						ex.BytesWritten += int64(len(gb))
 					}
 				}
+			}
+		} else if !case_handled && src.Type == "EFS" && dst.Type == "S3" && src.FileSystemID != "" && dst.Bucket != "" {
+			srcDir := s.efsLocationDir(sid, src)
+			if err := filepath.WalkDir(srcDir, func(fp string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil || d.IsDir() {
+					return walkErr
+				}
+				data, rErr := os.ReadFile(fp)
+				if rErr != nil {
+					return nil
+				}
+				rel, _ := filepath.Rel(srcDir, fp)
+				dstKey := filepath.ToSlash(rel)
+				if dst.Subdirectory != "" {
+					dstKey = path.Join(dst.Subdirectory, dstKey)
+				}
+				pc, _, pErr := s.callGW(ctx, sid, reg, "s3", http.MethodPut, "/"+url.PathEscape(dst.Bucket)+"/"+escapeKey(dstKey), data)
+				if pErr == nil && pc < 300 {
+					ex.FilesTransferred++
+					ex.BytesTransferred += int64(len(data))
+					ex.BytesWritten += int64(len(data))
+				}
+				return nil
+			}); err != nil {
+				ex.Status = "ERROR"
+				ex.ErrorDetail = err.Error()
+			}
+		} else if src.Type == "S3" && dst.Type == "EFS" && src.Bucket != "" && dst.FileSystemID != "" {
+			dstDir := s.efsLocationDir(sid, dst)
+			q := "list-type=2"
+			if src.Subdirectory != "" {
+				q += "&prefix=" + url.QueryEscape(src.Subdirectory+"/")
+			}
+			code, body, err := s.callGW(ctx, sid, reg, "s3", http.MethodGet, "/"+url.PathEscape(src.Bucket)+"?"+q, nil)
+			if err != nil {
+				ex.Status = "ERROR"
+				ex.ErrorDetail = err.Error()
+			} else if code >= 400 {
+				ex.Status = "ERROR"
+				ex.ErrorDetail = fmt.Sprintf("ListObjectsV2 HTTP %d: %s", code, string(body))
+			} else {
+				var lr struct {
+					Contents []struct{ Key string `xml:"Key"` } `xml:"Contents"`
+				}
+				_ = xml.Unmarshal(body, &lr)
+				for _, obj := range lr.Contents {
+					gc, gb, gErr := s.callGW(ctx, sid, reg, "s3", http.MethodGet, "/"+url.PathEscape(src.Bucket)+"/"+escapeKey(obj.Key), nil)
+					if gErr != nil || gc >= 300 {
+						continue
+					}
+					rel := strings.TrimPrefix(obj.Key, src.Subdirectory+"/")
+					target := filepath.Join(dstDir, filepath.FromSlash(rel))
+					if mkErr := os.MkdirAll(filepath.Dir(target), 0o755); mkErr == nil {
+						if wErr := os.WriteFile(target, gb, 0o644); wErr == nil {
+							ex.FilesTransferred++
+							ex.BytesTransferred += int64(len(gb))
+							ex.BytesWritten += int64(len(gb))
+						}
+					}
+				}
+			}
+		} else if src.Type == "EFS" && dst.Type == "EFS" && src.FileSystemID != "" && dst.FileSystemID != "" {
+			srcDir := s.efsLocationDir(sid, src)
+			dstDir := s.efsLocationDir(sid, dst)
+			if err := filepath.WalkDir(srcDir, func(fp string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil || d.IsDir() {
+					return walkErr
+				}
+				data, rErr := os.ReadFile(fp)
+				if rErr != nil {
+					return nil
+				}
+				rel, _ := filepath.Rel(srcDir, fp)
+				target := filepath.Join(dstDir, rel)
+				if mkErr := os.MkdirAll(filepath.Dir(target), 0o755); mkErr == nil {
+					if wErr := os.WriteFile(target, data, 0o644); wErr == nil {
+						ex.FilesTransferred++
+						ex.BytesTransferred += int64(len(data))
+						ex.BytesWritten += int64(len(data))
+					}
+				}
+				return nil
+			}); err != nil {
+				ex.Status = "ERROR"
+				ex.ErrorDetail = err.Error()
 			}
 		}
 		_ = s.put(ctx, sid, acct, reg, kindExecution, execID, ex)

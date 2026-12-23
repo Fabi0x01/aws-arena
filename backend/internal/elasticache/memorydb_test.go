@@ -69,6 +69,12 @@ func TestMemoryDBLifecycle(t *testing.T) {
 	if len(fake.Containers) != 2 {
 		t.Fatalf("expected 2 valkey containers for 2-shard MemoryDB, got %d", len(fake.Containers))
 	}
+	for _, c := range fake.Containers {
+		joined := strings.Join(c.Cmd, " ")
+		if !strings.Contains(joined, "--appendonly yes") || !strings.Contains(joined, "--cluster-enabled yes") {
+			t.Fatalf("expected Valkey appendonly + cluster-enabled flags, got %v", c.Cmd)
+		}
+	}
 	uaResp := callMDB(svc, "UpdateACL", `{"ACLName":"app-acl","UserNamesToAdd":["ro-user"]}`)
 	if uaResp.Code != http.StatusOK || !strings.Contains(uaResp.Body.String(), "ro-user") {
 		t.Fatalf("UpdateACL failed: %d %s", uaResp.Code, uaResp.Body.String())

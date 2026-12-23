@@ -118,8 +118,11 @@ type DBProxy struct {
 	RequireTLS          bool     `json:"require_tls"`
 	Status              string   `json:"status"`
 	TargetDBInstanceID  string   `json:"target_db_instance_id,omitempty"`
+	TargetDBClusterID   string   `json:"target_db_cluster_id,omitempty"`
 	TargetAddr          string   `json:"target_addr,omitempty"`
 	TargetPort          int      `json:"target_port,omitempty"`
+	ContainerID         string   `json:"container_id,omitempty"`
+	PrivateIP           string   `json:"private_ip,omitempty"`
 	CreatedAt           string   `json:"created_at"`
 	AccountID           string   `json:"account_id"`
 	Region              string   `json:"region"`

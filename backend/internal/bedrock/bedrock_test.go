@@ -147,4 +147,23 @@ func TestBedrockGuardrailsConverseProxyAndLogging(t *testing.T) {
 	if nLogs < 2 {
 		t.Fatalf("expected invocation logs shipped to sink, got %d", nLogs)
 	}
+
+	// Binary AWS EventStream framing on ConverseStream when Accept: application/vnd.amazon.eventstream
+	esReq := httptest.NewRequest(http.MethodPost, "/model/anthropic.claude-3-5-sonnet-20241022-v2:0/converse-stream", strings.NewReader(`{"messages":[{"role":"user","content":[{"text":"stream me"}]}]}`))
+	esReq.Header.Set("Accept", "application/vnd.amazon.eventstream")
+	esRR := httptest.NewRecorder()
+	if !svc.HandleAWS(esRR, esReq, &gateway.ParsedRequest{
+		Service:   "bedrock-runtime",
+		Operation: "ConverseStream",
+		Region:    "us-east-1",
+		RawBody:   []byte(`{"messages":[{"role":"user","content":[{"text":"stream me"}]}]}`),
+	}, caller) {
+		t.Fatal("ConverseStream not handled")
+	}
+	if esRR.Header().Get("Content-Type") != "application/vnd.amazon.eventstream" || esRR.Body.Len() < 32 {
+		t.Fatalf("expected binary eventstream frames, got ct=%q len=%d", esRR.Header().Get("Content-Type"), esRR.Body.Len())
+	}
+	if !strings.Contains(esRR.Body.String(), "hello from live proxy") {
+		t.Fatalf("expected proxy text inside eventstream frame")
+	}
 }

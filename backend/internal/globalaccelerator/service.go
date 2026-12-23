@@ -63,10 +63,11 @@ type EndpointGroup struct {
 }
 
 type Service struct {
-	db            *db.Store
-	mu            sync.RWMutex
-	activeSession func() string
-	rrCounter     atomic.Uint64
+	db               *db.Store
+	mu               sync.RWMutex
+	activeSession    func() string
+	endpointResolver func(ctx context.Context, sid, acct, endpointID string) (string, bool)
+	rrCounter        atomic.Uint64
 }
 
 func NewService(d *db.Store) *Service { return &Service{db: d} }
@@ -74,6 +75,13 @@ func NewService(d *db.Store) *Service { return &Service{db: d} }
 func (s *Service) SetActiveSessionFunc(fn func() string) {
 	s.mu.Lock()
 	s.activeSession = fn
+	s.mu.Unlock()
+}
+
+// SetEndpointResolver translates ALB/NLB ARNs or EC2 instance IDs into live HTTP target URLs.
+func (s *Service) SetEndpointResolver(fn func(ctx context.Context, sid, acct, endpointID string) (string, bool)) {
+	s.mu.Lock()
+	s.endpointResolver = fn
 	s.mu.Unlock()
 }
 
@@ -433,6 +441,16 @@ func (s *Service) ServeGA(w http.ResponseWriter, r *http.Request) {
 	}
 	chosen := weighted[idx]
 	targetURL := chosen.EndpointId
+	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+		s.mu.RLock()
+		resolver := s.endpointResolver
+		s.mu.RUnlock()
+		if resolver != nil {
+			if resolved, ok := resolver(r.Context(), sid, acc.AccountID, targetURL); ok && resolved != "" {
+				targetURL = resolved
+			}
+		}
+	}
 	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
 		http.Error(w, fmt.Sprintf("resolved accelerator %s -> endpoint %s", acc.Name, chosen.EndpointId), http.StatusOK)
 		return

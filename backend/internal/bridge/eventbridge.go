@@ -609,6 +609,7 @@ func (m *Manager) handleEventBridgePostResponse(ev gateway.PostResponseEvent) {
 				"resources":   resources,
 				"detail":      detail,
 			}
+			m.archiveEvent(sid, acct, reg, bus, eventObj)
 			m.dispatchEventBridgeEvent(sid, acct, reg, bus, eventObj)
 		}
 	}
@@ -979,6 +980,14 @@ func (m *Manager) dispatchTargetErr(ctx context.Context, sid, acct, reg, svcPrin
 		return nil
 	}
 	payload := transformTargetPayload(t, defaultPayload)
+
+	if strings.HasPrefix(t.ARN, "arn:aws:events:") && strings.Contains(t.ARN, ":api-destination/") {
+		if err := m.dispatchAPIDestination(ctx, sid, acct, reg, t.ARN, payload); err != nil {
+			log.Printf("bridge %s: API destination failed for %s: %v", svcPrincipal, t.ARN, err)
+			return err
+		}
+		return nil
+	}
 
 	if fnReg, fnAcct, fnName, ok := parseLambdaARN(t.ARN); ok {
 		// Enforce Lambda resource-based policy (fail closed).

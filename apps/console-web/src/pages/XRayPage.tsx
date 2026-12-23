@@ -15,6 +15,7 @@ import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
+import Tabs from "@cloudscape-design/components/tabs";
 import {
   fetchXRayOverview,
   fetchXRayTrace,
@@ -23,6 +24,7 @@ import {
   type XRayTraceSummary,
 } from "../api";
 import { awsRest, prettyJson } from "../awsClient";
+import { CodeEditorPanel } from "../components/CodeEditorPanel";
 import { ResourceLabel } from "../components/ResourceTable";
 import { XRayServiceMap } from "../components/XRayServiceMap";
 import {
@@ -61,6 +63,65 @@ function buildSampleSegments() {
   return [seg1, seg2];
 }
 
+interface SamplingRuleRecord {
+  SamplingRule?: {
+    RuleName?: string;
+    RuleARN?: string;
+    Priority?: number;
+    FixedRate?: number;
+    ReservoirSize?: number;
+    Host?: string;
+    HTTPMethod?: string;
+    URLPath?: string;
+    ServiceName?: string;
+  };
+}
+
+interface WaterfallRow {
+  id: string;
+  name: string;
+  depth: number;
+  start: number;
+  end: number;
+  fault: boolean;
+  error: boolean;
+}
+
+function collectWaterfallRows(segs: Array<{ Id?: string; Document?: string }>): WaterfallRow[] {
+  const rows: WaterfallRow[] = [];
+  const walk = (node: Record<string, unknown>, depth: number, fallbackId: string) => {
+    const start = typeof node.start_time === "number" ? node.start_time : 0;
+    const end = typeof node.end_time === "number" ? node.end_time : start;
+    rows.push({
+      id: String(node.id || fallbackId),
+      name: String(node.name || fallbackId),
+      depth,
+      start,
+      end: Math.max(start, end),
+      fault: Boolean(node.fault),
+      error: Boolean(node.error),
+    });
+    if (Array.isArray(node.subsegments)) {
+      node.subsegments.forEach((sub, idx) => {
+        if (sub && typeof sub === "object") {
+          walk(sub as Record<string, unknown>, depth + 1, `${fallbackId}-${idx}`);
+        }
+      });
+    }
+  };
+  segs.forEach((s, idx) => {
+    try {
+      const parsed = JSON.parse(s.Document || "{}");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        walk(parsed as Record<string, unknown>, 0, s.Id || `seg-${idx}`);
+      }
+    } catch {
+      // ignore malformed segment
+    }
+  });
+  return rows;
+}
+
 export function XRayPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel, splitPanelOpen } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
@@ -79,7 +140,18 @@ export function XRayPage() {
   const [grpName, setGrpName] = useState("errors-only");
   const [grpFilter, setGrpFilter] = useState("fault = true");
   const [deleteGroupsModal, setDeleteGroupsModal] = useState<XRayGroup[] | null>(null);
+  const [srName, setSrName] = useState("");
+  const [srRate, setSrRate] = useState("0.05");
+  const [srModalOpen, setSrModalOpen] = useState(false);
+  const [delSamplingRule, setDelSamplingRule] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const samplingQ = useQuery({
+    queryKey: ["xray-sampling", activeRegion],
+    queryFn: () => awsRest<{ SamplingRuleRecords?: SamplingRuleRecord[] }>("xray", "GetSamplingRules", "POST", "/GetSamplingRules", { body: {}, region: activeRegion, parseJson: true }),
+    enabled: view === "groups",
+  });
+  const samplingRules = samplingQ.data?.SamplingRuleRecords ?? [];
 
   const q = useQuery({
     queryKey: ["xray-overview", activeRegion, minutes],
@@ -224,6 +296,10 @@ export function XRayPage() {
     const isNew = lastTraceRef.current !== selectedTrace.Id;
     lastTraceRef.current = selectedTrace.Id;
     const segs = traceDetailQ.data?.Traces?.[0]?.Segments ?? [];
+    const wfRows = collectWaterfallRows(segs);
+    const minStart = wfRows.length > 0 ? Math.min(...wfRows.map((r) => r.start)) : 0;
+    const maxEnd = wfRows.length > 0 ? Math.max(...wfRows.map((r) => r.end)) : minStart;
+    const span = Math.max(0.001, maxEnd - minStart);
     setSplitPanel({
       open: isNew ? true : splitOpenRef.current,
       header: `Trace: ${selectedTrace.Id}`,
@@ -239,26 +315,61 @@ export function XRayPage() {
           />
           {traceDetailQ.isLoading && <StatusIndicator type="loading">Loading trace segments…</StatusIndicator>}
           {traceDetailQ.isError && <Alert type="error">{String(traceDetailQ.error)}</Alert>}
-          <SpaceBetween size="xs">
-            {segs.map((seg, i) => {
-              let doc: Record<string, unknown> = {};
-              try {
-                const parsed = JSON.parse(seg.Document || "{}");
-                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                  doc = parsed as Record<string, unknown>;
-                }
-              } catch {
-                // leave raw
-              }
-              return (
-                <Container key={seg.Id || i} header={<Header variant="h3">{String(doc.name || seg.Id || `Segment ${i + 1}`)}</Header>}>
-                  <pre className="aws-mono" style={{ margin: 0, fontSize: 11.5, overflowX: "auto" }}>
-                    {prettyJson(seg.Document || "{}")}
-                  </pre>
-                </Container>
-              );
-            })}
-          </SpaceBetween>
+          <Tabs
+            tabs={[
+              {
+                id: "waterfall",
+                label: `Timeline (${wfRows.length})`,
+                content: wfRows.length === 0 ? (
+                  <Box color="text-body-secondary">No timed segments in this trace.</Box>
+                ) : (
+                  <SpaceBetween size="xs">
+                    {wfRows.map((row) => {
+                      const leftPct = Math.max(0, ((row.start - minStart) / span) * 100);
+                      const widthPct = Math.max(2, ((row.end - row.start) / span) * 100);
+                      const barColor = row.fault ? "#d13212" : row.error ? "#df8020" : "#037f0c";
+                      const durMs = ((row.end - row.start) * 1000).toFixed(1);
+                      return (
+                        <div key={`${row.id}-${row.depth}-${row.start}`} style={{ display: "grid", gridTemplateColumns: "180px 1fr 72px", gap: 8, alignItems: "center", fontSize: 12 }}>
+                          <div style={{ paddingLeft: row.depth * 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {row.name}
+                          </div>
+                          <div style={{ position: "relative", height: 14, background: "var(--color-background-control-disabled, #eaeded)", borderRadius: 3 }}>
+                            <div style={{ position: "absolute", left: `${leftPct}%`, width: `${Math.min(100 - leftPct, widthPct)}%`, top: 2, bottom: 2, background: barColor, borderRadius: 2 }} />
+                          </div>
+                          <div style={{ textAlign: "right", fontFamily: "monospace" }}>{durMs} ms</div>
+                        </div>
+                      );
+                    })}
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "raw",
+                label: "Raw segments",
+                content: (
+                  <SpaceBetween size="xs">
+                    {segs.map((seg, i) => {
+                      let doc: Record<string, unknown> = {};
+                      try {
+                        const parsed = JSON.parse(seg.Document || "{}");
+                        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                          doc = parsed as Record<string, unknown>;
+                        }
+                      } catch {
+                        // leave raw
+                      }
+                      return (
+                        <Container key={seg.Id || i} header={<Header variant="h3">{String(doc.name || seg.Id || `Segment ${i + 1}`)}</Header>}>
+                          <CodeEditorPanel readOnly language="json" value={prettyJson(seg.Document || "{}")} rows={8} />
+                        </Container>
+                      );
+                    })}
+                  </SpaceBetween>
+                ),
+              },
+            ]}
+          />
         </SpaceBetween>
       ),
     });
@@ -343,6 +454,107 @@ export function XRayPage() {
               Groups
             </Header>
           }
+        />
+        <Container
+          header={
+            <Header
+              variant="h2"
+              counter={`(${samplingRules.length})`}
+              actions={
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button iconName="refresh" ariaLabel="Refresh sampling rules" onClick={() => void samplingQ.refetch()} />
+                  <Button onClick={() => { setSrName(""); setSrRate("0.05"); setSrModalOpen(true); }}>Create sampling rule</Button>
+                </SpaceBetween>
+              }
+            >
+              Sampling rules
+            </Header>
+          }
+        >
+          <Table
+            variant="embedded"
+            loading={samplingQ.isLoading}
+            items={samplingRules}
+            columnDefinitions={[
+              { id: "name", header: "Rule name", cell: (r) => r.SamplingRule?.RuleName || "—" },
+              { id: "prio", header: "Priority", cell: (r) => String(r.SamplingRule?.Priority ?? 1000) },
+              { id: "rate", header: "Fixed rate", cell: (r) => String(r.SamplingRule?.FixedRate ?? 0) },
+              { id: "res", header: "Reservoir", cell: (r) => String(r.SamplingRule?.ReservoirSize ?? 0) },
+              {
+                id: "act",
+                header: "Actions",
+                cell: (r) => r.SamplingRule?.RuleName && r.SamplingRule.RuleName !== "Default" ? (
+                  <Button variant="inline-link" onClick={() => setDelSamplingRule(r.SamplingRule!.RuleName!)}>Delete</Button>
+                ) : "—",
+              },
+            ]}
+            empty={<Box color="text-body-secondary">No custom sampling rules configured.</Box>}
+          />
+        </Container>
+        <Modal
+          visible={srModalOpen}
+          onDismiss={() => setSrModalOpen(false)}
+          header="Create sampling rule"
+          footer={
+            <Box float="right">
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button variant="link" onClick={() => setSrModalOpen(false)}>Cancel</Button>
+                <Button
+                  variant="primary"
+                  loading={busy}
+                  disabled={!srName.trim()}
+                  onClick={() =>
+                    void run(`Created sampling rule ${srName.trim()}`, async () => {
+                      await awsRest("xray", "CreateSamplingRule", "POST", "/CreateSamplingRule", {
+                        region: activeRegion,
+                        body: {
+                          SamplingRule: {
+                            RuleName: srName.trim(),
+                            Priority: 100,
+                            FixedRate: Math.max(0, Math.min(1, Number(srRate) || 0.05)),
+                            ReservoirSize: 1,
+                            ServiceName: "*",
+                            ServiceType: "*",
+                            Host: "*",
+                            HTTPMethod: "*",
+                            URLPath: "*",
+                            Version: 1,
+                            ResourceARN: "*",
+                          },
+                        },
+                      });
+                      setSrModalOpen(false);
+                      await samplingQ.refetch();
+                    })
+                  }
+                >
+                  Create
+                </Button>
+              </SpaceBetween>
+            </Box>
+          }
+        >
+          <SpaceBetween size="m">
+            <FormField label="Rule name"><Input value={srName} onChange={({ detail }) => setSrName(detail.value)} placeholder="api-sampling" /></FormField>
+            <FormField label="Fixed rate (0.0 – 1.0)"><Input type="number" value={srRate} onChange={({ detail }) => setSrRate(detail.value)} /></FormField>
+          </SpaceBetween>
+        </Modal>
+        <AwsConfirmDeleteModal
+          visible={delSamplingRule !== null}
+          title="Delete sampling rule"
+          resourceType="sampling rule"
+          resourceNames={delSamplingRule ? [delSamplingRule] : []}
+          loading={busy}
+          onDismiss={() => setDelSamplingRule(null)}
+          onConfirm={() => {
+            const name = delSamplingRule;
+            if (!name) return;
+            void run(`Deleted sampling rule ${name}`, async () => {
+              await awsRest("xray", "DeleteSamplingRule", "POST", "/DeleteSamplingRule", { body: { RuleName: name }, region: activeRegion });
+              setDelSamplingRule(null);
+              await samplingQ.refetch();
+            });
+          }}
         />
         <AwsConfirmDeleteModal
           visible={deleteGroupsModal !== null}

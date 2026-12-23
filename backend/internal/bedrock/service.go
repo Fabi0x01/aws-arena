@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/url"
@@ -764,6 +766,15 @@ func (s *Service) handleConverse(w http.ResponseWriter, r *http.Request, p *gate
 	s.emitInvocationLog(ctx, sid, acct, reg, modelID, "Converse", lastUser, reply, inTok, outTok, guardrailIntervened)
 
 	if streaming {
+		if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/vnd.amazon.eventstream") {
+			w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+			w.WriteHeader(http.StatusOK)
+			writeAWSEventStreamFrame(w, "messageStart", map[string]any{"role": "assistant"})
+			writeAWSEventStreamFrame(w, "contentBlockDelta", map[string]any{"contentBlockIndex": 0, "delta": map[string]any{"text": reply}})
+			writeAWSEventStreamFrame(w, "messageStop", map[string]any{"stopReason": stopReason})
+			writeAWSEventStreamFrame(w, "metadata", map[string]any{"usage": map[string]any{"inputTokens": inTok, "outputTokens": outTok, "totalTokens": inTok + outTok}, "metrics": map[string]any{"latencyMs": latency}})
+			return true
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -817,12 +828,29 @@ func (s *Service) handleInvokeModel(w http.ResponseWriter, r *http.Request, p *g
 		writeJSON(w, http.StatusOK, out)
 		return true
 	}
-	reply := generateLocalResponse(modelID, "", prompt, nil)
+	reply := ""
 	inTok := estimateTokens(prompt)
-	outTok := estimateTokens(reply)
+	outTok := 0
+	if proxyURL := strings.TrimSpace(os.Getenv("ARENA_BEDROCK_PROXY_URL")); proxyURL != "" && strings.EqualFold(strings.TrimSpace(os.Getenv("ARENA_BEDROCK_BACKEND")), "proxy") {
+		proxyModel := firstNonEmpty(strings.TrimSpace(os.Getenv("ARENA_BEDROCK_PROXY_MODEL")), modelID)
+		pPayload := map[string]any{
+			"model":    proxyModel,
+			"messages": []map[string]string{{"role": "user", "content": prompt}},
+		}
+		if pReply, pIn, pOut, _, err := s.callOpenAIProxy(ctx, proxyURL, strings.TrimSpace(os.Getenv("ARENA_BEDROCK_PROXY_API_KEY")), pPayload); err == nil {
+			reply, inTok, outTok = pReply, pIn, pOut
+		} else {
+			writeErr(w, http.StatusBadGateway, "ServiceUnavailableException", "Bedrock proxy error: "+err.Error())
+			return true
+		}
+	} else {
+		reply = generateLocalResponse(modelID, "", prompt, nil)
+		outTok = estimateTokens(reply)
+	}
 	s.emitInvocationLog(ctx, sid, acct, reg, modelID, "InvokeModel", prompt, reply, inTok, outTok, false)
+	var outObj map[string]any
 	if strings.HasPrefix(modelID, "anthropic.") {
-		writeJSON(w, http.StatusOK, map[string]any{
+		outObj = map[string]any{
 			"id":          "msg_" + randID(8),
 			"type":        "message",
 			"role":        "assistant",
@@ -830,14 +858,55 @@ func (s *Service) handleInvokeModel(w http.ResponseWriter, r *http.Request, p *g
 			"content":     []map[string]any{{"type": "text", "text": reply}},
 			"stop_reason": "end_turn",
 			"usage":       map[string]any{"input_tokens": inTok, "output_tokens": outTok},
-		})
+		}
+	} else {
+		outObj = map[string]any{
+			"inputTextTokenCount": inTok,
+			"results":             []map[string]any{{"tokenCount": outTok, "outputText": reply, "completionReason": "FINISH"}},
+		}
+	}
+	if p.Operation == "InvokeModelWithResponseStream" && strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/vnd.amazon.eventstream") {
+		rawOut, _ := json.Marshal(outObj)
+		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+		w.WriteHeader(http.StatusOK)
+		writeAWSEventStreamFrame(w, "chunk", map[string]any{"bytes": rawOut})
 		return true
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"inputTextTokenCount": inTok,
-		"results":             []map[string]any{{"tokenCount": outTok, "outputText": reply, "completionReason": "FINISH"}},
-	})
+	writeJSON(w, http.StatusOK, outObj)
 	return true
+}
+
+func writeAWSEventStreamFrame(w io.Writer, eventType string, payload any) {
+	body, _ := json.Marshal(payload)
+	var hdrs bytes.Buffer
+	writeHdr := func(k, v string) {
+		hdrs.WriteByte(byte(len(k)))
+		hdrs.WriteString(k)
+		hdrs.WriteByte(7) // string value type
+		var l [2]byte
+		binary.BigEndian.PutUint16(l[:], uint16(len(v)))
+		hdrs.Write(l[:])
+		hdrs.WriteString(v)
+	}
+	writeHdr(":message-type", "event")
+	writeHdr(":event-type", eventType)
+	writeHdr(":content-type", "application/json")
+
+	hdrBytes := hdrs.Bytes()
+	totalLen := uint32(12 + len(hdrBytes) + len(body) + 4)
+	var prelude [8]byte
+	binary.BigEndian.PutUint32(prelude[0:4], totalLen)
+	binary.BigEndian.PutUint32(prelude[4:8], uint32(len(hdrBytes)))
+	preludeCRC := crc32.ChecksumIEEE(prelude[:])
+
+	var frame bytes.Buffer
+	frame.Write(prelude[:])
+	_ = binary.Write(&frame, binary.BigEndian, preludeCRC)
+	frame.Write(hdrBytes)
+	frame.Write(body)
+	msgCRC := crc32.ChecksumIEEE(frame.Bytes())
+	_ = binary.Write(&frame, binary.BigEndian, msgCRC)
+	_, _ = w.Write(frame.Bytes())
 }
 
 func (s *Service) callOpenAIProxy(ctx context.Context, baseURL, apiKey string, payload map[string]any) (string, int, int, string, error) {

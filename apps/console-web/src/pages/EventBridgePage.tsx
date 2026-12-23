@@ -140,10 +140,36 @@ export function EventBridgePage() {
   const replaysQ = useQuery({
     queryKey: ["eventbridge-replays", activeRegion],
     queryFn: () =>
-      awsJson<{ Replays?: Array<{ ReplayName?: string; ReplayArn?: string; EventSourceArn?: string; State?: string }> }>(
+      awsJson<{ Replays?: Array<{ ReplayName?: string; ReplayArn?: string; EventSourceArn?: string; State?: string; ReplayedCount?: number }> }>(
         "events",
         "AWSEvents",
         "ListReplays",
+        {},
+        "1.1",
+        activeRegion,
+      ),
+    enabled: view === "buses",
+  });
+  const connsQ = useQuery({
+    queryKey: ["eventbridge-connections", activeRegion],
+    queryFn: () =>
+      awsJson<{ Connections?: Array<{ Name?: string; ConnectionArn?: string; AuthorizationType?: string; ConnectionState?: string }> }>(
+        "events",
+        "AWSEvents",
+        "ListConnections",
+        {},
+        "1.1",
+        activeRegion,
+      ),
+    enabled: view === "buses",
+  });
+  const apiDestsQ = useQuery({
+    queryKey: ["eventbridge-apidests", activeRegion],
+    queryFn: () =>
+      awsJson<{ ApiDestinations?: Array<{ Name?: string; ApiDestinationArn?: string; ConnectionArn?: string; InvocationEndpoint?: string; HttpMethod?: string; ApiDestinationState?: string }> }>(
+        "events",
+        "AWSEvents",
+        "ListApiDestinations",
         {},
         "1.1",
         activeRegion,
@@ -173,6 +199,12 @@ export function EventBridgePage() {
   const [archiveSourceArn, setArchiveSourceArn] = useState("");
   const [replayName, setReplayName] = useState("");
   const [replaySourceArn, setReplaySourceArn] = useState("");
+  const [connName, setConnName] = useState("");
+  const [connKeyName, setConnKeyName] = useState("X-Api-Key");
+  const [connKeyVal, setConnKeyVal] = useState("");
+  const [destName, setDestName] = useState("");
+  const [destConnArn, setDestConnArn] = useState("");
+  const [destURL, setDestURL] = useState("");
 
   const [grpName, setGrpName] = useState("");
   const [schedOpen, setSchedOpen] = useState(false);
@@ -631,10 +663,90 @@ export function EventBridgePage() {
               columnDefinitions={[
                 { id: "name", header: "Replay name", cell: (rep) => rep.ReplayName || "—" },
                 { id: "state", header: "State", cell: (rep) => <StatusIndicator type="success">{rep.State || "COMPLETED"}</StatusIndicator> },
+                { id: "cnt", header: "Events replayed", cell: (rep) => String(rep.ReplayedCount ?? 0) },
                 { id: "src", header: "Archive ARN", cell: (rep) => <span className="aws-mono">{rep.EventSourceArn || "—"}</span> },
               ]}
             />
           )}
+        </SpaceBetween>
+      </Container>
+      <Container header={<Header variant="h2" counter={`(${(connsQ.data?.Connections?.length ?? 0) + (apiDestsQ.data?.ApiDestinations?.length ?? 0)})`}>API destinations &amp; Connections</Header>}>
+        <SpaceBetween size="m">
+          <ColumnLayout columns={4}>
+            <FormField label="Connection name"><Input value={connName} onChange={({ detail }) => setConnName(detail.value)} placeholder="webhook-conn" /></FormField>
+            <FormField label="API key header"><Input value={connKeyName} onChange={({ detail }) => setConnKeyName(detail.value)} /></FormField>
+            <FormField label="API key value"><Input type="password" value={connKeyVal} onChange={({ detail }) => setConnKeyVal(detail.value)} /></FormField>
+            <Box padding={{ top: "l" }}>
+              <Button
+                disabled={!connName.trim() || busy}
+                onClick={() =>
+                  run(`Created connection ${connName.trim()}`, async () => {
+                    const res = await awsJson<{ ConnectionArn?: string }>("events", "AWSEvents", "CreateConnection", {
+                      Name: connName.trim(),
+                      AuthorizationType: "API_KEY",
+                      AuthParameters: { ApiKeyAuthParameters: { ApiKeyName: connKeyName.trim() || "X-Api-Key", ApiKeyValue: connKeyVal } },
+                    }, "1.1", activeRegion);
+                    if (res.ConnectionArn) setDestConnArn(res.ConnectionArn);
+                    setConnName("");
+                    setConnKeyVal("");
+                    await connsQ.refetch();
+                  })
+                }
+              >
+                Create connection
+              </Button>
+            </Box>
+          </ColumnLayout>
+          <Table
+            variant="embedded"
+            items={connsQ.data?.Connections ?? []}
+            columnDefinitions={[
+              { id: "name", header: "Connection name", cell: (c) => c.Name || "—" },
+              { id: "auth", header: "Auth type", cell: (c) => c.AuthorizationType || "API_KEY" },
+              { id: "state", header: "State", cell: (c) => <StatusIndicator type="success">{c.ConnectionState || "AUTHORIZED"}</StatusIndicator> },
+              { id: "arn", header: "ARN", cell: (c) => <AwsCopyableValue value={c.ConnectionArn} copyLabel="Connection ARN" /> },
+              { id: "act", header: "Action", cell: (c) => c.Name ? <Button variant="inline-link" onClick={() => setConfirmDel({ title: "Delete connection", resourceType: "connection", name: c.Name!, run: async () => { await awsJson("events", "AWSEvents", "DeleteConnection", { Name: c.Name }, "1.1", activeRegion); await connsQ.refetch(); } })}>Delete</Button> : "—" },
+            ]}
+            empty={<Box textAlign="center">No EventBridge connections configured.</Box>}
+          />
+          <ColumnLayout columns={4}>
+            <FormField label="Destination name"><Input value={destName} onChange={({ detail }) => setDestName(detail.value)} placeholder="orders-hook" /></FormField>
+            <FormField label="Endpoint URL"><Input value={destURL} onChange={({ detail }) => setDestURL(detail.value)} placeholder="https://example.com/webhook" /></FormField>
+            <FormField label="Connection ARN"><Input value={destConnArn} onChange={({ detail }) => setDestConnArn(detail.value)} placeholder="arn:aws:events:...:connection/..." /></FormField>
+            <Box padding={{ top: "l" }}>
+              <Button
+                variant="primary"
+                disabled={!destName.trim() || !destURL.trim() || busy}
+                onClick={() =>
+                  run(`Created API destination ${destName.trim()}`, async () => {
+                    await awsJson("events", "AWSEvents", "CreateApiDestination", {
+                      Name: destName.trim(),
+                      InvocationEndpoint: destURL.trim(),
+                      ConnectionArn: destConnArn.trim() || connsQ.data?.Connections?.[0]?.ConnectionArn || "",
+                      HttpMethod: "POST",
+                    }, "1.1", activeRegion);
+                    setDestName("");
+                    setDestURL("");
+                    await apiDestsQ.refetch();
+                  })
+                }
+              >
+                Create destination
+              </Button>
+            </Box>
+          </ColumnLayout>
+          <Table
+            variant="embedded"
+            items={apiDestsQ.data?.ApiDestinations ?? []}
+            columnDefinitions={[
+              { id: "name", header: "Destination name", cell: (d) => d.Name || "—" },
+              { id: "ep", header: "Endpoint", cell: (d) => <span className="aws-mono">{d.InvocationEndpoint || "—"}</span> },
+              { id: "method", header: "Method", cell: (d) => d.HttpMethod || "POST" },
+              { id: "state", header: "State", cell: (d) => <StatusIndicator type="success">{d.ApiDestinationState || "ACTIVE"}</StatusIndicator> },
+              { id: "act", header: "Action", cell: (d) => d.Name ? <Button variant="inline-link" onClick={() => setConfirmDel({ title: "Delete API destination", resourceType: "API destination", name: d.Name!, run: async () => { await awsJson("events", "AWSEvents", "DeleteApiDestination", { Name: d.Name }, "1.1", activeRegion); await apiDestsQ.refetch(); } })}>Delete</Button> : "—" },
+            ]}
+            empty={<Box textAlign="center">No API destinations configured.</Box>}
+          />
         </SpaceBetween>
       </Container>
       {confirmDeleteModal}

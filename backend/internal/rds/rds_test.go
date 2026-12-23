@@ -147,4 +147,31 @@ func TestRDSLifecycleAuroraProxyAndIAMAuth(t *testing.T) {
 	if ValidateIAMAuthToken(tok, "db-w.111111111111.us-east-1.rds.amazonaws.com", "admin", now.Add(20*time.Minute)) {
 		t.Fatalf("expected expired IAM auth token rejected")
 	}
+
+	// DBProxy lifecycle: create -> register instance & cluster -> describe -> delete
+	var proxyXML, regXML, proxyClXML, regClXML, descTgt string
+	code, proxyXML = call("CreateDBProxy", url.Values{"DBProxyName": {"app-proxy"}, "EngineFamily": {"POSTGRESQL"}, "RoleArn": {"arn:aws:iam::111111111111:role/rds-proxy"}})
+	if code != 200 || !strings.Contains(proxyXML, "<DBProxyName>app-proxy</DBProxyName>") {
+		t.Fatalf("CreateDBProxy failed: %d %s", code, proxyXML)
+	}
+	code, regXML = call("RegisterDBProxyTargets", url.Values{"DBProxyName": {"app-proxy"}, "DBInstanceIdentifiers.member.1": {"db-w"}})
+	if code != 200 || !strings.Contains(regXML, "<Type>RDS_INSTANCE</Type>") {
+		t.Fatalf("RegisterDBProxyTargets (instance) failed: %d %s", code, regXML)
+	}
+	code, proxyClXML = call("CreateDBCluster", url.Values{"DBClusterIdentifier": {"cl-1"}, "Engine": {"aurora-postgresql"}, "MasterUsername": {"admin"}})
+	if code != 200 {
+		t.Fatalf("CreateDBCluster failed: %d %s", code, proxyClXML)
+	}
+	code, regClXML = call("RegisterDBProxyTargets", url.Values{"DBProxyName": {"app-proxy"}, "DBClusterIdentifiers.member.1": {"cl-1"}})
+	if code != 200 || !strings.Contains(regClXML, "<Type>TRACKED_CLUSTER</Type>") {
+		t.Fatalf("RegisterDBProxyTargets (cluster) failed: %d %s", code, regClXML)
+	}
+	code, descTgt = call("DescribeDBProxyTargets", url.Values{"DBProxyName": {"app-proxy"}})
+	if code != 200 || !strings.Contains(descTgt, "db-w") {
+		t.Fatalf("DescribeDBProxyTargets failed: %d %s", code, descTgt)
+	}
+	code, _ = call("DeleteDBProxy", url.Values{"DBProxyName": {"app-proxy"}})
+	if code != 200 {
+		t.Fatalf("DeleteDBProxy failed: %d", code)
+	}
 }

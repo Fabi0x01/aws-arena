@@ -95,4 +95,31 @@ func TestRoute53ResolverCRUDAndForwardRecords(t *testing.T) {
 	}
 	call("DeleteResolverRule", `{"ResolverRuleId":"`+ruleRes.ResolverRule.Id+`"}`)
 	call("DeleteResolverEndpoint", `{"ResolverEndpointId":"`+epRes.ResolverEndpoint.Id+`"}`)
+
+	// DNS Firewall BLOCK / ALLOW + Weighted RRSet selection
+	_, dlBody := call("CreateFirewallDomainList", `{"Name":"bad-domains"}`)
+	var dlRes struct{ FirewallDomainList FirewallDomainList `json:"FirewallDomainList"` }
+	_ = json.Unmarshal([]byte(dlBody), &dlRes)
+	call("UpdateFirewallDomains", `{"FirewallDomainListId":"`+dlRes.FirewallDomainList.Id+`","Operation":"ADD","Domains":["*.malware.test"]}`)
+	_, rgBody := call("CreateFirewallRuleGroup", `{"Name":"fg-1"}`)
+	var rgRes struct{ FirewallRuleGroup FirewallRuleGroup `json:"FirewallRuleGroup"` }
+	_ = json.Unmarshal([]byte(rgBody), &rgRes)
+	call("CreateFirewallRule", `{"FirewallRuleGroupId":"`+rgRes.FirewallRuleGroup.Id+`","FirewallDomainListId":"`+dlRes.FirewallDomainList.Id+`","Name":"block-bad","Priority":10,"Action":"BLOCK"}`)
+	call("AssociateFirewallRuleGroup", `{"FirewallRuleGroupId":"`+rgRes.FirewallRuleGroup.Id+`","VpcId":"vpc-1","Name":"assoc-fg","Priority":10}`)
+
+	if blocked, action := svc.IsDomainBlockedForVPC(ctx, sid, acct, "vpc-1", "c2.malware.test."); !blocked || action != "BLOCK" {
+		t.Fatalf("expected c2.malware.test BLOCKED, got blocked=%v action=%q", blocked, action)
+	}
+	if blocked, _ := svc.IsDomainBlockedForVPC(ctx, sid, acct, "vpc-1", "safe.example.com"); blocked {
+		t.Fatal("expected safe.example.com allowed")
+	}
+
+	w0, w100 := int64(0), int64(100)
+	picked, ok := SelectWeightedRecord([]RecordSet{
+		{Name: "api.test.", Type: "A", Weight: &w0, Values: []string{"1.1.1.1"}},
+		{Name: "api.test.", Type: "A", Weight: &w100, Values: []string{"2.2.2.2"}},
+	}, nil)
+	if !ok || picked.Values[0] != "2.2.2.2" {
+		t.Fatalf("expected weight-100 record selected, got ok=%v picked=%+v", ok, picked)
+	}
 }

@@ -1868,6 +1868,21 @@ func main() {
 	nfwSvc.SetLogSink(shipCWLogs)
 	gaSvc = globalaccelerator.NewService(store)
 	gaSvc.SetActiveSessionFunc(activeSessionID)
+	gaSvc.SetEndpointResolver(func(rctx context.Context, sid, acct, endpointID string) (string, bool) {
+		if strings.HasPrefix(endpointID, "i-") && ec2Store != nil {
+			var inst ec2cp.Instance
+			if ok, _ := ec2Store.Get(rctx, sid, "instance", endpointID, &inst); ok && inst.PrivateIP != "" {
+				return "http://" + inst.PrivateIP + ":80", true
+			}
+		}
+		if strings.Contains(endpointID, ":loadbalancer/") {
+			parts := strings.Split(endpointID, "/")
+			if len(parts) >= 3 {
+				return fmt.Sprintf("http://%s.alb.ingress.localhost", parts[len(parts)-2]), true
+			}
+		}
+		return "", false
+	})
 	ebSvc = elasticbeanstalk.NewService(store, docker)
 	ebSvc.SetActiveSessionFunc(activeSessionID)
 	ebSvc.SetGateway(gw, seedCaller)
@@ -1921,6 +1936,17 @@ func main() {
 	appsyncSvc.SetGateway(gw, seedCaller)
 	sesInbox = heavydata.NewSESInbox(hdStore)
 	sesInbox.SetActiveSessionFunc(activeSessionID)
+	sesInbox.SetEventPublisher(func(pctx context.Context, sid, acct, reg, eventType string, msg heavydata.SESMessage) {
+		detail, _ := json.Marshal(map[string]any{"eventType": eventType, "messageId": msg.ID, "from": msg.From, "to": msg.To, "subject": msg.Subject})
+		evBody, _ := json.Marshal(map[string]any{"Entries": []map[string]any{{"Source": "aws.ses", "DetailType": "SES Email " + eventType, "Detail": string(detail), "EventBusName": "default"}}})
+		if sc := seedCaller(sid); sc != nil {
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(evBody)).WithContext(pctx)
+			req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+			req.Header.Set("X-Amz-Target", "AWSEvents.PutEvents")
+			gateway.SignRequestV4(req, evBody, sc.AccessKeyID, sc.SecretAccessKey, reg, "events", time.Now().UTC())
+			gw.ServeHTTP(httptest.NewRecorder(), req)
+		}
+	})
 	smtpAddr := envOr("ARENA_SMTP_ADDR", ":1025")
 	if smtpSrv, err := sesInbox.StartSMTP(smtpAddr, func() string {
 		if sess := sm.Active(); sess != nil {

@@ -206,9 +206,14 @@ func (s *Service) startMemoryDBContainer(ctx context.Context, sid, acct, reg str
 			return fmt.Errorf("pull MemoryDB image %s: %w", img, err)
 		}
 	}
+	cmd := []string{"valkey-server", "--appendonly", "yes"}
+	if cl.NumberOfShards > 1 {
+		cmd = []string{"valkey-server", "--appendonly", "yes", "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000"}
+	}
 	spec := dockerctl.ContainerSpec{
 		Name:        fmt.Sprintf("aws-arena-mdb-%s-%s", sid, sanitizeID(cl.Name)),
 		Image:       img,
+		Cmd:         cmd,
 		MemoryBytes: 256 << 20,
 		CPUs:        0.5,
 		Labels: map[string]string{
@@ -748,7 +753,7 @@ func (s *Service) handleMemoryDB(w http.ResponseWriter, r *http.Request, parsed 
 			return true
 		}
 		var cl MemoryDBCluster
-		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindMemoryDBCluster, req.ClusterName, &cl); ok && s.docker != nil && cl.ContainerID != "" {
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindMemoryDBCluster, req.ClusterName, &cl); ok && s.docker != nil && !isFakeDocker(s.docker) && cl.ContainerID != "" {
 			_, _, _, _ = s.docker.Exec(ctx, cl.ContainerID, []string{"valkey-cli", "BGSAVE"})
 		}
 		sn := &MemoryDBSnapshot{

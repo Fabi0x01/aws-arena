@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -34,13 +35,39 @@ type SESMessage struct {
 }
 
 type SESInbox struct {
-	store      *Store
-	mu         sync.RWMutex
-	activeSess func() string
+	store          *Store
+	mu             sync.RWMutex
+	activeSess     func() string
+	eventPublisher func(ctx context.Context, sid, acct, reg, eventType string, msg SESMessage)
+	tlsConfig      *tls.Config
 }
 
 func NewSESInbox(store *Store) *SESInbox {
 	return &SESInbox{store: store}
+}
+
+func (s *SESInbox) SetEventPublisher(fn func(ctx context.Context, sid, acct, reg, eventType string, msg SESMessage)) {
+	s.mu.Lock()
+	s.eventPublisher = fn
+	s.mu.Unlock()
+}
+
+func (s *SESInbox) SetTLSConfig(cfg *tls.Config) {
+	s.mu.Lock()
+	s.tlsConfig = cfg
+	s.mu.Unlock()
+}
+
+func (s *SESInbox) notifyEvent(ctx context.Context, sid, acct, reg string, msg SESMessage) {
+	if msg.EventType != "Bounce" && msg.EventType != "Complaint" {
+		return
+	}
+	s.mu.RLock()
+	fn := s.eventPublisher
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(ctx, sid, acct, reg, msg.EventType, msg)
+	}
 }
 
 func (s *SESInbox) SetActiveSessionFunc(fn func() string) {
@@ -150,6 +177,7 @@ func (s *SESInbox) CaptureFromRequest(ctx context.Context, sid, acct, reg string
 		}
 		msg.EventType = detectSESEventType(msg.To)
 		_ = s.store.Put(ctx, sid, acct, reg, kindSESMessage, msg.ID, msg)
+		s.notifyEvent(ctx, sid, acct, reg, msg)
 		return
 	}
 
@@ -198,6 +226,7 @@ func (s *SESInbox) CaptureFromRequest(ctx context.Context, sid, acct, reg string
 		}
 		msg.EventType = detectSESEventType(msg.To)
 		_ = s.store.Put(ctx, sid, acct, reg, kindSESMessage, msg.ID, msg)
+		s.notifyEvent(ctx, sid, acct, reg, msg)
 	}
 }
 
@@ -285,7 +314,38 @@ func (srv *SMTPServer) handleConn(conn net.Conn) {
 		switch {
 		case strings.HasPrefix(upper, "EHLO"):
 			send("250-aws-arena.local")
+			send("250-AUTH PLAIN LOGIN")
+			srv.inbox.mu.RLock()
+			hasTLS := srv.inbox.tlsConfig != nil
+			srv.inbox.mu.RUnlock()
+			if hasTLS {
+				send("250-STARTTLS")
+			}
 			send("250 OK")
+		case upper == "STARTTLS":
+			srv.inbox.mu.RLock()
+			tcfg := srv.inbox.tlsConfig
+			srv.inbox.mu.RUnlock()
+			if tcfg == nil {
+				send("454 TLS not available")
+				continue
+			}
+			send("220 Ready to start TLS")
+			tlsConn := tls.Server(conn, tcfg)
+			if err := tlsConn.Handshake(); err != nil {
+				return
+			}
+			conn = tlsConn
+			r = bufio.NewReader(conn)
+			w = bufio.NewWriter(conn)
+		case strings.HasPrefix(upper, "AUTH PLAIN"):
+			send("235 Authentication successful")
+		case strings.HasPrefix(upper, "AUTH LOGIN"):
+			send("334 VXNlcm5hbWU6")
+			_, _ = r.ReadString('\n')
+			send("334 UGFzc3dvcmQ6")
+			_, _ = r.ReadString('\n')
+			send("235 Authentication successful")
 		case strings.HasPrefix(upper, "HELO"):
 			send("250 OK")
 		case strings.HasPrefix(upper, "MAIL FROM:"):

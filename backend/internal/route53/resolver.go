@@ -347,6 +347,135 @@ func (h *resolverHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p *g
 		sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
 		writeResJSON(w, http.StatusOK, map[string]any{"ResolverRuleAssociations": out})
 		return true
+
+	// --- DNS Firewall ---
+	case "CreateFirewallDomainList":
+		var req struct {
+			Name string `json:"Name"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		dl := FirewallDomainList{
+			Id:      resRandID("rslvr-fdl"),
+			Arn:     fmt.Sprintf("arn:aws:route53resolver:%s:%s:firewall-domain-list/%s", reg, acct, req.Name),
+			Name:    req.Name,
+			Status:  "COMPLETE",
+			Domains: []string{},
+			Region:  reg,
+		}
+		_ = h.s.ec2Store.Put(ctx, sid, acct, reg, fwDomainListKind, dl.Id, dl)
+		writeResJSON(w, http.StatusOK, map[string]any{"FirewallDomainList": dl})
+		return true
+
+	case "UpdateFirewallDomains":
+		var req struct {
+			FirewallDomainListId string   `json:"FirewallDomainListId"`
+			Operation            string   `json:"Operation"` // ADD | REMOVE | REPLACE
+			Domains              []string `json:"Domains"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		var dl FirewallDomainList
+		if ok, _ := h.s.ec2Store.Get(ctx, sid, fwDomainListKind, req.FirewallDomainListId, &dl); !ok {
+			writeResErr(w, http.StatusBadRequest, "ResourceNotFoundException", "Domain list not found")
+			return true
+		}
+		switch strings.ToUpper(req.Operation) {
+		case "REPLACE":
+			dl.Domains = append([]string(nil), req.Domains...)
+		case "REMOVE":
+			rm := map[string]bool{}
+			for _, d := range req.Domains {
+				rm[strings.ToLower(strings.TrimSuffix(d, "."))] = true
+			}
+			var next []string
+			for _, d := range dl.Domains {
+				if !rm[strings.ToLower(strings.TrimSuffix(d, "."))] {
+					next = append(next, d)
+				}
+			}
+			dl.Domains = next
+		default: // ADD
+			dl.Domains = append(dl.Domains, req.Domains...)
+		}
+		dl.DomainCount = len(dl.Domains)
+		_ = h.s.ec2Store.Put(ctx, sid, acct, reg, fwDomainListKind, dl.Id, dl)
+		writeResJSON(w, http.StatusOK, map[string]any{"Id": dl.Id, "Name": dl.Name, "Status": dl.Status})
+		return true
+
+	case "ListFirewallDomainLists":
+		list, _ := ec2cp.ListTypedByAccount[FirewallDomainList](ctx, h.s.ec2Store, sid, acct, fwDomainListKind)
+		writeResJSON(w, http.StatusOK, map[string]any{"FirewallDomainLists": list})
+		return true
+
+	case "DeleteFirewallDomainList":
+		var req struct{ FirewallDomainListId string `json:"FirewallDomainListId"` }
+		_ = json.Unmarshal(p.RawBody, &req)
+		_ = h.s.ec2Store.Delete(ctx, sid, fwDomainListKind, req.FirewallDomainListId)
+		writeResJSON(w, http.StatusOK, map[string]any{"FirewallDomainList": map[string]any{"Id": req.FirewallDomainListId, "Status": "DELETING"}})
+		return true
+
+	case "CreateFirewallRuleGroup":
+		var req struct{ Name string `json:"Name"` }
+		_ = json.Unmarshal(p.RawBody, &req)
+		rg := FirewallRuleGroup{
+			Id:     resRandID("rslvr-frg"),
+			Arn:    fmt.Sprintf("arn:aws:route53resolver:%s:%s:firewall-rule-group/%s", reg, acct, req.Name),
+			Name:   req.Name,
+			Status: "COMPLETE",
+			Region: reg,
+		}
+		_ = h.s.ec2Store.Put(ctx, sid, acct, reg, fwRuleGroupKind, rg.Id, rg)
+		writeResJSON(w, http.StatusOK, map[string]any{"FirewallRuleGroup": rg})
+		return true
+
+	case "CreateFirewallRule":
+		var req struct {
+			FirewallRuleGroupId  string `json:"FirewallRuleGroupId"`
+			FirewallDomainListId string `json:"FirewallDomainListId"`
+			Name                 string `json:"Name"`
+			Priority             int    `json:"Priority"`
+			Action               string `json:"Action"` // ALLOW | BLOCK | ALERT
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		rule := FirewallRule{
+			FirewallRuleGroupId:  req.FirewallRuleGroupId,
+			FirewallDomainListId: req.FirewallDomainListId,
+			Name:                 req.Name,
+			Priority:             req.Priority,
+			Action:               strings.ToUpper(req.Action),
+		}
+		var rg FirewallRuleGroup
+		if ok, _ := h.s.ec2Store.Get(ctx, sid, fwRuleGroupKind, req.FirewallRuleGroupId, &rg); ok {
+			rg.Rules = append(rg.Rules, rule)
+			sort.Slice(rg.Rules, func(i, j int) bool { return rg.Rules[i].Priority < rg.Rules[j].Priority })
+			_ = h.s.ec2Store.Put(ctx, sid, acct, reg, fwRuleGroupKind, rg.Id, rg)
+		}
+		writeResJSON(w, http.StatusOK, map[string]any{"FirewallRule": rule})
+		return true
+
+	case "AssociateFirewallRuleGroup":
+		var req struct {
+			FirewallRuleGroupId string `json:"FirewallRuleGroupId"`
+			VpcId               string `json:"VpcId"`
+			Name                string `json:"Name"`
+			Priority            int    `json:"Priority"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		a := FirewallRuleGroupAssociation{
+			Id:                  resRandID("rslvr-frgassoc"),
+			FirewallRuleGroupId: req.FirewallRuleGroupId,
+			VpcId:               req.VpcId,
+			Name:                req.Name,
+			Priority:            req.Priority,
+			Status:              "COMPLETE",
+		}
+		_ = h.s.ec2Store.Put(ctx, sid, acct, reg, fwAssocKind, a.Id, a)
+		writeResJSON(w, http.StatusOK, map[string]any{"FirewallRuleGroupAssociation": a})
+		return true
+
+	case "ListFirewallRuleGroupAssociations":
+		list, _ := ec2cp.ListTypedByAccount[FirewallRuleGroupAssociation](ctx, h.s.ec2Store, sid, acct, fwAssocKind)
+		writeResJSON(w, http.StatusOK, map[string]any{"FirewallRuleGroupAssociations": list})
+		return true
 	}
 	return false
 }

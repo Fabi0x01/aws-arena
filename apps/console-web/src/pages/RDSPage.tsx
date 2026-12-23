@@ -27,7 +27,7 @@ import {
   fetchRDSExtras,
   setTCPProxyHostPort,
 } from "../api";
-import { awsQuery } from "../awsClient";
+import { awsQuery, extractXmlBlocks } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
@@ -185,6 +185,317 @@ export function TCPProxySection({ kind }: { kind: "rds" | "elasticache" }) {
           <FormField label="Optional 127.0.0.1 host port (0 = VPC only)"><Input value={hostPort} onChange={({ detail }) => setHostPort(detail.value)} /></FormField>
         </SpaceBetween>
       </Modal>
+    </SpaceBetween>
+  );
+}
+
+interface RDSDBProxyRow {
+  DBProxyName?: string;
+  DBProxyArn?: string;
+  EngineFamily?: string;
+  Endpoint?: string;
+  RoleArn?: string;
+  VpcId?: string;
+  RequireTLS?: string;
+  Status?: string;
+  CreatedDate?: string;
+}
+
+function RDSDBProxiesSection({ dbInstances }: { dbInstances: string[] }) {
+  const { activeRegion } = useConsole();
+  const { notifySuccess, notifyError } = useFlash();
+  const qc = useQueryClient();
+  const vpcQ = useVPCOverview();
+  const subnets = vpcQ.data?.subnets ?? [];
+
+  const q = useQuery({
+    queryKey: ["rds-db-proxies", activeRegion],
+    queryFn: async () => {
+      const xml = await awsQuery("rds", "DescribeDBProxies", {}, activeRegion);
+      return extractXmlBlocks(xml, "DBProxy", [
+        "DBProxyName",
+        "DBProxyArn",
+        "EngineFamily",
+        "Endpoint",
+        "RoleArn",
+        "VpcId",
+        "RequireTLS",
+        "Status",
+        "CreatedDate",
+      ]) as RDSDBProxyRow[];
+    },
+  });
+  const proxies = q.data ?? [];
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [proxyName, setProxyName] = useState("");
+  const [engineFamily, setEngineFamily] = useState("POSTGRESQL");
+  const [roleArn, setRoleArn] = useState("arn:aws:iam::000000000000:role/rds-proxy-role");
+  const [subnetId, setSubnetId] = useState("");
+  const [requireTls, setRequireTls] = useState(true);
+
+  const [targetProxy, setTargetProxy] = useState<RDSDBProxyRow | null>(null);
+  const [targetDbId, setTargetDbId] = useState("");
+  const [deleteTargets, setDeleteTargets] = useState<RDSDBProxyRow[] | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const columns = useMemo<AwsColumnDef<RDSDBProxyRow>[]>(
+    () => [
+      {
+        id: "name",
+        header: "Proxy identifier",
+        alwaysVisible: true,
+        sortValue: (p) => p.DBProxyName || "",
+        cell: (p) => <AwsCopyableValue value={p.DBProxyName} copyLabel="DB proxy name" />,
+      },
+      {
+        id: "engine",
+        header: "Engine family",
+        sortValue: (p) => p.EngineFamily || "",
+        cell: (p) => p.EngineFamily || "—",
+      },
+      {
+        id: "status",
+        header: "Status",
+        sortValue: (p) => p.Status || "available",
+        cell: (p) => <StatusIndicator type="success">{p.Status || "available"}</StatusIndicator>,
+      },
+      {
+        id: "endpoint",
+        header: "Endpoint",
+        sortValue: (p) => p.Endpoint || "",
+        cell: (p) => <AwsCopyableValue value={p.Endpoint} copyLabel="proxy endpoint" />,
+      },
+      {
+        id: "tls",
+        header: "TLS required",
+        sortValue: (p) => p.RequireTLS || "",
+        cell: (p) => (p.RequireTLS === "true" ? "Yes" : "No"),
+      },
+      {
+        id: "vpc",
+        header: "VPC ID",
+        sortValue: (p) => p.VpcId || "",
+        cell: (p) => p.VpcId || "—",
+      },
+    ],
+    [],
+  );
+
+  const col = useAwsCollection<RDSDBProxyRow>({
+    items: proxies,
+    columnDefinitions: columns,
+    trackBy: (p) => p.DBProxyName || "",
+    storageKey: "rds.db-proxies",
+    selectionType: "multi",
+    filterMode: "property",
+    filteringPlaceholder: "Filter proxies",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Proxy identifier", getValue: (p) => p.DBProxyName },
+      { key: "engine", propertyLabel: "Engine family", getValue: (p) => p.EngineFamily },
+      { key: "status", propertyLabel: "Status", getValue: (p) => p.Status || "available" },
+      { key: "vpc", propertyLabel: "VPC ID", getValue: (p) => p.VpcId },
+    ],
+    resetKey: activeRegion,
+    stickyHeader: false,
+    loading: q.isLoading,
+    emptyTitle: "No DB proxies",
+    emptySubtitle: "Create an RDS Proxy to pool and share database connections.",
+    tableLabel: "RDS DB Proxies",
+  });
+
+  const selectedProxy = col.selectedItems.length === 1 ? col.selectedItems[0] : null;
+
+  const runAction = async (label: string, fn: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await fn();
+      notifySuccess(label);
+      await qc.invalidateQueries({ queryKey: ["rds-db-proxies", activeRegion] });
+    } catch (e) {
+      notifyError(`${label} failed`, e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <SpaceBetween size="m">
+      <Table
+        {...col.tableProps}
+        stickyHeader={false}
+        header={
+          <Header
+            variant="h1"
+            counter={col.headerCounter}
+            info={<AwsInfoLink service="rds" view="proxies" />}
+            description="Fully managed database proxies for pooling and sharing connections to Amazon RDS databases."
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" ariaLabel="Refresh DB proxies" onClick={() => void q.refetch()} />
+                <Button
+                  disabled={!selectedProxy || dbInstances.length === 0 || busy}
+                  onClick={() => {
+                    if (!selectedProxy) return;
+                    setTargetProxy(selectedProxy);
+                    setTargetDbId(dbInstances[0] || "");
+                  }}
+                >
+                  Register target
+                </Button>
+                <Button
+                  disabled={col.selectedItems.length === 0 || busy}
+                  onClick={() => setDeleteTargets([...col.selectedItems])}
+                >
+                  Delete
+                </Button>
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    setProxyName("");
+                    setSubnetId(subnets[0]?.id || "");
+                    setCreateOpen(true);
+                  }}
+                >
+                  Create proxy
+                </Button>
+              </SpaceBetween>
+            }
+          >
+            Proxies
+          </Header>
+        }
+      />
+
+      <Modal
+        visible={createOpen}
+        onDismiss={() => setCreateOpen(false)}
+        header="Create DB proxy"
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={!proxyName.trim()}
+                onClick={() => {
+                  const params: Record<string, string | boolean> = {
+                    DBProxyName: proxyName.trim(),
+                    EngineFamily: engineFamily,
+                    RoleArn: roleArn.trim(),
+                    RequireTLS: requireTls,
+                  };
+                  if (subnetId) {
+                    params["VpcSubnetIds.member.1"] = subnetId;
+                  }
+                  void runAction(`Created DB proxy ${proxyName.trim()}`, async () => {
+                    await awsQuery("rds", "CreateDBProxy", params, activeRegion);
+                    setCreateOpen(false);
+                  });
+                }}
+              >
+                Create proxy
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Proxy identifier">
+            <Input
+              value={proxyName}
+              onChange={({ detail }) => setProxyName(detail.value)}
+              placeholder="app-db-proxy"
+            />
+          </FormField>
+          <FormField label="Engine family">
+            <Select
+              selectedOption={{ label: engineFamily, value: engineFamily }}
+              onChange={({ detail }) => setEngineFamily(detail.selectedOption.value || "POSTGRESQL")}
+              options={[
+                { label: "POSTGRESQL", value: "POSTGRESQL" },
+                { label: "MYSQL", value: "MYSQL" },
+              ]}
+            />
+          </FormField>
+          <FormField label="IAM role ARN">
+            <Input value={roleArn} onChange={({ detail }) => setRoleArn(detail.value)} />
+          </FormField>
+          <FormField label="VPC subnet (optional)">
+            <AwsSubnetSelect subnets={subnets} value={subnetId} onChange={setSubnetId} />
+          </FormField>
+          <Toggle checked={requireTls} onChange={({ detail }) => setRequireTls(detail.checked)}>
+            Require Transport Layer Security (TLS)
+          </Toggle>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={targetProxy !== null}
+        onDismiss={() => setTargetProxy(null)}
+        header={`Register target for ${targetProxy?.DBProxyName || ""}`}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => setTargetProxy(null)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={!targetProxy?.DBProxyName || !targetDbId}
+                onClick={() => {
+                  const name = targetProxy?.DBProxyName || "";
+                  void runAction(`Registered ${targetDbId} on ${name}`, async () => {
+                    await awsQuery(
+                      "rds",
+                      "RegisterDBProxyTargets",
+                      {
+                        DBProxyName: name,
+                        "DBInstanceIdentifiers.member.1": targetDbId,
+                      },
+                      activeRegion,
+                    );
+                    setTargetProxy(null);
+                  });
+                }}
+              >
+                Register target
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <FormField label="DB instance target">
+          <Select
+            selectedOption={targetDbId ? { label: targetDbId, value: targetDbId } : null}
+            onChange={({ detail }) => setTargetDbId(detail.selectedOption.value || "")}
+            options={dbInstances.map((id) => ({ label: id, value: id }))}
+            placeholder="Select a DB instance"
+          />
+        </FormField>
+      </Modal>
+
+      <AwsConfirmDeleteModal
+        visible={deleteTargets !== null}
+        title={`Delete DB prox${(deleteTargets?.length ?? 0) === 1 ? "y" : "ies"}`}
+        resourceType="DB proxy"
+        resourceNames={(deleteTargets ?? []).map((p) => p.DBProxyName || "")}
+        loading={busy}
+        onDismiss={() => setDeleteTargets(null)}
+        onConfirm={() => {
+          const items = deleteTargets ?? [];
+          if (items.length === 0) return;
+          void runAction(`Deleted ${items.length} DB proxy(ies)`, async () => {
+            for (const p of items) {
+              if (p.DBProxyName) {
+                await awsQuery("rds", "DeleteDBProxy", { DBProxyName: p.DBProxyName }, activeRegion);
+              }
+            }
+            col.setSelectedItems([]);
+            setDeleteTargets(null);
+          });
+        }}
+      />
     </SpaceBetween>
   );
 }
@@ -762,6 +1073,18 @@ export function RDSPage() {
                     >
                       Create read replica
                     </Button>
+                    {(db as unknown as { ReadReplicaSourceDBInstanceIdentifier?: string }).ReadReplicaSourceDBInstanceIdentifier && (
+                      <Button
+                        loading={busy}
+                        onClick={() =>
+                          run(`Promoted read replica ${db.DBInstanceIdentifier}`, () =>
+                            awsQuery("rds", "PromoteReadReplica", { DBInstanceIdentifier: db.DBInstanceIdentifier! }, activeRegion),
+                          )
+                        }
+                      >
+                        Promote read replica
+                      </Button>
+                    )}
                   </SpaceBetween>
                 </SpaceBetween>
               ),
@@ -797,7 +1120,12 @@ export function RDSPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.view, selectedId, panelTab, q.data, modClass, snapId, busy, activeRegion]);
 
-  if (route.view === "proxies") return <TCPProxySection kind="rds" />;
+  if (route.view === "proxies") return (
+    <SpaceBetween size="l">
+      <RDSDBProxiesSection dbInstances={dbs.map((d) => d.DBInstanceIdentifier || "").filter(Boolean)} />
+      <TCPProxySection kind="rds" />
+    </SpaceBetween>
+  );
   if (route.view === "snapshots") return <RDSSnapshotsView />;
   if (route.view === "groups") return <RDSGroupsView />;
   if (route.view === "query-editor") return <RDSQueryEditorView defaultResourceArn={dbs[0]?.DBInstanceArn || ""} />;

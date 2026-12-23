@@ -35,6 +35,7 @@ import { MetricLineChart } from "../components/MetricLineChart";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
+  AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
   useAwsCollection,
@@ -376,6 +377,24 @@ export function CloudWatchPage() {
     queryFn: () => fetchLogsMetricFilters(activeGroup!, activeRegion),
     enabled: Boolean(activeGroup),
   });
+  const subFiltersQ = useQuery({
+    queryKey: ["cw-sf", activeRegion, activeGroup],
+    queryFn: () =>
+      awsJson<{ subscriptionFilters?: Array<{ filterName?: string; filterPattern?: string; destinationArn?: string }> }>(
+        "logs",
+        "Logs_20140328",
+        "DescribeSubscriptionFilters",
+        { logGroupName: activeGroup! },
+        "1.1",
+        activeRegion,
+      ),
+    enabled: Boolean(activeGroup),
+  });
+  const [sfOpen, setSfOpen] = useState(false);
+  const [sfName, setSfName] = useState("");
+  const [sfPattern, setSfPattern] = useState("ERROR");
+  const [sfDest, setSfDest] = useState("");
+  const [delSubFilter, setDelSubFilter] = useState<string | null>(null);
   const statsQ = useQuery({
     queryKey: ["cw-stats", activeRegion, chartTarget?.ns, chartTarget?.name, chartStat],
     queryFn: () => fetchCWMetricStats(chartTarget!.ns, chartTarget!.name, chartStat, 60, 60, activeRegion),
@@ -1150,6 +1169,31 @@ export function CloudWatchPage() {
                 </SpaceBetween>
               ),
             },
+            {
+              id: "sub-filters",
+              label: `Subscription filters (${subFiltersQ.data?.subscriptionFilters?.length ?? 0})`,
+              content: (
+                <SpaceBetween size="m">
+                  <Table
+                    header={<Header actions={<Button variant="primary" onClick={() => setSfOpen(true)}>Create subscription filter</Button>}>Subscription filters</Header>}
+                    items={subFiltersQ.data?.subscriptionFilters ?? []}
+                    columnDefinitions={[
+                      { id: "n", header: "Filter name", cell: (f) => f.filterName || "—" },
+                      { id: "p", header: "Pattern", cell: (f) => <span className="aws-mono">{f.filterPattern || "(all events)"}</span> },
+                      { id: "d", header: "Destination ARN", cell: (f) => <AwsCopyableValue value={f.destinationArn} copyLabel="Destination ARN" /> },
+                      {
+                        id: "rm",
+                        header: "Action",
+                        cell: (f) => f.filterName ? (
+                          <Button variant="inline-link" disabled={busy} onClick={() => setDelSubFilter(f.filterName!)}>Delete</Button>
+                        ) : "—",
+                      },
+                    ]}
+                    empty={<Box textAlign="center">No subscription filters configured.</Box>}
+                  />
+                </SpaceBetween>
+              ),
+            },
           ]}
         />
 
@@ -1177,6 +1221,61 @@ export function CloudWatchPage() {
             </ColumnLayout>
           </SpaceBetween>
         </Modal>
+        <Modal
+          visible={sfOpen}
+          onDismiss={() => setSfOpen(false)}
+          header="Create subscription filter"
+          footer={
+            <Box float="right">
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button onClick={() => setSfOpen(false)}>Cancel</Button>
+                <Button
+                  variant="primary"
+                  loading={busy}
+                  disabled={!sfName.trim() || !sfDest.trim()}
+                  onClick={() =>
+                    run("Created subscription filter", async () => {
+                      await awsJson("logs", "Logs_20140328", "PutSubscriptionFilter", {
+                        logGroupName: activeGroup,
+                        filterName: sfName.trim(),
+                        filterPattern: sfPattern,
+                        destinationArn: sfDest.trim(),
+                      }, "1.1", activeRegion);
+                      setSfOpen(false);
+                      setSfName("");
+                      await subFiltersQ.refetch();
+                    })
+                  }
+                >
+                  Create
+                </Button>
+              </SpaceBetween>
+            </Box>
+          }
+        >
+          <SpaceBetween size="m">
+            <FormField label="Filter name"><Input value={sfName} onChange={({ detail }) => setSfName(detail.value)} placeholder="errors-to-lambda" /></FormField>
+            <FormField label="Filter pattern"><Input value={sfPattern} onChange={({ detail }) => setSfPattern(detail.value)} placeholder="ERROR" /></FormField>
+            <FormField label="Destination ARN (Lambda or Kinesis)"><Input value={sfDest} onChange={({ detail }) => setSfDest(detail.value)} placeholder="arn:aws:lambda:us-east-1:..." /></FormField>
+          </SpaceBetween>
+        </Modal>
+        <AwsConfirmDeleteModal
+          visible={delSubFilter !== null}
+          title="Delete subscription filter"
+          resourceType="subscription filter"
+          resourceNames={delSubFilter ? [delSubFilter] : []}
+          loading={busy}
+          onDismiss={() => setDelSubFilter(null)}
+          onConfirm={() => {
+            const name = delSubFilter;
+            if (!name) return;
+            void run(`Deleted subscription filter ${name}`, async () => {
+              await awsJson("logs", "Logs_20140328", "DeleteSubscriptionFilter", { logGroupName: activeGroup, filterName: name }, "1.1", activeRegion);
+              setDelSubFilter(null);
+              await subFiltersQ.refetch();
+            });
+          }}
+        />
       </SpaceBetween>
     );
   }

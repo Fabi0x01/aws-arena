@@ -3,6 +3,10 @@ package edge
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -177,5 +181,37 @@ func TestB4CloudFrontSignedHTTPSOnlyFailoverGzip(t *testing.T) {
 	_ = io.Discard
 	if !shouldFailoverStatus(CFOriginGroup{}, 503) || shouldFailoverStatus(CFOriginGroup{}, 200) {
 		t.Fatalf("unexpected failover status evaluation")
+	}
+
+	// Real RSA-SHA1 CloudFront Signed URL verification
+	priv, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Now().Add(10 * time.Minute).Unix()
+	policy := fmt.Sprintf(`{"Statement":[{"Resource":"https://d123.cloudfront.net/private.txt","Condition":{"DateLessThan":{"AWS:EpochTime":%d}}}]}`, exp)
+	sum := sha1.Sum([]byte(policy))
+	sigRaw, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA1, sum[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	urlSafeSig := strings.NewReplacer("+", "-", "=", "_", "/", "~").Replace(base64.StdEncoding.EncodeToString(sigRaw))
+	signedReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("https://d123.cloudfront.net/private.txt?Expires=%d&Signature=%s&Key-Pair-Id=K123", exp, urlSafeSig), nil)
+	signedReq.Host = "d123.cloudfront.net"
+	if !ValidateCFSignedRequestWithKey(signedReq, time.Now(), &priv.PublicKey) {
+		t.Fatal("expected valid RSA-signed CloudFront URL to pass")
+	}
+	tampered := httptest.NewRequest(http.MethodGet, fmt.Sprintf("https://d123.cloudfront.net/other.txt?Expires=%d&Signature=%s&Key-Pair-Id=K123", exp, urlSafeSig), nil)
+	tampered.Host = "d123.cloudfront.net"
+	if ValidateCFSignedRequestWithKey(tampered, time.Now(), &priv.PublicKey) {
+		t.Fatal("expected tampered CloudFront URL rejected")
+	}
+
+	// CloudFront Function evaluation via goja
+	outEvt, err := EvalCloudFrontFunction(`function handler(event) { event.request.headers["x-edge"] = { value: "arena" }; event.request.uri = "/rewritten"; return event.request; }`, map[string]any{
+		"request": map[string]any{"uri": "/orig", "headers": map[string]any{}},
+	})
+	if err != nil || outEvt["uri"] != "/rewritten" {
+		t.Fatalf("EvalCloudFrontFunction failed: err=%v out=%+v", err, outEvt)
 	}
 }

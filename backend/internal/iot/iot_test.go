@@ -187,4 +187,62 @@ func TestIoTCRUDBrokerShadowAndSQLRule(t *testing.T) {
 	if len(fired) != 1 {
 		t.Fatalf("expected rule NOT to fire for temp=18, got %v", fired)
 	}
+
+	// MQTT Device Shadow reserved topic interception ($aws/things/sensor1/shadow/update -> /accepted & /delta)
+	var shadowMsgs []string
+	var sMu sync.Mutex
+	// Subscribe TCP client to $aws/things/sensor1/shadow/#
+	var subSh []byte
+	binary.BigEndian.PutUint16(idBuf[:], 8)
+	subSh = append(subSh, idBuf[:]...)
+	subSh = appendMQTTString(subSh, "$aws/things/sensor1/shadow/#")
+	subSh = append(subSh, 0x00)
+	_ = writeRawPacket(conn, (pktSUBSCRIBE<<4)|0x02, subSh)
+	// Drain any queued PUBLISH packets (e.g., sensors/room2) until SUBACK arrives.
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		shHdr, _, shErr := readPacket(br)
+		if shErr != nil {
+			t.Fatalf("expected SUBACK for shadow subscribe, got err=%v", shErr)
+		}
+		if shHdr>>4 == pktSUBACK {
+			break
+		}
+	}
+
+	svc.Broker().Publish("", "$aws/things/sensor1/shadow/update", []byte(`{"state":{"desired":{"temp":25},"reported":{"temp":20}}}`), 0, false)
+	for i := 0; i < 4; i++ {
+		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		h2, b2, e2 := readPacket(br)
+		if e2 != nil || h2>>4 != pktPUBLISH {
+			break
+		}
+		tp, _, pl, _ := parsePublish(b2, (h2>>1)&0x03)
+		sMu.Lock()
+		shadowMsgs = append(shadowMsgs, tp+":"+string(pl))
+		sMu.Unlock()
+	}
+	joinedSh := strings.Join(shadowMsgs, "|")
+	if !strings.Contains(joinedSh, "/shadow/update/accepted") || !strings.Contains(joinedSh, "/shadow/update/delta") {
+		t.Fatalf("expected shadow accepted + delta MQTT messages, got %q", joinedSh)
+	}
+
+	// AuthHook denial on CONNECT
+	svc.Broker().SetAuthHook(func(clientID, action, topic string) bool {
+		return clientID != "blocked-client"
+	})
+	c2, err := net.DialTimeout("tcp", addr.String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	var con2 []byte
+	con2 = appendMQTTString(con2, "MQTT")
+	con2 = append(con2, 0x04, 0x02, 0x00, 0x3C)
+	con2 = appendMQTTString(con2, "blocked-client")
+	_ = writeRawPacket(c2, pktCONNECT<<4, con2)
+	h3, b3, err := readPacket(bufio.NewReader(c2))
+	if err != nil || h3>>4 != pktCONNACK || len(b3) != 2 || b3[1] != 0x05 {
+		t.Fatalf("expected CONNACK rc=5 (not authorized), got hdr=%x body=%v err=%v", h3, b3, err)
+	}
 }

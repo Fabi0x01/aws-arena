@@ -26,6 +26,7 @@ import {
   type CFNStack,
 } from "../api";
 import { awsQuery } from "../awsClient";
+import { CodeEditorPanel } from "../components/CodeEditorPanel";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
   AwsConfirmDeleteModal,
@@ -203,6 +204,10 @@ export function CloudFormationPage() {
   const [csOpen, setCsOpen] = useState(false);
   const [csName, setCsName] = useState("");
   const [csTemplate, setCsTemplate] = useState("");
+  const [templateURL, setTemplateURL] = useState("");
+  const [updOpen, setUpdOpen] = useState(false);
+  const [updTemplate, setUpdTemplate] = useState(STARTER_TEMPLATE);
+  const [updURL, setUpdURL] = useState("");
   const [busy, setBusy] = useState(false);
 
   const refresh = () => {
@@ -243,6 +248,16 @@ export function CloudFormationPage() {
             </Alert>
           )}
           <SpaceBetween direction="horizontal" size="xs">
+            <Button
+              disabled={stackObj.StackStatus === "DELETE_COMPLETE"}
+              onClick={() => {
+                setUpdTemplate(tpl || STARTER_TEMPLATE);
+                setUpdURL("");
+                setUpdOpen(true);
+              }}
+            >
+              Update stack
+            </Button>
             <Button
               disabled={stackObj.StackStatus === "DELETE_COMPLETE"}
               onClick={() => {
@@ -541,9 +556,13 @@ export function CloudFormationPage() {
       const params: Record<string, string> = {
         Version: "2010-05-15",
         StackName: stackName.trim(),
-        TemplateBody: templateBody,
         "Capabilities.member.1": "CAPABILITY_NAMED_IAM",
       };
+      if (templateURL.trim()) {
+        params.TemplateURL = templateURL.trim();
+      } else {
+        params.TemplateBody = templateBody;
+      }
       if (roleArn) params.RoleARN = roleArn;
       const lines = paramsText
         .split("\n")
@@ -671,8 +690,11 @@ export function CloudFormationPage() {
                   {validateMsg && (
                     <Alert type={validateMsg.startsWith("Invalid") ? "error" : "success"}>{validateMsg}</Alert>
                   )}
+                  <FormField label="Amazon S3 template URL (optional — overrides template body)">
+                    <Input value={templateURL} onChange={({ detail }) => setTemplateURL(detail.value)} placeholder="s3://my-bucket/template.yaml" />
+                  </FormField>
                   <FormField label="Template body (YAML or JSON)">
-                    <Textarea value={templateBody} onChange={({ detail }) => setTemplateBody(detail.value)} rows={14} className="aws-code-editor" />
+                    <CodeEditorPanel value={templateBody} language={templateBody.trim().startsWith("{") ? "json" : "yaml"} onChange={setTemplateBody} rows={14} ariaLabel="CloudFormation template body" />
                   </FormField>
                 </SpaceBetween>
               </Container>
@@ -821,6 +843,57 @@ export function CloudFormationPage() {
           </FormField>
           <FormField label="Updated template body">
             <Textarea value={csTemplate} onChange={({ detail }) => setCsTemplate(detail.value)} rows={10} />
+          </FormField>
+        </SpaceBetween>
+      </Modal>
+
+      <Modal
+        visible={updOpen}
+        onDismiss={() => setUpdOpen(false)}
+        size="large"
+        header={`Update stack: ${selectedName || ""}`}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button variant="link" onClick={() => setUpdOpen(false)}>Cancel</Button>
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={!selectedName || (!updURL.trim() && !updTemplate.trim())}
+                onClick={async () => {
+                  if (!selectedName) return;
+                  setBusy(true);
+                  try {
+                    const params: Record<string, string> = {
+                      Version: "2010-05-15",
+                      StackName: selectedName,
+                      "Capabilities.member.1": "CAPABILITY_NAMED_IAM",
+                    };
+                    if (updURL.trim()) params.TemplateURL = updURL.trim();
+                    else params.TemplateBody = updTemplate;
+                    await awsQuery("cloudformation", "UpdateStack", params, activeRegion);
+                    notifySuccess(`Updated stack ${selectedName}`);
+                    setUpdOpen(false);
+                    await refresh();
+                  } catch (e) {
+                    notifyError("UpdateStack failed", (e as Error).message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Update stack
+              </Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        <SpaceBetween size="m">
+          <FormField label="Amazon S3 template URL (optional — overrides template body)">
+            <Input value={updURL} onChange={({ detail }) => setUpdURL(detail.value)} placeholder="s3://my-bucket/template.yaml" />
+          </FormField>
+          <FormField label="Updated template body (YAML or JSON)">
+            <CodeEditorPanel value={updTemplate} language={updTemplate.trim().startsWith("{") ? "json" : "yaml"} onChange={setUpdTemplate} rows={12} ariaLabel="Updated CloudFormation template" />
           </FormField>
         </SpaceBetween>
       </Modal>
