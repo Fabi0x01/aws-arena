@@ -37,7 +37,8 @@ COPY --from=arena-build /app/dist /app/web/arena
 COPY registry /app/registry
 COPY scenarios /app/scenarios
 
-ENV ARENA_DB_PATH=/app/data/aws_arena.db \
+ENV ARENA_BIND_ADDR=0.0.0.0 \
+    ARENA_DB_PATH=/app/data/aws_arena.db \
     ARENA_REGISTRY_PATH=/app/registry/capabilities.yaml \
     ARENA_SCENARIOS_DIR=/app/scenarios \
     ARENA_WEB_DIST=/app/web/arena \

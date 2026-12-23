@@ -2,12 +2,20 @@
 
 All notable milestones delivered in AWS Arena leading up to `v1.0.0` and beyond.
 
-## Unreleased — Migrate Emulator Backend from `aws/aws-emulator` to `floci/floci:2.7.0`
+## Unreleased — Open-Source Release Hardening, Fidelity Waves (B1–B11) & Console Parity (M16–M36)
+- **OSS Security & Release Hardening:** Closed a Terraform HCL sandbox bypass where `${...}` / `%{...}` templates inside heredocs were stripped before `tfDangerousFn` validation; defaulted native server binds to `127.0.0.1` via `ARENA_BIND_ADDR` (overridden to `0.0.0.0` only inside `Dockerfile` where `setup.sh` publishes `127.0.0.1`-only ports); added GitHub Actions CI & multi-arch GHCR release workflows, `setup.sh --prebuilt`, `CODE_OF_CONDUCT.md`, issue/PR templates, and `docs/architecture.md`; removed internal planning notes from `docs/superpowers/`.
+- **Platform Expansion (M16–M20, M33–M36, B1–B11):** Expanded from 52 → **107 registered services**, 951 → **1,704 verified API operations** (1,707 total), and 45 → **80 Cloudscape Web Console service pages** (+ modular Home Board, IAM Access Portal, Unified Settings).
+  - Delivered full-page AWS-style create forms & wizards across Compute, Containers, Networking, Databases, Storage, Security, APIs, Edge, Messaging, Analytics, DevOps, Observability, and Management (`verify-ui-parity.sh` enforcing 80/80 `useAwsCollection`, `AwsInfoLink`, `helpContent.ts`, and zero internal copy leaks).
+  - Added **Persistent Sandboxes & State Snapshots** (including Floci `/app/data` volume persistence), multi-region BFF routing, SSE live console updates, and `AWS Organization & Access Portal` auto-bootstrap.
+  - Added high-impact services & real engines: `rds-data`, `docdb`, `memorydb`, `redshift`, `bedrock`/`bedrock-runtime`, `iot`/`iotdata` (MQTT), `codeartifact`, `verifiedpermissions` (`cedar-go`), `appsync` (`gqlparser` + `goja`), `lakeformation`, `globalaccelerator`, `datasync`, `transfer`, `servicecatalog`, `elasticbeanstalk`, `cloudhsmv2`, `application-autoscaling`, `neptune`, `swf`, `kinesisanalyticsv2`, `account`, `billing`/`ce`/`budgets`/`cur`/`pricing`/`freetier`, `sso`/`identitystore`/`sso-oidc`/`portal.sso`, `ram`, `resource-groups`/`tagging`, `securityhub`, `servicediscovery`, `acm-pca`, `codedeploy`, `batch`, `kafka` (MSK), `mq`, `appconfig`/`appconfigdata`, `pipes`, and `route53resolver`.
+  - Upgraded on-demand container options (e.g., `opensearchproject/opensearch:2.11.0`, Postgres/MySQL/MariaDB, Valkey) and dual-gateway/unsigned endpoint parity.
+
+## Migrate Emulator Backend from `aws/aws-emulator` to `floci/floci:2.7.0`
 - Replaced the 2.03 GB `aws/aws-emulator` RPM sidecar (HTTPS `:9297`, `ca.pem`/`emulator_credentials`, one container per `(session, account, region)`) with **`floci/floci:2.7.0`** (~100 MB GraalVM native image, MIT license, HTTP `:4566`, `/_floci/health`, **single container per session** with native 12-digit multi-account & multi-region isolation).
 - Added optional session-labeled **`floci/floci-duck:1.2.0`** DuckDB sidecar for real Athena SQL execution (with graceful mock-mode fallback).
 - Added persistent-volume support (`aws-arena-floci-<sid>` with `FLOCI_STORAGE_MODE=persistent`) for Persistent Sandbox sessions, surviving container recreation and `aws-arena-core` restarts.
 - Simplified `gateway` to use plain HTTP clients for Floci, sign with the caller's 12-digit account ID, drop outgoing `accountID -> 000000000000` body rewrites, and forward CloudWatch Smithy RPC v2 CBOR natively.
-- Delegated 7 standalone Go stub services (`config`, `backup`, `cognito-identity`, `appconfigdata`, `accessanalyzer`, `network-firewall`, `dms`) directly to Floci, removing redundant Go handler code and updating `registry/capabilities.yaml`.
+- Initially delegated 7 services (`config`, `backup`, `cognito-identity`, `appconfigdata`, `accessanalyzer`, `network-firewall`, `dms`) to Floci; these were subsequently upgraded with Go-authoritative handlers integrated with AWS Arena's IAM, VPC, RAM, and SQLite stores (`61be061`).
 - Removed `runtime/aws-emulator/` and updated `doctor`, `setup.sh`, `Dockerfile`, `NOTICE`, `SECURITY.md`, `README.md`, and Arena UI copy.
 
 ## v1.0.0 — Milestone 15: Certification Mastery Arena & Study Guides

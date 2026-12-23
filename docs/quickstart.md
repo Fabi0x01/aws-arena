@@ -3,8 +3,9 @@
 ## 1. Prerequisites & Startup
 
 ```bash
-./setup.sh --check   # verify Docker, AWS CLI v2, kubectl, Terraform/OpenTofu
-./setup.sh           # build images and start aws-arena-core locally
+./setup.sh --check      # verify Docker, AWS CLI v2, kubectl, Terraform/OpenTofu
+./setup.sh              # build images locally and start aws-arena-core
+./setup.sh --prebuilt   # pull prebuilt multi-arch images from GHCR (faster startup)
 ```
 
 Stop and clean up at any time:
@@ -13,7 +14,7 @@ Stop and clean up at any time:
 ./setup.sh --stop
 ```
 
-All ports bind exclusively to `127.0.0.1` (`:8080` Portal/Console, `:4566` AWS API Gateway, `:4568` Internal VPC/EKS/ECS, `:4569` IMDSv2, `:5000` ECR OCI v2).
+All ports bind exclusively to `127.0.0.1` (`:8080` Portal/Console/Ingress, `:8443` Ingress TLS, `:4566` AWS API Gateway HTTP, `:4567` AWS API Gateway HTTPS, `:4568` Internal VPC/EKS/ECS, `:4569` IMDSv2, `:5000` ECR OCI v2). Use **Persistent Sandboxes** in the Arena Portal to pause/resume long-running labs and take state **Snapshots** across restarts.
 
 ## 2. Recommended Certification Study Loop
 

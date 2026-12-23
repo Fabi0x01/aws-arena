@@ -22,11 +22,13 @@ var (
 	tfHeredocStart = regexp.MustCompile(`^<<-?([A-Za-z_][A-Za-z0-9_]*)\r?\n`)
 )
 
-// stripHCLCommentsAndHeredocs removes #..., //... and /*...*/ comments outside strings
-// and replaces heredoc bodies with empty quoted strings so braces/quotes inside heredocs
-// cannot desync top-level block parsing. Returns an error on unclosed heredocs.
-func stripHCLCommentsAndHeredocs(src string) (string, error) {
+// stripHCLCommentsAndHeredocs removes #..., //... and /*...*/ comments outside strings,
+// replaces heredoc bodies with empty quoted strings so braces/quotes inside heredocs
+// cannot desync top-level block parsing, and returns all raw heredoc bodies so their
+// template interpolations can be validated. Returns an error on unclosed heredocs.
+func stripHCLCommentsAndHeredocs(src string) (string, []string, error) {
 	var b strings.Builder
+	var heredocs []string
 	b.Grow(len(src))
 	inStr := false
 	for i := 0; i < len(src); i++ {
@@ -44,7 +46,8 @@ func stripHCLCommentsAndHeredocs(src string) (string, error) {
 		if c == '<' && i+1 < len(src) && src[i+1] == '<' {
 			if m := tfHeredocStart.FindStringSubmatch(src[i:]); len(m) == 2 {
 				marker := m[1]
-				pos := i + len(m[0])
+				bodyStart := i + len(m[0])
+				pos := bodyStart
 				closed := false
 				for pos < len(src) {
 					endLine := strings.IndexByte(src[pos:], '\n')
@@ -58,6 +61,7 @@ func stripHCLCommentsAndHeredocs(src string) (string, error) {
 						next = pos + endLine + 1
 					}
 					if strings.TrimSpace(strings.TrimSuffix(line, "\r")) == marker {
+						heredocs = append(heredocs, src[bodyStart:pos])
 						i = next - 1
 						closed = true
 						b.WriteString(`""` + "\n")
@@ -66,7 +70,7 @@ func stripHCLCommentsAndHeredocs(src string) (string, error) {
 					pos = next
 				}
 				if !closed {
-					return "", fmt.Errorf("unclosed HCL heredoc marker %q", marker)
+					return "", nil, fmt.Errorf("unclosed HCL heredoc marker %q", marker)
 				}
 				continue
 			}
@@ -95,18 +99,81 @@ func stripHCLCommentsAndHeredocs(src string) (string, error) {
 		}
 		b.WriteByte(c)
 	}
-	return b.String(), nil
+	return b.String(), heredocs, nil
+}
+
+// validateHeredocTemplates inspects unescaped HCL template interpolations (${...})
+// and directives (%{...}) inside a heredoc body against forbidden filesystem/template functions.
+// Escaped sequences ($${...}, %%{...}) are treated as literal text.
+func validateHeredocTemplates(body string) error {
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c != '$' && c != '%' {
+			continue
+		}
+		runStart := i
+		for i < len(body) && body[i] == c {
+			i++
+		}
+		runLen := i - runStart
+		if i >= len(body) || body[i] != '{' {
+			// No opening brace after the run; step back one because loop increments i.
+			i--
+			continue
+		}
+		if runLen%2 == 0 {
+			// Escaped literal ($${, %%{, $$$${, etc.).
+			continue
+		}
+		// Unescaped template expression starts after '{'.
+		exprStart := i + 1
+		depth := 1
+		inStr := false
+		j := exprStart
+		for j < len(body) && depth > 0 {
+			ch := body[j]
+			if inStr {
+				if ch == '\\' && j+1 < len(body) {
+					j++
+				} else if ch == '"' {
+					inStr = false
+				}
+			} else {
+				switch ch {
+				case '"':
+					inStr = true
+				case '{':
+					depth++
+				case '}':
+					depth--
+				}
+			}
+			j++
+		}
+		if depth != 0 {
+			if m := tfDangerousFn.FindStringSubmatch(body[exprStart:]); len(m) >= 2 {
+				return fmt.Errorf("forbidden Terraform filesystem function %q in heredoc template", strings.ToLower(m[1]))
+			}
+			return fmt.Errorf("unclosed HCL template expression in heredoc")
+		}
+		expr := body[exprStart : j-1]
+		if m := tfDangerousFn.FindStringSubmatch(expr); len(m) >= 2 {
+			return fmt.Errorf("forbidden Terraform filesystem function %q in heredoc template", strings.ToLower(m[1]))
+		}
+		i = j - 1
+	}
+	return nil
 }
 
 // ValidateTerraformHCL enforces a strict allowlist for scenario Terraform HCL:
 // only variable, locals, output, and aws_* resource/data blocks are allowed.
 // Rejects modules, custom providers, terraform/backend/cloud blocks, provisioners,
-// and filesystem/template functions.
+// and filesystem/template functions (including inside heredoc templates).
 func ValidateTerraformHCL(hcl string) error {
 	if strings.TrimSpace(hcl) == "" {
 		return fmt.Errorf("terraform_hcl is empty")
 	}
-	stripped, err := stripHCLCommentsAndHeredocs(hcl)
+	stripped, heredocs, err := stripHCLCommentsAndHeredocs(hcl)
 	if err != nil {
 		return err
 	}
@@ -118,6 +185,11 @@ func ValidateTerraformHCL(hcl string) error {
 	}
 	if m := tfDangerousFn.FindStringSubmatch(stripped); len(m) >= 2 {
 		return fmt.Errorf("forbidden Terraform filesystem function %q", strings.ToLower(m[1]))
+	}
+	for _, body := range heredocs {
+		if err := validateHeredocTemplates(body); err != nil {
+			return err
+		}
 	}
 	for _, m := range tfResDataRe.FindAllStringSubmatch(stripped, -1) {
 		if len(m) >= 3 && !strings.HasPrefix(m[2], "aws_") {

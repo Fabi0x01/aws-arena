@@ -1,0 +1,100 @@
+# AWS Arena Architecture
+
+AWS Arena is a local-first cloud simulation platform combining a **Go control plane**, **real Linux/Docker data planes**, **[`floci-io/floci`](https://github.com/floci-io/floci)** (`2.7.0`), a **Cloudscape Web Console** (80 AWS service pages), and an **Arena Portal** for hands-on troubleshooting, FSRS-4.5 spaced repetition, and timed certification mock exams.
+
+## System Topology
+
+```mermaid
+flowchart TB
+    User["Host CLI / AWS SDK / Terraform / Browser"]
+
+    subgraph Core["aws-arena-core (127.0.0.1 published)"]
+        Portal[":8080 / :8443 TLS<br/>Arena Portal · Cloudscape Console · Edge Ingress"]
+        Gateway[":4566 / :4567 TLS<br/>AWS API Gateway (SigV4 + 8-step IAM/SCP/RCP)"]
+        Internal[":4568 Internal Listener<br/>VPC / EKS TokenReview / ECS Task Creds"]
+        IMDS[":4569 IMDSv2 Service"]
+        ECR[":5000 ECR OCI v2 Registry"]
+        GoCP["Go-Authoritative Control Plane (67 services)<br/>SQLite WAL + CloudTrail Audit + Event Broker"]
+    end
+
+    subgraph FlociLayer["Per-Session Emulator Sidecar"]
+        Floci["floci/floci:2.7.0<br/>(28 native data-plane services,<br/>multi-account & multi-region)"]
+        Duck["floci/floci-duck:1.2.0<br/>(Optional Athena SQL / DuckDB)"]
+    end
+
+    subgraph DockerDP["Per-Session Docker / Linux Data Plane"]
+        Router["vpc-router<br/>nftables SG/NACL · TGW L3 · dnsmasq · vpc-agent"]
+        EC2["EC2 Containers (AL2023 / Ubuntu)<br/>Unprivileged · EBS · SSM xterm.js"]
+        Lambda["Lambda RIE Warm Pool<br/>Python / Node / custom bootstrap"]
+        ECS["ECS awsvpc Tasks"]
+        EKS["EKS kind Clusters<br/>IAM TokenReview RBAC"]
+        Data["On-Demand Engines<br/>RDS Postgres/MySQL · Valkey · OpenSearch"]
+        Shell["CloudShell (AL2023)<br/>AWS CLI v2 · kubectl · Terraform"]
+    end
+
+    User --> Portal
+    User --> Gateway
+    User --> ECR
+    Portal --> GoCP
+    Gateway --> GoCP
+    Gateway --> Floci
+    Floci --> Duck
+    GoCP --> Router
+    GoCP --> EC2
+    GoCP --> Lambda
+    GoCP --> ECS
+    GoCP --> EKS
+    GoCP --> Data
+    Portal --> Shell
+    Router --> Internal
+    Router --> IMDS
+    ECS --> Internal
+    EKS --> Internal
+```
+
+## Four-Layer Design & What AWS Arena Adds on Top of Floci
+
+AWS Arena delegates high-compatibility wire-protocol services (S3, DynamoDB, SQS, SNS, KMS, EventBridge, Kinesis, Secrets Manager, SSM Parameter Store, Cognito, Logs, Metrics, SES, etc.) to a single hardened **`floci/floci:2.7.0`** container per session (~100 MB GraalVM native image, MIT license) with native 12-digit multi-account and multi-region isolation.
+
+On top of Floci, AWS Arena builds four layers:
+
+1. **Strict Multi-Account Gateway & IAM Engine:** SigV4 verification, an official **8-step IAM evaluation chain** (Explicit Deny → Organizations multi-level SCP → RCP → VPC Endpoint Policy → Resource Policy → Permissions Boundary → Session Policy → Identity Policy → Implicit Deny), `iam:PassRole` enforcement, execution role mirroring into Floci (`role_sync.go`), and SQLite-backed CloudTrail auditing.
+2. **Real Linux/Docker Network & Compute Data Plane:** One `vpc-router` container per VPC running `ip_forward`, **`nftables`** (stateful Security Groups + stateless per-subnet NACLs), Transit Gateway L3 hub-and-spoke routing (including blackhole routes), `dnsmasq` (Route 53 Private Hosted Zones + VPCE Private DNS), and `vpc-agent` (IMDSv2 at `169.254.169.254` and ECS Task Metadata at `169.254.170.2`), alongside real EC2, Lambda RIE, ECS `awsvpc`, `kind` EKS, RDS/ElastiCache/OpenSearch containers, and an embedded OCI v2 ECR registry.
+3. **Cloudscape Web Console (`apps/console-web`):** 80 AWS service pages plus a modular Home Board, IAM Identity Center Access Portal, Unified Settings, live CloudShell drawer, interactive VPC Resource Map, X-Ray Service Map, Step Functions ASL Graph, live global search (`Alt+S`), multi-region switching, Role Switcher, and `AccessDenied` message decoder.
+4. **Hands-On Certification Arena (`apps/arena-web`):** 62 curated broken-infrastructure scenarios (`SAA-C03`, `SOA-C02`, `DVA-C02`, `SAP-C02`, `SCS-C02`, `ANS-C01`) with deterministic checks (`aws_resource_assert`, `iam_simulate_call`, `vpc_probe`, `dns_resolve_assert`, `ec2_exec_assert`, `lambda_invoke_assert`, `kms_crypto_assert`), Persistent Sandboxes & state snapshots, Study Guides, FSRS-4.5 spaced repetition, server-graded Timed Exam Simulator, portable `aws-arena/pack/v1` packs, and BYOK/offline AI Scenario Studio with 5-stage Live Prove-Out.
+
+## Fidelity Tiers Matrix (All 107 Registered Services)
+
+Source of truth: [`registry/capabilities.yaml`](../registry/capabilities.yaml) (**107 services**, **1,707 operations** — **1,704 `verified: true`**, **3 `verified: false`** in DynamoDB: `TransactWriteItems`, `TransactGetItems`, `ExecuteStatement`).
+
+### Tier 1 — Real Docker / Linux Data Plane (`12` `docker-dataplane` services + kernel/container runtimes)
+
+| Category | Services | Backing Execution |
+| --- | --- | --- |
+| Networking & Compute | `ec2`, `vpc`, `vpce`, `ebs`, `lambda`, `ecs`, `eks` | `vpc-router` (`nftables`, `dnsmasq`, TGW L3), unprivileged AL2023/Ubuntu EC2 containers + IMDSv2 + SSM `xterm.js`, Go Lambda RIE warm pool (Python/Node/`bootstrap`), ECS `awsvpc` tasks, `kind` EKS clusters + IAM `TokenReview` |
+| Databases & Data Engines | `rds`, `rds-data`, `docdb`, `elasticache`, `memorydb`, `redshift`, `redshift-data` | On-demand `postgres:16-alpine` / `mysql` / `mariadb` and `valkey:7.2-alpine` containers attached to session VPCs with TCP proxies (plus `opensearchproject/opensearch:2.11.0` on-demand with in-memory fallback for `es`) |
+
+### Tier 2 — Native Floci 2.7.0 Data Plane (`28` `emulator-native-dataplane` services)
+
+`s3`, `s3tables`, `s3vectors`, `kms`, `dynamodb`, `dynamodbstreams`, `sqs`, `sns`, `events`, `scheduler`, `kinesis`, `firehose`, `apigateway`, `apigatewayv2`, `cognito-idp`, `cloudfront`, `secretsmanager`, `ssm`, `logs`, `monitoring`, `acm`, `wafv2`, `athena` (optional `floci/floci-duck:1.2.0` DuckDB sidecar), `elasticfilesystem` (with Go `efsmt` Mount Target overlay), `ses`, `bedrock`, `bedrock-runtime`, `codeartifact`.
+
+> **Note:** Several Tier 2 services are augmented with Go-authoritative overlays (e.g., ACM DNS validation, WAFv2 associations, EFS Mount Targets, SSM Run Command, API Gateway/CloudFront edge ingress bridge, KMS grant isolation).
+
+### Tier 3 — Go-Authoritative Governance, Protocol Engines & Stateful Control Plane (`67` `go-authoritative` services)
+
+- **Authoritative engines & orchestrators:** `iam`, `sts`, `organizations`, `controltower`, `sso`, `identitystore`, `sso-oidc`, `portal.sso`, `cognito-identity`, `route53` (`dnsmasq`), `route53resolver`, `elbv2`, `elasticloadbalancing`, `autoscaling`, `ecr` (OCI v2 registry `:5000`), `cloudformation` (resource provisioner, change sets, update/drift), `states` (Step Functions), `cloudtrail` (SQLite audit + S3 delivery), `verifiedpermissions` (`cedar-go`), `appsync` (`gqlparser` + `goja`), `codecommit` (bare Git HTTP), `codebuild` (container runner), `codedeploy`, `codepipeline`, `pipes`, `iot`, `iotdata` (MQTT broker), `glue`, `es` (OpenSearch on-demand container + fallback), `backup`, `config`, `guardduty`, `securityhub`, `dms`, `datasync`, `transfer`.
+- **Stateful SQLite control-plane simulations** *(CLI/API/Console/Terraform/IAM parity without dedicated external runtime engines)*: `neptune`, `kinesisanalyticsv2` (Managed Flink), `swf`, `servicecatalog`, `lakeformation`, `cloudhsmv2`, `billing`, `ce`, `budgets`, `cur`, `pricing`, `freetier`, `ram`, `resource-groups`, `tagging`, `account`, `accessanalyzer`, `network-firewall`, `globalaccelerator`, `appconfig`, `appconfigdata`, `servicediscovery` (Cloud Map), `acm-pca`, `elasticbeanstalk`, `batch`, `kafka` (MSK), `mq`.
+
+## Local Ports & Network Security Boundaries
+
+| Port | Purpose | Native Default Bind | Docker Compose / `setup.sh` |
+| --- | --- | --- | --- |
+| `8080` | Arena Portal, Cloudscape Console & Edge Ingress (`*.ingress.localhost`) | `127.0.0.1:8080` | `127.0.0.1:8080:8080` |
+| `8443` | Ingress HTTPS listener (local CA + ACM SNI) | `127.0.0.1:8443` | `127.0.0.1:8443:8443` |
+| `4566` | AWS API Gateway (HTTP + SigV4) | `127.0.0.1:4566` | `127.0.0.1:4566:4566` |
+| `4567` | AWS API Gateway (HTTPS, local CA) | `127.0.0.1:4567` | `127.0.0.1:4567:4567` |
+| `4568` | Internal VPC / EKS TokenReview / ECS Task Creds listener | `127.0.0.1:4568` | Internal `aws-arena-mgmt` only |
+| `4569` | IMDSv2 metadata service (`169.254.169.254` proxy target) | `127.0.0.1:4569` | Internal `aws-arena-mgmt` only |
+| `5000` | Embedded ECR OCI v2 registry | `127.0.0.1:5000` | `127.0.0.1:5000:5000` |
+
+See [SECURITY.md](../SECURITY.md) for the complete local-only threat model, `ARENA_BIND_ADDR`, container hardening, and Terraform HCL sandbox allowlist.

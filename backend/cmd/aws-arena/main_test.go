@@ -140,3 +140,22 @@ func TestNewCloudTrailS3PutPolicyEvalFailsClosedOnAmbiguity(t *testing.T) {
 		t.Fatalf("expected unscoped bucket policy denied in multi-account session, got allowed=%v owner=%q reason=%q", allowed, owner, reason)
 	}
 }
+
+func TestResolveBindAddr(t *testing.T) {
+	cases := []struct {
+		bindHost   string
+		addrOrPort string
+		want       string
+	}{
+		{"127.0.0.1", ":8080", "127.0.0.1:8080"},
+		{"", ":4566", "127.0.0.1:4566"},
+		{"0.0.0.0", ":4566", "0.0.0.0:4566"},
+		{"::1", ":8080", "[::1]:8080"},
+		{"127.0.0.1", "10.0.0.5:8443", "10.0.0.5:8443"},
+	}
+	for _, tc := range cases {
+		if got := resolveBindAddr(tc.bindHost, tc.addrOrPort); got != tc.want {
+			t.Errorf("resolveBindAddr(%q, %q) = %q, want %q", tc.bindHost, tc.addrOrPort, got, tc.want)
+		}
+	}
+}

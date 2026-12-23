@@ -4,10 +4,10 @@ Independent Project Disclaimer:
 AWS Arena is an independent open-source study and local simulation tool.
 It is not affiliated with, sponsored by, or endorsed by Amazon Web Services, Inc.
 "AWS", "Amazon Web Services", and AWS service names are trademarks of
-Amazon.com, Inc. or its affiliates. AWS Arena ships no official AWS logos,
-icons, brand assets, or official certification exam content.
+Amazon.com, Inc. or its affiliates. AWS Arena ships no official AWS certification
+exam questions, dumps, or proprietary course content.
 
-Third-Party Components:
+Third-Party Components & Assets:
 1. Cloudscape Design System (@cloudscape-design/components, @cloudscape-design/global-styles)
    License: Apache License 2.0
    Source: https://github.com/cloudscape-design/components
@@ -19,3 +19,9 @@ Third-Party Components:
 
 3. Go & JavaScript Dependencies
    See backend/go.mod and apps/*/package.json for respective open-source licenses.
+
+4. AWS Architecture Icons (Icon-package_07312026)
+   Source: https://aws.amazon.com/architecture/icons/
+   Location: apps/console-web/src/icons/aws-official/ (sanitized via scripts/sync-aws-icons.mjs)
+   License: NOT MIT-licensed. Subject to AWS Architecture Icons / Trademark Guidelines.
+   Built-in Apache-2.0/MIT geometric fallback SVGs exist in ServiceIcons.tsx and ResourceIcons.tsx.

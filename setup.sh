@@ -3,19 +3,22 @@ set -euo pipefail
 
 YES=0
 CHECK_ONLY=0
+PREBUILT=0
 MODE="start"
 for arg in "$@"; do
   case "$arg" in
     --yes|-y) YES=1 ;;
     --check) CHECK_ONLY=1 ;;
+    --prebuilt) PREBUILT=1 ;;
     --stop) MODE="stop" ;;
     --status) MODE="status" ;;
     --help|-h)
-      echo "Usage: ./setup.sh [--check] [--yes] [--status] [--stop]"
-      echo "  --check   Audit prerequisites only without building or launching containers"
-      echo "  --yes     Skip interactive confirmation prompt"
-      echo "  --status  Show aws-arena-core and labeled resource counts"
-      echo "  --stop    Stop active session, remove aws-arena-core, and verify clean state"
+      echo "Usage: ./setup.sh [--check] [--prebuilt] [--yes] [--status] [--stop]"
+      echo "  --check     Audit prerequisites only without building or launching containers"
+      echo "  --prebuilt  Pull prebuilt images from GHCR (ARENA_IMAGE_REGISTRY / ARENA_IMAGE_TAG) instead of building locally"
+      echo "  --yes       Skip interactive confirmation prompt"
+      echo "  --status    Show aws-arena-core and labeled resource counts"
+      echo "  --stop      Stop active session, remove aws-arena-core, and verify clean state"
       exit 0
       ;;
     *) echo "Unknown flag: $arg" >&2; exit 2 ;;
@@ -168,12 +171,22 @@ fi
 echo "[aws-arena] Building runtime images..."
 docker image inspect floci/floci:2.7.0 >/dev/null 2>&1 || docker pull floci/floci:2.7.0
 docker image inspect floci/floci-duck:1.2.0 >/dev/null 2>&1 || docker pull floci/floci-duck:1.2.0 || echo "  [WARN] Could not pull floci/floci-duck:1.2.0 (Athena will run in mock mode)"
-docker build -t aws-arena/vpc-router:local -f "$ROOT/runtime/vpc-router/Dockerfile" "$ROOT"
-docker build -t aws-arena/ec2-al2023:local -f "$ROOT/runtime/ec2-al2023/Dockerfile" "$ROOT/runtime"
-docker build -t aws-arena/ec2-ubuntu:local -f "$ROOT/runtime/ec2-ubuntu/Dockerfile" "$ROOT/runtime"
-docker build -t aws-arena/cloudshell:local "$ROOT/runtime/cloudshell"
-docker build -t aws-arena/lambda-runtime:local "$ROOT/runtime/lambda-runtime"
-docker build -t aws-arena/core:local "$ROOT"
+if [ "$PREBUILT" -eq 1 ]; then
+  REGISTRY="${ARENA_IMAGE_REGISTRY:-ghcr.io/fabi0x01}"
+  TAG="${ARENA_IMAGE_TAG:-latest}"
+  echo "[aws-arena] Pulling prebuilt images from ${REGISTRY} (tag: ${TAG})..."
+  for comp in vpc-router ec2-al2023 ec2-ubuntu cloudshell lambda-runtime core; do
+    docker pull "${REGISTRY}/aws-arena-${comp}:${TAG}"
+    docker tag "${REGISTRY}/aws-arena-${comp}:${TAG}" "aws-arena/${comp}:local"
+  done
+else
+  docker build -t aws-arena/vpc-router:local -f "$ROOT/runtime/vpc-router/Dockerfile" "$ROOT"
+  docker build -t aws-arena/ec2-al2023:local -f "$ROOT/runtime/ec2-al2023/Dockerfile" "$ROOT/runtime"
+  docker build -t aws-arena/ec2-ubuntu:local -f "$ROOT/runtime/ec2-ubuntu/Dockerfile" "$ROOT/runtime"
+  docker build -t aws-arena/cloudshell:local "$ROOT/runtime/cloudshell"
+  docker build -t aws-arena/lambda-runtime:local "$ROOT/runtime/lambda-runtime"
+  docker build -t aws-arena/core:local "$ROOT"
+fi
 docker image inspect kindest/node:v1.35.0 >/dev/null 2>&1 || docker pull kindest/node:v1.35.0 || echo "  [WARN] Could not pull kindest/node:v1.35.0 (EKS labs require it)"
 docker image inspect postgres:16-alpine >/dev/null 2>&1 || docker pull postgres:16-alpine || echo "  [WARN] Could not pull postgres:16-alpine (RDS/Redshift will pull on demand)"
 docker image inspect valkey/valkey:7.2-alpine >/dev/null 2>&1 || docker pull valkey/valkey:7.2-alpine || echo "  [WARN] Could not pull valkey/valkey:7.2-alpine (ElastiCache will pull on demand)"

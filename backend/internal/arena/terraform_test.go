@@ -35,6 +35,11 @@ resource "aws_vpc" "main" {
 		{"file_fn", `output "leak" { value = file("/etc/passwd") }`, "file"},
 		{"templatefile_fn", `output "leak" { value = templatefile("/etc/passwd", {}) }`, "templatefile"},
 		{"unclosed_heredoc", "output \"x\" {\n  value = <<EOF\nhello", "unclosed"},
+		{"heredoc_file_interp", "output \"leak\" {\n  value = <<EOF\n${file(\"/etc/passwd\")}\nEOF\n}", "file"},
+		{"indented_heredoc_templatefile", "output \"leak\" {\n  value = <<-EOF\n    ${templatefile(\"/etc/passwd\", {})}\n  EOF\n}", "templatefile"},
+		{"heredoc_directive_fileexists", "output \"leak\" {\n  value = <<EOF\n%{ if fileexists(\"/etc/passwd\") }yes%{ endif }\nEOF\n}", "fileexists"},
+		{"heredoc_nested_braces_file", "output \"leak\" {\n  value = <<EOF\n${lookup({a = file(\"/etc/passwd\")}, \"a\", \"\")}\nEOF\n}", "file"},
+		{"heredoc_triple_dollar_file", "output \"leak\" {\n  value = <<EOF\n$$${file(\"/etc/passwd\")}\nEOF\n}", "file"},
 	}
 	for _, tc := range cases {
 		err := ValidateTerraformHCL(tc.hcl)
@@ -43,7 +48,7 @@ resource "aws_vpc" "main" {
 		}
 	}
 
-	// Valid HCL with variable, locals, output, and heredoc containing braces/quotes.
+	// Valid HCL with variable, locals, output, and heredoc containing braces/quotes or escaped $${...}.
 	goodHeredoc := `
 variable "cidr" { default = "10.90.0.0/16" }
 locals { tag = "demo" }
@@ -52,6 +57,10 @@ resource "aws_vpc" "main" {
   tags = {
     Note = <<-EOF
       { "not": "a top block" }
+      $${file("/etc/passwd")}
+    EOF
+    Safe = <<EOF
+      hello ${var.cidr}
     EOF
   }
 }

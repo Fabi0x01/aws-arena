@@ -133,6 +133,18 @@ func envOr(k, def string) string {
 	return def
 }
 
+func resolveBindAddr(bindHost, addrOrPort string) string {
+	addrOrPort = strings.TrimSpace(addrOrPort)
+	if strings.HasPrefix(addrOrPort, ":") {
+		host := strings.TrimSpace(bindHost)
+		if host == "" {
+			host = "127.0.0.1"
+		}
+		return net.JoinHostPort(host, strings.TrimPrefix(addrOrPort, ":"))
+	}
+	return addrOrPort
+}
+
 func main() {
 	cmd := "serve"
 	if len(os.Args) > 1 {
@@ -2926,9 +2938,15 @@ func main() {
 	internalMux.HandleFunc("/internal/ecs/credentials/", ecsSvc.HandleContainerCredentials)
 	internalMux.Handle("/", internalGW)
 
-	tlsAddr := envOr("ARENA_TLS_ADDR", ":4567")
+	bindHost := envOr("ARENA_BIND_ADDR", "127.0.0.1")
+	gwAddr := resolveBindAddr(bindHost, ":4566")
+	tlsAddr := resolveBindAddr(bindHost, envOr("ARENA_TLS_ADDR", ":4567"))
 	tlsCAKeyPath := filepath.Join(tlsDir, "ca-key.pem")
-	ingressTLSAddr := envOr("ARENA_INGRESS_TLS_ADDR", ":8443")
+	internalAddr := resolveBindAddr(bindHost, ":4568")
+	imdsAddr := resolveBindAddr(bindHost, ":4569")
+	ecrAddr := resolveBindAddr(bindHost, ":5000")
+	ingressTLSAddr := resolveBindAddr(bindHost, envOr("ARENA_INGRESS_TLS_ADDR", ":8443"))
+	portalAddr := resolveBindAddr(bindHost, ":8080")
 	defaultIngressDomains := []string{
 		"localhost",
 		"127.0.0.1",
@@ -3012,13 +3030,13 @@ func main() {
 		}
 		gw.ServeHTTP(w, r)
 	})
-	gwSrv := &http.Server{Addr: ":4566", Handler: gwHandler, ReadHeaderTimeout: 10 * time.Second}
+	gwSrv := &http.Server{Addr: gwAddr, Handler: gwHandler, ReadHeaderTimeout: 10 * time.Second}
 	gwTLSSrv := &http.Server{Addr: tlsAddr, Handler: gwHandler, ReadHeaderTimeout: 10 * time.Second}
-	internalSrv := &http.Server{Addr: ":4568", Handler: internalMux, ReadHeaderTimeout: 10 * time.Second}
-	imdsHTTPSrv := &http.Server{Addr: ":4569", Handler: imdsSrv, ReadHeaderTimeout: 10 * time.Second}
-	ecrHTTPSrv := &http.Server{Addr: ":5000", Handler: ecrSvc.RegistryHandler(), ReadHeaderTimeout: 10 * time.Second}
+	internalSrv := &http.Server{Addr: internalAddr, Handler: internalMux, ReadHeaderTimeout: 10 * time.Second}
+	imdsHTTPSrv := &http.Server{Addr: imdsAddr, Handler: imdsSrv, ReadHeaderTimeout: 10 * time.Second}
+	ecrHTTPSrv := &http.Server{Addr: ecrAddr, Handler: ecrSvc.RegistryHandler(), ReadHeaderTimeout: 10 * time.Second}
 	ingressTLSSrv := &http.Server{Addr: ingressTLSAddr, Handler: hostRouter, TLSConfig: ingressTLSConfig, ReadHeaderTimeout: 10 * time.Second}
-	portalSrv := &http.Server{Addr: ":8080", Handler: hostRouter, ReadHeaderTimeout: 10 * time.Second}
+	portalSrv := &http.Server{Addr: portalAddr, Handler: hostRouter, ReadHeaderTimeout: 10 * time.Second}
 
 	servers := []*http.Server{gwSrv, gwTLSSrv, internalSrv, imdsHTTPSrv, ecrHTTPSrv, ingressTLSSrv, portalSrv}
 	errCh := make(chan error, len(servers))
@@ -3031,17 +3049,17 @@ func main() {
 		}()
 	}
 
-	startHTTP("AWS API Gateway listening on :4566", gwSrv, gwSrv.ListenAndServe)
+	startHTTP(fmt.Sprintf("AWS API Gateway listening on %s", gwAddr), gwSrv, gwSrv.ListenAndServe)
 	startHTTP(fmt.Sprintf("AWS API Gateway (HTTPS) listening on %s", tlsAddr), gwTLSSrv, func() error {
 		return gwTLSSrv.ListenAndServeTLS(tlsCertPath, tlsKeyPath)
 	})
-	startHTTP("Internal VPC/EKS/ECS listener on :4568", internalSrv, internalSrv.ListenAndServe)
-	startHTTP("IMDSv2 listener on :4569", imdsHTTPSrv, imdsHTTPSrv.ListenAndServe)
-	startHTTP("ECR OCI v2 registry listening on :5000", ecrHTTPSrv, ecrHTTPSrv.ListenAndServe)
+	startHTTP(fmt.Sprintf("Internal VPC/EKS/ECS listener on %s", internalAddr), internalSrv, internalSrv.ListenAndServe)
+	startHTTP(fmt.Sprintf("IMDSv2 listener on %s", imdsAddr), imdsHTTPSrv, imdsHTTPSrv.ListenAndServe)
+	startHTTP(fmt.Sprintf("ECR OCI v2 registry listening on %s", ecrAddr), ecrHTTPSrv, ecrHTTPSrv.ListenAndServe)
 	startHTTP(fmt.Sprintf("Ingress HTTPS listener (local CA + ACM SNI) on %s", ingressTLSAddr), ingressTLSSrv, func() error {
 		return ingressTLSSrv.ListenAndServeTLS("", "")
 	})
-	startHTTP("AWS Arena Portal & Console router listening on :8080", portalSrv, portalSrv.ListenAndServe)
+	startHTTP(fmt.Sprintf("AWS Arena Portal & Console router listening on %s", portalAddr), portalSrv, portalSrv.ListenAndServe)
 
 	var srvErr error
 	select {

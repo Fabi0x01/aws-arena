@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-go:
+    name: Go Control Plane (vet + test -race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: go vet
+        working-directory: backend
+        run: go vet ./...
+      - name: go test -race
+        working-directory: backend
+        run: go test -count=1 -race ./...
+
+  frontend:
+    name: Frontends (arena-web + console-web parity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            apps/arena-web/package-lock.json
+            apps/console-web/package-lock.json
+      - name: Arena Portal (tsc + vitest + build)
+        working-directory: apps/arena-web
+        run: |
+          npm ci --no-audit --no-fund
+          npx tsc --noEmit
+          npm test
+          npm run build
+      - name: Console Web install
+        working-directory: apps/console-web
+        run: npm ci --no-audit --no-fund
+      - name: Console Web UI parity (static + tsc + vitest + build)
+        run: bash scripts/verify-ui-parity.sh
+
+  docker-build:
+    name: Docker Smoke Builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build vpc-router
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: runtime/vpc-router/Dockerfile
+          tags: aws-arena/vpc-router:ci
+          load: true
+          cache-from: type=gha,scope=vpc-router
+          cache-to: type=gha,scope=vpc-router,mode=max
+      - name: Build lambda-runtime
+        uses: docker/build-push-action@v6
+        with:
+          context: runtime/lambda-runtime
+          tags: aws-arena/lambda-runtime:ci
+          load: true
+          cache-from: type=gha,scope=lambda-runtime
+          cache-to: type=gha,scope=lambda-runtime,mode=max
+      - name: Build core
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          tags: aws-arena/core:ci
+          load: true
+          cache-from: type=gha,scope=core
+          cache-to: type=gha,scope=core,mode=max
