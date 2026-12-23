@@ -5,50 +5,169 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 )
 
-// EvaluateCompositeAlarmRule evaluates simple CloudWatch composite alarm rules like:
-// ALARM("a") AND OK("b"), ALARM("a") OR ALARM("b"), NOT ALARM("c").
+// EvaluateCompositeAlarmRule evaluates CloudWatch composite alarm boolean rules
+// using a recursive-descent AST parser supporting nested parentheses, precedence
+// (NOT > AND > OR), ALARM("name"), OK("name"), INSUFFICIENT_DATA("name"), TRUE, and FALSE.
 func EvaluateCompositeAlarmRule(rule string, states map[string]string) bool {
-	re := regexp.MustCompile(`(?i)(ALARM|OK|INSUFFICIENT_DATA)\s*\(\s*"?([^")]+)"?\s*\)`)
-	evalClause := func(clause string) bool {
-		c := strings.TrimSpace(clause)
-		neg := false
-		if strings.HasPrefix(strings.ToUpper(c), "NOT ") {
-			neg = true
-			c = strings.TrimSpace(c[4:])
+	tokens := tokenizeAlarmRule(rule)
+	p := &alarmRuleParser{tokens: tokens, states: states}
+	return p.parseOr()
+}
+
+type alarmToken struct {
+	kind string // LPAREN, RPAREN, AND, OR, NOT, TRUE, FALSE, PRED, EOF
+	pred string // ALARM | OK | INSUFFICIENT_DATA
+	name string
+}
+
+func tokenizeAlarmRule(rule string) []alarmToken {
+	var out []alarmToken
+	s := rule
+	i := 0
+	for i < len(s) {
+		ch := s[i]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			i++
+			continue
 		}
-		m := re.FindStringSubmatch(c)
-		if len(m) != 3 {
-			return false
+		if ch == '(' {
+			out = append(out, alarmToken{kind: "LPAREN"})
+			i++
+			continue
 		}
-		want := strings.ToUpper(m[1])
-		name := strings.TrimSpace(m[2])
-		got := strings.ToUpper(states[name])
-		res := got == want
-		if neg {
-			return !res
+		if ch == ')' {
+			out = append(out, alarmToken{kind: "RPAREN"})
+			i++
+			continue
 		}
-		return res
-	}
-	orParts := regexp.MustCompile(`(?i)\s+OR\s+`).Split(rule, -1)
-	for _, orPart := range orParts {
-		andParts := regexp.MustCompile(`(?i)\s+AND\s+`).Split(orPart, -1)
-		allOK := true
-		for _, ap := range andParts {
-			if !evalClause(ap) {
-				allOK = false
-				break
+		// Read word
+		start := i
+		for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' && s[i] != '(' && s[i] != ')' {
+			i++
+		}
+		word := strings.ToUpper(s[start:i])
+		switch word {
+		case "AND":
+			out = append(out, alarmToken{kind: "AND"})
+		case "OR":
+			out = append(out, alarmToken{kind: "OR"})
+		case "NOT":
+			out = append(out, alarmToken{kind: "NOT"})
+		case "TRUE":
+			out = append(out, alarmToken{kind: "TRUE"})
+		case "FALSE":
+			out = append(out, alarmToken{kind: "FALSE"})
+		case "ALARM", "OK", "INSUFFICIENT_DATA":
+			for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+				i++
+			}
+			if i < len(s) && s[i] == '(' {
+				i++
+				for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+					i++
+				}
+				var nameB strings.Builder
+				if i < len(s) && (s[i] == '"' || s[i] == '\'') {
+					q := s[i]
+					i++
+					for i < len(s) && s[i] != q {
+						nameB.WriteByte(s[i])
+						i++
+					}
+					if i < len(s) && s[i] == q {
+						i++
+					}
+				} else {
+					for i < len(s) && s[i] != ')' {
+						nameB.WriteByte(s[i])
+						i++
+					}
+				}
+				for i < len(s) && s[i] != ')' {
+					i++
+				}
+				if i < len(s) && s[i] == ')' {
+					i++
+				}
+				out = append(out, alarmToken{kind: "PRED", pred: word, name: strings.TrimSpace(nameB.String())})
 			}
 		}
-		if allOK {
-			return true
-		}
 	}
-	return false
+	out = append(out, alarmToken{kind: "EOF"})
+	return out
+}
+
+type alarmRuleParser struct {
+	tokens []alarmToken
+	pos    int
+	states map[string]string
+}
+
+func (p *alarmRuleParser) peek() alarmToken {
+	if p.pos >= len(p.tokens) {
+		return alarmToken{kind: "EOF"}
+	}
+	return p.tokens[p.pos]
+}
+
+func (p *alarmRuleParser) next() alarmToken {
+	tok := p.peek()
+	if p.pos < len(p.tokens) {
+		p.pos++
+	}
+	return tok
+}
+
+func (p *alarmRuleParser) parseOr() bool {
+	left := p.parseAnd()
+	for p.peek().kind == "OR" {
+		p.next()
+		right := p.parseAnd()
+		left = left || right
+	}
+	return left
+}
+
+func (p *alarmRuleParser) parseAnd() bool {
+	left := p.parseNot()
+	for p.peek().kind == "AND" {
+		p.next()
+		right := p.parseNot()
+		left = left && right
+	}
+	return left
+}
+
+func (p *alarmRuleParser) parseNot() bool {
+	if p.peek().kind == "NOT" {
+		p.next()
+		return !p.parseNot()
+	}
+	return p.parsePrimary()
+}
+
+func (p *alarmRuleParser) parsePrimary() bool {
+	tok := p.next()
+	switch tok.kind {
+	case "TRUE":
+		return true
+	case "FALSE":
+		return false
+	case "PRED":
+		return strings.ToUpper(p.states[tok.name]) == tok.pred
+	case "LPAREN":
+		val := p.parseOr()
+		if p.peek().kind == "RPAREN" {
+			p.next()
+		}
+		return val
+	default:
+		return false
+	}
 }
 
 // FormatFlowLogRecord formats a v2 AWS VPC Flow Log line.

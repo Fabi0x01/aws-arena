@@ -36,7 +36,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface TrailEntry {
   Name?: string;
@@ -477,7 +476,7 @@ export function CloudTrailPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="cloudtrail" size="md" /><span>Trails</span></span>
+              Trails
             </Header>
           }
         />
@@ -534,7 +533,7 @@ export function CloudTrailPage() {
             variant="h1"
             counter={eventCol.headerCounter}
             info={<AwsInfoLink service="cloudtrail" view="events" />}
-            description="Every API call audited by the Go control plane gateway (strictly account-isolated)"
+            description="Account activity and API call history recorded across your AWS account"
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <Input ariaLabel="Filter by service" value={svcFilter} onChange={({ detail }) => setSvcFilter(detail.value)} placeholder="Service (e.g. s3)" />
@@ -555,7 +554,7 @@ export function CloudTrailPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="cloudtrail" size="md" /><span>Event history</span></span>
+            Event history
           </Header>
         }
       />

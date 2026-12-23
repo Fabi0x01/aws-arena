@@ -40,7 +40,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 import { Route53ResolverPanel } from "../components/Route53ResolverPanel";
 
@@ -737,10 +736,7 @@ export function Route53Page() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap">
-                <ServiceIcon id="route53" size="md" />
-                <span>Health checks</span>
-              </span>
+              Health checks
             </Header>
           }
         />
@@ -899,10 +895,7 @@ export function Route53Page() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap">
-              <ServiceIcon id="route53" size="md" />
-              <span>Hosted zones</span>
-            </span>
+            Hosted zones
           </Header>
         }
       />

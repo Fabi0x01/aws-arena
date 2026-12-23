@@ -1,6 +1,7 @@
 package cicd
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -22,13 +23,14 @@ const (
 )
 
 type CPPipeline struct {
-	Name    string           `json:"name"`
-	RoleArn string           `json:"roleArn,omitempty"`
-	Stages  []CPStageDef     `json:"stages"`
-	Version int              `json:"version"`
-	Created float64          `json:"created"`
-	Updated float64          `json:"updated"`
-	Raw     map[string]any   `json:"-"`
+	Name          string         `json:"name"`
+	RoleArn       string         `json:"roleArn,omitempty"`
+	ArtifactStore map[string]any `json:"artifactStore,omitempty"`
+	Stages        []CPStageDef   `json:"stages"`
+	Version       int            `json:"version"`
+	Created       float64        `json:"created"`
+	Updated       float64        `json:"updated"`
+	Raw           map[string]any `json:"-"`
 }
 
 type CPStageDef struct {
@@ -37,9 +39,11 @@ type CPStageDef struct {
 }
 
 type CPActionDef struct {
-	Name          string            `json:"name"`
-	ActionTypeId  map[string]string `json:"actionTypeId"`
-	Configuration map[string]any    `json:"configuration,omitempty"`
+	Name            string            `json:"name"`
+	ActionTypeId    map[string]string `json:"actionTypeId"`
+	Configuration   map[string]any    `json:"configuration,omitempty"`
+	InputArtifacts  []map[string]any  `json:"inputArtifacts,omitempty"`
+	OutputArtifacts []map[string]any  `json:"outputArtifacts,omitempty"`
 }
 
 type CPExecution struct {
@@ -485,8 +489,96 @@ func (s *CodePipelineService) advanceExecution(ctx context.Context, sid, acct, r
 					}
 				}
 				aState.LatestExecution = map[string]any{"status": "Succeeded", "summary": "Invoked Lambda " + fnName}
+			case category == "Source" && provider == "ECR":
+				s.mu.RLock()
+				gw, sc := s.gw, s.seedCaller
+				s.mu.RUnlock()
+				repoName, _ := aDef.Configuration["RepositoryName"].(string)
+				if gw != nil && sc != nil && repoName != "" {
+					if caller := sc(sid); caller != nil {
+						raw, _ := json.Marshal(map[string]any{"repositoryName": repoName})
+						req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(raw)).WithContext(ctx)
+						req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+						req.Header.Set("X-Amz-Target", "AmazonEC2ContainerRegistry_V20150921.DescribeImages")
+						gateway.SignRequestV4(req, raw, caller.AccessKeyID, caller.SecretAccessKey, reg, "ecr", time.Now().UTC())
+						rr := httptest.NewRecorder()
+						gw.ServeHTTP(rr, req)
+						if rr.Code >= 400 {
+							aState.LatestExecution = map[string]any{"status": "Failed", "summary": fmt.Sprintf("ECR lookup failed (%d)", rr.Code)}
+							stageStatus = "Failed"
+							break
+						}
+					}
+				}
+				aState.LatestExecution = map[string]any{"status": "Succeeded", "summary": "ECR image verified: " + repoName}
+			case category == "Deploy" && provider == "CloudFormation":
+				s.mu.RLock()
+				gw, sc := s.gw, s.seedCaller
+				s.mu.RUnlock()
+				stackName, _ := aDef.Configuration["StackName"].(string)
+				if gw != nil && sc != nil && stackName != "" {
+					if caller := sc(sid); caller != nil {
+						f := url.Values{"Action": {"DescribeStacks"}, "StackName": {stackName}}
+						chkReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(f.Encode())).WithContext(ctx)
+						chkReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+						gateway.SignRequestV4(chkReq, []byte(f.Encode()), caller.AccessKeyID, caller.SecretAccessKey, reg, "cloudformation", time.Now().UTC())
+						chkRR := httptest.NewRecorder()
+						gw.ServeHTTP(chkRR, chkReq)
+						action := "CreateStack"
+						if chkRR.Code == http.StatusOK {
+							action = "UpdateStack"
+						}
+						mf := url.Values{"Action": {action}, "StackName": {stackName}}
+						if tb, ok := aDef.Configuration["TemplateBody"].(string); ok && tb != "" {
+							mf.Set("TemplateBody", tb)
+						}
+						if tu, ok := aDef.Configuration["TemplatePath"].(string); ok && strings.HasPrefix(tu, "s3://") {
+							mf.Set("TemplateURL", tu)
+						}
+						req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(mf.Encode())).WithContext(ctx)
+						req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+						gateway.SignRequestV4(req, []byte(mf.Encode()), caller.AccessKeyID, caller.SecretAccessKey, reg, "cloudformation", time.Now().UTC())
+						rr := httptest.NewRecorder()
+						gw.ServeHTTP(rr, req)
+						if rr.Code >= 400 {
+							aState.LatestExecution = map[string]any{"status": "Failed", "summary": fmt.Sprintf("CloudFormation %s failed (%d)", action, rr.Code)}
+							stageStatus = "Failed"
+							break
+						}
+					}
+				}
+				aState.LatestExecution = map[string]any{"status": "Succeeded", "summary": "CloudFormation stack deployed: " + stackName}
+			case category == "Deploy" && provider == "ECS":
+				s.mu.RLock()
+				gw, sc := s.gw, s.seedCaller
+				s.mu.RUnlock()
+				cluster, _ := aDef.Configuration["ClusterName"].(string)
+				service, _ := aDef.Configuration["ServiceName"].(string)
+				if gw != nil && sc != nil && service != "" {
+					if caller := sc(sid); caller != nil {
+						raw, _ := json.Marshal(map[string]any{"cluster": cluster, "service": service, "forceNewDeployment": true})
+						req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(raw)).WithContext(ctx)
+						req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+						req.Header.Set("X-Amz-Target", "AmazonEC2ContainerServiceV20141113.UpdateService")
+						gateway.SignRequestV4(req, raw, caller.AccessKeyID, caller.SecretAccessKey, reg, "ecs", time.Now().UTC())
+						rr := httptest.NewRecorder()
+						gw.ServeHTTP(rr, req)
+						if rr.Code >= 400 {
+							aState.LatestExecution = map[string]any{"status": "Failed", "summary": fmt.Sprintf("ECS UpdateService failed (%d)", rr.Code)}
+							stageStatus = "Failed"
+							break
+						}
+					}
+				}
+				aState.LatestExecution = map[string]any{"status": "Succeeded", "summary": fmt.Sprintf("Updated ECS service %s/%s", cluster, service)}
 			default:
 				aState.LatestExecution = map[string]any{"status": "Succeeded"}
+			}
+			// Upload real artifact zip to configured S3 artifactStore for every outputArtifact.
+			if stageStatus == "Succeeded" && len(aDef.OutputArtifacts) > 0 && pl.ArtifactStore != nil {
+				if loc, _ := pl.ArtifactStore["location"].(string); loc != "" {
+					s.uploadOutputArtifacts(ctx, sid, reg, loc, pl.Name, exec.PipelineExecutionId, stDef.Name, aDef.Name, aDef.OutputArtifacts)
+				}
 			}
 		}
 		stState.LatestExecution = map[string]any{"pipelineExecutionId": exec.PipelineExecutionId, "status": stageStatus}
@@ -497,4 +589,43 @@ func (s *CodePipelineService) advanceExecution(ctx context.Context, sid, acct, r
 	}
 	exec.Status = "Succeeded"
 	exec.LastUpdateTime = float64(time.Now().UTC().Unix())
+}
+
+func (s *CodePipelineService) uploadOutputArtifacts(ctx context.Context, sid, reg, bucket, pipeline, execID, stage, action string, outputs []map[string]any) {
+	s.mu.RLock()
+	gw, sc := s.gw, s.seedCaller
+	s.mu.RUnlock()
+	if gw == nil || sc == nil {
+		return
+	}
+	caller := sc(sid)
+	if caller == nil {
+		return
+	}
+	for _, out := range outputs {
+		name, _ := out["name"].(string)
+		if name == "" {
+			continue
+		}
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		if w, err := zw.Create("artifact.json"); err == nil {
+			meta, _ := json.Marshal(map[string]string{
+				"pipeline":    pipeline,
+				"executionId": execID,
+				"stage":       stage,
+				"action":      action,
+				"artifact":    name,
+				"createdAt":   time.Now().UTC().Format(time.RFC3339),
+			})
+			_, _ = w.Write(meta)
+		}
+		_ = zw.Close()
+		key := fmt.Sprintf("/%s/%s/%s/%s.zip", url.PathEscape(bucket), url.PathEscape(pipeline), url.PathEscape(execID), url.PathEscape(name))
+		req := httptest.NewRequest(http.MethodPut, key, bytes.NewReader(buf.Bytes())).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/zip")
+		gateway.SignRequestV4(req, buf.Bytes(), caller.AccessKeyID, caller.SecretAccessKey, reg, "s3", time.Now().UTC())
+		rr := httptest.NewRecorder()
+		gw.ServeHTTP(rr, req)
+	}
 }

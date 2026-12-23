@@ -124,11 +124,7 @@ func (r *Reconciler) buildVPCEScript(
 	routesByKey := map[string]vpceRouteJSON{}
 	routeIsInterface := map[string]bool{}
 	vpceIDsByKey := map[string][]string{}
-	gwURL, gwHost, _, upstreamOK := gatewayURLAndHost(r.cfg.GatewayInternalAddr)
-	gwTLSURL := ""
-	if gwHost != "" {
-		gwTLSURL = "https://" + gwHost + ":4567"
-	}
+	gwURL, _, _, upstreamOK := gatewayURLAndHost(r.cfg.GatewayInternalAddr)
 	validRegion := vpc.Region != "" && safeRegionRe.MatchString(vpc.Region)
 
 	sgByID := make(map[string]ec2cp.SecurityGroup, len(sgs))
@@ -150,10 +146,9 @@ func (r *Reconciler) buildVPCEScript(
 		if !upstreamOK || bindIP == "" {
 			return
 		}
+		// Always route Interface & Gateway VPCEs to internalGW (:4568, TrustInternalVPCE: true)
+		// so X-Arena-Source-Vpce and X-Arena-Real-Source-IP are authenticated & preserved.
 		upstream := gwURL
-		if port == 443 && gwTLSURL != "" {
-			upstream = gwTLSURL
-		}
 		key := fmt.Sprintf("%s:%d", bindIP, port)
 		if !slices.Contains(vpceIDsByKey[key], vpceID) {
 			vpceIDsByKey[key] = append(vpceIDsByKey[key], vpceID)

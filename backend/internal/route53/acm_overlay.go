@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -510,8 +511,21 @@ func (h *acmHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p *gatewa
 			_, _ = rand.Read(b[:])
 			certARN = fmt.Sprintf("arn:aws:acm:%s:%s:certificate/%s", reg, acct, hex.EncodeToString(b[:]))
 		}
+		decodePEMOrB64 := func(s string) string {
+			t := strings.TrimSpace(s)
+			if t == "" || strings.HasPrefix(t, "-----BEGIN") {
+				return t
+			}
+			if decoded, err := base64.StdEncoding.DecodeString(t); err == nil && len(decoded) > 0 {
+				return string(decoded)
+			}
+			return t
+		}
+		certPEM := decodePEMOrB64(req.Certificate)
+		keyPEM := decodePEMOrB64(req.PrivateKey)
+		chainPEM := decodePEMOrB64(req.CertificateChain)
 		var domains []string
-		if parsed, err := tls.X509KeyPair([]byte(req.Certificate), []byte(req.PrivateKey)); err == nil && len(parsed.Certificate) > 0 {
+		if parsed, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM)); err == nil && len(parsed.Certificate) > 0 {
 			if leaf, perr := x509.ParseCertificate(parsed.Certificate[0]); perr == nil {
 				if leaf.Subject.CommonName != "" {
 					domains = append(domains, leaf.Subject.CommonName)
@@ -520,7 +534,7 @@ func (h *acmHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p *gatewa
 			}
 		}
 		h.s.recordCertPEM(sid, acct, certARN, domains, acmCertPEM{
-			CertPEM: req.Certificate, ChainPEM: req.CertificateChain, PrivateKeyPEM: req.PrivateKey,
+			CertPEM: certPEM, ChainPEM: chainPEM, PrivateKeyPEM: keyPEM,
 		})
 		writeACMJSON(w, http.StatusOK, map[string]any{"CertificateArn": certARN})
 		return true

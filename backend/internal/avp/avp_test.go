@@ -121,3 +121,35 @@ func TestAVPCedarEvaluatorForbidTemplateAndBatch(t *testing.T) {
 		}
 	}
 }
+
+func TestAVPCedarGoAdvancedOperators(t *testing.T) {
+	out := Evaluate([]PolicyItem{
+		{PolicyID: "p1", Statement: `permit(principal, action == Action::"read", resource) when { resource.name like "report-*" && context.ip.isInRange(ip("10.0.0.0/8")) };`},
+		{PolicyID: "p2", Statement: `forbid(principal, action, resource) unless { context has "ip" };`},
+	}, EvalInput{
+		Principal: EntityRef{EntityType: "User", EntityID: "ana"},
+		Action:    ActionRef{ActionType: "Action", ActionID: "read"},
+		Resource:  EntityRef{EntityType: "File", EntityID: "f1"},
+		Context:   map[string]any{"ip": map[string]any{"ipaddr": "10.2.3.4"}},
+		Entities: map[string]EntityRecord{
+			"File::f1": {Identifier: EntityRef{EntityType: "File", EntityID: "f1"}, Attrs: map[string]any{"name": "report-q4"}},
+		},
+	})
+	if out.Decision != "ALLOW" {
+		t.Fatalf("expected ALLOW from cedar-go like+isInRange+has, got %+v", out)
+	}
+	denied := Evaluate([]PolicyItem{
+		{PolicyID: "p1", Statement: `permit(principal, action == Action::"read", resource) when { resource.name like "report-*" && context.ip.isInRange(ip("10.0.0.0/8")) };`},
+	}, EvalInput{
+		Principal: EntityRef{EntityType: "User", EntityID: "ana"},
+		Action:    ActionRef{ActionType: "Action", ActionID: "read"},
+		Resource:  EntityRef{EntityType: "File", EntityID: "f1"},
+		Context:   map[string]any{"ip": map[string]any{"ipaddr": "192.168.1.5"}},
+		Entities: map[string]EntityRecord{
+			"File::f1": {Identifier: EntityRef{EntityType: "File", EntityID: "f1"}, Attrs: map[string]any{"name": "report-q4"}},
+		},
+	})
+	if denied.Decision != "DENY" {
+		t.Fatalf("expected DENY outside 10.0.0.0/8, got %+v", denied)
+	}
+}

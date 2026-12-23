@@ -42,7 +42,6 @@ import { ReachabilityAnalyzerPanel } from "../components/ReachabilityAnalyzerPan
 import { VpnConnectionsPanel } from "../components/VpnConnectionsPanel";
 import { VpcResourceMap } from "../components/VpcResourceMap";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 function VpcContentTypeMarker({ type }: { type: "default" | "table" }) {
   useLayoutContentType(type);
@@ -2164,7 +2163,7 @@ export function VPCPage() {
             info={<AwsInfoLink service="vpc" view="dashboard" />}
             actions={<Button iconName="refresh" onClick={() => refetch()}>Refresh</Button>}
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="vpc" size="md" /><span>VPC Dashboard</span></span>
+            VPC Dashboard
           </Header>
           <Container header={<Header variant="h2">Resources by region ({activeRegion})</Header>}>
             <ColumnLayout columns={4} variant="text-grid">

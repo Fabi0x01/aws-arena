@@ -655,7 +655,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
             </SpaceBetween>
           }
         >
-          <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>{activeFnName}</span></span>
+          {activeFnName}
         </Header>
 
         {/* AWS-style Function overview with visual architecture diagram */}
@@ -1506,7 +1506,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
             info={<AwsInfoLink service="lambda" view="dashboard" />}
             actions={<Button variant="primary" onClick={() => setCreateOpen(true)}>Create function</Button>}
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Lambda Dashboard</span></span>
+            Lambda Dashboard
           </Header>
           <Container>
             <ColumnLayout columns={3} variant="text-grid">
@@ -1535,7 +1535,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                   </SpaceBetween>
                 }
               >
-                <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Layers</span></span>
+                Layers
               </Header>
             }
           />
@@ -1604,7 +1604,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Event source mappings</span></span>
+              Event source mappings
             </Header>
           }
         />
@@ -1639,7 +1639,7 @@ export function LambdaPage({ manifest: _manifest }: { manifest?: CapabilityManif
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="lambda" size="md" /><span>Functions</span></span>
+              Functions
             </Header>
           }
         />

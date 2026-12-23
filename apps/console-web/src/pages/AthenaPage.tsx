@@ -29,6 +29,7 @@ import {
 import { awsJson, extractXmlAll } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
+  AwsConfirmDeleteModal,
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
@@ -36,7 +37,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 function stateType(state?: string): "success" | "error" | "in-progress" | "pending" {
   if (state === "SUCCEEDED") return "success";
@@ -99,6 +99,12 @@ export function AthenaPage() {
   const [wgName, setWgName] = useState("");
   const [wgOut, setWgOut] = useState("");
   const [busy, setBusy] = useState(false);
+  const [confirmDel, setConfirmDel] = useState<{
+    title: string;
+    resourceType: string;
+    name: string;
+    run: () => Promise<void>;
+  } | null>(null);
 
   // History SplitPanel
   const [selectedExecId, setSelectedExecId] = useState<string | null>(null);
@@ -126,7 +132,7 @@ export function AthenaPage() {
         cell: (n) => (
           <SpaceBetween direction="horizontal" size="xs">
             <Button variant="inline-link" onClick={() => { setSql(n.QueryString); if (n.Database) setDatabase(n.Database); if (n.WorkGroup) setWorkGroup(n.WorkGroup); navigate("athena", "editor"); }}>Open in editor</Button>
-            <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteNamedQuery(n)}>Delete</Button>
+            <Button variant="inline-link" disabled={busy} onClick={() => setConfirmDel({ title: "Delete saved query", resourceType: "saved query", name: n.Name, run: () => handleDeleteNamedQuery(n) })}>Delete</Button>
           </SpaceBetween>
         ),
       },
@@ -168,7 +174,7 @@ export function AthenaPage() {
           w.Name === "primary" ? (
             "—"
           ) : (
-            <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteWG(w)}>
+            <Button variant="inline-link" disabled={busy} onClick={() => setConfirmDel({ title: "Delete workgroup", resourceType: "workgroup", name: w.Name, run: () => handleDeleteWG(w) })}>
               Delete
             </Button>
           ),
@@ -414,13 +420,10 @@ export function AthenaPage() {
     <SpaceBetween size="l">
       <Header
         variant="h1"
-        description="Interactive SQL queries backed by Glue Catalog, DuckDB S3 Engine, and S3"
+        description="Interactive SQL queries backed by AWS Glue Data Catalog and Amazon S3"
         actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
       >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-          <ServiceIcon id="athena" size="md" />
-          Amazon Athena
-        </span>
+        Amazon Athena
       </Header>
 
       {q.data?.truncated && <Alert type="warning">Results were truncated.</Alert>}
@@ -693,6 +696,20 @@ export function AthenaPage() {
           </FormField>
         </SpaceBetween>
       </Modal>
+      <AwsConfirmDeleteModal
+        visible={confirmDel !== null}
+        title={confirmDel?.title ?? "Delete resource"}
+        resourceType={confirmDel?.resourceType ?? "resource"}
+        resourceNames={confirmDel ? [confirmDel.name] : []}
+        loading={busy}
+        onDismiss={() => setConfirmDel(null)}
+        onConfirm={() => {
+          if (!confirmDel) return;
+          const fn = confirmDel.run;
+          setConfirmDel(null);
+          void fn();
+        }}
+      />
     </SpaceBetween>
   );
 }

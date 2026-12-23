@@ -24,7 +24,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { BillingCurView, BillingPricingView } from "./billing/BillingCurPricingViews";
 
 interface CostGroup {
@@ -426,10 +425,7 @@ export function BillingPage() {
             description="Estimated cost analytics, budgets, and Free Tier usage (global — us-east-1)."
             actions={<Button iconName="refresh" onClick={() => qc.invalidateQueries({ queryKey: ["billing"] })}>Refresh</Button>}
           >
-            <SpaceBetween direction="horizontal" size="xs">
-              <ServiceIcon id="billing" size="sm" />
-              <span>Cost Explorer</span>
-            </SpaceBetween>
+            Cost Explorer
           </Header>
           <Container>
             <KeyValuePairs
@@ -545,10 +541,7 @@ export function BillingPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs">
-                <ServiceIcon id="billing" size="sm" />
-                <span>AWS Budgets</span>
-              </SpaceBetween>
+              AWS Budgets
             </Header>
           }
         />
@@ -566,10 +559,7 @@ export function BillingPage() {
               description="Estimated cost analytics, budgets, and Free Tier usage (global — us-east-1)."
               actions={<Button iconName="refresh" onClick={() => qc.invalidateQueries({ queryKey: ["billing"] })}>Refresh</Button>}
             >
-              <SpaceBetween direction="horizontal" size="xs">
-                <ServiceIcon id="billing" size="sm" />
-                <span>Free Tier Usage</span>
-              </SpaceBetween>
+              Free Tier Usage
             </Header>
           }
         />

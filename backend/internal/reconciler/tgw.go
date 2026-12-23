@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/netip"
 	"sort"
@@ -575,19 +576,61 @@ func (r *Reconciler) reconcileTGWPeerings(
 		if pa.State != "available" {
 			continue
 		}
-		peerNet := fmt.Sprintf("aws-arena-tgw-%s-%s", sessionID, pa.RequesterTGWID)
-		_, _ = r.docker.EnsureNetwork(ctx, peerNet, "", true, labels)
-		for _, vpcID := range attByTGW[pa.AccepterTGWID] {
-			router := fmt.Sprintf("aws-arena-router-%s-%s", sessionID, vpcID)
-			_ = r.docker.ConnectNetwork(ctx, peerNet, router, "")
+		// Deterministic /24 subnet in 100.65.x.0/24 per peering attachment so both TGW sides share L3 reachability.
+		sum := sha256.Sum256([]byte(sessionID + "|" + pa.ID))
+		octet := int(sum[0])
+		if octet == 0 {
+			octet = 1
 		}
+		peerCIDR := fmt.Sprintf("100.65.%d.0/24", octet)
+		peerNet := fmt.Sprintf("aws-arena-tgw-peer-%s-%s", sessionID, pa.ID)
+		_, _ = r.docker.EnsureNetwork(ctx, peerNet, peerCIDR, true, labels)
+
+		reqVPCs := append([]string(nil), attByTGW[pa.RequesterTGWID]...)
+		accVPCs := append([]string(nil), attByTGW[pa.AccepterTGWID]...)
+		sort.Strings(reqVPCs)
+		sort.Strings(accVPCs)
+
+		peerIPByVPC := map[string]string{}
+		nextHost := 10
+		for _, vpcID := range reqVPCs {
+			ip := fmt.Sprintf("100.65.%d.%d", octet, nextHost)
+			nextHost++
+			peerIPByVPC[vpcID] = ip
+			_ = r.docker.ConnectNetwork(ctx, peerNet, fmt.Sprintf("aws-arena-router-%s-%s", sessionID, vpcID), ip)
+		}
+		for _, vpcID := range accVPCs {
+			ip := fmt.Sprintf("100.65.%d.%d", octet, nextHost)
+			nextHost++
+			peerIPByVPC[vpcID] = ip
+			_ = r.docker.ConnectNetwork(ctx, peerNet, fmt.Sprintf("aws-arena-router-%s-%s", sessionID, vpcID), ip)
+		}
+
+		// Install explicit ip route replace <cidr> via <remoteRouterIP> for active static routes targeting this peering attachment.
 		for _, rt := range tgwRTBs {
 			for _, sr := range rt.StaticRoutes {
-				if sr.AttachmentID == pa.ID && sr.State == "active" && ec2cp.ValidateCIDR(sr.DestinationCidrBlock) == nil {
-					for _, vpcID := range attByTGW[rt.TransitGatewayID] {
-						router := fmt.Sprintf("aws-arena-router-%s-%s", sessionID, vpcID)
-						_, _, _, _ = r.docker.Exec(ctx, router, []string{"bash", "-c", fmt.Sprintf("ip route show %s >/dev/null 2>&1 || true", sr.DestinationCidrBlock)})
-					}
+				if sr.AttachmentID != pa.ID || sr.State != "active" || ec2cp.ValidateCIDR(sr.DestinationCidrBlock) != nil {
+					continue
+				}
+				var localVPCs, remoteVPCs []string
+				switch rt.TransitGatewayID {
+				case pa.RequesterTGWID:
+					localVPCs, remoteVPCs = reqVPCs, accVPCs
+				case pa.AccepterTGWID:
+					localVPCs, remoteVPCs = accVPCs, reqVPCs
+				default:
+					continue
+				}
+				if len(remoteVPCs) == 0 {
+					continue
+				}
+				nextHop := peerIPByVPC[remoteVPCs[0]]
+				if nextHop == "" {
+					continue
+				}
+				for _, vpcID := range localVPCs {
+					router := fmt.Sprintf("aws-arena-router-%s-%s", sessionID, vpcID)
+					_, _, _, _ = r.docker.Exec(ctx, router, []string{"bash", "-c", fmt.Sprintf("ip route replace %s via %s", sr.DestinationCidrBlock, nextHop)})
 				}
 			}
 		}

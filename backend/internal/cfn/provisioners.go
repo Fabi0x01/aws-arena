@@ -981,6 +981,150 @@ func (s *Service) createResource(ctx context.Context, caller *sts.CallerIdentity
 			return "", nil, fmt.Errorf("ChangeResourceRecordSets: code=%d err=%v body=%s", code, err, string(body))
 		}
 		return rName, map[string]any{}, nil
+	case "AWS::S3::BucketPolicy":
+		bucket := strProp(props, "Bucket")
+		polDoc := jsonProp(props, "PolicyDocument")
+		code, body, err := s.callGW(ctx, caller, reg, "s3", http.MethodPut, "/"+url.PathEscape(bucket)+"?policy", map[string]string{"Content-Type": "application/json"}, []byte(polDoc))
+		if err != nil || code >= 400 {
+			return "", nil, fmt.Errorf("PutBucketPolicy: code=%d err=%v body=%s", code, err, string(body))
+		}
+		return bucket + "-policy", map[string]any{"Bucket": bucket}, nil
+
+	case "AWS::RDS::DBInstance":
+		dbID := genName("DBInstanceIdentifier")
+		f := url.Values{
+			"Action":               {"CreateDBInstance"},
+			"Version":              {"2014-10-31"},
+			"DBInstanceIdentifier": {dbID},
+			"Engine":               {firstNonEmpty(strProp(props, "Engine"), "postgres")},
+			"DBInstanceClass":      {firstNonEmpty(strProp(props, "DBInstanceClass"), "db.t3.micro")},
+			"MasterUsername":       {firstNonEmpty(strProp(props, "MasterUsername"), "admin")},
+			"MasterUserPassword":   {firstNonEmpty(strProp(props, "MasterUserPassword"), "ArenaPass123!")},
+		}
+		if dn := strProp(props, "DBName"); dn != "" {
+			f.Set("DBName", dn)
+		}
+		code, body, err := s.callGW(ctx, caller, reg, "rds", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+		if err != nil || code >= 400 {
+			return "", nil, fmt.Errorf("CreateDBInstance: code=%d err=%v body=%s", code, err, string(body))
+		}
+		return dbID, map[string]any{"Arn": fmt.Sprintf("arn:aws:rds:%s:%s:db:%s", reg, acct, dbID), "Endpoint.Address": dbID + ".rds.local"}, nil
+
+	case "AWS::RDS::DBCluster":
+		clID := genName("DBClusterIdentifier")
+		f := url.Values{
+			"Action":              {"CreateDBCluster"},
+			"Version":             {"2014-10-31"},
+			"DBClusterIdentifier": {clID},
+			"Engine":              {firstNonEmpty(strProp(props, "Engine"), "aurora-postgresql")},
+			"MasterUsername":      {firstNonEmpty(strProp(props, "MasterUsername"), "admin")},
+			"MasterUserPassword":  {firstNonEmpty(strProp(props, "MasterUserPassword"), "ArenaPass123!")},
+		}
+		code, body, err := s.callGW(ctx, caller, reg, "rds", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+		if err != nil || code >= 400 {
+			return "", nil, fmt.Errorf("CreateDBCluster: code=%d err=%v body=%s", code, err, string(body))
+		}
+		return clID, map[string]any{"Arn": fmt.Sprintf("arn:aws:rds:%s:%s:cluster:%s", reg, acct, clID)}, nil
+
+	case "AWS::ElastiCache::CacheCluster":
+		cid := genName("ClusterId")
+		f := url.Values{
+			"Action":          {"CreateCacheCluster"},
+			"Version":         {"2015-02-02"},
+			"CacheClusterId":  {cid},
+			"Engine":          {firstNonEmpty(strProp(props, "Engine"), "redis")},
+			"CacheNodeType":   {firstNonEmpty(strProp(props, "CacheNodeType"), "cache.t3.micro")},
+			"NumCacheNodes":   {firstNonEmpty(strProp(props, "NumCacheNodes"), "1")},
+		}
+		code, body, err := s.callGW(ctx, caller, reg, "elasticache", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+		if err != nil || code >= 400 {
+			return "", nil, fmt.Errorf("CreateCacheCluster: code=%d err=%v body=%s", code, err, string(body))
+		}
+		return cid, map[string]any{"Arn": fmt.Sprintf("arn:aws:elasticache:%s:%s:cluster:%s", reg, acct, cid)}, nil
+
+	case "AWS::AutoScaling::AutoScalingGroup":
+		name := genName("AutoScalingGroupName")
+		f := url.Values{
+			"Action":               {"CreateAutoScalingGroup"},
+			"Version":              {"2011-01-01"},
+			"AutoScalingGroupName": {name},
+			"MinSize":              {firstNonEmpty(strProp(props, "MinSize"), "1")},
+			"MaxSize":              {firstNonEmpty(strProp(props, "MaxSize"), "1")},
+			"DesiredCapacity":      {firstNonEmpty(strProp(props, "DesiredCapacity"), strProp(props, "MinSize"), "1")},
+		}
+		if lt, ok := props["LaunchTemplate"].(map[string]any); ok {
+			if id := strProp(lt, "LaunchTemplateId"); id != "" {
+				f.Set("LaunchTemplate.LaunchTemplateId", id)
+			}
+			if v := strProp(lt, "Version"); v != "" {
+				f.Set("LaunchTemplate.Version", v)
+			}
+		}
+		if subs, ok := props["VPCZoneIdentifier"].(string); ok && subs != "" {
+			f.Set("VPCZoneIdentifier", subs)
+		}
+		code, body, err := s.callGW(ctx, caller, reg, "autoscaling", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+		if err != nil || code >= 400 {
+			return "", nil, fmt.Errorf("CreateAutoScalingGroup: code=%d err=%v body=%s", code, err, string(body))
+		}
+		return name, map[string]any{"Arn": fmt.Sprintf("arn:aws:autoscaling:%s:%s:autoScalingGroup::autoScalingGroupName/%s", reg, acct, name)}, nil
+
+	case "AWS::EKS::Cluster":
+		name := genName("Name")
+		payload := map[string]any{
+			"name":    name,
+			"roleArn": strProp(props, "RoleArn"),
+			"version": firstNonEmpty(strProp(props, "Version"), "1.30"),
+		}
+		if vpcCfg, ok := props["ResourcesVpcConfig"]; ok {
+			payload["resourcesVpcConfig"] = vpcCfg
+		}
+		raw, _ := json.Marshal(payload)
+		code, body, err := s.callGW(ctx, caller, reg, "eks", http.MethodPost, "/clusters", map[string]string{"Content-Type": "application/json"}, raw)
+		if err != nil || code >= 400 {
+			return "", nil, fmt.Errorf("CreateCluster: code=%d err=%v body=%s", code, err, string(body))
+		}
+		var resp struct {
+			Cluster struct {
+				Arn      string `json:"arn"`
+				Endpoint string `json:"endpoint"`
+			} `json:"cluster"`
+		}
+		_ = json.Unmarshal(body, &resp)
+		if resp.Cluster.Arn == "" {
+			resp.Cluster.Arn = fmt.Sprintf("arn:aws:eks:%s:%s:cluster/%s", reg, acct, name)
+		}
+		return name, map[string]any{"Arn": resp.Cluster.Arn, "Endpoint": resp.Cluster.Endpoint}, nil
+
+	case "AWS::WAFv2::WebACL":
+		name := genName("Name")
+		scope := firstNonEmpty(strProp(props, "Scope"), "REGIONAL")
+		payload := map[string]any{
+			"Name":             name,
+			"Scope":            scope,
+			"DefaultAction":    props["DefaultAction"],
+			"Rules":            props["Rules"],
+			"VisibilityConfig": props["VisibilityConfig"],
+		}
+		if payload["DefaultAction"] == nil {
+			payload["DefaultAction"] = map[string]any{"Allow": map[string]any{}}
+		}
+		raw, _ := json.Marshal(payload)
+		code, body, err := s.callGW(ctx, caller, reg, "wafv2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "AWSWAF_20190729.CreateWebACL"}, raw)
+		if err != nil || code >= 400 {
+			return "", nil, fmt.Errorf("CreateWebACL: code=%d err=%v body=%s", code, err, string(body))
+		}
+		var resp struct {
+			Summary struct {
+				ARN string `json:"ARN"`
+				ID  string `json:"Id"`
+			} `json:"Summary"`
+		}
+		_ = json.Unmarshal(body, &resp)
+		if resp.Summary.ARN == "" {
+			resp.Summary.ARN = fmt.Sprintf("arn:aws:wafv2:%s:%s:regional/webacl/%s/%s", reg, acct, name, shortID())
+		}
+		return resp.Summary.ARN, map[string]any{"Arn": resp.Summary.ARN, "Id": resp.Summary.ID}, nil
 	}
 
 	// Custom::* resources invoke ServiceToken Lambda.
@@ -1043,10 +1187,37 @@ func (s *Service) deleteResource(ctx context.Context, caller *sts.CallerIdentity
 	case "AWS::IAM::ManagedPolicy":
 		f := url.Values{"Action": {"DeletePolicy"}, "PolicyArn": {phys}}
 		_, _, _ = s.callGW(ctx, caller, "us-east-1", "iam", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::IAM::Policy":
+		if role := strProp(res.Props, "Roles"); role != "" {
+			f := url.Values{"Action": {"DeleteRolePolicy"}, "RoleName": {role}, "PolicyName": {phys}}
+			_, _, _ = s.callGW(ctx, caller, "us-east-1", "iam", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+		}
+	case "AWS::IAM::InstanceProfile":
+		f := url.Values{"Action": {"DeleteInstanceProfile"}, "InstanceProfileName": {phys}}
+		_, _, _ = s.callGW(ctx, caller, "us-east-1", "iam", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::SNS::Subscription":
+		f := url.Values{"Action": {"Unsubscribe"}, "SubscriptionArn": {phys}}
+		_, _, _ = s.callGW(ctx, caller, reg, "sns", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
 	case "AWS::Lambda::Function":
 		_, _, _ = s.callGW(ctx, caller, reg, "lambda", http.MethodDelete, "/2015-03-31/functions/"+url.PathEscape(phys), nil, nil)
+	case "AWS::Lambda::Permission":
+		if fn := strProp(res.Props, "FunctionName"); fn != "" {
+			_, _, _ = s.callGW(ctx, caller, reg, "lambda", http.MethodDelete, "/2015-03-31/functions/"+url.PathEscape(fn)+"/policy/"+url.PathEscape(phys), nil, nil)
+		}
 	case "AWS::Lambda::EventSourceMapping":
 		_, _, _ = s.callGW(ctx, caller, reg, "lambda", http.MethodDelete, "/2015-03-31/event-source-mappings/"+url.PathEscape(phys), nil, nil)
+	case "AWS::ApiGateway::RestApi":
+		_, _, _ = s.callGW(ctx, caller, reg, "apigateway", http.MethodDelete, "/restapis/"+url.PathEscape(phys), nil, nil)
+	case "AWS::ApiGateway::Stage":
+		if apiID := strProp(res.Props, "RestApiId"); apiID != "" {
+			_, _, _ = s.callGW(ctx, caller, reg, "apigateway", http.MethodDelete, "/restapis/"+url.PathEscape(apiID)+"/stages/"+url.PathEscape(phys), nil, nil)
+		}
+	case "AWS::ApiGatewayV2::Api":
+		_, _, _ = s.callGW(ctx, caller, reg, "apigateway", http.MethodDelete, "/v2/apis/"+url.PathEscape(phys), nil, nil)
+	case "AWS::ApiGatewayV2::Stage":
+		if apiID := strProp(res.Props, "ApiId"); apiID != "" {
+			_, _, _ = s.callGW(ctx, caller, reg, "apigateway", http.MethodDelete, "/v2/apis/"+url.PathEscape(apiID)+"/stages/"+url.PathEscape(phys), nil, nil)
+		}
 	case "AWS::Events::Rule":
 		raw, _ := json.Marshal(map[string]any{"Name": phys, "Force": true})
 		_, _, _ = s.callGW(ctx, caller, reg, "events", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "AWSEvents.DeleteRule"}, raw)
@@ -1062,6 +1233,9 @@ func (s *Service) deleteResource(ctx context.Context, caller *sts.CallerIdentity
 	case "AWS::SecretsManager::Secret":
 		raw, _ := json.Marshal(map[string]any{"SecretId": phys, "ForceDeleteWithoutRecovery": true})
 		_, _, _ = s.callGW(ctx, caller, reg, "secretsmanager", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "secretsmanager.DeleteSecret"}, raw)
+	case "AWS::KMS::Key":
+		raw, _ := json.Marshal(map[string]any{"KeyId": phys, "PendingWindowInDays": 7})
+		_, _, _ = s.callGW(ctx, caller, reg, "kms", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "TrentService.ScheduleKeyDeletion"}, raw)
 	case "AWS::CloudWatch::Alarm":
 		raw, _ := json.Marshal(map[string]any{"AlarmNames": []string{phys}})
 		_, _, _ = s.callGW(ctx, caller, reg, "monitoring", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "GraniteServiceVersion20100801.DeleteAlarms", "X-Amzn-Query-Mode": "true"}, raw)
@@ -1071,13 +1245,285 @@ func (s *Service) deleteResource(ctx context.Context, caller *sts.CallerIdentity
 	case "AWS::EC2::Subnet":
 		f := url.Values{"Action": {"DeleteSubnet"}, "Version": {"2016-11-15"}, "SubnetId": {phys}}
 		_, _, _ = s.callGW(ctx, caller, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::EC2::InternetGateway":
+		f := url.Values{"Action": {"DeleteInternetGateway"}, "Version": {"2016-11-15"}, "InternetGatewayId": {phys}}
+		_, _, _ = s.callGW(ctx, caller, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::EC2::VPCGatewayAttachment":
+		vpcID := strProp(res.Props, "VpcId")
+		igwID := strProp(res.Props, "InternetGatewayId")
+		if vpcID != "" && igwID != "" {
+			f := url.Values{"Action": {"DetachInternetGateway"}, "Version": {"2016-11-15"}, "VpcId": {vpcID}, "InternetGatewayId": {igwID}}
+			_, _, _ = s.callGW(ctx, caller, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+		}
+	case "AWS::EC2::RouteTable":
+		f := url.Values{"Action": {"DeleteRouteTable"}, "Version": {"2016-11-15"}, "RouteTableId": {phys}}
+		_, _, _ = s.callGW(ctx, caller, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::EC2::Route":
+		rtbID := strProp(res.Props, "RouteTableId")
+		dst := strProp(res.Props, "DestinationCidrBlock")
+		if rtbID != "" && dst != "" {
+			f := url.Values{"Action": {"DeleteRoute"}, "Version": {"2016-11-15"}, "RouteTableId": {rtbID}, "DestinationCidrBlock": {dst}}
+			_, _, _ = s.callGW(ctx, caller, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+		}
+	case "AWS::EC2::SubnetRouteTableAssociation":
+		f := url.Values{"Action": {"DisassociateRouteTable"}, "Version": {"2016-11-15"}, "AssociationId": {phys}}
+		_, _, _ = s.callGW(ctx, caller, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
 	case "AWS::EC2::SecurityGroup":
 		f := url.Values{"Action": {"DeleteSecurityGroup"}, "Version": {"2016-11-15"}, "GroupId": {phys}}
+		_, _, _ = s.callGW(ctx, caller, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::EC2::Volume":
+		f := url.Values{"Action": {"DeleteVolume"}, "Version": {"2016-11-15"}, "VolumeId": {phys}}
 		_, _, _ = s.callGW(ctx, caller, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
 	case "AWS::EC2::Instance":
 		f := url.Values{"Action": {"TerminateInstances"}, "Version": {"2016-11-15"}, "InstanceId.1": {phys}}
 		_, _, _ = s.callGW(ctx, caller, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::ECR::Repository":
+		raw, _ := json.Marshal(map[string]any{"repositoryName": phys, "force": true})
+		_, _, _ = s.callGW(ctx, caller, reg, "ecr", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "AmazonEC2ContainerRegistry_V20150921.DeleteRepository"}, raw)
+	case "AWS::ECS::Cluster":
+		raw, _ := json.Marshal(map[string]string{"cluster": phys})
+		_, _, _ = s.callGW(ctx, caller, reg, "ecs", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "AmazonEC2ContainerServiceV20141113.DeleteCluster"}, raw)
+	case "AWS::ECS::TaskDefinition":
+		raw, _ := json.Marshal(map[string]string{"taskDefinition": phys})
+		_, _, _ = s.callGW(ctx, caller, reg, "ecs", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "AmazonEC2ContainerServiceV20141113.DeregisterTaskDefinition"}, raw)
+	case "AWS::ECS::Service":
+		cluster := firstNonEmpty(strProp(res.Props, "Cluster"), "default")
+		raw, _ := json.Marshal(map[string]any{"cluster": cluster, "service": phys, "force": true})
+		_, _, _ = s.callGW(ctx, caller, reg, "ecs", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "AmazonEC2ContainerServiceV20141113.DeleteService"}, raw)
+	case "AWS::ElasticLoadBalancingV2::LoadBalancer":
+		f := url.Values{"Action": {"DeleteLoadBalancer"}, "Version": {"2015-12-01"}, "LoadBalancerArn": {phys}}
+		_, _, _ = s.callGW(ctx, caller, reg, "elasticloadbalancing", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::ElasticLoadBalancingV2::TargetGroup":
+		f := url.Values{"Action": {"DeleteTargetGroup"}, "Version": {"2015-12-01"}, "TargetGroupArn": {phys}}
+		_, _, _ = s.callGW(ctx, caller, reg, "elasticloadbalancing", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::ElasticLoadBalancingV2::Listener":
+		f := url.Values{"Action": {"DeleteListener"}, "Version": {"2015-12-01"}, "ListenerArn": {phys}}
+		_, _, _ = s.callGW(ctx, caller, reg, "elasticloadbalancing", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::Route53::HostedZone":
+		_, _, _ = s.callGW(ctx, caller, "us-east-1", "route53", http.MethodDelete, "/2013-04-01/hostedzone/"+url.PathEscape(phys), nil, nil)
+	case "AWS::S3::BucketPolicy":
+		if bucket := strProp(res.Props, "Bucket"); bucket != "" {
+			_, _, _ = s.callGW(ctx, caller, reg, "s3", http.MethodDelete, "/"+url.PathEscape(bucket)+"?policy", nil, nil)
+		}
+	case "AWS::RDS::DBInstance":
+		f := url.Values{"Action": {"DeleteDBInstance"}, "Version": {"2014-10-31"}, "DBInstanceIdentifier": {phys}, "SkipFinalSnapshot": {"true"}}
+		_, _, _ = s.callGW(ctx, caller, reg, "rds", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::RDS::DBCluster":
+		f := url.Values{"Action": {"DeleteDBCluster"}, "Version": {"2014-10-31"}, "DBClusterIdentifier": {phys}, "SkipFinalSnapshot": {"true"}}
+		_, _, _ = s.callGW(ctx, caller, reg, "rds", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::ElastiCache::CacheCluster":
+		f := url.Values{"Action": {"DeleteCacheCluster"}, "Version": {"2015-02-02"}, "CacheClusterId": {phys}}
+		_, _, _ = s.callGW(ctx, caller, reg, "elasticache", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::AutoScaling::AutoScalingGroup":
+		f := url.Values{"Action": {"DeleteAutoScalingGroup"}, "Version": {"2011-01-01"}, "AutoScalingGroupName": {phys}, "ForceDelete": {"true"}}
+		_, _, _ = s.callGW(ctx, caller, reg, "autoscaling", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+	case "AWS::EKS::Cluster":
+		_, _, _ = s.callGW(ctx, caller, reg, "eks", http.MethodDelete, "/clusters/"+url.PathEscape(phys), nil, nil)
+	case "AWS::WAFv2::WebACL":
+		name := strProp(res.Props, "Name")
+		scope := firstNonEmpty(strProp(res.Props, "Scope"), "REGIONAL")
+		id := ""
+		if res.Attrs != nil {
+			id = strProp(res.Attrs, "Id")
+		}
+		if name != "" && id != "" {
+			raw, _ := json.Marshal(map[string]string{"Name": name, "Scope": scope, "Id": id, "LockToken": "cfn-delete"})
+			_, _, _ = s.callGW(ctx, caller, reg, "wafv2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "AWSWAF_20190729.DeleteWebACL"}, raw)
+		}
 	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (s *Service) updateResource(ctx context.Context, caller *sts.CallerIdentity, reg, stackName, logicalID string, existing *StackResource, resType string, props map[string]any) (string, map[string]any, error) {
+	if s.customProvisioner != nil {
+		return s.customProvisioner(ctx, caller, reg, stackName, logicalID, resType, props)
+	}
+	phys := existing.PhysicalResourceId
+	switch resType {
+	case "AWS::SSM::Parameter":
+		raw, _ := json.Marshal(map[string]any{
+			"Name":      phys,
+			"Value":     strProp(props, "Value"),
+			"Type":      firstNonEmpty(strProp(props, "Type"), "String"),
+			"Overwrite": true,
+		})
+		code, body, err := s.callGW(ctx, caller, reg, "ssm", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "AmazonSSM.PutParameter"}, raw)
+		if err != nil || code >= 400 {
+			return "", nil, fmt.Errorf("PutParameter overwrite: code=%d err=%v body=%s", code, err, string(body))
+		}
+		return phys, existing.Attrs, nil
+	case "AWS::S3::BucketPolicy":
+		return s.createResource(ctx, caller, reg, stackName, logicalID, resType, props)
+	case "AWS::IAM::Role":
+		if desc := strProp(props, "Description"); desc != "" {
+			f := url.Values{"Action": {"UpdateRoleDescription"}, "RoleName": {phys}, "Description": {desc}}
+			_, _, _ = s.callGW(ctx, caller, "us-east-1", "iam", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+		}
+		return phys, existing.Attrs, nil
+	case "AWS::Lambda::Function":
+		cfg := map[string]any{"FunctionName": phys}
+		if mem := props["MemorySize"]; mem != nil {
+			cfg["MemorySize"] = mem
+		}
+		if to := props["Timeout"]; to != nil {
+			cfg["Timeout"] = to
+		}
+		if desc := strProp(props, "Description"); desc != "" {
+			cfg["Description"] = desc
+		}
+		raw, _ := json.Marshal(cfg)
+		code, body, err := s.callGW(ctx, caller, reg, "lambda", http.MethodPut, "/2015-03-31/functions/"+url.PathEscape(phys)+"/configuration", map[string]string{"Content-Type": "application/json"}, raw)
+		if err != nil || code >= 400 {
+			return "", nil, fmt.Errorf("UpdateFunctionConfiguration: code=%d err=%v body=%s", code, err, string(body))
+		}
+		return phys, existing.Attrs, nil
+	default:
+		s.deleteResource(ctx, caller, reg, existing)
+		return s.createResource(ctx, caller, reg, stackName, logicalID, resType, props)
+	}
+}
+
+// probeResourceDrift checks live service state via gateway for core CFN types.
+// Returns ("", "") if probing is unavailable or unsupported for the type.
+func (s *Service) probeResourceDrift(ctx context.Context, caller *sts.CallerIdentity, reg string, res *StackResource) (string, string) {
+	if s.gw == nil || caller == nil || res == nil || res.PhysicalResourceId == "" {
+		return "", ""
+	}
+	phys := res.PhysicalResourceId
+	switch res.ResourceType {
+	case "AWS::S3::Bucket":
+		code, _, err := s.callGW(ctx, caller, reg, "s3", http.MethodHead, "/"+url.PathEscape(phys), nil, nil)
+		if err == nil && code == http.StatusNotFound {
+			return "DELETED", "{}"
+		}
+		if err == nil && code < 400 {
+			return "IN_SYNC", ""
+		}
+	case "AWS::DynamoDB::Table":
+		raw, _ := json.Marshal(map[string]string{"TableName": phys})
+		code, body, err := s.callGW(ctx, caller, reg, "dynamodb", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "DynamoDB_20120810.DescribeTable"}, raw)
+		if err == nil && (code == http.StatusNotFound || strings.Contains(string(body), "ResourceNotFoundException")) {
+			return "DELETED", "{}"
+		}
+		if err == nil && code < 400 {
+			return "IN_SYNC", ""
+		}
+	case "AWS::SQS::Queue":
+		raw, _ := json.Marshal(map[string]any{"QueueUrl": phys, "AttributeNames": []string{"All"}})
+		code, body, err := s.callGW(ctx, caller, reg, "sqs", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "AmazonSQS.GetQueueAttributes"}, raw)
+		if err == nil && (code == http.StatusNotFound || strings.Contains(string(body), "NonExistentQueue")) {
+			return "DELETED", "{}"
+		}
+		if err == nil && code < 400 {
+			return "IN_SYNC", ""
+		}
+	case "AWS::IAM::Role":
+		f := url.Values{"Action": {"GetRole"}, "RoleName": {phys}}
+		code, body, err := s.callGW(ctx, caller, "us-east-1", "iam", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+		if err == nil && (code == http.StatusNotFound || strings.Contains(string(body), "NoSuchEntity")) {
+			return "DELETED", "{}"
+		}
+		if err == nil && code < 400 {
+			if wantDesc := strProp(res.Props, "Description"); wantDesc != "" {
+				var doc struct {
+					Role struct {
+						Description string `xml:"Description"`
+					} `xml:"GetRoleResult>Role"`
+				}
+				if xml.Unmarshal(body, &doc) == nil && doc.Role.Description != wantDesc {
+					rawAct, _ := json.Marshal(map[string]any{"Description": doc.Role.Description})
+					return "MODIFIED", string(rawAct)
+				}
+			}
+			return "IN_SYNC", ""
+		}
+	case "AWS::Lambda::Function":
+		code, body, err := s.callGW(ctx, caller, reg, "lambda", http.MethodGet, "/2015-03-31/functions/"+url.PathEscape(phys), nil, nil)
+		if err == nil && code == http.StatusNotFound {
+			return "DELETED", "{}"
+		}
+		if err == nil && code < 400 {
+			var resp struct {
+				Configuration struct {
+					Runtime    string `json:"Runtime"`
+					MemorySize int    `json:"MemorySize"`
+				} `json:"Configuration"`
+			}
+			if json.Unmarshal(body, &resp) == nil {
+				wantRT := strProp(res.Props, "Runtime")
+				if wantRT != "" && resp.Configuration.Runtime != "" && resp.Configuration.Runtime != wantRT {
+					rawAct, _ := json.Marshal(map[string]any{"Runtime": resp.Configuration.Runtime, "MemorySize": resp.Configuration.MemorySize})
+					return "MODIFIED", string(rawAct)
+				}
+			}
+			return "IN_SYNC", ""
+		}
+	case "AWS::SSM::Parameter":
+		raw, _ := json.Marshal(map[string]any{"Name": phys, "WithDecryption": true})
+		code, body, err := s.callGW(ctx, caller, reg, "ssm", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "AmazonSSM.GetParameter"}, raw)
+		if err == nil && (code == http.StatusNotFound || strings.Contains(string(body), "ParameterNotFound")) {
+			return "DELETED", "{}"
+		}
+		if err == nil && code < 400 {
+			var resp struct {
+				Parameter struct {
+					Value string `json:"Value"`
+				} `json:"Parameter"`
+			}
+			if json.Unmarshal(body, &resp) == nil {
+				if wantVal := strProp(res.Props, "Value"); wantVal != "" && resp.Parameter.Value != wantVal {
+					rawAct, _ := json.Marshal(map[string]any{"Name": phys, "Value": resp.Parameter.Value})
+					return "MODIFIED", string(rawAct)
+				}
+			}
+			return "IN_SYNC", ""
+		}
+	case "AWS::SecretsManager::Secret":
+		raw, _ := json.Marshal(map[string]string{"SecretId": phys})
+		code, body, err := s.callGW(ctx, caller, reg, "secretsmanager", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "secretsmanager.DescribeSecret"}, raw)
+		if err == nil && (code == http.StatusNotFound || strings.Contains(string(body), "ResourceNotFoundException")) {
+			return "DELETED", "{}"
+		}
+		if err == nil && code < 400 {
+			return "IN_SYNC", ""
+		}
+	case "AWS::EC2::VPC":
+		f := url.Values{"Action": {"DescribeVpcs"}, "Version": {"2016-11-15"}, "VpcId.1": {phys}}
+		code, body, err := s.callGW(ctx, caller, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+		if err == nil && (code == http.StatusNotFound || strings.Contains(string(body), "InvalidVpcID.NotFound") || !strings.Contains(string(body), phys)) {
+			return "DELETED", "{}"
+		}
+		if err == nil && code < 400 {
+			return "IN_SYNC", ""
+		}
+	case "AWS::EC2::Subnet":
+		f := url.Values{"Action": {"DescribeSubnets"}, "Version": {"2016-11-15"}, "SubnetId.1": {phys}}
+		code, body, err := s.callGW(ctx, caller, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+		if err == nil && (code == http.StatusNotFound || strings.Contains(string(body), "InvalidSubnetID.NotFound") || !strings.Contains(string(body), phys)) {
+			return "DELETED", "{}"
+		}
+		if err == nil && code < 400 {
+			return "IN_SYNC", ""
+		}
+	case "AWS::EC2::SecurityGroup":
+		f := url.Values{"Action": {"DescribeSecurityGroups"}, "Version": {"2016-11-15"}, "GroupId.1": {phys}}
+		code, body, err := s.callGW(ctx, caller, reg, "ec2", http.MethodPost, "/", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(f.Encode()))
+		if err == nil && (code == http.StatusNotFound || strings.Contains(string(body), "InvalidGroup.NotFound") || !strings.Contains(string(body), phys)) {
+			return "DELETED", "{}"
+		}
+		if err == nil && code < 400 {
+			return "IN_SYNC", ""
+		}
+	}
+	return "", ""
 }
 
 func cloneMap(in map[string]any) map[string]any {

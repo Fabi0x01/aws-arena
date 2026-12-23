@@ -35,7 +35,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 const DEFAULT_ASL = prettyJson({
   StartAt: "Hello",
@@ -536,7 +535,7 @@ export function StepFunctionsPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="stepfunctions" size="md" /><span>State machines</span></span>
+            State machines
           </Header>
         }
       />

@@ -31,7 +31,6 @@ import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
 import { AwsCreatePage } from "../components/aws/AwsCreatePage";
 import { AwsInfoLink } from "../components/aws/AwsInfoLink";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 function buildStatusType(status?: string): "success" | "error" | "in-progress" | "pending" {
   if (status === "SUCCEEDED") return "success";
@@ -566,10 +565,7 @@ export function CodeBuildPage() {
                 </SpaceBetween>
               }
             >
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-                <ServiceIcon id="codebuild" size="md" />
-                AWS CodeBuild
-              </span>
+              AWS CodeBuild
             </Header>
           }
         />
@@ -592,10 +588,7 @@ export function CodeBuildPage() {
               description="Build projects, buildspecs, and execution history"
               actions={<Button iconName="refresh" ariaLabel="Refresh" onClick={() => refresh()} />}
             >
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-                <ServiceIcon id="codebuild" size="md" />
-                AWS CodeBuild — Build history
-              </span>
+              AWS CodeBuild — Build history
             </Header>
           }
         />

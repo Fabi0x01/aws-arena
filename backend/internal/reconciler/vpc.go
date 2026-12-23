@@ -215,16 +215,44 @@ func (r *Reconciler) reconcileVPCs(
 			_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", strings.Join(staleNACLCmds, "\n")})
 		}
 
-		// Apply NAT masquerade only when at least one available NAT GW resides in a subnet with a 0.0.0.0/0 -> IGW route.
+		// Apply NAT masquerade scoped strictly to subnets with a 0.0.0.0/0 -> NAT/IGW route
+		// (isolated private subnets receive no masquerade rule).
 		hasValidNAT := false
+		var natSubnetCIDRs []string
 		if !airGapped && hasIGW && ec2cp.ValidateCIDR(v.CidrBlock) == nil {
+			natSubSet := map[string]bool{}
 			for _, n := range nats {
 				if n.VpcID != v.ID || n.State != "available" {
 					continue
 				}
 				if subnetHasIGWDefaultRoute(v.ID, n.SubnetID, rtbs, vpcIGWIDs) {
 					hasValidNAT = true
-					break
+					natSubSet[n.ID] = true
+				}
+			}
+			if hasValidNAT {
+				hasExplicitNATRoute := false
+				for _, sub := range vpcSubs {
+					if ec2cp.ValidateCIDR(sub.CidrBlock) != nil {
+						continue
+					}
+					if subnetHasNATDefaultRoute(v.ID, sub.ID, rtbs, natSubSet) {
+						hasExplicitNATRoute = true
+						natSubnetCIDRs = append(natSubnetCIDRs, sub.CidrBlock)
+					}
+				}
+				if hasExplicitNATRoute {
+					for _, sub := range vpcSubs {
+						if ec2cp.ValidateCIDR(sub.CidrBlock) != nil {
+							continue
+						}
+						if subnetHasIGWDefaultRoute(v.ID, sub.ID, rtbs, vpcIGWIDs) {
+							natSubnetCIDRs = append(natSubnetCIDRs, sub.CidrBlock)
+						}
+					}
+					sort.Strings(natSubnetCIDRs)
+				} else {
+					natSubnetCIDRs = append(natSubnetCIDRs, v.CidrBlock)
 				}
 			}
 		}
@@ -253,7 +281,7 @@ func (r *Reconciler) reconcileVPCs(
 			}
 			sort.Strings(spokeCIDRs)
 		}
-		natCmd := buildNATScriptWithExtra(v.CidrBlock, spokeCIDRs, hasValidNAT, gwHost)
+		natCmd := buildNATScriptScoped(natSubnetCIDRs, spokeCIDRs, hasValidNAT, gwHost)
 		_, _, _, _ = r.docker.Exec(ctx, routerName, []string{"bash", "-c", natCmd})
 
 		var pubMappings []publicIPMapping
@@ -420,6 +448,19 @@ func subnetHasIGWDefaultRoute(vpcID, subnetID string, rtbs []ec2cp.RouteTable, v
 	}
 	for _, rt := range rtb.Routes {
 		if rt.DestinationCidrBlock == "0.0.0.0/0" && strings.HasPrefix(rt.GatewayID, "igw-") && vpcIGWIDs[rt.GatewayID] {
+			return true
+		}
+	}
+	return false
+}
+
+func subnetHasNATDefaultRoute(vpcID, subnetID string, rtbs []ec2cp.RouteTable, validNATIDs map[string]bool) bool {
+	rtb := effectiveRouteTableForSubnet(vpcID, subnetID, rtbs)
+	if rtb == nil {
+		return false
+	}
+	for _, rt := range rtb.Routes {
+		if rt.DestinationCidrBlock == "0.0.0.0/0" && rt.NatGatewayID != "" && validNATIDs[rt.NatGatewayID] {
 			return true
 		}
 	}

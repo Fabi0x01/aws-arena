@@ -35,7 +35,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 const STARTER_TEMPLATE = `AWSTemplateFormatVersion: '2010-09-09'
 Description: Demo S3 bucket stack
@@ -795,10 +794,7 @@ export function CloudFormationPage() {
               </SpaceBetween>
             }
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-              <ServiceIcon id="cloudformation" size="md" />
-              Stacks
-            </span>
+            Stacks
           </Header>
         }
       />

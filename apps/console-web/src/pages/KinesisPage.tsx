@@ -33,7 +33,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 function FirehoseView() {
   const { activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
@@ -257,7 +256,7 @@ function FirehoseView() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="kinesis" size="md" /><span>Amazon Data Firehose</span></span>
+            Amazon Data Firehose
           </Header>
         }
       />
@@ -770,7 +769,7 @@ function DataStreamsView({
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="kinesis" size="md" /><span>Data streams</span></span>
+            Data streams
           </Header>
         }
       />

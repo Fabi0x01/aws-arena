@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/iam"
 )
+
+const kmsAliasStoreKind = "kms_alias"
 
 func isKMSOverlayOp(op string) bool {
 	switch op {
@@ -26,12 +29,41 @@ func (g *Gateway) kmsAliasKey(sid, acct, reg, aliasName string) string {
 }
 
 func (g *Gateway) resolveKMSAlias(sid, acct, reg, raw string) string {
+	k := g.kmsAliasKey(sid, acct, reg, raw)
 	g.mu.RLock()
-	defer g.mu.RUnlock()
-	if g.kmsAliases == nil {
-		return ""
+	if g.kmsAliases != nil {
+		if target, ok := g.kmsAliases[k]; ok {
+			g.mu.RUnlock()
+			return target
+		}
 	}
-	return g.kmsAliases[g.kmsAliasKey(sid, acct, reg, raw)]
+	g.mu.RUnlock()
+	if g.store != nil {
+		aliasName := strings.TrimSpace(raw)
+		if idx := strings.Index(aliasName, ":alias/"); idx >= 0 {
+			aliasName = "alias/" + aliasName[idx+len(":alias/"):]
+		}
+		var rawJSON string
+		err := g.store.ReadDB().QueryRow(
+			`SELECT data_json FROM extra_services_resources WHERE session_id=? AND account_id=? AND region=? AND kind=? AND id=? LIMIT 1`,
+			sid, acct, reg, kmsAliasStoreKind, aliasName,
+		).Scan(&rawJSON)
+		if err == nil && rawJSON != "" {
+			var rec struct {
+				TargetARN string `json:"targetArn"`
+			}
+			if json.Unmarshal([]byte(rawJSON), &rec) == nil && rec.TargetARN != "" {
+				g.mu.Lock()
+				if g.kmsAliases == nil {
+					g.kmsAliases = make(map[string]string)
+				}
+				g.kmsAliases[k] = rec.TargetARN
+				g.mu.Unlock()
+				return rec.TargetARN
+			}
+		}
+	}
+	return ""
 }
 
 func (g *Gateway) normalizeKMSKeyARN(sid, acct, reg, keyID string) string {
@@ -64,12 +96,24 @@ func (g *Gateway) applyKMSPostResponse(ctx context.Context, sid, acct string, p 
 			return
 		}
 		targetARN := g.normalizeKMSKeyARN(sid, acct, p.Region, req.TargetKeyId)
+		aliasName := strings.TrimSpace(req.AliasName)
+		if idx := strings.Index(aliasName, ":alias/"); idx >= 0 {
+			aliasName = "alias/" + aliasName[idx+len(":alias/"):]
+		}
 		g.mu.Lock()
 		if g.kmsAliases == nil {
 			g.kmsAliases = make(map[string]string)
 		}
 		g.kmsAliases[g.kmsAliasKey(sid, acct, p.Region, req.AliasName)] = targetARN
 		g.mu.Unlock()
+		if g.store != nil {
+			recBytes, _ := json.Marshal(map[string]string{"targetArn": targetARN})
+			_, _ = g.store.WriteDB().ExecContext(ctx, `
+				INSERT INTO extra_services_resources (session_id, account_id, region, kind, id, data_json, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(session_id, account_id, region, kind, id) DO UPDATE SET data_json=excluded.data_json, updated_at=excluded.updated_at`,
+				sid, acct, p.Region, kmsAliasStoreKind, aliasName, string(recBytes), time.Now().UTC().Format(time.RFC3339Nano))
+		}
 
 	case "DeleteAlias":
 		var req struct {
@@ -78,11 +122,20 @@ func (g *Gateway) applyKMSPostResponse(ctx context.Context, sid, acct string, p 
 		if json.Unmarshal(p.RawBody, &req) != nil || req.AliasName == "" {
 			return
 		}
+		aliasName := strings.TrimSpace(req.AliasName)
+		if idx := strings.Index(aliasName, ":alias/"); idx >= 0 {
+			aliasName = "alias/" + aliasName[idx+len(":alias/"):]
+		}
 		g.mu.Lock()
 		if g.kmsAliases != nil {
 			delete(g.kmsAliases, g.kmsAliasKey(sid, acct, p.Region, req.AliasName))
 		}
 		g.mu.Unlock()
+		if g.store != nil {
+			_, _ = g.store.WriteDB().ExecContext(ctx,
+				`DELETE FROM extra_services_resources WHERE session_id=? AND account_id=? AND region=? AND kind=? AND id=?`,
+				sid, acct, p.Region, kmsAliasStoreKind, aliasName)
+		}
 
 	case "CreateGrant":
 		var req struct {

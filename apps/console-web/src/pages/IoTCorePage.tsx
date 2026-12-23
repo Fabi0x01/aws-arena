@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Container from "@cloudscape-design/components/container";
@@ -14,10 +15,13 @@ import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
+import Tabs from "@cloudscape-design/components/tabs";
 import Textarea from "@cloudscape-design/components/textarea";
 import { awsRest } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
+import { CodeEditorPanel } from "../components/CodeEditorPanel";
 import {
+  AwsConfirmDeleteModal,
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
@@ -25,7 +29,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface IoTThing {
   thingName?: string;
@@ -123,53 +126,119 @@ export function IoTCorePage() {
   const rules = useMemo(() => rulesQ.data?.rules ?? [], [rulesQ.data?.rules]);
   const retained = useMemo(() => retainedQ.data?.retainedTopics ?? [], [retainedQ.data?.retainedTopics]);
 
-  const thingCols = useMemo<AwsColumnDef<IoTThing>[]>(() => [
-    { id: "name", header: "Thing name", alwaysVisible: true, sortValue: (r) => r.thingName || "", cell: (r) => r.thingName || "—" },
-    { id: "type", header: "Type", cell: (r) => r.thingTypeName || "—" },
-    { id: "ver", header: "Version", cell: (r) => String(r.version ?? 1) },
-    { id: "arn", header: "ARN", cell: (r) => <AwsCopyableValue value={r.thingArn} copyLabel="ARN" /> },
-  ], []);
-  const certCols = useMemo<AwsColumnDef<IoTCert>[]>(() => [
-    { id: "id", header: "Certificate ID", alwaysVisible: true, sortValue: (r) => r.certificateId || "", cell: (r) => <AwsCopyableValue value={r.certificateId} copyLabel="certificate ID" /> },
-    { id: "status", header: "Status", cell: (r) => <StatusIndicator type={r.status === "ACTIVE" ? "success" : "stopped"}>{r.status || "INACTIVE"}</StatusIndicator> },
-    { id: "arn", header: "ARN", cell: (r) => <AwsCopyableValue value={r.certificateArn} copyLabel="ARN" /> },
-  ], []);
-  const polCols = useMemo<AwsColumnDef<IoTPolicy>[]>(() => [
-    { id: "name", header: "Policy name", alwaysVisible: true, sortValue: (r) => r.policyName || "", cell: (r) => r.policyName || "—" },
-    { id: "arn", header: "ARN", cell: (r) => <AwsCopyableValue value={r.policyArn} copyLabel="ARN" /> },
-  ], []);
-  const ruleCols = useMemo<AwsColumnDef<IoTRule>[]>(() => [
-    { id: "name", header: "Rule name", alwaysVisible: true, sortValue: (r) => r.ruleName || "", cell: (r) => r.ruleName || "—" },
-    { id: "topic", header: "Topic pattern", cell: (r) => r.topicPattern || "—" },
-    { id: "status", header: "State", cell: (r) => <StatusIndicator type={r.ruleDisabled ? "stopped" : "success"}>{r.ruleDisabled ? "Disabled" : "Enabled"}</StatusIndicator> },
-    { id: "arn", header: "ARN", cell: (r) => <AwsCopyableValue value={r.ruleArn} copyLabel="ARN" /> },
-  ], []);
+  const thingCols = useMemo<AwsColumnDef<IoTThing>[]>(
+    () => [
+      { id: "name", header: "Thing name", alwaysVisible: true, sortValue: (r) => r.thingName || "", cell: (r) => r.thingName || "—" },
+      { id: "type", header: "Type", sortValue: (r) => r.thingTypeName || "", cell: (r) => r.thingTypeName || "—" },
+      { id: "ver", header: "Version", sortValue: (r) => r.version ?? 1, cell: (r) => String(r.version ?? 1) },
+      { id: "arn", header: "ARN", cell: (r) => <AwsCopyableValue value={r.thingArn} copyLabel="ARN" /> },
+    ],
+    [],
+  );
+  const certCols = useMemo<AwsColumnDef<IoTCert>[]>(
+    () => [
+      { id: "id", header: "Certificate ID", alwaysVisible: true, sortValue: (r) => r.certificateId || "", cell: (r) => <AwsCopyableValue value={r.certificateId} copyLabel="certificate ID" /> },
+      { id: "status", header: "Status", sortValue: (r) => r.status || "", cell: (r) => <StatusIndicator type={r.status === "ACTIVE" ? "success" : "stopped"}>{r.status || "INACTIVE"}</StatusIndicator> },
+      { id: "arn", header: "ARN", cell: (r) => <AwsCopyableValue value={r.certificateArn} copyLabel="ARN" /> },
+    ],
+    [],
+  );
+  const polCols = useMemo<AwsColumnDef<IoTPolicy>[]>(
+    () => [
+      { id: "name", header: "Policy name", alwaysVisible: true, sortValue: (r) => r.policyName || "", cell: (r) => r.policyName || "—" },
+      { id: "arn", header: "ARN", cell: (r) => <AwsCopyableValue value={r.policyArn} copyLabel="ARN" /> },
+    ],
+    [],
+  );
+  const ruleCols = useMemo<AwsColumnDef<IoTRule>[]>(
+    () => [
+      { id: "name", header: "Rule name", alwaysVisible: true, sortValue: (r) => r.ruleName || "", cell: (r) => r.ruleName || "—" },
+      { id: "topic", header: "Topic pattern", sortValue: (r) => r.topicPattern || "", cell: (r) => r.topicPattern || "—" },
+      { id: "status", header: "State", sortValue: (r) => (r.ruleDisabled ? "Disabled" : "Enabled"), cell: (r) => <StatusIndicator type={r.ruleDisabled ? "stopped" : "success"}>{r.ruleDisabled ? "Disabled" : "Enabled"}</StatusIndicator> },
+      { id: "arn", header: "ARN", cell: (r) => <AwsCopyableValue value={r.ruleArn} copyLabel="ARN" /> },
+    ],
+    [],
+  );
 
-  const thingCol = useAwsCollection({ items: things, columnDefinitions: thingCols, trackBy: (r) => r.thingName || "", storageKey: "iot.things", selectionType: "single", emptyTitle: "No IoT things" });
-  const certCol = useAwsCollection({ items: certs, columnDefinitions: certCols, trackBy: (r) => r.certificateId || "", storageKey: "iot.certs", selectionType: "single", emptyTitle: "No certificates" });
-  const polCol = useAwsCollection({ items: policies, columnDefinitions: polCols, trackBy: (r) => r.policyName || "", storageKey: "iot.policies", selectionType: "single", emptyTitle: "No IoT policies" });
-  const ruleCol = useAwsCollection({ items: rules, columnDefinitions: ruleCols, trackBy: (r) => r.ruleName || "", storageKey: "iot.rules", selectionType: "single", emptyTitle: "No topic rules" });
+  const thingCol = useAwsCollection({
+    items: things,
+    columnDefinitions: thingCols,
+    trackBy: (r) => r.thingName || "",
+    storageKey: "iot.things",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter things",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Thing name", getValue: (r) => r.thingName },
+      { key: "type", propertyLabel: "Type", getValue: (r) => r.thingTypeName },
+    ],
+    emptyTitle: "No IoT things",
+    emptySubtitle: "Register a thing to represent a connected device in AWS IoT Core.",
+  });
+  const certCol = useAwsCollection({
+    items: certs,
+    columnDefinitions: certCols,
+    trackBy: (r) => r.certificateId || "",
+    storageKey: "iot.certs",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter certificates",
+    filteringProperties: [
+      { key: "id", propertyLabel: "Certificate ID", getValue: (r) => r.certificateId },
+      { key: "status", propertyLabel: "Status", getValue: (r) => r.status },
+    ],
+    emptyTitle: "No certificates",
+    emptySubtitle: "Create an X.509 certificate for mutual TLS device authentication.",
+  });
+  const polCol = useAwsCollection({
+    items: policies,
+    columnDefinitions: polCols,
+    trackBy: (r) => r.policyName || "",
+    storageKey: "iot.policies",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter policies",
+    filteringProperties: [{ key: "name", propertyLabel: "Policy name", getValue: (r) => r.policyName }],
+    emptyTitle: "No IoT policies",
+    emptySubtitle: "Create an IoT policy to authorize MQTT actions for devices.",
+  });
+  const ruleCol = useAwsCollection({
+    items: rules,
+    columnDefinitions: ruleCols,
+    trackBy: (r) => r.ruleName || "",
+    storageKey: "iot.rules",
+    selectionType: "single",
+    filterMode: "property",
+    filteringPlaceholder: "Filter topic rules",
+    filteringProperties: [
+      { key: "name", propertyLabel: "Rule name", getValue: (r) => r.ruleName },
+      { key: "topic", propertyLabel: "Topic pattern", getValue: (r) => r.topicPattern },
+    ],
+    emptyTitle: "No topic rules",
+    emptySubtitle: "Create a SQL rule to route incoming MQTT messages to AWS services.",
+  });
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const [nameInput, setNameInput] = useState("");
   const [sqlInput, setSqlInput] = useState("SELECT * FROM 'sensors/+'");
   const [actionType, setActionType] = useState("none");
   const [actionTarget, setActionTarget] = useState("");
-  const [policyDoc, setPolicyDoc] = useState(JSON.stringify({ Version: "2012-10-17", Statement: [{ Effect: "Allow", Action: ["iot:Connect", "iot:Publish", "iot:Subscribe"], Resource: "*" }] }, null, 2));
+  const [policyDoc, setPolicyDoc] = useState(
+    JSON.stringify(
+      { Version: "2012-10-17", Statement: [{ Effect: "Allow", Action: ["iot:Connect", "iot:Publish", "iot:Subscribe"], Resource: "*" }] },
+      null,
+      2,
+    ),
+  );
   const [busy, setBusy] = useState(false);
 
-  // Shadow modal
   const [shadowOpen, setShadowOpen] = useState(false);
   const [shadowJson, setShadowJson] = useState('{"state":{"reported":{"temperature":22.5}}}');
-
-  // Cert created modal
   const [createdCertPem, setCreatedCertPem] = useState<string | null>(null);
-
-  // Detail cache for SplitPanel
   const [polDetailDoc, setPolDetailDoc] = useState<string>("");
   const [ruleDetail, setRuleDetail] = useState<{ sql?: string; actions?: unknown[] } | null>(null);
 
-  // MQTT test client state
   const [topic, setTopic] = useState("sensors/temp-01");
   const [payload, setPayload] = useState('{"temperature":23.4,"unit":"C"}');
   const [retainFlag, setRetainFlag] = useState(true);
@@ -186,15 +255,27 @@ export function IoTCorePage() {
   const selRule = view === "rules" ? ruleCol.selectedItems[0] : undefined;
 
   useEffect(() => {
-    if (!selPol?.policyName) { setPolDetailDoc(""); return; }
-    void awsRest<{ policyDocument?: string }>("iot", "GetPolicy", "GET", `/policies/${encodeURIComponent(selPol.policyName)}`, { parseJson: true, region: activeRegion })
+    if (!selPol?.policyName) {
+      setPolDetailDoc("");
+      return;
+    }
+    void awsRest<{ policyDocument?: string }>("iot", "GetPolicy", "GET", `/policies/${encodeURIComponent(selPol.policyName)}`, {
+      parseJson: true,
+      region: activeRegion,
+    })
       .then((r) => setPolDetailDoc(r.policyDocument || ""))
       .catch(() => setPolDetailDoc(""));
   }, [selPol?.policyName, activeRegion]);
 
   useEffect(() => {
-    if (!selRule?.ruleName) { setRuleDetail(null); return; }
-    void awsRest<{ rule?: { sql?: string; actions?: unknown[] } }>("iot", "GetTopicRule", "GET", `/rules/${encodeURIComponent(selRule.ruleName)}`, { parseJson: true, region: activeRegion })
+    if (!selRule?.ruleName) {
+      setRuleDetail(null);
+      return;
+    }
+    void awsRest<{ rule?: { sql?: string; actions?: unknown[] } }>("iot", "GetTopicRule", "GET", `/rules/${encodeURIComponent(selRule.ruleName)}`, {
+      parseJson: true,
+      region: activeRegion,
+    })
       .then((r) => setRuleDetail(r.rule || null))
       .catch(() => setRuleDetail(null));
   }, [selRule?.ruleName, activeRegion]);
@@ -213,7 +294,9 @@ export function IoTCorePage() {
     const next = cert.status === "ACTIVE" ? "INACTIVE" : "ACTIVE";
     setBusy(true);
     try {
-      await awsRest("iot", "UpdateCertificate", "PUT", `/certificates/${encodeURIComponent(cert.certificateId)}?newStatus=${next}`, { region: activeRegion });
+      await awsRest("iot", "UpdateCertificate", "PUT", `/certificates/${encodeURIComponent(cert.certificateId)}?newStatus=${next}`, {
+        region: activeRegion,
+      });
       notifySuccess(`Certificate set to ${next}`);
       await qc.invalidateQueries({ queryKey: ["iot", "certs"] });
     } catch (e) {
@@ -229,18 +312,28 @@ export function IoTCorePage() {
         header: `Thing: ${selThing.thingName || ""}`,
         open: true,
         content: (
-          <SpaceBetween size="m">
-            <KeyValuePairs
-              columns={2}
-              items={[
-                { label: "Thing name", value: selThing.thingName || "—" },
-                { label: "Type", value: selThing.thingTypeName || "Default" },
-                { label: "Version", value: String(selThing.version ?? 1) },
-                { label: "ARN", value: <AwsCopyableValue value={selThing.thingArn} copyLabel="ARN" /> },
-              ]}
-            />
-            <Button onClick={() => void openShadow()}>View / Edit Device Shadow</Button>
-          </SpaceBetween>
+          <Tabs
+            tabs={[
+              {
+                id: "details",
+                label: "Details",
+                content: (
+                  <SpaceBetween size="m">
+                    <KeyValuePairs
+                      columns={2}
+                      items={[
+                        { label: "Thing name", value: selThing.thingName || "—" },
+                        { label: "Type", value: selThing.thingTypeName || "Default" },
+                        { label: "Version", value: String(selThing.version ?? 1) },
+                        { label: "ARN", value: <AwsCopyableValue value={selThing.thingArn} copyLabel="ARN" /> },
+                      ]}
+                    />
+                    <Button onClick={() => void openShadow()}>View / Edit Device Shadow</Button>
+                  </SpaceBetween>
+                ),
+              },
+            ]}
+          />
         ),
       });
     } else if (selCert) {
@@ -268,10 +361,28 @@ export function IoTCorePage() {
         header: `Policy: ${selPol.policyName || ""}`,
         open: true,
         content: (
-          <SpaceBetween size="s">
-            <KeyValuePairs columns={2} items={[{ label: "Policy name", value: selPol.policyName || "—" }, { label: "ARN", value: <AwsCopyableValue value={selPol.policyArn} copyLabel="ARN" /> }]} />
-            <FormField label="Policy document (JSON)"><Textarea rows={8} readOnly value={polDetailDoc} /></FormField>
-          </SpaceBetween>
+          <Tabs
+            tabs={[
+              {
+                id: "doc",
+                label: "Policy document",
+                content: <CodeEditorPanel readOnly language="json" value={polDetailDoc} rows={10} />,
+              },
+              {
+                id: "details",
+                label: "Details",
+                content: (
+                  <KeyValuePairs
+                    columns={2}
+                    items={[
+                      { label: "Policy name", value: selPol.policyName || "—" },
+                      { label: "ARN", value: <AwsCopyableValue value={selPol.policyArn} copyLabel="ARN" /> },
+                    ]}
+                  />
+                ),
+              },
+            ]}
+          />
         ),
       });
     } else if (selRule) {
@@ -279,18 +390,38 @@ export function IoTCorePage() {
         header: `Rule: ${selRule.ruleName || ""}`,
         open: true,
         content: (
-          <SpaceBetween size="s">
-            <KeyValuePairs
-              columns={2}
-              items={[
-                { label: "Rule name", value: selRule.ruleName || "—" },
-                { label: "Topic pattern", value: selRule.topicPattern || "—" },
-                { label: "State", value: <StatusIndicator type={selRule.ruleDisabled ? "stopped" : "success"}>{selRule.ruleDisabled ? "Disabled" : "Enabled"}</StatusIndicator> },
-              ]}
-            />
-            <FormField label="SQL statement"><Textarea rows={3} readOnly value={ruleDetail?.sql || ""} /></FormField>
-            <FormField label="Actions"><Textarea rows={4} readOnly value={JSON.stringify(ruleDetail?.actions ?? [], null, 2)} /></FormField>
-          </SpaceBetween>
+          <Tabs
+            tabs={[
+              {
+                id: "sql",
+                label: "SQL & Actions",
+                content: (
+                  <SpaceBetween size="s">
+                    <FormField label="SQL statement">
+                      <CodeEditorPanel readOnly language="text" value={ruleDetail?.sql || ""} rows={3} />
+                    </FormField>
+                    <FormField label="Actions">
+                      <CodeEditorPanel readOnly language="json" value={JSON.stringify(ruleDetail?.actions ?? [], null, 2)} rows={6} />
+                    </FormField>
+                  </SpaceBetween>
+                ),
+              },
+              {
+                id: "details",
+                label: "Details",
+                content: (
+                  <KeyValuePairs
+                    columns={2}
+                    items={[
+                      { label: "Rule name", value: selRule.ruleName || "—" },
+                      { label: "Topic pattern", value: selRule.topicPattern || "—" },
+                      { label: "State", value: <StatusIndicator type={selRule.ruleDisabled ? "stopped" : "success"}>{selRule.ruleDisabled ? "Disabled" : "Enabled"}</StatusIndicator> },
+                    ]}
+                  />
+                ),
+              },
+            ]}
+          />
         ),
       });
     } else {
@@ -298,6 +429,8 @@ export function IoTCorePage() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selThing, selCert, selPol, selRule, polDetailDoc, ruleDetail, busy]);
+
+  useEffect(() => () => clearSplitPanel(), [clearSplitPanel]);
 
   const handleCreate = async () => {
     if (!nameInput.trim()) return;
@@ -308,7 +441,11 @@ export function IoTCorePage() {
         await awsRest("iot", "CreateThing", "POST", `/things/${encodeURIComponent(n)}`, { region: activeRegion, body: {}, parseJson: true });
         await qc.invalidateQueries({ queryKey: ["iot", "things"] });
       } else if (view === "policies") {
-        await awsRest("iot", "CreatePolicy", "POST", `/policies/${encodeURIComponent(n)}`, { region: activeRegion, body: { policyDocument: policyDoc }, parseJson: true });
+        await awsRest("iot", "CreatePolicy", "POST", `/policies/${encodeURIComponent(n)}`, {
+          region: activeRegion,
+          body: { policyDocument: policyDoc },
+          parseJson: true,
+        });
         await qc.invalidateQueries({ queryKey: ["iot", "policies"] });
       } else if (view === "rules") {
         const actions: Array<Record<string, unknown>> = [];
@@ -317,7 +454,11 @@ export function IoTCorePage() {
         else if (actionType === "lambda" && t) actions.push({ lambda: { functionArn: t } });
         else if (actionType === "sqs" && t) actions.push({ sqs: { queueUrl: t } });
         else if (actionType === "sns" && t) actions.push({ sns: { targetArn: t } });
-        await awsRest("iot", "CreateTopicRule", "POST", `/rules/${encodeURIComponent(n)}`, { region: activeRegion, body: { sql: sqlInput, actions }, parseJson: true });
+        await awsRest("iot", "CreateTopicRule", "POST", `/rules/${encodeURIComponent(n)}`, {
+          region: activeRegion,
+          body: { sql: sqlInput, actions },
+          parseJson: true,
+        });
         await qc.invalidateQueries({ queryKey: ["iot", "rules"] });
       }
       notifySuccess(`Created ${n}`);
@@ -335,7 +476,10 @@ export function IoTCorePage() {
     setBusy(true);
     try {
       const res = await awsRest<{ certificateId?: string; certificatePem?: string }>(
-        "iot", "CreateKeysAndCertificate", "POST", "/keys-and-certificate?setAsActive=true",
+        "iot",
+        "CreateKeysAndCertificate",
+        "POST",
+        "/keys-and-certificate?setAsActive=true",
         { region: activeRegion, body: {}, parseJson: true },
       );
       setCreatedCertPem(res.certificatePem || "Certificate issued.");
@@ -353,7 +497,9 @@ export function IoTCorePage() {
     if (!sel?.thingName) return;
     setShadowOpen(true);
     try {
-      const text = await awsRest<string>("iotdata", "GetThingShadow", "GET", `/things/${encodeURIComponent(sel.thingName)}/shadow`, { region: activeRegion });
+      const text = await awsRest<string>("iotdata", "GetThingShadow", "GET", `/things/${encodeURIComponent(sel.thingName)}/shadow`, {
+        region: activeRegion,
+      });
       if (text.trim()) setShadowJson(text);
     } catch {
       setShadowJson('{"state":{"reported":{"temperature":22.5}}}');
@@ -364,7 +510,11 @@ export function IoTCorePage() {
     const sel = thingCol.selectedItems[0];
     if (!sel?.thingName) return;
     try {
-      await awsRest("iotdata", "UpdateThingShadow", "POST", `/things/${encodeURIComponent(sel.thingName)}/shadow`, { region: activeRegion, body: shadowJson, headers: { "Content-Type": "application/json" } });
+      await awsRest("iotdata", "UpdateThingShadow", "POST", `/things/${encodeURIComponent(sel.thingName)}/shadow`, {
+        region: activeRegion,
+        body: shadowJson,
+        headers: { "Content-Type": "application/json" },
+      });
       notifySuccess(`Updated shadow for ${sel.thingName}`);
       setShadowOpen(false);
     } catch (e) {
@@ -373,28 +523,33 @@ export function IoTCorePage() {
   };
 
   const handleDelete = async () => {
+    setBusy(true);
     try {
-      if (view === "things" && thingCol.selectedItems[0]?.thingName) {
-        const n = thingCol.selectedItems[0].thingName;
-        await awsRest("iot", "DeleteThing", "DELETE", `/things/${encodeURIComponent(n)}`, { region: activeRegion });
+      if (view === "things" && selThing?.thingName) {
+        await awsRest("iot", "DeleteThing", "DELETE", `/things/${encodeURIComponent(selThing.thingName)}`, { region: activeRegion });
         await qc.invalidateQueries({ queryKey: ["iot", "things"] });
-      } else if (view === "certificates" && certCol.selectedItems[0]?.certificateId) {
-        const id = certCol.selectedItems[0].certificateId;
-        await awsRest("iot", "UpdateCertificate", "PUT", `/certificates/${encodeURIComponent(id)}?newStatus=INACTIVE`, { region: activeRegion });
-        await awsRest("iot", "DeleteCertificate", "DELETE", `/certificates/${encodeURIComponent(id)}`, { region: activeRegion });
+      } else if (view === "certificates" && selCert?.certificateId) {
+        await awsRest("iot", "UpdateCertificate", "PUT", `/certificates/${encodeURIComponent(selCert.certificateId)}?newStatus=INACTIVE`, {
+          region: activeRegion,
+        });
+        await awsRest("iot", "DeleteCertificate", "DELETE", `/certificates/${encodeURIComponent(selCert.certificateId)}`, {
+          region: activeRegion,
+        });
         await qc.invalidateQueries({ queryKey: ["iot", "certs"] });
-      } else if (view === "policies" && polCol.selectedItems[0]?.policyName) {
-        const n = polCol.selectedItems[0].policyName;
-        await awsRest("iot", "DeletePolicy", "DELETE", `/policies/${encodeURIComponent(n)}`, { region: activeRegion });
+      } else if (view === "policies" && selPol?.policyName) {
+        await awsRest("iot", "DeletePolicy", "DELETE", `/policies/${encodeURIComponent(selPol.policyName)}`, { region: activeRegion });
         await qc.invalidateQueries({ queryKey: ["iot", "policies"] });
-      } else if (view === "rules" && ruleCol.selectedItems[0]?.ruleName) {
-        const n = ruleCol.selectedItems[0].ruleName;
-        await awsRest("iot", "DeleteTopicRule", "DELETE", `/rules/${encodeURIComponent(n)}`, { region: activeRegion });
+      } else if (view === "rules" && selRule?.ruleName) {
+        await awsRest("iot", "DeleteTopicRule", "DELETE", `/rules/${encodeURIComponent(selRule.ruleName)}`, { region: activeRegion });
         await qc.invalidateQueries({ queryKey: ["iot", "rules"] });
       }
       notifySuccess("Deleted resource");
+      setDeleteOpen(false);
+      clearSplitPanel();
     } catch (e) {
       notifyError("Delete failed", errMsg(e));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -453,7 +608,7 @@ export function IoTCorePage() {
     return (
       <AwsCreatePage
         title={`Create IoT ${view === "things" ? "thing" : view === "policies" ? "policy" : "topic rule"}`}
-        description="Provision an AWS IoT Core resource backed by the embedded Go MQTT broker & SQL rules engine."
+        description="Provision and configure an AWS IoT Core resource."
         service="iot"
         view={view}
         iconId="iot"
@@ -470,13 +625,13 @@ export function IoTCorePage() {
             </FormField>
             {view === "policies" && (
               <FormField label="Policy document (JSON)">
-                <Textarea rows={8} value={policyDoc} onChange={({ detail }) => setPolicyDoc(detail.value)} />
+                <CodeEditorPanel value={policyDoc} language="json" onChange={setPolicyDoc} rows={10} ariaLabel="IoT policy JSON" />
               </FormField>
             )}
             {view === "rules" && (
               <SpaceBetween size="m">
                 <FormField label="Rule SQL statement" description="Supports SELECT fields FROM 'topic/+' WHERE temp > 25">
-                  <Input value={sqlInput} onChange={({ detail }) => setSqlInput(detail.value)} />
+                  <CodeEditorPanel value={sqlInput} language="text" onChange={setSqlInput} rows={3} ariaLabel="IoT Rule SQL" />
                 </FormField>
                 <FormField label="Action">
                   <Select
@@ -501,15 +656,29 @@ export function IoTCorePage() {
   if (view === "mqtt") {
     return (
       <SpaceBetween size="l">
-        <Header variant="h1" info={<AwsInfoLink service="iot" view={view} />} description={`MQTT 3.1.1 TCP broker endpoint: ${epQ.data?.endpointAddress || "localhost:1883"}`}>
-          <SpaceBetween direction="horizontal" size="xs" alignItems="center">
-            <ServiceIcon id="iot" size="md" />
-            <span>MQTT test client</span>
-          </SpaceBetween>
+        <Header
+          variant="h1"
+          info={<AwsInfoLink service="iot" view={view} />}
+          description={`MQTT 3.1.1 TCP broker endpoint: ${epQ.data?.endpointAddress || "localhost:1883"}`}
+        >
+          MQTT test client
         </Header>
         {retainedQ.error && <AccessDeniedAlert error={retainedQ.error} />}
         <ColumnLayout columns={2}>
-          <Container header={<Header variant="h2" actions={<StatusIndicator type={wsConnected ? "success" : "stopped"}>{wsConnected ? "Connected" : "Disconnected"}</StatusIndicator>}>Subscribe to a topic</Header>}>
+          <Container
+            header={
+              <Header
+                variant="h2"
+                actions={
+                  <StatusIndicator type={wsConnected ? "success" : "stopped"}>
+                    {wsConnected ? "Connected" : "Disconnected"}
+                  </StatusIndicator>
+                }
+              >
+                Subscribe to a topic
+              </Header>
+            }
+          >
             <SpaceBetween size="m">
               <FormField label="Topic filter" description="Supports MQTT wildcards + and #">
                 <Input value={subFilter} onChange={({ detail }) => setSubFilter(detail.value)} />
@@ -527,10 +696,14 @@ export function IoTCorePage() {
                 <Input value={topic} onChange={({ detail }) => setTopic(detail.value)} />
               </FormField>
               <FormField label="Message payload (JSON)">
-                <Textarea rows={4} value={payload} onChange={({ detail }) => setPayload(detail.value)} />
+                <CodeEditorPanel value={payload} language="json" onChange={setPayload} rows={5} ariaLabel="MQTT payload" />
               </FormField>
-              <Checkbox checked={retainFlag} onChange={({ detail }) => setRetainFlag(detail.checked)}>Retain message</Checkbox>
-              <Button variant="primary" loading={busy} onClick={() => void publishMqtt()}>Publish</Button>
+              <Checkbox checked={retainFlag} onChange={({ detail }) => setRetainFlag(detail.checked)}>
+                Retain message
+              </Checkbox>
+              <Button variant="primary" loading={busy} onClick={() => void publishMqtt()}>
+                Publish
+              </Button>
             </SpaceBetween>
           </Container>
         </ColumnLayout>
@@ -561,54 +734,125 @@ export function IoTCorePage() {
     );
   }
 
-  const canDelete =
-    (view === "things" && thingCol.selectedItems.length > 0) ||
-    (view === "certificates" && certCol.selectedItems.length > 0) ||
-    (view === "policies" && polCol.selectedItems.length > 0) ||
-    (view === "rules" && ruleCol.selectedItems.length > 0);
+  const activeCol = view === "things" ? thingCol : view === "certificates" ? certCol : view === "policies" ? polCol : ruleCol;
+  const activeCount =
+    view === "things" ? things.length : view === "certificates" ? certs.length : view === "policies" ? policies.length : rules.length;
+  const activeLoading =
+    view === "things"
+      ? thingsQ.isLoading
+      : view === "certificates"
+        ? certsQ.isLoading
+        : view === "policies"
+          ? polsQ.isLoading
+          : rulesQ.isLoading;
+  const activeError =
+    view === "things" ? thingsQ.error : view === "certificates" ? certsQ.error : view === "policies" ? polsQ.error : rulesQ.error;
+  const deleteTargetName =
+    view === "things"
+      ? selThing?.thingName
+      : view === "certificates"
+        ? selCert?.certificateId
+        : view === "policies"
+          ? selPol?.policyName
+          : selRule?.ruleName;
+
+  const actionItems =
+    view === "things"
+      ? [
+          { id: "shadow", text: "Device Shadow", disabled: !selThing },
+          { id: "delete", text: "Delete", disabled: !selThing },
+        ]
+      : [{ id: "delete", text: "Delete", disabled: activeCol.selectedItems.length === 0 }];
 
   return (
-    <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        info={<AwsInfoLink service="iot" view={view} />}
-        actions={
-          <SpaceBetween direction="horizontal" size="xs">
-            {view === "things" && (
-              <Button disabled={thingCol.selectedItems.length === 0} onClick={() => void openShadow()}>Device Shadow</Button>
-            )}
-            <Button disabled={!canDelete} onClick={() => void handleDelete()}>Delete</Button>
-            {view === "certificates" ? (
-              <Button variant="primary" loading={busy} onClick={() => void createCert()}>Create certificate</Button>
-            ) : (
-              <Button variant="primary" onClick={() => setCreateOpen(true)}>Create</Button>
-            )}
-          </SpaceBetween>
+    <>
+      {activeError && (
+        <Box padding={{ bottom: "s" }}>
+          <AccessDeniedAlert error={activeError} />
+        </Box>
+      )}
+      <Table
+        {...(activeCol.tableProps as Record<string, unknown>)}
+        items={activeCol.tableProps.items as never[]}
+        columnDefinitions={activeCol.tableProps.columnDefinitions as never[]}
+        variant="full-page"
+        stickyHeader
+        loading={activeLoading}
+        header={
+          <Header
+            variant="awsui-h1-sticky"
+            counter={`(${activeCount})`}
+            info={<AwsInfoLink service="iot" view={view} />}
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" ariaLabel="Refresh" onClick={() => void qc.invalidateQueries({ queryKey: ["iot"] })} />
+                <ButtonDropdown
+                  disabled={activeCol.selectedItems.length === 0}
+                  items={actionItems}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "shadow") void openShadow();
+                    if (detail.id === "delete") setDeleteOpen(true);
+                  }}
+                >
+                  Actions
+                </ButtonDropdown>
+                {view === "certificates" ? (
+                  <Button variant="primary" loading={busy} onClick={() => void createCert()}>
+                    Create certificate
+                  </Button>
+                ) : (
+                  <Button variant="primary" onClick={() => setCreateOpen(true)}>
+                    Create
+                  </Button>
+                )}
+              </SpaceBetween>
+            }
+          >
+            AWS IoT Core
+          </Header>
+        }
+      />
+
+      <AwsConfirmDeleteModal
+        visible={deleteOpen}
+        title={`Delete IoT ${view === "policies" ? "policy" : view.slice(0, -1)}`}
+        resourceType={view === "policies" ? "policy" : view === "rules" ? "topic rule" : view.slice(0, -1)}
+        resourceNames={deleteTargetName ? [deleteTargetName] : []}
+        loading={busy}
+        onDismiss={() => setDeleteOpen(false)}
+        onConfirm={() => void handleDelete()}
+      />
+
+      <Modal
+        visible={shadowOpen}
+        onDismiss={() => setShadowOpen(false)}
+        header={`Device Shadow: ${selThing?.thingName || ""}`}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button variant="link" onClick={() => setShadowOpen(false)}>Cancel</Button>
+              <Button variant="primary" onClick={() => void updateShadow()}>Update shadow</Button>
+            </SpaceBetween>
+          </Box>
         }
       >
-        <SpaceBetween direction="horizontal" size="xs" alignItems="center">
-          <ServiceIcon id="iot" size="md" />
-          <span>AWS IoT Core</span>
-        </SpaceBetween>
-      </Header>
-      {thingsQ.error && view === "things" && <AccessDeniedAlert error={thingsQ.error} />}
-      {certsQ.error && view === "certificates" && <AccessDeniedAlert error={certsQ.error} />}
-      {polsQ.error && view === "policies" && <AccessDeniedAlert error={polsQ.error} />}
-      {rulesQ.error && view === "rules" && <AccessDeniedAlert error={rulesQ.error} />}
-      {view === "things" && <Table {...thingCol.tableProps} header={<Header variant="h2" counter={`(${things.length})`}>Things</Header>} loading={thingsQ.isLoading} />}
-      {view === "certificates" && <Table {...certCol.tableProps} header={<Header variant="h2" counter={`(${certs.length})`}>Certificates</Header>} loading={certsQ.isLoading} />}
-      {view === "policies" && <Table {...polCol.tableProps} header={<Header variant="h2" counter={`(${policies.length})`}>Policies</Header>} loading={polsQ.isLoading} />}
-      {view === "rules" && <Table {...ruleCol.tableProps} header={<Header variant="h2" counter={`(${rules.length})`}>Topic rules</Header>} loading={rulesQ.isLoading} />}
-
-      <Modal visible={shadowOpen} onDismiss={() => setShadowOpen(false)} header={`Device Shadow: ${thingCol.selectedItems[0]?.thingName || ""}`} footer={<SpaceBetween direction="horizontal" size="xs"><Button onClick={() => setShadowOpen(false)}>Cancel</Button><Button variant="primary" onClick={() => void updateShadow()}>Update shadow</Button></SpaceBetween>}>
-        <Textarea rows={10} value={shadowJson} onChange={({ detail }) => setShadowJson(detail.value)} />
+        <CodeEditorPanel value={shadowJson} language="json" onChange={setShadowJson} rows={12} ariaLabel="Device shadow JSON" />
       </Modal>
-      <Modal visible={createdCertPem !== null} onDismiss={() => setCreatedCertPem(null)} header="X.509 certificate created" footer={<Button variant="primary" onClick={() => setCreatedCertPem(null)}>Done</Button>}>
+      <Modal
+        visible={createdCertPem !== null}
+        onDismiss={() => setCreatedCertPem(null)}
+        header="X.509 certificate created"
+        footer={
+          <Box float="right">
+            <Button variant="primary" onClick={() => setCreatedCertPem(null)}>Done</Button>
+          </Box>
+        }
+      >
         <SpaceBetween size="s">
           <AwsCopyableValue value={createdCertPem || ""} copyLabel="PEM" />
           <Textarea rows={10} readOnly value={createdCertPem || ""} />
         </SpaceBetween>
       </Modal>
-    </SpaceBetween>
+    </>
   );
 }

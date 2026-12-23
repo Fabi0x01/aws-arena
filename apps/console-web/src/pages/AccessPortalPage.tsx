@@ -170,14 +170,6 @@ function AwsAccountGlyph() {
   );
 }
 
-function ChevronRightGlyph() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
 function sourceBadgeColor(source: string): "blue" | "green" | "grey" | "red" {
   if (source === "sso") return "blue";
   if (source === "management") return "green";
@@ -427,45 +419,26 @@ export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPagePro
           )}
         </div>
         <div className="aws-portal-topbar-right">
-          <button
-            type="button"
-            className="aws-bar-btn"
-            onClick={() => navigate("organizations", "hierarchy")}
-          >
+          <Button variant="inline-link" onClick={() => navigate("organizations", "hierarchy")}>
             Organizations
-          </button>
-          <button
-            type="button"
-            className="aws-bar-btn"
-            onClick={() => navigate("controltower", "overview")}
-          >
+          </Button>
+          <Button variant="inline-link" onClick={() => navigate("controltower", "overview")}>
             Control Tower
-          </button>
-          <button
-            type="button"
-            className="aws-bar-btn"
-            onClick={() => navigate("sso", "overview")}
-          >
+          </Button>
+          <Button variant="inline-link" onClick={() => navigate("sso", "overview")}>
             IAM Identity Center
-          </button>
+          </Button>
           <span className="aws-bar-divider" aria-hidden="true" />
-          <button
-            type="button"
-            className="aws-bar-btn"
+          <Button
+            variant="inline-link"
             onClick={() => toggleThemeMode(themeMode === "dark" ? "light" : "dark")}
-            aria-label={`Switch to ${themeMode === "dark" ? "light" : "dark"} mode`}
-            title={`Theme: ${themeMode}`}
+            ariaLabel={`Switch to ${themeMode === "dark" ? "light" : "dark"} mode`}
           >
             {themeMode === "dark" ? "Light mode" : "Dark mode"}
-          </button>
-          <button
-            type="button"
-            className="aws-bar-btn"
-            onClick={() => navigate("settings", "user")}
-            title="Open Unified Settings"
-          >
+          </Button>
+          <Button variant="inline-link" onClick={() => navigate("settings", "user")}>
             Settings
-          </button>
+          </Button>
           <Badge color="blue">{portalUser}</Badge>
         </div>
       </header>
@@ -507,22 +480,22 @@ export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPagePro
                   <SpaceBetween size="m">
                     <div className="aws-portal-toolbar">
                       <div className="aws-portal-subtabs" role="group" aria-label="Account view">
-                        <button
-                          type="button"
-                          aria-pressed={accountScope === "all"}
-                          className={`aws-portal-subtab ${accountScope === "all" ? "active" : ""}`}
-                          onClick={() => setAccountScope("all")}
-                        >
-                          All accounts ({allAccounts.length})
-                        </button>
-                        <button
-                          type="button"
-                          aria-pressed={accountScope === "favorites"}
-                          className={`aws-portal-subtab ${accountScope === "favorites" ? "active" : ""}`}
-                          onClick={() => setAccountScope("favorites")}
-                        >
-                          Favorites ({favoriteCount})
-                        </button>
+                        <SpaceBetween direction="horizontal" size="xs">
+                          <Button
+                            variant={accountScope === "all" ? "primary" : "normal"}
+                            ariaLabel={`All accounts (${allAccounts.length})`}
+                            onClick={() => setAccountScope("all")}
+                          >
+                            All accounts ({allAccounts.length})
+                          </Button>
+                          <Button
+                            variant={accountScope === "favorites" ? "primary" : "normal"}
+                            ariaLabel={`Favorites (${favoriteCount})`}
+                            onClick={() => setAccountScope("favorites")}
+                          >
+                            Favorites ({favoriteCount})
+                          </Button>
+                        </SpaceBetween>
                       </div>
 
                       <SpaceBetween direction="horizontal" size="xs">
@@ -555,17 +528,17 @@ export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPagePro
                         aria-label="Filter by OU"
                         style={{ marginBottom: 0 }}
                       >
-                        {ouOptions.map((ou) => (
-                          <button
-                            key={ou}
-                            type="button"
-                            aria-pressed={selectedOu === ou}
-                            className={`aws-category-pill ${selectedOu === ou ? "active" : ""}`}
-                            onClick={() => setSelectedOu(ou)}
-                          >
-                            {ou === "All" ? "All OUs" : `OU: ${ou}`}
-                          </button>
-                        ))}
+                        <SpaceBetween direction="horizontal" size="xs">
+                          {ouOptions.map((ou) => (
+                            <Button
+                              key={ou}
+                              variant={selectedOu === ou ? "primary" : "normal"}
+                              onClick={() => setSelectedOu(ou)}
+                            >
+                              {ou === "All" ? "All OUs" : `OU: ${ou}`}
+                            </Button>
+                          ))}
+                        </SpaceBetween>
                       </div>
                     )}
 
@@ -595,40 +568,33 @@ export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPagePro
                             <div key={acct.id} className="aws-portal-acct-item" role="listitem">
                               <div className="aws-portal-acct-header">
                                 <div className="aws-portal-acct-left">
-                                  <button
-                                    type="button"
-                                    className={`aws-portal-acct-toggle ${isExpanded ? "expanded" : ""}`}
-                                    aria-expanded={isExpanded}
-                                    aria-label={`Toggle ${acct.name}`}
+                                  <Button
+                                    variant="icon"
+                                    iconName={isExpanded ? "caret-down-filled" : "caret-right-filled"}
+                                    ariaLabel={`Toggle ${acct.name}`}
+                                    ariaExpanded={isExpanded}
                                     onClick={() => toggleExpanded(acct.id)}
-                                  >
-                                    <ChevronRightGlyph />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className={`aws-star-btn ${isFav ? "starred" : ""}`}
-                                    aria-pressed={isFav}
-                                    aria-label={
+                                  />
+                                  <Button
+                                    variant="icon"
+                                    iconName={isFav ? "star-filled" : "star"}
+                                    ariaLabel={
                                       isFav
                                         ? `Remove ${acct.name} from favorites`
                                         : `Add ${acct.name} to favorites`
                                     }
-                                    title={isFav ? "Remove from favorites" : "Add to favorites"}
                                     onClick={() => toggleFavoriteAccount(acct.id)}
-                                  >
-                                    {isFav ? "★" : "☆"}
-                                  </button>
+                                  />
                                   <div className="aws-portal-acct-icon" aria-hidden="true">
                                     <AwsAccountGlyph />
                                   </div>
                                   <div className="aws-portal-acct-info">
-                                    <button
-                                      type="button"
-                                      className="aws-portal-acct-title"
+                                    <Button
+                                      variant="inline-link"
                                       onClick={() => toggleExpanded(acct.id)}
                                     >
                                       {`${acct.name} (${acct.id})`}
-                                    </button>
+                                    </Button>
                                     <div className="aws-portal-acct-meta">
                                       <span>{acct.email}</span>
                                       <span aria-hidden="true">·</span>
@@ -812,13 +778,9 @@ export function AccessPortalPage({ session, onRoleChanged }: AccessPortalPagePro
           <span className="aws-mono">{startUrl}</span>
         </div>
         <div className="aws-console-footer-right">
-          <button
-            type="button"
-            className="aws-console-footer-link"
-            onClick={() => navigate("settings", "user")}
-          >
+          <Button variant="inline-link" onClick={() => navigate("settings", "user")}>
             Console settings
-          </button>
+          </Button>
         </div>
       </footer>
 

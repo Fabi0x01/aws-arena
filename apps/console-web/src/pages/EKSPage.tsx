@@ -45,7 +45,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { EksCreateClusterWizard } from "./eks/EksCreateClusterWizard";
 
 const EKS_POLICIES = [
@@ -492,7 +491,7 @@ export function EKSPage() {
             </SpaceBetween>
           }
         >
-          <span className="aws-page-title-wrap"><ServiceIcon id="eks" size="md" /><span>Amazon EKS Overview</span></span>
+          Amazon EKS Overview
         </Header>
 
         <Container header={<Header variant="h2">Resource summary</Header>}>
@@ -527,7 +526,7 @@ export function EKSPage() {
               info={<AwsInfoLink service="eks" view="nodegroups" />}
               actions={<Button iconName="refresh" ariaLabel="Refresh node groups" onClick={() => refetch()} />}
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="eks" size="md" /><span>Node groups</span></span>
+              Node groups
             </Header>
           }
         />
@@ -549,7 +548,7 @@ export function EKSPage() {
               info={<AwsInfoLink service="eks" view="addons" />}
               actions={<Button iconName="refresh" ariaLabel="Refresh add-ons" onClick={() => refetch()} />}
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="eks" size="md" /><span>Add-ons</span></span>
+              Add-ons
             </Header>
           }
         />
@@ -571,7 +570,7 @@ export function EKSPage() {
               info={<AwsInfoLink service="eks" view="access" />}
               actions={<Button iconName="refresh" ariaLabel="Refresh access entries" onClick={() => refetch()} />}
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="eks" size="md" /><span>Access entries</span></span>
+              Access entries
             </Header>
           }
         />
@@ -622,7 +621,7 @@ export function EKSPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="eks" size="md" /><span>Clusters</span></span>
+            Clusters
           </Header>
         }
       />

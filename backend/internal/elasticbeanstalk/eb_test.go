@@ -79,3 +79,51 @@ func TestElasticBeanstalkLifecycleAndIngress(t *testing.T) {
 	}
 	_ = svc.StopSession(context.Background(), "s1")
 }
+
+func TestElasticBeanstalkSwapCNAMEAndStackImages(t *testing.T) {
+	if img := resolveContainerImage("64bit Amazon Linux 2023 running Node.js 20", nil); img != "node:20-alpine" {
+		t.Fatalf("expected node:20-alpine, got %s", img)
+	}
+	if img := resolveContainerImage("64bit Amazon Linux 2023 running Python 3.12", nil); img != "python:3.12-alpine" {
+		t.Fatalf("expected python:3.12-alpine, got %s", img)
+	}
+	if img := resolveContainerImage("64bit Amazon Linux 2023 running Go 1", nil); img != "golang:1.22-alpine" {
+		t.Fatalf("expected golang:1.22-alpine, got %s", img)
+	}
+
+	d, err := db.Open(filepath.Join(t.TempDir(), "eb-swap.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	fake := dockerctl.NewFakeClient()
+	svc := NewService(d, fake)
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "111111111111"}
+	call := func(op string, vals url.Values) string {
+		vals.Set("Action", op)
+		vals.Set("Version", "2010-12-01")
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(vals.Encode()))
+		p := &gateway.ParsedRequest{Service: "elasticbeanstalk", Operation: op, Region: "us-east-1", RawBody: []byte(vals.Encode())}
+		svc.HandleAWS(rr, req, p, caller)
+		return rr.Body.String()
+	}
+	call("CreateEnvironment", url.Values{"ApplicationName": {"app"}, "EnvironmentName": {"blue"}, "OptionSettings.member.1.Namespace": {"aws:elasticbeanstalk:application:environment"}, "OptionSettings.member.1.OptionName": {"MY_FLAG"}, "OptionSettings.member.1.Value": {"on"}})
+	call("CreateEnvironment", url.Values{"ApplicationName": {"app"}, "EnvironmentName": {"green"}})
+	call("SwapEnvironmentCNAMEs", url.Values{"SourceEnvironmentName": {"blue"}, "DestinationEnvironmentName": {"green"}})
+	descBlue := call("DescribeEnvironments", url.Values{"EnvironmentNames.member.1": {"blue"}})
+	if !strings.Contains(descBlue, "green.eb.ingress.localhost") {
+		t.Fatalf("expected blue to own green CNAME after swap, got %s", descBlue)
+	}
+	foundEnv := false
+	for _, c := range fake.Containers {
+		for _, e := range c.Env {
+			if e == "MY_FLAG=on" {
+				foundEnv = true
+			}
+		}
+	}
+	if !foundEnv {
+		t.Fatal("expected aws:elasticbeanstalk:application:environment var MY_FLAG=on injected into container")
+	}
+}

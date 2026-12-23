@@ -28,7 +28,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function SNSPage() {
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
@@ -368,7 +367,7 @@ export function SNSPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="sns" size="md" /><span>Topics</span></span>
+            Topics
           </Header>
         }
       />

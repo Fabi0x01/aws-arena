@@ -34,7 +34,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
 export function EFSPage() {
@@ -551,10 +550,7 @@ export function EFSPage() {
               </SpaceBetween>
             }
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-              <ServiceIcon id="efs" size="md" />
-              File systems
-            </span>
+            File systems
           </Header>
         }
       />

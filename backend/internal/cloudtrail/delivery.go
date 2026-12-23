@@ -57,6 +57,8 @@ type trailInfo struct {
 	S3BucketName               string
 	S3KeyPrefix                string
 	IsMultiRegionTrail         bool
+	IsOrganizationTrail        bool
+	CloudWatchLogsLogGroupArn  string
 	IncludeGlobalServiceEvents bool
 	LogFileValidationEnabled   bool
 }
@@ -714,6 +716,8 @@ func (m *DeliveryManager) discoverTrails(ctx context.Context, sid string, pairs 
 				S3BucketName               string `json:"S3BucketName"`
 				S3KeyPrefix                string `json:"S3KeyPrefix"`
 				IsMultiRegionTrail         bool   `json:"IsMultiRegionTrail"`
+				IsOrganizationTrail        bool   `json:"IsOrganizationTrail"`
+				CloudWatchLogsLogGroupArn  string `json:"CloudWatchLogsLogGroupArn"`
 				IncludeGlobalServiceEvents bool   `json:"IncludeGlobalServiceEvents"`
 				LogFileValidationEnabled   bool   `json:"LogFileValidationEnabled"`
 			} `json:"trailList"`
@@ -768,6 +772,8 @@ func (m *DeliveryManager) discoverTrails(ctx context.Context, sid string, pairs 
 				S3BucketName:               strings.TrimSpace(t.S3BucketName),
 				S3KeyPrefix:                t.S3KeyPrefix,
 				IsMultiRegionTrail:         t.IsMultiRegionTrail,
+				IsOrganizationTrail:        t.IsOrganizationTrail,
+				CloudWatchLogsLogGroupArn:  strings.TrimSpace(t.CloudWatchLogsLogGroupArn),
 				IncludeGlobalServiceEvents: t.IncludeGlobalServiceEvents,
 				LogFileValidationEnabled:   t.LogFileValidationEnabled,
 			})
@@ -821,7 +827,11 @@ func (m *DeliveryManager) setWatermark(ss *deliverySessionState, fb *fallbackFlu
 func (m *DeliveryManager) deliverTrail(ctx context.Context, ss *deliverySessionState, fb *fallbackFlushState, sid string, tr trailInfo) error {
 	for {
 		lastID := m.getWatermark(sid, tr)
-		events, err := m.queryPendingEvents(ctx, sid, tr.AccountID, lastID, deliveryBatchLimit)
+		filterAcct := tr.AccountID
+		if tr.IsOrganizationTrail {
+			filterAcct = ""
+		}
+		events, err := m.queryPendingEvents(ctx, sid, filterAcct, lastID, deliveryBatchLimit)
 		if err != nil {
 			return err
 		}
@@ -876,14 +886,21 @@ func (m *DeliveryManager) deliverTrail(ctx context.Context, ss *deliverySessionS
 }
 
 func (m *DeliveryManager) queryPendingEvents(ctx context.Context, sid, acct string, afterID int64, limit int) ([]AuditEventRecord, error) {
-	rows, err := m.store.ReadDB().QueryContext(ctx,
-		`SELECT id, session_id, account_id, region, service, action, principal_arn, source_ip, source_vpce, allowed, error_code, resource_arns, timestamp
+	query := `SELECT id, session_id, account_id, region, service, action, principal_arn, source_ip, source_vpce, allowed, error_code, resource_arns, timestamp
 		 FROM audit_events
 		 WHERE session_id = ? AND account_id = ? AND id > ?
 		 ORDER BY id ASC
-		 LIMIT ?`,
-		sid, acct, afterID, limit,
-	)
+		 LIMIT ?`
+	args := []any{sid, acct, afterID, limit}
+	if acct == "" {
+		query = `SELECT id, session_id, account_id, region, service, action, principal_arn, source_ip, source_vpce, allowed, error_code, resource_arns, timestamp
+		 FROM audit_events
+		 WHERE session_id = ? AND id > ?
+		 ORDER BY id ASC
+		 LIMIT ?`
+		args = []any{sid, afterID, limit}
+	}
+	rows, err := m.store.ReadDB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1004,6 +1021,30 @@ func (m *DeliveryManager) deliverRegionBatch(ctx context.Context, sid string, tr
 			m.mu.Lock()
 			m.lastDigestHash[tk] = newHash
 			m.mu.Unlock()
+		}
+	}
+	// Best-effort forward delivered batch to CloudWatch Logs if configured on the trail.
+	if tr.CloudWatchLogsLogGroupArn != "" {
+		logGroup := tr.CloudWatchLogsLogGroupArn
+		if idx := strings.Index(logGroup, ":log-group:"); idx >= 0 {
+			logGroup = strings.TrimSuffix(logGroup[idx+len(":log-group:"):], ":*")
+		}
+		if logGroup != "" {
+			cwEvents := make([]map[string]any, 0, len(batch))
+			tsMs := latestTS.UTC().UnixMilli()
+			for _, ev := range batch {
+				rec, _ := json.Marshal(ev)
+				cwEvents = append(cwEvents, map[string]any{"timestamp": tsMs, "message": string(rec)})
+			}
+			cwBody, _ := json.Marshal(map[string]any{
+				"logGroupName":  logGroup,
+				"logStreamName": fmt.Sprintf("%s_CloudTrail_%s", tr.AccountID, evReg),
+				"logEvents":     cwEvents,
+			})
+			_, _, _ = m.callGateway(putCtx, sid, tr.AccountID, tr.HomeRegion, "logs", http.MethodPost, "/", map[string]string{
+				"Content-Type": "application/x-amz-json-1.1",
+				"X-Amz-Target": "Logs_20140328.PutLogEvents",
+			}, cwBody)
 		}
 	}
 	return nil

@@ -1,7 +1,10 @@
 package bridge
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -13,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fxamacker/cbor/v2"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/observability"
@@ -50,10 +55,30 @@ type cwCompositeHandler struct {
 	m *Manager
 }
 
+type logsSubscriptionFilter struct {
+	FilterName     string `json:"filterName"`
+	LogGroupName   string `json:"logGroupName"`
+	FilterPattern  string `json:"filterPattern"`
+	DestinationArn string `json:"destinationArn"`
+	RoleArn        string `json:"roleArn,omitempty"`
+	Distribution   string `json:"distribution,omitempty"`
+	CreationTime   int64  `json:"creationTime"`
+}
+
+type logsMetricFilter struct {
+	FilterName            string           `json:"filterName"`
+	LogGroupName          string           `json:"logGroupName"`
+	FilterPattern         string           `json:"filterPattern"`
+	MetricTransformations []map[string]any `json:"metricTransformations"`
+	CreationTime          int64            `json:"creationTime"`
+}
+
 type logsInsightsHandler struct {
-	m       *Manager
-	mu      sync.Mutex
-	queries map[string]*logsQueryRecord
+	m          *Manager
+	mu         sync.Mutex
+	queries    map[string]*logsQueryRecord
+	subFilters map[string]map[string]logsSubscriptionFilter // sid|acct|reg|logGroup -> filterName -> filter
+	metFilters map[string]map[string]logsMetricFilter       // sid|acct|reg|logGroup -> filterName -> filter
 }
 
 // CloudWatchCompositeHandler returns a partial gateway.ServiceHandler for CloudWatch
@@ -67,10 +92,24 @@ func (m *Manager) CloudWatchCompositeHandler() gateway.ServiceHandler {
 // Insights (StartQuery, GetQueryResults, StopQuery, DescribeQueries), falling through
 // to Floci for all standard Logs operations.
 func (m *Manager) LogsInsightsHandler() gateway.ServiceHandler {
-	return &logsInsightsHandler{m: m, queries: make(map[string]*logsQueryRecord)}
+	return &logsInsightsHandler{
+		m:          m,
+		queries:    make(map[string]*logsQueryRecord),
+		subFilters: make(map[string]map[string]logsSubscriptionFilter),
+		metFilters: make(map[string]map[string]logsMetricFilter),
+	}
 }
 
 func cwXMLOrJSON(w http.ResponseWriter, p *gateway.ParsedRequest, code int, op string, xmlInner string, jsonPayload any) {
+	if strings.Contains(strings.ToLower(p.Protocol), "cbor") {
+		if raw, err := cbor.Marshal(jsonPayload); err == nil {
+			w.Header().Set("Content-Type", "application/cbor")
+			w.Header().Set("Smithy-Protocol", "rpc-v2-cbor")
+			w.WriteHeader(code)
+			_, _ = w.Write(raw)
+			return
+		}
+	}
 	if p.Protocol == "query" {
 		w.Header().Set("Content-Type", "text/xml")
 		w.WriteHeader(code)
@@ -81,6 +120,15 @@ func cwXMLOrJSON(w http.ResponseWriter, p *gateway.ParsedRequest, code int, op s
 	w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(jsonPayload)
+}
+
+func decodeCWBody(r *http.Request, p *gateway.ParsedRequest, dst any) {
+	if strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "cbor") || strings.Contains(strings.ToLower(p.Protocol), "cbor") {
+		if err := cbor.Unmarshal(p.RawBody, dst); err == nil {
+			return
+		}
+	}
+	_ = json.Unmarshal(p.RawBody, dst)
 }
 
 func extractFormList(r *http.Request, prefix string) []string {
@@ -131,7 +179,7 @@ func (h *cwCompositeHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p
 			req.AlarmActions = extractFormList(r, "AlarmActions.member")
 			req.OKActions = extractFormList(r, "OKActions.member")
 		} else {
-			_ = json.Unmarshal(p.RawBody, &req)
+			decodeCWBody(r, p, &req)
 		}
 		if strings.TrimSpace(req.AlarmName) == "" || strings.TrimSpace(req.AlarmRule) == "" {
 			cwXMLOrJSON(w, p, http.StatusBadRequest, "PutCompositeAlarm", "", map[string]string{"__type": "ValidationError", "message": "AlarmName and AlarmRule are required"})
@@ -176,7 +224,7 @@ func (h *cwCompositeHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p
 				AlarmTypes []string `json:"AlarmTypes"`
 				AlarmNames []string `json:"AlarmNames"`
 			}
-			_ = json.Unmarshal(p.RawBody, &req)
+			decodeCWBody(r, p, &req)
 			alarmTypes = req.AlarmTypes
 			alarmNames = req.AlarmNames
 		}
@@ -221,7 +269,7 @@ func (h *cwCompositeHandler) HandleAWS(w http.ResponseWriter, r *http.Request, p
 			var req struct {
 				AlarmNames []string `json:"AlarmNames"`
 			}
-			_ = json.Unmarshal(p.RawBody, &req)
+			decodeCWBody(r, p, &req)
 			names = req.AlarmNames
 		}
 		if len(names) > 0 {
@@ -302,6 +350,117 @@ func (h *logsInsightsHandler) HandleAWS(w http.ResponseWriter, r *http.Request, 
 		reg = "us-east-1"
 	}
 	switch p.Operation {
+	case "PutSubscriptionFilter":
+		var req logsSubscriptionFilter
+		_ = json.Unmarshal(p.RawBody, &req)
+		if req.LogGroupName == "" || req.FilterName == "" || req.DestinationArn == "" {
+			writeJSONResp(w, http.StatusBadRequest, map[string]string{"__type": "InvalidParameterException", "message": "logGroupName, filterName, and destinationArn are required"})
+			return true
+		}
+		req.CreationTime = time.Now().UTC().UnixMilli()
+		key := sid + "|" + acct + "|" + reg + "|" + req.LogGroupName
+		h.mu.Lock()
+		if h.subFilters[key] == nil {
+			h.subFilters[key] = map[string]logsSubscriptionFilter{}
+		}
+		h.subFilters[key][req.FilterName] = req
+		h.mu.Unlock()
+		writeJSONResp(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "DescribeSubscriptionFilters":
+		var req struct {
+			LogGroupName     string `json:"logGroupName"`
+			FilterNamePrefix string `json:"filterNamePrefix"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		key := sid + "|" + acct + "|" + reg + "|" + req.LogGroupName
+		out := make([]logsSubscriptionFilter, 0)
+		h.mu.Lock()
+		for name, f := range h.subFilters[key] {
+			if req.FilterNamePrefix == "" || strings.HasPrefix(name, req.FilterNamePrefix) {
+				out = append(out, f)
+			}
+		}
+		h.mu.Unlock()
+		writeJSONResp(w, http.StatusOK, map[string]any{"subscriptionFilters": out})
+		return true
+
+	case "DeleteSubscriptionFilter":
+		var req struct {
+			LogGroupName string `json:"logGroupName"`
+			FilterName   string `json:"filterName"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		key := sid + "|" + acct + "|" + reg + "|" + req.LogGroupName
+		h.mu.Lock()
+		delete(h.subFilters[key], req.FilterName)
+		h.mu.Unlock()
+		writeJSONResp(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "PutMetricFilter":
+		var req logsMetricFilter
+		_ = json.Unmarshal(p.RawBody, &req)
+		if req.LogGroupName == "" || req.FilterName == "" {
+			writeJSONResp(w, http.StatusBadRequest, map[string]string{"__type": "InvalidParameterException", "message": "logGroupName and filterName are required"})
+			return true
+		}
+		req.CreationTime = time.Now().UTC().UnixMilli()
+		key := sid + "|" + acct + "|" + reg + "|" + req.LogGroupName
+		h.mu.Lock()
+		if h.metFilters[key] == nil {
+			h.metFilters[key] = map[string]logsMetricFilter{}
+		}
+		h.metFilters[key][req.FilterName] = req
+		h.mu.Unlock()
+		writeJSONResp(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "DescribeMetricFilters":
+		var req struct {
+			LogGroupName     string `json:"logGroupName"`
+			FilterNamePrefix string `json:"filterNamePrefix"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		out := make([]logsMetricFilter, 0)
+		h.mu.Lock()
+		for k, group := range h.metFilters {
+			if req.LogGroupName != "" && k != sid+"|"+acct+"|"+reg+"|"+req.LogGroupName {
+				continue
+			}
+			if !strings.HasPrefix(k, sid+"|"+acct+"|"+reg+"|") {
+				continue
+			}
+			for name, f := range group {
+				if req.FilterNamePrefix == "" || strings.HasPrefix(name, req.FilterNamePrefix) {
+					out = append(out, f)
+				}
+			}
+		}
+		h.mu.Unlock()
+		writeJSONResp(w, http.StatusOK, map[string]any{"metricFilters": out})
+		return true
+
+	case "DeleteMetricFilter":
+		var req struct {
+			LogGroupName string `json:"logGroupName"`
+			FilterName   string `json:"filterName"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		key := sid + "|" + acct + "|" + reg + "|" + req.LogGroupName
+		h.mu.Lock()
+		delete(h.metFilters[key], req.FilterName)
+		h.mu.Unlock()
+		writeJSONResp(w, http.StatusOK, map[string]any{})
+		return true
+
+	case "PutLogEvents":
+		// Observe incoming log events for registered metric/subscription filters while
+		// returning false so Floci persists the log events normally.
+		h.dispatchLogFiltersAsync(sid, acct, reg, p.RawBody)
+		return false
+
 	case "StartQuery":
 		var req struct {
 			LogGroupName  string   `json:"logGroupName"`
@@ -550,4 +709,135 @@ func runLogsInsightsQuery(query string, records []map[string]string, defaultLimi
 		out = append(out, row)
 	}
 	return out
+}
+
+func writeJSONResp(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func matchLogFilterPattern(pattern, message string) bool {
+	p := strings.TrimSpace(pattern)
+	if p == "" {
+		return true
+	}
+	p = strings.Trim(p, `"`)
+	return strings.Contains(strings.ToLower(message), strings.ToLower(p))
+}
+
+func (h *logsInsightsHandler) dispatchLogFiltersAsync(sid, acct, reg string, rawBody []byte) {
+	var req struct {
+		LogGroupName  string `json:"logGroupName"`
+		LogStreamName string `json:"logStreamName"`
+		LogEvents     []struct {
+			Timestamp int64  `json:"timestamp"`
+			Message   string `json:"message"`
+		} `json:"logEvents"`
+	}
+	if json.Unmarshal(rawBody, &req) != nil || req.LogGroupName == "" || len(req.LogEvents) == 0 {
+		return
+	}
+	key := sid + "|" + acct + "|" + reg + "|" + req.LogGroupName
+	h.mu.Lock()
+	var subs []logsSubscriptionFilter
+	for _, f := range h.subFilters[key] {
+		subs = append(subs, f)
+	}
+	var mets []logsMetricFilter
+	for _, f := range h.metFilters[key] {
+		mets = append(mets, f)
+	}
+	h.mu.Unlock()
+	if len(subs) == 0 && len(mets) == 0 {
+		return
+	}
+	h.m.spawnAsync(sid, func(ctx context.Context) {
+		// 1. Metric filters -> PutMetricData
+		for _, mf := range mets {
+			matched := 0
+			for _, ev := range req.LogEvents {
+				if matchLogFilterPattern(mf.FilterPattern, ev.Message) {
+					matched++
+				}
+			}
+			if matched == 0 {
+				continue
+			}
+			var data []map[string]any
+			for _, tr := range mf.MetricTransformations {
+				ns, _ := tr["metricNamespace"].(string)
+				name, _ := tr["metricName"].(string)
+				val := float64(matched)
+				if vStr, ok := tr["metricValue"].(string); ok {
+					if fv, err := strconv.ParseFloat(vStr, 64); err == nil {
+						val = fv * float64(matched)
+					}
+				}
+				if ns == "" || name == "" {
+					continue
+				}
+				data = append(data, map[string]any{"MetricName": name, "Value": val, "Unit": "Count"})
+				payload, _ := json.Marshal(map[string]any{"Namespace": ns, "MetricData": data})
+				_, _, _ = h.m.callGateway(ctx, sid, acct, reg, "monitoring", http.MethodPost, "/", map[string]string{
+					"Content-Type": "application/x-amz-json-1.0",
+					"X-Amz-Target": "GraniteServiceVersion20100801.PutMetricData",
+				}, payload)
+				data = nil
+			}
+		}
+		// 2. Subscription filters -> Lambda gzip+base64 awslogs envelope or Kinesis PutRecord
+		for _, sf := range subs {
+			var matched []map[string]any
+			for i, ev := range req.LogEvents {
+				if matchLogFilterPattern(sf.FilterPattern, ev.Message) {
+					matched = append(matched, map[string]any{
+						"id":        fmt.Sprintf("%d-%d", ev.Timestamp, i),
+						"timestamp": ev.Timestamp,
+						"message":   ev.Message,
+					})
+				}
+			}
+			if len(matched) == 0 {
+				continue
+			}
+			envJSON, _ := json.Marshal(map[string]any{
+				"messageType":         "DATA_MESSAGE",
+				"owner":               acct,
+				"logGroup":            req.LogGroupName,
+				"logStream":           req.LogStreamName,
+				"subscriptionFilters": []string{sf.FilterName},
+				"logEvents":           matched,
+			})
+			var gzBuf bytes.Buffer
+			gw := gzip.NewWriter(&gzBuf)
+			_, _ = gw.Write(envJSON)
+			_ = gw.Close()
+			awslogsPayload, _ := json.Marshal(map[string]any{
+				"awslogs": map[string]string{
+					"data": base64.StdEncoding.EncodeToString(gzBuf.Bytes()),
+				},
+			})
+			switch {
+			case strings.HasPrefix(sf.DestinationArn, "arn:aws:lambda:"):
+				if h.m.lambdaInvoker != nil {
+					parts := strings.Split(sf.DestinationArn, ":")
+					fnName := parts[len(parts)-1]
+					_ = h.m.lambdaInvoker(ctx, sid, acct, reg, fnName, awslogsPayload, true)
+				}
+			case strings.HasPrefix(sf.DestinationArn, "arn:aws:kinesis:"):
+				parts := strings.Split(sf.DestinationArn, "/")
+				streamName := parts[len(parts)-1]
+				kinBody, _ := json.Marshal(map[string]string{
+					"StreamName":   streamName,
+					"PartitionKey": sf.FilterName,
+					"Data":         base64.StdEncoding.EncodeToString(gzBuf.Bytes()),
+				})
+				_, _, _ = h.m.callGateway(ctx, sid, acct, reg, "kinesis", http.MethodPost, "/", map[string]string{
+					"Content-Type": "application/x-amz-json-1.1",
+					"X-Amz-Target": "Kinesis_20131202.PutRecord",
+				}, kinBody)
+			}
+		}
+	})
 }

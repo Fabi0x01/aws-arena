@@ -43,6 +43,8 @@ func iamActionPrefix(svc string) string {
 		return "cloudwatch"
 	case "tagging":
 		return "tag"
+	case "dynamodbstreams":
+		return "dynamodb"
 	default:
 		return svc
 	}
@@ -1199,6 +1201,22 @@ func classifyXRay(r *http.Request, p *ParsedRequest) {
 			p.Operation = "BatchGetTraces"
 		case "/ServiceGraph":
 			p.Operation = "GetServiceGraph"
+		case "/TelemetryRecords":
+			p.Operation = "PutTelemetryRecords"
+		case "/GetSamplingRules":
+			p.Operation = "GetSamplingRules"
+		case "/CreateSamplingRule":
+			p.Operation = "CreateSamplingRule"
+		case "/UpdateSamplingRule":
+			p.Operation = "UpdateSamplingRule"
+		case "/DeleteSamplingRule":
+			p.Operation = "DeleteSamplingRule"
+		case "/SamplingTargets":
+			p.Operation = "GetSamplingTargets"
+		case "/TimeSeriesServiceStatistics":
+			p.Operation = "GetTimeSeriesServiceStatistics"
+		case "/TraceGraph":
+			p.Operation = "GetTraceGraph"
 		case "/CreateGroup":
 			p.Operation = "CreateGroup"
 		case "/Groups":
@@ -1305,7 +1323,7 @@ func extractJSONPayloadARNs(p *ParsedRequest, svc, region string, payload map[st
 			p.ResourceARNs = append(p.ResourceARNs, "arn:aws:sqs:"+region+":*:"+qName)
 		}
 	}
-	if svc == "dynamodb" {
+	if svc == "dynamodb" || svc == "dynamodbstreams" {
 		for _, key := range []string{"TableName", "SourceTableName", "TargetTableName"} {
 			if tn, ok := payload[key].(string); ok && tn != "" {
 				p.ResourceARNs = append(p.ResourceARNs, "arn:aws:dynamodb:"+region+":*:table/"+tn)

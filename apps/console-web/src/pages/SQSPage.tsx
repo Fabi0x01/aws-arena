@@ -30,7 +30,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface SQSMsg {
   MessageId?: string;
@@ -484,7 +483,7 @@ export function SQSPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="sqs" size="md" /><span>Queues</span></span>
+            Queues
           </Header>
         }
       />

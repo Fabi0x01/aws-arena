@@ -384,43 +384,58 @@ func (s *CodeBuildService) StartBuildSyncOrAsync(ctx context.Context, sid, acct,
 		var logBuf strings.Builder
 
 		if strings.TrimSpace(spec) != "" {
+			workDir, _ := os.MkdirTemp("", "arena-cb-*")
+			defer os.RemoveAll(workDir)
+			s.mu.RLock()
+			cc := s.codeCommit
+			gw := s.gw
+			sc := s.seedCaller
+			s.mu.RUnlock()
+			if cc != nil && proj.Source != nil {
+				if st, _ := proj.Source["type"].(string); strings.EqualFold(st, "CODECOMMIT") {
+					if loc, _ := proj.Source["location"].(string); loc != "" {
+						repoName := loc[strings.LastIndex(loc, "/")+1:]
+						repoName = strings.TrimSuffix(repoName, ".git")
+						if files, fErr := cc.SnapshotFiles(runCtx, sid, acct, reg, repoName, ""); fErr == nil {
+							for fp, raw := range files {
+								full := filepath.Join(workDir, filepath.FromSlash(strings.TrimPrefix(fp, "/")))
+								_ = os.MkdirAll(filepath.Dir(full), 0o755)
+								_ = os.WriteFile(full, raw, 0o600)
+							}
+							logBuf.WriteString(fmt.Sprintf("Materialized %d file(s) from CodeCommit repo %s\n", len(files), repoName))
+						}
+					}
+				}
+			}
+			// Fall back to buildspec.yml in materialized repo if inline spec is empty/file path.
+			if bsText := strings.TrimSpace(spec); bsText == "" || (!strings.Contains(bsText, "\n") && strings.HasSuffix(strings.ToLower(bsText), ".yml")) {
+				if rawSpec, rErr := os.ReadFile(filepath.Join(workDir, "buildspec.yml")); rErr == nil {
+					spec = string(rawSpec)
+				}
+			}
 			bs, err := ParseBuildspec(spec)
 			if err != nil {
 				status = "FAILED"
 				logBuf.WriteString("buildspec parse error: " + err.Error() + "\n")
 			} else {
-				workDir, _ := os.MkdirTemp("", "arena-cb-*")
-				defer os.RemoveAll(workDir)
-				s.mu.RLock()
-				cc := s.codeCommit
-				gw := s.gw
-				sc := s.seedCaller
-				s.mu.RUnlock()
-				if cc != nil && proj.Source != nil {
-					if st, _ := proj.Source["type"].(string); strings.EqualFold(st, "CODECOMMIT") {
-						if loc, _ := proj.Source["location"].(string); loc != "" {
-							repoName := loc[strings.LastIndex(loc, "/")+1:]
-							repoName = strings.TrimSuffix(repoName, ".git")
-							if files, fErr := cc.SnapshotFiles(runCtx, sid, acct, reg, repoName, ""); fErr == nil {
-								for fp, raw := range files {
-									full := filepath.Join(workDir, filepath.FromSlash(strings.TrimPrefix(fp, "/")))
-									_ = os.MkdirAll(filepath.Dir(full), 0o755)
-									_ = os.WriteFile(full, raw, 0o600)
-								}
-								logBuf.WriteString(fmt.Sprintf("Materialized %d file(s) from CodeCommit repo %s\n", len(files), repoName))
-							}
-						}
-					}
-				}
 				phaseOrder := []string{"install", "pre_build", "build", "post_build"}
-				for _, ph := range phaseOrder {
-					pDef, exists := bs.Phases[ph]
-					if !exists || len(pDef.Commands) == 0 {
-						continue
+				if s.docker != nil {
+					// Run all phases inside a single container with WorkingDir /src so packages,
+					// env vars, and filesystem state persist cleanly across phases.
+					var scriptB strings.Builder
+					scriptB.WriteString("set -e\ncd /src\n")
+					var activePhases []string
+					for _, ph := range phaseOrder {
+						pDef, exists := bs.Phases[ph]
+						if !exists || len(pDef.Commands) == 0 {
+							continue
+						}
+						activePhases = append(activePhases, ph)
+						scriptB.WriteString(fmt.Sprintf("echo '[Container] Entering phase %s'\n", strings.ToUpper(ph)))
+						scriptB.WriteString(strings.Join(pDef.Commands, "\n") + "\n")
+						scriptB.WriteString(fmt.Sprintf("echo '[Container] Phase %s SUCCEEDED'\n", strings.ToUpper(ph)))
 					}
-					phStatus := "SUCCEEDED"
-					script := strings.Join(pDef.Commands, "\n")
-					if s.docker != nil {
+					if len(activePhases) > 0 {
 						img := resolveBuildImage(proj.Environment)
 						var pErr error
 						if !s.isFakeDocker() && !s.docker.ImageExists(runCtx, img) {
@@ -429,50 +444,77 @@ func (s *CodeBuildService) StartBuildSyncOrAsync(ctx context.Context, sid, acct,
 							pullCancel()
 						}
 						if pErr != nil {
-							phStatus = "FAILED"
+							status = "FAILED"
 							logBuf.WriteString("docker pull error: " + pErr.Error() + "\n")
+							for _, ph := range activePhases {
+								phases = append(phases, map[string]any{"phaseType": strings.ToUpper(ph), "phaseStatus": "FAILED"})
+							}
 						} else {
-							envList := make([]string, 0, len(bs.Env.Variables))
+							envList := make([]string, 0, len(bs.Env.Variables)+4)
+							envList = append(envList,
+								"CODEBUILD_BUILD_ID="+id,
+								"CODEBUILD_SRC_DIR=/src",
+								"AWS_DEFAULT_REGION="+reg,
+								"AWS_ENDPOINT_URL=http://aws-arena-core:4566",
+							)
 							for k, v := range bs.Env.Variables {
 								envList = append(envList, k+"="+v)
 							}
 							cid, rErr := s.docker.RunContainer(runCtx, dockerctl.ContainerSpec{
-								Name:  "aws-arena-cb-" + randID(6),
-								Image: img,
-								Cmd:   []string{"sh", "-c", script},
-								Env:   envList,
-								Binds: []string{workDir + ":/src"},
+								Name:       "aws-arena-cb-" + randID(6),
+								Image:      img,
+								Cmd:        []string{"sh", "-c", scriptB.String()},
+								Env:        envList,
+								Binds:      []string{workDir + ":/src"},
 								Labels: map[string]string{
 									"aws-arena.session": sid,
 									"aws-arena.role":    "codebuild",
 								},
 							})
 							if rErr != nil {
-								phStatus = "FAILED"
+								status = "FAILED"
 								logBuf.WriteString("docker run error: " + rErr.Error() + "\n")
+								for _, ph := range activePhases {
+									phases = append(phases, map[string]any{"phaseType": strings.ToUpper(ph), "phaseStatus": "FAILED"})
+								}
 							} else {
 								exitCode, wErr := s.docker.WaitContainer(runCtx, cid)
-								out, _ := s.docker.ContainerLogs(runCtx, cid, 200)
+								out, _ := s.docker.ContainerLogs(runCtx, cid, 500)
 								if out != "" {
 									logBuf.WriteString(out + "\n")
 								}
-								if wErr != nil {
-									phStatus = "FAILED"
-									logBuf.WriteString("container wait error: " + wErr.Error() + "\n")
-								} else if exitCode != 0 {
-									phStatus = "FAILED"
-									logBuf.WriteString(fmt.Sprintf("phase %s exited with code %d\n", ph, exitCode))
-								}
 								_ = s.docker.StopRemoveContainer(context.Background(), cid)
+								if wErr != nil || exitCode != 0 {
+									status = "FAILED"
+									logBuf.WriteString(fmt.Sprintf("build exited with code %d (err=%v)\n", exitCode, wErr))
+								}
+								for _, ph := range activePhases {
+									phSt := "SUCCEEDED"
+									if status != "SUCCEEDED" && !strings.Contains(out, fmt.Sprintf("[Container] Phase %s SUCCEEDED", strings.ToUpper(ph))) {
+										phSt = "FAILED"
+									}
+									phases = append(phases, map[string]any{"phaseType": strings.ToUpper(ph), "phaseStatus": phSt})
+									if phSt == "FAILED" {
+										break
+									}
+								}
 							}
 						}
-					} else {
-						phStatus, logBuf = runLocalPhase(runCtx, workDir, bs.Env.Variables, script, logBuf)
 					}
-					phases = append(phases, map[string]any{"phaseType": strings.ToUpper(ph), "phaseStatus": phStatus})
-					if phStatus != "SUCCEEDED" {
-						status = "FAILED"
-						break
+				} else {
+					for _, ph := range phaseOrder {
+						pDef, exists := bs.Phases[ph]
+						if !exists || len(pDef.Commands) == 0 {
+							continue
+						}
+						phStatus := "SUCCEEDED"
+						script := strings.Join(pDef.Commands, "\n")
+						phStatus, logBuf = runLocalPhase(runCtx, workDir, bs.Env.Variables, script, logBuf)
+						phases = append(phases, map[string]any{"phaseType": strings.ToUpper(ph), "phaseStatus": phStatus})
+						if phStatus != "SUCCEEDED" {
+							status = "FAILED"
+							break
+						}
 					}
 				}
 				if status == "SUCCEEDED" && gw != nil && sc != nil && proj.Artifacts != nil {
@@ -504,6 +546,10 @@ func (s *CodeBuildService) StartBuildSyncOrAsync(ctx context.Context, sid, acct,
 			}
 		}
 
+		var existing CBBuild
+		if ok, _ := s.store.Get(context.Background(), sid, acct, reg, kindCBBuild, id, &existing); ok && existing.BuildStatus == "STOPPED" {
+			status = "STOPPED"
+		}
 		b.BuildStatus = status
 		b.CurrentPhase = "COMPLETED"
 		b.BuildComplete = true

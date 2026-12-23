@@ -157,3 +157,56 @@ func TestReconcileTransitGatewayStableIPsAcrossNewAttachment(t *testing.T) {
 		t.Fatalf("expected vpc-b router disconnected from tgwConnected after att-a removal")
 	}
 }
+
+func TestReconcileTGWPeeringInstallsCrossTGWRoutes(t *testing.T) {
+	ctx := context.Background()
+	st, err := db.Open(filepath.Join(t.TempDir(), "tgw-peer.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	store := ec2cp.NewStore(st)
+	fake := dockerctl.NewFakeClient()
+	_, _ = fake.EnsureNetwork(ctx, "aws-arena-mgmt", "172.30.0.0/24", false, nil)
+	var execCalls []string
+	fake.ExecFn = func(_ context.Context, _ string, cmd []string) (string, string, int, error) {
+		execCalls = append(execCalls, strings.Join(cmd, " "))
+		return "", "", 0, nil
+	}
+	rec := New(fake, store, Config{RouterImage: "router:local"})
+	sid := "s-tgw-peer"
+
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "vpc", "vpc-r", ec2cp.VPC{ID: "vpc-r", AccountID: "111111111111", Region: "us-east-1", CidrBlock: "10.1.0.0/16", State: "available"})
+	_ = store.Put(ctx, sid, "111111111111", "us-west-2", "vpc", "vpc-a", ec2cp.VPC{ID: "vpc-a", AccountID: "111111111111", Region: "us-west-2", CidrBlock: "10.2.0.0/16", State: "available"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "subnet", "sub-r", ec2cp.Subnet{ID: "sub-r", VpcID: "vpc-r", AccountID: "111111111111", Region: "us-east-1", CidrBlock: "10.1.1.0/24", RouterIP: "10.1.1.1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-west-2", "subnet", "sub-a", ec2cp.Subnet{ID: "sub-a", VpcID: "vpc-a", AccountID: "111111111111", Region: "us-west-2", CidrBlock: "10.2.1.0/24", RouterIP: "10.2.1.1"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw", "tgw-req", ec2cp.TransitGateway{ID: "tgw-req", State: "available"})
+	_ = store.Put(ctx, sid, "111111111111", "us-west-2", "tgw", "tgw-acc", ec2cp.TransitGateway{ID: "tgw-acc", State: "available"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw_attach", "att-r", ec2cp.TransitGatewayVpcAttachment{ID: "att-r", TransitGatewayID: "tgw-req", VpcID: "vpc-r", State: "available"})
+	_ = store.Put(ctx, sid, "111111111111", "us-west-2", "tgw_attach", "att-a", ec2cp.TransitGatewayVpcAttachment{ID: "att-a", TransitGatewayID: "tgw-acc", VpcID: "vpc-a", State: "available"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw_peer", "peer-1", ec2cp.TransitGatewayPeeringAttachment{ID: "peer-1", RequesterTGWID: "tgw-req", AccepterTGWID: "tgw-acc", State: "available"})
+	_ = store.Put(ctx, sid, "111111111111", "us-east-1", "tgw_rtb", "rtb-req", ec2cp.TransitGatewayRouteTable{
+		ID: "rtb-req", TransitGatewayID: "tgw-req", State: "available",
+		StaticRoutes: []ec2cp.TransitGatewayRoute{{DestinationCidrBlock: "10.2.0.0/16", AttachmentID: "peer-1", Type: "static", State: "active"}},
+	})
+	_ = store.Put(ctx, sid, "111111111111", "us-west-2", "tgw_rtb", "rtb-acc", ec2cp.TransitGatewayRouteTable{
+		ID: "rtb-acc", TransitGatewayID: "tgw-acc", State: "available",
+		StaticRoutes: []ec2cp.TransitGatewayRoute{{DestinationCidrBlock: "10.1.0.0/16", AttachmentID: "peer-1", Type: "static", State: "active"}},
+	})
+
+	if err := rec.ReconcileNow(ctx, sid); err != nil {
+		t.Fatalf("ReconcileNow: %v", err)
+	}
+	foundReq, foundAcc := false, false
+	for _, cmd := range execCalls {
+		if strings.Contains(cmd, "ip route replace 10.2.0.0/16 via 100.65.") {
+			foundReq = true
+		}
+		if strings.Contains(cmd, "ip route replace 10.1.0.0/16 via 100.65.") {
+			foundAcc = true
+		}
+	}
+	if !foundReq || !foundAcc {
+		t.Fatalf("expected cross-TGW peering routes on both sides (req=%v acc=%v), exec=%v", foundReq, foundAcc, execCalls)
+	}
+}

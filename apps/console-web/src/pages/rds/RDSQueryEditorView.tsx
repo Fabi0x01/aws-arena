@@ -101,7 +101,7 @@ export function RDSQueryEditorView({ defaultResourceArn = "" }: { defaultResourc
     <SpaceBetween size="l">
       <Header
         variant="h1"
-        description="Execute SQL directly against Go-managed RDS containers or embedded SQLite fallback via RDS Data API (rds-data)."
+        description="Execute SQL statements and manage transactions using the RDS Data API."
         actions={
           <SpaceBetween direction="horizontal" size="xs">
             {!txId ? (
@@ -119,7 +119,7 @@ export function RDSQueryEditorView({ defaultResourceArn = "" }: { defaultResourc
       >
         RDS Query Editor (Data API)
       </Header>
-      {err && <AccessDeniedAlert error={new Error(err)} title="SQL execution failed" />}
+      {err && <AccessDeniedAlert error={new Error(err)} header="SQL execution failed" />}
       <Container header={<Header variant="h2">Statement</Header>}>
         <SpaceBetween size="m">
           <FormField label="DB Instance or Cluster ARN">

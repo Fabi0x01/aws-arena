@@ -652,6 +652,51 @@ func (m *Manager) ResumeOrReattachSession(ctx context.Context, sessionID string)
 		return recreateAll()
 	}
 
+	// Recover dead/missing floci-duck sidecar if image is available locally.
+	_, duckImage, network, _ := m.getConfig()
+	if duckCID == "" && duckImage != "" && !isFakeDocker(m.docker) && m.docker.ImageExists(ctx, duckImage) {
+		duckName := fmt.Sprintf("aws-arena-duck-%s", sessionID)
+		if duckCtr != nil {
+			_ = m.docker.StopRemoveContainer(ctx, duckCtr.ID)
+		}
+		var extraHosts []string
+		if net.ParseIP(ip) != nil {
+			extraHosts = []string{"localhost.floci.io:" + ip}
+		}
+		dSpec := dockerctl.ContainerSpec{
+			Name:    duckName,
+			Image:   duckImage,
+			Network: network,
+			Env:     []string{"FLOCI_DUCK_TOKEN=" + randomHex(16)},
+			Labels: map[string]string{
+				"aws-arena.session": sessionID,
+				"aws-arena.role":    "athena-duck",
+			},
+			CapDrop:     []string{"ALL"},
+			SecurityOpt: []string{"no-new-privileges"},
+			ReadOnly:    true,
+			ExtraHosts:  extraHosts,
+			Tmpfs: map[string]string{
+				"/tmp":          "rw",
+				"/root/.duckdb": "rw,exec",
+			},
+		}
+		if dcid, dErr := m.docker.RunContainer(ctx, dSpec); dErr == nil {
+			dip, dipErr := m.docker.ContainerIP(ctx, dcid)
+			if dipErr != nil || dip == "" {
+				dip = duckName
+			}
+			if wErr := m.waitForHTTPURL(ctx, "http://"+dip+":"+FlociDuckPort+"/health", 25*time.Second); wErr == nil {
+				duckCID = dcid
+			} else {
+				log.Printf("floci-duck recovery health check failed for session %s (%v)", sessionID, wErr)
+				_ = m.docker.StopRemoveContainer(context.Background(), dcid)
+			}
+		} else {
+			log.Printf("floci-duck recovery launch failed for session %s (%v)", sessionID, dErr)
+		}
+	}
+
 	volName := ""
 	if persistent {
 		volName = fmt.Sprintf("aws-arena-floci-%s", sessionID)

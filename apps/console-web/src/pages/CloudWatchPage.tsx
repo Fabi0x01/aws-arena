@@ -41,7 +41,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 function sampleDashboardBody(region: string): string {
   return JSON.stringify(
@@ -501,7 +500,7 @@ export function CloudWatchPage() {
     }
     return (
       <SpaceBetween size="l">
-        <Header variant="h1"><span className="aws-page-title-wrap"><ServiceIcon id="cloudwatch" size="md" /><span>Logs Insights</span></span></Header>
+        <Header variant="h1">Logs Insights</Header>
         {errorBanner}
         <Container header={<Header variant="h2">Query editor</Header>}>
           <SpaceBetween size="m">
@@ -579,7 +578,7 @@ export function CloudWatchPage() {
     return (
       <SpaceBetween size="l">
         <Header variant="h1" actions={<Button iconName="refresh" onClick={() => q.refetch()}>Refresh</Button>}>
-          <span className="aws-page-title-wrap"><ServiceIcon id="cloudwatch" size="md" /><span>All metrics</span></span>
+          All metrics
         </Header>
         {errorBanner}
         <Container
@@ -763,7 +762,7 @@ export function CloudWatchPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="cloudwatch" size="md" /><span>Alarms</span></span>
+              Alarms
             </Header>
           }
         />
@@ -929,7 +928,7 @@ export function CloudWatchPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="cloudwatch" size="md" /><span>Dashboards</span></span>
+              Dashboards
             </Header>
           }
         />
@@ -1210,7 +1209,7 @@ export function CloudWatchPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="cloudwatch" size="md" /><span>Log groups</span></span>
+            Log groups
           </Header>
         }
       />

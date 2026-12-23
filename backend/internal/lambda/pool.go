@@ -37,6 +37,7 @@ type warmEntry struct {
 	sessionID      string
 	containerID    string
 	vpcID          string
+	subnetID       string
 	ip             string
 	securityGroups []string
 	lastUsed       time.Time
@@ -48,6 +49,7 @@ type Pool struct {
 	rec         *reconciler.Reconciler
 	stsSvc      *sts.Service
 	layerLoader func(ctx context.Context, sid string, fn FunctionConfig) ([]LayerCode, error)
+	ecrAuthFn   func(sid, acct, reg string) string
 	runtimeImg  string
 	mgmtNetwork string
 	idleTTL     time.Duration
@@ -79,6 +81,29 @@ func NewPool(docker dockerctl.Client, ec2Store *ec2cp.Store, rec *reconciler.Rec
 		credCache:   make(map[string]*sts.CallerIdentity),
 		starting:    make(map[string]*sync.Mutex),
 	}
+}
+
+// SetECRAuthFunc registers a callback returning base64 Docker registry auth JSON for local ECR pulls.
+func (p *Pool) SetECRAuthFunc(fn func(sid, acct, reg string) string) {
+	p.mu.Lock()
+	p.ecrAuthFn = fn
+	p.mu.Unlock()
+}
+
+// UsedSubnetIPs returns private IPs held by warm VPC-attached Lambda containers in subnetID.
+func (p *Pool) UsedSubnetIPs(_ context.Context, sid, subnetID string) []string {
+	if subnetID == "" {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	var out []string
+	for _, e := range p.entries {
+		if e.sessionID == sid && e.subnetID == subnetID && e.ip != "" {
+			out = append(out, e.ip)
+		}
+	}
+	return out
 }
 
 // SetLayerLoader registers a callback to load attached Layer archives in order for /opt extraction.
@@ -489,8 +514,17 @@ func (p *Pool) ensureWithLayers(ctx context.Context, sid string, fn FunctionConf
 	}
 	img := p.imageFor(fn)
 	if !p.docker.ImageExists(ctx, img) {
+		auth := ""
+		if strings.HasPrefix(img, "127.0.0.1:5000/") || strings.HasPrefix(img, "localhost:5000/") {
+			p.mu.RLock()
+			authFn := p.ecrAuthFn
+			p.mu.RUnlock()
+			if authFn != nil {
+				auth = authFn(sid, fn.AccountID, fn.Region)
+			}
+		}
 		pullCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
-		err := p.docker.PullImage(pullCtx, img, "")
+		err := p.docker.PullImage(pullCtx, img, auth)
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("pull lambda image %s: %w", img, err)
@@ -548,13 +582,20 @@ func (p *Pool) ensureWithLayers(ctx context.Context, sid string, fn FunctionConf
 		}
 	}
 
+	sgsCopy := append([]string(nil), fn.VpcConfig.SecurityGroupIds...)
+	subID := ""
+	if len(fn.VpcConfig.SubnetIds) > 0 {
+		subID = fn.VpcConfig.SubnetIds[0]
+	}
 	entry := &warmEntry{
-		key:         key,
-		sessionID:   sid,
-		containerID: cid,
-		vpcID:       vpcID,
-		ip:          ip,
-		lastUsed:    time.Now().UTC(),
+		key:            key,
+		sessionID:      sid,
+		containerID:    cid,
+		vpcID:          vpcID,
+		subnetID:       subID,
+		ip:             ip,
+		securityGroups: sgsCopy,
+		lastUsed:       time.Now().UTC(),
 	}
 
 	p.mu.Lock()

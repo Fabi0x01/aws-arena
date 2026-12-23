@@ -94,10 +94,16 @@ func (s *GuardDutyService) AnalyzeAuditEvent(ctx context.Context, sid, acct, reg
 		return
 	}
 	dets, _ := ListTyped[GDDetector](ctx, s.store, sid, acct, reg, kindGDDetector)
-	if len(dets) == 0 {
+	detID := ""
+	for _, d := range dets {
+		if strings.EqualFold(d.Status, "ENABLED") {
+			detID = d.DetectorId
+			break
+		}
+	}
+	if detID == "" {
 		return
 	}
-	detID := dets[0].DetectorId
 	now := time.Now().UTC().Format(time.RFC3339)
 	fid := randHex(16)
 	f := GDFinding{

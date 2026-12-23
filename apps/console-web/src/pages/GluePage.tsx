@@ -26,6 +26,7 @@ import {
 import { awsJson } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
+  AwsConfirmDeleteModal,
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
@@ -33,7 +34,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 function parseColumns(raw: string): Array<{ Name: string; Type: string }> {
   const trimmed = raw.trim();
@@ -74,13 +74,19 @@ export function GluePage() {
   const jobs = q.data?.jobs ?? [];
   const roles = iamQ.data?.roles ?? [];
   const [busy, setBusy] = useState(false);
+  const [confirmDel, setConfirmDel] = useState<{
+    title: string;
+    resourceType: string;
+    name: string;
+    run: () => Promise<void>;
+  } | null>(null);
 
   const dbColumns = useMemo<AwsColumnDef<GlueDatabase>[]>(
     () => [
       { id: "name", header: "Name", alwaysVisible: true, sortValue: (d) => d.Name, cell: (d) => <ResourceLabel type="glue-database" name={d.Name} /> },
       { id: "desc", header: "Description", sortValue: (d) => d.Description || "", cell: (d) => d.Description || "—" },
       { id: "loc", header: "Location", sortValue: (d) => d.LocationUri || "", cell: (d) => d.LocationUri || "—" },
-      { id: "actions", header: "Actions", cell: (d) => <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteDb(d)}>Delete</Button> },
+      { id: "actions", header: "Actions", cell: (d) => <Button variant="inline-link" disabled={busy} onClick={() => setConfirmDel({ title: "Delete database", resourceType: "database", name: d.Name, run: () => handleDeleteDb(d) })}>Delete</Button> },
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [busy, activeRegion],
@@ -91,7 +97,7 @@ export function GluePage() {
       { id: "db", header: "Database", sortValue: (t) => t.DatabaseName, cell: (t) => t.DatabaseName },
       { id: "cols", header: "Columns", sortValue: (t) => t.StorageDescriptor?.Columns?.length ?? 0, cell: (t) => t.StorageDescriptor?.Columns?.length ?? 0 },
       { id: "loc", header: "Location", sortValue: (t) => t.StorageDescriptor?.Location || "", cell: (t) => t.StorageDescriptor?.Location || "—" },
-      { id: "actions", header: "Actions", cell: (t) => <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteTable(t)}>Delete</Button> },
+      { id: "actions", header: "Actions", cell: (t) => <Button variant="inline-link" disabled={busy} onClick={() => setConfirmDel({ title: "Delete table", resourceType: "table", name: `${t.DatabaseName}.${t.Name}`, run: () => handleDeleteTable(t) })}>Delete</Button> },
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [busy, activeRegion],
@@ -102,7 +108,7 @@ export function GluePage() {
       { id: "db", header: "Database", sortValue: (c) => c.DatabaseName || "", cell: (c) => c.DatabaseName || "—" },
       { id: "state", header: "Status", sortValue: (c) => c.State || "READY", cell: (c) => <StatusIndicator type={c.State === "RUNNING" ? "in-progress" : "success"}>{c.State || "READY"}</StatusIndicator> },
       { id: "role", header: "IAM role", sortValue: (c) => c.Role || "", cell: (c) => <AwsCopyableValue value={c.Role} copyLabel="IAM role ARN" /> },
-      { id: "actions", header: "Actions", cell: (c) => <SpaceBetween direction="horizontal" size="xs"><Button variant="inline-link" disabled={busy} onClick={() => handleStartCrawler(c)}>Run</Button><Button variant="inline-link" disabled={busy} onClick={() => handleDeleteCrawler(c)}>Delete</Button></SpaceBetween> },
+      { id: "actions", header: "Actions", cell: (c) => <SpaceBetween direction="horizontal" size="xs"><Button variant="inline-link" disabled={busy} onClick={() => handleStartCrawler(c)}>Run</Button><Button variant="inline-link" disabled={busy} onClick={() => setConfirmDel({ title: "Delete crawler", resourceType: "crawler", name: c.Name, run: () => handleDeleteCrawler(c) })}>Delete</Button></SpaceBetween> },
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [busy, activeRegion],
@@ -119,7 +125,7 @@ export function GluePage() {
           <SpaceBetween direction="horizontal" size="xs">
             <Button variant="inline-link" disabled={busy} onClick={() => void handleRunJob(j)}>Run</Button>
             <Button variant="inline-link" disabled={busy} onClick={() => void handleJobRuns(j)}>Runs</Button>
-            <Button variant="inline-link" disabled={busy} onClick={() => handleDeleteJob(j)}>Delete</Button>
+            <Button variant="inline-link" disabled={busy} onClick={() => setConfirmDel({ title: "Delete ETL job", resourceType: "ETL job", name: j.Name, run: () => handleDeleteJob(j) })}>Delete</Button>
           </SpaceBetween>
         ),
       },
@@ -599,10 +605,7 @@ export function GluePage() {
         description="Serverless Data Catalog, crawlers, and ETL jobs"
         actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
       >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-          <ServiceIcon id="glue" size="md" />
-          AWS Glue
-        </span>
+        AWS Glue
       </Header>
 
       {q.data?.truncated && (
@@ -684,6 +687,20 @@ export function GluePage() {
         />
       )}
 
+      <AwsConfirmDeleteModal
+        visible={confirmDel !== null}
+        title={confirmDel?.title ?? "Delete resource"}
+        resourceType={confirmDel?.resourceType ?? "resource"}
+        resourceNames={confirmDel ? [confirmDel.name] : []}
+        loading={busy}
+        onDismiss={() => setConfirmDel(null)}
+        onConfirm={() => {
+          if (!confirmDel) return;
+          const fn = confirmDel.run;
+          setConfirmDel(null);
+          void fn();
+        }}
+      />
     </SpaceBetween>
   );
 }

@@ -255,6 +255,16 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			writeJSON(w, http.StatusOK, map[string]any{})
 			return true
 		}
+		if acl, _ := s.getWebACL(ctx, sid, acct, reg, existing.WebACLARN); acl != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"WebACL": map[string]any{
+				"ARN":           existing.WebACLARN,
+				"Name":          acl.Name,
+				"Id":            acl.ID,
+				"DefaultAction": acl.DefaultAction,
+				"Rules":         acl.Rules,
+			}})
+			return true
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"WebACL": map[string]any{"ARN": existing.WebACLARN}})
 		return true
 

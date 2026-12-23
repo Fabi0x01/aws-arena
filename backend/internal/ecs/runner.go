@@ -865,6 +865,34 @@ func (s *Service) launchTask(ctx context.Context, sid, acct, reg string, cluster
 			s.dropCredToken(taskARN, credToken)
 			return Task{}, fmt.Errorf("session %s stopped", sid)
 		}
+		// Wait for declared dependsOn containers (COMPLETE/SUCCESS/HEALTHY/START) before launching.
+		if len(cd.DependsOn) > 0 {
+			cidByName := make(map[string]string, len(task.Containers))
+			for idx, tc := range task.Containers {
+				if idx < len(task.ContainerIDs) {
+					cidByName[tc.Name] = task.ContainerIDs[idx]
+				}
+			}
+			for _, dep := range cd.DependsOn {
+				depCID := cidByName[dep.ContainerName]
+				if depCID == "" {
+					continue
+				}
+				cond := strings.ToUpper(strings.TrimSpace(dep.Condition))
+				if cond == "COMPLETE" || cond == "SUCCESS" {
+					waitCtx, waitCancel := context.WithTimeout(ctx, 60*time.Second)
+					code, wErr := s.docker.WaitContainer(waitCtx, depCID)
+					waitCancel()
+					if wErr != nil || (cond == "SUCCESS" && code != 0) {
+						for _, old := range task.ContainerIDs {
+							_ = s.docker.StopRemoveContainer(context.Background(), old)
+						}
+						s.dropCredToken(taskARN, credToken)
+						return failTask(fmt.Sprintf("Dependency %s failed condition %s (exit=%d err=%v)", dep.ContainerName, cond, code, wErr))
+					}
+				}
+			}
+		}
 		cid, err := s.docker.RunContainer(ctx, spec)
 		if err != nil {
 			for _, old := range task.ContainerIDs {

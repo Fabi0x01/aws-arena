@@ -28,7 +28,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface RedshiftClusterRow {
   ClusterIdentifier?: string;
@@ -373,10 +372,7 @@ export function RedshiftPage() {
               </SpaceBetween>
             }
           >
-            <SpaceBetween direction="horizontal" size="xs">
-              <ServiceIcon id="redshift" size="sm" />
-              <span>Amazon Redshift Clusters</span>
-            </SpaceBetween>
+            Amazon Redshift Clusters
           </Header>
         }
       />

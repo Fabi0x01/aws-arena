@@ -24,7 +24,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface PrivateCA {
   Arn?: string;
@@ -330,10 +329,7 @@ export function ACMPCAPage() {
               </SpaceBetween>
             }
           >
-            <SpaceBetween direction="horizontal" size="xs" alignItems="center">
-              <ServiceIcon id="acmpca" size="sm" />
-              <span>Private Certificate Authorities</span>
-            </SpaceBetween>
+            Private Certificate Authorities
           </Header>
         }
       />

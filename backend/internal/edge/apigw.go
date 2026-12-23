@@ -546,7 +546,8 @@ func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, se
 		_, _ = w.Write([]byte(thBody))
 		return
 	}
-	if okAuth, authCode, _ := b.evaluateAPIGWAuthorizer(r.Context(), sess, cfg, *rt, stage, r); !okAuth {
+	okAuth, authCode, authCtx := b.evaluateAPIGWAuthorizer(r.Context(), sess, cfg, *rt, stage, r)
+	if !okAuth {
 		if authCode == 0 {
 			authCode = http.StatusUnauthorized
 		}
@@ -640,6 +641,17 @@ func (b *Bridge) serveAPIGWWithConfig(w http.ResponseWriter, r *http.Request, se
 			}
 		}
 		event := buildAPIGWEvent(formatVer, apiID, acct, stage, rt.Path, routePath, r, rawBody, params)
+		if len(authCtx) > 0 {
+			var evMap map[string]any
+			if json.Unmarshal(event, &evMap) == nil {
+				if rc, ok := evMap["requestContext"].(map[string]any); ok {
+					rc["authorizer"] = authCtx
+					if merged, mErr := json.Marshal(evMap); mErr == nil {
+						event = merged
+					}
+				}
+			}
+		}
 		res, err := b.lambdaSvc.Invoke(r.Context(), sess.ID, fnAcct, fnReg, fnName, event, "RequestResponse", "")
 		if err != nil {
 			status := http.StatusBadGateway

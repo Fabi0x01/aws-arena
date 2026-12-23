@@ -340,11 +340,20 @@ func (w *s3WriterAt) WriteAt(p []byte, off int64) (int, error) {
 		w.buf.Write(make([]byte, end-w.buf.Len()))
 	}
 	copy(w.buf.Bytes()[off:], p)
-	code, _, err := w.fs.callS3(http.MethodPut, "/"+url.PathEscape(w.bucket)+"/"+escapeKey(w.key), w.buf.Bytes())
-	if err != nil || code >= 400 {
-		return 0, fmt.Errorf("s3 put failed: %d %v", code, err)
-	}
 	return len(p), nil
+}
+
+// Close flushes the buffered object to S3 in a single PutObject call (including 0-byte files).
+func (w *s3WriterAt) Close() error {
+	w.mu.Lock()
+	data := make([]byte, w.buf.Len())
+	copy(data, w.buf.Bytes())
+	w.mu.Unlock()
+	code, _, err := w.fs.callS3(http.MethodPut, "/"+url.PathEscape(w.bucket)+"/"+escapeKey(w.key), data)
+	if err != nil || code >= 400 {
+		return fmt.Errorf("s3 put failed: %d %v", code, err)
+	}
+	return nil
 }
 
 func (f *s3SFTPFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {

@@ -36,7 +36,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 const TARGET = "AmazonEC2ContainerRegistry_V20150921";
 const SAMPLE_LIFECYCLE = JSON.stringify(
@@ -529,7 +528,7 @@ export function ECRPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="ecr" size="md" /><span>Repositories</span></span>
+            Repositories
           </Header>
         }
       />

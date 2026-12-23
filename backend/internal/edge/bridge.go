@@ -254,7 +254,62 @@ func (b *Bridge) ServeAPIGW(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		b.ServeAPIGWWebSocket(w, r, nil)
+		sess := b.sm.Active()
+		host := strings.ToLower(cleanHost(r.Host))
+		sub := strings.TrimSuffix(host, ".apigw.ingress.localhost")
+		apiID := sub
+		if idx := strings.IndexByte(sub, '-'); idx > 0 {
+			apiID = sub[:idx]
+		}
+		var cfg *APIGWConfig
+		if sess != nil {
+			cfg, _ = b.resolveAPIGWConfig(r.Context(), sess, apiID)
+		}
+		b.ServeAPIGWWebSocket(w, r, func(wctx context.Context, connID, routeKey string, msgBody []byte) {
+			if sess == nil || cfg == nil || b.lambdaSvc == nil {
+				return
+			}
+			var matched *APIGWRouteDef
+			for i := range cfg.Routes {
+				rk := cfg.Routes[i].Path
+				if rk == routeKey || (routeKey == "$default" && rk == "$default") {
+					matched = &cfg.Routes[i]
+					break
+				}
+			}
+			if matched == nil {
+				for i := range cfg.Routes {
+					if cfg.Routes[i].Path == "$default" {
+						matched = &cfg.Routes[i]
+						break
+					}
+				}
+			}
+			if matched == nil || matched.Integration == nil {
+				return
+			}
+			fnARN, fnName := ExtractLambdaARNOrName(matched.Integration.URI)
+			if fnName == "" {
+				return
+			}
+			fnReg, fnAcct := extractARNRegionAccount(fnARN)
+			if fnReg == "" {
+				fnReg = cfg.Region
+			}
+			if fnAcct == "" {
+				fnAcct = cfg.AccountID
+			}
+			ev, _ := json.Marshal(map[string]any{
+				"requestContext": map[string]any{
+					"routeKey":     routeKey,
+					"connectionId": connID,
+					"apiId":        cfg.APIID,
+					"eventType":    strings.ToUpper(strings.TrimPrefix(routeKey, "$")),
+				},
+				"body": string(msgBody),
+			})
+			_, _ = b.lambdaSvc.Invoke(wctx, sess.ID, fnAcct, fnReg, fnName, ev, "RequestResponse", "")
+		})
 		return
 	}
 	sess := b.sm.Active()

@@ -31,7 +31,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface BackupSummaryRow {
   BackupArn?: string;
@@ -491,7 +490,7 @@ export function DynamoDBPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="dynamodb" size="md" /><span>Backups</span></span>
+              Backups
             </Header>
           }
         />
@@ -632,7 +631,7 @@ export function DynamoDBPage() {
       {view === "dashboard" && (
         <>
           <Header variant="h1" info={<AwsInfoLink service="dynamodb" view="dashboard" />}>
-            <span className="aws-page-title-wrap"><ServiceIcon id="dynamodb" size="md" /><span>DynamoDB Dashboard</span></span>
+            DynamoDB Dashboard
           </Header>
           <Container>
             <ColumnLayout columns={2}>
@@ -748,7 +747,7 @@ export function DynamoDBPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="dynamodb" size="md" /><span>Tables</span></span>
+              Tables
             </Header>
           }
         />

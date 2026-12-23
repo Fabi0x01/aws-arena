@@ -214,7 +214,7 @@ func TestVPCFlowLogsAndVPCETLSPort443(t *testing.T) {
 		t.Fatalf("ReconcileNow: %v", err)
 	}
 	joined := strings.Join(execLog, "\n")
-	if !strings.Contains(joined, `"bind_ip":"10.20.1.30","port":443,"vpce_id":"vpce-s3m","upstream":"https://172.30.0.2:4567"`) {
+	if !strings.Contains(joined, `"bind_ip":"10.20.1.30","port":443,"vpce_id":"vpce-s3m","upstream":"http://172.30.0.2:4568"`) {
 		t.Errorf("expected Interface VPCE TLS port 443 route:\n%s", joined)
 	}
 	if !strings.Contains(joined, `arena_flowlogs`) || !strings.Contains(joined, `arena-fl:`) {

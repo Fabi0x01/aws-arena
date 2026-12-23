@@ -28,7 +28,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface FoundationModel {
   modelId?: string;
@@ -626,13 +625,10 @@ export function BedrockPage() {
             <Button disabled={chatHistory.length === 0} onClick={() => setChatHistory([])}>Clear chat</Button>
           }
         >
-          <SpaceBetween direction="horizontal" size="xs" alignItems="center">
-            <ServiceIcon id="bedrock" size="md" />
-            <span>Bedrock Chat Playground</span>
-          </SpaceBetween>
+          Bedrock Chat Playground
         </Header>
 
-        {playErr && <AccessDeniedAlert error={new Error(playErr)} title="Converse invocation failed" />}
+        {playErr && <AccessDeniedAlert error={new Error(playErr)} header="Converse invocation failed" />}
 
         <Alert
           type={logEnabled ? "success" : "info"}
@@ -746,10 +742,7 @@ export function BedrockPage() {
           ) : undefined
         }
       >
-        <SpaceBetween direction="horizontal" size="xs" alignItems="center">
-          <ServiceIcon id="bedrock" size="md" />
-          <span>Amazon Bedrock</span>
-        </SpaceBetween>
+        Amazon Bedrock
       </Header>
       {modelsQ.error && view === "models" && <AccessDeniedAlert error={modelsQ.error} />}
       {guardrailsQ.error && view === "guardrails" && <AccessDeniedAlert error={guardrailsQ.error} />}

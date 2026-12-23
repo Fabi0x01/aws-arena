@@ -118,6 +118,13 @@ func (s *Service) startClusterContainer(ctx context.Context, sid, acct, reg stri
 		return err
 	}
 	cl.ContainerID = cid
+	if hasSub && s.rec != nil && len(cl.VpcSecurityGroupIds) > 0 {
+		if sgErr := s.rec.ApplyECSTaskSecurityGroups(ctx, sid, acct, cid, sub.RouterIP, cl.VpcSecurityGroupIds, nil); sgErr != nil {
+			_ = s.docker.StopRemoveContainer(context.Background(), cid)
+			cl.ContainerID = ""
+			return fmt.Errorf("apply redshift security groups: %w", sgErr)
+		}
+	}
 	return nil
 }
 

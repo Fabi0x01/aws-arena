@@ -81,12 +81,21 @@ type JobRun struct {
 
 type CallerFunc func(sid string) *sts.CallerIdentity
 
+// FlociCatalogMirrorFunc mirrors Glue Data Catalog mutations (Create/Update/Delete Database/Table)
+// into Floci's native Glue catalog so Athena (floci-duck) stays synchronized.
+type FlociCatalogMirrorFunc func(ctx context.Context, sid, acct, reg, op string, rawBody []byte) ([]byte, int, error)
+
+// AccessCheckFunc evaluates Lake Formation access permissions on Glue catalog operations.
+type AccessCheckFunc func(ctx context.Context, sid, acct, reg, principalARN, dbName, tableName, action string) (bool, string)
+
 type Service struct {
-	db         *db.Store
-	docker     dockerctl.Client
-	mu         sync.RWMutex
-	gw         http.Handler
-	seedCaller CallerFunc
+	db          *db.Store
+	docker      dockerctl.Client
+	mu          sync.RWMutex
+	gw          http.Handler
+	seedCaller  CallerFunc
+	flociMirror FlociCatalogMirrorFunc
+	accessCheck AccessCheckFunc
 }
 
 func NewService(d *db.Store, docker dockerctl.Client) *Service {
@@ -98,6 +107,42 @@ func (s *Service) SetGateway(gw http.Handler, seedCaller CallerFunc) {
 	s.gw = gw
 	s.seedCaller = seedCaller
 	s.mu.Unlock()
+}
+
+func (s *Service) SetFlociCatalogMirror(fn FlociCatalogMirrorFunc) {
+	s.mu.Lock()
+	s.flociMirror = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) SetAccessCheck(fn AccessCheckFunc) {
+	s.mu.Lock()
+	s.accessCheck = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) mirrorCatalog(ctx context.Context, sid, acct, reg, op string, payload any) {
+	s.mu.RLock()
+	fn := s.flociMirror
+	s.mu.RUnlock()
+	if fn == nil {
+		return
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	_, _, _ = fn(ctx, sid, acct, reg, op, raw)
+}
+
+func (s *Service) checkAccess(ctx context.Context, sid, acct, reg, principalARN, dbName, tableName, action string) (bool, string) {
+	s.mu.RLock()
+	fn := s.accessCheck
+	s.mu.RUnlock()
+	if fn == nil {
+		return true, ""
+	}
+	return fn(ctx, sid, acct, reg, principalARN, dbName, tableName, action)
 }
 
 func (s *Service) put(ctx context.Context, sid, acct, reg, kind, id string, val any) error {
@@ -303,6 +348,10 @@ func (s *Service) runCrawler(ctx context.Context, sid, acct, reg string, c *Craw
 			},
 		}
 		_ = s.put(ctx, sid, acct, reg, kindTable, c.DatabaseName+"/"+tblName, tbl)
+		s.mirrorCatalog(ctx, sid, acct, reg, "CreateTable", map[string]any{
+			"DatabaseName": c.DatabaseName,
+			"TableInput":   tbl,
+		})
 		created++
 	}
 	c.State = "READY"
@@ -340,6 +389,25 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			return true
 		}
 		_ = s.put(ctx, sid, acct, reg, kindDB, req.DatabaseInput.Name, req.DatabaseInput)
+		s.mirrorCatalog(ctx, sid, acct, reg, "CreateDatabase", req)
+		writeJSON(w, 200, map[string]any{})
+		return true
+
+	case "UpdateDatabase":
+		var req struct {
+			Name          string   `json:"Name"`
+			DatabaseInput Database `json:"DatabaseInput"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		if req.DatabaseInput.Name == "" {
+			req.DatabaseInput.Name = req.Name
+		}
+		if req.DatabaseInput.Name == "" {
+			writeErr(w, 400, "InvalidInputException", "Database name is required")
+			return true
+		}
+		_ = s.put(ctx, sid, acct, reg, kindDB, req.DatabaseInput.Name, req.DatabaseInput)
+		s.mirrorCatalog(ctx, sid, acct, reg, "UpdateDatabase", req)
 		writeJSON(w, 200, map[string]any{})
 		return true
 
@@ -362,6 +430,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		var req struct{ Name string `json:"Name"` }
 		_ = json.Unmarshal(p.RawBody, &req)
 		s.del(ctx, sid, acct, reg, kindDB, req.Name)
+		s.mirrorCatalog(ctx, sid, acct, reg, "DeleteDatabase", req)
 		writeJSON(w, 200, map[string]any{})
 		return true
 
@@ -371,8 +440,13 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			TableInput   Table  `json:"TableInput"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
+		if allowed, reason := s.checkAccess(ctx, sid, acct, reg, caller.PrincipalARN, req.DatabaseName, req.TableInput.Name, "CREATE_TABLE"); !allowed {
+			writeErr(w, 403, "AccessDeniedException", "Insufficient Lake Formation permission(s): "+reason)
+			return true
+		}
 		req.TableInput.DatabaseName = req.DatabaseName
 		_ = s.put(ctx, sid, acct, reg, kindTable, req.DatabaseName+"/"+req.TableInput.Name, req.TableInput)
+		s.mirrorCatalog(ctx, sid, acct, reg, "CreateTable", req)
 		writeJSON(w, 200, map[string]any{})
 		return true
 
@@ -382,8 +456,13 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			TableInput   Table  `json:"TableInput"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
+		if allowed, reason := s.checkAccess(ctx, sid, acct, reg, caller.PrincipalARN, req.DatabaseName, req.TableInput.Name, "ALTER"); !allowed {
+			writeErr(w, 403, "AccessDeniedException", "Insufficient Lake Formation permission(s): "+reason)
+			return true
+		}
 		req.TableInput.DatabaseName = req.DatabaseName
 		_ = s.put(ctx, sid, acct, reg, kindTable, req.DatabaseName+"/"+req.TableInput.Name, req.TableInput)
+		s.mirrorCatalog(ctx, sid, acct, reg, "UpdateTable", req)
 		writeJSON(w, 200, map[string]any{})
 		return true
 
@@ -393,6 +472,10 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			Name         string `json:"Name"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
+		if allowed, reason := s.checkAccess(ctx, sid, acct, reg, caller.PrincipalARN, req.DatabaseName, req.Name, "DESCRIBE"); !allowed {
+			writeErr(w, 403, "AccessDeniedException", "Insufficient Lake Formation permission(s): "+reason)
+			return true
+		}
 		var tbl Table
 		if !s.get(ctx, sid, acct, reg, kindTable, req.DatabaseName+"/"+req.Name, &tbl) {
 			writeErr(w, 404, "EntityNotFoundException", "Table not found")
@@ -404,6 +487,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 	case "GetTables":
 		var req struct{ DatabaseName string `json:"DatabaseName"` }
 		_ = json.Unmarshal(p.RawBody, &req)
+		if req.DatabaseName != "" {
+			if allowed, reason := s.checkAccess(ctx, sid, acct, reg, caller.PrincipalARN, req.DatabaseName, "", "DESCRIBE"); !allowed {
+				writeErr(w, 403, "AccessDeniedException", "Insufficient Lake Formation permission(s): "+reason)
+				return true
+			}
+		}
 		all := listTyped[Table](ctx, s, sid, acct, reg, kindTable)
 		out := make([]Table, 0)
 		for _, t := range all {
@@ -420,7 +509,12 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 			Name         string `json:"Name"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
+		if allowed, reason := s.checkAccess(ctx, sid, acct, reg, caller.PrincipalARN, req.DatabaseName, req.Name, "DROP"); !allowed {
+			writeErr(w, 403, "AccessDeniedException", "Insufficient Lake Formation permission(s): "+reason)
+			return true
+		}
 		s.del(ctx, sid, acct, reg, kindTable, req.DatabaseName+"/"+req.Name)
+		s.mirrorCatalog(ctx, sid, acct, reg, "DeleteTable", req)
 		writeJSON(w, 200, map[string]any{})
 		return true
 

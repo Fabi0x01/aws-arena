@@ -469,6 +469,14 @@ func (s *Service) reconcileCapacity(ctx context.Context, sid string, g *Group, c
 					}
 				}
 			}
+			profileARN := strings.TrimSpace(ver.IamInstanceProfile)
+			if profileARN != "" && !strings.HasPrefix(profileARN, "arn:") {
+				profileARN = fmt.Sprintf("arn:aws:iam::%s:instance-profile/%s", g.AccountID, strings.TrimPrefix(profileARN, "/"))
+			}
+			pubIP := ""
+			if sub.MapPublicIPOnLaunch {
+				pubIP = fmt.Sprintf("198.51.100.%d", 10+len(g.InstanceIDs)%240)
+			}
 			inst := ec2cp.Instance{
 				ID:                    newHexID("i", 4),
 				AccountID:             g.AccountID,
@@ -480,8 +488,9 @@ func (s *Service) reconcileCapacity(ctx context.Context, sid string, g *Group, c
 				InstanceType:          ver.InstanceType,
 				KeyName:               ver.KeyName,
 				PrivateIP:             privIP,
+				PublicIP:              pubIP,
 				SecurityGroupIDs:      sgs,
-				IamInstanceProfileARN: ver.IamInstanceProfile,
+				IamInstanceProfileARN: profileARN,
 				UserData:              ver.UserData,
 				HttpTokens:            "required",
 				State:                 "running",

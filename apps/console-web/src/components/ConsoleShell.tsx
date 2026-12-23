@@ -88,10 +88,30 @@ const VIEW_LABELS: Record<string, string> = {
   cas: "Certificate authorities",
   "replication-instances": "Replication instances",
   endpoints: "Endpoints",
-  tasks: "Replication tasks",
+  tasks: "Tasks",
+  "table-buckets": "Table buckets",
+  "vector-buckets": "Vector buckets",
+  "policy-stores": "Policy stores",
+  "inference-profiles": "Inference profiles",
+  "lf-tags": "LF-Tags",
+  "subnet-groups": "Subnet groups",
+  acls: "ACLs & users",
+  cur: "Data Exports (CUR)",
+  pricing: "Pricing explorer",
+  "query-editor": "Query editor",
+  "replication-groups": "Replication groups",
+  policies: "Firewall policies",
+  "rule-groups": "Network Firewall rule groups",
 };
 
-function humanizeView(view: string): string {
+const SERVICE_VIEW_LABELS: Record<string, string> = {
+  "dms/tasks": "Replication tasks",
+  "datasync/tasks": "Transfer tasks",
+};
+
+function humanizeView(service: string, view: string): string {
+  const scoped = SERVICE_VIEW_LABELS[`${service}/${view}`];
+  if (scoped) return scoped;
   if (VIEW_LABELS[view]) return VIEW_LABELS[view];
   return view
     .split("-")
@@ -165,7 +185,7 @@ export function ConsoleShell({
     });
     if (route.view) {
       breadcrumbs.push({
-        text: humanizeView(route.view),
+        text: humanizeView(route.service, route.view),
         href: `#${currentService.id}/${route.view}`,
       });
     }

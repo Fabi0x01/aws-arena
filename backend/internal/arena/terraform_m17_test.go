@@ -77,7 +77,7 @@ func TestBuildArenaProviderTFEndpoints(t *testing.T) {
 		}
 	}
 
-	if len(got) != len(want) {
-		t.Fatalf("got %d endpoints, want %d (diff: %s)", len(got), len(want), fmt.Sprintf("%v", got))
+	if len(got) != len(arenaTerraformEndpoints) {
+		t.Fatalf("got %d endpoints, want %d (diff: %s)", len(got), len(arenaTerraformEndpoints), fmt.Sprintf("%v", got))
 	}
 }

@@ -177,6 +177,78 @@ func (s *Service) resolveCallerForStack(ctx context.Context, caller *sts.CallerI
 	return caller
 }
 
+func (s *Service) resolveTemplateBody(ctx context.Context, caller *sts.CallerIdentity, reg, body, tplURL string) (string, error) {
+	if strings.TrimSpace(body) != "" {
+		return body, nil
+	}
+	tplURL = strings.TrimSpace(tplURL)
+	if tplURL == "" {
+		return "", nil
+	}
+	var bucket, key string
+	switch {
+	case strings.HasPrefix(tplURL, "s3://"):
+		rest := strings.TrimPrefix(tplURL, "s3://")
+		bucket, key, _ = strings.Cut(rest, "/")
+	default:
+		u, err := url.Parse(tplURL)
+		if err != nil {
+			return "", fmt.Errorf("invalid TemplateURL: %w", err)
+		}
+		host := strings.ToLower(u.Hostname())
+		if idx := strings.Index(host, ".s3"); idx > 0 {
+			bucket = u.Hostname()[:idx]
+			key = strings.TrimPrefix(u.Path, "/")
+		} else {
+			path := strings.TrimPrefix(u.Path, "/")
+			bucket, key, _ = strings.Cut(path, "/")
+		}
+	}
+	if bucket == "" || key == "" {
+		return "", fmt.Errorf("unable to parse S3 bucket/key from TemplateURL %q", tplURL)
+	}
+	code, respBody, err := s.callGW(ctx, caller, reg, "s3", http.MethodGet, "/"+url.PathEscape(bucket)+"/"+key, nil, nil)
+	if err != nil || code >= 400 {
+		return "", fmt.Errorf("failed to fetch TemplateURL %s (status %d): %v", tplURL, code, err)
+	}
+	return string(respBody), nil
+}
+
+func canonicalJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func reverseTopoResources(tplBody string, resources []*StackResource) []*StackResource {
+	byID := make(map[string]*StackResource, len(resources))
+	for _, r := range resources {
+		byID[r.LogicalResourceId] = r
+	}
+	out := make([]*StackResource, 0, len(resources))
+	seen := make(map[string]bool, len(resources))
+	if tpl, err := ParseTemplate(tplBody); err == nil {
+		if order, err := topoSort(tpl.Resources); err == nil {
+			for i := len(order) - 1; i >= 0; i-- {
+				lid := order[i]
+				if r, ok := byID[lid]; ok {
+					out = append(out, r)
+					seen[lid] = true
+				}
+			}
+		}
+	}
+	for i := len(resources) - 1; i >= 0; i-- {
+		r := resources[i]
+		if !seen[r.LogicalResourceId] {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
 	if parsed == nil || caller == nil {
 		return false
@@ -190,7 +262,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 
 	switch parsed.Operation {
 	case "ValidateTemplate":
-		tplBody := vals.Get("TemplateBody")
+		tplBody, rerr := s.resolveTemplateBody(ctx, caller, reg, vals.Get("TemplateBody"), vals.Get("TemplateURL"))
+		if rerr != nil {
+			writeCFNErr(w, http.StatusBadRequest, "ValidationError", rerr.Error())
+			return true
+		}
 		tpl, err := ParseTemplate(tplBody)
 		if err != nil {
 			writeCFNErr(w, http.StatusBadRequest, "ValidationError", err.Error())
@@ -209,9 +285,13 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 
 	case "CreateStack":
 		name := strings.TrimSpace(vals.Get("StackName"))
-		tplBody := vals.Get("TemplateBody")
+		tplBody, rerr := s.resolveTemplateBody(ctx, caller, reg, vals.Get("TemplateBody"), vals.Get("TemplateURL"))
+		if rerr != nil {
+			writeCFNErr(w, http.StatusBadRequest, "ValidationError", rerr.Error())
+			return true
+		}
 		if name == "" || tplBody == "" {
-			writeCFNErr(w, http.StatusBadRequest, "ValidationError", "StackName and TemplateBody are required")
+			writeCFNErr(w, http.StatusBadRequest, "ValidationError", "StackName and TemplateBody or TemplateURL are required")
 			return true
 		}
 		if _, err := s.store.GetStack(ctx, sid, acct, reg, name); err == nil {
@@ -265,7 +345,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 			writeCFNErr(w, http.StatusBadRequest, "ValidationError", "Stack ["+name+"] does not exist")
 			return true
 		}
-		tplBody := vals.Get("TemplateBody")
+		tplBody, rerr := s.resolveTemplateBody(ctx, caller, reg, vals.Get("TemplateBody"), vals.Get("TemplateURL"))
+		if rerr != nil {
+			writeCFNErr(w, http.StatusBadRequest, "ValidationError", rerr.Error())
+			return true
+		}
 		if tplBody == "" {
 			tplBody = st.TemplateBody
 		}
@@ -299,8 +383,8 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 		}
 		effCaller := s.resolveCallerForStack(ctx, caller, st.RoleARN)
 		resources, _ := s.store.ListResources(ctx, sid, st.StackId)
-		for i := len(resources) - 1; i >= 0; i-- {
-			rItem := resources[i]
+		delOrder := reverseTopoResources(st.TemplateBody, resources)
+		for _, rItem := range delOrder {
 			s.deleteResource(ctx, effCaller, reg, rItem)
 			_ = s.store.AppendEvent(ctx, sid, &StackEvent{
 				EventId:            uuidLike(),
@@ -456,7 +540,11 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 	case "CreateChangeSet":
 		stackName := strings.TrimSpace(vals.Get("StackName"))
 		csName := strings.TrimSpace(vals.Get("ChangeSetName"))
-		tplBody := vals.Get("TemplateBody")
+		tplBody, rerr := s.resolveTemplateBody(ctx, caller, reg, vals.Get("TemplateBody"), vals.Get("TemplateURL"))
+		if rerr != nil {
+			writeCFNErr(w, http.StatusBadRequest, "ValidationError", rerr.Error())
+			return true
+		}
 		csType := strings.ToUpper(strings.TrimSpace(vals.Get("ChangeSetType")))
 		if csType == "" {
 			csType = "UPDATE"
@@ -681,6 +769,7 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 			writeCFNErr(w, http.StatusBadRequest, "ValidationError", "Stack with id "+name+" does not exist")
 			return true
 		}
+		effCaller := s.resolveCallerForStack(ctx, caller, st.RoleARN)
 		resources, _ := s.store.ListResources(ctx, sid, st.StackId)
 		drifts := make([]ResourceDrift, 0, len(resources))
 		overall := "IN_SYNC"
@@ -692,6 +781,14 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 				status = "DELETED"
 				actualRaw = "{}"
 				overall = "DRIFTED"
+			} else if probedStatus, probedActual := s.probeResourceDrift(ctx, effCaller, reg, rItem); probedStatus != "" {
+				status = probedStatus
+				if probedActual != "" {
+					actualRaw = probedActual
+				}
+				if status != "IN_SYNC" {
+					overall = "DRIFTED"
+				}
 			}
 			drifts = append(drifts, ResourceDrift{
 				StackId:                  st.StackId,
@@ -805,8 +902,71 @@ func (s *Service) executeCreateOrUpdate(ctx context.Context, caller *sts.CallerI
 			continue
 		}
 		if isUpdate {
-			if _, exists := resMap[lid]; exists {
-				// Existing resource retained on update.
+			if existing, exists := resMap[lid]; exists {
+				resolvedProps, _ := ec.resolve(tr.Properties).(map[string]any)
+				if existing.ResourceType == tr.Type && canonicalJSON(resolvedProps) == canonicalJSON(existing.Props) {
+					continue
+				}
+				_ = s.store.AppendEvent(ctx, sid, &StackEvent{
+					EventId:            uuidLike(),
+					StackId:            st.StackId,
+					StackName:          st.StackName,
+					LogicalResourceId:  lid,
+					PhysicalResourceId: existing.PhysicalResourceId,
+					ResourceType:       tr.Type,
+					ResourceStatus:     "UPDATE_IN_PROGRESS",
+					Timestamp:          time.Now().UTC().Format(time.RFC3339),
+				})
+				var physID string
+				var attrs map[string]any
+				var uerr error
+				if existing.ResourceType != tr.Type {
+					s.deleteResource(ctx, effCaller, reg, existing)
+					physID, attrs, uerr = s.createResource(ctx, effCaller, reg, st.StackName, lid, tr.Type, resolvedProps)
+				} else {
+					physID, attrs, uerr = s.updateResource(ctx, effCaller, reg, st.StackName, lid, existing, tr.Type, resolvedProps)
+				}
+				if uerr != nil {
+					_ = s.store.AppendEvent(ctx, sid, &StackEvent{
+						EventId:              uuidLike(),
+						StackId:              st.StackId,
+						StackName:            st.StackName,
+						LogicalResourceId:    lid,
+						PhysicalResourceId:   existing.PhysicalResourceId,
+						ResourceType:         tr.Type,
+						ResourceStatus:       "UPDATE_FAILED",
+						ResourceStatusReason: uerr.Error(),
+						Timestamp:            time.Now().UTC().Format(time.RFC3339),
+					})
+					st.StackStatus = "UPDATE_ROLLBACK_COMPLETE"
+					st.StackStatusReason = uerr.Error()
+					st.LastUpdatedTime = time.Now().UTC().Format(time.RFC3339)
+					_ = s.store.PutStack(ctx, st)
+					return
+				}
+				updated := &StackResource{
+					StackId:            st.StackId,
+					StackName:          st.StackName,
+					LogicalResourceId:  lid,
+					PhysicalResourceId: physID,
+					ResourceType:       tr.Type,
+					ResourceStatus:     "UPDATE_COMPLETE",
+					Timestamp:          time.Now().UTC().Format(time.RFC3339),
+					Attrs:              attrs,
+					Props:              resolvedProps,
+				}
+				_ = s.store.PutResource(ctx, sid, updated)
+				resMap[lid] = updated
+				_ = s.store.AppendEvent(ctx, sid, &StackEvent{
+					EventId:            uuidLike(),
+					StackId:            st.StackId,
+					StackName:          st.StackName,
+					LogicalResourceId:  lid,
+					PhysicalResourceId: physID,
+					ResourceType:       tr.Type,
+					ResourceStatus:     "UPDATE_COMPLETE",
+					Timestamp:          updated.Timestamp,
+				})
 				continue
 			}
 		}

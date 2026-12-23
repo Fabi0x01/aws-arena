@@ -32,7 +32,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface BackupJobRow {
   BackupJobId: string;
@@ -649,10 +648,7 @@ export function BackupPage() {
                 </SpaceBetween>
               }
             >
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-                <ServiceIcon id="backup" size="md" />
-                Backup vaults
-              </span>
+              Backup vaults
             </Header>
           }
         />
@@ -698,10 +694,7 @@ export function BackupPage() {
                 </SpaceBetween>
               }
             >
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-                <ServiceIcon id="backup" size="md" />
-                Backup plans
-              </span>
+              Backup plans
             </Header>
           }
         />
@@ -734,10 +727,7 @@ export function BackupPage() {
                   </SpaceBetween>
                 }
               >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-                  <ServiceIcon id="backup" size="md" />
-                  Backup jobs
-                </span>
+                Backup jobs
               </Header>
             }
           />

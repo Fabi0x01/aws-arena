@@ -34,7 +34,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 function buildSampleSegments() {
   const nowSec = Math.floor(Date.now() / 1000);
@@ -341,7 +340,7 @@ export function XRayPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="xray" size="md" /><span>Groups</span></span>
+              Groups
             </Header>
           }
         />
@@ -403,7 +402,7 @@ export function XRayPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="xray" size="md" /><span>Traces</span></span>
+              Traces
             </Header>
           }
         />
@@ -442,7 +441,7 @@ export function XRayPage() {
           </SpaceBetween>
         }
       >
-        <span className="aws-page-title-wrap"><ServiceIcon id="xray" size="md" /><span>Service map</span></span>
+        Service map
       </Header>
       {errorBanner}
       <Container>

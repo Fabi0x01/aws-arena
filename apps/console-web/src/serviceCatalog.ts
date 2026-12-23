@@ -1163,6 +1163,8 @@ export const SERVICE_CATALOG: ServiceDef[] = [
     requiredServices: ["network-firewall"],
     sidebar: [
       { type: "link", text: "Firewalls", href: "#networkfirewall/firewalls" },
+      { type: "link", text: "Firewall policies", href: "#networkfirewall/policies" },
+      { type: "link", text: "Network Firewall rule groups", href: "#networkfirewall/rule-groups" },
     ],
   },
   {

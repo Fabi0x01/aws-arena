@@ -18,6 +18,7 @@ import { fetchDataOverview, fetchEventRuleTargets, fetchSchedulerOverview } from
 import { awsJson, awsRest } from "../awsClient";
 import { ResourceLabel } from "../components/ResourceTable";
 import {
+  AwsConfirmDeleteModal,
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
@@ -25,7 +26,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { EventBridgePipesPanel } from "../components/EventBridgePipesPanel";
 
 export function EventBridgePage() {
@@ -58,7 +58,7 @@ export function EventBridgePage() {
             <Button variant="inline-link" onClick={() => run(r.State === "DISABLED" ? "Enabled rule" : "Disabled rule", () => awsJson("events", "AWSEvents", r.State === "DISABLED" ? "EnableRule" : "DisableRule", { Name: r.Name, EventBusName: activeBus }, "1.1", activeRegion))}>
               {r.State === "DISABLED" ? "Enable" : "Disable"}
             </Button>
-            <Button variant="inline-link" onClick={() => run(`Deleted rule ${r.Name}`, async () => { await awsJson("events", "AWSEvents", "DeleteRule", { Name: r.Name, EventBusName: activeBus }, "1.1", activeRegion); if (selectedRule === r.Name) setSelectedRule(null); })}>
+            <Button variant="inline-link" onClick={() => setConfirmDel({ title: "Delete rule", resourceType: "rule", name: r.Name!, run: () => run(`Deleted rule ${r.Name}`, async () => { await awsJson("events", "AWSEvents", "DeleteRule", { Name: r.Name, EventBusName: activeBus }, "1.1", activeRegion); if (selectedRule === r.Name) setSelectedRule(null); }) })}>
               Delete
             </Button>
           </SpaceBetween>
@@ -72,7 +72,7 @@ export function EventBridgePage() {
     () => [
       { id: "name", header: "Name", alwaysVisible: true, sortValue: (b) => b.Name || "default", cell: (b) => <ResourceLabel type="event-bus" name={b.Name || "default"} /> },
       { id: "arn", header: "ARN", sortValue: (b) => b.Arn || "", cell: (b) => <AwsCopyableValue value={b.Arn} copyLabel="Event bus ARN" /> },
-      { id: "act", header: "Action", cell: (b) => b.Name && b.Name !== "default" ? <Button variant="inline-link" onClick={() => run(`Deleted bus ${b.Name}`, () => awsJson("events", "AWSEvents", "DeleteEventBus", { Name: b.Name }, "1.1", activeRegion))}>Delete</Button> : "—" },
+      { id: "act", header: "Action", cell: (b) => b.Name && b.Name !== "default" ? <Button variant="inline-link" onClick={() => setConfirmDel({ title: "Delete event bus", resourceType: "event bus", name: b.Name!, run: () => run(`Deleted bus ${b.Name}`, () => awsJson("events", "AWSEvents", "DeleteEventBus", { Name: b.Name }, "1.1", activeRegion)) })}>Delete</Button> : "—" },
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [activeRegion],
@@ -182,6 +182,28 @@ export function EventBridgePage() {
   const [schedTargetArn, setSchedTargetArn] = useState("");
   const [schedRoleArn, setSchedRoleArn] = useState("");
   const [busy, setBusy] = useState(false);
+  const [confirmDel, setConfirmDel] = useState<{
+    title: string;
+    resourceType: string;
+    name: string;
+    run: () => Promise<unknown>;
+  } | null>(null);
+  const confirmDeleteModal = (
+    <AwsConfirmDeleteModal
+      visible={confirmDel !== null}
+      title={confirmDel?.title ?? "Delete resource"}
+      resourceType={confirmDel?.resourceType ?? "resource"}
+      resourceNames={confirmDel ? [confirmDel.name] : []}
+      loading={busy}
+      onDismiss={() => setConfirmDel(null)}
+      onConfirm={() => {
+        if (!confirmDel) return;
+        const fn = confirmDel.run;
+        setConfirmDel(null);
+        void fn();
+      }}
+    />
+  );
 
   useEffect(() => {
     setActiveBus("default");
@@ -304,7 +326,7 @@ export function EventBridgePage() {
     return (
       <SpaceBetween size="l">
         <Header variant="h1" info={<AwsInfoLink service="eventbridge" view="schedules" />} actions={<Button variant="primary" onClick={() => { setSchedName(""); setSchedGroup("default"); setSchedOpen(true); }}>Create schedule</Button>}>
-          <span className="aws-page-title-wrap"><ServiceIcon id="eventbridge" size="md" /><span>EventBridge Scheduler</span></span>
+          EventBridge Scheduler
         </Header>
         <Container
           header={
@@ -320,7 +342,7 @@ export function EventBridgePage() {
               { id: "name", header: "Name", cell: (g) => g.Name || "—" },
               { id: "st", header: "State", cell: (g) => <StatusIndicator type="success">{g.State || "ACTIVE"}</StatusIndicator> },
               { id: "arn", header: "ARN", cell: (g) => <span className="aws-mono">{g.Arn || "—"}</span> },
-              { id: "act", header: "Action", cell: (g) => g.Name && g.Name !== "default" ? <Button variant="inline-link" onClick={() => run("Deleted group", () => awsRest("scheduler", "DeleteScheduleGroup", "DELETE", `/schedule-groups/${encodeURIComponent(g.Name!)}`, { region: activeRegion }))}>Delete</Button> : "—" },
+              { id: "act", header: "Action", cell: (g) => g.Name && g.Name !== "default" ? <Button variant="inline-link" onClick={() => setConfirmDel({ title: "Delete schedule group", resourceType: "schedule group", name: g.Name!, run: () => run("Deleted group", () => awsRest("scheduler", "DeleteScheduleGroup", "DELETE", `/schedule-groups/${encodeURIComponent(g.Name!)}`, { region: activeRegion })) })}>Delete</Button> : "—" },
             ]}
             empty={<Box textAlign="center">No schedule groups.</Box>}
           />
@@ -333,11 +355,12 @@ export function EventBridgePage() {
               { id: "grp", header: "Group", cell: (s) => s.GroupName || "default" },
               { id: "expr", header: "Expression", cell: (s) => <span className="aws-mono">{s.ScheduleExpression || "—"}</span> },
               { id: "st", header: "State", cell: (s) => s.State || "ENABLED" },
-              { id: "act", header: "Action", cell: (s) => s.Name && <Button variant="inline-link" onClick={() => run("Deleted schedule", () => { const qs = s.GroupName && s.GroupName !== "default" ? `?groupName=${encodeURIComponent(s.GroupName)}` : ""; return awsRest("scheduler", "DeleteSchedule", "DELETE", `/schedules/${encodeURIComponent(s.Name!)}${qs}`, { region: activeRegion }); })}>Delete</Button> },
+              { id: "act", header: "Action", cell: (s) => s.Name && <Button variant="inline-link" onClick={() => setConfirmDel({ title: "Delete schedule", resourceType: "schedule", name: s.Name!, run: () => run("Deleted schedule", () => { const qs = s.GroupName && s.GroupName !== "default" ? `?groupName=${encodeURIComponent(s.GroupName)}` : ""; return awsRest("scheduler", "DeleteSchedule", "DELETE", `/schedules/${encodeURIComponent(s.Name!)}${qs}`, { region: activeRegion }); }) })}>Delete</Button> },
             ]}
             empty={<Box textAlign="center">No schedules yet.</Box>}
           />
         </Container>
+        {confirmDeleteModal}
       </SpaceBetween>
     );
   }
@@ -402,7 +425,7 @@ export function EventBridgePage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="eventbridge" size="md" /><span>Rules</span></span>
+              Rules
             </Header>
           }
         />
@@ -446,6 +469,7 @@ export function EventBridgePage() {
             </SpaceBetween>
           </SpaceBetween>
         </Container>
+        {confirmDeleteModal}
       </SpaceBetween>
     );
   }
@@ -494,7 +518,7 @@ export function EventBridgePage() {
             info={<AwsInfoLink service="eventbridge" view="buses" />}
             actions={<Button variant="primary" onClick={() => { setNewBusName(""); setBusOpen(true); }}>Create event bus</Button>}
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="eventbridge" size="md" /><span>Event buses</span></span>
+            Event buses
           </Header>
         }
       />
@@ -613,6 +637,7 @@ export function EventBridgePage() {
           )}
         </SpaceBetween>
       </Container>
+      {confirmDeleteModal}
     </SpaceBetween>
   );
 }

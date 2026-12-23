@@ -12,7 +12,10 @@ import (
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
-const kindXRaySegment = "xray_segment"
+const (
+	kindXRaySegment      = "xray_segment"
+	kindXRaySamplingRule = "xray_sampling_rule"
+)
 
 type XRaySegment struct {
 	ID       string `json:"Id"`
@@ -184,24 +187,33 @@ func (s *XRayService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gatew
 			child    string
 		}
 		var rawEdges []edgeRec
-		for _, seg := range segs {
-			var d struct {
-				ID        string  `json:"id"`
-				ParentID  string  `json:"parent_id"`
-				Name      string  `json:"name"`
-				Origin    string  `json:"origin"`
-				StartTime float64 `json:"start_time"`
-				EndTime   float64 `json:"end_time"`
-				Fault     bool    `json:"fault"`
-				Error     bool    `json:"error"`
+		type rawSeg struct {
+			ID          string   `json:"id"`
+			ParentID    string   `json:"parent_id"`
+			Name        string   `json:"name"`
+			Origin      string   `json:"origin"`
+			Namespace   string   `json:"namespace"`
+			StartTime   float64  `json:"start_time"`
+			EndTime     float64  `json:"end_time"`
+			Fault       bool     `json:"fault"`
+			Error       bool     `json:"error"`
+			Subsegments []rawSeg `json:"subsegments"`
+		}
+		var walk func(d rawSeg, parentID string)
+		walk = func(d rawSeg, parentID string) {
+			if d.Name == "" {
+				return
 			}
-			if json.Unmarshal([]byte(seg.Document), &d) != nil || d.Name == "" {
-				continue
+			origin := d.Origin
+			if origin == "" && d.Namespace != "" {
+				origin = "AWS::" + d.Namespace
 			}
-			idToName[d.ID] = d.Name
+			if d.ID != "" {
+				idToName[d.ID] = d.Name
+			}
 			n, ok := nodes[d.Name]
 			if !ok {
-				n = &node{name: d.Name, origin: d.Origin, refID: len(nodes) + 1, edges: map[string]int{}}
+				n = &node{name: d.Name, origin: origin, refID: len(nodes) + 1, edges: map[string]int{}}
 				nodes[d.Name] = n
 			}
 			n.total++
@@ -214,9 +226,23 @@ func (s *XRayService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gatew
 			if d.EndTime > d.StartTime {
 				n.sumDur += d.EndTime - d.StartTime
 			}
-			if d.ParentID != "" {
-				rawEdges = append(rawEdges, edgeRec{parentID: d.ParentID, child: d.Name})
+			effParent := d.ParentID
+			if effParent == "" {
+				effParent = parentID
 			}
+			if effParent != "" {
+				rawEdges = append(rawEdges, edgeRec{parentID: effParent, child: d.Name})
+			}
+			for _, sub := range d.Subsegments {
+				walk(sub, d.ID)
+			}
+		}
+		for _, seg := range segs {
+			var d rawSeg
+			if json.Unmarshal([]byte(seg.Document), &d) != nil || d.Name == "" {
+				continue
+			}
+			walk(d, "")
 		}
 		for _, er := range rawEdges {
 			if pName, ok := idToName[er.parentID]; ok && pName != er.child {
@@ -260,7 +286,128 @@ func (s *XRayService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gatew
 		return true
 
 	case "GetSamplingRules":
-		writeRESTJSON(w, http.StatusOK, map[string]any{"SamplingRuleRecords": []any{}})
+		rules, _ := ListTyped[map[string]any](ctx, s.store, sid, acct, reg, kindXRaySamplingRule)
+		records := make([]map[string]any, 0, len(rules))
+		for _, rl := range rules {
+			records = append(records, map[string]any{"SamplingRule": rl})
+		}
+		writeRESTJSON(w, http.StatusOK, map[string]any{"SamplingRuleRecords": records})
+		return true
+
+	case "CreateSamplingRule":
+		var req struct {
+			SamplingRule map[string]any `json:"SamplingRule"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		if req.SamplingRule == nil {
+			req.SamplingRule = map[string]any{}
+		}
+		name, _ := req.SamplingRule["RuleName"].(string)
+		if name == "" {
+			name = "rule-" + randHex(4)
+			req.SamplingRule["RuleName"] = name
+		}
+		arn := "arn:aws:xray:" + reg + ":" + acct + ":sampling-rule/" + name
+		req.SamplingRule["RuleARN"] = arn
+		_ = s.store.Put(ctx, sid, acct, reg, kindXRaySamplingRule, name, req.SamplingRule)
+		writeRESTJSON(w, http.StatusOK, map[string]any{"SamplingRuleRecord": map[string]any{"SamplingRule": req.SamplingRule}})
+		return true
+
+	case "UpdateSamplingRule":
+		var req struct {
+			SamplingRuleUpdate map[string]any `json:"SamplingRuleUpdate"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		name, _ := req.SamplingRuleUpdate["RuleName"].(string)
+		var existing map[string]any
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindXRaySamplingRule, name, &existing); ok {
+			for k, v := range req.SamplingRuleUpdate {
+				existing[k] = v
+			}
+			_ = s.store.Put(ctx, sid, acct, reg, kindXRaySamplingRule, name, existing)
+			writeRESTJSON(w, http.StatusOK, map[string]any{"SamplingRuleRecord": map[string]any{"SamplingRule": existing}})
+			return true
+		}
+		writeRESTJSON(w, http.StatusBadRequest, map[string]any{"message": "Sampling rule not found: " + name})
+		return true
+
+	case "DeleteSamplingRule":
+		var req struct {
+			RuleName string `json:"RuleName"`
+			RuleARN  string `json:"RuleARN"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
+		key := req.RuleName
+		if key == "" && req.RuleARN != "" {
+			if idx := len("arn:aws:xray:" + reg + ":" + acct + ":sampling-rule/"); len(req.RuleARN) > idx {
+				key = req.RuleARN[idx:]
+			}
+		}
+		var existing map[string]any
+		_, _ = s.store.Get(ctx, sid, acct, reg, kindXRaySamplingRule, key, &existing)
+		_ = s.store.Delete(ctx, sid, acct, reg, kindXRaySamplingRule, key)
+		writeRESTJSON(w, http.StatusOK, map[string]any{"SamplingRuleRecord": map[string]any{"SamplingRule": existing}})
+		return true
+
+	case "GetSamplingTargets":
+		now := float64(time.Now().UTC().Unix())
+		writeRESTJSON(w, http.StatusOK, map[string]any{
+			"SamplingTargetDocuments": []any{},
+			"LastRuleModification":    now,
+			"UnprocessedStatistics":   []any{},
+		})
+		return true
+
+	case "GetTimeSeriesServiceStatistics":
+		segs, _ := ListTyped[XRaySegment](ctx, s.store, sid, acct, reg, kindXRaySegment)
+		now := float64(time.Now().UTC().Unix())
+		faults, errs := 0, 0
+		for _, seg := range segs {
+			var d struct {
+				Fault bool `json:"fault"`
+				Error bool `json:"error"`
+			}
+			_ = json.Unmarshal([]byte(seg.Document), &d)
+			if d.Fault {
+				faults++
+			}
+			if d.Error {
+				errs++
+			}
+		}
+		writeRESTJSON(w, http.StatusOK, map[string]any{
+			"TimeSeriesServiceStatistics": []map[string]any{{
+				"Timestamp": now,
+				"EdgeSummaryStatistics": map[string]any{
+					"TotalCount":      len(segs),
+					"ErrorStatistics": map[string]any{"TotalCount": errs},
+					"FaultStatistics": map[string]any{"TotalCount": faults},
+				},
+			}},
+		})
+		return true
+
+	case "GetTraceGraph":
+		segs, _ := ListTyped[XRaySegment](ctx, s.store, sid, acct, reg, kindXRaySegment)
+		nodes := map[string]map[string]any{}
+		refID := 1
+		for _, seg := range segs {
+			var d struct {
+				Name   string `json:"name"`
+				Origin string `json:"origin"`
+			}
+			if json.Unmarshal([]byte(seg.Document), &d) == nil && d.Name != "" {
+				if _, exists := nodes[d.Name]; !exists {
+					nodes[d.Name] = map[string]any{"ReferenceId": refID, "Name": d.Name, "Type": d.Origin, "State": "active"}
+					refID++
+				}
+			}
+		}
+		out := make([]map[string]any, 0, len(nodes))
+		for _, n := range nodes {
+			out = append(out, n)
+		}
+		writeRESTJSON(w, http.StatusOK, map[string]any{"Services": out})
 		return true
 	}
 	return false

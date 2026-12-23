@@ -154,6 +154,14 @@ func (b *Bridge) evaluateAPIGWAuthorizer(ctx context.Context, sess *arena.Sessio
 		if !ok || caller.SessionID != sess.ID {
 			return false, http.StatusForbidden, nil
 		}
+		var verifyBody []byte
+		if r.Body != nil {
+			verifyBody, _ = io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(verifyBody))
+		}
+		if err := gateway.VerifySigV4(r, verifyBody, caller); err != nil {
+			return false, http.StatusForbidden, nil
+		}
 		dec := b.eval.Evaluate(ctx, sess.ID, iam.EvalRequest{
 			AccountID:    caller.AccountID,
 			PrincipalARN: caller.PrincipalARN,

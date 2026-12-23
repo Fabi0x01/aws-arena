@@ -25,7 +25,6 @@ import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
 import { AwsCreatePage } from "../components/aws/AwsCreatePage";
 import { AwsInfoLink } from "../components/aws/AwsInfoLink";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface CodeDeployApp {
   applicationId?: string;
@@ -92,8 +91,8 @@ export function CodeDeployPage() {
       const details = await Promise.all(
         names.map((n) =>
           awsJson<{ application?: CodeDeployApp }>("codedeploy", "CodeDeploy_20141006", "GetApplication", { applicationName: n }, "1.1", activeRegion)
-            .then((r) => r.application ?? { applicationName: n })
-            .catch(() => ({ applicationName: n })),
+            .then((r) => r.application ?? ({ applicationName: n } as CodeDeployApp))
+            .catch(() => ({ applicationName: n } as CodeDeployApp)),
         ),
       );
       return details;
@@ -227,8 +226,8 @@ export function CodeDeployPage() {
       return Promise.all(
         names.map((n) =>
           awsJson<{ deploymentGroupInfo?: CodeDeployGroup }>("codedeploy", "CodeDeploy_20141006", "GetDeploymentGroup", { applicationName: targetApp, deploymentGroupName: n }, "1.1", activeRegion)
-            .then((r) => r.deploymentGroupInfo ?? { deploymentGroupName: n, applicationName: targetApp })
-            .catch(() => ({ deploymentGroupName: n, applicationName: targetApp })),
+            .then((r) => r.deploymentGroupInfo ?? ({ deploymentGroupName: n, applicationName: targetApp } as CodeDeployGroup))
+            .catch(() => ({ deploymentGroupName: n, applicationName: targetApp } as CodeDeployGroup)),
         ),
       );
     },
@@ -577,7 +576,7 @@ export function CodeDeployPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs"><ServiceIcon id="codedeploy" size="sm" /><span>CodeDeploy Applications</span></SpaceBetween>
+              CodeDeploy Applications
             </Header>
           }
         />
@@ -598,7 +597,7 @@ export function CodeDeployPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs"><ServiceIcon id="codedeploy" size="sm" /><span>CodeDeploy Deployments</span></SpaceBetween>
+              CodeDeploy Deployments
             </Header>
           }
         />

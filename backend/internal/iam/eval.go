@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
-	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1089,11 +1088,7 @@ func wildcardMatch(pattern, value string) bool {
 	if pattern == "*" {
 		return true
 	}
-	// path.Match treats '/' specially; use recursive globbing for ARNs/actions.
-	if !strings.Contains(pattern, "/") && !strings.Contains(value, "/") {
-		ok, _ := path.Match(pattern, value)
-		return ok
-	}
+	// AWS IAM wildcards only support '*' and '?', never '[...]' character classes.
 	return globMatch(pattern, value)
 }
 

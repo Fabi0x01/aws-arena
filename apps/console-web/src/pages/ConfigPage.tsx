@@ -28,7 +28,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface ConfigRuleRow {
   ConfigRuleName?: string;
@@ -157,39 +156,41 @@ export function ConfigPage() {
       return;
     }
     const items = detailsQ.data?.EvaluationResults ?? [];
-    setSplitPanel(
-      `Rule evaluation: ${selectedRule.ConfigRuleName}`,
-      <SpaceBetween size="m">
-        <KeyValuePairs
-          columns={3}
-          items={[
-            { label: "Managed identifier", value: <span className="aws-mono">{selectedRule.Source?.SourceIdentifier || "—"}</span> },
-            { label: "State", value: selectedRule.ConfigRuleState || "ACTIVE" },
-            {
-              label: "Overall compliance",
-              value: <StatusIndicator type={complianceType(compMap.get(selectedRule.ConfigRuleName))}>{compMap.get(selectedRule.ConfigRuleName) || "INSUFFICIENT_DATA"}</StatusIndicator>,
-            },
-          ]}
-        />
-        <Box variant="h3">Resource evaluations ({items.length})</Box>
-        {items.length === 0 ? (
-          <Box color="text-body-secondary">No evaluated resources in this region yet.</Box>
-        ) : (
-          <SpaceBetween size="xs">
-            {items.map((it, idx) => {
-              const qf = it.EvaluationResultIdentifier?.EvaluationResultQualifier;
-              return (
-                <Box key={idx}>
-                  <StatusIndicator type={complianceType(it.ComplianceType)}>{it.ComplianceType || "—"}</StatusIndicator>{" "}
-                  <strong>{qf?.ResourceType}</strong> / <span className="aws-mono">{qf?.ResourceId}</span>
-                  {it.Annotation ? <Box variant="small" color="text-body-secondary">{it.Annotation}</Box> : null}
-                </Box>
-              );
-            })}
-          </SpaceBetween>
-        )}
-      </SpaceBetween>,
-    );
+    setSplitPanel({
+      header: `Rule evaluation: ${selectedRule.ConfigRuleName}`,
+      content: (
+        <SpaceBetween size="m">
+          <KeyValuePairs
+            columns={3}
+            items={[
+              { label: "Managed identifier", value: <span className="aws-mono">{selectedRule.Source?.SourceIdentifier || "—"}</span> },
+              { label: "State", value: selectedRule.ConfigRuleState || "ACTIVE" },
+              {
+                label: "Overall compliance",
+                value: <StatusIndicator type={complianceType(compMap.get(selectedRule.ConfigRuleName))}>{compMap.get(selectedRule.ConfigRuleName) || "INSUFFICIENT_DATA"}</StatusIndicator>,
+              },
+            ]}
+          />
+          <Box variant="h3">Resource evaluations ({items.length})</Box>
+          {items.length === 0 ? (
+            <Box color="text-body-secondary">No evaluated resources in this region yet.</Box>
+          ) : (
+            <SpaceBetween size="xs">
+              {items.map((it, idx) => {
+                const qf = it.EvaluationResultIdentifier?.EvaluationResultQualifier;
+                return (
+                  <Box key={idx}>
+                    <StatusIndicator type={complianceType(it.ComplianceType)}>{it.ComplianceType || "—"}</StatusIndicator>{" "}
+                    <strong>{qf?.ResourceType}</strong> / <span className="aws-mono">{qf?.ResourceId}</span>
+                    {it.Annotation ? <Box variant="small" color="text-body-secondary">{it.Annotation}</Box> : null}
+                  </Box>
+                );
+              })}
+            </SpaceBetween>
+          )}
+        </SpaceBetween>
+      ),
+    });
   }, [selectedRule, detailsQ.data, compMap, setSplitPanel, clearSplitPanel]);
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
@@ -231,7 +232,7 @@ export function ConfigPage() {
     return (
       <SpaceBetween size="l">
         <Header variant="h1" info={<AwsInfoLink service="config" view="settings" />} actions={<Button iconName="refresh" onClick={() => q.refetch()} />}>
-          <span className="aws-page-title-wrap"><ServiceIcon id="config" size="md" /><span>Settings</span></span>
+          Settings
         </Header>
         {errorBanner}
         <Container
@@ -427,7 +428,7 @@ export function ConfigPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="config" size="md" /><span>Config Rules</span></span>
+              Config Rules
             </Header>
           }
         />
@@ -458,7 +459,7 @@ export function ConfigPage() {
   return (
     <SpaceBetween size="l">
       <Header variant="h1" info={<AwsInfoLink service="config" view="dashboard" />} actions={<Button iconName="refresh" onClick={() => q.refetch()} />}>
-        <span className="aws-page-title-wrap"><ServiceIcon id="config" size="md" /><span>Config Dashboard</span></span>
+        Config Dashboard
       </Header>
       {errorBanner}
       <Container header={<Header variant="h2">Compliance summary</Header>}>

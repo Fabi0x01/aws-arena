@@ -28,7 +28,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { TCPProxySection } from "./RDSPage";
 
 interface ReplicationGroupRow {
@@ -185,7 +184,7 @@ function ReplicationGroupsView() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="elasticache" size="md" /><span>Replication groups</span></span>
+            Replication groups
           </Header>
         }
       />
@@ -289,7 +288,7 @@ function ElastiCacheSnapshotsView() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="elasticache" size="md" /><span>ElastiCache Backups / Snapshots</span></span>
+            ElastiCache Backups / Snapshots
           </Header>
         }
       />
@@ -573,7 +572,7 @@ export function ElastiCachePage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="elasticache" size="md" /><span>Caches (Redis / Valkey)</span></span>
+            Caches (Redis / Valkey)
           </Header>
         }
       />

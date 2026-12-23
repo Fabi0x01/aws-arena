@@ -1038,6 +1038,36 @@ const SERVICE_HELP: Record<string, HelpPanelSpec> = {
     sections: [{ heading: "CLI equivalent", body: "aws memorydb describe-clusters" }],
     links: [{ label: "Amazon MemoryDB Documentation", href: "https://docs.aws.amazon.com/memorydb/" }],
   },
+  acmpca: {
+    title: "AWS Private Certificate Authority",
+    summary: "Create and manage private root and subordinate certificate authorities, issue end-entity X.509 certificates, and track revocation lists.",
+    sections: [{ heading: "CLI equivalent", body: "aws acm-pca list-certificate-authorities" }],
+    links: [{ label: "AWS Private CA User Guide", href: "https://docs.aws.amazon.com/privateca/latest/userguide/PcaWelcome.html" }],
+  },
+  accessanalyzer: {
+    title: "IAM Access Analyzer",
+    summary: "Identify unintended external access to resources using automated policy reasoning and validate IAM policy syntax and best practices.",
+    sections: [{ heading: "CLI equivalent", body: "aws accessanalyzer list-analyzers" }],
+    links: [{ label: "IAM Access Analyzer Guide", href: "https://docs.aws.amazon.com/IAM/latest/UserGuide/what-is-access-analyzer.html" }],
+  },
+  cloudmap: {
+    title: "AWS Cloud Map",
+    summary: "Register application resources such as microservice instances under custom names and discover healthy endpoints via DNS or API.",
+    sections: [{ heading: "CLI equivalent", body: "aws servicediscovery list-namespaces" }],
+    links: [{ label: "AWS Cloud Map Developer Guide", href: "https://docs.aws.amazon.com/cloud-map/latest/dg/what-is-cloud-map.html" }],
+  },
+  dms: {
+    title: "AWS Database Migration Service",
+    summary: "Create replication instances, configure source and target endpoints, test connectivity, and run full-load or CDC migration tasks.",
+    sections: [{ heading: "CLI equivalent", body: "aws dms describe-replication-tasks" }],
+    links: [{ label: "AWS DMS User Guide", href: "https://docs.aws.amazon.com/dms/latest/userguide/Welcome.html" }],
+  },
+  networkfirewall: {
+    title: "AWS Network Firewall",
+    summary: "Deploy stateful and stateless network inspection firewalls, policies, and rule groups to protect traffic across your Amazon VPCs.",
+    sections: [{ heading: "CLI equivalent", body: "aws network-firewall list-firewalls" }],
+    links: [{ label: "AWS Network Firewall Developer Guide", href: "https://docs.aws.amazon.com/network-firewall/latest/developerguide/what-is-aws-network-firewall.html" }],
+  },
 };
 
 function humanize(value: string): string {

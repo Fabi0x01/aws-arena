@@ -247,6 +247,7 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
 		}
+		s.eval.Invalidate(sid)
 		writeXML(w, http.StatusOK, `<TagRoleResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 
@@ -256,6 +257,7 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
 		}
+		s.eval.Invalidate(sid)
 		writeXML(w, http.StatusOK, `<UntagRoleResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 
@@ -265,6 +267,7 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
 		}
+		s.eval.Invalidate(sid)
 		writeXML(w, http.StatusOK, `<TagUserResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 
@@ -274,6 +277,7 @@ func (s *Service) serveM8Query(w http.ResponseWriter, r *http.Request, sid, acco
 			writeIAMError(w, http.StatusNotFound, "NoSuchEntity", err.Error())
 			return true
 		}
+		s.eval.Invalidate(sid)
 		writeXML(w, http.StatusOK, `<UntagUserResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"/>`)
 		return true
 

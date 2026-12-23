@@ -1,10 +1,15 @@
 package cicd
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -105,10 +110,19 @@ type CodeDeployService struct {
 	lambdaInvoker     LambdaInvokeFn
 	lambdaAliasUpdate LambdaAliasUpdateFn
 	ecsUpdater        ECSUpdateServiceFn
+	gw                http.Handler
+	seedCaller        CallerFunc
 }
 
 func NewCodeDeployService(store *Store) *CodeDeployService {
 	return &CodeDeployService{store: store}
+}
+
+func (s *CodeDeployService) SetGateway(gw http.Handler, seedCaller CallerFunc) {
+	s.mu.Lock()
+	s.gw = gw
+	s.seedCaller = seedCaller
+	s.mu.Unlock()
 }
 
 func (s *CodeDeployService) SetDocker(d dockerctl.Client) {
@@ -449,6 +463,9 @@ func (s *CodeDeployService) RunDeploymentWithOptions(ctx context.Context, sid, a
 	}
 
 	appSpec := parseAppSpecFromRevision(revision)
+	if appSpec == nil {
+		appSpec = s.fetchS3AppSpec(ctx, sid, reg, revision)
+	}
 
 	switch dg.ComputePlatform {
 	case "Lambda":
@@ -671,6 +688,64 @@ func (s *CodeDeployService) executeServerDeployment(ctx context.Context, sid, ac
 	} else {
 		dep.Status = "Succeeded"
 	}
+}
+
+func (s *CodeDeployService) fetchS3AppSpec(ctx context.Context, sid, reg string, revision map[string]any) *CDAppSpec {
+	if revision == nil {
+		return nil
+	}
+	s.mu.RLock()
+	gw, sc := s.gw, s.seedCaller
+	s.mu.RUnlock()
+	if gw == nil || sc == nil {
+		return nil
+	}
+	revType, _ := revision["revisionType"].(string)
+	if !strings.EqualFold(revType, "S3") {
+		return nil
+	}
+	s3Loc, _ := revision["s3Location"].(map[string]any)
+	if s3Loc == nil {
+		return nil
+	}
+	bucket, _ := s3Loc["bucket"].(string)
+	key, _ := s3Loc["key"].(string)
+	if bucket == "" || key == "" {
+		return nil
+	}
+	caller := sc(sid)
+	if caller == nil {
+		return nil
+	}
+	req := httptest.NewRequest(http.MethodGet, "/"+url.PathEscape(bucket)+"/"+strings.TrimPrefix(key, "/"), nil).WithContext(ctx)
+	gateway.SignRequestV4(req, nil, caller.AccessKeyID, caller.SecretAccessKey, reg, "s3", time.Now().UTC())
+	rr := httptest.NewRecorder()
+	gw.ServeHTTP(rr, req)
+	if rr.Code >= 400 || rr.Body.Len() == 0 {
+		return nil
+	}
+	raw := rr.Body.Bytes()
+	if zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw))); err == nil {
+		for _, f := range zr.File {
+			base := strings.ToLower(f.Name)
+			if strings.HasSuffix(base, "appspec.yml") || strings.HasSuffix(base, "appspec.yaml") || strings.HasSuffix(base, "appspec.json") {
+				if rc, err := f.Open(); err == nil {
+					content, _ := io.ReadAll(io.LimitReader(rc, 2<<20))
+					_ = rc.Close()
+					var spec CDAppSpec
+					if yaml.Unmarshal(content, &spec) == nil {
+						return &spec
+					}
+				}
+			}
+		}
+		return nil
+	}
+	var spec CDAppSpec
+	if yaml.Unmarshal(raw, &spec) == nil {
+		return &spec
+	}
+	return nil
 }
 
 func parseAppSpecFromRevision(revision map[string]any) *CDAppSpec {

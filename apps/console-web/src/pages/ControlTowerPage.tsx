@@ -30,7 +30,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface CTControlRow {
   identifier: string;
@@ -295,10 +294,7 @@ export function ControlTowerPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap">
-              <ServiceIcon id="controltower" size="md" />
-              <span>Control Tower Landing Zone</span>
-            </span>
+            Control Tower Landing Zone
           </Header>
         }
       >

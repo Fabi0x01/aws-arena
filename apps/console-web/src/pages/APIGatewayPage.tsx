@@ -32,7 +32,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface RestApiRow {
   id?: string;
@@ -905,7 +904,7 @@ export function APIGatewayPage() {
     return (
       <SpaceBetween size="l">
         <Header variant="h1" info={<AwsInfoLink service="apigateway" view="keys" />}>
-          <span className="aws-page-title-wrap"><ServiceIcon id="apigateway" size="md" /><span>API keys & usage plans</span></span>
+          API keys & usage plans
         </Header>
         <Table
           {...keysCol.tableProps}
@@ -1065,7 +1064,7 @@ export function APIGatewayPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="apigateway" size="md" /><span>REST APIs (v1)</span></span>
+              REST APIs (v1)
             </Header>
           }
         />
@@ -1094,7 +1093,7 @@ export function APIGatewayPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="apigateway" size="md" /><span>HTTP APIs (v2)</span></span>
+              HTTP APIs (v2)
             </Header>
           }
         />

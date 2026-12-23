@@ -253,7 +253,24 @@ func (s *BatchService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gate
 		return true
 
 	case "DescribeComputeEnvironments":
+		var req struct {
+			ComputeEnvironments []string `json:"computeEnvironments"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
 		all, _ := ListTyped[BatchComputeEnv](ctx, s.store, sid, acct, reg, kindBatchEnv)
+		if len(req.ComputeEnvironments) > 0 {
+			want := map[string]bool{}
+			for _, v := range req.ComputeEnvironments {
+				want[v] = true
+			}
+			filtered := make([]BatchComputeEnv, 0, len(req.ComputeEnvironments))
+			for _, e := range all {
+				if want[e.ComputeEnvironmentName] || want[e.ComputeEnvironmentArn] {
+					filtered = append(filtered, e)
+				}
+			}
+			all = filtered
+		}
 		writeRESTJSON(w, http.StatusOK, map[string]any{"computeEnvironments": all})
 		return true
 
@@ -314,7 +331,24 @@ func (s *BatchService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gate
 		return true
 
 	case "DescribeJobQueues":
+		var req struct {
+			JobQueues []string `json:"jobQueues"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
 		all, _ := ListTyped[BatchJobQueue](ctx, s.store, sid, acct, reg, kindBatchQueue)
+		if len(req.JobQueues) > 0 {
+			want := map[string]bool{}
+			for _, v := range req.JobQueues {
+				want[v] = true
+			}
+			filtered := make([]BatchJobQueue, 0, len(req.JobQueues))
+			for _, q := range all {
+				if want[q.JobQueueName] || want[q.JobQueueArn] {
+					filtered = append(filtered, q)
+				}
+			}
+			all = filtered
+		}
 		writeRESTJSON(w, http.StatusOK, map[string]any{"jobQueues": all})
 		return true
 
@@ -386,7 +420,33 @@ func (s *BatchService) HandleAWS(w http.ResponseWriter, r *http.Request, p *gate
 		return true
 
 	case "DescribeJobDefinitions":
+		var req struct {
+			JobDefinitions    []string `json:"jobDefinitions"`
+			JobDefinitionName string   `json:"jobDefinitionName"`
+			Status            string   `json:"status"`
+		}
+		_ = json.Unmarshal(p.RawBody, &req)
 		all, _ := ListTyped[BatchJobDef](ctx, s.store, sid, acct, reg, kindBatchDef)
+		if len(req.JobDefinitions) > 0 || req.JobDefinitionName != "" || req.Status != "" {
+			want := map[string]bool{}
+			for _, v := range req.JobDefinitions {
+				want[v] = true
+			}
+			filtered := make([]BatchJobDef, 0)
+			for _, d := range all {
+				if len(want) > 0 && !want[d.JobDefinitionArn] && !want[d.JobDefinitionName] && !want[fmt.Sprintf("%s:%d", d.JobDefinitionName, d.Revision)] {
+					continue
+				}
+				if req.JobDefinitionName != "" && d.JobDefinitionName != req.JobDefinitionName {
+					continue
+				}
+				if req.Status != "" && !strings.EqualFold(d.Status, req.Status) {
+					continue
+				}
+				filtered = append(filtered, d)
+			}
+			all = filtered
+		}
 		writeRESTJSON(w, http.StatusOK, map[string]any{"jobDefinitions": all})
 		return true
 
@@ -669,6 +729,7 @@ func (s *BatchService) executeSingleContainer(ctx context.Context, sid, acct, re
 		"AWS_BATCH_JOB_ID=" + job.JobId,
 		"AWS_DEFAULT_REGION=" + reg,
 		"AWS_REGION=" + reg,
+		"AWS_ENDPOINT_URL=http://aws-arena-core:4566",
 	}
 	if arrayIdx >= 0 {
 		envList = append(envList, fmt.Sprintf("AWS_BATCH_JOB_ARRAY_INDEX=%d", arrayIdx))

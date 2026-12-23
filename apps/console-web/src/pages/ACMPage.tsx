@@ -34,7 +34,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 function certStatusBadge(status?: string) {
   switch (status) {
@@ -399,10 +398,7 @@ export function ACMPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap">
-              <ServiceIcon id="acm" size="md" />
-              <span>Certificates</span>
-            </span>
+            Certificates
           </Header>
         }
       />

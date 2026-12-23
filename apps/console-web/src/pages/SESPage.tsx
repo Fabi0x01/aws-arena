@@ -22,7 +22,6 @@ import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
 import { AwsCreatePage } from "../components/aws/AwsCreatePage";
 import { AwsInfoLink } from "../components/aws/AwsInfoLink";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface EmailIdentity {
   IdentityType?: string;
@@ -493,10 +492,7 @@ export function SESPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs">
-                <ServiceIcon id="ses" size="sm" />
-                <span>SES Mock Inbox</span>
-              </SpaceBetween>
+              SES Mock Inbox
             </Header>
           }
         />
@@ -531,10 +527,7 @@ export function SESPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs">
-                <ServiceIcon id="ses" size="sm" />
-                <span>SES Verified Identities</span>
-              </SpaceBetween>
+              SES Verified Identities
             </Header>
           }
         />
@@ -555,10 +548,7 @@ export function SESPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs">
-                <ServiceIcon id="ses" size="sm" />
-                <span>SES Configuration Sets</span>
-              </SpaceBetween>
+              SES Configuration Sets
             </Header>
           }
         />

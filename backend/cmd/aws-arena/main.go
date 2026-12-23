@@ -178,6 +178,7 @@ func main() {
 	defer store.Close()
 	auditWriter := gateway.NewAuditWriter(store)
 	eventBroker := events.NewBroker()
+	var gdSvc *observability.GuardDutyService
 	auditWriter.SetOnAudit(func(ev gateway.AuditEvent) {
 		eventBroker.PublishAudit(events.AuditEvent{
 			SessionID:     ev.SessionID,
@@ -195,6 +196,13 @@ func main() {
 			ResourceARNs:  ev.ResourceARNs,
 			Timestamp:     ev.Timestamp.UTC().Format(time.RFC3339),
 		})
+		if gdSvc != nil && (ev.Service == "iam" || ev.Service == "sts" || ev.Service == "s3" || ev.Service == "kms" || ev.Service == "secretsmanager" || ev.Service == "cloudtrail") {
+			op := ev.Action
+			if _, after, ok := strings.Cut(ev.Action, ":"); ok {
+				op = after
+			}
+			gdSvc.AnalyzeAuditEvent(context.Background(), ev.SessionID, ev.AccountID, ev.Region, ev.PrincipalARN, ev.Service, op, ev.Allowed)
+		}
 	})
 	defer func() {
 		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -289,9 +297,9 @@ func main() {
 	var gaSvc *globalaccelerator.Service
 	var transferSvc *transfer.Service
 	var ebSvc *elasticbeanstalk.Service
+	var batchSvc *cicd.BatchService
 	var iotSvc *iot.Service
 	var sesInbox *heavydata.SESInbox
-	var gdSvc *observability.GuardDutyService
 	var ecrSvc *ecr.Service
 	var ecsSvc *ecs.Service
 	var eksSvc *eks.Service
@@ -345,6 +353,15 @@ func main() {
 		}
 		if ecrSvc != nil {
 			_ = ecrSvc.StopSession(ctx, sid)
+		}
+		if batchSvc != nil {
+			_ = batchSvc.StopSession(ctx, sid)
+		}
+		if ebSvc != nil {
+			_ = ebSvc.StopSession(ctx, sid)
+		}
+		if transferSvc != nil {
+			_ = transferSvc.StopSession(ctx, sid)
 		}
 		_ = tcpProxies.StopSession(ctx, sid)
 		if edgeBridge != nil {
@@ -499,6 +516,12 @@ func main() {
 		}
 		if mqSvc != nil {
 			out = append(out, mqSvc.UsedSubnetIPs(ictx, sid, subnetID)...)
+		}
+		if lambdaPool != nil {
+			out = append(out, lambdaPool.UsedSubnetIPs(ictx, sid, subnetID)...)
+		}
+		if eksSvc != nil {
+			out = append(out, eksSvc.UsedSubnetIPs(ictx, sid, subnetID)...)
 		}
 		return out
 	})
@@ -1509,6 +1532,11 @@ func main() {
 	internalGW.AddPostResponseHook(ctDelivery.HandlePostResponse)
 	internalGW.AddPostResponseHook(sseResourceHook)
 	internalGW.AddPostResponseHookFull(eventBridge.HandlePostResponse)
+	internalGW.RegisterService("sqs", eventBridge.SQSRedriveHandler())
+	internalGW.RegisterService("events", eventBridge.EventBridgeExtrasHandler())
+	internalGW.RegisterService("kinesis", eventBridge.KinesisConsumersHandler())
+	internalGW.RegisterService("monitoring", eventBridge.CloudWatchCompositeHandler())
+	internalGW.RegisterService("logs", eventBridge.LogsInsightsHandler())
 	lambdaSvc.SetGateway(gw)
 	lambdaSvc.SetSTS(stsSvc)
 	lambdaPoller = lambda.NewPoller(lambdaSvc, gw, stsSvc)
@@ -1719,6 +1747,7 @@ func main() {
 	cdSvc := cicd.NewCodeDeployService(cicdStore)
 	cdSvc.SetDocker(docker)
 	cdSvc.SetEC2Store(ec2Store)
+	cdSvc.SetGateway(gw, seedCaller)
 	cdSvc.SetLambdaInvoker(lambdaInvokeSyncFn)
 	cdSvc.SetLambdaAliasUpdater(func(lctx context.Context, sid, acct, reg, fnName, aliasName, targetVersion string, routingWeights map[string]float64) error {
 		caller := seedCaller(sid)
@@ -1777,15 +1806,22 @@ func main() {
 		return nil
 	})
 	cpSvc := cicd.NewCodePipelineService(cicdStore, cbSvc, cdSvc)
-	batchSvc := cicd.NewBatchService(cicdStore, docker)
+	batchSvc = cicd.NewBatchService(cicdStore, docker)
 	batchSvc.SetEC2Store(ec2Store)
 	batchSvc.SetLogSink(shipCWLogs)
-	batchSvc.SetECRAuthFunc(func(sid, acct, reg string) string {
+	ecrDockerAuth := func(sid, acct, reg string) string {
 		if ecrSvc == nil {
 			return ""
 		}
-		return ecrSvc.IssueInternalToken(sid, acct, reg, fmt.Sprintf("arn:aws:iam::%s:role/ArenaAdmin", acct))
-	})
+		tok := ecrSvc.IssueInternalToken(sid, acct, reg, fmt.Sprintf("arn:aws:iam::%s:role/ArenaAdmin", acct))
+		if tok == "" {
+			return ""
+		}
+		authJSON, _ := json.Marshal(map[string]string{"username": "AWS", "password": tok})
+		return base64.StdEncoding.EncodeToString(authJSON)
+	}
+	batchSvc.SetECRAuthFunc(ecrDockerAuth)
+	lambdaPool.SetECRAuthFunc(ecrDockerAuth)
 	batchSvc.SetRoleAssumer(func(actx context.Context, sid, acct, roleARN, sessionName string) (*sts.CallerIdentity, error) {
 		caller := seedCaller(sid)
 		if caller == nil {
@@ -1834,10 +1870,12 @@ func main() {
 	gaSvc.SetActiveSessionFunc(activeSessionID)
 	ebSvc = elasticbeanstalk.NewService(store, docker)
 	ebSvc.SetActiveSessionFunc(activeSessionID)
+	ebSvc.SetGateway(gw, seedCaller)
 	scSvc := servicecatalog.NewService(store)
 	scSvc.SetGateway(gw, seedCaller)
 	cfgSvc := configsvc.NewService(store, ec2Store, iamStore)
 	cfgSvc.SetGateway(gw, seedCaller)
+	cfgSvc.SetAccountAssumer(assumeAccountCaller)
 	aaSvc := accessanalyzer.NewService(store, iamStore, orgsStore)
 	hsmSvc := cloudhsmv2.NewService(store, ec2Store)
 	lfSvc := lakeformation.NewService(store)
@@ -1876,6 +1914,7 @@ func main() {
 	mqSvc.SetOnChange(func(sid string) { go func() { _ = rec.ReconcileNow(ctx, sid) }() })
 	osSvc = heavydata.NewOpenSearchService(hdStore)
 	osSvc.SetActiveSessionFunc(activeSessionID)
+	osSvc.SetDocker(docker, ec2Store, rec)
 	appsyncSvc = heavydata.NewAppSyncService(hdStore)
 	appsyncSvc.SetActiveSessionFunc(activeSessionID)
 	appsyncSvc.SetLambdaInvoker(lambdaInvokeSyncFn)
@@ -1911,9 +1950,46 @@ func main() {
 	gdSvc = observability.NewGuardDutyService(store)
 	extraStore := extraservices.NewStore(store)
 	ssoOIDCSvc := extraservices.NewSSOOIDCService(extraStore)
+	ssoOIDCSvc.SetAccountLister(func(lctx context.Context, sid string) []extraservices.SSOAccountInfo {
+		accts, err := orgsStore.ListAllAccounts(lctx, sid)
+		if err != nil || len(accts) == 0 {
+			return nil
+		}
+		out := make([]extraservices.SSOAccountInfo, 0, len(accts))
+		for _, a := range accts {
+			out = append(out, extraservices.SSOAccountInfo{
+				AccountID:    a.ID,
+				AccountName:  a.Name,
+				EmailAddress: a.Email,
+			})
+		}
+		return out
+	})
+	ssoOIDCSvc.SetRoleLister(func(lctx context.Context, sid, targetAcct string) []extraservices.SSORoleInfo {
+		roles, err := iamStore.ListPrincipalsByAccount(lctx, sid, targetAcct, "role")
+		if err != nil || len(roles) == 0 {
+			return nil
+		}
+		out := make([]extraservices.SSORoleInfo, 0, len(roles))
+		for _, r := range roles {
+			if strings.HasPrefix(r.Name, "AWSReservedSSO_") || r.Name == "ArenaAdmin" {
+				out = append(out, extraservices.SSORoleInfo{RoleName: r.Name, AccountID: targetAcct})
+			}
+		}
+		return out
+	})
+	ssoOIDCSvc.SetRoleAssumer(func(actx context.Context, sid, targetAcct, roleName string) (*sts.CallerIdentity, error) {
+		caller := seedCaller(sid)
+		if caller == nil {
+			return nil, fmt.Errorf("no seed caller for session %s", sid)
+		}
+		roleARN := iamStore.ResolveRoleARN(actx, sid, targetAcct, roleName)
+		return stsSvc.AssumeRoleInternal(actx, caller, roleARN, "sso-cli-"+roleName, "", "", 3600)
+	})
 	extraSvc := extraservices.NewService(extraStore)
 	route53Svc.SetPrivateCAIssuer(extraSvc.IssueLeafForACM)
 	gw.RegisterService("acm", route53Svc.ACMHandler())
+	internalGW.RegisterService("acm", route53Svc.ACMHandler())
 	cogIDP := cognito.NewIdentityService(store)
 	cogIDP.SetRoleAssumer(func(actx context.Context, sid, acct, roleARN, sessionName string) (*sts.CallerIdentity, error) {
 		caller := seedCaller(sid)
@@ -1926,6 +2002,33 @@ func main() {
 	lambdaSvc.SetTraceSink(xraySvc.RecordSegment)
 	glueSvc := glue.NewService(store, docker)
 	glueSvc.SetGateway(gw, seedCaller)
+	glueSvc.SetAccessCheck(func(lctx context.Context, sid, acct, reg, principalARN, dbName, tableName, action string) (bool, string) {
+		return lfSvc.EnforceAccess(lctx, sid, acct, reg, principalARN, dbName, tableName, action)
+	})
+	glueSvc.SetFlociCatalogMirror(func(mctx context.Context, sid, acct, reg, op string, rawBody []byte) ([]byte, int, error) {
+		inst, err := emu.Ensure(mctx, sid, acct, reg)
+		if err != nil || inst == nil {
+			return nil, 0, err
+		}
+		req, err := http.NewRequestWithContext(mctx, http.MethodPost, strings.TrimRight(inst.BaseURL, "/")+"/", bytes.NewReader(rawBody))
+		if err != nil {
+			return nil, 0, err
+		}
+		req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+		req.Header.Set("X-Amz-Target", "AWSGlue."+op)
+		sk := inst.SecretAccessKey
+		if sk == "" {
+			sk = emulator.DefaultFlociSecret
+		}
+		gateway.SignRequestV4(req, rawBody, acct, sk, reg, "glue", time.Now().UTC())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return b, resp.StatusCode, nil
+	})
 	iotSvc = iot.NewService(store)
 	iotSvc.SetActiveSessionFunc(activeSessionID)
 	iotSvc.SetGateway(gw, seedCaller)
@@ -1963,20 +2066,6 @@ func main() {
 	b6Hook := func(sessID, acctID, region, service, op string, r *http.Request, reqBody []byte, status int) {
 		if sesInbox != nil && service == "ses" && (op == "SendEmail" || op == "SendRawEmail") && status >= 200 && status < 300 {
 			sesInbox.CaptureFromRequest(r.Context(), sessID, acctID, region, reqBody)
-		}
-		if gdSvc != nil && (service == "iam" || service == "sts" || service == "s3" || service == "kms" || service == "secretsmanager" || service == "cloudtrail") {
-			principal := ""
-			if ak, _, _, _, _, err := gateway.ParseSigV4(r); err == nil && ak != "" {
-				if c, ok := stsSvc.ResolveAccessKey(ak); ok && c != nil {
-					principal = c.PrincipalARN
-				}
-			}
-			if principal == "" {
-				if c := seedCaller(sessID); c != nil {
-					principal = c.PrincipalARN
-				}
-			}
-			gdSvc.AnalyzeAuditEvent(r.Context(), sessID, acctID, region, principal, service, op, status < 400)
 		}
 		if xraySvc != nil && (service == "apigateway" || service == "states" || service == "dynamodb") {
 			now := time.Now().UTC()
@@ -2323,6 +2412,9 @@ func main() {
 		}
 		if ebSvc != nil {
 			_ = ebSvc.StopSession(bctx, sid)
+		}
+		if osSvc != nil {
+			osSvc.StopSession(sid)
 		}
 		if iotSvc != nil {
 			iotSvc.StopSession(sid)

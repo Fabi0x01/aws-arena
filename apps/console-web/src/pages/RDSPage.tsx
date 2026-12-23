@@ -40,11 +40,11 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
 interface DBInstanceRow {
   DBInstanceIdentifier?: string;
+  DBInstanceArn?: string;
   Engine?: string;
   EngineVersion?: string;
   DBInstanceStatus?: string;
@@ -279,7 +279,7 @@ function RDSSnapshotsView() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="rds" size="md" /><span>RDS Snapshots</span></span>
+            RDS Snapshots
           </Header>
         }
       />
@@ -424,7 +424,7 @@ function RDSGroupsView() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="rds" size="md" /><span>Parameter groups</span></span>
+            Parameter groups
           </Header>
         }
       />
@@ -819,7 +819,7 @@ export function RDSPage() {
             </SpaceBetween>
           }
         >
-          <span className="aws-page-title-wrap"><ServiceIcon id="rds" size="md" /><span>RDS Dashboard</span></span>
+          RDS Dashboard
         </Header>
         <Container header={<Header variant="h2">Resources ({activeRegion})</Header>}>
           <ColumnLayout columns={4} variant="text-grid">
@@ -1017,7 +1017,7 @@ export function RDSPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="rds" size="md" /><span>Databases</span></span>
+            Databases
           </Header>
         }
       />

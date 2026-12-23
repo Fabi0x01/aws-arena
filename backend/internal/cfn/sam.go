@@ -1,6 +1,9 @@
 package cfn
 
-import "fmt"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // expandSAM expands core AWS::Serverless-2016-10-31 resources into standard CloudFormation resources.
 func expandSAM(tpl *Template) {
@@ -218,7 +221,13 @@ func expandSAM(tpl *Template) {
 				}
 			}
 			if d, ok := smProps["Definition"]; ok && smProps["DefinitionString"] == nil {
-				smProps["DefinitionString"] = fmt.Sprint(d)
+				if ds, isStr := d.(string); isStr {
+					smProps["DefinitionString"] = ds
+				} else if raw, err := json.Marshal(d); err == nil {
+					smProps["DefinitionString"] = string(raw)
+				} else {
+					smProps["DefinitionString"] = fmt.Sprint(d)
+				}
 			}
 			added[logicalID] = TemplateResource{
 				Type:       "AWS::StepFunctions::StateMachine",

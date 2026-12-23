@@ -96,4 +96,15 @@ func TestCloudTrailDigestChainingAndLakeQuery(t *testing.T) {
 	if !hasLog || !hasDigest {
 		t.Fatalf("expected both log and digest uploaded, got keys=%v", uploadedKeys)
 	}
+
+	// Verify real SQLite GROUP BY / COUNT(*) on CloudTrail Lake query.
+	sqAgg := call("StartQuery", map[string]any{"QueryStatement": "SELECT service, COUNT(*) AS cnt FROM security-lake GROUP BY service ORDER BY service"})
+	var sqAggResp struct {
+		QueryId string `json:"QueryId"`
+	}
+	_ = json.Unmarshal(sqAgg.Body.Bytes(), &sqAggResp)
+	qrAgg := call("GetQueryResults", map[string]any{"QueryId": sqAggResp.QueryId})
+	if qrAgg.Code != 200 || !strings.Contains(qrAgg.Body.String(), `"cnt":"1"`) || !strings.Contains(qrAgg.Body.String(), `"service":"kms"`) || !strings.Contains(qrAgg.Body.String(), `"service":"s3"`) {
+		t.Fatalf("expected GROUP BY SQLite results, got %d %s", qrAgg.Code, qrAgg.Body.String())
+	}
 }

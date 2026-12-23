@@ -29,7 +29,6 @@ import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
 import { AwsCreatePage } from "../components/aws/AwsCreatePage";
 import { AwsInfoLink } from "../components/aws/AwsInfoLink";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function CodeCommitPage() {
   useLayoutContentType("table");
@@ -562,10 +561,7 @@ export function CodeCommitPage() {
               </SpaceBetween>
             }
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-              <ServiceIcon id="codecommit" size="md" />
-              AWS CodeCommit
-            </span>
+            AWS CodeCommit
           </Header>
         }
       />

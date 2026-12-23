@@ -35,7 +35,6 @@ import {
 } from "../components/aws";
 import { ResourceLabel } from "../components/ResourceTable";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { Ec2LaunchInstanceView } from "./ec2/Ec2LaunchInstanceView";
 import { ElasticIPsPanel, SecurityGroupsPanel, useVPCOverview } from "./VPCPage";
 import { LoadBalancersPage } from "./LoadBalancersPage";
@@ -1026,10 +1025,7 @@ export function EC2Page({
               </Button>
             }
           >
-            <span className="aws-page-title-wrap">
-              <ServiceIcon id="ec2" size="md" />
-              <span>EC2 Dashboard</span>
-            </span>
+            EC2 Dashboard
           </Header>
           <Container header={<Header variant="h2">Resources ({activeRegion})</Header>}>
             <ColumnLayout columns={4} variant="text-grid">

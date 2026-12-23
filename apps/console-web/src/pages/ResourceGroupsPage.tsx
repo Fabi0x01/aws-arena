@@ -25,7 +25,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface TagRow {
   ResourceARN: string;
@@ -422,10 +421,7 @@ export function ResourceGroupsPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs">
-                <ServiceIcon id="resource-groups" size="sm" />
-                <span>Resource Groups</span>
-              </SpaceBetween>
+              Resource Groups
             </Header>
           }
         />
@@ -441,10 +437,7 @@ export function ResourceGroupsPage() {
               description="Organize and tag AWS resources across services."
               actions={<Button iconName="refresh" onClick={() => void tagsQ.refetch()}>Refresh</Button>}
             >
-              <SpaceBetween direction="horizontal" size="xs">
-                <ServiceIcon id="resource-groups" size="sm" />
-                <span>Tag Editor</span>
-              </SpaceBetween>
+              Tag Editor
             </Header>
           }
         />

@@ -173,6 +173,47 @@ func (s *Service) startDocDBClusterContainer(ctx context.Context, sid, acct, reg
 	return nil
 }
 
+// isDocDBRequest detects real AWS CLI/SDK DocumentDB calls (which sign SigV4 as "rds")
+// by checking Engine=docdb or whether the referenced resource lives under kindDocDB*.
+func (s *Service) isDocDBRequest(ctx context.Context, sid, acct, reg, op string, vals map[string][]string) bool {
+	get := func(k string) string {
+		if vs := vals[k]; len(vs) > 0 {
+			return strings.TrimSpace(vs[0])
+		}
+		return ""
+	}
+	if strings.EqualFold(get("Engine"), "docdb") {
+		return true
+	}
+	var tmp map[string]any
+	if cid := get("DBClusterIdentifier"); cid != "" {
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindDocDBCluster, cid, &tmp); ok {
+			return true
+		}
+	}
+	if iid := get("DBInstanceIdentifier"); iid != "" {
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindDocDBInstance, iid, &tmp); ok {
+			return true
+		}
+	}
+	if sg := get("DBSubnetGroupName"); sg != "" {
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindDocDBSubnetGroup, sg, &tmp); ok {
+			return true
+		}
+	}
+	if sn := get("DBClusterSnapshotIdentifier"); sn != "" {
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindDocDBSnapshot, sn, &tmp); ok {
+			return true
+		}
+	}
+	if op == "FailoverDBCluster" && get("DBClusterIdentifier") != "" {
+		if ok, _ := s.store.Get(ctx, sid, acct, reg, kindDocDBCluster, get("DBClusterIdentifier"), &tmp); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) handleDocDB(w http.ResponseWriter, r *http.Request, parsed *gateway.ParsedRequest, caller *sts.CallerIdentity) bool {
 	ctx := r.Context()
 	sid, acct, reg := caller.SessionID, caller.AccountID, parsed.Region

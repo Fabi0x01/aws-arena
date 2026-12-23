@@ -48,7 +48,6 @@ import {
 } from "../components/aws";
 import { useConsole, useLayoutContentType } from "../context/ConsoleContext";
 import { useConsoleEvents } from "../hooks/useConsoleEvents";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
 const TARGET = "AmazonEC2ContainerServiceV20141113";
@@ -690,7 +689,7 @@ export function ECSPage({
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="ecs" size="md" /><span>Task definitions</span></span>
+              Task definitions
             </Header>
           }
         />
@@ -913,7 +912,7 @@ export function ECSPage({
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="ecs" size="md" /><span>Clusters</span></span>
+            Clusters
           </Header>
         }
       />

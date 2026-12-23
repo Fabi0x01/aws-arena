@@ -249,3 +249,118 @@ func TestCodePipelineApprovalTokenAndActionExecutions(t *testing.T) {
 		t.Fatalf("expected 200 on valid token, got %d", code)
 	}
 }
+
+func TestCodePipelineArtifactStoreAndECRCFNECS(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "cp-ext.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	st := NewStore(d)
+	cp := NewCodePipelineService(st, nil, nil)
+	caller := &sts.CallerIdentity{
+		SessionID:       "s1",
+		AccountID:       "222233334444",
+		AccessKeyID:     "AKIAEXAMPLE",
+		SecretAccessKey: "SECRETEXAMPLE",
+	}
+
+	var calls []string
+	var uploadedS3Path string
+	fakeGW := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := r.Header.Get("X-Amz-Target")
+		switch {
+		case target == "AmazonEC2ContainerRegistry_V20150921.DescribeImages":
+			calls = append(calls, "ECR.DescribeImages")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"imageDetails":[{"imageTags":["latest"]}]}`))
+		case target == "AmazonEC2ContainerServiceV20141113.UpdateService":
+			calls = append(calls, "ECS.UpdateService")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/my-artifacts/"):
+			calls = append(calls, "S3.PutArtifact")
+			uploadedS3Path = r.URL.Path
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && strings.Contains(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded"):
+			_ = r.ParseForm()
+			calls = append(calls, "CFN."+r.FormValue("Action"))
+			if r.FormValue("Action") == "DescribeStacks" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<CreateStackResponse/>`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	cp.SetGateway(fakeGW, func(sid string) *sts.CallerIdentity { return caller })
+
+	call := func(op string, body map[string]any) (int, map[string]any) {
+		raw, _ := json.Marshal(body)
+		rr := httptest.NewRecorder()
+		cp.HandleAWS(rr, httptest.NewRequest(http.MethodPost, "/", nil), &gateway.ParsedRequest{
+			Service: "codepipeline", Operation: op, Region: "us-east-1", RawBody: raw,
+		}, caller)
+		var out map[string]any
+		_ = json.Unmarshal(rr.Body.Bytes(), &out)
+		return rr.Code, out
+	}
+
+	if code, out := call("CreatePipeline", map[string]any{
+		"pipeline": map[string]any{
+			"name":          "ext-pipe",
+			"artifactStore": map[string]any{"type": "S3", "location": "my-artifacts"},
+			"stages": []map[string]any{
+				{
+					"name": "Source",
+					"actions": []map[string]any{{
+						"name":            "Image",
+						"actionTypeId":    map[string]string{"category": "Source", "provider": "ECR"},
+						"configuration":   map[string]any{"RepositoryName": "web-app"},
+						"outputArtifacts": []map[string]any{{"name": "SourceOut"}},
+					}},
+				},
+				{
+					"name": "Infra",
+					"actions": []map[string]any{{
+						"name":          "DeployStack",
+						"actionTypeId":  map[string]string{"category": "Deploy", "provider": "CloudFormation"},
+						"configuration": map[string]any{"StackName": "app-stack", "TemplateBody": "{}"},
+					}},
+				},
+				{
+					"name": "Service",
+					"actions": []map[string]any{{
+						"name":          "RollECS",
+						"actionTypeId":  map[string]string{"category": "Deploy", "provider": "ECS"},
+						"configuration": map[string]any{"ClusterName": "prod", "ServiceName": "api"},
+					}},
+				},
+			},
+		},
+	}); code != 200 {
+		t.Fatalf("CreatePipeline failed: %d %+v", code, out)
+	}
+
+	code, start := call("StartPipelineExecution", map[string]any{"name": "ext-pipe"})
+	if code != 200 {
+		t.Fatalf("StartPipelineExecution failed: %d %+v", code, start)
+	}
+	execID := start["pipelineExecutionId"].(string)
+	_, execResp := call("GetPipelineExecution", map[string]any{"pipelineName": "ext-pipe", "pipelineExecutionId": execID})
+	if stVal := execResp["pipelineExecution"].(map[string]any)["status"]; stVal != "Succeeded" {
+		t.Fatalf("expected Succeeded, got %v (calls=%v)", stVal, calls)
+	}
+	joined := strings.Join(calls, ",")
+	for _, want := range []string{"ECR.DescribeImages", "S3.PutArtifact", "CFN.DescribeStacks", "CFN.CreateStack", "ECS.UpdateService"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %s in gateway calls, got %s", want, joined)
+		}
+	}
+	if !strings.Contains(uploadedS3Path, "ext-pipe") {
+		t.Fatalf("expected artifact uploaded under pipeline path, got %q", uploadedS3Path)
+	}
+}

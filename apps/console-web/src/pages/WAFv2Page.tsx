@@ -34,7 +34,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 const SCOPE_OPTIONS = [
   { value: "REGIONAL", label: "Regional resources (ALB, API Gateway)" },
@@ -542,10 +541,7 @@ export function WAFv2Page() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap">
-                <ServiceIcon id="wafv2" size="md" />
-                <span>IP sets</span>
-              </span>
+              IP sets
             </Header>
           }
         />
@@ -780,10 +776,7 @@ export function WAFv2Page() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap">
-              <ServiceIcon id="wafv2" size="md" />
-              <span>Web ACLs</span>
-            </span>
+            Web ACLs
           </Header>
         }
       />

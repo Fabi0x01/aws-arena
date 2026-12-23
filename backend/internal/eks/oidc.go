@@ -111,22 +111,20 @@ func (s *Service) PauseSession(ctx context.Context, sid string) error {
 	if s.docker == nil {
 		return nil
 	}
-	containers, _, _, err := s.docker.ListByLabel(ctx, "aws-arena.session", sid)
+	clusters, err := s.store.ListClusters(ctx, sid, "")
 	if err != nil {
 		return err
 	}
 	var firstErr error
-	for _, cid := range containers {
-		info, iErr := s.docker.InspectContainer(ctx, cid)
-		if iErr != nil || info == nil || !info.Running || info.Paused {
-			continue
-		}
-		role := info.Labels["aws-arena.role"]
-		if role != "eks" && role != "eks-node" && !strings.HasPrefix(info.Name, "arena-") {
-			continue
-		}
-		if pErr := s.docker.PauseContainer(ctx, cid); pErr != nil && firstErr == nil {
-			firstErr = pErr
+	for _, cl := range clusters {
+		for _, cid := range cl.NodeContainerIDs {
+			info, iErr := s.docker.InspectContainer(ctx, cid)
+			if iErr != nil || info == nil || !info.Running || info.Paused {
+				continue
+			}
+			if pErr := s.docker.PauseContainer(ctx, cid); pErr != nil && firstErr == nil {
+				firstErr = pErr
+			}
 		}
 	}
 	return firstErr
@@ -137,23 +135,53 @@ func (s *Service) ResumeSession(ctx context.Context, sid string) error {
 	if s.docker == nil {
 		return nil
 	}
-	containers, _, _, err := s.docker.ListByLabel(ctx, "aws-arena.session", sid)
+	clusters, err := s.store.ListClusters(ctx, sid, "")
 	if err != nil {
 		return err
 	}
 	var firstErr error
-	for _, cid := range containers {
-		info, iErr := s.docker.InspectContainer(ctx, cid)
-		if iErr != nil || info == nil || !info.Paused {
-			continue
-		}
-		role := info.Labels["aws-arena.role"]
-		if role != "eks" && role != "eks-node" && !strings.HasPrefix(info.Name, "arena-") {
-			continue
-		}
-		if uErr := s.docker.UnpauseContainer(ctx, cid); uErr != nil && firstErr == nil {
-			firstErr = uErr
+	for _, cl := range clusters {
+		for _, cid := range cl.NodeContainerIDs {
+			info, iErr := s.docker.InspectContainer(ctx, cid)
+			if iErr != nil || info == nil || !info.Paused {
+				continue
+			}
+			if uErr := s.docker.UnpauseContainer(ctx, cid); uErr != nil && firstErr == nil {
+				firstErr = uErr
+			}
 		}
 	}
 	return firstErr
+}
+
+// UsedSubnetIPs returns private IPs allocated to EKS cluster nodes in subnetID so ec2cp IPAM avoids collisions.
+func (s *Service) UsedSubnetIPs(ctx context.Context, sid, subnetID string) []string {
+	if s.store == nil || subnetID == "" {
+		return nil
+	}
+	clusters, err := s.store.ListClusters(ctx, sid, "")
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, cl := range clusters {
+		if len(cl.NodeVPCIPs) == 0 {
+			continue
+		}
+		matched := false
+		for _, sid2 := range cl.ResourcesVpcConfig.SubnetIds {
+			if sid2 == subnetID {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			for _, ip := range cl.NodeVPCIPs {
+				if ip != "" {
+					out = append(out, ip)
+				}
+			}
+		}
+	}
+	return out
 }

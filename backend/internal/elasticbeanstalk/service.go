@@ -1,6 +1,8 @@
 package elasticbeanstalk
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -9,10 +11,14 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -106,10 +112,19 @@ type Service struct {
 	docker        dockerctl.Client
 	mu            sync.RWMutex
 	activeSession func() string
+	gw            http.Handler
+	seedCaller    func(sid string) *sts.CallerIdentity
 }
 
 func NewService(d *db.Store, docker dockerctl.Client) *Service {
 	return &Service{db: d, docker: docker}
+}
+
+func (s *Service) SetGateway(gw http.Handler, seedCaller func(sid string) *sts.CallerIdentity) {
+	s.mu.Lock()
+	s.gw = gw
+	s.seedCaller = seedCaller
+	s.mu.Unlock()
 }
 
 func (s *Service) SetActiveSessionFunc(fn func() string) {
@@ -267,7 +282,13 @@ func resolveContainerImage(solutionStack string, opts []OptionSetting) string {
 	}
 	ls := strings.ToLower(solutionStack)
 	switch {
-	case strings.Contains(ls, "nginx"):
+	case strings.Contains(ls, "node"):
+		return "node:20-alpine"
+	case strings.Contains(ls, "python"):
+		return "python:3.12-alpine"
+	case strings.Contains(ls, "go"):
+		return "golang:1.22-alpine"
+	case strings.Contains(ls, "nginx"), strings.Contains(ls, "docker"):
 		return "nginx:alpine"
 	default:
 		return "nginx:alpine"
@@ -306,24 +327,38 @@ func (s *Service) startEnvContainer(ctx context.Context, env *Environment) error
 		}
 	}
 	containerPort := "80/tcp"
+	envList := []string{
+		"PORT=" + strings.TrimSuffix(containerPort, "/tcp"),
+		"AWS_REGION=" + env.Region,
+		"EB_APP_NAME=" + env.ApplicationName,
+		"EB_ENV_NAME=" + env.EnvironmentName,
+	}
 	for _, o := range env.OptionSettings {
 		if strings.EqualFold(o.OptionName, "PORT") && o.Value != "" {
 			containerPort = strings.TrimSpace(o.Value) + "/tcp"
+			envList[0] = "PORT=" + strings.TrimSpace(o.Value)
 		}
+		if o.Namespace == "aws:elasticbeanstalk:application:environment" && strings.TrimSpace(o.OptionName) != "" {
+			envList = append(envList, strings.TrimSpace(o.OptionName)+"="+o.Value)
+		}
+	}
+	var binds []string
+	if bundleDir := s.fetchAndExtractSourceBundle(ctx, env); bundleDir != "" {
+		mountTarget := "/var/app/current"
+		if strings.Contains(strings.ToLower(img), "nginx") {
+			mountTarget = "/usr/share/nginx/html"
+		}
+		binds = append(binds, bundleDir+":"+mountTarget)
 	}
 	cid, err := s.docker.RunContainer(ctx, dockerctl.ContainerSpec{
 		Name:  "eb-" + env.EnvironmentId,
 		Image: img,
-		Env: []string{
-			"PORT=" + strings.TrimSuffix(containerPort, "/tcp"),
-			"AWS_REGION=" + env.Region,
-			"EB_APP_NAME=" + env.ApplicationName,
-			"EB_ENV_NAME=" + env.EnvironmentName,
-		},
+		Env:   envList,
+		Binds: binds,
 		Labels: map[string]string{
-			"arena.service": "elasticbeanstalk",
-			"arena.session": env.SessionID,
-			"arena.env_id":  env.EnvironmentId,
+			"aws-arena.session": env.SessionID,
+			"aws-arena.role":    "elasticbeanstalk",
+			"aws-arena.env-id":  env.EnvironmentId,
 		},
 		PortBindings: map[string]string{
 			containerPort: fmt.Sprintf("127.0.0.1:%d", port),
@@ -335,6 +370,58 @@ func (s *Service) startEnvContainer(ctx context.Context, env *Environment) error
 	env.ContainerID = cid
 	env.HostPort = port
 	return nil
+}
+
+func (s *Service) fetchAndExtractSourceBundle(ctx context.Context, env *Environment) string {
+	s.mu.RLock()
+	gw, sc := s.gw, s.seedCaller
+	s.mu.RUnlock()
+	if gw == nil || sc == nil || env.VersionLabel == "" {
+		return ""
+	}
+	var ver ApplicationVersion
+	if !s.get(ctx, env.SessionID, env.AccountID, env.Region, kindVersion, env.ApplicationName+"/"+env.VersionLabel, &ver) {
+		return ""
+	}
+	if ver.S3Bucket == "" || ver.S3Key == "" {
+		return ""
+	}
+	caller := sc(env.SessionID)
+	if caller == nil {
+		return ""
+	}
+	req := httptest.NewRequest(http.MethodGet, "/"+url.PathEscape(ver.S3Bucket)+"/"+strings.TrimPrefix(ver.S3Key, "/"), nil).WithContext(ctx)
+	gateway.SignRequestV4(req, nil, caller.AccessKeyID, caller.SecretAccessKey, env.Region, "s3", time.Now().UTC())
+	rr := httptest.NewRecorder()
+	gw.ServeHTTP(rr, req)
+	if rr.Code >= 400 || rr.Body.Len() == 0 {
+		return ""
+	}
+	zr, err := zip.NewReader(bytes.NewReader(rr.Body.Bytes()), int64(rr.Body.Len()))
+	if err != nil {
+		return ""
+	}
+	dir, err := os.MkdirTemp("", "eb-bundle-"+env.EnvironmentId+"-*")
+	if err != nil {
+		return ""
+	}
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || strings.Contains(f.Name, "..") {
+			continue
+		}
+		target := filepath.Join(dir, filepath.FromSlash(f.Name))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		data, _ := io.ReadAll(io.LimitReader(rc, 32<<20))
+		_ = rc.Close()
+		_ = os.WriteFile(target, data, 0o600)
+	}
+	return dir
 }
 
 func (s *Service) stopEnvContainer(ctx context.Context, env *Environment) {
@@ -707,6 +794,24 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, p *gateway.P
 		_ = s.put(ctx, sid, acct, reg, kindEnv, env.EnvironmentId, *env)
 		s.recordEvent(ctx, sid, acct, reg, env.ApplicationName, env.EnvironmentName, env.VersionLabel, "INFO", "restartAppServer completed successfully.")
 		writeXML(w, "RestartAppServer", "")
+		return true
+
+	case "SwapEnvironmentCNAMEs":
+		src := s.findEnv(ctx, sid, acct, reg, vals.Get("SourceEnvironmentId"), vals.Get("SourceEnvironmentName"))
+		dst := s.findEnv(ctx, sid, acct, reg, vals.Get("DestinationEnvironmentId"), vals.Get("DestinationEnvironmentName"))
+		if src == nil || dst == nil {
+			writeXMLError(w, http.StatusBadRequest, "InvalidParameterValue", "Source and destination environments are required")
+			return true
+		}
+		src.CNAME, dst.CNAME = dst.CNAME, src.CNAME
+		src.EndpointURL, dst.EndpointURL = dst.EndpointURL, src.EndpointURL
+		src.DateUpdated = now
+		dst.DateUpdated = now
+		_ = s.put(ctx, sid, acct, reg, kindEnv, src.EnvironmentId, *src)
+		_ = s.put(ctx, sid, acct, reg, kindEnv, dst.EnvironmentId, *dst)
+		s.recordEvent(ctx, sid, acct, reg, src.ApplicationName, src.EnvironmentName, src.VersionLabel, "INFO", "Swapped environment CNAME with "+dst.EnvironmentName)
+		s.recordEvent(ctx, sid, acct, reg, dst.ApplicationName, dst.EnvironmentName, dst.VersionLabel, "INFO", "Swapped environment CNAME with "+src.EnvironmentName)
+		writeXML(w, "SwapEnvironmentCNAMEs", "")
 		return true
 
 	case "TerminateEnvironment":

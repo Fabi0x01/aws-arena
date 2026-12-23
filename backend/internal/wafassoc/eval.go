@@ -567,7 +567,7 @@ func (s *Service) EvaluateRequestForAccount(ctx context.Context, sessionID, acco
 			// Count action falls through to next rule.
 			continue
 		}
-		if rule.Statement.ManagedRuleGroupStatement != nil {
+		if rule.Statement.ManagedRuleGroupStatement != nil || rule.Statement.RuleGroupReferenceStatement != nil {
 			if rule.OverrideAction != nil && rule.OverrideAction.Count != nil {
 				s.recordSample(sessionID, assoc.WebACLARN, rule.Name, "COUNT", clientIP, r)
 				s.emitEvalMetric(sessionID, assoc.AccountID, assoc.Region, acl.Name, rule.Name, "COUNT")

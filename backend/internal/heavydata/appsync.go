@@ -9,11 +9,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/coder/websocket"
+	"github.com/dop251/goja"
+	"github.com/vektah/gqlparser/v2/ast"
+	"github.com/vektah/gqlparser/v2/parser"
 
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
@@ -54,10 +58,18 @@ type AppSyncDataSource struct {
 }
 
 type AppSyncResolver struct {
-	TypeName       string `json:"typeName"`
-	FieldName      string `json:"fieldName"`
-	DataSourceName string `json:"dataSourceName"`
-	ApiId          string `json:"_apiId,omitempty"`
+	TypeName       string         `json:"typeName"`
+	FieldName      string         `json:"fieldName"`
+	DataSourceName string         `json:"dataSourceName"`
+	Runtime        map[string]any `json:"runtime,omitempty"`
+	Code           string         `json:"code,omitempty"`
+	ApiId          string         `json:"_apiId,omitempty"`
+}
+
+type wsSubscription struct {
+	id        string
+	fieldName string
+	send      chan []byte
 }
 
 type LambdaInvokerFunc func(ctx context.Context, sid, acct, reg, fnName string, payload []byte) ([]byte, error)
@@ -71,10 +83,15 @@ type AppSyncService struct {
 	activeSess func() string
 	gw         http.Handler
 	seedCaller GatewayCallerFunc
+	subsMu     sync.RWMutex
+	subs       map[string]map[*wsSubscription]struct{} // apiId|fieldName -> subscribers
 }
 
 func NewAppSyncService(store *Store) *AppSyncService {
-	return &AppSyncService{store: store}
+	return &AppSyncService{
+		store: store,
+		subs:  make(map[string]map[*wsSubscription]struct{}),
+	}
 }
 
 func (s *AppSyncService) SetLambdaInvoker(fn LambdaInvokerFunc) {
@@ -339,11 +356,15 @@ func (s *AppSyncService) HandleAWS(w http.ResponseWriter, r *http.Request, p *ga
 	return false
 }
 
-// ServeGraphQL executes live GraphQL requests against *.appsync.ingress.localhost/graphql.
+// ServeGraphQL executes live GraphQL requests (and WebSocket subscriptions) against *.appsync.ingress.localhost/graphql.
 func (s *AppSyncService) ServeGraphQL(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	host := strings.ToLower(strings.Split(r.Host, ":")[0])
 	apiID := strings.TrimSuffix(host, ".appsync.ingress.localhost")
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		s.serveSubscriptionWS(w, r, apiID)
+		return
+	}
 	sid := "default"
 	s.mu.RLock()
 	if s.activeSess != nil {
@@ -426,11 +447,14 @@ func (s *AppSyncService) ServeGraphQL(w http.ResponseWriter, r *http.Request) {
 	}
 
 	opType := "Query"
-	qTrim := strings.TrimSpace(gql.Query)
-	if strings.HasPrefix(strings.ToLower(qTrim), "mutation") {
-		opType = "Mutation"
+	field, alias, inlineArgs, parseErr := parseGraphQLOperation(strings.TrimSpace(gql.Query), gql.Variables)
+	if parseErr != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": parseErr.Error()}}})
+		return
 	}
-	field, inlineArgs := parseGraphQLOperation(qTrim)
+	if opTypeRaw := detectGraphQLOpType(strings.TrimSpace(gql.Query)); opTypeRaw != "" {
+		opType = opTypeRaw
+	}
 	args := map[string]any{}
 	for k, v := range gql.Variables {
 		args[k] = v
@@ -438,19 +462,60 @@ func (s *AppSyncService) ServeGraphQL(w http.ResponseWriter, r *http.Request) {
 	for k, v := range inlineArgs {
 		args[k] = v
 	}
+	respKey := field
+	if alias != "" {
+		respKey = alias
+	}
 	if field == "__typename" {
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"__typename": opType}})
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{respKey: opType}})
+		return
+	}
+	if field == "__schema" || field == "__type" {
+		writeJSON(w, http.StatusOK, map[string]any{"data": buildIntrospection(api.Schema, field, args)})
 		return
 	}
 	var res AppSyncResolver
 	if ok, _ := s.store.Get(ctx, sid, api.AccountID, api.Region, kindAppSyncResolver, apiID+"|"+opType+"|"+field, &res); !ok {
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{field: nil}})
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{respKey: nil}})
 		return
 	}
 	var ds AppSyncDataSource
 	if ok, _ := s.store.Get(ctx, sid, api.AccountID, api.Region, kindAppSyncDS, apiID+"|"+res.DataSourceName, &ds); !ok {
 		writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "DataSource not found: " + res.DataSourceName}}})
 		return
+	}
+
+	// Optional APPSYNC_JS request(ctx) execution via sandboxed goja VM.
+	jsCtx := map[string]any{
+		"arguments": args,
+		"identity":  map[string]any{"sourceIp": r.RemoteAddr},
+		"info":      map[string]string{"fieldName": field, "parentTypeName": opType},
+	}
+	if isAppSyncJS(res) {
+		if reqOut, jerr := runAppSyncJSFunc(res.Code, "request", jsCtx); jerr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "APPSYNC_JS request error: " + jerr.Error()}}})
+			return
+		} else if rm, ok := reqOut.(map[string]any); ok {
+			if nextArgs, ok := rm["payload"].(map[string]any); ok {
+				args = nextArgs
+			}
+		}
+	}
+
+	finishResult := func(val any) {
+		if isAppSyncJS(res) {
+			jsCtx["result"] = val
+			if respOut, jerr := runAppSyncJSFunc(res.Code, "response", jsCtx); jerr != nil {
+				writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "APPSYNC_JS response error: " + jerr.Error()}}})
+				return
+			} else {
+				val = respOut
+			}
+		}
+		if opType == "Mutation" {
+			s.publishSubscription(apiID, field, val)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{respKey: val}})
 	}
 
 	switch ds.Type {
@@ -474,7 +539,7 @@ func (s *AppSyncService) ServeGraphQL(w http.ResponseWriter, r *http.Request) {
 		if json.Unmarshal(out, &parsed) != nil {
 			parsed = string(out)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{field: parsed}})
+		finishResult(parsed)
 	case "AMAZON_DYNAMODB":
 		s.mu.RLock()
 		gw, sc := s.gw, s.seedCaller
@@ -515,7 +580,7 @@ func (s *AppSyncService) ServeGraphQL(w http.ResponseWriter, r *http.Request) {
 		if json.Unmarshal(rr.Body.Bytes(), &out) != nil {
 			out = rr.Body.String()
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{field: out}})
+		finishResult(out)
 	case "HTTP":
 		ep, _ := ds.HttpConfig["endpoint"].(string)
 		if ep == "" {
@@ -540,72 +605,277 @@ func (s *AppSyncService) ServeGraphQL(w http.ResponseWriter, r *http.Request) {
 		if json.Unmarshal(rawResp, &parsed) != nil {
 			parsed = string(rawResp)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{field: parsed}})
+		finishResult(parsed)
 	case "NONE":
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{field: args}})
+		finishResult(args)
 	default:
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{field: map[string]any{"dataSource": ds.Name, "arguments": args}}})
+		finishResult(map[string]any{"dataSource": ds.Name, "arguments": args})
 	}
 }
 
-var (
-	gqlArgStrRe  = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*"([^"]*)"`)
-	gqlArgNumRe  = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(-?\d+(?:\.\d+)?)`)
-	gqlArgBoolRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(true|false)\b`)
-)
+func isAppSyncJS(res AppSyncResolver) bool {
+	if res.Code == "" {
+		return false
+	}
+	if res.Runtime == nil {
+		return false
+	}
+	name, _ := res.Runtime["name"].(string)
+	return strings.EqualFold(name, "APPSYNC_JS")
+}
 
-func parseGraphQLOperation(q string) (string, map[string]any) {
-	args := map[string]any{}
-	idx := strings.IndexByte(q, '{')
-	if idx < 0 {
-		return "result", args
+// runAppSyncJSFunc executes request(ctx) or response(ctx) from an APPSYNC_JS resolver
+// inside a sandboxed goja VM with a 2s execution timeout.
+func runAppSyncJSFunc(code, fnName string, jsCtx map[string]any) (any, error) {
+	vm := goja.New()
+	timer := time.AfterFunc(2*time.Second, func() {
+		vm.Interrupt("APPSYNC_JS execution timed out")
+	})
+	defer timer.Stop()
+
+	// Strip ES module `export ` keywords so goja runs standard AppSync JS resolver files cleanly.
+	normalized := strings.ReplaceAll(code, "export function ", "function ")
+	normalized = strings.ReplaceAll(normalized, "export const ", "const ")
+	if _, err := vm.RunString(normalized); err != nil {
+		return nil, err
 	}
-	rest := strings.TrimSpace(q[idx+1:])
-	// Handle optional alias "alias: fieldName"
-	if colon := strings.IndexByte(rest, ':'); colon > 0 {
-		brace := strings.IndexAny(rest, "({")
-		if brace < 0 || colon < brace {
-			rest = strings.TrimSpace(rest[colon+1:])
+	fn, ok := goja.AssertFunction(vm.Get(fnName))
+	if !ok {
+		return jsCtx["result"], nil
+	}
+	val, err := fn(goja.Undefined(), vm.ToValue(jsCtx))
+	if err != nil {
+		return nil, err
+	}
+	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		return nil, nil
+	}
+	return val.Export(), nil
+}
+
+func (s *AppSyncService) serveSubscriptionWS(w http.ResponseWriter, r *http.Request, apiID string) {
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		Subprotocols:       []string{"graphql-ws", "graphql-transport-ws"},
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	var mySubs []*wsSubscription
+	defer func() {
+		s.subsMu.Lock()
+		for _, sub := range mySubs {
+			key := apiID + "|" + sub.fieldName
+			delete(s.subs[key], sub)
+			if len(s.subs[key]) == 0 {
+				delete(s.subs, key)
+			}
+		}
+		s.subsMu.Unlock()
+	}()
+
+	for {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var msg struct {
+			ID      string         `json:"id"`
+			Type    string         `json:"type"`
+			Payload map[string]any `json:"payload"`
+		}
+		if json.Unmarshal(data, &msg) != nil {
+			continue
+		}
+		switch msg.Type {
+		case "connection_init":
+			_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"connection_ack"}`))
+		case "start", "subscribe":
+			q, _ := msg.Payload["query"].(string)
+			vars, _ := msg.Payload["variables"].(map[string]any)
+			field, _, _, perr := parseGraphQLOperation(q, vars)
+			if perr != nil || field == "" {
+				continue
+			}
+			sub := &wsSubscription{id: msg.ID, fieldName: field, send: make(chan []byte, 16)}
+			key := apiID + "|" + field
+			s.subsMu.Lock()
+			if s.subs[key] == nil {
+				s.subs[key] = map[*wsSubscription]struct{}{}
+			}
+			s.subs[key][sub] = struct{}{}
+			s.subsMu.Unlock()
+			mySubs = append(mySubs, sub)
+			go func(subRef *wsSubscription) {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case frame := <-subRef.send:
+						_ = conn.Write(ctx, websocket.MessageText, frame)
+					}
+				}
+			}(sub)
+		case "stop", "complete":
+			s.subsMu.Lock()
+			for _, sub := range mySubs {
+				if sub.id == msg.ID {
+					key := apiID + "|" + sub.fieldName
+					delete(s.subs[key], sub)
+				}
+			}
+			s.subsMu.Unlock()
 		}
 	}
-	var b strings.Builder
-	pos := 0
-	for i, r := range rest {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
-			b.WriteRune(r)
-			pos = i + len(string(r))
-		} else {
-			break
+}
+
+func (s *AppSyncService) publishSubscription(apiID, mutationField string, payload any) {
+	s.subsMu.RLock()
+	var targets []*wsSubscription
+	for key, set := range s.subs {
+		if !strings.HasPrefix(key, apiID+"|") {
+			continue
 		}
-	}
-	field := b.String()
-	if field == "" {
-		return "result", args
-	}
-	after := strings.TrimSpace(rest[pos:])
-	if strings.HasPrefix(after, "(") {
-		if end := strings.IndexByte(after, ')'); end > 0 {
-			argText := after[1:end]
-			for _, m := range gqlArgStrRe.FindAllStringSubmatch(argText, -1) {
-				args[m[1]] = m[2]
-			}
-			for _, m := range gqlArgNumRe.FindAllStringSubmatch(argText, -1) {
-				if _, exists := args[m[1]]; exists {
-					continue
-				}
-				if f, err := strconv.ParseFloat(m[2], 64); err == nil {
-					args[m[1]] = f
-				}
-			}
-			for _, m := range gqlArgBoolRe.FindAllStringSubmatch(argText, -1) {
-				if _, exists := args[m[1]]; exists {
-					continue
-				}
-				args[m[1]] = m[2] == "true"
+		subField := strings.TrimPrefix(key, apiID+"|")
+		// Match exact field name or common AWS convention `on<MutationField>` (case-insensitive).
+		if strings.EqualFold(subField, mutationField) || strings.EqualFold(subField, "on"+mutationField) {
+			for sub := range set {
+				targets = append(targets, sub)
 			}
 		}
 	}
-	return field, args
+	s.subsMu.RUnlock()
+	for _, sub := range targets {
+		frame, _ := json.Marshal(map[string]any{
+			"id":      sub.id,
+			"type":    "data",
+			"payload": map[string]any{"data": map[string]any{sub.fieldName: payload}},
+		})
+		select {
+		case sub.send <- frame:
+		default:
+		}
+	}
+}
+
+func detectGraphQLOpType(q string) string {
+	doc, err := parser.ParseQuery(&ast.Source{Name: "query.graphql", Input: q})
+	if err != nil || len(doc.Operations) == 0 {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(q)), "mutation") {
+			return "Mutation"
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(q)), "subscription") {
+			return "Subscription"
+		}
+		return "Query"
+	}
+	switch doc.Operations[0].Operation {
+	case ast.Mutation:
+		return "Mutation"
+	case ast.Subscription:
+		return "Subscription"
+	default:
+		return "Query"
+	}
+}
+
+func parseGraphQLOperation(q string, vars map[string]any) (field, alias string, args map[string]any, err error) {
+	args = map[string]any{}
+	doc, perr := parser.ParseQuery(&ast.Source{Name: "query.graphql", Input: q})
+	if perr != nil {
+		return "", "", args, perr
+	}
+	if len(doc.Operations) == 0 || len(doc.Operations[0].SelectionSet) == 0 {
+		return "result", "", args, nil
+	}
+	for _, sel := range doc.Operations[0].SelectionSet {
+		if f, ok := sel.(*ast.Field); ok {
+			field = f.Name
+			alias = f.Alias
+			for _, a := range f.Arguments {
+				args[a.Name] = astValueToGo(a.Value, vars)
+			}
+			return field, alias, args, nil
+		}
+	}
+	return "result", "", args, nil
+}
+
+func astValueToGo(v *ast.Value, vars map[string]any) any {
+	if v == nil {
+		return nil
+	}
+	switch v.Kind {
+	case ast.Variable:
+		return vars[v.Raw]
+	case ast.IntValue:
+		if i, err := strconv.ParseFloat(v.Raw, 64); err == nil {
+			return i
+		}
+		return v.Raw
+	case ast.FloatValue:
+		if f, err := strconv.ParseFloat(v.Raw, 64); err == nil {
+			return f
+		}
+		return v.Raw
+	case ast.BooleanValue:
+		return v.Raw == "true"
+	case ast.NullValue:
+		return nil
+	case ast.ListValue:
+		out := make([]any, 0, len(v.Children))
+		for _, ch := range v.Children {
+			out = append(out, astValueToGo(ch.Value, vars))
+		}
+		return out
+	case ast.ObjectValue:
+		out := make(map[string]any, len(v.Children))
+		for _, ch := range v.Children {
+			out[ch.Name] = astValueToGo(ch.Value, vars)
+		}
+		return out
+	default:
+		return v.Raw
+	}
+}
+
+func buildIntrospection(sdl, field string, args map[string]any) map[string]any {
+	types := []map[string]any{
+		{"kind": "OBJECT", "name": "Query"},
+		{"kind": "OBJECT", "name": "Mutation"},
+		{"kind": "OBJECT", "name": "Subscription"},
+	}
+	if strings.TrimSpace(sdl) != "" {
+		if doc, err := parser.ParseSchema(&ast.Source{Name: "schema.graphql", Input: sdl}); err == nil {
+			types = nil
+			for _, def := range doc.Definitions {
+				fields := make([]map[string]any, 0, len(def.Fields))
+				for _, f := range def.Fields {
+					fields = append(fields, map[string]any{"name": f.Name})
+				}
+				types = append(types, map[string]any{"kind": string(def.Kind), "name": def.Name, "fields": fields})
+			}
+		}
+	}
+	if field == "__type" {
+		want, _ := args["name"].(string)
+		for _, t := range types {
+			if t["name"] == want {
+				return map[string]any{"__type": t}
+			}
+		}
+		return map[string]any{"__type": nil}
+	}
+	return map[string]any{"__schema": map[string]any{
+		"queryType":        map[string]string{"name": "Query"},
+		"mutationType":     map[string]string{"name": "Mutation"},
+		"subscriptionType": map[string]string{"name": "Subscription"},
+		"types":            types,
+	}}
 }
 
 func toDDBAttrMap(m map[string]any) map[string]any {

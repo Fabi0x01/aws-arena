@@ -28,7 +28,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface UserPoolRow {
   Id?: string;
@@ -437,7 +436,7 @@ export function CognitoPage() {
             </SpaceBetween>
           }
         >
-          <span className="aws-page-title-wrap"><ServiceIcon id="cognito" size="md" /><span>Identity pools</span></span>
+          Identity pools
         </Header>
         <Container header={<Header variant="h2">Create identity pool</Header>}>
           <ColumnLayout columns={3}>
@@ -534,7 +533,7 @@ export function CognitoPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="cognito" size="md" /><span>User pools</span></span>
+            User pools
           </Header>
         }
       />

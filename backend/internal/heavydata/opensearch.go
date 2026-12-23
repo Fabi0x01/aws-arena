@@ -2,14 +2,23 @@ package heavydata
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/Fabi0x01/aws-arena/backend/internal/dockerctl"
+	"github.com/Fabi0x01/aws-arena/backend/internal/ec2cp"
 	"github.com/Fabi0x01/aws-arena/backend/internal/gateway"
+	"github.com/Fabi0x01/aws-arena/backend/internal/reconciler"
 	"github.com/Fabi0x01/aws-arena/backend/internal/sts"
 )
 
@@ -30,21 +39,44 @@ type OSDomain struct {
 	Processing     bool           `json:"Processing"`
 	AccountID      string         `json:"-"`
 	Region         string         `json:"-"`
+	ContainerID    string         `json:"_containerId,omitempty"`
+	HostPort       int            `json:"_hostPort,omitempty"`
 }
 
-// OpenSearchService implements OpenSearch control plane plus a session-isolated HTTP index/search/bulk engine.
+type osContainerRef struct {
+	containerID string
+	hostPort    int
+}
+
+// OpenSearchService implements OpenSearch control plane plus optional on-demand
+// opensearchproject/opensearch:2.11.0 containers and an enhanced in-memory fallback engine.
 type OpenSearchService struct {
 	store      *Store
 	mu         sync.RWMutex
 	activeSess func() string
+	docker     dockerctl.Client
+	ec2Store   *ec2cp.Store
+	rec        *reconciler.Reconciler
 	docs       map[string]map[string]map[string]any // session|domain|index -> docID -> doc
+	mappings   map[string]map[string]any            // session|domain|index -> mapping JSON
+	containers map[string]osContainerRef            // session|domain -> container ref
 }
 
 func NewOpenSearchService(store *Store) *OpenSearchService {
 	return &OpenSearchService{
-		store: store,
-		docs:  make(map[string]map[string]map[string]any),
+		store:      store,
+		docs:       make(map[string]map[string]map[string]any),
+		mappings:   make(map[string]map[string]any),
+		containers: make(map[string]osContainerRef),
 	}
+}
+
+func (s *OpenSearchService) SetDocker(docker dockerctl.Client, ec2Store *ec2cp.Store, rec *reconciler.Reconciler) {
+	s.mu.Lock()
+	s.docker = docker
+	s.ec2Store = ec2Store
+	s.rec = rec
+	s.mu.Unlock()
 }
 
 func (s *OpenSearchService) SetActiveSessionFunc(fn func() string) {
@@ -65,6 +97,117 @@ func (s *OpenSearchService) currentSession() string {
 	return "default"
 }
 
+func (s *OpenSearchService) isFakeDocker(d dockerctl.Client) bool {
+	_, ok := d.(*dockerctl.FakeClient)
+	return ok
+}
+
+func osFreeLocalPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+func (s *OpenSearchService) maybeStartContainer(ctx context.Context, sid, acct, reg string, dom *OSDomain) {
+	s.mu.RLock()
+	docker := s.docker
+	ec2St := s.ec2Store
+	rec := s.rec
+	s.mu.RUnlock()
+	if docker == nil {
+		return
+	}
+	img := strings.TrimSpace(os.Getenv("ARENA_OPENSEARCH_IMAGE"))
+	if img == "" {
+		img = "opensearchproject/opensearch:2.11.0"
+	}
+	wantContainer := os.Getenv("ARENA_OPENSEARCH_CONTAINER") == "1" || (!s.isFakeDocker(docker) && docker.ImageExists(ctx, img))
+	if !wantContainer {
+		return
+	}
+	if !s.isFakeDocker(docker) && !docker.ImageExists(ctx, img) {
+		if err := docker.PullImage(ctx, img, ""); err != nil {
+			return
+		}
+	}
+	port, err := osFreeLocalPort()
+	if err != nil {
+		return
+	}
+	spec := dockerctl.ContainerSpec{
+		Name:  fmt.Sprintf("aws-arena-os-%s-%s", sid, strings.ToLower(dom.DomainName)),
+		Image: img,
+		Env: []string{
+			"discovery.type=single-node",
+			"DISABLE_SECURITY_PLUGIN=true",
+			"plugins.security.disabled=true",
+			"OPENSEARCH_JAVA_OPTS=-Xms256m -Xmx256m",
+		},
+		Labels: map[string]string{
+			"aws-arena.session": sid,
+			"aws-arena.role":    "opensearch",
+			"aws-arena.domain":  dom.DomainName,
+		},
+		PortBindings: map[string]string{
+			"9200/tcp": fmt.Sprintf("127.0.0.1:%d", port),
+		},
+	}
+	if dom.VPCOptions != nil && ec2St != nil {
+		if subsRaw, ok := dom.VPCOptions["SubnetIds"].([]any); ok && len(subsRaw) > 0 {
+			if subID, ok := subsRaw[0].(string); ok && subID != "" {
+				var sub ec2cp.Subnet
+				if okGet, _ := ec2St.Get(ctx, sid, "subnet", subID, &sub); okGet {
+					spec.Network = fmt.Sprintf("aws-arena-vpc-%s-%s", sid, sub.VpcID)
+				}
+			}
+		}
+	}
+	cid, err := docker.RunContainer(ctx, spec)
+	if err != nil {
+		return
+	}
+	if rec != nil && dom.VPCOptions != nil && ec2St != nil {
+		var sgs []string
+		if sgsRaw, ok := dom.VPCOptions["SecurityGroupIds"].([]any); ok {
+			for _, g := range sgsRaw {
+				if gs, ok := g.(string); ok && gs != "" {
+					sgs = append(sgs, gs)
+				}
+			}
+		}
+		if len(sgs) > 0 {
+			if subsRaw, ok := dom.VPCOptions["SubnetIds"].([]any); ok && len(subsRaw) > 0 {
+				if subID, ok := subsRaw[0].(string); ok && subID != "" {
+					var sub ec2cp.Subnet
+					if okGet, _ := ec2St.Get(ctx, sid, "subnet", subID, &sub); okGet && sub.RouterIP != "" {
+						_ = rec.ApplyECSTaskSecurityGroups(ctx, sid, acct, cid, sub.RouterIP, sgs, []int{9200, 443})
+					}
+				}
+			}
+		}
+	}
+	dom.ContainerID = cid
+	dom.HostPort = port
+	s.mu.Lock()
+	s.containers[sid+"|"+strings.ToLower(dom.DomainName)] = osContainerRef{containerID: cid, hostPort: port}
+	s.mu.Unlock()
+}
+
+func (s *OpenSearchService) stopDomainContainer(ctx context.Context, sid, domain string) {
+	key := sid + "|" + strings.ToLower(domain)
+	s.mu.Lock()
+	ref, ok := s.containers[key]
+	delete(s.containers, key)
+	docker := s.docker
+	s.mu.Unlock()
+	if ok && docker != nil && ref.containerID != "" {
+		_ = docker.StopRemoveContainer(ctx, ref.containerID)
+	}
+}
+
 func (s *OpenSearchService) StopSession(sid string) {
 	prefix := sid + "|"
 	s.mu.Lock()
@@ -73,7 +216,27 @@ func (s *OpenSearchService) StopSession(sid string) {
 			delete(s.docs, k)
 		}
 	}
+	for k := range s.mappings {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.mappings, k)
+		}
+	}
+	var toStop []string
+	for k, ref := range s.containers {
+		if strings.HasPrefix(k, prefix) {
+			if ref.containerID != "" {
+				toStop = append(toStop, ref.containerID)
+			}
+			delete(s.containers, k)
+		}
+	}
+	docker := s.docker
 	s.mu.Unlock()
+	if docker != nil {
+		for _, cid := range toStop {
+			_ = docker.StopRemoveContainer(context.Background(), cid)
+		}
+	}
 }
 
 func (s *OpenSearchService) deleteDomainDocs(sid, domain string) {
@@ -82,6 +245,11 @@ func (s *OpenSearchService) deleteDomainDocs(sid, domain string) {
 	for k := range s.docs {
 		if strings.HasPrefix(k, prefix) {
 			delete(s.docs, k)
+		}
+	}
+	for k := range s.mappings {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.mappings, k)
 		}
 	}
 	s.mu.Unlock()
@@ -131,6 +299,7 @@ func (s *OpenSearchService) HandleAWS(w http.ResponseWriter, r *http.Request, p 
 			AccountID:      acct,
 			Region:         reg,
 		}
+		s.maybeStartContainer(ctx, sid, acct, reg, &dom)
 		_ = s.store.Put(ctx, sid, acct, reg, kindOSDomain, req.DomainName, dom)
 		writeJSON(w, http.StatusOK, map[string]any{"DomainStatus": dom})
 		return true
@@ -201,6 +370,7 @@ func (s *OpenSearchService) HandleAWS(w http.ResponseWriter, r *http.Request, p 
 		_, _ = s.store.Get(ctx, sid, acct, reg, kindOSDomain, name, &dom)
 		dom.Deleted = true
 		_ = s.store.Delete(ctx, sid, acct, reg, kindOSDomain, name)
+		s.stopDomainContainer(ctx, sid, name)
 		s.deleteDomainDocs(sid, name)
 		writeJSON(w, http.StatusOK, map[string]any{"DomainStatus": dom})
 		return true
@@ -222,6 +392,17 @@ func (s *OpenSearchService) ServeOpenSearch(w http.ResponseWriter, r *http.Reque
 	sid := s.currentSession()
 	host := strings.ToLower(strings.Split(r.Host, ":")[0])
 	domain := strings.TrimSuffix(host, ".opensearch.ingress.localhost")
+	// Reverse-proxy to on-demand OpenSearch container when one is running for this domain.
+	s.mu.RLock()
+	ref, hasContainer := s.containers[sid+"|"+domain]
+	s.mu.RUnlock()
+	if hasContainer && ref.hostPort > 0 {
+		if target, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", ref.hostPort)); err == nil {
+			proxy := httputil.NewSingleHostReverseProxy(target)
+			proxy.ServeHTTP(w, r)
+			return
+		}
+	}
 	domPrefix := sid + "|" + domain + "|"
 	path := strings.Trim(r.URL.Path, "/")
 	if path == "" {
@@ -291,6 +472,33 @@ func (s *OpenSearchService) ServeOpenSearch(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusOK, map[string]any{"acknowledged": true})
 			return
 		}
+	}
+
+	// /{index}/_mapping GET/PUT and /{index}/_settings GET
+	if len(parts) == 2 && (parts[1] == "_mapping" || parts[1] == "_settings") {
+		if parts[1] == "_settings" {
+			writeJSON(w, http.StatusOK, map[string]any{index: map[string]any{"settings": map[string]any{"index": map[string]any{"number_of_shards": "1", "number_of_replicas": "0"}}}})
+			return
+		}
+		if r.Method == http.MethodPut {
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+			var mp map[string]any
+			if json.Unmarshal(raw, &mp) == nil {
+				s.mu.Lock()
+				s.mappings[key] = mp
+				s.mu.Unlock()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"acknowledged": true})
+			return
+		}
+		s.mu.RLock()
+		mp := s.mappings[key]
+		s.mu.RUnlock()
+		if mp == nil {
+			mp = map[string]any{"properties": map[string]any{}}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{index: map[string]any{"mappings": mp}})
+		return
 	}
 
 	// /{index}/_count
@@ -374,34 +582,32 @@ func (s *OpenSearchService) ServeOpenSearch(w http.ResponseWriter, r *http.Reque
 	if (len(parts) == 2 && parts[1] == "_search") || (len(parts) == 1 && parts[0] == "_search") {
 		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		needle := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
-		if needle == "" && len(raw) > 0 {
-			var q struct {
-				Query struct {
-					QueryString struct {
-						Query string `json:"query"`
-					} `json:"query_string"`
-					Match map[string]any `json:"match"`
-					Term  map[string]any `json:"term"`
-				} `json:"query"`
+		var queryObj map[string]any
+		from := 0
+		size := 100
+		if v, err := strconv.Atoi(r.URL.Query().Get("from")); err == nil && v >= 0 {
+			from = v
+		}
+		if v, err := strconv.Atoi(r.URL.Query().Get("size")); err == nil && v >= 0 {
+			size = v
+		}
+		if len(raw) > 0 {
+			var body struct {
+				From  *int           `json:"from"`
+				Size  *int           `json:"size"`
+				Query map[string]any `json:"query"`
 			}
-			if json.Unmarshal(raw, &q) == nil {
-				switch {
-				case q.Query.QueryString.Query != "":
-					needle = strings.ToLower(q.Query.QueryString.Query)
-				case len(q.Query.Match) > 0:
-					for _, v := range q.Query.Match {
-						needle = strings.ToLower(fmt.Sprint(v))
-						break
-					}
-				case len(q.Query.Term) > 0:
-					for _, v := range q.Query.Term {
-						needle = strings.ToLower(fmt.Sprint(v))
-						break
-					}
+			if json.Unmarshal(raw, &body) == nil {
+				if body.From != nil && *body.From >= 0 {
+					from = *body.From
 				}
+				if body.Size != nil && *body.Size >= 0 {
+					size = *body.Size
+				}
+				queryObj = body.Query
 			}
 		}
-		hits := make([]map[string]any, 0)
+		allHits := make([]map[string]any, 0)
 		s.mu.RLock()
 		for k, bucket := range s.docs {
 			if parts[0] != "_search" && k != key {
@@ -417,19 +623,153 @@ func (s *OpenSearchService) ServeOpenSearch(w http.ResponseWriter, r *http.Reque
 					if !strings.Contains(strings.ToLower(string(b)), needle) {
 						continue
 					}
+				} else if queryObj != nil && !osMatchQuery(doc, queryObj) {
+					continue
 				}
-				hits = append(hits, map[string]any{"_index": idxName, "_id": id, "_score": 1.0, "_source": doc})
+				allHits = append(allHits, map[string]any{"_index": idxName, "_id": id, "_score": 1.0, "_source": doc})
 			}
 		}
 		s.mu.RUnlock()
+		total := len(allHits)
+		if from >= total {
+			allHits = []map[string]any{}
+		} else {
+			end := from + size
+			if end > total {
+				end = total
+			}
+			allHits = allHits[from:end]
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"hits": map[string]any{
-				"total": map[string]any{"value": len(hits), "relation": "eq"},
-				"hits":  hits,
+				"total": map[string]any{"value": total, "relation": "eq"},
+				"hits":  allHits,
 			},
 		})
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"acknowledged": true})
+}
+
+func osMatchQuery(doc map[string]any, q map[string]any) bool {
+	if len(q) == 0 {
+		return true
+	}
+	if _, ok := q["match_all"]; ok {
+		return true
+	}
+	if qs, ok := q["query_string"].(map[string]any); ok {
+		needle := strings.ToLower(fmt.Sprint(qs["query"]))
+		b, _ := json.Marshal(doc)
+		return strings.Contains(strings.ToLower(string(b)), needle)
+	}
+	if m, ok := q["match"].(map[string]any); ok {
+		for field, val := range m {
+			if dv, exists := doc[field]; !exists || !strings.Contains(strings.ToLower(fmt.Sprint(dv)), strings.ToLower(fmt.Sprint(val))) {
+				return false
+			}
+		}
+		return true
+	}
+	if t, ok := q["term"].(map[string]any); ok {
+		for field, val := range t {
+			dv, exists := doc[field]
+			if !exists {
+				return false
+			}
+			want := val
+			if vm, isMap := val.(map[string]any); isMap && vm["value"] != nil {
+				want = vm["value"]
+			}
+			if !strings.EqualFold(fmt.Sprint(dv), fmt.Sprint(want)) {
+				return false
+			}
+		}
+		return true
+	}
+	if rg, ok := q["range"].(map[string]any); ok {
+		for field, condRaw := range rg {
+			cond, ok := condRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			dv, exists := doc[field]
+			if !exists {
+				return false
+			}
+			num, ok := osToFloat(dv)
+			if !ok {
+				return false
+			}
+			if v, ok := osToFloat(cond["gt"]); ok && !(num > v) {
+				return false
+			}
+			if v, ok := osToFloat(cond["gte"]); ok && !(num >= v) {
+				return false
+			}
+			if v, ok := osToFloat(cond["lt"]); ok && !(num < v) {
+				return false
+			}
+			if v, ok := osToFloat(cond["lte"]); ok && !(num <= v) {
+				return false
+			}
+		}
+		return true
+	}
+	if bq, ok := q["bool"].(map[string]any); ok {
+		for _, k := range []string{"must", "filter"} {
+			if arr, ok := bq[k].([]any); ok {
+				for _, item := range arr {
+					if sub, ok := item.(map[string]any); ok && !osMatchQuery(doc, sub) {
+						return false
+					}
+				}
+			}
+		}
+		if arr, ok := bq["must_not"].([]any); ok {
+			for _, item := range arr {
+				if sub, ok := item.(map[string]any); ok && osMatchQuery(doc, sub) {
+					return false
+				}
+			}
+		}
+		if arr, ok := bq["should"].([]any); ok && len(arr) > 0 {
+			minMatch := 1
+			if msm, ok := bq["minimum_should_match"].(float64); ok && int(msm) > 0 {
+				minMatch = int(msm)
+			} else if _, hasMust := bq["must"]; hasMust {
+				minMatch = 0
+			} else if _, hasFilter := bq["filter"]; hasFilter {
+				minMatch = 0
+			}
+			matched := 0
+			for _, item := range arr {
+				if sub, ok := item.(map[string]any); ok && osMatchQuery(doc, sub) {
+					matched++
+				}
+			}
+			if matched < minMatch {
+				return false
+			}
+		}
+		return true
+	}
+	return true
+}
+
+func osToFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case string:
+		f, err := strconv.ParseFloat(n, 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
 }

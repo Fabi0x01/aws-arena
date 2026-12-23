@@ -25,7 +25,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 const SAMPLE_TYPES = [
   { label: "UnauthorizedAccess:EC2/SSHBruteForce", value: "UnauthorizedAccess:EC2/SSHBruteForce" },
@@ -273,7 +272,7 @@ export function GuardDutyPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="guardduty" size="md" /><span>Detectors</span></span>
+              Detectors
             </Header>
           }
         />
@@ -371,7 +370,7 @@ export function GuardDutyPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="guardduty" size="md" /><span>Findings</span></span>
+            Findings
           </Header>
         }
       />

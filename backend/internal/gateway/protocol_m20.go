@@ -485,6 +485,14 @@ func classifyResourceGroupsOp(m, path string) string {
 		return "DeleteGroup"
 	case path == "/list-group-resources" && m == http.MethodPost:
 		return "ListGroupResources"
+	case path == "/group-resources" && m == http.MethodPost:
+		return "GroupResources"
+	case path == "/ungroup-resources" && m == http.MethodPost:
+		return "UngroupResources"
+	case path == "/put-group-configuration" && m == http.MethodPost:
+		return "PutGroupConfiguration"
+	case path == "/get-group-configuration" && m == http.MethodPost:
+		return "GetGroupConfiguration"
 	case path == "/resources/search" && m == http.MethodPost:
 		return "SearchResources"
 	case strings.HasPrefix(path, "/resources/") && strings.HasSuffix(path, "/tags"):
@@ -524,6 +532,8 @@ func classifyRAMOp(m, path string) string {
 		return "EnableSharingWithAwsOrganization"
 	case path == "/getresourceshareinvitations" && m == http.MethodPost:
 		return "GetResourceShareInvitations"
+	case path == "/getresourcepolicies" && m == http.MethodPost:
+		return "GetResourcePolicies"
 	}
 	return ""
 }
@@ -558,6 +568,18 @@ func classifySecurityHubOp(m, path string) string {
 		return "BatchImportFindings"
 	case path == "/insights/get" && m == http.MethodPost:
 		return "GetInsights"
+	case path == "/insights" && m == http.MethodPost:
+		return "CreateInsight"
+	case strings.HasPrefix(path, "/insights/results/") && m == http.MethodGet:
+		return "GetInsightResults"
+	case strings.HasPrefix(path, "/insights/") && m == http.MethodDelete:
+		return "DeleteInsight"
+	case path == "/actionTargets" && m == http.MethodPost:
+		return "CreateActionTarget"
+	case path == "/actionTargets/get" && m == http.MethodPost:
+		return "DescribeActionTargets"
+	case strings.HasPrefix(path, "/actionTargets/") && m == http.MethodDelete:
+		return "DeleteActionTarget"
 	}
 	return ""
 }

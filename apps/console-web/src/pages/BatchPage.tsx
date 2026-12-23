@@ -31,7 +31,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
 interface ComputeEnv {
@@ -110,7 +109,7 @@ export function BatchPage() {
   const vpcQ = useVPCOverview();
   const vpcs = vpcQ.data?.vpcs ?? [];
   const subnets = vpcQ.data?.subnets ?? [];
-  const securityGroups = vpcQ.data?.securityGroups ?? [];
+  const securityGroups = vpcQ.data?.security_groups ?? [];
 
   const ceQ = useQuery({
     queryKey: ["batch", "ce", activeRegion],
@@ -839,7 +838,7 @@ export function BatchPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs"><ServiceIcon id="batch" size="sm" /><span>AWS Batch</span></SpaceBetween>
+              AWS Batch
             </Header>
           }
         />
@@ -867,7 +866,7 @@ export function BatchPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs"><ServiceIcon id="batch" size="sm" /><span>Job queues</span></SpaceBetween>
+              Job queues
             </Header>
           }
         />
@@ -895,7 +894,7 @@ export function BatchPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs"><ServiceIcon id="batch" size="sm" /><span>Job definitions</span></SpaceBetween>
+              Job definitions
             </Header>
           }
         />
@@ -923,7 +922,7 @@ export function BatchPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs"><ServiceIcon id="batch" size="sm" /><span>Jobs</span></SpaceBetween>
+              Jobs
             </Header>
           }
         />

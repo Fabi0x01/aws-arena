@@ -4,18 +4,22 @@ import Alert from "@cloudscape-design/components/alert";
 import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import Container from "@cloudscape-design/components/container";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import Table from "@cloudscape-design/components/table";
-import Textarea from "@cloudscape-design/components/textarea";
+import Tabs from "@cloudscape-design/components/tabs";
 import { awsRest } from "../awsClient";
 import { AccessDeniedAlert } from "../components/AccessDeniedAlert";
+import { CodeEditorPanel } from "../components/CodeEditorPanel";
 import {
+  AwsConfirmDeleteModal,
   AwsCopyableValue,
   AwsCreatePage,
   AwsInfoLink,
@@ -23,7 +27,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface Analyzer {
   arn?: string;
@@ -54,12 +57,19 @@ const ZONE_OPTIONS = [
   { label: "AWS Organization (ORGANIZATION)", value: "ORGANIZATION" },
 ];
 
+const FINDING_STATUS_OPTIONS = [
+  { label: "All statuses", value: "ALL" },
+  { label: "Active", value: "ACTIVE" },
+  { label: "Archived", value: "ARCHIVED" },
+  { label: "Resolved", value: "RESOLVED" },
+];
+
 export function AccessAnalyzerPage() {
-  useLayoutContentType("table");
   const { route, activeRegion, setSplitPanel, clearSplitPanel } = useConsole();
   const { notifySuccess, notifyError } = useFlash();
   const qc = useQueryClient();
   const view = route.view === "validator" ? "validator" : "analyzers";
+  useLayoutContentType(view === "validator" ? "default" : "table");
 
   const q = useQuery({
     queryKey: ["accessanalyzer", activeRegion],
@@ -93,8 +103,10 @@ export function AccessAnalyzerPage() {
     filteringProperties: [
       { key: "name", propertyLabel: "Name", getValue: (a) => a.name },
       { key: "type", propertyLabel: "Type", getValue: (a) => a.type },
+      { key: "status", propertyLabel: "Status", getValue: (a) => a.status },
     ],
     emptyTitle: "No IAM Access Analyzers",
+    emptySubtitle: "Create an analyzer to identify unintended external and public access to resources.",
   });
 
   const selectedAnalyzer = view === "analyzers" ? col.selectedItems[0] : undefined;
@@ -110,9 +122,20 @@ export function AccessAnalyzerPage() {
   });
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const [name, setName] = useState("");
   const [zoneType, setZoneType] = useState("ACCOUNT");
-  const [policyDoc, setPolicyDoc] = useState(`{\n  "Version": "2012-10-17",\n  "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*" }]\n}`);
+  const [findingStatusFilter, setFindingStatusFilter] = useState("ALL");
+  const [policyDoc, setPolicyDoc] = useState(
+    JSON.stringify(
+      {
+        Version: "2012-10-17",
+        Statement: [{ Effect: "Allow", Action: "*", Resource: "*" }],
+      },
+      null,
+      2,
+    ),
+  );
   const [findings, setFindings] = useState<PolicyFinding[] | null>(null);
   const [busy, setBusy] = useState(false);
   const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -136,43 +159,102 @@ export function AccessAnalyzerPage() {
       clearSplitPanel();
       return;
     }
-    const list = findingsQ.data?.findings ?? [];
-    setSplitPanel(
-      `Findings: ${selectedAnalyzer.name} (${list.length})`,
-      list.length === 0 ? (
-        <Box color="text-body-secondary">No external or public access findings detected.</Box>
-      ) : (
-        <SpaceBetween size="s">
-          {list.map((f) => (
-            <Container key={f.id}>
-              <SpaceBetween size="xs">
-                <SpaceBetween direction="horizontal" size="xs" alignItems="center">
-                  <StatusIndicator type={f.status === "ACTIVE" ? "warning" : f.status === "RESOLVED" ? "success" : "stopped"}>
-                    {f.status || "ACTIVE"}
-                  </StatusIndicator>
-                  {f.isPublic && <Badge color="red">PUBLIC</Badge>}
-                  <strong>{f.resourceType}</strong>
-                </SpaceBetween>
-                <Box fontSize="body-s"><span className="aws-mono">{f.resource}</span></Box>
-                <Box fontSize="body-s" color="text-body-secondary">
-                  Principal: {JSON.stringify(f.principal)} · Actions: {(f.action ?? []).join(", ")}
-                </Box>
-                <SpaceBetween direction="horizontal" size="xs">
-                  {f.id && f.status !== "ARCHIVED" && (
-                    <Button onClick={() => void updateFindingStatus(f.id!, "ARCHIVED")}>Archive</Button>
+    const allFindings = findingsQ.data?.findings ?? [];
+    const filtered =
+      findingStatusFilter === "ALL"
+        ? allFindings
+        : allFindings.filter((f) => (f.status || "ACTIVE") === findingStatusFilter);
+    setSplitPanel({
+      header: selectedAnalyzer.name || "Access Analyzer",
+      content: (
+        <Tabs
+          tabs={[
+            {
+              id: "findings",
+              label: `Findings (${allFindings.length})`,
+              content: (
+                <SpaceBetween size="m">
+                  <FormField label="Filter by status">
+                    <Select
+                      selectedOption={
+                        FINDING_STATUS_OPTIONS.find((o) => o.value === findingStatusFilter) ?? FINDING_STATUS_OPTIONS[0]
+                      }
+                      onChange={({ detail }) => setFindingStatusFilter(detail.selectedOption.value || "ALL")}
+                      options={FINDING_STATUS_OPTIONS}
+                    />
+                  </FormField>
+                  {filtered.length === 0 ? (
+                    <Box color="text-body-secondary">No matching external or public access findings.</Box>
+                  ) : (
+                    <SpaceBetween size="s">
+                      {filtered.map((f) => (
+                        <Container key={f.id}>
+                          <SpaceBetween size="xs">
+                            <SpaceBetween direction="horizontal" size="xs" alignItems="center">
+                              <StatusIndicator
+                                type={f.status === "ACTIVE" ? "warning" : f.status === "RESOLVED" ? "success" : "stopped"}
+                              >
+                                {f.status || "ACTIVE"}
+                              </StatusIndicator>
+                              {f.isPublic && <Badge color="red">PUBLIC</Badge>}
+                              <strong>{f.resourceType}</strong>
+                            </SpaceBetween>
+                            <Box fontSize="body-s">
+                              <span className="aws-mono">{f.resource}</span>
+                            </Box>
+                            <Box fontSize="body-s" color="text-body-secondary">
+                              Principal: {JSON.stringify(f.principal)} · Actions: {(f.action ?? []).join(", ")}
+                            </Box>
+                            <SpaceBetween direction="horizontal" size="xs">
+                              {f.id && f.status !== "ARCHIVED" && (
+                                <Button onClick={() => void updateFindingStatus(f.id!, "ARCHIVED")}>Archive</Button>
+                              )}
+                              {f.id && f.status === "ARCHIVED" && (
+                                <Button onClick={() => void updateFindingStatus(f.id!, "ACTIVE")}>Reactivate</Button>
+                              )}
+                            </SpaceBetween>
+                          </SpaceBetween>
+                        </Container>
+                      ))}
+                    </SpaceBetween>
                   )}
-                  {f.id && f.status === "ARCHIVED" && (
-                    <Button onClick={() => void updateFindingStatus(f.id!, "ACTIVE")}>Reactivate</Button>
-                  )}
                 </SpaceBetween>
-              </SpaceBetween>
-            </Container>
-          ))}
-        </SpaceBetween>
+              ),
+            },
+            {
+              id: "details",
+              label: "Details",
+              content: (
+                <KeyValuePairs
+                  columns={2}
+                  items={[
+                    { label: "Analyzer name", value: selectedAnalyzer.name || "—" },
+                    { label: "Zone of trust", value: selectedAnalyzer.type || "ACCOUNT" },
+                    { label: "Status", value: selectedAnalyzer.status || "ACTIVE" },
+                    { label: "Last scan", value: selectedAnalyzer.lastResourceAnalyzedAt || "—" },
+                    { label: "ARN", value: <AwsCopyableValue value={selectedAnalyzer.arn} copyLabel="ARN" /> },
+                  ]}
+                />
+              ),
+            },
+            {
+              id: "json",
+              label: "Findings JSON",
+              content: (
+                <CodeEditorPanel
+                  readOnly
+                  language="json"
+                  value={JSON.stringify(filtered, null, 2)}
+                  rows={10}
+                />
+              ),
+            },
+          ]}
+        />
       ),
-    );
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedAnalyzer, findingsQ.data, setSplitPanel, clearSplitPanel]);
+  }, [selectedAnalyzer, findingsQ.data, findingStatusFilter, setSplitPanel, clearSplitPanel]);
 
   useEffect(() => () => clearSplitPanel(), [clearSplitPanel]);
 
@@ -214,15 +296,19 @@ export function AccessAnalyzerPage() {
 
   const handleDelete = async () => {
     if (!selectedAnalyzer?.name) return;
+    setBusy(true);
     try {
       await awsRest("accessanalyzer", "DeleteAnalyzer", "DELETE", `/analyzer/${encodeURIComponent(selectedAnalyzer.name)}`, {
         region: activeRegion,
       });
       notifySuccess(`Deleted analyzer ${selectedAnalyzer.name}`);
+      setDeleteOpen(false);
       clearSplitPanel();
       await qc.invalidateQueries({ queryKey: ["accessanalyzer"] });
     } catch (e) {
       notifyError("Delete analyzer failed", errMsg(e));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -259,7 +345,9 @@ export function AccessAnalyzerPage() {
       >
         <Container header={<Header variant="h2">Analyzer details</Header>}>
           <SpaceBetween size="m">
-            <FormField label="Name"><Input value={name} onChange={(e) => setName(e.detail.value)} placeholder="account-analyzer" /></FormField>
+            <FormField label="Name">
+              <Input value={name} onChange={(e) => setName(e.detail.value)} placeholder="account-analyzer" />
+            </FormField>
             <FormField label="Zone of trust">
               <Select
                 selectedOption={ZONE_OPTIONS.find((z) => z.value === zoneType) ?? ZONE_OPTIONS[0]}
@@ -273,29 +361,33 @@ export function AccessAnalyzerPage() {
     );
   }
 
-  return (
-    <SpaceBetween size="l">
-      {q.isError && <AccessDeniedAlert error={q.error} />}
-      {view === "validator" ? (
-        <Container
-          header={
-            <Header
-              info={<AwsInfoLink service="accessanalyzer" view="validator" ariaLabel="Policy validator info" />}
-              actions={<Button variant="primary" loading={busy} onClick={() => void handleValidate()}>Validate policy</Button>}
-            >
-              <SpaceBetween direction="horizontal" size="xs" alignItems="center">
-                <ServiceIcon id="accessanalyzer" size="sm" />
-                <span>IAM Policy validator</span>
-              </SpaceBetween>
-            </Header>
+  if (view === "validator") {
+    return (
+      <SpaceBetween size="l">
+        <Header
+          variant="h1"
+          info={<AwsInfoLink service="accessanalyzer" view="validator" ariaLabel="Policy validator info" />}
+          description="Check IAM identity and resource policies against AWS best practices and security checks."
+          actions={
+            <Button variant="primary" loading={busy} onClick={() => void handleValidate()}>
+              Validate policy
+            </Button>
           }
         >
+          IAM Policy validator
+        </Header>
+        {q.isError && <AccessDeniedAlert error={q.error} />}
+        <Container header={<Header variant="h2">Policy document (JSON)</Header>}>
           <SpaceBetween size="m">
-            <FormField label="Policy JSON document">
-              <Textarea rows={8} value={policyDoc} onChange={(e) => setPolicyDoc(e.detail.value)} />
-            </FormField>
-            {findings !== null && (
-              findings.length === 0 ? (
+            <CodeEditorPanel
+              value={policyDoc}
+              language="json"
+              onChange={setPolicyDoc}
+              rows={12}
+              ariaLabel="Policy JSON document"
+            />
+            {findings !== null &&
+              (findings.length === 0 ? (
                 <Alert type="success">No security warnings or errors found.</Alert>
               ) : (
                 <SpaceBetween size="xs">
@@ -309,34 +401,65 @@ export function AccessAnalyzerPage() {
                     </Alert>
                   ))}
                 </SpaceBetween>
-              )
-            )}
+              ))}
           </SpaceBetween>
         </Container>
-      ) : (
-        <Table
-          {...col.tableProps}
-          header={
-            <Header
-              counter={`(${analyzers.length})`}
-              info={<AwsInfoLink service="accessanalyzer" view="analyzers" ariaLabel="Access analyzers info" />}
-              actions={
-                <SpaceBetween direction="horizontal" size="xs">
-                  <Button onClick={() => void q.refetch()} iconName="refresh" ariaLabel="Refresh" />
-                  <Button disabled={!selectedAnalyzer || busy} onClick={() => void handleScan()}>Scan resources</Button>
-                  <Button disabled={!selectedAnalyzer} onClick={() => void handleDelete()}>Delete</Button>
-                  <Button variant="primary" onClick={() => setCreateOpen(true)}>Create analyzer</Button>
-                </SpaceBetween>
-              }
-            >
-              <SpaceBetween direction="horizontal" size="xs" alignItems="center">
-                <ServiceIcon id="accessanalyzer" size="sm" />
-                <span>IAM Access Analyzers</span>
-              </SpaceBetween>
-            </Header>
-          }
-        />
+      </SpaceBetween>
+    );
+  }
+
+  return (
+    <>
+      {q.isError && (
+        <Box padding={{ bottom: "s" }}>
+          <AccessDeniedAlert error={q.error} />
+        </Box>
       )}
-    </SpaceBetween>
+      <Table
+        {...col.tableProps}
+        variant="full-page"
+        stickyHeader
+        loading={q.isLoading}
+        header={
+          <Header
+            variant="awsui-h1-sticky"
+            counter={`(${analyzers.length})`}
+            info={<AwsInfoLink service="accessanalyzer" view="analyzers" ariaLabel="Access analyzers info" />}
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button onClick={() => void q.refetch()} iconName="refresh" ariaLabel="Refresh" />
+                <ButtonDropdown
+                  disabled={!selectedAnalyzer}
+                  items={[
+                    { id: "scan", text: "Scan resources", disabled: busy },
+                    { id: "delete", text: "Delete" },
+                  ]}
+                  onItemClick={({ detail }) => {
+                    if (detail.id === "scan") void handleScan();
+                    if (detail.id === "delete") setDeleteOpen(true);
+                  }}
+                >
+                  Actions
+                </ButtonDropdown>
+                <Button variant="primary" onClick={() => setCreateOpen(true)}>
+                  Create analyzer
+                </Button>
+              </SpaceBetween>
+            }
+          >
+            IAM Access Analyzers
+          </Header>
+        }
+      />
+      <AwsConfirmDeleteModal
+        visible={deleteOpen}
+        title="Delete analyzer"
+        resourceType="analyzer"
+        resourceNames={selectedAnalyzer?.name ? [selectedAnalyzer.name] : []}
+        loading={busy}
+        onDismiss={() => setDeleteOpen(false)}
+        onConfirm={() => void handleDelete()}
+      />
+    </>
   );
 }

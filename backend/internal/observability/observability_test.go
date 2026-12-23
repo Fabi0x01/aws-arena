@@ -106,3 +106,51 @@ func TestXRayTraceIngestionAndServiceGraph(t *testing.T) {
 		t.Fatalf("expected service graph nodes, got %s", rrSG.Body.String())
 	}
 }
+
+func TestCompositeAlarmNestedASTAndXRaySubsegmentsAndSampling(t *testing.T) {
+	states := map[string]string{"a": "OK", "b": "ALARM", "c": "ALARM", "d": "INSUFFICIENT_DATA"}
+	if !EvaluateCompositeAlarmRule(`(ALARM("a") OR ALARM("b")) AND NOT OK("c")`, states) {
+		t.Fatal("expected nested parenthesized rule TRUE")
+	}
+	if EvaluateCompositeAlarmRule(`NOT (ALARM("b") AND NOT OK("c"))`, states) {
+		t.Fatal("expected negated parenthesized rule FALSE")
+	}
+	if !EvaluateCompositeAlarmRule(`INSUFFICIENT_DATA("d") AND NOT FALSE`, states) {
+		t.Fatal("expected INSUFFICIENT_DATA rule TRUE")
+	}
+
+	d, err := db.Open(filepath.Join(t.TempDir(), "xray2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	xs := NewXRayService(d)
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "123456789012"}
+
+	nested := `{"id":"aaa111","trace_id":"1-67000000-bbbbbbbbbbbbbbbbbbbbbbbb","name":"checkout","origin":"AWS::Lambda::Function","start_time":10.0,"end_time":10.4,"subsegments":[{"id":"bbb222","name":"OrdersTable","namespace":"aws","start_time":10.1,"end_time":10.2}]}`
+	body, _ := json.Marshal(map[string]any{"TraceSegmentDocuments": []string{nested}})
+	xs.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/TraceSegments", nil), &gateway.ParsedRequest{Service: "xray", Operation: "PutTraceSegments", Region: "us-east-1", RawBody: body}, caller)
+
+	rrSG := httptest.NewRecorder()
+	xs.HandleAWS(rrSG, httptest.NewRequest(http.MethodPost, "/ServiceGraph", nil), &gateway.ParsedRequest{Service: "xray", Operation: "GetServiceGraph", Region: "us-east-1", RawBody: []byte(`{}`)}, caller)
+	if !strings.Contains(rrSG.Body.String(), "OrdersTable") {
+		t.Fatalf("expected nested subsegment node OrdersTable in ServiceGraph, got %s", rrSG.Body.String())
+	}
+
+	rrCr := httptest.NewRecorder()
+	xs.HandleAWS(rrCr, httptest.NewRequest(http.MethodPost, "/CreateSamplingRule", nil), &gateway.ParsedRequest{Service: "xray", Operation: "CreateSamplingRule", Region: "us-east-1", RawBody: []byte(`{"SamplingRule":{"RuleName":"custom","FixedRate":0.5}}`)}, caller)
+	if rrCr.Code != http.StatusOK || !strings.Contains(rrCr.Body.String(), "custom") {
+		t.Fatalf("CreateSamplingRule failed: %d %s", rrCr.Code, rrCr.Body.String())
+	}
+	rrList := httptest.NewRecorder()
+	xs.HandleAWS(rrList, httptest.NewRequest(http.MethodPost, "/GetSamplingRules", nil), &gateway.ParsedRequest{Service: "xray", Operation: "GetSamplingRules", Region: "us-east-1", RawBody: []byte(`{}`)}, caller)
+	if !strings.Contains(rrList.Body.String(), "custom") {
+		t.Fatalf("GetSamplingRules missing custom: %s", rrList.Body.String())
+	}
+	xs.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/DeleteSamplingRule", nil), &gateway.ParsedRequest{Service: "xray", Operation: "DeleteSamplingRule", Region: "us-east-1", RawBody: []byte(`{"RuleName":"custom"}`)}, caller)
+	rrAfter := httptest.NewRecorder()
+	xs.HandleAWS(rrAfter, httptest.NewRequest(http.MethodPost, "/GetSamplingRules", nil), &gateway.ParsedRequest{Service: "xray", Operation: "GetSamplingRules", Region: "us-east-1", RawBody: []byte(`{}`)}, caller)
+	if strings.Contains(rrAfter.Body.String(), `"RuleName":"custom"`) {
+		t.Fatalf("expected custom rule deleted: %s", rrAfter.Body.String())
+	}
+}

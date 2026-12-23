@@ -2,12 +2,14 @@ package cloudtrail
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -684,58 +686,61 @@ func (s *Service) handleLake(w http.ResponseWriter, r *http.Request, p *gateway.
 			QueryStatement string `json:"QueryStatement"`
 		}
 		_ = json.Unmarshal(p.RawBody, &req)
-		sqlLower := strings.ToLower(req.QueryStatement)
-		filter := AuditQueryFilter{Limit: 50}
-		if idx := strings.Index(sqlLower, "limit "); idx >= 0 {
-			rest := strings.TrimSpace(sqlLower[idx+6:])
-			if fields := strings.Fields(rest); len(fields) > 0 {
-				if n, err := strconv.Atoi(strings.TrimSuffix(fields[0], ";")); err == nil && n > 0 && n <= 200 {
-					filter.Limit = n
+		events, _ := s.QueryAuditEventsFiltered(r.Context(), sid, acct, AuditQueryFilter{Limit: 500})
+		rows, ok := runCloudTrailLakeSQL(r.Context(), req.QueryStatement, events)
+		if !ok {
+			sqlLower := strings.ToLower(req.QueryStatement)
+			filter := AuditQueryFilter{Limit: 50}
+			if idx := strings.Index(sqlLower, "limit "); idx >= 0 {
+				rest := strings.TrimSpace(sqlLower[idx+6:])
+				if fields := strings.Fields(rest); len(fields) > 0 {
+					if n, err := strconv.Atoi(strings.TrimSuffix(fields[0], ";")); err == nil && n > 0 && n <= 200 {
+						filter.Limit = n
+					}
 				}
 			}
-		}
-		extractQuoted := func(marker string) string {
-			idx := strings.Index(sqlLower, marker)
-			if idx < 0 {
+			extractQuoted := func(marker string) string {
+				idx := strings.Index(sqlLower, marker)
+				if idx < 0 {
+					return ""
+				}
+				rest := strings.TrimSpace(req.QueryStatement[idx+len(marker):])
+				if strings.HasPrefix(rest, "'") || strings.HasPrefix(rest, "\"") {
+					q := rest[0]
+					if end := strings.IndexByte(rest[1:], q); end >= 0 {
+						return rest[1 : 1+end]
+					}
+				}
 				return ""
 			}
-			rest := strings.TrimSpace(req.QueryStatement[idx+len(marker):])
-			if strings.HasPrefix(rest, "'") || strings.HasPrefix(rest, "\"") {
-				q := rest[0]
-				if end := strings.IndexByte(rest[1:], q); end >= 0 {
-					return rest[1 : 1+end]
+			if v := extractQuoted("service ="); v != "" {
+				filter.Service = v
+			}
+			if v := extractQuoted("eventsource ="); v != "" {
+				filter.Service = strings.TrimSuffix(v, ".amazonaws.com")
+			}
+			if v := extractQuoted("eventname ="); v != "" {
+				filter.Action = v
+			}
+			if strings.Contains(sqlLower, "errorcode !=") || strings.Contains(sqlLower, "errorcode is not null") || strings.Contains(sqlLower, "allowed = false") {
+				filter.Status = "denied"
+			}
+			filtered, _ := s.QueryAuditEventsFiltered(r.Context(), sid, acct, filter)
+			rows = make([][]map[string]string, 0, len(filtered))
+			for _, ev := range filtered {
+				_, evName, found := strings.Cut(ev.Action, ":")
+				if !found {
+					evName = ev.Action
 				}
+				rows = append(rows, []map[string]string{
+					{"eventTime": ev.Timestamp},
+					{"eventSource": ev.Service + ".amazonaws.com"},
+					{"eventName": evName},
+					{"awsRegion": ev.Region},
+					{"userIdentity": ev.PrincipalARN},
+					{"errorCode": ev.ErrorCode},
+				})
 			}
-			return ""
-		}
-		if v := extractQuoted("service ="); v != "" {
-			filter.Service = v
-		}
-		if v := extractQuoted("eventsource ="); v != "" {
-			filter.Service = strings.TrimSuffix(v, ".amazonaws.com")
-		}
-		if v := extractQuoted("eventname ="); v != "" {
-			filter.Action = v
-		}
-		wantErrors := strings.Contains(sqlLower, "errorcode !=") || strings.Contains(sqlLower, "errorcode is not null") || strings.Contains(sqlLower, "allowed = false")
-		if wantErrors {
-			filter.Status = "denied"
-		}
-		events, _ := s.QueryAuditEventsFiltered(r.Context(), sid, acct, filter)
-		rows := make([][]map[string]string, 0, len(events))
-		for _, ev := range events {
-			_, evName, ok := strings.Cut(ev.Action, ":")
-			if !ok {
-				evName = ev.Action
-			}
-			rows = append(rows, []map[string]string{
-				{"eventTime": ev.Timestamp},
-				{"eventSource": ev.Service + ".amazonaws.com"},
-				{"eventName": evName},
-				{"awsRegion": ev.Region},
-				{"userIdentity": ev.PrincipalARN},
-				{"errorCode": ev.ErrorCode},
-			})
 		}
 		qid := fmt.Sprintf("lake-%d", time.Now().UTC().UnixNano())
 		q := &lakeQuery{
@@ -793,4 +798,93 @@ func (s *Service) handleLake(w http.ResponseWriter, r *http.Request, p *gateway.
 		return true
 	}
 	return false
+}
+
+var lakeFromRe = regexp.MustCompile(`(?i)\bfrom\s+[a-z0-9_"-]+`)
+
+// runCloudTrailLakeSQL runs read-only SELECT queries against an ephemeral in-memory SQLite table
+// populated with the session's audit events. Returns (nil, false) on unsafe or unparseable SQL.
+func runCloudTrailLakeSQL(ctx context.Context, rawSQL string, events []AuditEventRecord) ([][]map[string]string, bool) {
+	q := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rawSQL), ";"))
+	qLower := strings.ToLower(q)
+	if !strings.HasPrefix(qLower, "select ") {
+		return nil, false
+	}
+	// Reject any stacked statements or mutating keywords.
+	if strings.Contains(q, ";") {
+		return nil, false
+	}
+	rewritten := lakeFromRe.ReplaceAllString(q, "FROM cloudtrail_events")
+	memDB, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		return nil, false
+	}
+	defer memDB.Close()
+	_, err = memDB.ExecContext(ctx, `CREATE TABLE cloudtrail_events (
+		eventTime TEXT,
+		eventSource TEXT,
+		eventName TEXT,
+		awsRegion TEXT,
+		userIdentity TEXT,
+		errorCode TEXT,
+		service TEXT,
+		action TEXT,
+		accountId TEXT,
+		allowed INTEGER
+	)`)
+	if err != nil {
+		return nil, false
+	}
+	stmt, err := memDB.PrepareContext(ctx, `INSERT INTO cloudtrail_events (eventTime, eventSource, eventName, awsRegion, userIdentity, errorCode, service, action, accountId, allowed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return nil, false
+	}
+	for _, ev := range events {
+		_, evName, found := strings.Cut(ev.Action, ":")
+		if !found {
+			evName = ev.Action
+		}
+		allowed := 0
+		if ev.Allowed {
+			allowed = 1
+		}
+		_, _ = stmt.ExecContext(ctx, ev.Timestamp, ev.Service+".amazonaws.com", evName, ev.Region, ev.PrincipalARN, ev.ErrorCode, ev.Service, ev.Action, ev.AccountID, allowed)
+	}
+	_ = stmt.Close()
+
+	rows, err := memDB.QueryContext(ctx, rewritten)
+	if err != nil {
+		return nil, false
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil || len(cols) == 0 {
+		return nil, false
+	}
+	out := make([][]map[string]string, 0)
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			continue
+		}
+		row := make([]map[string]string, 0, len(cols))
+		for i, col := range cols {
+			sVal := ""
+			switch v := vals[i].(type) {
+			case nil:
+				sVal = ""
+			case []byte:
+				sVal = string(v)
+			default:
+				sVal = fmt.Sprint(v)
+			}
+			row = append(row, map[string]string{col: sVal})
+		}
+		out = append(out, row)
+	}
+	return out, true
 }

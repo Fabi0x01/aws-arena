@@ -36,7 +36,6 @@ import {
 } from "../components/aws";
 import { ResourceLabel } from "../components/ResourceTable";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { S3TablesView } from "./s3/S3TablesView";
 import { S3VectorsView } from "./s3/S3VectorsView";
 
@@ -686,7 +685,7 @@ export function S3Page() {
             </SpaceBetween>
           }
         >
-          <span className="aws-page-title-wrap"><ServiceIcon id="s3" size="md" /><span>{activeBucket}</span></span>
+          {activeBucket}
         </Header>
 
         <Tabs
@@ -1516,7 +1515,7 @@ export function S3Page() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="s3" size="md" /><span>General purpose buckets</span></span>
+            General purpose buckets
           </Header>
         }
       />

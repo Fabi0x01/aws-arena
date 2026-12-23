@@ -20,7 +20,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface FindingRow {
   Id: string;
@@ -282,10 +281,7 @@ export function SecurityHubPage() {
             description="Automated FSBP v1.0.0 and CIS v1.4.0 security posture checks."
             actions={<Button variant="primary" loading={busy} onClick={() => void handleEnable()}>Enable Security Hub</Button>}
           >
-            <SpaceBetween direction="horizontal" size="xs">
-              <ServiceIcon id="securityhub" size="sm" />
-              <span>AWS Security Hub</span>
-            </SpaceBetween>
+            AWS Security Hub
           </Header>
           <Container>
             <SpaceBetween size="m">
@@ -330,10 +326,7 @@ export function SecurityHubPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs">
-                <ServiceIcon id="securityhub" size="sm" />
-                <span>AWS Security Hub</span>
-              </SpaceBetween>
+              AWS Security Hub
             </Header>
           }
         />
@@ -351,10 +344,7 @@ export function SecurityHubPage() {
               description="Automated FSBP v1.0.0 and CIS v1.4.0 security posture checks."
               actions={<Button iconName="refresh" onClick={() => qc.invalidateQueries({ queryKey: ["securityhub"] })}>Refresh</Button>}
             >
-              <SpaceBetween direction="horizontal" size="xs">
-                <ServiceIcon id="securityhub" size="sm" />
-                <span>AWS Security Hub</span>
-              </SpaceBetween>
+              AWS Security Hub
             </Header>
           }
         />
@@ -368,10 +358,7 @@ export function SecurityHubPage() {
             description="Automated FSBP v1.0.0 and CIS v1.4.0 security posture checks."
             actions={<Button iconName="refresh" onClick={() => qc.invalidateQueries({ queryKey: ["securityhub"] })}>Refresh</Button>}
           >
-            <SpaceBetween direction="horizontal" size="xs">
-              <ServiceIcon id="securityhub" size="sm" />
-              <span>AWS Security Hub</span>
-            </SpaceBetween>
+            AWS Security Hub
           </Header>
           <Container header={<Header variant="h2">Failed findings by severity</Header>}>
             <SpaceBetween direction="horizontal" size="l">

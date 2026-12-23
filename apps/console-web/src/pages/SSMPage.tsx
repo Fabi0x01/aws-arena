@@ -34,7 +34,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface ParamRow {
   Name?: string;
@@ -406,7 +405,7 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="ssm" size="md" /><span>Run Command (AWS-RunShellScript)</span></span>
+              Run Command (AWS-RunShellScript)
             </Header>
           }
         >
@@ -594,7 +593,7 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="ssm" size="md" /><span>Parameter Store</span></span>
+              Parameter Store
             </Header>
           }
         />
@@ -634,7 +633,7 @@ export function SSMPage({ onOpenShell }: { onOpenShell: (target: { path: string;
           info={<AwsInfoLink service="ssm" view="session-manager" />}
           actions={<Button iconName="refresh" onClick={() => q.refetch()}>Refresh</Button>}
         >
-          <span className="aws-page-title-wrap"><ServiceIcon id="ssm" size="md" /><span>Session Manager</span></span>
+          Session Manager
         </Header>
       }
     />

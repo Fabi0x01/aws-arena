@@ -32,7 +32,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
 interface MQBroker {
@@ -68,7 +67,7 @@ export function MQPage() {
   const vpcQ = useVPCOverview();
   const vpcs = vpcQ.data?.vpcs ?? [];
   const subnets = vpcQ.data?.subnets ?? [];
-  const securityGroups = vpcQ.data?.securityGroups ?? [];
+  const securityGroups = vpcQ.data?.security_groups ?? [];
 
   const [tab, setTab] = useState("brokers");
 
@@ -415,7 +414,7 @@ export function MQPage() {
           )
         }
       >
-        <SpaceBetween direction="horizontal" size="xs"><ServiceIcon id="mq" size="sm" /><span>Amazon MQ</span></SpaceBetween>
+        Amazon MQ
       </Header>
 
       <Tabs

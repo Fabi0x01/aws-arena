@@ -1512,6 +1512,7 @@ export interface CodeBuildBuild {
   startTime?: string | number;
   endTime?: string | number;
   phases?: Array<{ phaseType?: string; phaseStatus?: string; durationInSeconds?: number }>;
+  logs?: { groupName?: string; streamName?: string };
 }
 
 export interface CodeBuildOverview {

@@ -115,15 +115,15 @@ func (s *Service) HandleAWS(w http.ResponseWriter, r *http.Request, parsed *gate
 	if parsed.Service == "rds-data" {
 		return s.handleDataAPI(w, r, parsed, caller)
 	}
-	if parsed.Service == "docdb" {
-		return s.handleDocDB(w, r, parsed, caller)
-	}
 	ctx := r.Context()
 	sid, acct, reg := caller.SessionID, caller.AccountID, parsed.Region
 	if reg == "" {
 		reg = "us-east-1"
 	}
 	vals := parseForm(r, parsed.RawBody)
+	if parsed.Service == "docdb" || s.isDocDBRequest(ctx, sid, acct, reg, parsed.Operation, vals) {
+		return s.handleDocDB(w, r, parsed, caller)
+	}
 
 	switch parsed.Operation {
 	case "CreateDBInstance":

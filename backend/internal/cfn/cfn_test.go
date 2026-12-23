@@ -264,3 +264,79 @@ Resources:
 		t.Fatalf("expected DeleteStack ok after disabling protection, got %d %s", code, body)
 	}
 }
+
+func TestCFNUpdateDiffReverseTopoDeleteAndSAMDefinitionJSON(t *testing.T) {
+	svc, caller, logPtr := newTestCFN(t)
+
+	tpl1 := `
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Resources:
+  Parent:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: b-v1
+  Child:
+    Type: AWS::S3::Bucket
+    DependsOn: Parent
+    Properties:
+      BucketName: c-v1
+  SM:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Definition:
+        StartAt: Done
+        States:
+          Done:
+            Type: Pass
+            End: true
+`
+	if code, body := callCFN(t, svc, caller, "CreateStack", url.Values{"StackName": {"u1"}, "TemplateBody": {tpl1}}); code != 200 {
+		t.Fatalf("CreateStack: %d %s", code, body)
+	}
+	st, err := svc.store.GetStack(context.Background(), "s1", "111111111111", "us-east-1", "u1")
+	if err != nil {
+		t.Fatalf("GetStack: %v", err)
+	}
+	smRes, _ := svc.store.ListResources(context.Background(), "s1", st.StackId)
+	foundJSON := false
+	for _, r := range smRes {
+		if r.LogicalResourceId == "SM" {
+			ds := strProp(r.Props, "DefinitionString")
+			if strings.Contains(ds, `"StartAt":"Done"`) {
+				foundJSON = true
+			}
+		}
+	}
+	if !foundJSON {
+		t.Fatalf("expected SAM StateMachine DefinitionString to be JSON, resources=%+v", smRes)
+	}
+
+	// UpdateStack modifying Parent property must trigger update (not silently skip).
+	tpl2 := strings.Replace(tpl1, "BucketName: b-v1", "BucketName: b-v2", 1)
+	*logPtr = nil
+	if code, body := callCFN(t, svc, caller, "UpdateStack", url.Values{"StackName": {"u1"}, "TemplateBody": {tpl2}}); code != 200 {
+		t.Fatalf("UpdateStack: %d %s", code, body)
+	}
+	if len(*logPtr) == 0 || !strings.Contains(strings.Join(*logPtr, ","), "CREATE:Parent:") {
+		t.Fatalf("expected UpdateStack to invoke update on Parent, log=%v", *logPtr)
+	}
+
+	// DeleteStack must delete Child BEFORE Parent (reverse topological order).
+	*logPtr = nil
+	if code, body := callCFN(t, svc, caller, "DeleteStack", url.Values{"StackName": {"u1"}}); code != 200 {
+		t.Fatalf("DeleteStack: %d %s", code, body)
+	}
+	childIdx, parentIdx := -1, -1
+	for i, e := range *logPtr {
+		if e == "DELETE:Child" {
+			childIdx = i
+		}
+		if e == "DELETE:Parent" {
+			parentIdx = i
+		}
+	}
+	if childIdx < 0 || parentIdx < 0 || childIdx >= parentIdx {
+		t.Fatalf("expected Child deleted before Parent, got log=%v", *logPtr)
+	}
+}

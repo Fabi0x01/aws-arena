@@ -28,7 +28,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface GraphqlApi {
   apiId?: string;
@@ -462,10 +461,7 @@ export function AppSyncPage() {
               </SpaceBetween>
             }
           >
-            <SpaceBetween direction="horizontal" size="xs">
-              <ServiceIcon id="appsync" size="sm" />
-              <span>AWS AppSync APIs</span>
-            </SpaceBetween>
+            AWS AppSync APIs
           </Header>
         }
       />

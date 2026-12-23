@@ -24,7 +24,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface SSOInstance {
   InstanceArn?: string;
@@ -659,10 +658,7 @@ export function IAMIdentityCenterPage() {
           </SpaceBetween>
         }
       >
-        <SpaceBetween direction="horizontal" size="xs">
-          <ServiceIcon id="sso" size="sm" />
-          <span>IAM Identity Center</span>
-        </SpaceBetween>
+        IAM Identity Center
       </Header>
 
       {instQ.error && <AccessDeniedAlert error={instQ.error} />}

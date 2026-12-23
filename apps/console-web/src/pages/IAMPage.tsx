@@ -32,7 +32,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface IAMAccessKey {
   access_key_id: string;
@@ -1241,7 +1240,7 @@ export function IAMPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>IAM Dashboard</span></span>
+            IAM Dashboard
           </Header>
           <Container header={<Header variant="h2">AWS Account</Header>}>
             <KeyValuePairs
@@ -1306,7 +1305,7 @@ export function IAMPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Users</span></span>
+              Users
             </Header>
           }
         />
@@ -1336,7 +1335,7 @@ export function IAMPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>User groups</span></span>
+              User groups
             </Header>
           }
         />
@@ -1366,7 +1365,7 @@ export function IAMPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Roles</span></span>
+              Roles
             </Header>
           }
         />
@@ -1396,7 +1395,7 @@ export function IAMPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Policies</span></span>
+              Policies
             </Header>
           }
         />
@@ -1426,7 +1425,7 @@ export function IAMPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>Instance profiles</span></span>
+              Instance profiles
             </Header>
           }
         />
@@ -1435,7 +1434,7 @@ export function IAMPage() {
       {view === "simulator" && (
         <SpaceBetween size="l">
           <Header variant="h1" description="Evaluate effective IAM permissions using iam:SimulatePrincipalPolicy">
-            <span className="aws-page-title-wrap"><ServiceIcon id="iam" size="md" /><span>IAM Policy Simulator</span></span>
+            IAM Policy Simulator
           </Header>
           <Container>
             <SpaceBetween size="m">

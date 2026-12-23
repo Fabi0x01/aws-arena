@@ -57,10 +57,16 @@ type PathHop = {
   summary: string;
 };
 
-type NIAItem = Record<string, string> & {
+interface NIAItem {
+  networkInsightsAnalysisId: string;
+  networkInsightsPathId: string;
+  status: string;
+  networkPathFound: string;
+  explanationCode: string;
+  componentId: string;
   forwardHops?: PathHop[];
   returnHops?: PathHop[];
-};
+}
 
 function parsePathHops(el: Element | undefined): PathHop[] {
   if (!el) return [];
@@ -231,7 +237,7 @@ export function ReachabilityAnalyzerPanel() {
     [busy],
   );
 
-  const analysisColumns = useMemo<AwsColumnDef<Record<string, string>>[]>(
+  const analysisColumns = useMemo<AwsColumnDef<NIAItem>[]>(
     () => [
       {
         id: "id",

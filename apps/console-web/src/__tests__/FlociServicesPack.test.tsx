@@ -27,7 +27,7 @@ function renderWithConsole(ui: ReactNode, hash: string) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <ConsoleProvider accountId="111111111111" regions={["us-east-1", "us-west-2"]}>
+      <ConsoleProvider regions={["us-east-1", "us-west-2"]}>
         {ui}
       </ConsoleProvider>
     </QueryClientProvider>,
@@ -72,15 +72,15 @@ describe("Floci Services Expansion (Packages 1, 2 & 3)", () => {
     const views: Array<[string, ReactNode, string]> = [
       ["#bedrock/models", <BedrockPage />, "Amazon Bedrock"],
       ["#iot/things", <IoTCorePage />, "AWS IoT Core"],
-      ["#codeartifact/domains", <CodeArtifactPage />, "AWS CodeArtifact"],
+      ["#codeartifact/domains", <CodeArtifactPage />, "Domains"],
       ["#verifiedpermissions/policy-stores", <VerifiedPermissionsPage />, "Amazon Verified Permissions"],
       ["#lakeformation/settings", <LakeFormationPage />, "AWS Lake Formation"],
-      ["#globalaccelerator/accelerators", <GlobalAcceleratorPage />, "AWS Global Accelerator"],
-      ["#datasync/tasks", <DataSyncPage />, "AWS DataSync"],
-      ["#transfer/servers", <TransferFamilyPage />, "AWS Transfer Family"],
+      ["#globalaccelerator/accelerators", <GlobalAcceleratorPage />, "Accelerators"],
+      ["#datasync/tasks", <DataSyncPage />, "Tasks"],
+      ["#transfer/servers", <TransferFamilyPage />, "Servers"],
       ["#servicecatalog/portfolios", <ServiceCatalogPage />, "AWS Service Catalog"],
-      ["#elasticbeanstalk/applications", <ElasticBeanstalkPage />, "AWS Elastic Beanstalk"],
-      ["#cloudhsmv2/clusters", <CloudHSMPage />, "AWS CloudHSM"],
+      ["#elasticbeanstalk/applications", <ElasticBeanstalkPage />, "Applications"],
+      ["#cloudhsmv2/clusters", <CloudHSMPage />, "Clusters"],
       ["#docdb/clusters", <DocumentDBPage />, "Amazon DocumentDB"],
       ["#memorydb/clusters", <MemoryDBPage />, "Amazon MemoryDB"],
       ["#s3/table-buckets", <S3TablesView />, "S3 Table buckets"],

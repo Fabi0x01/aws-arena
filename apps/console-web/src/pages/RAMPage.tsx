@@ -24,7 +24,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface ShareRow {
   resourceShareArn: string;
@@ -205,10 +204,7 @@ export function RAMPage() {
               </SpaceBetween>
             }
           >
-            <SpaceBetween direction="horizontal" size="xs">
-              <ServiceIcon id="ram" size="sm" />
-              <span>{owner === "SELF" ? "RAM: Shared by me" : "RAM: Shared with me"}</span>
-            </SpaceBetween>
+            {owner === "SELF" ? "RAM: Shared by me" : "RAM: Shared with me"}
           </Header>
         }
       />

@@ -27,7 +27,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface AppConfigApp { Id?: string; Name?: string; Description?: string; }
 interface AppConfigEnv { Id?: string; Name?: string; State?: string; }
@@ -413,10 +412,7 @@ export function AppConfigPage() {
               </SpaceBetween>
             }
           >
-            <SpaceBetween direction="horizontal" size="xs">
-              <ServiceIcon id="appconfig" size="sm" />
-              <span>AWS AppConfig Applications</span>
-            </SpaceBetween>
+            AWS AppConfig Applications
           </Header>
         }
       />

@@ -28,7 +28,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 interface DistributionRow {
   Id?: string;
@@ -367,7 +366,7 @@ export function CloudFrontPage() {
                 </SpaceBetween>
               }
             >
-              <span className="aws-page-title-wrap"><ServiceIcon id="cloudfront" size="md" /><span>Origin access controls</span></span>
+              Origin access controls
             </Header>
           }
         />
@@ -557,7 +556,7 @@ export function CloudFrontPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap"><ServiceIcon id="cloudfront" size="md" /><span>Distributions</span></span>
+            Distributions
           </Header>
         }
       />

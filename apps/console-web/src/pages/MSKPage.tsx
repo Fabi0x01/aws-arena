@@ -30,7 +30,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
 interface MSKClusterRaw {
@@ -100,7 +99,7 @@ export function MSKPage() {
   const vpcQ = useVPCOverview();
   const vpcs = vpcQ.data?.vpcs ?? [];
   const subnets = vpcQ.data?.subnets ?? [];
-  const securityGroups = vpcQ.data?.securityGroups ?? [];
+  const securityGroups = vpcQ.data?.security_groups ?? [];
 
   const q = useQuery({
     queryKey: ["msk", activeRegion],
@@ -449,7 +448,7 @@ export function MSKPage() {
           )
         }
       >
-        <SpaceBetween direction="horizontal" size="xs"><ServiceIcon id="msk" size="sm" /><span>Amazon MSK</span></SpaceBetween>
+        Amazon MSK
       </Header>
 
       <Tabs

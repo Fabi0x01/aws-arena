@@ -28,7 +28,7 @@ type emuNetMap struct {
 func shouldSyncEC2Network(service string) bool {
 	switch service {
 	case "kafka", "route53resolver", "mq", "batch", "dms",
-		"es", "opensearch", "efs", "glue", "firehose",
+		"es", "opensearch", "efs", "elasticfilesystem", "glue", "firehose",
 		"memorydb", "neptune", "docdb":
 		return true
 	default:
@@ -307,11 +307,14 @@ func (g *Gateway) syncAndRewriteNetworkRequest(ctx context.Context, inst *emulat
 	return out
 }
 
-func (g *Gateway) rewriteNetworkResponse(inst *emulator.Instance, p *ParsedRequest, body []byte) []byte {
+func (g *Gateway) rewriteNetworkResponse(inst *emulator.Instance, p *ParsedRequest, accountID string, body []byte) []byte {
 	if inst == nil || p == nil || !shouldSyncEC2Network(p.Service) || len(body) == 0 {
 		return body
 	}
-	cacheKey := inst.ContainerID + "|" + inst.AccountID + "|" + p.Region
+	if accountID == "" {
+		accountID = inst.AccountID
+	}
+	cacheKey := inst.ContainerID + "|" + accountID + "|" + p.Region
 	g.netSyncMu.Lock()
 	m := g.netMaps[cacheKey]
 	if m == nil || len(m.emuToArena) == 0 {

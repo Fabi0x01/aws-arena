@@ -379,42 +379,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// In real AWS, sts:AssumeRoleWithWebIdentity is unsigned (authenticated by the OIDC JWT).
+	// In real AWS, certain endpoints are legitimately unsigned (authenticated by OIDC JWT,
+	// SSO bearer token, Cognito pool client ID, or public identity pool ID).
 	if r.Header.Get("Authorization") == "" && r.URL.Query().Get("X-Amz-Signature") == "" {
-		vals, qErr := url.ParseQuery(string(body))
-		action := r.URL.Query().Get("Action")
-		if qErr == nil && vals.Get("Action") != "" {
-			action = vals.Get("Action")
-		}
-		if action == "AssumeRoleWithWebIdentity" {
-			sess := g.sm.Active()
-			if sess == nil || sess.Status != arena.StatusReady {
-				writeProtocolError(w, "query", http.StatusServiceUnavailable, "SessionUnavailable", "no active AWS Arena session")
-				return
-			}
-			auditAcct := sess.AccountID
-			roleARN := r.URL.Query().Get("RoleArn")
-			if qErr == nil && vals.Get("RoleArn") != "" {
-				roleARN = vals.Get("RoleArn")
-			}
-			if parts := strings.Split(roleARN, ":"); len(parts) >= 5 && parts[0] == "arn" && parts[4] != "" {
-				auditAcct = parts[4]
-			}
-			sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
-			sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
-			if g.stsSvc.ServeQuery(sw, r, &sts.CallerIdentity{SessionID: sess.ID, AccountID: sess.AccountID}) {
-				g.emitAudit(r.Context(), AuditEvent{
-					SessionID: sess.ID, AccountID: auditAcct, Region: "",
-					Service: "sts", Action: "sts:AssumeRoleWithWebIdentity", PrincipalARN: "anonymous",
-					SourceIP: sourceIP, ResourceARNs: []string{roleARN}, Allowed: sw.code < 400, ErrorCode: func() string {
-						if sw.code < 400 {
-							return ""
-						}
-						return fmt.Sprintf("HTTP_%d", sw.code)
-					}(),
-				})
-				return
-			}
+		if g.tryServeUnsignedAWS(w, r, body) {
+			return
 		}
 	}
 
@@ -843,6 +812,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
+	// Propagate or mint AWS X-Amzn-Trace-Id header for distributed tracing.
+	traceID := strings.TrimSpace(r.Header.Get("X-Amzn-Trace-Id"))
+	if traceID == "" {
+		traceID = fmt.Sprintf("Root=1-%08x-%024x;Sampled=1", time.Now().UTC().Unix(), time.Now().UTC().UnixNano())
+	}
+	sw.Header().Set("X-Amzn-Trace-Id", traceID)
+
 	// Dispatch to Go-authoritative STS / IAM / registered extra services.
 	if parsed.Service == "sts" && g.stsSvc.ServeQuery(sw, r, caller) {
 		return
@@ -869,10 +845,17 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					Database string `json:"Database"`
 				} `json:"QueryExecutionContext"`
 			}
-			if json.Unmarshal(body, &qReq) == nil && strings.TrimSpace(qReq.QueryExecutionContext.Database) != "" {
-				if allowed, reason := lfCheck(r.Context(), sess.ID, caller.AccountID, parsed.Region, caller.PrincipalARN, qReq.QueryExecutionContext.Database, ""); !allowed {
-					writeProtocolError(sw, parsed.Protocol, http.StatusForbidden, "AccessDeniedException", "Insufficient Lake Formation permission(s): "+reason)
-					return
+			if json.Unmarshal(body, &qReq) == nil {
+				fallbackDB := strings.TrimSpace(qReq.QueryExecutionContext.Database)
+				refs := extractSQLTableRefs(qReq.QueryString, fallbackDB)
+				if len(refs) == 0 && fallbackDB != "" {
+					refs = append(refs, sqlTableRef{db: fallbackDB, table: ""})
+				}
+				for _, ref := range refs {
+					if allowed, reason := lfCheck(r.Context(), sess.ID, caller.AccountID, parsed.Region, caller.PrincipalARN, ref.db, ref.table); !allowed {
+						writeProtocolError(sw, parsed.Protocol, http.StatusForbidden, "AccessDeniedException", "Insufficient Lake Formation permission(s): "+reason)
+						return
+					}
 				}
 			}
 		}
@@ -946,6 +929,15 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			} else {
 				keyARN = fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", p.Region, accountID, payload.KeyId)
 			}
+			// Preserve active KMS grants (stored as synthetic arena-kms-grant-* statements)
+			// so PutKeyPolicy never silently wipes out active grants.
+			if existing, _ := g.iamStore.GetResourcePolicy(r.Context(), sid, keyARN); existing != nil {
+				for _, st := range existing.Statement {
+					if strings.HasPrefix(st.Sid, "arena-kms-grant-") {
+						doc.Statement = append(doc.Statement, st)
+					}
+				}
+			}
 			if err := g.iamStore.SetResourcePolicy(r.Context(), sid, keyARN, doc); err != nil {
 				writeProtocolError(w, "json-1.1", http.StatusInternalServerError, "InternalError", err.Error())
 				return true, nil
@@ -973,6 +965,16 @@ func (g *Gateway) interceptResourcePolicy(w http.ResponseWriter, r *http.Request
 			doc, _ := g.iamStore.GetResourcePolicy(r.Context(), sid, keyARN)
 			if doc == nil {
 				doc = &iam.PolicyDoc{Version: "2012-10-17", Statement: []iam.Statement{{Effect: "Allow", Principal: map[string]any{"AWS": "arn:aws:iam::" + accountID + ":root"}, Action: iam.StringOrSlice{"kms:*"}, Resource: iam.StringOrSlice{"*"}}}}
+			} else {
+				filtered := make([]iam.Statement, 0, len(doc.Statement))
+				for _, st := range doc.Statement {
+					if !strings.HasPrefix(st.Sid, "arena-kms-grant-") {
+						filtered = append(filtered, st)
+					}
+				}
+				cp := *doc
+				cp.Statement = filtered
+				doc = &cp
 			}
 			raw, _ := json.Marshal(doc)
 			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
@@ -1515,7 +1517,7 @@ func (g *Gateway) proxyToEmulator(w http.ResponseWriter, r *http.Request, p *Par
 				rewritten = bytes.ReplaceAll(rewritten, []byte("/"+emulatorDefaultAccount+"/"), []byte("/"+accountID+"/"))
 			}
 		}
-		rewritten = g.rewriteNetworkResponse(inst, p, rewritten)
+		rewritten = g.rewriteNetworkResponse(inst, p, accountID, rewritten)
 		if !bytes.Equal(rewritten, respBody) || len(rewritten) != origLen {
 			resp.Header.Del("X-Amz-Crc32")
 			resp.Header.Del("Content-Md5")

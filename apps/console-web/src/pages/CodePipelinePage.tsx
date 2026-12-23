@@ -30,7 +30,6 @@ import { AwsConfirmDeleteModal } from "../components/aws/AwsConfirmDeleteModal";
 import { AwsCopyableValue } from "../components/aws/AwsCopyableValue";
 import { AwsInfoLink } from "../components/aws/AwsInfoLink";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 function pipeStatusType(s?: string): "success" | "error" | "in-progress" | "pending" {
   if (s === "Succeeded") return "success";
@@ -568,10 +567,7 @@ export function CodePipelinePage() {
               </SpaceBetween>
             }
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-              <ServiceIcon id="codepipeline" size="md" />
-              AWS CodePipeline
-            </span>
+            AWS CodePipeline
           </Header>
         }
       />

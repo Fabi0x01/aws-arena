@@ -183,7 +183,7 @@ export function OpenSearchPage() {
             >
               Edit cluster config
             </Button>
-            <Button disabled={busy || Boolean(selectedDomain.Deleted)} onClick={() => handleDelete(selectedDomain)}>
+            <Button disabled={busy || Boolean(selectedDomain.Deleted)} onClick={() => setDeleteDomainsModal([selectedDomain])}>
               Delete domain
             </Button>
           </SpaceBetween>
@@ -386,17 +386,6 @@ export function OpenSearchPage() {
 
   return (
     <SpaceBetween size="l">
-      <Header
-        variant="h1"
-        description="Managed OpenSearch clusters for search and log analytics"
-        actions={<Button iconName="refresh" onClick={() => refresh()}>Refresh</Button>}
-      >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-          <ServiceIcon id="opensearch" size="md" />
-          Amazon OpenSearch Service
-        </span>
-      </Header>
-
       {q.data?.truncated && <Alert type="warning">Results were truncated (max 25 domains).</Alert>}
       {errors.length > 0 && (
         <Alert type="warning" header="Some OpenSearch API calls returned errors">
@@ -439,10 +428,7 @@ export function OpenSearchPage() {
               </SpaceBetween>
             }
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-              <ServiceIcon id="opensearch" size="md" />
-              Domains
-            </span>
+            Domains
           </Header>
         }
       />

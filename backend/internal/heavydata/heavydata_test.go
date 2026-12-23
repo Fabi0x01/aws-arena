@@ -251,3 +251,76 @@ func TestSESInboxV1MIMEAndSMTP(t *testing.T) {
 		t.Fatalf("missing expected messages: bounce=%v smtp=%v msgs=%+v", foundBounce, foundSMTP, msgs)
 	}
 }
+
+func TestOpenSearchBoolRangeMappingAndAppSyncJSGoja(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "hd2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	st := NewStore(d)
+	caller := &sts.CallerIdentity{SessionID: "s1", AccountID: "111111111111"}
+
+	// OpenSearch _mapping + bool/range/size query
+	osSvc := NewOpenSearchService(st)
+	osSvc.SetActiveSessionFunc(func() string { return "s1" })
+	putMap := httptest.NewRequest(http.MethodPut, "/orders/_mapping", strings.NewReader(`{"properties":{"amount":{"type":"double"}}}`))
+	putMap.Host = "shop.opensearch.ingress.localhost"
+	rrMap := httptest.NewRecorder()
+	osSvc.ServeOpenSearch(rrMap, putMap)
+	if rrMap.Code != http.StatusOK {
+		t.Fatalf("PUT _mapping failed: %d", rrMap.Code)
+	}
+	for id, doc := range map[string]string{
+		"1": `{"status":"paid","amount":120}`,
+		"2": `{"status":"paid","amount":20}`,
+		"3": `{"status":"cancelled","amount":200}`,
+	} {
+		req := httptest.NewRequest(http.MethodPut, "/orders/_doc/"+id, strings.NewReader(doc))
+		req.Host = "shop.opensearch.ingress.localhost"
+		osSvc.ServeOpenSearch(httptest.NewRecorder(), req)
+	}
+	qReq := httptest.NewRequest(http.MethodPost, "/orders/_search", strings.NewReader(`{"size":5,"query":{"bool":{"must":[{"term":{"status":"paid"}}],"filter":[{"range":{"amount":{"gte":100}}}]}}}`))
+	qReq.Host = "shop.opensearch.ingress.localhost"
+	rrQ := httptest.NewRecorder()
+	osSvc.ServeOpenSearch(rrQ, qReq)
+	if !strings.Contains(rrQ.Body.String(), `"value":1`) || !strings.Contains(rrQ.Body.String(), "120") {
+		t.Fatalf("expected exactly 1 paid order >= 100, got %s", rrQ.Body.String())
+	}
+
+	// AppSync gqlparser alias+variables + APPSYNC_JS via goja
+	as := NewAppSyncService(st)
+	as.SetActiveSessionFunc(func() string { return "s1" })
+	rrAPI := httptest.NewRecorder()
+	as.HandleAWS(rrAPI, httptest.NewRequest(http.MethodPost, "/v1/apis", nil), &gateway.ParsedRequest{Service: "appsync", Operation: "CreateGraphqlApi", Region: "us-east-1", RawBody: []byte(`{"name":"jsapi","authenticationType":"API_KEY"}`)}, caller)
+	var apiResp struct {
+		GraphqlApi AppSyncAPI `json:"graphqlApi"`
+	}
+	_ = json.Unmarshal(rrAPI.Body.Bytes(), &apiResp)
+	apiID := apiResp.GraphqlApi.ApiId
+
+	rrKey := httptest.NewRecorder()
+	as.HandleAWS(rrKey, httptest.NewRequest(http.MethodPost, "/v1/apis/"+apiID+"/apikeys", nil), &gateway.ParsedRequest{Service: "appsync", Operation: "CreateApiKey", Region: "us-east-1", RawBody: []byte(`{}`)}, caller)
+	var keyResp struct {
+		ApiKey AppSyncKey `json:"apiKey"`
+	}
+	_ = json.Unmarshal(rrKey.Body.Bytes(), &keyResp)
+
+	as.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/apis/"+apiID+"/datasources", nil), &gateway.ParsedRequest{Service: "appsync", Operation: "CreateDataSource", Region: "us-east-1", RawBody: []byte(`{"name":"noneDS","type":"NONE"}`)}, caller)
+	resBody, _ := json.Marshal(map[string]any{
+		"fieldName":      "greet",
+		"dataSourceName": "noneDS",
+		"runtime":        map[string]string{"name": "APPSYNC_JS", "runtimeVersion": "1.0.0"},
+		"code":           `export function request(ctx) { return { payload: { msg: "hi " + ctx.arguments.who } }; } export function response(ctx) { return ctx.result.msg.toUpperCase(); }`,
+	})
+	as.HandleAWS(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/apis/"+apiID+"/types/Query/resolvers", nil), &gateway.ParsedRequest{Service: "appsync", Operation: "CreateResolver", Region: "us-east-1", RawBody: resBody}, caller)
+
+	gqlReq := httptest.NewRequest(http.MethodPost, "/graphql", strings.NewReader(`{"query":"query($w: String!) { hello: greet(who: $w) }","variables":{"w":"arena"}}`))
+	gqlReq.Host = apiID + ".appsync.ingress.localhost"
+	gqlReq.Header.Set("x-api-key", keyResp.ApiKey.Id)
+	rrGQL := httptest.NewRecorder()
+	as.ServeGraphQL(rrGQL, gqlReq)
+	if !strings.Contains(rrGQL.Body.String(), `"hello":"HI ARENA"`) {
+		t.Fatalf("expected APPSYNC_JS alias+var output HI ARENA, got %s", rrGQL.Body.String())
+	}
+}

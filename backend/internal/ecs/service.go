@@ -707,9 +707,39 @@ func (s *Service) reconcileServicesLocked(ctx context.Context, sid string) {
 				continue
 			}
 			if len(t.ContainerIDs) > 0 {
-				alive, code, err := s.docker.ContainerRunning(ctx, t.ContainerIDs[0])
-				if err == nil && !alive {
-					_ = s.stopTaskInternal(ctx, sid, t, fmt.Sprintf("Essential container exited (code %d)", code))
+				exited := false
+				exitReason := ""
+				var td TaskDefinition
+				hasTD := false
+				if t.TaskDefinitionArn != "" {
+					if resolved, ok, _ := s.resolveTaskDef(ctx, sid, t.AccountID, t.Region, t.TaskDefinitionArn); ok {
+						td = resolved
+						hasTD = true
+					}
+				}
+				for ci, cid := range t.ContainerIDs {
+					essential := true
+					if hasTD && ci < len(t.Containers) {
+						cName := t.Containers[ci].Name
+						for _, cd := range td.ContainerDefinitions {
+							if cd.Name == cName {
+								essential = isEssentialContainer(cd)
+								break
+							}
+						}
+					}
+					if !essential {
+						continue
+					}
+					alive, code, err := s.docker.ContainerRunning(ctx, cid)
+					if err == nil && !alive {
+						exited = true
+						exitReason = fmt.Sprintf("Essential container exited (code %d)", code)
+						break
+					}
+				}
+				if exited {
+					_ = s.stopTaskInternal(ctx, sid, t, exitReason)
 					continue
 				}
 			}
@@ -761,6 +791,40 @@ func (s *Service) reconcileServicesLocked(ctx context.Context, sid string) {
 						_ = s.store.Put(ctx, sid, fresh.AccountID, fresh.Region, "service", fresh.ServiceArn, fresh)
 					}
 				}
+			}
+		}
+	}
+	// Also transition exited standalone RunTask tasks (no ServiceName) to STOPPED.
+	for i := range tasks {
+		t := &tasks[i]
+		if t.ServiceName != "" || t.LastStatus != "RUNNING" || len(t.ContainerIDs) == 0 {
+			continue
+		}
+		var td TaskDefinition
+		hasTD := false
+		if t.TaskDefinitionArn != "" {
+			if resolved, ok, _ := s.resolveTaskDef(ctx, sid, t.AccountID, t.Region, t.TaskDefinitionArn); ok {
+				td = resolved
+				hasTD = true
+			}
+		}
+		for ci, cid := range t.ContainerIDs {
+			essential := true
+			if hasTD && ci < len(t.Containers) {
+				cName := t.Containers[ci].Name
+				for _, cd := range td.ContainerDefinitions {
+					if cd.Name == cName {
+						essential = isEssentialContainer(cd)
+						break
+					}
+				}
+			}
+			if !essential {
+				continue
+			}
+			if alive, code, err := s.docker.ContainerRunning(ctx, cid); err == nil && !alive {
+				_ = s.stopTaskInternal(ctx, sid, t, fmt.Sprintf("Essential container exited (code %d)", code))
+				break
 			}
 		}
 	}

@@ -26,7 +26,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useFlash, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 import { useVPCOverview } from "./VPCPage";
 
 interface CMNamespace { Id?: string; Arn?: string; Name?: string; Type?: string; Vpc?: string; ServiceCount?: number; }
@@ -446,10 +445,7 @@ export function CloudMapPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs" alignItems="center">
-                <ServiceIcon id="cloudmap" size="sm" />
-                <span>Cloud Map namespaces</span>
-              </SpaceBetween>
+              Cloud Map namespaces
             </Header>
           }
         />
@@ -469,10 +465,7 @@ export function CloudMapPage() {
                 </SpaceBetween>
               }
             >
-              <SpaceBetween direction="horizontal" size="xs" alignItems="center">
-                <ServiceIcon id="cloudmap" size="sm" />
-                <span>Cloud Map services</span>
-              </SpaceBetween>
+              Cloud Map services
             </Header>
           }
         />

@@ -194,3 +194,17 @@ func TestDocumentDBLifecycle(t *testing.T) {
 		t.Fatalf("DeleteDBCluster failed: %d %s", delResp.Code, delResp.Body.String())
 	}
 }
+
+func TestDocumentDBSignedAsRDSRoutesToDocDB(t *testing.T) {
+	svc, fake := newTestRDSService(t)
+	defer func() { _ = svc.StopSession(context.Background(), "sess-1") }()
+
+	// AWS CLI / SDK signs docdb requests as service "rds" with Engine=docdb.
+	clResp := callRDS(svc, "rds", "CreateDBCluster", "Action=CreateDBCluster&DBClusterIdentifier=cli-docdb&Engine=docdb&MasterUsername=admin&MasterUserPassword=secretpw")
+	if clResp.Code != http.StatusOK || !strings.Contains(clResp.Body.String(), "cli-docdb") {
+		t.Fatalf("CreateDBCluster(Engine=docdb, service=rds) failed: %d %s", clResp.Code, clResp.Body.String())
+	}
+	if len(fake.Containers) != 1 {
+		t.Fatalf("expected 1 DocumentDB container when signed as rds, got %d", len(fake.Containers))
+	}
+}

@@ -35,7 +35,6 @@ import {
   type AwsColumnDef,
 } from "../components/aws";
 import { useConsole, useLayoutContentType } from "../context/ConsoleContext";
-import { ServiceIcon } from "../icons/ServiceIcons";
 
 export function OrganizationsPage() {
   const qc = useQueryClient();
@@ -538,10 +537,7 @@ export function OrganizationsPage() {
               </SpaceBetween>
             }
           >
-            <span className="aws-page-title-wrap">
-              <ServiceIcon id="organizations" size="md" />
-              <span>AWS Organizations</span>
-            </span>
+            AWS Organizations
           </Header>
         }
       >

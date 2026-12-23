@@ -73,13 +73,16 @@ type RuleEvaluation struct {
 
 type CallerFunc func(sid string) *sts.CallerIdentity
 
+type AccountAssumerFunc func(ctx context.Context, sid, acct string) (*sts.CallerIdentity, error)
+
 type Service struct {
-	db         *db.Store
-	ec2Store   *ec2cp.Store
-	iamStore   *iam.Store
-	mu         sync.RWMutex
-	gw         http.Handler
-	seedCaller CallerFunc
+	db            *db.Store
+	ec2Store      *ec2cp.Store
+	iamStore      *iam.Store
+	mu            sync.RWMutex
+	gw            http.Handler
+	seedCaller    CallerFunc
+	accountAssume AccountAssumerFunc
 }
 
 func NewService(d *db.Store, ec2Store *ec2cp.Store, iamStore *iam.Store) *Service {
@@ -93,10 +96,17 @@ func (s *Service) SetGateway(gw http.Handler, seedCaller CallerFunc) {
 	s.mu.Unlock()
 }
 
-func (s *Service) callGW(ctx context.Context, sid, reg, svc, method, path string, body []byte) (int, []byte, error) {
+func (s *Service) SetAccountAssumer(fn AccountAssumerFunc) {
+	s.mu.Lock()
+	s.accountAssume = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) callGW(ctx context.Context, sid, acct, reg, svc, method, path string, body []byte) (int, []byte, error) {
 	s.mu.RLock()
 	gw := s.gw
 	sc := s.seedCaller
+	assumeFn := s.accountAssume
 	s.mu.RUnlock()
 	if gw == nil || sc == nil {
 		return 0, nil, errors.New("gateway not configured")
@@ -105,10 +115,18 @@ func (s *Service) callGW(ctx context.Context, sid, reg, svc, method, path string
 	if caller == nil {
 		return 0, nil, errors.New("caller not found")
 	}
+	if acct != "" && acct != caller.AccountID && assumeFn != nil {
+		if assumed, err := assumeFn(ctx, sid, acct); err == nil && assumed != nil {
+			caller = assumed
+		}
+	}
 	req := httptest.NewRequest(method, path, bytes.NewReader(body))
 	req = req.WithContext(ctx)
 	if method == http.MethodPost && svc == "rds" {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if strings.HasPrefix(caller.AccessKeyID, "ASIA") && caller.SessionToken != "" {
+		req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
 	}
 	gateway.SignRequestV4(req, body, caller.AccessKeyID, caller.SecretAccessKey, reg, svc, time.Now().UTC())
 	rr := httptest.NewRecorder()
@@ -189,7 +207,7 @@ func (s *Service) deliverSnapshot(ctx context.Context, sid, acct, reg string) (s
 	}
 	key := fmt.Sprintf("%sAWSLogs/%s/Config/%s/ConfigSnapshot/%s.json",
 		prefix, acct, reg, time.Now().UTC().Format("20060102T150405Z"))
-	code, body, err := s.callGW(ctx, sid, reg, "s3", http.MethodPut, "/"+url.PathEscape(ch.S3BucketName)+"/"+escapeKey(key), payload)
+	code, body, err := s.callGW(ctx, sid, acct, reg, "s3", http.MethodPut, "/"+url.PathEscape(ch.S3BucketName)+"/"+escapeKey(key), payload)
 	if err != nil {
 		return "", err
 	}
@@ -199,8 +217,8 @@ func (s *Service) deliverSnapshot(ctx context.Context, sid, acct, reg string) (s
 	return key, nil
 }
 
-func (s *Service) listS3Buckets(ctx context.Context, sid, reg string) []string {
-	code, body, err := s.callGW(ctx, sid, reg, "s3", http.MethodGet, "/", nil)
+func (s *Service) listS3Buckets(ctx context.Context, sid, acct, reg string) []string {
+	code, body, err := s.callGW(ctx, sid, acct, reg, "s3", http.MethodGet, "/", nil)
 	if err != nil || code >= 400 {
 		return nil
 	}
@@ -260,7 +278,7 @@ func (s *Service) discoverResources(ctx context.Context, sid, acct, reg, filterT
 		}
 	}
 	if want("AWS::S3::Bucket") {
-		for _, b := range s.listS3Buckets(ctx, sid, reg) {
+		for _, b := range s.listS3Buckets(ctx, sid, acct, reg) {
 			out = append(out, map[string]string{"resourceType": "AWS::S3::Bucket", "resourceId": b, "resourceName": b})
 		}
 	}
@@ -326,17 +344,21 @@ func (s *Service) evaluateRule(ctx context.Context, sid, acct, reg string, rule 
 		}
 
 	case "S3_BUCKET_PUBLIC_READ_PROHIBITED":
-		for _, bucket := range s.listS3Buckets(ctx, sid, reg) {
+		for _, bucket := range s.listS3Buckets(ctx, sid, acct, reg) {
 			public := false
 			note := "Public access blocked"
-			code, body, err := s.callGW(ctx, sid, reg, "s3", http.MethodGet, "/"+url.PathEscape(bucket)+"?publicAccessBlock", nil)
+			code, body, err := s.callGW(ctx, sid, acct, reg, "s3", http.MethodGet, "/"+url.PathEscape(bucket)+"?publicAccessBlock", nil)
 			if err == nil && code >= 400 {
 				note = "No PublicAccessBlock configured"
 			} else if err == nil && !strings.Contains(string(body), "<BlockPublicPolicy>true</BlockPublicPolicy>") {
 				note = "BlockPublicPolicy is not enabled"
 			}
 			if s.iamStore != nil {
-				if doc, _ := s.iamStore.GetResourcePolicy(ctx, sid, "arn:aws:s3:::"+bucket); doc != nil {
+				doc, _ := s.iamStore.GetResourcePolicy(ctx, sid, fmt.Sprintf("arn:aws:s3::%s:%s", acct, bucket))
+				if doc == nil {
+					doc, _ = s.iamStore.GetResourcePolicy(ctx, sid, "arn:aws:s3:::"+bucket)
+				}
+				if doc != nil {
 					for _, st := range doc.Statement {
 						if strings.EqualFold(st.Effect, "Allow") && isWildcardPrincipal(st.Principal) {
 							public = true
@@ -353,8 +375,8 @@ func (s *Service) evaluateRule(ctx context.Context, sid, acct, reg string, rule 
 		}
 
 	case "S3_BUCKET_SERVER_SIDE_ENCRYPTION_ENABLED":
-		for _, bucket := range s.listS3Buckets(ctx, sid, reg) {
-			code, body, err := s.callGW(ctx, sid, reg, "s3", http.MethodGet, "/"+url.PathEscape(bucket)+"?encryption", nil)
+		for _, bucket := range s.listS3Buckets(ctx, sid, acct, reg) {
+			code, body, err := s.callGW(ctx, sid, acct, reg, "s3", http.MethodGet, "/"+url.PathEscape(bucket)+"?encryption", nil)
 			if err == nil && code < 300 && strings.Contains(string(body), "SSEAlgorithm") {
 				add("AWS::S3::Bucket", bucket, "COMPLIANT", "Default server-side encryption enabled")
 			} else {
@@ -380,7 +402,7 @@ func (s *Service) evaluateRule(ctx context.Context, sid, acct, reg string, rule 
 
 	case "RDS_STORAGE_ENCRYPTED":
 		form := url.Values{"Action": {"DescribeDBInstances"}, "Version": {"2014-10-31"}}
-		code, body, err := s.callGW(ctx, sid, reg, "rds", http.MethodPost, "/", []byte(form.Encode()))
+		code, body, err := s.callGW(ctx, sid, acct, reg, "rds", http.MethodPost, "/", []byte(form.Encode()))
 		if err == nil && code < 300 {
 			var resp struct {
 				DBInstances []struct {
