@@ -31,7 +31,7 @@ function wrap(ui: React.ReactElement, hash: string) {
 }
 
 describe("M14 Analytics, DevOps & IaC", () => {
-  let fetchMock: ReturnType<typeof vi.fn>;
+  let fetchMock: ReturnType<typeof vi.fn<(url: string, init?: RequestInit) => Promise<any>>>;
 
   afterEach(() => cleanup());
   beforeEach(() => {

@@ -250,7 +250,7 @@ describe("M16 Visual Widgets: CloudWatch Dashboards, VPC Resource Map & VPC-and-
 
   it("VPCPage Create VPC modal toggles VPC and more, previews topology, and orchestrates EC2 actions in order", async () => {
     const calledActions: string[] = [];
-    const baseFetch = globalThis.fetch as ReturnType<typeof vi.fn>;
+    const baseFetch = globalThis.fetch as (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -311,7 +311,7 @@ describe("M16 Visual Widgets: CloudWatch Dashboards, VPC Resource Map & VPC-and-
 
   it("CloudWatchPage dashboards view keeps edit mode and JSON draft intact when PutDashboard fails", async () => {
     let putCalled = false;
-    const baseFetch = globalThis.fetch as ReturnType<typeof vi.fn>;
+    const baseFetch = globalThis.fetch as (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

@@ -291,7 +291,7 @@ describe("M16 Lambda multi-file editor, templates, and EC2 Launch Wizard parity"
 
   it("Lambda Code tab shows truncation alert, sends deleted_files, and preserves in-flight edits on Deploy", async () => {
     let resolveDeploy!: () => void;
-    const baseFetch = globalThis.fetch as ReturnType<typeof vi.fn>;
+    const baseFetch = globalThis.fetch as (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -315,7 +315,7 @@ describe("M16 Lambda multi-file editor, templates, and EC2 Launch Wizard parity"
               aliases: [],
               tags: {},
             }),
-            text: async () => "",
+            text: async (): Promise<string> => "",
           };
         }
         if (url.includes("/api/console/lambda/functions/my-fn/code") && method === "POST") {
@@ -328,7 +328,7 @@ describe("M16 Lambda multi-file editor, templates, and EC2 Launch Wizard parity"
             status: 200,
             headers: new Headers({ "Content-Type": "application/json" }),
             json: async () => ({ FunctionName: "my-fn", State: "Active" }),
-            text: async () => "",
+            text: async (): Promise<string> => "",
           };
         }
         return baseFetch(input, init);

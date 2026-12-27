@@ -10,27 +10,27 @@
   },
   "dependencies": {
     "@cloudscape-design/board-components": "^3.0.260",
-    "@cloudscape-design/chart-components": "^1.0.176",
+    "@cloudscape-design/chart-components": "^1.0.177",
     "@cloudscape-design/code-view": "^3.0.204",
     "@cloudscape-design/collection-hooks": "^1.0.113",
-    "@cloudscape-design/components": "^3.0.850",
+    "@cloudscape-design/components": "^3.0.1442",
     "@cloudscape-design/design-tokens": "^3.0.121",
     "@cloudscape-design/global-styles": "^1.0.35",
     "@tanstack/react-query": "^5.62.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^5.5.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.1.0",
-    "@types/react": "^18.3.12",
-    "@types/react-dom": "^18.3.1",
-    "@vitejs/plugin-react": "^4.3.4",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
     "jsdom": "^25.0.1",
     "typescript": "^5.7.2",
-    "vite": "^6.0.3",
-    "vitest": "^2.1.8"
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
   }
 }
