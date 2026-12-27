@@ -29,13 +29,13 @@ Studying for AWS certifications and debugging real-world IAM/VPC failures usuall
 
 | Cloudscape Web Console | Interactive VPC Resource Map |
 | --- | --- |
-| ![Cloudscape Web Console Home showing dark top navigation, region and account switchers, and modular Home Board widgets](./docs/assets/console-home.png) | ![Interactive 4-column VPC Resource Map displaying VPC, subnets, route tables, and Internet Gateway](./docs/assets/console-vpc-map.png) |
-| *80 AWS service pages, dark top bar, region/account switcher, and modular Home Board.* | *Live VPC, public/private subnets, route tables, and Internet Gateway topology.* |
+| ![Cloudscape Web Console Home showing dark top navigation, recently visited official AWS service icons, Cost and usage chart, AWS Health, and Security posture widgets](./docs/assets/console-home.png) | ![Interactive 4-column VPC Resource Map displaying vpc-48f1c3a3, two subnets across two AZs, two route tables, an Internet Gateway, and an S3 Gateway VPC Endpoint](./docs/assets/console-vpc-map.png) |
+| *80 AWS service pages, dark top bar, region/account switcher, and live Home Board widgets.* | *Populated 4-column VPC map: subnets, route tables, IGW, and S3 Gateway endpoint.* |
 
-| Arena Portal & Active Lab | Timed Exam Simulator |
+| Arena Portal & Active Lab | Practice Quiz Simulator |
 | --- | --- |
-| ![AWS Arena Portal showing the certification-first Scenario Bank picker with 6 certification tracks and 80 hands-on labs](./docs/assets/arena-portal.png) | ![Timed Certification Exam Simulator showing certification track and Exam Variant selectors across 4 disjoint 12-question exams per track](./docs/assets/arena-exam-simulator.png) |
-| *80 guided & troubleshooting labs (≥ 20 per track) with track-first selection.* | *4 disjoint 12-question practice quiz sets per track (288 original Qs), shuffled per attempt.* |
+| ![AWS Arena Portal showing the active Broken Public Web Server lab with Incident Briefing, Console URL, CLI environment, and live Verification Results diagnostic failures](./docs/assets/arena-portal.png) | ![Active timed practice quiz showing the clean 4-tab bar, Question 1 of 12 progress bar, countdown timer, domain badges, and 4 per-attempt shuffled options](./docs/assets/arena-exam-simulator.png) |
+| *80 guided & troubleshooting labs with Briefing, CLI env, hints, and live Check verdicts.* | *4 disjoint 12-Q sets per track (288 original Qs), shuffled per attempt & server-graded.* |
 
 ## Platform Snapshot
 
